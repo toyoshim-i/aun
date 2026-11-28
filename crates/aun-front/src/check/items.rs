@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::HashSet;
 
 impl Checker {
     pub(super) fn resolve_addr_space(&self, name: &str) -> Option<IrAddrSpace> {
@@ -505,16 +506,30 @@ impl Checker {
                         let swap_attr = st.attrs.iter().find(|a| a.name == "swap_boundary");
                         let swap_boundary = swap_attr.is_some();
                         let code_space = swap_attr.and_then(|a| a.args.first().cloned());
-                        if let Some(ref sp_name) = code_space
-                            && checker.program.target.is_some()
-                            && checker.resolve_addr_space(sp_name).is_none()
-                        {
-                            checker.error(
-                                format!(
-                                    "unknown target space/bank `{sp_name}` in `#[swap_boundary({sp_name})]`"
-                                ),
-                                st.span,
-                            );
+                        let extra_code_spaces: Vec<String> = swap_attr
+                            .map(|a| a.args.iter().skip(1).cloned().collect())
+                            .unwrap_or_default();
+                        let mut seen_spaces: HashSet<&str> = HashSet::new();
+                        for sp_name in code_space.iter().chain(extra_code_spaces.iter()) {
+                            if !seen_spaces.insert(sp_name.as_str()) {
+                                checker.error(
+                                    format!(
+                                        "duplicate target space/bank `{sp_name}` in `#[swap_boundary(...)]`"
+                                    ),
+                                    st.span,
+                                );
+                                continue;
+                            }
+                            if checker.program.target.is_some()
+                                && checker.resolve_addr_space(sp_name).is_none()
+                            {
+                                checker.error(
+                                    format!(
+                                        "unknown target space/bank `{sp_name}` in `#[swap_boundary({sp_name})]`"
+                                    ),
+                                    st.span,
+                                );
+                            }
                         }
 
                         let is_leaf = st.children.is_empty();
@@ -533,6 +548,7 @@ impl Checker {
                             overlay_slot: overlay_slot.clone(),
                             swap_boundary,
                             code_space,
+                            extra_code_spaces,
                         });
                         init_child_names.push(st.initial_child.clone());
                         for sd in &st.statics {

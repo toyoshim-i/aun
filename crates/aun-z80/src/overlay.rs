@@ -91,8 +91,8 @@ pub struct OverlayPlan {
     pub ext_asm_owner: Vec<OverlayOwner>,
     pub ext_fn_owner: Vec<OverlayOwner>,
     pub blobs: Vec<LoadOpSpec>,
-    /// `(machine_id, state_id) -> index in `blobs` (0-based)`
-    pub state_blob_idx: HashMap<(u32, u8), usize>,
+    /// `(machine_id, state_id) -> ordered list of co-resident blob indices in `blobs` (0-based)`
+    pub state_blob_indices: HashMap<(u32, u8), Vec<usize>>,
     /// Diagnostic explanation for functions placed in Resident via multi-state LCA
     /// promotion or `pub` pinning when boundary overlays exist.
     pub fn_resident_reasons: HashMap<usize, String>,
@@ -109,6 +109,17 @@ impl OverlayPlan {
             .is_some_and(|o| *o != OverlayOwner::Resident)
     }
 
+    pub fn blobs_for_state(&self, mid: u32, sid: u8) -> &[usize] {
+        self.state_blob_indices
+            .get(&(mid, sid))
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub fn primary_blob_idx(&self, mid: u32, sid: u8) -> Option<usize> {
+        self.blobs_for_state(mid, sid).first().copied()
+    }
+
     /// Top-down list of blob indices needed to enter leaf `(mid, to_state)` starting strictly below `lca`.
     pub fn blobs_for_enter_chain(
         &self,
@@ -121,12 +132,108 @@ impl OverlayPlan {
         let mut out = Vec::new();
         for anc in mdef.ancestors(to_state) {
             let below_lca = lca.is_none_or(|l| anc != l && mdef.is_ancestor(l, anc));
-            if below_lca && let Some(&bi) = self.state_blob_idx.get(&(mid, anc)) {
-                out.push(bi);
+            if below_lca {
+                out.extend_from_slice(self.blobs_for_state(mid, anc));
             }
         }
         out
     }
+
+    /// Removes empty secondary co-resident blobs after bin-packing, renumbering
+    /// `blob_id` and rebuilding `state_blob_indices`.
+    pub fn prune_empty_secondary_blobs(&mut self) {
+        let mut kept = Vec::with_capacity(self.blobs.len());
+        let mut new_indices: HashMap<(u32, u8), Vec<usize>> = HashMap::new();
+        for blob in self.blobs.drain(..) {
+            let key = (blob.machine_id, blob.state_id);
+            let is_primary = !new_indices.contains_key(&key);
+            if !is_primary
+                && blob.fn_ids.is_empty()
+                && blob.rom_global_ids.is_empty()
+                && blob.ext_asm_indices.is_empty()
+            {
+                continue;
+            }
+            let new_bi = kept.len();
+            let mut b = blob;
+            b.blob_id = new_bi as u8;
+            kept.push(b);
+            new_indices.entry(key).or_default().push(new_bi);
+        }
+        self.blobs = kept;
+        self.state_blob_indices = new_indices;
+    }
+}
+
+/// Returns `true` if `fid` is bank-safe to spill into a secondary high-memory code space
+/// (e.g., `Stage3High` inside a switchable high window): no bank requirements, no `di`,
+/// no `BankEnter`/`BankExit`/`InlineAsm`/`PortOut`, and no direct calls to bank-switching callees.
+pub fn is_fn_spillable_to_secondary_space(program: &IrProgram, fid: usize) -> bool {
+    let Some(f) = program.functions.get(fid) else {
+        return false;
+    };
+    if !f.requires_banks.is_empty() || f.requires_di || f.interrupt_source.is_some() {
+        return false;
+    }
+    for bb in &f.blocks {
+        for inst in &bb.insts {
+            match inst {
+                IrInst::InlineAsm { .. }
+                | IrInst::PortOut { .. }
+                | IrInst::BankEnter { .. }
+                | IrInst::BankExit { .. } => return false,
+                IrInst::Call { func: cid, .. } => {
+                    if program
+                        .functions
+                        .get(*cid as usize)
+                        .is_some_and(|cf| !cf.requires_banks.is_empty())
+                    {
+                        return false;
+                    }
+                }
+                IrInst::ExternCall { extern_fn, .. } => {
+                    if program
+                        .externs
+                        .get(*extern_fn as usize)
+                        .is_some_and(|ef| !ef.requires_banks.is_empty())
+                    {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    true
+}
+
+/// Returns `true` if ROM `const` global `gid` is bank-safe to spill into a secondary space
+/// (not referenced by any function that executes under non-default bank mapping).
+pub fn is_rom_spillable_to_secondary_space(program: &IrProgram, gid: usize) -> bool {
+    for f in &program.functions {
+        if f.is_test || f.blocks.is_empty() {
+            continue;
+        }
+        let mut refs_gid = false;
+        let mut switches_bank = !f.requires_banks.is_empty();
+        for bb in &f.blocks {
+            for inst in &bb.insts {
+                match inst {
+                    IrInst::AddrGlobal { global, .. } if *global as usize == gid => {
+                        refs_gid = true;
+                    }
+                    IrInst::BankEnter { .. } => {
+                        switches_bank = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if refs_gid && switches_bank {
+            return false;
+        }
+    }
+    true
 }
 
 /// Resolves `"App::InGame"`, `"mod::App::InGame::Stage1"`, or an unambiguous `"InGame"` state name.
@@ -513,7 +620,7 @@ pub fn partition_program(
         .unwrap_or_else(|| "MainRam".to_string());
 
     let mut blobs = Vec::new();
-    let mut state_blob_idx = HashMap::new();
+    let mut state_blob_indices: HashMap<(u32, u8), Vec<usize>> = HashMap::new();
     for (mid_usize, mdef) in program.machines.iter().enumerate() {
         let mid = mid_usize as u32;
         for st in &mdef.states {
@@ -566,8 +673,11 @@ pub fn partition_program(
             let origin_hint = slot_def.map(|s| (s.start, s.end));
             let load_fn = slot_def.and_then(|s| s.load_fn.clone());
             let blob_id = blobs.len() as u8;
-            state_blob_idx.insert((mid, st.id), blobs.len());
             let parent_state_id = st.parent.and_then(|p| mdef.enclosing_boundary(p));
+            state_blob_indices
+                .entry((mid, st.id))
+                .or_default()
+                .push(blobs.len());
             blobs.push(LoadOpSpec {
                 blob_id,
                 machine_id: mid,
@@ -583,6 +693,34 @@ pub fn partition_program(
                 ext_asm_indices,
                 parent_state_id,
             });
+            // Emit co-resident secondary segment blobs for `#[swap_boundary(Space1, Space2, ...)]` (#69).
+            for extra_sp in &st.extra_code_spaces {
+                let extra_sp_id = program
+                    .target
+                    .as_ref()
+                    .and_then(|t| t.space_id(extra_sp))
+                    .unwrap_or(0);
+                let extra_blob_id = blobs.len() as u8;
+                state_blob_indices
+                    .entry((mid, st.id))
+                    .or_default()
+                    .push(blobs.len());
+                blobs.push(LoadOpSpec {
+                    blob_id: extra_blob_id,
+                    machine_id: mid,
+                    state_id: st.id,
+                    state_name: st.name.clone(),
+                    space_name: extra_sp.clone(),
+                    space_id: extra_sp_id,
+                    origin_hint: None,
+                    slot_name: None,
+                    load_fn: None,
+                    fn_ids: Vec::new(),
+                    rom_global_ids: Vec::new(),
+                    ext_asm_indices: Vec::new(),
+                    parent_state_id,
+                });
+            }
         }
     }
 
@@ -651,7 +789,7 @@ pub fn partition_program(
         ext_asm_owner,
         ext_fn_owner,
         blobs,
-        state_blob_idx,
+        state_blob_indices,
         fn_resident_reasons,
     })
 }

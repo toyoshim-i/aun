@@ -1527,3 +1527,72 @@ pub fn f() -> u8 { X }
             );
         }
     }
+
+    #[test]
+    fn multi_space_swap_boundary_lowers_and_validates() {
+        let ok_src = r#"
+            target pc88 : z80 {
+                space MainRam @ 0x0100..0x7FFF;
+                space Stage3High @ 0xD600..0xDF7F;
+                stack MainStack @ 0x7E00..0x7FFF;
+            }
+            machine Game {
+                initial Boot;
+                state Boot;
+                #[swap_boundary(MainRam, Stage3High)]
+                state Stage3 { hp: u8 }
+                transitions {
+                    Boot -> Stage3;
+                    Stage3 -> Boot;
+                }
+            }
+            fn main() {}
+        "#;
+        let file = Parser::parse_str(0, ok_src).expect("should parse multi-space swap_boundary");
+        let prog = Checker::check_and_lower(&file).expect("should lower multi-space swap_boundary");
+        let st = prog.machines[0]
+            .states
+            .iter()
+            .find(|s| s.name == "Stage3")
+            .expect("Stage3 state");
+        assert!(st.swap_boundary);
+        assert_eq!(st.code_space.as_deref(), Some("MainRam"));
+        assert_eq!(st.extra_code_spaces, vec!["Stage3High".to_string()]);
+
+        for bad_src in [
+            r#"
+                target pc88 : z80 {
+                    space MainRam @ 0x0100..0x7FFF;
+                    stack MainStack @ 0x7E00..0x7FFF;
+                }
+                machine Game {
+                    initial Boot;
+                    state Boot;
+                    #[swap_boundary(MainRam, UnknownHigh)]
+                    state Stage3;
+                    transitions { Boot -> Stage3; }
+                }
+                fn main() {}
+            "#,
+            r#"
+                target pc88 : z80 {
+                    space MainRam @ 0x0100..0x7FFF;
+                    stack MainStack @ 0x7E00..0x7FFF;
+                }
+                machine Game {
+                    initial Boot;
+                    state Boot;
+                    #[swap_boundary(MainRam, MainRam)]
+                    state Stage3;
+                    transitions { Boot -> Stage3; }
+                }
+                fn main() {}
+            "#,
+        ] {
+            let bf = Parser::parse_str(0, bad_src).expect("should parse");
+            assert!(
+                Checker::check_and_lower(&bf).is_err(),
+                "expected multi-space swap_boundary validation error for:\n{bad_src}"
+            );
+        }
+    }

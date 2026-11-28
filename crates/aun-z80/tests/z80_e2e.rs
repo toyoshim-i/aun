@@ -11524,3 +11524,290 @@ fn z80_e2e_issue68_state_dispatch_canonical_param_slots_no_clobber() {
     assert_eq!(cpu.sp, 0xF000);
     assert_eq!(cpu.hl(), 4, "all 4 state dispatches must receive exact unclobbered (tidx, 0xEC00)");
 }
+
+#[test]
+fn z80_e2e_issue69_multi_space_swap_boundary_bidirectional_and_bank_safe() {
+    // Issue #69: A single `#[swap_boundary(MainRam, Stage3High)]` state spans
+    // two disjoint code spaces:
+    //  - `MainRam` has a tight budget after Resident so Stage3 cannot fit in MainRam alone.
+    //  - `Stage3High` lives inside `HighWindow` (`0xC000..0xFFFF`), which overlaps a
+    //    switchable bank (`VramAlu`).
+    //  - Bank-switching functions (`requires bank(VramAlu)`) MUST stay pinned in `MainRam`.
+    //  - Pure functions and bank-safe `const` tables spill automatically into `Stage3High`.
+    //  - Bidirectional calls (`MainRam` -> `Stage3High` -> `MainRam`) link cleanly without E005.
+    //  - `on_swap` receives both co-resident `LoadOp` entries on a single `goto(Stage3)`.
+    let src = r#"
+        target pc88_multi : z80 {
+            space MainRam : flat @ 0x0100..0x032F;
+            space Stage3High : flat @ 0xD600..0xDF7F;
+            bank_group HighWindow @ 0xC000..0xFFFF {
+                bank MainHigh @ 0xC000..0xEFFF;
+                bank VramAlu @ 0xC000..0xFFFF;
+                default MainHigh;
+                switch(to) {
+                    MainHigh => { io_out(0xF0u8, 0x00u8); }
+                    VramAlu  => { io_out(0xF0u8, 0x80u8); }
+                }
+            }
+            stack MainStack @ 0xBF00..0xBFFF;
+            on_swap(ops: &const [LoadOp]) => copy_swap(ops);
+        }
+
+        static mut SWAP_COUNT: u8 = 0u8;
+        static mut BANK_TOUCHED: u8 = 0u8;
+
+        extern "asm" {
+            fn copy_blob_stub(src: u16 in HL, dst: u16 in DE, len: u16 in BC);
+        }
+
+        fn copy_swap(ops: &const [LoadOp]) {
+            let n: u16 = ops.len();
+            SWAP_COUNT = n as u8;
+            let mut i: u16 = 0u16;
+            while i < n {
+                let op: LoadOp = ops[i];
+                let src: u16 = 0x7000u16 +% ((op.blob_id as u16) << 11u16);
+                copy_blob_stub(src, op.dst, op.size);
+                i = i +% 1u16;
+            }
+        }
+
+        // Large Stage3-only ROM table (> 256B) so MainRam alone overflows and spills to Stage3High.
+        const STAGE3_LUT: [u8; 320] = [
+            1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8,
+            17u8, 18u8, 19u8, 20u8, 21u8, 22u8, 23u8, 24u8, 25u8, 26u8, 27u8, 28u8, 29u8, 30u8, 31u8, 32u8,
+            1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8,
+            17u8, 18u8, 19u8, 20u8, 21u8, 22u8, 23u8, 24u8, 25u8, 26u8, 27u8, 28u8, 29u8, 30u8, 31u8, 32u8,
+            1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8,
+            17u8, 18u8, 19u8, 20u8, 21u8, 22u8, 23u8, 24u8, 25u8, 26u8, 27u8, 28u8, 29u8, 30u8, 31u8, 32u8,
+            1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8,
+            17u8, 18u8, 19u8, 20u8, 21u8, 22u8, 23u8, 24u8, 25u8, 26u8, 27u8, 28u8, 29u8, 30u8, 31u8, 32u8,
+            1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8,
+            17u8, 18u8, 19u8, 20u8, 21u8, 22u8, 23u8, 24u8, 25u8, 26u8, 27u8, 28u8, 29u8, 30u8, 31u8, 32u8,
+            1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8,
+            17u8, 18u8, 19u8, 20u8, 21u8, 22u8, 23u8, 24u8, 25u8, 26u8, 27u8, 28u8, 29u8, 30u8, 31u8, 32u8,
+            1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8,
+            17u8, 18u8, 19u8, 20u8, 21u8, 22u8, 23u8, 24u8, 25u8, 26u8, 27u8, 28u8, 29u8, 30u8, 31u8, 32u8,
+            1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8,
+            17u8, 18u8, 19u8, 20u8, 21u8, 22u8, 23u8, 24u8, 25u8, 26u8, 27u8, 28u8, 29u8, 30u8, 31u8, 32u8,
+            1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8,
+            17u8, 18u8, 19u8, 20u8, 21u8, 22u8, 23u8, 24u8, 25u8, 26u8, 27u8, 28u8, 29u8, 30u8, 31u8, 32u8,
+            1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8,
+            17u8, 18u8, 19u8, 20u8, 21u8, 22u8, 23u8, 24u8, 25u8, 26u8, 27u8, 28u8, 29u8, 30u8, 31u8, 32u8
+        ];
+
+        // Bank-switching helper: MUST remain pinned in MainRam (spaces[0])!
+        #[cold]
+        #[requires(bank(VramAlu))]
+        fn stage3_vram_blit(v: u8) -> u8 {
+            BANK_TOUCHED = BANK_TOUCHED +% 1u8;
+            v +% 7u8
+        }
+
+        // Pure helper: calls back into MainRam (`stage3_vram_blit` via `stage3_blit_bridge`)
+        // AND reads `STAGE3_LUT` — exercises bidirectional calls across co-resident spaces!
+        #[cold]
+        fn stage3_blit_bridge(v: u8) -> u8 {
+            with bank(VramAlu) {
+                stage3_vram_blit(v)
+            }
+        }
+
+        #[cold]
+        fn stage3_pure_heavy(k: u8) -> u16 {
+            let mut acc: u16 = 0u16;
+            if k == 0u8 { acc = acc +% (STAGE3_LUT[0u16] as u16); }
+            if k == 1u8 { acc = acc +% (STAGE3_LUT[1u16] as u16); }
+            if k == 2u8 { acc = acc +% (STAGE3_LUT[2u16] as u16); }
+            if k == 3u8 { acc = acc +% (STAGE3_LUT[3u16] as u16); }
+            if k == 4u8 { acc = acc +% (STAGE3_LUT[4u16] as u16); }
+            if k == 5u8 { acc = acc +% (STAGE3_LUT[5u16] as u16); }
+            if k == 6u8 { acc = acc +% (STAGE3_LUT[6u16] as u16); }
+            if k == 7u8 { acc = acc +% (STAGE3_LUT[7u16] as u16); }
+            if k == 8u8 { acc = acc +% (STAGE3_LUT[8u16] as u16); }
+            if k == 9u8 { acc = acc +% (STAGE3_LUT[9u16] as u16); }
+            if k == 10u8 { acc = acc +% (STAGE3_LUT[10u16] as u16); }
+            if k == 11u8 { acc = acc +% (STAGE3_LUT[11u16] as u16); }
+            if k == 12u8 { acc = acc +% (STAGE3_LUT[12u16] as u16); }
+            if k == 13u8 { acc = acc +% (STAGE3_LUT[13u16] as u16); }
+            if k == 14u8 { acc = acc +% (STAGE3_LUT[14u16] as u16); }
+            if k == 15u8 { acc = acc +% (STAGE3_LUT[15u16] as u16); }
+            let lut_v: u8 = STAGE3_LUT[k as u16];
+            let blitted: u8 = stage3_blit_bridge(lut_v);
+            acc +% (blitted as u16)
+        }
+
+        #[smc]
+        machine Game {
+            initial Boot;
+            state Boot;
+            #[swap_boundary(MainRam, Stage3High)]
+            state Stage3 { bonus: u8 }
+
+            transitions {
+                Boot -> Stage3;
+                Stage3 -> Boot;
+            }
+
+            on Boot {
+                fn step(&mut self, k: u8) -> u16 {
+                    k as u16
+                }
+            }
+
+            on Stage3 {
+                fn step(&mut self, k: u8) -> u16 {
+                    let h: u16 = stage3_pure_heavy(k);
+                    h +% (self.bonus as u16)
+                }
+            }
+        }
+
+        static mut G_GAME: Game;
+
+        pub fn main() -> u16 {
+            G_GAME = Game::new();
+            G_GAME.goto(Stage3 { bonus: 10u8 });
+            let r1: u16 = G_GAME.step(4u8); // STAGE3_LUT[4]=5 -> acc=5, blitted=5+7=12, +bonus 10 = 27
+            let r2: u16 = G_GAME.step(9u8); // STAGE3_LUT[9]=10 -> acc=10, blitted=10+7=17, +bonus 10 = 37
+            r1 +% r2 +% ((SWAP_COUNT as u16) *% 100u16) +% ((BANK_TOUCHED as u16) *% 1000u16)
+        }
+    "#;
+
+    let copy_stub_asm = aun_z80::ExternalAsm {
+        name: "copy_stub.s".to_string(),
+        source: r#"
+.area _CODE
+copy_blob_stub::
+    ld a, b
+    or c
+    ret z
+    ldir
+    ret
+"#
+        .to_string(),
+        is_startup: false,
+        owner_state: None,
+    };
+
+    let prog = aun_front::compile_str(0, src).expect("front compile #69");
+    let out = aun_z80::compile_z80_with_external_asms(
+        &prog,
+        &[copy_stub_asm],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0x6000,
+            overlay_load_align: 256,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("compile_z80 #69 multi-space swap_boundary");
+
+    // Verify Stage3 produced two co-resident blobs: one in MainRam and one in Stage3High
+    let stage3_blobs: Vec<_> = out
+        .overlays
+        .iter()
+        .filter(|o| o.state_name == "Stage3")
+        .collect();
+    assert_eq!(
+        stage3_blobs.len(),
+        2,
+        "expected 2 co-resident blobs for Stage3 (MainRam + Stage3High), got: {:?}",
+        stage3_blobs
+            .iter()
+            .map(|o| (&o.space_name, o.origin, o.bin.len()))
+            .collect::<Vec<_>>()
+    );
+    let main_blob = stage3_blobs
+        .iter()
+        .find(|o| o.space_name == "MainRam")
+        .expect("MainRam blob");
+    let high_blob = stage3_blobs
+        .iter()
+        .find(|o| o.space_name == "Stage3High")
+        .expect("Stage3High blob");
+    assert!(
+        main_blob.origin >= 0x0100 && main_blob.origin < 0x0800,
+        "MainRam blob origin 0x{:04X} out of MainRam",
+        main_blob.origin
+    );
+    assert!(
+        high_blob.origin >= 0xD600 && high_blob.origin <= 0xDF7F,
+        "Stage3High blob origin 0x{:04X} out of Stage3High",
+        high_blob.origin
+    );
+    assert!(
+        !main_blob.bin.is_empty() && !high_blob.bin.is_empty(),
+        "both co-resident blobs must be non-empty"
+    );
+    // Bank-switching functions MUST be pinned in MainRam, never in Stage3High!
+    assert!(
+        main_blob.asm_listing.contains("stage3_vram_blit:"),
+        "bank-switching stage3_vram_blit must stay pinned in MainRam"
+    );
+    assert!(
+        !high_blob.asm_listing.contains("stage3_vram_blit:"),
+        "bank-switching stage3_vram_blit must NOT spill into Stage3High"
+    );
+    assert!(
+        main_blob.asm_listing.contains("stage3_blit_bridge:"),
+        "BankEnter caller stage3_blit_bridge must stay pinned in MainRam"
+    );
+    // Verify Stage3High received BOTH spilled code (`stage3_pure_heavy`) and spilled LUT
+    assert!(
+        high_blob.asm_listing.contains("stage3_pure_heavy:")
+            && high_blob.asm_listing.contains("STAGE3_LUT"),
+        "expected both pure code and LUT to spill into Stage3High"
+    );
+
+    // Execute end-to-end on the Z80 emulator!
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    for ovl in &out.overlays {
+        let stage_addr = 0x7000usize + ((ovl.id as usize) << 11);
+        cpu.ram[stage_addr..stage_addr + ovl.bin.len()].copy_from_slice(&ovl.bin);
+    }
+    cpu.sp = 0xBFFF;
+    cpu.write8(0xFFFF, 0x76);
+    cpu.push16(0xFFFF);
+    cpu.pc = out.code_origin;
+    cpu.halted = false;
+    let mut high_pc_hits = 0usize;
+    let mut prev_writes = 0usize;
+    let mut vram_active = false;
+    while !cpu.halted {
+        assert!(cpu.steps < 50_000, "Z80 timeout on #69");
+        if cpu.pc >= 0xD600 && cpu.pc <= 0xDF7F {
+            assert!(
+                !vram_active,
+                "PC executed Stage3High (0x{:04X}) while VramAlu bank was active!",
+                cpu.pc
+            );
+            high_pc_hits += 1;
+        }
+        cpu.step(&mut hal);
+        while prev_writes < hal.opn_writes.len() {
+            vram_active = hal.opn_writes[prev_writes].0 == 0x80;
+            prev_writes += 1;
+        }
+    }
+    assert_eq!(cpu.sp, 0xBFFF);
+    assert!(
+        !vram_active && hal.opn_writes.len() == 4,
+        "expected 2 bank enter/exit pairs, got {:?}",
+        hal.opn_writes
+    );
+    assert!(
+        high_pc_hits > 0,
+        "expected Z80 to actually execute spilled code in Stage3High"
+    );
+    // Expected: r1(27) + r2(37) + SWAP_COUNT(2)*100 + BANK_TOUCHED(2)*1000 = 2264
+    assert_eq!(
+        cpu.hl(),
+        2264,
+        "expected 2264 (r1=27, r2=37, swap_ops=2, bank_calls=2), got {}",
+        cpu.hl()
+    );
+}

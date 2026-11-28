@@ -287,7 +287,7 @@ asm!("ld a, (hl)", clobbers(A));
 | `#[strict_transitions]` | `mod` / `machine` | Forbids dynamic `.goto()`; requires statically narrowed transitions |
 | `#[smc]` | `machine` / `fn` | Permits self-modifying code (`JP xxxx` dispatch) when placed in RAM |
 | `#[reentrant]` | `fn` | Allows recursion using hardware stack frame instead of static RAM |
-| `#[swap_boundary]` / `#[swap_boundary(Space)]` | `state` | Marks an automatic tree *Uchiguri* code/const/asm swap boundary (optional target space/bank) |
+| `#[swap_boundary]` / `#[swap_boundary(Space, ...)]` | `state` | Marks an automatic tree *Uchiguri* code/const/asm swap boundary (one or more co-resident target spaces/banks) |
 | `#[overlay(SlotOrState)]` | `state` / `fn` / `extern "asm"` | Pins a `state` to a legacy `overlay_slot` or pins a `fn`/`extern "asm"` block to a state's overlay blob |
 | `#[isr_entry]` | `fn` | Marks an external-C-invoked ISR root in `--format sdasz80` builds for *Uchiguri* RAM isolation |
 | `#[space(Name)]` | `static` / `static mut` | Places a static global in the declared target `space` / `bank` |

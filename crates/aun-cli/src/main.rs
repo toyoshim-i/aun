@@ -523,6 +523,20 @@ fn format_sym_file(path: &str, src: &str, program: &IrProgram, out: &LinkOutput)
     buf
 }
 
+fn overlay_file_stem(ovl: &aun_z80::OverlayOutput, all: &[aun_z80::OverlayOutput]) -> String {
+    let san = ovl.state_name.replace("::", "__").to_ascii_lowercase();
+    let is_first = all
+        .iter()
+        .find(|o| o.state_name == ovl.state_name)
+        .is_some_and(|first| first.id == ovl.id);
+    if is_first {
+        format!("ovl_{san}")
+    } else {
+        let sp_san = ovl.space_name.to_ascii_lowercase();
+        format!("ovl_{san}_{sp_san}")
+    }
+}
+
 fn format_manifest_json(path: &str, src: &str, program: &IrProgram, out: &LinkOutput) -> String {
     let mut buf = String::new();
     let _ = writeln!(buf, "{{");
@@ -622,8 +636,7 @@ fn format_manifest_json(path: &str, src: &str, program: &IrProgram, out: &LinkOu
     // Overlay / HSM code+const blobs
     let mut blob_items = Vec::new();
     for ovl in &out.overlays {
-        let san = ovl.state_name.replace("::", "__").to_ascii_lowercase();
-        let file = format!("ovl_{san}.bin");
+        let file = format!("{}.bin", overlay_file_stem(ovl, &out.overlays));
         let parent_json = match &ovl.parent_state {
             Some(p) => format!("\"{}\"", json_escape(p)),
             None => "null".to_string(),
@@ -668,19 +681,24 @@ fn format_manifest_json(path: &str, src: &str, program: &IrProgram, out: &LinkOu
                 Some(sp) => format!("\"{}\"", json_escape(sp)),
                 None => "null".to_string(),
             };
-            let blob_json = out
+            let blob_ids: Vec<String> = out
                 .overlays
                 .iter()
-                .find(|o| o.state_name == st.name)
+                .filter(|o| o.state_name == st.name)
                 .map(|o| o.id.to_string())
+                .collect();
+            let blob_json = blob_ids
+                .first()
+                .cloned()
                 .unwrap_or_else(|| "null".to_string());
             state_items.push(format!(
-                "    {{ \"machine\": \"{}\", \"id\": {}, \"name\": \"{}\", \"parent\": {parent_json}, \"is_leaf\": {}, \"swap_boundary\": {}, \"space\": {space_json}, \"blob_id\": {blob_json} }}",
+                "    {{ \"machine\": \"{}\", \"id\": {}, \"name\": \"{}\", \"parent\": {parent_json}, \"is_leaf\": {}, \"swap_boundary\": {}, \"space\": {space_json}, \"blob_id\": {blob_json}, \"blob_ids\": [{}] }}",
                 json_escape(&mdef.name),
                 st.id,
                 json_escape(&st.name),
                 st.is_leaf,
-                st.swap_boundary || st.overlay_slot.is_some()
+                st.swap_boundary || st.overlay_slot.is_some(),
+                blob_ids.join(", ")
             ));
         }
     }
@@ -1236,9 +1254,9 @@ fn cmd_build(args: &[String]) -> ExitCode {
         }
     }
     for ovl in &out.overlays {
-        let san = ovl.state_name.replace("::", "__").to_ascii_lowercase();
-        let ovl_bin = out_dir.join(format!("ovl_{san}.bin"));
-        let ovl_asm = out_dir.join(format!("ovl_{san}.asm"));
+        let stem = overlay_file_stem(ovl, &out.overlays);
+        let ovl_bin = out_dir.join(format!("{stem}.bin"));
+        let ovl_asm = out_dir.join(format!("{stem}.asm"));
         if let Err(e) = fs::write(&ovl_bin, &ovl.bin) {
             eprintln!("error: failed to write `{}`: {e}", ovl_bin.display());
             return ExitCode::FAILURE;

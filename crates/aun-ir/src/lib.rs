@@ -235,6 +235,8 @@ pub struct StateDef {
     pub overlay_slot: Option<String>,
     pub swap_boundary: bool,
     pub code_space: Option<String>,
+    /// Additional disjoint code spaces listed on `#[swap_boundary(Space1, Space2, ...)]` (#69).
+    pub extra_code_spaces: Vec<String>,
 }
 
 /// First-class state machine definition with overlaid state-local RAM (*Uchiguri*).

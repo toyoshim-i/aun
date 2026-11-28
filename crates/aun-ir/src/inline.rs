@@ -3249,6 +3249,7 @@ mod tests {
                     overlay_slot: None,
                     swap_boundary: false,
                     code_space: None,
+                    extra_code_spaces: vec![],
                 },
                 crate::StateDef {
                     id: 1,
@@ -3265,6 +3266,7 @@ mod tests {
                     overlay_slot: None,
                     swap_boundary: true,
                     code_space: None,
+                    extra_code_spaces: vec![],
                 },
                 crate::StateDef {
                     id: 2,
@@ -3281,6 +3283,7 @@ mod tests {
                     overlay_slot: None,
                     swap_boundary: true,
                     code_space: None,
+                    extra_code_spaces: vec![],
                 },
             ],
         });
