@@ -290,6 +290,7 @@ pub fn allocate_uchiguri(program: &IrProgram, requested_ram_base: u16) -> Result
 
 /// Peak stack bytes of the runtime helpers behind the saturating `*|` ops in `func`, counted
 /// from the calling function: return addresses, saved registers, and any stacked argument.
+// TODO(#85): the other runtime helpers (multiply, divide, widening) are still not counted.
 fn saturating_mul_stack(program: &IrProgram, func: &IrFunction) -> u16 {
     func.blocks
         .iter()

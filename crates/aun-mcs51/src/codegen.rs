@@ -1155,6 +1155,7 @@ impl<'a> Codegen<'a> {
             IrInst::BinOp {
                 dst,
                 op,
+                // TODO(#83): saturating `+|` / `-|` / `*|` are emitted as wrapping arithmetic.
                 mode: _,
                 ty,
                 lhs,

@@ -2880,6 +2880,8 @@ impl<'a> EmitCtx<'a> {
                 self.emit_store_dst_hl(dst);
             }
             4 => {
+                // TODO(#82): `Mul` / `Div` below ignore `frac_bits`, so 32-bit fixed-point
+                // results are wrong in every arithmetic mode.
                 let da = self.val_addr(dst);
                 let da_mem = self.fmt_ram_mem(da);
                 let da2_mem = self.fmt_ram_mem(da.wrapping_add(2));

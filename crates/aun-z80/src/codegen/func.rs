@@ -32,6 +32,7 @@ pub(super) fn emit_function(
         .unwrap_or(crate::regalloc::RegMask::BC.union(crate::regalloc::RegMask::DE));
 
     if func.interrupt_source.is_some() {
+        // TODO(#84): `IY` is not saved, but the 32-bit helpers an ISR may call clobber it.
         writeln!(asm, "    push af").unwrap();
         writeln!(asm, "    push bc").unwrap();
         writeln!(asm, "    push de").unwrap();

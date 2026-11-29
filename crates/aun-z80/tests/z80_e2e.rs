@@ -12181,7 +12181,7 @@ fn z80_e2e_issue76_saturating_ops_clamp_on_every_width() {
             src.push_str(&format!("static mut {g}{ti}: {ty} = {zero};\n"));
         }
         for (oi, &op) in OPS.iter().enumerate() {
-            // 32-bit fixed-point multiply does not scale by the fraction bits in any mode yet.
+            // TODO(#82): 32-bit fixed-point multiply does not scale by the fraction bits yet.
             if op == "*|" && TYPES[ti].2 == 4 && TYPES[ti].4 > 0 {
                 continue;
             }
