@@ -188,21 +188,50 @@ fn is_main_event_loop(
     loops: &[crate::cfg::NaturalLoop],
     lp: &crate::cfg::NaturalLoop,
 ) -> bool {
-    let has_exit_edge = lp
-        .body
-        .iter()
-        .any(|&bb| cfg.succs(bb).iter().any(|s| !lp.body.contains(s)));
-    if !has_exit_edge {
-        return true;
+    // Multiple continue/back edges to one header describe one scheduling loop.
+    let mut regions: HashMap<BlockId, std::collections::BTreeSet<BlockId>> = HashMap::new();
+    for other in loops {
+        regions.entry(other.header).or_default().extend(&other.body);
     }
-    let is_outermost = !loops
-        .iter()
-        .any(|other| other.body.len() > lp.body.len() && lp.body.is_subset(&other.body));
+    let body = &regions[&lp.header];
+    let is_outermost = !regions
+        .values()
+        .any(|other| body.len() < other.len() && body.is_subset(other));
     if !is_outermost {
         return false;
     }
+    // A trip test at entry or at a latch denotes a computation loop. In
+    // particular, merely doing an external write in a bounded loop is not a
+    // reason to classify it as an event loop.
+    let header_tests_exit = f.blocks.iter().any(|bb| {
+        bb.id == lp.header
+            && matches!(bb.term, Terminator::Branch { .. })
+            && cfg.succs(bb.id).iter().any(|s| !body.contains(s))
+            && !bb.insts.iter().any(|i| {
+                matches!(
+                    i,
+                    IrInst::Call { .. }
+                        | IrInst::ExternCall { .. }
+                        | IrInst::StateDispatch { .. }
+                        | IrInst::StateTransition { .. }
+                )
+            })
+    });
+    let latch_tests_exit = loops
+        .iter()
+        .filter(|other| other.header == lp.header)
+        .any(|other| cfg.succs(other.latch).iter().any(|s| !body.contains(s)));
+    if header_tests_exit || latch_tests_exit || f.loop_bounds.contains_key(&lp.header) {
+        return false;
+    }
+    let has_exit_edge = body
+        .iter()
+        .any(|&bb| cfg.succs(bb).iter().any(|s| !body.contains(s)));
+    if !has_exit_edge {
+        return true;
+    }
     f.blocks.iter().any(|bb| {
-        lp.body.contains(&bb.id)
+        body.contains(&bb.id)
             && bb.insts.iter().any(|inst| {
                 matches!(
                     inst,
@@ -2086,6 +2115,119 @@ mod tests {
             info.loop_hot_fns[1],
             "inner bounded compute loop callee inside main must STILL be loop_hot"
         );
+    }
+
+    #[test]
+    fn bounded_main_loop_with_external_call_is_not_an_event_loop() {
+        for header_tested in [false, true] {
+            let branch = Terminator::Branch {
+                cond: 0,
+                then_bb: 2,
+                else_bb: 3,
+            };
+            let f = make_test_fn(
+                0,
+                "main",
+                true,
+                0,
+                vec![],
+                IrType::Unit,
+                vec![
+                    BasicBlock {
+                        id: 0,
+                        insts: vec![],
+                        term: Terminator::Goto(1),
+                    },
+                    BasicBlock {
+                        id: 1,
+                        insts: vec![],
+                        term: if header_tested {
+                            branch.clone()
+                        } else {
+                            Terminator::Goto(2)
+                        },
+                    },
+                    BasicBlock {
+                        id: 2,
+                        insts: vec![IrInst::ExternCall {
+                            dst: None,
+                            extern_fn: 0,
+                            args: vec![],
+                        }],
+                        term: if header_tested {
+                            Terminator::Goto(1)
+                        } else {
+                            Terminator::Branch {
+                                cond: 0,
+                                then_bb: 1,
+                                else_bb: 3,
+                            }
+                        },
+                    },
+                    BasicBlock {
+                        id: 3,
+                        insts: vec![],
+                        term: Terminator::Return(None),
+                    },
+                ],
+                1,
+            );
+            let cfg = Cfg::build(&f);
+            let loops = cfg.natural_loops();
+            assert_eq!(loops.len(), 1);
+            assert!(
+                !is_main_event_loop(&f, &cfg, loops, &loops[0]),
+                "an external call must not exempt a header/latch-tested computation loop"
+            );
+        }
+    }
+
+    #[test]
+    fn main_event_loop_continue_edges_share_one_region() {
+        let f = make_test_fn(
+            0,
+            "main",
+            true,
+            0,
+            vec![],
+            IrType::Unit,
+            vec![
+                BasicBlock {
+                    id: 0,
+                    insts: vec![IrInst::ConstBool { dst: 0, val: true }],
+                    term: Terminator::Goto(1),
+                },
+                BasicBlock {
+                    id: 1,
+                    insts: vec![],
+                    term: Terminator::Branch {
+                        cond: 0,
+                        then_bb: 2,
+                        else_bb: 3,
+                    },
+                },
+                BasicBlock {
+                    id: 2,
+                    insts: vec![],
+                    term: Terminator::Goto(1),
+                },
+                BasicBlock {
+                    id: 3,
+                    insts: vec![],
+                    term: Terminator::Goto(1),
+                },
+            ],
+            1,
+        );
+        let cfg = Cfg::build(&f);
+        let loops = cfg.natural_loops();
+        assert_eq!(loops.len(), 2);
+        for lp in loops {
+            assert!(
+                is_main_event_loop(&f, &cfg, loops, lp),
+                "continue/back edges share one closed event-loop body"
+            );
+        }
     }
 
     #[test]

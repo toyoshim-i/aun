@@ -227,46 +227,77 @@ fn is_stack_balanced(slice: &[LirInst]) -> bool {
     depth == 0
 }
 
-fn is_main_event_loop_span(
+/// A natural loop, merging all back edges to the same header.
+struct LirLoop {
+    fid: usize,
+    header: usize,
+    latches: Vec<usize>,
+    body: HashSet<usize>,
+}
+
+fn is_main_event_loop(
     items: &[LirItem],
-    t_idx: usize,
-    idx: usize,
-    backedge: &LirInst,
-    fn_labels: &HashMap<&str, usize>,
+    lp: &LirLoop,
+    loops: &[LirLoop],
+    succs: &dyn Fn(usize, &mut Vec<usize>),
     name_to_fn: &HashMap<String, usize>,
 ) -> bool {
-    let has_external_call = items[t_idx..=idx].iter().any(|it| {
-        matches!(
-            it,
-            LirItem::Inst(LirInst::Call { target, .. })
-                if !name_to_fn.contains_key(target.as_str())
-        )
-    });
-    if has_external_call {
-        return true;
-    }
-    let is_unconditional_backedge = matches!(
-        backedge,
-        LirInst::Jp { cond: None, .. } | LirInst::Jr { cond: None, .. }
-    );
-    if !is_unconditional_backedge {
+    // Match the MIR policy: only the outer scheduling loop is exempt. Inner
+    // computation loops remain hot, even if they call external routines.
+    if loops.iter().any(|other| {
+        other.fid == lp.fid && other.body.len() > lp.body.len() && lp.body.is_subset(&other.body)
+    }) {
         return false;
     }
-    let has_exit = items[t_idx..idx].iter().any(|it| match it {
-        LirItem::Inst(LirInst::Ret(_)) => true,
-        LirItem::Inst(
-            LirInst::Jp { target, .. } | LirInst::Jr { target, .. } | LirInst::Djnz(target),
-        ) => fn_labels
-            .get(target.as_str())
-            .is_none_or(|&dst| dst < t_idx || dst > idx),
-        _ => false,
-    });
-    !has_exit
+    let mut next = Vec::new();
+    let mut has_exit = false;
+    for &i in &lp.body {
+        next.clear();
+        succs(i, &mut next);
+        has_exit |= next.iter().any(|n| !lp.body.contains(n));
+    }
+    // A counted/conditional latch is a computation loop, not a scheduler.
+    if lp.latches.iter().any(|&i| {
+        next.clear();
+        succs(i, &mut next);
+        next.iter().any(|n| !lp.body.contains(n))
+    }) {
+        return false;
+    }
+    // Likewise for a loop with an exit test at its header. Stop at calls so
+    // a later event/scene dispatch condition is not mistaken for a trip test.
+    let mut i = lp.header;
+    let mut visited = HashSet::new();
+    while visited.insert(i) {
+        if matches!(
+            &items[i],
+            LirItem::Inst(LirInst::Call { .. } | LirInst::JpInd(_))
+        ) {
+            break;
+        }
+        next.clear();
+        succs(i, &mut next);
+        if next.iter().any(|n| !lp.body.contains(n)) {
+            return false;
+        }
+        if next.len() != 1 {
+            break;
+        }
+        i = next[0];
+    }
+    if !has_exit {
+        return true;
+    }
+    lp.body.iter().any(|&i| {
+        matches!(&items[i],
+        LirItem::Inst(LirInst::Call { target, .. })
+            if !name_to_fn.contains_key(target.as_str()) || target.contains("_disp_"))
+    })
 }
 
 /// Static hotness facts used to keep outlining and tail sharing off hot paths.
 struct Hotness {
-    /// Item lies inside an intra-function loop span.
+    /// Item lies inside an intra-function natural computation loop.
     in_loop: Vec<bool>,
     /// Owning function index of each item (`None` before the first function label).
     item_fn: Vec<Option<usize>>,
@@ -283,11 +314,11 @@ impl Hotness {
 }
 
 fn analyze_hotness(items: &[LirItem]) -> Hotness {
-    // Identify intra-function loops (`jp`/`jr`/`djnz` backward branches and `djnz`) and
+    // Identify intra-function natural loops (independent of textual branch direction) and
     // build an intra-module LIR call graph across functions so `loop_hot` propagates
     // transitively along `call` / `jp` tail-call edges to callees reachable from any loop.
-    // Exception (#39): `main`/`_main`'s top-level frame/event loop (no exit edge, or
-    // containing an external I/O/HAL call) must not mark every UI/scene handler `loop_hot`.
+    // Exception (#39): outer main scheduling loops do not seed hotness. Header/latch-tested
+    // computation loops still do, including those containing external I/O/HAL calls.
     let mut in_loop = vec![false; items.len()];
     let mut item_fn: Vec<Option<usize>> = vec![None; items.len()];
     let mut fn_names: Vec<String> = Vec::new();
@@ -371,7 +402,11 @@ fn analyze_hotness(items: &[LirItem]) -> Hotness {
         }
         seen
     };
+    let mut loops: Vec<LirLoop> = Vec::new();
     let mut in_cmp_ovf_stub = false;
+    let entries: Vec<usize> = (0..fn_names.len())
+        .map(|fid| item_fn.iter().position(|&f| f == Some(fid)).unwrap())
+        .collect();
     for (idx, it) in items.iter().enumerate() {
         let Some(fid) = item_fn[idx] else {
             in_cmp_ovf_stub = false;
@@ -380,9 +415,8 @@ fn analyze_hotness(items: &[LirItem]) -> Hotness {
         match it {
             LirItem::Label(l) => {
                 in_cmp_ovf_stub = l.contains("_cmp_ovf_");
-                continue;
             }
-            LirItem::Comment(_) | LirItem::Blank => continue,
+            LirItem::Comment(_) | LirItem::Blank => {}
             LirItem::Inst(
                 inst @ (LirInst::Jp { target, .. }
                 | LirInst::Jr { target, .. }
@@ -391,37 +425,50 @@ fn analyze_hotness(items: &[LirItem]) -> Hotness {
                 if in_cmp_ovf_stub {
                     continue;
                 }
-                if let Some(&t_idx) = fn_label_pos[fid].get(target.as_str())
-                    && t_idx < idx
-                {
-                    let is_main = matches!(fn_names[fid].as_str(), "main" | "_main");
-                    if is_main
-                        && is_main_event_loop_span(
-                            items,
-                            t_idx,
-                            idx,
-                            inst,
-                            &fn_label_pos[fid],
-                            &name_to_fn,
-                        )
-                    {
+                if let Some(&header) = fn_label_pos[fid].get(target.as_str()) {
+                    let reachable = flood(header, &succs);
+                    if !reachable[idx] {
                         continue;
                     }
-                    // Loop body = items reachable from the header that can also reach the
-                    // back edge, following fallthrough and intra-function jumps anywhere in
-                    // `fid`. This excludes cold exits laid out inside the textual span (e.g. a
-                    // backward jump to an earlier shared `ret` tail from `merge_ret_tails`)
-                    // and includes out-of-line loop stubs laid out after it (e.g. a
-                    // `__scan_cold_save_*` call path that jumps back into the loop).
-                    let fwd = flood(t_idx, &succs);
-                    if !fwd[idx] {
-                        continue;
-                    }
-                    let bwd = flood(idx, &|cur, out: &mut Vec<usize>| out.extend_from_slice(&preds[cur]));
-                    for (i, slot) in in_loop.iter_mut().enumerate() {
-                        if fwd[i] && bwd[i] {
-                            *slot = true;
+                    // A back edge must return to a dominating header. Merely being
+                    // in the same SCC also includes outer iterations, which made
+                    // an inner loop incorrectly absorb main's whole event loop.
+                    if entries[fid] != header {
+                        let bypass = flood(entries[fid], &|cur, out| {
+                            if cur != header {
+                                succs(cur, out);
+                            }
+                            out.retain(|&n| n != header);
+                        });
+                        if bypass[idx] {
+                            continue;
                         }
+                    }
+                    let mut body = HashSet::from([header, idx]);
+                    let mut work = vec![idx];
+                    while let Some(cur) = work.pop() {
+                        if cur == header {
+                            continue;
+                        }
+                        for &p in &preds[cur] {
+                            if reachable[p] && body.insert(p) {
+                                work.push(p);
+                            }
+                        }
+                    }
+                    if let Some(lp) = loops
+                        .iter_mut()
+                        .find(|lp| lp.fid == fid && lp.header == header)
+                    {
+                        lp.body.extend(body);
+                        lp.latches.push(idx);
+                    } else {
+                        loops.push(LirLoop {
+                            fid,
+                            header,
+                            latches: vec![idx],
+                            body,
+                        });
                     }
                 } else if matches!(inst, LirInst::Djnz(_)) {
                     in_loop[idx] = true;
@@ -430,6 +477,16 @@ fn analyze_hotness(items: &[LirItem]) -> Hotness {
             _ => {
                 in_cmp_ovf_stub = false;
             }
+        }
+    }
+    for lp in &loops {
+        if matches!(fn_names[lp.fid].as_str(), "main" | "_main")
+            && is_main_event_loop(items, lp, &loops, &succs, &name_to_fn)
+        {
+            continue;
+        }
+        for &i in &lp.body {
+            in_loop[i] = true;
         }
     }
 
@@ -1782,6 +1839,141 @@ cold_fn:
             .replace("    call hot_fn\n", "    call hot_fn\n    call cold_fn\n");
         let mut items = parse_zilog_to_lir(&asm_hot);
         assert_eq!(merge_shared_tails(&mut items), 0, "{items:?}");
+    }
+
+    #[test]
+    fn event_loop_with_out_of_line_branch_keeps_only_inner_loop_hot() {
+        // The outer back edge is laid out before a scene-transition branch.
+        // The inner loop must not absorb that outer cycle when walking the CFG.
+        let src = r#"main:
+main_bb0:
+ call tick
+ ld a, (0x9000)
+ or a
+ jp z, main_bb4
+ ld b, 4
+main_bb1:
+ call compute
+ djnz main_bb1
+main_bb2:
+ jp main_bb0
+main_bb4:
+ call reset
+ jp main_bb2
+tick:
+ ret
+reset:
+ ret
+compute:
+ ret
+"#;
+        let items = parse_zilog_to_lir(src);
+        let hot = analyze_hotness(&items);
+        for name in ["tick", "reset"] {
+            let f = hot.fn_names.iter().position(|n| n == name).unwrap();
+            assert!(
+                !hot.loop_hot[f],
+                "{name} is an event-loop callee, not an inner-loop callee"
+            );
+        }
+        let f = hot.fn_names.iter().position(|n| n == "compute").unwrap();
+        assert!(hot.loop_hot[f], "inner counted loop must stay hot");
+    }
+
+    #[test]
+    fn bounded_main_loop_with_external_call_stays_hot() {
+        let src = r#"main:
+ ld b, 4
+main_bb0:
+ call _write_pixel
+ call compute
+ djnz main_bb0
+ ret
+compute:
+ ret
+"#;
+        let items = parse_zilog_to_lir(src);
+        let hot = analyze_hotness(&items);
+        let f = hot.fn_names.iter().position(|n| n == "compute").unwrap();
+        assert!(
+            hot.loop_hot[f],
+            "an external call does not make a bounded loop an event loop"
+        );
+    }
+
+    #[test]
+    fn header_tested_main_loop_with_external_call_stays_hot() {
+        let src = r#"main:
+main_bb0:
+ ld a, (0x9000)
+ or a
+ jp z, main_bb2
+ call _write_pixel
+ call compute
+ jp main_bb0
+main_bb2:
+ ret
+compute:
+ ret
+"#;
+        let items = parse_zilog_to_lir(src);
+        let hot = analyze_hotness(&items);
+        let f = hot.fn_names.iter().position(|n| n == "compute").unwrap();
+        assert!(hot.loop_hot[f], "header-tested computation must stay hot");
+    }
+
+    #[test]
+    fn computation_loop_header_can_be_laid_out_after_its_latch() {
+        let src = r#"main:
+ ld b, 4
+ jp main_bb2
+main_bb1:
+ call compute
+ djnz main_bb2
+ ret
+main_bb2:
+ ld a, (0x9000)
+ or a
+ jp nz, main_bb1
+ ret
+compute:
+ ret
+"#;
+        let items = parse_zilog_to_lir(src);
+        let hot = analyze_hotness(&items);
+        let f = hot.fn_names.iter().position(|n| n == "compute").unwrap();
+        assert!(
+            hot.loop_hot[f],
+            "natural back edges need not be textual backward branches"
+        );
+    }
+
+    #[test]
+    fn event_loop_continue_edges_share_one_region() {
+        let src = r#"main:
+main_bb0:
+    call tick
+    ld a, (0x9000)
+    or a
+    jp z, main_bb2
+    call reset
+    jp main_bb0
+main_bb2:
+    call scene
+    jp main_bb0
+tick:
+    ret
+reset:
+    ret
+scene:
+    ret
+"#;
+        let items = parse_zilog_to_lir(src);
+        let hot = analyze_hotness(&items);
+        for name in ["tick", "reset", "scene"] {
+            let f = hot.fn_names.iter().position(|n| n == name).unwrap();
+            assert!(!hot.loop_hot[f], "{name}: continue arms belong to one event loop");
+        }
     }
 
     #[test]
