@@ -36,6 +36,7 @@ Because Aun compiles the entire program as a single unit (AD-5), internal functi
 ## 2. Z80 Instruction Selection & Idioms
 
 ### 2.1 Fixed-Point Arithmetic (`q8_8`, `q10_6`, `fixed<B, F>`)
+- **32-bit fixed-point limitation**: Z80 rejects `*`, `*%`, `*|` and `/` on `fixed<i32, F>` / `fixed<u32, F>` when `F > 0`, because their required 64-bit intermediates are not implemented. Add/subtract, comparisons and integer-based `F = 0` arithmetic remain supported.
 - **`q8_8::int()`**: Direct read of high byte (`LD A, H` or `LD A, (addr + 1)`) — **0T shift**.
 - **`q10_6::int()`**: Optimized 2-bit left shift (`ADD HL, HL; ADD HL, HL`) followed by sign-preserving extraction of `H` (or 16-bit shift when full `i16` range `[-512, 511]` is needed).
 - **`fixed` multiply (`q8_8 * q8_8`)**: Calls a compact, specialized resident helper (or inline shift-add sequence when one operand is a compile-time constant).

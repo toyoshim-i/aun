@@ -322,12 +322,36 @@ mod overlay_overflow_message_tests {
     }
 }
 
+/// Reject operations that require an unimplemented 64-bit intermediate before
+/// MIR optimizations can turn their raw fixed-point operands into integer idioms.
+fn validate_fixed32_arithmetic(program: &IrProgram) -> Result<(), String> {
+    for f in &program.functions {
+        if f.is_test { continue; }
+        for inst in f.blocks.iter().flat_map(|b| &b.insts) {
+            if let aun_ir::IrInst::BinOp {
+                op: op @ (aun_ir::IrBinOp::Mul | aun_ir::IrBinOp::Div),
+                ty: aun_ir::IrType::Fixed { base: aun_ir::IntType::I32 | aun_ir::IntType::U32, frac_bits },
+                ..
+            } = inst
+                && *frac_bits != 0
+            {
+                return Err(format!(
+                    "Z80 does not yet support 32-bit fixed-point {op:?} with {frac_bits} fraction bits in `{}`: a 64-bit intermediate is required",
+                    f.name
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Compiles an `IrProgram` into relocatable SDASZ80 `.s` assembly for linking with `sdasz80`/`sdldz80`.
 pub fn compile_z80_sdasz80(
     module_name: &str,
     program: &IrProgram,
     mut opts: CompileOptions,
 ) -> Result<(String, u16, u16), String> {
+    validate_fixed32_arithmetic(program)?;
     opts.relocatable_ram = true;
     let mut opt_prog = program.clone();
     aun_ir::opt::optimize_program(&mut opt_prog);
@@ -473,6 +497,7 @@ pub fn compile_z80_with_external_asms(
     external_asms: &[ExternalAsm],
     mut opts: CompileOptions,
 ) -> Result<LinkOutput, String> {
+    validate_fixed32_arithmetic(program)?;
     if opts.overlay_load_align != 0 && !opts.overlay_load_align.is_power_of_two() {
         return Err(format!(
             "invalid overlay_load_align `{}` (must be a power of two)",

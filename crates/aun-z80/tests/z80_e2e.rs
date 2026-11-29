@@ -12343,7 +12343,7 @@ fn z80_e2e_issue76_saturating_ops_clamp_on_every_width() {
             src.push_str(&format!("static mut {g}{ti}: {ty} = {zero};\n"));
         }
         for (oi, &op) in OPS.iter().enumerate() {
-            // TODO(#82): 32-bit fixed-point multiply does not scale by the fraction bits yet.
+            // Nonzero-fraction fixed32 multiplication is explicitly unsupported on Z80.
             if op == "*|" && TYPES[ti].2 == 4 && TYPES[ti].4 > 0 {
                 continue;
             }
@@ -12920,5 +12920,26 @@ fn z80_e2e_issue85_helper_stack_overflow_is_rejected_in_both_formats() {
     let sdas_err = compile_z80_sdasz80("stack", &prog, CompileOptions::release()).unwrap_err();
     for err in [bin_err, sdas_err] {
         assert!(err.contains("exceeds stack `MainStack` budget (8 bytes)"), "{err}");
+    }
+}
+
+#[test]
+fn z80_e2e_issue82_rejects_unimplemented_fixed32_mul_and_div() {
+    for base in ["i32", "u32"] {
+        for frac in [1, 16, 31] {
+            for op in ["*", "*%", "*|", "/"] {
+                for rhs in ["B", "0.0"] {
+                    let src = format!("static mut A: fixed<{base}, {frac}> = 0.0; static mut B: fixed<{base}, {frac}> = 0.0; pub fn main() {{ A = A {op} {rhs}; }}");
+                    let prog = aun_front::compile_str(0, &src).expect("front");
+                    for opts in [CompileOptions::debug(), CompileOptions::release()] {
+                        let bin_err = aun_z80::compile_z80_with_options(&prog, &[], opts.clone()).unwrap_err();
+                        let sdas_err = compile_z80_sdasz80("fixed32", &prog, opts).unwrap_err();
+                        for err in [bin_err, sdas_err] {
+                            assert!(err.contains("64-bit intermediate is required"), "{err}");
+                        }
+                    }
+                }
+            }
+        }
     }
 }
