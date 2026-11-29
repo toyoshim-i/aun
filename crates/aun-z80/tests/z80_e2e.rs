@@ -13715,3 +13715,58 @@ fn z80_e2e_issue72_loop_carried_values_survive_slot_coalescing() {
         }
     }
 }
+
+#[test]
+fn z80_e2e_issue73_constant_countdowns_use_a_byte_counter() {
+    for n in [1u16, 2, 4, 100, 254, 255, 256, 257, 600] {
+        let src = format!(
+            r#"
+            static mut CALLS: u16;
+            static mut PLAIN: u16;
+            static mut NESTED: u16;
+            #[inline(never)]
+            fn tick() {{ CALLS = CALLS +% 1u16; }}
+            #[inline(never)]
+            fn with_call() {{ for i in 0u16..{n}u16 {{ tick(); }} }}
+            #[inline(never)]
+            fn without_call() {{ for i in 0u16..{n}u16 {{ PLAIN = PLAIN +% 3u16; }} }}
+            #[inline(never)]
+            fn nested() {{
+                for i in 0u16..5u16 {{
+                    for j in 0u16..{n}u16 {{ NESTED = NESTED +% 1u16; }}
+                    tick();
+                }}
+            }}
+            pub fn main() {{
+                CALLS = 0u16;
+                PLAIN = 0u16;
+                NESTED = 0u16;
+                with_call();
+                without_call();
+                nested();
+            }}
+        "#
+        );
+        let p = aun_front::compile_str(0, &src).expect("front");
+        for (mode, opts) in [("debug", CompileOptions::debug()), ("release", CompileOptions::release())] {
+            let out = aun_z80::compile_z80_with_options(&p, &[], opts)
+                .unwrap_or_else(|e| panic!("n={n} [{mode}]: {e}"));
+            if mode == "release" && n <= 255 {
+                let listing = &out.asm_listing;
+                let body = &listing[listing.find("with_call:").expect("with_call")..];
+                let body = &body[..body.find("\n\n").unwrap_or(body.len())];
+                assert!(!body.contains("dec bc"), "n={n}: byte counter expected:\n{body}");
+            }
+            let mut cpu = Z80::new();
+            let mut hal = MockHal::default();
+            cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+                .copy_from_slice(&out.resident_bin);
+            let addr = |name: &str| out.globals.iter().find(|g| g.name == name).unwrap().addr;
+            cpu.call(&mut hal, out.symbols["main"], 0, 2_000_000);
+            let read16 = |a: u16| u16::from_le_bytes([cpu.read8(a), cpu.read8(a + 1)]);
+            assert_eq!(read16(addr("CALLS")), n.wrapping_add(5), "n={n} [{mode}]");
+            assert_eq!(read16(addr("PLAIN")), n.wrapping_mul(3), "n={n} [{mode}]");
+            assert_eq!(read16(addr("NESTED")), n.wrapping_mul(5), "n={n} [{mode}]");
+        }
+    }
+}

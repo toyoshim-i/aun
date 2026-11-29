@@ -311,6 +311,7 @@ pub fn optimize_z80_program(program: &mut IrProgram, is_release: bool) {
         rotate_counted_loops(func);
         convert_trip_counters_to_countdown(func);
         convert_u16_countup_to_countdown(func);
+        narrow_constant_countdowns(func);
         colocate_div_rem(func);
         coalesce_phi_copies(func);
         schedule_loads_near_use_with_context(func, structs, machines, globals, &program.externs);
@@ -8084,6 +8085,140 @@ pub fn schedule_loads_near_use_with_context(
         }
     }
     any_changed
+}
+
+/// Narrows a `u16` countdown that starts from a constant in `1..=255` to `u8`, so the latch
+/// can use `djnz` / `dec r` instead of `dec bc; ld a, b; or c`. The slot must be used by
+/// nothing but its initialisation and the latch `s -= 1; branch if s != 0`.
+pub fn narrow_constant_countdowns(func: &mut IrFunction) -> bool {
+    let u8t = IrType::Int(IntType::U8);
+    let u16t = IrType::Int(IntType::U16);
+    let escaped = func.escaped_locals();
+    let mut consts: HashMap<ValueId, i64> = HashMap::new();
+    let mut uses: HashMap<ValueId, usize> = HashMap::new();
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            if let IrInst::ConstInt { dst, val, .. } = inst {
+                consts.insert(*dst, *val);
+            }
+            inst.for_each_use(|v| *uses.entry(v).or_insert(0) += 1);
+        }
+        if let Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } = bb.term {
+            *uses.entry(v).or_insert(0) += 1;
+        }
+    }
+
+    // (slot, latch block, [load, sub, store, ne] instruction indices)
+    let mut latches: Vec<(SlotId, usize, [usize; 4])> = Vec::new();
+    for (bi, bb) in func.blocks.iter().enumerate() {
+        let Terminator::Branch { cond, .. } = bb.term else {
+            continue;
+        };
+        let tail: Vec<usize> = (0..bb.insts.len())
+            .filter(|&i| !matches!(bb.insts[i], IrInst::ConstInt { .. }))
+            .collect();
+        let [.., load, dec, store, test] = tail[..] else {
+            continue;
+        };
+        let (
+            IrInst::LoadLocal { dst: old, slot, .. },
+            IrInst::BinOp { dst: new, op: IrBinOp::Sub, ty: sty, lhs, rhs, .. },
+            IrInst::StoreLocal { slot: stored, val, .. },
+            IrInst::BinOp { dst: ne, op: IrBinOp::Ne, lhs: tested, rhs: zero, .. },
+        ) = (&bb.insts[load], &bb.insts[dec], &bb.insts[store], &bb.insts[test])
+        else {
+            continue;
+        };
+        if *sty == u16t
+            && lhs == old
+            && consts.get(rhs) == Some(&1)
+            && stored == slot
+            && val == new
+            && tested == new
+            && consts.get(zero) == Some(&0)
+            && *ne == cond
+            && uses.get(old) == Some(&1)
+            && uses.get(new) == Some(&2)
+            && !escaped.get(*slot as usize).copied().unwrap_or(false)
+            && *slot as usize >= func.param_count as usize
+        {
+            latches.push((*slot, bi, [load, dec, store, test]));
+        }
+    }
+
+    let mut changed = false;
+    for (slot, latch, [load, dec, store, test]) in latches {
+        // Every other access must be a constant initialisation that fits.
+        let mut inits: Vec<(usize, usize, i64)> = Vec::new();
+        let mut other = false;
+        for (bi, bb) in func.blocks.iter().enumerate() {
+            for (ii, inst) in bb.insts.iter().enumerate() {
+                match inst {
+                    IrInst::LoadLocal { slot: s, .. } if *s == slot => {
+                        other |= (bi, ii) != (latch, load);
+                    }
+                    IrInst::StoreLocal { slot: s, val, .. }
+                        if *s == slot && (bi, ii) != (latch, store) =>
+                    {
+                        match consts.get(val) {
+                            Some(&c) if (1..=255).contains(&c) => inits.push((bi, ii, c)),
+                            _ => other = true,
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if other || inits.is_empty() {
+            continue;
+        }
+
+        if let Some(local) = func.locals.iter_mut().find(|l| l.id == slot) {
+            local.ty = u8t.clone();
+        }
+        let one = func.next_val;
+        let zero = one + 1;
+        let mut next_val = zero + 1;
+        let bb = &mut func.blocks[latch];
+        if let IrInst::LoadLocal { ty, .. } = &mut bb.insts[load] {
+            *ty = u8t.clone();
+        }
+        if let IrInst::BinOp { ty, rhs, .. } = &mut bb.insts[dec] {
+            *ty = u8t.clone();
+            *rhs = one;
+        }
+        if let IrInst::StoreLocal { ty, .. } = &mut bb.insts[store] {
+            *ty = u8t.clone();
+        }
+        if let IrInst::BinOp { ty, rhs, .. } = &mut bb.insts[test] {
+            *ty = u8t.clone();
+            *rhs = zero;
+        }
+        bb.insts.insert(load, IrInst::ConstInt { dst: zero, ty: u8t.clone(), val: 0 });
+        bb.insts.insert(load, IrInst::ConstInt { dst: one, ty: u8t.clone(), val: 1 });
+        // Initialisations never share the latch's rewritten indices: insert from the back.
+        inits.sort_unstable_by(|a, b| b.cmp(a));
+        for (bi, mut ii, c) in inits {
+            if bi == latch && ii > load {
+                ii += 2;
+            }
+            let narrow = next_val;
+            next_val += 1;
+            if let IrInst::StoreLocal { val, ty, .. } = &mut func.blocks[bi].insts[ii] {
+                *val = narrow;
+                *ty = u8t.clone();
+            }
+            func.blocks[bi]
+                .insts
+                .insert(ii, IrInst::ConstInt { dst: narrow, ty: u8t.clone(), val: c });
+        }
+        func.next_val = next_val;
+        changed = true;
+    }
+    if changed {
+        remove_dead_pure_insts(func);
+    }
+    changed
 }
 
 /// Converts dead count-up `u16` induction variables (`i = 0; i < limit; i += 1`) into
