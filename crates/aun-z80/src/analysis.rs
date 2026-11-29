@@ -2316,13 +2316,35 @@ fn detect_ix_param(
         return None;
     }
     let mut addr_escaped = vec![false; func.locals.len()];
+    let mut store_counts = vec![0usize; func.locals.len()];
+    let mut addr_local_defs: HashMap<ValueId, SlotId> = HashMap::new();
     for bb in &func.blocks {
         for inst in &bb.insts {
-            if let IrInst::AddrLocal { slot, .. } = inst
-                && (*slot as usize) < addr_escaped.len()
-            {
-                addr_escaped[*slot as usize] = true;
+            match inst {
+                IrInst::AddrLocal { dst, slot } if (*slot as usize) < addr_escaped.len() => {
+                    addr_local_defs.insert(*dst, *slot);
+                }
+                IrInst::StoreLocal { slot, .. } if (*slot as usize) < store_counts.len() => {
+                    store_counts[*slot as usize] += 1;
+                }
+                _ => {}
             }
+        }
+    }
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            for (&av, &slot) in &addr_local_defs {
+                if inst.uses_val(av)
+                    && !matches!(inst, IrInst::LoadPtr { addr, volatile: false, .. } if *addr == av)
+                {
+                    addr_escaped[slot as usize] = true;
+                }
+            }
+        }
+        if let Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } = bb.term
+            && let Some(&slot) = addr_local_defs.get(&v)
+        {
+            addr_escaped[slot as usize] = true;
         }
     }
     let cfg = aun_ir::cfg::Cfg::build(func);
@@ -2345,6 +2367,7 @@ fn detect_ix_param(
         }
         let cslot = cand as SlotId;
         let mut addr_of_p: HashMap<ValueId, ()> = HashMap::new();
+        let mut addr_of_alias: HashMap<ValueId, i8> = HashMap::new();
         let mut ix_vals: HashMap<ValueId, i32> = HashMap::new();
         let mut alias_slots: HashMap<SlotId, i8> = HashMap::new();
         let mut bad_alias_slots: HashSet<SlotId> = HashSet::new();
@@ -2361,6 +2384,11 @@ fn detect_ix_param(
                     IrInst::AddrLocal { dst, slot } if *slot == cslot => {
                         addr_of_p.insert(*dst, ());
                     }
+                    IrInst::AddrLocal { dst, slot }
+                        if alias_slots.contains_key(slot) && !bad_alias_slots.contains(slot) =>
+                    {
+                        addr_of_alias.insert(*dst, alias_slots[slot]);
+                    }
                     IrInst::LoadLocal { dst, slot, .. } if *slot == cslot => {
                         ix_vals.insert(*dst, 0);
                     }
@@ -2373,6 +2401,7 @@ fn detect_ix_param(
                         if (*slot as usize) >= func.param_count
                             && (*slot as usize) < addr_escaped.len()
                             && !addr_escaped[*slot as usize]
+                            && store_counts[*slot as usize] == 1
                             && !bad_alias_slots.contains(slot) =>
                     {
                         if let Some(&disp) = ix_vals.get(val)
@@ -2395,6 +2424,9 @@ fn detect_ix_param(
                     }
                     IrInst::LoadPtr { dst, addr, .. } if addr_of_p.contains_key(addr) => {
                         ix_vals.insert(*dst, 0);
+                    }
+                    IrInst::LoadPtr { dst, addr, .. } if addr_of_alias.contains_key(addr) => {
+                        ix_vals.insert(*dst, addr_of_alias[addr] as i32);
                     }
                     IrInst::FieldAddr {
                         dst,
@@ -2455,11 +2487,7 @@ fn detect_ix_param(
                                     && disp == 0
                                     && field_vals.iter().all(|(_, fv, _)| *fv != v)
                             }
-                            IrInst::StoreLocal { slot, val, .. } => {
-                                *val == v
-                                    && alias_slots.contains_key(slot)
-                                    && !bad_alias_slots.contains(slot)
-                            }
+                            IrInst::StoreLocal { val, .. } => *val == v,
                             IrInst::Call { .. } => disp == 0,
                             _ => false,
                         };
@@ -2491,8 +2519,7 @@ fn detect_ix_param(
                     matches!(
                         inst,
                         IrInst::LoadLocal { dst, slot, .. }
-                            if bad_alias_slots.contains(slot)
-                                || (alias_slots.contains_key(slot) && !ix_vals.contains_key(dst))
+                            if alias_slots.contains_key(slot) && !ix_vals.contains_key(dst)
                     )
                 })
             });
@@ -5238,7 +5265,16 @@ mod tests {
             .iter()
             .position(|f| f.name == "fm_load_voice")
             .unwrap();
+        assert_eq!(an.fns[fm_idx].ix_param_slot, Some(1));
+        assert!(an.fns[fm_idx].ix_in_reg);
         assert!(!an.fns[fm_idx].iy_bb_ptrs.is_empty());
+        let act_idx = prog
+            .functions
+            .iter()
+            .position(|f| f.name == "fm_apply_carrier_tl")
+            .unwrap();
+        assert_eq!(an.fns[act_idx].ix_param_slot, Some(1));
+        assert!(an.fns[act_idx].ix_in_reg);
         let step_idx = prog
             .functions
             .iter()
