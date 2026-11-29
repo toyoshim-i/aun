@@ -1216,6 +1216,9 @@ fn cmd_build(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    for warning in &out.memory_report.layout_warnings {
+        eprintln!("warning: {warning}");
+    }
     if memory_report {
         print!("{}", aun_z80::format_memory_report(&out.memory_report));
         if !out.memory_report.budget_errors.is_empty() {

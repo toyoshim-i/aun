@@ -234,8 +234,11 @@ pub fn measure_code_profile(src: &str, start_pc: u16) -> Option<CodeProfile> {
 
 /// Computes the exact `_CODE` PC after assembling `src` starting at `start_pc`.
 ///
-/// Returns `None` if parsing fails, `.org` is present, or a `.ds`/`.align`
-/// expression cannot be evaluated statically.
+/// `.org` moves the PC of its area, as in the assembler itself, so a startup that places
+/// absolute headers or vector tables still has a known end.
+///
+/// Returns `None` if parsing fails, or a `.org`/`.ds`/`.align` expression cannot be
+/// evaluated statically.
 pub fn measure_code_advance(src: &str, start_pc: u16) -> Option<u16> {
     let lines = parse_lines(src).ok()?;
     let mut pc = start_pc;
@@ -250,7 +253,15 @@ pub fn measure_code_advance(src: &str, start_pc: u16) -> Option<u16> {
             ParsedLine::Area(is_data) => {
                 in_data_area = *is_data;
             }
-            ParsedLine::Org { .. } => return None,
+            ParsedLine::Org { expr, .. } => {
+                let cur_pc = if in_data_area { ram_pc } else { pc };
+                let addr = eval_expr_in(expr, &eval_syms, &current_scope, None, cur_pc).ok()? as u16;
+                if in_data_area {
+                    ram_pc = addr;
+                } else {
+                    pc = addr;
+                }
+            }
             ParsedLine::Equ { name, expr, .. } => {
                 let cur_pc = if in_data_area { ram_pc } else { pc };
                 if let Ok(val) = eval_expr_in(expr, &eval_syms, &current_scope, None, cur_pc) {

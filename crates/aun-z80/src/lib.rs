@@ -284,6 +284,44 @@ pub fn collect_sdasz80_layout_equates(
     ))
 }
 
+/// The E006 text for an overlay that does not fit. The budget applies to the size rounded up to
+/// the load alignment, so that figure is shown whenever it differs from the real size.
+fn overlay_overflow_message(
+    state: &str,
+    space: &str,
+    origin: u16,
+    (size, aligned_size, align): (usize, usize, usize),
+    (budget, limit): (usize, u16),
+) -> String {
+    let sizes = if aligned_size != size {
+        format!("{size} bytes, aligned {aligned_size} bytes to {align}B")
+    } else {
+        format!("{size}")
+    };
+    format!(
+        "overlay `{state}` exceeds `{space}` budget (0x{origin:04X}, {sizes} > {budget} bytes, limit 0x{limit:04X})"
+    )
+}
+
+#[cfg(test)]
+mod overlay_overflow_message_tests {
+    use super::overlay_overflow_message;
+
+    #[test]
+    fn shows_the_aligned_size_that_exceeds_the_budget() {
+        let msg = overlay_overflow_message("S", "MainRam", 0x8DBB, (11142, 11264, 256), (11201, 0xB97B));
+        assert_eq!(
+            msg,
+            "overlay `S` exceeds `MainRam` budget (0x8DBB, 11142 bytes, aligned 11264 bytes to 256B > 11201 bytes, limit 0xB97B)"
+        );
+        let exact = overlay_overflow_message("S", "MainRam", 0x8000, (300, 300, 1), (200, 0x80C7));
+        assert_eq!(
+            exact,
+            "overlay `S` exceeds `MainRam` budget (0x8000, 300 > 200 bytes, limit 0x80C7)"
+        );
+    }
+}
+
 /// Compiles an `IrProgram` into relocatable SDASZ80 `.s` assembly for linking with `sdasz80`/`sdldz80`.
 // TODO(#88): this path never checks `#[budget]` or the stack budget; both pass silently.
 pub fn compile_z80_sdasz80(
@@ -486,7 +524,7 @@ pub fn compile_z80_with_external_asms(
                              resolved_syms: &HashMap<String, u16>,
                              resolved_spans: &[(u16, u16)],
                              pass1: bool|
-     -> Result<(String, asm::AsmOutput, u16), String> {
+     -> Result<(String, asm::AsmOutput, u16, Vec<String>), String> {
         let mut ram_global_aliases: Vec<(String, u16)> = Vec::new();
         for entry in &cur_layout.global_entries {
             if let Some(g) = program.globals.get(entry.global_id as usize)
@@ -610,13 +648,14 @@ pub fn compile_z80_with_external_asms(
         }
 
         full_asm.push_str(&startup_asm);
-        if let Some(packed_tail) = packer::pack_resident_sections(
+        let packed = packer::pack_resident_sections(
             cur_opts.code_origin,
             &startup_asm,
             &body_items,
             &cur_layout.init_bytes,
             &resident_others,
-        ) {
+        );
+        if let Some(packed_tail) = packed.listing {
             full_asm.push_str(&packed_tail);
         } else {
             if !resident_startups.is_empty() {
@@ -658,7 +697,7 @@ pub fn compile_z80_with_external_asms(
             cur_layout.ram_end,
             &implicit_global_externs,
         )?;
-        Ok((full_asm, assembled, extra_stack))
+        Ok((full_asm, assembled, extra_stack, packed.warnings))
     };
 
     if opts.auto_ram_base {
@@ -701,7 +740,7 @@ pub fn compile_z80_with_external_asms(
             ..opts.clone()
         };
         let empty_syms = HashMap::new();
-        let (_, probe_assembled, _) = assemble_resident(
+        let (_, probe_assembled, _, _) = assemble_resident(
             &plan,
             &probe_layout,
             &probe_opts,
@@ -749,7 +788,7 @@ pub fn compile_z80_with_external_asms(
                           resolved_syms: &HashMap<String, u16>,
                           resolved_spans: &[(u16, u16)],
                           pass1: bool|
-     -> Result<(String, asm::AsmOutput, u16), String> {
+     -> Result<(String, asm::AsmOutput, u16, Vec<String>), String> {
         assemble_resident(
             cur_plan,
             &layout,
@@ -764,7 +803,7 @@ pub fn compile_z80_with_external_asms(
 
     // Pass 1: assemble Resident (emitting unique placeholders for unresolved overlay calls)
     let empty_syms = HashMap::new();
-    let (mut full_asm, mut assembled, mut extra_stack) =
+    let (mut full_asm, mut assembled, mut extra_stack, mut layout_warnings) =
         build_resident(&plan, &empty_syms, &[], true)?;
     let mut overlays = Vec::new();
     let mut overlay_extra_stack: u16 = 0;
@@ -1351,29 +1390,13 @@ pub fn compile_z80_with_external_asms(
                     5,
                 );
                 if is_overflow {
-                    let base_err = if aligned_size != size {
-                        format!(
-                            "overlay `{}` exceeds `{}` budget (0x{:04X}, {} bytes, aligned {} bytes to {}B > {} bytes, limit 0x{:04X})",
-                            blob.state_name,
-                            blob.slot_name.as_deref().unwrap_or(&blob.space_name),
-                            origin,
-                            size,
-                            aligned_size,
-                            ovl_align,
-                            max_ovl_size,
-                            budget_end
-                        )
-                    } else {
-                        format!(
-                            "overlay `{}` exceeds `{}` budget (0x{:04X}, {} > {} bytes, limit 0x{:04X})",
-                            blob.state_name,
-                            blob.slot_name.as_deref().unwrap_or(&blob.space_name),
-                            origin,
-                            size,
-                            max_ovl_size,
-                            budget_end
-                        )
-                    };
+                    let base_err = overlay_overflow_message(
+                        &blob.state_name,
+                        blob.slot_name.as_deref().unwrap_or(&blob.space_name),
+                        origin,
+                        (size, aligned_size, ovl_align.into()),
+                        (max_ovl_size, budget_end),
+                    );
                     if !opts.allow_budget_overflow {
                         let res_top = mem_report::compute_region_top_symbols(
                             assembled.origin,
@@ -1514,7 +1537,7 @@ pub fn compile_z80_with_external_asms(
             prev_blob_syms = blob_syms;
 
             // Pass 3: re-assemble Resident with concrete overlay addresses & LoadOp (dst, size)
-            let (new_full_asm, new_assembled, new_extra_stack) =
+            let (new_full_asm, new_assembled, new_extra_stack, new_layout_warnings) =
                 build_resident(&plan, &resolved_overlay_syms, &resolved_blob_spans, false)?;
             let new_res_end = new_assembled
                 .origin
@@ -1522,6 +1545,7 @@ pub fn compile_z80_with_external_asms(
             full_asm = new_full_asm;
             assembled = new_assembled;
             extra_stack = new_extra_stack;
+            layout_warnings = new_layout_warnings;
             overlays = pass_overlays;
             if new_res_end == res_end && (!has_multi_space_state || syms_converged) {
                 break;
@@ -1594,9 +1618,12 @@ pub fn compile_z80_with_external_asms(
     if opts.allow_budget_overflow {
         for oe in &overlay_report_entries {
             if oe.overflow {
-                budget_errors.push(format!(
-                    "overlay `{}` exceeds `{}` budget (0x{:04X}, {} > {} bytes, limit 0x{:04X})",
-                    oe.state_name, oe.space_name, oe.origin, oe.size, oe.budget, oe.limit
+                budget_errors.push(overlay_overflow_message(
+                    &oe.state_name,
+                    &oe.space_name,
+                    oe.origin,
+                    (oe.size, oe.aligned_size, ovl_align.into()),
+                    (oe.budget, oe.limit),
                 ));
             }
         }
@@ -1764,6 +1791,7 @@ pub fn compile_z80_with_external_asms(
         max_stack_bytes,
         stack_budget,
         budget_errors,
+        layout_warnings,
     };
 
     Ok(LinkOutput {

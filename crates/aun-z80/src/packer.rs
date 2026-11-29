@@ -251,15 +251,49 @@ fn format_ext_block(ext_idx: usize, ext: &ExternalAsm) -> String {
 /// Packs relocatable Resident code/data blocks around `.bndry`/`.align` external
 /// `.s` modules to minimize alignment padding.
 ///
-/// Returns `None` when no `resident_others` module contains a `_CODE` `.bndry`/`.align`
-/// (or if startup PC cannot be statically measured), allowing the caller to fall back
-/// to the standard linear layout with zero overhead.
+/// `listing` is `None` when no `resident_others` module contains a `_CODE` `.bndry`/`.align`,
+/// or when a PC cannot be statically measured; the caller then uses the standard linear
+/// layout. Every case that costs an aligned module its backfill is reported in `warnings`.
 pub fn pack_resident_sections(
     code_origin: u16,
     startup_asm: &str,
     body_items: &[LirItem],
     init_bytes: &[u8],
     resident_others: &[(usize, &ExternalAsm)],
+) -> PackOutcome {
+    let mut warnings = Vec::new();
+    let listing = pack_listing(
+        code_origin,
+        startup_asm,
+        body_items,
+        init_bytes,
+        resident_others,
+        &mut warnings,
+    );
+    PackOutcome { listing, warnings }
+}
+
+#[derive(Debug, Default)]
+pub struct PackOutcome {
+    pub listing: Option<String>,
+    pub warnings: Vec<String>,
+}
+
+/// True if the source text has an alignment directive, for modules that cannot be measured.
+fn mentions_alignment(src: &str) -> bool {
+    src.lines().any(|line| {
+        let code = line.split(';').next().unwrap_or("").trim_start();
+        code.starts_with(".bndry") || code.starts_with(".align")
+    })
+}
+
+fn pack_listing(
+    code_origin: u16,
+    startup_asm: &str,
+    body_items: &[LirItem],
+    init_bytes: &[u8],
+    resident_others: &[(usize, &ExternalAsm)],
+    warnings: &mut Vec<String>,
 ) -> Option<String> {
     if resident_others.is_empty() {
         return None;
@@ -289,6 +323,13 @@ pub fn pack_resident_sections(
                 });
             }
         } else {
+            if mentions_alignment(&ext.source) {
+                warnings.push(format!(
+                    "alignment gap backfill: `{}` stays at its linear position because it uses \
+                     `.org` or cannot be measured",
+                    ext.name
+                ));
+            }
             unmeasured_tail.push(format_ext_block(ei, ext));
         }
     }
@@ -297,7 +338,15 @@ pub fn pack_resident_sections(
         return None;
     }
 
-    let mut cur_pc = asm::measure_code_advance(startup_asm, code_origin)? as usize;
+    let Some(startup_end) = asm::measure_code_advance(startup_asm, code_origin) else {
+        warnings.push(
+            "alignment gap backfill skipped: the end of the startup assembly cannot be \
+             determined statically"
+                .to_string(),
+        );
+        return None;
+    };
+    let mut cur_pc = startup_end as usize;
 
     // Partition Aun LIR body into indivisible relocatable chunks.
     let chunks = split_lir_into_chunks(body_items);
@@ -381,7 +430,14 @@ pub fn pack_resident_sections(
 
         out.push_str(&format_ext_block(aext.ext_idx, aext.ext));
         need_code_area = true;
-        cur_pc = asm::measure_code_advance(&aext.ext.source, cur_pc as u16)? as usize;
+        let Some(end) = asm::measure_code_advance(&aext.ext.source, cur_pc as u16) else {
+            warnings.push(format!(
+                "alignment gap backfill skipped: the size of `{}` cannot be determined",
+                aext.ext.name
+            ));
+            return None;
+        };
+        cur_pc = end as usize;
     }
 
     // Emit remaining relocatable blocks in deterministic order.
@@ -402,6 +458,34 @@ pub fn pack_resident_sections(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ext(name: &str, source: &str) -> ExternalAsm {
+        ExternalAsm {
+            name: name.to_string(),
+            source: source.to_string(),
+            owner_state: None,
+            is_startup: false,
+        }
+    }
+
+    #[test]
+    fn reports_why_an_aligned_module_gets_no_backfill() {
+        let body = lir::parse_zilog_to_lir("main:\n    ret\n");
+        let lut = ext("lut.s", "    .area _CODE\n    .bndry 256\n_lut:\n    .ds 16\n");
+        let packed = pack_resident_sections(0x0100, "    jp main\n", &body, &[], &[(0, &lut)]);
+        assert!(packed.listing.is_some() && packed.warnings.is_empty(), "{packed:?}");
+
+        // The aligned module itself is placed absolutely.
+        let fixed = ext("fixed.s", "    .org 0x4000\n    .bndry 256\n_t:\n    .ds 4\n");
+        let packed = pack_resident_sections(0x0100, "    jp main\n", &body, &[], &[(0, &fixed)]);
+        assert!(packed.listing.is_none());
+        assert!(packed.warnings.iter().any(|w| w.contains("fixed.s")), "{packed:?}");
+
+        // The startup ends at an address nothing here can evaluate.
+        let packed = pack_resident_sections(0x0100, "    .org ELSEWHERE\n", &body, &[], &[(0, &lut)]);
+        assert!(packed.listing.is_none());
+        assert!(packed.warnings.iter().any(|w| w.contains("startup")), "{packed:?}");
+    }
 
     #[test]
     fn knapsack_dp_finds_exact_zero_pad_subset() {

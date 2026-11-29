@@ -46,6 +46,8 @@ pub struct MemoryReport {
     pub max_stack_bytes: u16,
     pub stack_budget: Option<(String, u16)>,
     pub budget_errors: Vec<String>,
+    /// Non-fatal layout notes, such as an alignment gap backfill that had to be skipped.
+    pub layout_warnings: Vec<String>,
 }
 
 fn is_internal_code_label(sym: &str) -> bool {
