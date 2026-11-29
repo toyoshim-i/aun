@@ -496,6 +496,372 @@ pub fn coalesce_zero_field_stores(func: &mut IrFunction) -> bool {
     if changed {
         remove_dead_pure_insts(func);
     }
+    if coalesce_struct_init_spans(func) {
+        changed = true;
+    }
+    changed
+}
+
+/// Lowers contiguous struct-initialization spans containing interleaved zero and non-zero
+/// `StorePtr`s into a leading `IrInst::MemSet(..., 0, span_len)` followed by only the non-zero
+/// stores. Soundness requires every byte in the span to be written before any read/alias, and
+/// no non-zero write to be later overwritten by a zero write within the same window.
+fn coalesce_struct_init_spans(func: &mut IrFunction) -> bool {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ByteState {
+        Uncovered,
+        Zero,
+        NonZero,
+        Conflict,
+    }
+
+    #[derive(Clone, Copy)]
+    struct SpanStore {
+        inst_idx: usize,
+        off: u16,
+        size: u16,
+        is_zero: bool,
+    }
+
+    let mut changed = false;
+    let mut next_val = func.next_val;
+    let escaped = collect_escaped_slots(func);
+    let is_escaped = |s: SlotId| (s as usize) < escaped.len() && escaped[s as usize];
+    let u8t = IrType::Int(IntType::U8);
+
+    let mut zero_consts: HashSet<ValueId> = HashSet::new();
+    for b in &func.blocks {
+        for inst in &b.insts {
+            if let IrInst::ConstInt { dst, val: 0, .. }
+            | IrInst::ConstBool { dst, val: false } = inst
+            {
+                zero_consts.insert(*dst);
+            }
+        }
+    }
+
+    let mut ref_param_slots: HashSet<SlotId> = HashSet::new();
+    let mut addr_local_map: HashMap<ValueId, SlotId> = HashMap::new();
+    for (si, loc) in func.locals.iter().enumerate() {
+        if si < func.param_count && matches!(loc.ty, IrType::Ref { .. }) {
+            ref_param_slots.insert(si as SlotId);
+        }
+    }
+    for b in &func.blocks {
+        for inst in &b.insts {
+            if let IrInst::AddrLocal { dst, slot } = inst {
+                addr_local_map.insert(*dst, *slot);
+            }
+        }
+    }
+    for b in &func.blocks {
+        for inst in &b.insts {
+            match inst {
+                IrInst::StoreLocal { slot, .. } => {
+                    ref_param_slots.remove(slot);
+                }
+                IrInst::StorePtr { addr, .. } => {
+                    if let Some(&slot) = addr_local_map.get(addr) {
+                        ref_param_slots.remove(&slot);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut ref_param_loads: HashMap<ValueId, (SlotId, ValueId)> = HashMap::new();
+    for b in &func.blocks {
+        for inst in &b.insts {
+            if let IrInst::LoadPtr {
+                dst,
+                addr,
+                ty: IrType::Ref { .. },
+                volatile: false,
+            } = inst
+                && let Some(&slot) = addr_local_map.get(addr)
+                && ref_param_slots.contains(&slot)
+            {
+                ref_param_loads.insert(*dst, (slot, *addr));
+            }
+        }
+    }
+
+    for bb in &mut func.blocks {
+        let mut field_base_off: HashMap<ValueId, (ValueId, u16)> = HashMap::new();
+        for inst in &bb.insts {
+            if let IrInst::FieldAddr {
+                dst,
+                base,
+                byte_offset,
+            } = inst
+            {
+                if let Some(&(root, base_off)) = field_base_off.get(base) {
+                    if let Some(tot) = base_off.checked_add(*byte_offset) {
+                        field_base_off.insert(*dst, (root, tot));
+                    }
+                } else {
+                    field_base_off.insert(*dst, (*base, *byte_offset));
+                }
+            }
+        }
+
+        // Partition into alias-free windows of stores sharing one `root_base`.
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum RootKey {
+            Val(ValueId),
+            RefSlot(SlotId, ValueId),
+        }
+        let mut windows: Vec<(RootKey, ValueId, Vec<SpanStore>)> = Vec::new();
+        let mut cur_key: Option<RootKey> = None;
+        let mut cur_root_val: ValueId = 0;
+        let mut cur_stores: Vec<SpanStore> = Vec::new();
+
+        for (ii, inst) in bb.insts.iter().enumerate() {
+            let allowed_non_store = match inst {
+                IrInst::ConstInt { .. }
+                | IrInst::ConstBool { .. }
+                | IrInst::FixedInt { .. }
+                | IrInst::AddrLocal { .. }
+                | IrInst::AddrGlobal { .. }
+                | IrInst::AddrFn { .. }
+                | IrInst::FieldAddr { .. }
+                | IrInst::Cast { .. } => true,
+                IrInst::LoadLocal { slot, .. } | IrInst::StoreLocal { slot, .. } => {
+                    !is_escaped(*slot)
+                }
+                IrInst::LoadPtr { dst, .. } => ref_param_loads.contains_key(dst),
+                IrInst::UnOp { mode, .. } => *mode != ArithMode::Checked,
+                IrInst::BinOp { op, mode, .. } => {
+                    *mode != ArithMode::Checked && !matches!(op, IrBinOp::Div | IrBinOp::Rem)
+                }
+                _ => false,
+            };
+            if allowed_non_store {
+                continue;
+            }
+            if let IrInst::MemSet { dst_addr, val, len } = inst
+                && *len > 0
+                && zero_consts.contains(val)
+            {
+                let (root_base, off) = field_base_off
+                    .get(dst_addr)
+                    .copied()
+                    .unwrap_or((*dst_addr, 0));
+                let rkey = match ref_param_loads.get(&root_base) {
+                    Some(&(slot, al)) => RootKey::RefSlot(slot, al),
+                    None => RootKey::Val(root_base),
+                };
+                if cur_key.is_some_and(|k| k != rkey) && !cur_stores.is_empty() {
+                    windows.push((
+                        cur_key.unwrap(),
+                        cur_root_val,
+                        std::mem::take(&mut cur_stores),
+                    ));
+                }
+                if cur_key != Some(rkey) {
+                    cur_key = Some(rkey);
+                    cur_root_val = root_base;
+                }
+                cur_stores.push(SpanStore {
+                    inst_idx: ii,
+                    off,
+                    size: *len,
+                    is_zero: true,
+                });
+                continue;
+            }
+            if let IrInst::StorePtr {
+                addr,
+                val,
+                ty,
+                volatile: false,
+            } = inst
+            {
+                let w: u16 = match ty {
+                    IrType::Bool | IrType::Int(IntType::U8 | IntType::I8) => 1,
+                    IrType::Int(IntType::U16 | IntType::I16) => 2,
+                    IrType::Int(IntType::U32 | IntType::I32) => 4,
+                    _ => 0,
+                };
+                if w > 0 {
+                    let (root_base, off) =
+                        field_base_off.get(addr).copied().unwrap_or((*addr, 0));
+                    let rkey = match ref_param_loads.get(&root_base) {
+                        Some(&(slot, al)) => RootKey::RefSlot(slot, al),
+                        None => RootKey::Val(root_base),
+                    };
+                    if cur_key.is_some_and(|k| k != rkey) && !cur_stores.is_empty() {
+                        windows.push((
+                            cur_key.unwrap(),
+                            cur_root_val,
+                            std::mem::take(&mut cur_stores),
+                        ));
+                    }
+                    if cur_key != Some(rkey) {
+                        cur_key = Some(rkey);
+                        cur_root_val = root_base;
+                    }
+                    cur_stores.push(SpanStore {
+                        inst_idx: ii,
+                        off,
+                        size: w,
+                        is_zero: zero_consts.contains(val),
+                    });
+                    continue;
+                }
+            }
+            if !cur_stores.is_empty() {
+                windows.push((
+                    cur_key.unwrap(),
+                    cur_root_val,
+                    std::mem::take(&mut cur_stores),
+                ));
+            }
+            cur_key = None;
+        }
+        if !cur_stores.is_empty() {
+            windows.push((cur_key.unwrap(), cur_root_val, cur_stores));
+        }
+
+        let mut drop_set: HashSet<usize> = HashSet::new();
+        let mut insert_before: HashMap<usize, Vec<IrInst>> = HashMap::new();
+
+        for (rkey, _root, stores) in windows {
+            if stores.iter().filter(|s| s.is_zero).count() < 4 {
+                continue;
+            }
+            let Some(max_end) = stores
+                .iter()
+                .filter_map(|s| s.off.checked_add(s.size))
+                .max()
+            else {
+                continue;
+            };
+            if max_end == 0 || max_end > 256 {
+                continue;
+            }
+            let mut bytes = vec![ByteState::Uncovered; max_end as usize];
+            for s in &stores {
+                let end = (s.off + s.size) as usize;
+                if end > bytes.len() {
+                    continue;
+                }
+                for b in &mut bytes[s.off as usize..end] {
+                    if s.is_zero {
+                        *b = match *b {
+                            ByteState::NonZero | ByteState::Conflict => ByteState::Conflict,
+                            ByteState::Uncovered | ByteState::Zero => ByteState::Zero,
+                        };
+                    } else if *b != ByteState::Conflict {
+                        *b = ByteState::NonZero;
+                    }
+                }
+            }
+
+            let mut pos = 0usize;
+            while pos < bytes.len() {
+                if !matches!(bytes[pos], ByteState::Zero | ByteState::NonZero) {
+                    pos += 1;
+                    continue;
+                }
+                let start = pos;
+                while pos < bytes.len() && matches!(bytes[pos], ByteState::Zero | ByteState::NonZero)
+                {
+                    pos += 1;
+                }
+                let end = pos;
+                let zero_bytes = bytes[start..end]
+                    .iter()
+                    .filter(|&&b| b == ByteState::Zero)
+                    .count();
+                let in_span: Vec<&SpanStore> = stores
+                    .iter()
+                    .filter(|s| (s.off as usize) >= start && ((s.off + s.size) as usize) <= end)
+                    .collect();
+                let zero_stores: Vec<&SpanStore> =
+                    in_span.iter().copied().filter(|s| s.is_zero).collect();
+                let est_saved: usize = zero_stores
+                    .iter()
+                    .map(|s| match s.size {
+                        1 => 3,
+                        2 => 5,
+                        _ => 9,
+                    })
+                    .sum();
+                if zero_stores.len() < 4 || zero_bytes < 8 || est_saved < 18 {
+                    continue;
+                }
+                let Some(first_idx) = in_span.iter().map(|s| s.inst_idx).min() else {
+                    continue;
+                };
+                for s in zero_stores {
+                    drop_set.insert(s.inst_idx);
+                }
+                let start_u16 = start as u16;
+                let len_u16 = (end - start) as u16;
+                let mut seq = Vec::new();
+                let base_val = match rkey {
+                    RootKey::Val(v) => v,
+                    RootKey::RefSlot(slot, al) => {
+                        let lv = next_val;
+                        next_val += 1;
+                        seq.push(IrInst::LoadPtr {
+                            dst: lv,
+                            addr: al,
+                            ty: func.locals[slot as usize].ty.clone(),
+                            volatile: false,
+                        });
+                        lv
+                    }
+                };
+                let dst_addr = if start_u16 == 0 {
+                    base_val
+                } else {
+                    let fa_v = next_val;
+                    next_val += 1;
+                    seq.push(IrInst::FieldAddr {
+                        dst: fa_v,
+                        base: base_val,
+                        byte_offset: start_u16,
+                    });
+                    fa_v
+                };
+                let zero_v = next_val;
+                next_val += 1;
+                seq.push(IrInst::ConstInt {
+                    dst: zero_v,
+                    ty: u8t.clone(),
+                    val: 0,
+                });
+                seq.push(IrInst::MemSet {
+                    dst_addr,
+                    val: zero_v,
+                    len: len_u16,
+                });
+                insert_before.entry(first_idx).or_default().extend(seq);
+            }
+        }
+
+        if drop_set.is_empty() {
+            continue;
+        }
+        let mut new_insts = Vec::with_capacity(bb.insts.len());
+        for (ii, inst) in bb.insts.iter().enumerate() {
+            if let Some(seq) = insert_before.remove(&ii) {
+                new_insts.extend(seq);
+            }
+            if !drop_set.contains(&ii) {
+                new_insts.push(inst.clone());
+            }
+        }
+        bb.insts = new_insts;
+        changed = true;
+    }
+
+    func.next_val = next_val;
+    if changed {
+        remove_dead_pure_insts(func);
+    }
     changed
 }
 
@@ -838,8 +1204,21 @@ pub fn lower_memset_memcpy_loops_with_globals(
                         break;
                     }
                 }
-                IrInst::LoadPtr { ty, volatile, .. } => {
-                    if *volatile
+                IrInst::LoadPtr {
+                    addr,
+                    ty,
+                    volatile,
+                    ..
+                } => {
+                    let is_ref_param_reload = !*volatile
+                        && matches!(ty, IrType::Ref { .. })
+                        && matches!(
+                            all_defs.get(addr),
+                            Some(IrInst::AddrLocal { slot, .. }) if (*slot as usize) < func.param_count
+                        );
+                    if is_ref_param_reload {
+                        // Pure reload of an immutable Ref parameter slot (not an array element read).
+                    } else if *volatile
                         || !matches!(
                             ty,
                             IrType::Int(IntType::U8 | IntType::I8) | IrType::Bool
@@ -847,8 +1226,9 @@ pub fn lower_memset_memcpy_loops_with_globals(
                     {
                         has_disallowed = true;
                         break;
+                    } else {
+                        load_ptrs.push(ii);
                     }
-                    load_ptrs.push(ii);
                 }
                 IrInst::StoreLocal { slot, val, .. } => {
                     store_locals.push((ii, *slot, *val));
@@ -876,7 +1256,12 @@ pub fn lower_memset_memcpy_loops_with_globals(
                 }
             }
         }
-        if has_disallowed || store_locals.len() != 1 || store_ptrs.len() != 1 || load_ptrs.len() > 1
+        if has_disallowed
+            || store_locals.len() != 1
+            || store_ptrs.is_empty()
+            || load_ptrs.len() > 1
+            || (!load_ptrs.is_empty() && store_ptrs.len() != 1)
+            || store_ptrs.len() > 4
         {
             continue;
         }
@@ -974,11 +1359,6 @@ pub fn lower_memset_memcpy_loops_with_globals(
             }
         };
 
-        let (_, dst_elem, store_val) = store_ptrs[0];
-        let Some((dst_base, dst_extra_off)) = extract_byte_indexed_base(dst_elem) else {
-            continue;
-        };
-
         // Check whether `v` is loop-invariant and gather any `body_bb` helper instructions needed
         // to rematerialize `v` in `header`.
         fn can_materialize_in_header(
@@ -1008,6 +1388,21 @@ pub fn lower_memset_memcpy_loops_with_globals(
                 IrInst::LoadLocal { slot, .. } => {
                     *slot != iv_slot && ((*slot as usize) >= escaped.len() || !escaped[*slot as usize])
                 }
+                IrInst::LoadPtr {
+                    addr,
+                    ty: IrType::Ref { .. },
+                    volatile: false,
+                    ..
+                } => can_materialize_in_header(
+                    *addr,
+                    body_id,
+                    iv_slot,
+                    escaped,
+                    hdr_defs,
+                    def_bb,
+                    body_inst_by_dst,
+                    needed,
+                ),
                 IrInst::FieldAddr { base, .. } => can_materialize_in_header(
                     *base,
                     body_id,
@@ -1090,56 +1485,26 @@ pub fn lower_memset_memcpy_loops_with_globals(
         }
 
         let mut needed_body_insts: BTreeSet<usize> = BTreeSet::new();
-        if !can_materialize_in_header(
-            dst_base,
-            body_id,
-            iv_slot,
-            &escaped,
-            &hdr_defs,
-            &def_bb,
-            &body_inst_by_dst,
-            &mut needed_body_insts,
-        ) {
-            continue;
-        }
-        if let Some(k) = dst_extra_off
-            && !can_materialize_in_header(
-                k,
-                body_id,
-                iv_slot,
-                &escaped,
-                &hdr_defs,
-                &def_bb,
-                &body_inst_by_dst,
-                &mut needed_body_insts,
-            )
-        {
-            continue;
-        }
-
         enum BulkKind {
             Copy {
+                dst_base: ValueId,
+                dst_extra_off: Option<ValueId>,
                 src_base: ValueId,
                 src_extra_off: Option<ValueId>,
             },
             Set {
+                dst_base: ValueId,
+                dst_extra_off: Option<ValueId>,
                 val: ValueId,
             },
         }
-
-        let bulk_kind: Option<BulkKind> = if let Some((
-            _,
-            IrInst::LoadPtr {
-                addr: src_elem, ..
-            },
-        )) = body_inst_by_dst.get(&store_val)
-        {
-            let Some((src_base, src_extra_off)) = extract_byte_indexed_base(*src_elem) else {
-                continue;
-            };
-            let extra_ok = src_extra_off.is_none_or(|k| {
-                can_materialize_in_header(
-                    k,
+        let mut bulk_items: Vec<BulkKind> = Vec::new();
+        let mut all_ok = true;
+        if store_ptrs.len() == 1 && !load_ptrs.is_empty() {
+            let (_, dst_elem, store_val) = store_ptrs[0];
+            if let Some((dst_base, dst_extra_off)) = extract_byte_indexed_base(dst_elem)
+                && can_materialize_in_header(
+                    dst_base,
                     body_id,
                     iv_slot,
                     &escaped,
@@ -1148,9 +1513,34 @@ pub fn lower_memset_memcpy_loops_with_globals(
                     &body_inst_by_dst,
                     &mut needed_body_insts,
                 )
-            });
-            if !extra_ok
-                || !can_materialize_in_header(
+                && dst_extra_off.is_none_or(|k| {
+                    can_materialize_in_header(
+                        k,
+                        body_id,
+                        iv_slot,
+                        &escaped,
+                        &hdr_defs,
+                        &def_bb,
+                        &body_inst_by_dst,
+                        &mut needed_body_insts,
+                    )
+                })
+                && let Some((_, IrInst::LoadPtr { addr: src_elem, .. })) =
+                    body_inst_by_dst.get(&store_val)
+                && let Some((src_base, src_extra_off)) = extract_byte_indexed_base(*src_elem)
+                && src_extra_off.is_none_or(|k| {
+                    can_materialize_in_header(
+                        k,
+                        body_id,
+                        iv_slot,
+                        &escaped,
+                        &hdr_defs,
+                        &def_bb,
+                        &body_inst_by_dst,
+                        &mut needed_body_insts,
+                    )
+                })
+                && can_materialize_in_header(
                     src_base,
                     body_id,
                     iv_slot,
@@ -1160,7 +1550,7 @@ pub fn lower_memset_memcpy_loops_with_globals(
                     &body_inst_by_dst,
                     &mut needed_body_insts,
                 )
-                || !non_overlapping_bases(
+                && non_overlapping_bases(
                     &all_defs,
                     globals,
                     &consts,
@@ -1169,33 +1559,67 @@ pub fn lower_memset_memcpy_loops_with_globals(
                     trip_count as u16,
                 )
             {
-                None
-            } else {
-                Some(BulkKind::Copy {
+                bulk_items.push(BulkKind::Copy {
+                    dst_base,
+                    dst_extra_off,
                     src_base,
                     src_extra_off,
-                })
+                });
+            } else {
+                all_ok = false;
             }
-        } else if load_ptrs.is_empty()
-            && can_materialize_in_header(
-                store_val,
-                body_id,
-                iv_slot,
-                &escaped,
-                &hdr_defs,
-                &def_bb,
-                &body_inst_by_dst,
-                &mut needed_body_insts,
-            )
-        {
-            Some(BulkKind::Set { val: store_val })
+        } else if load_ptrs.is_empty() {
+            for &(_, dst_elem, store_val) in &store_ptrs {
+                if let Some((dst_base, dst_extra_off)) = extract_byte_indexed_base(dst_elem)
+                    && can_materialize_in_header(
+                        dst_base,
+                        body_id,
+                        iv_slot,
+                        &escaped,
+                        &hdr_defs,
+                        &def_bb,
+                        &body_inst_by_dst,
+                        &mut needed_body_insts,
+                    )
+                    && dst_extra_off.is_none_or(|k| {
+                        can_materialize_in_header(
+                            k,
+                            body_id,
+                            iv_slot,
+                            &escaped,
+                            &hdr_defs,
+                            &def_bb,
+                            &body_inst_by_dst,
+                            &mut needed_body_insts,
+                        )
+                    })
+                    && can_materialize_in_header(
+                        store_val,
+                        body_id,
+                        iv_slot,
+                        &escaped,
+                        &hdr_defs,
+                        &def_bb,
+                        &body_inst_by_dst,
+                        &mut needed_body_insts,
+                    )
+                {
+                    bulk_items.push(BulkKind::Set {
+                        dst_base,
+                        dst_extra_off,
+                        val: store_val,
+                    });
+                } else {
+                    all_ok = false;
+                    break;
+                }
+            }
         } else {
-            None
-        };
-
-        let Some(bulk_kind) = bulk_kind else {
+            all_ok = false;
+        }
+        if !all_ok || bulk_items.is_empty() {
             continue;
-        };
+        }
 
         let iv_read_after = func.blocks.iter().any(|b| {
             !body.contains(&b.id)
@@ -1209,56 +1633,71 @@ pub fn lower_memset_memcpy_loops_with_globals(
             .map(|ii| body_bb.insts[ii].clone())
             .collect();
         let u16t = IrType::Int(IntType::U16);
-        let eff_dst_base = if let Some(k) = dst_extra_off {
-            let d_v = func.next_val;
-            func.next_val += 1;
-            new_hdr_insts.push(IrInst::BinOp {
-                dst: d_v,
-                op: IrBinOp::Add,
-                mode: ArithMode::Wrapping,
-                ty: u16t.clone(),
-                lhs: dst_base,
-                rhs: k,
-                site_id: 0,
-            });
-            d_v
-        } else {
-            dst_base
-        };
-        let bulk_inst = match bulk_kind {
-            BulkKind::Copy {
-                src_base,
-                src_extra_off,
-            } => {
-                let eff_src_base = if let Some(k) = src_extra_off {
-                    let s_v = func.next_val;
-                    func.next_val += 1;
-                    new_hdr_insts.push(IrInst::BinOp {
-                        dst: s_v,
-                        op: IrBinOp::Add,
-                        mode: ArithMode::Wrapping,
-                        ty: u16t,
-                        lhs: src_base,
-                        rhs: k,
-                        site_id: 0,
-                    });
-                    s_v
-                } else {
-                    src_base
-                };
-                IrInst::MemCopy {
-                    dst_addr: eff_dst_base,
-                    src_addr: eff_src_base,
-                    len: trip_count as u16,
+        for bulk_kind in bulk_items {
+            let (dst_base, dst_extra_off) = match &bulk_kind {
+                BulkKind::Copy {
+                    dst_base,
+                    dst_extra_off,
+                    ..
                 }
-            }
-            BulkKind::Set { val } => IrInst::MemSet {
-                dst_addr: eff_dst_base,
-                val,
-                len: trip_count as u16,
-            },
-        };
-        new_hdr_insts.push(bulk_inst);
+                | BulkKind::Set {
+                    dst_base,
+                    dst_extra_off,
+                    ..
+                } => (*dst_base, *dst_extra_off),
+            };
+            let eff_dst_base = if let Some(k) = dst_extra_off {
+                let d_v = func.next_val;
+                func.next_val += 1;
+                new_hdr_insts.push(IrInst::BinOp {
+                    dst: d_v,
+                    op: IrBinOp::Add,
+                    mode: ArithMode::Wrapping,
+                    ty: u16t.clone(),
+                    lhs: dst_base,
+                    rhs: k,
+                    site_id: 0,
+                });
+                d_v
+            } else {
+                dst_base
+            };
+            let bulk_inst = match bulk_kind {
+                BulkKind::Copy {
+                    src_base,
+                    src_extra_off,
+                    ..
+                } => {
+                    let eff_src_base = if let Some(k) = src_extra_off {
+                        let s_v = func.next_val;
+                        func.next_val += 1;
+                        new_hdr_insts.push(IrInst::BinOp {
+                            dst: s_v,
+                            op: IrBinOp::Add,
+                            mode: ArithMode::Wrapping,
+                            ty: u16t.clone(),
+                            lhs: src_base,
+                            rhs: k,
+                            site_id: 0,
+                        });
+                        s_v
+                    } else {
+                        src_base
+                    };
+                    IrInst::MemCopy {
+                        dst_addr: eff_dst_base,
+                        src_addr: eff_src_base,
+                        len: trip_count as u16,
+                    }
+                }
+                BulkKind::Set { val, .. } => IrInst::MemSet {
+                    dst_addr: eff_dst_base,
+                    val,
+                    len: trip_count as u16,
+                },
+            };
+            new_hdr_insts.push(bulk_inst);
+        }
         if iv_read_after {
             let n_v = func.next_val;
             func.next_val += 1;
@@ -1281,9 +1720,53 @@ pub fn lower_memset_memcpy_loops_with_globals(
 
     if any_changed {
         remove_dead_unreachable_blocks(func);
+        merge_single_pred_gotos(func);
         remove_dead_pure_insts(func);
     }
     any_changed
+}
+
+fn merge_single_pred_gotos(func: &mut IrFunction) {
+    loop {
+        let mut in_deg: HashMap<BlockId, usize> = HashMap::new();
+        for bb in &func.blocks {
+            match bb.term {
+                Terminator::Goto(t) => *in_deg.entry(t).or_default() += 1,
+                Terminator::Branch {
+                    then_bb, else_bb, ..
+                } => {
+                    *in_deg.entry(then_bb).or_default() += 1;
+                    *in_deg.entry(else_bb).or_default() += 1;
+                }
+                Terminator::Return(_) | Terminator::Unreachable => {}
+            }
+        }
+        let entry_id = func.blocks.first().map(|b| b.id);
+        let mut merged = false;
+        for i in 0..func.blocks.len() {
+            if let Terminator::Goto(target) = func.blocks[i].term
+                && Some(target) != entry_id
+                && target != func.blocks[i].id
+                && in_deg.get(&target).copied() == Some(1)
+                && let Some(ti) = func.blocks.iter().position(|b| b.id == target)
+                && !func.blocks[ti]
+                    .insts
+                    .iter()
+                    .any(|inst| matches!(inst, IrInst::Phi { .. }))
+            {
+                let target_insts = std::mem::take(&mut func.blocks[ti].insts);
+                let target_term = func.blocks[ti].term.clone();
+                func.blocks[i].insts.extend(target_insts);
+                func.blocks[i].term = target_term;
+                func.blocks.remove(ti);
+                merged = true;
+                break;
+            }
+        }
+        if !merged {
+            break;
+        }
+    }
 }
 
 /// Threads short-circuit boolean join blocks (`tmp = false/cond2; goto join; join: v = LoadLocal(tmp); Branch(v, T, F)`)
@@ -9822,5 +10305,77 @@ pub fn find_u16_return(n: u16, want: u16) -> u16 {
             "in-A arg computation must sink past sibling LoadPtr:\n{:?}",
             f.blocks[0].insts
         );
+    }
+
+    #[test]
+    fn ch_reset_multi_memset_and_span_coalesces() {
+        let src = r#"
+struct Ch {
+    active: u8,
+    ptr: u16,
+    base: u16,
+    voice_tbl: u16,
+    wait: u16,
+    gate: u16,
+    q: u8,
+    vol: u8,
+    f1: u8,
+    f2: u8,
+    f3: u8,
+    f4: u8,
+    f5: u8,
+    f6: u8,
+    f7: u8,
+    f8: u8,
+    ssg_nfreq: u8,
+    detune: i16,
+    sweep: i16,
+    cur_freq: u16,
+    cur_blk: u8,
+    fm_con: u8,
+    fm_tl: [u8; 4],
+    rep_sp: u8,
+    rep_cnt: [u8; 4],
+    lfo: [u8; 12],
+}
+pub fn ch_reset_test(c: &mut Ch, base: u16, vtbl: u16, off: u16) {
+    c.active = if off != 0u16 { 1u8 } else { 0u8 };
+    c.base = base;
+    c.ptr = base +% off;
+    c.voice_tbl = vtbl;
+    c.wait = 1u16;
+    c.gate = 0u16;
+    c.q = 7u8;
+    c.vol = 12u8;
+    c.f1 = 0u8;
+    c.f2 = 0u8;
+    c.f3 = 0u8;
+    c.f4 = 0u8;
+    c.f5 = 0u8;
+    c.f6 = 0u8;
+    c.f7 = 0u8;
+    c.f8 = 0u8;
+    c.ssg_nfreq = 12u8;
+    c.detune = 0i16;
+    c.sweep = 0i16;
+    c.cur_freq = 256u16;
+    c.cur_blk = 4u8;
+    c.fm_con = 4u8;
+    let mut i: u8 = 0u8;
+    while i < 4u8 {
+        c.fm_tl[i] = 0u8;
+        c.rep_cnt[i] = 0u8;
+        i = i +% 1u8;
+    }
+    c.rep_sp = 0u8;
+}
+"#;
+        let mut prog = aun_front::compile_str(0, src).unwrap();
+        aun_ir::opt::optimize_program(&mut prog);
+        optimize_z80_program(&mut prog, true);
+        aun_ir::verify::verify_program(&prog).expect("ch_reset_test IR verifies");
+        let f = &prog.functions[0];
+        let memsets: Vec<_> = f.blocks.iter().flat_map(|b| &b.insts).filter(|i| matches!(i, IrInst::MemSet { .. })).collect();
+        assert!(memsets.iter().any(|i| matches!(i, IrInst::MemSet { len, .. } if *len >= 30)), "blocks={:#?}", f.blocks);
     }
 }

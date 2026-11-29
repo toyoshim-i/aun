@@ -1859,11 +1859,19 @@ impl<'a> EmitCtx<'a> {
                             }
                         }
                         2 => {
-                            self.emit_load_de_from(*val);
-                            emit_ld_hl_sym(self.asm);
-                            writeln!(self.asm, "    ld (hl), e").unwrap();
-                            writeln!(self.asm, "    inc hl").unwrap();
-                            writeln!(self.asm, "    ld (hl), d").unwrap();
+                            if let Some(&c) = self.const_vals.get(val) {
+                                let [lo, hi] = (c as u16).to_le_bytes();
+                                emit_ld_hl_sym(self.asm);
+                                writeln!(self.asm, "    ld (hl), 0x{lo:02X}").unwrap();
+                                writeln!(self.asm, "    inc hl").unwrap();
+                                writeln!(self.asm, "    ld (hl), 0x{hi:02X}").unwrap();
+                            } else {
+                                self.emit_load_de_from(*val);
+                                emit_ld_hl_sym(self.asm);
+                                writeln!(self.asm, "    ld (hl), e").unwrap();
+                                writeln!(self.asm, "    inc hl").unwrap();
+                                writeln!(self.asm, "    ld (hl), d").unwrap();
+                            }
                         }
                         4 => {
                             if let Some(&c) = self.const_vals.get(val) {
@@ -1905,11 +1913,19 @@ impl<'a> EmitCtx<'a> {
                             }
                         }
                         2 => {
-                            self.emit_load_de_from(*val);
-                            self.emit_load_hl_from(*addr);
-                            writeln!(self.asm, "    ld (hl), e").unwrap();
-                            writeln!(self.asm, "    inc hl").unwrap();
-                            writeln!(self.asm, "    ld (hl), d").unwrap();
+                            if let Some(&c) = self.const_vals.get(val) {
+                                let [lo, hi] = (c as u16).to_le_bytes();
+                                self.emit_load_hl_from(*addr);
+                                writeln!(self.asm, "    ld (hl), 0x{lo:02X}").unwrap();
+                                writeln!(self.asm, "    inc hl").unwrap();
+                                writeln!(self.asm, "    ld (hl), 0x{hi:02X}").unwrap();
+                            } else {
+                                self.emit_load_de_from(*val);
+                                self.emit_load_hl_from(*addr);
+                                writeln!(self.asm, "    ld (hl), e").unwrap();
+                                writeln!(self.asm, "    inc hl").unwrap();
+                                writeln!(self.asm, "    ld (hl), d").unwrap();
+                            }
                             if let Some((bk, off)) = self.hl_ptr {
                                 self.hl_ptr = Some((bk, off + 1));
                             }
