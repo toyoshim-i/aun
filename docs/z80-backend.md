@@ -130,6 +130,7 @@ To assemble existing `.s` files directly without manual conversion, the assemble
 
 For incremental migration into existing SDCC / `sdldz80` Z80 projects, `aun build --format sdasz80 [--release] [-o <dir>] <file.aun>` emits relocatable SDASZ80 `.s` assembly (`crates/aun-z80/src/sdasz80.rs`):
 
+- **Budget checks**: `#[budget(...)]` is verified against the final relaxed, outlined code, and declared stack limits include outliner overhead. External ASM callees reachable from a cycle-budgeted function require `#[wcet(...)]`; `#[max_iters(...)]` alone cannot bound an unavailable body. A declared stack budget with external ASM calls is rejected because external stack-depth contracts are not implemented and the body is unavailable until linking.
 - **Areas**: `.area _DATA` with a single `__aun_ram: .ds N` reservation (all fixed *Uchiguri* RAM references rewritten to `(__aun_ram + off)`), and `.area _CODE` containing ROM `const` tables, functions, and `.globl` exports.
 - **SDCC `--sdcccall(1)` C ABI Wrappers**: Each `pub fn` exports `_name::` with automatic `ex de, hl` for 2-byte returns and a general `iy`/`bc` stack-arg unpacker for functions with >2 parameters, preserving callee-saved `IX`.
 - **Register Promotion & WPO**:

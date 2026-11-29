@@ -323,7 +323,6 @@ mod overlay_overflow_message_tests {
 }
 
 /// Compiles an `IrProgram` into relocatable SDASZ80 `.s` assembly for linking with `sdasz80`/`sdldz80`.
-// TODO(#88): this path never checks `#[budget]` or the stack budget; both pass silently.
 pub fn compile_z80_sdasz80(
     module_name: &str,
     program: &IrProgram,
@@ -348,14 +347,35 @@ pub fn compile_z80_sdasz80(
     let fn_sb_ranges = build_fn_sb_ranges(&analysis, &layout);
     let no_bc_fns = analysis.no_bc_fns(program);
     let opt_asm = peephole::optimize_asm_full(&raw_asm, &fn_private_ranges, &fn_sb_ranges, &no_bc_fns);
-    let (sdas, extra_stack, ram_bytes) = sdasz80::emit_sdasz80_with_options(
-        module_name,
-        &opt_asm,
-        program,
-        &layout,
-        opts.symbol_prefix.as_deref(),
+    let items = sdasz80::prepare_sdasz80_lir(&opt_asm, program);
+    let extra_stack = outliner::max_outlined_stack_bytes(&items);
+    let max_stack = layout.max_stack_bytes.saturating_add(extra_stack);
+    if let Some(stack) = program.target.as_ref().and_then(|t| t.stacks.first()) {
+        let budget = stack.end.saturating_sub(stack.start).saturating_add(1);
+        if max_stack > budget {
+            return Err(format!(
+                "static stack depth {} bytes exceeds stack `{}` budget ({} bytes)",
+                max_stack, stack.name, budget
+            ));
+        }
+        // External bodies are supplied only at link time, and the IR has no external
+        // stack-depth contract. Do not present their unknown usage as a verified bound.
+        if program.functions.iter().flat_map(|f| &f.blocks).flat_map(|b| &b.insts)
+            .any(|i| matches!(i, aun_ir::IrInst::ExternCall { .. }))
+        {
+            return Err(format!(
+                "cannot verify stack `{}` budget for sdasz80 output: external assembly stack usage is unknown until linking",
+                stack.name
+            ));
+        }
+    }
+    let listing = lir::format_zilog_lir(&items);
+    let wcet_res = wcet::compute_relocatable_wcet(program, &listing);
+    wcet::verify_cycle_budgets(program, &wcet_res)?;
+    let (sdas, ram_bytes) = sdasz80::emit_sdasz80_lir_with_size(
+        module_name, &items, program, &layout, opts.symbol_prefix.as_deref(),
     );
-    Ok((sdas, ram_bytes, layout.max_stack_bytes.saturating_add(extra_stack)))
+    Ok((sdas, ram_bytes, max_stack))
 }
 
 fn build_fn_sb_ranges(

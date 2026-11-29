@@ -142,6 +142,22 @@ pub fn compute_wcet(
     resident_symbols: &HashMap<String, u16>,
     overlays: &[OverlayOutput],
 ) -> WcetResult {
+    compute_wcet_impl(program, resident_asm, resident_symbols, overlays, false)
+}
+
+/// Relocatable modules have no external bodies: require an explicit WCET contract
+/// for external calls reachable from a budgeted function.
+pub(crate) fn compute_relocatable_wcet(program: &IrProgram, listing: &str) -> WcetResult {
+    compute_wcet_impl(program, listing, &HashMap::new(), &[], true)
+}
+
+fn compute_wcet_impl(
+    program: &IrProgram,
+    resident_asm: &str,
+    resident_symbols: &HashMap<String, u16>,
+    overlays: &[OverlayOutput],
+    relocatable: bool,
+) -> WcetResult {
     let mut addr_to_sym: HashMap<u16, String> = HashMap::new();
     let mut ir_fn_by_sym: HashMap<String, &IrFunction> = HashMap::new();
     let mut sym_to_ir_name: HashMap<String, String> = HashMap::new();
@@ -284,6 +300,16 @@ pub fn compute_wcet(
     }
 
     let mut memo: HashMap<String, WcetBound> = HashMap::new();
+    if relocatable {
+        for e in &program.externs {
+            if e.wcet_tstates.is_none() {
+                memo.insert(e.name.clone(), WcetBound::Unbounded(format!(
+                    "external `{}` has no body in sdasz80 output; supply #[wcet(...)]",
+                    e.name
+                )));
+            }
+        }
+    }
     let mut active: HashSet<String> = HashSet::new();
 
     // Ensure every function, dispatcher, extern, and runtime helper gets evaluated.

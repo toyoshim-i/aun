@@ -12777,3 +12777,83 @@ fn z80_e2e_issue84_interrupt_preserves_iy() {
         }
     }
 }
+
+#[test]
+fn z80_e2e_issue88_sdasz80_enforces_cycle_and_stack_budgets() {
+    let cycles = r#"
+        static mut A: u16 = 0u16;
+        #[budget(10T)]
+        pub fn f() { A = A +% 1u16; A = A +% A; }
+        pub fn main() { f(); }
+    "#;
+    let unbounded = r#"
+        static mut A: u8 = 0u8;
+        #[budget(10000T)]
+        pub fn f() { while A != 0u8 { A = A -% 1u8; } }
+        pub fn main() { f(); }
+    "#;
+    let stack = r#"
+        target t : z80 {
+            space MainRam @ 0x0100..0x7FFF;
+            stack MainStack @ 0x7FFC..0x7FFF;
+        }
+        static mut A: u8 = 0u8;
+        #[inline(never)] fn d() { A = A +% 1u8; }
+        #[inline(never)] fn c() { d(); d(); A = A +% 1u8; }
+        #[inline(never)] fn b() { c(); c(); A = A +% 1u8; }
+        #[inline(never)] fn a() { b(); b(); A = A +% 1u8; }
+        pub fn main() { a(); }
+    "#;
+    for (src, diagnostic) in [
+        (cycles, "exceeds cycle budget"),
+        (unbounded, "contains unbounded loop"),
+        (stack, "exceeds stack `MainStack` budget (4 bytes)"),
+    ] {
+        let prog = aun_front::compile_str(0, src).expect("front");
+        for opts in [CompileOptions::debug(), CompileOptions::release()] {
+            let bin_err = aun_z80::compile_z80_with_options(&prog, &[], opts.clone()).unwrap_err();
+            assert!(bin_err.contains(diagnostic), "bin: {bin_err}");
+            let err = compile_z80_sdasz80("budget", &prog, opts).unwrap_err();
+            assert!(err.contains(diagnostic), "sdasz80: {err}");
+        }
+    }
+    // Accept sufficiently large limits as well as rejecting small ones.
+    for src in [cycles.replace("10T", "10000T"), stack.replace("0x7FFC", "0x7F00")] {
+        let prog = aun_front::compile_str(0, &src).expect("front");
+        compile_z80_sdasz80("budget_ok", &prog, CompileOptions::release()).expect("adequate budget");
+    }
+}
+
+#[test]
+fn z80_e2e_issue88_sdasz80_requires_external_budget_contracts() {
+    let source = |attr: &str, budget: u32| format!(r#"
+        extern "asm" {{ {attr} fn ext(); }}
+        #[budget({budget}T)] pub fn f() {{ ext(); }}
+        pub fn main() {{ f(); }}
+    "#);
+    for attr in ["", "#[max_iters(8)]"] {
+        let prog = aun_front::compile_str(0, &source(attr, 10000)).expect("front");
+        let err = compile_z80_sdasz80("unknown", &prog, CompileOptions::release()).unwrap_err();
+        assert!(err.contains("supply #[wcet(...)]"), "{err}");
+    }
+    let prog = aun_front::compile_str(0, &source("#[wcet(1200T)]", 100)).expect("front");
+    let err = compile_z80_sdasz80("tight", &prog, CompileOptions::release()).unwrap_err();
+    assert!(err.contains("exceeds cycle budget"), "{err}");
+    let prog = aun_front::compile_str(0, &source("#[wcet(1200T)]", 2000)).expect("front");
+    compile_z80_sdasz80("contract", &prog, CompileOptions::release()).expect("WCET contract");
+    // An unavailable external body must not make a declared stack limit look verified.
+    let src = format!(r#"
+        target t : z80 {{
+            space MainRam @ 0x0100..0x7FFF;
+            stack MainStack @ 0x7E00..0x7FFF;
+        }}
+        {}
+    "#, source("#[wcet(1200T)]", 2000));
+    let prog = aun_front::compile_str(0, &src).expect("front");
+    let err = compile_z80_sdasz80("unknown_stack", &prog, CompileOptions::release()).unwrap_err();
+    assert!(err.contains("external assembly stack usage is unknown until linking"), "{err}");
+    // Without a declared budget, external assembly remains usable without a contract.
+    let prog = aun_front::compile_str(0, "extern \"asm\" { fn ext(); } pub fn main() { ext(); }")
+        .expect("front");
+    compile_z80_sdasz80("no_budget", &prog, CompileOptions::release()).expect("no budget");
+}
