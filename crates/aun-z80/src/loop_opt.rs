@@ -298,6 +298,7 @@ pub fn optimize_z80_program(program: &mut IrProgram, is_release: bool) {
         if func.blocks.is_empty() {
             continue;
         }
+        access_ref_locals_directly(func);
         thread_short_circuit_joins(func);
         lower_memset_memcpy_loops_with_globals(func, globals, is_release);
         osr_byte_copy_loops(func, globals, is_release);
@@ -317,6 +318,88 @@ pub fn optimize_z80_program(program: &mut IrProgram, is_release: bool) {
         schedule_loads_near_use_with_context(func, structs, machines, globals, &program.externs);
         promote_multi_use_ssa_to_slots(func, &fn_ret_tys, &ext_ret_tys);
     }
+}
+
+/// Rewrites loads and stores through the address of an inlined reference parameter into
+/// direct slot accesses. Field access reads such a pointer back through `AddrLocal`, which
+/// marks the slot as address-taken and keeps it out of `IX` promotion. Real parameters are
+/// left alone (`IX` parameter promotion recognises their form), as are source-level
+/// reference bindings: rewriting those too made bbb88 larger.
+pub fn access_ref_locals_directly(func: &mut IrFunction) -> bool {
+    let ref_locals: HashMap<SlotId, IrType> = func
+        .locals
+        .iter()
+        .filter(|l| {
+            l.id as usize >= func.param_count
+                && l.name.starts_with("__inl_")
+                && matches!(l.ty, IrType::Ref { .. })
+        })
+        .map(|l| (l.id, l.ty.clone()))
+        .collect();
+    if ref_locals.is_empty() {
+        return false;
+    }
+    let mut addr_of: HashMap<ValueId, SlotId> = HashMap::new();
+    for inst in func.blocks.iter().flat_map(|b| &b.insts) {
+        if let IrInst::AddrLocal { dst, slot } = inst
+            && ref_locals.contains_key(slot)
+        {
+            addr_of.insert(*dst, *slot);
+        }
+    }
+    // A slot qualifies only if no address of it is used for anything but a whole access.
+    let mut escapes: HashSet<SlotId> = HashSet::new();
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            let direct = match inst {
+                IrInst::LoadPtr { addr, ty, volatile: false, .. } => addr_of
+                    .get(addr)
+                    .is_some_and(|s| matches!(ty, IrType::Ref { .. }) && ref_locals.contains_key(s))
+                    .then_some(*addr),
+                IrInst::StorePtr { addr, val, ty, volatile: false } => addr_of
+                    .get(addr)
+                    .is_some_and(|_| matches!(ty, IrType::Ref { .. }) && val != addr)
+                    .then_some(*addr),
+                _ => None,
+            };
+            inst.for_each_use(|v| {
+                if Some(v) != direct
+                    && let Some(&slot) = addr_of.get(&v)
+                {
+                    escapes.insert(slot);
+                }
+            });
+        }
+        if let Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } = bb.term
+            && let Some(&slot) = addr_of.get(&v)
+        {
+            escapes.insert(slot);
+        }
+    }
+    addr_of.retain(|_, slot| !escapes.contains(slot));
+    if addr_of.is_empty() {
+        return false;
+    }
+    for bb in &mut func.blocks {
+        bb.insts.retain_mut(|inst| {
+            match inst {
+                IrInst::AddrLocal { dst, .. } => return !addr_of.contains_key(dst),
+                IrInst::LoadPtr { dst, addr, ty, .. } => {
+                    if let Some(&slot) = addr_of.get(addr) {
+                        *inst = IrInst::LoadLocal { dst: *dst, slot, ty: ty.clone() };
+                    }
+                }
+                IrInst::StorePtr { addr, val, ty, .. } => {
+                    if let Some(&slot) = addr_of.get(addr) {
+                        *inst = IrInst::StoreLocal { slot, val: *val, ty: ty.clone() };
+                    }
+                }
+                _ => {}
+            }
+            true
+        });
+    }
+    true
 }
 
 /// Merges two local slots that are copied into each other, one of them a `Phi` temporary,

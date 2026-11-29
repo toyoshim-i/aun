@@ -13770,3 +13770,80 @@ fn z80_e2e_issue73_constant_countdowns_use_a_byte_counter() {
         }
     }
 }
+
+#[test]
+fn z80_e2e_issue80_inlined_reference_parameters_use_ix() {
+    let src = r#"
+        struct Ball { active: u8, x: u16, y: u16, vx: u16, vy: u16, tag: u8 }
+        static mut BALLS: [Ball; 3];
+        static mut OTHER: [Ball; 3];
+        fn step(b: &mut Ball) {
+            b.vy = b.vy +% 64u16;
+            b.y = b.y +% (b.vy >> 2u16);
+        }
+        fn blend(a: &mut Ball, c: &Ball) {
+            a.x = a.x +% c.vx;
+            if c.active == 1u8 { a.tag = a.tag +% c.tag; } else { a.vx = a.vx +% 7u16; }
+        }
+        fn outer(b: &mut Ball) { step(b); b.x = b.x ^ b.y; }
+        pub fn step_all() { for i in 0u16..3u16 { step(&mut BALLS[i]); } }
+        pub fn main() {
+            step_all();
+            for i in 0u16..3u16 { blend(&mut BALLS[i], &OTHER[i]); }
+            for i in 0u16..3u16 { outer(&mut BALLS[i]); }
+        }
+    "#;
+    let p = aun_front::compile_str(0, src).expect("front");
+    for (mode, opts) in [("debug", CompileOptions::debug()), ("release", CompileOptions::release())] {
+        let out = aun_z80::compile_z80_with_options(&p, &[], opts)
+            .unwrap_or_else(|e| panic!("[{mode}]: {e}"));
+        if mode == "release" {
+            let listing = &out.asm_listing;
+            let body = &listing[listing.find("step_all:").expect("step_all")..];
+            let body = &body[..body.find("\n\n").unwrap_or(body.len())];
+            assert!(body.contains("(ix + 7)"), "inlined `&mut` field access through IX:\n{body}");
+        }
+        let mut cpu = Z80::new();
+        let mut hal = MockHal::default();
+        cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+            .copy_from_slice(&out.resident_bin);
+        let addr = |name: &str| out.globals.iter().find(|g| g.name == name).unwrap().addr;
+        // Ball is 10 bytes: active, x, y, vx, vy, tag.
+        let (balls, other) = (addr("BALLS"), addr("OTHER"));
+        let put16 = |cpu: &mut Z80, a: u16, v: u16| {
+            cpu.write8(a, v as u8);
+            cpu.write8(a + 1, (v >> 8) as u8);
+        };
+        let mut want = Vec::new();
+        for i in 0..3u16 {
+            let (x, y, vx, vy, tag) = (100 * i, 900 + i, 5 + i, 0xFF00 + i, 3 + i as u8);
+            let (active, ovx, otag) = ((i % 2) as u8, 11 * (i + 1), 40 + i as u8);
+            let b = balls + 10 * i;
+            put16(&mut cpu, b + 1, x);
+            put16(&mut cpu, b + 3, y);
+            put16(&mut cpu, b + 5, vx);
+            put16(&mut cpu, b + 7, vy);
+            cpu.write8(b + 9, tag);
+            cpu.write8(other + 10 * i, active);
+            put16(&mut cpu, other + 10 * i + 5, ovx);
+            cpu.write8(other + 10 * i + 9, otag);
+
+            let mut vy = vy.wrapping_add(64);
+            let mut y = y.wrapping_add(vy >> 2);
+            let mut x = x.wrapping_add(ovx);
+            let (mut tag, mut vx) = (tag, vx);
+            if active == 1 { tag = tag.wrapping_add(otag); } else { vx = vx.wrapping_add(7); }
+            vy = vy.wrapping_add(64);
+            y = y.wrapping_add(vy >> 2);
+            x ^= y;
+            want.push((x, y, vx, vy, tag));
+        }
+        cpu.call(&mut hal, out.symbols["main"], 0, 100_000);
+        let read16 = |a: u16| u16::from_le_bytes([cpu.read8(a), cpu.read8(a + 1)]);
+        for (i, w) in want.iter().enumerate() {
+            let b = balls + 10 * i as u16;
+            let got = (read16(b + 1), read16(b + 3), read16(b + 5), read16(b + 7), cpu.read8(b + 9));
+            assert_eq!(got, *w, "[{mode}] ball {i}");
+        }
+    }
+}
