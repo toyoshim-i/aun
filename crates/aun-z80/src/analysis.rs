@@ -113,6 +113,9 @@ pub struct FnAnalysis {
     pub uses_reg_param1: bool,
     pub uses_reg_param2: bool,
     pub ix_param_slot: Option<SlotId>,
+    /// Non-escaping local slots that solely alias `IX + disp` for `ix_param_slot`
+    /// (e.g. `destruct_ssa` spills of `c` or `FieldAddr(c, disp)`).
+    pub ix_param_alias_slots: HashMap<SlotId, i8>,
     pub ix_local_slot: Option<SlotId>,
     pub ix_static_elem: Option<IxStaticElem>,
     pub ix_inner_region: Option<IxInnerRegion>,
@@ -152,9 +155,14 @@ impl FnAnalysis {
 
     /// Returns the `IX + disp` displacement if `slot` aliases the active `IX` pointer (outer or inner).
     pub fn ix_alias_slot_disp(&self, slot: SlotId) -> Option<i8> {
-        self.ix_static_elem
-            .as_ref()
-            .and_then(|ise| ise.alias_slots.get(&slot).copied())
+        self.ix_param_alias_slots
+            .get(&slot)
+            .copied()
+            .or_else(|| {
+                self.ix_static_elem
+                    .as_ref()
+                    .and_then(|ise| ise.alias_slots.get(&slot).copied())
+            })
             .or_else(|| {
                 self.ix_inner_region.as_ref().and_then(|r| match &r.kind {
                     IxInnerKind::StaticElem(inner) => inner.alias_slots.get(&slot).copied(),
@@ -274,14 +282,18 @@ impl ProgramAnalysis {
         let mut strict_and_cands: Vec<(Option<IxStaticElem>, Vec<IxStaticElem>)> =
             Vec::with_capacity(n);
         let mut param_idx_vals_all: Vec<HashMap<ValueId, (SlotId, bool)>> = Vec::with_capacity(n);
-        let mut ix_param_slots: Vec<Option<SlotId>> = Vec::with_capacity(n);
+        let mut ix_param_slots: Vec<(Option<SlotId>, HashMap<SlotId, i8>)> = Vec::with_capacity(n);
         let mut wanted_ix_keys: HashSet<(u32, u16, u16)> = HashSet::new();
 
         for func in &program.functions {
             let uses_p1 = uses_reg_param1(program, func);
-            let ix_param_slot = detect_ix_param(program, func, uses_p1);
-            ix_param_slots.push(ix_param_slot);
-            if ix_param_slot.is_none() {
+            let ix_param = detect_ix_param(program, func, uses_p1);
+            let has_param = ix_param.is_some();
+            ix_param_slots.push(match ix_param {
+                Some((s, aliases)) => (Some(s), aliases),
+                None => (None, HashMap::new()),
+            });
+            if !has_param {
                 let pvals = if can_use_ix_in_fn(program, func) {
                     collect_param_idx_vals(program, func)
                 } else {
@@ -379,7 +391,7 @@ impl ProgramAnalysis {
             let uses_p2 =
                 uses_reg_param2(program, func, uses_p1, &addr_taken_fns, &machine_method_fns);
             let byte_copy_loops = detect_byte_copy_loops(program, func);
-            let ix_param_slot = ix_param_slots[i];
+            let (ix_param_slot, ix_param_alias_slots) = ix_param_slots[i].clone();
             let mut ix_local_slot = if ix_param_slot.is_none() {
                 detect_ix_local(program, func, &byte_copy_loops, &wanted_ix_keys, &wanted_fn_keys)
             } else {
@@ -435,6 +447,7 @@ impl ProgramAnalysis {
                 uses_reg_param1: uses_p1,
                 uses_reg_param2: uses_p2,
                 ix_param_slot,
+                ix_param_alias_slots,
                 ix_local_slot,
                 ix_static_elem,
                 ix_inner_region,
@@ -1944,9 +1957,23 @@ fn uses_reg_param2(
 /// Returns `Some(slot)` (`0` or `1`) if param `slot` is a 2-byte `&T`/`&mut T` whose value
 /// (and every transitive `FieldAddr` derived from it) is strictly consumed by `FieldAddr`
 /// (within `-128..=125`), `IndexAddr(base)`, `LoadPtr(addr)`, `StorePtr(addr)`, or `Call` (`disp == 0`).
-fn detect_ix_param(program: &IrProgram, func: &IrFunction, reg_p1: bool) -> Option<SlotId> {
+fn detect_ix_param(
+    program: &IrProgram,
+    func: &IrFunction,
+    reg_p1: bool,
+) -> Option<(SlotId, HashMap<SlotId, i8>)> {
     if !can_use_ix_in_fn(program, func) || func.param_count == 0 {
         return None;
+    }
+    let mut addr_escaped = vec![false; func.locals.len()];
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            if let IrInst::AddrLocal { slot, .. } = inst
+                && (*slot as usize) < addr_escaped.len()
+            {
+                addr_escaped[*slot as usize] = true;
+            }
+        }
     }
     let cfg = aun_ir::cfg::Cfg::build(func);
     let mut visit_order: Vec<usize> = cfg.rpo_indices().to_vec();
@@ -1969,6 +1996,8 @@ fn detect_ix_param(program: &IrProgram, func: &IrFunction, reg_p1: bool) -> Opti
         let cslot = cand as SlotId;
         let mut addr_of_p: HashMap<ValueId, ()> = HashMap::new();
         let mut ix_vals: HashMap<ValueId, i32> = HashMap::new();
+        let mut alias_slots: HashMap<SlotId, i8> = HashMap::new();
+        let mut bad_alias_slots: HashSet<SlotId> = HashSet::new();
         let mut bad = false;
 
         for &bi in &visit_order {
@@ -1984,6 +2013,35 @@ fn detect_ix_param(program: &IrProgram, func: &IrFunction, reg_p1: bool) -> Opti
                     }
                     IrInst::LoadLocal { dst, slot, .. } if *slot == cslot => {
                         ix_vals.insert(*dst, 0);
+                    }
+                    IrInst::LoadLocal { dst, slot, .. }
+                        if alias_slots.contains_key(slot) && !bad_alias_slots.contains(slot) =>
+                    {
+                        ix_vals.insert(*dst, alias_slots[slot] as i32);
+                    }
+                    IrInst::StoreLocal { slot, val, .. }
+                        if (*slot as usize) >= func.param_count
+                            && (*slot as usize) < addr_escaped.len()
+                            && !addr_escaped[*slot as usize]
+                            && !bad_alias_slots.contains(slot) =>
+                    {
+                        if let Some(&disp) = ix_vals.get(val)
+                            && (-128..=124).contains(&disp)
+                        {
+                            let d8 = disp as i8;
+                            match alias_slots.get(slot) {
+                                Some(&prev) if prev != d8 => {
+                                    alias_slots.remove(slot);
+                                    bad_alias_slots.insert(*slot);
+                                }
+                                None => {
+                                    alias_slots.insert(*slot, d8);
+                                }
+                                _ => {}
+                            }
+                        } else if alias_slots.remove(slot).is_some() {
+                            bad_alias_slots.insert(*slot);
+                        }
                     }
                     IrInst::LoadPtr { dst, addr, .. } if addr_of_p.contains_key(addr) => {
                         ix_vals.insert(*dst, 0);
@@ -2047,6 +2105,11 @@ fn detect_ix_param(program: &IrProgram, func: &IrFunction, reg_p1: bool) -> Opti
                                     && disp == 0
                                     && field_vals.iter().all(|(_, fv, _)| *fv != v)
                             }
+                            IrInst::StoreLocal { slot, val, .. } => {
+                                *val == v
+                                    && alias_slots.contains_key(slot)
+                                    && !bad_alias_slots.contains(slot)
+                            }
                             IrInst::Call { .. } => disp == 0,
                             _ => false,
                         };
@@ -2071,7 +2134,21 @@ fn detect_ix_param(program: &IrProgram, func: &IrFunction, reg_p1: bool) -> Opti
             }
         }
         if !bad {
-            return Some(cslot);
+            // Ensure no LoadLocal from an alias_slot was seen before its StoreLocal or
+            // invalidated by a conflicting later StoreLocal.
+            let invalid_alias = func.blocks.iter().any(|bb| {
+                bb.insts.iter().any(|inst| {
+                    matches!(
+                        inst,
+                        IrInst::LoadLocal { dst, slot, .. }
+                            if bad_alias_slots.contains(slot)
+                                || (alias_slots.contains_key(slot) && !ix_vals.contains_key(dst))
+                    )
+                })
+            });
+            if !invalid_alias {
+                return Some((cslot, alias_slots));
+            }
         }
     }
     None
@@ -4766,4 +4843,32 @@ fn detect_byte_copy_loops(program: &IrProgram, func: &IrFunction) -> Vec<ByteCop
         });
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ix_param_promotes_through_ssa_alias_slots() {
+        let src = std::fs::read_to_string(
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../bench/suite/mdxnt_drv.aun"),
+        )
+        .unwrap();
+        let mut prog = aun_front::compile_str(0, &src).unwrap();
+        aun_ir::opt::optimize_program(&mut prog);
+        crate::loop_opt::optimize_z80_program(&mut prog, true);
+        let an = ProgramAnalysis::analyze(&prog);
+        let idx = prog
+            .functions
+            .iter()
+            .position(|f| f.name == "step_ssg_env")
+            .unwrap();
+        let fa = &an.fns[idx];
+        assert_eq!(fa.ix_param_slot, Some(0));
+        assert!(fa.ix_in_reg);
+        assert!(!fa.save_ix);
+        assert!(!fa.ix_param_alias_slots.is_empty());
+    }
 }
