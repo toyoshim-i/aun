@@ -1864,6 +1864,8 @@ pub(crate) fn encode_inst(
                 ("de", "hl") => Ok((vec![0xEB], 4)),
                 ("af", "af'") => Ok((vec![0x08], 4)),
                 ("(sp)", "hl") => Ok((vec![0xE3], 19)),
+                ("(sp)", "ix") => Ok((vec![0xDD, 0xE3], 23)),
+                ("(sp)", "iy") => Ok((vec![0xFD, 0xE3], 23)),
                 _ => Err(format!("unsupported EX {}, {}", ops[0], ops[1])),
             }
         }
@@ -2315,6 +2317,13 @@ fn encode_alu8(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn assemble_ex_sp_with_hl_and_index_registers() {
+        let src = "    ex (sp), hl\n    ex (sp), ix\n    ex (sp), iy\n";
+        let out = assemble_z80(src, 0x8000).expect("assemble should succeed");
+        assert_eq!(out.bytes, vec![0xE3, 0xDD, 0xE3, 0xFD, 0xE3]);
+    }
 
     #[test]
     fn assemble_sdasz80_and_zilog() {

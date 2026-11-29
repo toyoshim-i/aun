@@ -12349,3 +12349,91 @@ fn z80_e2e_saturating_mul_helpers_stay_within_static_stack_depth() {
         );
     }
 }
+
+#[test]
+fn z80_e2e_issue81_bc_pointer_survives_third_argument_load() {
+    // HI sums to 6 and LO to 15; each callee also adds its integer arguments into `S`.
+    let head = "struct Sp { trk: u8, sec: u8, nsec: u8 }\n\
+        struct Cfg { col: u8, row: u16 }\n\
+        const HI: Sp = Sp { trk: 1u8, sec: 2u8, nsec: 3u8 };\n\
+        const LO: Sp = Sp { trk: 4u8, sec: 5u8, nsec: 6u8 };\n\
+        const ARR: [Sp; 2] = [Sp { trk: 1u8, sec: 2u8, nsec: 3u8 }, Sp { trk: 4u8, sec: 5u8, nsec: 6u8 }];\n\
+        static mut S: u16 = 0u16;\n\
+        static mut F: u8 = 0u8;\n\
+        static mut CFG: Cfg = Cfg { col: 0u8, row: 0u16 };\n\
+        fn sum(p: &Sp) -> u16 { (p.trk as u16) +% (p.sec as u16) +% (p.nsec as u16) }\n";
+    // (label, program body, `S` for F = 1, `S` for F = 0)
+    let cases: &[(&str, &str, u16, u16)] = &[
+        (
+            "ref, u8, u8",
+            "#[inline(never)] fn f(p: &Sp, a: u8, b: u8) { S = sum(p) +% (a as u16) +% (b as u16); }\n\
+             pub fn main() { let c: bool = F != 0u8; f(if c { &HI } else { &LO }, 2u8, 20u8); }",
+            28,
+            37,
+        ),
+        (
+            "ref, u8, u16",
+            "#[inline(never)] fn f(p: &Sp, a: u8, b: u16) { S = sum(p) +% (a as u16) +% b; }\n\
+             pub fn main() { let c: bool = F != 0u8; f(if c { &HI } else { &LO }, 2u8, 20u16); }",
+            28,
+            37,
+        ),
+        (
+            "u8, ref, u8",
+            "#[inline(never)] fn f(a: u8, p: &Sp, b: u8) { S = sum(p) +% (a as u16) +% (b as u16); }\n\
+             pub fn main() { let c: bool = F != 0u8; f(2u8, if c { &HI } else { &LO }, 20u8); }",
+            28,
+            37,
+        ),
+        (
+            "loop element pointer",
+            "#[inline(never)] fn f(p: &Sp, a: u8, b: u8) { S = S +% sum(p) +% (a as u16) +% (b as u16); }\n\
+             pub fn main() { S = 0u16; for i in 0u16..2u16 { let p: &Sp = &ARR[i]; f(p, 2u8, 20u8); f(p, 0u8, F); } }",
+            88,
+            86,
+        ),
+        (
+            "caller holds its own pointer in IX",
+            "#[inline(never)] fn f(p: &Sp, a: u8, b: u8) { S = S +% sum(p) +% (a as u16) +% (b as u16); }\n\
+             #[inline(never)] fn g(cfg: &Cfg) { let c: bool = F != 0u8; f(if c { &HI } else { &LO }, 2u8, cfg.col); S = S +% cfg.row; }\n\
+             pub fn main() { S = 0u16; CFG.col = 20u8; CFG.row = 100u16; g(&CFG); }",
+            128,
+            137,
+        ),
+    ];
+
+    for &(label, body, want_set, want_clear) in cases {
+        let prog = aun_front::compile_str(0, &format!("{head}{body}")).expect("front");
+        for (mode, opts) in [("debug", CompileOptions::debug()), ("release", CompileOptions::release())] {
+            let out = aun_z80::compile_z80_with_options(&prog, &[], opts).expect("compile_z80");
+            let addr = |name: &str| out.globals.iter().find(|g| g.name == name).unwrap().addr;
+            // A caller with its own `IX` must exchange, not reload, to keep it on the stack.
+            if label == "caller holds its own pointer in IX" {
+                assert!(
+                    out.asm_listing.contains("ex (sp), ix"),
+                    "expected `ex (sp), ix` [{mode}]\n{}",
+                    out.asm_listing
+                );
+            }
+            for (flag, want) in [(1u8, want_set), (0u8, want_clear)] {
+                let mut cpu = Z80::new();
+                let mut hal = MockHal::default();
+                cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+                    .copy_from_slice(&out.resident_bin);
+                cpu.write8(addr("F"), flag);
+                cpu.sp = 0xF000;
+                cpu.write8(0xFFFF, 0x76);
+                cpu.push16(0xFFFF);
+                cpu.pc = out.symbols["main"];
+                while !cpu.halted {
+                    assert!(cpu.steps < 100_000, "timeout: {label} [{mode}]");
+                    cpu.step(&mut hal);
+                }
+                assert_eq!(cpu.sp, 0xF000, "stack imbalance: {label} [{mode}]");
+                let s = addr("S") as usize;
+                let got = u16::from_le_bytes([cpu.ram[s], cpu.ram[s + 1]]);
+                assert_eq!(got, want, "{label} [{mode}] F={flag}\n{}", out.asm_listing);
+            }
+        }
+    }
+}

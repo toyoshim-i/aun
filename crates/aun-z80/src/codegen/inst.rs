@@ -3081,6 +3081,26 @@ impl<'a> EmitCtx<'a> {
                 if need_save_bc {
                     writeln!(self.asm, "    push bc").unwrap();
                 }
+                // An `IX` argument still held in `BC` must leave it before argument 2 lands in
+                // `C` / `BC`. It waits on the stack and is exchanged into `IX` afterwards.
+                let ix_arg_parked = reg_p2
+                    && skip_fast_idx_slot != Some(2)
+                    && args.len() > 2
+                    && ix_reg_slot
+                        .and_then(|p| args.get(p as usize))
+                        .is_some_and(|v| {
+                            self.val_in_reg.get(v) == Some(&RegLoc::BC)
+                                && !self.const_addrs.contains_key(v)
+                                && !self.rom_addrs.contains_key(v)
+                                && !self.const_vals.contains_key(v)
+                                && !self.ix_addrs.contains_key(v)
+                                && !(self.in_inner_ix_region
+                                    && self.outer_ix_spill_addr.is_some()
+                                    && self.outer_ix_addrs.contains_key(v))
+                        });
+                if ix_arg_parked {
+                    writeln!(self.asm, "    push bc").unwrap();
+                }
                 if reg_p2 && skip_fast_idx_slot != Some(2) && let Some(&a2) = args.get(2) {
                     let p2_sz = self.program.type_size(&self.program.functions[cidx].locals[2].ty);
                     let a0_in_a = ix_reg_slot != Some(0)
@@ -3175,11 +3195,18 @@ impl<'a> EmitCtx<'a> {
                     && let Some(&ix_arg) = args.get(p as usize)
                     && self.ix_addrs.get(&ix_arg) != Some(&0)
                 {
-                    if self.fa.uses_ix() {
+                    caller_saved_ix = self.fa.uses_ix();
+                    if caller_saved_ix && !ix_arg_parked {
                         writeln!(self.asm, "    push ix").unwrap();
-                        caller_saved_ix = true;
                     }
-                    if let Some(&(addr, is_u)) = self.const_addrs.get(&ix_arg) {
+                    if ix_arg_parked {
+                        // Swapping leaves the caller's `IX` on the stack when it must survive.
+                        if caller_saved_ix {
+                            writeln!(self.asm, "    ex (sp), ix").unwrap();
+                        } else {
+                            writeln!(self.asm, "    pop ix").unwrap();
+                        }
+                    } else if let Some(&(addr, is_u)) = self.const_addrs.get(&ix_arg) {
                         let imm = self.fmt_addr_imm(addr, is_u);
                         writeln!(self.asm, "    ld ix, {imm}").unwrap();
                     } else if let Some((sym, off)) = self.rom_addrs.get(&ix_arg) {
@@ -3233,7 +3260,7 @@ impl<'a> EmitCtx<'a> {
                             writeln!(self.asm, "    pop ix").unwrap();
                         }
                     } else if self.val_in_reg.get(&ix_arg) == Some(&RegLoc::BC) {
-                        // Note: if `a2` overwrote `BC`, this is impossible because `ix_arg != a2`? Wait: if `need_save_bc` pushed caller's BC, `a2` won't use `ix_arg` if `ix_reg_slot != 2`.
+                        // No argument 2 was loaded over `BC` (see `ix_arg_parked`).
                         writeln!(self.asm, "    push bc").unwrap();
                         writeln!(self.asm, "    pop ix").unwrap();
                     } else if let Some(&(disp, _)) = self.ix_val_loads.get(&ix_arg) {

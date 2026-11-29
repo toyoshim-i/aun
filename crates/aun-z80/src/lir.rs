@@ -367,6 +367,8 @@ pub enum LirInst {
     Ldir,
     Lddr,
     ExDeHl,
+    /// `ex (sp), ix` / `ex (sp), iy`.
+    ExSpIndex(IndexReg),
     Push(Reg16),
     Pop(Reg16),
     Jp { cond: Option<Cond>, target: String },
@@ -434,6 +436,7 @@ impl LirInst {
             | LirInst::Ei
             | LirInst::Halt
             | LirInst::ExDeHl => 1,
+            LirInst::ExSpIndex(_) => 2,
             LirInst::Raw(_) => 4,
         }
     }
@@ -496,6 +499,7 @@ impl LirInst {
             LirInst::Ldir => "ldir".to_string(),
             LirInst::Lddr => "lddr".to_string(),
             LirInst::ExDeHl => "ex de, hl".to_string(),
+            LirInst::ExSpIndex(r) => format!("ex (sp), {}", r.as_str()),
             LirInst::Push(r) => format!("push {}", r.as_str()),
             LirInst::Pop(r) => format!("pop {}", r.as_str()),
             LirInst::Jp { cond: None, target } => format!("jp {target}"),
@@ -797,6 +801,12 @@ fn parse_inst(code: &str) -> LirInst {
             if a.eq_ignore_ascii_case("de") && b.eq_ignore_ascii_case("hl") =>
         {
             LirInst::ExDeHl
+        }
+        ("ex", [a, b]) if a.eq_ignore_ascii_case("(sp)") && b.eq_ignore_ascii_case("ix") => {
+            LirInst::ExSpIndex(IndexReg::IX)
+        }
+        ("ex", [a, b]) if a.eq_ignore_ascii_case("(sp)") && b.eq_ignore_ascii_case("iy") => {
+            LirInst::ExSpIndex(IndexReg::IY)
         }
         ("push", [r]) => Reg16::parse(r)
             .map(LirInst::Push)
