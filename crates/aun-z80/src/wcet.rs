@@ -235,11 +235,12 @@ pub fn compute_wcet(
         extract_units_and_tables(lines, &mut top_syms, &mut fn_units, &mut data_tables);
     }
 
+    let outlined = outlined_helper_bodies(&fn_units);
     let mut cfgs: HashMap<String, FnCfg> = HashMap::new();
     for (name, unit) in &fn_units {
         cfgs.insert(
             name.clone(),
-            build_fn_cfg(unit, &top_syms, &addr_to_sym, &data_tables),
+            build_fn_cfg(unit, &top_syms, &addr_to_sym, &data_tables, &outlined),
         );
     }
 
@@ -688,11 +689,121 @@ fn encode_base_tstates(mnemonic: &str, ops: &[String]) -> u32 {
     }
 }
 
+/// Register values statically known at a point inside a basic block.
+#[derive(Default)]
+struct KnownValues {
+    reg8: HashMap<char, u8>,
+    bc: Option<u16>,
+    hl_sym: Option<String>,
+}
+
+impl KnownValues {
+    /// Updates the known values across one instruction. `keeps_counter` is set for the
+    /// `dec r` / `djnz` of a countdown loop, whose counter stays tracked.
+    fn track(
+        &mut self,
+        mnem: &str,
+        ops: &[String],
+        keeps_counter: bool,
+        data_tables: &HashMap<String, Vec<String>>,
+    ) {
+        if !keeps_counter {
+            for r in clobbered_regs_of_inst(mnem, ops) {
+                self.reg8.remove(&r);
+            }
+        }
+        if mnem != "ld" || ops.len() != 2 {
+            let clobbered = clobbered_regs_of_inst(mnem, ops);
+            if clobbered.iter().any(|&r| r == 'b' || r == 'c') {
+                self.bc = None;
+            }
+            if clobbered.iter().any(|&r| r == 'h' || r == 'l') {
+                self.hl_sym = None;
+            }
+            return;
+        }
+        // Track static `ld bc, imm` / `ld r, imm` and `ld hl, sym`.
+        let dst_l = ops[0].trim().to_ascii_lowercase();
+        if dst_l == "bc" {
+            self.bc = asm::parse_const_num(&ops[1]).map(|v| v as u16);
+            if let Some(bc) = self.bc {
+                self.reg8.insert('b', (bc >> 8) as u8);
+                self.reg8.insert('c', (bc & 0xFF) as u8);
+            } else {
+                self.reg8.remove(&'b');
+                self.reg8.remove(&'c');
+            }
+        } else if dst_l == "hl" {
+            let src = ops[1].trim();
+            self.hl_sym = data_tables.contains_key(src).then(|| src.to_string());
+        } else if let Some(r) = single_reg8_char(&dst_l) {
+            if let Some(v) = parse_u8_imm(&ops[1]) {
+                self.reg8.insert(r, v);
+            } else {
+                self.reg8.remove(&r);
+            }
+            if r == 'b' || r == 'c' {
+                self.bc = match (self.reg8.get(&'b'), self.reg8.get(&'c')) {
+                    (Some(&b), Some(&c)) => Some(((b as u16) << 8) | (c as u16)),
+                    _ => None,
+                };
+            }
+            if r == 'h' || r == 'l' {
+                self.hl_sym = None;
+            }
+        }
+    }
+}
+
+/// Instructions of every `__aun_out_*` helper the outliner created.
+fn outlined_helper_bodies(
+    units: &HashMap<String, FnUnit>,
+) -> HashMap<String, Vec<(String, Vec<String>)>> {
+    units
+        .iter()
+        .filter(|(name, _)| name.starts_with("__aun_out_"))
+        .map(|(name, unit)| {
+            let body = unit
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    FnLine::Inst { mnemonic, operands } => {
+                        Some((mnemonic.clone(), operands.clone()))
+                    }
+                    FnLine::Label(_) => None,
+                })
+                .collect();
+            (name.clone(), body)
+        })
+        .collect()
+}
+
+/// Worst-case trip count of a codegen loop whose counter is not a compile-time constant,
+/// recognized by its label.
+fn compiler_loop_bound(lbl: &str) -> Option<u32> {
+    let is_num = |n: &str| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
+    // `<fn>_<tag><n>`
+    let tagged = |tag: &str| lbl.rsplit_once(tag).is_some_and(|(_, n)| is_num(n));
+    // Variable shifts: codegen skips a zero count, and `B` holds at most 255.
+    if ["_sh_lp_", "_sh16_lp_", "_sh32_lp_"].into_iter().any(tagged) {
+        return Some(255);
+    }
+    // Pool bitmap: shifting a mask to bit `index & 7`.
+    if ["_palloc_sl_", "_pfree_sl_", "_pget_sl_"].into_iter().any(tagged) {
+        return Some(7);
+    }
+    // Pool free-slot scan: `<fn>_palloc_scan_max<capacity>_<n>`.
+    let (_, rest) = lbl.rsplit_once("_palloc_scan_max")?;
+    let (capacity, n) = rest.split_once('_')?;
+    if is_num(n) { capacity.parse().ok() } else { None }
+}
+
 fn build_fn_cfg(
     unit: &FnUnit,
     top_syms: &HashSet<String>,
     addr_to_sym: &HashMap<u16, String>,
     data_tables: &HashMap<String, Vec<String>>,
+    outlined: &HashMap<String, Vec<(String, Vec<String>)>>,
 ) -> FnCfg {
     // Pass 1: split `unit.items` into raw blocks (keeping raw instructions per block).
     struct RawBlock {
@@ -765,9 +876,7 @@ fn build_fn_cfg(
 
     for (bi, rb) in raw_blocks.iter().enumerate() {
         let mut blk = empty_block(rb.labels.clone());
-        let mut reg8_consts: HashMap<char, u8> = HashMap::new();
-        let mut static_bc: Option<u16> = None;
-        let mut last_hl_sym: Option<String> = None;
+        let mut known = KnownValues::default();
 
         let resolve_lbl = |raw: &str| -> String {
             let t = raw.trim();
@@ -805,64 +914,36 @@ fn build_fn_cfg(
 
             // Compute non-terminator / ldir cost using pre-instruction static_bc / last_hl_sym,
             // then update register/const tracking after handling the instruction.
-            let pre_static_bc = static_bc;
-            let pre_hl_sym = last_hl_sym.clone();
+            let pre_static_bc = known.bc;
+            let pre_hl_sym = known.hl_sym.clone();
 
-            if !is_countdown_dec && !is_djnz_last {
+            let keeps_counter = is_countdown_dec || is_djnz_last;
+            if !keeps_counter {
                 for r in clobbered_regs_of_inst(mnem, ops) {
                     blk.body_clobbered_regs.insert(r);
-                    reg8_consts.remove(&r);
                 }
             }
 
-            // Track static `ld bc, imm` / `ld r, imm` and `ld hl, sym`
-            if mnem == "ld" && ops.len() == 2 {
-                let dst_l = ops[0].trim().to_ascii_lowercase();
-                if dst_l == "bc" {
-                    static_bc = asm::parse_const_num(&ops[1]).map(|v| v as u16);
-                    if let Some(bc) = static_bc {
-                        reg8_consts.insert('b', (bc >> 8) as u8);
-                        reg8_consts.insert('c', (bc & 0xFF) as u8);
-                    } else {
-                        reg8_consts.remove(&'b');
-                        reg8_consts.remove(&'c');
-                    }
-                } else if dst_l == "hl" {
-                    let src = ops[1].trim();
-                    if data_tables.contains_key(src) {
-                        last_hl_sym = Some(src.to_string());
-                    } else {
-                        last_hl_sym = None;
-                    }
-                } else if let Some(r) = single_reg8_char(&dst_l) {
-                    if let Some(v) = parse_u8_imm(&ops[1]) {
-                        reg8_consts.insert(r, v);
-                    } else {
-                        reg8_consts.remove(&r);
-                    }
-                    if r == 'b' || r == 'c' {
-                        static_bc = match (reg8_consts.get(&'b'), reg8_consts.get(&'c')) {
-                            (Some(&b), Some(&c)) => Some(((b as u16) << 8) | (c as u16)),
-                            _ => None,
-                        };
-                    }
-                    if r == 'h' || r == 'l' {
-                        last_hl_sym = None;
+            // A call into an outlined helper runs instructions that were moved out of this
+            // function, such as a loop counter setup, so follow them instead of forgetting.
+            let helper = match ops.as_slice() {
+                [target] if mnem == "call" => outlined.get(&resolve_lbl(target)),
+                _ => None,
+            };
+            if let Some(body) = helper {
+                for (m, o) in body {
+                    match m.as_str() {
+                        "ret" => break,
+                        // A tail jump behaves like the call it replaced.
+                        "jp" | "jr" => {
+                            known.track("call", o, false, data_tables);
+                            break;
+                        }
+                        _ => known.track(m, o, false, data_tables),
                     }
                 }
             } else {
-                if clobbered_regs_of_inst(mnem, ops)
-                    .iter()
-                    .any(|&r| r == 'b' || r == 'c')
-                {
-                    static_bc = None;
-                }
-                if clobbered_regs_of_inst(mnem, ops)
-                    .iter()
-                    .any(|&r| r == 'h' || r == 'l')
-                {
-                    last_hl_sym = None;
-                }
+                known.track(mnem, ops, keeps_counter, data_tables);
             }
 
             // Terminator handling
@@ -1092,7 +1173,7 @@ fn build_fn_cfg(
                 });
             }
         }
-        blk.end_reg8_consts = reg8_consts;
+        blk.end_reg8_consts = known.reg8;
         blocks.push(blk);
     }
 
@@ -1627,6 +1708,15 @@ fn resolve_loop_bound(
                 }
             }
         }
+    }
+
+    // Codegen loops with no constant counter to find above.
+    if let Some(bound) = blocks[header].labels.iter().find_map(|l| compiler_loop_bound(l)) {
+        return if is_bottom_shape {
+            LoopBoundKind::BottomTested(bound)
+        } else {
+            LoopBoundKind::TopTested(bound)
+        };
     }
 
     if let Some(ef) = ext_fn

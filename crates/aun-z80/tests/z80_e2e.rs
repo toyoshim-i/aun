@@ -12437,3 +12437,126 @@ fn z80_e2e_issue81_bc_pointer_survives_third_argument_load() {
         }
     }
 }
+
+#[test]
+fn z80_e2e_issue87_budget_bounds_compiler_generated_loops() {
+    // (label, per-site declarations, body). `@` is the site number. With four identical sites
+    // the outliner moves the loop counter setup into a shared helper; a single site keeps it.
+    let cases: &[(&str, &str, &str)] = &[
+        ("u16 mul", "static mut A@: u16 = 0u16; static mut B@: u16 = 0u16;", "A@ = A@ *% B@;"),
+        ("u16 x u8 mul", "static mut A@: u16 = 0u16; static mut B@: u8 = 0u8; static mut R@: u32 = 0u32;",
+         "R@ = (A@ as u32) *% (B@ as u32);"),
+        ("fixed div, frac 5", "static mut A@: fixed<i16, 5> = 1.0;", "A@ = A@ / A@;"),
+        ("fixed div, frac 11", "static mut A@: fixed<i16, 11> = 1.0;", "A@ = A@ / A@;"),
+        ("u32 shl 13", "static mut A@: u32 = 0u32;", "A@ = A@ << 13u32;"),
+        ("u8 shl variable", "static mut A@: u8 = 0u8; static mut N@: u8 = 0u8;", "A@ = A@ << N@;"),
+        ("u16 shr variable", "static mut A@: u16 = 0u16; static mut N@: u16 = 0u16;", "A@ = A@ >> N@;"),
+        ("u32 shl variable", "static mut A@: u32 = 0u32; static mut N@: u32 = 0u32;", "A@ = A@ << N@;"),
+    ];
+    let source = |decls: &str, body: &str, sites: usize| -> String {
+        let mut src = String::new();
+        for i in 1..=sites {
+            src.push_str(&format!(
+                "{}\n#[inline(never)]\n#[budget(60000T)]\nfn f{i}() {{ {} }}\n",
+                decls.replace('@', &i.to_string()),
+                body.replace('@', &i.to_string())
+            ));
+        }
+        let calls: String = (1..=sites).map(|i| format!("f{i}(); ")).collect();
+        src.push_str(&format!("pub fn main() {{ {calls}}}\n"));
+        src
+    };
+    for &(label, decls, body) in cases {
+        let prog = aun_front::compile_str(0, &source(decls, body, 4)).expect("front");
+        let single = aun_front::compile_str(0, &source(decls, body, 1)).expect("front");
+        for (mode, opts) in [("debug", CompileOptions::debug()), ("release", CompileOptions::release())] {
+            let out = aun_z80::compile_z80_with_options(&prog, &[], opts)
+                .unwrap_or_else(|e| panic!("{label} [{mode}]: {e}"));
+            let mut cpu = Z80::new();
+            let mut hal = MockHal::default();
+            cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+                .copy_from_slice(&out.resident_bin);
+            // All-ones operands: every multiplier bit set, and the largest shift count.
+            for g in &out.globals {
+                for i in 0..g.size {
+                    cpu.write8(g.addr + i, 0xFF);
+                }
+            }
+            cpu.sp = 0xF000;
+            cpu.write8(0xFFFF, 0x76);
+            cpu.push16(0xFFFF);
+            cpu.pc = out.symbols["f1"];
+            while !cpu.halted {
+                assert!(cpu.steps < 100_000, "timeout: {label} [{mode}]");
+                cpu.step(&mut hal);
+            }
+            // The trailing HALT sentinel is not part of `f1`.
+            let measured = cpu.tstates - 4;
+            let bound = u64::from(out.fn_wcet_tstates["f1"]);
+            assert!(measured <= bound, "{label} [{mode}]: measured {measured} T > bound {bound} T");
+            // Outlining may only add its own call and return overhead to the bound.
+            let (_, single_opts) = [
+                ("debug", CompileOptions::debug()),
+                ("release", CompileOptions::release()),
+            ]
+            .into_iter()
+            .find(|(m, _)| *m == mode)
+            .unwrap();
+            let one = aun_z80::compile_z80_with_options(&single, &[], single_opts)
+                .unwrap_or_else(|e| panic!("{label} [{mode}] single: {e}"));
+            let one_bound = u64::from(one.fn_wcet_tstates["f1"]);
+            assert!(
+                bound >= one_bound && bound <= one_bound + 120,
+                "{label} [{mode}]: bound {bound} T with shared helpers, {one_bound} T without"
+            );
+        }
+    }
+}
+
+#[test]
+fn z80_e2e_issue87_budget_bounds_pool_scan_loops() {
+    // Capacities on both sides of the single-byte bitmap specialization.
+    for cap in [4u16, 8, 16, 20] {
+        let src = format!(
+            "struct E {{ v: u8 }}\nstatic mut P: Pool<E, {cap}>;\n\
+             #[inline(never)]\n#[budget(60000T)]\n\
+             fn f() {{ let h: Handle<E> = P.alloc(E {{ v: 1u8 }}); {{ let e: &mut E = P.get_mut(h); e.v = 2u8; }} P.free(h); }}\n\
+             pub fn main() {{ f(); }}\n"
+        );
+        let prog = aun_front::compile_str(0, &src).expect("front");
+        for (mode, opts) in [("debug", CompileOptions::debug()), ("release", CompileOptions::release())] {
+            let out = aun_z80::compile_z80_with_options(&prog, &[], opts)
+                .unwrap_or_else(|e| panic!("cap {cap} [{mode}]: {e}"));
+            let mut cpu = Z80::new();
+            let mut hal = MockHal::default();
+            cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+                .copy_from_slice(&out.resident_bin);
+            // Every slot but the last is taken, so the scan runs its full length. The alive
+            // bitmap follows the `cap` one-byte elements.
+            let pool = out.globals.iter().find(|g| g.name == "P").unwrap().addr;
+            for slot in 0..cap - 1 {
+                let byte = pool + cap + slot / 8;
+                let v = cpu.ram[byte as usize] | (1 << (slot % 8));
+                cpu.write8(byte, v);
+            }
+            cpu.sp = 0xF000;
+            cpu.write8(0xFFFF, 0x76);
+            cpu.push16(0xFFFF);
+            cpu.pc = out.symbols["f"];
+            while !cpu.halted {
+                assert!(cpu.steps < 100_000, "timeout: cap {cap} [{mode}]");
+                cpu.step(&mut hal);
+            }
+            assert_eq!(cpu.sp, 0xF000, "stack imbalance: cap {cap} [{mode}]");
+            assert_eq!(cpu.ram[(pool + cap - 1) as usize], 2, "last slot not used: cap {cap} [{mode}]");
+            let measured = cpu.tstates - 4;
+            let bound = u64::from(out.fn_wcet_tstates["f"]);
+            assert!(measured <= bound, "cap {cap} [{mode}]: measured {measured} T > bound {bound} T");
+            // Loose upper limit: catches a scan bounded far above the capacity.
+            assert!(
+                bound <= measured * 2,
+                "cap {cap} [{mode}]: bound {bound} T is far above the measured {measured} T"
+            );
+        }
+    }
+}

@@ -4395,7 +4395,7 @@ impl<'a> EmitCtx<'a> {
             } => {
                 let bm_off = elem_size * capacity;
                 if *capacity > 0 && *capacity <= 8 {
-                    let scan_lbl = self.fresh_label("palloc_scan");
+                    let scan_lbl = self.fresh_label(&format!("palloc_scan_max{capacity}"));
                     let found_lbl = self.fresh_label("palloc_found");
                     let done_lbl = self.fresh_label("palloc_done");
                     if let Some(&(paddr, is_u)) = self.const_addrs.get(pool_addr) {
@@ -4451,7 +4451,7 @@ impl<'a> EmitCtx<'a> {
                 let pa_mem = self.fmt_val_mem(*pool_addr);
                 let ia_mem = self.fmt_val_mem(*init_addr);
                 let da_mem = self.fmt_dst_mem(*dst);
-                let scan_lbl = self.fresh_label("palloc_scan");
+                let scan_lbl = self.fresh_label(&format!("palloc_scan_max{capacity}"));
                 let bit_lbl = self.fresh_label("palloc_bit");
                 let found_lbl = self.fresh_label("palloc_found");
                 let done_lbl = self.fresh_label("palloc_done");
