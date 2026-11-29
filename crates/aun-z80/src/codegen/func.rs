@@ -24,6 +24,12 @@ pub(super) fn emit_function(
 
     let fname = z80_sym(&func.name);
     writeln!(asm, "\n{fname}:").unwrap();
+    // IPRA clobber set callers rely on (registers outside it must survive this function).
+    let fn_clobber_mask = analysis
+        .fn_clobbers
+        .get(func.id as usize)
+        .copied()
+        .unwrap_or(crate::regalloc::RegMask::BC.union(crate::regalloc::RegMask::DE));
 
     if func.interrupt_source.is_some() {
         writeln!(asm, "    push af").unwrap();
@@ -1879,7 +1885,7 @@ pub(super) fn emit_function(
                 if body_save_ix {
                     writeln!(ctx.asm, "    pop ix").unwrap();
                 }
-                writeln!(ctx.asm, "    ret{}", ret_live_annot(ret_sz)).unwrap();
+                writeln!(ctx.asm, "    ret{}", ret_live_annot(ret_sz, fn_clobber_mask)).unwrap();
             }
             Terminator::Return(None) => {
                 if let Some(src_name) = &func.interrupt_source {
@@ -1910,7 +1916,7 @@ pub(super) fn emit_function(
                     if body_save_ix {
                         writeln!(ctx.asm, "    pop ix").unwrap();
                     }
-                    writeln!(ctx.asm, "    ret{}", ret_live_annot(0)).unwrap();
+                    writeln!(ctx.asm, "    ret{}", ret_live_annot(0, fn_clobber_mask)).unwrap();
                 }
             }
             Terminator::Goto(target) => {
@@ -3674,12 +3680,25 @@ fn collect_bb_bitpack_plans(
 }
 
 /// Live-out annotation for an internal function `ret`: the WPO-ABI return registers plus `B`/`C`,
-/// which IPRA callers may keep live across the call. Consumed by peephole liveness analysis.
-fn ret_live_annot(ret_sz: u16) -> &'static str {
+/// which IPRA callers may keep live across the call, plus `D`/`E` when IPRA treats this function
+/// as preserving them (callers then skip `push de`, so later passes must not clobber them either).
+/// Consumed by peephole liveness analysis.
+fn ret_live_annot(ret_sz: u16, clobbers: crate::regalloc::RegMask) -> String {
+    use crate::regalloc::RegMask;
+    let mut regs: Vec<&str> = vec!["b", "c"];
     match ret_sz {
-        0 => " ; @live=b,c",
-        1 => " ; @live=a,b,c",
-        2 => " ; @live=b,c,h,l",
-        _ => " ; @live=b,c,d,e,h,l",
+        0 => {}
+        1 => regs.push("a"),
+        2 => regs.extend(["h", "l"]),
+        _ => regs.extend(["d", "e", "h", "l"]),
     }
+    if !clobbers.contains(RegMask::D) {
+        regs.push("d");
+    }
+    if !clobbers.contains(RegMask::E) {
+        regs.push("e");
+    }
+    regs.sort_unstable();
+    regs.dedup();
+    format!(" ; @live={}", regs.join(","))
 }
