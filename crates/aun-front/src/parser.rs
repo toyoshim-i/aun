@@ -1660,6 +1660,7 @@ impl Parser {
                     } else if matches!(
                         expr.kind,
                         ExprKind::If { .. }
+                            | ExprKind::Match { .. }
                             | ExprKind::Block(_)
                             | ExprKind::WithBank { .. }
                             | ExprKind::Critical { .. }
@@ -2127,6 +2128,7 @@ impl Parser {
                 })
             }
             TokenKind::If => self.parse_if(),
+            TokenKind::Match => self.parse_match(),
             TokenKind::LBrace => {
                 let block = self.parse_block()?;
                 let span = block.span;
@@ -2143,6 +2145,26 @@ impl Parser {
                 None
             }
         }
+    }
+
+    fn parse_match(&mut self) -> Option<Expr> {
+        let start = self.bump().span;
+        let scrutinee = self.parse_expr_no_struct()?;
+        self.expect(&TokenKind::LBrace, "expected `{` after match scrutinee")?;
+        let mut arms = Vec::new();
+        while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
+            let pattern = self.parse_expr_no_struct()?;
+            self.expect(&TokenKind::FatArrow, "expected `=>` after match pattern")?;
+            let value = self.parse_expr(0)?;
+            let block_arm = matches!(value.kind, ExprKind::Block(_) | ExprKind::If { .. } | ExprKind::Match { .. });
+            arms.push((pattern, value));
+            if !self.eat(&TokenKind::Comma) && !self.check(&TokenKind::RBrace) && !block_arm {
+                self.expect(&TokenKind::Comma, "expected `,` after match arm")?;
+            }
+        }
+        let end = self.expect(&TokenKind::RBrace, "expected `}` after match arms")?.span;
+        Some(Expr { kind: ExprKind::Match { scrutinee: Box::new(scrutinee), arms },
+            span: Span::new(start.file_id, start.start, end.end) })
     }
 
     fn parse_if(&mut self) -> Option<Expr> {

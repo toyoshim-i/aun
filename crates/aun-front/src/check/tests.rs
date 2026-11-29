@@ -1665,3 +1665,66 @@ pub fn f() -> u8 { X }
         assert_eq!(p.externs[0].ret.as_ref().unwrap().0, IrType::Int(IntType::U16));
         aun_ir::verify::verify_program(&p).expect("erased MIR");
     }
+
+    #[test]
+    fn issue77_match_checks_exhaustiveness_patterns_and_arm_types() {
+        let prefix = "enum E: u8 { A = 0, B = 1 } enum F: u8 { A = 0 }";
+        for body in [
+            "fn bad(x: E) -> u8 { match x { E::A => 1u8 } }",
+            "fn bad(x: u8) -> u8 { match x { 0u8 => 1u8 } }",
+            "fn bad(x: bool) -> u8 { match x { true => 1u8 } }",
+            "fn bad(x: E) -> u8 { match x { F::A => 1u8, _ => 2u8 } }",
+            "fn bad(x: u8) -> u8 { match x { 0u16 => 1u8, _ => 2u8 } }",
+            "fn bad(x: u8) -> u8 { match x { 0u8 => 1u8, 0u8 => 2u8, _ => 3u8 } }",
+            "fn bad(x: u8) -> u8 { match x { _ => 1u8, 0u8 => 2u8 } }",
+            "fn bad(x: u8) -> u8 { match x { _ => 1u16 } }",
+            "fn bad(x: u8) { let a = match x { 0u8 => 1u8, _ => 2u16 }; }",
+            "fn bad(x: u8, y: u8) -> u8 { match x { y => 1u8, _ => 2u8 } }",
+            "fn bad(x: u8) -> u8 { match x { 256u16 => 1u8, _ => 2u8 } }",
+            "fn bad(x: u8) -> u8 { match x {} }",
+        ] {
+            assert!(crate::compile_str(0, &format!("{prefix} {body}")).is_err(), "accepted {body}");
+        }
+        let src = r#"
+            mod inner { pub enum E: u8 { A = 0, B = 1 } }
+            use inner::E;
+            fn f(x: E) -> u8 { match x { E::A => 7u8, inner::E::B => 8u8 } }
+            fn g(x: i8) -> u16 { match x { -128i8 => 1, 127i8 => 2, _ => 3 } }
+            fn b(x: bool) -> u8 { match x { true => 1u8, false => 0u8 } }
+            fn diverge(x: u8) -> u8 { match x { 0u8 => { return 5u8; }, _ => 6u8 } }
+        "#;
+        let p = crate::compile_str(0, src).expect("exhaustive matches");
+        aun_ir::verify::verify_program(&p).expect("valid match CFG");
+    }
+
+    #[test]
+    fn issue77_machine_match_narrows_payload_and_static_transitions() {
+        let prefix = r#"
+            #[strict_transitions]
+            machine M {
+                state Idle { x: u8 }; state Active { y: u8 };
+                transitions { Idle -> Active; Active -> Idle; }
+            }
+        "#;
+        let valid = r#"
+            fn step(m: &mut M) {
+                match m {
+                    Idle(s) => { let x: u8 = s.x; goto Active { y: x }; }
+                    M::Active(s) => s.goto(Idle { x: s.y }),
+                }
+            }
+        "#;
+        let p = crate::compile_str(0, &format!("{prefix} {valid}")).expect("narrowed transitions");
+        aun_ir::verify::verify_program(&p).expect("machine match CFG");
+        for body in [
+            "fn bad(m: &mut M) { match m { Idle(s) => { let x = s.y; }, _ => {} } }",
+            "fn bad(m: &M) { match m { Idle(s) => { s.x = 1u8; }, _ => {} } }",
+            "fn bad(mut m: &M) { match *m { Idle(s) => { s.x = 1u8; }, _ => {} } }",
+            "fn bad(m: &M) { match m { Idle(s) => goto Active { y: 1u8 }, _ => {} } }",
+            "fn bad(m: &mut M) { match m { Idle(s) => goto Idle { x: 1u8 }, _ => {} } }",
+            "fn bad(m: &mut M) { match m { Idle(s) => {}, Active(s) => {} } let x = s.x; }",
+            "fn bad(m: &mut M) { match m { Idle(s) => {} } }",
+        ] {
+            assert!(crate::compile_str(0, &format!("{prefix} {body}")).is_err(), "accepted {body}");
+        }
+    }

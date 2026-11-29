@@ -1553,7 +1553,7 @@ impl Checker {
         id
     }
 
-    fn const_scalar_type(&mut self, expr: &Expr, expected: &IrType) -> Option<IrType> {
+    pub(super) fn const_scalar_type(&mut self, expr: &Expr, expected: &IrType) -> Option<IrType> {
         match &expr.kind {
             ExprKind::Path(path) if path.len() == 2 => self.enums.get(&path[0])
                 .filter(|(_, variants)| variants.contains_key(&path[1]))

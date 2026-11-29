@@ -229,7 +229,8 @@ machine Ball {
 ## 6. Control Flow & Expressions
 
 - `if cond { ... } else if cond2 { ... } else { ... }` (usable as statement or expression).
-- `match expr { Pattern => expr, ... }` — exhaustive pattern matching over integers, `enum`, and `machine` states (`StateA(s) => ...` binds `s` to a narrowed view of the machine).
+- `match expr { Pattern => expr, ... }` — exhaustive pattern matching over integers, `bool`, `enum`, and `machine` states. The scrutinee is evaluated once; patterns are single constant values, enum variants, `_`, or machine states such as `StateA(s)`. Arms must have compatible result types; duplicate/unreachable arms and missing cases are errors. Integer matches normally need `_` unless every value is covered. An explicit cast can construct an undeclared enum value; an exhaustive enum match traps with `UserPanic` if it encounters such a value.
+- In a machine arm, `StateA(s)` binds a scoped reference with the scrutinee's mutability, exposing that state's payload and ancestor fields. Parent-state patterns cover their leaf states. `goto StateB { ... }` and `s.goto(StateB { ... })` are statically checked transitions, including under `#[strict_transitions]`, and return immediately from the enclosing unit-returning helper. A wildcard arm does not narrow the state.
 - Loops: `loop { ... }`, `while cond { ... }`, `for i in 0..N { ... }` (half-open `..` and inclusive `..=`). Supports `break` and `continue` with optional labels `'outer: loop { ... }`.
 - No exceptions, no closures with captured environments, no dynamic dispatch (`dyn Trait`).
 

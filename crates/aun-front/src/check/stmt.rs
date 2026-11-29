@@ -757,7 +757,9 @@ impl<'a> FnLowerer<'a> {
                             return Some((faddr, fty, is_mut, is_vol));
                         }
                         // If inside `on <State>` for this machine, allow state-local and ancestor fields!
-                        if let Some((ctx_mid, Some(sid), _)) = self.machine_ctx
+                        let state_ctx = self.match_view_for_expr(base)
+                            .map(|(mid, sid, _, _)| (mid, Some(sid), false)).or(self.machine_ctx);
+                        if let Some((ctx_mid, Some(sid), _)) = state_ctx
                             && ctx_mid == mid
                         {
                             let mut found = None;

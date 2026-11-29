@@ -355,6 +355,7 @@ pub enum ExprKind {
     ArrayRepeat { val: Box<Expr>, len: u16 },
     Ref { mutable: bool, expr: Box<Expr> },
     Deref(Box<Expr>),
+    Match { scrutinee: Box<Expr>, arms: Vec<(Expr, Expr)> },
     If {
         cond: Box<Expr>,
         then_block: Block,

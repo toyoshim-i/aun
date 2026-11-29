@@ -13155,3 +13155,66 @@ fn z80_e2e_issue86_nominal_enums_keep_integer_layout_and_asm_abi() {
         assert_eq!(u16::from_le_bytes([cpu.read8(r), cpu.read8(r + 1)]), 265);
     }
 }
+
+#[test]
+fn z80_e2e_issue77_match_dispatch_values_and_narrowed_transitions() {
+    let src = r#"
+        enum Scene: u8 { A = 0, B = 1, C = 2, D = 3, E = 4 }
+        static mut SC: Scene;
+        static mut COUNT: u8;
+        struct Pair { a: u8, b: u16 }
+        #[strict_transitions]
+        machine Actor {
+            state Idle { x: u8 }; state Active { y: u8 };
+            transitions { Idle -> Active; Active -> Idle; }
+        }
+        fn next() -> Scene { COUNT = COUNT +% 1u8; SC }
+        fn step(a: &mut Actor) {
+            match a {
+                Idle(s) => goto Active { y: s.x +% 1u8 },
+                Active(s) => s.goto(Idle { x: s.y +% 1u8 }),
+            }
+        }
+        pub fn main() -> u16 {
+            COUNT = 0u8;
+            let score: u16 = match next() {
+                Scene::A => 10u16, Scene::B => 20u16, Scene::C => 30u16,
+                Scene::D => 40u16, Scene::E => 50u16,
+            };
+            let mut a = Actor::new();
+            step(&mut a);
+            let y: u16 = match a { Active(s) => s.y as u16, _ => 0u16 };
+            step(&mut a);
+            let x: u16 = match a { Idle(s) => s.x as u16, _ => 0u16 };
+            let p: Pair = match true {
+                true => Pair { a: 7u8, b: 258u16 },
+                false => Pair { a: 0u8, b: 0u16 },
+            };
+            score +% x +% y +% (COUNT as u16) +% (p.a as u16) +% p.b
+        }
+    "#;
+    let p = aun_front::compile_str(0, src).expect("front");
+    for opts in [CompileOptions::debug(), CompileOptions::release()] {
+        let out = aun_z80::compile_z80_with_options(&p, &[], opts).expect("z80");
+        for sc in [0u8, 1, 2, 3, 4, 255] {
+            let mut cpu = Z80::new(); let mut hal = MockHal::default();
+            cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+                .copy_from_slice(&out.resident_bin);
+            let addr = |name: &str| out.globals.iter().find(|g| g.name == name).unwrap().addr;
+            cpu.write8(addr("SC"), sc);
+            if sc != 255 {
+                cpu.call(&mut hal, out.symbols["main"], 0, 100_000);
+                assert_eq!(cpu.hl(), 279 + u16::from(sc) * 10, "scene {sc}");
+            } else {
+                cpu.sp = 0xF000; cpu.write8(0xFFFF, 0x76); cpu.push16(0xFFFF);
+                cpu.pc = out.symbols["main"];
+                while !cpu.halted && cpu.pc != out.symbols["__aun_panic"] {
+                    assert!(cpu.steps < 100_000); cpu.step(&mut hal);
+                }
+                assert!(!cpu.halted, "invalid discriminant must trap");
+                assert_eq!(cpu.a, 8);
+            }
+            assert_eq!(cpu.read8(addr("COUNT")), 1, "scrutinee evaluated once");
+        }
+    }
+}

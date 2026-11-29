@@ -553,10 +553,10 @@ impl Resolver {
                         expr.kind = ExprKind::Ident(entry.mangled);
                     }
                     PathLookup::StoppedAtDef { entry, remaining } => {
-                        if matches!(entry.def_kind, DefKind::Enum | DefKind::Machine)
-                            && remaining.len() == 1
+                        if (matches!(entry.def_kind, DefKind::Enum) && remaining.len() == 1)
+                            || (matches!(entry.def_kind, DefKind::Machine) && !remaining.is_empty())
                         {
-                            *segs = vec![entry.mangled, remaining[0].clone()];
+                            *segs = std::iter::once(entry.mangled).chain(remaining).collect();
                         } else if remaining.is_empty() {
                             expr.kind = ExprKind::Ident(entry.mangled);
                         }
@@ -626,6 +626,22 @@ impl Resolver {
             }
             ExprKind::ArrayRepeat { val, .. } => {
                 self.rewrite_expr(mod_id, val, locals);
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                self.rewrite_expr(mod_id, scrutinee, locals);
+                for (pattern, value) in arms {
+                    let mut sub = locals.to_vec();
+                    if let ExprKind::Call { callee, args } = &mut pattern.kind {
+                        // Machine state patterns bind a view, rather than calling a function.
+                        self.rewrite_expr(mod_id, callee, locals);
+                        if let [Expr { kind: ExprKind::Ident(name), .. }] = args.as_slice() {
+                            sub.push(HashSet::from([name.clone()]));
+                        }
+                    } else if !matches!(&pattern.kind, ExprKind::Ident(n) if n == "_") {
+                        self.rewrite_expr(mod_id, pattern, locals);
+                    }
+                    self.rewrite_expr(mod_id, value, &sub);
+                }
             }
             ExprKind::If {
                 cond,

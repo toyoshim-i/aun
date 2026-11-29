@@ -2278,3 +2278,73 @@ mod tests {
         assert_eq!(outcomes[0].1, TestOutcome::Passed);
     }
 }
+
+#[cfg(test)]
+mod match_regression_tests {
+    #[test]
+    fn issue77_match_values_single_evaluation_scopes_and_machine_views() {
+        let src = r#"
+            enum E: u8 { A = 0, B = 1 }
+            static mut COUNT: u8;
+            fn next() -> E { COUNT = COUNT +% 1u8; E::B }
+            struct Pair { a: u8, b: u16 }
+            #[strict_transitions]
+            machine M {
+                state Idle { x: u8 }; state Active { y: u8 };
+                transitions { Idle -> Active; Active -> Idle; }
+            }
+            fn step(m: &mut M) {
+                match m {
+                    Idle(s) => goto Active { y: s.x +% 1u8 },
+                    Active(s) => s.goto(Idle { x: s.y +% 1u8 }),
+                }
+            }
+            #[test] fn values() {
+                COUNT = 0u8;
+                let n: u16 = match next() { E::A => 10u16, E::B => 20u16 };
+                assert!(n == 20u16); assert!(COUNT == 1u8);
+                let p: Pair = match true {
+                    true => Pair { a: 7u8, b: 258u16 },
+                    false => Pair { a: 0u8, b: 0u16 },
+                };
+                assert!(p.a == 7u8); assert!(p.b == 258u16);
+                let n: u8 = match 255u8 { 0u8 => 1u8, _ => match 3u8 { 3u8 => 9u8, _ => 0u8 } };
+                assert!(n == 9u8);
+                let n: u8 = match (-127i8 -% 1i8) { -128i8 => 8u8, _ => 0u8 };
+                assert!(n == 8u8);
+            }
+            #[test] #[should_panic(UserPanic)] fn invalid_discriminant() {
+                let e: E = 255u8 as E;
+                let _v: u8 = match e { E::A => 0u8, E::B => 1u8 };
+            }
+            mod nested {
+                pub machine Tree {
+                    state Group { p: u8, state A; state B; }
+                }
+            }
+            #[test] fn parent_view() {
+                let tree = nested::Tree::new();
+                let v: u8 = match tree { nested::Tree::Group(s) => s.p };
+                assert!(v == 0u8);
+            }
+            #[test] fn machine_views() {
+                let mut m = M::new();
+                step(&mut m); assert!(is_state!(m, M::Active));
+                let y: u8 = match m { Active(s) => s.y, _ => 0u8 };
+                assert!(y == 1u8);
+                step(&mut m); assert!(is_state!(m, M::Idle));
+                let x: u8 = match m { Idle(s) => s.x, _ => 0u8 };
+                assert!(x == 2u8);
+            }
+        "#;
+        let p = aun_front::compile_str(0, src).expect("front");
+        for optimize in [false, true] {
+            let mut p = p.clone();
+            if optimize { aun_ir::opt::optimize_program(&mut p); }
+            aun_ir::verify::verify_program(&p).expect("MIR");
+            let outcomes = super::Interpreter::new().run_tests(&p);
+            assert_eq!(outcomes.len(), 4);
+            for (_, outcome) in outcomes { assert!(matches!(outcome, super::TestOutcome::Passed), "{outcome:?}"); }
+        }
+    }
+}

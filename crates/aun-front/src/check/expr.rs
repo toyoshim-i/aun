@@ -942,6 +942,9 @@ impl<'a> FnLowerer<'a> {
                 method,
                 args,
             } => {
+                if method == "goto" && self.match_view_for_expr(receiver).is_some() {
+                    return self.lower_match_goto(receiver, args, expr.span);
+                }
                 // Check receiver type (handle machine & pool methods by address!)
                 if let Some((mut raddr, mut rty, mut rmut, rvol)) = self.lower_lvalue_if_place_ext(receiver) {
                     if let IrType::Ref { mutable, inner } = rty {
@@ -1518,6 +1521,7 @@ impl<'a> FnLowerer<'a> {
                 self.emit_repeat_into(base_addr, v, &elem_ty, esize, *len);
                 Some((base_addr, arr_ty))
             }
+            ExprKind::Match { scrutinee, arms } => self.lower_match(scrutinee, arms, expected, expr.span),
             ExprKind::If {
                 cond,
                 then_block,
@@ -1730,9 +1734,12 @@ impl<'a> FnLowerer<'a> {
                 res.or(Some((0, IrType::Unit)))
             }
             ExprKind::Goto { state_name, fields } => {
-                let Some((mid, Some(cur_sid), is_hook)) = self.machine_ctx else {
+                let context = self.match_ctx.map(|(mid, sid, _, _)|
+                    (mid, Some(sid), self.machine_ctx.is_some_and(|(_, _, hook)| hook)))
+                    .or(self.machine_ctx);
+                let Some((mid, Some(cur_sid), is_hook)) = context else {
                     self.checker.error(
-                        "`goto` can only be used inside an `on <State>` handler block",
+                        "`goto` requires an `on <State>` handler or narrowed machine match arm",
                         expr.span,
                     );
                     return None;
@@ -1745,7 +1752,8 @@ impl<'a> FnLowerer<'a> {
                     return None;
                 }
                 let mdef = self.checker.program.machines[mid as usize].clone();
-                let Some(raw_target) = mdef.states.iter().find(|s| s.name == *state_name) else {
+                let target_name = state_name.strip_prefix(&format!("{}::", mdef.name)).unwrap_or(state_name);
+                let Some(raw_target) = mdef.states.iter().find(|s| s.name == target_name) else {
                     self.checker.error(
                         format!("unknown target state `{state_name}` in machine `{}`", mdef.name),
                         expr.span,
@@ -1784,7 +1792,13 @@ impl<'a> FnLowerer<'a> {
                     .collect();
                 let field_vals =
                     self.lower_state_payload(&mdef, &entered, state_name, fields, expr.span)?;
-                let self_var = self.lookup_var("self")?;
+                if self.match_ctx.is_some() && self.logical_ret_ty() != IrType::Unit {
+                    self.checker.error("static `goto` in match requires a unit-returning function", expr.span);
+                    return None;
+                }
+                let self_var = if let Some((mid, _, slot, mutable)) = self.match_ctx {
+                    VarInfo { slot, ty: IrType::Ref { mutable, inner: Box::new(IrType::Machine(mid)) }, mutable: false }
+                } else { self.lookup_var("self")? };
                 if !matches!(self_var.ty, IrType::Ref { mutable: true, .. }) {
                     self.checker.error(
                         "`goto` requires `&mut self` receiver",

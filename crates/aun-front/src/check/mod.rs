@@ -7,6 +7,7 @@ use std::collections::HashMap;
 
 mod expr;
 mod erase;
+mod matching;
 mod items;
 mod stmt;
 #[cfg(test)]
@@ -149,6 +150,8 @@ struct FnLowerer<'a> {
     pub(super) current_isr_source: Option<String>,
     /// Hidden trailing `&mut T` sret parameter `(slot, original_ret_ty)` if the current function returns an aggregate.
     pub(super) sret: Option<(SlotId, IrType)>,
+    pub(super) match_views: HashMap<SlotId, (u32, u8)>,
+    pub(super) match_ctx: Option<(u32, u8, SlotId, bool)>,
 }
 
 impl<'a> FnLowerer<'a> {
@@ -184,6 +187,8 @@ impl<'a> FnLowerer<'a> {
         let current_isr_source = func.interrupt_source.clone();
         Self {
             checker,
+            match_views: HashMap::new(),
+            match_ctx: None,
             fn_idx,
             cur_bb: 0,
             scopes: vec![root_scope],
