@@ -1975,8 +1975,7 @@ impl<'a> EmitCtx<'a> {
                         writeln!(this.asm, "    push ix").unwrap();
                         writeln!(this.asm, "    pop hl").unwrap();
                         if disp != 0 {
-                            writeln!(this.asm, "    ld de, 0x{:04X}", disp as i16 as u16).unwrap();
-                            writeln!(this.asm, "    add hl, de").unwrap();
+                            this.emit_add_hl_const(disp as i16 as u16);
                         }
                     } else {
                         this.emit_load_hl_from(*dst_addr);

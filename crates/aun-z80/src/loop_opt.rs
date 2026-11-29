@@ -7,6 +7,282 @@ use aun_ir::cfg::Cfg;
 use aun_ir::*;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+/// Reassociates `(root + const_k) + var_idx` into `FieldAddr(root + var_idx, const_k)` when
+/// `root + const_k` has no other uses and multiple offsets share `(root, var_idx)`. This avoids
+/// hoisting/spilling `N` separate `root + const_k` base pointers across a loop.
+pub fn reassociate_base_disp(func: &mut IrFunction) -> bool {
+    let mut all_defs: HashMap<ValueId, IrInst> = HashMap::new();
+    let mut consts: HashMap<ValueId, i64> = HashMap::new();
+    let mut use_count: HashMap<ValueId, usize> = HashMap::new();
+    let mut slot_stores: HashMap<SlotId, Vec<ValueId>> = HashMap::new();
+    let escaped = collect_escaped_slots(func);
+    let is_escaped = |s: SlotId| (s as usize) < escaped.len() && escaped[s as usize];
+
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            if let Some(d) = inst.dst() {
+                all_defs.insert(d, inst.clone());
+            }
+            if let IrInst::ConstInt { dst, val, .. } = inst {
+                consts.insert(*dst, *val);
+            }
+            if let IrInst::StoreLocal { slot, val, .. } = inst
+                && !is_escaped(*slot)
+            {
+                slot_stores.entry(*slot).or_default().push(*val);
+            }
+            inst.for_each_use(|v| *use_count.entry(v).or_default() += 1);
+        }
+        match &bb.term {
+            Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
+                *use_count.entry(*v).or_default() += 1;
+            }
+            Terminator::Return(None) | Terminator::Goto(_) | Terminator::Unreachable => {}
+        }
+    }
+
+    // Non-escaped slots with a single `StoreLocal` act as SSA copies across `destruct_ssa` boundaries.
+    let single_store_slot: HashMap<SlotId, ValueId> = slot_stores
+        .into_iter()
+        .filter_map(|(s, vs)| (vs.len() == 1).then_some((s, vs[0])))
+        .collect();
+
+    let canon_val = |mut v: ValueId| -> ValueId {
+        for _ in 0..4 {
+            if let Some(IrInst::LoadLocal { slot, .. }) = all_defs.get(&v)
+                && let Some(&sv) = single_store_slot.get(slot)
+            {
+                v = sv;
+                continue;
+            }
+            break;
+        }
+        v
+    };
+
+    let decompose = |v: ValueId| -> (ValueId, u16, Option<ValueId>) {
+        let cv = canon_val(v);
+        match all_defs.get(&cv) {
+            Some(IrInst::BinOp {
+                op: IrBinOp::Add,
+                mode: ArithMode::Wrapping,
+                ty: IrType::Int(IntType::U16),
+                lhs,
+                rhs,
+                ..
+            }) => {
+                if let Some(&k) = consts.get(rhs)
+                    && (1..=0x7FFF).contains(&k)
+                {
+                    (canon_val(*lhs), k as u16, Some(v))
+                } else if let Some(&k) = consts.get(lhs)
+                    && (1..=0x7FFF).contains(&k)
+                {
+                    (canon_val(*rhs), k as u16, Some(v))
+                } else {
+                    (cv, 0, None)
+                }
+            }
+            Some(IrInst::FieldAddr {
+                base, byte_offset, ..
+            }) if *byte_offset > 0 => (canon_val(*base), *byte_offset, Some(v)),
+            _ => (cv, 0, None),
+        }
+    };
+
+    let mut changed = false;
+    let mut next_val = func.next_val;
+    let u16t = IrType::Int(IntType::U16);
+
+    for bb in &mut func.blocks {
+        let mut def_pos_in_bb: HashMap<ValueId, usize> = HashMap::new();
+        for (ii, inst) in bb.insts.iter().enumerate() {
+            if let Some(d) = inst.dst() {
+                def_pos_in_bb.insert(d, ii);
+            }
+        }
+
+        #[derive(Clone)]
+        struct Cand {
+            ii: usize,
+            dst: ValueId,
+            const_k: u16,
+            base_k_val: Option<ValueId>,
+        }
+        let mut groups: HashMap<(ValueId, ValueId), Vec<Cand>> = HashMap::new();
+        for (ii, inst) in bb.insts.iter().enumerate() {
+            if let IrInst::BinOp {
+                dst,
+                op: IrBinOp::Add,
+                mode: ArithMode::Wrapping,
+                ty: IrType::Int(IntType::U16),
+                lhs,
+                rhs,
+                ..
+            } = inst
+            {
+                let (rl, kl, bkl) = decompose(*lhs);
+                let (rr, kr, bkr) = decompose(*rhs);
+                let cr = canon_val(*rhs);
+                let cl = canon_val(*lhs);
+                if kl > 0 && kr == 0 {
+                    groups.entry((rl, cr)).or_default().push(Cand {
+                        ii,
+                        dst: *dst,
+                        const_k: kl,
+                        base_k_val: bkl,
+                    });
+                } else if kr > 0 && kl == 0 {
+                    groups.entry((rr, cl)).or_default().push(Cand {
+                        ii,
+                        dst: *dst,
+                        const_k: kr,
+                        base_k_val: bkr,
+                    });
+                } else if kl == 0 && kr == 0 {
+                    // `root + var_idx` (`const_k == 0`) can serve as the anchor for either side.
+                    groups.entry((cl, cr)).or_default().push(Cand {
+                        ii,
+                        dst: *dst,
+                        const_k: 0,
+                        base_k_val: None,
+                    });
+                    if cl != cr {
+                        groups.entry((cr, cl)).or_default().push(Cand {
+                            ii,
+                            dst: *dst,
+                            const_k: 0,
+                            base_k_val: None,
+                        });
+                    }
+                }
+            }
+        }
+
+        let mut keys: Vec<(ValueId, ValueId)> = groups.keys().copied().collect();
+        keys.sort_unstable();
+        let mut used_insts: HashSet<usize> = HashSet::new();
+        let mut replace_inst: HashMap<usize, IrInst> = HashMap::new();
+        let mut insert_before: HashMap<usize, Vec<IrInst>> = HashMap::new();
+
+        for key in keys {
+            let cands = &groups[&key];
+            let has_nonzero = cands.iter().any(|c| c.const_k > 0);
+            if !has_nonzero || cands.len() < 2 {
+                continue;
+            }
+            if cands.iter().any(|c| used_insts.contains(&c.ii)) {
+                continue;
+            }
+            // Every `base_k` that would be replaced must have no uses outside this group.
+            let mut bk_counts: HashMap<ValueId, usize> = HashMap::new();
+            for c in cands {
+                if let Some(bk) = c.base_k_val {
+                    *bk_counts.entry(bk).or_default() += 1;
+                }
+            }
+            let all_dead = bk_counts
+                .iter()
+                .all(|(bk, &cnt)| use_count.get(bk).copied().unwrap_or(0) == cnt);
+            if !all_dead {
+                continue;
+            }
+
+            let (root_base, var_idx) = key;
+            let first_ii = cands.iter().map(|c| c.ii).min().unwrap();
+            // Check if a `const_k == 0` instruction already exists at `first_ii`; otherwise we can
+            // only insert `Add(root_base, var_idx)` if both are directly available in this BB.
+            let p_val = if let Some(z) = cands.iter().find(|c| c.const_k == 0 && c.ii == first_ii) {
+                z.dst
+            } else {
+                let root_ready = def_pos_in_bb.get(&root_base).is_none_or(|&p| p < first_ii);
+                let var_ready = def_pos_in_bb.get(&var_idx).is_none_or(|&p| p < first_ii);
+                if !root_ready || !var_ready {
+                    continue;
+                }
+                let pv = next_val;
+                next_val += 1;
+                insert_before.entry(first_ii).or_default().push(IrInst::BinOp {
+                    dst: pv,
+                    op: IrBinOp::Add,
+                    mode: ArithMode::Wrapping,
+                    ty: u16t.clone(),
+                    lhs: root_base,
+                    rhs: var_idx,
+                    site_id: 0,
+                });
+                pv
+            };
+
+            for c in cands {
+                used_insts.insert(c.ii);
+                if c.const_k == 0 {
+                    if c.dst != p_val {
+                        replace_inst.insert(
+                            c.ii,
+                            IrInst::FieldAddr {
+                                dst: c.dst,
+                                base: p_val,
+                                byte_offset: 0,
+                            },
+                        );
+                    }
+                } else {
+                    replace_inst.insert(
+                        c.ii,
+                        IrInst::FieldAddr {
+                            dst: c.dst,
+                            base: p_val,
+                            byte_offset: c.const_k,
+                        },
+                    );
+                }
+            }
+        }
+
+        if replace_inst.is_empty() {
+            continue;
+        }
+        let mut new_insts = Vec::with_capacity(bb.insts.len() + insert_before.len());
+        for (ii, inst) in bb.insts.iter().enumerate() {
+            if let Some(seq) = insert_before.remove(&ii) {
+                new_insts.extend(seq);
+            }
+            if let Some(rep) = replace_inst.remove(&ii) {
+                new_insts.push(rep);
+            } else {
+                new_insts.push(inst.clone());
+            }
+        }
+        bb.insts = new_insts;
+        changed = true;
+    }
+
+    func.next_val = next_val;
+    if changed {
+        remove_dead_pure_insts(func);
+        // Also drop `StoreLocal`s to non-escaped slots that now have zero `LoadLocal`s.
+        let mut loaded_slots: HashSet<SlotId> = HashSet::new();
+        for bb in &func.blocks {
+            for inst in &bb.insts {
+                if let IrInst::LoadLocal { slot, .. } = inst {
+                    loaded_slots.insert(*slot);
+                }
+            }
+        }
+        for bb in &mut func.blocks {
+            bb.insts.retain(|inst| {
+                !matches!(
+                    inst,
+                    IrInst::StoreLocal { slot, .. } if !is_escaped(*slot) && !loaded_slots.contains(slot)
+                )
+            });
+        }
+        remove_dead_pure_insts(func);
+    }
+    changed
+}
+
 /// Entry point for all Z80-specific pre-codegen MIR optimizations.
 pub fn optimize_z80_program(program: &mut IrProgram, is_release: bool) {
     let structs = &program.structs;
@@ -19,6 +295,7 @@ pub fn optimize_z80_program(program: &mut IrProgram, is_release: bool) {
         thread_short_circuit_joins(func);
         lower_memset_memcpy_loops_with_globals(func, globals, is_release);
         osr_byte_copy_loops(func, globals, is_release);
+        reassociate_base_disp(func);
         reduce_loop_index_addrs(func, is_release);
         hoist_invariant_static_index_addrs(func, is_release);
         reduce_loop_bitmask_shifts(func);
@@ -860,6 +1137,24 @@ fn coalesce_struct_init_spans(func: &mut IrFunction) -> bool {
 
     func.next_val = next_val;
     if changed {
+        remove_dead_pure_insts(func);
+        // Also drop `StoreLocal`s to non-escaped slots that now have zero `LoadLocal`s.
+        let mut loaded_slots: HashSet<SlotId> = HashSet::new();
+        for bb in &func.blocks {
+            for inst in &bb.insts {
+                if let IrInst::LoadLocal { slot, .. } = inst {
+                    loaded_slots.insert(*slot);
+                }
+            }
+        }
+        for bb in &mut func.blocks {
+            bb.insts.retain(|inst| {
+                !matches!(
+                    inst,
+                    IrInst::StoreLocal { slot, .. } if !is_escaped(*slot) && !loaded_slots.contains(slot)
+                )
+            });
+        }
         remove_dead_pure_insts(func);
     }
     changed
@@ -4061,6 +4356,13 @@ fn remove_dead_pure_insts(func: &mut IrFunction) {
                         | IrInst::SliceLen { .. }
                         | IrInst::LoadPtr { volatile: false, .. }
                         | IrInst::Cast { .. }
+                ) || matches!(
+                    inst,
+                    IrInst::UnOp { mode, .. } if *mode != ArithMode::Checked
+                ) || matches!(
+                    inst,
+                    IrInst::BinOp { op, mode, .. }
+                        if *mode != ArithMode::Checked && !matches!(op, IrBinOp::Div | IrBinOp::Rem)
                 );
                 if is_pure && let Some(d) = inst.dst() {
                     return uses.get(&d).copied().unwrap_or(0) > 0;
@@ -10377,5 +10679,44 @@ pub fn ch_reset_test(c: &mut Ch, base: u16, vtbl: u16, off: u16) {
         let f = &prog.functions[0];
         let memsets: Vec<_> = f.blocks.iter().flat_map(|b| &b.insts).filter(|i| matches!(i, IrInst::MemSet { .. })).collect();
         assert!(memsets.iter().any(|i| matches!(i, IrInst::MemSet { len, .. } if *len >= 30)), "blocks={:#?}", f.blocks);
+    }
+
+    #[test]
+    fn reassociate_base_disp_folds_hoisted_offsets() {
+        let src = r#"
+pub fn sum_cols(base: u16) -> u8 {
+    let p4: u16 = base +% 4u16;
+    let p8: u16 = base +% 8u16;
+    let mut acc: u8 = 0u8;
+    let mut i: u8 = 0u8;
+    while i < 4u8 {
+        let i16: u16 = i as u16;
+        acc = acc +% mem_read_u8(base +% i16);
+        acc = acc +% mem_read_u8(p4 +% i16);
+        acc = acc +% mem_read_u8(p8 +% i16);
+        i = i +% 1u8;
+    }
+    acc
+}
+"#;
+        let mut prog = aun_front::compile_str(0, src).unwrap();
+        aun_ir::opt::optimize_program(&mut prog);
+        optimize_z80_program(&mut prog, true);
+        aun_ir::verify::verify_program(&prog).expect("reassociated IR verifies");
+        let f = &prog.functions[0];
+        let fa_offs: Vec<u16> = f
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .filter_map(|i| match i {
+                IrInst::FieldAddr { byte_offset, .. } if *byte_offset > 0 => Some(*byte_offset),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            fa_offs.contains(&4) && fa_offs.contains(&8),
+            "expected FieldAddr(+4, +8), got {fa_offs:?} in {:?}",
+            f.blocks
+        );
     }
 }
