@@ -4,6 +4,7 @@
 pub mod analysis;
 pub mod asm;
 pub mod codegen;
+mod checks;
 pub mod jumptable;
 pub mod lir;
 pub mod loop_opt;
@@ -269,7 +270,11 @@ pub fn collect_sdasz80_layout_equates(
     program: &IrProgram,
     opts: &CompileOptions,
 ) -> Result<Vec<(String, u16)>, String> {
+    validate_fixed32_arithmetic(program)?;
     let mut opt_prog = program.clone();
+    if opts.check_overflow {
+        checks::lower_arithmetic_checks(&mut opt_prog);
+    }
     aun_ir::opt::optimize_program(&mut opt_prog);
     let is_release = !opts.check_bounds && !opts.check_transitions && !opts.check_overflow;
     loop_opt::optimize_z80_program(&mut opt_prog, is_release);
@@ -354,6 +359,9 @@ pub fn compile_z80_sdasz80(
     validate_fixed32_arithmetic(program)?;
     opts.relocatable_ram = true;
     let mut opt_prog = program.clone();
+    if opts.check_overflow {
+        checks::lower_arithmetic_checks(&mut opt_prog);
+    }
     aun_ir::opt::optimize_program(&mut opt_prog);
     let is_release = !opts.check_bounds && !opts.check_transitions && !opts.check_overflow;
     loop_opt::optimize_z80_program(&mut opt_prog, is_release);
@@ -507,6 +515,9 @@ pub fn compile_z80_with_external_asms(
     let ovl_align = opts.overlay_load_align.max(1);
 
     let mut opt_prog = program.clone();
+    if opts.check_overflow {
+        checks::lower_arithmetic_checks(&mut opt_prog);
+    }
     aun_ir::opt::optimize_program(&mut opt_prog);
     let is_release = !opts.check_bounds && !opts.check_transitions && !opts.check_overflow;
     loop_opt::optimize_z80_program(&mut opt_prog, is_release);

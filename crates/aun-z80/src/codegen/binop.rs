@@ -1387,8 +1387,7 @@ impl<'a> EmitCtx<'a> {
             _ => 0,
         };
 
-        // TODO(#89): `ArithMode::Checked` is lowered like wrapping arithmetic: no overflow,
-        // divide-by-zero, or shift-amount traps are emitted in debug builds.
+        // Debug arithmetic guards are lowered into MIR before register allocation.
         // 8/16-bit saturating `*|` (integer and fixed-point) goes through the clamping helpers.
         if op == IrBinOp::Mul && mode == ArithMode::Saturating && self.program.type_size(ty) <= 2 {
             let size = self.program.type_size(ty);

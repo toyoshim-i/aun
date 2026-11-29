@@ -1014,6 +1014,7 @@ impl DupSpillState {
 pub(super) fn coalesce_duplicate_private_spills(
     lines: &[String],
     fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
+    fn_sb_ranges: &HashMap<String, (u16, u16)>,
 ) -> (Vec<String>, bool) {
     let uchiguri_base = detect_uchiguri_base(lines);
     let kinds: Vec<LineKind> = lines.iter().map(|l| classify_line(l)).collect();
@@ -1222,6 +1223,10 @@ pub(super) fn coalesce_duplicate_private_spills(
                 MemAddr::Fixed(a) => a,
             }
         };
+        let is_sb = |addr: MemAddr, w: u16| -> bool {
+            fn_name.and_then(|name| fn_sb_ranges.get(name))
+                .is_some_and(|&(lo, hi)| addr_in_sb(addr, uchiguri_base, w, lo, hi))
+        };
         let rank_slot = |addr: MemAddr, w: u16| -> (u8, u8, u16) {
             (
                 u8::from(!must_keep.contains(&(addr, w))),
@@ -1235,6 +1240,9 @@ pub(super) fn coalesce_duplicate_private_spills(
             let my_rank = rank_slot(addr, w);
             if let Some(best_y) = partners
                 .into_iter()
+                // Do not extend a single-block slot's lifetime across a CFG edge.
+                // Later dead-BB-store elimination relies on the original SB metadata.
+                .filter(|&y| is_sb(addr, w) || !is_sb(y, w))
                 .filter(|&y| rank_slot(y, w) < my_rank)
                 .min_by_key(|&y| rank_slot(y, w))
                 && let LineKind::Inst { ops, .. } = &kinds[idx]

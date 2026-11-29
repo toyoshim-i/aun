@@ -12667,8 +12667,10 @@ fn z80_e2e_issue87_budget_bounds_compiler_generated_loops() {
             let one = aun_z80::compile_z80_with_options(&single, &[], single_opts)
                 .unwrap_or_else(|e| panic!("{label} [{mode}] single: {e}"));
             let one_bound = u64::from(one.fn_wcet_tstates["f1"]);
+            // Debug arithmetic guards add further outlining opportunities and calls.
+            let outline_allowance = if mode == "debug" { 600 } else { 120 };
             assert!(
-                bound >= one_bound && bound <= one_bound + 120,
+                bound >= one_bound && bound <= one_bound + outline_allowance,
                 "{label} [{mode}]: bound {bound} T with shared helpers, {one_bound} T without"
             );
         }
@@ -12941,5 +12943,183 @@ fn z80_e2e_issue82_rejects_unimplemented_fixed32_mul_and_div() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn z80_e2e_issue89_arithmetic_traps_match_wide_integer_model() {
+    // Exercise dynamic operands so neither constant folding nor host evaluation
+    // can hide target checks. Record traps before running the panic handler.
+    for (ty, zero, bytes, signed, frac) in [
+        ("u8", "0u8", 1usize, false, 0u32), ("i8", "0i8", 1, true, 0),
+        ("u16", "0u16", 2, false, 0), ("i16", "0i16", 2, true, 0),
+        ("u32", "0u32", 4, false, 0), ("i32", "0i32", 4, true, 0),
+        ("fixed<u8, 4>", "0.0", 1, false, 4), ("fixed<i8, 4>", "0.0", 1, true, 4),
+        ("fixed<u16, 8>", "0.0", 2, false, 8), ("fixed<i16, 8>", "0.0", 2, true, 8),
+        ("fixed<u32, 16>", "0.0", 4, false, 16), ("fixed<i32, 16>", "0.0", 4, true, 16),
+    ] {
+        let bits = bytes * 8;
+        let min = if signed { -(1i64 << (bits - 1)) } else { 0 };
+        let max = if signed { (1i64 << (bits - 1)) - 1 } else { (1i64 << bits) - 1 };
+        let mut values = vec![min, min + 1, max, max - 1, 0, 1, 2, 3, 7, 8, 15, 16, 31, 32, 63, 64, 100];
+        if bytes > 1 { values.extend([255, 256, 257]); }
+        if signed { values.extend([-1, -2, -3, -7, -16]); }
+        values.retain(|&v| v >= min && v <= max);
+        values.sort_unstable(); values.dedup();
+        let mut ops = vec!["+", "-", "*", "/", "%", "<<", ">>"];
+        if bytes == 4 && frac > 0 { ops.retain(|op| !["*", "/"].contains(op)); }
+        // Fixed-point shift counts are not part of the source language.
+        if frac > 0 { ops.retain(|op| !["<<", ">>", "%"].contains(op)); }
+        let mut src = format!("static mut A: {ty} = {zero}; static mut B: {ty} = {zero}; static mut R: {ty} = {zero};\n");
+        for (i, op) in ops.iter().enumerate() {
+            src.push_str(&format!("pub fn op{i}() {{ R = A {op} B; }}\n"));
+        }
+        if signed { src.push_str("pub fn neg() { R = -A; }\n"); }
+        let prog = aun_front::compile_str(0, &src).expect("front");
+        for opts in [CompileOptions::debug(), CompileOptions { check_overflow: true, ..CompileOptions::release() }] {
+            let out = aun_z80::compile_z80_with_options(&prog, &[], opts).unwrap_or_else(|e| panic!("{ty}: {e}"));
+            let addr = |name: &str| out.globals.iter().find(|g| g.name == name).unwrap().addr;
+            let mut cpu = Z80::new();
+            let mut hal = MockHal::default();
+            cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+                .copy_from_slice(&out.resident_bin);
+            let mut run = |entry: &str, a: i64, b: i64| -> (Option<u8>, i64) {
+                for (name, value) in [("A", a), ("B", b)] {
+                    for i in 0..bytes { cpu.write8(addr(name) + i as u16, (value >> (i * 8)) as u8); }
+                }
+                cpu.sp = 0xF000; cpu.write8(0xFFFF, 0x76); cpu.push16(0xFFFF);
+                cpu.pc = out.symbols[entry]; cpu.halted = false;
+                let start = cpu.steps;
+                let mut min_sp = cpu.sp;
+                while !cpu.halted && cpu.pc != out.symbols["__aun_panic"] {
+                    assert!(cpu.steps - start < 100_000, "{ty} {entry} timeout");
+                    cpu.step(&mut hal);
+                    if !cpu.halted { min_sp = min_sp.min(cpu.sp); }
+                }
+                assert!(0xF000 - min_sp <= out.max_stack_bytes,
+                    "{ty} {entry}: checks exceed static stack bound");
+                let trap = (!cpu.halted).then_some(cpu.a);
+                if trap.is_some() {
+                    let f = prog.functions.iter().find(|f| f.name == entry).unwrap();
+                    let site = f.blocks.iter().flat_map(|b| &b.insts).find_map(|i| match i {
+                        aun_ir::IrInst::BinOp { site_id, .. } | aun_ir::IrInst::UnOp { site_id, .. } => Some(*site_id),
+                        _ => None,
+                    }).unwrap();
+                    assert_eq!(cpu.hl(), site, "{ty} {entry}: panic site");
+                }
+                let mut result = 0i64;
+                for i in 0..bytes { result |= i64::from(cpu.read8(addr("R") + i as u16)) << (8 * i); }
+                if signed && result & (1i64 << (bits - 1)) != 0 { result -= 1i64 << bits; }
+                (trap, result)
+            };
+            for (i, &op) in ops.iter().enumerate() {
+                for &a in &values { for &b in &values {
+                    let raw = match op {
+                        "+" => Some(a as i128 + b as i128), "-" => Some(a as i128 - b as i128),
+                        "*" => Some((a as i128 * b as i128) >> frac),
+                        "/" if b != 0 => Some(((a as i128) << frac) / b as i128),
+                        "%" if b != 0 => Some(a as i128 % b as i128),
+                        _ => None,
+                    };
+                    let trap = if ["/", "%"].contains(&op) && b == 0 { Some(5) }
+                        else if ["<<", ">>"].contains(&op) {
+                            if b < 0 || b >= bits as i64 { Some(4) } else { None }
+                        } else if raw.is_some_and(|r| r < min as i128 || r > max as i128) { Some(4) }
+                        else { None };
+                    let (actual, result) = run(&format!("op{i}"), a, b);
+                    assert_eq!(actual, trap, "{ty}: {a} {op} {b}");
+                    if trap.is_none() {
+                        let r = raw.unwrap_or_else(|| if op == "<<" { (a as i128) << b } else { (a as i128) >> b });
+                        let mut expected = (r & ((1i128 << bits) - 1)) as i64;
+                        if signed && expected & (1i64 << (bits - 1)) != 0 { expected -= 1i64 << bits; }
+                        assert_eq!(result, expected, "{ty}: {a} {op} {b}\n{}", out.asm_listing);
+                    }
+                } }
+            }
+            if signed { for &a in &values {
+                let (actual, result) = run("neg", a, 0);
+                assert_eq!(actual, if a == min { Some(4) } else { None }, "{ty}: -({a})");
+                if a != min { assert_eq!(result, -a); }
+            } }
+        }
+    }
+}
+
+#[test]
+fn z80_e2e_issue89_constant_operands_and_wrapping_modes() {
+    for (ty, min, max, bytes, signed) in [
+        ("u8", 0i64, 255i64, 1, false), ("i8", -128, 127, 1, true),
+        ("u16", 0, 65535, 2, false), ("i16", -32768, 32767, 2, true),
+        ("u32", 0, 4294967295, 4, false), ("i32", -2147483648, 2147483647, 4, true),
+    ] {
+        let source = format!(r#"
+            static mut A: {ty} = 0{ty}; static mut R: {ty} = 0{ty};
+            pub fn inc() {{ R = A + 1{ty}; }}
+            pub fn dec() {{ R = A - 1{ty}; }}
+            pub fn mul() {{ R = A * 2{ty}; }}
+            pub fn zero_div() {{ R = A / 0{ty}; }}
+            pub fn shift() {{ R = A << {bits}{ty}; }}
+            pub fn constant_shift() {{ R = 1{ty} << {bits}{ty}; }}
+            pub fn wrap() {{ R = A +% 1{ty}; }}
+            pub fn sat() {{ R = A +| 1{ty}; }}
+        "#, bits = bytes * 8);
+        let prog = aun_front::compile_str(0, &source).expect("front");
+        for (checks, opts) in [(true, CompileOptions::debug()), (false, CompileOptions::release())] {
+            let out = aun_z80::compile_z80_with_options(&prog, &[], opts).expect("z80");
+            let a_addr = out.globals.iter().find(|g| g.name == "A").unwrap().addr;
+            let mut cpu = Z80::new(); let mut hal = MockHal::default();
+            cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+                .copy_from_slice(&out.resident_bin);
+            for (name, value, expected) in [("inc", max, 4), ("dec", min, 4), ("mul", max, 4),
+                ("zero_div", 1, 5), ("shift", 1, 4), ("constant_shift", 1, 4), ("wrap", max, 0), ("sat", max, 0)] {
+                for i in 0..bytes { cpu.write8(a_addr + i as u16, (value >> (8 * i)) as u8); }
+                cpu.sp = 0xF000; cpu.write8(0xFFFF, 0x76); cpu.push16(0xFFFF);
+                cpu.pc = out.symbols[name]; cpu.halted = false;
+                let start = cpu.steps;
+                while !cpu.halted && Some(&cpu.pc) != out.symbols.get("__aun_panic") {
+                    assert!(cpu.steps - start < 100_000, "{ty} {name}"); cpu.step(&mut hal);
+                }
+                let actual = if cpu.halted { 0 } else { cpu.a };
+                assert_eq!(actual, if checks { expected } else { 0 }, "{ty} {name}, checks={checks}, signed={signed}");
+            }
+        }
+    }
+}
+
+#[test]
+fn z80_e2e_issue89_guard_spill_survives_failure_edge() {
+    // A value copied from BB scratch into a persistent slot must remain live
+    // on the guard's success edge, even when the failure block terminates.
+    let src = r#"
+        .org 0x0100
+        __aun_ram = 0xC000
+        guard:
+            ld hl, (0x8000)
+            ld (__aun_ram + 2), hl
+            ld hl, (__aun_ram + 2)
+            ld (__aun_ram), hl
+            ld hl, (__aun_ram)
+            ld (__aun_ram + 2), hl
+            ld hl, (__aun_ram + 2)
+            ld de, 0x8000
+            or a
+            sbc hl, de
+            jp nz, guard_bb2
+        guard_bb1:
+            halt
+        guard_bb2:
+            ld hl, (__aun_ram)
+            ret
+    "#;
+    let private = HashMap::from([("guard".to_string(), vec![(0xC000, 0xC004)])]);
+    let sb = HashMap::from([("guard".to_string(), (0xC002, 0xC004))]);
+    let asm = aun_z80::peephole::optimize_asm_full(src, &private, &sb, &Default::default());
+    let out = aun_z80::asm::assemble_z80(&asm, 0x0100).expect("assemble");
+    for value in [0x0200u16, 0x1234, 0xDEAD] {
+        let mut cpu = Z80::new(); let mut hal = MockHal::default();
+        cpu.ram[0x0100..0x0100 + out.bytes.len()].copy_from_slice(&out.bytes);
+        cpu.write8(0x8000, value as u8); cpu.write8(0x8001, (value >> 8) as u8);
+        cpu.call(&mut hal, out.symbols["guard"], 0, 1000);
+        assert_eq!(cpu.hl(), value, "{asm}");
     }
 }

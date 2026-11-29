@@ -62,7 +62,7 @@ pub fn optimize_asm_full(
         let (next1d, changed1d) = if fn_private_ranges.is_empty() {
             (next1c, false)
         } else {
-            coalesce_duplicate_private_spills(&next1c, fn_private_ranges)
+            coalesce_duplicate_private_spills(&next1c, fn_private_ranges, fn_sb_ranges)
         };
         let (next2, changed2) = if fn_private_ranges.is_empty() {
             (next1d, false)

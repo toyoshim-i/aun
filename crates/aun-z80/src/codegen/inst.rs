@@ -2795,6 +2795,9 @@ impl<'a> EmitCtx<'a> {
             } => {
                 let da_mem = self.fmt_dst_mem(*dst);
                 match (base.byte_size(), *frac_bits) {
+                    (4, 0) => {
+                        self.emit_copy32_from_val(*val, self.val_addr(*dst), true);
+                    }
                     (2, 8) => {
                         // q8_8::int() -> direct high-byte read (0T shift!), sign/zero extended to 16-bit
                         if self.val_in_reg.get(val) == Some(&RegLoc::BC) {
@@ -2840,7 +2843,7 @@ impl<'a> EmitCtx<'a> {
                     }
                     (2, 0) => {
                         self.emit_load_hl_from(*val);
-                        writeln!(self.asm, "    ld {da_mem}, hl").unwrap();
+                        self.emit_store_dst_hl(*dst);
                     }
                     (2, fb) => {
                         let lbl = self.fresh_label("fxint");
@@ -2858,7 +2861,7 @@ impl<'a> EmitCtx<'a> {
                     }
                     (1, 0) => {
                         self.emit_load_a_from(*val);
-                        writeln!(self.asm, "    ld {da_mem}, a").unwrap();
+                        self.emit_store_dst_a(*dst);
                     }
                     (1, fb) => {
                         let lbl = self.fresh_label("fxint");

@@ -45,6 +45,8 @@ Because Aun compiles the entire program as a single unit (AD-5), internal functi
   - Unsigned `u8 -|`: `SUB r; JR NC, $+3; XOR A` (3 bytes).
   - Signed `i8`/`i16` saturating ops check the `P/V` overflow flag (`JP PO, ...`) and clamp to `0x7F`/`0x80` (`0x7FFF`/`0x8000`).
 
+Debug builds and `--checks=overflow` lower checked arithmetic into MIR guards before register allocation. Overflow, zero-divisor and full-width shift-count checks call `__aun_panic` with the original operation's panic code and site. Integer multiplication checks operand magnitudes against the representable range without overflowing the check itself; small fixed-point operations use widened integer intermediates. These checks can add runtime calls, RAM and cycles, all included in the normal analyses. Release builds without the overflow check retain wrapping behavior, and explicit wrapping/saturating arithmetic keeps its selected mode.
+
 ### 2.2 State Machine Dispatch
 - **Standard (`JP (HL)`)**:
   - The state tag field stores a 16-bit pointer to the current state's handler (if 1 dispatched method) or state vtable (if multiple dispatched methods).
