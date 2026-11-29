@@ -11394,7 +11394,8 @@ fn z80_e2e_issue67_2_saturating_u8_imm_no_reg_hop() {
     let rest = &out.asm_listing[start..];
     let end = rest.find("\nmain:").unwrap_or(rest.len());
     let body = &rest[..end];
-    let sat_part = &body[..body.find("step_sat_sat_2:").expect("missing sat_2")];
+    // The signed `+| 3i8` still branches; the unsigned steps by one before it do not.
+    let sat_part = &body[..body.find("step_sat_sat_0:").expect("missing sat_0")];
     assert!(
         sat_part.contains("add a, 0x01")
             && sat_part.contains("sub 0x01")
@@ -13363,6 +13364,79 @@ fn z80_e2e_issue102_pool_free_runs_on_exit() {
             assert!(!cpu.halted, "double free must trap [{mode}]");
             assert_eq!(cpu.a, 2, "InvalidHandle [{mode}]");
             assert_eq!(read16(&cpu, addr("LOG")), 0, "no hook runs for a freed slot [{mode}]");
+        }
+    }
+}
+
+#[test]
+fn z80_e2e_issue79_saturating_steps_by_one() {
+    let src = r#"
+        static mut A8: u8;
+        static mut A16: u16;
+        static mut I8: u8;
+        static mut D8: u8;
+        static mut I16: u16;
+        static mut D16: u16;
+        static mut C8: u8;
+        static mut C16: u16;
+        pub fn values() {
+            I8 = A8 +| 1u8;
+            D8 = A8 -| 1u8;
+            I16 = A16 +| 1u16;
+            D16 = A16 -| 1u16;
+        }
+        pub fn commuted() {
+            I8 = 1u8 +| A8;
+            I16 = 1u16 +| A16;
+        }
+        pub fn in_place() {
+            C8 = C8 -| 1u8;
+            C16 = C16 -| 1u16;
+        }
+    "#;
+    let p = aun_front::compile_str(0, src).expect("front");
+    for (mode, opts) in [("debug", CompileOptions::debug()), ("release", CompileOptions::release())] {
+        let out = aun_z80::compile_z80_with_options(&p, &[], opts)
+            .unwrap_or_else(|e| panic!("[{mode}]: {e}"));
+        if mode == "release" {
+            assert!(out.asm_listing.contains("adc a, 0x00"), "branchless u8 decrement");
+            assert!(!out.asm_listing.contains("ld de, 0x0001"), "u16 step loads no constant");
+        }
+        let mut cpu = Z80::new();
+        let mut hal = MockHal::default();
+        cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+            .copy_from_slice(&out.resident_bin);
+        let addr = |name: &str| out.globals.iter().find(|g| g.name == name).unwrap().addr;
+        let read16 = |cpu: &Z80, a: u16| u16::from_le_bytes([cpu.read8(a), cpu.read8(a + 1)]);
+        let write16 = |cpu: &mut Z80, a: u16, v: u16| {
+            cpu.write8(a, v as u8);
+            cpu.write8(a + 1, (v >> 8) as u8);
+        };
+        let mut run = |cpu: &mut Z80, name: &str| {
+            cpu.halted = false;
+            cpu.call(&mut hal, out.symbols[name], 0, 10_000);
+        };
+        let wide = [0u16, 1, 2, 0x00FF, 0x0100, 0x0101, 0x7FFF, 0x8000, 0xFF00, 0xFFFE, 0xFFFF];
+        for v in 0u16..=255 {
+            let a8 = v as u8;
+            let a16 = wide[usize::from(v) % wide.len()];
+            cpu.write8(addr("A8"), a8);
+            write16(&mut cpu, addr("A16"), a16);
+            run(&mut cpu, "values");
+            assert_eq!(cpu.read8(addr("I8")), a8.saturating_add(1), "[{mode}] {a8} +| 1");
+            assert_eq!(cpu.read8(addr("D8")), a8.saturating_sub(1), "[{mode}] {a8} -| 1");
+            assert_eq!(read16(&cpu, addr("I16")), a16.saturating_add(1), "[{mode}] {a16} +| 1");
+            assert_eq!(read16(&cpu, addr("D16")), a16.saturating_sub(1), "[{mode}] {a16} -| 1");
+            cpu.write8(addr("I8"), 0);
+            write16(&mut cpu, addr("I16"), 0);
+            run(&mut cpu, "commuted");
+            assert_eq!(cpu.read8(addr("I8")), a8.saturating_add(1), "[{mode}] 1 +| {a8}");
+            assert_eq!(read16(&cpu, addr("I16")), a16.saturating_add(1), "[{mode}] 1 +| {a16}");
+            cpu.write8(addr("C8"), a8);
+            write16(&mut cpu, addr("C16"), a16);
+            run(&mut cpu, "in_place");
+            assert_eq!(cpu.read8(addr("C8")), a8.saturating_sub(1), "[{mode}]");
+            assert_eq!(read16(&cpu, addr("C16")), a16.saturating_sub(1), "[{mode}]");
         }
     }
 }

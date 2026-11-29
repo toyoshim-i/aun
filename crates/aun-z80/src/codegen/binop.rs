@@ -1811,6 +1811,19 @@ impl<'a> EmitCtx<'a> {
                     } else {
                         None
                     };
+                    // Unsigned ±1 needs no branch: the carry of the step folds it back.
+                    if !signed && self.const_vals.get(&s_rhs).is_some_and(|&c| c & 0xFF == 1) {
+                        self.emit_load_a_from(s_lhs);
+                        if op == IrBinOp::Add {
+                            writeln!(self.asm, "    add a, 0x01").unwrap();
+                            writeln!(self.asm, "    sbc a, 0x00").unwrap();
+                        } else {
+                            writeln!(self.asm, "    sub 0x01").unwrap();
+                            writeln!(self.asm, "    adc a, 0x00").unwrap();
+                        }
+                        self.emit_store_dst_a(dst);
+                        return;
+                    }
                     if let Some(rhs_op) = direct_rhs {
                         self.emit_load_a_from(s_lhs);
                         let lbl = self.fresh_label("sat");
@@ -2783,6 +2796,38 @@ impl<'a> EmitCtx<'a> {
                             self.emit_store_dst_hl(dst);
                             return;
                         }
+                    }
+                }
+                // Unsigned 16-bit ±1 only has to test for the one value that saturates.
+                if mode == ArithMode::Saturating
+                    && !signed
+                    && matches!(op, IrBinOp::Add | IrBinOp::Sub)
+                {
+                    let is_one = |v| self.const_vals.get(v).is_some_and(|&c| c & 0xFFFF == 1);
+                    let stepped = if is_one(&rhs) {
+                        Some(lhs)
+                    } else if op == IrBinOp::Add && is_one(&lhs) {
+                        Some(rhs)
+                    } else {
+                        None
+                    };
+                    if let Some(value) = stepped {
+                        self.emit_load_hl_from(value);
+                        let lbl = self.fresh_label("sat16");
+                        if op == IrBinOp::Add {
+                            writeln!(self.asm, "    inc hl").unwrap();
+                            writeln!(self.asm, "    ld a, h").unwrap();
+                            writeln!(self.asm, "    or l").unwrap();
+                            writeln!(self.asm, "    jr nz, {lbl}").unwrap();
+                        } else {
+                            writeln!(self.asm, "    ld a, h").unwrap();
+                            writeln!(self.asm, "    or l").unwrap();
+                            writeln!(self.asm, "    jr z, {lbl}").unwrap();
+                        }
+                        writeln!(self.asm, "    dec hl").unwrap();
+                        writeln!(self.asm, "{lbl}:").unwrap();
+                        self.emit_store_dst_hl(dst);
+                        return;
                     }
                 }
                 self.emit_load_hl_from(lhs);
