@@ -124,8 +124,7 @@ impl Checker {
                 }
             }
             TypeExpr::Pool { elem, capacity } => {
-                // TODO(#90): 2-byte handles for `N >= 256`, pool iteration, `alloc_or_panic`,
-                // and `Handle::NONE` are documented but not implemented.
+                // 2-byte handles for `N >= 256` are not implemented (see the language reference).
                 if *capacity == 0 || *capacity > 255 {
                     self.error(
                         format!("`Pool<T, {capacity}>` capacity must be in 1..=255 for 1-byte Handle<T>"),
@@ -828,6 +827,7 @@ impl Checker {
                     for attr in &st.attrs {
                         if attr.name == "layout" {
                             for arg in &attr.args {
+                                // TODO(#103): `soa` is recorded but no backend changes the layout.
                                 if arg == "soa" {
                                     soa = true;
                                 } else if let Some(n) = arg
@@ -934,6 +934,7 @@ impl Checker {
                             for attr in &st.attrs {
                                 if attr.name == "layout" {
                                     for arg in &attr.args {
+                                        // TODO(#103): `soa` is recorded but no backend changes the layout.
                                         if arg == "soa" {
                                             soa = true;
                                         } else if let Some(n) = arg
@@ -1555,6 +1556,9 @@ impl Checker {
 
     pub(super) fn const_scalar_type(&mut self, expr: &Expr, expected: &IrType) -> Option<IrType> {
         match &expr.kind {
+            ExprKind::Path(path) if path.as_slice() == ["Handle", "NONE"] => {
+                matches!(expected, IrType::Handle(_)).then(|| expected.clone())
+            }
             ExprKind::Path(path) if path.len() == 2 => self.enums.get(&path[0])
                 .filter(|(_, variants)| variants.contains_key(&path[1]))
                 .map(|(repr, _)| IrType::Enum { name: path[0].clone(), repr: *repr }),
@@ -1578,7 +1582,7 @@ impl Checker {
     pub(super) fn eval_const_expr(&mut self, expr: &Expr, expected_ty: &IrType) -> Option<i64> {
         let actual = self.const_scalar_type(expr, expected_ty);
         if let Some(actual) = &actual
-            && (matches!(actual, IrType::Enum { .. }) || matches!(expected_ty, IrType::Enum { .. }))
+            && (matches!(actual, IrType::Enum { .. } | IrType::Handle(_)) || matches!(expected_ty, IrType::Enum { .. } | IrType::Handle(_)))
             && actual != expected_ty
         {
             self.error(format!("enum initializer type mismatch: `{actual:?}` vs `{expected_ty:?}` (use explicit `as` cast)"), expr.span);
@@ -1590,6 +1594,10 @@ impl Checker {
             return None;
         }
         match &expr.kind {
+            ExprKind::Path(path) if path.as_slice() == ["Handle", "NONE"] => {
+                if matches!(expected_ty, IrType::Handle(_)) { Some(255) }
+                else { self.error("`Handle::NONE` requires a `Handle<T>` type context", expr.span); None }
+            }
             ExprKind::Path(path) if path.len() == 2 => self.enums.get(&path[0])
                 .and_then(|(_, variants)| variants.get(&path[1])).copied(),
             ExprKind::Cast { expr: inner, ty } => {
@@ -1650,7 +1658,7 @@ impl Checker {
             return bytes;
         }
         match expected_ty {
-            IrType::Int(_) | IrType::Enum { .. } | IrType::Fixed { .. } | IrType::Bool => {
+            IrType::Int(_) | IrType::Enum { .. } | IrType::Handle(_) | IrType::Fixed { .. } | IrType::Bool => {
                 let val = self.eval_const_expr(expr, expected_ty)?;
                 let mut out = vec![0u8; total_size];
                 let le = val.to_le_bytes();

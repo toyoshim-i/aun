@@ -1728,3 +1728,48 @@ pub fn f() -> u8 { X }
             assert!(crate::compile_str(0, &format!("{prefix} {body}")).is_err(), "accepted {body}");
         }
     }
+
+    #[test]
+    fn issue90_pool_none_requires_a_handle_context_and_allocates_checked() {
+        let prefix = "struct E { v: u8 } struct F { v: u8 } static mut P: Pool<E, 2>;";
+        for body in [
+            "fn bad() { let x = Handle::NONE; }",
+            "const BAD: u8 = Handle::NONE;",
+            "fn bad() { let x: u8 = Handle::NONE; }",
+            "fn bad(h: Handle<F>) { P.free(h); }",
+            "fn bad(p: &Pool<E, 2>) { p.alloc_or_panic(E { v: 1u8 }); }",
+        ] {
+            assert!(crate::compile_str(0, &format!("{prefix} {body}")).is_err(), "accepted {body}");
+        }
+        let src = format!(r#"{prefix}
+            const N: Handle<E> = Handle::NONE;
+            static H: Handle<E> = Handle::NONE;
+            fn go() -> Handle<E> {{
+                let h = P.alloc_or_panic(E {{ v: 1u8 }});
+                if Handle::NONE == h {{ return N; }}
+                h
+            }}
+        "#);
+        let p = crate::compile_str(0, &src).expect("typed NONE and checked alloc");
+        assert_eq!(p.globals.iter().find(|g| g.name == "H").unwrap().init, [255]);
+        aun_ir::verify::verify_program(&p).expect("valid checked allocation CFG");
+    }
+
+    #[test]
+    fn issue90_pool_iteration_rejects_misuse() {
+        let prefix = "struct E { v: u8 } static mut P: Pool<E, 2>; static mut A: [u8; 2];";
+        for body in [
+            "fn bad() { for h in A.iter_handles() {} }",
+            "fn bad() { for h in P.iter() {} }",
+            "fn bad() { for h in P.iter_handles(1u8) {} }",
+            "fn bad(p: &Pool<E, 2>) { for e in p.iter_mut() {} }",
+            "fn bad() { for h in P.iter_handles() {} let x = h; }",
+            "fn bad() { for h in P.iter_handles() { let x: u8 = h; } }",
+            "fn bad() { for h in P.iter_handles() { h = Handle::NONE; } }",
+            "fn bad() { for e in P.iter_mut() { e.v = true; } }",
+        ] {
+            assert!(crate::compile_str(0, &format!("{prefix} {body}")).is_err(), "accepted {body}");
+        }
+        let src = format!("{prefix} fn ok(p: &Pool<E, 2>) {{ #[max_iters(2)] for h in p.iter_handles() {{ let v = p.get(h).v; }} }}");
+        crate::compile_str(0, &src).expect("iteration over an immutable pool");
+    }

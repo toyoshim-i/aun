@@ -13218,3 +13218,71 @@ fn z80_e2e_issue77_match_dispatch_values_and_narrowed_transitions() {
         }
     }
 }
+
+#[test]
+fn z80_e2e_issue90_pool_iteration_none_and_alloc_or_panic() {
+    // Capacities on both sides of the single-byte bitmap specialization.
+    for cap in [3u8, 8, 9, 20] {
+        let src = format!(
+            r#"
+            struct E {{ v: u8, w: u16 }}
+            static mut P: Pool<E, {cap}>;
+            static mut FULL: u8;
+            static mut SUM: u16;
+            static mut ORDER: u16;
+            pub fn main() {{
+                for i in 0u8..{cap}u8 {{ P.alloc_or_panic(E {{ v: i, w: i as u16 }}); }}
+                FULL = if P.alloc(E {{ v: 0u8, w: 0u16 }}) == Handle::NONE {{ 1u8 }} else {{ 0u8 }};
+                for h in P.iter_handles() {{
+                    if P.get(h).v % 3u8 == 0u8 {{ P.free(h); }}
+                }}
+                for item in P.iter_mut() {{ item.w = item.w +% 100u16; }}
+                SUM = 0u16;
+                ORDER = 0u16;
+                for h in P.iter_handles() {{
+                    SUM = SUM +% P.get(h).w;
+                    ORDER = ORDER *% 31u16 +% (P.get(h).v as u16);
+                }}
+            }}
+            pub fn overfill() {{
+                for i in 0u8..={cap}u8 {{ P.alloc_or_panic(E {{ v: i, w: 0u16 }}); }}
+            }}
+        "#
+        );
+        let live = || (0..u16::from(cap)).filter(|i| i % 3 != 0);
+        let sum = live().fold(0u16, |a, i| a.wrapping_add(i + 100));
+        let order = live().fold(0u16, |a, i| a.wrapping_mul(31).wrapping_add(i));
+        let p = aun_front::compile_str(0, &src).expect("front");
+        for (mode, opts) in [("debug", CompileOptions::debug()), ("release", CompileOptions::release())] {
+            let out = aun_z80::compile_z80_with_options(&p, &[], opts)
+                .unwrap_or_else(|e| panic!("cap {cap} [{mode}]: {e}"));
+            let mut cpu = Z80::new();
+            let mut hal = MockHal::default();
+            cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+                .copy_from_slice(&out.resident_bin);
+            let addr = |name: &str| out.globals.iter().find(|g| g.name == name).unwrap().addr;
+            cpu.call(&mut hal, out.symbols["main"], 0, 200_000);
+            let read16 = |cpu: &Z80, a: u16| u16::from_le_bytes([cpu.read8(a), cpu.read8(a + 1)]);
+            assert_eq!(cpu.read8(addr("FULL")), 1, "cap {cap} [{mode}]");
+            assert_eq!(read16(&cpu, addr("SUM")), sum, "cap {cap} [{mode}]");
+            assert_eq!(read16(&cpu, addr("ORDER")), order, "cap {cap} [{mode}]");
+
+            // `alloc_or_panic` on a full pool traps in debug and release alike.
+            let pool = addr("P");
+            for byte in 0..u16::from(cap).div_ceil(8) {
+                cpu.write8(pool + u16::from(cap) * 3 + byte, 0);
+            }
+            cpu.halted = false;
+            cpu.sp = 0xF000;
+            cpu.write8(0xFFFF, 0x76);
+            cpu.push16(0xFFFF);
+            cpu.pc = out.symbols["overfill"];
+            while !cpu.halted && cpu.pc != out.symbols["__aun_panic"] {
+                assert!(cpu.steps < 500_000, "timeout: cap {cap} [{mode}]");
+                cpu.step(&mut hal);
+            }
+            assert!(!cpu.halted, "overfill must trap: cap {cap} [{mode}]");
+            assert_eq!(cpu.a, 2, "InvalidHandle: cap {cap} [{mode}]");
+        }
+    }
+}

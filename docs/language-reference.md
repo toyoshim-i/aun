@@ -107,7 +107,7 @@ Aun achieves static memory safety with **zero lifetime annotations** by restrict
 
 ## 4. `Pool<T, N>` and `Handle<T>`
 
-`Pool<T, N>` is a statically allocated fixed-capacity object pool (`1 <= N <= 255` for 1-byte handles; `256 <= N <= 65535` uses 2-byte `u16` handles).
+`Pool<T, N>` is a statically allocated fixed-capacity object pool. The current implementation supports `1 <= N <= 255`; capacities of 256 or more and 2-byte handles are not yet implemented and are rejected.
 
 ```aun
 #[layout(soa, align(256))]
@@ -116,19 +116,22 @@ static mut BALLS: Pool<Ball, 16>;
 
 ### 4.1 Handle Representation
 - `Handle<T>` is **always 1 byte (`u8`)** for `N <= 255` in both Debug and Release builds so struct and RAM layouts remain identical across build modes.
-- Sentinel value `Handle::<T>::NONE` (`0xFF` for `N <= 255`, reserving `N <= 255` indices `0..N-1`; hence max capacity for 1-byte handle with `NONE` is `255` if `Option`-like sentinel is used, or `255` slots `0..254`).
+- Sentinel value `Handle::NONE` is `0xFF`; valid indices are `0..N-1`, at most `0..254`. It requires a `Handle<T>` type context, such as `let h: Handle<E> = Handle::NONE`, a function return type, or comparison with a typed handle.
 - **Debug UAF / Bounds Detection**:
   - In Debug builds, the compiler allocates a separate side table (`alive_bits` bitmap and, on host/debug, optional slot epoch metadata) outside the `Pool`'s SoA arrays.
   - Every `pool.get(h)` / `pool.get_mut(h)` / `pool.free(h)` verifies `h < N` and `alive[h] == true`, trapping with `PanicCode::InvalidHandle` on failure.
   - In Release builds, the side table and all checks are completely eliminated (0 bytes RAM, 0 bytes code). Because `Handle<T>` intentionally has no generation tag to fit in 1 byte, ABA reuse of a freed slot is caught in Debug but unchecked in Release by design (AD-12).
 
 ### 4.2 Pool Operations
-- `pool.alloc(init: T) -> Handle<T>` (returns `Handle::NONE` if full, or `pool.alloc_or_panic(init)`).
-- `pool.free(h: Handle<T>)` (runs `on_exit` if `T` is a `machine`).
+- `pool.alloc(init: T) -> Handle<T>` returns `Handle::NONE` if full. `pool.alloc_or_panic(init)` instead traps with `PanicCode::InvalidHandle` when full, including in release builds.
+- `pool.free(h: Handle<T>)` (runs `on_exit` if `T` is a `machine`). *(Note: the `on_exit` call is not yet implemented; tracked in issue `#102`.)*
 - `pool.get(h: Handle<T>) -> &T` / `pool.get_mut(h: Handle<T>) -> &mut T` (second-class references).
-- `for h in pool.iter_handles() { ... }` / `for item in pool.iter_mut() { ... }`.
+- `for h in pool.iter_handles() { ... }` / `for item in pool.iter_mut() { ... }` visit the live slots in ascending index order. `h` is a `Handle<T>`; `item` is a `&mut T` and needs a mutable pool. `break`, `continue` and `#[max_iters(N)]` work as in other loops.
+  - Liveness is read when the traversal reaches a slot, so the body may free the current slot (do not use `item` after freeing its slot), and a slot allocated ahead of the traversal is visited.
 
 ### 4.3 `#[layout(soa, align(256))]`
+*(Note: `soa` is accepted but the layout transformation is not yet implemented; tracked in issue `#103`.)*
+
 - Transforms `Pool<Struct, N>` into one contiguous array per field, each aligned to a 256-byte boundary (`0xXX00`).
 - On Z80, accessing `pool[h].field` compiles to:
   ```z80

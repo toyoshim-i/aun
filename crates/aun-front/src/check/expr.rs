@@ -279,6 +279,15 @@ impl<'a> FnLowerer<'a> {
                 None
             }
             ExprKind::Path(segs) => {
+                if segs.as_slice() == ["Handle", "NONE"] {
+                    let Some(ty @ IrType::Handle(_)) = expected else {
+                        self.checker.error("`Handle::NONE` requires a `Handle<T>` type context", expr.span);
+                        return None;
+                    };
+                    let dst = self.fresh_val();
+                    self.emit(IrInst::ConstInt { dst, ty: ty.clone(), val: 255 });
+                    return Some((dst, ty.clone()));
+                }
                 if segs.len() == 2
                     && let Some((repr, variants)) = self.checker.enums.get(&segs[0])
                     && let Some(&val) = variants.get(&segs[1])
@@ -447,8 +456,16 @@ impl<'a> FnLowerer<'a> {
                     BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
                 );
                 let operand_expected = if is_cmp { None } else { expected };
-                let (lval, lty) = self.lower_expr(lhs, operand_expected)?;
-                let (rval, rty) = self.lower_expr(rhs, Some(&lty))?;
+                let ((lval, lty), (rval, rty)) = if is_cmp
+                    && matches!(&lhs.kind, ExprKind::Path(p) if p.as_slice() == ["Handle", "NONE"])
+                {
+                    let right = self.lower_expr(rhs, None)?;
+                    (self.lower_expr(lhs, Some(&right.1))?, right)
+                } else {
+                    let left = self.lower_expr(lhs, operand_expected)?;
+                    let right = self.lower_expr(rhs, Some(&left.1))?;
+                    (left, right)
+                };
                 if lty != rty {
                     self.checker.error(
                         format!(
@@ -1121,7 +1138,7 @@ impl<'a> FnLowerer<'a> {
                         IrType::Pool { elem, capacity } => {
                             let elem_size = self.checker.program.type_size(&elem);
                             match method.as_str() {
-                                "alloc" => {
+                                "alloc" | "alloc_or_panic" => {
                                     if !rmut {
                                         self.checker.error("cannot call `.alloc()` on immutable pool", expr.span);
                                         return None;
@@ -1157,7 +1174,23 @@ impl<'a> FnLowerer<'a> {
                                         elem_size,
                                         capacity,
                                     });
-                                    return Some((dst, IrType::Handle(elem)));
+                                    let handle_ty = IrType::Handle(elem);
+                                    if method == "alloc_or_panic" {
+                                        let none = self.fresh_val();
+                                        self.emit(IrInst::ConstInt { dst: none, ty: handle_ty.clone(), val: 255 });
+                                        let valid = self.fresh_val();
+                                        let site_id = self.checker.program.intern_site(expr.span);
+                                        self.emit(IrInst::BinOp { dst: valid, op: IrBinOp::Ne,
+                                            mode: ArithMode::Wrapping, ty: handle_ty.clone(), lhs: dst, rhs: none, site_id });
+                                        let ok = self.new_block();
+                                        let fail = self.new_block();
+                                        self.set_term(Terminator::Branch { cond: valid, then_bb: ok, else_bb: fail });
+                                        self.cur_bb = fail;
+                                        self.emit(IrInst::Panic { code: PanicCode::InvalidHandle, site_id });
+                                        self.set_term(Terminator::Unreachable);
+                                        self.cur_bb = ok;
+                                    }
+                                    return Some((dst, handle_ty));
                                 }
                                 "free" => {
                                     if !rmut {
@@ -1180,6 +1213,7 @@ impl<'a> FnLowerer<'a> {
                                         return None;
                                     }
                                     let site_id = self.checker.program.intern_site(expr.span);
+                                    // TODO(#102): run `on_exit` before releasing a machine slot.
                                     self.emit(IrInst::PoolFree {
                                         pool_addr: raddr,
                                         handle: hval,

@@ -2372,3 +2372,99 @@ mod ref_field_regression_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod pool_allocation_regression_tests {
+    #[test]
+    fn issue90_pool_none_and_alloc_or_panic_in_checked_and_unchecked_modes() {
+        let src = r#"
+            struct E { v: u8 }
+            static mut P: Pool<E, 2>;
+            static EMPTY: Handle<E> = Handle::NONE;
+            #[test] fn allocate() {
+                assert!(EMPTY == Handle::NONE);
+                let a = P.alloc_or_panic(E { v: 11u8 });
+                let b = P.alloc_or_panic(E { v: 22u8 });
+                assert!(a != Handle::NONE); assert!(Handle::NONE != b);
+                assert!(P.get(a).v == 11u8); assert!(P.get(b).v == 22u8);
+                let c = P.alloc(E { v: 33u8 });
+                assert!(c == Handle::NONE);
+                P.free(a);
+                let d = P.alloc_or_panic(E { v: 44u8 });
+                assert!(d == a); assert!(P.get(d).v == 44u8);
+            }
+            #[test] #[should_panic(InvalidHandle)] fn full() {
+                let a = P.alloc(E { v: 1u8 });
+                let b = P.alloc(E { v: 2u8 });
+                P.alloc_or_panic(E { v: 3u8 });
+            }
+        "#;
+        let p = aun_front::compile_str(0, src).expect("front");
+        for checked in [false, true] {
+            let mut p = p.clone(); aun_ir::opt::optimize_program(&mut p);
+            let mut interp = super::Interpreter::new();
+            interp.check_bounds = checked; interp.check_overflow = checked;
+            let outcomes = interp.run_tests(&p);
+            assert_eq!(outcomes.len(), 2);
+            for (_, result) in outcomes { assert!(matches!(result, super::TestOutcome::Passed), "checked={checked}: {result:?}"); }
+        }
+    }
+
+    #[test]
+    fn issue90_pool_iteration_visits_live_slots_in_ascending_order() {
+        let src = r#"
+            struct E { v: u8, w: u16 }
+            static mut P: Pool<E, 10>;
+            static mut BYTES: Pool<u8, 3>;
+            fn total(pool: &Pool<E, 10>) -> u16 {
+                let mut sum: u16 = 0u16;
+                for h in pool.iter_handles() { sum = sum +% pool.get(h).w; }
+                sum
+            }
+            fn bump(pool: &mut Pool<E, 10>) {
+                for item in pool.iter_mut() { item.w = item.w +% 100u16; }
+            }
+            #[test] fn walk() {
+                for h in P.iter_handles() { assert!(false); }
+                for i in 0u8..10u8 { P.alloc_or_panic(E { v: i, w: i as u16 }); }
+                // Freeing the visited slot keeps the traversal going.
+                for h in P.iter_handles() {
+                    if P.get(h).v % 3u8 == 0u8 { P.free(h); }
+                }
+                bump(&mut P);
+                // Remaining: 1 2 4 5 7 8
+                assert!(total(&P) == 627u16);
+                let mut order: u16 = 0u16;
+                for item in P.iter_mut() {
+                    if item.v == 2u8 { continue; }
+                    if item.v == 7u8 { break; }
+                    order = order *% 10u16 +% (item.v as u16);
+                }
+                assert!(order == 145u16);
+                let mut pairs: u8 = 0u8;
+                for a in P.iter_handles() {
+                    for b in P.iter_handles() { if a != b { pairs = pairs +% 1u8; } }
+                }
+                assert!(pairs == 30u8);
+                BYTES.alloc_or_panic(3u8);
+                BYTES.alloc_or_panic(4u8);
+                for b in BYTES.iter_mut() { *b = *b *% 2u8; }
+                let mut n: u8 = 0u8;
+                for h in BYTES.iter_handles() { n = n +% *BYTES.get(h); }
+                assert!(n == 14u8);
+            }
+        "#;
+        let p = aun_front::compile_str(0, src).expect("front");
+        aun_ir::verify::verify_program(&p).expect("verify");
+        for checked in [false, true] {
+            let mut p = p.clone();
+            aun_ir::opt::optimize_program(&mut p);
+            let mut interp = super::Interpreter::new();
+            interp.check_bounds = checked;
+            interp.check_overflow = checked;
+            for (name, result) in interp.run_tests(&p) {
+                assert!(matches!(result, super::TestOutcome::Passed), "{name} checked={checked}: {result:?}");
+            }
+        }
+    }
+}

@@ -1622,6 +1622,18 @@ impl Parser {
                     let (var, _) = self.expect_ident("expected loop variable name")?;
                     self.expect(&TokenKind::In, "expected `in` after loop variable")?;
                     let start_expr = self.parse_expr_no_struct()?;
+                    if self.check(&TokenKind::LBrace)
+                        && let ExprKind::MethodCall { receiver, method, args } = &start_expr.kind
+                        && args.is_empty()
+                        && matches!(method.as_str(), "iter_handles" | "iter_mut")
+                    {
+                        let by_ref = method == "iter_mut";
+                        let pool = (**receiver).clone();
+                        let body = self.parse_block()?;
+                        let span = Span::new(fstart.file_id, fstart.start, body.span.end);
+                        stmts.push(Stmt::ForPool { var, pool, by_ref, body, max_iters, span });
+                        continue;
+                    }
                     let inclusive = if self.eat(&TokenKind::DotDotEq) {
                         true
                     } else {

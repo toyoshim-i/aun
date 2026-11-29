@@ -549,7 +549,194 @@ impl<'a> FnLowerer<'a> {
                 self.scopes.pop();
                 self.cur_bb = exit_bb;
             }
+            Stmt::ForPool {
+                var,
+                pool,
+                by_ref,
+                body,
+                max_iters,
+                span,
+            } => self.lower_for_pool(var, pool, *by_ref, body, *max_iters, *span),
         }
+    }
+
+    /// Walks the live slots of a pool in ascending order by testing the alive bitmap
+    /// that follows the element storage. Liveness is read when a slot is reached, so
+    /// the body may free (or allocate) slots.
+    fn lower_for_pool(
+        &mut self,
+        var: &str,
+        pool: &Expr,
+        by_ref: bool,
+        body: &Block,
+        max_iters: Option<u32>,
+        span: Span,
+    ) {
+        let method = if by_ref { "iter_mut" } else { "iter_handles" };
+        let is_place = matches!(
+            pool.kind,
+            ExprKind::Ident(_) | ExprKind::Field { .. } | ExprKind::Index { .. } | ExprKind::Deref(_)
+        );
+        if !is_place {
+            self.checker
+                .error(format!("`.{method}()` requires a `Pool` variable"), pool.span);
+            return;
+        }
+        let Some((mut addr, mut ty, mut is_mut, mut is_vol)) = self.lower_lvalue_ext(pool) else {
+            return;
+        };
+        if let IrType::Ref { mutable, inner } = ty {
+            let loaded = self.fresh_val();
+            self.emit(IrInst::LoadPtr {
+                dst: loaded,
+                addr,
+                ty: IrType::Ref { mutable, inner: inner.clone() },
+                volatile: is_vol,
+            });
+            (addr, ty, is_mut, is_vol) = (loaded, *inner, mutable, false);
+        }
+        let IrType::Pool { elem, capacity } = ty.clone() else {
+            self.checker.error(
+                format!("`.{method}()` requires a `Pool`, found `{ty:?}`"),
+                pool.span,
+            );
+            return;
+        };
+        if by_ref && !is_mut {
+            self.checker
+                .error("cannot call `.iter_mut()` on immutable pool", pool.span);
+            return;
+        }
+        let elem_size = self.checker.program.type_size(&elem);
+        let site_id = self.checker.program.intern_site(span);
+        let u8_ty = IrType::Int(IntType::U8);
+        let pool_ty = IrType::Ref { mutable: is_mut, inner: Box::new(ty) };
+        let var_ty = if by_ref {
+            IrType::Ref { mutable: true, inner: elem.clone() }
+        } else {
+            IrType::Handle(elem.clone())
+        };
+
+        self.scopes.push(HashMap::new());
+        let pool_slot = self.alloc_local_slot(format!("__pool_{var}"), pool_ty.clone(), false);
+        self.emit(IrInst::StoreLocal { slot: pool_slot, val: addr, ty: pool_ty.clone() });
+        let idx_slot = self.alloc_local_slot(format!("__idx_{var}"), u8_ty.clone(), true);
+        let mask_slot = self.alloc_local_slot(format!("__mask_{var}"), u8_ty.clone(), true);
+        for (slot, init) in [(idx_slot, 0), (mask_slot, 1)] {
+            let val = self.emit_u8_const(init);
+            self.emit(IrInst::StoreLocal { slot, val, ty: u8_ty.clone() });
+        }
+        let var_slot = self.alloc_local(var.to_string(), var_ty.clone(), false);
+
+        let cond_bb = self.new_block();
+        self.func_mut()
+            .loop_bounds
+            .insert(cond_bb, max_iters.unwrap_or(u32::from(capacity)));
+        let test_bb = self.new_block();
+        let body_bb = self.new_block();
+        let step_bb = self.new_block();
+        let exit_bb = self.new_block();
+        self.set_term(Terminator::Goto(cond_bb));
+
+        self.cur_bb = cond_bb;
+        let idx = self.emit_load_u8(idx_slot);
+        let cap = self.emit_u8_const(i64::from(capacity));
+        let in_range = self.emit_u8_op(IrBinOp::Lt, idx, cap, site_id);
+        self.set_term(Terminator::Branch { cond: in_range, then_bb: test_bb, else_bb: exit_bb });
+
+        self.cur_bb = test_bb;
+        let base = self.fresh_val();
+        self.emit(IrInst::LoadLocal { dst: base, slot: pool_slot, ty: pool_ty.clone() });
+        let bitmap = self.fresh_val();
+        self.emit(IrInst::FieldAddr { dst: bitmap, base, byte_offset: elem_size * capacity });
+        let idx = self.emit_load_u8(idx_slot);
+        let three = self.emit_u8_const(3);
+        let byte_index = self.emit_u8_op(IrBinOp::Shr, idx, three, site_id);
+        let byte_addr = self.fresh_val();
+        self.emit(IrInst::IndexAddr {
+            dst: byte_addr,
+            base: bitmap,
+            index: byte_index,
+            elem_size: 1,
+            len: capacity.div_ceil(8),
+            site_id,
+        });
+        let byte = self.fresh_val();
+        self.emit(IrInst::LoadPtr { dst: byte, addr: byte_addr, ty: u8_ty.clone(), volatile: is_vol });
+        let mask = self.emit_load_u8(mask_slot);
+        let bit = self.emit_u8_op(IrBinOp::BitAnd, byte, mask, site_id);
+        let zero = self.emit_u8_const(0);
+        let live = self.emit_u8_op(IrBinOp::Ne, bit, zero, site_id);
+        self.set_term(Terminator::Branch { cond: live, then_bb: body_bb, else_bb: step_bb });
+
+        self.cur_bb = body_bb;
+        let idx = self.emit_load_u8(idx_slot);
+        let item = self.fresh_val();
+        if by_ref {
+            let base = self.fresh_val();
+            self.emit(IrInst::LoadLocal { dst: base, slot: pool_slot, ty: pool_ty });
+            self.emit(IrInst::PoolElemAddr {
+                dst: item,
+                pool_addr: base,
+                handle: idx,
+                elem_size,
+                capacity,
+                site_id,
+            });
+        } else {
+            self.emit(IrInst::Cast { dst: item, val: idx, from_ty: u8_ty.clone(), to_ty: var_ty.clone() });
+        }
+        self.emit(IrInst::StoreLocal { slot: var_slot, val: item, ty: var_ty });
+        self.loop_stack.push((step_bb, exit_bb));
+        self.lower_block(body, None);
+        self.loop_stack.pop();
+        if !self.is_terminated() {
+            self.set_term(Terminator::Goto(step_bb));
+        }
+
+        self.cur_bb = step_bb;
+        let idx = self.emit_load_u8(idx_slot);
+        let one = self.emit_u8_const(1);
+        let next = self.emit_u8_op(IrBinOp::Add, idx, one, site_id);
+        self.emit(IrInst::StoreLocal { slot: idx_slot, val: next, ty: u8_ty.clone() });
+        // Rotate the bit mask left so it wraps back to bit 0 at each bitmap byte.
+        let mask = self.emit_load_u8(mask_slot);
+        let one = self.emit_u8_const(1);
+        let seven = self.emit_u8_const(7);
+        let high = self.emit_u8_op(IrBinOp::Shl, mask, one, site_id);
+        let low = self.emit_u8_op(IrBinOp::Shr, mask, seven, site_id);
+        let rotated = self.emit_u8_op(IrBinOp::BitOr, high, low, site_id);
+        self.emit(IrInst::StoreLocal { slot: mask_slot, val: rotated, ty: u8_ty });
+        self.set_term(Terminator::Goto(cond_bb));
+
+        self.scopes.pop();
+        self.cur_bb = exit_bb;
+    }
+
+    fn emit_u8_const(&mut self, val: i64) -> ValueId {
+        let dst = self.fresh_val();
+        self.emit(IrInst::ConstInt { dst, ty: IrType::Int(IntType::U8), val });
+        dst
+    }
+
+    fn emit_load_u8(&mut self, slot: SlotId) -> ValueId {
+        let dst = self.fresh_val();
+        self.emit(IrInst::LoadLocal { dst, slot, ty: IrType::Int(IntType::U8) });
+        dst
+    }
+
+    fn emit_u8_op(&mut self, op: IrBinOp, lhs: ValueId, rhs: ValueId, site_id: u16) -> ValueId {
+        let dst = self.fresh_val();
+        self.emit(IrInst::BinOp {
+            dst,
+            op,
+            mode: ArithMode::Wrapping,
+            ty: IrType::Int(IntType::U8),
+            lhs,
+            rhs,
+            site_id,
+        });
+        dst
     }
 
     pub(super) fn emit_aggregate_copy_to_addr(
