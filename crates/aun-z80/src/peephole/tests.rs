@@ -1543,3 +1543,27 @@ foo_bb1:
         let got2 = optimize_asm(&writes_a);
         assert!(got2.contains("push af"), "{got2}");
     }
+
+    #[test]
+    fn ld_a_src_then_ld_r_a_folds_when_a_dead() {
+        let input = "\
+foo:
+    ld a, (hl)
+    ld e, a
+    ld a, 0x10
+    ret ; @live=b,c,a
+";
+        let got = optimize_asm(input);
+        assert!(got.contains("ld e, (hl)"), "{got}");
+        assert!(!got.contains("ld e, a"), "{got}");
+
+        // When A is live-out (read by caller/callee), keep `ld a, (hl); ld e, a`.
+        let live_a = "\
+foo:
+    ld a, (hl)
+    ld e, a
+    ret ; @live=a,b,c
+";
+        let got_live = optimize_asm(live_a);
+        assert!(got_live.contains("ld e, a"), "{got_live}");
+    }

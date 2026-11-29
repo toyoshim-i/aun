@@ -363,6 +363,53 @@ pub(super) fn run_pass(lines: &[String]) -> (Vec<String>, bool) {
                     }
                 }
 
+                // Rule 3g: `ld a, <src>; ld <r>, a` -> `ld <r>, <src>` when `A` is dead afterward and
+                // `<src>` is directly encodable for `ld <r>, <src>` (`b/c/d/e/h/l`, `(hl)`, `(ix/iy+d)`, imm).
+                if mnemonic == "ld"
+                    && ops.len() == 2
+                    && ops[0].eq_ignore_ascii_case("a")
+                    && let Some(ni) = next_non_comment(&kinds, i + 1)
+                    && let LineKind::Inst {
+                        mnemonic: m2,
+                        ops: ops2,
+                    } = &kinds[ni]
+                    && m2 == "ld"
+                    && ops2.len() == 2
+                    && ops2[1].eq_ignore_ascii_case("a")
+                    && matches!(
+                        ops2[0].trim().to_ascii_lowercase().as_str(),
+                        "b" | "c" | "d" | "e" | "h" | "l"
+                    )
+                    && !lines[i + 1..ni].iter().any(|l| {
+                        matches!(
+                            l.trim(),
+                            "; @aun:asm_begin"
+                                | "; @aun:asm_end"
+                                | "; @aun:volatile_begin"
+                                | "; @aun:volatile_end"
+                        )
+                    })
+                {
+                    let src_l = ops[1].trim().to_ascii_lowercase();
+                    let valid_src = matches!(
+                        src_l.as_str(),
+                        "b" | "c" | "d" | "e" | "h" | "l" | "(hl)"
+                    ) || parse_ix_disp(&ops[1]).is_some()
+                        || (!is_mem_operand(&ops[1])
+                            && !matches!(src_l.as_str(), "a" | "i" | "r" | "(bc)" | "(de)"));
+                    if valid_src && reg8_dead_after(lines, 0, lines.len(), ni + 1, 'a') {
+                        let dst_r = ops2[0].trim().to_ascii_lowercase();
+                        out.push(format!("    ld {dst_r}, {}", ops[1].trim()));
+                        for line in &lines[i + 1..ni] {
+                            out.push(line.clone());
+                        }
+                        a_is_zero = false;
+                        changed = true;
+                        i = ni + 1;
+                        continue;
+                    }
+                }
+
                 // Rule 3b: `ld a, (ix + d); inc/dec a; ld (ix + d), a` -> `inc/dec (ix + d)` (7B -> 3B!)
                 // when `a` is dead afterward (next instruction overwrites `a` or jumps to a `_bb` label).
                 if mnemonic == "ld"

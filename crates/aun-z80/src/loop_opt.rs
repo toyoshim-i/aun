@@ -29,7 +29,7 @@ pub fn optimize_z80_program(program: &mut IrProgram, is_release: bool) {
         convert_trip_counters_to_countdown(func);
         convert_u16_countup_to_countdown(func);
         colocate_div_rem(func);
-        schedule_loads_near_use_with_context(func, structs, machines, globals);
+        schedule_loads_near_use_with_context(func, structs, machines, globals, &program.externs);
     }
 }
 
@@ -6475,7 +6475,7 @@ pub fn sink_cold_loads_with_context(
 /// use within each basic block, avoiding simultaneous live ranges and immediate `__aun_ram`
 /// spill-then-reload pairs when loading multiple struct fields back-to-back.
 pub fn schedule_loads_near_use(func: &mut IrFunction) -> bool {
-    schedule_loads_near_use_with_context(func, &[], &[], &[])
+    schedule_loads_near_use_with_context(func, &[], &[], &[], &[])
 }
 
 fn is_movable_pure_for_schedule(inst: &IrInst) -> bool {
@@ -6501,6 +6501,7 @@ pub fn schedule_loads_near_use_with_context(
     structs: &[StructDef],
     machines: &[MachineDef],
     globals: &[IrGlobal],
+    externs: &[IrExternFn],
 ) -> bool {
     let escaped = collect_escaped_slots(func);
     let is_escaped = |slot: SlotId| -> bool {
@@ -6606,10 +6607,32 @@ pub fn schedule_loads_near_use_with_context(
                 && func.blocks[bi].insts[ii + 1..target_pos]
                     .iter()
                     .all(|m| matches!(m, IrInst::ConstInt { .. } | IrInst::ConstBool { .. }));
+            // For ExternCall, sinking the `in A` arg past sibling operand chains avoids spilling A
+            // across the evaluation of other arguments.
+            let is_call_acc_arg = match func.blocks[bi].insts.get(limit) {
+                Some(IrInst::ExternCall {
+                    extern_fn, args, ..
+                }) => externs.get(*extern_fn as usize).is_some_and(|ef| {
+                    let mut acc_idx = None;
+                    for (i, (_, _, reg)) in ef.params.iter().enumerate() {
+                        if reg.eq_ignore_ascii_case("a") && args.get(i) == Some(&dst) {
+                            acc_idx = Some(i);
+                            break;
+                        }
+                    }
+                    acc_idx.is_some_and(|ai| {
+                        args.iter()
+                            .enumerate()
+                            .all(|(i, &v)| i == ai || v != dst)
+                    })
+                }),
+                _ => false,
+            };
             // Also avoid swapping an instruction past a sibling operand chain that solely builds
             // another operand of the same `limit` instruction (e.g., `w1 = *p11; w2 = *p13; w1 + w2`):
             // reversing `(w1, w2)` -> `(w2, w1)` saves no spills and breaks sequential HL walking.
-            let only_sibling_operands_for_limit = target_pos == limit
+            let only_sibling_operands_for_limit = !is_call_acc_arg
+                && target_pos == limit
                 && target_pos > ii + 1
                 && {
                     let mid = &func.blocks[bi].insts[ii + 1..target_pos];
@@ -9674,7 +9697,7 @@ pub fn find_u16_return(n: u16, want: u16) -> u16 {
             }],
             11,
         );
-        assert!(schedule_loads_near_use_with_context(&mut f_pos, &structs, &[], &[]));
+        assert!(schedule_loads_near_use_with_context(&mut f_pos, &structs, &[], &[], &[]));
         let pos_store_xpx = f_pos.blocks[0]
             .insts
             .iter()
@@ -9714,7 +9737,7 @@ pub fn find_u16_return(n: u16, want: u16) -> u16 {
             }],
             5,
         );
-        schedule_loads_near_use_with_context(&mut f_neg, &structs, &[], &[]);
+        schedule_loads_near_use_with_context(&mut f_neg, &structs, &[], &[], &[]);
         let pos_load = f_neg.blocks[0]
             .insts
             .iter()
@@ -9729,6 +9752,75 @@ pub fn find_u16_return(n: u16, want: u16) -> u16 {
             pos_load < pos_store,
             "LoadPtr MUST NOT move past potentially aliasing StorePtr:\n{:?}",
             f_neg.blocks[0].insts
+        );
+    }
+
+    #[test]
+    fn schedule_loads_sinks_extern_in_a_arg_past_sibling_load() {
+        let u8t = IrType::Int(IntType::U8);
+        let u16t = IrType::Int(IntType::U16);
+        let externs = vec![IrExternFn {
+            name: "opn_write".into(),
+            params: vec![
+                ("reg".into(), u8t.clone(), "A".into()),
+                ("val".into(), u8t.clone(), "L".into()),
+            ],
+            ret: None,
+            clobbers: Some(vec!["A".into(), "F".into()]),
+            requires_di: false,
+            requires_banks: Vec::new(),
+            fixed_addr: None,
+            no_callback: true,
+            owner_state: None,
+            wcet_tstates: None,
+            max_iters: None,
+            loop_bounds: HashMap::new(),
+        }];
+        let mut f = make_test_fn(
+            "ext_sink",
+            2,
+            vec![
+                LocalSlot { id: 0, name: "off".into(), ty: u8t.clone(), mutable: false },
+                LocalSlot { id: 1, name: "vp".into(), ty: u16t.clone(), mutable: false },
+            ],
+            IrType::Unit,
+            vec![BasicBlock {
+                id: 0,
+                insts: vec![
+                    IrInst::LoadLocal { dst: 0, slot: 0, ty: u8t.clone() },
+                    IrInst::ConstInt { dst: 1, ty: u8t.clone(), val: 0x50 },
+                    IrInst::BinOp {
+                        dst: 2,
+                        op: IrBinOp::Add,
+                        mode: ArithMode::Wrapping,
+                        ty: u8t.clone(),
+                        lhs: 0,
+                        rhs: 1,
+                        site_id: 0,
+                    },
+                    IrInst::LoadLocal { dst: 3, slot: 1, ty: u16t.clone() },
+                    IrInst::LoadPtr { dst: 4, addr: 3, ty: u8t.clone(), volatile: false },
+                    IrInst::ExternCall { dst: None, extern_fn: 0, args: vec![2, 4] },
+                ],
+                term: Terminator::Return(None),
+            }],
+            5,
+        );
+        assert!(schedule_loads_near_use_with_context(&mut f, &[], &[], &[], &externs));
+        let pos_add = f.blocks[0]
+            .insts
+            .iter()
+            .position(|i| matches!(i, IrInst::BinOp { dst: 2, .. }))
+            .unwrap();
+        let pos_load = f.blocks[0]
+            .insts
+            .iter()
+            .position(|i| matches!(i, IrInst::LoadPtr { dst: 4, .. }))
+            .unwrap();
+        assert!(
+            pos_load < pos_add,
+            "in-A arg computation must sink past sibling LoadPtr:\n{:?}",
+            f.blocks[0].insts
         );
     }
 }
