@@ -122,6 +122,13 @@ Because the Z80 has no cheap stack-frame addressing (`(ix+d)` is 3 bytes / 19 T-
 5. **`cfg::{merge_ret_tails, thread_empty_jumps}`**: Cross-jumps identical `ret` tails and threads empty `jp` trampolines with cycle guards.
 6. **Typed Z80 LIR & Exact Relaxation (`crates/aun-z80/src/lir.rs`)**: Represents Z80 instructions and data tables via strongly typed `LirItem`/`LirInst` (`Raw(String)` escape hatch for inline asm), providing exact `byte_len()` per instruction and sound fixed-point `relax_jp_to_jr` relaxation.
 
+After the text peephole, the LIR passes run in this order:
+
+1. **`jumptable::compress_jump_tables`**: Dense compare chains -> jump tables.
+2. **`outliner::outline_lir`**: Extracts repeated straight-line sequences into `__aun_out_<n>` helpers when net bytes decrease. Nothing is outlined from a loop body or from a function reachable from a loop (`loop_hot`), where the `call`/`ret` would cost 27T per iteration. Loop bodies are computed on the intra-function CFG (items reachable from the header that can reach the back edge), so out-of-line loop stubs such as `__scan_cold_save_*` count as in-loop and cold exits laid out inside the loop's textual span do not.
+3. **`outliner::merge_shared_tails`** (cross-jumping): When two runs ending in the same unconditional `ret` / `jp` / `jr` share an identical suffix (`>= 5` bytes), one copy becomes `jp` into the other (`{fn}_tail<N>` label), including across functions (e.g. a shared `call leave_crit; pop ix; ret` epilogue). The rewritten copy pays one `jp` (10T), so only copies outside loops and loop-hot functions are rewritten. `wcet` evaluates a jump into another unit's label as that unit's CFG re-rooted at the label.
+4. **`relax_jp_to_jr`**.
+
 ---
 
 ## 6. Layer 5: Relocatable Emitter, Assembler & Linker

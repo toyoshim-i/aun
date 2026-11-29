@@ -233,6 +233,43 @@ pub fn compute_wcet(
 
     let extern_by_sym: HashMap<String, &IrExternFn> =
         program.externs.iter().map(|e| (e.name.clone(), e)).collect();
+
+    // Tail sharing (`outliner::merge_shared_tails`) lets one unit `jp` into a label inside
+    // another unit. Evaluate such targets as the owning CFG re-rooted at that label instead of
+    // treating them as an unknown 10T callee.
+    let mut synthetic_entries: HashSet<String> = HashSet::new();
+    {
+        let mut label_owner: HashMap<&str, (&str, usize)> = HashMap::new();
+        for (name, cfg) in &cfgs {
+            for (bi, blk) in cfg.blocks.iter().enumerate().skip(1) {
+                for l in &blk.labels {
+                    label_owner.insert(l.as_str(), (name.as_str(), bi));
+                }
+            }
+        }
+        let mut rerooted: Vec<(String, FnCfg)> = Vec::new();
+        for cfg in cfgs.values() {
+            for blk in &cfg.blocks {
+                for e in &blk.edges {
+                    if let CfgTarget::TailCall(tgt) = &e.target
+                        && !cfgs.contains_key(tgt)
+                        && !dispatchers.contains_key(tgt)
+                        && !extern_by_sym.contains_key(tgt)
+                        && synthetic_entries.insert(tgt.clone())
+                        && let Some(&(owner, bi)) = label_owner.get(tgt.as_str())
+                    {
+                        rerooted.push((tgt.clone(), reroot_cfg(&cfgs[owner], bi)));
+                    }
+                }
+            }
+        }
+        synthetic_entries.clear();
+        for (name, cfg) in rerooted {
+            synthetic_entries.insert(name.clone());
+            cfgs.insert(name, cfg);
+        }
+    }
+
     let mut memo: HashMap<String, WcetBound> = HashMap::new();
     let mut active: HashSet<String> = HashSet::new();
 
@@ -259,6 +296,9 @@ pub fn compute_wcet(
 
     let mut out = WcetResult::default();
     for (sym, bound) in memo {
+        if synthetic_entries.contains(&sym) {
+            continue;
+        }
         let out_key = sym_to_ir_name.get(&sym).cloned().unwrap_or(sym);
         if let WcetBound::Bounded(ts) = bound {
             out.fn_wcet_tstates.insert(out_key.clone(), ts);
@@ -492,6 +532,33 @@ fn extract_units_and_tables(
         }
     }
     flush_cur(&mut cur, cur_has_inst, None, units);
+}
+
+/// Returns a copy of `cfg` whose entry (block 0) is the original block `entry`.
+fn reroot_cfg(cfg: &FnCfg, entry: usize) -> FnCfg {
+    let n = cfg.blocks.len();
+    // Old index -> new index: `entry` moves to 0, blocks before it shift up by one.
+    let remap = |i: usize| match i.cmp(&entry) {
+        std::cmp::Ordering::Equal => 0,
+        std::cmp::Ordering::Less => i + 1,
+        std::cmp::Ordering::Greater => i,
+    };
+    let mut blocks: Vec<Option<CfgBlock>> = vec![None; n];
+    for (i, blk) in cfg.blocks.iter().enumerate() {
+        let mut b = blk.clone();
+        for e in &mut b.edges {
+            if let CfgTarget::Block(v) = &mut e.target {
+                *v = remap(*v);
+            }
+        }
+        if let Some((_, t)) = &mut b.trailing_countdown {
+            *t = remap(*t);
+        }
+        blocks[remap(i)] = Some(b);
+    }
+    FnCfg {
+        blocks: blocks.into_iter().map(|b| b.expect("permutation")).collect(),
+    }
 }
 
 fn empty_block(labels: Vec<String>) -> CfgBlock {
@@ -1790,6 +1857,39 @@ mod tests {
             }],
             next_val: 1,
         }
+    }
+
+    #[test]
+    fn wcet_jump_into_shared_tail_of_other_fn_is_rerooted() {
+        // `fn_a` ends with a cross-function jump into `fn_b`'s shared tail
+        // (`outliner::merge_shared_tails`). The tail must be costed from its label, not as an
+        // unknown 10T callee.
+        //
+        // fn_b: nop (4) ; fn_b_tail9500: nop x3 (12) ; ret (10) = 26T
+        // fn_a: nop (4) ; jp fn_b_tail9500 (10) + tail (22) = 36T
+        let mut prog = IrProgram::default();
+        prog.functions.push(simple_ir_fn(0, "fn_a", None));
+        prog.functions.push(simple_ir_fn(1, "fn_b", None));
+        let asm = "\
+fn_a:
+    nop
+    jp fn_b_tail9500
+
+fn_b:
+    nop
+fn_b_tail9500:
+    nop
+    nop
+    nop
+    ret
+";
+        let res = compute_wcet(&prog, asm, &HashMap::new(), &[]);
+        assert_eq!(res.fn_wcet_tstates.get("fn_b"), Some(&26));
+        assert_eq!(res.fn_wcet_tstates.get("fn_a"), Some(&36));
+        assert!(
+            !res.fn_wcet_tstates.contains_key("fn_b_tail9500"),
+            "re-rooted entries are internal and must not be reported as functions"
+        );
     }
 
     #[test]

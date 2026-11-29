@@ -112,6 +112,221 @@ fn is_main_event_loop_span(
     !has_exit
 }
 
+/// Static hotness facts used to keep outlining and tail sharing off hot paths.
+struct Hotness {
+    /// Item lies inside an intra-function loop span.
+    in_loop: Vec<bool>,
+    /// Owning function index of each item (`None` before the first function label).
+    item_fn: Vec<Option<usize>>,
+    /// Function names indexed by function id.
+    fn_names: Vec<String>,
+    /// Function is reachable from a call/tail-jump inside some loop.
+    loop_hot: Vec<bool>,
+}
+
+impl Hotness {
+    fn is_hot(&self, idx: usize) -> bool {
+        self.in_loop[idx] || self.item_fn[idx].is_some_and(|fid| self.loop_hot[fid])
+    }
+}
+
+fn analyze_hotness(items: &[LirItem]) -> Hotness {
+    // Identify intra-function loops (`jp`/`jr`/`djnz` backward branches and `djnz`) and
+    // build an intra-module LIR call graph across functions so `loop_hot` propagates
+    // transitively along `call` / `jp` tail-call edges to callees reachable from any loop.
+    // Exception (#39): `main`/`_main`'s top-level frame/event loop (no exit edge, or
+    // containing an external I/O/HAL call) must not mark every UI/scene handler `loop_hot`.
+    let mut in_loop = vec![false; items.len()];
+    let mut item_fn: Vec<Option<usize>> = vec![None; items.len()];
+    let mut fn_names: Vec<String> = Vec::new();
+    let mut name_to_fn: HashMap<String, usize> = HashMap::new();
+    let mut fn_label_pos: Vec<HashMap<&str, usize>> = Vec::new();
+    {
+        let mut cur_fn_name: Option<&str> = None;
+        let mut cur_fn_id: Option<usize> = None;
+        for (idx, it) in items.iter().enumerate() {
+            if let LirItem::Label(l) = it {
+                if !crate::peephole::is_intra_fn_label(l, cur_fn_name)
+                    && !l.starts_with("__aun_out_")
+                {
+                    let fid = fn_names.len();
+                    fn_names.push(l.clone());
+                    name_to_fn.insert(l.clone(), fid);
+                    fn_label_pos.push(HashMap::new());
+                    cur_fn_name = Some(l.as_str());
+                    cur_fn_id = Some(fid);
+                }
+                if let Some(fid) = cur_fn_id {
+                    fn_label_pos[fid].insert(l.as_str(), idx);
+                }
+            }
+            item_fn[idx] = cur_fn_id;
+        }
+    }
+    // Intra-function control-flow successors of item `cur`.
+    let succs = |cur: usize, out: &mut Vec<usize>| {
+        let Some(fid) = item_fn[cur] else {
+            return;
+        };
+        let falls_through = !matches!(
+            &items[cur],
+            LirItem::Inst(
+                LirInst::Ret(None)
+                    | LirInst::Reti
+                    | LirInst::Retn
+                    | LirInst::Halt
+                    | LirInst::Jp { cond: None, .. }
+                    | LirInst::Jr { cond: None, .. }
+                    | LirInst::JpInd(_)
+            )
+        );
+        if falls_through && cur + 1 < items.len() && item_fn[cur + 1] == Some(fid) {
+            out.push(cur + 1);
+        }
+        if let LirItem::Inst(
+            LirInst::Jp { target, .. } | LirInst::Jr { target, .. } | LirInst::Djnz(target),
+        ) = &items[cur]
+            && let Some(&t) = fn_label_pos[fid].get(target.as_str())
+        {
+            out.push(t);
+        }
+    };
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); items.len()];
+    {
+        let mut out = Vec::new();
+        for cur in 0..items.len() {
+            out.clear();
+            succs(cur, &mut out);
+            for &n in &out {
+                preds[n].push(cur);
+            }
+        }
+    }
+    let flood = |start: usize, next: &dyn Fn(usize, &mut Vec<usize>)| {
+        let mut seen = vec![false; items.len()];
+        let mut stack = vec![start];
+        let mut out = Vec::new();
+        seen[start] = true;
+        while let Some(cur) = stack.pop() {
+            out.clear();
+            next(cur, &mut out);
+            for &n in &out {
+                if !seen[n] {
+                    seen[n] = true;
+                    stack.push(n);
+                }
+            }
+        }
+        seen
+    };
+    let mut in_cmp_ovf_stub = false;
+    for (idx, it) in items.iter().enumerate() {
+        let Some(fid) = item_fn[idx] else {
+            in_cmp_ovf_stub = false;
+            continue;
+        };
+        match it {
+            LirItem::Label(l) => {
+                in_cmp_ovf_stub = l.contains("_cmp_ovf_");
+                continue;
+            }
+            LirItem::Comment(_) | LirItem::Blank => continue,
+            LirItem::Inst(
+                inst @ (LirInst::Jp { target, .. }
+                | LirInst::Jr { target, .. }
+                | LirInst::Djnz(target)),
+            ) => {
+                if in_cmp_ovf_stub {
+                    continue;
+                }
+                if let Some(&t_idx) = fn_label_pos[fid].get(target.as_str())
+                    && t_idx < idx
+                {
+                    let is_main = matches!(fn_names[fid].as_str(), "main" | "_main");
+                    if is_main
+                        && is_main_event_loop_span(
+                            items,
+                            t_idx,
+                            idx,
+                            inst,
+                            &fn_label_pos[fid],
+                            &name_to_fn,
+                        )
+                    {
+                        continue;
+                    }
+                    // Loop body = items reachable from the header that can also reach the
+                    // back edge, following fallthrough and intra-function jumps anywhere in
+                    // `fid`. This excludes cold exits laid out inside the textual span (e.g. a
+                    // backward jump to an earlier shared `ret` tail from `merge_ret_tails`)
+                    // and includes out-of-line loop stubs laid out after it (e.g. a
+                    // `__scan_cold_save_*` call path that jumps back into the loop).
+                    let fwd = flood(t_idx, &succs);
+                    if !fwd[idx] {
+                        continue;
+                    }
+                    let bwd = flood(idx, &|cur, out: &mut Vec<usize>| out.extend_from_slice(&preds[cur]));
+                    for (i, slot) in in_loop.iter_mut().enumerate() {
+                        if fwd[i] && bwd[i] {
+                            *slot = true;
+                        }
+                    }
+                } else if matches!(inst, LirInst::Djnz(_)) {
+                    in_loop[idx] = true;
+                }
+            }
+            _ => {
+                in_cmp_ovf_stub = false;
+            }
+        }
+    }
+
+    let mut callees: Vec<Vec<usize>> = vec![Vec::new(); fn_names.len()];
+    let mut loop_hot = vec![false; fn_names.len()];
+    for (idx, it) in items.iter().enumerate() {
+        let Some(caller_fid) = item_fn[idx] else {
+            continue;
+        };
+        if let LirItem::Inst(LirInst::Call { target, .. } | LirInst::Jp { target, .. }) = it
+            && let Some(&callee_fid) = name_to_fn.get(target.as_str())
+        {
+            if callee_fid != caller_fid {
+                callees[caller_fid].push(callee_fid);
+            }
+            if in_loop[idx] {
+                loop_hot[callee_fid] = true;
+            }
+        }
+    }
+    for (fid, name) in fn_names.iter().enumerate() {
+        if let Some(base_name) = name.strip_suffix("__ix")
+            && let Some(&base_fid) = name_to_fn.get(base_name)
+            && base_fid != fid
+        {
+            callees[base_fid].push(fid);
+        }
+    }
+    let mut queue: VecDeque<usize> = loop_hot
+        .iter()
+        .enumerate()
+        .filter_map(|(fid, &hot)| hot.then_some(fid))
+        .collect();
+    while let Some(u) = queue.pop_front() {
+        for &v in &callees[u] {
+            if !loop_hot[v] {
+                loop_hot[v] = true;
+                queue.push_back(v);
+            }
+        }
+    }
+    Hotness {
+        in_loop,
+        item_fn,
+        fn_names,
+        loop_hot,
+    }
+}
+
 /// Outlines profitable repeated LIR instruction sequences into `__aun_out_<n>` helpers
 /// and returns the number of helper routines generated.
 pub fn outline_lir(items: &mut Vec<LirItem>) -> usize {
@@ -144,167 +359,7 @@ pub fn outline_lir_with_options(
     let mut helper_id = 0usize;
 
     for _ in 0..MAX_ITERS {
-        // Identify intra-function loops (`jp`/`jr`/`djnz` backward branches and `djnz`) and
-        // build an intra-module LIR call graph across functions so `loop_hot` propagates
-        // transitively along `call` / `jp` tail-call edges to callees reachable from any loop.
-        // Exception (#39): `main`/`_main`'s top-level frame/event loop (no exit edge, or
-        // containing an external I/O/HAL call) must not mark every UI/scene handler `loop_hot`.
-        let mut in_loop = vec![false; items.len()];
-        let mut item_fn: Vec<Option<usize>> = vec![None; items.len()];
-        let mut fn_names: Vec<String> = Vec::new();
-        let mut name_to_fn: HashMap<String, usize> = HashMap::new();
-        let mut fn_label_pos: Vec<HashMap<&str, usize>> = Vec::new();
-        {
-            let mut cur_fn_name: Option<&str> = None;
-            let mut cur_fn_id: Option<usize> = None;
-            for (idx, it) in items.iter().enumerate() {
-                if let LirItem::Label(l) = it {
-                    if !crate::peephole::is_intra_fn_label(l, cur_fn_name)
-                        && !l.starts_with("__aun_out_")
-                    {
-                        let fid = fn_names.len();
-                        fn_names.push(l.clone());
-                        name_to_fn.insert(l.clone(), fid);
-                        fn_label_pos.push(HashMap::new());
-                        cur_fn_name = Some(l.as_str());
-                        cur_fn_id = Some(fid);
-                    }
-                    if let Some(fid) = cur_fn_id {
-                        fn_label_pos[fid].insert(l.as_str(), idx);
-                    }
-                }
-                item_fn[idx] = cur_fn_id;
-            }
-        }
-        let mut in_cmp_ovf_stub = false;
-        for (idx, it) in items.iter().enumerate() {
-            let Some(fid) = item_fn[idx] else {
-                in_cmp_ovf_stub = false;
-                continue;
-            };
-            match it {
-                LirItem::Label(l) => {
-                    in_cmp_ovf_stub = l.contains("_cmp_ovf_");
-                    continue;
-                }
-                LirItem::Comment(_) | LirItem::Blank => continue,
-                LirItem::Inst(
-                    inst @ (LirInst::Jp { target, .. }
-                    | LirInst::Jr { target, .. }
-                    | LirInst::Djnz(target)),
-                ) => {
-                    if in_cmp_ovf_stub {
-                        continue;
-                    }
-                    if let Some(&t_idx) = fn_label_pos[fid].get(target.as_str())
-                        && t_idx < idx
-                    {
-                        let is_main = matches!(fn_names[fid].as_str(), "main" | "_main");
-                        if is_main
-                            && is_main_event_loop_span(
-                                items,
-                                t_idx,
-                                idx,
-                                inst,
-                                &fn_label_pos[fid],
-                                &name_to_fn,
-                            )
-                        {
-                            continue;
-                        }
-                        // Verify `idx` is reachable from `t_idx` within `fid` so a backward
-                        // jump to an earlier shared `ret` tail (`merge_ret_tails`) does not
-                        // falsely mark the intervening cold code as a hot loop.
-                        let can_reach_backedge = {
-                            let mut visited = vec![false; idx + 1];
-                            let mut q = VecDeque::new();
-                            visited[t_idx] = true;
-                            q.push_back(t_idx);
-                            let mut found = false;
-                            while let Some(cur) = q.pop_front() {
-                                if cur == idx {
-                                    found = true;
-                                    break;
-                                }
-                                let next_ft = match &items[cur] {
-                                    LirItem::Inst(LirInst::Ret(None) | LirInst::Reti | LirInst::Retn | LirInst::Halt) => false,
-                                    LirItem::Inst(LirInst::Jp { cond: None, .. } | LirInst::Jr { cond: None, .. } | LirInst::JpInd(_)) => false,
-                                    _ => true,
-                                };
-                                if next_ft && cur + 1 <= idx && item_fn[cur + 1] == Some(fid) && !visited[cur + 1] {
-                                    visited[cur + 1] = true;
-                                    q.push_back(cur + 1);
-                                }
-                                if let LirItem::Inst(
-                                    LirInst::Jp { target: bt, .. }
-                                    | LirInst::Jr { target: bt, .. }
-                                    | LirInst::Djnz(bt),
-                                ) = &items[cur]
-                                    && let Some(&bt_idx) = fn_label_pos[fid].get(bt.as_str())
-                                    && bt_idx >= t_idx
-                                    && bt_idx <= idx
-                                    && !visited[bt_idx]
-                                {
-                                    visited[bt_idx] = true;
-                                    q.push_back(bt_idx);
-                                }
-                            }
-                            found
-                        };
-                        if !can_reach_backedge {
-                            continue;
-                        }
-                        for slot in &mut in_loop[t_idx..=idx] {
-                            *slot = true;
-                        }
-                    } else if matches!(inst, LirInst::Djnz(_)) {
-                        in_loop[idx] = true;
-                    }
-                }
-                _ => {
-                    in_cmp_ovf_stub = false;
-                }
-            }
-        }
-
-        let mut callees: Vec<Vec<usize>> = vec![Vec::new(); fn_names.len()];
-        let mut loop_hot = vec![false; fn_names.len()];
-        for (idx, it) in items.iter().enumerate() {
-            let Some(caller_fid) = item_fn[idx] else {
-                continue;
-            };
-            if let LirItem::Inst(LirInst::Call { target, .. } | LirInst::Jp { target, .. }) = it
-                && let Some(&callee_fid) = name_to_fn.get(target.as_str())
-            {
-                if callee_fid != caller_fid {
-                    callees[caller_fid].push(callee_fid);
-                }
-                if in_loop[idx] {
-                    loop_hot[callee_fid] = true;
-                }
-            }
-        }
-        for (fid, name) in fn_names.iter().enumerate() {
-            if let Some(base_name) = name.strip_suffix("__ix")
-                && let Some(&base_fid) = name_to_fn.get(base_name)
-                && base_fid != fid
-            {
-                callees[base_fid].push(fid);
-            }
-        }
-        let mut queue: VecDeque<usize> = loop_hot
-            .iter()
-            .enumerate()
-            .filter_map(|(fid, &hot)| hot.then_some(fid))
-            .collect();
-        while let Some(u) = queue.pop_front() {
-            for &v in &callees[u] {
-                if !loop_hot[v] {
-                    loop_hot[v] = true;
-                    queue.push_back(v);
-                }
-            }
-        }
+        let hot = analyze_hotness(items);
         // Partition `items` into contiguous runs of outlinable `LirItem::Inst` elements.
         let mut runs: Vec<(usize, Vec<LirInst>)> = Vec::new();
         let mut idx = 0usize;
@@ -377,8 +432,8 @@ pub fn outline_lir_with_options(
             let positions: Vec<usize> = positions
                 .into_iter()
                 .filter(|&p| {
-                    let end = (p + slice.len()).min(in_loop.len());
-                    !(p..end).any(|i| in_loop[i] || item_fn[i].is_some_and(|fid| loop_hot[fid]))
+                    let end = (p + slice.len()).min(hot.in_loop.len());
+                    !(p..end).any(|i| hot.is_hot(i))
                 })
                 .collect();
             if positions.len() < 2 {
@@ -470,7 +525,211 @@ pub fn outline_lir_with_options(
     // Collapse trailing `call target; ret` -> `jp target`.
     collapse_tail_calls_lir(items, forbidden_calls);
 
+    // Share identical `ret` / `jp` tails across blocks and functions (cross-jumping).
+    merge_shared_tails(items);
+
     helper_id
+}
+
+fn is_tail_terminator(inst: &LirInst) -> bool {
+    matches!(
+        inst,
+        LirInst::Ret(None)
+            | LirInst::Reti
+            | LirInst::Retn
+            | LirInst::Jp { cond: None, .. }
+            | LirInst::Jr { cond: None, .. }
+            | LirInst::JpInd(_)
+    )
+}
+
+/// A straight-line instruction run (no labels inside) that ends in an unconditional
+/// `ret` / `jp` / `jr` and therefore never falls through.
+struct TailRun {
+    /// Item indices of the run's instructions, in order (the last one is the terminator).
+    insts: Vec<usize>,
+    /// Code segment (bumped at every `.org`); tails are shared only within one segment.
+    segment: usize,
+}
+
+/// Cross-jumping over the final LIR: when two runs ending in the same unconditional
+/// terminator share an identical instruction suffix (`>= 2` instructions, `>= 5` bytes),
+/// replaces one copy with `jp <label>` into the other. Unlike the peephole-level
+/// `merge_ret_tails`, this also covers function entry blocks, blocks entered through an
+/// existing `_tail` label, and pairs in different functions (e.g. a shared
+/// `call leave_crit; pop ix; ret` epilogue).
+///
+/// The rewritten copy pays one extra `jp` (10T), so it is never one inside a loop body or a
+/// loop-hot function (the kept copy may be hot: it runs unchanged). The jump target is a `{fn}_tail<N>` label (or an existing label right before the
+/// shared suffix); `wcet` re-roots the owning CFG at such labels when they are entered from
+/// another function.
+fn merge_shared_tails(items: &mut Vec<LirItem>) -> usize {
+    const MAX_ITERS: usize = 256;
+    const MIN_BYTES: usize = 5;
+    let mut merged = 0usize;
+
+    for _ in 0..MAX_ITERS {
+        let hot = analyze_hotness(items);
+        let mut labels: HashSet<&str> = HashSet::new();
+        let mut runs: Vec<TailRun> = Vec::new();
+        {
+            let mut cur: Vec<usize> = Vec::new();
+            let mut poisoned = false;
+            let mut in_inline_asm = false;
+            let mut segment = 0usize;
+            for (idx, it) in items.iter().enumerate() {
+                match it {
+                    LirItem::Blank => {}
+                    LirItem::Comment(c) => match c.trim() {
+                        "; @aun:asm_begin" => {
+                            in_inline_asm = true;
+                            poisoned = true;
+                        }
+                        "; @aun:asm_end" => {
+                            in_inline_asm = false;
+                            poisoned = true;
+                        }
+                        _ => {}
+                    },
+                    LirItem::Label(l) => {
+                        labels.insert(l.as_str());
+                        cur.clear();
+                        poisoned = in_inline_asm;
+                    }
+                    LirItem::Org(_) => {
+                        segment += 1;
+                        cur.clear();
+                        poisoned = in_inline_asm;
+                    }
+                    LirItem::Equ(_, _) | LirItem::DataBytes(_) | LirItem::DataWords(_) => {
+                        cur.clear();
+                        poisoned = true;
+                    }
+                    LirItem::Inst(inst) => {
+                        if matches!(inst, LirInst::Raw(_)) {
+                            poisoned = true;
+                        }
+                        cur.push(idx);
+                        if is_tail_terminator(inst) {
+                            if !poisoned && cur.len() >= 2 && hot.item_fn[idx].is_some() {
+                                runs.push(TailRun {
+                                    insts: std::mem::take(&mut cur),
+                                    segment,
+                                });
+                            }
+                            cur.clear();
+                            poisoned = in_inline_asm;
+                        }
+                    }
+                }
+            }
+        }
+
+        let inst_at = |i: usize| match &items[i] {
+            LirItem::Inst(inst) => inst,
+            _ => unreachable!(),
+        };
+
+        // (savings, victim run, keeper run, common instruction count)
+        let mut best: Option<(usize, usize, usize, usize)> = None;
+        for a in 0..runs.len() {
+            for b in (a + 1)..runs.len() {
+                if runs[a].segment != runs[b].segment {
+                    continue;
+                }
+                let (ra, rb) = (&runs[a].insts, &runs[b].insts);
+                let mut k = 0usize;
+                let mut bytes = 0usize;
+                while k < ra.len() && k < rb.len() {
+                    let ia = inst_at(ra[ra.len() - 1 - k]);
+                    if ia != inst_at(rb[rb.len() - 1 - k]) {
+                        break;
+                    }
+                    bytes += ia.byte_len();
+                    k += 1;
+                }
+                if k < 2 || bytes < MIN_BYTES {
+                    continue;
+                }
+                let suffix_hot = |r: &[usize]| r[r.len() - k..].iter().any(|&i| hot.is_hot(i));
+                // A run that is shared in full is only reachable through its label: rewriting it
+                // would leave a `label: jp other` trampoline, so it can only be the keeper.
+                let (full_a, full_b) = (k == ra.len(), k == rb.len());
+                // Pick the copy to rewrite: never a hot one (loop span or loop-hot function).
+                let victim = match (suffix_hot(ra) || full_a, suffix_hot(rb) || full_b) {
+                    (true, true) => continue,
+                    (true, false) => b,
+                    (false, _) => a,
+                };
+                let keeper = if victim == a { b } else { a };
+                let savings = bytes - 3;
+                if best.is_none_or(|(s, ..)| savings > s) {
+                    best = Some((savings, victim, keeper, k));
+                }
+            }
+        }
+
+        let Some((_, victim, keeper, k)) = best else {
+            break;
+        };
+        let v_insts = &runs[victim].insts;
+        let k_insts = &runs[keeper].insts;
+        let v_start = v_insts[v_insts.len() - k];
+        let v_end = *v_insts.last().unwrap();
+        let k_start = k_insts[k_insts.len() - k];
+
+        // Reuse a label sitting right before the kept suffix, else mint `{fn}_tail<N>`.
+        let mut reuse: Option<String> = None;
+        let mut p = k_start;
+        while p > 0 {
+            p -= 1;
+            match &items[p] {
+                LirItem::Blank | LirItem::Comment(_) => continue,
+                LirItem::Label(l) => {
+                    reuse = Some(l.clone());
+                    break;
+                }
+                _ => break,
+            }
+        }
+        let (target, insert) = match reuse {
+            Some(l) => (l, false),
+            None => {
+                let fid = hot.item_fn[k_start].expect("tail run has an owning function");
+                let base = hot.fn_names[fid].strip_suffix("__ix").unwrap_or(&hot.fn_names[fid]);
+                let mut n = 9500u32;
+                let lbl = loop {
+                    let cand = format!("{base}_tail{n}");
+                    if !labels.contains(cand.as_str()) {
+                        break cand;
+                    }
+                    n += 1;
+                };
+                (lbl, true)
+            }
+        };
+
+        let mut next: Vec<LirItem> = Vec::with_capacity(items.len() + 1);
+        for (idx, it) in items.iter().enumerate() {
+            if idx == v_start {
+                next.push(LirItem::Inst(LirInst::Jp {
+                    cond: None,
+                    target: target.clone(),
+                }));
+                continue;
+            }
+            if idx > v_start && idx <= v_end && matches!(it, LirItem::Inst(_)) {
+                continue;
+            }
+            if idx == k_start && insert {
+                next.push(LirItem::Label(target.clone()));
+            }
+            next.push(it.clone());
+        }
+        *items = next;
+        merged += 1;
+    }
+    merged
 }
 
 /// Computes the worst-case additional stack bytes (2 per nested `call __aun_out_*` return
@@ -1264,5 +1523,102 @@ other_cold:
             helpers, 1,
             "backward jump to shared ret must not poison cold outliner:\n{items:?}"
         );
+    }
+
+    #[test]
+    fn shares_identical_cold_epilogue_across_functions() {
+        let asm = "\
+fn_a:
+    ld a, (0xC000)
+    ld (0xC010), a
+    call leave_crit
+    pop ix
+    ret
+fn_b:
+    ld a, (0xC001)
+    ld (0xC011), a
+    call leave_crit
+    pop ix
+    ret
+";
+        let mut items = parse_zilog_to_lir(asm);
+        let merged = merge_shared_tails(&mut items);
+        assert_eq!(merged, 1, "{items:?}");
+        let text = crate::lir::format_zilog_lir(&items);
+        assert!(text.contains("jp fn_b_tail9500"), "{text}");
+        assert_eq!(text.matches("call leave_crit").count(), 1, "{text}");
+        let bytes: usize = items.iter().map(LirItem::byte_len).sum();
+        let orig: usize = parse_zilog_to_lir(asm).iter().map(LirItem::byte_len).sum();
+        assert_eq!(orig - bytes, 3, "6B epilogue replaced by a 3B jp:\n{text}");
+    }
+
+    #[test]
+    fn keeps_shared_tail_copies_in_hot_code() {
+        // `hot_fn` is called from a loop, so rewriting its copy would add a `jp` per call;
+        // `cold_fn`'s copy is the one rewritten instead.
+        let asm = "\
+main_like:
+    ld b, 4
+main_like_bb1:
+    call hot_fn
+    djnz main_like_bb1
+    ret
+hot_fn:
+    ld a, (0xC000)
+    ld (0xC010), a
+    call leave_crit
+    pop ix
+    ret
+cold_fn:
+    ld a, (0xC001)
+    ld (0xC011), a
+    call leave_crit
+    pop ix
+    ret
+";
+        let mut items = parse_zilog_to_lir(asm);
+        assert_eq!(merge_shared_tails(&mut items), 1);
+        let text = crate::lir::format_zilog_lir(&items);
+        assert!(text.contains("jp hot_fn_tail9500"), "{text}");
+
+        // With both copies hot, nothing is rewritten.
+        let asm_hot = asm.replace("    ret\ncold_fn:", "    call cold_fn\n    ret\ncold_fn:")
+            .replace("    call hot_fn\n", "    call hot_fn\n    call cold_fn\n");
+        let mut items = parse_zilog_to_lir(&asm_hot);
+        assert_eq!(merge_shared_tails(&mut items), 0, "{items:?}");
+    }
+
+    #[test]
+    fn out_of_line_loop_stub_marks_callee_loop_hot() {
+        // The call sits in a stub laid out after the loop's `djnz` that jumps back into the
+        // loop; its callee must count as loop-hot even though the call is outside the
+        // textual `[header, back edge]` span.
+        let asm = "\
+isr:
+    ld b, 9
+isr_bb1:
+    ld a, (hl)
+    or a
+    jp nz, __scan_cold_save_isr_1
+isr_bb2:
+    inc hl
+    djnz isr_bb1
+    jr isr_bb3
+__scan_cold_save_isr_1:
+    push bc
+    call step
+    pop bc
+__scan_reenter_isr_1:
+    jr isr_bb2
+isr_bb3:
+    ret
+step:
+    ld a, 1
+    ret
+";
+        let items = parse_zilog_to_lir(asm);
+        let hot = analyze_hotness(&items);
+        let step = hot.fn_names.iter().position(|n| n == "step").unwrap();
+        assert!(hot.loop_hot[step], "callee of out-of-line loop stub must be loop-hot");
     }
 }

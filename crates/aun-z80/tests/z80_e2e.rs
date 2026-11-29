@@ -6525,6 +6525,24 @@ fn z80_e2e_hud_mem_write_ldir_slice_osr_and_aligned256_store() {
                 lines.push(line);
             }
         }
+        // Follow a final jump into a tail shared with another function (`_tail<N>`).
+        if let Some(tail) = lines.iter().rev().find(|l| !l.trim().is_empty()).and_then(|l| {
+            let t = l.trim();
+            t.strip_prefix("jr ").or_else(|| t.strip_prefix("jp ")).filter(|x| x.contains("_tail"))
+        }) {
+            let tail_lbl = format!("{tail}:");
+            let mut in_tail = false;
+            for line in out.asm_listing.lines() {
+                if line.trim() == tail_lbl {
+                    in_tail = true;
+                } else if in_tail {
+                    lines.push(line);
+                    if line.trim() == "ret" {
+                        break;
+                    }
+                }
+            }
+        }
         lines.join("\n")
     };
 
