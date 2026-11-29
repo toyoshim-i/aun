@@ -14,6 +14,7 @@ mod packer;
 pub mod peephole;
 pub mod regalloc;
 pub mod sdasz80;
+pub mod superopt;
 pub mod uchiguri;
 pub mod wcet;
 
@@ -506,6 +507,7 @@ pub fn compile_z80_with_external_asms(
         )?;
         let opt_asm = peephole::optimize_asm_full(&raw_asm, private_ranges, sb_ranges, &no_bc_fns);
         let mut lir_items = lir::parse_zilog_to_lir(&opt_asm);
+        superopt::optimize_lir(&mut lir_items, &mut superopt::parse_annotations(&opt_asm));
         jumptable::compress_jump_tables(program, &mut lir_items);
         outliner::outline_lir_with_forbidden_calls(&mut lir_items, &forbidden_calls);
         let extra_stack = outliner::max_outlined_stack_bytes(&lir_items);
@@ -907,6 +909,10 @@ pub fn compile_z80_with_external_asms(
                     &no_bc_fns,
                 );
                 let mut ovl_lir_items = lir::parse_zilog_to_lir(&ovl_opt_asm);
+                superopt::optimize_lir(
+                    &mut ovl_lir_items,
+                    &mut superopt::parse_annotations(&ovl_opt_asm),
+                );
                 let jtbl_prefix = format!("__aun_jt_ovl{}_", blob.blob_id);
                 let reuse_dispatch = vis.contains_key("__aun_jtbl_dispatch");
                 jumptable::compress_jump_tables_with_options(
@@ -1276,6 +1282,10 @@ pub fn compile_z80_with_external_asms(
                     &no_bc_fns,
                 );
                 let mut ovl_lir_items = lir::parse_zilog_to_lir(&ovl_opt_asm);
+                superopt::optimize_lir(
+                    &mut ovl_lir_items,
+                    &mut superopt::parse_annotations(&ovl_opt_asm),
+                );
                 let jtbl_prefix = format!("__aun_jt_ovl{}_", blob.blob_id);
                 let reuse_dispatch = visible_syms.contains_key("__aun_jtbl_dispatch");
                 jumptable::compress_jump_tables_with_options(

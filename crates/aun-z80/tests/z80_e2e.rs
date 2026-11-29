@@ -12024,3 +12024,95 @@ copy_blob_stub::
         sec_blob.asm_listing
     );
 }
+
+/// Cross-checks the superoptimizer's instruction semantics (`aun_z80::superopt::exec`), which its
+/// exhaustive equivalence proofs rely on, against this file's reference Z80 emulator for every
+/// modeled instruction form on random register/flag states (documented flag bits only).
+#[test]
+fn z80_e2e_superopt_semantics_match_reference_emulator() {
+    use aun_z80::lir::{LirItem, parse_zilog_to_lir};
+    use aun_z80::superopt::{F_DOCUMENTED, State, exec, is_supported};
+
+    let regs = ["a", "b", "c", "d", "e", "h", "l"];
+    let imms = ["0x00", "0x01", "0x0F", "0x7F", "0x80", "0xFF", "0x3C"];
+    let mut texts: Vec<String> = Vec::new();
+    for d in regs {
+        for s in regs {
+            texts.push(format!("ld {d}, {s}"));
+        }
+        for n in imms {
+            texts.push(format!("ld {d}, {n}"));
+        }
+        for op in ["inc", "dec", "sla", "sra", "srl", "rl", "rr"] {
+            texts.push(format!("{op} {d}"));
+        }
+        for b in [0, 3, 7] {
+            texts.push(format!("set {b}, {d}"));
+            texts.push(format!("res {b}, {d}"));
+        }
+    }
+    for op in ["add a,", "adc a,", "sub", "sbc a,", "and", "xor", "or", "cp"] {
+        for s in regs.iter().chain(imms.iter()) {
+            texts.push(format!("{op} {s}"));
+        }
+    }
+    for t in ["neg", "cpl", "rla", "rra", "rlca", "rrca", "scf", "ccf", "nop", "ex de, hl"] {
+        texts.push(t.to_string());
+    }
+    for rr in ["bc", "de", "hl"] {
+        texts.push(format!("add hl, {rr}"));
+        texts.push(format!("adc hl, {rr}"));
+        texts.push(format!("sbc hl, {rr}"));
+        texts.push(format!("inc {rr}"));
+        texts.push(format!("dec {rr}"));
+        texts.push(format!("ld {rr}, 0x8001"));
+    }
+
+    let mut seed: u64 = 0x2545_F491_4F6C_DD1D;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let mut checked = 0usize;
+    for text in &texts {
+        let inst = parse_zilog_to_lir(&format!("    {text}\n"))
+            .into_iter()
+            .find_map(|it| match it {
+                LirItem::Inst(i) => Some(i),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("`{text}` did not parse"));
+        assert!(is_supported(&inst), "`{text}` should be modeled");
+        let code = aun_z80::asm::assemble_z80(&format!("    {}\n    halt\n", inst.format_zilog()), 0)
+            .unwrap_or_else(|e| panic!("assemble `{text}`: {e}"));
+        for _ in 0..400 {
+            let r = next().to_le_bytes();
+            let init = State { r };
+            let mut model = init;
+            assert!(exec(&inst, &mut model), "`{text}`");
+
+            let mut cpu = Z80::new();
+            let mut hal = MockHal::default();
+            cpu.ram[..code.bytes.len()].copy_from_slice(&code.bytes);
+            [cpu.a, cpu.f, cpu.b, cpu.c, cpu.d, cpu.e, cpu.h, cpu.l] = r;
+            cpu.pc = 0;
+            while !cpu.halted {
+                cpu.step(&mut hal);
+            }
+            let got = [cpu.a, cpu.f, cpu.b, cpu.c, cpu.d, cpu.e, cpu.h, cpu.l];
+            for i in 0..8 {
+                let mask = if i == 1 { F_DOCUMENTED } else { 0xFF };
+                assert_eq!(
+                    model.r[i] & mask,
+                    got[i] & mask,
+                    "`{text}` reg #{i} from {init:?}: model {:?} vs emulator {got:?}",
+                    model.r
+                );
+            }
+            checked += 1;
+        }
+    }
+    assert!(checked > 100_000, "checked {checked} cases");
+}

@@ -81,6 +81,8 @@ Post-selection Z80 peephole pass optimizes common sequences:
 - Redundant `LD r, r` and dead flag/register stores
 - `JP cc, label` -> `JR cc, label` branch relaxation when displacement fits in `[-128, +127]` (iterated to fixed point during assembly).
 
+After the text peephole, a **verified superoptimizer** (`crates/aun-z80/src/superopt.rs`) rewrites short register-only windows into cheaper equivalents (for example `LD D, C; LD A, 3; SUB D` -> `LD A, 3; SUB C` when `D` is dead). Every rewrite is proven equivalent by exhaustive evaluation over all inputs it reads, on the registers and flags live afterwards, and never adds T-states.
+
 ---
 
 ## 3. Built-in Z80 Assembler (with SDASZ80 `.s` Compatibility)

@@ -37,6 +37,7 @@ pub fn emit_sdasz80_with_options(
     symbol_prefix: Option<&str>,
 ) -> (String, u16, u16) {
     let mut items = parse_zilog_to_lir(zilog_asm);
+    crate::superopt::optimize_lir(&mut items, &mut crate::superopt::parse_annotations(zilog_asm));
     compress_jump_tables(program, &mut items);
     let forbidden_calls = crate::outliner::collect_stack_cleanup_extern_syms(program);
     crate::outliner::outline_lir_with_forbidden_calls(&mut items, &forbidden_calls);

@@ -3682,7 +3682,7 @@ fn collect_bb_bitpack_plans(
 /// Live-out annotation for an internal function `ret`: the WPO-ABI return registers plus `B`/`C`,
 /// which IPRA callers may keep live across the call, plus `D`/`E` when IPRA treats this function
 /// as preserving them (callers then skip `push de`, so later passes must not clobber them either).
-/// Consumed by peephole liveness analysis.
+/// Consumed by peephole and LIR liveness analysis.
 fn ret_live_annot(ret_sz: u16, clobbers: crate::regalloc::RegMask) -> String {
     use crate::regalloc::RegMask;
     let mut regs: Vec<&str> = vec!["b", "c"];
