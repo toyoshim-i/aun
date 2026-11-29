@@ -3175,10 +3175,50 @@ impl<'a> EmitCtx<'a> {
                     writeln!(self.asm, "    ld ix, {sa_mem}").unwrap();
                 }
                 let callee_sym = z80_sym(&self.program.functions[cidx].name);
+                let uses_annot = {
+                    // Registers the callee may read on entry under the WPO-ABI (param 0 in A/HL/HLDE,
+                    // param 1 in E/DE, param 2 in C/BC). Consumed by peephole liveness analysis.
+                    let callee = &self.program.functions[cidx];
+                    let psz = |i: usize| {
+                        if i < args.len() {
+                            callee.locals.get(i).map(|p| self.program.type_size(&p.ty))
+                        } else {
+                            None
+                        }
+                    };
+                    let mut regs: Vec<&str> = Vec::new();
+                    match psz(0) {
+                        Some(1) => regs.push("a"),
+                        Some(2) => regs.extend(["h", "l"]),
+                        Some(4) => regs.extend(["h", "l", "d", "e"]),
+                        _ => {}
+                    }
+                    if reg_p1 {
+                        match psz(1) {
+                            Some(1) => regs.push("e"),
+                            Some(_) => regs.extend(["d", "e"]),
+                            None => {}
+                        }
+                    }
+                    if reg_p2 {
+                        match psz(2) {
+                            Some(1) => regs.push("c"),
+                            Some(_) => regs.extend(["b", "c"]),
+                            None => {}
+                        }
+                    }
+                    regs.sort_unstable();
+                    regs.dedup();
+                    if regs.is_empty() {
+                        " ; @uses=-".to_string()
+                    } else {
+                        format!(" ; @uses={}", regs.join(","))
+                    }
+                };
                 if use_ix_static_fast_call && !callee_only_fast {
-                    writeln!(self.asm, "    call {callee_sym}__ix").unwrap();
+                    writeln!(self.asm, "    call {callee_sym}__ix{uses_annot}").unwrap();
                 } else {
-                    writeln!(self.asm, "    call {callee_sym}").unwrap();
+                    writeln!(self.asm, "    call {callee_sym}{uses_annot}").unwrap();
                 }
                 if spill_outer_call_ix && self.outer_ix_spill_addr.is_some() {
                     writeln!(self.asm, "    pop ix").unwrap();
@@ -3457,10 +3497,38 @@ impl<'a> EmitCtx<'a> {
                 if !has_stack_args && need_save_bc {
                     writeln!(self.asm, "    push bc").unwrap();
                 }
+                let uses_annot = {
+                    // Registers bound to `in <reg>` parameters (consumed by peephole liveness).
+                    let mut regs: Vec<char> = Vec::new();
+                    let mut known = true;
+                    for (_, _, reg) in ef.params.iter() {
+                        let r = reg.to_ascii_lowercase();
+                        if r == "stack" {
+                            continue;
+                        }
+                        for c in r.chars() {
+                            if matches!(c, 'a' | 'b' | 'c' | 'd' | 'e' | 'h' | 'l') {
+                                regs.push(c);
+                            } else {
+                                known = false;
+                            }
+                        }
+                    }
+                    regs.sort_unstable();
+                    regs.dedup();
+                    if !known {
+                        String::new()
+                    } else if regs.is_empty() {
+                        " ; @uses=-".to_string()
+                    } else {
+                        let list: Vec<String> = regs.iter().map(|c| c.to_string()).collect();
+                        format!(" ; @uses={}", list.join(","))
+                    }
+                };
                 if let Some(fixed) = ef.fixed_addr {
-                    writeln!(self.asm, "    call 0x{fixed:04X}").unwrap();
+                    writeln!(self.asm, "    call 0x{fixed:04X}{uses_annot}").unwrap();
                 } else {
-                    writeln!(self.asm, "    call {}", ef.name).unwrap();
+                    writeln!(self.asm, "    call {}{uses_annot}", ef.name).unwrap();
                 }
                 if need_save_bc {
                     writeln!(self.asm, "    pop bc").unwrap();

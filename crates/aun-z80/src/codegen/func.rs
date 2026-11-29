@@ -1855,7 +1855,7 @@ pub(super) fn emit_function(
                 if body_save_ix {
                     writeln!(ctx.asm, "    pop ix").unwrap();
                 }
-                writeln!(ctx.asm, "    ret").unwrap();
+                writeln!(ctx.asm, "    ret{}", ret_live_annot(ret_sz)).unwrap();
             }
             Terminator::Return(None) => {
                 if let Some(src_name) = &func.interrupt_source {
@@ -1883,7 +1883,7 @@ pub(super) fn emit_function(
                     if body_save_ix {
                         writeln!(ctx.asm, "    pop ix").unwrap();
                     }
-                    writeln!(ctx.asm, "    ret").unwrap();
+                    writeln!(ctx.asm, "    ret{}", ret_live_annot(0)).unwrap();
                 }
             }
             Terminator::Goto(target) => {
@@ -3643,5 +3643,16 @@ fn collect_bb_bitpack_plans(
                 }
             }
         }
+    }
+}
+
+/// Live-out annotation for an internal function `ret`: the WPO-ABI return registers plus `B`/`C`,
+/// which IPRA callers may keep live across the call. Consumed by peephole liveness analysis.
+fn ret_live_annot(ret_sz: u16) -> &'static str {
+    match ret_sz {
+        0 => " ; @live=b,c",
+        1 => " ; @live=a,b,c",
+        2 => " ; @live=b,c,h,l",
+        _ => " ; @live=b,c,d,e,h,l",
     }
 }

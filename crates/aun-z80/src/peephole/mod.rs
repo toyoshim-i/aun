@@ -677,6 +677,106 @@ fn op_is_reg8(op: &str, reg: char) -> bool {
     t.len() == 1 && t.chars().next().is_some_and(|c| c.to_ascii_lowercase() == reg)
 }
 
+/// Parses a codegen register annotation (`@uses=a,l` / `@live=h,l,b,c` / `@uses=-`) from the
+/// comment part of `line`. Returns `None` when the annotation is absent (callers must then
+/// treat the instruction conservatively).
+pub(super) fn annot_regs(line: &str, key: &str) -> Option<String> {
+    let (_, comment) = line.split_once(';')?;
+    let pos = comment.find(key)?;
+    let rest = &comment[pos + key.len()..];
+    let list = rest.split_whitespace().next().unwrap_or("");
+    let mut regs = String::new();
+    for r in list.split(',') {
+        let r = r.trim().to_ascii_lowercase();
+        if r == "-" || r.is_empty() {
+            continue;
+        }
+        for c in r.chars() {
+            if matches!(c, 'a' | 'b' | 'c' | 'd' | 'e' | 'h' | 'l') && !regs.contains(c) {
+                regs.push(c);
+            } else if !matches!(c, 'a' | 'b' | 'c' | 'd' | 'e' | 'h' | 'l') {
+                return None;
+            }
+        }
+    }
+    Some(regs)
+}
+
+/// Formats a register annotation value (`a,l` or `-` when empty).
+pub(super) fn fmt_annot_regs(regs: &str) -> String {
+    if regs.is_empty() {
+        "-".to_string()
+    } else {
+        regs.chars().map(String::from).collect::<Vec<_>>().join(",")
+    }
+}
+
+/// Builds the annotation comment for a tail jump created from `call sym ; @uses=..` followed by
+/// `ret ; @live=..`. Returns an empty string unless both annotations are present.
+pub(super) fn tail_jump_annot(call_line: &str, ret_line: &str) -> String {
+    match (
+        annot_regs(call_line, "@uses="),
+        annot_regs(ret_line, "@live="),
+    ) {
+        (Some(u), Some(l)) => format!(
+            " ; @uses={} @live={}",
+            fmt_annot_regs(&u),
+            fmt_annot_regs(&l)
+        ),
+        _ => String::new(),
+    }
+}
+
+/// Control-flow effect of an annotated `call` / `ret` / tail `jp` on an 8-bit register, used by
+/// the liveness DFS helpers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AnnotEffect {
+    /// Execution continues at the next line; `reads` tells whether the callee consumes `reg`.
+    /// The callee may or may not preserve `reg`, so it is never treated as a kill.
+    Continue { reads: bool },
+    /// The path leaves the function; `reads` tells whether `reg` is live-out.
+    Exit { reads: bool },
+    /// Conditional return: leaves with `reads` live-out, or falls through to the next line.
+    CondExit { reads: bool },
+}
+
+pub(super) fn annotated_effect(
+    line: &str,
+    mnemonic: &str,
+    ops: &[String],
+    label_pos: &HashMap<&str, usize>,
+    reg: char,
+) -> Option<AnnotEffect> {
+    match mnemonic {
+        "call" => {
+            let uses = annot_regs(line, "@uses=")?;
+            Some(AnnotEffect::Continue {
+                reads: uses.contains(reg),
+            })
+        }
+        "ret" => {
+            let live = annot_regs(line, "@live=")?;
+            let reads = live.contains(reg);
+            if ops.is_empty() {
+                Some(AnnotEffect::Exit { reads })
+            } else {
+                Some(AnnotEffect::CondExit { reads })
+            }
+        }
+        "jp" if ops.len() == 1
+            && !ops[0].trim().starts_with('(')
+            && !label_pos.contains_key(ops[0].as_str()) =>
+        {
+            let uses = annot_regs(line, "@uses=")?;
+            let live = annot_regs(line, "@live=")?;
+            Some(AnnotEffect::Exit {
+                reads: uses.contains(reg) || live.contains(reg),
+            })
+        }
+        _ => None,
+    }
+}
+
 fn reg8_in_pair(rp: &str, reg: char) -> bool {
     match rp.trim().to_ascii_lowercase().as_str() {
         "af" => reg == 'a',
@@ -910,6 +1010,41 @@ fn reg8_dead_dfs(
             LineKind::EmptyOrComment | LineKind::Label(_) => k += 1,
             LineKind::Directive => return false,
             LineKind::Inst { mnemonic, ops } => {
+                if let Some(eff) = annotated_effect(&fn_lines[k], mnemonic, ops, label_pos, reg) {
+                    match eff {
+                        AnnotEffect::Continue { reads } | AnnotEffect::CondExit { reads } => {
+                            if reads {
+                                return false;
+                            }
+                            k += 1;
+                            continue;
+                        }
+                        AnnotEffect::Exit { reads } => return !reads,
+                    }
+                }
+                // `ex de, hl` moves the tracked value into the swap partner register.
+                if mnemonic == "ex"
+                    && ops.len() == 2
+                    && ops[0].eq_ignore_ascii_case("de")
+                    && ops[1].eq_ignore_ascii_case("hl")
+                    && matches!(reg, 'd' | 'e' | 'h' | 'l')
+                {
+                    let swapped = match reg {
+                        'd' => 'h',
+                        'e' => 'l',
+                        'h' => 'd',
+                        _ => 'e',
+                    };
+                    return reg8_dead_dfs(
+                        fn_lines,
+                        fn_kinds,
+                        label_pos,
+                        k + 1,
+                        swapped,
+                        &mut HashSet::new(),
+                        budget,
+                    );
+                }
                 if matches!(mnemonic.as_str(), "jp" | "jr") {
                     if ops.len() == 1 && !ops[0].trim().starts_with('(') {
                         if let Some(&tp) = label_pos.get(ops[0].as_str()) {
@@ -1030,6 +1165,30 @@ fn reg_pair_dead_dfs(
             LineKind::EmptyOrComment | LineKind::Label(_) => k += 1,
             LineKind::Directive => return false,
             LineKind::Inst { mnemonic, ops } => {
+                let eff_hi = annotated_effect(&fn_lines[k], mnemonic, ops, label_pos, hi);
+                let eff_lo = annotated_effect(&fn_lines[k], mnemonic, ops, label_pos, lo);
+                if let (Some(eh), Some(el)) = (eff_hi, eff_lo) {
+                    let reads_hi = matches!(
+                        eh,
+                        AnnotEffect::Continue { reads: true }
+                            | AnnotEffect::Exit { reads: true }
+                            | AnnotEffect::CondExit { reads: true }
+                    );
+                    let reads_lo = matches!(
+                        el,
+                        AnnotEffect::Continue { reads: true }
+                            | AnnotEffect::Exit { reads: true }
+                            | AnnotEffect::CondExit { reads: true }
+                    );
+                    if (reads_hi && !hi_dead) || (reads_lo && !lo_dead) {
+                        return false;
+                    }
+                    if matches!(eh, AnnotEffect::Exit { .. }) {
+                        return true;
+                    }
+                    k += 1;
+                    continue;
+                }
                 if matches!(mnemonic.as_str(), "jp" | "jr") {
                     if ops.len() == 1 && !ops[0].trim().starts_with('(') {
                         if let Some(&tp) = label_pos.get(ops[0].as_str()) {

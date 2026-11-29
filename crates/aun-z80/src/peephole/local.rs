@@ -255,6 +255,114 @@ pub(super) fn run_pass(lines: &[String]) -> (Vec<String>, bool) {
                     continue;
                 }
 
+                // Rule 3e: `push af; ld a, (ram); ld r, a; pop af` -> `ld rr, (ram)` (or `(ram - 1)` for a
+                // high register) when the partner register of `rr` is dead afterward. Preserves A & F
+                // without touching the stack: 7 B / 42 T -> 3-4 B / 16-20 T. Restricted to Uchiguri RAM
+                // so the extra adjacent-byte read can never hit memory-mapped I/O.
+                if mnemonic == "push"
+                    && ops.len() == 1
+                    && ops[0].eq_ignore_ascii_case("af")
+                    && let Some(n1) = next_non_comment(&kinds, i + 1)
+                    && let LineKind::Inst {
+                        mnemonic: m1,
+                        ops: ops1,
+                    } = &kinds[n1]
+                    && m1 == "ld"
+                    && ops1.len() == 2
+                    && ops1[0].eq_ignore_ascii_case("a")
+                    && let Some(MemAddr::Uchiguri(off)) = parse_mem_ref(&ops1[1])
+                    && let Some(n2) = next_non_comment(&kinds, n1 + 1)
+                    && let LineKind::Inst {
+                        mnemonic: m2,
+                        ops: ops2,
+                    } = &kinds[n2]
+                    && m2 == "ld"
+                    && ops2.len() == 2
+                    && ops2[1].eq_ignore_ascii_case("a")
+                    && let Some(n3) = next_non_comment(&kinds, n2 + 1)
+                    && let LineKind::Inst {
+                        mnemonic: m3,
+                        ops: ops3,
+                    } = &kinds[n3]
+                    && m3 == "pop"
+                    && ops3.len() == 1
+                    && ops3[0].eq_ignore_ascii_case("af")
+                {
+                    let dst_r = ops2[0].trim().to_ascii_lowercase();
+                    let plan = match dst_r.as_str() {
+                        "l" => Some(("hl", 'h', off)),
+                        "e" => Some(("de", 'd', off)),
+                        "c" => Some(("bc", 'b', off)),
+                        "h" if off > 0 => Some(("hl", 'l', off - 1)),
+                        "d" if off > 0 => Some(("de", 'e', off - 1)),
+                        "b" if off > 0 => Some(("bc", 'c', off - 1)),
+                        _ => None,
+                    };
+                    if let Some((rr, partner, load_off)) = plan
+                        && reg8_dead_after(lines, 0, lines.len(), n3 + 1, partner)
+                    {
+                        out.push(format!(
+                            "    ld {rr}, ({})",
+                            MemAddr::Uchiguri(load_off).format_imm()
+                        ));
+                        a_is_zero = next_a_is_zero;
+                        changed = true;
+                        i = n3 + 1;
+                        continue;
+                    }
+                }
+
+                // Rule 3f: drop `push af; <ld r, x ...>; pop af` when every enclosed instruction is a
+                // flag-neutral `ld` (or `ex de, hl`) that neither writes `A` nor touches `SP`.
+                if mnemonic == "push" && ops.len() == 1 && ops[0].eq_ignore_ascii_case("af") {
+                    let mut j = i + 1;
+                    let mut ok = false;
+                    while j < kinds.len() {
+                        match &kinds[j] {
+                            LineKind::EmptyOrComment => {
+                                let t = lines[j].trim();
+                                if t.starts_with("; @aun:") {
+                                    break;
+                                }
+                                j += 1;
+                            }
+                            LineKind::Inst {
+                                mnemonic: mj,
+                                ops: oj,
+                            } => {
+                                if mj == "pop" && oj.len() == 1 && oj[0].eq_ignore_ascii_case("af")
+                                {
+                                    ok = j > i + 1;
+                                    break;
+                                }
+                                let is_ex_de_hl = mj == "ex"
+                                    && oj.len() == 2
+                                    && oj[0].eq_ignore_ascii_case("de")
+                                    && oj[1].eq_ignore_ascii_case("hl");
+                                let flag_neutral_ld = mj == "ld"
+                                    && oj.len() == 2
+                                    && !oj[0].trim().eq_ignore_ascii_case("a")
+                                    && !oj.iter().any(|o| o.to_ascii_lowercase().contains("sp"))
+                                    && !oj[1].trim().eq_ignore_ascii_case("i")
+                                    && !oj[1].trim().eq_ignore_ascii_case("r");
+                                if !(is_ex_de_hl || flag_neutral_ld) {
+                                    break;
+                                }
+                                j += 1;
+                            }
+                            _ => break,
+                        }
+                    }
+                    if ok {
+                        for line in &lines[i + 1..j] {
+                            out.push(line.clone());
+                        }
+                        changed = true;
+                        i = j + 1;
+                        continue;
+                    }
+                }
+
                 // Rule 3b: `ld a, (ix + d); inc/dec a; ld (ix + d), a` -> `inc/dec (ix + d)` (7B -> 3B!)
                 // when `a` is dead afterward (next instruction overwrites `a` or jumps to a `_bb` label).
                 if mnemonic == "ld"
@@ -977,7 +1085,11 @@ pub(super) fn run_pass(lines: &[String]) -> (Vec<String>, bool) {
                             )
                         })
                     {
-                        out.push(format!("    jp {}", ops1[0]));
+                        out.push(format!(
+                            "    jp {}{}",
+                            ops1[0],
+                            tail_jump_annot(&lines[ni], &lines[ni3])
+                        ));
                         for line in &lines[i + 1..ni] {
                             out.push(line.clone());
                         }
@@ -1171,7 +1283,11 @@ pub(super) fn run_pass(lines: &[String]) -> (Vec<String>, bool) {
                             )
                         })
                     {
-                        out.push(format!("    jp {}", ops[0]));
+                        out.push(format!(
+                            "    jp {}{}",
+                            ops[0],
+                            tail_jump_annot(&lines[i], &lines[ni])
+                        ));
                         for line in &lines[i + 1..ni] {
                             out.push(line.clone());
                         }

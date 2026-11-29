@@ -1463,3 +1463,83 @@ pack_fn:
             "must preserve intermediate read of __aun_ram + 52:\n{opt_alias}"
         );
     }
+
+    #[test]
+    fn af_preserving_byte_load_folds_to_pair_load_when_partner_dead() {
+        // `H` is not an input of the annotated extern call and is overwritten afterward.
+        let input = "\
+foo:
+    add a, 0x40
+    push af
+    ld a, (__aun_ram + 12)
+    ld l, a
+    pop af
+    call ext ; @uses=a,l
+    ld hl, 0x0000
+    ret ; @live=b,c
+";
+        let got = optimize_asm(input);
+        assert!(got.contains("ld hl, (__aun_ram + 12)"), "{got}");
+        assert!(!got.contains("push af"), "{got}");
+    }
+
+    #[test]
+    fn af_preserving_byte_load_kept_when_partner_live() {
+        // The callee reads `H` (2-byte argument), so `H` must not be clobbered.
+        let input = "\
+foo:
+    push af
+    ld a, (__aun_ram + 12)
+    ld l, a
+    pop af
+    call ext ; @uses=a,h,l
+    ret ; @live=-
+";
+        let got = optimize_asm(input);
+        assert!(got.contains("push af"), "{got}");
+        assert!(!got.contains("ld hl, (__aun_ram + 12)"), "{got}");
+
+        // Without annotations, calls and returns stay conservative.
+        let plain = input
+            .replace(" ; @uses=a,h,l", " ; @uses=a,l")
+            .replace(" ; @live=-", "");
+        let got_plain = optimize_asm(&plain);
+        assert!(got_plain.contains("push af"), "{got_plain}");
+
+        // A live-out register at `ret` is respected.
+        let live_h = "\
+foo:
+    push af
+    ld a, (__aun_ram + 12)
+    ld l, a
+    pop af
+    call ext ; @uses=a,l
+    ret ; @live=h,l
+";
+        let got_live = optimize_asm(live_h);
+        assert!(got_live.contains("push af"), "{got_live}");
+    }
+
+    #[test]
+    fn redundant_push_pop_af_around_flag_neutral_loads_is_dropped() {
+        let input = "\
+foo:
+    cp 3
+    push af
+    ld l, e
+    ld h, 0
+    pop af
+    jr z, foo_bb1
+    ret
+foo_bb1:
+    ret
+";
+        let got = optimize_asm(input);
+        assert!(!got.contains("push af"), "{got}");
+        assert!(got.contains("ld l, e"), "{got}");
+
+        // `ld a, x` inside the region writes A, so the save must stay.
+        let writes_a = input.replace("ld h, 0", "ld a, 0");
+        let got2 = optimize_asm(&writes_a);
+        assert!(got2.contains("push af"), "{got2}");
+    }
