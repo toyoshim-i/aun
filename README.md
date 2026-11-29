@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/assets/aun-icon.png" alt="Aun — Z80 Systems Programming Language" width="160" />
+</p>
+
 # Aun
 
 **Aun** is a systems programming language and integrated toolchain designed for the Z80 (with future support for 8086 and 68000), centered on **first-class state machines** and **static memory layout**.
