@@ -131,6 +131,8 @@ pub struct FnAnalysis {
     pub ix_static_fast_calls: HashSet<(usize, usize)>,
     /// True when this function must `push ix` / `pop ix` around its own `IX` modifications.
     pub save_ix: bool,
+    /// Per-block single-block SSA pointer promoted to `IY` at its definition.
+    pub iy_bb_ptrs: HashMap<usize, ValueId>,
     pub reg_alloc: FnRegAlloc,
     pub escaped_locals: Vec<bool>,
     pub val_sizes: HashMap<ValueId, u16>,
@@ -437,6 +439,19 @@ impl ProgramAnalysis {
                 && func.owner_state.is_none()
                 && !addr_taken_fns.contains(&i)
                 && !machine_method_fns.contains(&i);
+            let ix_slot = ix_param_slot.or(ix_local_slot);
+            let iy_bb_ptrs = if can_use_iy_in_fn(program, func) {
+                detect_iy_bb_ptrs(
+                    program,
+                    func,
+                    ix_slot,
+                    &ix_param_alias_slots,
+                    ix_static_elem.as_ref(),
+                    ix_inner_region.as_ref(),
+                )
+            } else {
+                HashMap::new()
+            };
             let escaped_locals = func.escaped_locals();
             let val_sizes = collect_val_sizes(program, func);
             let fused_cmp_dsts = collect_fused_cmp_dsts(func);
@@ -457,6 +472,7 @@ impl ProgramAnalysis {
                 ix_static_only_fast: false,
                 ix_static_fast_calls: HashSet::new(),
                 save_ix: false,
+                iy_bb_ptrs,
                 reg_alloc: regalloc::FnRegAlloc::default(),
                 escaped_locals,
                 val_sizes,
@@ -1747,6 +1763,340 @@ fn can_use_ix_in_fn(program: &IrProgram, func: &IrFunction) -> bool {
         }
     }
     true
+}
+
+fn can_use_iy_in_fn(program: &IrProgram, func: &IrFunction) -> bool {
+    if func.interrupt_source.is_some() {
+        return false;
+    }
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            match inst {
+                IrInst::InlineAsm { .. } | IrInst::CallIndirect { .. } => return false,
+                IrInst::BinOp {
+                    op: IrBinOp::Mul | IrBinOp::Div | IrBinOp::Rem,
+                    ty,
+                    ..
+                } if program.type_size(ty) == 4 => return false,
+                IrInst::ExternCall { extern_fn, .. } => {
+                    let safe = program.externs.get(*extern_fn as usize).is_some_and(|ef| {
+                        ef.clobbers
+                            .as_deref()
+                            .is_some_and(|cs| !cs.iter().any(|c| c.eq_ignore_ascii_case("iy")))
+                    });
+                    if !safe {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    true
+}
+
+fn detect_iy_bb_ptrs(
+    program: &IrProgram,
+    func: &IrFunction,
+    ix_slot: Option<SlotId>,
+    ix_param_alias_slots: &HashMap<SlotId, i8>,
+    ix_static_elem: Option<&IxStaticElem>,
+    ix_inner_region: Option<&IxInnerRegion>,
+) -> HashMap<usize, ValueId> {
+    let num_returns = func
+        .blocks
+        .iter()
+        .filter(|b| matches!(b.term, Terminator::Return(_)))
+        .count();
+    let iy_save_overhead = 2 + 2 * num_returns;
+
+    let mut selected: HashMap<usize, ValueId> = HashMap::new();
+    let mut total_est_savings = 0usize;
+
+    // Precompute function-wide constant-address and IX-promoted values so cross-block
+    // derived FieldAddr/Cast/IndexAddr values are never shadowed into IY.
+    let mut fn_const_vals: HashMap<ValueId, i64> = HashMap::new();
+    let mut fn_const_addr_vals: HashSet<ValueId> = HashSet::new();
+    let mut fn_ix_param_addr_vals: HashSet<ValueId> = HashSet::new();
+    let mut fn_ix_vals: HashSet<ValueId> = HashSet::new();
+    loop {
+        let mut changed = false;
+        for bb in &func.blocks {
+            let in_inner = ix_inner_region.is_some_and(|r| r.inner_bbs.contains(&bb.id));
+            for inst in &bb.insts {
+                match inst {
+                    IrInst::ConstInt { dst, val, .. } => {
+                        if fn_const_vals.insert(*dst, *val).is_none() {
+                            changed = true;
+                        }
+                    }
+                    IrInst::AddrLocal { dst, slot } => {
+                        changed |= fn_const_addr_vals.insert(*dst);
+                        if ix_slot == Some(*slot) || ix_param_alias_slots.contains_key(slot) {
+                            changed |= fn_ix_param_addr_vals.insert(*dst);
+                        }
+                    }
+                    IrInst::AddrGlobal { dst, .. } | IrInst::AddrFn { dst, .. } => {
+                        changed |= fn_const_addr_vals.insert(*dst);
+                    }
+                    IrInst::FieldAddr { dst, base, .. } => {
+                        if fn_const_addr_vals.contains(base) {
+                            changed |= fn_const_addr_vals.insert(*dst);
+                        }
+                        if fn_ix_vals.contains(base) {
+                            changed |= fn_ix_vals.insert(*dst);
+                        }
+                    }
+                    IrInst::LoadLocal { dst, slot, .. }
+                        if ix_slot == Some(*slot) || ix_param_alias_slots.contains_key(slot) =>
+                    {
+                        changed |= fn_ix_vals.insert(*dst);
+                    }
+                    IrInst::LoadPtr { dst, addr, .. } if fn_ix_param_addr_vals.contains(addr) => {
+                        changed |= fn_ix_vals.insert(*dst);
+                    }
+                    IrInst::Cast { dst, val, .. } if fn_ix_vals.contains(val) => {
+                        changed |= fn_ix_vals.insert(*dst);
+                    }
+                    IrInst::IndexAddr { dst, base, index, .. } => {
+                        if ix_static_elem.is_some_and(|ise| ise.index_vals.contains(dst))
+                            || (in_inner
+                                && ix_inner_region.is_some_and(|r| match &r.kind {
+                                    IxInnerKind::StaticElem(ise) => ise.index_vals.contains(dst),
+                                    IxInnerKind::LocalSlot { .. } => false,
+                                }))
+                        {
+                            changed |= fn_ix_vals.insert(*dst);
+                        } else if fn_const_addr_vals.contains(base)
+                            && fn_const_vals.contains_key(index)
+                        {
+                            changed |= fn_const_addr_vals.insert(*dst);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    for (bb_idx, bb) in func.blocks.iter().enumerate() {
+        let mut const_vals: HashMap<ValueId, i64> = HashMap::new();
+        let mut best: Option<(ValueId, usize)> = None;
+
+        for (def_ii, inst) in bb.insts.iter().enumerate() {
+            if let IrInst::ConstInt { dst, val, .. } = inst {
+                const_vals.insert(*dst, *val);
+                continue;
+            }
+            let inst_dst = match inst {
+                IrInst::IndexAddr { dst, .. }
+                | IrInst::FieldAddr { dst, .. }
+                | IrInst::LoadPtr {
+                    dst,
+                    volatile: false,
+                    ..
+                }
+                | IrInst::LoadLocal { dst, .. }
+                | IrInst::BinOp { dst, .. } => Some(*dst),
+                _ => None,
+            };
+            if inst_dst.is_some_and(|d| fn_const_addr_vals.contains(&d) || fn_ix_vals.contains(&d))
+            {
+                continue;
+            }
+
+            let cand_v = match inst {
+                IrInst::IndexAddr { dst, .. } | IrInst::FieldAddr { dst, .. } => Some(*dst),
+                IrInst::LoadPtr {
+                    dst,
+                    ty,
+                    volatile: false,
+                    ..
+                } if program.type_size(ty) == 2 => Some(*dst),
+                IrInst::LoadLocal { dst, slot, .. }
+                    if program.type_size(&func.locals[*slot as usize].ty) == 2 =>
+                {
+                    Some(*dst)
+                }
+                IrInst::BinOp {
+                    dst,
+                    op: IrBinOp::Add,
+                    mode,
+                    ty,
+                    ..
+                } if *mode != ArithMode::Saturating && program.type_size(ty) == 2 => Some(*dst),
+                _ => None,
+            };
+
+            let Some(cand_v) = cand_v else {
+                continue;
+            };
+            let term_uses_val = |v: ValueId| {
+                matches!(
+                    bb.term,
+                    Terminator::Return(Some(x)) | Terminator::Branch { cond: x, .. } if x == v
+                )
+            };
+            if func
+                .blocks
+                .iter()
+                .enumerate()
+                .any(|(bi, b)| bi != bb_idx && bb_uses_val(b, cand_v))
+                || term_uses_val(cand_v)
+            {
+                continue;
+            }
+
+            let mut derived_disps: HashMap<ValueId, i32> = HashMap::from([(cand_v, 0)]);
+            let mut scan_consts = const_vals.clone();
+            let mut accesses = 0usize;
+            let mut est_savings = 0usize;
+            let mut prev_disp: Option<i32> = None;
+            let mut saw_clobber_since_prev = false;
+            let mut valid = true;
+
+            for uinst in &bb.insts[def_ii + 1..] {
+                if let IrInst::ConstInt { dst, val, .. } = uinst {
+                    scan_consts.insert(*dst, *val);
+                    continue;
+                }
+                match uinst {
+                    IrInst::FieldAddr {
+                        dst,
+                        base,
+                        byte_offset,
+                    } if derived_disps.contains_key(base) => {
+                        let nd = derived_disps[base] + (*byte_offset as i32);
+                        if !(0..=125).contains(&nd)
+                            || func
+                                .blocks
+                                .iter()
+                                .enumerate()
+                                .any(|(bi, b)| bi != bb_idx && bb_uses_val(b, *dst))
+                            || term_uses_val(*dst)
+                        {
+                            valid = false;
+                            break;
+                        }
+                        derived_disps.insert(*dst, nd);
+                    }
+                    IrInst::BinOp {
+                        dst,
+                        op: IrBinOp::Add,
+                        mode,
+                        lhs,
+                        rhs,
+                        ty,
+                        ..
+                    } if *mode != ArithMode::Saturating
+                        && program.type_size(ty) == 2
+                        && (derived_disps.contains_key(lhs) || derived_disps.contains_key(rhs)) =>
+                    {
+                        let pair = if let Some(&d) = derived_disps.get(lhs) {
+                            scan_consts.get(rhs).map(|&c| (d, c))
+                        } else if let Some(&d) = derived_disps.get(rhs) {
+                            scan_consts.get(lhs).map(|&c| (d, c))
+                        } else {
+                            None
+                        };
+                        let Some((d, c)) = pair else {
+                            valid = false;
+                            break;
+                        };
+                        let nd = d + (c as i32);
+                        if !(0..=125).contains(&nd)
+                            || func
+                                .blocks
+                                .iter()
+                                .enumerate()
+                                .any(|(bi, b)| bi != bb_idx && bb_uses_val(b, *dst))
+                            || term_uses_val(*dst)
+                        {
+                            valid = false;
+                            break;
+                        }
+                        derived_disps.insert(*dst, nd);
+                    }
+                    IrInst::LoadPtr {
+                        addr,
+                        ty,
+                        volatile: false,
+                        ..
+                    } if derived_disps.contains_key(addr) => {
+                        let d = derived_disps[addr];
+                        let sz = program.type_size(ty) as i32;
+                        if !(sz == 1 || sz == 2) || d + sz - 1 > 127 {
+                            valid = false;
+                            break;
+                        }
+                        if prev_disp.is_some_and(|pd| saw_clobber_since_prev || (d - pd).abs() > 2)
+                        {
+                            est_savings += 4;
+                        }
+                        prev_disp = Some(d);
+                        saw_clobber_since_prev = false;
+                        accesses += 1;
+                    }
+                    IrInst::StorePtr {
+                        addr,
+                        val,
+                        ty,
+                        volatile: false,
+                    } if derived_disps.contains_key(addr) => {
+                        let d = derived_disps[addr];
+                        let sz = program.type_size(ty) as i32;
+                        if derived_disps.contains_key(val)
+                            || !(sz == 1 || sz == 2 || sz == 4)
+                            || d + sz - 1 > 127
+                        {
+                            valid = false;
+                            break;
+                        }
+                        if prev_disp.is_some_and(|pd| saw_clobber_since_prev || (d - pd).abs() > 2)
+                        {
+                            est_savings += 4;
+                        }
+                        prev_disp = Some(d);
+                        saw_clobber_since_prev = false;
+                        accesses += 1;
+                    }
+                    other if derived_disps.keys().any(|k| other.uses_val(*k)) => {
+                        valid = false;
+                        break;
+                    }
+                    IrInst::Call { .. }
+                    | IrInst::ExternCall { .. }
+                    | IrInst::StateTransition { .. }
+                    | IrInst::StateDispatch { .. } => {
+                        saw_clobber_since_prev = true;
+                    }
+                    _ => {}
+                }
+            }
+
+            if valid
+                && accesses >= 4
+                && est_savings >= 8
+                && best.is_none_or(|(_, b_sav)| est_savings > b_sav)
+            {
+                best = Some((cand_v, est_savings));
+            }
+        }
+
+        if let Some((v, sav)) = best {
+            selected.insert(bb_idx, v);
+            total_est_savings += sav;
+        }
+    }
+
+    if total_est_savings > iy_save_overhead {
+        selected
+    } else {
+        HashMap::new()
+    }
 }
 
 fn compute_fn_loop_hot(program: &IrProgram) -> Vec<bool> {
@@ -4870,5 +5220,30 @@ mod tests {
         assert!(fa.ix_in_reg);
         assert!(!fa.save_ix);
         assert!(!fa.ix_param_alias_slots.is_empty());
+    }
+
+    #[test]
+    fn iy_bb_ptr_promotes_fm_load_voice_and_skips_ix_only_fns() {
+        let src = std::fs::read_to_string(
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../bench/suite/mdxnt_drv.aun"),
+        )
+        .unwrap();
+        let mut prog = aun_front::compile_str(0, &src).unwrap();
+        aun_ir::opt::optimize_program(&mut prog);
+        crate::loop_opt::optimize_z80_program(&mut prog, true);
+        let an = ProgramAnalysis::analyze(&prog);
+        let fm_idx = prog
+            .functions
+            .iter()
+            .position(|f| f.name == "fm_load_voice")
+            .unwrap();
+        assert!(!an.fns[fm_idx].iy_bb_ptrs.is_empty());
+        let step_idx = prog
+            .functions
+            .iter()
+            .position(|f| f.name == "step_channel")
+            .unwrap();
+        assert!(an.fns[step_idx].iy_bb_ptrs.is_empty());
     }
 }

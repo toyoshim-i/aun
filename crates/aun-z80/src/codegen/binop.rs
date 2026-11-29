@@ -2483,6 +2483,22 @@ impl<'a> EmitCtx<'a> {
                     self.emit_store_dst_hl(dst);
                     return;
                 }
+                // Fold `(iy + d) + const` into `iy_addrs` with updated displacement.
+                if op == IrBinOp::Add
+                    && mode != ArithMode::Saturating
+                    && let Some((base_v, c_raw)) = self
+                        .const_vals
+                        .get(&rhs)
+                        .map(|&c| (lhs, c))
+                        .or_else(|| self.const_vals.get(&lhs).map(|&c| (rhs, c)))
+                    && let Some(&disp) = self.iy_addrs.get(&base_v)
+                    && let Some(new_disp) = (disp as i32)
+                        .checked_add(c_raw as i32)
+                        .filter(|&d| (0..=125).contains(&d))
+                {
+                    self.iy_addrs.insert(dst, new_disp as i8);
+                    return;
+                }
                 // Compact 16-bit add/sub by small constant 0..=3 using `inc hl` / `dec hl`
                 if matches!(op, IrBinOp::Add | IrBinOp::Sub)
                     && mode != ArithMode::Saturating

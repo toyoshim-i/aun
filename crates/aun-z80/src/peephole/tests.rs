@@ -1567,3 +1567,17 @@ foo:
         let got_live = optimize_asm(live_a);
         assert!(got_live.contains("ld e, a"), "{got_live}");
     }
+
+    #[test]
+    fn ld_a_iy_disp_then_ld_r_a_folds_when_a_dead() {
+        let input = "\
+foo:
+    ld a, (iy + 4)
+    ld e, a
+    ld a, 0x10
+    ret ; @live=b,c,a
+";
+        let got = optimize_asm(input);
+        assert!(got.contains("ld e, (iy + 4)"), "{got}");
+        assert!(!got.contains("ld e, a"), "{got}");
+    }

@@ -462,6 +462,7 @@ pub(super) fn emit_function(
     } else {
         None
     };
+    let save_iy = !fa.iy_bb_ptrs.is_empty();
 
     // Entry: 1st param passed in A/HL (or IX); 2nd in E/DE (or IX); 3rd in C/BC (when `uses_reg_param2`);
     // remaining params live in Uchiguri parameter slots. Unpack p2 first when needed so p0/p1 don't clobber `C`/`BC`.
@@ -578,6 +579,9 @@ pub(super) fn emit_function(
                 _ => {}
             }
         }
+    }
+    if save_iy {
+        writeln!(asm, "    push iy").unwrap();
     }
 
     if hoisted_static_ix
@@ -1541,6 +1545,8 @@ pub(super) fn emit_function(
         in_inner_ix_region: false,
         outer_ix_spill_addr: layout.fn_outer_ix_spill_addrs.get(&func.id).copied(),
         ix_val_loads: HashMap::new(),
+        iy_addrs: HashMap::new(),
+        iy_bb_ptr_target: None,
         aligned256_addrs: HashMap::new(),
         val_in_reg: HashMap::new(),
         shift_cse: HashMap::new(),
@@ -1783,6 +1789,7 @@ pub(super) fn emit_function(
         };
 
         ctx.reset_bb(nonneg_ix_blocks.get(&bb.id).copied(), bb.id);
+        ctx.iy_bb_ptr_target = fa.iy_bb_ptrs.get(&bb_idx).copied();
         let in_inner_ix_region = inner_bbs_ref.is_some_and(|inner| inner.contains(&bb.id));
         ctx.cur_bb_is_tail_return_none = matches!(bb.term, Terminator::Return(None))
             && func.interrupt_source.is_none()
@@ -1849,6 +1856,9 @@ pub(super) fn emit_function(
                         debug_assert!(false, "unexpected non-unit return size {ret_sz}");
                     }
                 }
+                if save_iy {
+                    writeln!(ctx.asm, "    pop iy").unwrap();
+                }
                 if in_inner_ix_region {
                     writeln!(ctx.asm, "    pop ix").unwrap();
                 }
@@ -1877,6 +1887,9 @@ pub(super) fn emit_function(
                     writeln!(ctx.asm, "    ei").unwrap();
                     writeln!(ctx.asm, "    reti").unwrap();
                 } else if !ctx.tail_jumped_trampoline {
+                    if save_iy {
+                        writeln!(ctx.asm, "    pop iy").unwrap();
+                    }
                     if in_inner_ix_region {
                         writeln!(ctx.asm, "    pop ix").unwrap();
                     }

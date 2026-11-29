@@ -508,6 +508,22 @@ impl<'a> EmitCtx<'a> {
                     self.record_ix_addr(bb_idx, inst_idx, *dst, disp);
                     return Ok(());
                 }
+                if self.iy_bb_ptr_target == Some(*dst) {
+                    self.clear_hl_tracking();
+                    if let Some(RegLoc::BC) = self.fa.reg_alloc.slot_reg(*slot) {
+                        writeln!(self.asm, "    ld h, b").unwrap();
+                        writeln!(self.asm, "    ld l, c").unwrap();
+                    } else {
+                        let sa_mem =
+                            self.fmt_ram_mem(self.layout.slot_addrs[&(self.func.id, *slot)]);
+                        writeln!(self.asm, "    ld hl, {sa_mem}").unwrap();
+                    }
+                    writeln!(self.asm, "    push hl").unwrap();
+                    writeln!(self.asm, "    pop iy").unwrap();
+                    self.iy_addrs.insert(*dst, 0);
+                    self.iy_bb_ptr_target = None;
+                    return Ok(());
+                }
                 if let Some(reg) = self.fa.reg_alloc.slot_reg(*slot) {
                     if can_alias_reg_load(
                         self.program,
@@ -887,6 +903,14 @@ impl<'a> EmitCtx<'a> {
                     self.record_ix_addr(bb_idx, inst_idx, *dst, new_disp as i8);
                     return Ok(());
                 }
+                if let Some(&disp) = self.iy_addrs.get(base)
+                    && let Some(new_disp) = (disp as i32)
+                        .checked_add(*byte_offset as i32)
+                        .filter(|&d| (0..=125).contains(&d))
+                {
+                    self.iy_addrs.insert(*dst, new_disp as i8);
+                    return Ok(());
+                }
                 if self.in_inner_ix_region
                     && let Some(&disp) = self.outer_ix_addrs.get(base)
                     && let Some(new_disp) = (disp as i32)
@@ -983,6 +1007,14 @@ impl<'a> EmitCtx<'a> {
                             writeln!(self.asm, "    ld de, 0x{byte_offset:04X}").unwrap();
                             writeln!(self.asm, "    add hl, de").unwrap();
                         }
+                    }
+                    if self.iy_bb_ptr_target == Some(*dst) {
+                        self.clear_hl_tracking();
+                        writeln!(self.asm, "    push hl").unwrap();
+                        writeln!(self.asm, "    pop iy").unwrap();
+                        self.iy_addrs.insert(*dst, 0);
+                        self.iy_bb_ptr_target = None;
+                        return Ok(());
                     }
                     let da = self.val_addr(*dst);
                     let da_mem = self.fmt_dst_mem(*dst);
@@ -1184,6 +1216,7 @@ impl<'a> EmitCtx<'a> {
                 if let (Some(bkey), Some(ik)) = (cse_base_key.as_ref(), idx_key)
                     && !is_ix_static_elem
                     && !is_outer_static_in_inner
+                    && self.iy_bb_ptr_target != Some(*dst)
                     && let Some(&prev_da) =
                         self.index_cse.get(&(bkey.clone(), ik, *elem_size))
                 {
@@ -1223,6 +1256,7 @@ impl<'a> EmitCtx<'a> {
                             (!is_u || !self.opts.relocatable_ram) && (baddr & 0xFF) == 0
                         });
                 if aligned256_fixed_byte
+                    && self.iy_bb_ptr_target != Some(*dst)
                     && can_defer_aligned256(
                         self.program,
                         self.func,
@@ -1370,6 +1404,14 @@ impl<'a> EmitCtx<'a> {
                     self.record_outer_ix_addr(*dst, 0);
                     return Ok(());
                 }
+                if self.iy_bb_ptr_target == Some(*dst) {
+                    self.clear_hl_tracking();
+                    writeln!(self.asm, "    push hl").unwrap();
+                    writeln!(self.asm, "    pop iy").unwrap();
+                    self.iy_addrs.insert(*dst, 0);
+                    self.iy_bb_ptr_target = None;
+                    return Ok(());
+                }
                 let da = self.val_addr(*dst);
                 let da_mem = self.fmt_dst_mem(*dst);
                 writeln!(self.asm, "    ld {da_mem}, hl").unwrap();
@@ -1404,6 +1446,7 @@ impl<'a> EmitCtx<'a> {
                     return Ok(());
                 }
                 if !*volatile
+                    && self.iy_bb_ptr_target != Some(*dst)
                     && !self.fa.direct_reg_dsts.contains_key(dst)
                     && let Some(&disp) = self.ix_addrs.get(addr)
                     && (matches!(self.program.type_size(ty), 1 | 2)
@@ -1426,6 +1469,7 @@ impl<'a> EmitCtx<'a> {
                     return Ok(());
                 }
                 if !*volatile
+                    && self.iy_bb_ptr_target != Some(*dst)
                     && !self.fa.direct_reg_dsts.contains_key(dst)
                     && matches!(self.program.type_size(ty), 1 | 2 | 4)
                     && let Some(&(fixed_addr, is_u)) = self.const_addrs.get(addr)
@@ -1572,6 +1616,21 @@ impl<'a> EmitCtx<'a> {
                             writeln!(self.asm, "    inc hl").unwrap();
                             writeln!(self.asm, "    ld d, (hl)").unwrap();
                             writeln!(self.asm, "    ld {da2_mem}, de").unwrap();
+                        }
+                        _ => {}
+                    }
+                } else if let Some(&disp) = self.iy_addrs.get(addr) {
+                    let sz = self.program.type_size(ty);
+                    match sz {
+                        1 => {
+                            writeln!(self.asm, "    ld a, (iy + {disp})").unwrap();
+                            self.emit_store_dst_a(*dst);
+                        }
+                        2 => {
+                            self.clear_hl_tracking();
+                            writeln!(self.asm, "    ld l, (iy + {disp})").unwrap();
+                            writeln!(self.asm, "    ld h, (iy + {})", disp + 1).unwrap();
+                            self.emit_store_dst_hl(*dst);
                         }
                         _ => {}
                     }
@@ -1746,29 +1805,39 @@ impl<'a> EmitCtx<'a> {
                         self.emit_load_a_from(*val);
                         writeln!(self.asm, "    ld (hl), a").unwrap();
                     }
-                } else if let Some(&disp) = self.ix_addrs.get(addr) {
+                } else if let Some((idx_reg, disp)) = self
+                    .ix_addrs
+                    .get(addr)
+                    .map(|&d| ("ix", d))
+                    .or_else(|| self.iy_addrs.get(addr).map(|&d| ("iy", d)))
+                {
                     if let Some(&c) = self.const_vals.get(val) {
                         match sz {
                             1 => {
                                 writeln!(
                                     self.asm,
-                                    "    ld (ix + {disp}), 0x{:02X}",
+                                    "    ld ({idx_reg} + {disp}), 0x{:02X}",
                                     (c & 0xFF) as u8
                                 )
                                 .unwrap();
                             }
                             2 => {
                                 let [lo, hi] = (c as u16).to_le_bytes();
-                                writeln!(self.asm, "    ld (ix + {disp}), 0x{lo:02X}").unwrap();
-                                writeln!(self.asm, "    ld (ix + {}), 0x{hi:02X}", disp + 1)
+                                writeln!(self.asm, "    ld ({idx_reg} + {disp}), 0x{lo:02X}")
                                     .unwrap();
+                                writeln!(
+                                    self.asm,
+                                    "    ld ({idx_reg} + {}), 0x{hi:02X}",
+                                    disp + 1
+                                )
+                                .unwrap();
                             }
                             4 => {
                                 let bytes = (c as u32).to_le_bytes();
                                 for (off, b) in bytes.into_iter().enumerate() {
                                     writeln!(
                                         self.asm,
-                                        "    ld (ix + {}), 0x{b:02X}",
+                                        "    ld ({idx_reg} + {}), 0x{b:02X}",
                                         disp + (off as i8)
                                     )
                                     .unwrap();
@@ -1780,19 +1849,19 @@ impl<'a> EmitCtx<'a> {
                         match sz {
                             1 => {
                                 self.emit_load_a_from(*val);
-                                writeln!(self.asm, "    ld (ix + {disp}), a").unwrap();
+                                writeln!(self.asm, "    ld ({idx_reg} + {disp}), a").unwrap();
                             }
                             2 => {
                                 self.emit_load_hl_from(*val);
-                                writeln!(self.asm, "    ld (ix + {disp}), l").unwrap();
-                                writeln!(self.asm, "    ld (ix + {}), h", disp + 1).unwrap();
+                                writeln!(self.asm, "    ld ({idx_reg} + {disp}), l").unwrap();
+                                writeln!(self.asm, "    ld ({idx_reg} + {}), h", disp + 1).unwrap();
                             }
                             4 => {
                                 self.emit_load_hlde_from(*val);
-                                writeln!(self.asm, "    ld (ix + {disp}), e").unwrap();
-                                writeln!(self.asm, "    ld (ix + {}), d", disp + 1).unwrap();
-                                writeln!(self.asm, "    ld (ix + {}), l", disp + 2).unwrap();
-                                writeln!(self.asm, "    ld (ix + {}), h", disp + 3).unwrap();
+                                writeln!(self.asm, "    ld ({idx_reg} + {disp}), e").unwrap();
+                                writeln!(self.asm, "    ld ({idx_reg} + {}), d", disp + 1).unwrap();
+                                writeln!(self.asm, "    ld ({idx_reg} + {}), l", disp + 2).unwrap();
+                                writeln!(self.asm, "    ld ({idx_reg} + {}), h", disp + 3).unwrap();
                             }
                             _ => {}
                         }
@@ -3812,6 +3881,9 @@ impl<'a> EmitCtx<'a> {
                         writeln!(self.asm, "    ld de, 0x{site_id:04X}").unwrap();
                     }
                     if self.cur_bb_is_tail_return_none && inst_idx + 1 == self.cur_bb_inst_len {
+                        if !self.fa.iy_bb_ptrs.is_empty() {
+                            writeln!(self.asm, "    pop iy").unwrap();
+                        }
                         if self.body_save_ix {
                             writeln!(self.asm, "    pop ix").unwrap();
                         }

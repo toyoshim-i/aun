@@ -845,7 +845,8 @@ pub fn allocate_uchiguri_with_analysis(
         }
         let ix_stack = u16::from(analysis.fns[u].save_ix) * 2
             + u16::from(dual_ix_wrapper && analysis.fns[u].save_ix) * 2
-            + u16::from(analysis.fns[u].uses_ix() && calls_ix_in_reg) * 2;
+            + u16::from(analysis.fns[u].uses_ix() && calls_ix_in_reg) * 2
+            + u16::from(!analysis.fns[u].iy_bb_ptrs.is_empty()) * 2;
         let bc_stack = if (!callees[u].is_empty() || calls_extern[u])
             && analysis.fns[u].reg_alloc.uses_bc()
         {

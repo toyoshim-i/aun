@@ -317,6 +317,8 @@ pub(super) struct EmitCtx<'a> {
     pub in_inner_ix_region: bool,
     pub outer_ix_spill_addr: Option<u16>,
     pub ix_val_loads: HashMap<ValueId, (i8, u16)>,
+    pub iy_addrs: HashMap<ValueId, i8>,
+    pub iy_bb_ptr_target: Option<ValueId>,
     pub aligned256_addrs: HashMap<ValueId, (u8, ValueId)>,
     pub val_in_reg: HashMap<ValueId, RegLoc>,
     pub shift_cse: HashMap<(u16, bool, bool), (u8, u16)>,
@@ -403,6 +405,8 @@ impl<'a> EmitCtx<'a> {
             self.ix_addrs.clear();
         }
         self.ix_val_loads.clear();
+        self.iy_addrs.clear();
+        self.iy_bb_ptr_target = None;
         self.const_addr_loads.clear();
         self.aligned256_addrs.clear();
         self.val_in_reg.clear();
@@ -686,6 +690,13 @@ impl<'a> EmitCtx<'a> {
     pub(super) fn emit_store_dst_hl(&mut self, dst: ValueId) {
         self.hl_ptr = None;
         self.hl_val = None;
+        if self.iy_bb_ptr_target == Some(dst) {
+            writeln!(self.asm, "    push hl").unwrap();
+            writeln!(self.asm, "    pop iy").unwrap();
+            self.iy_addrs.insert(dst, 0);
+            self.iy_bb_ptr_target = None;
+            return;
+        }
         if let Some(&RegLoc::BC) = self.fa.direct_reg_dsts.get(&dst) {
             writeln!(self.asm, "    ld b, h").unwrap();
             writeln!(self.asm, "    ld c, l").unwrap();

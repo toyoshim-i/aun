@@ -121,11 +121,12 @@ pub(super) fn is_bb_label(lbl: &str) -> bool {
         .is_some_and(|(_, d)| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
 }
 
-pub(super) fn parse_ix_disp(op: &str) -> Option<i8> {
+fn parse_idx_disp(op: &str, reg: &str) -> Option<i8> {
     let inner = op.trim().strip_prefix('(')?.strip_suffix(')')?.trim();
+    let upper = reg.to_ascii_uppercase();
     let rest = inner
-        .strip_prefix("ix")
-        .or_else(|| inner.strip_prefix("IX"))?
+        .strip_prefix(reg)
+        .or_else(|| inner.strip_prefix(&upper))?
         .trim();
     if rest.is_empty() {
         return Some(0);
@@ -137,6 +138,14 @@ pub(super) fn parse_ix_disp(op: &str) -> Option<i8> {
     } else {
         None
     }
+}
+
+pub(super) fn parse_ix_disp(op: &str) -> Option<i8> {
+    parse_idx_disp(op, "ix")
+}
+
+pub(super) fn parse_iy_disp(op: &str) -> Option<i8> {
+    parse_idx_disp(op, "iy")
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

@@ -395,6 +395,7 @@ pub(super) fn run_pass(lines: &[String]) -> (Vec<String>, bool) {
                         src_l.as_str(),
                         "b" | "c" | "d" | "e" | "h" | "l" | "(hl)"
                     ) || parse_ix_disp(&ops[1]).is_some()
+                        || parse_iy_disp(&ops[1]).is_some()
                         || (!is_mem_operand(&ops[1])
                             && !matches!(src_l.as_str(), "a" | "i" | "r" | "(bc)" | "(de)"));
                     if valid_src && reg8_dead_after(lines, 0, lines.len(), ni + 1, 'a') {
