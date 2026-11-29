@@ -108,6 +108,10 @@ pub(super) struct RuntimeNeeds {
     pub mul32: bool,
     pub mulu16_32: bool,
     pub muls16_32: bool,
+    pub umulsat: bool,
+    pub smulsat: bool,
+    pub umulsat32: bool,
+    pub smulsat32: bool,
     pub udiv32_8: bool,
     pub udiv32: bool,
     pub sdiv32: bool,
@@ -915,6 +919,18 @@ pub fn emit_z80_asm_with_overlays(
     if runtime_needs.muls16_32 {
         runtime::emit_muls16_32_helper(&mut asm);
     }
+    if runtime_needs.umulsat {
+        runtime::emit_umulsat_helper(&mut asm);
+    }
+    if runtime_needs.smulsat {
+        runtime::emit_smulsat_helper(&mut asm);
+    }
+    if runtime_needs.umulsat32 || runtime_needs.smulsat32 {
+        runtime::emit_umulsat32_helper(&mut asm);
+    }
+    if runtime_needs.smulsat32 {
+        runtime::emit_smulsat32_helper(&mut asm);
+    }
     if runtime_needs.udiv32_8 {
         runtime::emit_udiv32_8_helper(&mut asm);
     }
@@ -1255,6 +1271,18 @@ pub fn emit_overlay_blob_z80_asm(
     if runtime_needs.muls16_32 && !visible_syms.contains_key("__aun_muls16_32") {
         runtime::emit_muls16_32_helper(&mut asm);
     }
+    if runtime_needs.umulsat && !visible_syms.contains_key("__aun_umulsat16") {
+        runtime::emit_umulsat_helper(&mut asm);
+    }
+    if runtime_needs.smulsat && !visible_syms.contains_key("__aun_smulsat16") {
+        runtime::emit_smulsat_helper(&mut asm);
+    }
+    if (runtime_needs.umulsat32 || runtime_needs.smulsat32) && !visible_syms.contains_key("__aun_umulsat32") {
+        runtime::emit_umulsat32_helper(&mut asm);
+    }
+    if runtime_needs.smulsat32 && !visible_syms.contains_key("__aun_smulsat32") {
+        runtime::emit_smulsat32_helper(&mut asm);
+    }
     if runtime_needs.udiv32_8 && !visible_syms.contains_key("__aun_udivrem32_8") {
         runtime::emit_udiv32_8_helper(&mut asm);
     }
@@ -1412,6 +1440,18 @@ pub fn emit_overlay_z80_asm(
     }
     if runtime_needs.muls16_32 && !resident_symbols.contains_key("__aun_muls16_32") {
         runtime::emit_muls16_32_helper(&mut asm);
+    }
+    if runtime_needs.umulsat && !resident_symbols.contains_key("__aun_umulsat16") {
+        runtime::emit_umulsat_helper(&mut asm);
+    }
+    if runtime_needs.smulsat && !resident_symbols.contains_key("__aun_smulsat16") {
+        runtime::emit_smulsat_helper(&mut asm);
+    }
+    if (runtime_needs.umulsat32 || runtime_needs.smulsat32) && !resident_symbols.contains_key("__aun_umulsat32") {
+        runtime::emit_umulsat32_helper(&mut asm);
+    }
+    if runtime_needs.smulsat32 && !resident_symbols.contains_key("__aun_smulsat32") {
+        runtime::emit_smulsat32_helper(&mut asm);
     }
     if runtime_needs.udiv32_8 && !resident_symbols.contains_key("__aun_udivrem32_8") {
         runtime::emit_udiv32_8_helper(&mut asm);

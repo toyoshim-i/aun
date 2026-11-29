@@ -1284,6 +1284,94 @@ impl<'a> EmitCtx<'a> {
         }
     }
 
+    /// Loads the operands into `DE` / `BC` (extending 8-bit values) and calls the saturating
+    /// multiply helper for `size`, which leaves the result in `A` (1 byte) or `HL` (2 bytes).
+    fn emit_saturating_mul(
+        &mut self,
+        dst: ValueId,
+        signed: bool,
+        frac_bits: u8,
+        size: u16,
+        lhs: ValueId,
+        rhs: ValueId,
+    ) {
+        let extend = |asm: &mut String, lo: &str, hi: &str| {
+            writeln!(asm, "    ld {lo}, a").unwrap();
+            if signed {
+                writeln!(asm, "    add a, a").unwrap();
+                writeln!(asm, "    sbc a, a").unwrap();
+                writeln!(asm, "    ld {hi}, a").unwrap();
+            } else {
+                writeln!(asm, "    ld {hi}, 0").unwrap();
+            }
+        };
+        // `lhs` waits on the stack while `rhs` loads, since `rhs` may live in `D` / `E`.
+        if size == 1 {
+            self.emit_load_a_from(lhs);
+            extend(self.asm, "l", "h");
+        } else {
+            self.emit_load_hl_from(lhs);
+        }
+        writeln!(self.asm, "    push hl").unwrap();
+        if size == 1 {
+            self.emit_load_a_from(rhs);
+            extend(self.asm, "c", "b");
+        } else {
+            self.emit_load_hl_from(rhs);
+            writeln!(self.asm, "    ld b, h").unwrap();
+            writeln!(self.asm, "    ld c, l").unwrap();
+        }
+        writeln!(self.asm, "    pop de").unwrap();
+        if frac_bits == 0 {
+            writeln!(self.asm, "    xor a").unwrap();
+        } else {
+            writeln!(self.asm, "    ld a, {frac_bits}").unwrap();
+        }
+        self.runtime_needs.mulu16_32 = true;
+        let prefix = if signed {
+            self.runtime_needs.muls16_32 = true;
+            self.runtime_needs.smulsat = true;
+            "__aun_smulsat"
+        } else {
+            self.runtime_needs.umulsat = true;
+            "__aun_umulsat"
+        };
+        writeln!(self.asm, "    call {prefix}{}", size * 8).unwrap();
+        self.val_in_reg
+            .retain(|_, &mut vr| !crate::regalloc::RegMask::BC.intersects(vr.mask()));
+        if size == 1 {
+            self.emit_store_dst_a(dst);
+        } else {
+            self.emit_store_dst_hl(dst);
+        }
+    }
+
+    /// Clamps a 32-bit saturating add/sub from the flags of the high-word `adc`/`sbc`. On entry
+    /// the wrapped low word is stored and the high word is in `HL`; the caller stores `HL`.
+    fn emit_clamp32(&mut self, op: IrBinOp, signed: bool, da_mem: &str) {
+        let ok = self.fresh_label("sat");
+        if !signed {
+            let limit = if op == IrBinOp::Add { "0xFFFF" } else { "0x0000" };
+            writeln!(self.asm, "    jr nc, {ok}").unwrap();
+            writeln!(self.asm, "    ld hl, {limit}").unwrap();
+            writeln!(self.asm, "    ld {da_mem}, hl").unwrap();
+        } else {
+            // A negative wrapped result means the true value overflowed upwards.
+            let max = self.fresh_label("sat");
+            writeln!(self.asm, "    jp po, {ok}").unwrap();
+            writeln!(self.asm, "    jp m, {max}").unwrap();
+            writeln!(self.asm, "    ld hl, 0x0000").unwrap();
+            writeln!(self.asm, "    ld {da_mem}, hl").unwrap();
+            writeln!(self.asm, "    ld hl, 0x8000").unwrap();
+            writeln!(self.asm, "    jr {ok}").unwrap();
+            writeln!(self.asm, "{max}:").unwrap();
+            writeln!(self.asm, "    ld hl, 0xFFFF").unwrap();
+            writeln!(self.asm, "    ld {da_mem}, hl").unwrap();
+            writeln!(self.asm, "    ld hl, 0x7FFF").unwrap();
+        }
+        writeln!(self.asm, "{ok}:").unwrap();
+    }
+
     pub(super) fn emit_binop(
         &mut self,
         dst: ValueId,
@@ -1298,6 +1386,13 @@ impl<'a> EmitCtx<'a> {
             IrType::Fixed { frac_bits, .. } => *frac_bits,
             _ => 0,
         };
+
+        // 8/16-bit saturating `*|` (integer and fixed-point) goes through the clamping helpers.
+        if op == IrBinOp::Mul && mode == ArithMode::Saturating && self.program.type_size(ty) <= 2 {
+            let size = self.program.type_size(ty);
+            self.emit_saturating_mul(dst, signed, frac_bits, size, lhs, rhs);
+            return;
+        }
 
         // Handle comparisons first (result is always 1-byte Bool in A)
         let is_cmp = matches!(
@@ -2795,10 +2890,11 @@ impl<'a> EmitCtx<'a> {
                         writeln!(self.asm, "    add hl, de").unwrap();
                         writeln!(self.asm, "    ld {da_mem}, hl").unwrap();
                         self.emit_load_word32(lhs, true, "hl", false);
-                        if self
-                            .const_vals
-                            .get(&rhs)
-                            .is_some_and(|&c| ((c as u32) >> 16) == 0)
+                        if mode != ArithMode::Saturating
+                            && self
+                                .const_vals
+                                .get(&rhs)
+                                .is_some_and(|&c| ((c as u32) >> 16) == 0)
                         {
                             let lbl = self.fresh_label("adc0");
                             writeln!(self.asm, "    jr nc, {lbl}").unwrap();
@@ -2807,6 +2903,9 @@ impl<'a> EmitCtx<'a> {
                         } else {
                             self.emit_load_word32(rhs, true, "de", false);
                             writeln!(self.asm, "    adc hl, de").unwrap();
+                        }
+                        if mode == ArithMode::Saturating {
+                            self.emit_clamp32(op, signed, &da_mem);
                         }
                         writeln!(self.asm, "    ld {da2_mem}, hl").unwrap();
                     }
@@ -2817,10 +2916,11 @@ impl<'a> EmitCtx<'a> {
                         writeln!(self.asm, "    sbc hl, de").unwrap();
                         writeln!(self.asm, "    ld {da_mem}, hl").unwrap();
                         self.emit_load_word32(lhs, true, "hl", false);
-                        if self
-                            .const_vals
-                            .get(&rhs)
-                            .is_some_and(|&c| ((c as u32) >> 16) == 0)
+                        if mode != ArithMode::Saturating
+                            && self
+                                .const_vals
+                                .get(&rhs)
+                                .is_some_and(|&c| ((c as u32) >> 16) == 0)
                         {
                             let lbl = self.fresh_label("sbc0");
                             writeln!(self.asm, "    jr nc, {lbl}").unwrap();
@@ -2829,6 +2929,9 @@ impl<'a> EmitCtx<'a> {
                         } else {
                             self.emit_load_word32(rhs, true, "de", false);
                             writeln!(self.asm, "    sbc hl, de").unwrap();
+                        }
+                        if mode == ArithMode::Saturating {
+                            self.emit_clamp32(op, signed, &da_mem);
                         }
                         writeln!(self.asm, "    ld {da2_mem}, hl").unwrap();
                     }
@@ -3280,6 +3383,14 @@ impl<'a> EmitCtx<'a> {
                         writeln!(self.asm, "    push de").unwrap();
                         self.emit_load_hlde_from(lhs);
                         let helper = match (op, signed) {
+                            (IrBinOp::Mul, false) if mode == ArithMode::Saturating => {
+                                self.runtime_needs.umulsat32 = true;
+                                "__aun_umulsat32"
+                            }
+                            (IrBinOp::Mul, true) if mode == ArithMode::Saturating => {
+                                self.runtime_needs.smulsat32 = true;
+                                "__aun_smulsat32"
+                            }
                             (IrBinOp::Mul, _) => {
                                 self.runtime_needs.mul32 = true;
                                 "__aun_mul32"

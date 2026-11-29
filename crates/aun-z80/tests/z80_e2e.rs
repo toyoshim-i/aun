@@ -12116,3 +12116,236 @@ fn z80_e2e_superopt_semantics_match_reference_emulator() {
     }
     assert!(checked > 100_000, "checked {checked} cases");
 }
+
+#[test]
+fn z80_e2e_issue76_saturating_ops_clamp_on_every_width() {
+    // (aun type, zero literal, bytes, signed, fraction bits)
+    const TYPES: &[(&str, &str, usize, bool, u32)] = &[
+        ("u8", "0u8", 1, false, 0),
+        ("i8", "0i8", 1, true, 0),
+        ("u16", "0u16", 2, false, 0),
+        ("i16", "0i16", 2, true, 0),
+        ("u32", "0u32", 4, false, 0),
+        ("i32", "0i32", 4, true, 0),
+        ("fixed<u8, 4>", "0.0", 1, false, 4),
+        ("fixed<i8, 4>", "0.0", 1, true, 4),
+        ("fixed<u16, 8>", "0.0", 2, false, 8),
+        ("q8_8", "0.0q8_8", 2, true, 8),
+        ("q10_6", "0.0q10_6", 2, true, 6),
+        ("fixed<u32, 16>", "0.0", 4, false, 16),
+        ("fixed<i32, 16>", "0.0", 4, true, 16),
+    ];
+    const OPS: &[&str] = &["+|", "-|", "*|"];
+
+    // Constant right-hand sides: (type index, literal, raw value)
+    const CONSTS: &[(usize, &str, i64)] = &[
+        (0, "1u8", 1),
+        (0, "7u8", 7),
+        (1, "3i8", 3),
+        (1, "-5i8", -5),
+        (2, "1u16", 1),
+        (2, "1000u16", 1000),
+        (3, "3i16", 3),
+        (3, "-300i16", -300),
+        (4, "300u32", 300),
+        (4, "100000u32", 100_000),
+        (5, "300i32", 300),
+        (5, "-100000i32", -100_000),
+        (9, "1.5q8_8", 384),
+        (9, "-3.0q8_8", -768),
+        (10, "4.0q10_6", 256),
+    ];
+
+    let expected = |ti: usize, op: &str, a: i64, b: i64| -> i64 {
+        let (_, _, bytes, signed, frac) = TYPES[ti];
+        let bits = 8 * bytes as u32;
+        let (min, max) = if signed {
+            (-(1i128 << (bits - 1)), (1i128 << (bits - 1)) - 1)
+        } else {
+            (0, (1i128 << bits) - 1)
+        };
+        let raw = match op {
+            "+|" => a as i128 + b as i128,
+            "-|" => a as i128 - b as i128,
+            _ => (a as i128 * b as i128) >> frac,
+        };
+        raw.clamp(min, max) as i64
+    };
+
+    let mut src = String::new();
+    let mut main_body = String::new();
+    // (function name, type index, op, constant rhs)
+    let mut cases: Vec<(String, usize, &str, Option<i64>)> = Vec::new();
+    for (ti, &(ty, zero, ..)) in TYPES.iter().enumerate() {
+        for g in ["A", "B", "R", "R2", "RA", "RB"] {
+            src.push_str(&format!("static mut {g}{ti}: {ty} = {zero};\n"));
+        }
+        for (oi, &op) in OPS.iter().enumerate() {
+            // 32-bit fixed-point multiply does not scale by the fraction bits in any mode yet.
+            if op == "*|" && TYPES[ti].2 == 4 && TYPES[ti].4 > 0 {
+                continue;
+            }
+            let name = format!("op{ti}_{oi}");
+            src.push_str(&format!("pub fn {name}() {{ R{ti} = A{ti} {op} B{ti}; }}\n"));
+            main_body.push_str(&format!("{name}();\n"));
+            cases.push((name, ti, op, None));
+
+            // Operands stay live across the operation and a surrounding loop counter.
+            let name = format!("live{ti}_{oi}");
+            src.push_str(&format!(
+                "pub fn {name}() {{ let a: {ty} = A{ti}; let b: {ty} = B{ti}; \
+                 for _i in 0u8..3u8 {{ R{ti} = a {op} b; R2{ti} = a {op} b; }} \
+                 RA{ti} = a; RB{ti} = b; }}\n"
+            ));
+            main_body.push_str(&format!("{name}();\n"));
+            cases.push((name, ti, op, None));
+        }
+    }
+    for (ci, &(ti, lit, raw)) in CONSTS.iter().enumerate() {
+        for (oi, &op) in OPS.iter().enumerate() {
+            let name = format!("k{ci}_{oi}");
+            src.push_str(&format!("pub fn {name}() {{ R{ti} = A{ti} {op} {lit}; }}\n"));
+            main_body.push_str(&format!("{name}();\n"));
+            cases.push((name, ti, op, Some(raw)));
+        }
+    }
+    src.push_str(&format!("pub fn main() {{\n{main_body}}}\n"));
+
+    let prog = aun_front::compile_str(0, &src).expect("front");
+    aun_ir::verify::verify_program(&prog).expect("verify");
+
+    let values = |ti: usize| -> Vec<i64> {
+        let (_, _, bytes, signed, _) = TYPES[ti];
+        let bits = 8 * bytes as u32;
+        let mask = (1u64 << bits) - 1;
+        let mut raw: Vec<u64> = vec![
+            0, 1, 2, 3, 15, 16, 100, 127, 128, 181, 182, 255, 256, 300, 0x7FFF, 0x8000, 0xFFFF,
+            0x1_0000, 100_000, 46_340, 46_341, 0x7FFF_FFFF, 0x8000_0000, 0x8000_0001,
+            0xFFFF_0000, 0xFFFF_FFFF,
+        ];
+        raw.extend([1u64, 3, 300, 100_000].map(|v| 0u64.wrapping_sub(v)));
+        raw.push(1u64 << (bits - 1));
+        raw.push((1u64 << (bits - 1)) - 1);
+        let mut out: Vec<i64> = raw
+            .into_iter()
+            .map(|v| {
+                let v = v & mask;
+                if signed && (v >> (bits - 1)) != 0 {
+                    v as i64 - (1i64 << bits)
+                } else {
+                    v as i64
+                }
+            })
+            .collect();
+        out.sort_unstable();
+        out.dedup();
+        out
+    };
+
+    for (label, opts) in [("debug", CompileOptions::debug()), ("release", CompileOptions::release())] {
+        let out = aun_z80::compile_z80_with_options(&prog, &[], opts).expect("compile_z80");
+        let addr_of = |name: String| -> u16 {
+            out.globals
+                .iter()
+                .find(|g| g.name == name)
+                .unwrap_or_else(|| panic!("missing global {name}"))
+                .addr
+        };
+        let mut cpu = Z80::new();
+        let mut hal = MockHal::default();
+        cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+            .copy_from_slice(&out.resident_bin);
+
+        let mut failures: Vec<String> = Vec::new();
+        for (name, ti, op, konst) in &cases {
+            let (ty, _, bytes, signed, _) = TYPES[*ti];
+            let entry = *out.symbols.get(name.as_str()).unwrap_or_else(|| panic!("missing {name}"));
+            let write = |cpu: &mut Z80, addr: u16, v: i64| {
+                for i in 0..bytes {
+                    cpu.write8(addr + i as u16, (v >> (8 * i)) as u8);
+                }
+            };
+            let read = |cpu: &Z80, addr: u16| -> i64 {
+                let mut v = 0i64;
+                for i in 0..bytes {
+                    v |= (cpu.ram[addr as usize + i] as i64) << (8 * i);
+                }
+                if signed && (v >> (8 * bytes - 1)) != 0 {
+                    v -= 1i64 << (8 * bytes);
+                }
+                v
+            };
+            let rhs_values = konst.map_or_else(|| values(*ti), |k| vec![k]);
+            'pairs: for a in values(*ti) {
+                for &b in &rhs_values {
+                    write(&mut cpu, addr_of(format!("A{ti}")), a);
+                    write(&mut cpu, addr_of(format!("B{ti}")), b);
+                    cpu.sp = 0xF000;
+                    cpu.write8(0xFFFF, 0x76);
+                    cpu.push16(0xFFFF);
+                    cpu.pc = entry;
+                    cpu.halted = false;
+                    cpu.steps = 0;
+                    while !cpu.halted {
+                        assert!(cpu.steps < 100_000, "timeout in {name}");
+                        cpu.step(&mut hal);
+                    }
+                    assert_eq!(cpu.sp, 0xF000, "stack imbalance in {name}");
+                    let want = expected(*ti, op, a, b);
+                    let mut got = vec![("R", read(&cpu, addr_of(format!("R{ti}"))), want)];
+                    if name.starts_with("live") {
+                        got.push(("R2", read(&cpu, addr_of(format!("R2{ti}"))), want));
+                        got.push(("RA", read(&cpu, addr_of(format!("RA{ti}"))), a));
+                        got.push(("RB", read(&cpu, addr_of(format!("RB{ti}"))), b));
+                    }
+                    if let Some((which, g, w)) = got.into_iter().find(|(_, g, w)| g != w) {
+                        failures.push(format!("{name} [{ty}] {a} {op} {b}: {which} = {g}, want {w}"));
+                        break 'pairs;
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{label} mismatches:\n{}", failures.join("\n"));
+    }
+}
+
+#[test]
+fn z80_e2e_saturating_mul_helpers_stay_within_static_stack_depth() {
+    for ty in ["u8", "i8", "u16", "i16", "u32", "i32"] {
+        let src = format!(
+            "static mut A: {ty} = 0{ty};\nstatic mut B: {ty} = 0{ty};\n\
+             pub fn main() {{ A = A *| B; }}\n"
+        );
+        let prog = aun_front::compile_str(0, &src).expect("front");
+        let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+            .expect("compile_z80");
+        let mut cpu = Z80::new();
+        let mut hal = MockHal::default();
+        cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+            .copy_from_slice(&out.resident_bin);
+        // All-ones operands (-1 when signed) take the sign-negating paths of the helpers.
+        for g in &out.globals {
+            for i in 0..g.size {
+                cpu.write8(g.addr + i, 0xFF);
+            }
+        }
+        cpu.sp = 0xF000;
+        cpu.write8(0xFFFF, 0x76);
+        cpu.push16(0xFFFF);
+        cpu.pc = *out.symbols.get("main").expect("main");
+        let mut min_sp = cpu.sp;
+        while !cpu.halted {
+            assert!(cpu.steps < 100_000, "timeout ({ty})");
+            cpu.step(&mut hal);
+            if !cpu.halted {
+                min_sp = min_sp.min(cpu.sp);
+            }
+        }
+        let used = 0xF000 - min_sp;
+        assert!(
+            used <= out.max_stack_bytes,
+            "{ty}: `*|` used {used} stack bytes, static bound is {}",
+            out.max_stack_bytes
+        );
+    }
+}

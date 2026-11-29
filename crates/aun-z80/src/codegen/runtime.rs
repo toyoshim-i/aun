@@ -316,6 +316,240 @@ pub(super) fn ranges_overlap(a_start: u16, a_len: u16, b_start: u16, b_len: u16)
     a0 < b1 && b0 < a1
 }
 
+/// Writes one assembly line per entry; entries ending in `:` are labels.
+fn emit_lines(asm: &mut String, lines: &[&str]) {
+    for line in lines {
+        if line.ends_with(':') {
+            writeln!(asm, "{line}").unwrap();
+        } else {
+            writeln!(asm, "    {line}").unwrap();
+        }
+    }
+}
+
+/// Emits `__aun_umulsat16` / `__aun_umulsat8`: unsigned saturating multiply, integer or fixed.
+/// Entry: `DE` = lhs, `BC` = rhs (zero-extended for 8-bit), `A` = fraction bits (0 for integers).
+/// Return: `HL` (16-bit) or `A` (8-bit) = `min((lhs * rhs) >> frac, MAX)`.
+/// Clobbers `A, BC, DE, HL, F`. Requires `__aun_mulu16_32`.
+pub(super) fn emit_umulsat_helper(asm: &mut String) {
+    emit_lines(asm, &[
+        "\n__aun_umulsat16:",
+        "call __aun_umulsat_wide",
+        "ld a, h",
+        "or l",
+        "ex de, hl",
+        "ret z",
+        "ld hl, 0xFFFF",
+        "ret",
+        "__aun_umulsat8:",
+        "call __aun_umulsat_wide",
+        "ld a, h",
+        "or l",
+        "or d",
+        "ld a, e",
+        "ret z",
+        "ld a, 0xFF",
+        "ret",
+        "__aun_umulsat_wide:",
+        "push af",
+        "call __aun_mulu16_32",
+        "pop af",
+        "or a",
+        "ret z",
+        "ld b, a",
+        "__aun_umulsat_shr_lp:",
+        "srl h",
+        "rr l",
+        "rr d",
+        "rr e",
+        "djnz __aun_umulsat_shr_lp",
+        "ret",
+    ]);
+}
+
+/// Emits `__aun_smulsat16` / `__aun_smulsat8`: signed saturating multiply, integer or fixed.
+/// Entry: `DE` = lhs, `BC` = rhs (sign-extended for 8-bit), `A` = fraction bits (0 for integers).
+/// Return: `HL` (16-bit) or `A` (8-bit) = `clamp((lhs * rhs) >> frac, MIN, MAX)`.
+/// Clobbers `A, BC, DE, HL, F`. Requires `__aun_muls16_32`.
+pub(super) fn emit_smulsat_helper(asm: &mut String) {
+    emit_lines(asm, &[
+        // In range only if `HL` is the sign extension of `DE`.
+        "\n__aun_smulsat16:",
+        "call __aun_smulsat_wide",
+        "ld a, d",
+        "add a, a",
+        "sbc a, a",
+        "cp h",
+        "jr nz, __aun_smulsat16_ovf",
+        "cp l",
+        "jr nz, __aun_smulsat16_ovf",
+        "ex de, hl",
+        "ret",
+        "__aun_smulsat16_ovf:",
+        "bit 7, h",
+        "ld hl, 0x7FFF",
+        "ret z",
+        "inc hl",
+        "ret",
+        // In range only if `HL` and `D` are the sign extension of `E`.
+        "__aun_smulsat8:",
+        "call __aun_smulsat_wide",
+        "ld a, e",
+        "add a, a",
+        "sbc a, a",
+        "cp d",
+        "jr nz, __aun_smulsat8_ovf",
+        "cp h",
+        "jr nz, __aun_smulsat8_ovf",
+        "cp l",
+        "jr nz, __aun_smulsat8_ovf",
+        "ld a, e",
+        "ret",
+        "__aun_smulsat8_ovf:",
+        "bit 7, h",
+        "ld a, 0x7F",
+        "ret z",
+        "inc a",
+        "ret",
+        "__aun_smulsat_wide:",
+        "push af",
+        "call __aun_muls16_32",
+        "pop af",
+        "or a",
+        "ret z",
+        "ld b, a",
+        "__aun_smulsat_shr_lp:",
+        "sra h",
+        "rr l",
+        "rr d",
+        "rr e",
+        "djnz __aun_smulsat_shr_lp",
+        "ret",
+    ]);
+}
+
+/// Emits `__aun_umulsat32`: 32x32->32 unsigned saturating multiply.
+/// ABI matches `__aun_mul32`: `HLDE` = lhs, stacked rhs (destroyed, caller cleans),
+/// result in `HLDE`. Clobbers `A, B, C, F, IY`. Preserves `IX`.
+pub(super) fn emit_umulsat32_helper(asm: &mut String) {
+    // MSB-first shift-add: the accumulator only grows, so any carry out of it saturates.
+    emit_lines(asm, &[
+        "\n__aun_umulsat32:",
+        "push hl",
+        "push de",
+        "ld iy, 0",
+        "add iy, sp",
+        "ld de, 0",
+        "ld h, d",
+        "ld l, e",
+        "ld b, 32",
+        "__aun_umulsat32_lp:",
+        "sla e",
+        "rl d",
+        "rl l",
+        "rl h",
+        "jr c, __aun_umulsat32_ovf",
+        "sla (iy + 6)",
+        "rl (iy + 7)",
+        "rl (iy + 8)",
+        "rl (iy + 9)",
+        "jr nc, __aun_umulsat32_sk",
+        "push hl",
+        "ld l, (iy + 0)",
+        "ld h, (iy + 1)",
+        "add hl, de",
+        "ex de, hl",
+        "pop hl",
+        "ld a, l",
+        "adc a, (iy + 2)",
+        "ld l, a",
+        "ld a, h",
+        "adc a, (iy + 3)",
+        "ld h, a",
+        "jr c, __aun_umulsat32_ovf",
+        "__aun_umulsat32_sk:",
+        "djnz __aun_umulsat32_lp",
+        "jr __aun_umulsat32_done",
+        "__aun_umulsat32_ovf:",
+        "ld hl, 0xFFFF",
+        "ld d, h",
+        "ld e, l",
+        "__aun_umulsat32_done:",
+        "pop bc",
+        "pop bc",
+        "ret",
+    ]);
+}
+
+/// Emits `__aun_smulsat32`: 32x32->32 signed saturating multiply (same ABI as `__aun_mul32`).
+/// Multiplies magnitudes with `__aun_umulsat32`, then clamps by the sign of the product.
+pub(super) fn emit_smulsat32_helper(asm: &mut String) {
+    emit_lines(asm, &[
+        "\n__aun_smulsat32:",
+        "ld iy, 0",
+        "add iy, sp",
+        "ld a, h",
+        "xor (iy + 5)",
+        "push af",
+        // |rhs|, negated in place on the stack.
+        "bit 7, (iy + 5)",
+        "jr z, __aun_smulsat32_rpos",
+        "xor a",
+        "sub (iy + 2)",
+        "ld (iy + 2), a",
+        "ld a, 0",
+        "sbc a, (iy + 3)",
+        "ld (iy + 3), a",
+        "ld a, 0",
+        "sbc a, (iy + 4)",
+        "ld (iy + 4), a",
+        "ld a, 0",
+        "sbc a, (iy + 5)",
+        "ld (iy + 5), a",
+        "__aun_smulsat32_rpos:",
+        // |lhs|
+        "bit 7, h",
+        "call nz, __aun_smulsat32_neg",
+        "ld c, (iy + 4)",
+        "ld b, (iy + 5)",
+        "push bc",
+        "ld c, (iy + 2)",
+        "ld b, (iy + 3)",
+        "push bc",
+        "call __aun_umulsat32",
+        "pop bc",
+        "pop bc",
+        "pop af",
+        "or a",
+        "jp m, __aun_smulsat32_minus",
+        "bit 7, h",
+        "ret z",
+        "ld hl, 0x7FFF",
+        "ld de, 0xFFFF",
+        "ret",
+        "__aun_smulsat32_minus:",
+        "bit 7, h",
+        "jr z, __aun_smulsat32_neg",
+        "ld hl, 0x8000",
+        "ld de, 0",
+        "ret",
+        "__aun_smulsat32_neg:",
+        "xor a",
+        "sub e",
+        "ld e, a",
+        "ld a, 0",
+        "sbc a, d",
+        "ld d, a",
+        "ld a, 0",
+        "sbc a, l",
+        "ld l, a",
+        "ld a, 0",
+        "sbc a, h",
+        "ld h, a",
+        "ret",
+    ]);
+}
+
 /// Emits `__aun_mul32`: 32x32->32 wrapping multiply.
 /// Entry: `HLDE` = lhs (`HL` hi16, `DE` lo16), `[sp+2..3]` = rhs_lo, `[sp+4..5]` = rhs_hi.
 /// Return: `HLDE` = product (caller cleans stacked rhs). Clobbers `A, B, C, F, IY`. Preserves `IX`.

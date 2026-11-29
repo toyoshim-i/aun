@@ -288,6 +288,29 @@ pub fn allocate_uchiguri(program: &IrProgram, requested_ram_base: u16) -> Result
     allocate_uchiguri_with_analysis(program, &analysis, requested_ram_base)
 }
 
+/// Peak stack bytes of the runtime helpers behind the saturating `*|` ops in `func`, counted
+/// from the calling function: return addresses, saved registers, and any stacked argument.
+fn saturating_mul_stack(program: &IrProgram, func: &IrFunction) -> u16 {
+    func.blocks
+        .iter()
+        .flat_map(|bb| &bb.insts)
+        .map(|inst| match inst {
+            IrInst::BinOp {
+                op: IrBinOp::Mul,
+                mode: ArithMode::Saturating,
+                ty,
+                ..
+            } => match (program.type_size(ty), crate::analysis::is_signed_ty(ty)) {
+                (4, true) => 20,
+                (4, false) | (_, true) => 12,
+                _ => 8,
+            },
+            _ => 0,
+        })
+        .max()
+        .unwrap_or(0)
+}
+
 /// Allocates Uchiguri RAM using precomputed `ProgramAnalysis`.
 pub fn allocate_uchiguri_with_analysis(
     program: &IrProgram,
@@ -833,6 +856,7 @@ pub fn allocate_uchiguri_with_analysis(
         state[u] = 1;
         let mut max_child_end = 0u16;
         let mut max_child_stack = if calls_extern[u] { 2u16 } else { 0u16 };
+        max_child_stack = max_child_stack.max(saturating_mul_stack(program, &program.functions[u]));
         // Account for callee-saved `push ix` (+2B), caller-saved `push ix` around
         // `ix_in_reg` calls (+2B), and caller-saved `push bc` (+2B for B/C-reg local).
         let calls_ix_in_reg = callees[u]

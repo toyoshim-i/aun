@@ -279,7 +279,10 @@ fn inst_de_clobber_mask(
                     }
                 }
                 IrBinOp::Mul => {
-                    if !is_fixed && (const_ints.contains_key(rhs) || const_ints.contains_key(lhs)) {
+                    if *mode != ArithMode::Saturating
+                        && !is_fixed
+                        && (const_ints.contains_key(rhs) || const_ints.contains_key(lhs))
+                    {
                         RegMask::D
                     } else {
                         RegMask::DE
@@ -381,6 +384,12 @@ pub(crate) fn inst_internal_clobber_mask(
             }
         }
         IrInst::FixedInt { .. } => RegMask::B,
+        // Saturating `*|` always calls a helper that clobbers `BC`, constant operands included.
+        IrInst::BinOp {
+            op: IrBinOp::Mul,
+            mode: ArithMode::Saturating,
+            ..
+        } => RegMask::BC,
         IrInst::BinOp {
             op: op @ (IrBinOp::Mul | IrBinOp::Div | IrBinOp::Rem),
             ty,
