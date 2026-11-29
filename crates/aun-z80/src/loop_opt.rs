@@ -288,6 +288,12 @@ pub fn optimize_z80_program(program: &mut IrProgram, is_release: bool) {
     let structs = &program.structs;
     let machines = &program.machines;
     let globals = &program.globals;
+    let fn_ret_tys: Vec<IrType> = program.functions.iter().map(|f| f.ret_ty.clone()).collect();
+    let ext_ret_tys: Vec<Option<IrType>> = program
+        .externs
+        .iter()
+        .map(|e| e.ret.as_ref().map(|(ty, _)| ty.clone()))
+        .collect();
     for func in &mut program.functions {
         if func.blocks.is_empty() {
             continue;
@@ -307,7 +313,295 @@ pub fn optimize_z80_program(program: &mut IrProgram, is_release: bool) {
         convert_u16_countup_to_countdown(func);
         colocate_div_rem(func);
         schedule_loads_near_use_with_context(func, structs, machines, globals, &program.externs);
+        promote_multi_use_ssa_to_slots(func, &fn_ret_tys, &ext_ret_tys);
     }
+}
+
+/// Materializes multi-use cross-block or cross-call 1-2 byte SSA values into `LocalSlot`s
+/// (and re-emits `LoadLocal` at each use for immutable single-load param slots) so `regalloc`
+/// can allocate them to `B`/`C`/`BC`/`E`/`D` with full IPRA instead of spilling them to
+/// Uchiguri scratch RAM.
+fn promote_multi_use_ssa_to_slots(
+    func: &mut IrFunction,
+    fn_ret_tys: &[IrType],
+    ext_ret_tys: &[Option<IrType>],
+) -> bool {
+    if func.blocks.is_empty() {
+        return false;
+    }
+    let is_promotable_scalar = |ty: &IrType| -> bool {
+        match ty {
+            IrType::Bool => true,
+            IrType::Int(it) | IrType::Fixed { base: it, .. } => it.byte_size() <= 2,
+            _ => false,
+        }
+    };
+    let n_slots = func.locals.len();
+    let mut store_counts = vec![0usize; n_slots];
+    let mut addr_taken = vec![false; n_slots];
+
+    enum DefKind {
+        ImmutableLoad(SlotId, IrType),
+        Computed(IrType),
+    }
+    let mut defs: HashMap<ValueId, (usize, usize, DefKind)> = HashMap::new();
+    let mut uses: HashMap<ValueId, Vec<(usize, Option<usize>)>> = HashMap::new();
+
+    for (bi, bb) in func.blocks.iter().enumerate() {
+        for (ii, inst) in bb.insts.iter().enumerate() {
+            match inst {
+                IrInst::StoreLocal { slot, .. } => {
+                    if let Some(c) = store_counts.get_mut(*slot as usize) {
+                        *c += 1;
+                    }
+                }
+                IrInst::AddrLocal { slot, .. } => {
+                    if let Some(f) = addr_taken.get_mut(*slot as usize) {
+                        *f = true;
+                    }
+                }
+                _ => {}
+            }
+            let mut seen_in_inst: Vec<ValueId> = Vec::new();
+            inst.for_each_use(|v| {
+                if !seen_in_inst.contains(&v) {
+                    seen_in_inst.push(v);
+                    uses.entry(v).or_default().push((bi, Some(ii)));
+                }
+            });
+            match inst {
+                IrInst::LoadLocal { dst, slot, ty } if is_promotable_scalar(ty) => {
+                    defs.insert(*dst, (bi, ii, DefKind::ImmutableLoad(*slot, ty.clone())));
+                }
+                IrInst::BinOp { dst, ty, op, .. } => {
+                    let res_ty = if matches!(
+                        op,
+                        IrBinOp::Eq
+                            | IrBinOp::Ne
+                            | IrBinOp::Lt
+                            | IrBinOp::Le
+                            | IrBinOp::Gt
+                            | IrBinOp::Ge
+                    ) {
+                        IrType::Bool
+                    } else {
+                        ty.clone()
+                    };
+                    if is_promotable_scalar(&res_ty) {
+                        defs.insert(*dst, (bi, ii, DefKind::Computed(res_ty)));
+                    }
+                }
+                IrInst::UnOp { dst, ty, .. } if is_promotable_scalar(ty) => {
+                    defs.insert(*dst, (bi, ii, DefKind::Computed(ty.clone())));
+                }
+                IrInst::Cast { dst, to_ty, .. } if is_promotable_scalar(to_ty) => {
+                    defs.insert(*dst, (bi, ii, DefKind::Computed(to_ty.clone())));
+                }
+                IrInst::LoadPtr {
+                    dst,
+                    ty,
+                    volatile: false,
+                    ..
+                } if is_promotable_scalar(ty) => {
+                    // Do not materialize 1-byte `LoadPtr` values that feed a `StorePtr` (preserves
+                    // `ByteCopyLoop` pattern recognition in `analysis::detect_byte_copy_loops`).
+                    let feeds_store_ptr = func.blocks.iter().any(|b| {
+                        b.insts.iter().any(|u| {
+                            matches!(u, IrInst::StorePtr { val, .. } if *val == *dst)
+                        })
+                    });
+                    if !feeds_store_ptr {
+                        defs.insert(*dst, (bi, ii, DefKind::Computed(ty.clone())));
+                    }
+                }
+                IrInst::Call {
+                    dst: Some(dst),
+                    func: cid,
+                    ..
+                } => {
+                    if let Some(ty) = fn_ret_tys.get(*cid as usize)
+                        && is_promotable_scalar(ty)
+                    {
+                        defs.insert(*dst, (bi, ii, DefKind::Computed(ty.clone())));
+                    }
+                }
+                IrInst::ExternCall {
+                    dst: Some(dst),
+                    extern_fn,
+                    ..
+                } => {
+                    if let Some(Some(ty)) = ext_ret_tys.get(*extern_fn as usize)
+                        && is_promotable_scalar(ty)
+                    {
+                        defs.insert(*dst, (bi, ii, DefKind::Computed(ty.clone())));
+                    }
+                }
+                _ => {}
+            }
+        }
+        match bb.term {
+            Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
+                uses.entry(v).or_default().push((bi, None));
+            }
+            _ => {}
+        }
+    }
+
+    // Decide which SSA values to promote.
+    let mut to_promote: HashMap<ValueId, (SlotId, IrType, bool)> = HashMap::new(); // (slot, ty, drop_def)
+    let mut def_order: Vec<ValueId> = defs.keys().copied().collect();
+    def_order.sort_unstable();
+
+    for v in def_order {
+        let Some(u_list) = uses.get(&v) else {
+            continue;
+        };
+        if u_list.len() < 2 {
+            continue;
+        }
+        let (def_bi, def_ii, ref kind) = defs[&v];
+        let cross_bb = u_list.iter().any(|&(ubi, _)| ubi != def_bi);
+        let same_bb_across_call = !cross_bb && {
+            let last_ii = u_list
+                .iter()
+                .map(|&(_, oii)| oii.unwrap_or(func.blocks[def_bi].insts.len()))
+                .max()
+                .unwrap_or(def_ii);
+            func.blocks[def_bi].insts[def_ii + 1..last_ii].iter().any(|i| {
+                matches!(
+                    i,
+                    IrInst::Call { .. }
+                        | IrInst::CallIndirect { .. }
+                        | IrInst::ExternCall { .. }
+                )
+            })
+        };
+        if !cross_bb && !same_bb_across_call {
+            continue;
+        }
+        match kind {
+            DefKind::ImmutableLoad(slot, ty) => {
+                let s = *slot as usize;
+                if s < n_slots && store_counts[s] == 0 && !addr_taken[s] {
+                    to_promote.insert(v, (*slot, ty.clone(), true));
+                }
+            }
+            DefKind::Computed(ty) => {
+                // Leave single-block 16-bit pointer bases (`v + const` -> `LoadPtr`/`StorePtr`)
+                // intact so `analysis::detect_iy_bb_ptrs` can promote them to `IY` displacement addressing.
+                let is_u16 = matches!(ty, IrType::Int(it) if it.byte_size() == 2);
+                if !cross_bb && is_u16 {
+                    let ptr_like_uses = u_list
+                        .iter()
+                        .filter(|&&(ubi, oii)| {
+                            oii.is_some_and(|uii| {
+                                matches!(
+                                    func.blocks[ubi].insts[uii],
+                                    IrInst::LoadPtr { addr, .. }
+                                        | IrInst::StorePtr { addr, .. }
+                                        if addr == v
+                                ) || matches!(
+                                    func.blocks[ubi].insts[uii],
+                                    IrInst::FieldAddr { base, .. } if base == v
+                                ) || matches!(
+                                    func.blocks[ubi].insts[uii],
+                                    IrInst::BinOp {
+                                        op: IrBinOp::Add,
+                                        lhs,
+                                        rhs,
+                                        ..
+                                    } if lhs == v || rhs == v
+                                )
+                            })
+                        })
+                        .count();
+                    if ptr_like_uses >= 3 {
+                        continue;
+                    }
+                }
+                let new_slot = func.locals.len() as SlotId;
+                func.locals.push(LocalSlot {
+                    id: new_slot,
+                    name: format!("__ssa_r{v}"),
+                    ty: ty.clone(),
+                    mutable: false,
+                });
+                to_promote.insert(v, (new_slot, ty.clone(), false));
+            }
+        }
+    }
+
+    if to_promote.is_empty() {
+        return false;
+    }
+
+    // Rewrite blocks: insert StoreLocal after promoted computed defs, drop promoted ImmutableLoads,
+    // and insert fresh LoadLocal before every use of a promoted ValueId.
+    for bi in 0..func.blocks.len() {
+        let old_insts = std::mem::take(&mut func.blocks[bi].insts);
+        let mut new_insts = Vec::with_capacity(old_insts.len() + 8);
+        for (ii, mut inst) in old_insts.into_iter().enumerate() {
+            // Check if this instruction itself is a dropped ImmutableLoad.
+            if let IrInst::LoadLocal { dst, .. } = &inst
+                && let Some(&(_, _, true)) = to_promote.get(dst)
+            {
+                continue;
+            }
+            // Collect promoted operands used by this instruction.
+            let mut remap: Vec<(ValueId, ValueId)> = Vec::new();
+            inst.for_each_use(|v| {
+                if to_promote.contains_key(&v) && !remap.iter().any(|&(old, _)| old == v) {
+                    let fresh = func.next_val;
+                    func.next_val += 1;
+                    remap.push((v, fresh));
+                }
+            });
+            for &(old_v, fresh_v) in &remap {
+                let (slot, ref ty, _) = to_promote[&old_v];
+                new_insts.push(IrInst::LoadLocal {
+                    dst: fresh_v,
+                    slot,
+                    ty: ty.clone(),
+                });
+            }
+            if !remap.is_empty() {
+                inst.for_each_use_mut(|v| {
+                    if let Some(&(_, fresh_v)) = remap.iter().find(|&&(old_v, _)| old_v == *v) {
+                        *v = fresh_v;
+                    }
+                });
+            }
+            let computed_store = inst.dst().and_then(|d| {
+                to_promote
+                    .get(&d)
+                    .filter(|&&(_, _, drop_def)| !drop_def)
+                    .map(|&(slot, ref ty, _)| (d, slot, ty.clone()))
+            });
+            let _ = ii;
+            new_insts.push(inst);
+            if let Some((d, slot, ty)) = computed_store {
+                new_insts.push(IrInst::StoreLocal { slot, val: d, ty });
+            }
+        }
+        // Rewrite terminator if it uses a promoted ValueId.
+        match &mut func.blocks[bi].term {
+            Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
+                if let Some(&(slot, ref ty, _)) = to_promote.get(v) {
+                    let fresh = func.next_val;
+                    func.next_val += 1;
+                    new_insts.push(IrInst::LoadLocal {
+                        dst: fresh,
+                        slot,
+                        ty: ty.clone(),
+                    });
+                    *v = fresh;
+                }
+            }
+            _ => {}
+        }
+        func.blocks[bi].insts = new_insts;
+    }
+    true
 }
 
 /// Converts loop-invariant `const_mask << iv` shifts (`u8` `iv` starting at 0, trip count <= 8)
