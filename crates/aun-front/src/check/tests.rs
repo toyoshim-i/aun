@@ -1782,3 +1782,23 @@ pub fn f() -> u8 { X }
         let bad = format!("{prefix} fn bad(h: Handle<M>) {{ P.get(h).goto(B {{ y: 1u8 }}); }}");
         assert!(crate::compile_str(0, &bad).is_err(), "accepted a transition through `get`");
     }
+
+    #[test]
+    fn issue103_unimplemented_layout_arguments_are_rejected() {
+        let prefix = "struct E { v: u8 }";
+        for body in [
+            "#[layout(soa)] static mut P: Pool<E, 2>;",
+            "#[layout(soa, align(256))] static mut P: Pool<E, 2>;",
+            "#[layout(sao)] static mut P: Pool<E, 2>;",
+            "machine M { initial A; state A { #[layout(soa)] static mut Q: Pool<u8, 2>; } transitions {} }",
+        ] {
+            let errors = crate::compile_str(0, &format!("{prefix} {body}")).expect_err(body);
+            assert!(format!("{errors:?}").contains("layout"), "unrelated error for {body}: {errors:?}");
+        }
+        for body in [
+            "#[layout(align(256))] static mut P: Pool<E, 2>;",
+            "machine M { initial A; state A { #[layout(align(256))] static mut Q: Pool<u8, 2>; } transitions {} }",
+        ] {
+            crate::compile_str(0, &format!("{prefix} {body}")).expect("alignment alone");
+        }
+    }

@@ -146,7 +146,8 @@ Running `aun build` emits `<stem>.bin`, `ovl_<sanitized_state>.bin`, and `<stem>
 Aun forbids storing `&T` / `&mut T` inside structs or long-lived state fields, and rejects mutable aliasing. Use references purely as short-lived **borrow views**, and store persistent entity links using `Handle<T>` backed by a fixed-capacity `Pool<T, N>`:
 
 ```aun
-#[layout(soa, align(256))]
+// TODO(#103): restore `#[layout(soa, align(256))]` once SoA pools are implemented.
+#[layout(align(256))]
 static mut ACTORS: Pool<Actor, 16>;
 
 fn tick_actor(h: Handle<Actor>, world_tick: u8) {

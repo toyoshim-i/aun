@@ -49,7 +49,8 @@ machine Actor {
     }
 }
 
-#[layout(soa, align(256))]
+// TODO(#103): restore `#[layout(soa, align(256))]` once SoA pools are implemented.
+#[layout(align(256))]
 static mut ACTORS: Pool<Actor, 8>;
 static mut SLOTS: [Handle<Actor>; 8];
 static mut LIVE_MASK: u8;

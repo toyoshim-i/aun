@@ -85,7 +85,8 @@ machine App {
 
 static mut VRTC_TICKS: u8 in HighMainRam;
 
-#[layout(soa, align(256))]
+// TODO(#103): restore `#[layout(soa, align(256))]` once SoA pools are implemented.
+#[layout(align(256))]
 static mut BALLS: Pool<Ball, 4>;
 
 #[interrupt(Vrtc)]

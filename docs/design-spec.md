@@ -73,7 +73,7 @@ flowchart TD
 * **References and handles (AD-3)**:
   - `&T` / `&mut T`: Permitted only for function parameters and local variables (storing them in `struct` or `state` fields is a compile-time error). `&mut T` is exclusive within its scope (aliasing is forbidden).
   - `&const [T]`: Read-only slice pointing to ROM / static constant data. May be stored in `struct` and `state` fields.
-  - `Pool<T, N>` and `Handle<T>`: Static object pool holding up to `N` elements (`Handle<T>` is a 1-byte `u8` when `N <= 255`). Annotating with `#[layout(soa, align(256))]` automatically expands fields into separate 256-byte-aligned arrays.
+  - `Pool<T, N>` and `Handle<T>`: Static object pool holding up to `N` elements (`Handle<T>` is a 1-byte `u8` when `N <= 255`). Annotating with `#[layout(soa, align(256))]` is designed to expand fields into separate 256-byte-aligned arrays (not implemented yet and currently rejected, issue `#103`).
 
 ### 3.2 First-Class State Machines (`machine` / `state` / `transitions`)
 

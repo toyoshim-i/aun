@@ -24,7 +24,7 @@
 
 Dual-purpose benchmarks/samples under [bench/suite/](bench/suite/) and application examples under `examples/` are verified on every test run:
 
-- [bench/suite/entity_pool.aun](bench/suite/entity_pool.aun) (vs [C](bench/suite/entity_pool.c)) — Idiomatic `machine` + SoA `Pool<Actor, 8>` + `Handle<T>` + `q8_8`/`q10_6` fixed-point + ROM `&const [q8_8]` tables + `#[test]`
+- [bench/suite/entity_pool.aun](bench/suite/entity_pool.aun) (vs [C](bench/suite/entity_pool.c)) — <!-- TODO(#103): call this an SoA pool again once `soa` is implemented. --> Idiomatic `machine` + `Pool<Actor, 8>` + `Handle<T>` + `q8_8`/`q10_6` fixed-point + ROM `&const [q8_8]` tables + `#[test]`
 - [bench/suite/mdxnt_drv.aun](bench/suite/mdxnt_drv.aun) (vs [C](bench/suite/mdxnt_drv.c)) — Full 1,080-line PC-88 YM2203 FM+SSG sound driver benchmark & ISR/C-ABI sample
 - [bench/suite/game_tally.aun](bench/suite/game_tally.aun) (vs [C](bench/suite/game_tally.c)) & [bench/suite/sfx_dispatch.aun](bench/suite/sfx_dispatch.aun) (vs [C](bench/suite/sfx_dispatch.c)) — Shared-RAM struct & state-dispatch benchmarks (`./bench/run_bench.sh`)
 - [examples/pc88_pinball_mvp.aun](examples/pc88_pinball_mvp.aun) — Single-file PC-88 target DSL, `Pool<Ball, 4>`, state machine, banks, and `#[test]` (`aun test examples/pc88_pinball_mvp.aun`)

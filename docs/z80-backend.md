@@ -64,6 +64,8 @@ Debug builds and `--checks=overflow` lower checked arithmetic into MIR guards be
   - Saves 10 T-states and frees `HL` at every dispatch site.
 
 ### 2.3 `Pool<T, N>` SoA Indexing (`#[layout(soa, align(256))]`)
+*(Planned; not implemented. The front-end rejects `soa`: issue `#103`.)*
+
 - Each field array is placed at a 256-byte boundary `0xXX00`.
 - Element access with 1-byte `Handle<T>` in `A` (or `L`):
   ```z80

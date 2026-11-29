@@ -110,7 +110,8 @@ Aun achieves static memory safety with **zero lifetime annotations** by restrict
 `Pool<T, N>` is a statically allocated fixed-capacity object pool. The current implementation supports `1 <= N <= 255`; capacities of 256 or more and 2-byte handles are not yet implemented and are rejected.
 
 ```aun
-#[layout(soa, align(256))]
+// TODO(#103): restore `#[layout(soa, align(256))]` once SoA pools are implemented.
+#[layout(align(256))]
 static mut BALLS: Pool<Ball, 16>;
 ```
 
@@ -118,7 +119,7 @@ static mut BALLS: Pool<Ball, 16>;
 - `Handle<T>` is **always 1 byte (`u8`)** for `N <= 255` in both Debug and Release builds so struct and RAM layouts remain identical across build modes.
 - Sentinel value `Handle::NONE` is `0xFF`; valid indices are `0..N-1`, at most `0..254`. It requires a `Handle<T>` type context, such as `let h: Handle<E> = Handle::NONE`, a function return type, or comparison with a typed handle.
 - **Debug UAF / Bounds Detection**:
-  - In Debug builds, the compiler allocates a separate side table (`alive_bits` bitmap and, on host/debug, optional slot epoch metadata) outside the `Pool`'s SoA arrays.
+  - In Debug builds, the compiler allocates a separate side table (`alive_bits` bitmap and, on host/debug, optional slot epoch metadata) outside the `Pool`'s element storage.
   - Every `pool.get(h)` / `pool.get_mut(h)` / `pool.free(h)` verifies `h < N` and `alive[h] == true`, trapping with `PanicCode::InvalidHandle` on failure.
   - In Release builds, the side table and all checks are completely eliminated (0 bytes RAM, 0 bytes code). Because `Handle<T>` intentionally has no generation tag to fit in 1 byte, ABA reuse of a freed slot is caught in Debug but unchecked in Release by design (AD-12).
 
@@ -130,7 +131,7 @@ static mut BALLS: Pool<Ball, 16>;
   - Liveness is read when the traversal reaches a slot, so the body may free the current slot (do not use `item` after freeing its slot), and a slot allocated ahead of the traversal is visited.
 
 ### 4.3 `#[layout(soa, align(256))]`
-*(Note: `soa` is accepted but the layout transformation is not yet implemented; tracked in issue `#103`.)*
+*(Not yet implemented: the compiler rejects `soa`, and pools keep their array-of-structs layout. Tracked in issue `#103`. The rest of this section describes the intended design.)*
 
 - Transforms `Pool<Struct, N>` into one contiguous array per field, each aligned to a 256-byte boundary (`0xXX00`).
 - On Z80, accessing `pool[h].field` compiles to:
@@ -286,7 +287,7 @@ asm!("ld a, (hl)", clobbers(A));
 
 | Attribute | Target | Effect |
 | :--- | :--- | :--- |
-| `#[layout(soa, align(256))]` | `Pool` / `static` | Expands struct fields into separate 256B-aligned arrays |
+| `#[layout(align(N))]` | `Pool` / `static` | Aligns the storage to `N` bytes (TODO(#103): `soa` is not yet implemented, see 4.3) |
 | `#[align(N)]` | `static` / `struct` | Forces address alignment to power-of-two `N` |
 | `#[strict_transitions]` | `mod` / `machine` | Forbids dynamic `.goto()`; requires statically narrowed transitions |
 | `#[smc]` | `machine` / `fn` | Permits self-modifying code (`JP xxxx` dispatch) when placed in RAM |

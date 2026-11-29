@@ -81,7 +81,7 @@ Passes execute in a deterministic order:
 
 1. **Check Filtering (`strip_checks`)**:
    - Removes `Check*` nodes whose category is disabled by CLI flags (`--release`, `--checks=...`) or function/module `#[checks(...)]` attributes, and downgrades `BinOp(Checked)` to `BinOp(Wrapping)` when `overflow` checks are disabled.
-2. **Pool SoA Lowering (`lower_pool_soa`)**:
+2. **Pool SoA Lowering (`lower_pool_soa`)** *(planned; not implemented, issue `#103`)*:
    - Rewrites `Pool<T, N>` annotated with `#[layout(soa, align(256))]` into separate 256B-aligned static field arrays and replaces `PoolFieldAddr` with direct base+handle indexing.
    - Emits debug `alive_bits` side-table checks only when `bounds` checks are active.
 3. **State Machine Lowering (`lower_machines`)**:

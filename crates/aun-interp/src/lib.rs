@@ -1210,7 +1210,8 @@ mod tests {
                 }
             }
 
-            #[layout(soa, align(256))]
+            // TODO(#103): restore `#[layout(soa, align(256))]` once SoA pools are implemented.
+            #[layout(align(256))]
             static mut BALLS: Pool<Ball, 4>;
 
             #[test]

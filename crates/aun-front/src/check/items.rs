@@ -822,21 +822,11 @@ impl Checker {
                         }
                     }
                     let mut align = 1u16;
-                    let mut soa = false;
                     let mut space_attr: Option<String> = None;
                     for attr in &st.attrs {
                         if attr.name == "layout" {
-                            for arg in &attr.args {
-                                // TODO(#103): `soa` is recorded but no backend changes the layout.
-                                if arg == "soa" {
-                                    soa = true;
-                                } else if let Some(n) = arg
-                                    .strip_prefix("align(")
-                                    .and_then(|s| s.strip_suffix(')'))
-                                    .and_then(|s| s.parse::<u16>().ok())
-                                {
-                                    align = n;
-                                }
+                            if let Some(n) = self.parse_layout_align(attr) {
+                                align = n;
                             }
                         } else if attr.name == "align"
                             && let Some(n) = attr.args.first().and_then(|s| s.parse::<u16>().ok())
@@ -902,7 +892,7 @@ impl Checker {
                         fixed_addr: st.fixed_addr,
                         is_extern: false,
                         align,
-                        soa,
+                        soa: false,
                         space: effective_space,
                         owner_state: None,
                         owned_by_irq,
@@ -929,21 +919,11 @@ impl Checker {
                                 }
                             }
                             let mut align = 1u16;
-                            let mut soa = false;
                             let mut space_attr: Option<String> = None;
                             for attr in &st.attrs {
                                 if attr.name == "layout" {
-                                    for arg in &attr.args {
-                                        // TODO(#103): `soa` is recorded but no backend changes the layout.
-                                        if arg == "soa" {
-                                            soa = true;
-                                        } else if let Some(n) = arg
-                                            .strip_prefix("align(")
-                                            .and_then(|s| s.strip_suffix(')'))
-                                            .and_then(|s| s.parse::<u16>().ok())
-                                        {
-                                            align = n;
-                                        }
+                                    if let Some(n) = self.parse_layout_align(attr) {
+                                        align = n;
                                     }
                                 } else if attr.name == "align"
                                     && let Some(n) =
@@ -1001,7 +981,7 @@ impl Checker {
                                 fixed_addr: st.fixed_addr,
                                 is_extern: false,
                                 align,
-                                soa,
+                                soa: false,
                                 space: effective_space,
                                 owner_state: Some((mid, sid)),
                                 owned_by_irq,
@@ -1877,6 +1857,27 @@ impl Checker {
             return None;
         }
         Some(prefix)
+    }
+
+    /// Returns the alignment requested by `#[layout(...)]`, rejecting any other argument
+    /// instead of silently ignoring it.
+    fn parse_layout_align(&mut self, attr: &Attr) -> Option<u16> {
+        let mut align = None;
+        for arg in &attr.args {
+            if arg == "soa" {
+                // TODO(#103): implement the SoA pool layout and accept it again.
+                self.error("`#[layout(soa)]` is not implemented yet; remove `soa`", attr.span);
+            } else if let Some(n) = arg
+                .strip_prefix("align(")
+                .and_then(|s| s.strip_suffix(')'))
+                .and_then(|s| s.parse::<u16>().ok())
+            {
+                align = Some(n);
+            } else {
+                self.error(format!("unknown `#[layout]` argument `{arg}`"), attr.span);
+            }
+        }
+        align
     }
 
     fn parse_zero_on_enter(&mut self, attrs: &[Attr], is_mut: bool, in_state: bool) -> bool {
