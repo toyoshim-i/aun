@@ -689,6 +689,110 @@ pub(super) fn emit_muls16_32_helper(asm: &mut String) {
     writeln!(asm, "    ret").unwrap();
 }
 
+/// Emits `__aun_mulfix_u16` / `__aun_mulfix_s16`: bits 0..23 of a 16x16 product, which is
+/// all that fixed-point multiplication with up to 8 fraction bits needs.
+/// Entry: `DE` = lhs, `BC` = rhs. Return: `E` = bits 0..7, `D` = bits 8..15, `L` = bits 16..23.
+/// Clobbers `A, B, C, H, F`. Preserves `IX`, `IY`.
+///
+/// The signed entry multiplies magnitudes, so small negative operands stay as cheap as
+/// positive ones, and negates the 24-bit result, which keeps the two's complement truncation
+/// (rounding toward minus infinity). A zero fraction byte skips the first loop; the second
+/// stops at the last set bit of the smaller integer byte.
+pub(super) fn emit_mulfix16_helper(asm: &mut String) {
+    asm.push_str(
+        "
+__aun_mulfix_s16:
+    ld a, d
+    xor b
+    push af
+    bit 7, d
+    jr z, __aun_mulfix_s16_a
+    xor a
+    sub e
+    ld e, a
+    sbc a, a
+    sub d
+    ld d, a
+__aun_mulfix_s16_a:
+    bit 7, b
+    jr z, __aun_mulfix_s16_b
+    xor a
+    sub c
+    ld c, a
+    sbc a, a
+    sub b
+    ld b, a
+__aun_mulfix_s16_b:
+    call __aun_mulfix_u16
+    pop af
+    rla
+    ret nc
+    xor a
+    sub e
+    ld e, a
+    ld a, 0
+    sbc a, d
+    ld d, a
+    ld a, 0
+    sbc a, l
+    ld l, a
+    ret
+__aun_mulfix_u16:
+    ld a, e
+    or a
+    jr z, __aun_mulfix_swap
+    ld a, c
+    or a
+    jr z, __aun_mulfix_frac
+    ld a, d
+    cp b
+    jr nc, __aun_mulfix_frac
+__aun_mulfix_swap:
+    ld h, d
+    ld l, e
+    ld d, b
+    ld e, c
+    ld b, h
+    ld c, l
+__aun_mulfix_frac:
+    ld hl, 0
+    ld a, c
+    or a
+    jr z, __aun_mulfix_int
+    push bc
+    ld b, 8
+__aun_mulfix_flp:
+    rra
+    jr nc, __aun_mulfix_fsk
+    add hl, de
+__aun_mulfix_fsk:
+    rr h
+    rr l
+    djnz __aun_mulfix_flp
+    rra
+    pop bc
+__aun_mulfix_int:
+    ld c, a
+    ld a, b
+__aun_mulfix_ilp:
+    or a
+    jr z, __aun_mulfix_done
+    srl a
+    jr nc, __aun_mulfix_isk
+    add hl, de
+__aun_mulfix_isk:
+    sla e
+    rl d
+    jr __aun_mulfix_ilp
+__aun_mulfix_done:
+    ld d, l
+    ld l, h
+    ld e, c
+    ret
+",
+    );
+}
+
 /// Emits `__aun_udiv32` and `__aun_urem32`: unsigned 32-bit div/rem.
 /// Unsigned 32-bit shift-and-subtract division.
 /// Entry: `HLDE` = dividend, `[sp+2..5]` = divisor (le).

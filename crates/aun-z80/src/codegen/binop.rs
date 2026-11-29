@@ -2353,7 +2353,13 @@ impl<'a> EmitCtx<'a> {
                         writeln!(self.asm, "    push hl").unwrap();
                         self.emit_load_de_from(lhs);
                         writeln!(self.asm, "    pop bc").unwrap();
-                        if signed {
+                        if frac_bits <= 8 {
+                            // The result only needs the low 24 bits of the product, which
+                            // the dedicated helper returns in `L:DE` like the wide ones.
+                            self.runtime_needs.mulfix16 = true;
+                            let suffix = if signed { "s16" } else { "u16" };
+                            writeln!(self.asm, "    call __aun_mulfix_{suffix}").unwrap();
+                        } else if signed {
                             self.runtime_needs.muls16_32 = true;
                             self.runtime_needs.mulu16_32 = true;
                             writeln!(self.asm, "    call __aun_muls16_32").unwrap();

@@ -13440,3 +13440,56 @@ fn z80_e2e_issue79_saturating_steps_by_one() {
         }
     }
 }
+
+#[test]
+fn z80_e2e_issue78_fixed_multiply_matches_the_widened_product() {
+    // Values around every byte boundary and both signs, plus a pseudo-random spread.
+    let mut values = vec![
+        0u16, 1, 2, 0x007F, 0x0080, 0x00FF, 0x0100, 0x0101, 0x0180, 0x0200, 0x7F00, 0x7FFF,
+        0x8000, 0x8001, 0xFE00, 0xFF00, 0xFF01, 0xFF7F, 0xFF80, 0xFFFF,
+    ];
+    let mut seed = 0x1234u16;
+    for _ in 0..24 {
+        seed = seed.wrapping_mul(25173).wrapping_add(13849);
+        values.push(seed);
+    }
+    for frac in 1u32..=8 {
+        for signed in [false, true] {
+            let ty = format!("fixed<{}, {frac}>", if signed { "i16" } else { "u16" });
+            let src = format!(
+                "static mut A: {ty};\nstatic mut B: {ty};\nstatic mut R: {ty};\n\
+                 pub fn main() {{ R = A *% B; }}\n"
+            );
+            let p = aun_front::compile_str(0, &src).expect("front");
+            let out = aun_z80::compile_z80_with_options(&p, &[], CompileOptions::release())
+                .expect("z80");
+            assert!(out.asm_listing.contains("call __aun_mulfix_"));
+            assert!(!out.asm_listing.contains("__aun_mulu16_32"), "wide helper still linked");
+            let mut cpu = Z80::new();
+            let mut hal = MockHal::default();
+            cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+                .copy_from_slice(&out.resident_bin);
+            let addr = |name: &str| out.globals.iter().find(|g| g.name == name).unwrap().addr;
+            let bound = u64::from(out.fn_wcet_tstates["main"]);
+            for &a in &values {
+                for &b in &values {
+                    for (name, v) in [("A", a), ("B", b)] {
+                        cpu.write8(addr(name), v as u8);
+                        cpu.write8(addr(name) + 1, (v >> 8) as u8);
+                    }
+                    cpu.halted = false;
+                    let before = cpu.tstates;
+                    cpu.call(&mut hal, out.symbols["main"], 0, 10_000);
+                    assert!(cpu.tstates - before <= bound + 4, "{ty}: {a:04X} * {b:04X}");
+                    let got = u16::from_le_bytes([cpu.read8(addr("R")), cpu.read8(addr("R") + 1)]);
+                    let want = if signed {
+                        ((i64::from(a as i16) * i64::from(b as i16)) >> frac) as u16
+                    } else {
+                        ((u64::from(a) * u64::from(b)) >> frac) as u16
+                    };
+                    assert_eq!(got, want, "{ty}: {a:04X} * {b:04X}");
+                }
+            }
+        }
+    }
+}

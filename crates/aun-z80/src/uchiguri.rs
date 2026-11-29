@@ -309,6 +309,10 @@ fn arithmetic_stack(program: &IrProgram, func: &IrFunction) -> u16 {
                 match (program.type_size(ty), crate::analysis::is_signed_ty(ty), ty) {
                     // Fixed-point multiplication widens before scaling. Signed widening
                     // saves AF and calls the unsigned helper (6B including both returns).
+                    // `__aun_mulfix_s16` saves AF and calls the unsigned entry, which
+                    // saves BC (8B including both returns).
+                    (2, true, IrType::Fixed { frac_bits: 1..=8, .. }) => 8,
+                    (2, false, IrType::Fixed { frac_bits: 1..=8, .. }) => 4,
                     (1 | 2, true, IrType::Fixed { .. }) => 6,
                     (4, _, _) => 12, // 4B argument + 2B return + 4B locals + 2B saved HL
                     _ => 2, // mul8 helper or inline multiply operand staging

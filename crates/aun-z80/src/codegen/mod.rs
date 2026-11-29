@@ -108,6 +108,7 @@ pub(super) struct RuntimeNeeds {
     pub mul32: bool,
     pub mulu16_32: bool,
     pub muls16_32: bool,
+    pub mulfix16: bool,
     pub umulsat: bool,
     pub smulsat: bool,
     pub umulsat32: bool,
@@ -918,6 +919,9 @@ pub fn emit_z80_asm_with_overlays(
     }
     if runtime_needs.muls16_32 {
         runtime::emit_muls16_32_helper(&mut asm);
+    }
+    if runtime_needs.mulfix16 {
+        runtime::emit_mulfix16_helper(&mut asm);
     }
     if runtime_needs.umulsat {
         runtime::emit_umulsat_helper(&mut asm);
