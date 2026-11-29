@@ -637,12 +637,20 @@ pub fn allocate_fn_regs_full(
     }
 
     // Register-passed params (0, optionally 1, optionally 2) are initialized at prologue entry (`bb0`),
-    // so they mutually interfere with each other and with every slot in `live_in[entry]`.
+    // so they incur an entry store (counted in `uses`/`w_uses` when live) and mutually interfere
+    // with each other and with every slot in `live_in[entry]`.
     if let Some(&entry_bi) = cfg.rpo_indices().first() {
+        let entry_bw = bb_weight[entry_bi];
         let mut reg_params: Vec<usize> = Vec::new();
         for s in 0..func.param_count.min(3) {
             let is_reg_param = s == 0 || (s == 1 && reg_p1) || (s == 2 && reg_p2);
             if is_reg_param && !addr_taken[s] && ix_param_slot != Some(s as SlotId) {
+                // Only add the implicit entry-store cost for params used 2+ times in the body;
+                // single-use params stay in A/E/HL or RAM so leaf callees keep clean IPRA masks.
+                if uses[s] >= 2 {
+                    uses[s] += 1;
+                    w_uses[s] += entry_bw;
+                }
                 reg_params.push(s);
             }
         }
