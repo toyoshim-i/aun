@@ -55,6 +55,8 @@ impl Checker {
                     } else if let Some(&id) = self.machine_ids.get(other) {
                         IrType::Machine(id)
                     } else if let Some(&(repr, _)) = self.enums.get(other) {
+                        // TODO(#86): the enum identity is dropped here, so enums convert
+                        // implicitly to their integer type and to each other.
                         IrType::Int(repr)
                     } else {
                         self.error(format!("unknown type `{other}`"), span);
@@ -124,6 +126,8 @@ impl Checker {
                 }
             }
             TypeExpr::Pool { elem, capacity } => {
+                // TODO(#90): 2-byte handles for `N >= 256`, pool iteration, `alloc_or_panic`,
+                // and `Handle::NONE` are documented but not implemented.
                 if *capacity == 0 || *capacity > 255 {
                     self.error(
                         format!("`Pool<T, {capacity}>` capacity must be in 1..=255 for 1-byte Handle<T>"),

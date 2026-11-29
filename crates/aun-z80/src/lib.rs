@@ -285,6 +285,7 @@ pub fn collect_sdasz80_layout_equates(
 }
 
 /// Compiles an `IrProgram` into relocatable SDASZ80 `.s` assembly for linking with `sdasz80`/`sdldz80`.
+// TODO(#88): this path never checks `#[budget]` or the stack budget; both pass silently.
 pub fn compile_z80_sdasz80(
     module_name: &str,
     program: &IrProgram,
