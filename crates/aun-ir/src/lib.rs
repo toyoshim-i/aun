@@ -149,6 +149,8 @@ pub enum IrType {
     Never,
     Bool,
     Int(IntType),
+    /// Nominal front-end enum; erased to its representation after type checking.
+    Enum { name: String, repr: IntType },
     Fixed { base: IntType, frac_bits: u8 },
     Struct(u32),
     Machine(u32),
@@ -170,7 +172,7 @@ impl IrType {
         match self {
             IrType::Unit | IrType::Never => 0,
             IrType::Bool => 1,
-            IrType::Int(i) => i.byte_size(),
+            IrType::Int(i) | IrType::Enum { repr: i, .. } => i.byte_size(),
             IrType::Fixed { base, .. } => base.byte_size(),
             IrType::Struct(id) => structs[*id as usize].size,
             IrType::Machine(id) => machines.get(*id as usize).map(|m| m.total_size).unwrap_or(2),
@@ -200,6 +202,7 @@ impl IrType {
             self,
             IrType::Bool
                 | IrType::Int(_)
+                | IrType::Enum { .. }
                 | IrType::Fixed { .. }
                 | IrType::Handle(_)
                 | IrType::Ref { .. }

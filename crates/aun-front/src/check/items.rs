@@ -55,9 +55,7 @@ impl Checker {
                     } else if let Some(&id) = self.machine_ids.get(other) {
                         IrType::Machine(id)
                     } else if let Some(&(repr, _)) = self.enums.get(other) {
-                        // TODO(#86): the enum identity is dropped here, so enums convert
-                        // implicitly to their integer type and to each other.
-                        IrType::Int(repr)
+                        IrType::Enum { name: other.to_string(), repr }
                     } else {
                         self.error(format!("unknown type `{other}`"), span);
                         IrType::Unit
@@ -394,8 +392,13 @@ impl Checker {
                     let mut next_val = 0i64;
                     for (vname, explicit, _) in &e.variants {
                         let v = explicit.map(|x| x as i64).unwrap_or(next_val);
-                        map.insert(vname.clone(), v);
-                        next_val = v + 1;
+                        if v < repr.min_i64() || v > repr.max_i64() {
+                            self.error(format!("enum variant `{vname}` is out of range for `{repr}`"), e.span);
+                        }
+                        if map.insert(vname.clone(), v).is_some() {
+                            self.error(format!("duplicate enum variant `{vname}`"), e.span);
+                        }
+                        next_val = v.saturating_add(1);
                     }
                     self.enums.insert(e.name.clone(), (repr, map));
                 }
@@ -741,6 +744,7 @@ impl Checker {
         for item in &file.items {
             if let Item::Const(c) = item {
                 let ty = self.resolve_type(&c.ty, c.span, false);
+                self.const_decl_types.insert(c.name.clone(), ty.clone());
                 if !matches!(ty, IrType::Array { .. } | IrType::Struct(_)) {
                     pending_scalar_consts.push((c, ty.clone()));
                 } else {
@@ -1549,9 +1553,69 @@ impl Checker {
         id
     }
 
-    pub(super) fn eval_const_expr(&mut self, expr: &Expr, expected_ty: &IrType) -> Option<i64> {
+    fn const_scalar_type(&mut self, expr: &Expr, expected: &IrType) -> Option<IrType> {
         match &expr.kind {
-            ExprKind::IntLit { value, .. } => Some(*value as i64),
+            ExprKind::Path(path) if path.len() == 2 => self.enums.get(&path[0])
+                .filter(|(_, variants)| variants.contains_key(&path[1]))
+                .map(|(repr, _)| IrType::Enum { name: path[0].clone(), repr: *repr }),
+            ExprKind::Ident(name) => self.consts.get(name).map(|(ty, _)| ty.clone())
+                .or_else(|| self.const_decl_types.get(name).cloned()),
+            ExprKind::Cast { ty, .. } => Some(self.resolve_type(ty, expr.span, false)),
+            ExprKind::IntLit { suffix, .. } => Some(if let Some(suffix) = suffix {
+                self.resolve_type(&TypeExpr::Named(suffix.clone()), expr.span, false)
+            } else if matches!(expected, IrType::Int(_)) { expected.clone() }
+            else { IrType::Int(IntType::U8) }),
+            ExprKind::BoolLit(_) => Some(IrType::Bool),
+            ExprKind::ByteLit(_) => Some(IrType::Int(IntType::U8)),
+            ExprKind::FixedLit { .. } => Some(if matches!(expected, IrType::Fixed { .. }) {
+                expected.clone()
+            } else { IrType::Fixed { base: IntType::I16, frac_bits: 8 } }),
+            ExprKind::Unary { expr, .. } => self.const_scalar_type(expr, expected),
+            _ => None,
+        }
+    }
+
+    pub(super) fn eval_const_expr(&mut self, expr: &Expr, expected_ty: &IrType) -> Option<i64> {
+        let actual = self.const_scalar_type(expr, expected_ty);
+        if let Some(actual) = &actual
+            && (matches!(actual, IrType::Enum { .. }) || matches!(expected_ty, IrType::Enum { .. }))
+            && actual != expected_ty
+        {
+            self.error(format!("enum initializer type mismatch: `{actual:?}` vs `{expected_ty:?}` (use explicit `as` cast)"), expr.span);
+            return None;
+        }
+        if actual.is_none() && matches!(expected_ty, IrType::Enum { .. })
+        {
+            self.error("enum initializer requires a variant or explicit integer cast", expr.span);
+            return None;
+        }
+        match &expr.kind {
+            ExprKind::Path(path) if path.len() == 2 => self.enums.get(&path[0])
+                .and_then(|(_, variants)| variants.get(&path[1])).copied(),
+            ExprKind::Cast { expr: inner, ty } => {
+                let target = self.resolve_type(ty, expr.span, false);
+                let source = self.const_scalar_type(inner, &target)?;
+                if (matches!(source, IrType::Enum { .. }) || matches!(target, IrType::Enum { .. }))
+                    && (!matches!(source, IrType::Int(_) | IrType::Enum { .. })
+                        || !matches!(target, IrType::Int(_) | IrType::Enum { .. }))
+                {
+                    self.error("enum casts require integer or enum types", expr.span);
+                    return None;
+                }
+                let value = self.eval_const_expr(inner, &source)?;
+                match target {
+                    IrType::Int(it) | IrType::Enum { repr: it, .. } => Some(if it.is_signed() { (value << (64 - it.bit_width())) >> (64 - it.bit_width()) }
+                        else { value & ((1i64 << it.bit_width()) - 1) }),
+                    _ => None,
+                }
+            }
+
+            ExprKind::IntLit { value, .. } => {
+                if matches!(expected_ty, IrType::Enum { .. }) {
+                    self.error("integer literals require an explicit `as Enum` cast", expr.span);
+                    None
+                } else { Some(*value as i64) }
+            },
             ExprKind::BoolLit(b) => Some(if *b { 1 } else { 0 }),
             ExprKind::ByteLit(b) => Some(*b as i64),
             ExprKind::FixedLit { text, .. } => {
@@ -1586,7 +1650,7 @@ impl Checker {
             return bytes;
         }
         match expected_ty {
-            IrType::Int(_) | IrType::Fixed { .. } | IrType::Bool => {
+            IrType::Int(_) | IrType::Enum { .. } | IrType::Fixed { .. } | IrType::Bool => {
                 let val = self.eval_const_expr(expr, expected_ty)?;
                 let mut out = vec![0u8; total_size];
                 let le = val.to_le_bytes();

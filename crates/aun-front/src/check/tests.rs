@@ -1596,3 +1596,72 @@ pub fn f() -> u8 { X }
             );
         }
     }
+
+    #[test]
+    fn issue86_enums_require_explicit_conversions_in_every_typed_context() {
+        let prefix = r#"
+            enum Sfx: u8 { None = 0, Flip = 1 }
+            enum Evt: u8 { None = 0, Launch = 1 }
+            static mut K: u8;
+            fn take_u8(v: u8) { K = v; }
+            fn take_sfx(v: Sfx) { K = v as u8; }
+        "#;
+        for body in [
+            "fn bad() { take_u8(Sfx::Flip); }",
+            "fn bad() { take_sfx(Evt::Launch); }",
+            "fn bad() { let x: u8 = Sfx::Flip; }",
+            "fn bad() { let x: Sfx = 1u8; }",
+            "fn bad() { K = Sfx::Flip; }",
+            "fn bad() -> Sfx { Evt::Launch }",
+            "fn bad() -> Sfx { return 1u8; }",
+            "fn bad() { let x: Sfx = Sfx::Flip; let y: Evt = x; }",
+            "fn bad() { let a: [Sfx; 1] = [Evt::Launch]; }",
+            "fn bad() { let x = Sfx::Flip == Evt::Launch; }",
+            "fn bad() { let x = Sfx::Flip + Sfx::Flip; }",
+            "fn bad() { let x = -Sfx::Flip; }",
+            "fn bad() { let a = [Sfx::Flip, Evt::Launch]; }",
+            "fn bad() { let a = if true { Sfx::Flip } else { Evt::Launch }; }",
+            "fn bad() { let a: Sfx = 1Sfx; }",
+            "static BAD: Sfx = 1Sfx;",
+            "static BAD: Sfx = 1.5;",
+            "static BAD: Sfx = true as Sfx;",
+            "mod a { pub enum T: u8 { A = 0 } } mod b { pub enum T: u8 { A = 0 } } fn bad(x: a::T) -> b::T { x }",
+            "const BAD: u8 = Sfx::Flip;",
+            "const BAD: Sfx = Evt::Launch;",
+            "static BAD: Sfx = 1u8;",
+            "static BAD: Sfx = true;",
+            "static BAD: u8 = Sfx::Flip;",
+            "struct S { s: Sfx } static BAD: S = S { s: Evt::Launch };",
+        ] {
+            assert!(crate::compile_str(0, &format!("{prefix}\n{body}")).is_err(), "accepted {body}");
+        }
+    }
+
+    #[test]
+    fn issue86_enum_casts_constants_and_ffi_keep_backing_layout() {
+        let src = r#"
+            enum Sfx: u16 { None = 0, Flip = 257 }
+            enum Evt: u16 { None = 0, Launch = 1 }
+            const F: Sfx = LATER;
+            const LATER: Sfx = Sfx::Flip;
+            static START: Sfx = F;
+            static CONVERTED: Sfx = 258u16 as Sfx;
+            struct S { s: Sfx, n: u8 }
+            static DATA: S = S { s: F, n: 7u8 };
+            extern "asm" { fn ext(s: Sfx in HL) -> Sfx in HL; }
+            fn identity(s: Sfx) -> Sfx { s }
+            pub fn run() -> u16 {
+                let s: Sfx = identity(F);
+                let values: [Sfx; 2] = [s, 2u16 as Sfx];
+                let other: Evt = s as Evt;
+                ext(values[0]) as u16 +% (other as u16)
+            }
+        "#;
+        let p = crate::compile_str(0, src).expect("explicit conversions");
+        assert_eq!(p.globals.iter().find(|g| g.name == "START").unwrap().init, [1, 1]);
+        assert_eq!(p.globals.iter().find(|g| g.name == "CONVERTED").unwrap().init, [2, 1]);
+        assert_eq!(p.structs.iter().find(|s| s.name == "S").unwrap().size, 3);
+        assert_eq!(p.externs[0].params[0].1, IrType::Int(IntType::U16));
+        assert_eq!(p.externs[0].ret.as_ref().unwrap().0, IrType::Int(IntType::U16));
+        aun_ir::verify::verify_program(&p).expect("erased MIR");
+    }

@@ -6,6 +6,7 @@ use aun_ir::*;
 use std::collections::HashMap;
 
 mod expr;
+mod erase;
 mod items;
 mod stmt;
 #[cfg(test)]
@@ -57,6 +58,7 @@ pub struct Checker {
     pub(super) machine_ids: HashMap<String, u32>,
     pub(super) enums: HashMap<String, (IntType, HashMap<String, i64>)>,
     pub(super) consts: HashMap<String, (IrType, i64)>,
+    pub(super) const_decl_types: HashMap<String, IrType>,
     /// Struct / array `const` items by name, so other constant aggregates can refer to them.
     pub(super) aggregate_consts: HashMap<String, (IrType, Expr)>,
     /// Aggregate consts currently being evaluated, to reject reference cycles.
@@ -83,6 +85,7 @@ impl Checker {
             machine_ids: HashMap::new(),
             enums: HashMap::new(),
             consts: HashMap::new(),
+            const_decl_types: HashMap::new(),
             aggregate_consts: HashMap::new(),
             aggregate_const_stack: Vec::new(),
             global_ids: HashMap::new(),
@@ -99,6 +102,7 @@ impl Checker {
         checker.lower_functions(file);
         checker.check_queue_spsc_safety();
         if checker.diagnostics.is_empty() {
+            erase::erase_enums(&mut checker.program);
             Ok(checker.program)
         } else {
             Err(checker.diagnostics)

@@ -13123,3 +13123,35 @@ fn z80_e2e_issue89_guard_spill_survives_failure_edge() {
         assert_eq!(cpu.hl(), value, "{asm}");
     }
 }
+
+#[test]
+fn z80_e2e_issue86_nominal_enums_keep_integer_layout_and_asm_abi() {
+    let src = r#"
+        enum Sfx: u8 { None = 0, Flip = 7 }
+        enum Code: u16 { Start = 257, Next = 258 }
+        struct Packet { tag: Sfx, code: Code }
+        static INIT: Packet = Packet { tag: Sfx::Flip, code: Code::Next };
+        static mut RESULT: u16;
+        extern "asm" { fn _echo(v: Sfx in A) -> Sfx in A; }
+        fn get_code() -> Code { INIT.code }
+        pub fn main() {
+            let s: Sfx = _echo(INIT.tag);
+            RESULT = (get_code() as u16) +% (s as u16);
+        }
+    "#;
+    let p = aun_front::compile_str(0, src).expect("front");
+    for opts in [CompileOptions::debug(), CompileOptions::release()] {
+        let out = aun_z80::compile_z80_with_options(&p, &["_echo:\n ret\n"], opts).expect("z80");
+        let mut cpu = Z80::new(); let mut hal = MockHal::default();
+        cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+            .copy_from_slice(&out.resident_bin);
+        for g in &p.globals {
+            if let Some(loc) = out.globals.iter().find(|o| o.name == g.name) {
+                cpu.ram[loc.addr as usize..loc.addr as usize + g.init.len()].copy_from_slice(&g.init);
+            }
+        }
+        cpu.call(&mut hal, out.symbols["main"], 0, 10000);
+        let r = out.globals.iter().find(|g| g.name == "RESULT").unwrap().addr;
+        assert_eq!(u16::from_le_bytes([cpu.read8(r), cpu.read8(r + 1)]), 265);
+    }
+}

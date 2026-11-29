@@ -155,6 +155,10 @@ impl<'a> FnLowerer<'a> {
                 } else {
                     IrType::Int(IntType::U8)
                 };
+                if matches!(ty, IrType::Enum { .. }) {
+                    self.checker.error("integer literals require an explicit `as Enum` cast", expr.span);
+                    return None;
+                }
                 if let IrType::Int(it) = ty {
                     let v = *value as i64;
                     if v < it.min_i64() || v > it.max_i64() {
@@ -279,7 +283,7 @@ impl<'a> FnLowerer<'a> {
                     && let Some((repr, variants)) = self.checker.enums.get(&segs[0])
                     && let Some(&val) = variants.get(&segs[1])
                 {
-                    let ty = IrType::Int(*repr);
+                    let ty = IrType::Enum { name: segs[0].clone(), repr: *repr };
                     let dst = self.fresh_val();
                     self.emit(IrInst::ConstInt {
                         dst,
@@ -368,6 +372,10 @@ impl<'a> FnLowerer<'a> {
             }
             ExprKind::Unary { op, expr: inner } => {
                 let (val, ty) = self.lower_expr(inner, expected)?;
+                if matches!(ty, IrType::Enum { .. }) {
+                    self.checker.error("enum arithmetic requires an explicit integer cast", expr.span);
+                    return None;
+                }
                 let ir_op = match op {
                     UnaryOp::Neg => IrUnOp::Neg,
                     UnaryOp::Not => IrUnOp::Not,
@@ -450,6 +458,10 @@ impl<'a> FnLowerer<'a> {
                     );
                     return None;
                 }
+                if matches!(lty, IrType::Enum { .. }) && !is_cmp {
+                    self.checker.error("enum arithmetic requires an explicit integer cast", expr.span);
+                    return None;
+                }
                 let ir_op = match op {
                     BinOp::Add => IrBinOp::Add,
                     BinOp::Sub => IrBinOp::Sub,
@@ -486,6 +498,13 @@ impl<'a> FnLowerer<'a> {
             ExprKind::Cast { expr: inner, ty } => {
                 let to_ty = self.checker.resolve_type(ty, expr.span, false);
                 let (val, from_ty) = self.lower_expr(inner, None)?;
+                if (matches!(from_ty, IrType::Enum { .. }) || matches!(to_ty, IrType::Enum { .. }))
+                    && (!matches!(from_ty, IrType::Int(_) | IrType::Enum { .. })
+                        || !matches!(to_ty, IrType::Int(_) | IrType::Enum { .. }))
+                {
+                    self.checker.error("enum casts require integer or enum types", expr.span);
+                    return None;
+                }
                 let dst = self.fresh_val();
                 self.emit(IrInst::Cast {
                     dst,
@@ -1441,8 +1460,10 @@ impl<'a> FnLowerer<'a> {
                 let mut elem_ty = expected_elem.clone().unwrap_or(IrType::Int(IntType::U8));
                 for (i, e) in elems.iter().enumerate() {
                     let (v, t) = self.lower_expr(e, if i == 0 { expected_elem.as_ref() } else { Some(&elem_ty) })?;
-                    if i == 0 {
-                        elem_ty = t;
+                    if i == 0 { elem_ty = t; }
+                    else if t != elem_ty {
+                        self.checker.error(format!("array element type mismatch: `{elem_ty:?}` vs `{t:?}`"), e.span);
+                        return None;
                     }
                     lowered.push(v);
                 }
@@ -1542,6 +1563,11 @@ impl<'a> FnLowerer<'a> {
                 let else_val = else_branch
                     .as_ref()
                     .and_then(|eb| self.lower_expr(eb, Some(&res_ty)));
+                if let Some((_, ty)) = &else_val
+                    && then_falls_through && *ty != res_ty && *ty != IrType::Never
+                {
+                    self.checker.error(format!("if branches have incompatible types: `{res_ty:?}` vs `{ty:?}`"), expr.span);
+                }
                 if !self.is_terminated() {
                     if let (Some(slot), Some((v, _))) = (res_slot, else_val) {
                         if res_ty.is_scalar() {
