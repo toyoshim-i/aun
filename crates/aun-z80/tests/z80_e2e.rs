@@ -13286,3 +13286,83 @@ fn z80_e2e_issue90_pool_iteration_none_and_alloc_or_panic() {
         }
     }
 }
+
+#[test]
+fn z80_e2e_issue102_pool_free_runs_on_exit() {
+    let src = r#"
+        static mut TRACE: [u16; 4];
+        static mut LOG: u16;
+        machine M {
+            state Idle { x: u8 };
+            state Busy {
+                y: u8,
+                state Working { z: u8 };
+                state Waiting { w: u8 };
+                initial Working;
+            };
+            state Quiet { q: u8 };
+            initial Idle;
+            transitions { Idle -> Busy::Working; Idle -> Busy::Waiting; Idle -> Quiet; }
+            on Idle { fn on_exit(&mut self) { LOG = LOG *% 10u16 +% 9u16; } }
+            on Busy { fn on_exit(&mut self) { LOG = LOG *% 10u16 +% 3u16; } }
+            on Busy::Working { fn on_exit(&mut self) { LOG = LOG *% 10u16 +% (self.z as u16); } }
+        }
+        static mut P: Pool<M, 4>;
+        static mut IDS: [u8; 4];
+        fn setup() {
+            for i in 0u8..4u8 { P.alloc_or_panic(M::new()); }
+            let mut n: u8 = 0u8;
+            for h in P.iter_handles() {
+                if n == 1u8 { P.get_mut(h).goto(Busy::Working { y: 1u8, z: 2u8 }); }
+                if n == 2u8 { P.get_mut(h).goto(Busy::Waiting { y: 1u8, w: 4u8 }); }
+                if n == 3u8 { P.get_mut(h).goto(Quiet { q: 5u8 }); }
+                n = n +% 1u8;
+            }
+        }
+        pub fn main() {
+            setup();
+            let mut n: u8 = 0u8;
+            for h in P.iter_handles() {
+                LOG = 0u16;
+                P.free(h);
+                TRACE[n] = LOG;
+                n = n +% 1u8;
+            }
+        }
+        pub fn double_free() {
+            let h = P.alloc_or_panic(M::new());
+            P.free(h);
+            LOG = 0u16;
+            P.free(h);
+        }
+    "#;
+    let p = aun_front::compile_str(0, src).expect("front");
+    for (mode, opts) in [("debug", CompileOptions::debug()), ("release", CompileOptions::release())] {
+        let out = aun_z80::compile_z80_with_options(&p, &[], opts)
+            .unwrap_or_else(|e| panic!("[{mode}]: {e}"));
+        let mut cpu = Z80::new();
+        let mut hal = MockHal::default();
+        cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+            .copy_from_slice(&out.resident_bin);
+        let addr = |name: &str| out.globals.iter().find(|g| g.name == name).unwrap().addr;
+        let read16 = |cpu: &Z80, a: u16| u16::from_le_bytes([cpu.read8(a), cpu.read8(a + 1)]);
+        cpu.call(&mut hal, out.symbols["main"], 0, 100_000);
+        let trace: Vec<u16> = (0..4).map(|i| read16(&cpu, addr("TRACE") + i * 2)).collect();
+        assert_eq!(trace, [9, 23, 3, 0], "[{mode}]");
+
+        if mode == "debug" {
+            cpu.halted = false;
+            cpu.sp = 0xF000;
+            cpu.write8(0xFFFF, 0x76);
+            cpu.push16(0xFFFF);
+            cpu.pc = out.symbols["double_free"];
+            while !cpu.halted && cpu.pc != out.symbols["__aun_panic"] {
+                assert!(cpu.steps < 200_000, "timeout [{mode}]");
+                cpu.step(&mut hal);
+            }
+            assert!(!cpu.halted, "double free must trap [{mode}]");
+            assert_eq!(cpu.a, 2, "InvalidHandle [{mode}]");
+            assert_eq!(read16(&cpu, addr("LOG")), 0, "no hook runs for a freed slot [{mode}]");
+        }
+    }
+}

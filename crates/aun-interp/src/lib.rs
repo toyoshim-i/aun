@@ -2468,3 +2468,78 @@ mod pool_allocation_regression_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod pool_free_hook_tests {
+    #[test]
+    fn issue102_pool_free_runs_on_exit() {
+        let src = r#"
+            static mut TRACE: [u16; 4];
+            static mut LOG: u16;
+            machine M {
+                state Idle { x: u8 };
+                state Busy {
+                    y: u8,
+                    state Working { z: u8 };
+                    state Waiting { w: u8 };
+                    initial Working;
+                };
+                state Quiet { q: u8 };
+                initial Idle;
+                transitions { Idle -> Busy::Working; Idle -> Busy::Waiting; Idle -> Quiet; }
+                on Idle { fn on_exit(&mut self) { LOG = LOG *% 10u16 +% 9u16; } }
+                on Busy { fn on_exit(&mut self) { LOG = LOG *% 10u16 +% 3u16; } }
+                on Busy::Working { fn on_exit(&mut self) { LOG = LOG *% 10u16 +% (self.z as u16); } }
+            }
+            static mut P: Pool<M, 4>;
+            static mut IDS: [u8; 4];
+            fn setup() {
+                for i in 0u8..4u8 { P.alloc_or_panic(M::new()); }
+                let mut n: u8 = 0u8;
+                for h in P.iter_handles() {
+                    if n == 1u8 { P.get_mut(h).goto(Busy::Working { y: 1u8, z: 2u8 }); }
+                    if n == 2u8 { P.get_mut(h).goto(Busy::Waiting { y: 1u8, w: 4u8 }); }
+                    if n == 3u8 { P.get_mut(h).goto(Quiet { q: 5u8 }); }
+                    n = n +% 1u8;
+                }
+            }
+            #[test] fn free_runs_the_current_exit_chain_innermost_first() {
+                setup();
+                let mut n: u8 = 0u8;
+                for h in P.iter_handles() {
+                    LOG = 0u16;
+                    P.free(h);
+                    TRACE[n] = LOG;
+                    n = n +% 1u8;
+                }
+                assert!(TRACE[0] == 9u16);
+                assert!(TRACE[1] == 23u16);
+                assert!(TRACE[2] == 3u16);
+                assert!(TRACE[3] == 0u16);
+                for h in P.iter_handles() { assert!(false); }
+            }
+            #[test] #[should_panic(InvalidHandle)] fn double_free() {
+                let h = P.alloc_or_panic(M::new());
+                P.free(h);
+                P.free(h);
+            }
+        "#;
+        let p = aun_front::compile_str(0, src).expect("front");
+        aun_ir::verify::verify_program(&p).expect("verify");
+        for optimize in [false, true] {
+            let mut p = p.clone();
+            if optimize {
+                let mut cfg = aun_ir::opt::OptConfig::for_target(p.target.as_ref());
+                cfg.keep_test_roots = true;
+                aun_ir::opt::optimize_program_with_config(&mut p, &cfg);
+            }
+            let mut interp = super::Interpreter::new();
+            interp.check_bounds = true;
+            let outcomes = interp.run_tests(&p);
+            assert_eq!(outcomes.len(), 2);
+            for (name, result) in outcomes {
+                assert!(matches!(result, super::TestOutcome::Passed), "{name} optimize={optimize}: {result:?}");
+            }
+        }
+    }
+}

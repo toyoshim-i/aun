@@ -124,7 +124,7 @@ static mut BALLS: Pool<Ball, 16>;
 
 ### 4.2 Pool Operations
 - `pool.alloc(init: T) -> Handle<T>` returns `Handle::NONE` if full. `pool.alloc_or_panic(init)` instead traps with `PanicCode::InvalidHandle` when full, including in release builds.
-- `pool.free(h: Handle<T>)` (runs `on_exit` if `T` is a `machine`). *(Note: the `on_exit` call is not yet implemented; tracked in issue `#102`.)*
+- `pool.free(h: Handle<T>)` releases the slot. If `T` is a `machine`, it first runs `on_exit` for the current state and then for each parent state, innermost first. In Debug builds an invalid or already freed handle traps before any hook runs.
 - `pool.get(h: Handle<T>) -> &T` / `pool.get_mut(h: Handle<T>) -> &mut T` (second-class references).
 - `for h in pool.iter_handles() { ... }` / `for item in pool.iter_mut() { ... }` visit the live slots in ascending index order. `h` is a `Handle<T>`; `item` is a `&mut T` and needs a mutable pool. `break`, `continue` and `#[max_iters(N)]` work as in other loops.
   - Liveness is read when the traversal reaches a slot, so the body may free the current slot (do not use `item` after freeing its slot), and a slot allocated ahead of the traversal is visited.
