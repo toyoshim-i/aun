@@ -58,6 +58,157 @@ fn is_outlinable(inst: &LirInst, forbidden_calls: &HashSet<String>) -> bool {
     }
 }
 
+// Register footprint bits for hoisting legality (`reg_footprint`).
+const FP_A: u16 = 1 << 0;
+const FP_F: u16 = 1 << 1;
+const FP_B: u16 = 1 << 2;
+const FP_C: u16 = 1 << 3;
+const FP_D: u16 = 1 << 4;
+const FP_E: u16 = 1 << 5;
+const FP_H: u16 = 1 << 6;
+const FP_L: u16 = 1 << 7;
+const FP_IX: u16 = 1 << 8;
+const FP_IY: u16 = 1 << 9;
+const FP_SP: u16 = 1 << 10;
+const FP_ALL: u16 = u16::MAX;
+
+fn fp_r8(r: crate::lir::Reg8) -> u16 {
+    use crate::lir::Reg8;
+    match r {
+        Reg8::A => FP_A,
+        Reg8::B => FP_B,
+        Reg8::C => FP_C,
+        Reg8::D => FP_D,
+        Reg8::E => FP_E,
+        Reg8::H => FP_H,
+        Reg8::L => FP_L,
+    }
+}
+
+fn fp_r16(r: Reg16) -> u16 {
+    match r {
+        Reg16::BC => FP_B | FP_C,
+        Reg16::DE => FP_D | FP_E,
+        Reg16::HL => FP_H | FP_L,
+        Reg16::SP => FP_SP,
+        Reg16::IX => FP_IX,
+        Reg16::IY => FP_IY,
+        Reg16::AF => FP_A | FP_F,
+    }
+}
+
+fn fp_idx(r: crate::lir::IndexReg) -> u16 {
+    match r {
+        crate::lir::IndexReg::IX => FP_IX,
+        crate::lir::IndexReg::IY => FP_IY,
+    }
+}
+
+fn fp_op8(op: &crate::lir::Op8) -> u16 {
+    use crate::lir::Op8;
+    match op {
+        Op8::Reg(r) => fp_r8(*r),
+        Op8::Imm(_) => 0,
+        Op8::HlInd => FP_H | FP_L,
+        Op8::Indexed(r, _) => fp_idx(*r),
+    }
+}
+
+/// Conservative set of registers an instruction reads or writes (memory is not tracked;
+/// calls and anything unusual touch everything).
+fn reg_footprint(inst: &LirInst) -> u16 {
+    match inst {
+        LirInst::Ld8 { dst, src } => fp_r8(*dst) | fp_op8(src),
+        LirInst::LdAInd16(r) | LirInst::StInd16A(r) => FP_A | fp_r16(*r),
+        LirInst::LdMem8 { dst: r, .. } | LirInst::StMem8 { src: r, .. } => fp_r8(*r),
+        LirInst::LdInd8 { reg, src, .. } => fp_idx(*reg) | fp_op8(src),
+        LirInst::StHlInd8 { src } => FP_H | FP_L | fp_op8(src),
+        LirInst::Ld16Imm { dst: r, .. }
+        | LirInst::Ld16Mem { dst: r, .. }
+        | LirInst::St16Mem { src: r, .. }
+        | LirInst::Inc16(r)
+        | LirInst::Dec16(r) => fp_r16(*r),
+        LirInst::LdSp(r) => FP_SP | fp_r16(*r),
+        LirInst::Alu8 { src, .. } => FP_A | FP_F | fp_op8(src),
+        LirInst::Add16 { dst, src } => fp_r16(*dst) | fp_r16(*src) | FP_F,
+        LirInst::SbcHl { src } | LirInst::AdcHl { src } => FP_H | FP_L | fp_r16(*src) | FP_F,
+        LirInst::Inc8(op)
+        | LirInst::Dec8(op)
+        | LirInst::Shift8 { target: op, .. }
+        | LirInst::Bit { target: op, .. } => fp_op8(op) | FP_F,
+        LirInst::Set { target: op, .. } | LirInst::Res { target: op, .. } => fp_op8(op),
+        LirInst::Neg
+        | LirInst::Cpl
+        | LirInst::Rla
+        | LirInst::Rra
+        | LirInst::Rlca
+        | LirInst::Rrca => FP_A | FP_F,
+        LirInst::Ccf | LirInst::Scf => FP_F,
+        LirInst::Nop => 0,
+        LirInst::Ldir | LirInst::Lddr => {
+            FP_B | FP_C | FP_D | FP_E | FP_H | FP_L | FP_F
+        }
+        LirInst::ExDeHl => FP_D | FP_E | FP_H | FP_L,
+        LirInst::Push(r) | LirInst::Pop(r) => fp_r16(*r) | FP_SP,
+        _ => FP_ALL,
+    }
+}
+
+/// Destination registers of an immediate load that may become a helper parameter.
+fn imm_load_dst(inst: &LirInst) -> Option<u16> {
+    match inst {
+        LirInst::Ld8 {
+            dst,
+            src: crate::lir::Op8::Imm(_),
+        } => Some(fp_r8(*dst)),
+        LirInst::Ld16Imm { dst, .. } if *dst != Reg16::SP => Some(fp_r16(*dst)),
+        _ => None,
+    }
+}
+
+/// Parameterized-outlining view of a window: immediate loads that can be hoisted to the
+/// window start (no earlier non-hoisted instruction touches their destination) are left at
+/// the call site, so occurrences that differ only in those immediates share one helper.
+/// Returns the hoisted offsets and the window key with their values zeroed, or `None` when
+/// hoisting would not differ from outlining an exact sub-window (nothing hoisted past a
+/// non-hoisted instruction).
+fn param_window_key(slice: &[LirInst]) -> Option<(Vec<usize>, Vec<LirInst>)> {
+    let mut hoist: Vec<usize> = Vec::new();
+    let mut prefix_fp = 0u16;
+    let mut crosses = false;
+    for (j, inst) in slice.iter().enumerate() {
+        if let Some(dst) = imm_load_dst(inst)
+            && prefix_fp & dst == 0
+        {
+            if j != hoist.len() {
+                crosses = true;
+            }
+            hoist.push(j);
+        } else {
+            prefix_fp |= reg_footprint(inst);
+        }
+    }
+    if !crosses || slice.len() - hoist.len() < 2 {
+        return None;
+    }
+    let key = slice
+        .iter()
+        .enumerate()
+        .map(|(j, inst)| match inst {
+            LirInst::Ld8 { dst, .. } if hoist.contains(&j) => LirInst::Ld8 {
+                dst: *dst,
+                src: crate::lir::Op8::Imm(0),
+            },
+            LirInst::Ld16Imm { dst, .. } if hoist.contains(&j) => LirInst::Ld16Imm {
+                dst: *dst,
+                val: crate::lir::SymExpr::Addr(0),
+            },
+            _ => inst.clone(),
+        })
+        .collect();
+    Some((hoist, key))
+}
+
 fn is_stack_balanced(slice: &[LirInst]) -> bool {
     let mut depth: i32 = 0;
     for inst in slice {
@@ -400,6 +551,8 @@ pub fn outline_lir_with_options(
 
         // Count non-overlapping occurrences of each sub-slice of length `MIN_LEN..=MAX_LEN`.
         let mut occs: HashMap<&[LirInst], Vec<usize>> = HashMap::new();
+        // Parameterized windows: normalized key -> (hoisted offsets, positions).
+        let mut pocc: HashMap<Vec<LirInst>, (Vec<usize>, Vec<usize>)> = HashMap::new();
         for (run_start, run_insts) in &runs {
             let rlen = run_insts.len();
             let max_w = MAX_LEN.min(rlen);
@@ -414,6 +567,12 @@ pub fn outline_lir_with_options(
                     if entry.last().is_none_or(|&prev| prev + w <= item_pos) {
                         entry.push(item_pos);
                     }
+                    if let Some((hoist, key)) = param_window_key(slice) {
+                        let entry = pocc.entry(key).or_insert_with(|| (hoist, Vec::new()));
+                        if entry.1.last().is_none_or(|&prev| prev + w <= item_pos) {
+                            entry.1.push(item_pos);
+                        }
+                    }
                 }
             }
         }
@@ -422,17 +581,35 @@ pub fn outline_lir_with_options(
             savings: isize,
             seq_bytes: usize,
             positions: Vec<usize>,
+            /// Window length in `items` at each position.
+            len: usize,
+            /// Window offsets that stay at each call site (hoisted immediate loads).
+            hoist: Vec<usize>,
+            /// Helper body (the window minus `hoist`).
             seq: Vec<LirInst>,
         }
         let mut best: Option<BestCand> = None;
 
-        for (slice, positions) in occs {
+        let exact = occs
+            .into_iter()
+            .map(|(slice, positions)| (slice.to_vec(), Vec::new(), positions));
+        let param = pocc
+            .into_iter()
+            .map(|(key, (hoist, positions))| (key, hoist, positions));
+        for (window, hoist, positions) in exact.chain(param) {
+            let len = window.len();
+            let slice: Vec<LirInst> = window
+                .into_iter()
+                .enumerate()
+                .filter(|(j, _)| !hoist.contains(j))
+                .map(|(_, inst)| inst)
+                .collect();
             // Never outline occurrences inside detected loops or inside loop-hot callees
             // reachable from a loop (avoid +27T call/ret per iteration).
             let positions: Vec<usize> = positions
                 .into_iter()
                 .filter(|&p| {
-                    let end = (p + slice.len()).min(hot.in_loop.len());
+                    let end = (p + len).min(hot.in_loop.len());
                     !(p..end).any(|i| hot.is_hot(i))
                 })
                 .collect();
@@ -458,9 +635,21 @@ pub fn outline_lir_with_options(
             }
             let better = match &best {
                 None => true,
+                // Fully ordered so `HashMap` iteration order never leaks into the output.
                 Some(b) => {
-                    (savings, seq_bytes, std::cmp::Reverse(positions[0]))
-                        > (b.savings, b.seq_bytes, std::cmp::Reverse(b.positions[0]))
+                    (
+                        savings,
+                        seq_bytes,
+                        std::cmp::Reverse(positions[0]),
+                        std::cmp::Reverse(hoist.len()),
+                        len,
+                    ) > (
+                        b.savings,
+                        b.seq_bytes,
+                        std::cmp::Reverse(b.positions[0]),
+                        std::cmp::Reverse(b.hoist.len()),
+                        b.len,
+                    )
                 }
             };
             if better {
@@ -468,7 +657,9 @@ pub fn outline_lir_with_options(
                     savings,
                     seq_bytes,
                     positions,
-                    seq: slice.to_vec(),
+                    len,
+                    hoist,
+                    seq: slice,
                 });
             }
         }
@@ -479,13 +670,17 @@ pub fn outline_lir_with_options(
 
         let helper_name = format!("{helper_prefix}{helper_id}");
         helper_id += 1;
-        let len = chosen.seq.len();
+        let len = chosen.len;
 
-        // Replace non-overlapping occurrences in `items`.
+        // Replace non-overlapping occurrences in `items`, keeping hoisted immediate loads
+        // (with each occurrence's own values) in front of the call.
         let mut next_items: Vec<LirItem> = Vec::with_capacity(items.len());
         let mut cur = 0usize;
         for pos in chosen.positions {
             next_items.extend_from_slice(&items[cur..pos]);
+            for &o in &chosen.hoist {
+                next_items.push(items[pos + o].clone());
+            }
             next_items.push(LirItem::Inst(LirInst::Call {
                 cond: None,
                 target: helper_name.clone(),
@@ -503,7 +698,7 @@ pub fn outline_lir_with_options(
             target,
         }) = chosen.seq.last()
         {
-            for inst in &chosen.seq[..(len - 1)] {
+            for inst in &chosen.seq[..(chosen.seq.len() - 1)] {
                 helpers.push(LirItem::Inst(inst.clone()));
             }
             helpers.push(LirItem::Inst(LirInst::Jp {
@@ -1620,5 +1815,58 @@ step:
         let hot = analyze_hotness(&items);
         let step = hot.fn_names.iter().position(|n| n == "step").unwrap();
         assert!(hot.loop_hot[step], "callee of out-of-line loop stub must be loop-hot");
+    }
+
+    #[test]
+    fn parameterized_outlining_hoists_differing_immediate_loads() {
+        // The three copies differ only in the immediate loaded into A mid-sequence. A is not
+        // touched before that load, so it stays at each call site and one helper is shared.
+        let body = |imm: &str| {
+            format!(
+                "    ld e, (hl)\n    inc hl\n    ld a, {imm}\n    add a, e\n    ld (0xC000), a\n    ld (0xC002), hl\n    ret\n"
+            )
+        };
+        let asm = format!(
+            "fn_a:\n{}fn_b:\n{}fn_c:\n{}",
+            body("0x11"),
+            body("0x22"),
+            body("0x33")
+        );
+        let mut items = parse_zilog_to_lir(&asm);
+        let orig: usize = items.iter().map(LirItem::byte_len).sum();
+        assert_eq!(outline_lir(&mut items), 1);
+        let text = crate::lir::format_zilog_lir(&items);
+        for imm in ["0x11", "0x22", "0x33"] {
+            assert!(text.contains(&format!("ld a, {imm}")), "{imm} must stay at its call site:\n{text}");
+        }
+        let helper = text.split("__aun_out_0:").nth(1).expect("helper emitted");
+        assert!(!helper.contains("ld a,"), "hoisted loads must not be in the helper:\n{text}");
+        assert!(helper.contains("ld e, (hl)") && helper.contains("add a, e"), "{text}");
+        let now: usize = items.iter().map(LirItem::byte_len).sum();
+        assert!(now < orig, "expected a size win ({orig} -> {now}):\n{text}");
+    }
+
+    #[test]
+    fn param_window_key_refuses_hoisting_past_a_use_of_the_register() {
+        // `ld e, a` reads A before `ld a, 0x05`, so the load cannot move to the window start.
+        let items = parse_zilog_to_lir("    ld e, a\n    ld a, 0x05\n    add a, e\n");
+        let insts: Vec<LirInst> = items
+            .into_iter()
+            .filter_map(|it| match it {
+                LirItem::Inst(i) => Some(i),
+                _ => None,
+            })
+            .collect();
+        assert!(param_window_key(&insts).is_none());
+        // A leading immediate load is just an exact sub-window; nothing to parameterize.
+        let items = parse_zilog_to_lir("    ld a, 0x05\n    add a, e\n    ld (0xC000), a\n");
+        let insts: Vec<LirInst> = items
+            .into_iter()
+            .filter_map(|it| match it {
+                LirItem::Inst(i) => Some(i),
+                _ => None,
+            })
+            .collect();
+        assert!(param_window_key(&insts).is_none());
     }
 }

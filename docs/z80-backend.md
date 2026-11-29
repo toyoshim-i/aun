@@ -141,6 +141,7 @@ For incremental migration into existing SDCC / `sdldz80` Z80 projects, `aun buil
 - **MIR Inliner & Call-Graph `outline_lir`**:
   - Hot-loop / multi-caller small-helper MIR inlining (`crates/aun-ir/src/inline.rs`), `__aun_udivrem32` 32-bit `Div`/`Rem` fusion, and inline 16×8→32-bit `u16 * u8` multiplication.
   - Call-graph `loop_hot` propagation (CFG-based loop bodies, including out-of-line loop stubs) and tiny (`<= 9 B`) fragment suppression in `outline_lir` (`crates/aun-z80/src/outliner.rs`).
+  - Parameterized outlining: sequences that differ only in hoistable immediate loads share one helper, with each call site keeping its own `ld r, imm`.
   - Cross-function tail sharing (`merge_shared_tails`): identical `ret` / `jp` tails outside loops and loop-hot functions become a `jp` into one shared copy; WCET follows the jump into the shared tail.
 - **Peephole Convergence Loop**: 7-stage fixed-point optimizer (`crates/aun-z80/src/peephole/`) including CFG-aware `RegCache`, dead private/single-block scratch store elimination, `inc/dec (ix+d)` / `inc/dec (hl)` / `inc/dec c` / `inc/dec bc`, `BC` spill promotion, `ret`-tail merging, and `jp`->`jr` relaxation.
 
