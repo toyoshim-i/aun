@@ -13493,3 +13493,76 @@ fn z80_e2e_issue78_fixed_multiply_matches_the_widened_product() {
         }
     }
 }
+
+#[test]
+fn z80_e2e_issue71_strength_reduction_with_a_runtime_start() {
+    let src = r#"
+        struct Seg { min_x: u8, nx: u16, pad: [u8; 22] }
+        static mut SEGS: [Seg; 6];
+        static mut WS: u16;
+        static mut WE: u16;
+        static mut BX: u8;
+        static mut HIT: u16;
+        static mut HIT8: u16;
+        #[inline(never)]
+        fn from_param(bx: u8, ws: u16) {
+            for wi in ws..6u16 {
+                if bx < SEGS[wi].min_x { continue; }
+                HIT = HIT +% SEGS[wi].nx;
+            }
+        }
+        #[inline(never)]
+        fn byte_index(ws: u8, we: u8) {
+            for wi in ws..we {
+                HIT8 = HIT8 +% SEGS[wi].nx +% (SEGS[wi].min_x as u16);
+            }
+        }
+        pub fn main() {
+            HIT = 0u16;
+            HIT8 = 0u16;
+            from_param(BX, WS);
+            byte_index(WS as u8, WE as u8);
+        }
+    "#;
+    let p = aun_front::compile_str(0, src).expect("front");
+    for (mode, opts) in [("debug", CompileOptions::debug()), ("release", CompileOptions::release())] {
+        let out = aun_z80::compile_z80_with_options(&p, &[], opts)
+            .unwrap_or_else(|e| panic!("[{mode}]: {e}"));
+        if mode == "release" {
+            let listing = &out.asm_listing;
+            let body = &listing[listing.find("from_param:").expect("from_param")..];
+            let body = &body[..body.find("\n\n").unwrap_or(body.len())];
+            assert!(body.contains("add ix, de"), "pointer is stepped, not recomputed:\n{body}");
+        }
+        let addr = |name: &str| out.globals.iter().find(|g| g.name == name).unwrap().addr;
+        for ws in 0u16..=7 {
+            for we in 0u16..=6 {
+                for bx in [0u8, 25, 255] {
+                    let mut cpu = Z80::new();
+                    let mut hal = MockHal::default();
+                    cpu.ram[out.code_origin as usize
+                        ..out.code_origin as usize + out.resident_bin.len()]
+                        .copy_from_slice(&out.resident_bin);
+                    for i in 0..6u16 {
+                        let seg = addr("SEGS") + i * 25;
+                        cpu.write8(seg, (i * 10) as u8);
+                        cpu.write8(seg + 1, (100 + i) as u8);
+                        cpu.write8(seg + 2, i as u8);
+                    }
+                    for (name, v) in [("WS", ws), ("WE", we)] {
+                        cpu.write8(addr(name), v as u8);
+                        cpu.write8(addr(name) + 1, 0);
+                    }
+                    cpu.write8(addr("BX"), bx);
+                    cpu.call(&mut hal, out.symbols["main"], 0, 100_000);
+                    let read16 = |a: u16| u16::from_le_bytes([cpu.read8(a), cpu.read8(a + 1)]);
+                    let nx = |i: u16| 100 + i + (i << 8);
+                    let hit: u16 = (ws..6).filter(|i| u16::from(bx) >= i * 10).map(nx).fold(0, u16::wrapping_add);
+                    let hit8: u16 = (ws..we).map(|i| nx(i) + i * 10).fold(0, u16::wrapping_add);
+                    assert_eq!(read16(addr("HIT")), hit, "[{mode}] ws={ws} we={we} bx={bx}");
+                    assert_eq!(read16(addr("HIT8")), hit8, "[{mode}] ws={ws} we={we} bx={bx}");
+                }
+            }
+        }
+    }
+}

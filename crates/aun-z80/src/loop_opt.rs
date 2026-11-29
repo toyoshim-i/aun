@@ -4571,6 +4571,41 @@ fn find_loop_iv_init(
     None
 }
 
+/// Whether the loop is only entered while `iv_slot < x` holds, for any `x`. With a step of
+/// one the induction variable then never wraps, so a pointer advanced beside it stays equal
+/// to `base + iv * stride` whatever the starting value was.
+fn loop_header_guards_iv_below(
+    func: &IrFunction,
+    header_id: BlockId,
+    loop_body: &BTreeSet<BlockId>,
+    iv_slot: SlotId,
+) -> bool {
+    let Some(hdr) = func.blocks.iter().find(|b| b.id == header_id) else {
+        return false;
+    };
+    let Terminator::Branch { cond, then_bb, else_bb } = hdr.term else {
+        return false;
+    };
+    if !(loop_body.contains(&then_bb) && !loop_body.contains(&else_bb)) {
+        return false;
+    }
+    let mut iv_values: HashSet<ValueId> = HashSet::new();
+    hdr.insts.iter().any(|inst| match inst {
+        IrInst::LoadLocal { dst, slot, .. } if *slot == iv_slot => {
+            iv_values.insert(*dst);
+            false
+        }
+        IrInst::BinOp {
+            dst,
+            op: IrBinOp::Lt,
+            ty: IrType::Int(IntType::U8 | IntType::U16),
+            lhs,
+            ..
+        } => *dst == cond && iv_values.contains(lhs),
+        _ => false,
+    })
+}
+
 fn find_loop_iv_upper_bound(
     func: &IrFunction,
     header_id: BlockId,
@@ -4844,7 +4879,8 @@ pub fn reduce_loop_index_addrs(func: &mut IrFunction, is_release: bool) -> bool 
             is_runtime_ptr: bool,
             iv_slot: SlotId,
             elem_size: u16,
-            init: i64,
+            /// `None` when only known at run time; the preheader then scales the IV.
+            init: Option<i64>,
             step: i64,
             sites: Vec<(BlockId, usize, ValueId)>,
         }
@@ -5090,11 +5126,21 @@ pub fn reduce_loop_index_addrs(func: &mut IrFunction, is_release: bool) -> bool 
                     let init_opt = *init_cache
                         .entry(iv_slot)
                         .or_insert_with(|| find_loop_iv_init(func, &cfg, preheader_id, iv_slot, &consts));
-                    let Some(init) = init_opt else {
-                        continue;
-                    };
-                    if init < 0 {
-                        continue;
+                    match init_opt {
+                        Some(init) if init < 0 => continue,
+                        Some(_) => {}
+                        None => {
+                            let unsigned_iv = func.locals.iter().any(|l| {
+                                l.id == iv_slot
+                                    && matches!(l.ty, IrType::Int(IntType::U8 | IntType::U16))
+                            });
+                            if step != 1
+                                || !unsigned_iv
+                                || !loop_header_guards_iv_below(func, header, &body, iv_slot)
+                            {
+                                continue;
+                            }
+                        }
                     }
                     if !is_release && *len > 0 {
                         let bound_opt = *bound_cache.entry(iv_slot).or_insert_with(|| {
@@ -5119,7 +5165,7 @@ pub fn reduce_loop_index_addrs(func: &mut IrFunction, is_release: bool) -> bool 
                             is_runtime_ptr,
                             iv_slot,
                             elem_size: *elem_size,
-                            init,
+                            init: init_opt,
                             step,
                             sites: vec![(bid, ii, *dst)],
                         });
@@ -5208,16 +5254,63 @@ pub fn reduce_loop_index_addrs(func: &mut IrFunction, is_release: bool) -> bool 
                 }
             };
 
-            let init_ptr_val = if g.init == 0 {
+            let init_ptr_val = if g.init == Some(0) {
                 base_val
             } else {
-                let off_v = alloc_val();
+                let off_v = if let Some(init) = g.init {
+                    let off_v = alloc_val();
+                    func.blocks[pre_idx].insts.push(IrInst::ConstInt {
+                        dst: off_v,
+                        ty: u16t.clone(),
+                        val: init.wrapping_mul(g.elem_size as i64),
+                    });
+                    off_v
+                } else {
+                    // The preheader already stored the starting value in the IV slot.
+                    let iv_ty = func
+                        .locals
+                        .iter()
+                        .find(|l| l.id == g.iv_slot)
+                        .map_or_else(|| u16t.clone(), |l| l.ty.clone());
+                    let mut start = alloc_val();
+                    func.blocks[pre_idx].insts.push(IrInst::LoadLocal {
+                        dst: start,
+                        slot: g.iv_slot,
+                        ty: iv_ty.clone(),
+                    });
+                    if iv_ty != u16t {
+                        let wide = alloc_val();
+                        func.blocks[pre_idx].insts.push(IrInst::Cast {
+                            dst: wide,
+                            val: start,
+                            from_ty: iv_ty,
+                            to_ty: u16t.clone(),
+                        });
+                        start = wide;
+                    }
+                    if g.elem_size == 1 {
+                        start
+                    } else {
+                        let stride = alloc_val();
+                        let scaled = alloc_val();
+                        func.blocks[pre_idx].insts.push(IrInst::ConstInt {
+                            dst: stride,
+                            ty: u16t.clone(),
+                            val: i64::from(g.elem_size),
+                        });
+                        func.blocks[pre_idx].insts.push(IrInst::BinOp {
+                            dst: scaled,
+                            op: IrBinOp::Mul,
+                            mode: ArithMode::Wrapping,
+                            ty: u16t.clone(),
+                            lhs: start,
+                            rhs: stride,
+                            site_id: 0,
+                        });
+                        scaled
+                    }
+                };
                 let sum_v = alloc_val();
-                func.blocks[pre_idx].insts.push(IrInst::ConstInt {
-                    dst: off_v,
-                    ty: u16t.clone(),
-                    val: g.init.wrapping_mul(g.elem_size as i64),
-                });
                 func.blocks[pre_idx].insts.push(IrInst::BinOp {
                     dst: sum_v,
                     op: IrBinOp::Add,
