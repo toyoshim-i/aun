@@ -1071,10 +1071,7 @@ pub fn compute_layout(program: &IrProgram, code_origin: u16) -> Result<Mcs51Layo
         }
     }
 
-    let mut highest_iram = data_used
-        .iter()
-        .rposition(|&u| u && false)
-        .unwrap_or(0);
+    let mut highest_iram = 0;
     for (idx, &u) in data_used[..=data_range.1 as usize].iter().enumerate() {
         if u {
             highest_iram = idx + 1;

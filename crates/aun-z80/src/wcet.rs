@@ -607,6 +607,13 @@ fn clobbered_regs_of_inst(mnemonic: &str, ops: &[String]) -> Vec<char> {
         "ex" if ops.len() == 2 => {
             if ops[0].eq_ignore_ascii_case("de") && ops[1].eq_ignore_ascii_case("hl") {
                 vec!['d', 'e', 'h', 'l']
+            } else if ops[0].eq_ignore_ascii_case("(sp)") {
+                // `ex (sp), ix` / `iy` touch no tracked 8-bit register.
+                if ops[1].eq_ignore_ascii_case("hl") {
+                    vec!['h', 'l']
+                } else {
+                    vec![]
+                }
             } else {
                 vec!['a']
             }
@@ -2167,3 +2174,17 @@ _psp_loop:
     }
 }
 
+
+#[cfg(test)]
+mod ex_clobber_tests {
+    use super::clobbered_regs_of_inst;
+
+    #[test]
+    fn ex_clobbers_follow_its_operands() {
+        let of = |a: &str, b: &str| clobbered_regs_of_inst("ex", &[a.to_string(), b.to_string()]);
+        assert_eq!(of("de", "hl"), ['d', 'e', 'h', 'l']);
+        assert_eq!(of("(sp)", "hl"), ['h', 'l']);
+        assert!(of("(sp)", "ix").is_empty());
+        assert_eq!(of("af", "af'"), ['a']);
+    }
+}

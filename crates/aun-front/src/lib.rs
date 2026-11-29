@@ -347,3 +347,39 @@ fn expand_items(
     }
     Ok(expanded_items)
 }
+
+#[cfg(test)]
+mod const_reference_tests {
+    use super::compile_str;
+
+    fn init_of(prog: &aun_ir::IrProgram, name: &str) -> Vec<u8> {
+        prog.globals.iter().find(|g| g.name == name).unwrap().init.clone()
+    }
+
+    #[test]
+    fn aggregate_consts_can_refer_to_other_aggregate_consts() {
+        // `LIST` and `WRAP` refer to consts declared both before and after them.
+        let src = "struct P { a: u8, b: u8 }\n\
+            struct W { p: P, tail: [u8; 2] }\n\
+            const Z: P = P { a: 1u8, b: 2u8 };\n\
+            const LIST: [P; 3] = [Z, LATE, Z];\n\
+            const FILL: [P; 2] = [Z; 2];\n\
+            const WRAP: W = W { p: LATE, tail: BYTES };\n\
+            const LATE: P = P { a: 3u8, b: 4u8 };\n\
+            const BYTES: [u8; 2] = [5u8, 6u8];\n\
+            pub fn main() {}\n";
+        let prog = compile_str(0, src).expect("front");
+        assert_eq!(init_of(&prog, "LIST"), [1, 2, 3, 4, 1, 2]);
+        assert_eq!(init_of(&prog, "FILL"), [1, 2, 1, 2]);
+        assert_eq!(init_of(&prog, "WRAP"), [3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn aggregate_const_cycles_and_type_mismatches_are_rejected() {
+        let cycle = "struct P { a: u8 }\nconst A: P = B;\nconst B: P = A;\npub fn main() {}\n";
+        assert!(compile_str(0, cycle).is_err());
+        let mismatch = "struct P { a: u8 }\nstruct Q { a: u8 }\n\
+            const A: P = P { a: 1u8 };\nconst B: Q = A;\npub fn main() {}\n";
+        assert!(compile_str(0, mismatch).is_err());
+    }
+}

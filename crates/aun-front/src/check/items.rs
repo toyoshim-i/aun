@@ -739,6 +739,9 @@ impl Checker {
                 let ty = self.resolve_type(&c.ty, c.span, false);
                 if !matches!(ty, IrType::Array { .. } | IrType::Struct(_)) {
                     pending_scalar_consts.push((c, ty.clone()));
+                } else {
+                    self.aggregate_consts
+                        .insert(c.name.clone(), (ty.clone(), c.value.clone()));
                 }
                 const_tys.push_back(ty);
             }
@@ -1565,6 +1568,19 @@ impl Checker {
 
     fn eval_const_bytes(&mut self, expr: &Expr, expected_ty: &IrType) -> Option<Vec<u8>> {
         let total_size = self.program.type_size(expected_ty) as usize;
+        // A struct / array constant used by name contributes the bytes of its own initializer.
+        if matches!(expected_ty, IrType::Array { .. } | IrType::Struct(_))
+            && let ExprKind::Ident(name) = &expr.kind
+        {
+            let (ty, value) = self.aggregate_consts.get(name)?.clone();
+            if ty != *expected_ty || self.aggregate_const_stack.contains(name) {
+                return None;
+            }
+            self.aggregate_const_stack.push(name.clone());
+            let bytes = self.eval_const_bytes(&value, &ty);
+            self.aggregate_const_stack.pop();
+            return bytes;
+        }
         match expected_ty {
             IrType::Int(_) | IrType::Fixed { .. } | IrType::Bool => {
                 let val = self.eval_const_expr(expr, expected_ty)?;

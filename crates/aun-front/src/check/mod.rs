@@ -57,6 +57,10 @@ pub struct Checker {
     pub(super) machine_ids: HashMap<String, u32>,
     pub(super) enums: HashMap<String, (IntType, HashMap<String, i64>)>,
     pub(super) consts: HashMap<String, (IrType, i64)>,
+    /// Struct / array `const` items by name, so other constant aggregates can refer to them.
+    pub(super) aggregate_consts: HashMap<String, (IrType, Expr)>,
+    /// Aggregate consts currently being evaluated, to reject reference cycles.
+    pub(super) aggregate_const_stack: Vec<String>,
     pub(super) global_ids: HashMap<String, (u32, IrType, bool)>,
     pub(super) state_globals: HashMap<(u32, u8, String), (u32, IrType, bool)>,
     pub(super) pending_state_statics: HashMap<u32, Vec<(u8, StaticDecl)>>,
@@ -79,6 +83,8 @@ impl Checker {
             machine_ids: HashMap::new(),
             enums: HashMap::new(),
             consts: HashMap::new(),
+            aggregate_consts: HashMap::new(),
+            aggregate_const_stack: Vec::new(),
             global_ids: HashMap::new(),
             state_globals: HashMap::new(),
             pending_state_statics: HashMap::new(),
