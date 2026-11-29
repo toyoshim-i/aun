@@ -11811,3 +11811,198 @@ copy_blob_stub::
         cpu.hl()
     );
 }
+
+#[test]
+fn z80_e2e_issue70_multi_space_bin_packer_probes_secondary_and_best_fit() {
+    // Issue #70: With `overlay_load_align = 256` and a tight secondary space (`SecHigh`, 256 B),
+    // when the primary overlay only slightly exceeds its aligned budget:
+    //  - Moving the largest candidate (`BIG_LUT`, 248 B) into `SecHigh` would overflow 256 B
+    //    once secondary blob overhead (SMC table / glue) is included.
+    //  - The bin-packer must probe the real assembled secondary blob size, roll back any
+    //    overspill, and prefer a smaller best-fit candidate (`small_helper`) so both spaces fit.
+    let src = r#"
+        target pc88_tight : z80 {
+            space MainRam : flat @ 0x0100..0x03FF;
+            space SecHigh : flat @ 0xD600..0xD6FF;
+            stack MainStack @ 0xBF00..0xBFFF;
+            on_swap(ops: &const [LoadOp]) => copy_swap(ops);
+        }
+
+        extern "asm" {
+            fn copy_blob_stub(src: u16 in HL, dst: u16 in DE, len: u16 in BC);
+        }
+
+        fn copy_swap(ops: &const [LoadOp]) {
+            let n: u16 = ops.len();
+            let mut i: u16 = 0u16;
+            while i < n {
+                let op: LoadOp = ops[i];
+                let src: u16 = 0x7000u16 +% ((op.blob_id as u16) << 10u16);
+                copy_blob_stub(src, op.dst, op.size);
+                i = i +% 1u16;
+            }
+        }
+
+        // 248 B table: fits raw (248 <= 256), but exceeds 256 B once secondary SMC/glue is added
+        // if paired with code or when primary only needs a small spill.
+        const BIG_LUT: [u8; 248] = [
+            1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8,
+            9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8,
+            1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8,
+            9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8,
+            1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8,
+            9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8,
+            1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8,
+            9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8,
+            1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8,
+            9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8,
+            1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8,
+            9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8,
+            1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8,
+            9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8,
+            1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8,
+            9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8,
+            1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8,
+            9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8,
+            1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8,
+            9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8,
+            1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8,
+            9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8,
+            1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8,
+            9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8,
+            1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8,
+            9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8,
+            1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8,
+            9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8,
+            1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8,
+            9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8,
+            1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8
+        ];
+
+        const MID_LUT: [u8; 208] = [
+            2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8,
+            2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8,
+            2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8,
+            2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8,
+            2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8,
+            2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8,
+            2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8,
+            2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8,
+            2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8,
+            2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8,
+            2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8,
+            2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8,
+            2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8,
+            2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8,
+            2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8,
+            2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8,
+            2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8,
+            2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8,
+            2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8,
+            2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8,
+            2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8
+        ];
+
+        #[cold]
+        fn small_helper(x: u8) -> u8 {
+            let a: u8 = x +% 3u8;
+            let b: u8 = a ^ 0x15u8;
+            b +% 1u8
+        }
+
+        #[cold]
+        fn mid_helper(k: u8) -> u8 {
+            let mut s: u8 = BIG_LUT[k as u16];
+            s = s +% MID_LUT[k as u16];
+            s = s +% small_helper(k);
+            s
+        }
+
+        #[smc]
+        machine App {
+            initial Boot;
+            state Boot;
+            #[swap_boundary(MainRam, SecHigh)]
+            state Work;
+
+            transitions {
+                Boot -> Work;
+                Work -> Boot;
+            }
+
+            on Boot {
+                fn step(&mut self, k: u8) -> u8 {
+                    k
+                }
+            }
+
+            on Work {
+                fn step(&mut self, k: u8) -> u8 {
+                    mid_helper(k)
+                }
+            }
+        }
+
+        static mut G_APP: App;
+
+        pub fn main() -> u8 {
+            G_APP = App::new();
+            G_APP.goto(Work);
+            G_APP.step(4u8)
+        }
+    "#;
+    let ext_asm = aun_z80::ExternalAsm {
+        name: "stub.s".to_string(),
+        source: r#"
+.area _CODE
+copy_blob_stub::
+    ld a, b
+    or c
+    ret z
+    ldir
+    ret
+"#
+        .to_string(),
+        is_startup: false,
+        owner_state: None,
+    };
+    let prog = aun_front::compile_str(0, src).expect("issue #70 source should compile");
+    let out = aun_z80::compile_z80_with_external_asms(
+        &prog,
+        &[ext_asm],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0x6000,
+            overlay_load_align: 256,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("issue #70 tight multi-space overlay should pack without E006");
+    let main_blob = out
+        .overlays
+        .iter()
+        .find(|o| o.space_name == "MainRam")
+        .expect("expected MainRam overlay blob");
+    let sec_blob = out
+        .overlays
+        .iter()
+        .find(|o| o.space_name == "SecHigh")
+        .expect("expected a spilled SecHigh overlay blob");
+    assert!(
+        main_blob.bin.len() <= 512,
+        "MainRam blob ({} B) must fit within 512 B aligned budget",
+        main_blob.bin.len()
+    );
+    assert!(
+        sec_blob.bin.len() <= 256,
+        "SecHigh blob ({} B) must fit within 256 B budget",
+        sec_blob.bin.len()
+    );
+    assert!(
+        !sec_blob.asm_listing.contains("BIG_LUT:")
+            && !sec_blob.asm_listing.contains("MID_LUT:")
+            && sec_blob.bin.len() < 100,
+        "best-fit spill should move a small function rather than overspilling BIG_LUT/MID_LUT:\n{}",
+        sec_blob.asm_listing
+    );
+}

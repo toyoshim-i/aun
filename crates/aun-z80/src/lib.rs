@@ -1011,7 +1011,7 @@ pub fn compile_z80_with_external_asms(
                     }
                     cands.sort_by(|a, b| b.1.cmp(&a.1));
 
-                    let mut sec_budgets: Vec<(usize, usize, usize)> = Vec::new();
+                    let mut sec_budgets: Vec<(usize, u16, usize, usize)> = Vec::new();
                     for &sbi in &state_blobs[1..] {
                         let (so, se) = calc_space_window(
                             &plan.blobs[sbi].space_name,
@@ -1024,68 +1024,125 @@ pub fn compile_z80_with_external_asms(
                         } else {
                             se.saturating_sub(so) as usize + 1
                         };
-                        sec_budgets.push((sbi, 0usize, sb));
+                        sec_budgets.push((sbi, so, 0usize, sb));
                     }
 
+                    let max_p_raw = if p_orig > p_end {
+                        0
+                    } else if ovl_align <= 1 {
+                        p_budget
+                    } else {
+                        let a = ovl_align as usize;
+                        (p_budget / a) * a
+                    };
                     let mut est_p = cur_p_size;
                     let mut cand_used = vec![false; cands.len()];
                     let move_item = |plan: &mut overlay::OverlayPlan,
-                                     pbi: usize,
-                                     sbi: usize,
+                                     from_bi: usize,
+                                     to_bi: usize,
                                      item: SpillItem| {
                         match item {
                             SpillItem::Fn(fid) => {
-                                plan.blobs[pbi].fn_ids.retain(|&x| x != fid);
-                                plan.blobs[sbi].fn_ids.push(fid);
+                                plan.blobs[from_bi].fn_ids.retain(|&x| x != fid);
+                                plan.blobs[to_bi].fn_ids.push(fid);
                             }
                             SpillItem::Rom(gid) => {
-                                plan.blobs[pbi].rom_global_ids.retain(|&x| x != gid);
-                                plan.blobs[sbi].rom_global_ids.push(gid);
+                                plan.blobs[from_bi].rom_global_ids.retain(|&x| x != gid);
+                                plan.blobs[to_bi].rom_global_ids.push(gid);
                             }
                         }
                     };
 
-                    // First-Fit Decreasing spill until estimated primary fits within `p_budget`.
-                    for (ci, &(item, sz)) in cands.iter().enumerate() {
-                        if align_up_usize(est_p, ovl_align) <= p_budget {
-                            break;
+                    // Pick a candidate for `overflow`: prefer the smallest unused candidate with
+                    // `sz >= overflow` (best-fit) so small overflows do not overspill secondary
+                    // spaces; fall back to the largest unused candidate with `sz < overflow`.
+                    // Every tentative move is verified with `probe_blob` on the secondary blob
+                    // (accounting for per-blob SMC tables, outliner helpers, and jump tables)
+                    // and rolled back if the real aligned secondary size exceeds its budget.
+                    let try_spill_one = |plan: &mut overlay::OverlayPlan,
+                                             sec_budgets: &mut Vec<(usize, u16, usize, usize)>,
+                                             cand_used: &mut [bool],
+                                             overflow: usize|
+                     -> Result<Option<usize>, String> {
+                        // `cands` is sorted descending by size:
+                        // 1) indices with `sz >= overflow` in ascending size order (reverse scan)
+                        // 2) indices with `sz < overflow` in descending size order (forward scan)
+                        let mut order: Vec<usize> = Vec::with_capacity(cands.len());
+                        for (ci, &(_, sz)) in cands.iter().enumerate().rev() {
+                            if !cand_used[ci] && sz >= overflow {
+                                order.push(ci);
+                            }
                         }
-                        if let Some(slot) = sec_budgets
-                            .iter_mut()
-                            .find(|(_, used, lim)| align_up_usize(*used + sz, ovl_align) <= *lim)
-                        {
-                            move_item(&mut plan, primary_bi, slot.0, item);
-                            slot.1 += sz;
-                            est_p = est_p.saturating_sub(sz);
-                            cand_used[ci] = true;
+                        for (ci, &(_, sz)) in cands.iter().enumerate() {
+                            if !cand_used[ci] && sz < overflow {
+                                order.push(ci);
+                            }
+                        }
+                        for ci in order {
+                            let (item, sz) = cands[ci];
+                            for slot in sec_budgets.iter_mut() {
+                                let (sbi, so, used, lim) = *slot;
+                                if align_up_usize(used + sz, ovl_align) > lim {
+                                    continue;
+                                }
+                                move_item(plan, primary_bi, sbi, item);
+                                let (actual_sec_size, _) =
+                                    probe_blob(plan, sbi, so, &assembled.symbols)?;
+                                if align_up_usize(actual_sec_size, ovl_align) <= lim {
+                                    slot.2 = actual_sec_size;
+                                    cand_used[ci] = true;
+                                    return Ok(Some(sz));
+                                }
+                                // Real assembled secondary blob (including SMC tables / outliner glue)
+                                // exceeded `lim`: roll back and try the next secondary space / candidate.
+                                move_item(plan, sbi, primary_bi, item);
+                            }
+                        }
+                        Ok(None)
+                    };
+
+                    // Initial spill pass until estimated primary fits within `p_budget`.
+                    while align_up_usize(est_p, ovl_align) > p_budget || p_orig > p_end {
+                        let overflow = if p_orig > p_end {
+                            est_p
+                        } else {
+                            est_p.saturating_sub(max_p_raw)
+                        };
+                        let Some(moved_sz) =
+                            try_spill_one(&mut plan, &mut sec_budgets, &mut cand_used, overflow)?
+                        else {
+                            break;
+                        };
+                        est_p = est_p.saturating_sub(moved_sz);
+                        if est_p == 0 {
+                            break;
                         }
                     }
 
-                    // Refine up to 4 times using exact re-probed primary size (accounts for LIR/outliner delta).
-                    for _ in 0..4 {
+                    // Refine using exact re-probed primary size (accounts for LIR/outliner delta).
+                    let refine_limit = cands.len().clamp(4, 16);
+                    for _ in 0..refine_limit {
                         let (new_p_size, _) =
                             probe_blob(&plan, primary_bi, p_orig, &assembled.symbols)?;
                         cur_p_size = new_p_size;
-                        if align_up_usize(cur_p_size, ovl_align) <= p_budget {
+                        if p_orig <= p_end && align_up_usize(cur_p_size, ovl_align) <= p_budget {
                             break;
                         }
-                        let mut moved_any = false;
-                        for (ci, &(item, sz)) in cands.iter().enumerate() {
-                            if cand_used[ci] {
-                                continue;
-                            }
-                            if let Some(slot) = sec_budgets.iter_mut().find(|(_, used, lim)| {
-                                align_up_usize(*used + sz, ovl_align) <= *lim
-                            }) {
-                                move_item(&mut plan, primary_bi, slot.0, item);
-                                slot.1 += sz;
-                                cand_used[ci] = true;
-                                moved_any = true;
-                                break;
-                            }
-                        }
-                        if !moved_any {
+                        let overflow = if p_orig > p_end {
+                            cur_p_size
+                        } else {
+                            cur_p_size.saturating_sub(max_p_raw)
+                        };
+                        if try_spill_one(&mut plan, &mut sec_budgets, &mut cand_used, overflow)?
+                            .is_none()
+                        {
                             break;
+                        }
+                    }
+
+                    for &(sbi, so, used, _) in &sec_budgets {
+                        if used > 0 {
+                            probe_spans[sbi] = (so, used as u16);
                         }
                     }
                 }
