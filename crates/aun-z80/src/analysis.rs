@@ -911,6 +911,7 @@ impl ProgramAnalysis {
                 fns[i].ix_slot(),
                 None,
                 &fns[i].byte_copy_loops,
+                &fns[i].iy_bb_ptrs,
             );
         }
 
@@ -927,6 +928,7 @@ impl ProgramAnalysis {
                     fns[i].ix_slot(),
                     Some(&fn_clobbers),
                     &fns[i].byte_copy_loops,
+                    &fns[i].iy_bb_ptrs,
                 );
             }
             let next_clobbers = regalloc::compute_fn_clobbers(program, &fns);
@@ -1063,7 +1065,14 @@ pub(crate) fn can_alias_reg_load(
                         )
                     }
             }
-            IrInst::Call { .. } | IrInst::ExternCall { .. } | IrInst::UnOp { .. } => true,
+            IrInst::Call { args, .. } => {
+                // Emitting `a1` into `E`/`DE` precedes loading `a0`/`a2`, so don't keep `a0`/`a2`
+                // aliased in `D`/`E` when a second argument is present.
+                !(reg.mask().intersects(RegMask::DE)
+                    && args.len() >= 2
+                    && (args.first() == Some(&dst) || args.get(2) == Some(&dst)))
+            }
+            IrInst::ExternCall { .. } | IrInst::UnOp { .. } => true,
             IrInst::PortOut { val, port } => reg_sz == 1 && *val == dst && *port != dst,
             IrInst::BinOp {
                 op,
@@ -1072,17 +1081,22 @@ pub(crate) fn can_alias_reg_load(
                 rhs,
                 ..
             } => {
-                let is_cmp = matches!(
-                    op,
-                    IrBinOp::Eq
-                        | IrBinOp::Ne
-                        | IrBinOp::Lt
-                        | IrBinOp::Le
-                        | IrBinOp::Gt
-                        | IrBinOp::Ge
-                );
-                if is_cmp {
-                    true
+                // 8-bit fallback ALU/compare uses `D` as scratch (`ld d, a`), so never alias `D`
+                // directly into a `BinOp` operand.
+                if reg == RegLoc::D {
+                    false
+                } else {
+                    let is_cmp = matches!(
+                        op,
+                        IrBinOp::Eq
+                            | IrBinOp::Ne
+                            | IrBinOp::Lt
+                            | IrBinOp::Le
+                            | IrBinOp::Gt
+                            | IrBinOp::Ge
+                    );
+                    if is_cmp {
+                        true
                 } else if reg_sz == 1 {
                     program.type_size(ty) == 1
                         && (matches!(
@@ -1109,6 +1123,7 @@ pub(crate) fn can_alias_reg_load(
                                 | IrBinOp::BitOr
                                 | IrBinOp::BitXor
                         )
+                    }
                 }
             }
             _ => false,

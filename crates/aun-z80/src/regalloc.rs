@@ -15,6 +15,9 @@ impl RegMask {
     pub const C: Self = Self(1 << 1);
     pub const BC: Self = Self(Self::B.0 | Self::C.0);
     pub const IX: Self = Self(1 << 2);
+    pub const D: Self = Self(1 << 3);
+    pub const E: Self = Self(1 << 4);
+    pub const DE: Self = Self(Self::D.0 | Self::E.0);
 
     pub const fn contains(self, other: Self) -> bool {
         (self.0 & other.0) == other.0
@@ -35,6 +38,8 @@ pub enum RegLoc {
     C,
     B,
     BC,
+    E,
+    D,
 }
 
 impl RegLoc {
@@ -43,12 +48,14 @@ impl RegLoc {
             RegLoc::C => RegMask::C,
             RegLoc::B => RegMask::B,
             RegLoc::BC => RegMask::BC,
+            RegLoc::E => RegMask::E,
+            RegLoc::D => RegMask::D,
         }
     }
 
     pub const fn byte_size(self) -> u16 {
         match self {
-            RegLoc::C | RegLoc::B => 1,
+            RegLoc::C | RegLoc::B | RegLoc::E | RegLoc::D => 1,
             RegLoc::BC => 2,
         }
     }
@@ -57,6 +64,8 @@ impl RegLoc {
         match self {
             RegLoc::B => "b",
             RegLoc::C | RegLoc::BC => "c",
+            RegLoc::D => "d",
+            RegLoc::E => "e",
         }
     }
 }
@@ -86,7 +95,15 @@ impl FnRegAlloc {
     }
 
     pub fn uses_bc(&self) -> bool {
-        !self.slot_regs.is_empty()
+        self.slot_regs
+            .values()
+            .any(|r| r.mask().intersects(RegMask::BC))
+    }
+
+    pub fn uses_de(&self) -> bool {
+        self.slot_regs
+            .values()
+            .any(|r| r.mask().intersects(RegMask::DE))
     }
 
     pub fn used_mask(&self) -> RegMask {
@@ -108,8 +125,11 @@ fn parse_reg_mask(reg: &str) -> RegMask {
         "b" => RegMask::B,
         "c" => RegMask::C,
         "bc" => RegMask::BC,
+        "d" => RegMask::D,
+        "e" => RegMask::E,
+        "de" => RegMask::DE,
         "ix" => RegMask::IX,
-        "all" => RegMask(RegMask::BC.0 | RegMask::IX.0),
+        "all" => RegMask(RegMask::BC.0 | RegMask::DE.0 | RegMask::IX.0),
         _ => RegMask::NONE,
     }
 }
@@ -128,13 +148,177 @@ pub fn extern_clobber_mask(ef: &IrExternFn) -> RegMask {
         }
         None => {
             // Omitted `clobbers(...)` on Z80 defaults to caller-saved `AF, BC, DE, HL`.
-            mask = mask.union(RegMask::BC);
+            mask = mask.union(RegMask::BC).union(RegMask::DE);
         }
     }
     if let Some((_, r)) = &ef.ret {
         mask = mask.union(parse_reg_mask(r));
     }
     mask
+}
+
+/// Conservative whitelist of instructions guaranteed not to clobber `D`/`E`/`DE`.
+/// Any instruction not proven `DE`-clean returns `RegMask::DE`.
+/// Excludes `Call`/`CallIndirect`/`ExternCall` (handled via `fn_clobbers`/`extern_clobber_mask`).
+fn inst_de_clobber_mask(
+    program: &IrProgram,
+    inst: &IrInst,
+    const_ints: &HashMap<ValueId, i64>,
+) -> RegMask {
+    match inst {
+        IrInst::ConstInt { .. }
+        | IrInst::ConstBool { .. }
+        | IrInst::Call { .. }
+        | IrInst::CallIndirect { .. }
+        | IrInst::ExternCall { .. } => RegMask::NONE,
+        IrInst::LoadLocal { ty, .. } | IrInst::StoreLocal { ty, .. } => {
+            if program.type_size(ty) <= 2 {
+                RegMask::NONE
+            } else {
+                RegMask::DE
+            }
+        }
+        IrInst::LoadPtr {
+            ty,
+            volatile: false,
+            ..
+        }
+        | IrInst::StorePtr {
+            ty,
+            volatile: false,
+            ..
+        } => {
+            if program.type_size(ty) == 1 {
+                RegMask::NONE
+            } else {
+                RegMask::DE
+            }
+        }
+        IrInst::UnOp { op, ty, .. } => {
+            if program.type_size(ty) == 1 && matches!(op, IrUnOp::Neg | IrUnOp::Not) {
+                RegMask::NONE
+            } else {
+                RegMask::DE
+            }
+        }
+        IrInst::Cast {
+            from_ty, to_ty, ..
+        } => {
+            if program.type_size(from_ty) == 1 && program.type_size(to_ty) == 1 {
+                RegMask::NONE
+            } else {
+                RegMask::DE
+            }
+        }
+        IrInst::BinOp {
+            op,
+            ty,
+            lhs,
+            rhs,
+            mode,
+            ..
+        } => {
+            let sz = program.type_size(ty);
+            if sz == 2 {
+                // 16-bit zero-compare (`or h/l`) and small-const add/sub (`inc/dec hl`) never touch `DE`.
+                if matches!(op, IrBinOp::Eq | IrBinOp::Ne)
+                    && (const_ints.get(rhs) == Some(&0) || const_ints.get(lhs) == Some(&0))
+                {
+                    return RegMask::NONE;
+                }
+                if *mode != ArithMode::Saturating
+                    && matches!(op, IrBinOp::Add | IrBinOp::Sub)
+                    && const_ints
+                        .get(rhs)
+                        .is_some_and(|&c| (0..=3).contains(&c))
+                {
+                    return RegMask::NONE;
+                }
+                if *mode != ArithMode::Saturating
+                    && *op == IrBinOp::Add
+                    && const_ints
+                        .get(lhs)
+                        .is_some_and(|&c| (0..=3).contains(&c))
+                {
+                    return RegMask::NONE;
+                }
+                return RegMask::DE;
+            }
+            if sz != 1 {
+                return RegMask::DE;
+            }
+            let signed = crate::analysis::is_signed_ty(ty);
+            let is_fixed = matches!(ty, IrType::Fixed { frac_bits, .. } if *frac_bits > 0);
+            match op {
+                IrBinOp::Add
+                | IrBinOp::BitAnd
+                | IrBinOp::BitOr
+                | IrBinOp::BitXor => {
+                    if *mode != ArithMode::Saturating
+                        && (const_ints.contains_key(rhs) || const_ints.contains_key(lhs))
+                    {
+                        RegMask::NONE
+                    } else if *mode == ArithMode::Saturating
+                        && *op == IrBinOp::Add
+                        && (const_ints.contains_key(rhs) || const_ints.contains_key(lhs))
+                    {
+                        RegMask::NONE
+                    } else {
+                        // 8-bit non-constant ALU fallback uses `D` as scratch; `E` is preserved.
+                        RegMask::D
+                    }
+                }
+                IrBinOp::Sub => {
+                    if const_ints.contains_key(rhs)
+                        || (*mode != ArithMode::Saturating
+                            && const_ints.get(lhs).is_some_and(|&c| (c & 0xFF) == 0))
+                    {
+                        RegMask::NONE
+                    } else {
+                        RegMask::D
+                    }
+                }
+                IrBinOp::Mul => {
+                    if !is_fixed && (const_ints.contains_key(rhs) || const_ints.contains_key(lhs)) {
+                        RegMask::D
+                    } else {
+                        RegMask::DE
+                    }
+                }
+                IrBinOp::Shl | IrBinOp::Shr => {
+                    if const_ints.contains_key(rhs) {
+                        RegMask::NONE
+                    } else {
+                        RegMask::DE
+                    }
+                }
+                IrBinOp::Eq | IrBinOp::Ne | IrBinOp::Lt | IrBinOp::Ge => {
+                    if const_ints.contains_key(rhs)
+                        || (matches!(op, IrBinOp::Eq | IrBinOp::Ne) && const_ints.contains_key(lhs))
+                    {
+                        RegMask::NONE
+                    } else {
+                        RegMask::D
+                    }
+                }
+                IrBinOp::Le | IrBinOp::Gt => {
+                    if const_ints.contains_key(lhs)
+                        || (!signed
+                            && const_ints
+                                .get(rhs)
+                                .is_some_and(|&c| (0..255).contains(&c)))
+                    {
+                        RegMask::NONE
+                    } else {
+                        RegMask::D
+                    }
+                }
+                _ => RegMask::DE,
+            }
+        }
+        IrInst::FieldAddr { byte_offset, .. } if *byte_offset == 0 => RegMask::NONE,
+        _ => RegMask::DE,
+    }
 }
 
 /// Returns the `RegMask` of fixed scratch/loop registers clobbered internally by emitting `inst`.
@@ -144,7 +328,8 @@ pub(crate) fn inst_internal_clobber_mask(
     inst: &IrInst,
     const_ints: &HashMap<ValueId, i64>,
 ) -> RegMask {
-    match inst {
+    let de = inst_de_clobber_mask(program, inst, const_ints);
+    let bc = match inst {
         IrInst::InlineAsm { .. } => RegMask(RegMask::BC.0 | RegMask::IX.0),
         IrInst::PoolAlloc { .. }
         | IrInst::PoolFree { .. }
@@ -284,17 +469,23 @@ pub(crate) fn inst_internal_clobber_mask(
             if unrolled { RegMask::NONE } else { RegMask::B }
         }
         _ => RegMask::NONE,
-    }
+    };
+    bc.union(de)
 }
 
-/// Returns `(internal_clobber_mask, can_use_c, can_use_b)` for `func`.
+/// Returns `(internal_clobber_mask, can_use_c, can_use_b, can_use_e, can_use_d)` for `func`.
 /// Function-wide disables (`can_use_* = false`) apply only where codegen cannot isolate fixed
-/// register use cleanly (inline asm, pool/state ops, and extern FFI args/rets using `B`/`C`/`BC`);
-/// intra-block shift/mul/fixed-int clobbers are modeled as point intervals in `allocate_fn_regs`.
-fn analyze_internal_reg_constraints(program: &IrProgram, func: &IrFunction) -> (RegMask, bool, bool) {
+/// register use cleanly (inline asm, pool/state ops, and extern FFI args/rets using `B`/`C`/`BC`/`D`/`E`/`DE`);
+/// intra-block shift/mul/fixed-int/DE clobbers are modeled as point intervals in `allocate_fn_regs`.
+fn analyze_internal_reg_constraints(
+    program: &IrProgram,
+    func: &IrFunction,
+) -> (RegMask, bool, bool, bool, bool) {
     let mut clob = RegMask::NONE;
     let mut can_use_c = true;
     let mut can_use_b = true;
+    let mut can_use_e = true;
+    let mut can_use_d = true;
     let mut const_ints: HashMap<ValueId, i64> = HashMap::new();
 
     for bb in &func.blocks {
@@ -313,9 +504,11 @@ fn analyze_internal_reg_constraints(program: &IrProgram, func: &IrFunction) -> (
                 | IrInst::StateDispatch { .. } => {
                     can_use_c = false;
                     can_use_b = false;
+                    can_use_e = false;
+                    can_use_d = false;
                 }
                 IrInst::CallIndirect { .. } => {
-                    clob = clob.union(RegMask::BC);
+                    clob = clob.union(RegMask::BC).union(RegMask::DE);
                 }
                 IrInst::ExternCall { extern_fn, .. } => {
                     let ef = &program.externs[*extern_fn as usize];
@@ -334,6 +527,14 @@ fn analyze_internal_reg_constraints(program: &IrProgram, func: &IrFunction) -> (
                     }) {
                         can_use_b = false;
                     }
+                    if ef.params.iter().any(|(_, _, r)| {
+                        matches!(r.to_ascii_lowercase().as_str(), "d" | "e" | "de")
+                    }) || ef.ret.as_ref().is_some_and(|(_, r)| {
+                        matches!(r.to_ascii_lowercase().as_str(), "d" | "e" | "de")
+                    }) {
+                        can_use_e = false;
+                        can_use_d = false;
+                    }
                 }
                 _ => {}
             }
@@ -343,7 +544,7 @@ fn analyze_internal_reg_constraints(program: &IrProgram, func: &IrFunction) -> (
     if !can_use_c {
         can_use_b = false;
     }
-    (clob, can_use_c, can_use_b)
+    (clob, can_use_c, can_use_b, can_use_e, can_use_d)
 }
 
 /// Allocates non-overlapping local slots of `func` to hardware registers `C`, `B`, and `BC`
@@ -366,11 +567,22 @@ pub fn allocate_fn_regs_with_clobbers(
     ix_param_slot: Option<SlotId>,
     fn_clobbers: Option<&[RegMask]>,
 ) -> FnRegAlloc {
-    allocate_fn_regs_full(program, func, reg_p1, false, ix_param_slot, fn_clobbers, &[])
+    let empty_iy = HashMap::new();
+    allocate_fn_regs_full(
+        program,
+        func,
+        reg_p1,
+        false,
+        ix_param_slot,
+        fn_clobbers,
+        &[],
+        &empty_iy,
+    )
 }
 
-/// Full local register allocator accounting for IPRA callee clobber masks and any
-/// `ByteCopyLoop` regions whose internal `B` / `BC` registers cannot be shared across the loop.
+/// Full local register allocator accounting for IPRA callee clobber masks, `ByteCopyLoop`
+/// regions, and single-block `IY` pointer promotions.
+#[allow(clippy::too_many_arguments)]
 pub fn allocate_fn_regs_full(
     program: &IrProgram,
     func: &IrFunction,
@@ -379,13 +591,15 @@ pub fn allocate_fn_regs_full(
     ix_param_slot: Option<SlotId>,
     fn_clobbers: Option<&[RegMask]>,
     byte_copy_loops: &[crate::analysis::ByteCopyLoop],
+    iy_bb_ptrs: &HashMap<usize, ValueId>,
 ) -> FnRegAlloc {
     if func.locals.is_empty() || func.blocks.iter().all(|b| b.insts.is_empty()) {
         return FnRegAlloc::default();
     }
 
-    let (_, can_use_c, can_use_b) = analyze_internal_reg_constraints(program, func);
-    if !can_use_c && !can_use_b {
+    let (_, can_use_c, can_use_b, can_use_e, can_use_d) =
+        analyze_internal_reg_constraints(program, func);
+    if !can_use_c && !can_use_b && !can_use_e && !can_use_d {
         return FnRegAlloc::default();
     }
 
@@ -412,6 +626,9 @@ pub fn allocate_fn_regs_full(
     let mut uses = vec![0usize; n_slots];
     let mut w_uses = vec![0usize; n_slots];
     let mut const_ints: HashMap<ValueId, i64> = HashMap::new();
+    // Values proven to alias `IX + disp` (`disp <= 127`) so `FieldAddr` and 2-byte `LoadPtr`/`StorePtr`
+    // on them are folded into `(ix + disp)` without clobbering `DE`.
+    let mut ix_vals: HashMap<ValueId, i16> = HashMap::new();
     let mut use_sets: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); func.blocks.len()];
     let mut def_sets: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); func.blocks.len()];
 
@@ -428,13 +645,28 @@ pub fn allocate_fn_regs_full(
                         *f = true;
                     }
                 }
-                IrInst::LoadLocal { slot, .. } => {
+                IrInst::LoadLocal { dst, slot, .. } => {
+                    if ix_param_slot == Some(*slot) {
+                        ix_vals.insert(*dst, 0);
+                    }
                     let s = *slot as usize;
                     if s < n_slots {
                         uses[s] += 1;
                         w_uses[s] += bw;
                         if !def_sets[bi].contains(&s) {
                             use_sets[bi].insert(s);
+                        }
+                    }
+                }
+                IrInst::FieldAddr {
+                    dst,
+                    base,
+                    byte_offset,
+                } => {
+                    if let Some(&d) = ix_vals.get(base) {
+                        let nd = d.saturating_add(*byte_offset as i16);
+                        if (0..=125).contains(&nd) {
+                            ix_vals.insert(*dst, nd);
                         }
                     }
                 }
@@ -490,13 +722,29 @@ pub fn allocate_fn_regs_full(
     let mut adj: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n_slots];
     let mut blocked_b = vec![false; n_slots];
     let mut blocked_c = vec![false; n_slots];
+    let mut blocked_d = vec![false; n_slots];
+    let mut blocked_e = vec![false; n_slots];
     let mut live_c = vec![0usize; n_slots];
     let mut live_b = vec![0usize; n_slots];
     let mut live_bc = vec![0usize; n_slots];
+    let mut live_d = vec![0usize; n_slots];
+    let mut live_e = vec![0usize; n_slots];
     let mut w_live_c = vec![0usize; n_slots];
     let mut w_live_b = vec![0usize; n_slots];
     let mut w_live_bc = vec![0usize; n_slots];
+    let mut w_live_d = vec![0usize; n_slots];
+    let mut w_live_e = vec![0usize; n_slots];
     let mut call_live_slots: Vec<((usize, usize), BTreeSet<usize>)> = Vec::new();
+
+    if reg_p1 {
+        // Prologue unpacks p2 and p0 before p1 (which arrives in E/DE), so keep p0/p2 out of D/E.
+        for s in [0usize, 2usize] {
+            if s < n_slots {
+                blocked_d[s] = true;
+                blocked_e[s] = true;
+            }
+        }
+    }
 
     let mut bcl_slots: BTreeSet<SlotId> = BTreeSet::new();
     let mut bcl_bb_clobbers: HashMap<usize, RegMask> = HashMap::new();
@@ -505,9 +753,9 @@ pub fn allocate_fn_regs_full(
         bcl_slots.insert(bcl.dst_slot);
         bcl_slots.insert(bcl.cnt_slot);
         let mask = if bcl.is_u8_cnt {
-            RegMask::B
+            RegMask::B.union(RegMask::DE)
         } else {
-            RegMask::BC
+            RegMask::BC.union(RegMask::DE)
         };
         for bid in [bcl.hdr_bb, bcl.step_bb] {
             if let Some(&bi) = id_to_idx.get(&bid) {
@@ -531,11 +779,17 @@ pub fn allocate_fn_regs_full(
                 if bm.intersects(RegMask::C) {
                     blocked_c[s] = true;
                 }
+                if bm.intersects(RegMask::D) {
+                    blocked_d[s] = true;
+                }
+                if bm.intersects(RegMask::E) {
+                    blocked_e[s] = true;
+                }
             }
         }
         for (ii, inst) in bb.insts.iter().enumerate().rev() {
             match inst {
-                IrInst::StoreLocal { slot, .. } => {
+                IrInst::StoreLocal { slot, ty, .. } => {
                     let s = *slot as usize;
                     if s < n_slots {
                         for &other in &live {
@@ -546,11 +800,17 @@ pub fn allocate_fn_regs_full(
                         }
                         live.remove(&s);
                     }
+                    if program.type_size(ty) > 2 {
+                        for &other in &live {
+                            blocked_d[other] = true;
+                            blocked_e[other] = true;
+                        }
+                    }
                 }
                 IrInst::Call { func: cid, .. } => {
                     let cm = fn_clobbers
                         .and_then(|m| m.get(*cid as usize).copied())
-                        .unwrap_or(RegMask::BC);
+                        .unwrap_or(RegMask::BC.union(RegMask::DE));
                     for &s in &live {
                         if cm.intersects(RegMask::C) {
                             live_c[s] += 1;
@@ -564,6 +824,14 @@ pub fn allocate_fn_regs_full(
                             live_bc[s] += 1;
                             w_live_bc[s] += bw;
                         }
+                        if cm.intersects(RegMask::D) {
+                            live_d[s] += 1;
+                            w_live_d[s] += bw;
+                        }
+                        if cm.intersects(RegMask::E) {
+                            live_e[s] += 1;
+                            w_live_e[s] += bw;
+                        }
                     }
                     if !live.is_empty() {
                         call_live_slots.push(((bi, ii), live.clone()));
@@ -574,9 +842,13 @@ pub fn allocate_fn_regs_full(
                         live_c[s] += 1;
                         live_b[s] += 1;
                         live_bc[s] += 1;
+                        live_d[s] += 1;
+                        live_e[s] += 1;
                         w_live_c[s] += bw;
                         w_live_b[s] += bw;
                         w_live_bc[s] += bw;
+                        w_live_d[s] += bw;
+                        w_live_e[s] += bw;
                     }
                     if !live.is_empty() {
                         call_live_slots.push(((bi, ii), live.clone()));
@@ -597,20 +869,73 @@ pub fn allocate_fn_regs_full(
                             live_bc[s] += 1;
                             w_live_bc[s] += bw;
                         }
+                        if em.intersects(RegMask::D) {
+                            live_d[s] += 1;
+                            w_live_d[s] += bw;
+                        }
+                        if em.intersects(RegMask::E) {
+                            live_e[s] += 1;
+                            w_live_e[s] += bw;
+                        }
                     }
                     if !live.is_empty() {
                         call_live_slots.push(((bi, ii), live.clone()));
                     }
                 }
-                IrInst::ConstInt { .. } => {}
-                IrInst::LoadLocal { slot, .. } => {
+                IrInst::ConstInt { .. } | IrInst::ConstBool { .. } => {}
+                IrInst::LoadLocal { slot, ty, .. } => {
                     let s = *slot as usize;
+                    if program.type_size(ty) > 2 {
+                        for &other in &live {
+                            blocked_d[other] = true;
+                            blocked_e[other] = true;
+                        }
+                    }
                     if s < n_slots {
                         live.insert(s);
                     }
                 }
                 other => {
-                    let ic = inst_internal_clobber_mask(program, other, &const_ints);
+                    let mut ic = inst_internal_clobber_mask(program, other, &const_ints);
+                    // `FieldAddr` / 2-byte `LoadPtr` / 2-byte `StorePtr` directly on `IX + disp`,
+                    // and `IY + const` pointer additions folded into `(iy + d)` emit no `DE` clobber.
+                    let iy_base = iy_bb_ptrs.get(&bi).copied();
+                    let ix_or_iy_de_clean = match other {
+                        IrInst::FieldAddr { dst, .. } => ix_vals.contains_key(dst),
+                        IrInst::LoadPtr {
+                            addr,
+                            ty,
+                            volatile: false,
+                            ..
+                        }
+                        | IrInst::StorePtr {
+                            addr,
+                            ty,
+                            volatile: false,
+                            ..
+                        } => program.type_size(ty) <= 2 && ix_vals.contains_key(addr),
+                        IrInst::BinOp {
+                            op: IrBinOp::Add,
+                            ty,
+                            lhs,
+                            rhs,
+                            ..
+                        } if program.type_size(ty) == 2 && iy_base.is_some() => {
+                            let ib = iy_base.unwrap();
+                            (*lhs == ib
+                                && const_ints
+                                    .get(rhs)
+                                    .is_some_and(|&c| (-128..=127).contains(&c)))
+                                || (*rhs == ib
+                                    && const_ints
+                                        .get(lhs)
+                                        .is_some_and(|&c| (-128..=127).contains(&c)))
+                        }
+                        _ => false,
+                    };
+                    if ix_or_iy_de_clean {
+                        ic = RegMask(ic.0 & !RegMask::DE.0);
+                    }
                     if ic.intersects(RegMask::B) {
                         for &s in &live {
                             blocked_b[s] = true;
@@ -619,6 +944,16 @@ pub fn allocate_fn_regs_full(
                     if ic.intersects(RegMask::C) {
                         for &s in &live {
                             blocked_c[s] = true;
+                        }
+                    }
+                    if ic.intersects(RegMask::D) {
+                        for &s in &live {
+                            blocked_d[s] = true;
+                        }
+                    }
+                    if ic.intersects(RegMask::E) {
+                        for &s in &live {
+                            blocked_e[s] = true;
                         }
                     }
                 }
@@ -631,6 +966,12 @@ pub fn allocate_fn_regs_full(
                 }
                 if bm.intersects(RegMask::C) {
                     blocked_c[s] = true;
+                }
+                if bm.intersects(RegMask::D) {
+                    blocked_d[s] = true;
+                }
+                if bm.intersects(RegMask::E) {
+                    blocked_e[s] = true;
                 }
             }
         }
@@ -687,6 +1028,8 @@ pub fn allocate_fn_regs_full(
         live_c: usize,
         live_b: usize,
         live_bc: usize,
+        live_e: usize,
+        live_d: usize,
         score: isize,
     }
     let is_profitable = |u: usize, lc: usize| if lc == 0 { u >= 2 } else { u > lc + 1 };
@@ -711,16 +1054,21 @@ pub fn allocate_fn_regs_full(
         let lc = live_c[s];
         let lb = live_b[s];
         let lbc = live_bc[s];
+        let le = live_e[s];
+        let ld = live_d[s];
         let w_min_calls_opt = match sz {
             1 => {
-                let ok_c = can_use_c && !blocked_c[s] && is_profitable(u, lc);
-                let ok_b = can_use_b && !blocked_b[s] && is_profitable(u, lb);
-                match (ok_c, ok_b) {
-                    (true, true) => Some(w_live_b[s].min(w_live_c[s])),
-                    (true, false) => Some(w_live_c[s]),
-                    (false, true) => Some(w_live_b[s]),
-                    (false, false) => None,
-                }
+                let mut best: Option<usize> = None;
+                let mut consider = |ok: bool, w: usize| {
+                    if ok {
+                        best = Some(best.map_or(w, |b| b.min(w)));
+                    }
+                };
+                consider(can_use_c && !blocked_c[s] && is_profitable(u, lc), w_live_c[s]);
+                consider(can_use_b && !blocked_b[s] && is_profitable(u, lb), w_live_b[s]);
+                consider(can_use_e && !blocked_e[s] && is_profitable(u, le), w_live_e[s]);
+                consider(can_use_d && !blocked_d[s] && is_profitable(u, ld), w_live_d[s]);
+                best
             }
             2 if can_use_b
                 && can_use_c
@@ -746,6 +1094,8 @@ pub fn allocate_fn_regs_full(
                 live_c: lc,
                 live_b: lb,
                 live_bc: lbc,
+                live_e: le,
+                live_d: ld,
                 score,
             });
         }
@@ -769,34 +1119,62 @@ pub fn allocate_fn_regs_full(
         m
     };
 
+    let pick_u8_reg = |c: &Cand, used: RegMask| -> Option<RegLoc> {
+        let s = c.slot as usize;
+        let is_countdown = countdown_slots.contains(&c.slot);
+        let is_p1 = reg_p1 && s == 1;
+        // Evaluate candidates in tie-break priority order; strictly lower `live_*` wins.
+        let order: [(RegLoc, bool, usize, u8); 4] = [
+            (
+                RegLoc::B,
+                can_use_b
+                    && !blocked_b[s]
+                    && is_profitable(c.uses, c.live_b)
+                    && !used.intersects(RegMask::B),
+                c.live_b,
+                if is_countdown { 0 } else { 2 },
+            ),
+            (
+                RegLoc::C,
+                can_use_c
+                    && !blocked_c[s]
+                    && is_profitable(c.uses, c.live_c)
+                    && !used.intersects(RegMask::C),
+                c.live_c,
+                1,
+            ),
+            (
+                RegLoc::E,
+                can_use_e
+                    && !blocked_e[s]
+                    && is_profitable(c.uses, c.live_e)
+                    && !used.intersects(RegMask::E),
+                c.live_e,
+                if is_p1 { 0 } else { 3 },
+            ),
+            (
+                RegLoc::D,
+                can_use_d
+                    && !blocked_d[s]
+                    && is_profitable(c.uses, c.live_d)
+                    && !used.intersects(RegMask::D),
+                c.live_d,
+                4,
+            ),
+        ];
+        order
+            .into_iter()
+            .filter(|&(_, ok, _, _)| ok)
+            .min_by_key(|&(_, _, lc, prio)| (lc, prio))
+            .map(|(reg, _, _, _)| reg)
+    };
+
     for (ci, &c) in cands.iter().enumerate() {
         let s = c.slot as usize;
         let used = neighbors_use_mask(s, &slot_regs);
         match c.sz {
             1 => {
-                let ok_c = can_use_c
-                    && !blocked_c[s]
-                    && is_profitable(c.uses, c.live_c)
-                    && !used.intersects(RegMask::C);
-                let ok_b = can_use_b
-                    && !blocked_b[s]
-                    && is_profitable(c.uses, c.live_b)
-                    && !used.intersects(RegMask::B);
-                let pick = match (ok_c, ok_b) {
-                    (true, true) => {
-                        if (countdown_slots.contains(&c.slot) && c.live_b <= c.live_c)
-                            || c.live_b < c.live_c
-                        {
-                            Some(RegLoc::B)
-                        } else {
-                            Some(RegLoc::C)
-                        }
-                    }
-                    (true, false) => Some(RegLoc::C),
-                    (false, true) => Some(RegLoc::B),
-                    (false, false) => None,
-                };
-                if let Some(reg) = pick {
+                if let Some(reg) = pick_u8_reg(&c, used) {
                     slot_regs.insert(c.slot, reg);
                 }
             }
@@ -881,17 +1259,21 @@ pub fn compute_fn_clobbers(program: &IrProgram, fns: &[FnAnalysis]) -> Vec<RegMa
     let mut callees: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
 
     for (i, func) in program.functions.iter().enumerate() {
-        let (mut mask, _, _) = analyze_internal_reg_constraints(program, func);
+        let (mut mask, _, _, _, _) = analyze_internal_reg_constraints(program, func);
         mask = mask.union(fns[i].reg_alloc.used_mask());
+        if fns[i].uses_reg_param1 {
+            let p1_sz = program.type_size(&func.locals[1].ty);
+            mask = mask.union(if p1_sz == 1 { RegMask::E } else { RegMask::DE });
+        }
         if fns[i].uses_reg_param2 {
             let p2_sz = program.type_size(&func.locals[2].ty);
             mask = mask.union(if p2_sz == 1 { RegMask::C } else { RegMask::BC });
         }
         for bcl in &fns[i].byte_copy_loops {
             mask = mask.union(if bcl.is_u8_cnt {
-                RegMask::B
+                RegMask::B.union(RegMask::DE)
             } else {
-                RegMask::BC
+                RegMask::BC.union(RegMask::DE)
             });
         }
         clobbers[i] = mask;
@@ -1151,7 +1533,7 @@ mod tests {
             name: "_ext".into(),
             params: vec![],
             ret: None,
-            clobbers: Some(vec!["B".into(), "C".into()]),
+            clobbers: Some(vec!["B".into(), "C".into(), "D".into(), "E".into()]),
             requires_di: false,
             requires_banks: vec![],
             fixed_addr: None,
@@ -1427,7 +1809,8 @@ mod tests {
         };
         let analysis = ProgramAnalysis::analyze(&prog);
         assert_eq!(analysis.fns[0].reg_alloc.slot_reg(1), Some(RegLoc::C));
-        assert_eq!(analysis.fns[0].reg_alloc.slot_reg(2), None);
+        assert_ne!(analysis.fns[0].reg_alloc.slot_reg(2), Some(RegLoc::B));
+        assert_eq!(analysis.fns[0].reg_alloc.slot_reg(2), Some(RegLoc::E));
         assert_eq!(analysis.fns[0].reg_alloc.slot_reg(3), Some(RegLoc::B));
         assert!(!crate::analysis::can_alias_reg_load(
             &prog,
@@ -1666,7 +2049,45 @@ pub fn two_hot_u8s(init1: u8, init2: u8, init_w: u16) -> u8 {
             val: 1,
             len: 12,
         };
-        assert_eq!(inst_internal_clobber_mask(&prog, &short_memset, &consts), RegMask::B);
-        assert_eq!(inst_internal_clobber_mask(&prog, &ldir_memset, &consts), RegMask::BC);
+        assert_eq!(
+            inst_internal_clobber_mask(&prog, &short_memset, &consts),
+            RegMask::B.union(RegMask::DE)
+        );
+        assert_eq!(
+            inst_internal_clobber_mask(&prog, &ldir_memset, &consts),
+            RegMask::BC.union(RegMask::DE)
+        );
+    }
+
+    #[test]
+    fn allocates_e_across_e_preserving_extern_and_8bit_ops() {
+        let src = "\
+extern \"asm\" {
+    fn ext_opn(reg: u8 in A, val: u8 in L) clobbers(A, B, D, F);
+}
+
+pub fn multi_live(n: u8, seed: u8) -> u8 {
+    let mut i: u8 = 0u8;
+    let mut x: u8 = seed;
+    let mut y: u8 = seed ^ 0x55u8;
+    while i < n {
+        ext_opn(i +% 0x30u8, x);
+        ext_opn(i +% 0x40u8, y);
+        x = x +% y;
+        y = y +% 3u8;
+        i = i +% 1u8;
+    }
+    x +% y
+}
+";
+        let mut prog = aun_front::compile_str(0, src).expect("should compile");
+        aun_ir::opt::optimize_program(&mut prog);
+        let analysis = ProgramAnalysis::analyze(&prog);
+        let ra = &analysis.fns[0].reg_alloc;
+        assert!(
+            ra.slot_regs.values().any(|&r| r == RegLoc::E),
+            "expected at least one 8-bit loop local to allocate to E across E-preserving extern/ALU ops, got {:?}",
+            ra.slot_regs
+        );
     }
 }

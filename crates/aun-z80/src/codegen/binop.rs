@@ -1220,9 +1220,9 @@ impl<'a> EmitCtx<'a> {
                         writeln!(self.asm, "    cp (ix + {disp})").unwrap();
                     } else {
                         self.emit_load_a_from(b_val);
-                        writeln!(self.asm, "    ld e, a").unwrap();
+                        writeln!(self.asm, "    ld d, a").unwrap();
                         self.emit_load_a_from(a_val);
-                        writeln!(self.asm, "    cp e").unwrap();
+                        writeln!(self.asm, "    cp d").unwrap();
                     }
                 } else if let Some(&c) = self.const_vals.get(&b_val) {
                     let cb = (c as u8) ^ 0x80;
@@ -1236,14 +1236,14 @@ impl<'a> EmitCtx<'a> {
                 } else {
                     self.emit_load_a_from(b_val);
                     writeln!(self.asm, "    xor 0x80").unwrap();
-                    writeln!(self.asm, "    ld e, a").unwrap();
+                    writeln!(self.asm, "    ld d, a").unwrap();
                     if let Some(&ca) = self.const_vals.get(&a_val) {
                         writeln!(self.asm, "    ld a, 0x{:02X}", (ca as u8) ^ 0x80).unwrap();
                     } else {
                         self.emit_load_a_from(a_val);
                         writeln!(self.asm, "    xor 0x80").unwrap();
                     }
-                    writeln!(self.asm, "    cp e").unwrap();
+                    writeln!(self.asm, "    cp d").unwrap();
                 }
                 emit_branch_cc(cc, self.asm);
             }
@@ -1508,9 +1508,9 @@ impl<'a> EmitCtx<'a> {
                             writeln!(self.asm, "    cp (ix + {disp})").unwrap();
                         } else {
                             self.emit_load_a_from(b_val);
-                            writeln!(self.asm, "    ld e, a").unwrap();
+                            writeln!(self.asm, "    ld d, a").unwrap();
                             self.emit_load_a_from(a_val);
-                            writeln!(self.asm, "    cp e").unwrap();
+                            writeln!(self.asm, "    cp d").unwrap();
                         }
                     } else if let Some(&c) = self.const_vals.get(&b_val) {
                         let cb = (c as u8) ^ 0x80;
@@ -1524,14 +1524,14 @@ impl<'a> EmitCtx<'a> {
                     } else {
                         self.emit_load_a_from(b_val);
                         writeln!(self.asm, "    xor 0x80").unwrap();
-                        writeln!(self.asm, "    ld e, a").unwrap();
+                        writeln!(self.asm, "    ld d, a").unwrap();
                         if let Some(&ca) = self.const_vals.get(&a_val) {
                             writeln!(self.asm, "    ld a, 0x{:02X}", (ca as u8) ^ 0x80).unwrap();
                         } else {
                             self.emit_load_a_from(a_val);
                             writeln!(self.asm, "    xor 0x80").unwrap();
                         }
-                        writeln!(self.asm, "    cp e").unwrap();
+                        writeln!(self.asm, "    cp d").unwrap();
                     }
                     self.emit_bool_from_cc(cc, dst);
                 }
@@ -1679,9 +1679,9 @@ impl<'a> EmitCtx<'a> {
                         writeln!(self.asm, "    neg").unwrap();
                     } else {
                         self.emit_load_a_from(rhs);
-                        writeln!(self.asm, "    ld e, a").unwrap();
+                        writeln!(self.asm, "    ld d, a").unwrap();
                         writeln!(self.asm, "    ld a, 0x{cl:02X}").unwrap();
-                        writeln!(self.asm, "    sub e").unwrap();
+                        writeln!(self.asm, "    sub d").unwrap();
                     }
                     self.emit_store_dst_a(dst);
                     return;
@@ -1999,12 +1999,12 @@ impl<'a> EmitCtx<'a> {
                         }
                         _ => {
                             self.emit_load_a_from(x_val);
-                            writeln!(self.asm, "    ld e, a").unwrap();
+                            writeln!(self.asm, "    ld d, a").unwrap();
                             let top_bit = 7 - k.leading_zeros() as usize;
                             for bit in (0..top_bit).rev() {
                                 writeln!(self.asm, "    add a, a").unwrap();
                                 if (k & (1u8 << bit)) != 0 {
-                                    writeln!(self.asm, "    add a, e").unwrap();
+                                    writeln!(self.asm, "    add a, d").unwrap();
                                 }
                             }
                         }
@@ -2012,27 +2012,32 @@ impl<'a> EmitCtx<'a> {
                     self.emit_store_dst_a(dst);
                     return;
                 }
+                let rhs_reg = if matches!(op, IrBinOp::Mul | IrBinOp::Div | IrBinOp::Rem) {
+                    "e"
+                } else {
+                    "d"
+                };
                 self.emit_load_a_from(rhs);
-                writeln!(self.asm, "    ld e, a").unwrap();
+                writeln!(self.asm, "    ld {rhs_reg}, a").unwrap();
                 self.emit_load_a_from(lhs);
                 match (op, mode) {
                     (IrBinOp::Add, ArithMode::Saturating) if !signed => {
                         let lbl = self.fresh_label("sat");
-                        writeln!(self.asm, "    add a, e").unwrap();
+                        writeln!(self.asm, "    add a, d").unwrap();
                         writeln!(self.asm, "    jr nc, {lbl}").unwrap();
                         writeln!(self.asm, "    ld a, 0xFF").unwrap();
                         writeln!(self.asm, "{lbl}:").unwrap();
                     }
                     (IrBinOp::Sub, ArithMode::Saturating) if !signed => {
                         let lbl = self.fresh_label("sat");
-                        writeln!(self.asm, "    sub e").unwrap();
+                        writeln!(self.asm, "    sub d").unwrap();
                         writeln!(self.asm, "    jr nc, {lbl}").unwrap();
                         writeln!(self.asm, "    xor a").unwrap();
                         writeln!(self.asm, "{lbl}:").unwrap();
                     }
                     (IrBinOp::Add, ArithMode::Saturating) => {
                         let lbl = self.fresh_label("sat");
-                        writeln!(self.asm, "    add a, e").unwrap();
+                        writeln!(self.asm, "    add a, d").unwrap();
                         writeln!(self.asm, "    jp po, {lbl}").unwrap();
                         writeln!(self.asm, "    ld a, 0x7F").unwrap();
                         writeln!(self.asm, "    jp m, {lbl}").unwrap();
@@ -2041,18 +2046,18 @@ impl<'a> EmitCtx<'a> {
                     }
                     (IrBinOp::Sub, ArithMode::Saturating) => {
                         let lbl = self.fresh_label("sat");
-                        writeln!(self.asm, "    sub e").unwrap();
+                        writeln!(self.asm, "    sub d").unwrap();
                         writeln!(self.asm, "    jp po, {lbl}").unwrap();
                         writeln!(self.asm, "    ld a, 0x7F").unwrap();
                         writeln!(self.asm, "    jp m, {lbl}").unwrap();
                         writeln!(self.asm, "    ld a, 0x80").unwrap();
                         writeln!(self.asm, "{lbl}:").unwrap();
                     }
-                    (IrBinOp::Add, _) => writeln!(self.asm, "    add a, e").unwrap(),
-                    (IrBinOp::Sub, _) => writeln!(self.asm, "    sub e").unwrap(),
-                    (IrBinOp::BitAnd, _) => writeln!(self.asm, "    and e").unwrap(),
-                    (IrBinOp::BitOr, _) => writeln!(self.asm, "    or e").unwrap(),
-                    (IrBinOp::BitXor, _) => writeln!(self.asm, "    xor e").unwrap(),
+                    (IrBinOp::Add, _) => writeln!(self.asm, "    add a, d").unwrap(),
+                    (IrBinOp::Sub, _) => writeln!(self.asm, "    sub d").unwrap(),
+                    (IrBinOp::BitAnd, _) => writeln!(self.asm, "    and d").unwrap(),
+                    (IrBinOp::BitOr, _) => writeln!(self.asm, "    or d").unwrap(),
+                    (IrBinOp::BitXor, _) => writeln!(self.asm, "    xor d").unwrap(),
                     (IrBinOp::Mul, _) => {
                         self.runtime_needs.mul8 = true;
                         writeln!(self.asm, "    call __aun_mul8").unwrap();

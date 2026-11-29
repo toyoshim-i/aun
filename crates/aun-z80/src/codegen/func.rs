@@ -177,7 +177,9 @@ pub(super) fn emit_function(
                         if let Some((slot, reg, k)) = matched {
                             let ok = match reg {
                                 RegLoc::BC => sz == 2 && (-2..=2).contains(&k) && k != 0,
-                                RegLoc::B | RegLoc::C => sz == 1 && (-1..=1).contains(&k) && k != 0,
+                                RegLoc::B | RegLoc::C | RegLoc::D | RegLoc::E => {
+                                    sz == 1 && (-1..=1).contains(&k) && k != 0
+                                }
                             };
                             if ok {
                                 blk_reg_steps.insert(*dst, (slot, reg, ii, k as i16));
@@ -475,6 +477,12 @@ pub(super) fn emit_function(
             Some(RegLoc::B) => {
                 writeln!(asm, "    ld b, c").unwrap();
             }
+            Some(RegLoc::D) => {
+                writeln!(asm, "    ld d, c").unwrap();
+            }
+            Some(RegLoc::E) => {
+                writeln!(asm, "    ld e, c").unwrap();
+            }
             None => {
                 let m2 = fmt_uchiguri_mem(layout.ram_base, layout.slot_addrs[&(func.id, p2.id)]);
                 if p2_sz == 2 {
@@ -490,6 +498,8 @@ pub(super) fn emit_function(
                     } else if fa.reg_alloc.slot_reg(0) != Some(RegLoc::C) {
                         match fa.reg_alloc.slot_reg(0) {
                             Some(RegLoc::B) => writeln!(asm, "    ld b, a").unwrap(),
+                            Some(RegLoc::D) => writeln!(asm, "    ld d, a").unwrap(),
+                            Some(RegLoc::E) => writeln!(asm, "    ld e, a").unwrap(),
                             None => {
                                 let m0 = fmt_uchiguri_mem(
                                     layout.ram_base,
@@ -529,6 +539,8 @@ pub(super) fn emit_function(
             match reg {
                 crate::regalloc::RegLoc::C => writeln!(asm, "    ld c, a").unwrap(),
                 crate::regalloc::RegLoc::B => writeln!(asm, "    ld b, a").unwrap(),
+                crate::regalloc::RegLoc::D => writeln!(asm, "    ld d, a").unwrap(),
+                crate::regalloc::RegLoc::E => writeln!(asm, "    ld e, a").unwrap(),
                 crate::regalloc::RegLoc::BC => {
                     writeln!(asm, "    ld b, h").unwrap();
                     writeln!(asm, "    ld c, l").unwrap();
@@ -563,6 +575,8 @@ pub(super) fn emit_function(
             match reg {
                 crate::regalloc::RegLoc::C => writeln!(asm, "    ld c, e").unwrap(),
                 crate::regalloc::RegLoc::B => writeln!(asm, "    ld b, e").unwrap(),
+                crate::regalloc::RegLoc::D => writeln!(asm, "    ld d, e").unwrap(),
+                crate::regalloc::RegLoc::E => {}
                 crate::regalloc::RegLoc::BC => {
                     writeln!(asm, "    ld b, d").unwrap();
                     writeln!(asm, "    ld c, e").unwrap();
@@ -1728,7 +1742,7 @@ pub(super) fn emit_function(
                     writeln!(ctx.asm, "    dec c").unwrap();
                     writeln!(ctx.asm, "    jp nz, {fname}_bb{}", sl.header_id).unwrap();
                 }
-                RegLoc::BC => unreachable!(),
+                RegLoc::BC | RegLoc::D | RegLoc::E => unreachable!(),
             }
             if next_bb_id != Some(sl.exit_id) {
                 writeln!(ctx.asm, "    jp {fname}_bb{}", sl.exit_id).unwrap();
@@ -1823,8 +1837,8 @@ pub(super) fn emit_function(
                 {
                     writeln!(ctx.asm, "    djnz {then_lbl}").unwrap();
                 }
-                RegLoc::B | RegLoc::C => {
-                    let r_ch = if reg == RegLoc::B { 'b' } else { 'c' };
+                RegLoc::B | RegLoc::C | RegLoc::D | RegLoc::E => {
+                    let r_ch = reg.reg8_name();
                     writeln!(ctx.asm, "    dec {r_ch}").unwrap();
                     writeln!(ctx.asm, "    jp nz, {then_lbl}").unwrap();
                 }

@@ -668,9 +668,13 @@ impl<'a> EmitCtx<'a> {
             match reg {
                 RegLoc::B => writeln!(self.asm, "    ld b, a").unwrap(),
                 RegLoc::C => writeln!(self.asm, "    ld c, a").unwrap(),
+                RegLoc::D => writeln!(self.asm, "    ld d, a").unwrap(),
+                RegLoc::E => writeln!(self.asm, "    ld e, a").unwrap(),
                 RegLoc::BC => unreachable!("1-byte direct_reg_dst cannot be BC"),
             }
-            if matches!(self.hl_ptr, Some((HlBase::BcReg, _))) {
+            if matches!(self.hl_ptr, Some((HlBase::BcReg, _)))
+                && reg.mask().intersects(RegMask::BC)
+            {
                 self.hl_ptr = None;
             }
             self.val_in_reg

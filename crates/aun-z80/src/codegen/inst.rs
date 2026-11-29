@@ -541,14 +541,9 @@ impl<'a> EmitCtx<'a> {
                     let da = self.val_addr(*dst);
                     let da_mem = self.fmt_dst_mem(*dst);
                     match reg {
-                        RegLoc::C => {
+                        RegLoc::C | RegLoc::B | RegLoc::D | RegLoc::E => {
                             self.invalidate_hl_ram(da, 1);
-                            writeln!(self.asm, "    ld a, c").unwrap();
-                            writeln!(self.asm, "    ld {da_mem}, a").unwrap();
-                        }
-                        RegLoc::B => {
-                            self.invalidate_hl_ram(da, 1);
-                            writeln!(self.asm, "    ld a, b").unwrap();
+                            writeln!(self.asm, "    ld a, {}", reg.reg8_name()).unwrap();
                             writeln!(self.asm, "    ld {da_mem}, a").unwrap();
                         }
                         RegLoc::BC => {
@@ -678,7 +673,7 @@ impl<'a> EmitCtx<'a> {
                                     writeln!(self.asm, "    {mnem}").unwrap();
                                 }
                             }
-                            RegLoc::B | RegLoc::C => {
+                            RegLoc::B | RegLoc::C | RegLoc::D | RegLoc::E => {
                                 let r = reg.reg8_name();
                                 let mnem = if k > 0 { "inc" } else { "dec" };
                                 for _ in 0..k.abs() {
@@ -691,7 +686,7 @@ impl<'a> EmitCtx<'a> {
                         return Ok(());
                     }
                     match reg {
-                        RegLoc::C | RegLoc::B => {
+                        RegLoc::C | RegLoc::B | RegLoc::D | RegLoc::E => {
                             let r = reg.reg8_name();
                             if let Some(&c) = self.const_vals.get(val) {
                                 writeln!(self.asm, "    ld {r}, 0x{:02X}", (c & 0xFF) as u8)
@@ -1795,8 +1790,8 @@ impl<'a> EmitCtx<'a> {
                         self.emit_load_a_from(idx_v);
                         writeln!(self.asm, "    ld l, a").unwrap();
                         writeln!(self.asm, "    ld h, 0x{hi:02X}").unwrap();
-                        writeln!(self.asm, "    ld e, (ix + {disp})").unwrap();
-                        writeln!(self.asm, "    ld (hl), e").unwrap();
+                        writeln!(self.asm, "    ld a, (ix + {disp})").unwrap();
+                        writeln!(self.asm, "    ld (hl), a").unwrap();
                     } else {
                         self.clear_hl_tracking();
                         self.emit_load_a_from(idx_v);
@@ -3012,6 +3007,18 @@ impl<'a> EmitCtx<'a> {
                         }
                     }
                 }
+                let live_regs = self.fa.reg_alloc.call_live_mask(bb_idx, inst_idx);
+                let callee_clob = self
+                    .analysis
+                    .fn_clobbers
+                    .get(cidx)
+                    .copied()
+                    .unwrap_or(RegMask::BC.union(RegMask::DE));
+                let need_save_bc = (live_regs.0 & callee_clob.0 & RegMask::BC.0) != 0;
+                let need_save_de = (live_regs.0 & callee_clob.0 & RegMask::DE.0) != 0;
+                if need_save_de {
+                    writeln!(self.asm, "    push de").unwrap();
+                }
                 // Pass argument 1 in E (1-byte) or DE (2-byte) when eligible and not passed in IX
                 if reg_p1
                     && ix_reg_slot != Some(1)
@@ -3071,14 +3078,6 @@ impl<'a> EmitCtx<'a> {
                         }
                     }
                 }
-                let live_bc = self.fa.reg_alloc.call_live_mask(bb_idx, inst_idx);
-                let callee_clob = self
-                    .analysis
-                    .fn_clobbers
-                    .get(cidx)
-                    .copied()
-                    .unwrap_or(RegMask::BC);
-                let need_save_bc = live_bc.intersects(callee_clob);
                 if need_save_bc {
                     writeln!(self.asm, "    push bc").unwrap();
                 }
@@ -3151,6 +3150,8 @@ impl<'a> EmitCtx<'a> {
                             match reg {
                                 RegLoc::C | RegLoc::BC => {}
                                 RegLoc::B => writeln!(self.asm, "    ld c, b").unwrap(),
+                                RegLoc::D => writeln!(self.asm, "    ld c, d").unwrap(),
+                                RegLoc::E => writeln!(self.asm, "    ld c, e").unwrap(),
                             }
                         } else if let Some(&(disp, _)) = self.ix_val_loads.get(&a2) {
                             writeln!(self.asm, "    ld c, (ix + {disp})").unwrap();
@@ -3313,8 +3314,16 @@ impl<'a> EmitCtx<'a> {
                 if need_save_bc {
                     writeln!(self.asm, "    pop bc").unwrap();
                 } else {
+                    let bc_clob = RegMask(callee_clob.0 & RegMask::BC.0);
                     self.val_in_reg
-                        .retain(|_, &mut vr| !callee_clob.intersects(vr.mask()));
+                        .retain(|_, &mut vr| !bc_clob.intersects(vr.mask()));
+                }
+                if need_save_de {
+                    writeln!(self.asm, "    pop de").unwrap();
+                } else {
+                    let de_clob = RegMask(callee_clob.0 & RegMask::DE.0);
+                    self.val_in_reg
+                        .retain(|_, &mut vr| !de_clob.intersects(vr.mask()));
                 }
                 if let Some(d) = dst {
                     let ret_sz = self.program.type_size(&self.program.functions[cidx].ret_ty);
@@ -3350,6 +3359,12 @@ impl<'a> EmitCtx<'a> {
                     self.emit_load_hl_from(*addr);
                     writeln!(self.asm, "    push hl").unwrap();
                     writeln!(self.asm, "    pop iy").unwrap();
+                }
+                let live_regs = self.fa.reg_alloc.call_live_mask(bb_idx, inst_idx);
+                let need_save_bc = live_regs.intersects(RegMask::BC);
+                let need_save_de = live_regs.intersects(RegMask::DE);
+                if need_save_de {
+                    writeln!(self.asm, "    push de").unwrap();
                 }
                 if let Some((a1, t1)) = args.get(1) {
                     let sz = self.program.type_size(t1);
@@ -3390,8 +3405,6 @@ impl<'a> EmitCtx<'a> {
                         }
                     }
                 }
-                let live_bc = self.fa.reg_alloc.call_live_mask(bb_idx, inst_idx);
-                let need_save_bc = live_bc.intersects(RegMask::BC);
                 if need_save_bc {
                     writeln!(self.asm, "    push bc").unwrap();
                 }
@@ -3406,6 +3419,12 @@ impl<'a> EmitCtx<'a> {
                     self.val_in_reg
                         .retain(|_, &mut vr| !RegMask::BC.intersects(vr.mask()));
                 }
+                if need_save_de {
+                    writeln!(self.asm, "    pop de").unwrap();
+                } else {
+                    self.val_in_reg
+                        .retain(|_, &mut vr| !RegMask::DE.intersects(vr.mask()));
+                }
             }
             IrInst::ExternCall {
                 dst,
@@ -3414,9 +3433,10 @@ impl<'a> EmitCtx<'a> {
             } => {
                 let ef_idx = *extern_fn as usize;
                 let param_count = self.program.externs[ef_idx].params.len();
-                let live_bc = self.fa.reg_alloc.call_live_mask(bb_idx, inst_idx);
+                let live_regs = self.fa.reg_alloc.call_live_mask(bb_idx, inst_idx);
                 let ext_clob = extern_clobber_mask(&self.program.externs[ef_idx]);
-                let need_save_bc = live_bc.intersects(ext_clob);
+                let need_save_bc = (live_regs.0 & ext_clob.0 & RegMask::BC.0) != 0;
+                let need_save_de = (live_regs.0 & ext_clob.0 & RegMask::DE.0) != 0;
 
                 let mut stack_args: Vec<(ValueId, u16)> = Vec::new();
                 for (arg_val, i) in args.iter().zip(0..param_count) {
@@ -3429,9 +3449,14 @@ impl<'a> EmitCtx<'a> {
                     }
                 }
                 let has_stack_args = !stack_args.is_empty();
-                // Callee cleans stacked args in SDCC --sdcccall(1), so save live BC underneath them.
-                if has_stack_args && need_save_bc {
-                    writeln!(self.asm, "    push bc").unwrap();
+                // Callee cleans stacked args in SDCC --sdcccall(1), so save live DE/BC underneath them.
+                if has_stack_args {
+                    if need_save_de {
+                        writeln!(self.asm, "    push de").unwrap();
+                    }
+                    if need_save_bc {
+                        writeln!(self.asm, "    push bc").unwrap();
+                    }
                 }
                 for (arg_val, psz) in stack_args.into_iter().rev() {
                     match psz {
@@ -3578,8 +3603,13 @@ impl<'a> EmitCtx<'a> {
                     self.emit_load_a_from(av);
                 }
                 let ef = &self.program.externs[ef_idx];
-                if !has_stack_args && need_save_bc {
-                    writeln!(self.asm, "    push bc").unwrap();
+                if !has_stack_args {
+                    if need_save_de {
+                        writeln!(self.asm, "    push de").unwrap();
+                    }
+                    if need_save_bc {
+                        writeln!(self.asm, "    push bc").unwrap();
+                    }
                 }
                 let uses_annot = {
                     // Registers bound to `in <reg>` parameters (consumed by peephole liveness).
@@ -3617,8 +3647,16 @@ impl<'a> EmitCtx<'a> {
                 if need_save_bc {
                     writeln!(self.asm, "    pop bc").unwrap();
                 } else {
+                    let bc_clob = RegMask(ext_clob.0 & RegMask::BC.0);
                     self.val_in_reg
-                        .retain(|_, &mut vr| !ext_clob.intersects(vr.mask()));
+                        .retain(|_, &mut vr| !bc_clob.intersects(vr.mask()));
+                }
+                if need_save_de {
+                    writeln!(self.asm, "    pop de").unwrap();
+                } else {
+                    let de_clob = RegMask(ext_clob.0 & RegMask::DE.0);
+                    self.val_in_reg
+                        .retain(|_, &mut vr| !de_clob.intersects(vr.mask()));
                 }
                 if let (Some(d), Some((rty, rreg))) = (dst, &ef.ret) {
                     let r = rreg.to_ascii_lowercase();

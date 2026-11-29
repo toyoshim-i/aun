@@ -2250,9 +2250,9 @@ mod tests {
         let mut prog = IrProgram {
             externs: vec![IrExternFn {
                 name: "_ext_c".into(),
-                params: vec![],
+                params: vec![("e".into(), u8t.clone(), "E".into())],
                 ret: Some((u8t.clone(), "C".into())),
-                clobbers: Some(vec!["C".into()]),
+                clobbers: Some(vec!["C".into(), "D".into(), "E".into()]),
                 requires_di: false,
                 requires_banks: vec![],
                 fixed_addr: None,
@@ -2352,7 +2352,7 @@ mod tests {
                     IrInst::ExternCall {
                         dst: Some(6),
                         extern_fn: 0,
-                        args: vec![],
+                        args: vec![0],
                     },
                 ],
                 term: Terminator::Return(Some(4)),
