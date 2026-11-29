@@ -9,6 +9,7 @@ pub mod osr;
 pub mod sccp;
 pub mod ssa;
 pub mod verify;
+pub mod vrp;
 
 use std::collections::HashMap;
 use std::fmt;

@@ -557,6 +557,7 @@ pub fn optimize_function_ssa_with_config(func: &mut IrFunction, cfg: &OptConfig)
     for _ in 0..4 {
         let mut changed = false;
         changed |= crate::sccp::sccp(func);
+        changed |= crate::vrp::vrp(func);
         changed |= crate::gvn::gvn(func);
         changed |= crate::licm::licm(func);
         changed |= crate::osr::osr_with_config(func, cfg.enable_osr_u8);
@@ -917,10 +918,14 @@ fn simplify_insts_and_branches(func: &mut IrFunction) -> bool {
     let mut neg_wrapping_vals: HashMap<ValueId, ValueId> = HashMap::new();
     let mut cmp_defs: HashMap<ValueId, (IrBinOp, ArithMode, IrType, ValueId, ValueId, u16)> =
         HashMap::new();
+    let mut const_bools: HashMap<ValueId, bool> = HashMap::new();
 
     for &bi in cfg.rpo_indices() {
         for inst in &func.blocks[bi].insts {
             match inst {
+                IrInst::ConstBool { dst, val } => {
+                    const_bools.insert(*dst, *val);
+                }
                 IrInst::MakeSlice { dst, ptr, len, .. } => {
                     slices.insert(*dst, (*ptr, *len));
                 }
@@ -1040,6 +1045,96 @@ fn simplify_insts_and_branches(func: &mut IrFunction) -> bool {
                         remap.insert(*dst, len);
                         drop[ii] = true;
                         changed = true;
+                    }
+                }
+                IrInst::Cast {
+                    dst,
+                    from_ty: IrType::Bool,
+                    to_ty: IrType::Bool,
+                    val,
+                } => {
+                    remap.insert(*dst, *val);
+                    drop[ii] = true;
+                    changed = true;
+                }
+                IrInst::BinOp {
+                    dst,
+                    op,
+                    ty: IrType::Bool,
+                    lhs,
+                    rhs,
+                    ..
+                } => {
+                    let cb_l = const_bools.get(lhs).copied();
+                    let cb_r = const_bools.get(rhs).copied();
+                    let var_const = match (cb_l, cb_r) {
+                        (None, Some(c)) => Some((*lhs, c)),
+                        (Some(c), None) => Some((*rhs, c)),
+                        _ => None,
+                    };
+                    if let Some((v, c)) = var_const {
+                        match (*op, c) {
+                            (IrBinOp::Eq, true)
+                            | (IrBinOp::Ne, false)
+                            | (IrBinOp::BitAnd, true)
+                            | (IrBinOp::BitOr, false)
+                            | (IrBinOp::BitXor, false) => {
+                                remap.insert(*dst, v);
+                                drop[ii] = true;
+                                changed = true;
+                            }
+                            (IrBinOp::Eq, false)
+                            | (IrBinOp::Ne, true)
+                            | (IrBinOp::BitXor, true) => {
+                                *inst = IrInst::UnOp {
+                                    dst: *dst,
+                                    op: IrUnOp::Not,
+                                    mode: ArithMode::Wrapping,
+                                    ty: IrType::Bool,
+                                    val: v,
+                                    site_id: 0,
+                                };
+                                changed = true;
+                            }
+                            (IrBinOp::BitAnd, false) => {
+                                *inst = IrInst::ConstBool {
+                                    dst: *dst,
+                                    val: false,
+                                };
+                                changed = true;
+                            }
+                            (IrBinOp::BitOr, true) => {
+                                *inst = IrInst::ConstBool {
+                                    dst: *dst,
+                                    val: true,
+                                };
+                                changed = true;
+                            }
+                            _ => {}
+                        }
+                    } else if lhs == rhs {
+                        match op {
+                            IrBinOp::Eq => {
+                                *inst = IrInst::ConstBool {
+                                    dst: *dst,
+                                    val: true,
+                                };
+                                changed = true;
+                            }
+                            IrBinOp::Ne | IrBinOp::BitXor => {
+                                *inst = IrInst::ConstBool {
+                                    dst: *dst,
+                                    val: false,
+                                };
+                                changed = true;
+                            }
+                            IrBinOp::BitAnd | IrBinOp::BitOr => {
+                                remap.insert(*dst, *lhs);
+                                drop[ii] = true;
+                                changed = true;
+                            }
+                            _ => {}
+                        }
                     }
                 }
                 _ => {}
