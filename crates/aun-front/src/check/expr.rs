@@ -963,7 +963,31 @@ impl<'a> FnLowerer<'a> {
                     return self.lower_match_goto(receiver, args, expr.span);
                 }
                 // Check receiver type (handle machine & pool methods by address!)
-                if let Some((mut raddr, mut rty, mut rmut, rvol)) = self.lower_lvalue_if_place_ext(receiver) {
+                // A reference-valued receiver such as `pool.get_mut(h)` already is the address
+                // of its target. Other values are kept so they are evaluated only once.
+                let mut value = None;
+                let place = if matches!(
+                    receiver.kind,
+                    ExprKind::Ident(_) | ExprKind::Field { .. } | ExprKind::Index { .. } | ExprKind::Deref(_)
+                ) {
+                    self.lower_lvalue_if_place_ext(receiver)
+                } else {
+                    match self.lower_expr(receiver, None)? {
+                        (addr, IrType::Ref { mutable, inner })
+                            if matches!(
+                                *inner,
+                                IrType::Machine(_) | IrType::Pool { .. } | IrType::Queue { .. }
+                            ) =>
+                        {
+                            Some((addr, *inner, mutable, false))
+                        }
+                        other => {
+                            value = Some(other);
+                            None
+                        }
+                    }
+                };
+                if let Some((mut raddr, mut rty, mut rmut, rvol)) = place {
                     if let IrType::Ref { mutable, inner } = rty {
                         let loaded = self.fresh_val();
                         self.emit(IrInst::LoadPtr {
@@ -1412,7 +1436,10 @@ impl<'a> FnLowerer<'a> {
                     }
                 }
 
-                let (rval, rty) = self.lower_expr(receiver, None)?;
+                let (rval, rty) = match value {
+                    Some(value) => value,
+                    None => self.lower_expr(receiver, None)?,
+                };
                 if method == "len" && args.is_empty() {
                     match &rty {
                         IrType::Array { len, .. } => {

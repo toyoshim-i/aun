@@ -1773,3 +1773,12 @@ pub fn f() -> u8 { X }
         let src = format!("{prefix} fn ok(p: &Pool<E, 2>) {{ #[max_iters(2)] for h in p.iter_handles() {{ let v = p.get(h).v; }} }}");
         crate::compile_str(0, &src).expect("iteration over an immutable pool");
     }
+
+    #[test]
+    fn methods_on_returned_references_keep_mutability() {
+        let prefix = "machine M { state A { x: u8 }; state B { y: u8 }; initial A; transitions { A -> B; } } static mut P: Pool<M, 2>;";
+        crate::compile_str(0, &format!("{prefix} fn ok(h: Handle<M>) {{ P.get_mut(h).goto(B {{ y: 1u8 }}); }}"))
+            .expect("method call on a returned mutable reference");
+        let bad = format!("{prefix} fn bad(h: Handle<M>) {{ P.get(h).goto(B {{ y: 1u8 }}); }}");
+        assert!(crate::compile_str(0, &bad).is_err(), "accepted a transition through `get`");
+    }
