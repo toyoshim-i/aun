@@ -12857,3 +12857,68 @@ fn z80_e2e_issue88_sdasz80_requires_external_budget_contracts() {
         .expect("front");
     compile_z80_sdasz80("no_budget", &prog, CompileOptions::release()).expect("no budget");
 }
+
+#[test]
+fn z80_e2e_issue85_runtime_arithmetic_stays_within_static_stack_depth() {
+    let mut cases = Vec::new();
+    for ty in ["u8", "i8", "u16", "i16", "u32", "i32"] {
+        for op in ["*%", "/", "%"] {
+            cases.push((ty.to_string(), format!("0{ty}"), format!("A {op} B")));
+        }
+    }
+    for ty in ["fixed<u8, 4>", "fixed<i8, 4>", "fixed<u16, 8>", "fixed<i16, 8>"] {
+        for op in ["*%", "/"] {
+            cases.push((ty.to_string(), "0.0".to_string(), format!("A {op} B")));
+        }
+    }
+    for ty in ["u16", "i16"] {
+        let wide = if ty == "u16" { "u32" } else { "i32" };
+        cases.push((ty.to_string(), format!("0{ty}"), format!("((A as {wide}) *% (B as {wide})) as {ty}")));
+    }
+    for (ty, zero, expression) in cases {
+        let src = format!("static mut A: {ty} = {zero}; static mut B: {ty} = {zero}; pub fn main() {{ A = {expression}; }}");
+        let prog = aun_front::compile_str(0, &src).expect("front");
+        for opts in [CompileOptions::debug(), CompileOptions::release()] {
+            let out = aun_z80::compile_z80_with_options(&prog, &[], opts).expect("z80");
+            let mut cpu = Z80::new();
+            let mut hal = MockHal::default();
+            cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+                .copy_from_slice(&out.resident_bin);
+            for g in &out.globals {
+                for i in 0..g.size { cpu.write8(g.addr + i, 0xFF); }
+            }
+            cpu.sp = 0xF000;
+            cpu.write8(0xFFFF, 0x76);
+            cpu.push16(0xFFFF);
+            cpu.pc = out.symbols["main"];
+            let mut min_sp = cpu.sp;
+            while !cpu.halted {
+                assert!(cpu.steps < 100_000, "{ty}: {expression} timed out");
+                cpu.step(&mut hal);
+                if !cpu.halted { min_sp = min_sp.min(cpu.sp); }
+            }
+            let used = 0xF000 - min_sp;
+            assert!(used <= out.max_stack_bytes,
+                "{ty}: {expression} used {used} bytes, bound {}", out.max_stack_bytes);
+        }
+    }
+}
+
+#[test]
+fn z80_e2e_issue85_helper_stack_overflow_is_rejected_in_both_formats() {
+    let src = r#"
+        target t : z80 {
+            space MainRam @ 0x0100..0x7FFF;
+            stack MainStack @ 0x7FF8..0x7FFF;
+        }
+        static mut A: u32 = 0u32;
+        static mut B: u32 = 0u32;
+        pub fn main() { A = A *% B; }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front");
+    let bin_err = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release()).unwrap_err();
+    let sdas_err = compile_z80_sdasz80("stack", &prog, CompileOptions::release()).unwrap_err();
+    for err in [bin_err, sdas_err] {
+        assert!(err.contains("exceeds stack `MainStack` budget (8 bytes)"), "{err}");
+    }
+}
