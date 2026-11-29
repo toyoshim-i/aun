@@ -13566,3 +13566,152 @@ fn z80_e2e_issue71_strength_reduction_with_a_runtime_start() {
         }
     }
 }
+
+#[test]
+fn z80_e2e_issue72_loop_carried_values_survive_slot_coalescing() {
+    // Shapes where merging a header slot with a latch slot would be wrong if the live
+    // ranges were judged badly: swaps, uses of the previous value after an update,
+    // several `continue`s, `break`, and nesting.
+    let src = r#"
+        static mut DATA: [u8; 16];
+        static mut OUT: [u16; 13];
+        #[inline(never)]
+        fn walk(n: u8, seed: u16) {
+            let mut a: u16 = seed;
+            let mut b: u16 = 3u16;
+            let mut last: u8 = 0u8;
+            let mut prev: u8 = 7u8;
+            let mut best: u8 = 0u8;
+            let mut trail: u16 = 0u16;
+            for i in 0u8..n {
+                let v: u8 = DATA[i];
+                if v & 1u8 == 0u8 { continue; }
+                if v > 200u8 { let t: u16 = a; a = b; b = t; continue; }
+                if v == 99u8 { break; }
+                prev = last;
+                last = v;
+                if v > best { best = v; }
+                trail = trail *% 3u16 +% (prev as u16);
+                let old: u16 = a;
+                a = a +% (v as u16);
+                b = b ^ old;
+            }
+            OUT[0] = a;
+            OUT[1] = b;
+            OUT[2] = last as u16;
+            OUT[3] = prev as u16;
+            OUT[4] = best as u16;
+            OUT[5] = trail;
+        }
+        #[inline(never)]
+        fn nested(n: u8) {
+            let mut sum: u16 = 0u16;
+            let mut keep: u16 = 1u16;
+            for i in 0u8..n {
+                for j in 0u8..n {
+                    if DATA[j] < DATA[i] { continue; }
+                    keep = keep +% sum;
+                    sum = sum +% (DATA[j] as u16);
+                }
+                if DATA[i] & 2u8 == 0u8 { continue; }
+                keep = keep ^ (i as u16);
+            }
+            OUT[6] = sum;
+            OUT[7] = keep;
+        }
+        // Header slots copied into each other that are live at the same time.
+        #[inline(never)]
+        fn swaps(n: u8, p0: u16, q0: u16) {
+            let mut p: u16 = p0;
+            let mut q: u16 = q0;
+            let mut r: u16 = 5u16;
+            for i in 0u8..n {
+                let t: u16 = p;
+                p = q;
+                q = r;
+                r = t;
+            }
+            OUT[8] = p;
+            OUT[9] = q;
+            OUT[10] = r;
+            let mut lag: u16 = 0u16;
+            let mut x: u16 = p0;
+            let mut k: u8 = 0u8;
+            while k < n {
+                let t: u16 = lag;
+                lag = x;
+                x = t +% 1u16;
+                k = k +% 1u8;
+            }
+            OUT[11] = lag;
+            OUT[12] = x;
+        }
+        pub fn main() {
+            swaps(DATA[0] & 15u8, 100u16, 200u16);
+            walk(16u8, 11u16);
+            nested(16u8);
+        }
+    "#;
+    let p = aun_front::compile_str(0, src).expect("front");
+    for (mode, opts) in [("debug", CompileOptions::debug()), ("release", CompileOptions::release())] {
+        let out = aun_z80::compile_z80_with_options(&p, &[], opts)
+            .unwrap_or_else(|e| panic!("[{mode}]: {e}"));
+        let addr = |name: &str| out.globals.iter().find(|g| g.name == name).unwrap().addr;
+        let mut seed = 0x35u8;
+        for round in 0..200 {
+            let mut data = [0u8; 16];
+            for v in &mut data {
+                seed = seed.wrapping_mul(141).wrapping_add(29);
+                *v = if seed % 31 == 0 { 99 } else { seed.rotate_left(3) };
+            }
+            let mut a = 11u16;
+            let (mut b, mut last, mut prev, mut best, mut trail) = (3u16, 0u8, 7u8, 0u8, 0u16);
+            for &v in &data {
+                if v & 1 == 0 { continue; }
+                if v > 200 { std::mem::swap(&mut a, &mut b); continue; }
+                if v == 99 { break; }
+                prev = last;
+                last = v;
+                best = best.max(v);
+                trail = trail.wrapping_mul(3).wrapping_add(u16::from(prev));
+                let old = a;
+                a = a.wrapping_add(u16::from(v));
+                b ^= old;
+            }
+            let (mut sum, mut keep) = (0u16, 1u16);
+            for i in 0..16 {
+                for j in 0..16 {
+                    if data[j] < data[i] { continue; }
+                    keep = keep.wrapping_add(sum);
+                    sum = sum.wrapping_add(u16::from(data[j]));
+                }
+                if data[i] & 2 == 0 { continue; }
+                keep ^= i as u16;
+            }
+            let n = data[0] & 15;
+            let (mut p_, mut q, mut r) = (100u16, 200u16, 5u16);
+            let (mut lag, mut x) = (0u16, 100u16);
+            for _ in 0..n {
+                (p_, q, r) = (q, r, p_);
+                (lag, x) = (x, lag.wrapping_add(1));
+            }
+            let want = [
+                a, b, u16::from(last), u16::from(prev), u16::from(best), trail, sum, keep,
+                p_, q, r, lag, x,
+            ];
+
+            let mut cpu = Z80::new();
+            let mut hal = MockHal::default();
+            cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+                .copy_from_slice(&out.resident_bin);
+            let base = addr("DATA") as usize;
+            cpu.ram[base..base + 16].copy_from_slice(&data);
+            cpu.call(&mut hal, out.symbols["main"], 0, 500_000);
+            for (i, w) in want.iter().enumerate() {
+                let at = addr("OUT") + 2 * i as u16;
+                let got = u16::from_le_bytes([cpu.read8(at), cpu.read8(at + 1)]);
+                assert_eq!(got, *w, "[{mode}] round {round} OUT[{i}] data {data:?}");
+            }
+        }
+    }
+}

@@ -312,9 +312,222 @@ pub fn optimize_z80_program(program: &mut IrProgram, is_release: bool) {
         convert_trip_counters_to_countdown(func);
         convert_u16_countup_to_countdown(func);
         colocate_div_rem(func);
+        coalesce_phi_copies(func);
         schedule_loads_near_use_with_context(func, structs, machines, globals, &program.externs);
         promote_multi_use_ssa_to_slots(func, &fn_ret_tys, &ext_ret_tys);
     }
+}
+
+/// Merges two local slots that are copied into each other, one of them a `Phi` temporary,
+/// when their live ranges do not interfere. Destructing SSA gives a loop-carried variable one slot at the header and
+/// another at the join before the latch, so every `continue` that leaves the variable alone
+/// copies it there and back; once merged, those copies are self-copies and disappear.
+pub fn coalesce_phi_copies(func: &mut IrFunction) -> bool {
+    let mut rejected: HashSet<(SlotId, SlotId)> = HashSet::new();
+    let mut changed = false;
+    loop {
+        let escaped = func.escaped_locals();
+        let eligible = |slot: SlotId| {
+            slot as usize >= func.param_count as usize
+                && !escaped.get(slot as usize).copied().unwrap_or(false)
+        };
+        let local = |slot: SlotId| func.locals.iter().find(|l| l.id == slot);
+        let mut copied: HashSet<(SlotId, SlotId)> = HashSet::new();
+        let mut candidate = None;
+        'search: for bb in &func.blocks {
+            let mut loaded: HashMap<ValueId, SlotId> = HashMap::new();
+            for inst in &bb.insts {
+                match inst {
+                    IrInst::LoadLocal { dst, slot, .. } => {
+                        loaded.insert(*dst, *slot);
+                    }
+                    IrInst::StoreLocal { slot: to, val, .. } => {
+                        if let Some(&from) = loaded.get(val)
+                            && from != *to
+                            && !rejected.contains(&(from, *to))
+                            && eligible(from)
+                            && eligible(*to)
+                            && let (Some(a), Some(b)) = (local(from), local(*to))
+                            && a.ty == b.ty
+                            && (a.name.starts_with("__phi_") || b.name.starts_with("__phi_"))
+                        {
+                            copied.insert((from, *to));
+                            // Only a round trip is certain to cost something.
+                            if copied.contains(&(*to, from)) {
+                                candidate = Some((from, *to));
+                                break 'search;
+                            }
+                        }
+                        loaded.retain(|_, s| s != to);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let Some((from, to)) = candidate else {
+            break;
+        };
+        if slots_interfere(func, from, to) {
+            rejected.insert((from, to));
+            continue;
+        }
+
+        // Keep the source-level variable's slot when only one side is a `Phi` temporary.
+        let from_is_phi = func
+            .locals
+            .iter()
+            .any(|l| l.id == from && l.name.starts_with("__phi_"));
+        let (keep, drop) = if from_is_phi { (to, from) } else { (from, to) };
+        for bb in &mut func.blocks {
+            let mut current: HashSet<ValueId> = HashSet::new();
+            bb.insts.retain_mut(|inst| match inst {
+                IrInst::LoadLocal { dst, slot, .. } => {
+                    if *slot == drop {
+                        *slot = keep;
+                    }
+                    if *slot == keep {
+                        current.insert(*dst);
+                    }
+                    true
+                }
+                IrInst::StoreLocal { slot, val, .. } => {
+                    if *slot == drop {
+                        *slot = keep;
+                    }
+                    if *slot != keep {
+                        return true;
+                    }
+                    if current.contains(val) {
+                        return false;
+                    }
+                    current.clear();
+                    true
+                }
+                _ => true,
+            });
+        }
+        changed = true;
+    }
+    if changed {
+        remove_dead_pure_insts(func);
+    }
+    changed
+}
+
+/// Whether slots `a` and `b` must stay apart: one is written with something other than the
+/// other's current value while the other is still needed, or a value read from one is used
+/// after a write to the other (the backend may read it from the slot lazily).
+fn slots_interfere(func: &IrFunction, a: SlotId, b: SlotId) -> bool {
+    let bit = |slot: SlotId| if slot == a { 1u8 } else if slot == b { 2 } else { 0 };
+    let cfg = Cfg::build(func);
+    let idx: HashMap<BlockId, usize> =
+        func.blocks.iter().enumerate().map(|(i, bb)| (bb.id, i)).collect();
+
+    // Per block: values loaded from either slot, and for each store whether it writes the
+    // other slot's current value.
+    let mut copies: HashSet<(usize, usize)> = HashSet::new();
+    let mut loads: HashMap<ValueId, (usize, u8)> = HashMap::new();
+    for (bi, bb) in func.blocks.iter().enumerate() {
+        let mut current: HashMap<ValueId, u8> = HashMap::new();
+        let mut stale: HashSet<ValueId> = HashSet::new();
+        for (ii, inst) in bb.insts.iter().enumerate() {
+            let mut used_stale = false;
+            inst.for_each_use(|v| used_stale |= stale.contains(&v));
+            if used_stale {
+                return true;
+            }
+            match inst {
+                IrInst::LoadLocal { dst, slot, .. } if bit(*slot) != 0 => {
+                    current.insert(*dst, bit(*slot));
+                    loads.insert(*dst, (bi, bit(*slot)));
+                }
+                IrInst::StoreLocal { slot, val, .. } if bit(*slot) != 0 => {
+                    let written = bit(*slot);
+                    if current.get(val).is_some_and(|&m| m != written) {
+                        copies.insert((bi, ii));
+                    }
+                    // Loads of either slot other than the stored value no longer match.
+                    for (&v, _) in &current {
+                        if v != *val {
+                            stale.insert(v);
+                        }
+                    }
+                    current.retain(|v, _| v == val);
+                }
+                _ => {}
+            }
+        }
+        if let Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } = bb.term
+            && stale.contains(&v)
+        {
+            return true;
+        }
+    }
+    // A value read from a slot and used in another block cannot be tracked here.
+    for (bi, bb) in func.blocks.iter().enumerate() {
+        let mut escapes = false;
+        let mut check = |v: ValueId| {
+            escapes |= loads.get(&v).is_some_and(|&(def, _)| def != bi);
+        };
+        for inst in &bb.insts {
+            inst.for_each_use(&mut check);
+        }
+        if let Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } = bb.term {
+            check(v);
+        }
+        if escapes {
+            return true;
+        }
+    }
+
+    let transfer = |bi: usize, mut live: u8| {
+        for inst in func.blocks[bi].insts.iter().rev() {
+            match inst {
+                IrInst::LoadLocal { slot, .. } => live |= bit(*slot),
+                IrInst::StoreLocal { slot, .. } => live &= !bit(*slot),
+                _ => {}
+            }
+        }
+        live
+    };
+    let live_out = |live_in: &[u8], bi: usize| {
+        cfg.succs(func.blocks[bi].id)
+            .iter()
+            .filter_map(|s| idx.get(s))
+            .fold(0u8, |acc, &s| acc | live_in[s])
+    };
+    let mut live_in = vec![0u8; func.blocks.len()];
+    loop {
+        let mut grew = false;
+        for bi in (0..func.blocks.len()).rev() {
+            let next = transfer(bi, live_out(&live_in, bi));
+            if next != live_in[bi] {
+                live_in[bi] = next;
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+
+    for (bi, bb) in func.blocks.iter().enumerate() {
+        let mut live = live_out(&live_in, bi);
+        for (ii, inst) in bb.insts.iter().enumerate().rev() {
+            match inst {
+                IrInst::LoadLocal { slot, .. } => live |= bit(*slot),
+                IrInst::StoreLocal { slot, .. } if bit(*slot) != 0 => {
+                    let other = 3 & !bit(*slot);
+                    if live & other != 0 && !copies.contains(&(bi, ii)) {
+                        return true;
+                    }
+                    live &= !bit(*slot);
+                }
+                _ => {}
+            }
+        }
+    }
+    false
 }
 
 /// Materializes multi-use cross-block or cross-call 1-2 byte SSA values into `LocalSlot`s
@@ -11105,5 +11318,59 @@ pub fn sum_cols(base: u16) -> u8 {
             "expected FieldAddr(+4, +8), got {fa_offs:?} in {:?}",
             f.blocks
         );
+    }
+
+    #[test]
+    fn issue72_phi_copy_coalescing_respects_interference() {
+        let u8t = IrType::Int(IntType::U8);
+        let slot = |id: u32, name: &str| LocalSlot {
+            id,
+            name: name.into(),
+            ty: u8t.clone(),
+            mutable: true,
+        };
+        let konst = |dst, val| IrInst::ConstInt { dst, ty: u8t.clone(), val };
+        let load = |dst, slot| IrInst::LoadLocal { dst, slot, ty: u8t.clone() };
+        let store = |slot, val| IrInst::StoreLocal { slot, val, ty: u8t.clone() };
+        // bb0 initialises the header slot 0; bb1 copies it to the join slot 1, which bb2
+        // copies back, as destructed SSA does around a `continue`. `extra` runs in bb1
+        // after the first copy.
+        let build = |extra: Vec<IrInst>| {
+            let mut body = vec![load(1, 0), store(1, 1)];
+            body.extend(extra);
+            make_test_fn(
+                "f",
+                0,
+                vec![slot(0, "x"), slot(1, "__phi_9"), slot(2, "out")],
+                IrType::Unit,
+                vec![
+                    BasicBlock { id: 0, insts: vec![konst(0, 1), store(0, 0)], term: Terminator::Goto(1) },
+                    BasicBlock { id: 1, insts: body, term: Terminator::Goto(2) },
+                    BasicBlock { id: 2, insts: vec![load(2, 1), store(0, 2)], term: Terminator::Goto(3) },
+                    BasicBlock { id: 3, insts: vec![load(3, 0), store(2, 3)], term: Terminator::Return(None) },
+                ],
+                16,
+            )
+        };
+
+        let mut plain = build(vec![]);
+        assert!(coalesce_phi_copies(&mut plain));
+        assert!(
+            !plain.blocks.iter().flat_map(|b| &b.insts).any(|i| matches!(
+                i,
+                IrInst::LoadLocal { slot: 1, .. } | IrInst::StoreLocal { slot: 1, .. }
+            )),
+            "join slot merged into the header slot: {:?}",
+            plain.blocks
+        );
+        assert!(plain.blocks[1].insts.is_empty() && plain.blocks[2].insts.is_empty());
+
+        // The header slot is overwritten while the join slot still holds the old value.
+        let mut written = build(vec![konst(4, 7), store(0, 4)]);
+        assert!(!coalesce_phi_copies(&mut written), "{:?}", written.blocks);
+
+        // A value read from the header slot is used after the join slot is overwritten.
+        let mut lazy = build(vec![load(5, 0), konst(6, 7), store(1, 6), store(2, 5)]);
+        assert!(!coalesce_phi_copies(&mut lazy), "{:?}", lazy.blocks);
     }
 }
