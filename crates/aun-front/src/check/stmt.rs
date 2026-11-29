@@ -694,30 +694,33 @@ impl<'a> FnLowerer<'a> {
                 }
             }
             ExprKind::Field { base, field } => {
-                let (mut base_addr, mut base_ty, mut is_mut, mut is_vol) =
-                    if let Some(place) = self.lower_lvalue_if_place_ext(base) {
-                        place
+                // Auto-deref through `&T` / `&mut T`. A place holding a reference must
+                // be loaded first; a reference-valued expression (e.g. `pool.get(h)`)
+                // already is the address of its referent.
+                let (base_addr, base_ty, is_mut, is_vol) =
+                    if let Some((addr, ty, is_mut, is_vol)) = self.lower_lvalue_if_place_ext(base) {
+                        match ty {
+                            IrType::Ref { mutable, inner } => {
+                                let loaded = self.fresh_val();
+                                self.emit(IrInst::LoadPtr {
+                                    dst: loaded,
+                                    addr,
+                                    ty: IrType::Ref {
+                                        mutable,
+                                        inner: inner.clone(),
+                                    },
+                                    volatile: is_vol,
+                                });
+                                (loaded, *inner, mutable, false)
+                            }
+                            other => (addr, other, is_mut, is_vol),
+                        }
                     } else {
-                        let (val, ty) = self.lower_expr(base, None)?;
-                        (val, ty, false, false)
+                        match self.lower_expr(base, None)? {
+                            (val, IrType::Ref { mutable, inner }) => (val, *inner, mutable, false),
+                            (val, other) => (val, other, false, false),
+                        }
                     };
-                // Auto-deref through `&T` / `&mut T`
-                if let IrType::Ref { mutable, inner } = base_ty {
-                    let loaded = self.fresh_val();
-                    self.emit(IrInst::LoadPtr {
-                        dst: loaded,
-                        addr: base_addr,
-                        ty: IrType::Ref {
-                            mutable,
-                            inner: inner.clone(),
-                        },
-                        volatile: is_vol,
-                    });
-                    base_addr = loaded;
-                    base_ty = *inner;
-                    is_mut = mutable;
-                    is_vol = false;
-                }
                 match base_ty {
                     IrType::Struct(sid) => {
                         let sdef = &self.checker.program.structs[sid as usize];

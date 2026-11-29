@@ -2348,3 +2348,27 @@ mod match_regression_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod ref_field_regression_tests {
+    #[test]
+    fn field_access_through_a_returned_reference() {
+        let src = r#"
+            struct E { v: u8, w: u16 }
+            static mut P: Pool<E, 2>;
+            #[test] fn direct() {
+                let a = P.alloc(E { v: 11u8, w: 500u16 });
+                assert!(P.get(a).v == 11u8);
+                assert!(P.get(a).w == 500u16);
+                P.get_mut(a).w = 600u16;
+                let r = P.get(a);
+                assert!(r.w == 600u16);
+                assert!(r.v == 11u8);
+            }
+        "#;
+        let p = aun_front::compile_str(0, src).expect("front");
+        for (name, result) in super::Interpreter::new().run_tests(&p) {
+            assert!(matches!(result, super::TestOutcome::Passed), "{name}: {result:?}");
+        }
+    }
+}
