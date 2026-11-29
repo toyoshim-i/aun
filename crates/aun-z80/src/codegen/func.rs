@@ -32,12 +32,13 @@ pub(super) fn emit_function(
         .unwrap_or(crate::regalloc::RegMask::BC.union(crate::regalloc::RegMask::DE));
 
     if func.interrupt_source.is_some() {
-        // TODO(#84): `IY` is not saved, but the 32-bit helpers an ISR may call clobber it.
+        // Preserve IY even when only a transitive callee or runtime helper writes it.
         writeln!(asm, "    push af").unwrap();
         writeln!(asm, "    push bc").unwrap();
         writeln!(asm, "    push de").unwrap();
         writeln!(asm, "    push hl").unwrap();
         writeln!(asm, "    push ix").unwrap();
+        writeln!(asm, "    push iy").unwrap();
     }
 
     let fa = &analysis.fns[func.id as usize];
@@ -1900,6 +1901,7 @@ pub(super) fn emit_function(
                             }
                         }
                     }
+                    writeln!(ctx.asm, "    pop iy").unwrap();
                     writeln!(ctx.asm, "    pop ix").unwrap();
                     writeln!(ctx.asm, "    pop hl").unwrap();
                     writeln!(ctx.asm, "    pop de").unwrap();

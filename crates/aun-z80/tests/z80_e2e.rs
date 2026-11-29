@@ -12722,3 +12722,58 @@ fn z80_e2e_issue87_budget_bounds_pool_scan_loops() {
         }
     }
 }
+
+#[test]
+fn z80_e2e_issue84_interrupt_preserves_iy() {
+    for (ty, zero, op, helper, a, b, expected) in [
+        ("u32", "0u32", "*%", "__aun_mul32", 7u32, 9u32, 63u32),
+        ("u32", "0u32", "/", "__aun_udiv32", 81, 9, 9),
+        ("i32", "0i32", "/", "__aun_sdiv32", (-81i32) as u32, 9, (-9i32) as u32),
+    ] {
+        let src = format!(r#"
+            target t : z80 {{
+                space MainRam @ 0x0100..0x7FFF;
+                stack MainStack @ 0x7E00..0x7FFF;
+                interrupt_controller Pic {{
+                    disable => asm!("di");
+                    enable => asm!("ei");
+                    source Vrtc @ im2(0x7D00);
+                }}
+            }}
+            #[owned_by(Vrtc)] static mut A: {ty} = {zero};
+            #[owned_by(Vrtc)] static mut B: {ty} = {zero};
+            #[owned_by(Vrtc)] static mut R: {ty} = {zero};
+            #[interrupt(Vrtc)] fn on_vrtc() {{ R = A {op} B; }}
+            pub fn main() {{}}
+        "#);
+        let prog = aun_front::compile_str(0, &src).expect("front");
+        for opts in [CompileOptions::debug(), CompileOptions::release()] {
+            let out = aun_z80::compile_z80_with_options(&prog, &[], opts).expect("z80");
+            assert!(out.asm_listing.contains(&format!("call {helper}")));
+            let mut cpu = Z80::new();
+            let mut hal = MockHal::default();
+            cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+                .copy_from_slice(&out.resident_bin);
+            let addr = |name: &str| out.globals.iter().find(|g| g.name == name).unwrap().addr as usize;
+            cpu.ram[addr("A")..addr("A") + 4].copy_from_slice(&a.to_le_bytes());
+            cpu.ram[addr("B")..addr("B") + 4].copy_from_slice(&b.to_le_bytes());
+            cpu.iy = 0x1234;
+            cpu.ix = 0x5678;
+            cpu.set_bc(0xABCD);
+            cpu.set_de(0x9876);
+            cpu.a = 0x42;
+            cpu.f = 0xA5;
+            cpu.call(&mut hal, out.symbols["on_vrtc"], 0xFEDC, 100_000);
+            assert_eq!(cpu.iy, 0x1234, "{ty} {op}: ISR must restore IY");
+            assert_eq!(cpu.ix, 0x5678);
+            assert_eq!(cpu.bc(), 0xABCD);
+            assert_eq!(cpu.de(), 0x9876);
+            assert_eq!(cpu.hl(), 0xFEDC);
+            assert_eq!(cpu.a, 0x42);
+            assert_eq!(cpu.f, 0xA5);
+            assert_eq!(cpu.sp, 0xF000);
+            assert!(cpu.iff1);
+            assert_eq!(&cpu.ram[addr("R")..addr("R") + 4], &expected.to_le_bytes());
+        }
+    }
+}

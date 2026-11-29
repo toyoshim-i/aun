@@ -1132,8 +1132,8 @@ pub fn allocate_uchiguri_with_analysis(
             }
             let fn_end = fn_base.wrapping_add(frame_sizes[i]);
             group_end = group_end.max(fn_end);
-            // Hardware INT return addr (2B) + PUSH AF/BC/DE/HL/IX (10B) = 12B; C-side #[isr_entry] = 2B
-            let entry_overhead = if func.interrupt_source.is_some() { 12 } else { 2 };
+            // Hardware INT return addr (2B) + PUSH AF/BC/DE/HL/IX/IY (12B) = 14B; C-side #[isr_entry] = 2B
+            let entry_overhead = if func.interrupt_source.is_some() { 14 } else { 2 };
             let total_stack = fn_stack_depth[i] + entry_overhead;
             group_max_stack = group_max_stack.max(total_stack);
             fn_frames.push(FnRamFrame {
@@ -2678,7 +2678,7 @@ mod tests {
             layout.slot_addrs[&(1, 0)],
             "ISRs at distinct priority levels must not share RAM"
         );
-        // Each hardware ISR adds 12B save/return stack -> >= 24B total ISR stack.
-        assert!(layout.max_stack_bytes >= 24);
+        // Each hardware ISR adds 14B save/return stack -> >= 28B total ISR stack.
+        assert!(layout.max_stack_bytes >= 28);
     }
 }
