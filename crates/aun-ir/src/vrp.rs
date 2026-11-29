@@ -1,8 +1,8 @@
 //! Value Range Propagation (VRP) over SSA `aun-ir`.
 //!
-//! Computes conservative `[lo, hi]` integer intervals per SSA value in RPO,
-//! refines intervals along single-predecessor conditional branch edges in a
-//! top-down dominator-tree walk, and applies size-neutral/reducing rewrites:
+//! Computes conservative `[lo, hi]` integer intervals per block in RPO with
+//! edge-level refinement along conditional branches (including join `Phi`s),
+//! and applies size-neutral/reducing rewrites:
 //! - folds comparisons whose truth value is determined by operand intervals,
 //! - eliminates redundant bitmasks (`x & (2^k - 1)`) and remainders (`x % k`),
 //! - narrows `Checked` / `Saturating` arithmetic to `Wrapping` when no overflow
@@ -306,7 +306,7 @@ fn eval_inst_interval(inst: &IrInst, env: &HashMap<ValueId, Interval>) -> Option
                 _ => Some(tb),
             }
         }
-        other => other.dst().and_then(|_| None),
+        _ => None,
     }
 }
 
@@ -378,6 +378,31 @@ fn refine_cmp(
     }
 }
 
+fn apply_edge_refinement(
+    term: &Terminator,
+    succ_id: BlockId,
+    cmp_defs: &HashMap<ValueId, (IrBinOp, ValueId, ValueId)>,
+    env: &mut HashMap<ValueId, Interval>,
+) {
+    if let Terminator::Branch {
+        cond,
+        then_bb,
+        else_bb,
+    } = term
+        && then_bb != else_bb
+        && (succ_id == *then_bb || succ_id == *else_bb)
+    {
+        let is_then = succ_id == *then_bb;
+        env.insert(*cond, Interval::const_val(i64::from(is_then)));
+        if let Some(&(op, lhs, rhs)) = cmp_defs.get(cond) {
+            let eff_op = if is_then { Some(op) } else { invert_cmp(op) };
+            if let Some(eop) = eff_op {
+                refine_cmp(eop, lhs, rhs, env);
+            }
+        }
+    }
+}
+
 fn is_low_bits_mask(m: i64) -> bool {
     m >= 0 && ((m as u64).checked_add(1)).is_some_and(|p| p.is_power_of_two())
 }
@@ -418,72 +443,6 @@ pub fn vrp(func: &mut IrFunction) -> bool {
         .map(|(i, b)| (b.id, i))
         .collect();
 
-    // 1. Function-wide RPO fixpoint to compute base intervals for all SSA values (including Phis).
-    let mut base_env: HashMap<ValueId, Interval> = HashMap::new();
-    for iter in 0..8 {
-        let mut changed = false;
-        for &bi in cfg.rpo_indices() {
-            let bb = &func.blocks[bi];
-            for inst in &bb.insts {
-                let Some(dst) = inst.dst() else {
-                    continue;
-                };
-                let next_iv = match inst {
-                    IrInst::Phi { ty, incoming, .. } => {
-                        let tb = type_bounds(ty);
-                        let mut acc: Option<Interval> = None;
-                        let mut missing = false;
-                        for &(pred_id, v) in incoming {
-                            if !cfg.is_reachable(pred_id) {
-                                continue;
-                            }
-                            if let Some(&iv) = base_env.get(&v) {
-                                acc = Some(match acc {
-                                    Some(a) => a.join(iv),
-                                    None => iv,
-                                });
-                            } else {
-                                missing = true;
-                            }
-                        }
-                        if iter >= 4 && missing {
-                            tb
-                        } else {
-                            acc.or(tb)
-                        }
-                    }
-                    _ => eval_inst_interval(inst, &base_env)
-                        .or_else(|| inst_result_type(inst).and_then(|t| type_bounds(&t))),
-                };
-                if let Some(iv) = next_iv {
-                    let widened = if iter >= 4
-                        && let Some(prev) = base_env.get(&dst)
-                        && let Some(tb) = inst_result_type(inst).and_then(|t| type_bounds(&t))
-                    {
-                        if iv != *prev {
-                            Interval {
-                                lo: if iv.lo < prev.lo { tb.lo } else { iv.lo },
-                                hi: if iv.hi > prev.hi { tb.hi } else { iv.hi },
-                            }
-                        } else {
-                            iv
-                        }
-                    } else {
-                        iv
-                    };
-                    if base_env.get(&dst) != Some(&widened) {
-                        base_env.insert(dst, widened);
-                        changed = true;
-                    }
-                }
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-
-    // Record branch condition definitions for edge narrowing during top-down dominator walk.
     let mut cmp_defs: HashMap<ValueId, (IrBinOp, ValueId, ValueId)> = HashMap::new();
     for bb in &func.blocks {
         for inst in &bb.insts {
@@ -501,34 +460,141 @@ pub fn vrp(func: &mut IrFunction) -> bool {
         }
     }
 
-    // 2. Top-down dominator-tree walk with edge narrowing + local rewrites.
+    // 1. Edge-aware RPO fixpoint to compute per-block entry and exit environments.
+    let n = func.blocks.len();
+    let mut block_in_env: Vec<HashMap<ValueId, Interval>> = vec![HashMap::new(); n];
+    let mut block_out_env: Vec<HashMap<ValueId, Interval>> = vec![HashMap::new(); n];
+    let mut visited_block = vec![false; n];
+
+    for iter in 0..8 {
+        let mut changed = false;
+        for &bi in cfg.rpo_indices() {
+            let bb = &func.blocks[bi];
+            let preds = cfg.reachable_preds(bb.id);
+
+            let mut pred_edges: HashMap<BlockId, HashMap<ValueId, Interval>> = HashMap::new();
+            let mut in_env: HashMap<ValueId, Interval> = HashMap::new();
+            let mut first_pred = true;
+
+            for pred_id in preds {
+                let Some(&pbi) = bb_idx_by_id.get(&pred_id) else {
+                    continue;
+                };
+                if !visited_block[pbi] {
+                    continue;
+                }
+                let mut e_env = block_out_env[pbi].clone();
+                apply_edge_refinement(&func.blocks[pbi].term, bb.id, &cmp_defs, &mut e_env);
+                if first_pred {
+                    in_env = e_env.clone();
+                    first_pred = false;
+                } else {
+                    in_env.retain(|k, v| {
+                        if let Some(&ov) = e_env.get(k) {
+                            *v = v.join(ov);
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                }
+                pred_edges.insert(pred_id, e_env);
+            }
+
+            // Evaluate Phis using edge-refined predecessor environments.
+            for inst in &bb.insts {
+                let IrInst::Phi { dst, ty, incoming } = inst else {
+                    break;
+                };
+                let tb = type_bounds(ty);
+                let mut acc: Option<Interval> = None;
+                let mut missing = false;
+                for &(pred_id, v) in incoming {
+                    if !cfg.is_reachable(pred_id) {
+                        continue;
+                    }
+                    if let Some(p_env) = pred_edges.get(&pred_id)
+                        && let Some(&iv) = p_env.get(&v)
+                    {
+                        acc = Some(match acc {
+                            Some(a) => a.join(iv),
+                            None => iv,
+                        });
+                    } else {
+                        missing = true;
+                    }
+                }
+                let next_iv = if iter >= 4 && missing { tb } else { acc.or(tb) };
+                if let Some(iv) = next_iv {
+                    let widened = if iter >= 4
+                        && let Some(&prev) = block_in_env[bi].get(dst)
+                        && let Some(b) = tb
+                        && iv != prev
+                    {
+                        Interval {
+                            lo: if iv.lo < prev.lo { b.lo } else { iv.lo },
+                            hi: if iv.hi > prev.hi { b.hi } else { iv.hi },
+                        }
+                    } else {
+                        iv
+                    };
+                    in_env.insert(*dst, widened);
+                }
+            }
+
+            let mut cur_env = in_env.clone();
+            for inst in &bb.insts {
+                if matches!(inst, IrInst::Phi { .. }) {
+                    continue;
+                }
+                let Some(dst) = inst.dst() else {
+                    continue;
+                };
+                if let Some(iv) = eval_inst_interval(inst, &cur_env)
+                    .or_else(|| inst_result_type(inst).and_then(|t| type_bounds(&t)))
+                {
+                    let widened = if iter >= 4
+                        && let Some(&prev) = block_out_env[bi].get(&dst)
+                        && let Some(b) = inst_result_type(inst).and_then(|t| type_bounds(&t))
+                        && iv != prev
+                    {
+                        Interval {
+                            lo: if iv.lo < prev.lo { b.lo } else { iv.lo },
+                            hi: if iv.hi > prev.hi { b.hi } else { iv.hi },
+                        }
+                    } else {
+                        iv
+                    };
+                    cur_env.insert(dst, widened);
+                }
+            }
+
+            if !visited_block[bi] || in_env != block_in_env[bi] || cur_env != block_out_env[bi] {
+                block_in_env[bi] = in_env;
+                block_out_env[bi] = cur_env;
+                visited_block[bi] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // 2. Rewrite pass using the converged per-block entry intervals.
     let mut changed = false;
     let mut remap: HashMap<ValueId, ValueId> = HashMap::new();
-    let Some(entry_id) = cfg.entry_block() else {
-        return false;
-    };
 
-    #[allow(clippy::too_many_arguments)]
-    fn walk_dom(
-        bb_id: BlockId,
-        func: &mut IrFunction,
-        cfg: &Cfg,
-        bb_idx_by_id: &HashMap<BlockId, usize>,
-        cmp_defs: &HashMap<ValueId, (IrBinOp, ValueId, ValueId)>,
-        env: &mut HashMap<ValueId, Interval>,
-        remap: &mut HashMap<ValueId, ValueId>,
-        changed: &mut bool,
-    ) {
-        let Some(&bi) = bb_idx_by_id.get(&bb_id) else {
-            return;
-        };
+    for &bi in cfg.rpo_indices() {
         let bb = &mut func.blocks[bi];
+        let mut env = std::mem::take(&mut block_in_env[bi]);
         let mut drop = vec![false; bb.insts.len()];
 
         for (ii, inst) in bb.insts.iter_mut().enumerate() {
             if !matches!(inst, IrInst::Phi { .. })
                 && let Some(dst) = inst.dst()
-                && let Some(iv) = eval_inst_interval(inst, env)
+                && let Some(iv) = eval_inst_interval(inst, &env)
+                    .or_else(|| inst_result_type(inst).and_then(|t| type_bounds(&t)))
             {
                 env.insert(dst, iv);
             }
@@ -550,7 +616,7 @@ pub fn vrp(func: &mut IrFunction) -> bool {
                         let d = *dst;
                         *inst = IrInst::ConstBool { dst: d, val: b };
                         env.insert(d, Interval::const_val(i64::from(b)));
-                        *changed = true;
+                        changed = true;
                         continue;
                     }
                     if *op == IrBinOp::BitAnd
@@ -574,7 +640,7 @@ pub fn vrp(func: &mut IrFunction) -> bool {
                         if let Some(keep) = elim {
                             remap.insert(*dst, keep);
                             drop[ii] = true;
-                            *changed = true;
+                            changed = true;
                             continue;
                         }
                     }
@@ -588,7 +654,7 @@ pub fn vrp(func: &mut IrFunction) -> bool {
                     {
                         remap.insert(*dst, *lhs);
                         drop[ii] = true;
-                        *changed = true;
+                        changed = true;
                         continue;
                     }
                     if matches!(op, IrBinOp::Add | IrBinOp::Sub | IrBinOp::Mul)
@@ -600,7 +666,7 @@ pub fn vrp(func: &mut IrFunction) -> bool {
                         && raw_hi <= it.max_i64() as i128
                     {
                         *mode = ArithMode::Wrapping;
-                        *changed = true;
+                        changed = true;
                     }
                 }
                 IrInst::UnOp {
@@ -615,7 +681,7 @@ pub fn vrp(func: &mut IrFunction) -> bool {
                         let raw_hi = -(iv.lo as i128);
                         if raw_lo >= it.min_i64() as i128 && raw_hi <= it.max_i64() as i128 {
                             *mode = ArithMode::Wrapping;
-                            *changed = true;
+                            changed = true;
                         }
                     }
                 }
@@ -630,11 +696,11 @@ pub fn vrp(func: &mut IrFunction) -> bool {
                         if iv.lo == 0 && iv.hi == 0 {
                             *inst = IrInst::ConstBool { dst: d, val: false };
                             env.insert(d, Interval::const_val(0));
-                            *changed = true;
+                            changed = true;
                         } else if iv.lo > 0 || iv.hi < 0 {
                             *inst = IrInst::ConstBool { dst: d, val: true };
                             env.insert(d, Interval::const_val(1));
-                            *changed = true;
+                            changed = true;
                         }
                     }
                 }
@@ -650,59 +716,7 @@ pub fn vrp(func: &mut IrFunction) -> bool {
                 keep
             });
         }
-
-        let term_branch = match bb.term {
-            Terminator::Branch {
-                cond,
-                then_bb,
-                else_bb,
-            } if then_bb != else_bb => Some((cond, then_bb, else_bb)),
-            _ => None,
-        };
-
-        let children: Vec<BlockId> = cfg.dom_children(bb_id).to_vec();
-        for child_id in children {
-            let mut child_env = env.clone();
-            if let Some((cond, then_bb, else_bb)) = term_branch
-                && cfg.reachable_preds(child_id).len() == 1
-                && (child_id == then_bb || child_id == else_bb)
-            {
-                let is_then = child_id == then_bb;
-                child_env.insert(cond, Interval::const_val(i64::from(is_then)));
-                if let Some(&(op, lhs, rhs)) = cmp_defs.get(&cond) {
-                    let eff_op = if is_then {
-                        Some(op)
-                    } else {
-                        invert_cmp(op)
-                    };
-                    if let Some(eop) = eff_op {
-                        refine_cmp(eop, lhs, rhs, &mut child_env);
-                    }
-                }
-            }
-            walk_dom(
-                child_id,
-                func,
-                cfg,
-                bb_idx_by_id,
-                cmp_defs,
-                &mut child_env,
-                remap,
-                changed,
-            );
-        }
     }
-
-    walk_dom(
-        entry_id,
-        func,
-        &cfg,
-        &bb_idx_by_id,
-        &cmp_defs,
-        &mut base_env,
-        &mut remap,
-        &mut changed,
-    );
 
     if !remap.is_empty() {
         apply_val_remap(func, &remap);
@@ -856,6 +870,120 @@ mod tests {
                 mode: ArithMode::Wrapping,
                 ..
             }
+        )));
+    }
+
+    #[test]
+    fn vrp_propagates_clamped_phi_bounds_and_removes_redundant_mask() {
+        let u16t = IrType::Int(IntType::U16);
+        let mut func = IrFunction {
+            id: 0,
+            name: "vrp_clamp_phi".into(),
+            is_pub: false,
+            inline_hint: Default::default(),
+            param_count: 1,
+            locals: vec![LocalSlot {
+                id: 0,
+                name: "tp".into(),
+                ty: u16t.clone(),
+                mutable: false,
+            }],
+            ret_ty: u16t.clone(),
+            is_test: false,
+            expected_panic: None,
+            is_reentrant: false,
+            interrupt_source: None,
+            isr_using: None,
+            requires_banks: vec![],
+            requires_di: false,
+            overlay_state: None,
+            owner_state: None,
+            mock_target: None,
+            export_name: None,
+            cycle_budget: None,
+            loop_bounds: HashMap::new(),
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    insts: vec![
+                        IrInst::LoadLocal {
+                            dst: 0,
+                            slot: 0,
+                            ty: u16t.clone(),
+                        },
+                        IrInst::ConstInt {
+                            dst: 1,
+                            ty: u16t.clone(),
+                            val: 4095,
+                        },
+                        IrInst::BinOp {
+                            dst: 2,
+                            op: IrBinOp::Gt,
+                            mode: ArithMode::Checked,
+                            ty: u16t.clone(),
+                            lhs: 0,
+                            rhs: 1,
+                            site_id: 1,
+                        },
+                    ],
+                    term: Terminator::Branch {
+                        cond: 2,
+                        then_bb: 1,
+                        else_bb: 2,
+                    },
+                },
+                BasicBlock {
+                    id: 1,
+                    insts: vec![],
+                    term: Terminator::Goto(2),
+                },
+                BasicBlock {
+                    id: 2,
+                    insts: vec![
+                        IrInst::Phi {
+                            dst: 3,
+                            ty: u16t.clone(),
+                            incoming: vec![(0, 0), (1, 1)],
+                        },
+                        IrInst::ConstInt {
+                            dst: 4,
+                            ty: u16t.clone(),
+                            val: 8,
+                        },
+                        IrInst::BinOp {
+                            dst: 5,
+                            op: IrBinOp::Shr,
+                            mode: ArithMode::Wrapping,
+                            ty: u16t.clone(),
+                            lhs: 3,
+                            rhs: 4,
+                            site_id: 2,
+                        },
+                        IrInst::ConstInt {
+                            dst: 6,
+                            ty: u16t.clone(),
+                            val: 15,
+                        },
+                        IrInst::BinOp {
+                            dst: 7,
+                            op: IrBinOp::BitAnd,
+                            mode: ArithMode::Wrapping,
+                            ty: u16t.clone(),
+                            lhs: 5,
+                            rhs: 6,
+                            site_id: 3,
+                        },
+                    ],
+                    term: Terminator::Return(Some(7)),
+                },
+            ],
+            next_val: 8,
+        };
+
+        assert!(vrp(&mut func));
+        assert!(!func.blocks[2].insts.iter().any(|i| matches!(
+            i,
+            IrInst::BinOp { op: IrBinOp::BitAnd, .. }
         )));
     }
 }
