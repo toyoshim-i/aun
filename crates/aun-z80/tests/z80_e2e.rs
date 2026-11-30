@@ -13738,7 +13738,7 @@ fn z80_e2e_issue72_loop_carried_values_survive_slot_coalescing() {
 
 #[test]
 fn z80_e2e_issue73_constant_countdowns_use_a_byte_counter() {
-    for n in [1u16, 2, 4, 100, 254, 255, 256, 257, 600] {
+    for n in [0u16, 1, 2, 4, 100, 254, 255, 256, 257, 600] {
         let src = format!(
             r#"
             static mut CALLS: u16;
@@ -13771,11 +13771,18 @@ fn z80_e2e_issue73_constant_countdowns_use_a_byte_counter() {
         for (mode, opts) in [("debug", CompileOptions::debug()), ("release", CompileOptions::release())] {
             let out = aun_z80::compile_z80_with_options(&p, &[], opts)
                 .unwrap_or_else(|e| panic!("n={n} [{mode}]: {e}"));
-            if mode == "release" && n <= 255 {
+            if mode == "release" && (1..=256).contains(&n) {
                 let listing = &out.asm_listing;
                 let body = &listing[listing.find("with_call:").expect("with_call")..];
                 let body = &body[..body.find("\n\n").unwrap_or(body.len())];
                 assert!(!body.contains("dec bc"), "n={n}: byte counter expected:\n{body}");
+                if n == 256 {
+                    assert!(
+                        body.contains("dec b") || body.contains("dec c") || body.contains("djnz"),
+                        "256 iterations must use a byte counter too:\n{body}"
+                    );
+                    assert!(!body.contains("0x0100"), "encode 256 as zero:\n{body}");
+                }
             }
             let mut cpu = Z80::new();
             let mut hal = MockHal::default();

@@ -8175,10 +8175,12 @@ pub fn schedule_loads_near_use_with_context(
 
 // TODO(#73): still open: count down loops whose bounds are loop-invariant but not constant
 // (trip = end - start, computed in the preheader), use value ranges to narrow trip counters
-// and live induction variables to `u8`, and handle a constant trip count of 256.
-/// Narrows a `u16` countdown that starts from a constant in `1..=255` to `u8`, so the latch
+// and live induction variables to `u8`.
+/// Narrows a `u16` countdown that starts from a constant in `1..=256` to `u8`, so the latch
 /// can use `djnz` / `dec r` instead of `dec bc; ld a, b; or c`. The slot must be used by
 /// nothing but its initialisation and the latch `s -= 1; branch if s != 0`.
+/// Encode 256 as zero and decrement with wrapping arithmetic: the counter is never
+/// observed before decrement, so it reaches zero again after exactly 256 iterations.
 pub fn narrow_constant_countdowns(func: &mut IrFunction) -> bool {
     let u8t = IrType::Int(IntType::U8);
     let u16t = IrType::Int(IntType::U16);
@@ -8250,7 +8252,7 @@ pub fn narrow_constant_countdowns(func: &mut IrFunction) -> bool {
                         if *s == slot && (bi, ii) != (latch, store) =>
                     {
                         match consts.get(val) {
-                            Some(&c) if (1..=255).contains(&c) => inits.push((bi, ii, c)),
+                            Some(&c) if (1..=256).contains(&c) => inits.push((bi, ii, c)),
                             _ => other = true,
                         }
                     }
@@ -8272,9 +8274,12 @@ pub fn narrow_constant_countdowns(func: &mut IrFunction) -> bool {
         if let IrInst::LoadLocal { ty, .. } = &mut bb.insts[load] {
             *ty = u8t.clone();
         }
-        if let IrInst::BinOp { ty, rhs, .. } = &mut bb.insts[dec] {
+        if let IrInst::BinOp { ty, rhs, mode, .. } = &mut bb.insts[dec] {
             *ty = u8t.clone();
             *rhs = one;
+            // Original initial values are positive; only the narrowed 256
+            // encoding underflows, intentionally, on its first decrement.
+            *mode = ArithMode::Wrapping;
         }
         if let IrInst::StoreLocal { ty, .. } = &mut bb.insts[store] {
             *ty = u8t.clone();
@@ -8299,7 +8304,7 @@ pub fn narrow_constant_countdowns(func: &mut IrFunction) -> bool {
             }
             func.blocks[bi]
                 .insts
-                .insert(ii, IrInst::ConstInt { dst: narrow, ty: u8t.clone(), val: c });
+                .insert(ii, IrInst::ConstInt { dst: narrow, ty: u8t.clone(), val: c & 0xff });
         }
         func.next_val = next_val;
         changed = true;
