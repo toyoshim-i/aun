@@ -19,7 +19,7 @@ fn print_usage() {
          Usage:\n  \
            aun build [-o <dir>] [--release] [--checks=<list>] [--format bin|sdasz80] [--asm <file.s|dir>] [--startup-asm <file.s>] [-I <dir>] [--code-origin <addr>] [--ram-base <addr|auto>] [--overlay-load-align <bytes>] [--symbol-prefix <prefix>] <file.aun|file.s|aun.toml> ...\n  \
            aun test [--strict-externs] [--trace] <file.aun|aun.toml> ...\n  \
-           aun inspect [--tstates <fn>] <file.aun>\n  \
+           aun inspect [--release] [--tstates <fn>] <file.aun>\n  \
            aun guide [topic] [--agent|--terminal|--json]\n  \
            aun explain <code> [--agent|--terminal|--json]\n  \
            aun mcp\n  \
@@ -1399,10 +1399,10 @@ fn cmd_inspect(args: &[String]) -> ExitCode {
             .unwrap_or(0);
         match (ts_opt, wcet_opt) {
             (Some(ts), Some(wcet)) => {
-                println!("{target_fn} @ 0x{addr:04X}: {ts} T-states (WCET: {wcet} T-states)");
+                println!("{target_fn} @ 0x{addr:04X}: {ts} T-states static span sum (WCET: {wcet} T-states)");
             }
             (Some(ts), None) => {
-                println!("{target_fn} @ 0x{addr:04X}: {ts} T-states (WCET: unbounded)");
+                println!("{target_fn} @ 0x{addr:04X}: {ts} T-states static span sum (WCET: unbounded)");
             }
             (None, Some(wcet)) => {
                 println!("{target_fn} @ 0x{addr:04X}: WCET {wcet} T-states");

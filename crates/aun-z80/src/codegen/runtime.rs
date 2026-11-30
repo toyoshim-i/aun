@@ -698,10 +698,17 @@ pub(super) fn emit_muls16_32_helper(asm: &mut String) {
 /// positive ones, and negates the 24-bit result, which keeps the two's complement truncation
 /// (rounding toward minus infinity). A zero fraction byte skips the first loop; the second
 /// stops at the last set bit of the smaller integer byte.
+/// Nonnegative signed inputs tail-call the unsigned entry. A byte multiplier
+/// uses only the fraction loop, without saving BC or testing an integer part;
+/// raw one returns the multiplicand directly. The INC/DEC B test preserves A
+/// and carry, which the right-shift accumulation needs.
 pub(super) fn emit_mulfix16_helper(asm: &mut String) {
     asm.push_str(
         "
 __aun_mulfix_s16:
+    ld a, d
+    or b
+    jp p, __aun_mulfix_u16
     ld a, d
     xor b
     push af
@@ -759,6 +766,9 @@ __aun_mulfix_frac:
     ld a, c
     or a
     jr z, __aun_mulfix_int
+    inc b
+    dec b
+    jr z, __aun_mulfix_byte
     push bc
     ld b, 8
 __aun_mulfix_flp:
@@ -788,6 +798,27 @@ __aun_mulfix_done:
     ld d, l
     ld l, h
     ld e, c
+    ret
+__aun_mulfix_byte:
+    dec a
+    jr z, __aun_mulfix_one
+    inc a
+    ld b, 8
+__aun_mulfix_byte_lp:
+    rra
+    jr nc, __aun_mulfix_byte_skip
+    add hl, de
+__aun_mulfix_byte_skip:
+    rr h
+    rr l
+    djnz __aun_mulfix_byte_lp
+    rra
+    ld e, a
+    ld d, l
+    ld l, h
+    ret
+__aun_mulfix_one:
+    ld l, 0
     ret
 ",
     );

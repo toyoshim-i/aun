@@ -39,7 +39,23 @@ Because Aun compiles the entire program as a single unit (AD-5), internal functi
 - **32-bit fixed-point limitation**: Z80 rejects `*`, `*%`, `*|` and `/` on `fixed<i32, F>` / `fixed<u32, F>` when `F > 0`, because their required 64-bit intermediates are not implemented. Add/subtract, comparisons and integer-based `F = 0` arithmetic remain supported.
 - **`q8_8::int()`**: Direct read of high byte (`LD A, H` or `LD A, (addr + 1)`) — **0T shift**.
 - **`q10_6::int()`**: Optimized 2-bit left shift (`ADD HL, HL; ADD HL, HL`) followed by sign-preserving extraction of `H` (or 16-bit shift when full `i16` range `[-512, 511]` is needed).
-- **`fixed` multiply (`q8_8 * q8_8`)**: 16-bit bases with up to 8 fraction bits call `__aun_mulfix_u16` / `__aun_mulfix_s16`, which compute only the low 24 bits of the product (the signed entry works on magnitudes and negates the result, keeping the rounding toward minus infinity). A zero fraction or integer byte skips the corresponding loop. Constant power-of-two operands become shifts and constant pairs are folded; more than 8 fraction bits use the 32-bit widening multiply.
+- **`fixed` multiply (`q8_8 * q8_8`)**: 16-bit bases with up to 8 fraction bits call `__aun_mulfix_u16` / `__aun_mulfix_s16`, which compute only the low 24 bits of the product. Nonnegative signed inputs bypass sign normalization. For an 8-bit magnitude multiplier, a dedicated path avoids saving `BC` and processing an integer byte; raw one returns the multiplicand directly. Other signed inputs multiply magnitudes and negate the full 24-bit result, preserving rounding toward minus infinity even when the discarded fraction is nonzero. Zero fraction/integer bytes skip their loops. Constant powers of two become shifts; more than 8 fraction bits use the 32-bit widening multiply.
+
+For the isolated `R = A *% B` Q8.8 emulator fixture (including loads, store,
+return and test sentinel), `0.5 * 1.5` takes 653 T versus 746 T with the first
+24-bit helper and 699 T with the preceding widening helper. The documented
+18-value small-magnitude test set averages about 539 T versus 578 T and 897 T,
+respectively. This is a measured test set, not a workload-independent typical
+cost. The linked fixture grows from 126 to 159 bytes versus the first 24-bit
+helper; some full-width negative paths pay additional dispatch cost. The
+performance test caps representative cases against the widening baseline.
+
+`aun inspect --tstates` defaults to debug compilation: use `--release` when
+comparing unchecked release arithmetic. Its first T-state number is a **static
+layout-span instruction sum**, not an executed path or a typical-case timing;
+following runtime helpers can be included in that span, and loop iterations
+are not execution-weighted. Branch-specific speed claims require emulator or
+hardware measurements. The separately reported WCET is the CFG-based bound.
 - **Saturating arithmetic (`+|`, `-|`)**:
   - Unsigned `u8 +|`: `ADD A, r; JR NC, $+4; LD A, 0xFF` (compact 4 bytes).
   - Unsigned `u8 -|`: `SUB r; JR NC, $+3; XOR A` (3 bytes).

@@ -64,7 +64,7 @@ This document specifies the lexical structure, grammar, type system, borrow rule
   - `v.frac_raw() -> u8` / `u16`: extracts the low `FracBits` bits.
 - Arithmetic:
   - `a + b`, `a - b`: same `fixed<Base, FracBits>` type; direct integer add/sub.
-  - `a * b`: widened intermediate product shifted right by `FracBits` (truncation towards $-\infty$ or zero—defined as arithmetic shift right `>> FracBits` for Z80 efficiency).
+  - `a * b`: widened intermediate product shifted right by `FracBits`. Signed products round toward $-\infty$ (arithmetic right shift), including negative products with a nonzero discarded fraction; unsigned products discard the low fractional bits.
   - `a / b`: widened dividend `(a << FracBits) / b` (Debug checks division by zero).
   - Casting `int as fixed<B, F>` shifts left by `F`; `fixed as int` performs arithmetic shift right by `F`.
 

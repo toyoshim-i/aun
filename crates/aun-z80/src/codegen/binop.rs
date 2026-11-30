@@ -2354,10 +2354,9 @@ impl<'a> EmitCtx<'a> {
                         self.emit_load_de_from(lhs);
                         writeln!(self.asm, "    pop bc").unwrap();
                         if frac_bits <= 8 {
-                            // TODO(#78): still slower than a tuned routine such as bbb88's
-                            // `_fmul_q88` (no 8x8 paths or shift/add for general constants).
-                            // Binding `*` to an `extern "asm"` routine and choosing the
-                            // rounding mode need a language design first.
+                            // TODO(#78): general constant shift/add multiplication and
+                            // user-selected multiply/rounding bindings remain. The helper's
+                            // byte-magnitude paths preserve the language's floor rounding.
                             // The result only needs the low 24 bits of the product, which
                             // the dedicated helper returns in `L:DE` like the wide ones.
                             self.runtime_needs.mulfix16 = true;

@@ -14170,3 +14170,75 @@ fn z80_e2e_issue96_assert_facts_require_retained_checks() {
         }
     }
 }
+
+#[test]
+fn z80_e2e_issue78_fixed_multiply_fast_path_costs() {
+    let source = "static mut A:q8_8; static mut B:q8_8; static mut R:q8_8; pub fn main(){R=A*%B;}";
+    let p = aun_front::compile_str(0, source).unwrap();
+    let out = aun_z80::compile_z80_with_options(&p, &[], CompileOptions::release()).unwrap();
+    assert!(out.resident_bin.len() <= 159, "helper code-size regression");
+    assert!(out.fn_wcet_tstates["main"] <= 1553);
+    assert!(out.max_stack_bytes <= 10);
+    let addr = |name: &str| out.globals.iter().find(|g| g.name == name).unwrap().addr;
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    let mut run = |a: u16, b: u16| {
+        for (name, v) in [("A", a), ("B", b)] {
+            cpu.write8(addr(name), v as u8);
+            cpu.write8(addr(name) + 1, (v >> 8) as u8);
+        }
+        let cycles = cpu.call(&mut hal, out.symbols["main"], 0, 10000);
+        let got = u16::from_le_bytes([cpu.read8(addr("R")), cpu.read8(addr("R") + 1)]);
+        let want = ((i64::from(a as i16) * i64::from(b as i16)) >> 8) as u16;
+        assert_eq!(got, want, "{a:04x} * {b:04x}");
+        cycles
+    };
+    for (a, b) in [
+        (0, 0x180),
+        (0x80, 0x180),
+        (0x100, 0x180),
+        (0xff00, 0x180),
+        (0xffff, 0x180),
+        (0x7fff, 0x7fff),
+        (0x8000, 0x8000),
+        (0x101, 0x101),
+        (0xff, 0xff),
+    ] {
+        let old_wide = match (a, b) {
+            (0, _) => 686,
+            (0x80, _) => 699,
+            (0x100, _) => 1172,
+            (0xff00, _) => 1252,
+            (0xffff, _) => 779,
+            (0x7fff, _) => 1438,
+            (0x8000, _) => 1210,
+            (0x101, _) => 1190,
+            (0xff, _) => 790,
+            _ => unreachable!(),
+        };
+        let cycles = run(a, b);
+        assert!(
+            cycles <= old_wide,
+            "{a:04x} * {b:04x}: {cycles} > {old_wide}"
+        );
+    }
+    let small = [
+        0, 1, 0x20, 0x40, 0x80, 0xc0, 0x100, 0x180, 0x200, 0x300, 0x3ff, 0xffe0, 0xff80, 0xff00,
+        0xfe80, 0xfe00, 0xfd00, 0xfc01,
+    ];
+    let (mut total, mut worst) = (0, 0);
+    for a in small {
+        for b in small {
+            let c = run(a, b);
+            total += c;
+            worst = worst.max(c);
+        }
+    }
+    assert!(
+        total <= 187_413,
+        "small-value total {total} exceeds pre-fix 24-bit helper baseline"
+    );
+    assert!(worst <= 1414);
+}
