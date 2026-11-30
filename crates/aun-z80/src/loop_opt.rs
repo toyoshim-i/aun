@@ -402,17 +402,20 @@ pub fn access_ref_locals_directly(func: &mut IrFunction) -> bool {
     true
 }
 
-// TODO(#72): not solved for bbb88's `collide_walls` itself: `by_px` is still loaded into
-// `BC` and stored back on every `continue`, and `bx_px` is still reloaded at the loop top.
-// Only round-trip copies are merged because merging every `Phi` copy made bbb88 larger.
-/// Merges two local slots that are copied into each other, one of them a `Phi` temporary,
-/// when their live ranges do not interfere. Destructing SSA gives a loop-carried variable one slot at the header and
-/// another at the join before the latch, so every `continue` that leaves the variable alone
-/// copies it there and back; once merged, those copies are self-copies and disappear.
+/// Merges non-interfering local slots linked by a `Phi` copy when either:
+/// - they form a round-trip copy (`a -> b` and `b -> a`), or
+/// - the copy lies inside a natural loop body (eliminating loop-carried `continue`-edge
+///   and multi-hop `Phi` copy chains without extending cold non-loop live ranges).
 pub fn coalesce_phi_copies(func: &mut IrFunction) -> bool {
     let mut rejected: HashSet<(SlotId, SlotId)> = HashSet::new();
     let mut changed = false;
     loop {
+        let cfg = Cfg::build(func);
+        let loop_bbs: HashSet<BlockId> = cfg
+            .natural_loops()
+            .into_iter()
+            .flat_map(|lp| lp.body.iter().copied())
+            .collect();
         let escaped = func.escaped_locals();
         let eligible = |slot: SlotId| {
             slot as usize >= func.param_count as usize
@@ -420,8 +423,10 @@ pub fn coalesce_phi_copies(func: &mut IrFunction) -> bool {
         };
         let local = |slot: SlotId| func.locals.iter().find(|l| l.id == slot);
         let mut copied: HashSet<(SlotId, SlotId)> = HashSet::new();
+        let mut loop_candidate: Option<(SlotId, SlotId)> = None;
         let mut candidate = None;
         'search: for bb in &func.blocks {
+            let in_loop = loop_bbs.contains(&bb.id);
             let mut loaded: HashMap<ValueId, SlotId> = HashMap::new();
             for inst in &bb.insts {
                 match inst {
@@ -439,10 +444,14 @@ pub fn coalesce_phi_copies(func: &mut IrFunction) -> bool {
                             && (a.name.starts_with("__phi_") || b.name.starts_with("__phi_"))
                         {
                             copied.insert((from, *to));
-                            // Only a round trip is certain to cost something.
+                            // Prefer direct round trips first; otherwise coalesce loop-body
+                            // Phi copies so continue-edge and multi-hop loop Phis disappear.
                             if copied.contains(&(*to, from)) {
                                 candidate = Some((from, *to));
                                 break 'search;
+                            }
+                            if in_loop && loop_candidate.is_none() {
+                                loop_candidate = Some((from, *to));
                             }
                         }
                         loaded.retain(|_, s| s != to);
@@ -451,11 +460,12 @@ pub fn coalesce_phi_copies(func: &mut IrFunction) -> bool {
                 }
             }
         }
-        let Some((from, to)) = candidate else {
+        let Some((from, to)) = candidate.or(loop_candidate) else {
             break;
         };
         if slots_interfere(func, from, to) {
             rejected.insert((from, to));
+            rejected.insert((to, from));
             continue;
         }
 

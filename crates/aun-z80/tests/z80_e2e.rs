@@ -14577,3 +14577,59 @@ fn z80_e2e_issue111_runtime_bound_countdowns_narrow_to_u8() {
         }
     }
 }
+
+#[test]
+fn z80_e2e_issue110_loop_carried_phi_coalescing_and_reg_retention() {
+    let src = r#"
+        struct Ball { x: i16, y: i16, x_px: u8, y_px: u16, pad: [u8; 26] }
+        struct Seg { min_x: u8, max_x: u8, min_y: u16, max_y: u16, dx: u8, dy: u16 }
+
+        static mut BALLS: [Ball; 3] = [Ball { x: 0i16, y: 0i16, x_px: 0u8, y_px: 0u16, pad: [0u8; 26] }; 3];
+        const SEGS: [Seg; 4] = [
+            Seg { min_x: 10u8, max_x: 50u8, min_y: 20u16, max_y: 80u16, dx: 2u8, dy: 5u16 },
+            Seg { min_x: 60u8, max_x: 90u8, min_y: 10u16, max_y: 40u16, dx: 1u8, dy: 3u16 },
+            Seg { min_x: 10u8, max_x: 80u8, min_y: 5u16, max_y: 100u16, dx: 4u8, dy: 7u16 },
+            Seg { min_x: 0u8, max_x: 200u8, min_y: 200u16, max_y: 300u16, dx: 9u8, dy: 11u16 },
+        ];
+
+        pub fn collide_multi_continue(bi: u16) -> u16 {
+            let mut bx: u8 = BALLS[bi].x_px;
+            let mut by: u16 = BALLS[bi].y_px;
+            for wi in 0u16..4u16 {
+                if bx < SEGS[wi].min_x { continue; }
+                if bx > SEGS[wi].max_x { continue; }
+                if by < SEGS[wi].min_y { continue; }
+                if by > SEGS[wi].max_y { continue; }
+                bx = bx +% SEGS[wi].dx;
+                by = by +% SEGS[wi].dy;
+            }
+            BALLS[bi].x_px = bx;
+            BALLS[bi].y_px = by;
+            by +% (bx as u16)
+        }
+    "#;
+
+    let prog = aun_front::compile_str(0, src).expect("front");
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("z80 release");
+
+    // Verify exact runtime results on Z80 emulator across hit and continue paths.
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    let balls_addr = out.globals.iter().find(|g| g.name == "BALLS").unwrap().addr;
+    let b0 = balls_addr;
+    // Start at bx=20, by=30:
+    // wi=0: 10<=20<=50, 20<=30<=80 -> hit: bx=22, by=35
+    // wi=1: 22<60 -> continue
+    // wi=2: 10<=22<=80, 5<=35<=100 -> hit: bx=26, by=42
+    // wi=3: 42<200 -> continue
+    // Final: bx=26, by=42, ret=68
+    cpu.write8(b0 + 4, 20);
+    cpu.write16(b0 + 5, 30);
+    cpu.call(&mut hal, out.symbols["collide_multi_continue"], 0, 100_000);
+    assert_eq!(cpu.hl(), 68);
+    assert_eq!(cpu.read8(b0 + 4), 26);
+    assert_eq!(cpu.read16(b0 + 5), 42);
+}
