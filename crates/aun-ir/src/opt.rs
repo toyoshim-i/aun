@@ -23,6 +23,8 @@ pub struct OptConfig {
     pub keep_test_roots: bool,
     /// False when linked assembly may write private RAM outside the IR.
     pub prove_private_globals: bool,
+    /// Use successful asserts as facts only when the backend retains them.
+    pub assertions_enabled: bool,
 }
 
 impl OptConfig {
@@ -34,6 +36,7 @@ impl OptConfig {
             enable_osr_u8: true,
             keep_test_roots: false,
             prove_private_globals: true,
+            assertions_enabled: false,
         }
     }
 
@@ -45,6 +48,7 @@ impl OptConfig {
             enable_osr_u8: false,
             keep_test_roots: false,
             prove_private_globals: true,
+            assertions_enabled: false,
         }
     }
 
@@ -566,7 +570,7 @@ pub fn optimize_function_ssa_with_config(func: &mut IrFunction, cfg: &OptConfig)
     for _ in 0..4 {
         let mut changed = false;
         changed |= crate::sccp::sccp(func);
-        changed |= crate::vrp::vrp(func);
+        changed |= crate::vrp::vrp_with_assertions(func, cfg.assertions_enabled);
         changed |= crate::gvn::gvn(func);
         changed |= crate::licm::licm(func);
         changed |= crate::osr::osr_with_config(func, cfg.enable_osr_u8);

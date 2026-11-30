@@ -2848,7 +2848,9 @@ impl<'a> Codegen<'a> {
 
 pub fn compile(program: &IrProgram, opts: CompileOptions) -> Result<Mcs51Output, String> {
     let mut prog = program.clone();
-    aun_ir::opt::optimize_program_with_config(&mut prog, &OptConfig::mcs51());
+    let mut opt_config = OptConfig::mcs51();
+    opt_config.assertions_enabled = opts.check_bounds;
+    aun_ir::opt::optimize_program_with_config(&mut prog, &opt_config);
     let layout = compute_layout(&prog, opts.code_origin)?;
     let mut cg = Codegen::new(&prog, &layout, &opts);
     cg.emit_program()?;

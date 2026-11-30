@@ -14048,3 +14048,125 @@ fn z80_e2e_issue109_linked_assembly_prevents_private_global_assumptions() {
         assert_eq!(cpu.a, aun_ir::PanicCode::InvalidEnum as u8);
     }
 }
+
+#[test]
+fn z80_e2e_issue96_assert_facts_require_retained_checks() {
+    let src = r#"
+        static mut TOUCH:u8;
+        pub fn masked(x:u16)->u16 { assert!(x < 16u16); x & 15u16 }
+        pub fn across(x:u16)->u16 {
+            assert!(x < 16u16);
+            if (x & 1u16) == 0u16 { TOUCH=TOUCH+%1u8; }
+            x % 16u16
+        }
+        pub fn changed(x:u16)->u16 {
+            let mut y:u16=x;
+            assert!(y < 16u16);
+            y=y+%32u16;
+            y & 15u16
+        }
+        pub fn before(x:u16)->u16 {
+            let prior:u16=x & 15u16;
+            assert!(x < 16u16);
+            prior
+        }
+    "#;
+    let p = aun_front::compile_str(0, src).unwrap();
+    for enabled in [false, true] {
+        let mut opt = p.clone();
+        let mut config = aun_ir::opt::OptConfig::z80();
+        config.assertions_enabled = enabled;
+        aun_ir::opt::optimize_program_with_config(&mut opt, &config);
+        aun_ir::verify::verify_program(&opt).unwrap();
+        for name in ["masked", "across", "changed", "before"] {
+            let f = opt.functions.iter().find(|f| f.name == name).unwrap();
+            let consts: std::collections::HashMap<_, _> = f
+                .blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .filter_map(|i| {
+                    if let aun_ir::IrInst::ConstInt { dst, val, .. } = i {
+                        Some((*dst, *val))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            let mask = f.blocks.iter().flat_map(|b| &b.insts).any(|i| match i {
+                aun_ir::IrInst::BinOp {
+                    op: aun_ir::IrBinOp::BitAnd,
+                    lhs,
+                    rhs,
+                    ..
+                } => consts.get(lhs) == Some(&15) || consts.get(rhs) == Some(&15),
+                aun_ir::IrInst::BinOp {
+                    op: aun_ir::IrBinOp::Rem,
+                    rhs,
+                    ..
+                } => consts.get(rhs) == Some(&16),
+                _ => false,
+            });
+            // `across` still has its unrelated parity mask. `changed` refers to
+            // a new value, and `before` precedes the assertion in the same BB.
+            if name == "masked" || name == "across" {
+                assert_eq!(mask, !enabled);
+            }
+            if name == "changed" || name == "before" {
+                assert!(mask, "{name}: {f:#?}");
+            }
+            assert!(
+                f.blocks
+                    .iter()
+                    .flat_map(|b| &b.insts)
+                    .any(|i| matches!(i, aun_ir::IrInst::Assert { .. }))
+            );
+        }
+    }
+    let mut debug_no_checks = CompileOptions::debug();
+    debug_no_checks.check_bounds = false;
+    debug_no_checks.check_overflow = false;
+    let mut release_overflow = CompileOptions::release();
+    release_overflow.check_overflow = true;
+    let single = aun_front::compile_str(
+        0,
+        "pub fn masked(x:u16)->u16 { assert!(x < 16u16); x & 15u16 }",
+    )
+    .unwrap();
+    for opts in [
+        CompileOptions::debug(),
+        debug_no_checks,
+        CompileOptions::release(),
+        release_overflow,
+    ] {
+        let checks = !opts.release;
+        let out = aun_z80::compile_z80_with_options(&p, &[], opts.clone()).unwrap();
+        let (sdas, _, _) = aun_z80::compile_z80_sdasz80("assert_facts", &single, opts).unwrap();
+        let masked = &sdas[sdas.find("\nmasked:").unwrap()..];
+        let masked = &masked[..masked.find("\n\n").unwrap_or(masked.len())];
+        assert_eq!(masked.contains("and #0x0F"), !checks, "{masked}");
+        for name in ["masked", "across", "changed", "before"] {
+            for x in (0..=255u16).chain([256, 1023, 32767, 65535]) {
+                let mut cpu = Z80::new();
+                let mut hal = MockHal::default();
+                cpu.ram
+                    [out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+                    .copy_from_slice(&out.resident_bin);
+                if checks && x >= 16 {
+                    cpu.sp = 0xF000;
+                    cpu.push16(0xFFFF);
+                    cpu.set_hl(x);
+                    cpu.pc = out.symbols[name];
+                    while !cpu.halted && cpu.pc != out.symbols["__aun_panic"] {
+                        assert!(cpu.steps < 100_000);
+                        cpu.step(&mut hal);
+                    }
+                    assert!(!cpu.halted, "{name}({x}) must trap");
+                    assert_eq!(cpu.a, aun_ir::PanicCode::AssertionFailed as u8);
+                } else {
+                    cpu.call(&mut hal, out.symbols[name], x, 100_000);
+                    assert_eq!(cpu.hl(), x & 15, "{name}({x}) checks={checks}");
+                }
+            }
+        }
+    }
+}

@@ -432,6 +432,32 @@ fn inst_result_type(inst: &IrInst) -> Option<IrType> {
 
 /// Runs Value Range Propagation on an SSA [`IrFunction`].
 pub fn vrp(func: &mut IrFunction) -> bool {
+    vrp_with_assertions(func, false)
+}
+
+fn refine_after_assert(
+    inst: &IrInst,
+    enabled: bool,
+    cmp_defs: &HashMap<ValueId, (IrBinOp, ValueId, ValueId)>,
+    env: &mut HashMap<ValueId, Interval>,
+) {
+    if enabled && let IrInst::Assert { cond, .. } = inst {
+        // The assertion itself still executes with its original condition.
+        // Only the continuation can rely on it succeeding.
+        if env.get(cond) == Some(&Interval::const_val(0)) {
+            return;
+        }
+        if let Some(&(op, lhs, rhs)) = cmp_defs.get(cond) {
+            refine_cmp(op, lhs, rhs, env);
+        }
+        env.insert(*cond, Interval::const_val(1));
+    }
+}
+
+/// Like [`vrp`], allowing assertion facts when the caller guarantees the checks
+/// will execute. Never enable this merely because an `Assert` exists in MIR:
+/// some backends strip these instructions in release builds.
+pub fn vrp_with_assertions(func: &mut IrFunction, assertions_enabled: bool) -> bool {
     if func.blocks.is_empty() {
         return false;
     }
@@ -547,6 +573,7 @@ pub fn vrp(func: &mut IrFunction) -> bool {
                 if matches!(inst, IrInst::Phi { .. }) {
                     continue;
                 }
+                refine_after_assert(inst, assertions_enabled, &cmp_defs, &mut cur_env);
                 let Some(dst) = inst.dst() else {
                     continue;
                 };
@@ -591,6 +618,7 @@ pub fn vrp(func: &mut IrFunction) -> bool {
         let mut drop = vec![false; bb.insts.len()];
 
         for (ii, inst) in bb.insts.iter_mut().enumerate() {
+            refine_after_assert(inst, assertions_enabled, &cmp_defs, &mut env);
             if !matches!(inst, IrInst::Phi { .. })
                 && let Some(dst) = inst.dst()
                 && let Some(iv) = eval_inst_interval(inst, &env)
