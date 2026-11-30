@@ -15767,3 +15767,73 @@ fn z80_e2e_issue111_runtime_start_countdowns_use_byte_latches() {
         }
     }
 }
+
+#[test]
+fn z80_e2e_loop_carried_copies_skip_continue_edges() {
+    // #110: `bx` / `by` change only on the hit path. The continue edges must not copy `by`
+    // back to its own slot.
+    let src = r#"
+        struct Seg { min_x: u8, max_x: u8, min_y: u16, nx: i16 }
+        const SEGS: [Seg; 4] = [
+            Seg { min_x: 1u8, max_x: 9u8, min_y: 2u16, nx: 3i16 },
+            Seg { min_x: 5u8, max_x: 200u8, min_y: 300u16, nx: 30i16 },
+            Seg { min_x: 0u8, max_x: 90u8, min_y: 0u16, nx: 300i16 },
+            Seg { min_x: 20u8, max_x: 255u8, min_y: 100u16, nx: 3000i16 },
+        ];
+        static mut HIT: i16 = 0i16;
+        static mut BX: u8 = 0u8;
+        static mut BY: u16 = 0u16;
+
+        #[inline(never)]
+        fn loop_d(bx0: u8, by0: u16) {
+            let mut bx: u8 = bx0;
+            let mut by: u16 = by0;
+            for wi in 0u16..4u16 {
+                if bx < SEGS[wi].min_x || bx > SEGS[wi].max_x || by < SEGS[wi].min_y { continue; }
+                HIT = HIT +% SEGS[wi].nx +% (by as i16);
+                bx = BX; by = BY;
+            }
+        }
+
+        pub fn run(seed: u8) -> u16 {
+            HIT = 0i16;
+            BX = seed >> 1u8;
+            BY = (seed as u16) *% 3u16;
+            loop_d(seed, (seed as u16) *% 5u16);
+            HIT as u16
+        }
+    "#;
+    let segs: [(u8, u8, u16, i16); 4] = [(1, 9, 2, 3), (5, 200, 300, 30), (0, 90, 0, 300), (20, 255, 100, 3000)];
+    let expected = |seed: u8| {
+        let (mut bx, mut by, mut hit) = (seed, u16::from(seed) * 5, 0i16);
+        for &(min_x, max_x, min_y, nx) in &segs {
+            if bx < min_x || bx > max_x || by < min_y {
+                continue;
+            }
+            hit = hit.wrapping_add(nx).wrapping_add(by as i16);
+            bx = seed >> 1;
+            by = u16::from(seed) * 3;
+        }
+        hit as u16
+    };
+    for (tag, opts) in [
+        ("i110_rel", CompileOptions::release()),
+        ("i110_dbg", CompileOptions::default()),
+    ] {
+        let seeds = [0u8, 1, 2, 5, 9, 10, 40, 60, 61, 80, 100, 150, 255];
+        let (sdas, got) = run_seeds(tag, src, opts, &seeds);
+        let want: Vec<u16> = seeds.iter().map(|&s| expected(s)).collect();
+        assert_eq!(got, want, "{tag}");
+        if tag == "i110_rel" {
+            let body = sdas.split("\nloop_d:").nth(1).unwrap().split("\n\n").next().unwrap();
+            // No `ld hl, (m)` that is stored straight back to `m` (labels in between allowed).
+            let insts: Vec<&str> =
+                body.lines().map(str::trim).filter(|l| !l.is_empty() && !l.ends_with(':')).collect();
+            for w in insts.windows(2) {
+                if let Some(m) = w[0].strip_prefix("ld hl, ") {
+                    assert_ne!(w[1], format!("ld {m}, hl"), "{body}");
+                }
+            }
+        }
+    }
+}

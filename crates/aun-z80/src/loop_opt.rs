@@ -317,11 +317,137 @@ pub fn optimize_z80_program(program: &mut IrProgram, is_release: bool) {
         coalesce_phi_copies(func);
         schedule_loads_near_use_with_context(func, structs, machines, globals, &program.externs);
         promote_multi_use_ssa_to_slots(func, &fn_ret_tys, &ext_ret_tys);
+        sink_join_copies_into_preds(func);
         // Loop rewrites above leave counters such as `n: u16 = len as u16` used only as bytes.
         if aun_ir::opt::narrow_zero_extended_locals(func) {
             aun_ir::opt::dce(func);
         }
     }
+}
+
+/// Sinks a join-block copy `h = p` into the predecessors that set `p`. Loop-carried values
+/// leave this shape after SSA destruction: every edge into the latch writes a Phi slot `p`,
+/// and the latch copies it back to the variable's slot `h`. An edge that only passed `h`
+/// through (`p = h`, e.g. a `continue`) then does nothing, and the others store to `h`
+/// directly.
+pub fn sink_join_copies_into_preds(func: &mut IrFunction) -> bool {
+    let n_slots = func.locals.len();
+    let escaped = func.escaped_locals();
+    let cfg = Cfg::build(func);
+    let idx_of: HashMap<BlockId, usize> =
+        func.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
+    let mut changed = false;
+    for ji in 0..func.blocks.len() {
+        let jid = func.blocks[ji].id;
+        // `v = load p; store h, v` at the top of the join, before anything touching `p` or `h`.
+        let insts = &func.blocks[ji].insts;
+        let Some(li) = insts.iter().position(|i| matches!(i, IrInst::LoadLocal { .. })) else {
+            continue;
+        };
+        let (IrInst::LoadLocal { dst: v, slot: p, ty }, Some(IrInst::StoreLocal { slot: h, val, .. })) =
+            (&insts[li], insts.get(li + 1))
+        else {
+            continue;
+        };
+        let (v, p, h, ty) = (*v, *p, *h, ty.clone());
+        let touches = |i: &IrInst, s: SlotId| {
+            matches!(i, IrInst::LoadLocal { slot, .. } | IrInst::StoreLocal { slot, .. } | IrInst::AddrLocal { slot, .. } if *slot == s)
+        };
+        if *val != v
+            || p == h
+            || (p as usize) < func.param_count
+            || p as usize >= n_slots
+            || h as usize >= n_slots
+            || escaped[p as usize]
+            || escaped[h as usize]
+            || func.locals[p as usize].ty != func.locals[h as usize].ty
+            || insts[..li].iter().any(|i| touches(i, p) || touches(i, h))
+        {
+            continue;
+        }
+        let v_uses = func
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .filter(|i| i.uses_val(v))
+            .count();
+        let v_in_term = func.blocks.iter().any(|b| {
+            matches!(b.term, Terminator::Return(Some(t)) | Terminator::Branch { cond: t, .. } if t == v)
+        });
+        // `p` is read only here and written only as the last write in a predecessor.
+        let p_loads = func
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .filter(|i| matches!(i, IrInst::LoadLocal { slot, .. } if *slot == p))
+            .count();
+        if v_uses != 1 || v_in_term || p_loads != 1 {
+            continue;
+        }
+        let preds = cfg.preds(jid).to_vec();
+        if preds.is_empty() {
+            continue;
+        }
+        // Per predecessor: the index of its `p` store and whether it passes `h` through.
+        let mut plan: Vec<(usize, usize, bool)> = Vec::new();
+        let mut ok = true;
+        for pid in &preds {
+            let Some(&pi) = idx_of.get(pid) else {
+                ok = false;
+                break;
+            };
+            let pb = &func.blocks[pi];
+            if pi == ji || !matches!(pb.term, Terminator::Goto(t) if t == jid) {
+                ok = false;
+                break;
+            }
+            let Some(si) = pb.insts.iter().rposition(|i| touches(i, p)) else {
+                ok = false;
+                break;
+            };
+            let IrInst::StoreLocal { val: x, .. } = &pb.insts[si] else {
+                ok = false;
+                break;
+            };
+            // Nothing after the `p` store may read or write `h`.
+            if pb.insts[si + 1..].iter().any(|i| touches(i, h)) {
+                ok = false;
+                break;
+            }
+            // `p = h` with `h` unchanged since that load passes `h` through.
+            let passes_h = pb.insts[..si].iter().rposition(|i| touches(i, h)).is_some_and(|k| {
+                matches!(&pb.insts[k], IrInst::LoadLocal { dst, .. } if dst == x)
+            });
+            plan.push((pi, si, passes_h));
+        }
+        let p_stores = func
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .filter(|i| matches!(i, IrInst::StoreLocal { slot, .. } if *slot == p))
+            .count();
+        // Pass-through edges are what this saves. The other edges only retarget their store,
+        // but `p` may sit in a register `h` cannot, and a shared join store lets the tails of
+        // those edges merge, so require pass-through edges to be at least half.
+        let pass_count = plan.iter().filter(|&&(_, _, passes_h)| passes_h).count();
+        if !ok || p_stores != plan.len() || pass_count == 0 || pass_count * 2 < plan.len() {
+            continue;
+        }
+        for (pi, si, passes_h) in plan {
+            if passes_h {
+                func.blocks[pi].insts.remove(si);
+            } else if let IrInst::StoreLocal { slot, ty: sty, .. } = &mut func.blocks[pi].insts[si] {
+                *slot = h;
+                *sty = ty.clone();
+            }
+        }
+        func.blocks[ji].insts.drain(li..li + 2);
+        changed = true;
+    }
+    if changed {
+        remove_dead_pure_insts(func);
+    }
+    changed
 }
 
 /// Rewrites loads and stores through the address of an inlined reference parameter into
