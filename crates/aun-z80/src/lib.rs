@@ -518,7 +518,9 @@ pub fn compile_z80_with_external_asms(
     if opts.check_overflow {
         checks::lower_arithmetic_checks(&mut opt_prog);
     }
-    aun_ir::opt::optimize_program(&mut opt_prog);
+    let mut opt_config = aun_ir::opt::OptConfig::for_target(opt_prog.target.as_ref());
+    opt_config.prove_private_globals = external_asms.is_empty();
+    aun_ir::opt::optimize_program_with_config(&mut opt_prog, &opt_config);
     let is_release = !opts.check_bounds && !opts.check_transitions && !opts.check_overflow;
     loop_opt::optimize_z80_program(&mut opt_prog, is_release);
     uchiguri::split_isr_shared_reentrant_fns(&mut opt_prog);

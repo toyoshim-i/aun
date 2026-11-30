@@ -1802,3 +1802,78 @@ pub fn f() -> u8 { X }
             crate::compile_str(0, &format!("{prefix} {body}")).expect("alignment alone");
         }
     }
+
+#[test]
+fn issue109_enum_fallback_requires_a_value_proof() {
+    for (decl, extra, expected_trap) in [
+        ("static mut SC: E = E::A;", "", false),
+        (
+            "static mut SC: E = E::A;",
+            "pub fn set(raw:u8) { SC = raw as E; }",
+            true,
+        ),
+        ("volatile static mut SC: E = E::A;", "", true),
+        ("static mut SC: E @ 0x9000;", "", true),
+        (
+            "static mut SC: E = E::A;",
+            "volatile static mut ALIAS:u8 @ 0xC000; pub fn write_alias() { ALIAS=255u8; }",
+            true,
+        ),
+        (
+            "static mut SC: E = E::A;",
+            "pub fn address()->u16 { addr_of(SC) }",
+            true,
+        ),
+        (
+            "static mut SC: E = E::A;",
+            "pub fn raw_write(raw:u8) { mem_write_u8(0x9000u16, raw); }",
+            true,
+        ),
+        (
+            "static mut SC: E = E::A;",
+            "extern \"asm\" { fn opaque(); } pub fn run() { opaque(); }",
+            true,
+        ),
+        (
+            "static mut SC: E = E::A;",
+            "pub fn run() { asm!(\"nop\"); }",
+            true,
+        ),
+        ("static mut SC: E = 255u8 as E;", "", true),
+    ] {
+        let src = format!(
+            "enum E:u8 {{ A=0, B=2 }} {decl} {extra} pub fn dispatch()->u8 {{ match SC {{ E::A=>1u8, E::B=>2u8 }} }}"
+        );
+        let mut p = crate::compile_str(0, &src).unwrap_or_else(|e| panic!("{src}: {e:?}"));
+        aun_ir::opt::optimize_program(&mut p);
+        aun_ir::verify::verify_program(&p).unwrap();
+        let f = p.functions.iter().find(|f| f.name == "dispatch").unwrap();
+        let traps = f.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+            matches!(
+                i,
+                aun_ir::IrInst::Panic {
+                    code: aun_ir::PanicCode::InvalidEnum,
+                    ..
+                }
+            )
+        });
+        assert_eq!(traps, expected_trap, "{src}");
+    }
+}
+
+#[test]
+fn issue109_wide_raw_read_does_not_inherit_a_byte_global_value() {
+    let src = r#"
+        enum Wide:u16 { A=0, B=2 }
+        static mut BYTE:u8=0u8;
+        pub fn dispatch()->u8 {
+            match (mem_read_u16(addr_of(BYTE)) as Wide) { Wide::A=>1u8, Wide::B=>2u8 }
+        }
+    "#;
+    let mut p = crate::compile_str(0, src).unwrap();
+    aun_ir::opt::optimize_program(&mut p);
+    let f = p.functions.iter().find(|f| f.name == "dispatch").unwrap();
+    assert!(f.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+        matches!(i, aun_ir::IrInst::Panic { code: aun_ir::PanicCode::InvalidEnum, .. })
+    }));
+}

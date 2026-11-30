@@ -13181,7 +13181,7 @@ fn z80_e2e_issue86_nominal_enums_keep_integer_layout_and_asm_abi() {
 fn z80_e2e_issue77_match_dispatch_values_and_narrowed_transitions() {
     let src = r#"
         enum Scene: u8 { A = 0, B = 1, C = 2, D = 3, E = 4 }
-        static mut SC: Scene;
+        volatile static mut SC: Scene;
         static mut COUNT: u8;
         struct Pair { a: u8, b: u16 }
         #[strict_transitions]
@@ -13233,7 +13233,7 @@ fn z80_e2e_issue77_match_dispatch_values_and_narrowed_transitions() {
                     assert!(cpu.steps < 100_000); cpu.step(&mut hal);
                 }
                 assert!(!cpu.halted, "invalid discriminant must trap");
-                assert_eq!(cpu.a, 8);
+                assert_eq!(cpu.a, aun_ir::PanicCode::InvalidEnum as u8);
             }
             assert_eq!(cpu.read8(addr("COUNT")), 1, "scrutinee evaluated once");
         }
@@ -13872,5 +13872,179 @@ fn z80_e2e_issue80_inlined_reference_parameters_use_ix() {
             let got = (read16(b + 1), read16(b + 3), read16(b + 5), read16(b + 7), cpu.read8(b + 9));
             assert_eq!(got, *w, "[{mode}] ball {i}");
         }
+    }
+}
+
+#[test]
+fn z80_e2e_issue109_proven_enum_values_remove_only_impossible_fallbacks() {
+    let source = r#"
+        enum Scene: u8 { A = 0, B = 2, C = 5, D = 9 }
+        static mut SC: Scene = Scene::A;
+        pub fn set_scene(n: u8) {
+            if n == 0u8 { SC = Scene::A; }
+            else if n == 1u8 { SC = Scene::B; }
+            else if n == 2u8 { SC = Scene::C; }
+            else { SC = Scene::D; }
+        }
+        pub fn known() -> u16 {
+            match SC { Scene::A => 10u16, Scene::B => 20u16, Scene::C => 30u16, Scene::D => 40u16 }
+        }
+        pub fn selected(n: u8) -> u16 {
+            let s: Scene = if n == 0u8 { Scene::B } else { Scene::D };
+            match s { Scene::A => 10u16, Scene::B => 20u16, Scene::C => 30u16, Scene::D => 40u16 }
+        }
+        pub fn guarded(n: u8) -> u16 {
+            if n != 0u8 && n != 2u8 && n != 5u8 && n != 9u8 { return 99u16; }
+            match (n as Scene) { Scene::A => 10u16, Scene::B => 20u16, Scene::C => 30u16, Scene::D => 40u16 }
+        }
+        pub fn untrusted(n: u8) -> u16 {
+            match (n as Scene) { Scene::A => 10u16, Scene::B => 20u16, Scene::C => 30u16, Scene::D => 40u16 }
+        }
+    "#;
+    let p = aun_front::compile_str(0, source).expect("front");
+    let mut optimized = p.clone();
+    aun_ir::opt::optimize_program(&mut optimized);
+    aun_ir::verify::verify_program(&optimized).expect("optimized MIR");
+    for name in ["known", "selected", "guarded", "untrusted"] {
+        let f = optimized.functions.iter().find(|f| f.name == name).unwrap();
+        let traps = f.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+            matches!(
+                i,
+                aun_ir::IrInst::Panic {
+                    code: aun_ir::PanicCode::InvalidEnum,
+                    ..
+                }
+            )
+        });
+        assert_eq!(traps, name == "untrusted", "{name}: {f:#?}");
+    }
+    for opts in [CompileOptions::debug(), CompileOptions::release()] {
+        let out = aun_z80::compile_z80_with_options(&p, &[], opts).unwrap();
+        let mut cpu = Z80::new();
+        let mut hal = MockHal::default();
+        cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+            .copy_from_slice(&out.resident_bin);
+        for n in 0..=255u16 {
+            cpu.a = n as u8;
+            cpu.call(&mut hal, out.symbols["set_scene"], 0, 100_000);
+            cpu.call(&mut hal, out.symbols["known"], 0, 100_000);
+            assert_eq!(
+                cpu.hl(),
+                match n {
+                    0 => 10,
+                    1 => 20,
+                    2 => 30,
+                    _ => 40,
+                }
+            );
+            cpu.a = n as u8;
+            cpu.call(&mut hal, out.symbols["selected"], 0, 100_000);
+            assert_eq!(cpu.hl(), if n == 0 { 20 } else { 40 });
+            cpu.a = n as u8;
+            cpu.call(&mut hal, out.symbols["guarded"], 0, 100_000);
+            assert_eq!(
+                cpu.hl(),
+                match n {
+                    0 => 10,
+                    2 => 20,
+                    5 => 30,
+                    9 => 40,
+                    _ => 99,
+                }
+            );
+        }
+    }
+}
+
+#[test]
+fn z80_e2e_issue109_invalid_enum_calls_user_panic_handler_in_release_too() {
+    let src = r#"
+        enum Scene: u8 { A = 2, B = 9 }
+        extern "asm" {
+            fn __aun_panic(code: u8 in A, site: u16 in HL) clobbers();
+        }
+        pub fn dispatch(raw: u8) -> u16 {
+            match (raw as Scene) { Scene::A => 10u16, Scene::B => 20u16 }
+        }
+        pub fn looped(raw: u8) -> u16 {
+            let mut value: u8 = 0u8;
+            for i in 0u16..(raw as u16) { value = value +% 1u8; }
+            match (value as Scene) { Scene::A => 10u16, Scene::B => 20u16 }
+        }
+    "#;
+    // Terminal test handler: save the ABI arguments and finish at the harness
+    // sentinel. A real handler may report the fault, reset or stop the machine.
+    let handler = "__aun_panic:\n ld (0x9000), a\n ld (0x9001), hl\n jp 0xFFFF\n";
+    let p = aun_front::compile_str(0, src).unwrap();
+    let site_for = |entry: &str| {
+        p.functions
+            .iter()
+            .filter(|f| f.name == entry)
+            .flat_map(|f| &f.blocks)
+            .flat_map(|b| &b.insts)
+            .find_map(|i| {
+                if let aun_ir::IrInst::Panic {
+                    code: aun_ir::PanicCode::InvalidEnum,
+                    site_id,
+                } = i
+                {
+                    Some(*site_id)
+                } else {
+                    None
+                }
+            })
+            .unwrap()
+    };
+    for opts in [CompileOptions::debug(), CompileOptions::release()] {
+        let out = aun_z80::compile_z80_with_options(&p, &[handler], opts).unwrap();
+        for entry in ["dispatch", "looped"] {
+            for raw in 0..=255u16 {
+                let mut cpu = Z80::new();
+                let mut hal = MockHal::default();
+                cpu.ram
+                    [out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+                    .copy_from_slice(&out.resident_bin);
+                cpu.a = raw as u8;
+                cpu.call(&mut hal, out.symbols[entry], 0, 100_000);
+                if raw == 2 || raw == 9 {
+                    assert_eq!(cpu.hl(), if raw == 2 { 10 } else { 20 });
+                    assert_eq!(cpu.read8(0x9000), 0);
+                } else {
+                    assert_eq!(cpu.read8(0x9000), aun_ir::PanicCode::InvalidEnum as u8);
+                    let reported = u16::from_le_bytes([cpu.read8(0x9001), cpu.read8(0x9002)]);
+                    assert_eq!(reported, site_for(entry));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn z80_e2e_issue109_linked_assembly_prevents_private_global_assumptions() {
+    let src = r#"
+        enum E:u8 { A=0, B=2 }
+        static mut SC:E=E::A;
+        pub fn dispatch()->u8 { match SC { E::A=>1u8, E::B=>2u8 } }
+    "#;
+    let p = aun_front::compile_str(0, src).unwrap();
+    // Even an assembly startup module with no IR-visible call can change RAM.
+    let asm = "startup_extra:\n ret\n";
+    for opts in [CompileOptions::debug(), CompileOptions::release()] {
+        let out = aun_z80::compile_z80_with_options(&p, &[asm], opts).unwrap();
+        let sc = out.globals.iter().find(|g| g.name == "SC").unwrap().addr;
+        let mut cpu = Z80::new();
+        let mut hal = MockHal::default();
+        cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+            .copy_from_slice(&out.resident_bin);
+        cpu.write8(sc, 255);
+        cpu.sp = 0xF000;
+        cpu.push16(0xFFFF);
+        cpu.pc = out.symbols["dispatch"];
+        while !cpu.halted && cpu.pc != out.symbols["__aun_panic"] {
+            assert!(cpu.steps < 100_000);
+            cpu.step(&mut hal);
+        }
+        assert!(!cpu.halted);
+        assert_eq!(cpu.a, aun_ir::PanicCode::InvalidEnum as u8);
     }
 }

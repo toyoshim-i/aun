@@ -233,7 +233,8 @@ machine Ball {
 ## 6. Control Flow & Expressions
 
 - `if cond { ... } else if cond2 { ... } else { ... }` (usable as statement or expression).
-- `match expr { Pattern => expr, ... }` — exhaustive pattern matching over integers, `bool`, `enum`, and `machine` states. The scrutinee is evaluated once; patterns are single constant values, enum variants, `_`, or machine states such as `StateA(s)`. Arms must have compatible result types; duplicate/unreachable arms and missing cases are errors. Integer matches normally need `_` unless every value is covered. An explicit cast can construct an undeclared enum value; an exhaustive enum match traps with `UserPanic` if it encounters such a value.
+- `match expr { Pattern => expr, ... }` — exhaustive pattern matching over integers, `bool`, `enum`, and `machine` states. The scrutinee is evaluated once; patterns are single constant values, enum variants, `_`, or machine states such as `StateA(s)`. Arms must have compatible result types; duplicate/unreachable arms and missing cases are errors. Integer matches normally need `_` unless every value is covered. An explicit cast can construct an undeclared enum value; an exhaustive enum match traps with `InvalidEnum` (panic code 9) if it encounters such a value, including in release builds. An explicit `_` arm can handle undeclared values instead.
+- Enum typing alone does not establish a valid discriminant. The common IR optimizer removes the fallback only when finite-value analysis proves it unreachable (for example, selections between declared variants or an explicit value guard). It can also use the initializer and all proven writes of an unescaped private scalar global. Volatile, fixed-address, exported, escaping or opaquely written memory is not assumed valid; linked external assembly disables private-global inference. Proof limits conservatively retain the trap.
 - In a machine arm, `StateA(s)` binds a scoped reference with the scrutinee's mutability, exposing that state's payload and ancestor fields. Parent-state patterns cover their leaf states. `goto StateB { ... }` and `s.goto(StateB { ... })` are statically checked transitions, including under `#[strict_transitions]`, and return immediately from the enclosing unit-returning helper. A wildcard arm does not narrow the state.
 - Loops: `loop { ... }`, `while cond { ... }`, `for i in 0..N { ... }` (half-open `..` and inclusive `..=`). Supports `break` and `continue` with optional labels `'outer: loop { ... }`.
 - No exceptions, no closures with captured environments, no dynamic dispatch (`dyn Trait`).
@@ -302,11 +303,28 @@ asm!("ld a, (hl)", clobbers(A));
 | `#[budget(cyclesT)]` / `#[budget(name = cyclesT)]` | `fn` | Enforces static path-sensitive WCET cycle budget (checked by `aun-z80`) |
 | `#[max_iters(N)]` | `while` / `loop` / `for` | Provides a compile-time iteration upper bound for WCET analysis |
 | `#[checks(off)]` / `#[checks(overflow = off)]` | `mod` / `fn` | Overrides dynamic check generation locally |
-| `#[panic_handler]` | `fn` | Registers the global panic handler (`fn(PanicCode, u16) -> !`) |
+| `#[panic_handler]` | `fn` | Reserved; attribute registration is not implemented. On Z80, use the `__aun_panic` assembly hook described below. |
 | `#[interrupt(SourceName)]` | `fn` | Marks an ISR bound to an `interrupt_controller` source |
 | `#[test]` | `fn` | Marks a host unit test executed by `aun test` (excluded from target builds) |
 | `#[cfg(test)]` | any item | Includes the item only under `aun test` builds |
 | `#[mock("sym")]` | `fn` (with `#[cfg(test)]`) | Overrides an `extern "asm"` symbol during `aun test` host execution |
+
+On Z80, a user-provided `__aun_panic` assembly symbol replaces the default
+`di; halt` stub. Declare the symbol in Aun and provide its implementation in a
+linked `.s` file:
+
+```aun
+extern "asm" {
+    fn __aun_panic(code: u8 in A, site: u16 in HL) clobbers();
+}
+```
+
+The runtime passes the panic reason in `A` and the source site ID in `HL`.
+The handler must not return: it may report the fault, reset the machine or stop
+execution. Use a match `_` arm for recoverable handling of an invalid enum.
+The host test interpreter reports the panic code and site as a test outcome;
+it does not execute a target assembly handler. Disabling bounds or overflow
+checks does not disable explicit enum traps.
 
 ---
 

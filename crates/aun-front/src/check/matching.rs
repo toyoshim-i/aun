@@ -375,7 +375,11 @@ impl FnLowerer<'_> {
         // Explicit casts can construct an undeclared enum discriminant. Keep
         // the unmatched path a trap instead of selecting an arbitrary arm.
         self.emit(IrInst::Panic {
-            code: PanicCode::UserPanic,
+            code: if matches!(ty, IrType::Enum { .. }) {
+                PanicCode::InvalidEnum
+            } else {
+                PanicCode::UserPanic
+            },
             site_id,
         });
         self.set_term(Terminator::Unreachable);

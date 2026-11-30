@@ -21,6 +21,8 @@ pub struct OptConfig {
     pub reduce_u8_pow2_mul_div: bool,
     pub enable_osr_u8: bool,
     pub keep_test_roots: bool,
+    /// False when linked assembly may write private RAM outside the IR.
+    pub prove_private_globals: bool,
 }
 
 impl OptConfig {
@@ -31,6 +33,7 @@ impl OptConfig {
             reduce_u8_pow2_mul_div: true,
             enable_osr_u8: true,
             keep_test_roots: false,
+            prove_private_globals: true,
         }
     }
 
@@ -41,6 +44,7 @@ impl OptConfig {
             reduce_u8_pow2_mul_div: false,
             enable_osr_u8: false,
             keep_test_roots: false,
+            prove_private_globals: true,
         }
     }
 
@@ -70,6 +74,11 @@ pub fn optimize_program_with_config(program: &mut IrProgram, cfg: &OptConfig) {
         optimize_function_with_config(func, cfg);
     }
     crate::inline::inline_functions(program, cfg);
+    if crate::finite::fold_proven_branches(program, cfg) {
+        for func in &mut program.functions {
+            run_cleanup_loop(func, cfg);
+        }
+    }
     eliminate_unreachable_functions_with_options(program, cfg.keep_test_roots);
 }
 

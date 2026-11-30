@@ -1,6 +1,7 @@
 //! Target-independent intermediate representation (`aun-ir`) and middle-end passes.
 
 pub mod cfg;
+pub mod finite;
 pub mod gvn;
 pub mod inline;
 pub mod licm;
@@ -53,6 +54,7 @@ pub enum PanicCode {
     BankMismatch = 6,
     AssertionFailed = 7,
     UserPanic = 8,
+    InvalidEnum = 9,
 }
 
 impl PanicCode {
@@ -66,6 +68,7 @@ impl PanicCode {
             "BankMismatch" => Some(Self::BankMismatch),
             "AssertionFailed" => Some(Self::AssertionFailed),
             "UserPanic" => Some(Self::UserPanic),
+            "InvalidEnum" => Some(Self::InvalidEnum),
             _ => None,
         }
     }

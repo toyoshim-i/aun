@@ -2314,7 +2314,7 @@ mod match_regression_tests {
                 let n: u8 = match (-127i8 -% 1i8) { -128i8 => 8u8, _ => 0u8 };
                 assert!(n == 8u8);
             }
-            #[test] #[should_panic(UserPanic)] fn invalid_discriminant() {
+            #[test] #[should_panic(InvalidEnum)] fn invalid_discriminant() {
                 let e: E = 255u8 as E;
                 let _v: u8 = match e { E::A => 0u8, E::B => 1u8 };
             }
