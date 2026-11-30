@@ -2354,6 +2354,10 @@ impl<'a> EmitCtx<'a> {
                         self.emit_load_de_from(lhs);
                         writeln!(self.asm, "    pop bc").unwrap();
                         if frac_bits <= 8 {
+                            // TODO(#78): still slower than a tuned routine such as bbb88's
+                            // `_fmul_q88` (no 8x8 paths or shift/add for general constants).
+                            // Binding `*` to an `extern "asm"` routine and choosing the
+                            // rounding mode need a language design first.
                             // The result only needs the low 24 bits of the product, which
                             // the dedicated helper returns in `L:DE` like the wide ones.
                             self.runtime_needs.mulfix16 = true;
@@ -2804,6 +2808,8 @@ impl<'a> EmitCtx<'a> {
                         }
                     }
                 }
+                // TODO(#79): for both widths the result is still stored when the value was
+                // already saturated. Skipping that store has to keep volatile accesses intact.
                 // Unsigned 16-bit ±1 only has to test for the one value that saturates.
                 if mode == ArithMode::Saturating
                     && !signed

@@ -402,6 +402,9 @@ pub fn access_ref_locals_directly(func: &mut IrFunction) -> bool {
     true
 }
 
+// TODO(#72): not solved for bbb88's `collide_walls` itself: `by_px` is still loaded into
+// `BC` and stored back on every `continue`, and `bx_px` is still reloaded at the loop top.
+// Only round-trip copies are merged because merging every `Phi` copy made bbb88 larger.
 /// Merges two local slots that are copied into each other, one of them a `Phi` temporary,
 /// when their live ranges do not interfere. Destructing SSA gives a loop-carried variable one slot at the header and
 /// another at the join before the latch, so every `continue` that leaves the variable alone
@@ -8170,6 +8173,9 @@ pub fn schedule_loads_near_use_with_context(
     any_changed
 }
 
+// TODO(#73): still open: count down loops whose bounds are loop-invariant but not constant
+// (trip = end - start, computed in the preheader), use value ranges to narrow trip counters
+// and live induction variables to `u8`, and handle a constant trip count of 256.
 /// Narrows a `u16` countdown that starts from a constant in `1..=255` to `u8`, so the latch
 /// can use `djnz` / `dec r` instead of `dec bc; ld a, b; or c`. The slot must be used by
 /// nothing but its initialisation and the latch `s -= 1; branch if s != 0`.

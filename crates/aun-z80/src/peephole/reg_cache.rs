@@ -1,5 +1,7 @@
 use super::*;
 
+// TODO(#75): a field just stored from `HL` is reloaded if `HL` is overwritten before the
+// next use. Keeping it needs a copy into a free register pair, chosen by register allocation.
 /// CFG-aware register-value cache across basic blocks within each function:
 /// Tracks which fixed/relocatable memory addresses currently match `HL`, `DE`, and `A`
 /// (and which `(ix + d)` 16-bit pair currently matches `HL`), propagating states into

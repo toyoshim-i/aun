@@ -431,6 +431,9 @@ impl ProgramAnalysis {
             } else {
                 None
             };
+            // TODO(#75): callees that take an index, such as bbb88's `step_ball_substep` and
+            // `check_target_hit_bi`, still rebuild the element pointer on every call even when
+            // the caller already holds it in `IX`.
             let ix_in_reg = ix_param_slot.is_some()
                 && !func.is_pub
                 && !func.is_test
@@ -1810,6 +1813,9 @@ fn can_use_iy_in_fn(program: &IrProgram, func: &IrFunction) -> bool {
     true
 }
 
+// TODO(#74): `IY` only holds a pointer within a single basic block, so a second struct
+// pointer that lives across a loop or branches is still spilled to RAM while `IX` is taken
+// (and `IX` may be pushed twice). Needs multi-block `IY` allocation; see also #94.
 fn detect_iy_bb_ptrs(
     program: &IrProgram,
     func: &IrFunction,
