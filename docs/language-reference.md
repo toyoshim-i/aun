@@ -356,3 +356,14 @@ The following features are implemented in `aun-front` / `aun-z80` for real-world
 - **C ABI Exports & Symbol Prefixing (`pub fn`)**: Under `aun build --format sdasz80`, every `pub fn name(...)` is exported as a C-compatible `_name::` symbol adhering to SDCC `--sdcccall(1)`. Under `--format bin` mixed `.aun` + `.s` builds, `--symbol-prefix <pfx>` / `aun.toml` `symbol_prefix` and `#[export_name = "..."]` emit matching prefixed/aliased symbols cleanly without manual `.equ` shims.
 - **Overlay Swap Descriptor & Space IDs**: `target` declarations pre-register built-in `struct LoadOp { blob_id: u8, space: u8, dst: u16, size: u16 }` and `SPACE_<Name>: u8` constants for `on_swap(ops: &const [LoadOp])` callbacks.
 - **`extern "asm"` Register Bindings**: Every parameter and return type specifies its register (`in A`, `in HL`, `in DE`, `in L`, etc.), and `clobbers(...)` may be empty.
+
+### BCD digit traversal
+
+`for digit in value.digits_msd()` / `.digits_lsd()` traverse significant
+numeric digits (`u8`), with zero represented by one zero digit. The `_padded`
+forms (`digits_msd_padded`, `digits_lsd_padded`) traverse exactly the declared
+BCD width. The receiver is evaluated, copied and validated once before the
+loop; its original may change without affecting traversal. These bounded
+`for` forms support `break` and `continue` and need no allocated iterator.
+See [BCD digit traversal](bcd.md#walking-digits-without-a-conversion-buffer)
+for right-aligned rendering and the fixed-width alternatives.

@@ -211,3 +211,10 @@ consider an even digit count: `bcd<7>` and `bcd<8>` both use four bytes, while
 the even width avoids unused-nibble masking. Keep binary integer math for
 multiplication and division, and measure the full workload before converting
 an existing counter.
+
+For a right-aligned score, walk `score.digits_lsd()` and move the drawing
+position left after each numeric digit. There is no preliminary application
+length pass or conversion buffer. Use `digits_msd()` for a forward display,
+and the `_padded` forms when all declared digits, including zeroes, are wanted.
+The compiler snapshots and validates once and reuses packed bytes across
+adjacent digits; repeated `.digit(i)` calls cannot provide that same cost.

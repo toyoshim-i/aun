@@ -14924,3 +14924,82 @@ fn z80_e2e_bcd_runtime_integer_conversion_and_checks() {
         }
     }
 }
+
+#[test]
+fn z80_e2e_bcd_digit_traversal_cost_and_directions() {
+    for n in [3u8, 8] {
+        let source = format!(
+            r#"
+            static mut VALUE:bcd<{n}>;static mut OUT:[u8;{n}] @ 0x9000;static mut COUNT:u8 @ 0x9100;
+            pub fn sig_lsd(){{let mut i:u8=0u8;for d in VALUE.digits_lsd(){{OUT[i]=d;i=i+%1u8;}}COUNT=i;}}
+            pub fn sig_msd(){{let mut i:u8=0u8;for d in VALUE.digits_msd(){{OUT[i]=d;i=i+%1u8;}}COUNT=i;}}
+            pub fn baseline(){{let mut i:u8=0u8;while i<{n}u8{{OUT[i]=VALUE.digit(i);i=i+%1u8;}}}}
+            pub fn lsd(){{let mut i:u8=0u8;for d in VALUE.digits_lsd_padded(){{OUT[i]=d;i=i+%1u8;}}}}
+            pub fn msd(){{let mut i:u8=0u8;for d in VALUE.digits_msd_padded(){{OUT[i]=d;i=i+%1u8;}}}}
+        "#
+        );
+        let p = aun_front::compile_str(0, &source).unwrap();
+        for opts in [CompileOptions::debug(), CompileOptions::release()] {
+            let out = aun_z80::compile_z80_with_options(&p, &[], opts).unwrap();
+            let addr = out.globals.iter().find(|g| g.name == "VALUE").unwrap().addr;
+            let mut cpu = Z80::new();
+            let mut hal = MockHal::default();
+            cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+                .copy_from_slice(&out.resident_bin);
+            let value = 12345678u64 % aun_ir::bcd::modulus(n);
+            for (i, byte) in aun_ir::bcd::pack(value as i64, n).iter().enumerate() {
+                cpu.write8(addr + i as u16, *byte);
+            }
+            let baseline = cpu.call(&mut hal, out.symbols["baseline"], 0, 200000);
+            let expected: Vec<_> = (0..n).map(|i| cpu.read8(0x9000 + u16::from(i))).collect();
+            let lsd = cpu.call(&mut hal, out.symbols["lsd"], 0, 200000);
+            assert_eq!(
+                (0..n)
+                    .map(|i| cpu.read8(0x9000 + u16::from(i)))
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            let msd = cpu.call(&mut hal, out.symbols["msd"], 0, 200000);
+            assert_eq!(
+                (0..n)
+                    .rev()
+                    .map(|i| cpu.read8(0x9000 + u16::from(i)))
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            eprintln!(
+                "digits={n}: baseline={baseline}, lsd={lsd}, msd={msd}, bytes={}",
+                out.resident_bin.len()
+            );
+            let budget = if n == 8 {
+                baseline / 2
+            } else {
+                baseline * 4 / 5
+            };
+            assert!(lsd <= budget, "LSD {lsd} exceeds {budget}");
+            assert!(msd <= budget, "MSD {msd} exceeds {budget}");
+            assert!(out.resident_bin.len() <= if n == 8 { 1700 } else { 1100 });
+            assert!(out.max_stack_bytes <= 32);
+            for value in [0u64, 12, 123] {
+                for (i, byte) in aun_ir::bcd::pack(value as i64, n).iter().enumerate() {
+                    cpu.write8(addr + i as u16, *byte);
+                }
+                for (entry, reverse) in [("sig_msd", false), ("sig_lsd", true)] {
+                    cpu.call(&mut hal, out.symbols[entry], 0, 200000);
+                    let mut expected: Vec<_> =
+                        value.to_string().bytes().map(|b| b - b'0').collect();
+                    if reverse {
+                        expected.reverse();
+                    }
+                    assert_eq!(cpu.read8(0x9100) as usize, expected.len());
+                    assert_eq!(
+                        (0..expected.len())
+                            .map(|i| cpu.read8(0x9000 + i as u16))
+                            .collect::<Vec<_>>(),
+                        expected
+                    );
+                }
+            }
+        }
+    }
+}

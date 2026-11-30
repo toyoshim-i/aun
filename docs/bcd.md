@@ -112,3 +112,41 @@ the same semantics; MCS-51 uses a portable expansion into ordinary integer
 IR. This keeps the decimal rules independent of an ISA. Helpers are shared
 by operation, width and arithmetic mode; their code size and validation cost
 should be considered when comparing BCD with binary counters.
+
+## Walking digits without a conversion buffer
+
+Use `for digit in value.digits_msd()` for most-significant-first traversal,
+or `.digits_lsd()` for least-significant-first traversal. Both yield numeric
+`u8` digits, omit leading zeroes, and yield one zero for a zero value.
+Use `.digits_msd_padded()` or `.digits_lsd_padded()` to yield exactly `N`
+digits, including leading zeroes. These are compiler-supported `for` forms;
+they do not create a general iterator object and cannot be stored in a local.
+
+```aun
+// Right-aligned decimal display, without first counting significant digits.
+let mut x: u8 = 19u8;
+for digit in score.digits_lsd() {
+    draw_digit(x, digit); // application function, digit is 0..=9
+    x = x -% 1u8;
+}
+
+// Fixed-width display from left to right, including zero padding.
+let mut x: u8 = 0u8;
+for digit in score.digits_msd_padded() {
+    draw_digit(x, digit);
+    x = x +% 1u8;
+}
+```
+
+The receiver (a BCD value or reference) is evaluated and snapshotted once.
+All packed bytes, including omitted leading zeroes and odd-width padding,
+are validated before the first iteration. Changing the original in the body
+does not change the sequence. The digit binding is immutable; `break`,
+`continue` and nested loops work as for other `for` loops. The inferred WCET
+iteration bound is `N`, including for significant-digit traversal.
+
+Traversal has O(N) work and uses one cached packed byte for its two digits.
+It avoids the repeated snapshots, full validation and index dispatch of
+calling `.digit(i)` for every position. Significant-digit traversal first
+finds the highest nonzero digit in the already validated snapshot. Choose
+`_padded` when the complete width is wanted, avoiding that length scan.

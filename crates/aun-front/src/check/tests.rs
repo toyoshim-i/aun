@@ -1970,3 +1970,15 @@ fn bcd_rejects_unsupported_types_and_operations() {
         assert!(crate::compile_str(0, src).is_err(), "accepted {src}");
     }
 }
+
+#[test]
+fn bcd_iteration_rejects_invalid_receivers_and_bindings() {
+    for src in [
+        "fn f(){let value:u8=123;for d in value.digits_msd(){}}",
+        "fn f(){let value:bcd<3>=123;for d in value.digits_msd(){d=0u8;}}",
+        "fn f(){let value:bcd<3>=123;let iterator=value.digits_msd();}",
+        "fn f(){let value:bcd<3>=123;for d in value.digits_lsd(1u8){}}",
+    ] {
+        assert!(crate::compile_str(0, src).is_err(), "accepted {src}");
+    }
+}

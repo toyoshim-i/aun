@@ -1640,6 +1640,19 @@ impl Parser {
                     if self.check(&TokenKind::LBrace)
                         && let ExprKind::MethodCall { receiver, method, args } = &start_expr.kind
                         && args.is_empty()
+                        && matches!(method.as_str(), "digits_msd" | "digits_lsd" | "digits_msd_padded" | "digits_lsd_padded")
+                    {
+                        let value=(**receiver).clone();
+                        let msd=method.starts_with("digits_msd");
+                        let padded=method.ends_with("_padded");
+                        let body=self.parse_block()?;
+                        let span=Span::new(fstart.file_id,fstart.start,body.span.end);
+                        stmts.push(Stmt::ForBcd{var,value,msd,padded,body,max_iters,span});
+                        continue;
+                    }
+                    if self.check(&TokenKind::LBrace)
+                        && let ExprKind::MethodCall { receiver, method, args } = &start_expr.kind
+                        && args.is_empty()
                         && matches!(method.as_str(), "iter_handles" | "iter_mut")
                     {
                         let by_ref = method == "iter_mut";

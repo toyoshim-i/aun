@@ -752,7 +752,7 @@ impl Resolver {
                     self.rewrite_block(mod_id, body, locals);
                     locals.pop();
                 }
-                Stmt::ForPool { var, pool, body, .. } => {
+                Stmt::ForBcd { var, value: pool, body, .. } | Stmt::ForPool { var, pool, body, .. } => {
                     self.rewrite_expr(mod_id, pool, locals);
                     locals.push(HashSet::from([var.clone()]));
                     self.rewrite_block(mod_id, body, locals);

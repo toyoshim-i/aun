@@ -606,6 +606,8 @@ impl<'a> FnLowerer<'a> {
                 self.scopes.pop();
                 self.cur_bb = exit_bb;
             }
+            Stmt::ForBcd { var, value, msd, padded, body, max_iters, span } =>
+                self.lower_for_bcd(var,value,*msd,*padded,body,*max_iters,*span),
             Stmt::ForPool {
                 var,
                 pool,
@@ -770,19 +772,19 @@ impl<'a> FnLowerer<'a> {
         self.cur_bb = exit_bb;
     }
 
-    fn emit_u8_const(&mut self, val: i64) -> ValueId {
+    pub(super) fn emit_u8_const(&mut self, val: i64) -> ValueId {
         let dst = self.fresh_val();
         self.emit(IrInst::ConstInt { dst, ty: IrType::Int(IntType::U8), val });
         dst
     }
 
-    fn emit_load_u8(&mut self, slot: SlotId) -> ValueId {
+    pub(super) fn emit_load_u8(&mut self, slot: SlotId) -> ValueId {
         let dst = self.fresh_val();
         self.emit(IrInst::LoadLocal { dst, slot, ty: IrType::Int(IntType::U8) });
         dst
     }
 
-    fn emit_u8_op(&mut self, op: IrBinOp, lhs: ValueId, rhs: ValueId, site_id: u16) -> ValueId {
+    pub(super) fn emit_u8_op(&mut self, op: IrBinOp, lhs: ValueId, rhs: ValueId, site_id: u16) -> ValueId {
         let dst = self.fresh_val();
         self.emit(IrInst::BinOp {
             dst,

@@ -2730,3 +2730,74 @@ mod bcd_width_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod bcd_iteration_tests {
+    use super::*;
+    #[test]
+    fn bcd_digit_iteration_widths_order_and_snapshot() {
+        for n in 1u8..=16 {
+            let text: String = (0..n)
+                .map(|i| char::from(b'0' + (i * 3 + 1) % 10))
+                .collect();
+            let digits = text
+                .chars()
+                .map(|c| format!("{}u8", c.to_digit(10).unwrap()))
+                .collect::<Vec<_>>()
+                .join(",");
+            let src = format!(
+                r#"
+                #[test] fn run(){{
+                    let value:bcd<{n}>={text};let expected:[u8;{n}]=[{digits}];
+                    let mut i:u8=0u8;for d in value.digits_msd(){{assert!(d==expected[i]);i=i+%1u8;}}assert!(i=={n}u8);
+                    let mut i:u8={n}u8;for d in (&value).digits_lsd(){{i=i-%1u8;assert!(d==expected[i]);}}assert!(i==0u8);
+                    let zero:bcd<{n}>=0;let mut count:u8=0u8;for d in zero.digits_msd_padded(){{assert!(d==0u8);count=count+%1u8;}}assert!(count=={n}u8);
+                }}
+            "#
+            );
+            let raw = aun_front::compile_str(0, &src).unwrap_or_else(|e| panic!("{e:#?}"));
+            for optimize in [false, true] {
+                let mut p = raw.clone();
+                if optimize {
+                    let mut cfg = aun_ir::opt::OptConfig::default();
+                    cfg.keep_test_roots = true;
+                    aun_ir::opt::optimize_program_with_config(&mut p, &cfg);
+                }
+                aun_ir::verify::verify_program(&p).unwrap();
+                for (name, result) in Interpreter::new().run_tests(&p) {
+                    assert_eq!(
+                        result,
+                        TestOutcome::Passed,
+                        "width={n} optimize={optimize} {name}"
+                    );
+                }
+            }
+        }
+        let src = r#"
+            static mut G:bcd<5>=12345;static mut CALLS:u8;
+            fn get()->bcd<5>{CALLS=CALLS+%1u8;G}
+            #[test] fn flow(){
+                let mut result:u32=0u32;
+                for d in get().digits_lsd(){G=0;result=result*%10u32+%(d as u32);}
+                assert!(result==54321u32);assert!(CALLS==1u8);
+                let value:bcd<5>=12345;let mut result:u16=0u16;
+                for d in value.digits_msd(){if d==2u8{continue;}if d==5u8{break;}result=result*%10u16+%(d as u16);}
+                assert!(result==134u16);
+                let padded:bcd<8>=123;let mut count:u8=0u8;for d in padded.digits_lsd(){count=count+%1u8;}assert!(count==3u8);
+                let mut count:u8=0u8;for d in padded.digits_msd_padded(){count=count+%1u8;}assert!(count==8u8);
+                let zero:bcd<8>=0;let mut count:u8=0u8;for d in zero.digits_msd(){assert!(d==0u8);count=count+%1u8;}assert!(count==1u8);
+                let small:bcd<2>=12;let mut sum:u8=0u8;for d in small.digits_msd(){for d in small.digits_lsd(){sum=sum+%d;}}assert!(sum==6u8);
+            }
+            #[test] #[should_panic(InvalidBcd)] fn invalid(){let mut value:bcd<5>=12345;mem_write_u8(((&mut value) as u16)+%2u16,16u8);for d in value.digits_lsd(){break;}}
+        "#;
+        let mut p = aun_front::compile_str(0, src).unwrap_or_else(|e| panic!("{e:#?}"));
+        let mut cfg = aun_ir::opt::OptConfig::default();
+        cfg.keep_test_roots = true;
+        aun_ir::opt::optimize_program_with_config(&mut p, &cfg);
+        let mut interp = Interpreter::new();
+        interp.check_overflow = false;
+        for (name, result) in interp.run_tests(&p) {
+            assert_eq!(result, TestOutcome::Passed, "{name}");
+        }
+    }
+}

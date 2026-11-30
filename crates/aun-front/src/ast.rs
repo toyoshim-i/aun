@@ -312,6 +312,16 @@ pub enum Stmt {
         max_iters: Option<u32>,
         span: Span,
     },
+    /// Bounded numeric digit traversal, snapshotting and validating once.
+    ForBcd {
+        var: String,
+        value: Expr,
+        msd: bool,
+        padded: bool,
+        body: Block,
+        max_iters: Option<u32>,
+        span: Span,
+    },
     /// `for h in pool.iter_handles()` / `for item in pool.iter_mut()`.
     ForPool {
         var: String,
