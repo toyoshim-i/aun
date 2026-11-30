@@ -403,8 +403,10 @@ impl ProgramAnalysis {
             let mut ix_inner_region = None;
             let ix_static_elem = if ix_param_slot.is_none() {
                 if let Some(lslot) = ix_local_slot {
+                    // An inlined reference can alias a locally indexed element too.
+                    // Keep the element's wider IX lifetime instead of letting its
+                    // local alias displace it around just the inlined accesses.
                     if let Some(ref ise) = strict_ise
-                        && ise.hoist_param.is_some()
                         && ise.alias_slots.contains_key(&lslot)
                     {
                         ix_local_slot = None;
@@ -5246,6 +5248,48 @@ fn detect_byte_copy_loops(program: &IrProgram, func: &IrFunction) -> Vec<ByteCop
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn locally_indexed_element_keeps_ix_across_inlined_alias() {
+        for index_ty in ["u8", "u16"] {
+            let src = format!(
+                r#"
+                struct Item {{ a: u16, b: u16, c: u16, d: u16 }}
+                static mut ITEMS: [Item; 3];
+                fn read(p: &Item) -> u16 {{ p.a +% p.b +% p.c +% p.d }}
+                pub fn main(input: {index_ty}) -> u16 {{
+                    let index: {index_ty} = input +% 1{index_ty};
+                    let first: u16 = ITEMS[index].a;
+                    let middle: u16 = read(&ITEMS[index]);
+                    first +% middle +% ITEMS[index].d
+                }}
+            "#
+            );
+            let mut program = aun_front::compile_str(0, &src).unwrap();
+            aun_ir::opt::optimize_program(&mut program);
+            crate::loop_opt::optimize_z80_program(&mut program, true);
+            let analysis = ProgramAnalysis::analyze(&program);
+            let i = program
+                .functions
+                .iter()
+                .position(|f| f.name == "main")
+                .unwrap();
+            let facts = &analysis.fns[i];
+            let elem = facts
+                .ix_static_elem
+                .as_ref()
+                .expect("keep element IX lifetime");
+            assert!(elem.hoist_param.is_none(), "index is computed locally");
+            assert!(
+                !elem.alias_slots.is_empty(),
+                "inlined reference shares element IX"
+            );
+            assert!(
+                facts.ix_local_slot.is_none(),
+                "alias must not displace its element"
+            );
+        }
+    }
 
     #[test]
     fn ix_param_promotes_through_ssa_alias_slots() {

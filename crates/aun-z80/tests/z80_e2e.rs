@@ -1769,12 +1769,32 @@ fn z80_e2e_aun_mdxnt_driver_matches_mock_and_hand_asm() {
     fs::write(&aun_s, &sdas).expect("write mdxnt_drv_aun.s");
     assemble_sdasz80(&aun_s, &aun_rel);
 
+    // Quality budgets from the pre-#80 baseline. Inlined aliases must not
+    // shorten the existing static-element IX lifetime in ssg_restore_channel.
+    let rel = fs::read_to_string(&aun_rel).expect("read assembled MDXNT object");
+    let code_bytes = rel
+        .lines()
+        .find_map(|line| {
+            let fields: Vec<_> = line.split_whitespace().collect();
+            (fields.len() >= 4 && fields[..3] == ["A", "_CODE", "size"])
+                .then(|| usize::from_str_radix(fields[3], 16).expect("CODE size"))
+        })
+        .expect("MDXNT CODE area");
+    assert!(code_bytes <= 5342, "MDXNT CODE regression: {code_bytes} bytes");
+    assert!(ram_bytes <= 481, "MDXNT RAM regression: {ram_bytes} bytes");
+
     let aun_img = link_sdldz80(
         &tmp.path.join("aun_test"),
         &[hal_rel.as_path(), aun_rel.as_path()],
     );
     let mut aun_vm = DriverVm::from_image(aun_img);
     let aun_snap = run_both_scenarios(&mut aun_vm);
+
+    assert!(
+        aun_snap.total_cycles <= 90749,
+        "MDXNT basic-path cycle regression: {}",
+        aun_snap.total_cycles
+    );
 
     eprintln!(
         "[z80_e2e] Aun mdxnt_drv: RAM={ram_bytes}B, max_stack={max_stack}B, total_cycles={}",
