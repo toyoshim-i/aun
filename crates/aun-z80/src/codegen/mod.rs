@@ -1,5 +1,6 @@
 //! Phase 1 Z80 code generator lowering `aun-ir` + *Uchiguri* static RAM layout to Z80 assembly.
 
+mod bcd;
 mod binop;
 pub(crate) mod func;
 mod inst;

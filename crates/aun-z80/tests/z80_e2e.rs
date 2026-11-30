@@ -14737,7 +14737,9 @@ fn z80_e2e_bcd_odd_even_arithmetic_and_decimal_shifts() {
         let out = aun_z80::compile_z80_with_options(&p, &[], CompileOptions::release()).unwrap();
         assert!(out.asm_listing.contains("daa"));
         assert!(out.asm_listing.contains("rld"));
-        assert!(out.asm_listing.contains("rrd"));
+        if digits > 1 {
+            assert!(out.asm_listing.contains("rrd"));
+        }
         let addr = |name: &str| out.globals.iter().find(|g| g.name == name).unwrap().addr;
         let mut cpu = Z80::new();
         let mut hal = MockHal::default();
@@ -14845,10 +14847,10 @@ fn z80_e2e_bcd_decimal_byte_carry_and_borrow_exhaustive() {
 fn z80_e2e_bcd_runtime_integer_conversion_and_checks() {
     let source = r#"
         static mut INPUT:u32;static mut SIGNED:i16;static mut VALUE:bcd<16>;static mut NEG:bcd<5>;
-        static mut RESULT:u32;static mut SHIFT:u8;
+        static mut RESULT:u32;static mut SHIFT:u8;static mut PACKED:[u8;8] @ 0x9400;
         pub fn convert(){VALUE=INPUT as bcd<16>;RESULT=VALUE as u32;NEG=SIGNED as bcd<5>;}
         pub fn checked(){let a:bcd<3>=999;let b:bcd<3>=1;let c:bcd<3>=a+b;RESULT=c as u32;}
-        pub fn invalid(){RESULT=VALUE as u32;}
+        pub fn invalid(){let value:bcd<16>=bcd<16>::from(&PACKED);RESULT=value as u32;}
         pub fn shift(){VALUE=VALUE>>SHIFT;RESULT=VALUE as u32;}
     "#;
     let p = aun_front::compile_str(0, source).unwrap();
@@ -14902,7 +14904,7 @@ fn z80_e2e_bcd_runtime_integer_conversion_and_checks() {
             ),
             ("invalid", Some(aun_ir::PanicCode::InvalidBcd)),
         ] {
-            cpu.write8(addr("VALUE"), 0xfa);
+            cpu.write8(addr("PACKED"), 0xfa);
             cpu.sp = 0xf000;
             cpu.push16(0xffff);
             cpu.pc = out.symbols[entry];
@@ -14940,6 +14942,7 @@ fn z80_e2e_bcd_digit_traversal_cost_and_directions() {
         );
         let p = aun_front::compile_str(0, &source).unwrap();
         for opts in [CompileOptions::debug(), CompileOptions::release()] {
+            let release=opts.release;
             let out = aun_z80::compile_z80_with_options(&p, &[], opts).unwrap();
             let addr = out.globals.iter().find(|g| g.name == "VALUE").unwrap().addr;
             let mut cpu = Z80::new();
@@ -14971,14 +14974,13 @@ fn z80_e2e_bcd_digit_traversal_cost_and_directions() {
                 "digits={n}: baseline={baseline}, lsd={lsd}, msd={msd}, bytes={}",
                 out.resident_bin.len()
             );
-            let budget = if n == 8 {
-                baseline / 2
-            } else {
-                baseline * 4 / 5
-            };
+            // Both paths improved when implicit validity checks were removed.
+            // Keep absolute ceilings as well as requiring a win over current digit().
+            assert!(lsd<=baseline && msd<=baseline);
+            let budget=match (n,release){(3,false)=>1100,(3,true)=>800,(8,false)=>2800,_=>1900};
             assert!(lsd <= budget, "LSD {lsd} exceeds {budget}");
             assert!(msd <= budget, "MSD {msd} exceeds {budget}");
-            assert!(out.resident_bin.len() <= if n == 8 { 1700 } else { 1100 });
+            assert!(out.resident_bin.len() <= 900);
             assert!(out.max_stack_bytes <= 32);
             for value in [0u64, 12, 123] {
                 for (i, byte) in aun_ir::bcd::pack(value as i64, n).iter().enumerate() {
@@ -15112,12 +15114,12 @@ fn z80_e2e_bcd_chain_preserves_checked_failures_and_aliases() {
     for n in [3u8, 8] {
         let src = format!(
             r#"
-            static mut A:bcd<{n}>;static mut B:bcd<{n}>;static mut R:bcd<{n}>;
+            static mut A:bcd<{n}>;static mut B:bcd<{n}>;static mut R:bcd<{n}>;static mut RAW:[u8;{bytes}] @ 0x9400;
             pub fn checked(){{R=A+B;}}
-            pub fn sat(){{R=A+|B;}}
+            pub fn sat(){{let a:bcd<{n}>=bcd<{n}>::from(&RAW);R=a+|B;}}
             fn mutate()->bcd<{n}>{{R=2;3 as bcd<{n}>}}
             pub fn alias(){{R=R+%mutate();}}
-        "#
+        "#,bytes=n.div_ceil(2)
         );
         let p = aun_front::compile_str(0, &src).unwrap();
         for opts in [CompileOptions::debug(), CompileOptions::release()] {
@@ -15136,12 +15138,12 @@ fn z80_e2e_bcd_chain_preserves_checked_failures_and_aliases() {
             write(&mut cpu, "R", 1);
             cpu.call(&mut hal, out.symbols["alias"], 0, 100000);
             assert_eq!(cpu.read8(addr("R")), 4);
-            for (entry, bad) in [("checked", false), ("checked", true), ("sat", true)] {
+            for (entry, bad) in [("checked", false), ("sat", true)] {
                 write(&mut cpu, "A", aun_ir::bcd::modulus(n) - 1);
                 write(&mut cpu, "B", 1);
                 write(&mut cpu, "R", 42);
                 if bad {
-                    cpu.write8(addr("A"), 0xfa);
+                    cpu.write8(addr("RAW"), 0xfa);
                 }
                 cpu.sp = 0xf000;
                 cpu.write8(0xffff, 0x76);
@@ -15177,5 +15179,84 @@ fn z80_e2e_bcd_chain_preserves_checked_failures_and_aliases() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn z80_e2e_bcd_fast_integer_conversion_all_widths(){
+    for n in [1u8,2,3,4,5,8,9,10,15,16] {
+        let mut src=format!("static mut R:bcd<{n}>;");
+        for ty in ["i8","u8","i16","u16","i32","u32"]{src.push_str(&format!("static mut V{ty}:{ty};pub fn cv{ty}(){{R=V{ty} as bcd<{n}>;}}"));}
+        let p=aun_front::compile_str(0,&src).unwrap();let out=aun_z80::compile_z80_with_options(&p,&[],CompileOptions::release()).unwrap();
+        let addr=|name:&str|out.globals.iter().find(|g|g.name==name).unwrap().addr;let mut cpu=Z80::new();let mut hal=MockHal::default();cpu.ram[out.code_origin as usize..out.code_origin as usize+out.resident_bin.len()].copy_from_slice(&out.resident_bin);
+        for ty in ["i8","u8","i16","u16","i32","u32"] {
+            let len=if ty.ends_with('8'){1}else if ty.ends_with("16"){2}else{4};
+            let mut values=vec![0u32,1,9,10,99,100,255,256,32767,32768,65535,65536,0x7fff_ffff,0x8000_0000,u32::MAX];
+            if len==1{values=(0..=255).collect();}else{let mut seed=0x9876ab12u32;for _ in 0..32{seed=seed.wrapping_mul(1664525).wrapping_add(1013904223);values.push(seed);}}
+            for bits in values {
+                for(i,b)in bits.to_le_bytes().iter().take(len).enumerate(){cpu.write8(addr(&format!("V{ty}"))+i as u16,*b);}
+                cpu.sp=0xf000;cpu.write8(0xffff,0x76);cpu.push16(0xffff);cpu.pc=out.symbols[&format!("cv{ty}")];cpu.halted=false;let start=cpu.steps;let mut min=cpu.sp;
+                while !cpu.halted{assert!(cpu.steps-start<100000);cpu.step(&mut hal);if !cpu.halted{min=min.min(cpu.sp);}}
+                assert_eq!(cpu.sp,0xf000);assert!(0xf000-min<=out.max_stack_bytes,"{ty} n={n}: used {}, bound {}",0xf000-min,out.max_stack_bytes);
+                let value=match ty{"i8"=>bits as i8 as i64,"u8"=>bits as u8 as i64,"i16"=>bits as i16 as i64,"u16"=>bits as u16 as i64,"i32"=>bits as i32 as i64,_=>i64::from(bits)};
+                let got:Vec<_>=(0..n.div_ceil(2)).map(|i|cpu.read8(addr("R")+u16::from(i))).collect();assert_eq!(got,aun_ir::bcd::pack(value,n),"{ty} n={n} bits={bits:x}");
+            }
+        }
+    }
+}
+
+#[test]
+fn z80_e2e_bcd_issue121_whole_score_path(){
+    let source=r#"
+        static mut BASE:u16;static mut MULT:u16;static mut BUFF:u16;static mut LIL:u8;
+        static mut SCORE:u32;static mut PEAK:u32;static mut BSCORE:bcd<10>;static mut BPEAK:bcd<10>;
+        static mut LINE:[u8;9] @ 0x9000;
+        const POW:[u32;9]=[100000000u32,10000000u32,1000000u32,100000u32,10000u32,1000u32,100u32,10u32,1u32];
+        fn pts_u32()->u32{
+            let mut pts:u32=((BASE as u32)*(MULT as u32)+5u32)/10u32;
+            if BUFF>10u16{pts=(pts*(BUFF as u32)+5u32)/10u32;}
+            if LIL>0u8{pts=(pts*7u32)/10u32;}pts
+        }
+        pub fn cur_add(){SCORE=SCORE+pts_u32();if SCORE>PEAK{PEAK=SCORE;}}
+        pub fn bcd_add(){let pts:u32=pts_u32();BSCORE=BSCORE+|(pts as bcd<10>);if BSCORE>BPEAK{BPEAK=BSCORE;}}
+        pub fn cur_hud(){
+            let mut value:u32=SCORE;let mut seen:bool=false;
+            for i in 0u8..9u8{
+                let pow:u32=POW[i];let mut digit:u8=0u8;
+                #[max_iters(9)] while value>=pow{value=value-%pow;digit=digit+%1u8;}
+                if digit!=0u8||seen||i==8u8{LINE[i]=b'0'+%digit;seen=true;}else{LINE[i]=b' ';}
+            }
+        }
+        pub fn bcd_hud(){let mut k:u8=8u8;for digit in BSCORE.digits_lsd(){LINE[k]=b'0'+%digit;k=k-%1u8;}while k!=255u8{LINE[k]=b' ';k=k-%1u8;}}
+    "#;
+    let p=aun_front::compile_str(0,source).unwrap();let out=aun_z80::compile_z80_with_options(&p,&[],CompileOptions::release()).unwrap();
+    let addr=|name:&str|out.globals.iter().find(|g|g.name==name).unwrap().addr;
+    let mut cpu=Z80::new();let mut hal=MockHal::default();cpu.ram[out.code_origin as usize..out.code_origin as usize+out.resident_bin.len()].copy_from_slice(&out.resident_bin);
+    let mut total_old=0;let mut total_bcd=0;
+    for (base,mult,buff,lil) in [(1200u16,10u16,10u16,0u8),(1200,10,25,0),(1200,25,35,1),(0,10,10,0),(65535,65535,10,0)] {
+        for score in [123456u32,98765432] {
+            for(name,v,len)in[("BASE",u32::from(base),2),("MULT",u32::from(mult),2),("BUFF",u32::from(buff),2),("LIL",u32::from(lil),1),("SCORE",score,4),("PEAK",score+500,4)]{for(i,b)in v.to_le_bytes().iter().take(len).enumerate(){cpu.write8(addr(name)+i as u16,*b);}}
+            for(name,v)in[("BSCORE",score),("BPEAK",score+500)]{for(i,b)in aun_ir::bcd::pack(i64::from(v),10).iter().enumerate(){cpu.write8(addr(name)+i as u16,*b);}}
+            let add_old=cpu.call(&mut hal,out.symbols["cur_add"],0,1_000_000);let hud_old=cpu.call(&mut hal,out.symbols["cur_hud"],0,1_000_000);let old_line:Vec<_>=(0..9).map(|i|cpu.read8(0x9000+i)).collect();
+            let add_bcd=cpu.call(&mut hal,out.symbols["bcd_add"],0,1_000_000);let hud_bcd=cpu.call(&mut hal,out.symbols["bcd_hud"],0,1_000_000);let bcd_line:Vec<_>=(0..9).map(|i|cpu.read8(0x9000+i)).collect();assert_eq!(bcd_line,old_line);
+            for (binary,decimal) in [("SCORE","BSCORE"),("PEAK","BPEAK")] {
+                let value=u32::from_le_bytes(std::array::from_fn(|i|cpu.read8(addr(binary)+i as u16)));let packed:Vec<_>=(0..5).map(|i|cpu.read8(addr(decimal)+i)).collect();assert_eq!(aun_ir::bcd::unpack(&packed,10),Some(u64::from(value)));if binary=="SCORE"{assert_eq!(old_line,format!("{value:>9}").as_bytes());}
+            }
+            let old=add_old+hud_old;let new=add_bcd+hud_bcd;total_old+=old;total_bcd+=new;
+            eprintln!("SCOREPATH base={base} mult={mult} buff={buff} lil={lil} score={score}: u32={add_old}+{hud_old}={old}, bcd={add_bcd}+{hud_bcd}={new}");
+            assert!(new<old,"whole path regressed: {new} >= {old}");
+        }
+    }
+    eprintln!("SCOREPATH total: u32={total_old} bcd={total_bcd}, code={} stack={}",out.resident_bin.len(),out.max_stack_bytes);
+}
+
+#[test]
+fn z80_e2e_bcd_fast_comparison_all_relations(){
+    for n in [1u8,2,3,8,16] {
+        let src=format!(r#"static mut A:bcd<{n}>;static mut B:bcd<{n}>;static mut R:u8;
+        pub fn main(){{let mut r:u8=0u8;if A==B{{r=r|1u8;}}if A!=B{{r=r|2u8;}}if A<B{{r=r|4u8;}}if A<=B{{r=r|8u8;}}if A>B{{r=r|16u8;}}if A>=B{{r=r|32u8;}}R=r;}}"#);
+        let p=aun_front::compile_str(0,&src).unwrap();let out=aun_z80::compile_z80_with_options(&p,&[],CompileOptions::release()).unwrap();let addr=|name:&str|out.globals.iter().find(|g|g.name==name).unwrap().addr;let mut cpu=Z80::new();let mut hal=MockHal::default();cpu.ram[out.code_origin as usize..out.code_origin as usize+out.resident_bin.len()].copy_from_slice(&out.resident_bin);
+        let modulus=aun_ir::bcd::modulus(n);let mut values=vec![0,1,modulus-1,modulus/2];for x in [9,10,99,100,999,1000]{if x<modulus{values.push(x);}}
+        for &a in &values{for &b in &values{for(name,value)in[("A",a),("B",b)]{for(i,byte)in aun_ir::bcd::pack(value as i64,n).iter().enumerate(){cpu.write8(addr(name)+i as u16,*byte);}}cpu.call(&mut hal,out.symbols["main"],0,100000);let expected=if a==b{1|8|32}else if a<b{2|4|8}else{2|16|32};assert_eq!(cpu.read8(addr("R")),expected,"n={n}: {a} vs {b}");}}
     }
 }

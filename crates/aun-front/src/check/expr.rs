@@ -159,6 +159,7 @@ impl<'a> FnLowerer<'a> {
 
     fn lower_expr_inner(&mut self, expr: &Expr, expected: Option<&IrType>) -> Option<(ValueId, IrType)> {
         match &expr.kind {
+            ExprKind::BcdFrom{digits,bytes}=>self.bcd_from_packed(*digits,bytes,expr.span),
             ExprKind::IntLit { value, suffix } => {
                 if suffix.is_none() && let Some(IrType::Bcd { digits }) = expected {
                     let bytes = self.checker.bcd_constant(expr, *digits)?;
@@ -2172,6 +2173,14 @@ impl<'a> FnLowerer<'a> {
         expected_ty: &IrType,
     ) -> Option<()> {
         match (&expr.kind, expected_ty) {
+            (ExprKind::Cast{expr:inner,ty},IrType::Bcd{digits})=>{
+                let target=self.checker.resolve_type(ty,expr.span,false);if target!=*expected_ty{self.checker.error("BCD initializer cast must match the destination width",expr.span);return None;}
+                if let Some(bytes)=self.checker.bcd_constant(expr,*digits){let (value,_)=self.bcd_literal(bytes,*digits);self.emit_aggregate_copy_to_addr(dst_addr,value,expected_ty);return Some(());}
+                let (value,source)=self.lower_expr(inner,None)?;
+                if let IrType::Int(int)=source{self.emit(IrInst::BcdFromInt{out:dst_addr,val:value,int,digits:*digits});Some(())}
+                else{let (value,_)=self.bcd_cast(value,source,target,expr.span)?;self.emit_aggregate_copy_to_addr(dst_addr,value,expected_ty);Some(())}
+            }
+
             (
                 ExprKind::Binary {
                     op: op @ (BinOp::Add | BinOp::Sub),

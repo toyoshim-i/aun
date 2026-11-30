@@ -334,7 +334,7 @@ pub(crate) fn inst_internal_clobber_mask(
     let de = inst_de_clobber_mask(program, inst, const_ints);
     let bc = match inst {
         IrInst::InlineAsm { .. } => RegMask(RegMask::BC.0 | RegMask::IX.0),
-        IrInst::BcdChain { .. } => RegMask::BC,
+        IrInst::BcdCompare { .. } | IrInst::BcdRight { .. } | IrInst::BcdChain { .. } | IrInst::BcdFromInt { .. } => RegMask::BC,
         IrInst::PoolAlloc { .. }
         | IrInst::PoolFree { .. }
         | IrInst::PoolElemAddr { .. }
@@ -466,7 +466,7 @@ pub(crate) fn inst_internal_clobber_mask(
                     (1, IrBinOp::Shr, k) => {
                         let kc = k.clamp(0, 8);
                         matches!(kc, 0..=3 | 8)
-                            || (matches!(kc, 5..=7) && !crate::analysis::is_signed_ty(ty))
+                            || (matches!(kc, 4..=7) && !crate::analysis::is_signed_ty(ty))
                     }
                     (2, IrBinOp::Shl | IrBinOp::Shr, _) => true,
                     (4, IrBinOp::Shl, k) => k <= 3 || (8..=11).contains(&k) || k >= 16,
@@ -1585,7 +1585,7 @@ mod tests {
                     IrInst::BinOp {
                         dst: 2,
                         op: IrBinOp::Shr,
-                        ty: u8t.clone(),
+                        ty: IrType::Int(IntType::I8),
                         mode: aun_ir::ArithMode::Wrapping,
                         lhs: 0,
                         rhs: 0,
@@ -1680,7 +1680,7 @@ mod tests {
         let analysis = ProgramAnalysis::analyze(&prog);
         assert!(
             analysis.fn_clobbers[0].contains(RegMask::B),
-            "u8 >> 4 uses djnz B and must mark B clobbered"
+            "i8 >> 4 uses djnz B and must mark B clobbered"
         );
         assert_eq!(analysis.fns[0].reg_alloc.slot_reg(1), Some(RegLoc::C));
         assert_eq!(analysis.fns[1].reg_alloc.slot_reg(0), Some(RegLoc::C));
@@ -1742,10 +1742,10 @@ mod tests {
                     IrInst::StoreLocal { slot: 1, val: 0, ty: u8t.clone() },       // 1 (c_hold: 4 uses)
                     IrInst::LoadLocal { dst: 1, slot: 0, ty: i16t.clone() },       // 2
                     IrInst::StoreLocal { slot: 2, val: 0, ty: u8t.clone() },       // 3 (span_b: 3 uses [3, 6])
-                    IrInst::BinOp {                                                // 4 (clobbers B via u8 >> 4!)
+                    IrInst::BinOp {                                                // 4 (clobbers B via i8 >> 4!)
                         dst: 2,
                         op: IrBinOp::Shr,
-                        ty: u8t.clone(),
+                        ty: IrType::Int(IntType::I8),
                         mode: aun_ir::ArithMode::Wrapping,
                         lhs: 0,
                         rhs: 0,
@@ -1794,10 +1794,10 @@ mod tests {
                 insts: vec![
                     IrInst::ConstInt { dst: 0, ty: u8t.clone(), val: 4 },          // 0
                     IrInst::LoadLocal { dst: 1, slot: 0, ty: u8t.clone() },        // 1 (load B)
-                    IrInst::BinOp {                                                // 2 (clobbers B via u8 >> 4!)
+                    IrInst::BinOp {                                                // 2 (clobbers B via i8 >> 4!)
                         dst: 2,
                         op: IrBinOp::Shr,
-                        ty: u8t.clone(),
+                        ty: IrType::Int(IntType::I8),
                         mode: aun_ir::ArithMode::Wrapping,
                         lhs: 1,
                         rhs: 0,
@@ -2014,10 +2014,10 @@ pub fn two_hot_u8s(init1: u8, init2: u8, init_w: u16) -> u8 {
         let u8t = IrType::Int(IntType::U8);
         let i8t = IrType::Int(IntType::I8);
         let mut consts = HashMap::new();
-        for k in [5i64, 6, 7] {
+        for k in [4i64, 5, 6, 7] {
             consts.insert(k as ValueId, k);
         }
-        for k in [5u32, 6, 7] {
+        for k in [4u32, 5, 6, 7] {
             let shl_u8 = IrInst::BinOp {
                 dst: 10,
                 op: IrBinOp::Shl,

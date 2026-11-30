@@ -2041,6 +2041,14 @@ impl Parser {
             }
             TokenKind::Ident(name) => {
                 self.bump();
+                if name=="bcd" && self.check(&TokenKind::Lt) && self.peek_at(2)==&TokenKind::Gt && self.peek_at(3)==&TokenKind::ColonColon {
+                    self.bump();let digit=self.bump();let TokenKind::IntLit{value,..}=digit.kind else{self.diagnostics.push(Diagnostic::error("expected BCD digit count",digit.span));return None;};
+                    if !(1..=16).contains(&value){self.diagnostics.push(Diagnostic::error("bcd<N> requires 1..=16 decimal digits",digit.span));return None;}
+                    self.expect(&TokenKind::Gt,"expected `>`")?;self.expect(&TokenKind::ColonColon,"expected `::`")?;
+                    let (method,span)=self.expect_ident("expected BCD constructor")?;if method!="from"{self.diagnostics.push(Diagnostic::error("expected `bcd<N>::from`",span));return None;}
+                    self.expect(&TokenKind::LParen,"expected `(`")?;let bytes=self.parse_expr(0)?;let end=self.expect(&TokenKind::RParen,"expected `)`")?.span;
+                    return Some(Expr{kind:ExprKind::BcdFrom{digits:value as u8,bytes:Box::new(bytes)},span:Span::new(tok.span.file_id,tok.span.start,end.end)});
+                }
                 // Contextual `critical { ... }` block
                 if allow_struct_lit && name == "critical" && self.check(&TokenKind::LBrace) {
                     let body = self.parse_block()?;

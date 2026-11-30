@@ -187,6 +187,19 @@ impl Interpreter {
 
             for inst in &bb.insts[inst_start..] {
                 match inst {
+                    IrInst::BcdCompare{dst,lhs,rhs,digits,op}=>{
+                        let n=usize::from(*digits).div_ceil(2);let l=vals[*lhs as usize] as usize;let r=vals[*rhs as usize] as usize;
+                        let ord=mem[l..l+n].iter().rev().cmp(mem[r..r+n].iter().rev());
+                        vals[*dst as usize]=i64::from(match op{IrBinOp::Eq=>ord.is_eq(),IrBinOp::Ne=>!ord.is_eq(),IrBinOp::Lt=>ord.is_lt(),IrBinOp::Le=>!ord.is_gt(),IrBinOp::Gt=>ord.is_gt(),_=>!ord.is_lt()});
+                    }
+                    IrInst::BcdRight{out,val,digits,amount}=>{
+                        let src=vals[*val as usize] as usize;let dst=vals[*out as usize] as usize;let n=usize::from(*digits).div_ceil(2);let bytes=mem[src..src+n].to_vec();
+                        for i in 0..n {let offset=i+usize::from(*amount)/2;mem[dst+i]=if *amount>=*digits{0}else if amount%2==0{bytes.get(offset).copied().unwrap_or(0)}else{(bytes.get(offset).copied().unwrap_or(0)>>4)|(bytes.get(offset+1).copied().unwrap_or(0)<<4)};}
+                    }
+                    IrInst::BcdFromInt{out,val,int,digits}=>{
+                        let v=vals[*val as usize];let v=match int{IntType::I8=>v as i8 as i64,IntType::U8=>v as u8 as i64,IntType::I16=>v as i16 as i64,IntType::U16=>v as u16 as i64,IntType::I32=>v as i32 as i64,IntType::U32=>v as u32 as i64};
+                        let bytes=aun_ir::bcd::pack(v,*digits);let addr=vals[*out as usize] as usize;mem[addr..addr+bytes.len()].copy_from_slice(&bytes);
+                    }
                     IrInst::BcdChain {
                         dst,
                         out,
@@ -2703,8 +2716,8 @@ mod bcd_tests {
         #[test] #[should_panic(Overflow)] fn add(){let a:bcd<3>=999;let b:bcd<3>=1;let c:bcd<3>=a+b;}
         #[test] #[should_panic(Overflow)] fn sub(){let a:bcd<3>=0;let b:bcd<3>=1;let c:bcd<3>=a-b;}
         #[test] #[should_panic(Overflow)] fn shift(){let a:bcd<3>=123;let c:bcd<3>=a<<1u8;}
-        #[test] #[should_panic(InvalidBcd)] fn invalid(){let mut a:bcd<3>=1;mem_write_u8((&mut a) as u16,250u8);let v:u16=a as u16;}
-        #[test] #[should_panic(InvalidBcd)] fn padding(){let mut a:bcd<3>=1;mem_write_u8(((&mut a) as u16)+%1u16,16u8);let v:u16=a as u16;}
+        #[test] #[should_panic(InvalidBcd)] fn invalid(){let raw:[u8;2]=[250u8,0u8];let a:bcd<3>=bcd<3>::from(&raw);let v:u16=a as u16;}
+        #[test] #[should_panic(InvalidBcd)] fn padding(){let raw:[u8;2]=[1u8,16u8];let a:bcd<3>=bcd<3>::from(&raw);let v:u16=a as u16;}
         "#;
         let p = aun_front::compile_str(0, src).unwrap_or_else(|e| panic!("{e:#?}"));
         for (name, result) in Interpreter::new().run_tests(&p) {
@@ -2821,7 +2834,7 @@ mod bcd_iteration_tests {
                 let zero:bcd<8>=0;let mut count:u8=0u8;for d in zero.digits_msd(){assert!(d==0u8);count=count+%1u8;}assert!(count==1u8);
                 let small:bcd<2>=12;let mut sum:u8=0u8;for d in small.digits_msd(){for d in small.digits_lsd(){sum=sum+%d;}}assert!(sum==6u8);
             }
-            #[test] #[should_panic(InvalidBcd)] fn invalid(){let mut value:bcd<5>=12345;mem_write_u8(((&mut value) as u16)+%2u16,16u8);for d in value.digits_lsd(){break;}}
+            #[test] #[should_panic(InvalidBcd)] fn invalid(){let raw:[u8;3]=[69u8,35u8,16u8];let value:bcd<5>=bcd<5>::from(&raw);for d in value.digits_lsd(){break;}}
         "#;
         let mut p = aun_front::compile_str(0, src).unwrap_or_else(|e| panic!("{e:#?}"));
         let mut cfg = aun_ir::opt::OptConfig::default();
@@ -2831,6 +2844,39 @@ mod bcd_iteration_tests {
         interp.check_overflow = false;
         for (name, result) in interp.run_tests(&p) {
             assert_eq!(result, TestOutcome::Passed, "{name}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod bcd_fast_boundary_tests {
+    use super::*;
+    #[test]
+    fn packed_from_checks_all_bytes_once_and_owns_the_result(){
+        let src=r#"
+            pub fn low(x:u8)->u16{let bytes:[u8;1]=[x];let value:bcd<2>=bcd<2>::from(&bytes);value as u16}
+            pub fn top(x:u8)->u16{let bytes:[u8;2]=[0u8,x];let value:bcd<3>=bcd<3>::from(&bytes);value as u16}
+            #[test] fn owns(){let mut bytes:[u8;2]=[35u8,1u8];let value:bcd<3>=bcd<3>::from(&bytes);bytes[0u8]=255u8;assert!(value as u16==123u16);}
+        "#;
+        let raw=aun_front::compile_str(0,src).unwrap();
+        for portable in [false,true]{let mut p=raw.clone();if portable{aun_ir::bcd::lower_portable(&mut p);}let mut cfg=aun_ir::opt::OptConfig::default();cfg.keep_test_roots=true;aun_ir::opt::optimize_program_with_config(&mut p,&cfg);
+            for (name,result) in Interpreter::new().run_tests(&p){assert_eq!(result,TestOutcome::Passed,"{name}");}
+            for byte in 0..=255u8 {for (name,valid,expected) in [("low",byte&15<=9 && byte>>4<=9,u16::from(byte>>4)*10+u16::from(byte&15)),("top",byte<=9,u16::from(byte)*100)] {
+                let fid=p.functions.iter().find(|f|f.name==name).unwrap().id;let result=Interpreter::new().exec_function(&p,fid,&[i64::from(byte)]);
+                if valid{assert_eq!(result.unwrap(),Some(i64::from(expected)));}else{assert_eq!(result.unwrap_err().code,PanicCode::InvalidBcd);}
+            }}
+        }
+    }
+    #[test]
+    fn numeric_conversion_portable_signed_boundaries_all_precisions(){
+        for n in 1..=16u8 {
+            let mut src=String::new();for ty in ["i8","u8","i16","u16","i32","u32"]{src.push_str(&format!("pub fn cv_{ty}(x:{ty})->u32{{let value:bcd<{n}>=x as bcd<{n}>;{}value as u32}}",if n%2==1{format!("assert!(mem_read_u8(addr_of(value)+%{}u16)<=9u8);",n/2)}else{String::new()}));}
+            let raw=aun_front::compile_str(0,&src).unwrap();
+            for portable in [false,true]{let mut p=raw.clone();if portable{aun_ir::bcd::lower_portable(&mut p);}aun_ir::opt::optimize_program(&mut p);aun_ir::verify::verify_program(&p).unwrap();
+                for ty in ["i8","u8","i16","u16","i32","u32"]{let fid=p.functions.iter().find(|f|f.name==format!("cv_{ty}")).unwrap().id;
+                    for bits in [0u32,1,127,128,255,32767,32768,65535,0x7fff_ffff,0x8000_0000,u32::MAX]{let value=match ty{"i8"=>bits as i8 as i64,"u8"=>bits as u8 as i64,"i16"=>bits as i16 as i64,"u16"=>bits as u16 as i64,"i32"=>bits as i32 as i64,_=>i64::from(bits)};let mut interp=Interpreter::new();interp.check_overflow=false;let result=interp.exec_function(&p,fid,&[value]).unwrap();assert_eq!(result,Some(i64::from(value.rem_euclid(aun_ir::bcd::modulus(n) as i64) as u32)),"{ty} n={n} portable={portable} value={value}");}
+                }
+            }
         }
     }
 }

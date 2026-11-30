@@ -117,6 +117,8 @@ impl Builder<'_> {
 /// Portable lowering for targets without native decimal byte instructions.
 /// This deliberately lives in IR rather than making the frontend ISA-aware.
 pub fn lower_portable(program: &mut IrProgram) {
+    expand_compare_and_right(program);
+    expand_from_int(program);
     expand_chains(program);
     for f in &mut program.functions {
         for bb in &mut f.blocks {
@@ -305,6 +307,253 @@ fn expand_chains(program: &mut IrProgram) {
                     b.copy_to(dst, carry, IntType::U8, IntType::U8);
                 } else {
                     b.insts.push(inst);
+                }
+            }
+            bb.insts = b.insts;
+        }
+    }
+}
+
+impl Builder<'_> {
+    fn int_const(&mut self, val: i64, int: IntType) -> ValueId {
+        let dst = self.fresh();
+        self.insts.push(IrInst::ConstInt {
+            dst,
+            ty: IrType::Int(int),
+            val,
+        });
+        dst
+    }
+    fn int_bin(&mut self, op: IrBinOp, lhs: ValueId, rhs: ValueId, int: IntType) -> ValueId {
+        let dst = self.fresh();
+        self.insts.push(IrInst::BinOp {
+            dst,
+            op,
+            lhs,
+            rhs,
+            ty: IrType::Int(int),
+            mode: ArithMode::Wrapping,
+            site_id: 0,
+        });
+        dst
+    }
+    fn from_bool(&mut self, val: ValueId, int: IntType) -> ValueId {
+        let dst = self.fresh();
+        self.insts.push(IrInst::Cast {
+            dst,
+            val,
+            from_ty: IrType::Bool,
+            to_ty: IrType::Int(int),
+        });
+        dst
+    }
+}
+
+/// Portable conversion uses bounded ordinary integer arithmetic and canonical stores.
+fn expand_from_int(program: &mut IrProgram) {
+    for f in &mut program.functions {
+        for bb in &mut f.blocks {
+            let mut b = Builder {
+                insts: Vec::new(),
+                next: &mut f.next_val,
+            };
+            for inst in std::mem::take(&mut bb.insts) {
+                if let IrInst::BcdFromInt {
+                    out,
+                    val,
+                    int,
+                    digits,
+                } = inst
+                {
+                    let raw = b.cast(val, int, IntType::U32);
+                    let (mut number, mask) = if int.is_signed() {
+                        let z = b.int_const(0, int);
+                        let negative = b.int_bin(IrBinOp::Lt, val, z, int);
+                        let sign = b.from_bool(negative, IntType::U32);
+                        let zero = b.int_const(0, IntType::U32);
+                        let mask = b.int_bin(IrBinOp::Sub, zero, sign, IntType::U32);
+                        let flipped = b.int_bin(IrBinOp::BitXor, raw, mask, IntType::U32);
+                        let magnitude = b.int_bin(IrBinOp::Add, flipped, sign, IntType::U32);
+                        let mask8 = b.cast(mask, IntType::U32, IntType::U8);
+                        (magnitude, Some(mask8))
+                    } else {
+                        (raw, None)
+                    };
+                    let ten = b.int_const(10, IntType::U32);
+                    let four = b.int_const(4, IntType::U32);
+                    let zero8 = b.int_const(0, IntType::U8);
+                    let mut borrow = zero8;
+                    for i in 0..digits.div_ceil(2) {
+                        let low = b.int_bin(IrBinOp::Rem, number, ten, IntType::U32);
+                        let q = b.int_bin(IrBinOp::Div, number, ten, IntType::U32);
+                        let high = b.int_bin(IrBinOp::Rem, q, ten, IntType::U32);
+                        number = b.int_bin(IrBinOp::Div, q, ten, IntType::U32);
+                        let high = b.int_bin(IrBinOp::Shl, high, four, IntType::U32);
+                        let packed = b.int_bin(IrBinOp::BitOr, low, high, IntType::U32);
+                        let mut byte = b.cast(packed, IntType::U32, IntType::U8);
+                        if let Some(mask) = mask {
+                            let wide = b.fresh();
+                            b.insts.push(IrInst::BcdByte {
+                                dst: wide,
+                                lhs: zero8,
+                                rhs: byte,
+                                carry: borrow,
+                                subtract: true,
+                            });
+                            let neg = b.cast(wide, IntType::U16, IntType::U8);
+                            let eight = b.constant(8);
+                            let hi = b.bin(IrBinOp::Shr, wide, eight);
+                            borrow = b.cast(hi, IntType::U16, IntType::U8);
+                            let all = b.int_const(255, IntType::U8);
+                            let inv = b.int_bin(IrBinOp::BitXor, mask, all, IntType::U8);
+                            let positive = b.int_bin(IrBinOp::BitAnd, byte, inv, IntType::U8);
+                            let negative = b.int_bin(IrBinOp::BitAnd, neg, mask, IntType::U8);
+                            byte = b.int_bin(IrBinOp::BitOr, positive, negative, IntType::U8);
+                        }
+                        if digits % 2 == 1 && i == digits / 2 {
+                            let mask = b.int_const(15, IntType::U8);
+                            byte = b.int_bin(IrBinOp::BitAnd, byte, mask, IntType::U8);
+                        }
+                        let addr = b.fresh();
+                        b.insts.push(IrInst::FieldAddr {
+                            dst: addr,
+                            base: out,
+                            byte_offset: u16::from(i),
+                        });
+                        b.insts.push(IrInst::StorePtr {
+                            addr,
+                            val: byte,
+                            ty: IrType::Int(IntType::U8),
+                            volatile: false,
+                        });
+                    }
+                } else {
+                    b.insts.push(inst);
+                }
+            }
+            bb.insts = b.insts;
+        }
+    }
+}
+
+fn expand_compare_and_right(program: &mut IrProgram) {
+    for f in &mut program.functions {
+        for bb in &mut f.blocks {
+            let mut b = Builder {
+                insts: Vec::new(),
+                next: &mut f.next_val,
+            };
+            for inst in std::mem::take(&mut bb.insts) {
+                match inst {
+                    IrInst::BcdCompare {
+                        dst,
+                        lhs,
+                        rhs,
+                        digits,
+                        op,
+                    } => {
+                        let mut equal = b.int_const(1, IntType::U8);
+                        let mut less = b.int_const(0, IntType::U8);
+                        for i in (0..digits.div_ceil(2)).rev() {
+                            let mut vals = Vec::new();
+                            for base in [lhs, rhs] {
+                                let addr = b.fresh();
+                                b.insts.push(IrInst::FieldAddr {
+                                    dst: addr,
+                                    base,
+                                    byte_offset: u16::from(i),
+                                });
+                                let v = b.fresh();
+                                b.insts.push(IrInst::LoadPtr {
+                                    dst: v,
+                                    addr,
+                                    ty: IrType::Int(IntType::U8),
+                                    volatile: false,
+                                });
+                                vals.push(v);
+                            }
+                            let lt = b.int_bin(IrBinOp::Lt, vals[0], vals[1], IntType::U8);
+                            let eq = b.int_bin(IrBinOp::Eq, vals[0], vals[1], IntType::U8);
+                            let lt = b.from_bool(lt, IntType::U8);
+                            let eq = b.from_bool(eq, IntType::U8);
+                            let term = b.int_bin(IrBinOp::BitAnd, equal, lt, IntType::U8);
+                            less = b.int_bin(IrBinOp::BitOr, less, term, IntType::U8);
+                            equal = b.int_bin(IrBinOp::BitAnd, equal, eq, IntType::U8);
+                        }
+                        let le = b.int_bin(IrBinOp::BitOr, less, equal, IntType::U8);
+                        let (value, negate) = match op {
+                            IrBinOp::Eq => (equal, false),
+                            IrBinOp::Ne => (equal, true),
+                            IrBinOp::Lt => (less, false),
+                            IrBinOp::Le => (le, false),
+                            IrBinOp::Gt => (le, true),
+                            _ => (less, true),
+                        };
+                        let zero = b.int_const(0, IntType::U8);
+                        b.insts.push(IrInst::BinOp {
+                            dst,
+                            op: if negate { IrBinOp::Eq } else { IrBinOp::Ne },
+                            lhs: value,
+                            rhs: zero,
+                            ty: IrType::Int(IntType::U8),
+                            mode: ArithMode::Wrapping,
+                            site_id: 0,
+                        });
+                    }
+                    IrInst::BcdRight {
+                        out,
+                        val,
+                        digits,
+                        amount,
+                    } => {
+                        let n = digits.div_ceil(2);
+                        let mut input = Vec::new();
+                        for i in 0..n {
+                            let addr = b.fresh();
+                            b.insts.push(IrInst::FieldAddr {
+                                dst: addr,
+                                base: val,
+                                byte_offset: u16::from(i),
+                            });
+                            let v = b.fresh();
+                            b.insts.push(IrInst::LoadPtr {
+                                dst: v,
+                                addr,
+                                ty: IrType::Int(IntType::U8),
+                                volatile: false,
+                            });
+                            input.push(v);
+                        }
+                        let zero = b.int_const(0, IntType::U8);
+                        let four = b.int_const(4, IntType::U8);
+                        for i in 0..n {
+                            let offset = usize::from(i) + usize::from(amount) / 2;
+                            let byte = if amount >= digits {
+                                zero
+                            } else if amount % 2 == 0 {
+                                input.get(offset).copied().unwrap_or(zero)
+                            } else {
+                                let lo = input.get(offset).copied().unwrap_or(zero);
+                                let hi = input.get(offset + 1).copied().unwrap_or(zero);
+                                let lo = b.int_bin(IrBinOp::Shr, lo, four, IntType::U8);
+                                let hi = b.int_bin(IrBinOp::Shl, hi, four, IntType::U8);
+                                b.int_bin(IrBinOp::BitOr, lo, hi, IntType::U8)
+                            };
+                            let addr = b.fresh();
+                            b.insts.push(IrInst::FieldAddr {
+                                dst: addr,
+                                base: out,
+                                byte_offset: u16::from(i),
+                            });
+                            b.insts.push(IrInst::StorePtr {
+                                addr,
+                                val: byte,
+                                ty: IrType::Int(IntType::U8),
+                                volatile: false,
+                            });
+                        }
+                    }
+                    other => b.insts.push(other),
                 }
             }
             bb.insts = b.insts;

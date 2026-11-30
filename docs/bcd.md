@@ -84,11 +84,14 @@ supported conversion; they do not reinterpret BCD storage as an integer.
 
 ## External data and traps
 
-Arithmetic, comparisons, shifts, numeric conversions, digit reads and ASCII
-formatting validate their BCD input. Invalid decimal nibbles or nonzero odd
-padding trigger `InvalidBcd` (panic code 10), including in release builds.
-Copies do not themselves validate data. This allows external packed data
-to be copied into storage, but it must be canonical before numeric use.
+`bcd<N>` values constructed by literals, integer casts, arithmetic, shifts, or
+`bcd<N>::from(&bytes)` are always canonical packed BCD. To import raw packed
+bytes from external memory or assembly, call `bcd<N>::from(&raw)` where `raw`
+has type `[u8; ceil(N / 2)]`. `bcd<N>::from` validates every used decimal
+nibble (`0..=9`) and checks that any unused odd-width high nibble is zero,
+trapping with `InvalidBcd` (panic code 10) on invalid input, including in
+release builds. Operations on already-canonical `bcd<N>` values do not repeat
+that validation on every use.
 The Z80 `__aun_panic` hook receives the caller's source-site ID. As with other
 panic reasons, the hook must not return; see the
 [language reference](language-reference.md#9-attributes-summary).
@@ -103,15 +106,16 @@ four bytes. Increasing the width changes the overflow limit, so it is a
 semantic choice. Even widths are an optimization opportunity, not a universal
 cycle-count guarantee; measure the relevant workload and generated code.
 
-Whole-value algorithms are shared frontend lowering into ordinary IR helper
+Whole-value algorithms are lowered through canonical IR operations
+(`BcdChain`, `BcdCompare`, `BcdRight`, `BcdFromInt`) and shared helper
 functions. Z80 selects `ADC`/`SBC` followed by `DAA` for decimal byte
-arithmetic, and `RLD`/`RRD` for digit shifts. Constant even digit shifts use byte
-copy/zero-fill; constant odd shifts add one nibble-rotation pass. Runtime
-counts use a bounded digit loop. The host interpreter executes
-the same semantics; MCS-51 uses a portable expansion into ordinary integer
-IR. This keeps the decimal rules independent of an ISA. Helpers are shared
-by operation, width and arithmetic mode; their code size and validation cost
-should be considered when comparing BCD with binary counters.
+arithmetic and integer-to-BCD conversion, MSB-to-LSB byte comparisons for
+`==`/`!=`/`<`/`<=`/`>`/`>=`, and `LDIR`/`RLD`/`RRD` for digit shifts. Constant
+even digit shifts use byte copy/zero-fill; constant odd shifts add one
+nibble-rotation pass; shifts by `N` or more zero-fill directly. Runtime counts
+use a bounded digit loop. The host interpreter executes the same semantics;
+MCS-51 uses a portable expansion into ordinary integer IR. This keeps the
+decimal rules independent of an ISA.
 
 ## Walking digits without a conversion buffer
 
@@ -139,15 +143,14 @@ for digit in score.digits_msd_padded() {
 ```
 
 The receiver (a BCD value or reference) is evaluated and snapshotted once.
-All packed bytes, including omitted leading zeroes and odd-width padding,
-are validated before the first iteration. Changing the original in the body
-does not change the sequence. The digit binding is immutable; `break`,
-`continue` and nested loops work as for other `for` loops. The inferred WCET
-iteration bound is `N`, including for significant-digit traversal.
+Changing the original in the body does not change the sequence. The digit
+binding is immutable; `break`, `continue` and nested loops work as for other
+`for` loops. The inferred WCET iteration bound is `N`, including for
+significant-digit traversal.
 
 Traversal has O(N) work and uses one cached packed byte for its two digits.
-It avoids the repeated snapshots, full validation and index dispatch of
-calling `.digit(i)` for every position. Significant-digit traversal first
+It avoids the repeated snapshots and index dispatch of calling `.digit(i)` for
+every position. Significant-digit traversal first
 finds the highest nonzero digit in the already validated snapshot. Choose
 `_padded` when the complete width is wanted, avoiding that length scan.
 

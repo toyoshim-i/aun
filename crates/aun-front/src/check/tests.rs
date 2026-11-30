@@ -1982,3 +1982,13 @@ fn bcd_iteration_rejects_invalid_receivers_and_bindings() {
         assert!(crate::compile_str(0, src).is_err(), "accepted {src}");
     }
 }
+
+#[test]
+fn bcd_from_requires_exact_packed_byte_reference(){
+    for src in [
+        "fn f(){let raw:[u8;1]=[1u8];let value:bcd<3>=bcd<3>::from(&raw);}",
+        "fn f(){let value:bcd<3>=bcd<3>::from(123u16);}",
+        "fn f(){let raw:[u8;2]=[0u8;2];let value:bcd<0>=bcd<0>::from(&raw);}",
+        "fn f(){let value:bcd<3>=123;value.validate();}",
+    ] {assert!(crate::compile_str(0,src).is_err(),"accepted {src}");}
+}

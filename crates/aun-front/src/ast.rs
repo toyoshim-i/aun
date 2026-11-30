@@ -363,6 +363,7 @@ pub enum ExprKind {
     ByteStrLit(Vec<u8>),
     Ident(String),
     Path(Vec<String>),
+    BcdFrom { digits: u8, bytes: Box<Expr> },
     Unary { op: UnaryOp, expr: Box<Expr> },
     Binary { op: BinOp, mode: ArithMode, lhs: Box<Expr>, rhs: Box<Expr> },
     Cast { expr: Box<Expr>, ty: TypeExpr },

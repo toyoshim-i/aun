@@ -24,12 +24,6 @@ fn unsigned(i: IntType) -> IntType {
 fn read_bytes(body: &mut String, prefix: &str, ptr: &str, digits: u8) {
     for i in 0..digits.div_ceil(2) {
         writeln!(body, "let {prefix}{i}:u8=mem_read_u8({ptr}+%{i}u16);").unwrap();
-        let valid = if digits % 2 == 1 && i == digits / 2 {
-            format!("{prefix}{i} <= 9u8")
-        } else {
-            format!("({prefix}{i}&15u8)<=9u8 && ({prefix}{i}>>4u8)<=9u8")
-        };
-        writeln!(body, "__aun_bcd_valid({valid},site);").unwrap();
     }
 }
 fn put(body: &mut String, ptr: &str, i: u8, value: &str) {
@@ -295,40 +289,51 @@ impl FnLowerer<'_> {
             _ => "ge",
         };
         if cmp {
-            for i in (0..n).rev() {
-                let expr = match op {
-                    BinOp::Eq => "false".into(),
-                    BinOp::Ne => "true".into(),
-                    BinOp::Lt | BinOp::Le => format!("l{i}<r{i}"),
-                    _ => format!("l{i}>r{i}"),
-                };
-                writeln!(body, "if l{i}!=r{i}{{ return {expr}; }}").unwrap();
-            }
-            body.push_str(if matches!(op, BinOp::Eq | BinOp::Le | BinOp::Ge) {
-                "true"
-            } else {
-                "false"
-            });
-            let id = self.checker.bcd_helper(
-                &format!("{opname}_{digits}"),
-                "lhs:u16,rhs:u16,site:u16",
-                "bool",
-                &body,
-                span,
-            )?;
             let l = self.bcd_pointer(lhs, IrType::Bcd { digits });
             let r = self.bcd_pointer(rhs, rty);
-            let site = self.bcd_site(span);
-            return Some((
-                self.bcd_invoke(id, vec![l, r, site], IrType::Bool),
-                IrType::Bool,
-            ));
+            let dst = self.fresh_val();
+            let op = match op {
+                BinOp::Eq => IrBinOp::Eq,
+                BinOp::Ne => IrBinOp::Ne,
+                BinOp::Lt => IrBinOp::Lt,
+                BinOp::Le => IrBinOp::Le,
+                BinOp::Gt => IrBinOp::Gt,
+                _ => IrBinOp::Ge,
+            };
+            self.emit(IrInst::BcdCompare {
+                dst,
+                lhs: l,
+                rhs: r,
+                digits,
+                op,
+            });
+            return Some((dst, IrType::Bool));
         }
         let out = destination.unwrap_or_else(|| self.bcd_out(digits));
         let o = self.bcd_pointer(out, IrType::Bcd { digits });
         let l = self.bcd_pointer(lhs, IrType::Bcd { digits });
         let site = self.bcd_site(span);
         if shift {
+            if op == BinOp::Shr
+                && let Some(amount) =
+                    self.func()
+                        .blocks
+                        .iter()
+                        .flat_map(|b| &b.insts)
+                        .find_map(|i| match i {
+                            IrInst::ConstInt { dst, val, .. } if *dst == rhs => Some(*val as u8),
+                            _ => None,
+                        })
+            {
+                self.emit(IrInst::BcdRight {
+                    out: o,
+                    val: l,
+                    digits,
+                    amount,
+                });
+                return Some((out, IrType::Bcd { digits }));
+            }
+
             let constant = self
                 .func()
                 .blocks
@@ -479,52 +484,13 @@ impl FnLowerer<'_> {
         let mut body = String::new();
         match (&from, &to) {
             (IrType::Int(int), IrType::Bcd { digits }) => {
-                let u = unsigned(*int);
-                let bits = int.byte_size() * 8;
-                let n = digits.div_ceil(2);
-                let signed = int.is_signed();
-                writeln!(
-                    body,
-                    "let negative:bool={}; let mut bits:{u}=value as {u};",
-                    if signed { "value<0" } else { "false" }
-                )
-                .unwrap();
-                if signed {
-                    writeln!(body, "if negative{{bits=0{u}-%bits;}}").unwrap();
-                }
-                for i in 0..n {
-                    put(&mut body, "out", i, "0u8");
-                }
-                writeln!(body,"let mut count:u8={bits}u8; #[max_iters({bits})] while count>0u8{{let mut carry:u8=if (bits & {}{u})!=0{u}{{1u8}}else{{0u8}};",1u64<<(bits-1)).unwrap();
-                for i in 0..n {
-                    writeln!(body,"let v{i}:u8=mem_read_u8(out+%{i}u16);let w{i}:u16=__aun_bcd_byte_add(v{i},v{i},carry);").unwrap();
-                    put(&mut body, "out", i, &format!("w{i} as u8"));
-                    writeln!(body, "carry=(w{i}>>8u16) as u8;").unwrap();
-                }
-                mask_top(&mut body, *digits);
-                writeln!(body, "bits=bits<<1{u};count=count-%1u8;}}").unwrap();
-                body.push_str("if negative{let mut carry:u8=0u8;");
-                for i in 0..n {
-                    writeln!(
-                        body,
-                        "let w{i}:u16=__aun_bcd_byte_sub(0u8,mem_read_u8(out+%{i}u16),carry);"
-                    )
-                    .unwrap();
-                    put(&mut body, "out", i, &format!("w{i} as u8"));
-                    writeln!(body, "carry=(w{i}>>8u16) as u8;").unwrap();
-                }
-                mask_top(&mut body, *digits);
-                body.push('}');
-                let id = self.checker.bcd_helper(
-                    &format!("from_{}_{}", int_name(*int), digits),
-                    &format!("out:u16,value:{int}"),
-                    "()",
-                    &body,
-                    span,
-                )?;
                 let out = self.bcd_out(*digits);
-                let ptr = self.bcd_pointer(out, to.clone());
-                self.bcd_invoke(id, vec![ptr, val], IrType::Unit);
+                self.emit(IrInst::BcdFromInt {
+                    out,
+                    val,
+                    int: *int,
+                    digits: *digits,
+                });
                 Some((out, to))
             }
             (IrType::Bcd { digits }, IrType::Int(int)) => {
@@ -538,7 +504,11 @@ impl FnLowerer<'_> {
                     } else {
                         format!("l{i}>>4u8")
                     };
-                    writeln!(body, "result=result*%10{u}+%(({digit}) as {u});").unwrap();
+                    writeln!(
+                        body,
+                        "result=(result<<3{u})+%(result<<1{u})+%(({digit}) as {u});"
+                    )
+                    .unwrap();
                 }
                 writeln!(body, "result as {int}").unwrap();
                 let id = self.checker.bcd_helper(
@@ -553,6 +523,10 @@ impl FnLowerer<'_> {
                 Some((self.bcd_invoke(id, vec![ptr, site], to.clone()), to))
             }
             (IrType::Bcd { digits }, IrType::Bcd { digits: dest }) => {
+                if dest>=digits && dest.div_ceil(2)==digits.div_ceil(2) {
+                    let dst=self.fresh_val();self.emit(IrInst::Cast{dst,val,from_ty:IrType::Ref{mutable:false,inner:Box::new(from.clone())},to_ty:IrType::Ref{mutable:false,inner:Box::new(to.clone())}});return Some((dst,to));
+                }
+
                 read_bytes(&mut body, "l", "lhs", *digits);
                 for i in 0..dest.div_ceil(2) {
                     put(
@@ -813,48 +787,31 @@ impl FnLowerer<'_> {
                 .error("digit traversal requires a BCD value or reference", span);
             return;
         };
-        let mut validation = String::new();
-        read_bytes(&mut validation, "l", "lhs", digits);
-        if !padded {
-            for d in (1..digits).rev() {
-                let i = d / 2;
-                let digit = if d % 2 == 0 {
-                    format!("l{i}&15u8")
-                } else {
-                    format!("l{i}>>4u8")
-                };
-                writeln!(validation, "if ({digit})!=0u8{{return {}u8;}}", d + 1).unwrap();
-            }
-            validation.push_str("1u8");
-        }
-        let Some(fid) = self.checker.bcd_helper(
-            &format!(
-                "{}_{}",
-                if padded { "validate" } else { "digit_count" },
-                digits
-            ),
-            "lhs:u16,site:u16",
-            if padded { "()" } else { "u8" },
-            &validation,
-            span,
-        ) else {
-            return;
-        };
         let ptr = self.bcd_pointer(addr, ty);
-        let site = self.bcd_site(span);
-        let length = self.bcd_invoke(
-            fid,
-            vec![ptr, site],
-            if padded {
-                IrType::Unit
-            } else {
-                IrType::Int(IntType::U8)
-            },
-        );
         let length = if padded {
             self.emit_u8_const(i64::from(digits))
         } else {
-            length
+            let mut body = String::new();
+            read_bytes(&mut body, "l", "lhs", digits);
+            for i in (0..digits.div_ceil(2)).rev() {
+                if i * 2 + 1 < digits {
+                    writeln!(body, "if l{i}>=16u8{{return {}u8;}}", i * 2 + 2).unwrap();
+                }
+                if i > 0 {
+                    writeln!(body, "if l{i}!=0u8{{return {}u8;}}", i * 2 + 1).unwrap();
+                }
+            }
+            body.push_str("1u8");
+            let Some(fid) = self.checker.bcd_helper(
+                &format!("digit_count_{digits}"),
+                "lhs:u16",
+                "u8",
+                &body,
+                span,
+            ) else {
+                return;
+            };
+            self.bcd_invoke(fid, vec![ptr], IrType::Int(IntType::U8))
         };
         let site_id = self.checker.program.intern_site(span);
         let u8ty = IrType::Int(IntType::U8);
@@ -1002,5 +959,61 @@ impl FnLowerer<'_> {
         self.set_term(Terminator::Goto(cond_bb));
         self.scopes.pop();
         self.cur_bb = exit_bb;
+    }
+}
+
+impl FnLowerer<'_> {
+    pub(super) fn bcd_from_packed(
+        &mut self,
+        digits: u8,
+        bytes: &Expr,
+        span: Span,
+    ) -> Option<(ValueId, IrType)> {
+        let raw_ty = IrType::Array {
+            elem: Box::new(IrType::Int(IntType::U8)),
+            len: u16::from(digits).div_ceil(2),
+        };
+        let expected = IrType::Ref {
+            mutable: false,
+            inner: Box::new(raw_ty.clone()),
+        };
+        let (src, ty) = self.lower_expr(bytes, Some(&expected))?;
+        if !matches!(ty,IrType::Ref{ref inner,..} if **inner==raw_ty) {
+            self.checker.error(
+                "BCD from expects a reference to exactly ceil(N/2) packed bytes",
+                span,
+            );
+            return None;
+        }
+        let slot = self.alloc_local_slot("__bcd_packed_input".into(), raw_ty.clone(), true);
+        let snapshot = self.fresh_val();
+        self.emit(IrInst::AddrLocal {
+            dst: snapshot,
+            slot,
+        });
+        self.emit_aggregate_copy_to_addr(snapshot, src, &raw_ty);
+        let ptr = self.bcd_pointer(snapshot, raw_ty.clone());
+        let site = self.bcd_site(span);
+        let mut body = String::new();
+        read_bytes(&mut body, "l", "lhs", digits);
+        for i in 0..digits.div_ceil(2) {
+            let valid = if digits % 2 == 1 && i == digits / 2 {
+                format!("l{i}<=9u8")
+            } else {
+                format!("(l{i}&15u8)<=9u8 && (l{i}>>4u8)<=9u8")
+            };
+            writeln!(body, "__aun_bcd_valid({valid},site);").unwrap();
+        }
+        let fid = self.checker.bcd_helper(
+            &format!("from_packed_{digits}"),
+            "lhs:u16,site:u16",
+            "()",
+            &body,
+            span,
+        )?;
+        self.bcd_invoke(fid, vec![ptr, site], IrType::Unit);
+        let out = self.bcd_out(digits);
+        self.emit_aggregate_copy_to_addr(out, snapshot, &raw_ty);
+        Some((out, IrType::Bcd { digits }))
     }
 }

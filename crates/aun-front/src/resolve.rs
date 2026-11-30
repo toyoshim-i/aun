@@ -577,6 +577,7 @@ impl Resolver {
                 self.rewrite_expr(mod_id, lhs, locals);
                 self.rewrite_expr(mod_id, rhs, locals);
             }
+            ExprKind::BcdFrom { bytes, .. } => self.rewrite_expr(mod_id,bytes,locals),
             ExprKind::Cast { expr: inner, ty } => {
                 self.rewrite_expr(mod_id, inner, locals);
                 self.rewrite_type(mod_id, ty, span);

@@ -1979,7 +1979,9 @@ fn forward_memory_loads(func: &mut IrFunction) -> bool {
                         });
                     }
                 }
-                IrInst::BcdChain { .. }
+                IrInst::BcdRight { .. }
+                | IrInst::BcdFromInt { .. }
+                | IrInst::BcdChain { .. }
                 | IrInst::BcdShiftByte { .. }
                 | IrInst::Call { .. }
                 | IrInst::CallIndirect { .. }

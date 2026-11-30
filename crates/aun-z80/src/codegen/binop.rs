@@ -1697,7 +1697,7 @@ impl<'a> EmitCtx<'a> {
                                     }
                                 }
                             }
-                            (IrBinOp::Shr, 5..=7) if !signed => {
+                            (IrBinOp::Shr, 4..=7) if !signed => {
                                 for _ in 0..(8 - k) {
                                     writeln!(self.asm, "    rlca").unwrap();
                                 }

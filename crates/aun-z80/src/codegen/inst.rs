@@ -239,7 +239,7 @@ pub(super) fn eval_inst_possible_bits(
 }
 
 impl<'a> EmitCtx<'a> {
-    fn clear_hl_tracking(&mut self) {
+    pub(super) fn clear_hl_tracking(&mut self) {
         self.hl_ptr = None;
         self.hl_val = None;
     }
@@ -398,6 +398,8 @@ impl<'a> EmitCtx<'a> {
             }
             IrInst::LoadPtr { volatile: true, .. }
             | IrInst::MemSet { .. }
+            | IrInst::BcdRight { .. }
+            | IrInst::BcdFromInt { .. }
             | IrInst::BcdChain { .. }
             | IrInst::MemCopy { .. }
             | IrInst::MemFill { .. }
@@ -422,6 +424,9 @@ impl<'a> EmitCtx<'a> {
             _ => {}
         }
         match inst {
+            IrInst::BcdCompare{dst,lhs,rhs,digits,op}=>self.emit_bcd_compare(*dst,*lhs,*rhs,*digits,*op),
+            IrInst::BcdRight{out,val,digits,amount}=>self.emit_bcd_right(*out,*val,*digits,*amount),
+            IrInst::BcdFromInt{out,val,int,digits}=>self.emit_bcd_from_int(*out,*val,*int,*digits),
             IrInst::BcdChain {
                 dst,
                 out,
