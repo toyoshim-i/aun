@@ -671,6 +671,32 @@ pub(super) fn eliminate_redundant_reg_reloads(
                         } else {
                             1
                         };
+                        // A cached value written back unchanged is a no-op only
+                        // for private RAM. Preserve global/MMIO and volatile writes,
+                        // and require the entire access to lie in the private range.
+                        let start = match (addr, uchiguri_base) {
+                            (MemAddr::Uchiguri(off), Some(base)) => base.checked_add(off),
+                            (MemAddr::Fixed(a), None) => Some(a),
+                            _ => None,
+                        };
+                        let private = start.is_some_and(|a| {
+                            cur_private.is_some_and(|ranges| {
+                                ranges.iter().any(|&(lo, hi)| {
+                                    a >= lo && u32::from(a) + u32::from(w) <= u32::from(hi)
+                                })
+                            })
+                        });
+                        let unchanged = match src_l.as_str() {
+                            "hl" => cache.hl_addrs.contains(&addr),
+                            "de" => cache.de_addrs.contains(&addr),
+                            "a" => cache.a_addrs.contains(&addr),
+                            _ => false,
+                        };
+                        if private && unchanged {
+                            changed = true;
+                            i += 1;
+                            continue;
+                        }
                         cache.invalidate_addr_bytes(addr, w);
                         // Storing to a non-escaping local/scratch in this function cannot alias `(ix + d)`.
                         if !cur_private.is_some_and(|r| in_private_ranges(addr, uchiguri_base, r)) {

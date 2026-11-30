@@ -1,6 +1,44 @@
     use super::*;
 
     #[test]
+    fn issue72_removes_unchanged_private_writebacks_across_forward_edges() {
+        for (base, mem) in [
+            ("", "0xC000"),
+            ("__aun_ram = 0xC000\n", "__aun_ram"),
+        ] {
+            for reg in ["a", "hl", "de"] {
+                let asm = format!(
+                    "{base}foo:\n ld {reg}, ({mem})\n jp foo_bb1\nfoo_bb1:\n ld ({mem}), {reg}\n ret"
+                );
+                let lines: Vec<String> = asm.lines().map(String::from).collect();
+                let private = HashMap::from([("foo".to_string(), vec![(0xC000, 0xC002)])]);
+                let (out, changed) = super::reg_cache::eliminate_redundant_reg_reloads(&lines, &private);
+                assert!(changed);
+                assert!(!out.join("\n").contains(&format!("ld ({mem}), {reg}")));
+            }
+        }
+    }
+
+    #[test]
+    fn issue72_preserves_observable_or_changed_writebacks() {
+        for (body, private) in [
+            ("ld hl, (0xC000)\n ld (0xC000), hl", vec![]), // global/MMIO
+            ("ld hl, (0xC000)\n inc l\n ld (0xC000), hl", vec![(0xC000, 0xC002)]),
+            ("ld hl, (0xC000)\n call other\n ld (0xC000), hl", vec![(0xC000, 0xC002)]),
+            ("ld hl, (0xC000)\n ld (0xC001), a\n ld (0xC000), hl", vec![(0xC000, 0xC002)]),
+            ("ld hl, (0xC000)\n ld (0xC000), hl", vec![(0xC000, 0xC001)]), // partial range
+            ("ld hl, (0xC000)\n; @aun:volatile_begin\n ld (0xC000), hl\n; @aun:volatile_end", vec![(0xC000, 0xC002)]),
+            ("ld hl, (0xC000)\n jr z, foo_bb1\n inc l\nfoo_bb1:\n ld (0xC000), hl", vec![(0xC000, 0xC002)]),
+        ] {
+            let asm = format!("foo:\n {body}\n ret");
+            let lines: Vec<String> = asm.lines().map(String::from).collect();
+            let ranges = HashMap::from([("foo".to_string(), private)]);
+            let (out, _) = super::reg_cache::eliminate_redundant_reg_reloads(&lines, &ranges);
+            assert!(out.join("\n").contains("ld (0xC000), hl"), "{asm}");
+        }
+    }
+
+    #[test]
     fn eliminates_redundant_store_reload_and_tail_call() {
         let input = "\
 foo:
