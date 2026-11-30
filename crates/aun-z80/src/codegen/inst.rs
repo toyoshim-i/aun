@@ -398,6 +398,7 @@ impl<'a> EmitCtx<'a> {
             }
             IrInst::LoadPtr { volatile: true, .. }
             | IrInst::MemSet { .. }
+            | IrInst::BcdChain { .. }
             | IrInst::MemCopy { .. }
             | IrInst::MemFill { .. }
             | IrInst::Call { .. }
@@ -421,6 +422,48 @@ impl<'a> EmitCtx<'a> {
             _ => {}
         }
         match inst {
+            IrInst::BcdChain {
+                dst,
+                out,
+                lhs,
+                rhs,
+                digits,
+                subtract,
+            } => {
+                self.emit_load_hl_from(*lhs);
+                writeln!(self.asm, "    push hl").unwrap();
+                self.clear_hl_tracking();
+                self.emit_load_hl_from(*rhs);
+                writeln!(self.asm, "    push hl").unwrap();
+                self.clear_hl_tracking();
+                self.emit_load_hl_from(*out);
+                writeln!(self.asm, "    ex de, hl\n    pop hl\n    pop bc\n    or a").unwrap();
+                let bytes = digits.div_ceil(2);
+                for i in 0..bytes {
+                    writeln!(
+                        self.asm,
+                        "    ld a, (bc)\n    {} a, (hl)\n    daa",
+                        if *subtract { "sbc" } else { "adc" }
+                    )
+                    .unwrap();
+                    if i + 1 == bytes && digits % 2 == 1 {
+                        let ok = self.fresh_label("bcd_chain_no_overflow");
+                        writeln!(self.asm,"    ld l, a\n    ld a, 0\n    adc a, 0\n    ld h, a\n    ld a, l\n    and 0xF0\n    or h\n    ld h, 0\n    jr z, {ok}\n    inc h\n{ok}:\n    ld a, l\n    and 0x0F\n    ld (de), a\n    ld a, h").unwrap();
+                    } else {
+                        writeln!(self.asm, "    ld (de), a").unwrap();
+                        if i + 1 < bytes {
+                            writeln!(self.asm, "    inc bc\n    inc hl\n    inc de").unwrap();
+                        }
+                    }
+                }
+                if digits % 2 == 0 {
+                    writeln!(self.asm, "    ld a, 0\n    adc a, 0").unwrap();
+                }
+                self.clear_hl_tracking();
+                self.val_in_reg
+                    .retain(|_, r| !RegMask::BC.union(RegMask::DE).intersects(r.mask()));
+                self.emit_store_dst_a(*dst);
+            }
             IrInst::BcdByte {
                 dst,
                 lhs,

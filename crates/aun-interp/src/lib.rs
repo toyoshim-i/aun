@@ -187,6 +187,38 @@ impl Interpreter {
 
             for inst in &bb.insts[inst_start..] {
                 match inst {
+                    IrInst::BcdChain {
+                        dst,
+                        out,
+                        lhs,
+                        rhs,
+                        digits,
+                        subtract,
+                    } => {
+                        let (o, l, r) = (
+                            vals[*out as usize] as usize,
+                            vals[*lhs as usize] as usize,
+                            vals[*rhs as usize] as usize,
+                        );
+                        let mut carry = 0u8;
+                        for i in 0..usize::from(*digits).div_ceil(2) {
+                            let value = aun_ir::bcd::byte_arithmetic(mem[l + i], mem[r + i], carry, *subtract)
+                                .ok_or_else(|| Trap {
+                                    code: PanicCode::InvalidBcd,
+                                    site_id: 0,
+                                    message: "invalid decimal byte in chain".into(),
+                                })?;
+                            let byte = value as u8;
+                            carry = (value >> 8) as u8;
+                            if *digits % 2 == 1 && i == usize::from(*digits) / 2 {
+                                carry = u8::from(carry != 0 || byte & 0xf0 != 0);
+                                mem[o + i] = byte & 15;
+                            } else {
+                                mem[o + i] = byte;
+                            }
+                        }
+                        vals[*dst as usize] = i64::from(carry);
+                    }
                     IrInst::BcdByte {
                         dst,
                         lhs,
@@ -2629,6 +2661,7 @@ mod bcd_tests {
         #[test] fn shifts(){let a:bcd<3>=123;assert!((a>>1u8) as u16==12u16);assert!((a>>255u8) as u16==0u16);assert!((a<<1u8) as u16==230u16);}
         fn mutate()->bcd<3>{G=2;3 as bcd<3>}
         #[test] fn evaluation_snapshot(){G=1;let sum:bcd<3>=G+mutate();assert!(sum as u8==4u8);}
+        #[test] fn direct_destination_aliases(){G=1;G=G+%mutate();assert!(G as u16==4u16);G=999;G=G+|mutate();assert!(G as u16==999u16);let mut a:bcd<3>=500;a=a+%a;assert!(a as u16==0u16);}
         #[test] fn conversion(){
             let n:i16=32768u16 as i16;let a:bcd<5>=n as bcd<5>;assert!(a as u32==67232u32);
             let n:u32=4294967295u32;let a:bcd<16>=n as bcd<16>;assert!(a as u32==n);

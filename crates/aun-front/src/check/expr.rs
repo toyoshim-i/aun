@@ -588,7 +588,7 @@ impl<'a> FnLowerer<'a> {
 
                 // Built-in port I/O intrinsics: io_out(port, val) / io_in(port)
                 if let ExprKind::Ident(name) = &callee.kind {
-                    if matches!(name.as_str(), "__aun_bcd_byte_add" | "__aun_bcd_byte_sub"
+                    if matches!(name.as_str(), "__aun_bcd_byte_add" | "__aun_bcd_byte_sub" | "__aun_bcd_chain_add" | "__aun_bcd_chain_sub"
                         | "__aun_bcd_shift_left" | "__aun_bcd_shift_right"
                         | "__aun_bcd_valid" | "__aun_bcd_overflow")
                     {
@@ -2172,6 +2172,27 @@ impl<'a> FnLowerer<'a> {
         expected_ty: &IrType,
     ) -> Option<()> {
         match (&expr.kind, expected_ty) {
+            (
+                ExprKind::Binary {
+                    op: op @ (BinOp::Add | BinOp::Sub),
+                    mode: mode @ (ArithMode::Wrapping | ArithMode::Saturating),
+                    lhs,
+                    rhs,
+                },
+                IrType::Bcd { digits },
+            ) => {
+                // Both operands are value snapshots before the destination is touched.
+                // Checked operations retain their temporary until the overflow guard passes.
+                let (l, lty) = self.lower_expr(lhs, Some(expected_ty))?;
+                let (r, rty) = self.lower_expr(rhs, Some(expected_ty))?;
+                if lty != *expected_ty || rty != *expected_ty {
+                    self.checker
+                        .error("BCD operands require identical digit widths", expr.span);
+                    return None;
+                }
+                self.bcd_binary_to(l, *digits, r, rty, *op, *mode, expr.span, Some(dst_addr))?;
+                Some(())
+            }
             (ExprKind::StructLit { name, fields }, IrType::Struct(sid)) => {
                 let sdef = self.checker.program.structs[*sid as usize].clone();
                 if &sdef.name != name {

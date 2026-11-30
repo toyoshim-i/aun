@@ -5223,7 +5223,7 @@ fn collect_val_sizes(program: &IrProgram, func: &IrFunction) -> HashMap<ValueId,
                 IrInst::ConstInt { dst, ty, .. } => {
                     sizes.insert(*dst, program.type_size(ty));
                 }
-                IrInst::ConstBool { dst, .. } | IrInst::StateTag { dst, .. } | IrInst::BcdShiftByte { dst, .. } => {
+                IrInst::ConstBool { dst, .. } | IrInst::StateTag { dst, .. } | IrInst::BcdShiftByte { dst, .. } | IrInst::BcdChain { dst, .. } => {
                     sizes.insert(*dst, 1);
                 }
                 IrInst::BinOp { dst, op, ty, .. } => {

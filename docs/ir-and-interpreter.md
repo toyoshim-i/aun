@@ -149,3 +149,14 @@ optional category. Constant decimal byte operations and proven successful
 checks can be folded away. The interpreter implements the decimal semantics
 directly. `aun_ir::bcd::lower_portable` expands the byte primitives for backends
 without native decimal instructions; Z80 selects its native instructions.
+
+`BcdChain` performs low-to-high multi-byte addition/subtraction at the declared
+decimal precision and returns a u8 overflow/borrow flag. It reads each pair
+of input bytes before the corresponding output store. Frontend operands are
+snapshots, so redirecting wrapping/saturating results to their destination
+preserves value semantics even with aliases. Every output byte is canonical,
+including the odd-width final nibble. This memory-writing operation must
+invalidate aliasing load facts and participate in register-clobber/stack
+analysis. Z80 selects a continuous flag carry chain; portable lowering expands
+it into byte arithmetic and ordinary memory operations. Checked failure policy
+and input validation remain outside the instruction-selection operation.

@@ -668,6 +668,11 @@ pub enum IrUnOp {
 
 #[derive(Debug, Clone)]
 pub enum IrInst {
+    /// Low-to-high packed-byte arithmetic, preserving decimal carry/borrow.
+    /// Reads each input byte before writing the corresponding output byte.
+    /// Frontend value semantics provide snapshotted input ranges. Returns decimal
+    /// overflow/borrow; every output byte, including odd padding, is canonical.
+    BcdChain { dst: ValueId, out: ValueId, lhs: ValueId, rhs: ValueId, digits: u8, subtract: bool },
     /// Decimal byte addition/subtraction. Inputs are canonical packed bytes and
     /// carry/borrow 0 or 1. Result is `(carry_or_borrow << 8) | packed_byte`.
     BcdByte {
@@ -979,7 +984,8 @@ impl IrInst {
     /// Returns the SSA `ValueId` defined by this instruction, if any.
     pub fn dst(&self) -> Option<ValueId> {
         match self {
-            IrInst::BcdByte { dst, .. }
+            IrInst::BcdChain { dst, .. }
+            | IrInst::BcdByte { dst, .. }
             | IrInst::BcdShiftByte { dst, .. }
             | IrInst::ConstInt { dst, .. }
             | IrInst::ConstBool { dst, .. }
@@ -1016,7 +1022,8 @@ impl IrInst {
     /// Returns a mutable reference to the SSA `ValueId` defined by this instruction, if any.
     pub fn dst_mut(&mut self) -> Option<&mut ValueId> {
         match self {
-            IrInst::BcdByte { dst, .. }
+            IrInst::BcdChain { dst, .. }
+            | IrInst::BcdByte { dst, .. }
             | IrInst::BcdShiftByte { dst, .. }
             | IrInst::ConstInt { dst, .. }
             | IrInst::ConstBool { dst, .. }
@@ -1053,6 +1060,7 @@ impl IrInst {
     /// Invokes `f` on every SSA `ValueId` operand read by this instruction.
     pub fn for_each_use(&self, mut f: impl FnMut(ValueId)) {
         match self {
+            IrInst::BcdChain { out, lhs, rhs, .. } => { f(*out); f(*lhs); f(*rhs); }
             IrInst::BcdByte { lhs, rhs, carry, .. } => { f(*lhs); f(*rhs); f(*carry); }
             IrInst::BcdShiftByte { addr, carry, .. } => { f(*addr); f(*carry); }
             IrInst::Check { cond, site, .. } => { f(*cond); f(*site); }
@@ -1174,6 +1182,7 @@ impl IrInst {
     /// Invokes `f` mutably on every SSA `ValueId` operand read by this instruction.
     pub fn for_each_use_mut(&mut self, mut f: impl FnMut(&mut ValueId)) {
         match self {
+            IrInst::BcdChain { out, lhs, rhs, .. } => { f(out); f(lhs); f(rhs); }
             IrInst::BcdByte { lhs, rhs, carry, .. } => { f(lhs); f(rhs); f(carry); }
             IrInst::BcdShiftByte { addr, carry, .. } => { f(addr); f(carry); }
             IrInst::Check { cond, site, .. } => { f(cond); f(site); }

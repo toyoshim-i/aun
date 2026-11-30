@@ -117,6 +117,7 @@ impl Builder<'_> {
 /// Portable lowering for targets without native decimal byte instructions.
 /// This deliberately lives in IR rather than making the frontend ISA-aware.
 pub fn lower_portable(program: &mut IrProgram) {
+    expand_chains(program);
     for f in &mut program.functions {
         for bb in &mut f.blocks {
             let old = std::mem::take(&mut bb.insts);
@@ -211,6 +212,99 @@ pub fn lower_portable(program: &mut IrProgram) {
                         b.copy_to(dst, digit, IntType::U16, IntType::U8);
                     }
                     other => b.insts.push(other),
+                }
+            }
+            bb.insts = b.insts;
+        }
+    }
+}
+
+/// Expand a multi-byte chain without introducing target registers or flags.
+fn expand_chains(program: &mut IrProgram) {
+    for f in &mut program.functions {
+        for bb in &mut f.blocks {
+            let mut b = Builder {
+                insts: Vec::new(),
+                next: &mut f.next_val,
+            };
+            for inst in std::mem::take(&mut bb.insts) {
+                if let IrInst::BcdChain {
+                    dst,
+                    out,
+                    lhs,
+                    rhs,
+                    digits,
+                    subtract,
+                } = inst
+                {
+                    let mut carry = b.fresh();
+                    b.insts.push(IrInst::ConstInt {
+                        dst: carry,
+                        ty: IrType::Int(IntType::U8),
+                        val: 0,
+                    });
+                    let bytes = digits.div_ceil(2);
+                    for i in 0..bytes {
+                        let mut addresses = Vec::new();
+                        for base in [out, lhs, rhs] {
+                            let addr = b.fresh();
+                            b.insts.push(IrInst::FieldAddr {
+                                dst: addr,
+                                base,
+                                byte_offset: u16::from(i),
+                            });
+                            addresses.push(addr);
+                        }
+                        let l = b.fresh();
+                        let r = b.fresh();
+                        for (dst, addr) in [(l, addresses[1]), (r, addresses[2])] {
+                            b.insts.push(IrInst::LoadPtr {
+                                dst,
+                                addr,
+                                ty: IrType::Int(IntType::U8),
+                                volatile: false,
+                            });
+                        }
+                        let wide = b.fresh();
+                        b.insts.push(IrInst::BcdByte {
+                            dst: wide,
+                            lhs: l,
+                            rhs: r,
+                            carry,
+                            subtract,
+                        });
+                        let eight = b.constant(8);
+                        let hi = b.bin(IrBinOp::Shr, wide, eight);
+                        let low = if i + 1 == bytes && digits % 2 == 1 {
+                            let topmask = b.constant(240);
+                            let top = b.bin(IrBinOp::BitAnd, wide, topmask);
+                            let flags = b.bin(IrBinOp::BitOr, hi, top);
+                            let zero = b.constant(0);
+                            let lost = b.bin(IrBinOp::Ne, flags, zero);
+                            carry = b.fresh();
+                            b.insts.push(IrInst::Cast {
+                                dst: carry,
+                                val: lost,
+                                from_ty: IrType::Bool,
+                                to_ty: IrType::Int(IntType::U8),
+                            });
+                            let mask = b.constant(15);
+                            let low = b.bin(IrBinOp::BitAnd, wide, mask);
+                            b.cast(low, IntType::U16, IntType::U8)
+                        } else {
+                            carry = b.cast(hi, IntType::U16, IntType::U8);
+                            b.cast(wide, IntType::U16, IntType::U8)
+                        };
+                        b.insts.push(IrInst::StorePtr {
+                            addr: addresses[0],
+                            val: low,
+                            ty: IrType::Int(IntType::U8),
+                            volatile: false,
+                        });
+                    }
+                    b.copy_to(dst, carry, IntType::U8, IntType::U8);
+                } else {
+                    b.insts.push(inst);
                 }
             }
             bb.insts = b.insts;

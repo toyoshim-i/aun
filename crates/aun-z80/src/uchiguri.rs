@@ -295,7 +295,7 @@ fn arithmetic_stack(program: &IrProgram, func: &IrFunction) -> u16 {
         .iter()
         .flat_map(|bb| &bb.insts)
         .map(|inst| match inst {
-            IrInst::BcdByte { .. } => 4,
+            IrInst::BcdByte { .. } | IrInst::BcdChain { .. } => 4,
             IrInst::BcdShiftByte { .. } => 2,
             IrInst::Check { .. } => 2,
             IrInst::BinOp {

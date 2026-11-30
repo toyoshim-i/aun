@@ -15003,3 +15003,179 @@ fn z80_e2e_bcd_digit_traversal_cost_and_directions() {
         }
     }
 }
+
+#[test]
+fn z80_e2e_bcd_add_chain_costs() {
+    for n in [3u8, 8, 16] {
+        for op in ["+%", "-%", "+|", "-|"] {
+            let source = format!(
+                "static mut A:bcd<{n}>;static mut B:bcd<{n}>;static mut R:bcd<{n}>;pub fn main(){{R=A{op}B;}}"
+            );
+            let p = aun_front::compile_str(0, &source).unwrap();
+            let out =
+                aun_z80::compile_z80_with_options(&p, &[], CompileOptions::release()).unwrap();
+            let addr = |name: &str| out.globals.iter().find(|g| g.name == name).unwrap().addr;
+            let modulus = aun_ir::bcd::modulus(n);
+            let mut cpu = Z80::new();
+            let mut hal = MockHal::default();
+            cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+                .copy_from_slice(&out.resident_bin);
+            let mut pairs = vec![
+                (12, 3),
+                (modulus - 1, 1),
+                (0, 1),
+                (modulus - 1, modulus - 1),
+            ];
+            let mut seed = 0x13ab_1247_90ff_0021u64;
+            for _ in 0..32 {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let a = seed % modulus;
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                pairs.push((a, seed % modulus));
+            }
+            for (case, (a, b)) in pairs.into_iter().enumerate() {
+                for (name, value) in [("A", a), ("B", b)] {
+                    for (i, byte) in aun_ir::bcd::pack(value as i64, n).iter().enumerate() {
+                        cpu.write8(addr(name) + i as u16, *byte);
+                    }
+                }
+                cpu.sp = 0xf000;
+                cpu.write8(0xffff, 0x76);
+                cpu.push16(0xffff);
+                cpu.set_hl(0);
+                cpu.pc = out.symbols["main"];
+                cpu.halted = false;
+                let start = cpu.tstates;
+                let start_steps = cpu.steps;
+                let mut min_sp = cpu.sp;
+                while !cpu.halted {
+                    assert!(cpu.steps - start_steps < 100000);
+                    cpu.step(&mut hal);
+                    if !cpu.halted {
+                        min_sp = min_sp.min(cpu.sp);
+                    }
+                    if n % 2 == 1 {
+                        assert!(
+                            cpu.read8(addr("R") + u16::from(n / 2)) <= 9,
+                            "odd padding must remain canonical at every visible store"
+                        );
+                    }
+                }
+                assert_eq!(cpu.sp, 0xf000);
+                assert!(0xf000 - min_sp <= out.max_stack_bytes);
+                let cycles = cpu.tstates - start;
+                let budget = match (n, op.contains('|')) {
+                    (3, false) => 1150,
+                    (3, true) => 1300,
+                    (8, false) => 2900,
+                    (8, true) => 3000,
+                    (_, false) => 5800,
+                    _ => 6000,
+                };
+                assert!(
+                    cycles <= budget,
+                    "n={n} op={op} cycles={cycles}, budget={budget}"
+                );
+                assert!(
+                    out.resident_bin.len()
+                        <= match n {
+                            3 => 330,
+                            8 => 500,
+                            _ => 920,
+                        }
+                );
+                assert!(out.max_stack_bytes <= 12);
+                let expected = match op {
+                    "+%" => (a + b) % modulus,
+                    "-%" => (a + modulus - b) % modulus,
+                    "+|" => (a + b).min(modulus - 1),
+                    _ => (a as i64 - b as i64).max(0) as u64,
+                };
+                let actual: Vec<_> = (0..n.div_ceil(2))
+                    .map(|i| cpu.read8(addr("R") + u16::from(i)))
+                    .collect();
+                assert_eq!(actual, aun_ir::bcd::pack(expected as i64, n));
+                if case < 4 {
+                    eprintln!(
+                        "BCD n={n} op={op} a={a} b={b}: cycles={cycles} bytes={} stack={}",
+                        out.resident_bin.len(),
+                        out.max_stack_bytes
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn z80_e2e_bcd_chain_preserves_checked_failures_and_aliases() {
+    for n in [3u8, 8] {
+        let src = format!(
+            r#"
+            static mut A:bcd<{n}>;static mut B:bcd<{n}>;static mut R:bcd<{n}>;
+            pub fn checked(){{R=A+B;}}
+            pub fn sat(){{R=A+|B;}}
+            fn mutate()->bcd<{n}>{{R=2;3 as bcd<{n}>}}
+            pub fn alias(){{R=R+%mutate();}}
+        "#
+        );
+        let p = aun_front::compile_str(0, &src).unwrap();
+        for opts in [CompileOptions::debug(), CompileOptions::release()] {
+            let release = opts.release;
+            let out = aun_z80::compile_z80_with_options(&p, &[], opts).unwrap();
+            let addr = |name: &str| out.globals.iter().find(|g| g.name == name).unwrap().addr;
+            let mut cpu = Z80::new();
+            let mut hal = MockHal::default();
+            cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+                .copy_from_slice(&out.resident_bin);
+            let write = |cpu: &mut Z80, name: &str, value: u64| {
+                for (i, b) in aun_ir::bcd::pack(value as i64, n).iter().enumerate() {
+                    cpu.write8(addr(name) + i as u16, *b);
+                }
+            };
+            write(&mut cpu, "R", 1);
+            cpu.call(&mut hal, out.symbols["alias"], 0, 100000);
+            assert_eq!(cpu.read8(addr("R")), 4);
+            for (entry, bad) in [("checked", false), ("checked", true), ("sat", true)] {
+                write(&mut cpu, "A", aun_ir::bcd::modulus(n) - 1);
+                write(&mut cpu, "B", 1);
+                write(&mut cpu, "R", 42);
+                if bad {
+                    cpu.write8(addr("A"), 0xfa);
+                }
+                cpu.sp = 0xf000;
+                cpu.write8(0xffff, 0x76);
+                cpu.push16(0xffff);
+                cpu.pc = out.symbols[entry];
+                cpu.halted = false;
+                let start = cpu.steps;
+                while !cpu.halted && cpu.pc != out.symbols["__aun_panic"] {
+                    assert!(cpu.steps - start < 100000);
+                    cpu.step(&mut hal);
+                }
+                if bad || !release {
+                    assert_eq!(cpu.pc, out.symbols["__aun_panic"]);
+                    assert_eq!(
+                        cpu.a,
+                        if bad {
+                            aun_ir::PanicCode::InvalidBcd
+                        } else {
+                            aun_ir::PanicCode::Overflow
+                        } as u8
+                    );
+                    let got: Vec<_> = (0..n.div_ceil(2))
+                        .map(|i| cpu.read8(addr("R") + u16::from(i)))
+                        .collect();
+                    assert_eq!(
+                        got,
+                        aun_ir::bcd::pack(42, n),
+                        "destination changed before a failed check"
+                    );
+                } else {
+                    assert!(cpu.halted);
+                    assert_eq!(cpu.read8(addr("R")), 0);
+                }
+            }
+        }
+    }
+}

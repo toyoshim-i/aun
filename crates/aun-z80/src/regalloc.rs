@@ -334,6 +334,7 @@ pub(crate) fn inst_internal_clobber_mask(
     let de = inst_de_clobber_mask(program, inst, const_ints);
     let bc = match inst {
         IrInst::InlineAsm { .. } => RegMask(RegMask::BC.0 | RegMask::IX.0),
+        IrInst::BcdChain { .. } => RegMask::BC,
         IrInst::PoolAlloc { .. }
         | IrInst::PoolFree { .. }
         | IrInst::PoolElemAddr { .. }

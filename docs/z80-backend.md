@@ -180,3 +180,12 @@ encodes these instructions and reports their 4/18/18 T-state costs.
 Odd widths additionally mask the unused high nibble and check it for
 left-shift/add overflow; even widths avoid that padding work. BCD is passed
 by address with value-copy semantics, rather than through a wide integer ABI.
+
+Multi-byte `BcdChain` selection loads the three byte pointers once and keeps
+carry/borrow in the flag across the packed bytes. Pointer increments and
+stores preserve that flag; only the final byte materializes the result flag.
+An odd-width final store masks padding and accounts for decimal overflow
+before publishing the byte. Operand setup uses at most four stack bytes and
+clobbers BC/DE/HL/A, which are included in allocation and stack accounting.
+The common frontend may direct wrapping/saturating output to its final
+place, while checked syntax retains staging for failure preservation.

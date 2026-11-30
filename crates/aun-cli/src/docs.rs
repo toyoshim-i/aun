@@ -165,6 +165,7 @@ mod tests {
         assert!(bcd.contains("InvalidBcd"));
         assert!(bcd.contains("digits_lsd_padded"));
         assert!(bcd.contains("Right-aligned"));
+        assert!(bcd.contains("3433 → 2714"));
 
         let cookbook = engine
             .guide(Some("idiomatic-aun"), RenderMode::Agent)

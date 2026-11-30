@@ -1,5 +1,5 @@
-//! Packed-decimal lowering. Whole-value algorithms are ordinary IR helper
-//! functions; only decimal byte arithmetic and nibble rotations are primitive.
+//! Packed-decimal lowering. Validation and policy use ordinary IR helpers;
+//! decimal carry chains, byte arithmetic and nibble rotations retain domain semantics.
 use super::*;
 use crate::Parser;
 use std::fmt::Write;
@@ -240,6 +240,20 @@ impl FnLowerer<'_> {
         mode: ArithMode,
         span: Span,
     ) -> Option<(ValueId, IrType)> {
+        self.bcd_binary_to(lhs, digits, rhs, rty, op, mode, span, None)
+    }
+
+    pub(super) fn bcd_binary_to(
+        &mut self,
+        lhs: ValueId,
+        digits: u8,
+        rhs: ValueId,
+        rty: IrType,
+        op: BinOp,
+        mode: ArithMode,
+        span: Span,
+        destination: Option<ValueId>,
+    ) -> Option<(ValueId, IrType)> {
         let shift = matches!(op, BinOp::Shl | BinOp::Shr);
         if rty
             != if shift {
@@ -310,7 +324,7 @@ impl FnLowerer<'_> {
                 IrType::Bool,
             ));
         }
-        let out = self.bcd_out(digits);
+        let out = destination.unwrap_or_else(|| self.bcd_out(digits));
         let o = self.bcd_pointer(out, IrType::Bcd { digits });
         let l = self.bcd_pointer(lhs, IrType::Bcd { digits });
         let site = self.bcd_site(span);
@@ -417,21 +431,12 @@ impl FnLowerer<'_> {
             )?;
             self.bcd_invoke(id, vec![o, l, rhs, site], IrType::Unit);
         } else {
-            body.push_str("let mut carry:u8=0u8;");
-            for i in 0..n {
-                writeln!(
-                    body,
-                    "let w{i}:u16=__aun_bcd_byte_{opname}(l{i},r{i},carry);"
-                )
-                .unwrap();
-                put(&mut body, "out", i, &format!("w{i} as u8"));
-                writeln!(body, "carry=(w{i}>>8u16) as u8;").unwrap();
-            }
-            let lost = if digits % 2 == 1 {
-                format!("carry!=0u8 || (mem_read_u8(out+%{}u16)&240u8)!=0u8", n - 1)
-            } else {
-                "carry!=0u8".into()
-            };
+            writeln!(
+                body,
+                "let carry:u8=__aun_bcd_chain_{opname}(out,lhs,rhs,{digits}u8);"
+            )
+            .unwrap();
+            let lost = "carry!=0u8";
             match mode {
                 ArithMode::Checked => {
                     writeln!(body, "__aun_bcd_overflow(!({lost}),site);").unwrap();
@@ -452,7 +457,6 @@ impl FnLowerer<'_> {
                 }
                 _ => {}
             }
-            mask_top(&mut body, digits);
             let id = self.checker.bcd_helper(
                 &format!("{opname}_{digits}_{}", mode_name(mode)),
                 "out:u16,lhs:u16,rhs:u16,site:u16",
@@ -590,6 +594,40 @@ impl FnLowerer<'_> {
         args: &[Expr],
         span: Span,
     ) -> Option<(ValueId, IrType)> {
+        if matches!(name, "__aun_bcd_chain_add" | "__aun_bcd_chain_sub") {
+            if args.len() != 4 {
+                self.checker.error("invalid BCD chain arguments", span);
+                return None;
+            }
+            let mut values = Vec::new();
+            for arg in &args[..3] {
+                let (v, t) = self.lower_expr(arg, Some(&IrType::Int(IntType::U16)))?;
+                if t != IrType::Int(IntType::U16) {
+                    self.checker.error("BCD chain expects byte pointers", span);
+                    return None;
+                }
+                values.push(v);
+            }
+            let ExprKind::IntLit { value: digits, .. } = args[3].kind else {
+                self.checker
+                    .error("BCD chain digit count must be constant", span);
+                return None;
+            };
+            if !(1..=16).contains(&digits) {
+                self.checker.error("invalid BCD chain digit count", span);
+                return None;
+            }
+            let dst = self.fresh_val();
+            self.emit(IrInst::BcdChain {
+                dst,
+                out: values[0],
+                lhs: values[1],
+                rhs: values[2],
+                digits: digits as u8,
+                subtract: name.ends_with("sub"),
+            });
+            return Some((dst, IrType::Int(IntType::U8)));
+        }
         let byte = matches!(name, "__aun_bcd_byte_add" | "__aun_bcd_byte_sub");
         let shift = matches!(name, "__aun_bcd_shift_left" | "__aun_bcd_shift_right");
         if args.len() != if byte { 3 } else { 2 } {

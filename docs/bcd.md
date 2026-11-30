@@ -150,3 +150,37 @@ It avoids the repeated snapshots, full validation and index dispatch of
 calling `.digit(i)` for every position. Significant-digit traversal first
 finds the highest nonzero digit in the already validated snapshot. Choose
 `_padded` when the complete width is wanted, avoiding that length scan.
+
+## Arithmetic cost and direct destinations
+
+The common IR keeps a full-width packed-decimal carry chain explicit. Z80
+keeps carry/borrow in the CPU flag between successive `ADC`/`SBC` and `DAA`
+instructions, instead of converting it to an integer after every byte.
+Odd-width final stores mask the unused nibble and return decimal overflow,
+so visible output bytes remain canonical throughout the operation.
+
+Wrapping and saturating addition/subtraction can write directly into an
+assignment, initializer or aggregate return destination. Both inputs are
+snapshotted before writing, including self-assignment and a right operand
+that changes the original. Checked syntax retains result staging so a failed
+overflow check leaves the destination unchanged; this staging is currently
+retained even when a release build disables the check.
+
+An isolated Z80 release fixture `R = A +% B`, with `A` all nines and `B = 1`,
+has the following before/after costs. These include validation, snapshots and
+result handling, rather than only the decimal instruction sequence:
+
+| Digits | Executed T-states | Code bytes |
+| --- | --- | --- |
+| 3 | 1262 → 1047 | 275 → 236 |
+| 8 | 3433 → 2714 | 546 → 433 |
+| 16 | 6890 → 5468 | 996 → 801 |
+
+The worst-case carry chain remains O(N). These paths do not special-case
+all-nine scores or add per-byte early-exit branches. Small-constant dispatch
+and further removal of checked-syntax temporaries are separate optimization
+opportunities. Runtime binary-to-BCD conversion still has its own cost;
+keep accumulated values in BCD across updates when that suits the workload.
+
+Further constant-update and checked-destination work is tracked in
+[issue #120](https://github.com/toyoshim-i/aun/issues/120).
