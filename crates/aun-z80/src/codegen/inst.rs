@@ -421,6 +421,78 @@ impl<'a> EmitCtx<'a> {
             _ => {}
         }
         match inst {
+            IrInst::BcdByte {
+                dst,
+                lhs,
+                rhs,
+                carry,
+                subtract,
+            } => {
+                self.emit_load_a_from(*lhs);
+                writeln!(self.asm, "    push af").unwrap();
+                self.emit_load_a_from(*rhs);
+                writeln!(self.asm, "    push af").unwrap();
+                self.emit_load_a_from(*carry);
+                writeln!(self.asm, "    rra").unwrap();
+                writeln!(self.asm, "    pop hl").unwrap();
+                writeln!(self.asm, "    pop de").unwrap();
+                writeln!(self.asm, "    ld a, d").unwrap();
+                writeln!(
+                    self.asm,
+                    "    {} a, h",
+                    if *subtract { "sbc" } else { "adc" }
+                )
+                .unwrap();
+                writeln!(self.asm, "    daa").unwrap();
+                writeln!(self.asm, "    ld l, a").unwrap();
+                writeln!(self.asm, "    ld a, 0").unwrap();
+                writeln!(self.asm, "    adc a, 0").unwrap();
+                writeln!(self.asm, "    ld h, a").unwrap();
+                self.clear_hl_tracking();
+                self.val_in_reg
+                    .retain(|_, r| !crate::regalloc::RegMask::DE.intersects(r.mask()));
+                self.emit_store_dst_hl(*dst);
+            }
+            IrInst::BcdShiftByte {
+                dst,
+                addr,
+                carry,
+                left,
+            } => {
+                self.emit_load_hl_from(*addr);
+                writeln!(self.asm, "    push hl").unwrap();
+                self.emit_load_a_from(*carry);
+                writeln!(self.asm, "    pop hl").unwrap();
+                writeln!(self.asm, "    {}", if *left { "rld" } else { "rrd" }).unwrap();
+                self.clear_hl_tracking();
+                self.emit_store_dst_a(*dst);
+            }
+            IrInst::Check {
+                cond,
+                site,
+                code,
+                kind,
+            } => {
+                let enabled = match kind {
+                    None => true,
+                    Some(CheckKind::Overflow) => self.opts.check_overflow,
+                    Some(CheckKind::Bounds) => self.opts.check_bounds,
+                    Some(CheckKind::Bank) => self.opts.check_bank,
+                    Some(CheckKind::Transition) => self.opts.check_transitions,
+                };
+                if enabled && self.const_vals.get(cond) != Some(&1) {
+                    self.runtime_needs.panic_stub = true;
+                    self.emit_load_a_from(*cond);
+                    let ok = self.fresh_label("bcd_check_ok");
+                    writeln!(self.asm, "    or a").unwrap();
+                    writeln!(self.asm, "    jr nz, {ok}").unwrap();
+                    self.emit_load_hl_from(*site);
+                    writeln!(self.asm, "    ld a, {}", *code as u8).unwrap();
+                    writeln!(self.asm, "    call __aun_panic").unwrap();
+                    writeln!(self.asm, "{ok}:").unwrap();
+                    self.clear_hl_tracking();
+                }
+            }
             IrInst::ConstInt { dst, ty, val } => {
                 self.const_vals.insert(*dst, *val);
                 if is_const_always_folded(

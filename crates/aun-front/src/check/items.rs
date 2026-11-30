@@ -23,6 +23,7 @@ impl Checker {
 
     pub(super) fn resolve_type(&mut self, ty: &TypeExpr, span: Span, allow_ref: bool) -> IrType {
         match ty {
+            TypeExpr::Bcd { digits } => IrType::Bcd { digits: *digits },
             TypeExpr::Unit => IrType::Unit,
             TypeExpr::Never => IrType::Never,
             TypeExpr::Named(name) => match name.as_str() {
@@ -744,7 +745,7 @@ impl Checker {
             if let Item::Const(c) = item {
                 let ty = self.resolve_type(&c.ty, c.span, false);
                 self.const_decl_types.insert(c.name.clone(), ty.clone());
-                if !matches!(ty, IrType::Array { .. } | IrType::Struct(_)) {
+                if !matches!(ty, IrType::Array { .. } | IrType::Struct(_) | IrType::Bcd { .. }) {
                     pending_scalar_consts.push((c, ty.clone()));
                 } else {
                     self.aggregate_consts
@@ -779,7 +780,7 @@ impl Checker {
             match item {
                 Item::Const(c) => {
                     let ty = const_tys.pop_front().unwrap();
-                    if matches!(ty, IrType::Array { .. } | IrType::Struct(_)) {
+                    if matches!(ty, IrType::Array { .. } | IrType::Struct(_) | IrType::Bcd { .. }) {
                         if let Some(init) = self.eval_const_bytes(&c.value, &ty) {
                             let export_name = self.parse_export_name(&c.attrs, "const");
                             let id = self.program.globals.len() as u32;
@@ -1191,10 +1192,12 @@ impl Checker {
                                 _ => {}
                             }
                         }
+                        if ef.name.starts_with("__aun_bcd_") {self.error("extern name uses the reserved BCD helper prefix",ef.span);}
                         let mut params = Vec::new();
                         let mut sig_params = Vec::new();
                         for p in &ef.params {
                             let pty = self.resolve_type(&p.ty, p.span, true);
+                            if matches!(pty, IrType::Bcd{..}) {self.error("extern asm BCD parameters require a reference",p.span);}
                             sig_params.push(pty.clone());
                             params.push((p.name.clone(), pty, p.reg.clone()));
                         }
@@ -1290,7 +1293,9 @@ impl Checker {
         None
     }
 
-    fn register_fn_decl(&mut self, sig_name: &str, f: &FnDecl) -> u32 {
+    pub(super) fn register_fn_decl(&mut self, sig_name: &str, f: &FnDecl) -> u32 {
+        if sig_name.starts_with("__aun_bcd_") && f.span.file_id != u16::MAX {self.error("function name uses the reserved BCD helper prefix",f.span);}
+
         let mut sig_params = Vec::new();
         for p in &f.params {
             sig_params.push(self.resolve_type(&p.ty, p.span, true));
@@ -1378,7 +1383,7 @@ impl Checker {
             .map(|(i, (p, ty))| LocalSlot {
                 id: i as SlotId,
                 name: p.name.clone(),
-                ty,
+                ty: if matches!(ty, IrType::Bcd { .. }) { IrType::Ref { mutable: false, inner: Box::new(ty) } } else { ty },
                 mutable: false,
             })
             .collect();
@@ -1590,7 +1595,11 @@ impl Checker {
                     self.error("enum casts require integer or enum types", expr.span);
                     return None;
                 }
-                let value = self.eval_const_expr(inner, &source)?;
+                let value = if let IrType::Bcd { digits } = source {
+                    if !matches!(target, IrType::Int(_)) {return None;}
+                    let bytes=self.eval_const_bytes(inner,&source)?;
+                    aun_ir::bcd::unpack(&bytes,digits)? as i64
+                } else {self.eval_const_expr(inner, &source)?};
                 match target {
                     IrType::Int(it) | IrType::Enum { repr: it, .. } => Some(if it.is_signed() { (value << (64 - it.bit_width())) >> (64 - it.bit_width()) }
                         else { value & ((1i64 << it.bit_width()) - 1) }),
@@ -1622,10 +1631,10 @@ impl Checker {
         }
     }
 
-    fn eval_const_bytes(&mut self, expr: &Expr, expected_ty: &IrType) -> Option<Vec<u8>> {
+    pub(super) fn eval_const_bytes(&mut self, expr: &Expr, expected_ty: &IrType) -> Option<Vec<u8>> {
         let total_size = self.program.type_size(expected_ty) as usize;
         // A struct / array constant used by name contributes the bytes of its own initializer.
-        if matches!(expected_ty, IrType::Array { .. } | IrType::Struct(_))
+        if matches!(expected_ty, IrType::Array { .. } | IrType::Struct(_) | IrType::Bcd { .. })
             && let ExprKind::Ident(name) = &expr.kind
         {
             let (ty, value) = self.aggregate_consts.get(name)?.clone();
@@ -1638,6 +1647,7 @@ impl Checker {
             return bytes;
         }
         match expected_ty {
+            IrType::Bcd { digits } => self.bcd_constant(expr, *digits),
             IrType::Int(_) | IrType::Enum { .. } | IrType::Handle(_) | IrType::Fixed { .. } | IrType::Bool => {
                 let val = self.eval_const_expr(expr, expected_ty)?;
                 let mut out = vec![0u8; total_size];

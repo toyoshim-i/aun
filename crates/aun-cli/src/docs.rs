@@ -128,7 +128,7 @@ mod tests {
         assert!(broken.is_empty(), "broken doc links: {broken:?}");
 
         let guides = engine.list_topics(Some("guide"));
-        assert_eq!(guides.len(), 9, "expected 9 guide pages: {guides:?}");
+        assert_eq!(guides.len(), 10, "expected 10 guide pages: {guides:?}");
         let rules = engine.list_topics(Some("rule"));
         assert_eq!(rules.len(), 9, "expected 9 rule pages: {rules:?}");
 
@@ -139,6 +139,7 @@ mod tests {
         assert!(overview.contains("idiomatic-aun"));
         assert!(overview.contains("mcs51-backend"));
         assert!(overview.contains("memory-optimization"));
+        assert!(overview.contains("bcd"));
 
         let mem_guide = engine
             .guide(Some("memory-optimization"), RenderMode::Agent)
@@ -157,6 +158,11 @@ mod tests {
             .guide(Some("language-reference"), RenderMode::Agent)
             .expect("language-reference should render");
         assert!(lang.contains("Second-Class References"));
+        assert!(lang.contains("bcd<N>"));
+        let bcd=engine.guide(Some("bcd"),RenderMode::Agent).expect("BCD guide should render");
+        assert!(bcd.contains("Odd digit counts"));
+        assert!(bcd.contains("even width"));
+        assert!(bcd.contains("InvalidBcd"));
 
         let cookbook = engine
             .guide(Some("idiomatic-aun"), RenderMode::Agent)

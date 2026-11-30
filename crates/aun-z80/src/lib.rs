@@ -272,6 +272,12 @@ pub fn collect_sdasz80_layout_equates(
 ) -> Result<Vec<(String, u16)>, String> {
     validate_fixed32_arithmetic(program)?;
     let mut opt_prog = program.clone();
+    aun_ir::bcd::retain_checks(&mut opt_prog, |k| match k {
+        aun_ir::CheckKind::Overflow => opts.check_overflow,
+        aun_ir::CheckKind::Bounds => opts.check_bounds,
+        aun_ir::CheckKind::Transition => opts.check_transitions,
+        aun_ir::CheckKind::Bank => opts.check_bank,
+    });
     if opts.check_overflow {
         checks::lower_arithmetic_checks(&mut opt_prog);
     }
@@ -361,6 +367,12 @@ pub fn compile_z80_sdasz80(
     validate_fixed32_arithmetic(program)?;
     opts.relocatable_ram = true;
     let mut opt_prog = program.clone();
+    aun_ir::bcd::retain_checks(&mut opt_prog, |k| match k {
+        aun_ir::CheckKind::Overflow => opts.check_overflow,
+        aun_ir::CheckKind::Bounds => opts.check_bounds,
+        aun_ir::CheckKind::Transition => opts.check_transitions,
+        aun_ir::CheckKind::Bank => opts.check_bank,
+    });
     if opts.check_overflow {
         checks::lower_arithmetic_checks(&mut opt_prog);
     }
@@ -519,6 +531,12 @@ pub fn compile_z80_with_external_asms(
     let ovl_align = opts.overlay_load_align.max(1);
 
     let mut opt_prog = program.clone();
+    aun_ir::bcd::retain_checks(&mut opt_prog, |k| match k {
+        aun_ir::CheckKind::Overflow => opts.check_overflow,
+        aun_ir::CheckKind::Bounds => opts.check_bounds,
+        aun_ir::CheckKind::Transition => opts.check_transitions,
+        aun_ir::CheckKind::Bank => opts.check_bank,
+    });
     if opts.check_overflow {
         checks::lower_arithmetic_checks(&mut opt_prog);
     }

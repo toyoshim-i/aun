@@ -1726,6 +1726,11 @@ impl<'a> Codegen<'a> {
                 self.emit_store_region_imm_byte(dloc, 0, 0);
                 writeln!(self.asm, "{dn_lbl}:").unwrap();
             }
+            IrInst::Check { cond, .. } => {
+                let cloc=self.val_loc(fid,*cond);let ok=self.fresh_lbl("bcd_check_ok");
+                self.emit_load_region_byte_a(cloc,0);
+                writeln!(self.asm,"    jnz {ok}\n    sjmp $\n{ok}:").unwrap();
+            }
             IrInst::Assert { cond, .. } => {
                 if self.opts.check_bounds {
                     let cloc = self.val_loc(fid, *cond);
@@ -2848,6 +2853,13 @@ impl<'a> Codegen<'a> {
 
 pub fn compile(program: &IrProgram, opts: CompileOptions) -> Result<Mcs51Output, String> {
     let mut prog = program.clone();
+    aun_ir::bcd::retain_checks(&mut prog, |k| match k {
+        CheckKind::Overflow => opts.check_overflow,
+        CheckKind::Bounds => opts.check_bounds,
+        CheckKind::Transition => opts.check_transitions,
+        CheckKind::Bank => opts.check_bank,
+    });
+    aun_ir::bcd::lower_portable(&mut prog);
     let mut opt_config = OptConfig::mcs51();
     opt_config.assertions_enabled = opts.check_bounds;
     aun_ir::opt::optimize_program_with_config(&mut prog, &opt_config);

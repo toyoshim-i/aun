@@ -1,5 +1,6 @@
 //! Target-independent intermediate representation (`aun-ir`) and middle-end passes.
 
+pub mod bcd;
 pub mod cfg;
 pub mod finite;
 pub mod gvn;
@@ -55,6 +56,7 @@ pub enum PanicCode {
     AssertionFailed = 7,
     UserPanic = 8,
     InvalidEnum = 9,
+    InvalidBcd = 10,
 }
 
 impl PanicCode {
@@ -69,6 +71,7 @@ impl PanicCode {
             "AssertionFailed" => Some(Self::AssertionFailed),
             "UserPanic" => Some(Self::UserPanic),
             "InvalidEnum" => Some(Self::InvalidEnum),
+            "InvalidBcd" => Some(Self::InvalidBcd),
             _ => None,
         }
     }
@@ -155,6 +158,8 @@ pub enum IrType {
     /// Nominal front-end enum; erased to its representation after type checking.
     Enum { name: String, repr: IntType },
     Fixed { base: IntType, frac_bits: u8 },
+    /// Packed, unsigned decimal; odd widths reserve the highest nibble as zero.
+    Bcd { digits: u8 },
     Struct(u32),
     Machine(u32),
     Array { elem: Box<IrType>, len: u16 },
@@ -177,6 +182,7 @@ impl IrType {
             IrType::Bool => 1,
             IrType::Int(i) | IrType::Enum { repr: i, .. } => i.byte_size(),
             IrType::Fixed { base, .. } => base.byte_size(),
+            IrType::Bcd { digits } => u16::from(*digits).div_ceil(2),
             IrType::Struct(id) => structs[*id as usize].size,
             IrType::Machine(id) => machines.get(*id as usize).map(|m| m.total_size).unwrap_or(2),
             IrType::Array { elem, len } => elem.byte_size_with_machines(structs, machines) * len,
@@ -662,6 +668,21 @@ pub enum IrUnOp {
 
 #[derive(Debug, Clone)]
 pub enum IrInst {
+    /// Decimal byte addition/subtraction. Inputs are canonical packed bytes and
+    /// carry/borrow 0 or 1. Result is `(carry_or_borrow << 8) | packed_byte`.
+    BcdByte {
+        dst: ValueId,
+        lhs: ValueId,
+        rhs: ValueId,
+        carry: ValueId,
+        subtract: bool,
+    },
+    /// Shift one packed byte by a decimal digit, returning its outgoing digit.
+    /// `left` maps to Z80 RLD; right maps to RRD. Mutates `addr`.
+    BcdShiftByte { dst: ValueId, addr: ValueId, carry: ValueId, left: bool },
+    /// Runtime check with a dynamic source site (shared compiler-generated helpers).
+    /// `None` is unconditional policy, e.g. malformed packed decimal input.
+    Check { cond: ValueId, site: ValueId, code: PanicCode, kind: Option<CheckKind> },
     ConstInt {
         dst: ValueId,
         ty: IrType,
@@ -958,7 +979,9 @@ impl IrInst {
     /// Returns the SSA `ValueId` defined by this instruction, if any.
     pub fn dst(&self) -> Option<ValueId> {
         match self {
-            IrInst::ConstInt { dst, .. }
+            IrInst::BcdByte { dst, .. }
+            | IrInst::BcdShiftByte { dst, .. }
+            | IrInst::ConstInt { dst, .. }
             | IrInst::ConstBool { dst, .. }
             | IrInst::BinOp { dst, .. }
             | IrInst::UnOp { dst, .. }
@@ -993,7 +1016,9 @@ impl IrInst {
     /// Returns a mutable reference to the SSA `ValueId` defined by this instruction, if any.
     pub fn dst_mut(&mut self) -> Option<&mut ValueId> {
         match self {
-            IrInst::ConstInt { dst, .. }
+            IrInst::BcdByte { dst, .. }
+            | IrInst::BcdShiftByte { dst, .. }
+            | IrInst::ConstInt { dst, .. }
             | IrInst::ConstBool { dst, .. }
             | IrInst::BinOp { dst, .. }
             | IrInst::UnOp { dst, .. }
@@ -1028,6 +1053,9 @@ impl IrInst {
     /// Invokes `f` on every SSA `ValueId` operand read by this instruction.
     pub fn for_each_use(&self, mut f: impl FnMut(ValueId)) {
         match self {
+            IrInst::BcdByte { lhs, rhs, carry, .. } => { f(*lhs); f(*rhs); f(*carry); }
+            IrInst::BcdShiftByte { addr, carry, .. } => { f(*addr); f(*carry); }
+            IrInst::Check { cond, site, .. } => { f(*cond); f(*site); }
             IrInst::BinOp { lhs, rhs, .. } => {
                 f(*lhs);
                 f(*rhs);
@@ -1146,6 +1174,9 @@ impl IrInst {
     /// Invokes `f` mutably on every SSA `ValueId` operand read by this instruction.
     pub fn for_each_use_mut(&mut self, mut f: impl FnMut(&mut ValueId)) {
         match self {
+            IrInst::BcdByte { lhs, rhs, carry, .. } => { f(lhs); f(rhs); f(carry); }
+            IrInst::BcdShiftByte { addr, carry, .. } => { f(addr); f(carry); }
+            IrInst::Check { cond, site, .. } => { f(cond); f(site); }
             IrInst::BinOp { lhs, rhs, .. } => {
                 f(lhs);
                 f(rhs);

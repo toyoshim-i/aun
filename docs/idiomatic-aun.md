@@ -198,3 +198,16 @@ You do not need to rewrite an entire retro project in Aun at once:
 3. Inspect memory layout, stack worst-case depth, path-sensitive WCET, and symbol maps with **`aun inspect`**, tightening state splits, `#[max_iters(N)]` bounds, or bank buffers whenever budgets grow.
 
 For full syntax rules, see [Language Reference](language-reference.md) and [Target Definitions and Uchiguri RAM](target-and-memory.md).
+
+## Decimal scores and display
+
+Prefer [packed BCD](bcd.md) when a score or counter primarily uses decimal
+addition, clamping and display. For example, `let score: bcd<8> = 0;` supports
+`score = score +| bonus`, decimal `score >> 2u8`, and
+`score.to_ascii(&mut digits)` with `digits: [u8; 8]`. A bonus must have the
+same BCD width, or be explicitly converted with `as bcd<8>`.
+All widths 1 through 16 work. When either width meets the required range,
+consider an even digit count: `bcd<7>` and `bcd<8>` both use four bytes, while
+the even width avoids unused-nibble masking. Keep binary integer math for
+multiplication and division, and measure the full workload before converting
+an existing counter.

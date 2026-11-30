@@ -14720,3 +14720,207 @@ fn z80_e2e_issue110_loop_carried_phi_coalescing_and_reg_retention() {
     assert_eq!(cpu.read8(b0 + 4), 26);
     assert_eq!(cpu.read16(b0 + 5), 42);
 }
+
+#[test]
+fn z80_e2e_bcd_odd_even_arithmetic_and_decimal_shifts() {
+    for digits in [1u8, 2, 3, 4, 15, 16] {
+        let src = format!(
+            r#"
+            static mut A:bcd<{digits}>;static mut B:bcd<{digits}>;
+            static mut SUM:bcd<{digits}>;static mut DIFF:bcd<{digits}>;
+            static mut SAT:bcd<{digits}>;static mut LEFT:bcd<{digits}>;static mut RIGHT:bcd<{digits}>;
+            static mut TEXT:[u8;{digits}];
+            pub fn main(){{SUM=A+%B;DIFF=A-%B;SAT=A+|B;LEFT=A<<1u8;RIGHT=A>>1u8;A.to_ascii(&mut TEXT);}}
+        "#
+        );
+        let p = aun_front::compile_str(0, &src).unwrap_or_else(|e| panic!("{e:#?}"));
+        let out = aun_z80::compile_z80_with_options(&p, &[], CompileOptions::release()).unwrap();
+        assert!(out.asm_listing.contains("daa"));
+        assert!(out.asm_listing.contains("rld"));
+        assert!(out.asm_listing.contains("rrd"));
+        let addr = |name: &str| out.globals.iter().find(|g| g.name == name).unwrap().addr;
+        let mut cpu = Z80::new();
+        let mut hal = MockHal::default();
+        cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+            .copy_from_slice(&out.resident_bin);
+        let modulus = aun_ir::bcd::modulus(digits);
+        let n = usize::from(digits).div_ceil(2);
+        for (a, b) in [
+            (0, 1),
+            (9, 1),
+            (modulus - 1, 1),
+            (modulus / 2, modulus / 2),
+            (modulus - 1, modulus - 1),
+            (modulus / 3, modulus / 7),
+        ] {
+            for (name, v) in [("A", a), ("B", b)] {
+                for (i, byte) in aun_ir::bcd::pack(v as i64, digits).iter().enumerate() {
+                    cpu.write8(addr(name) + i as u16, *byte);
+                }
+            }
+            cpu.sp = 0xf000;
+            cpu.write8(0xffff, 0x76);
+            cpu.push16(0xffff);
+            cpu.pc = out.symbols["main"];
+            cpu.halted = false;
+            let start = cpu.steps;
+            let mut min_sp = cpu.sp;
+            while !cpu.halted {
+                assert!(cpu.steps - start < 200000);
+                cpu.step(&mut hal);
+                if !cpu.halted {
+                    min_sp = min_sp.min(cpu.sp);
+                }
+            }
+            assert_eq!(cpu.sp, 0xf000);
+            assert!(
+                0xf000 - min_sp <= out.max_stack_bytes,
+                "digits={digits}: used {}, bound {}",
+                0xf000 - min_sp,
+                out.max_stack_bytes
+            );
+            for (name, v) in [
+                ("SUM", (a + b) % modulus),
+                ("DIFF", (a + modulus - b) % modulus),
+                ("SAT", (a + b).min(modulus - 1)),
+                ("LEFT", a * 10 % modulus),
+                ("RIGHT", a / 10),
+            ] {
+                let got: Vec<_> = (0..n).map(|i| cpu.read8(addr(name) + i as u16)).collect();
+                assert_eq!(
+                    got,
+                    aun_ir::bcd::pack(v as i64, digits),
+                    "{name} digits={digits} a={a} b={b}"
+                );
+            }
+            let got: Vec<_> = (0..digits)
+                .map(|i| cpu.read8(addr("TEXT") + u16::from(i)))
+                .collect();
+            assert_eq!(
+                got,
+                format!("{a:0width$}", width = usize::from(digits)).as_bytes()
+            );
+        }
+    }
+}
+
+#[test]
+fn z80_e2e_bcd_decimal_byte_carry_and_borrow_exhaustive() {
+    let src = "static mut A:u8;static mut B:u8;static mut C:u8;static mut R:u16;pub fn add(){R=__aun_bcd_byte_add(A,B,C);}pub fn sub(){R=__aun_bcd_byte_sub(A,B,C);}";
+    let p = aun_front::compile_str(0, src).unwrap();
+    let out = aun_z80::compile_z80_with_options(&p, &[], CompileOptions::release()).unwrap();
+    let addr = |name: &str| out.globals.iter().find(|g| g.name == name).unwrap().addr;
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    for a in 0..100 {
+        for b in 0..100 {
+            for c in 0..=1 {
+                for subtract in [false, true] {
+                    let a = aun_ir::bcd::pack(a, 2)[0];
+                    let b = aun_ir::bcd::pack(b, 2)[0];
+                    cpu.write8(addr("A"), a);
+                    cpu.write8(addr("B"), b);
+                    cpu.write8(addr("C"), c);
+                    cpu.call(
+                        &mut hal,
+                        out.symbols[if subtract { "sub" } else { "add" }],
+                        0,
+                        2000,
+                    );
+                    let got = u16::from_le_bytes([cpu.read8(addr("R")), cpu.read8(addr("R") + 1)]);
+                    assert_eq!(
+                        got,
+                        aun_ir::bcd::byte_arithmetic(a, b, c, subtract).unwrap(),
+                        "{a:02x} {b:02x} {c} subtract={subtract}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn z80_e2e_bcd_runtime_integer_conversion_and_checks() {
+    let source = r#"
+        static mut INPUT:u32;static mut SIGNED:i16;static mut VALUE:bcd<16>;static mut NEG:bcd<5>;
+        static mut RESULT:u32;static mut SHIFT:u8;
+        pub fn convert(){VALUE=INPUT as bcd<16>;RESULT=VALUE as u32;NEG=SIGNED as bcd<5>;}
+        pub fn checked(){let a:bcd<3>=999;let b:bcd<3>=1;let c:bcd<3>=a+b;RESULT=c as u32;}
+        pub fn invalid(){RESULT=VALUE as u32;}
+        pub fn shift(){VALUE=VALUE>>SHIFT;RESULT=VALUE as u32;}
+    "#;
+    let p = aun_front::compile_str(0, source).unwrap();
+    for opts in [CompileOptions::debug(), CompileOptions::release()] {
+        let release = opts.release;
+        let out = aun_z80::compile_z80_with_options(&p, &[], opts).unwrap();
+        let addr = |name: &str| out.globals.iter().find(|g| g.name == name).unwrap().addr;
+        let mut cpu = Z80::new();
+        let mut hal = MockHal::default();
+        cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+            .copy_from_slice(&out.resident_bin);
+        for value in [0u32, 1, 255, 65535, 123456789, u32::MAX] {
+            for (i, byte) in value.to_le_bytes().iter().enumerate() {
+                cpu.write8(addr("INPUT") + i as u16, *byte);
+            }
+            cpu.write8(addr("SIGNED"), 0);
+            cpu.write8(addr("SIGNED") + 1, 0x80);
+            cpu.call(&mut hal, out.symbols["convert"], 0, 500000);
+            let got: u32 = u32::from_le_bytes(std::array::from_fn(|i| {
+                cpu.read8(addr("RESULT") + i as u16)
+            }));
+            assert_eq!(got, value, "release={release}");
+            let neg: Vec<_> = (0..3).map(|i| cpu.read8(addr("NEG") + i)).collect();
+            assert_eq!(neg, aun_ir::bcd::pack(-32768, 5));
+        }
+        for count in [0u8, 1, 2, 15, 16, 255] {
+            let value = 9_876_543_210_123_456u64;
+            for (i, byte) in aun_ir::bcd::pack(value as i64, 16).iter().enumerate() {
+                cpu.write8(addr("VALUE") + i as u16, *byte);
+            }
+            cpu.write8(addr("SHIFT"), count);
+            cpu.call(&mut hal, out.symbols["shift"], 0, 500000);
+            let got = u32::from_le_bytes(std::array::from_fn(|i| {
+                cpu.read8(addr("RESULT") + i as u16)
+            }));
+            let want = if count >= 16 {
+                0
+            } else {
+                value / 10u64.pow(u32::from(count))
+            };
+            assert_eq!(got, want as u32, "dynamic count={count} release={release}");
+        }
+        for (entry, expected) in [
+            (
+                "checked",
+                if release {
+                    None
+                } else {
+                    Some(aun_ir::PanicCode::Overflow)
+                },
+            ),
+            ("invalid", Some(aun_ir::PanicCode::InvalidBcd)),
+        ] {
+            cpu.write8(addr("VALUE"), 0xfa);
+            cpu.sp = 0xf000;
+            cpu.push16(0xffff);
+            cpu.pc = out.symbols[entry];
+            cpu.halted = false;
+            let start = cpu.steps;
+            while !cpu.halted && cpu.pc != out.symbols["__aun_panic"] {
+                assert!(cpu.steps - start < 100000);
+                cpu.step(&mut hal);
+            }
+            if let Some(code) = expected {
+                assert_eq!(cpu.pc, out.symbols["__aun_panic"]);
+                assert_eq!(cpu.a, code as u8);
+                let site = p.sites[usize::from(cpu.hl())];
+                assert_eq!(site.file_id, 0, "trap must report the caller source");
+            } else {
+                assert!(cpu.halted);
+                assert_eq!(cpu.read8(addr("RESULT")), 0);
+            }
+        }
+    }
+}

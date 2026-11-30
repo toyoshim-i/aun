@@ -256,6 +256,7 @@ pub enum TypeExpr {
     Never,
     Named(String),
     Fixed { base: Box<TypeExpr>, frac_bits: u8 },
+    Bcd { digits: u8 },
     Ref { mutable: bool, inner: Box<TypeExpr> },
     ConstSlice(Box<TypeExpr>),
     Slice { mutable: bool, inner: Box<TypeExpr> },

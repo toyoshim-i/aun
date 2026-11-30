@@ -1949,3 +1949,24 @@ fn issue109_wide_raw_read_does_not_inherit_a_byte_global_value() {
         matches!(i, aun_ir::IrInst::Panic { code: aun_ir::PanicCode::InvalidEnum, .. })
     }));
 }
+
+#[test]
+fn bcd_rejects_unsupported_types_and_operations() {
+    for src in [
+        "fn f(){let x:bcd<0>=0;}",
+        "fn f(){let x:bcd<17>=0;}",
+        "fn f(){let x:bcd<257>=0;}",
+        "fn f(){let x:bcd<3>=1000;}",
+        "fn f(a:bcd<3>,b:bcd<4>){let c:bcd<3>=a+b;}",
+        "fn f(a:bcd<3>){let b:bcd<3>=a*2;}",
+        "fn f(a:bcd<3>){let b:bcd<3>=!a;}",
+        "fn f(a:bcd<3>){let b:bcd<3>=a&1;}",
+        "fn f(a:bcd<3>){let b:bcd<3>=a<<1u16;}",
+        "fn f(){let x:bcd<3>=true as bcd<3>;}",
+        "fn f(){let x:bcd<3>=1.0q8_8 as bcd<3>;}",
+        "extern \"asm\"{fn f(x:bcd<8> in hl) clobbers();}",
+        "fn f(a:bcd<3>){let mut out:[u8;4]=[0u8;4];a.to_ascii(&mut out);}",
+    ] {
+        assert!(crate::compile_str(0, src).is_err(), "accepted {src}");
+    }
+}

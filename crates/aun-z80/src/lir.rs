@@ -354,6 +354,9 @@ pub enum LirInst {
     Res { bit: u8, target: Op8 },
     Neg,
     Cpl,
+    Daa,
+    Rld,
+    Rrd,
     Rla,
     Rra,
     Rlca,
@@ -417,6 +420,7 @@ impl LirInst {
             LirInst::Ret(_) => 1,
             LirInst::Jr { .. } | LirInst::Djnz(_) => 2,
             LirInst::Reti | LirInst::Retn => 2,
+            LirInst::Rld | LirInst::Rrd => 2,
             LirInst::Neg
             | LirInst::Ldir
             | LirInst::Lddr
@@ -424,7 +428,7 @@ impl LirInst {
             | LirInst::InAC
             | LirInst::OutImmA(_)
             | LirInst::OutCA => 2,
-            LirInst::Cpl
+            LirInst::Daa | LirInst::Cpl
             | LirInst::Rla
             | LirInst::Rra
             | LirInst::Rlca
@@ -486,6 +490,9 @@ impl LirInst {
             LirInst::Res { bit, target } => format!("res {bit}, {}", target.format_zilog()),
             LirInst::Neg => "neg".to_string(),
             LirInst::Cpl => "cpl".to_string(),
+            LirInst::Daa => "daa".into(),
+            LirInst::Rld => "rld".into(),
+            LirInst::Rrd => "rrd".into(),
             LirInst::Rla => "rla".to_string(),
             LirInst::Rra => "rra".to_string(),
             LirInst::Rlca => "rlca".to_string(),
@@ -775,6 +782,9 @@ fn parse_inst(code: &str) -> LirInst {
     match (mnem.as_str(), ops.as_slice()) {
         ("neg", []) => LirInst::Neg,
         ("cpl", []) => LirInst::Cpl,
+        ("daa", []) => LirInst::Daa,
+        ("rld", []) => LirInst::Rld,
+        ("rrd", []) => LirInst::Rrd,
         ("rla", []) => LirInst::Rla,
         ("rra", []) => LirInst::Rra,
         ("rlca", []) => LirInst::Rlca,

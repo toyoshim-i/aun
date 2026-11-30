@@ -488,7 +488,7 @@ impl Resolver {
 
     fn rewrite_type(&mut self, mod_id: usize, ty: &mut TypeExpr, span: Span) {
         match ty {
-            TypeExpr::Unit | TypeExpr::Never => {}
+            TypeExpr::Unit | TypeExpr::Never | TypeExpr::Bcd { .. } => {}
             TypeExpr::Named(name) => {
                 if matches!(
                     name.as_str(),

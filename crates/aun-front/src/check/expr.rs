@@ -145,8 +145,25 @@ impl<'a> FnLowerer<'a> {
     }
 
     pub(super) fn lower_expr(&mut self, expr: &Expr, expected: Option<&IrType>) -> Option<(ValueId, IrType)> {
+        let (addr, ty) = self.lower_expr_inner(expr, expected)?;
+        if let IrType::Bcd { digits } = ty
+            && matches!(expr.kind, ExprKind::Ident(_) | ExprKind::Field { .. }
+                | ExprKind::Index { .. } | ExprKind::Deref(_))
+        {
+            // Snapshot a value before evaluating a later, potentially mutating operand.
+            let copy = self.bcd_snapshot(addr, digits);
+            return Some((copy, ty));
+        }
+        Some((addr, ty))
+    }
+
+    fn lower_expr_inner(&mut self, expr: &Expr, expected: Option<&IrType>) -> Option<(ValueId, IrType)> {
         match &expr.kind {
             ExprKind::IntLit { value, suffix } => {
+                if suffix.is_none() && let Some(IrType::Bcd { digits }) = expected {
+                    let bytes = self.checker.bcd_constant(expr, *digits)?;
+                    return Some(self.bcd_literal(bytes, *digits));
+                }
                 let ty = if let Some(suf) = suffix {
                     self.checker
                         .resolve_type(&TypeExpr::Named(suf.clone()), expr.span, false)
@@ -385,6 +402,10 @@ impl<'a> FnLowerer<'a> {
                     self.checker.error("enum arithmetic requires an explicit integer cast", expr.span);
                     return None;
                 }
+                if matches!(ty, IrType::Bcd { .. }) {
+                    self.checker.error("BCD does not support unary operators", expr.span);
+                    return None;
+                }
                 let ir_op = match op {
                     UnaryOp::Neg => IrUnOp::Neg,
                     UnaryOp::Not => IrUnOp::Not,
@@ -463,9 +484,15 @@ impl<'a> FnLowerer<'a> {
                     (self.lower_expr(lhs, Some(&right.1))?, right)
                 } else {
                     let left = self.lower_expr(lhs, operand_expected)?;
-                    let right = self.lower_expr(rhs, Some(&left.1))?;
+                    let shift_ty = IrType::Int(IntType::U8);
+                    let rhs_expected = if matches!(left.1, IrType::Bcd { .. })
+                        && matches!(op, BinOp::Shl | BinOp::Shr) { &shift_ty } else { &left.1 };
+                    let right = self.lower_expr(rhs, Some(rhs_expected))?;
                     (left, right)
                 };
+                if let IrType::Bcd { digits } = lty {
+                    return self.bcd_binary(lval, digits, rval, rty, *op, *mode, expr.span);
+                }
                 if lty != rty {
                     self.checker.error(
                         format!(
@@ -514,7 +541,15 @@ impl<'a> FnLowerer<'a> {
             }
             ExprKind::Cast { expr: inner, ty } => {
                 let to_ty = self.checker.resolve_type(ty, expr.span, false);
+                if let IrType::Bcd { digits } = to_ty
+                    && let Some(bytes) = self.checker.bcd_constant(expr, digits)
+                {
+                    return Some(self.bcd_literal(bytes, digits));
+                }
                 let (val, from_ty) = self.lower_expr(inner, None)?;
+                if matches!(from_ty, IrType::Bcd { .. }) || matches!(to_ty, IrType::Bcd { .. }) {
+                    return self.bcd_cast(val, from_ty, to_ty, expr.span);
+                }
                 if (matches!(from_ty, IrType::Enum { .. }) || matches!(to_ty, IrType::Enum { .. }))
                     && (!matches!(from_ty, IrType::Int(_) | IrType::Enum { .. })
                         || !matches!(to_ty, IrType::Int(_) | IrType::Enum { .. }))
@@ -553,6 +588,12 @@ impl<'a> FnLowerer<'a> {
 
                 // Built-in port I/O intrinsics: io_out(port, val) / io_in(port)
                 if let ExprKind::Ident(name) = &callee.kind {
+                    if matches!(name.as_str(), "__aun_bcd_byte_add" | "__aun_bcd_byte_sub"
+                        | "__aun_bcd_shift_left" | "__aun_bcd_shift_right"
+                        | "__aun_bcd_valid" | "__aun_bcd_overflow")
+                    {
+                        return self.bcd_intrinsic(name, args, expr.span);
+                    }
                     if name == "io_out" {
                         if self
                             .checker
@@ -977,7 +1018,7 @@ impl<'a> FnLowerer<'a> {
                         (addr, IrType::Ref { mutable, inner })
                             if matches!(
                                 *inner,
-                                IrType::Machine(_) | IrType::Pool { .. } | IrType::Queue { .. }
+                                IrType::Machine(_) | IrType::Pool { .. } | IrType::Queue { .. } | IrType::Bcd { .. }
                             ) =>
                         {
                             Some((addr, *inner, mutable, false))
@@ -988,6 +1029,9 @@ impl<'a> FnLowerer<'a> {
                         }
                     }
                 };
+                if let Some((addr, IrType::Bcd { digits })) = value.clone() {
+                    return self.bcd_method(addr, digits, method, args, expr.span);
+                }
                 if let Some((mut raddr, mut rty, mut rmut, rvol)) = place {
                     if let IrType::Ref { mutable, inner } = rty {
                         let loaded = self.fresh_val();
@@ -1005,6 +1049,7 @@ impl<'a> FnLowerer<'a> {
                         rmut = mutable;
                     }
                     match rty {
+                        IrType::Bcd { digits } => return self.bcd_method(raddr, digits, method, args, expr.span),
                         IrType::Machine(mid) => {
                             let mdef = self.checker.program.machines[mid as usize].clone();
                             // Dynamic transition: `ball.goto(StateB { ... })` or `ball.goto(StateB)`

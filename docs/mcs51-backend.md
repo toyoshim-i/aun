@@ -92,3 +92,11 @@ While v0.1 passes initial arithmetic/loop, Timer0/Bank1/Queue ISR, and Machine/P
 - Once Phases 1–2 land, port WCH CH559 HAL modules (`chlib`: system clock/PLL, `Delay`, `UART0`/`UART1`, `GPIO`, `Timer`, `PWM`, `SPI`, `USB`) and sample firmwares to Aun and verify hardware behavior, UART/GPIO output, and IEEE 1364 VCD traces directly in `sim559`.
 
 For broader compiler pipeline details, see [Compiler Internals](internals.md).
+
+## Packed decimal values
+
+`bcd<1>` through `bcd<16>` use the shared [BCD semantics](bcd.md). Decimal byte
+arithmetic and nibble rotations expand into portable integer IR before
+optimization and instruction selection. No Z80 instructions enter this
+backend. Invalid packed input retains an unconditional runtime trap;
+optional decimal overflow checks follow the compile options.

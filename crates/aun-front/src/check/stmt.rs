@@ -15,6 +15,34 @@ impl<'a> FnLowerer<'a> {
     }
 
     pub(super) fn lower_fn(&mut self, f: &FnDecl) {
+        // BCD values use the aggregate ABI but parameters retain value semantics.
+        for p in &f.params {
+            let ty = self.checker.resolve_type(&p.ty, p.span, true);
+            if matches!(ty, IrType::Bcd { .. }) {
+                let old = self.scopes[0][&p.name].slot;
+                let src = self.fresh_val();
+                self.emit(IrInst::LoadLocal {
+                    dst: src,
+                    slot: old,
+                    ty: IrType::Ref {
+                        mutable: false,
+                        inner: Box::new(ty.clone()),
+                    },
+                });
+                let slot = self.alloc_local_slot(format!("__bcd_param_{}", p.name), ty.clone(), false);
+                let dst = self.fresh_val();
+                self.emit(IrInst::AddrLocal { dst, slot });
+                self.emit_aggregate_copy_to_addr(dst, src, &ty);
+                self.scopes[0].insert(
+                    p.name.clone(),
+                    VarInfo {
+                        slot,
+                        ty,
+                        mutable: false,
+                    },
+                );
+            }
+        }
         if let Some((sret_slot, agg_ty)) = self.sret.clone() {
             self.scopes.push(HashMap::new());
             for stmt in &f.body.stmts {
@@ -236,6 +264,35 @@ impl<'a> FnLowerer<'a> {
                 };
                 if !is_mut {
                     self.checker.error("cannot assign to immutable place", *span);
+                    return;
+                }
+                if let IrType::Bcd { digits } = target_ty
+                    && *op != AssignOp::Assign
+                {
+                    let bin = match op {
+                        AssignOp::AddAssign => BinOp::Add,
+                        AssignOp::SubAssign => BinOp::Sub,
+                        AssignOp::ShlAssign => BinOp::Shl,
+                        AssignOp::ShrAssign => BinOp::Shr,
+                        _ => {
+                            self.checker
+                                .error("unsupported BCD compound assignment", *span);
+                            return;
+                        }
+                    };
+                    let exp = if matches!(bin, BinOp::Shl | BinOp::Shr) {
+                        IrType::Int(IntType::U8)
+                    } else {
+                        target_ty.clone()
+                    };
+                    let Some((rhs, rty)) = self.lower_expr(value, Some(&exp)) else {
+                        return;
+                    };
+                    if let Some((out, _)) =
+                        self.bcd_binary(addr, digits, rhs, rty, bin, ArithMode::Checked, *span)
+                    {
+                        self.emit_aggregate_copy_to_addr(addr, out, &target_ty);
+                    }
                     return;
                 }
                 let Some((raw_rhs, rhs_ty)) = self.lower_expr(value, Some(&target_ty)) else {

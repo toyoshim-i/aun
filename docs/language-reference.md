@@ -69,6 +69,17 @@ This document specifies the lexical structure, grammar, type system, borrow rule
   - Casting `int as fixed<B, F>` shifts left by `F`; `fixed as int` performs arithmetic shift right by `F`.
 
 ### 2.3 Arithmetic Operators and Overflow Semantics
+Packed decimal is available as `bcd<N>` for every `N` in `1..=16`, including
+odd widths. It stores unsigned values `0..=10^N-1` in `ceil(N/2)` bytes.
+See [packed BCD decimal values](bcd.md) for the normative layout, arithmetic,
+decimal shifts, conversions, digit access, ASCII formatting and ABI rules.
+BCD `+`/`-` use the same overflow-check defaults as integers, `+%`/`-%` wrap
+modulo `10^N`, and `+|`/`-|` saturate. Its `<<`/`>>` operators shift decimal
+digits, with a `u8` count. Multiplication, division and bitwise operators are
+not supported. Invalid packed data triggers `InvalidBcd` (panic code 10),
+even in release mode. When the overflow range permits either width, an even
+digit count can avoid odd-width padding work without using more bytes.
+
 All integer and fixed-point arithmetic operators follow three explicit modes:
 
 | Mode | Operators | Debug Build | Release Build |
@@ -324,7 +335,7 @@ The handler must not return: it may report the fault, reset the machine or stop
 execution. Use a match `_` arm for recoverable handling of an invalid enum.
 The host test interpreter reports the panic code and site as a test outcome;
 it does not execute a target assembly handler. Disabling bounds or overflow
-checks does not disable explicit enum traps.
+checks does not disable explicit enum traps or BCD validity traps.
 
 ---
 

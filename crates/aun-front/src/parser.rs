@@ -1401,7 +1401,22 @@ impl Parser {
             }
             TokenKind::Ident(name) => {
                 self.bump();
-                if name == "fixed" && self.eat(&TokenKind::Lt) {
+                if name == "bcd" && self.eat(&TokenKind::Lt) {
+                    let token = self.bump();
+                    let TokenKind::IntLit { value, .. } = token.kind else {
+                        self.diagnostics.push(Diagnostic::error("expected decimal digit count in bcd<N>", token.span));
+                        return None;
+                    };
+                    if !(1..=16).contains(&value) {
+                        self.diagnostics.push(Diagnostic::error("bcd<N> requires 1..=16 decimal digits", token.span));
+                        return None;
+                    }
+                    if self.check(&TokenKind::GtEq) {
+                        self.tokens[self.pos].kind=TokenKind::Eq;
+                        self.tokens[self.pos].span.start+=1;
+                    } else { self.expect(&TokenKind::Gt, "expected `>`")?; }
+                    Some(TypeExpr::Bcd { digits: value as u8 })
+                } else if name == "fixed" && self.eat(&TokenKind::Lt) {
                     let base = self.parse_type()?;
                     self.expect(&TokenKind::Comma, "expected `,` in `fixed<Base, Frac>`")?;
                     let frac_bits = match self.bump() {

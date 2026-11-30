@@ -669,6 +669,30 @@ fn fold_constants(func: &mut IrFunction, cfg: &OptConfig) -> bool {
             {
                 let inst = &mut bb.insts[idx];
                 let replacement = match inst {
+                    IrInst::BcdByte {
+                        dst,
+                        lhs,
+                        rhs,
+                        carry,
+                        subtract,
+                    } => {
+                        match (
+                            const_ints.get(lhs),
+                            const_ints.get(rhs),
+                            const_ints.get(carry),
+                        ) {
+                            (Some((_, l)), Some((_, r)), Some((_, c))) => {
+                                crate::bcd::byte_arithmetic(*l as u8, *r as u8, *c as u8, *subtract).map(|v| {
+                                    IrInst::ConstInt {
+                                        dst: *dst,
+                                        ty: IrType::Int(IntType::U16),
+                                        val: i64::from(v),
+                                    }
+                                })
+                            }
+                            _ => None,
+                        }
+                    }
                     IrInst::UnOp {
                         dst,
                         op: IrUnOp::Not,
@@ -945,6 +969,11 @@ fn fold_constants(func: &mut IrFunction, cfg: &OptConfig) -> bool {
         if let Some(vec) = new_insts {
             bb.insts = vec;
         }
+    }
+    for bb in &mut func.blocks {
+        let before=bb.insts.len();
+        bb.insts.retain(|i|!matches!(i,IrInst::Check{cond,..} if const_bools.get(cond)==Some(&true)));
+        changed |= before!=bb.insts.len();
     }
     func.next_val = next_val;
     changed
@@ -1950,7 +1979,8 @@ fn forward_memory_loads(func: &mut IrFunction) -> bool {
                         });
                     }
                 }
-                IrInst::Call { .. }
+                IrInst::BcdShiftByte { .. }
+                | IrInst::Call { .. }
                 | IrInst::CallIndirect { .. }
                 | IrInst::ExternCall { .. }
                 | IrInst::MemSet { .. }

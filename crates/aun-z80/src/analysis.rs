@@ -5219,10 +5219,11 @@ fn collect_val_sizes(program: &IrProgram, func: &IrFunction) -> HashMap<ValueId,
     for bb in &func.blocks {
         for inst in &bb.insts {
             match inst {
+                IrInst::BcdByte { dst, .. } => { sizes.insert(*dst, 2); }
                 IrInst::ConstInt { dst, ty, .. } => {
                     sizes.insert(*dst, program.type_size(ty));
                 }
-                IrInst::ConstBool { dst, .. } | IrInst::StateTag { dst, .. } => {
+                IrInst::ConstBool { dst, .. } | IrInst::StateTag { dst, .. } | IrInst::BcdShiftByte { dst, .. } => {
                     sizes.insert(*dst, 1);
                 }
                 IrInst::BinOp { dst, op, ty, .. } => {

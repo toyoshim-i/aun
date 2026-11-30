@@ -134,3 +134,18 @@ When a test fails or traps:
 - Prints the exact `PanicCode`, `site_id`, source file/line, and Aun call stack.
 - Prints a **state transition history** for every active `machine` (e.g., `Ball: Inactive -> InShooter (step 1) -> InPlay (step 4) -> [INVALID: MagnetHeld]`).
 - `aun test --trace` dumps full state transition logs and virtual port I/O events for debugging.
+
+## Packed decimal lowering
+
+`IrType::Bcd { digits }` has aggregate storage of `ceil(digits/2)` bytes.
+The frontend shares whole-value helpers for [BCD](bcd.md), with value-copy
+parameters and hidden result pointers. `BcdByte` computes a canonical packed
+byte plus decimal carry/borrow in bit 8; `BcdShiftByte` rotates one nibble
+through a byte pointer and returns the outgoing digit. It writes memory and
+must invalidate aliasing load facts. `Check` carries a boolean condition,
+runtime source-site value, panic code and optional check category. Disabled
+category checks are removed before optimization; validity checks have no
+optional category. Constant decimal byte operations and proven successful
+checks can be folded away. The interpreter implements the decimal semantics
+directly. `aun_ir::bcd::lower_portable` expands the byte primitives for backends
+without native decimal instructions; Z80 selects its native instructions.

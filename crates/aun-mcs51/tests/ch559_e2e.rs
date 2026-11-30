@@ -418,3 +418,29 @@ fn ch559_e2e_fixed_cast_scaling() {
         }
     }
 }
+
+#[test]
+fn ch559_e2e_bcd_portable_arithmetic_and_display() {
+    let src = r#"
+        target ch559:mcs51 {
+            space Data:data @ 0x08..0x7F;space IData:idata @ 0x80..0xFF;
+            space XData:xdata @ 0x0000..0x17FF;space Sfr:sfr @ 0x80..0xFF;
+            space Bit:bit @ 0x80..0xFF;stack IStack @ 0x80..0xFF;
+        }
+        static mut OUT:[u8;6] in XData @ 0x0100;
+        static mut A:bcd<3> in XData @ 0x0110;
+        static mut B:bcd<3> in XData @ 0x0112;
+        pub fn main(){
+            A=999;B=1;let sum:bcd<3>=A+%B;let diff:bcd<3>=B-%A;
+            OUT[0u8]=sum as u8;OUT[1u8]=diff as u8;
+            let sat:bcd<3>=A+|B;OUT[2u8]=sat.digit(2u8);
+            let shifted:bcd<3>=A>>2u8;OUT[3u8]=shifted as u8;
+            let mut text:[u8;3]=[0u8;3];A.to_ascii(&mut text);OUT[4u8]=text[0u8];OUT[5u8]=text[2u8];
+        }
+    "#;
+    for release in [false, true] {
+        let (out, sim) = compile_and_run_ch559(src, 2_000_000, release);
+        assert_eq!(&sim.memory.xram[0x100..0x106], &[0, 2, 9, 9, 57, 57]);
+        assert!(!out.asm_listing.contains("daa"));
+    }
+}

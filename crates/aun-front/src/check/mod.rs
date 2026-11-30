@@ -5,6 +5,7 @@ use crate::diag::Diagnostic;
 use aun_ir::*;
 use std::collections::HashMap;
 
+mod bcd;
 mod expr;
 mod erase;
 mod matching;

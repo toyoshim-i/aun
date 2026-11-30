@@ -295,6 +295,9 @@ fn arithmetic_stack(program: &IrProgram, func: &IrFunction) -> u16 {
         .iter()
         .flat_map(|bb| &bb.insts)
         .map(|inst| match inst {
+            IrInst::BcdByte { .. } => 4,
+            IrInst::BcdShiftByte { .. } => 2,
+            IrInst::Check { .. } => 2,
             IrInst::BinOp {
                 op: IrBinOp::Mul,
                 mode: ArithMode::Saturating,
@@ -804,6 +807,7 @@ pub fn allocate_uchiguri_with_analysis(
                         }
                     }
                     IrInst::Assert { .. }
+                    | IrInst::Check { .. }
                     | IrInst::Panic { .. }
                     | IrInst::IndexAddr { .. }
                     | IrInst::PoolAlloc { .. }

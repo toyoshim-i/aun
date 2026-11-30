@@ -170,3 +170,13 @@ For incremental migration into existing SDCC / `sdldz80` Z80 projects, `aun buil
 - **Peephole Convergence Loop**: 7-stage fixed-point optimizer (`crates/aun-z80/src/peephole/`) including CFG-aware `RegCache`, dead private/single-block scratch store elimination, `inc/dec (ix+d)` / `inc/dec (hl)` / `inc/dec c` / `inc/dec bc`, `BC` spill promotion, `ret`-tail merging, and `jp`->`jr` relaxation.
 
 For full implementation details across all 5 compiler layers, see [Compiler Internals](internals.md).
+
+## Packed decimal instructions
+
+[BCD values](bcd.md) use shared whole-value IR helpers. Decimal byte addition
+and subtraction select `ADC`/`SBC` plus `DAA`, retaining decimal carry or
+borrow. Decimal digit shifts select `RLD`/`RRD`. The built-in assembler
+encodes these instructions and reports their 4/18/18 T-state costs.
+Odd widths additionally mask the unused high nibble and check it for
+left-shift/add overflow; even widths avoid that padding work. BCD is passed
+by address with value-copy semantics, rather than through a wide integer ABI.

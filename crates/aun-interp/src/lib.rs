@@ -187,6 +187,65 @@ impl Interpreter {
 
             for inst in &bb.insts[inst_start..] {
                 match inst {
+                    IrInst::BcdByte {
+                        dst,
+                        lhs,
+                        rhs,
+                        carry,
+                        subtract,
+                    } => {
+                        vals[*dst as usize] = aun_ir::bcd::byte_arithmetic(
+                            vals[*lhs as usize] as u8,
+                            vals[*rhs as usize] as u8,
+                            vals[*carry as usize] as u8,
+                            *subtract,
+                        )
+                        .ok_or_else(|| Trap {
+                            code: PanicCode::InvalidBcd,
+                            site_id: 0,
+                            message: "invalid decimal byte".into(),
+                        })? as i64;
+                    }
+                    IrInst::BcdShiftByte {
+                        dst,
+                        addr,
+                        carry,
+                        left,
+                    } => {
+                        let a = vals[*addr as usize] as usize;
+                        let c = vals[*carry as usize] as u8 & 15;
+                        let byte = mem[a];
+                        vals[*dst as usize] = if *left {
+                            i64::from(byte >> 4)
+                        } else {
+                            i64::from(byte & 15)
+                        };
+                        mem[a] = if *left {
+                            (byte << 4) | c
+                        } else {
+                            (c << 4) | (byte >> 4)
+                        };
+                    }
+                    IrInst::Check {
+                        cond,
+                        site,
+                        code,
+                        kind,
+                    } => {
+                        let enabled = match kind {
+                            Some(CheckKind::Overflow) => self.check_overflow,
+                            Some(CheckKind::Bounds) => self.check_bounds,
+                            Some(CheckKind::Transition) => self.check_transitions,
+                            None | Some(CheckKind::Bank) => true,
+                        };
+                        if enabled && vals[*cond as usize] == 0 {
+                            return Err(Trap {
+                                code: *code,
+                                site_id: vals[*site as usize] as u16,
+                                message: format!("runtime check failed: {code:?}"),
+                            });
+                        }
+                    }
                     IrInst::ConstInt { dst, val, .. } => vals[*dst as usize] = *val,
                     IrInst::ConstBool { dst, val } => {
                         vals[*dst as usize] = if *val { 1 } else { 0 };
@@ -2540,6 +2599,133 @@ mod pool_free_hook_tests {
             assert_eq!(outcomes.len(), 2);
             for (name, result) in outcomes {
                 assert!(matches!(result, super::TestOutcome::Passed), "{name} optimize={optimize}: {result:?}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod bcd_tests {
+    use super::*;
+    const SOURCE: &str = r#"
+        const LARGE:bcd<16>=9999999999999999 as bcd<16>;
+        const SMALL:bcd<3>=LARGE as bcd<3>;
+        const BINARY:u16=SMALL as u16;
+        const NESTED:bcd<3>=(12345 as bcd<5>) as bcd<3>;
+        static mut G:bcd<3>=999 as bcd<3>;
+        fn copy(v:bcd<3>)->bcd<3>{v+%1}
+        #[test] fn arithmetic(){
+            let a:bcd<3>=999; let b:bcd<3>=1;
+            assert!((a+%b) as u16==0u16);
+            assert!((b-%a) as u16==2u16);
+            assert!((a+|b) as u16==999u16);
+            assert!((b-|a) as u16==0u16);
+            assert!(a>b); assert!(a==a);assert!(b<=a);
+            let c:bcd<3>=copy(a);assert!(c as u16==0u16);assert!(a as u16==999u16);
+            G=G+%b;assert!(G as u16==0u16);
+            assert!((LARGE as bcd<3>) as u16==999u16);
+            assert!(SMALL as u16==BINARY);assert!(NESTED as u16==345u16);
+        }
+        #[test] fn shifts(){let a:bcd<3>=123;assert!((a>>1u8) as u16==12u16);assert!((a>>255u8) as u16==0u16);assert!((a<<1u8) as u16==230u16);}
+        fn mutate()->bcd<3>{G=2;3 as bcd<3>}
+        #[test] fn evaluation_snapshot(){G=1;let sum:bcd<3>=G+mutate();assert!(sum as u8==4u8);}
+        #[test] fn conversion(){
+            let n:i16=32768u16 as i16;let a:bcd<5>=n as bcd<5>;assert!(a as u32==67232u32);
+            let n:u32=4294967295u32;let a:bcd<16>=n as bcd<16>;assert!(a as u32==n);
+            let a:bcd<5>=65537;assert!(a as u16==1u16);
+            let a:bcd<3>=123;assert!(a.digit(0u8)==3u8);assert!(a.digit(2u8)==1u8);assert!(a.digit(3u8)==0u8);
+            let mut text:[u8;3]=[0u8;3];a.to_ascii(&mut text);assert!(text[0u8]==49u8);assert!(text[1u8]==50u8);assert!(text[2u8]==51u8);
+        }
+    "#;
+    #[test]
+    fn bcd_host_and_portable() {
+        let raw = aun_front::compile_str(0, SOURCE).unwrap_or_else(|e| panic!("{e:#?}"));
+        for portable in [false, true] {
+            for optimize in [false, true] {
+                let mut p = raw.clone();
+                if portable {
+                    aun_ir::bcd::lower_portable(&mut p);
+                }
+                if optimize {
+                    let mut cfg = aun_ir::opt::OptConfig::default();
+                    cfg.keep_test_roots = true;
+                    aun_ir::opt::optimize_program_with_config(&mut p, &cfg);
+                }
+                aun_ir::verify::verify_program(&p).unwrap();
+                let mut i = Interpreter::new();
+                i.check_overflow = false;
+                for (name, result) in i.run_tests(&p) {
+                    assert_eq!(
+                        result,
+                        TestOutcome::Passed,
+                        "{name}: portable={portable} optimize={optimize}"
+                    );
+                }
+            }
+        }
+    }
+    #[test]
+    fn bcd_checked_overflow_and_validity() {
+        let src = r#"
+        #[test] #[should_panic(Overflow)] fn add(){let a:bcd<3>=999;let b:bcd<3>=1;let c:bcd<3>=a+b;}
+        #[test] #[should_panic(Overflow)] fn sub(){let a:bcd<3>=0;let b:bcd<3>=1;let c:bcd<3>=a-b;}
+        #[test] #[should_panic(Overflow)] fn shift(){let a:bcd<3>=123;let c:bcd<3>=a<<1u8;}
+        #[test] #[should_panic(InvalidBcd)] fn invalid(){let mut a:bcd<3>=1;mem_write_u8((&mut a) as u16,250u8);let v:u16=a as u16;}
+        #[test] #[should_panic(InvalidBcd)] fn padding(){let mut a:bcd<3>=1;mem_write_u8(((&mut a) as u16)+%1u16,16u8);let v:u16=a as u16;}
+        "#;
+        let p = aun_front::compile_str(0, src).unwrap_or_else(|e| panic!("{e:#?}"));
+        for (name, result) in Interpreter::new().run_tests(&p) {
+            assert_eq!(result, TestOutcome::Passed, "{name}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod bcd_width_tests {
+    use super::*;
+    #[test]
+    fn bcd_all_widths_and_shift_boundaries() {
+        for digits in 1..=16u8 {
+            let modulus = aun_ir::bcd::modulus(digits);
+            let mut src = format!(
+                "struct Pair{{a:bcd<{digits}>,b:bcd<{digits}>}} fn copy(v:bcd<{digits}>)->bcd<{digits}>{{v}} #[test] fn all(){{let a:bcd<{digits}>={} as bcd<{digits}>;let one:bcd<{digits}>=1;assert!((a+%one) as u32==0u32);assert!((one-%a) as u32==2u32);let mut pair:Pair=Pair{{a:a,b:one}};pair.a=copy(pair.b);pair.a+=one;assert!(pair.a as u8==2u8);let array:[bcd<{digits}>;2]=[a,one];assert!(array[1u8] as u8==1u8);",
+                modulus - 1
+            );
+            for count in [0, 1, 2, 3, digits, digits + 1, 255] {
+                let a = modulus - 1;
+                let expected = if count >= digits {
+                    0
+                } else {
+                    a / 10u64.pow(u32::from(count))
+                };
+                let left = if count >= digits {
+                    0
+                } else {
+                    (u128::from(a) * 10u128.pow(u32::from(count)) % u128::from(modulus)) as u64
+                };
+                src.push_str(&format!("assert!((a>>{count}u8)==({expected} as bcd<{digits}>));assert!((a<<{count}u8)==({left} as bcd<{digits}>));let count:u8={count}u8;assert!((a>>count)==({expected} as bcd<{digits}>));assert!((a<<count)==({left} as bcd<{digits}>));"));
+            }
+            src.push('}');
+            let raw = aun_front::compile_str(0, &src)
+                .unwrap_or_else(|e| panic!("digits={digits}: {e:#?}"));
+            for portable in [false, true] {
+                let mut p = raw.clone();
+                if portable {
+                    aun_ir::bcd::lower_portable(&mut p);
+                }
+                let mut cfg = aun_ir::opt::OptConfig::default();
+                cfg.keep_test_roots = true;
+                aun_ir::opt::optimize_program_with_config(&mut p, &cfg);
+                aun_ir::verify::verify_program(&p).unwrap();
+                let mut interp = Interpreter::new();
+                interp.check_overflow = false;
+                for (name, res) in interp.run_tests(&p) {
+                    assert_eq!(
+                        res,
+                        TestOutcome::Passed,
+                        "{name} digits={digits} portable={portable}"
+                    );
+                }
             }
         }
     }
