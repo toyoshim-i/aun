@@ -1,0 +1,30 @@
+// Self-contained Aun tracking workload; see bench/README.md.
+static mut INPUT: [u8; 256];
+fn update(mut_crc: u16, byte: u8) -> u16 {
+    let mut crc: u16 = mut_crc ^ ((byte as u16) << 8u16);
+    for _b in 0u8..8u8 {
+        if (crc & 32768u16) != 0u16 {
+            crc = (crc << 1u16) ^ 4129u16;
+        }
+        else {
+            crc = crc << 1u16;
+        }
+    }
+    crc
+}
+static mut INITIAL_CRC: u16;
+pub fn setup(seed: u16) {
+    for i in 0u16..256u16 {
+        INPUT[i] = (i as u8) ^ (seed as u8);
+    }
+    INITIAL_CRC = seed;
+}
+pub fn bench() -> u16 {
+    let mut crc: u16 = INITIAL_CRC;
+    let mut i: u16 = 0u16;
+    while i < 256u16 {
+        crc = update(crc, INPUT[i]);
+        i = i +% 1u16;
+    }
+    crc
+}

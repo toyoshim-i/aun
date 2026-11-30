@@ -1,0 +1,81 @@
+// Self-contained Aun tracking workload; see bench/README.md.
+static mut BASE: u16;
+static mut MULT: u16;
+static mut BUFF: u16;
+static mut LIL: u8;
+static mut SCORE: u32;
+static mut PEAK: u32;
+static mut BSCORE: bcd < 10 >;
+static mut BPEAK: bcd < 10 >;
+static mut LINE: [u8; 9] @ 0x9000;
+const POW: [u32; 9] = [100000000u32, 10000000u32, 1000000u32, 100000u32, 10000u32, 1000u32, 100u32, 10u32, 1u32];
+fn pts_u32() -> u32 {
+    let mut pts: u32 = ((BASE as u32) * (MULT as u32) + 5u32) / 10u32;
+    if BUFF > 10u16 {
+        pts = (pts * (BUFF as u32) + 5u32) / 10u32;
+    }
+    if LIL > 0u8 {
+        pts = (pts * 7u32) / 10u32;
+    }
+    pts
+}
+fn cur_add() {
+    SCORE = SCORE + pts_u32();
+    if SCORE > PEAK {
+        PEAK = SCORE;
+    }
+}
+fn bcd_add() {
+    let pts: u32 = pts_u32();
+    BSCORE = BSCORE +| (pts as bcd < 10 >);
+    if BSCORE > BPEAK {
+        BPEAK = BSCORE;
+    }
+}
+fn cur_hud() {
+    let mut value: u32 = SCORE;
+    let mut seen: bool = false;
+    for i in 0u8..9u8 {
+        let pow: u32 = POW[i];
+        let mut digit: u8 = 0u8;
+        #[max_iters(9)] while value >= pow {
+            value = value -% pow;
+            digit = digit +% 1u8;
+        }
+        if digit != 0u8 || seen || i == 8u8 {
+            LINE[i] = b'0' +% digit;
+            seen = true;
+        }
+        else {
+            LINE[i] = b' ';
+        }
+    }
+}
+fn bcd_hud() {
+    let mut k: u8 = 8u8;
+    for digit in BSCORE.digits_lsd() {
+        LINE[k] = b'0' +% digit;
+        k = k -% 1u8;
+    }
+    while k != 255u8 {
+        LINE[k] = b' ';
+        k = k -% 1u8;
+    }
+}
+pub fn setup(seed: u16) {
+    BASE = 1200u16;
+    MULT = 25u16;
+    BUFF = 35u16;
+    LIL = 1u8;
+    BSCORE = (123456u32 + (seed as u32)) as bcd < 10 >;
+    BPEAK = 124000u32 as bcd < 10 >;
+}
+pub fn bench() -> u16 {
+    bcd_add();
+    bcd_hud();
+    let mut hash: u16 = 0u16;
+    for i in 0u16..9u16 {
+        hash = hash *% 31u16 +% (LINE[i] as u16);
+    }
+    hash
+}

@@ -1,0 +1,77 @@
+"""Independent host models for checked-in workload vectors (not timed)."""
+import re
+
+SEEDS = (0, 1, 7)
+
+def hash16(values):
+    h = 0
+    for v in values:
+        h = (h * 31 + v) & 65535
+    return h
+
+def expected(name, seed):
+    if name == 'crc16':
+        crc = seed
+        for i in range(256):
+            crc ^= (i ^ seed) << 8
+            for _ in range(8):
+                crc = ((crc << 1) ^ (0x1021 if crc & 0x8000 else 0)) & 65535
+        return crc
+    if name == 'sort':
+        a = [i if seed == 0 else 63-i if seed == 1 else ((i*109+seed)&65535)^((i*17<<3)&65535) for i in range(64)]
+        return hash16(sorted(a))
+    if name == 'matrix':
+        a = [(i+seed)&15 for i in range(64)]
+        b = [(i*3+seed)&15 for i in range(64)]
+        return hash16(sum(a[y*8+k]*b[k*8+x] for k in range(8)) for y in range(8) for x in range(8))
+    if name == 'huffman':
+        node = 0
+        symbols = []
+        for i in range(128):
+            byte = (i*73+seed)&255
+            for b in range(7,-1,-1):
+                bit = (byte>>b)&1
+                if node == 0 and bit == 1:
+                    node = 1
+                elif node == 1 and bit == 1:
+                    node = 2
+                else:
+                    symbols.append(65+node+(bit if node == 2 else 0))
+                    node = 0
+        return hash16(symbols)^node
+    if name == 'parse':
+        s = str(seed%10)+'2,345;0 78x9012/34 56:789;10 2345,67 890!12 34 56'
+        return sum(map(int,re.findall(r'\d+',s)))&65535
+    if name == 'physics':
+        # Two substeps with right-wall reflection; px/py sampled before hull clamp.
+        total = 0
+        for i in range(4):
+            x,y,vx=1580+i*16+(seed&15 if i==0 else 0),1180+i*16,32
+            for _ in range(2):
+                x,y=x+vx,y+32
+                if x>1600 and vx>0:
+                    x,vx=1600,-vx
+                    total+=1
+            total+=(x>>4)+(y>>4)
+        return total
+    if name == 'score':
+        pts=(1200*25+5)//10
+        pts=(pts*35+5)//10
+        pts=pts*7//10
+        return hash16(f'{123456+seed+pts:>9}'.encode())
+    if name == 'entity':
+        ys=[(100+seed)*64]*8
+        vys=[-512]*8
+        sums=[8*(100+seed)]
+        for _ in range(4):
+            for i in range(8):
+                vys[i]+=(i%4+1)*64
+                ys[i]+=vys[i]>>2
+            sums.append(sum(y>>6 for y in ys))
+        return hash16(sums+[0,0,0])
+    raise ValueError(name)
+
+if __name__ == '__main__':
+    from pathlib import Path
+    path=Path(__file__).with_name('vectors.tsv')
+    path.write_text(''.join(f'{name}\t{seed}\t{expected(name,seed)}\n' for name in ('crc16','sort','matrix','huffman','parse','physics','score','entity') for seed in SEEDS))

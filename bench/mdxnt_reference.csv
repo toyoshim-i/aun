@@ -1,0 +1,2 @@
+case,variant,input,code_bytes,ram_bytes,stack_bytes,tstates,result
+mdxnt,asm_reference,fm_ssg,4028,439,,91899,8272128253492109308

@@ -1,0 +1,31 @@
+// Self-contained Aun tracking workload; see bench/README.md.
+static mut DATA: [u16; 64];
+fn insertion(data: &mut[u16; 64]) {
+    for i in 1u16..64u16 {
+        let key: u16 = data[i];
+        let mut j: u16 = i;
+        while j > 0u16 {
+            if data[j - 1u16] <= key {
+                break;
+            }
+            data[j] = data[j - 1u16];
+            j = j - 1u16;
+        }
+        data[j] = key;
+    }
+}
+pub fn setup(seed: u16) {
+    for i in 0u16..64u16 {
+        DATA[i] = match seed {
+            0u16 => i, 1u16 => 63u16 - i, _ =>((i *% 109u16) +% seed) ^ ((i *% 17u16) << 3u16)
+        };
+    }
+}
+pub fn bench() -> u16 {
+    insertion(&mut DATA);
+    let mut hash: u16 = 0u16;
+    for i in 0u16..64u16 {
+        hash = (hash *% 31u16) +% DATA[i];
+    }
+    hash
+}

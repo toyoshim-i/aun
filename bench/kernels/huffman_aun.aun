@@ -1,0 +1,40 @@
+// Self-contained Aun tracking workload; see bench/README.md.
+static mut INPUT: [u8; 128];
+pub fn setup(seed: u16) {
+    for i in 0u16..128u16 {
+        INPUT[i] = ((i *% 73u16) +% seed) as u8;
+    }
+}
+pub fn bench() -> u16 {
+    let mut node: u8 = 0u8;
+    let mut hash: u16 = 0u16;
+    for i in 0u16..128u16 {
+        for b in 0u8..8u8 {
+            let bit: u8 = (INPUT[i] >> (7u8 - b)) & 1u8;
+            match node {
+                0u8 => {
+                    if bit == 0u8 {
+                        hash = (hash *% 31u16) +% 65u16;
+                    }
+                    else {
+                        node = 1u8;
+                    }
+                }
+                , 1u8 => {
+                    if bit == 0u8 {
+                        hash = (hash *% 31u16) +% 66u16;
+                        node = 0u8;
+                    }
+                    else {
+                        node = 2u8;
+                    }
+                }
+                , _ => {
+                    hash = (hash *% 31u16) +% 67u16 +% (bit as u16);
+                    node = 0u8;
+                }
+            }
+        }
+    }
+    hash ^ (node as u16)
+}

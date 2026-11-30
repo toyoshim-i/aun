@@ -14,3 +14,13 @@
 *~
 .vscode/
 .idea/
+
+# Maintained benchmark runner, workloads and frozen references
+!/bench/kernels/
+!/bench/README.md
+!/bench/track.py
+!/bench/mdxnt_reference.csv
+!/bench/mdxnt_reference.md
+!/bench/baseline.json
+/bench/kernels/__pycache__/
+!/bench/test_track.py

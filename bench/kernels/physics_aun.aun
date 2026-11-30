@@ -1,0 +1,77 @@
+// Self-contained Aun tracking workload; see bench/README.md.
+struct Ball {
+    x: u16, y: u16, vx: i16, vy: i16, px: u8, py: u8, active: bool,
+}
+struct State {
+    balls: [Ball; 4], bounces: u16, scratch_sum: u16,
+}
+static mut G_STATE: State;
+fn sync_ball_px(ball: &mut Ball) {
+    ball.px = (ball.x >> 4u16) as u8;
+    ball.py = (ball.y >> 4u16) as u8;
+}
+fn guard_right_divider(ball: &mut Ball) {
+    if ball.x > 1600u16 && ball.vx > 0i16 {
+        ball.x = 1600u16;
+        ball.vx = - ball.vx;
+        G_STATE.bounces = G_STATE.bounces +% 1u16;
+    }
+}
+fn collide_hull(ball: &mut Ball) {
+    if ball.y > 1200u16 {
+        ball.y = 1200u16;
+        ball.vy = - ball.vy;
+        G_STATE.scratch_sum = G_STATE.scratch_sum +% ball.x;
+    }
+    else {
+        G_STATE.scratch_sum = G_STATE.scratch_sum +% ball.y;
+    }
+    if ball.x < 16u16 {
+        ball.x = 16u16;
+    }
+}
+fn step_ball_substep(ball: &mut Ball) {
+    ball.x = ball.x +% (ball.vx as u16);
+    ball.y = ball.y +% (ball.vy as u16);
+    guard_right_divider(ball);
+    sync_ball_px(ball);
+}
+fn init_balls() {
+    let mut bi: u8 = 0u8;
+    while bi < 4u8 {
+        G_STATE.balls[bi as u16].x = 1580u16 +% ((bi as u16) *% 16u16);
+        G_STATE.balls[bi as u16].y = 1180u16 +% ((bi as u16) *% 16u16);
+        G_STATE.balls[bi as u16].vx = 32i16;
+        G_STATE.balls[bi as u16].vy = 32i16;
+        G_STATE.balls[bi as u16].active = true;
+        sync_ball_px(&mut G_STATE.balls[bi as u16]);
+        bi = bi +% 1u8;
+    }
+    G_STATE.bounces = 0u16;
+    G_STATE.scratch_sum = 0u16;
+}
+fn physics_step_frame() -> u16 {
+    let mut bi: u8 = 0u8;
+    while bi < 4u8 {
+        if G_STATE.balls[bi as u16].active {
+            step_ball_substep(&mut G_STATE.balls[bi as u16]);
+            step_ball_substep(&mut G_STATE.balls[bi as u16]);
+            collide_hull(&mut G_STATE.balls[bi as u16]);
+        }
+        bi = bi +% 1u8;
+    }
+    let mut total: u16 = G_STATE.bounces;
+    let mut j: u8 = 0u8;
+    while j < 4u8 {
+        total = total +% (G_STATE.balls[j as u16].px as u16) +% (G_STATE.balls[j as u16].py as u16);
+        j = j +% 1u8;
+    }
+    total
+}
+pub fn setup(seed: u16) {
+    init_balls();
+    G_STATE.balls[0].x = 1580u16 +% (seed & 15u16);
+}
+pub fn bench() -> u16 {
+    physics_step_frame()
+}

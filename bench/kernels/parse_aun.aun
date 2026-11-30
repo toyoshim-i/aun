@@ -1,0 +1,53 @@
+// Self-contained Aun tracking workload; see bench/README.md.
+const TEXT: [u8; 50] = b"12,345;0 78x9012/34 56:789;10 2345,67 890!12 34 56";
+static mut INPUT: [u8; 50];
+machine Scanner {
+    sum: u16,
+    state Gap;
+    state Number {
+        value: u16
+    };
+    transitions {
+        Gap -> Number;
+        Number -> Gap;
+    }
+    on Gap {
+        fn feed(&mut self, ch: u8) {
+            if ch >= b'0' && ch <= b'9' {
+                goto Number {
+                    value: (ch - b'0') as u16
+                };
+            }
+        }
+    }
+    on Number {
+        fn feed(&mut self, ch: u8) {
+            if ch >= b'0' && ch <= b'9' {
+                self.value = self.value *% 10u16 +% ((ch - b'0') as u16);
+            }
+            else {
+                self.sum = self.sum +% self.value;
+                goto Gap;
+            }
+        }
+    }
+    fn finish(& self) -> u16 {
+        match self {
+            Number(s) => s.sum +% s.value, _ => self.sum
+        }
+    }
+}
+pub fn setup(seed: u16) {
+    for i in 0u16..50u16 {
+        INPUT[i] = TEXT[i];
+    }
+    INPUT[0] = b'0' + ((seed as u8) % 10u8);
+}
+pub fn bench() -> u16 {
+    let mut scanner: Scanner = Scanner::new();
+    let bytes: &[u8] = &INPUT;
+    for i in 0u16..bytes.len() {
+        scanner.feed(bytes[i]);
+    }
+    scanner.finish()
+}

@@ -15837,3 +15837,6 @@ fn z80_e2e_loop_carried_copies_skip_continue_edges() {
         }
     }
 }
+
+#[path = "support/tracking_bench.rs"]
+mod tracking_bench;

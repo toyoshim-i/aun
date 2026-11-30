@@ -1,0 +1,544 @@
+{
+  "schema": 1,
+  "utc": "2026-11-30T23:46:39.607662+00:00",
+  "revision": "64c6ad001172dae4fb224ba3a1d641882494ef83",
+  "dirty": true,
+  "compiler_sha256": "2c2ecd89507774064cc5447617ddd61bc11a8b108609216169c55b5a980ec798",
+  "rustc": "rustc 1.93.1 (01f6ddf75 2026-02-11)",
+  "sdasz80": "sdas Assembler V02.00 + NoICE + SDCC mods  (Zilog Z80 / Hitachi HD64180 / ZX-Next / eZ80 / R800)",
+  "sdldz80": "sdld Linker V03.00/V05.40 + sdld",
+  "configuration": "CompileOptions::release; origin=0x0100; RAM=0xC000; Z80 emulator; no wait states",
+  "workload_sha256": "2289b9a850e1ba84f9d600dbe5465f649a3037d4caa7e26630ec85611d771dce",
+  "rows": [
+    {
+      "case": "crc16",
+      "variant": "plain",
+      "input": "0",
+      "code_bytes": 125,
+      "ram_bytes": 267,
+      "stack_bytes": 6,
+      "tstates": 278684,
+      "result": 32341
+    },
+    {
+      "case": "crc16",
+      "variant": "plain",
+      "input": "1",
+      "code_bytes": 125,
+      "ram_bytes": 267,
+      "stack_bytes": 6,
+      "tstates": 279045,
+      "result": 21297
+    },
+    {
+      "case": "crc16",
+      "variant": "plain",
+      "input": "7",
+      "code_bytes": 125,
+      "ram_bytes": 267,
+      "stack_bytes": 6,
+      "tstates": 279615,
+      "result": 48233
+    },
+    {
+      "case": "crc16",
+      "variant": "aun",
+      "input": "0",
+      "code_bytes": 144,
+      "ram_bytes": 268,
+      "stack_bytes": 6,
+      "tstates": 274963,
+      "result": 32341
+    },
+    {
+      "case": "crc16",
+      "variant": "aun",
+      "input": "1",
+      "code_bytes": 144,
+      "ram_bytes": 268,
+      "stack_bytes": 6,
+      "tstates": 275324,
+      "result": 21297
+    },
+    {
+      "case": "crc16",
+      "variant": "aun",
+      "input": "7",
+      "code_bytes": 144,
+      "ram_bytes": 268,
+      "stack_bytes": 6,
+      "tstates": 275894,
+      "result": 48233
+    },
+    {
+      "case": "sort",
+      "variant": "plain",
+      "input": "0",
+      "code_bytes": 321,
+      "ram_bytes": 144,
+      "stack_bytes": 8,
+      "tstates": 42689,
+      "result": 49184
+    },
+    {
+      "case": "sort",
+      "variant": "plain",
+      "input": "1",
+      "code_bytes": 321,
+      "ram_bytes": 144,
+      "stack_bytes": 8,
+      "tstates": 654167,
+      "result": 49184
+    },
+    {
+      "case": "sort",
+      "variant": "plain",
+      "input": "7",
+      "code_bytes": 321,
+      "ram_bytes": 144,
+      "stack_bytes": 8,
+      "tstates": 213629,
+      "result": 45142
+    },
+    {
+      "case": "sort",
+      "variant": "aun",
+      "input": "0",
+      "code_bytes": 329,
+      "ram_bytes": 144,
+      "stack_bytes": 8,
+      "tstates": 42973,
+      "result": 49184
+    },
+    {
+      "case": "sort",
+      "variant": "aun",
+      "input": "1",
+      "code_bytes": 329,
+      "ram_bytes": 144,
+      "stack_bytes": 8,
+      "tstates": 707245,
+      "result": 49184
+    },
+    {
+      "case": "sort",
+      "variant": "aun",
+      "input": "7",
+      "code_bytes": 329,
+      "ram_bytes": 144,
+      "stack_bytes": 8,
+      "tstates": 228343,
+      "result": 45142
+    },
+    {
+      "case": "matrix",
+      "variant": "plain",
+      "input": "0",
+      "code_bytes": 352,
+      "ram_bytes": 403,
+      "stack_bytes": 8,
+      "tstates": 740505,
+      "result": 34432
+    },
+    {
+      "case": "matrix",
+      "variant": "plain",
+      "input": "1",
+      "code_bytes": 352,
+      "ram_bytes": 403,
+      "stack_bytes": 8,
+      "tstates": 740505,
+      "result": 43136
+    },
+    {
+      "case": "matrix",
+      "variant": "plain",
+      "input": "7",
+      "code_bytes": 352,
+      "ram_bytes": 403,
+      "stack_bytes": 8,
+      "tstates": 740505,
+      "result": 18560
+    },
+    {
+      "case": "matrix",
+      "variant": "aun",
+      "input": "0",
+      "code_bytes": 380,
+      "ram_bytes": 413,
+      "stack_bytes": 14,
+      "tstates": 754075,
+      "result": 34432
+    },
+    {
+      "case": "matrix",
+      "variant": "aun",
+      "input": "1",
+      "code_bytes": 380,
+      "ram_bytes": 413,
+      "stack_bytes": 14,
+      "tstates": 754075,
+      "result": 43136
+    },
+    {
+      "case": "matrix",
+      "variant": "aun",
+      "input": "7",
+      "code_bytes": 380,
+      "ram_bytes": 413,
+      "stack_bytes": 14,
+      "tstates": 754075,
+      "result": 18560
+    },
+    {
+      "case": "huffman",
+      "variant": "plain",
+      "input": "0",
+      "code_bytes": 250,
+      "ram_bytes": 143,
+      "stack_bytes": 6,
+      "tstates": 379060,
+      "result": 22829
+    },
+    {
+      "case": "huffman",
+      "variant": "plain",
+      "input": "1",
+      "code_bytes": 250,
+      "ram_bytes": 143,
+      "stack_bytes": 6,
+      "tstates": 379049,
+      "result": 59364
+    },
+    {
+      "case": "huffman",
+      "variant": "plain",
+      "input": "7",
+      "code_bytes": 250,
+      "ram_bytes": 143,
+      "stack_bytes": 6,
+      "tstates": 379628,
+      "result": 55518
+    },
+    {
+      "case": "huffman",
+      "variant": "aun",
+      "input": "0",
+      "code_bytes": 250,
+      "ram_bytes": 143,
+      "stack_bytes": 6,
+      "tstates": 379060,
+      "result": 22829
+    },
+    {
+      "case": "huffman",
+      "variant": "aun",
+      "input": "1",
+      "code_bytes": 250,
+      "ram_bytes": 143,
+      "stack_bytes": 6,
+      "tstates": 379049,
+      "result": 59364
+    },
+    {
+      "case": "huffman",
+      "variant": "aun",
+      "input": "7",
+      "code_bytes": 250,
+      "ram_bytes": 143,
+      "stack_bytes": 6,
+      "tstates": 379628,
+      "result": 55518
+    },
+    {
+      "case": "parse",
+      "variant": "plain",
+      "input": "0",
+      "code_bytes": 211,
+      "ram_bytes": 65,
+      "stack_bytes": 6,
+      "tstates": 14939,
+      "result": 13730
+    },
+    {
+      "case": "parse",
+      "variant": "plain",
+      "input": "1",
+      "code_bytes": 211,
+      "ram_bytes": 65,
+      "stack_bytes": 6,
+      "tstates": 14939,
+      "result": 13740
+    },
+    {
+      "case": "parse",
+      "variant": "plain",
+      "input": "7",
+      "code_bytes": 211,
+      "ram_bytes": 65,
+      "stack_bytes": 6,
+      "tstates": 14939,
+      "result": 13800
+    },
+    {
+      "case": "parse",
+      "variant": "aun",
+      "input": "0",
+      "code_bytes": 349,
+      "ram_bytes": 85,
+      "stack_bytes": 10,
+      "tstates": 26349,
+      "result": 13730
+    },
+    {
+      "case": "parse",
+      "variant": "aun",
+      "input": "1",
+      "code_bytes": 349,
+      "ram_bytes": 85,
+      "stack_bytes": 10,
+      "tstates": 26349,
+      "result": 13740
+    },
+    {
+      "case": "parse",
+      "variant": "aun",
+      "input": "7",
+      "code_bytes": 349,
+      "ram_bytes": 85,
+      "stack_bytes": 10,
+      "tstates": 26349,
+      "result": 13800
+    },
+    {
+      "case": "physics",
+      "variant": "plain",
+      "input": "0",
+      "code_bytes": 658,
+      "ram_bytes": 75,
+      "stack_bytes": 8,
+      "tstates": 9680,
+      "result": 710
+    },
+    {
+      "case": "physics",
+      "variant": "plain",
+      "input": "1",
+      "code_bytes": 658,
+      "ram_bytes": 75,
+      "stack_bytes": 8,
+      "tstates": 9680,
+      "result": 710
+    },
+    {
+      "case": "physics",
+      "variant": "plain",
+      "input": "7",
+      "code_bytes": 658,
+      "ram_bytes": 75,
+      "stack_bytes": 8,
+      "tstates": 9680,
+      "result": 710
+    },
+    {
+      "case": "physics",
+      "variant": "aun",
+      "input": "0",
+      "code_bytes": 679,
+      "ram_bytes": 67,
+      "stack_bytes": 10,
+      "tstates": 9793,
+      "result": 710
+    },
+    {
+      "case": "physics",
+      "variant": "aun",
+      "input": "1",
+      "code_bytes": 679,
+      "ram_bytes": 67,
+      "stack_bytes": 10,
+      "tstates": 9793,
+      "result": 710
+    },
+    {
+      "case": "physics",
+      "variant": "aun",
+      "input": "7",
+      "code_bytes": 679,
+      "ram_bytes": 67,
+      "stack_bytes": 10,
+      "tstates": 9793,
+      "result": 710
+    },
+    {
+      "case": "score",
+      "variant": "plain",
+      "input": "0",
+      "code_bytes": 720,
+      "ram_bytes": 59,
+      "stack_bytes": 20,
+      "tstates": 31067,
+      "result": 45904
+    },
+    {
+      "case": "score",
+      "variant": "plain",
+      "input": "1",
+      "code_bytes": 720,
+      "ram_bytes": 59,
+      "stack_bytes": 20,
+      "tstates": 31327,
+      "result": 45905
+    },
+    {
+      "case": "score",
+      "variant": "plain",
+      "input": "7",
+      "code_bytes": 720,
+      "ram_bytes": 59,
+      "stack_bytes": 20,
+      "tstates": 30513,
+      "result": 45932
+    },
+    {
+      "case": "score",
+      "variant": "aun",
+      "input": "0",
+      "code_bytes": 1206,
+      "ram_bytes": 80,
+      "stack_bytes": 22,
+      "tstates": 28554,
+      "result": 45904
+    },
+    {
+      "case": "score",
+      "variant": "aun",
+      "input": "1",
+      "code_bytes": 1206,
+      "ram_bytes": 80,
+      "stack_bytes": 22,
+      "tstates": 28554,
+      "result": 45905
+    },
+    {
+      "case": "score",
+      "variant": "aun",
+      "input": "7",
+      "code_bytes": 1206,
+      "ram_bytes": 80,
+      "stack_bytes": 22,
+      "tstates": 28554,
+      "result": 45932
+    },
+    {
+      "case": "entity",
+      "variant": "plain",
+      "input": "0",
+      "code_bytes": 364,
+      "ram_bytes": 117,
+      "stack_bytes": 6,
+      "tstates": 41164,
+      "result": 10978
+    },
+    {
+      "case": "entity",
+      "variant": "plain",
+      "input": "1",
+      "code_bytes": 364,
+      "ram_bytes": 117,
+      "stack_bytes": 6,
+      "tstates": 41164,
+      "result": 36826
+    },
+    {
+      "case": "entity",
+      "variant": "plain",
+      "input": "7",
+      "code_bytes": 364,
+      "ram_bytes": 117,
+      "stack_bytes": 6,
+      "tstates": 41164,
+      "result": 60842
+    },
+    {
+      "case": "entity",
+      "variant": "aun",
+      "input": "0",
+      "code_bytes": 811,
+      "ram_bytes": 142,
+      "stack_bytes": 14,
+      "tstates": 68998,
+      "result": 10978
+    },
+    {
+      "case": "entity",
+      "variant": "aun",
+      "input": "1",
+      "code_bytes": 811,
+      "ram_bytes": 142,
+      "stack_bytes": 14,
+      "tstates": 68998,
+      "result": 36826
+    },
+    {
+      "case": "entity",
+      "variant": "aun",
+      "input": "7",
+      "code_bytes": 811,
+      "ram_bytes": 142,
+      "stack_bytes": 14,
+      "tstates": 68998,
+      "result": 60842
+    },
+    {
+      "case": "sfx_dispatch",
+      "variant": "aun",
+      "input": "code_only",
+      "code_bytes": 124,
+      "ram_bytes": 1,
+      "stack_bytes": 6,
+      "tstates": null,
+      "result": null
+    },
+    {
+      "case": "game_tally",
+      "variant": "aun",
+      "input": "code_only",
+      "code_bytes": 334,
+      "ram_bytes": 19,
+      "stack_bytes": 18,
+      "tstates": null,
+      "result": null
+    },
+    {
+      "case": "entity_pool",
+      "variant": "aun",
+      "input": "code_only",
+      "code_bytes": 781,
+      "ram_bytes": 130,
+      "stack_bytes": 14,
+      "tstates": null,
+      "result": null
+    },
+    {
+      "case": "mdxnt",
+      "variant": "aun",
+      "input": "fm_ssg",
+      "code_bytes": 5342,
+      "ram_bytes": 481,
+      "stack_bytes": 30,
+      "tstates": 90749,
+      "result": 8272128253492109308
+    },
+    {
+      "case": "mdxnt",
+      "variant": "asm_reference",
+      "input": "fm_ssg",
+      "code_bytes": 4028,
+      "ram_bytes": 439,
+      "stack_bytes": null,
+      "tstates": 91899,
+      "result": 8272128253492109308
+    }
+  ]
+}

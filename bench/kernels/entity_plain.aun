@@ -1,0 +1,41 @@
+// Self-contained Aun tracking workload; see bench/README.md.
+struct Actor {
+    x: i16, y: i16, vx: i16, vy: i16, kind: u8, ttl: u8, phase: u8
+}
+static mut ACTORS: [Actor; 8];
+pub fn setup(seed: u16) {
+    for i in 0u16..8u16 {
+        ACTORS[i] = Actor {
+            x: 1280i16, y: ((100u16 + seed) as i16) * 64i16, vx: 0i16, vy: 0i16, kind: i as u8, ttl: 4u8, phase: 1u8
+        };
+    }
+}
+pub fn bench() -> u16 {
+    let mut hash: u16 = 0u16;
+    for t in 0u8..8u8 {
+        let mut sum: u16 = 0u16;
+        for i in 0u16..8u16 {
+            if ACTORS[i].phase == 1u8 {
+                ACTORS[i].vy = - 512i16;
+                ACTORS[i].phase = 2u8;
+            }
+            else {
+                if ACTORS[i].phase == 2u8 {
+                    if ACTORS[i].ttl == 0u8 {
+                        ACTORS[i].phase = 0u8;
+                    }
+                    else {
+                        ACTORS[i].vy = ACTORS[i].vy +| ((((ACTORS[i].kind & 3u8) as i16) + 1i16) * 64i16);
+                        ACTORS[i].y = ACTORS[i].y + (ACTORS[i].vy >> 2i16);
+                        ACTORS[i].ttl = ACTORS[i].ttl - 1u8;
+                    }
+                }
+            }
+            if ACTORS[i].phase != 0u8 {
+                sum = sum +% ((ACTORS[i].y >> 6i16) as u16);
+            }
+        }
+        hash = hash *% 31u16 +% sum;
+    }
+    hash
+}

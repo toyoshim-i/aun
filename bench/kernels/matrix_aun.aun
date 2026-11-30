@@ -1,0 +1,29 @@
+// Self-contained Aun tracking workload; see bench/README.md.
+static mut A: [u16; 64];
+static mut B: [u16; 64];
+static mut C: [u16; 64];
+fn multiply(a: &[u16; 64], b: &[u16; 64], c: &mut[u16; 64]) {
+    for y in 0u16..8u16 {
+        for x in 0u16..8u16 {
+            let mut sum: u16 = 0u16;
+            for k in 0u16..8u16 {
+                sum = sum +% (a[y * 8u16 + k] *% b[k * 8u16 + x]);
+            }
+            c[y * 8u16 + x] = sum;
+        }
+    }
+}
+pub fn setup(seed: u16) {
+    for i in 0u16..64u16 {
+        A[i] = (i +% seed) & 15u16;
+        B[i] = ((i *% 3u16) +% seed) & 15u16;
+    }
+}
+pub fn bench() -> u16 {
+    multiply(& A, & B, &mut C);
+    let mut hash: u16 = 0u16;
+    for i in 0u16..64u16 {
+        hash = (hash *% 31u16) +% C[i];
+    }
+    hash
+}

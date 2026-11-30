@@ -1,0 +1,138 @@
+//! Explicit benchmark entry point; shares the existing emulator without changing its tests.
+use super::*;
+use std::io::Write;
+
+#[test]
+#[ignore = "run with bench/run_bench.sh"]
+fn track_workloads() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let output = std::env::var("AUN_BENCH_CSV").expect("set AUN_BENCH_CSV via bench/run_bench.sh");
+    let mut csv = fs::File::create(output).unwrap();
+    writeln!(
+        csv,
+        "case,variant,input,code_bytes,ram_bytes,stack_bytes,tstates,result"
+    )
+    .unwrap();
+    let vectors = fs::read_to_string(root.join("bench/kernels/vectors.tsv")).unwrap();
+    for name in [
+        "crc16", "sort", "matrix", "huffman", "parse", "physics", "score", "entity",
+    ] {
+        for variant in ["plain", "aun"] {
+            let path = root.join(format!("bench/kernels/{name}_{variant}.aun"));
+            let source = fs::read_to_string(&path).unwrap();
+            let prog = aun_front::compile_str(0, &source)
+                .unwrap_or_else(|e| panic!("{}: {e:?}", path.display()));
+            // Only setup and bench are exported. Private unused alternatives are removed.
+            let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+                .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            for line in vectors
+                .lines()
+                .filter(|l| l.starts_with(&format!("{name}\t")))
+            {
+                let fields: Vec<_> = line.split('\t').collect();
+                let seed: u16 = fields[1].parse().unwrap();
+                let expected: u16 = fields[2].parse().unwrap();
+                let mut cpu = Z80::new();
+                let mut hal = MockHal::default();
+                cpu.ram
+                    [out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+                    .copy_from_slice(&out.resident_bin);
+                // Internal whole-program ABI takes the first u16 in HL and returns it in HL.
+                cpu.call(&mut hal, out.symbols["setup"], seed, 10_000_000);
+                let cycles = cpu.call(&mut hal, out.symbols["bench"], 0, 10_000_000) - 4;
+                assert_eq!(cpu.sp, 0xF000, "{name}/{variant}: stack cleanup");
+                assert_eq!(cpu.hl(), expected, "{name}/{variant} seed={seed}");
+                writeln!(
+                    csv,
+                    "{name},{variant},{seed},{},{},{},{cycles},{}",
+                    out.resident_bin.len(),
+                    out.ram_bytes,
+                    out.max_stack_bytes,
+                    cpu.hl()
+                )
+                .unwrap();
+                eprintln!("{name}/{variant}/{seed}: {cycles} T");
+            }
+        }
+    }
+    // Preserve size tracking for the original exported-API samples as well.
+    for name in ["sfx_dispatch", "game_tally", "entity_pool"] {
+        let source = fs::read_to_string(root.join(format!("bench/suite/{name}.aun"))).unwrap();
+        let prog = aun_front::compile_str(0, &source).unwrap();
+        let (asm, ram, stack) =
+            compile_z80_sdasz80(name, &prog, CompileOptions::release()).unwrap();
+        let tmp = TempDirGuard::new(name);
+        let source_path = tmp.path.join("sample.s");
+        let rel = tmp.path.join("sample.rel");
+        fs::write(&source_path, asm).unwrap();
+        assemble_sdasz80(&source_path, &rel);
+        let code = code_area_size(&rel);
+        writeln!(csv, "{name},aun,code_only,{code},{ram},{stack},,").unwrap();
+    }
+    track_mdxnt(&root, &mut csv);
+}
+
+fn snapshot_hash(snapshot: &ScenarioSnapshot) -> u64 {
+    // Stable FNV-1a over observable output, excluding cycle counts.
+    let bytes = snapshot
+        .regs_after_fm
+        .iter()
+        .copied()
+        .chain(snapshot.writes_fm.iter().flat_map(|&(r, v)| [r, v]))
+        .chain(
+            snapshot
+                .ticks_ssg_regs
+                .iter()
+                .flat_map(|r| r.iter().copied()),
+        )
+        .chain(snapshot.writes_ssg.iter().flat_map(|&(r, v)| [r, v]));
+    bytes.fold(0xcbf29ce484222325u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
+    })
+}
+
+fn track_mdxnt(root: &Path, csv: &mut fs::File) {
+    let source = fs::read_to_string(root.join("bench/suite/mdxnt_drv.aun")).unwrap();
+    let prog = aun_front::compile_str(0, &source).unwrap();
+    let (sdas, ram, stack) =
+        compile_z80_sdasz80("mdxnt_tracking", &prog, CompileOptions::release()).unwrap();
+    let tmp = TempDirGuard::new("tracking");
+    let hal = tmp.path.join("hal.s");
+    let hal_rel = tmp.path.join("hal.rel");
+    fs::write(&hal, MOCK_HAL_ASM).unwrap();
+    assemble_sdasz80(&hal, &hal_rel);
+    let asm = tmp.path.join("driver.s");
+    let rel = tmp.path.join("driver.rel");
+    fs::write(&asm, sdas).unwrap();
+    assemble_sdasz80(&asm, &rel);
+    let code = code_area_size(&rel);
+    let img = link_sdldz80(&tmp.path.join("driver"), &[&hal_rel, &rel]);
+    let snapshot = run_both_scenarios(&mut DriverVm::from_image(img));
+    let hash = snapshot_hash(&snapshot);
+    // The fixed reference is checked in; never inspect a local external checkout here.
+    let reference = fs::read_to_string(root.join("bench/mdxnt_reference.csv")).unwrap();
+    let row: Vec<_> = reference.lines().nth(1).unwrap().split(',').collect();
+    assert_eq!(
+        hash,
+        row[7].parse::<u64>().unwrap(),
+        "MDXNT observable output changed"
+    );
+    writeln!(
+        csv,
+        "mdxnt,aun,fm_ssg,{code},{ram},{stack},{},{hash}",
+        snapshot.total_cycles
+    )
+    .unwrap();
+    writeln!(csv, "{}", reference.lines().nth(1).unwrap()).unwrap();
+}
+
+fn code_area_size(rel: &Path) -> usize {
+    let obj = fs::read_to_string(rel).unwrap();
+    obj.lines()
+        .find_map(|l| {
+            let f: Vec<_> = l.split_whitespace().collect();
+            (f.len() >= 4 && f[..3] == ["A", "_CODE", "size"])
+                .then(|| usize::from_str_radix(f[3], 16).unwrap())
+        })
+        .unwrap()
+}
