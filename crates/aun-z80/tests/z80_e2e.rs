@@ -14177,9 +14177,11 @@ fn z80_e2e_issue78_fixed_multiply_fast_path_costs() {
     let source = "static mut A:q8_8; static mut B:q8_8; static mut R:q8_8; pub fn main(){R=A*%B;}";
     let p = aun_front::compile_str(0, source).unwrap();
     let out = aun_z80::compile_z80_with_options(&p, &[], CompileOptions::release()).unwrap();
-    assert!(out.resident_bin.len() <= 159, "helper code-size regression");
-    assert!(out.fn_wcet_tstates["main"] <= 1553);
-    assert!(out.max_stack_bytes <= 10);
+    // Helper includes unrolled 8x8 and 8x16 fast paths (~275 B once), trading a one-time
+    // helper cost for 4-7 B saved at every call site (HL/DE -> HL ABI).
+    assert!(out.resident_bin.len() <= 305, "helper code-size regression: {}", out.resident_bin.len());
+    assert!(out.fn_wcet_tstates["main"] <= 1300);
+    assert!(out.max_stack_bytes <= 8);
     let addr = |name: &str| out.globals.iter().find(|g| g.name == name).unwrap().addr;
     let mut cpu = Z80::new();
     let mut hal = MockHal::default();
@@ -14238,10 +14240,95 @@ fn z80_e2e_issue78_fixed_multiply_fast_path_costs() {
         }
     }
     assert!(
-        total <= 187_413,
-        "small-value total {total} exceeds pre-fix 24-bit helper baseline"
+        total <= 160_000,
+        "small-value total {total} exceeds fast-path 24-bit helper budget"
     );
-    assert!(worst <= 1414);
+    assert!(worst <= 900, "small-value worst {worst} exceeds budget");
+}
+
+#[test]
+fn z80_e2e_issue78_fixed_multiply_const_shift_add_and_call_site_abi() {
+    // Verify inline shift/add for negative powers of two and two-term power-of-two constants
+    // matches exact floor rounding across boundary and signed/unsigned inputs, without calling
+    // `__aun_mulfix_*`.
+    let cases: &[(&str, bool, u32, &str, i64)] = &[
+        ("q8_8", true, 8, "-1.0q8_8", -256),
+        ("q8_8", true, 8, "-0.5q8_8", -128),
+        ("q8_8", true, 8, "-2.0q8_8", -512),
+        ("q8_8", true, 8, "0.75q8_8", 192),
+        ("q8_8", true, 8, "-0.75q8_8", -192),
+        ("q8_8", true, 8, "0.875q8_8", 224),
+        ("q8_8", true, 8, "1.25q8_8", 320),
+        ("q8_8", true, 8, "1.5q8_8", 384),
+        ("q8_8", true, 8, "-1.5q8_8", -384),
+        ("q8_8", true, 8, "3.0q8_8", 768),
+        ("q8_8", true, 8, "-3.0q8_8", -768),
+        ("fixed<u16, 8>", false, 8, "0.75", 192),
+        ("fixed<u16, 8>", false, 8, "1.5", 384),
+        ("fixed<u16, 8>", false, 8, "3.0", 768),
+        ("q10_6", true, 6, "0.75q10_6", 48),
+        ("q10_6", true, 6, "-0.5q10_6", -32),
+    ];
+    let inputs: &[u16] = &[
+        0x0000, 0x0001, 0x0002, 0x007F, 0x0080, 0x00FF, 0x0100, 0x0180, 0x1234, 0x7FFF, 0x8000,
+        0x8001, 0xFE80, 0xFF00, 0xFF80, 0xFFFE, 0xFFFF,
+    ];
+    for &(ty, signed, frac, lit, raw_c) in cases {
+        let src = format!(
+            "const K: {ty} = {lit};\nstatic mut X: {ty};\nstatic mut R: {ty};\n\
+             pub fn main() {{ R = X *% K; }}\n"
+        );
+        let p = aun_front::compile_str(0, &src).expect("front");
+        let out = aun_z80::compile_z80_with_options(&p, &[], CompileOptions::release()).expect("z80");
+        assert!(
+            !out.asm_listing.contains("__aun_mulfix_"),
+            "{ty} * {lit} should inline shift/add:\n{}",
+            out.asm_listing
+        );
+        let addr = |name: &str| out.globals.iter().find(|g| g.name == name).unwrap().addr;
+        let mut cpu = Z80::new();
+        let mut hal = MockHal::default();
+        cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+            .copy_from_slice(&out.resident_bin);
+        for &x in inputs {
+            cpu.write8(addr("X"), x as u8);
+            cpu.write8(addr("X") + 1, (x >> 8) as u8);
+            cpu.call(&mut hal, out.symbols["main"], 0, 10_000);
+            let got = u16::from_le_bytes([cpu.read8(addr("R")), cpu.read8(addr("R") + 1)]);
+            let want = if signed {
+                ((i64::from(x as i16) * raw_c) >> frac) as u16
+            } else {
+                ((u64::from(x) * (raw_c as u64)) >> frac) as u16
+            };
+            assert_eq!(got, want, "{ty}: {x:04X} * {lit}");
+        }
+    }
+
+    // Verify call-site ABI uses HL/DE directly without `push hl; pop bc` or `ld h, l; ld l, d`.
+    let chain_src = r#"
+        static mut A: q8_8;
+        static mut B: q8_8;
+        static mut C: q8_8;
+        static mut R: q8_8;
+        pub fn main() {
+            R = (A *% B) *% C;
+        }
+    "#;
+    let p = aun_front::compile_str(0, chain_src).expect("front");
+    let out = aun_z80::compile_z80_with_options(&p, &[], CompileOptions::release()).expect("z80");
+    let main_asm = out
+        .asm_listing
+        .split("__aun_mulfix_s16:")
+        .next()
+        .unwrap_or(&out.asm_listing);
+    assert!(
+        !main_asm.contains("pop bc"),
+        "q8_8 call site should not stage via push/pop bc:\n{main_asm}"
+    );
+    assert!(
+        !main_asm.contains("ld l, d"),
+        "q8_8 call site should receive result directly in HL:\n{main_asm}"
+    );
 }
 
 #[test]

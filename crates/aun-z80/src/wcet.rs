@@ -77,10 +77,7 @@ const BUILTIN_RUNTIME_LOOP_BOUNDS: &[(&str, u32)] = &[
     ("__aun_umulsat_shr_lp", 15),
     ("__aun_smulsat_shr_lp", 15),
     ("__aun_mulu16_32_8lp", 8),
-    ("__aun_mulfix_flp", 8),
-    ("__aun_mulfix_byte_lp", 8),
-    // Tested at the top: up to 8 iterations plus the final exit test.
-    ("__aun_mulfix_ilp", 9),
+    ("__aun_mulfix_ilp", 8),
     ("__aun_mulu16_32_lp", 16),
     ("__aun_udiv32_lp", 32),
     ("__aun_udiv16_lp", 16),

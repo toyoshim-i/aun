@@ -1308,6 +1308,9 @@ pub fn emit_overlay_blob_z80_asm(
     if runtime_needs.muls16_32 && !visible_syms.contains_key("__aun_muls16_32") {
         runtime::emit_muls16_32_helper(&mut asm);
     }
+    if runtime_needs.mulfix16 && !visible_syms.contains_key("__aun_mulfix_s16") {
+        runtime::emit_mulfix16_helper(&mut asm);
+    }
     if runtime_needs.umulsat && !visible_syms.contains_key("__aun_umulsat16") {
         runtime::emit_umulsat_helper(&mut asm);
     }
@@ -1477,6 +1480,9 @@ pub fn emit_overlay_z80_asm(
     }
     if runtime_needs.muls16_32 && !resident_symbols.contains_key("__aun_muls16_32") {
         runtime::emit_muls16_32_helper(&mut asm);
+    }
+    if runtime_needs.mulfix16 && !resident_symbols.contains_key("__aun_mulfix_s16") {
+        runtime::emit_mulfix16_helper(&mut asm);
     }
     if runtime_needs.umulsat && !resident_symbols.contains_key("__aun_umulsat16") {
         runtime::emit_umulsat_helper(&mut asm);

@@ -632,6 +632,7 @@ pub(crate) fn truncate_int(val: i64, it: IntType) -> i64 {
 
 fn fold_constants(func: &mut IrFunction, cfg: &OptConfig) -> bool {
     let mut const_ints: HashMap<ValueId, (IntType, i64)> = HashMap::new();
+    let mut const_fixed: HashMap<ValueId, (IntType, u8, i64)> = HashMap::new();
     let mut const_bools: HashMap<ValueId, bool> = HashMap::new();
     for bb in &func.blocks {
         for inst in &bb.insts {
@@ -642,6 +643,13 @@ fn fold_constants(func: &mut IrFunction, cfg: &OptConfig) -> bool {
                     val,
                 } => {
                     const_ints.insert(*dst, (*it, truncate_int(*val, *it)));
+                }
+                IrInst::ConstInt {
+                    dst,
+                    ty: IrType::Fixed { base, frac_bits },
+                    val,
+                } => {
+                    const_fixed.insert(*dst, (*base, *frac_bits, truncate_int(*val, *base)));
                 }
                 IrInst::ConstBool { dst, val } => {
                     const_bools.insert(*dst, *val);
@@ -705,6 +713,35 @@ fn fold_constants(func: &mut IrFunction, cfg: &OptConfig) -> bool {
                         folded.map(|fv| IrInst::ConstInt {
                             dst: *dst,
                             ty: IrType::Int(*it),
+                            val: fv,
+                        })
+                    }),
+                    IrInst::UnOp {
+                        dst,
+                        op: IrUnOp::Neg,
+                        mode,
+                        ty: IrType::Fixed { base, frac_bits },
+                        val,
+                        ..
+                    } => const_fixed.get(val).and_then(|&(_, _, v)| {
+                        let raw = -(v as i128);
+                        let min = base.min_i64() as i128;
+                        let max = base.max_i64() as i128;
+                        let folded = match *mode {
+                            ArithMode::Wrapping => Some(truncate_int(raw as i64, *base)),
+                            ArithMode::Saturating => {
+                                Some(truncate_int(raw.clamp(min, max) as i64, *base))
+                            }
+                            ArithMode::Checked => {
+                                (raw >= min && raw <= max).then(|| truncate_int(raw as i64, *base))
+                            }
+                        };
+                        folded.map(|fv| IrInst::ConstInt {
+                            dst: *dst,
+                            ty: IrType::Fixed {
+                                base: *base,
+                                frac_bits: *frac_bits,
+                            },
                             val: fv,
                         })
                     }),

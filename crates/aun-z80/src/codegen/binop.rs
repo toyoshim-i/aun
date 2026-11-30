@@ -2349,52 +2349,208 @@ impl<'a> EmitCtx<'a> {
                             self.emit_store_dst_hl(dst);
                             return;
                         }
-                        self.emit_load_hl_from(rhs);
-                        writeln!(self.asm, "    push hl").unwrap();
-                        self.emit_load_de_from(lhs);
-                        writeln!(self.asm, "    pop bc").unwrap();
+                        // Fast inline 24-bit shift/add for negative powers of two and two-term
+                        // power-of-two fixed-point constants (e.g. -0.5, -1.0, 0.75, 0.875, 1.5).
+                        // Preserves exact floor rounding (`>> frac_bits`) across all 65536 inputs.
+                        let const_side = self
+                            .const_vals
+                            .get(&rhs)
+                            .map(|&c| (lhs, c))
+                            .or_else(|| self.const_vals.get(&lhs).map(|&c| (rhs, c)));
+                        if let Some((x_val, c)) = const_side {
+                            let (neg, mag) = if signed {
+                                let v = c as i16;
+                                (v < 0, v.unsigned_abs())
+                            } else {
+                                (false, c as u16)
+                            };
+                            if mag > 0 {
+                                let tz = mag.trailing_zeros() as u8;
+                                let odd = mag >> tz;
+                                let shift_r = (frac_bits as i16) - (tz as i16);
+                                let shift_ok = (-3..=3).contains(&shift_r) || shift_r == 8;
+                                if odd == 1 && neg && shift_ok {
+                                    // Negative power of two: `-(x << sh)` or `(-sext24(x)) >> shift_r`.
+                                    self.emit_load_hl_from(x_val);
+                                    if shift_r <= 0 {
+                                        let sh = (-shift_r) as u8;
+                                        if sh > 0 {
+                                            emit_shift16_hl_const(self.asm, IrBinOp::Shl, true, sh);
+                                        }
+                                        writeln!(self.asm, "    xor a").unwrap();
+                                        writeln!(self.asm, "    sub l").unwrap();
+                                        writeln!(self.asm, "    ld l, a").unwrap();
+                                        writeln!(self.asm, "    ld a, 0").unwrap();
+                                        writeln!(self.asm, "    sbc a, h").unwrap();
+                                        writeln!(self.asm, "    ld h, a").unwrap();
+                                    } else {
+                                        writeln!(self.asm, "    ld a, h").unwrap();
+                                        writeln!(self.asm, "    rla").unwrap();
+                                        writeln!(self.asm, "    sbc a, a").unwrap();
+                                        writeln!(self.asm, "    ld d, a").unwrap();
+                                        writeln!(self.asm, "    xor a").unwrap();
+                                        writeln!(self.asm, "    sub l").unwrap();
+                                        writeln!(self.asm, "    ld l, a").unwrap();
+                                        writeln!(self.asm, "    ld a, 0").unwrap();
+                                        writeln!(self.asm, "    sbc a, h").unwrap();
+                                        writeln!(self.asm, "    ld h, a").unwrap();
+                                        writeln!(self.asm, "    ld a, 0").unwrap();
+                                        writeln!(self.asm, "    sbc a, d").unwrap();
+                                        if shift_r == 8 {
+                                            writeln!(self.asm, "    ld l, h").unwrap();
+                                            writeln!(self.asm, "    ld h, a").unwrap();
+                                        } else {
+                                            for _ in 0..shift_r {
+                                                writeln!(self.asm, "    sra a").unwrap();
+                                                writeln!(self.asm, "    rr h").unwrap();
+                                                writeln!(self.asm, "    rr l").unwrap();
+                                            }
+                                        }
+                                    }
+                                    self.emit_store_dst_hl(dst);
+                                    return;
+                                }
+                                let two_term = if odd > 1 && (odd - 1).is_power_of_two() {
+                                    let k = (odd - 1).trailing_zeros() as u8;
+                                    (1..=3).contains(&k).then_some((k, false))
+                                } else if odd > 1 && (odd + 1).is_power_of_two() {
+                                    let k = (odd + 1).trailing_zeros() as u8;
+                                    (1..=3).contains(&k).then_some((k, true))
+                                } else {
+                                    None
+                                };
+                                if let Some((k, is_sub)) = two_term
+                                    && shift_ok
+                                {
+                                    self.emit_load_hl_from(x_val);
+                                    writeln!(self.asm, "    ld d, h").unwrap();
+                                    writeln!(self.asm, "    ld e, l").unwrap();
+                                    if shift_r <= 0 {
+                                        // Pure left-shift / integer scaling: low 16 bits do not
+                                        // depend on bits 16..23.
+                                        for _ in 0..k {
+                                            writeln!(self.asm, "    add hl, hl").unwrap();
+                                        }
+                                        if is_sub {
+                                            writeln!(self.asm, "    or a").unwrap();
+                                            writeln!(self.asm, "    sbc hl, de").unwrap();
+                                        } else {
+                                            writeln!(self.asm, "    add hl, de").unwrap();
+                                        }
+                                        if neg {
+                                            writeln!(self.asm, "    xor a").unwrap();
+                                            writeln!(self.asm, "    sub l").unwrap();
+                                            writeln!(self.asm, "    ld l, a").unwrap();
+                                            writeln!(self.asm, "    ld a, 0").unwrap();
+                                            writeln!(self.asm, "    sbc a, h").unwrap();
+                                            writeln!(self.asm, "    ld h, a").unwrap();
+                                        }
+                                        if shift_r < 0 {
+                                            emit_shift16_hl_const(
+                                                self.asm,
+                                                IrBinOp::Shl,
+                                                signed,
+                                                (-shift_r) as u8,
+                                            );
+                                        }
+                                    } else {
+                                        if signed {
+                                            writeln!(self.asm, "    ld a, h").unwrap();
+                                            writeln!(self.asm, "    rla").unwrap();
+                                            writeln!(self.asm, "    sbc a, a").unwrap();
+                                            writeln!(self.asm, "    ld c, a").unwrap();
+                                        } else {
+                                            writeln!(self.asm, "    xor a").unwrap();
+                                            writeln!(self.asm, "    ld c, a").unwrap();
+                                        }
+                                        for _ in 0..k {
+                                            writeln!(self.asm, "    add hl, hl").unwrap();
+                                            writeln!(self.asm, "    rla").unwrap();
+                                        }
+                                        if is_sub {
+                                            writeln!(self.asm, "    or a").unwrap();
+                                            writeln!(self.asm, "    sbc hl, de").unwrap();
+                                            writeln!(self.asm, "    sbc a, c").unwrap();
+                                        } else {
+                                            writeln!(self.asm, "    add hl, de").unwrap();
+                                            writeln!(self.asm, "    adc a, c").unwrap();
+                                        }
+                                        if neg {
+                                            writeln!(self.asm, "    ld c, a").unwrap();
+                                            writeln!(self.asm, "    xor a").unwrap();
+                                            writeln!(self.asm, "    sub l").unwrap();
+                                            writeln!(self.asm, "    ld l, a").unwrap();
+                                            writeln!(self.asm, "    ld a, 0").unwrap();
+                                            writeln!(self.asm, "    sbc a, h").unwrap();
+                                            writeln!(self.asm, "    ld h, a").unwrap();
+                                            writeln!(self.asm, "    ld a, 0").unwrap();
+                                            writeln!(self.asm, "    sbc a, c").unwrap();
+                                        }
+                                        if shift_r == 8 {
+                                            writeln!(self.asm, "    ld l, h").unwrap();
+                                            writeln!(self.asm, "    ld h, a").unwrap();
+                                        } else {
+                                            let sr = if signed { "sra a" } else { "srl a" };
+                                            for _ in 0..shift_r {
+                                                writeln!(self.asm, "    {sr}").unwrap();
+                                                writeln!(self.asm, "    rr h").unwrap();
+                                                writeln!(self.asm, "    rr l").unwrap();
+                                            }
+                                        }
+                                    }
+                                    self.emit_store_dst_hl(dst);
+                                    return;
+                                }
+                            }
+                        }
                         if frac_bits <= 8 {
-                            // TODO(#78): general constant shift/add multiplication and
-                            // user-selected multiply/rounding bindings remain. The helper's
-                            // byte-magnitude paths preserve the language's floor rounding.
-                            // The result only needs the low 24 bits of the product, which
-                            // the dedicated helper returns in `L:DE` like the wide ones.
+                            // Dedicated 24-bit fixed-point multiply: `HL` = lhs, `DE` = rhs
+                            // (commutative), returns `HL` = bits 8..23 (exact Q8.8 result),
+                            // `E` = bits 0..7.
+                            if self.hl_val == Some(lhs) {
+                                self.emit_load_de_from(rhs);
+                            } else if self.hl_val == Some(rhs) {
+                                self.emit_load_de_from(lhs);
+                            } else {
+                                self.emit_load_hl_from(lhs);
+                                self.emit_load_de_from(rhs);
+                            }
                             self.runtime_needs.mulfix16 = true;
                             let suffix = if signed { "s16" } else { "u16" };
                             writeln!(self.asm, "    call __aun_mulfix_{suffix}").unwrap();
-                        } else if signed {
-                            self.runtime_needs.muls16_32 = true;
-                            self.runtime_needs.mulu16_32 = true;
-                            writeln!(self.asm, "    call __aun_muls16_32").unwrap();
-                        } else {
-                            self.runtime_needs.mulu16_32 = true;
-                            writeln!(self.asm, "    call __aun_mulu16_32").unwrap();
-                        }
-                        if frac_bits == 0 {
-                            writeln!(self.asm, "    ex de, hl").unwrap();
-                        } else if frac_bits < 8 {
-                            for _ in 0..(8 - frac_bits) {
-                                writeln!(self.asm, "    sla e").unwrap();
-                                writeln!(self.asm, "    rl d").unwrap();
-                                writeln!(self.asm, "    rl l").unwrap();
-                            }
-                            writeln!(self.asm, "    ld h, l").unwrap();
-                            writeln!(self.asm, "    ld l, d").unwrap();
-                        } else if frac_bits == 8 {
-                            writeln!(self.asm, "    ld h, l").unwrap();
-                            writeln!(self.asm, "    ld l, d").unwrap();
-                        } else if frac_bits < 16 {
-                            for _ in 0..(frac_bits - 8) {
-                                if signed {
-                                    writeln!(self.asm, "    sra h").unwrap();
-                                } else {
-                                    writeln!(self.asm, "    srl h").unwrap();
+                            if frac_bits < 8 {
+                                for _ in 0..(8 - frac_bits) {
+                                    writeln!(self.asm, "    sla e").unwrap();
+                                    writeln!(self.asm, "    rl l").unwrap();
+                                    writeln!(self.asm, "    rl h").unwrap();
                                 }
-                                writeln!(self.asm, "    rr l").unwrap();
-                                writeln!(self.asm, "    rr d").unwrap();
                             }
-                            writeln!(self.asm, "    ld h, l").unwrap();
-                            writeln!(self.asm, "    ld l, d").unwrap();
+                        } else {
+                            self.emit_load_hl_from(rhs);
+                            writeln!(self.asm, "    push hl").unwrap();
+                            self.emit_load_de_from(lhs);
+                            writeln!(self.asm, "    pop bc").unwrap();
+                            if signed {
+                                self.runtime_needs.muls16_32 = true;
+                                self.runtime_needs.mulu16_32 = true;
+                                writeln!(self.asm, "    call __aun_muls16_32").unwrap();
+                            } else {
+                                self.runtime_needs.mulu16_32 = true;
+                                writeln!(self.asm, "    call __aun_mulu16_32").unwrap();
+                            }
+                            if frac_bits < 16 {
+                                for _ in 0..(frac_bits - 8) {
+                                    if signed {
+                                        writeln!(self.asm, "    sra h").unwrap();
+                                    } else {
+                                        writeln!(self.asm, "    srl h").unwrap();
+                                    }
+                                    writeln!(self.asm, "    rr l").unwrap();
+                                    writeln!(self.asm, "    rr d").unwrap();
+                                }
+                                writeln!(self.asm, "    ld h, l").unwrap();
+                                writeln!(self.asm, "    ld l, d").unwrap();
+                            }
                         }
                         self.val_in_reg
                             .retain(|_, &mut vr| !crate::regalloc::RegMask::BC.intersects(vr.mask()));
