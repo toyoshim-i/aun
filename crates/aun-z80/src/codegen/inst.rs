@@ -477,6 +477,31 @@ impl<'a> EmitCtx<'a> {
                 writeln!(self.asm, "    ld {da_mem}, a").unwrap();
             }
             IrInst::LoadLocal { dst, slot, ty } => {
+                if self.fa.iy_local_slot.is_some_and(|(s, _)| s == *slot) {
+                    self.iy_addrs.insert(*dst, 0);
+                    return Ok(());
+                }
+                if self.fa.uses_iy_inner_region() {
+                    let inner_local_slot = self.fa.ix_inner_region.as_ref().and_then(|r| {
+                        matches!(r.kind, crate::analysis::IxInnerKind::LocalSlot { .. })
+                            .then_some(self.fa.ix_local_slot)
+                            .flatten()
+                    });
+                    let inner_disp = if inner_local_slot == Some(*slot) {
+                        Some(0)
+                    } else {
+                        self.fa.ix_inner_region.as_ref().and_then(|r| match &r.kind {
+                            crate::analysis::IxInnerKind::StaticElem(inner) => {
+                                inner.alias_slots.get(slot).copied()
+                            }
+                            crate::analysis::IxInnerKind::LocalSlot { .. } => None,
+                        })
+                    };
+                    if let Some(disp) = inner_disp {
+                        self.iy_addrs.insert(*dst, disp);
+                        return Ok(());
+                    }
+                }
                 if self.in_inner_ix_region {
                     let inner_local_slot = self.fa.ix_inner_region.as_ref().and_then(|r| {
                         matches!(r.kind, crate::analysis::IxInnerKind::LocalSlot { .. })
@@ -508,7 +533,7 @@ impl<'a> EmitCtx<'a> {
                     self.record_ix_addr(bb_idx, inst_idx, *dst, disp);
                     return Ok(());
                 }
-                if self.iy_bb_ptr_target == Some(*dst) {
+                if self.iy_target_matches(*dst) {
                     self.clear_hl_tracking();
                     if let Some(RegLoc::BC) = self.fa.reg_alloc.slot_reg(*slot) {
                         writeln!(self.asm, "    ld h, b").unwrap();
@@ -521,7 +546,9 @@ impl<'a> EmitCtx<'a> {
                     writeln!(self.asm, "    push hl").unwrap();
                     writeln!(self.asm, "    pop iy").unwrap();
                     self.iy_addrs.insert(*dst, 0);
-                    self.iy_bb_ptr_target = None;
+                    if self.iy_bb_ptr_target == Some(*dst) {
+                        self.iy_bb_ptr_target = None;
+                    }
                     return Ok(());
                 }
                 if let Some(reg) = self.fa.reg_alloc.slot_reg(*slot) {
@@ -590,11 +617,15 @@ impl<'a> EmitCtx<'a> {
                 }
             }
             IrInst::StoreLocal { slot, val, ty } => {
-                if self.fa.is_ix_alias_slot(*slot) {
+                if self.fa.is_ix_alias_slot(*slot)
+                    || self.fa.iy_local_slot.is_some_and(|(s, _)| s == *slot)
+                {
                     return Ok(());
                 }
                 if self.fa.ix_local_slot == Some(*slot) {
-                    if let Some(ref reg) = self.fa.ix_inner_region
+                    let use_iy = self.fa.uses_iy_inner_region();
+                    if !use_iy
+                        && let Some(ref reg) = self.fa.ix_inner_region
                         && matches!(
                             reg.kind,
                             crate::analysis::IxInnerKind::LocalSlot { init_inst_idx }
@@ -607,49 +638,59 @@ impl<'a> EmitCtx<'a> {
                             writeln!(self.asm, "    ld {sa_mem}, ix").unwrap();
                         }
                     }
-                    let emit_ix_add = |asm: &mut String, k: i16| match k {
+                    let idx_reg = if use_iy { "iy" } else { "ix" };
+                    let emit_idx_add = |asm: &mut String, k: i16| match k {
                         0 => {}
-                        1 => writeln!(asm, "    inc ix").unwrap(),
+                        1 => writeln!(asm, "    inc {idx_reg}").unwrap(),
                         2 => {
-                            writeln!(asm, "    inc ix").unwrap();
-                            writeln!(asm, "    inc ix").unwrap();
+                            writeln!(asm, "    inc {idx_reg}").unwrap();
+                            writeln!(asm, "    inc {idx_reg}").unwrap();
                         }
-                        -1 => writeln!(asm, "    dec ix").unwrap(),
+                        -1 => writeln!(asm, "    dec {idx_reg}").unwrap(),
                         -2 => {
-                            writeln!(asm, "    dec ix").unwrap();
-                            writeln!(asm, "    dec ix").unwrap();
+                            writeln!(asm, "    dec {idx_reg}").unwrap();
+                            writeln!(asm, "    dec {idx_reg}").unwrap();
                         }
                         _ => {
                             writeln!(asm, "    ld de, 0x{:04X}", k as u16).unwrap();
-                            writeln!(asm, "    add ix, de").unwrap();
+                            writeln!(asm, "    add {idx_reg}, de").unwrap();
                         }
                     };
+                    let self_disp = if use_iy {
+                        self.iy_addrs.get(val).copied()
+                    } else {
+                        self.ix_addrs.get(val).copied()
+                    };
                     if let Some(&k) = self.fused_ix_step.get(val) {
-                        emit_ix_add(self.asm, k);
+                        emit_idx_add(self.asm, k);
                     } else if let Some(&(addr, is_u)) = self.const_addrs.get(val) {
                         let imm = self.fmt_addr_imm(addr, is_u);
-                        writeln!(self.asm, "    ld ix, {imm}").unwrap();
+                        writeln!(self.asm, "    ld {idx_reg}, {imm}").unwrap();
                     } else if let Some((sym, off)) = self.rom_addrs.get(val) {
                         if *off == 0 {
-                            writeln!(self.asm, "    ld ix, {sym}").unwrap();
+                            writeln!(self.asm, "    ld {idx_reg}, {sym}").unwrap();
                         } else {
-                            writeln!(self.asm, "    ld ix, {sym} + {off}").unwrap();
+                            writeln!(self.asm, "    ld {idx_reg}, {sym} + {off}").unwrap();
                         }
                     } else if let Some(&c) = self.const_vals.get(val) {
-                        writeln!(self.asm, "    ld ix, 0x{:04X}", c as u16).unwrap();
-                    } else if let Some(&disp) = self.ix_addrs.get(val) {
-                        emit_ix_add(self.asm, disp as i16);
+                        writeln!(self.asm, "    ld {idx_reg}, 0x{:04X}", c as u16).unwrap();
+                    } else if let Some(disp) = self_disp {
+                        emit_idx_add(self.asm, disp as i16);
                     } else if self.val_in_reg.get(val) == Some(&RegLoc::BC) {
                         writeln!(self.asm, "    push bc").unwrap();
-                        writeln!(self.asm, "    pop ix").unwrap();
+                        writeln!(self.asm, "    pop {idx_reg}").unwrap();
                     } else {
                         self.emit_load_hl_from(*val);
                         writeln!(self.asm, "    push hl").unwrap();
-                        writeln!(self.asm, "    pop ix").unwrap();
+                        writeln!(self.asm, "    pop {idx_reg}").unwrap();
                     }
-                    self.ix_addrs.clear();
-                    self.ix_val_loads.clear();
-                    self.index_cse.retain(|(b, _, _), _| !b.starts_with("ix:"));
+                    if use_iy {
+                        self.iy_addrs.clear();
+                    } else {
+                        self.ix_addrs.clear();
+                        self.ix_val_loads.clear();
+                        self.index_cse.retain(|(b, _, _), _| !b.starts_with("ix:"));
+                    }
                     return Ok(());
                 }
                 if !self.fused_reg_step.contains_key(val)
@@ -1003,12 +1044,14 @@ impl<'a> EmitCtx<'a> {
                             writeln!(self.asm, "    add hl, de").unwrap();
                         }
                     }
-                    if self.iy_bb_ptr_target == Some(*dst) {
+                    if self.iy_target_matches(*dst) {
                         self.clear_hl_tracking();
                         writeln!(self.asm, "    push hl").unwrap();
                         writeln!(self.asm, "    pop iy").unwrap();
                         self.iy_addrs.insert(*dst, 0);
-                        self.iy_bb_ptr_target = None;
+                        if self.iy_bb_ptr_target == Some(*dst) {
+                            self.iy_bb_ptr_target = None;
+                        }
                         return Ok(());
                     }
                     let da = self.val_addr(*dst);
@@ -1037,6 +1080,13 @@ impl<'a> EmitCtx<'a> {
             } => {
                 let is_inner_static =
                     self.in_inner_ix_region && self.fa.is_inner_ix_static_val(*dst);
+                let is_iy_inner_static = self.fa.uses_iy_inner_region()
+                    && self
+                        .fa
+                        .ix_inner_region
+                        .as_ref()
+                        .is_some_and(|r| r.inner_bbs.contains(&self.func.blocks[bb_idx].id))
+                    && self.fa.is_inner_ix_static_val(*dst);
                 let is_outer_static = self
                     .fa
                     .ix_static_elem
@@ -1211,7 +1261,8 @@ impl<'a> EmitCtx<'a> {
                 if let (Some(bkey), Some(ik)) = (cse_base_key.as_ref(), idx_key)
                     && !is_ix_static_elem
                     && !is_outer_static_in_inner
-                    && self.iy_bb_ptr_target != Some(*dst)
+                    && !is_iy_inner_static
+                    && !self.iy_target_matches(*dst)
                     && let Some(&prev_da) =
                         self.index_cse.get(&(bkey.clone(), ik, *elem_size))
                 {
@@ -1251,7 +1302,8 @@ impl<'a> EmitCtx<'a> {
                             (!is_u || !self.opts.relocatable_ram) && (baddr & 0xFF) == 0
                         });
                 if aligned256_fixed_byte
-                    && self.iy_bb_ptr_target != Some(*dst)
+                    && !is_iy_inner_static
+                    && !self.iy_target_matches(*dst)
                     && can_defer_aligned256(
                         self.program,
                         self.func,
@@ -1399,12 +1451,14 @@ impl<'a> EmitCtx<'a> {
                     self.record_outer_ix_addr(*dst, 0);
                     return Ok(());
                 }
-                if self.iy_bb_ptr_target == Some(*dst) {
+                if is_iy_inner_static || self.iy_target_matches(*dst) {
                     self.clear_hl_tracking();
                     writeln!(self.asm, "    push hl").unwrap();
                     writeln!(self.asm, "    pop iy").unwrap();
                     self.iy_addrs.insert(*dst, 0);
-                    self.iy_bb_ptr_target = None;
+                    if self.iy_bb_ptr_target == Some(*dst) {
+                        self.iy_bb_ptr_target = None;
+                    }
                     return Ok(());
                 }
                 let da = self.val_addr(*dst);
@@ -1441,7 +1495,7 @@ impl<'a> EmitCtx<'a> {
                     return Ok(());
                 }
                 if !*volatile
-                    && self.iy_bb_ptr_target != Some(*dst)
+                    && !self.iy_target_matches(*dst)
                     && !self.fa.direct_reg_dsts.contains_key(dst)
                     && let Some(&disp) = self.ix_addrs.get(addr)
                     && (matches!(self.program.type_size(ty), 1 | 2)
@@ -1464,7 +1518,7 @@ impl<'a> EmitCtx<'a> {
                     return Ok(());
                 }
                 if !*volatile
-                    && self.iy_bb_ptr_target != Some(*dst)
+                    && !self.iy_target_matches(*dst)
                     && !self.fa.direct_reg_dsts.contains_key(dst)
                     && matches!(self.program.type_size(ty), 1 | 2 | 4)
                     && let Some(&(fixed_addr, is_u)) = self.const_addrs.get(addr)
@@ -3949,7 +4003,7 @@ impl<'a> EmitCtx<'a> {
                         writeln!(self.asm, "    ld de, 0x{site_id:04X}").unwrap();
                     }
                     if self.cur_bb_is_tail_return_none && inst_idx + 1 == self.cur_bb_inst_len {
-                        if !self.fa.iy_bb_ptrs.is_empty() {
+                        if self.fa.uses_iy() {
                             writeln!(self.asm, "    pop iy").unwrap();
                         }
                         if self.body_save_ix {

@@ -63,6 +63,9 @@ pub struct IxInnerRegion {
     pub mixed_exit_bbs: HashSet<BlockId>,
     pub pre_branch_skip_bb: Option<BlockId>,
     pub spill_outer_ix: bool,
+    /// When true, the inner pointer lives in `IY` so the outer `IX` pointer stays live
+    /// without `push ix` / RAM spills.
+    pub use_iy: bool,
 }
 
 /// Natural loop where `ix_local_slot` (`ptr += elem_size`) walks `&STATIC_GLOBAL + base_offset`
@@ -133,6 +136,10 @@ pub struct FnAnalysis {
     pub save_ix: bool,
     /// Per-block single-block SSA pointer promoted to `IY` at its definition.
     pub iy_bb_ptrs: HashMap<usize, ValueId>,
+    /// Function-wide multi-block local pointer slot promoted to `IY` (`(slot, index_val)`).
+    pub iy_local_slot: Option<(SlotId, ValueId)>,
+    /// Function-wide multi-block SSA `IndexAddr` promoted to `IY` at its dominating definition.
+    pub iy_fn_ptr: Option<ValueId>,
     pub reg_alloc: FnRegAlloc,
     pub escaped_locals: Vec<bool>,
     pub val_sizes: HashMap<ValueId, u16>,
@@ -198,6 +205,19 @@ impl FnAnalysis {
         self.byte_copy_loops
             .iter()
             .any(|b| b.src_slot == slot || b.dst_slot == slot || b.cnt_slot == slot)
+    }
+
+    /// Returns `true` when `ix_inner_region` is promoted to `IY` instead of borrowing `IX`.
+    pub fn uses_iy_inner_region(&self) -> bool {
+        self.ix_inner_region.as_ref().is_some_and(|r| r.use_iy)
+    }
+
+    /// Returns `true` when this function uses `IY` and must save/restore it.
+    pub fn uses_iy(&self) -> bool {
+        !self.iy_bb_ptrs.is_empty()
+            || self.uses_iy_inner_region()
+            || self.iy_local_slot.is_some()
+            || self.iy_fn_ptr.is_some()
     }
 
     /// Returns `true` when this function emits a fast static-`IX` entry (`{sym}` or `{sym}__ix`).
@@ -478,6 +498,8 @@ impl ProgramAnalysis {
                 ix_static_fast_calls: HashSet::new(),
                 save_ix: false,
                 iy_bb_ptrs,
+                iy_local_slot: None,
+                iy_fn_ptr: None,
                 reg_alloc: regalloc::FnRegAlloc::default(),
                 escaped_locals,
                 val_sizes,
@@ -746,6 +768,58 @@ impl ProgramAnalysis {
             }
         }
 
+        // Promote inner-loop secondary pointers (`ix_inner_region`) to `IY` when the outer `IX`
+        // pointer is also live inside the inner loop (`spill_outer_ix`), keeping the outer `IX`
+        // pointer live with zero `push ix`/RAM spills. Otherwise, when `IX` is already taken,
+        // try promoting a multi-block secondary pointer (`iy_fn_ptr`) to `IY`, falling back to
+        // single-block `iy_bb_ptrs`.
+        for (i, func) in program.functions.iter().enumerate() {
+            if !can_use_iy_in_fn(program, func) {
+                continue;
+            }
+            if let Some(ref mut reg) = fns[i].ix_inner_region
+                && reg.spill_outer_ix
+            {
+                reg.use_iy = true;
+                reg.spill_outer_ix = false;
+                fns[i].iy_bb_ptrs.clear();
+                fns[i].iy_local_slot = None;
+                continue;
+            }
+            let ix_slot = fns[i].ix_slot();
+            let bb_ptrs = detect_iy_bb_ptrs(
+                program,
+                func,
+                ix_slot,
+                &fns[i].ix_param_alias_slots,
+                fns[i].ix_static_elem.as_ref(),
+                fns[i].ix_inner_region.as_ref(),
+            );
+            if fns[i].uses_ix() && bb_ptrs.is_empty() {
+                if let Some(pair) = detect_iy_local_slot(
+                    program,
+                    func,
+                    ix_slot,
+                    &fns[i].ix_param_alias_slots,
+                    fns[i].ix_static_elem.as_ref(),
+                ) {
+                    fns[i].iy_local_slot = Some(pair);
+                    fns[i].iy_bb_ptrs.clear();
+                } else if let Some(v) = detect_iy_fn_ptr(
+                    program,
+                    func,
+                    fns[i].ix_static_elem.as_ref(),
+                ) {
+                    fns[i].iy_fn_ptr = Some(v);
+                    fns[i].iy_bb_ptrs.clear();
+                } else {
+                    fns[i].iy_bb_ptrs = bb_ptrs;
+                }
+            } else {
+                fns[i].iy_bb_ptrs = bb_ptrs;
+            }
+        }
+
         // Identify direct call sites (resident->resident, overlay->resident, or same-overlay)
         // where caller and callee share the same hoisted static-struct-array `IX` base and caller
         // passes its hoisted index param/local directly, enabling `{sym}__ix` / direct `IX` ABI.
@@ -799,7 +873,7 @@ impl ProgramAnalysis {
                         if fns[caller_idx]
                             .ix_inner_region
                             .as_ref()
-                            .is_some_and(|r| r.inner_bbs.contains(&bb.id))
+                            .is_some_and(|r| !r.use_iy && r.inner_bbs.contains(&bb.id))
                         {
                             needs_inner_spill = true;
                         }
@@ -1809,9 +1883,467 @@ fn can_use_iy_in_fn(program: &IrProgram, func: &IrFunction) -> bool {
     true
 }
 
-// TODO(#74): `IY` only holds a pointer within a single basic block, so a second struct
-// pointer that lives across a loop or branches is still spilled to RAM while `IX` is taken
-// (and `IX` may be pushed twice). Needs multi-block `IY` allocation; see also #94.
+/// Promotes a single multi-block local pointer slot (from `demote_cross_block_ssa` on a
+/// secondary `IndexAddr`) to `IY` across the whole function (e.g. `&S1_TARGETS[ti]` in
+/// `check_target_hit_bi` when `IX` already holds `&BALLS[bi]`).
+fn detect_iy_local_slot(
+    program: &IrProgram,
+    func: &IrFunction,
+    ix_slot: Option<SlotId>,
+    ix_param_alias_slots: &HashMap<SlotId, i8>,
+    ix_static_elem: Option<&IxStaticElem>,
+) -> Option<(SlotId, ValueId)> {
+    if func.blocks.len() < 2 {
+        return None;
+    }
+    let cfg = aun_ir::cfg::Cfg::build(func);
+    let escaped = func.escaped_locals();
+    let num_returns = func
+        .blocks
+        .iter()
+        .filter(|b| matches!(b.term, Terminator::Return(_)))
+        .count();
+    let iy_save_overhead = 2 + 2 * num_returns;
+
+    // Collect IndexAddr definitions (elem_size > 1, not already IX-promoted).
+    let mut struct_index_vals: HashSet<ValueId> = HashSet::new();
+    let mut fn_const_vals: HashMap<ValueId, i64> = HashMap::new();
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            match inst {
+                IrInst::ConstInt { dst, val, .. } => {
+                    fn_const_vals.insert(*dst, *val);
+                }
+                IrInst::IndexAddr { dst, elem_size, .. }
+                    if *elem_size > 1
+                        && !ix_static_elem.is_some_and(|ise| ise.index_vals.contains(dst)) =>
+                {
+                    struct_index_vals.insert(*dst);
+                }
+                _ => {}
+            }
+        }
+    }
+    if struct_index_vals.is_empty() {
+        return None;
+    }
+
+    // Find non-escaping 2-byte local slots with exactly one StoreLocal whose source is a
+    // struct IndexAddr.
+    let mut store_counts: HashMap<SlotId, usize> = HashMap::new();
+    let mut single_store: HashMap<SlotId, (usize, BlockId, usize, ValueId)> = HashMap::new();
+    for (bi, bb) in func.blocks.iter().enumerate() {
+        for (ii, inst) in bb.insts.iter().enumerate() {
+            if let IrInst::StoreLocal { slot, val, .. } = inst {
+                *store_counts.entry(*slot).or_insert(0) += 1;
+                single_store.insert(*slot, (bi, bb.id, ii, *val));
+            }
+        }
+    }
+
+    let mut best: Option<((SlotId, ValueId), usize)> = None;
+    for (s_idx, local) in func.locals.iter().enumerate() {
+        let slot = local.id;
+        if s_idx < func.param_count
+            || escaped.get(s_idx).copied().unwrap_or(false)
+            || program.type_size(&local.ty) != 2
+            || ix_slot == Some(slot)
+            || ix_param_alias_slots.contains_key(&slot)
+            || ix_static_elem.is_some_and(|ise| ise.alias_slots.contains_key(&slot))
+            || store_counts.get(&slot).copied() != Some(1)
+        {
+            continue;
+        }
+        let Some(&(def_bi, def_bb, def_ii, src_val)) = single_store.get(&slot) else {
+            continue;
+        };
+        if !cfg.is_reachable(def_bb) || !struct_index_vals.contains(&src_val) {
+            continue;
+        }
+
+        // Collect `src_val`, all LoadLocal(slot) values, and derived FieldAddr/Add values across the function.
+        let mut derived_disps: HashMap<ValueId, i32> = HashMap::from([(src_val, 0)]);
+        let mut valid = true;
+        let mut load_count = 0usize;
+        for (bi, bb) in func.blocks.iter().enumerate() {
+            if !cfg.is_reachable(bb.id) {
+                continue;
+            }
+            for (ii, inst) in bb.insts.iter().enumerate() {
+                if let IrInst::LoadLocal { dst, slot: ls, .. } = inst
+                    && *ls == slot
+                {
+                    if !cfg.dominates(def_bb, bb.id) || (bi == def_bi && ii <= def_ii) {
+                        valid = false;
+                        break;
+                    }
+                    derived_disps.insert(*dst, 0);
+                    load_count += 1;
+                }
+            }
+            if !valid {
+                break;
+            }
+        }
+        if !valid || load_count == 0 {
+            continue;
+        }
+
+        loop {
+            let mut changed = false;
+            for bb in &func.blocks {
+                if !cfg.is_reachable(bb.id) {
+                    continue;
+                }
+                for inst in &bb.insts {
+                    match inst {
+                        IrInst::FieldAddr {
+                            dst,
+                            base,
+                            byte_offset,
+                        } if derived_disps.contains_key(base)
+                            && !derived_disps.contains_key(dst) =>
+                        {
+                            let nd = derived_disps[base] + (*byte_offset as i32);
+                            if !(0..=125).contains(&nd) {
+                                valid = false;
+                                break;
+                            }
+                            derived_disps.insert(*dst, nd);
+                            changed = true;
+                        }
+                        IrInst::BinOp {
+                            dst,
+                            op: IrBinOp::Add,
+                            mode,
+                            lhs,
+                            rhs,
+                            ty,
+                            ..
+                        } if *mode != ArithMode::Saturating
+                            && program.type_size(ty) == 2
+                            && !derived_disps.contains_key(dst)
+                            && (derived_disps.contains_key(lhs)
+                                || derived_disps.contains_key(rhs)) =>
+                        {
+                            let pair = if let Some(&d) = derived_disps.get(lhs) {
+                                fn_const_vals.get(rhs).map(|&c| (d, c))
+                            } else if let Some(&d) = derived_disps.get(rhs) {
+                                fn_const_vals.get(lhs).map(|&c| (d, c))
+                            } else {
+                                None
+                            };
+                            let Some((d, c)) = pair else {
+                                valid = false;
+                                break;
+                            };
+                            let nd = d + (c as i16 as i32);
+                            if !(0..=125).contains(&nd) {
+                                valid = false;
+                                break;
+                            }
+                            derived_disps.insert(*dst, nd);
+                            changed = true;
+                        }
+                        _ => {}
+                    }
+                }
+                if !valid {
+                    break;
+                }
+            }
+            if !valid || !changed {
+                break;
+            }
+        }
+        if !valid {
+            continue;
+        }
+
+        let mut accesses = 0usize;
+        let mut est_savings = 0usize;
+        for bb in &func.blocks {
+            if !cfg.is_reachable(bb.id) {
+                continue;
+            }
+            if matches!(
+                bb.term,
+                Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. }
+                    if derived_disps.contains_key(&v)
+            ) {
+                valid = false;
+                break;
+            }
+            for inst in &bb.insts {
+                if !derived_disps.keys().any(|&v| inst.uses_val(v)) {
+                    continue;
+                }
+                match inst {
+                    IrInst::StoreLocal { slot: ss, val, .. }
+                        if *ss == slot && *val == src_val => {}
+                    IrInst::FieldAddr { dst, .. } | IrInst::BinOp { dst, .. }
+                        if derived_disps.contains_key(dst) => {}
+                    IrInst::LoadPtr {
+                        addr,
+                        ty,
+                        volatile: false,
+                        ..
+                    } if derived_disps.contains_key(addr) => {
+                        let sz = program.type_size(ty);
+                        let d = derived_disps[addr];
+                        if !(sz == 1 || sz == 2) || d + (sz as i32) > 127 {
+                            valid = false;
+                            break;
+                        }
+                        accesses += 1;
+                        est_savings += if d == 0 { 2 } else { 5 };
+                    }
+                    IrInst::StorePtr {
+                        addr,
+                        val,
+                        ty,
+                        volatile: false,
+                    } if derived_disps.contains_key(addr)
+                        && !derived_disps.contains_key(val) =>
+                    {
+                        let sz = program.type_size(ty);
+                        let d = derived_disps[addr];
+                        if !(sz == 1 || sz == 2) || d + (sz as i32) > 127 {
+                            valid = false;
+                            break;
+                        }
+                        accesses += 1;
+                        est_savings += if d == 0 { 2 } else { 5 };
+                    }
+                    _ => {
+                        valid = false;
+                        break;
+                    }
+                }
+            }
+            if !valid {
+                break;
+            }
+        }
+        if !valid || accesses < 2 {
+            continue;
+        }
+        if est_savings > iy_save_overhead && best.is_none_or(|(_, s)| est_savings > s) {
+            best = Some(((slot, src_val), est_savings));
+        }
+    }
+    best.map(|(pair, _)| pair)
+}
+
+/// Promotes a single multi-block SSA `IndexAddr` (`elem_size > 1`, not already IX-promoted)
+/// to `IY` across the whole function when `IX` is already taken.
+fn detect_iy_fn_ptr(
+    program: &IrProgram,
+    func: &IrFunction,
+    ix_static_elem: Option<&IxStaticElem>,
+) -> Option<ValueId> {
+    if func.blocks.len() < 2 {
+        return None;
+    }
+    let cfg = aun_ir::cfg::Cfg::build(func);
+    let num_returns = func
+        .blocks
+        .iter()
+        .filter(|b| matches!(b.term, Terminator::Return(_)))
+        .count();
+    let iy_save_overhead = 2 + 2 * num_returns;
+
+    let mut fn_const_vals: HashMap<ValueId, i64> = HashMap::new();
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            if let IrInst::ConstInt { dst, val, .. } = inst {
+                fn_const_vals.insert(*dst, *val);
+            }
+        }
+    }
+
+    // Only promote pointers computed in the entry block so rarely-taken cold branches
+    // do not pay `push iy` / `pop iy` overhead on fast early-return paths.
+    let def_bi = 0usize;
+    let def_bb = &func.blocks[0];
+    let mut best: Option<(ValueId, usize)> = None;
+    {
+        for (def_ii, inst) in def_bb.insts.iter().enumerate() {
+            let IrInst::IndexAddr { dst, elem_size, .. } = inst else {
+                continue;
+            };
+            let cand_v = *dst;
+            if *elem_size <= 1
+                || ix_static_elem.is_some_and(|ise| ise.index_vals.contains(&cand_v))
+            {
+                continue;
+            }
+            let mut derived_disps: HashMap<ValueId, i32> = HashMap::from([(cand_v, 0)]);
+            let mut valid = true;
+            loop {
+                let mut changed = false;
+                for (bi, bb) in func.blocks.iter().enumerate() {
+                    if !cfg.is_reachable(bb.id) {
+                        continue;
+                    }
+                    for (ii, uinst) in bb.insts.iter().enumerate() {
+                        match uinst {
+                            IrInst::FieldAddr {
+                                dst,
+                                base,
+                                byte_offset,
+                            } if derived_disps.contains_key(base)
+                                && !derived_disps.contains_key(dst) =>
+                            {
+                                let nd = derived_disps[base] + (*byte_offset as i32);
+                                if !(0..=125).contains(&nd)
+                                    || !cfg.dominates(def_bb.id, bb.id)
+                                    || (bi == def_bi && ii <= def_ii)
+                                {
+                                    valid = false;
+                                    break;
+                                }
+                                derived_disps.insert(*dst, nd);
+                                changed = true;
+                            }
+                            IrInst::BinOp {
+                                dst,
+                                op: IrBinOp::Add,
+                                mode,
+                                lhs,
+                                rhs,
+                                ty,
+                                ..
+                            } if *mode != ArithMode::Saturating
+                                && program.type_size(ty) == 2
+                                && !derived_disps.contains_key(dst)
+                                && (derived_disps.contains_key(lhs)
+                                    || derived_disps.contains_key(rhs)) =>
+                            {
+                                let pair = if let Some(&d) = derived_disps.get(lhs) {
+                                    fn_const_vals.get(rhs).map(|&c| (d, c))
+                                } else if let Some(&d) = derived_disps.get(rhs) {
+                                    fn_const_vals.get(lhs).map(|&c| (d, c))
+                                } else {
+                                    None
+                                };
+                                let Some((d, c)) = pair else {
+                                    valid = false;
+                                    break;
+                                };
+                                let nd = d + (c as i16 as i32);
+                                if !(0..=125).contains(&nd)
+                                    || !cfg.dominates(def_bb.id, bb.id)
+                                    || (bi == def_bi && ii <= def_ii)
+                                {
+                                    valid = false;
+                                    break;
+                                }
+                                derived_disps.insert(*dst, nd);
+                                changed = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if !valid {
+                        break;
+                    }
+                }
+                if !valid || !changed {
+                    break;
+                }
+            }
+            if !valid {
+                continue;
+            }
+            let mut accesses = 0usize;
+            let mut cross_block_accesses = 0usize;
+            let mut est_savings = 0usize;
+            for (bi, bb) in func.blocks.iter().enumerate() {
+                if !cfg.is_reachable(bb.id) {
+                    continue;
+                }
+                if matches!(
+                    bb.term,
+                    Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. }
+                        if derived_disps.contains_key(&v)
+                ) {
+                    valid = false;
+                    break;
+                }
+                for (ii, uinst) in bb.insts.iter().enumerate() {
+                    if bi == def_bi && ii == def_ii {
+                        continue;
+                    }
+                    if !derived_disps.keys().any(|&v| uinst.uses_val(v)) {
+                        continue;
+                    }
+                    if !cfg.dominates(def_bb.id, bb.id) || (bi == def_bi && ii <= def_ii) {
+                        valid = false;
+                        break;
+                    }
+                    match uinst {
+                        IrInst::FieldAddr { dst, .. } | IrInst::BinOp { dst, .. }
+                            if derived_disps.contains_key(dst) => {}
+                        IrInst::LoadPtr {
+                            addr,
+                            ty,
+                            volatile: false,
+                            ..
+                        } if derived_disps.contains_key(addr) => {
+                            let sz = program.type_size(ty);
+                            let d = derived_disps[addr];
+                            if !(sz == 1 || sz == 2) || d + (sz as i32) > 127 {
+                                valid = false;
+                                break;
+                            }
+                            accesses += 1;
+                            if bi != def_bi {
+                                cross_block_accesses += 1;
+                            }
+                            est_savings += if d == 0 { 2 } else { 5 };
+                        }
+                        IrInst::StorePtr {
+                            addr,
+                            val,
+                            ty,
+                            volatile: false,
+                        } if derived_disps.contains_key(addr)
+                            && !derived_disps.contains_key(val) =>
+                        {
+                            let sz = program.type_size(ty);
+                            let d = derived_disps[addr];
+                            if !(sz == 1 || sz == 2) || d + (sz as i32) > 127 {
+                                valid = false;
+                                break;
+                            }
+                            accesses += 1;
+                            if bi != def_bi {
+                                cross_block_accesses += 1;
+                            }
+                            est_savings += if d == 0 { 2 } else { 5 };
+                        }
+                        _ => {
+                            valid = false;
+                            break;
+                        }
+                    }
+                }
+                if !valid {
+                    break;
+                }
+            }
+            if !valid || cross_block_accesses < 1 || accesses < 3 {
+                continue;
+            }
+            if est_savings > iy_save_overhead + 3 && best.is_none_or(|(_, s)| est_savings > s) {
+                best = Some((cand_v, est_savings));
+            }
+        }
+    }
+    best.map(|(v, _)| v)
+}
+
 fn detect_iy_bb_ptrs(
     program: &IrProgram,
     func: &IrFunction,
@@ -3988,6 +4520,7 @@ fn detect_ix_inner_region_local(
             mixed_exit_bbs,
             pre_branch_skip_bb,
             spill_outer_ix,
+            use_iy: false,
         });
     }
     None
@@ -4108,6 +4641,7 @@ fn detect_ix_inner_region_static(
             mixed_exit_bbs,
             pre_branch_skip_bb,
             spill_outer_ix,
+            use_iy: false,
         });
     }
     None
@@ -4483,7 +5017,9 @@ fn call_site_matches_callee_ix(
     let Some(&arg_v) = args.get(callee_hp as usize) else {
         return false;
     };
-    if let Some(ref reg) = caller_fa.ix_inner_region {
+    if let Some(ref reg) = caller_fa.ix_inner_region
+        && !reg.use_iy
+    {
         if let IxInnerKind::LocalSlot { init_inst_idx } = reg.kind
             && reg.pre_bb_idx == bb_idx
             && inst_idx >= init_inst_idx

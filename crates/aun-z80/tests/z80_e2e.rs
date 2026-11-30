@@ -10558,13 +10558,13 @@ fn z80_e2e_issue63_physics_ball_loop_chain_ptr_in_ix() {
             }
             let cw_body = slice_body("collide_walls");
             assert!(
-                cw_body.contains("push ix")
-                    && cw_body.contains(", ix")
-                    && cw_body.contains("ld ix, __aun_ram")
-                    && cw_body.contains("pop ix")
+                cw_body.contains("push iy")
+                    && cw_body.contains("ld iy, __aun_ram")
+                    && cw_body.contains("pop iy")
+                    && !cw_body.contains(", ix")
                     && cw_body.contains("call push_and_reflect")
                     && cw_body.contains("call damp_field"),
-                "collide_walls must spill outer IX around inner WALL_SEGS IX loop and pass IX to callees:\n{cw_body}"
+                "collide_walls must promote inner WALL_SEGS loop to IY while keeping outer IX live without RAM spills:\n{cw_body}"
             );
             let psf_body = slice_body("physics_step_frame");
             assert!(
@@ -10756,33 +10756,11 @@ fn z80_e2e_issue64_inner_static_elem_multi_bb_no_outer_ix_spill_clobber() {
                 .or_else(|| rest.find("\nmain:"))
                 .unwrap_or(rest.len());
             let body = &rest[..end];
-            // Locate the outer_ix_spill_addr (`ld (<spill>), ix`) and verify nothing clobbers it!
-            let spill_mem = body
-                .lines()
-                .find_map(|l| {
-                    let t = l.trim();
-                    let rest = t.strip_prefix("ld ")?;
-                    let (dst, src) = rest.split_once(',')?;
-                    (src.trim() == "ix" && dst.trim().starts_with('('))
-                        .then(|| dst.trim().to_string())
-                })
-                .unwrap_or_else(|| panic!("expected outer_ix_spill_addr store in:\n{body}"));
-            for line in body.lines() {
-                let t = line.trim();
-                if let Some(rest) = t.strip_prefix("ld ")
-                    && let Some((dst, src)) = rest.split_once(',')
-                    && dst.trim() == spill_mem
-                {
-                    assert_eq!(
-                        src.trim(),
-                        "ix",
-                        "outer_ix_spill_addr {spill_mem} clobbered by `{t}` in:\n{body}"
-                    );
-                }
-            }
+            // With #74, the inner WALL_SEGS pointer is promoted to IY so outer IX stays live
+            // without any RAM spill (`ld (...), ix`) or extra `push ix` around the loop.
             assert!(
-                body.contains("push ix") && body.contains("pop ix"),
-                "expected inner IX bracketing in collide_walls_static_inner:\n{body}"
+                body.contains("push iy") && body.contains("pop iy") && !body.contains(", ix"),
+                "expected inner IY promotion without outer IX RAM spill in collide_walls_static_inner:\n{body}"
             );
         }
 
@@ -14375,4 +14353,124 @@ fn z80_e2e_issue75_overlay_ptr_in_ix_abi() {
         "same-overlay private stage1_check_target should use direct IX-only fast ABI:\n{}",
         ovl.asm_listing
     );
+}
+
+#[test]
+fn z80_e2e_issue74_second_struct_ptr_in_iy_loop_and_cross_block() {
+    let src = r#"
+        struct Ball { x: i16, y: i16, x_px: u8, y_px: u16, pad: [u8; 26] }
+        struct Seg { min_x: u8, max_x: u8, min_y: u16, nx: i16, pad: [u8; 6] }
+        struct Target { tag: u8, pad0: [u8; 5], x_px: u8, y_px: u16, r_px: u8, score: u16 }
+
+        static mut BALLS: [Ball; 3] = [Ball { x: 0i16, y: 0i16, x_px: 0u8, y_px: 0u16, pad: [0u8; 26] }; 3];
+        const SEGS: [Seg; 4] = [
+            Seg { min_x: 10u8, max_x: 50u8, min_y: 20u16, nx: 3i16, pad: [0u8; 6] },
+            Seg { min_x: 60u8, max_x: 90u8, min_y: 10u16, nx: 5i16, pad: [0u8; 6] },
+            Seg { min_x: 10u8, max_x: 80u8, min_y: 5u16, nx: 7i16, pad: [0u8; 6] },
+            Seg { min_x: 0u8, max_x: 200u8, min_y: 100u16, nx: 11i16, pad: [0u8; 6] },
+        ];
+        const TARGETS: [Target; 4] = [
+            Target { tag: 1u8, pad0: [0u8; 5], x_px: 20u8, y_px: 30u16, r_px: 6u8, score: 100u16 },
+            Target { tag: 2u8, pad0: [0u8; 5], x_px: 40u8, y_px: 50u16, r_px: 8u8, score: 250u16 },
+            Target { tag: 3u8, pad0: [0u8; 5], x_px: 60u8, y_px: 70u16, r_px: 4u8, score: 500u16 },
+            Target { tag: 4u8, pad0: [0u8; 5], x_px: 80u8, y_px: 90u16, r_px: 5u8, score: 900u16 },
+        ];
+
+        pub fn init_ball(bi: u16, x: i16, x_px: u8, y_px: u16) {
+            BALLS[bi].x = x;
+            BALLS[bi].x_px = x_px;
+            BALLS[bi].y_px = y_px;
+        }
+
+        // Case 1 (#74): Ball in IX + ROM wall table in IY across loop (no outer IX spill / double push ix).
+        pub fn loop_e(bi: u16) -> i16 {
+            let bx: u8 = BALLS[bi].x_px;
+            let by: u16 = BALLS[bi].y_px;
+            for wi in 0u16..4u16 {
+                if bx < SEGS[wi].min_x || bx > SEGS[wi].max_x || by < SEGS[wi].min_y {
+                    continue;
+                }
+                BALLS[bi].x = BALLS[bi].x +% SEGS[wi].nx;
+            }
+            BALLS[bi].x
+        }
+
+        // Case 2 (#74): Ball in IX + ROM target element in IY across branches (no loop).
+        pub fn check_target_hit(bi: u16, ti: u16) -> u16 {
+            let bx: u8 = BALLS[bi].x_px;
+            let by: u16 = BALLS[bi].y_px;
+            let tx: u8 = TARGETS[ti].x_px;
+            let r: u8 = TARGETS[ti].r_px;
+            if bx < tx {
+                if tx -% bx > r { return 0u16; }
+            } else {
+                if bx -% tx > r { return 0u16; }
+            }
+            let ty: u16 = TARGETS[ti].y_px;
+            if by < ty {
+                if ty -% by > (r as u16) { return 0u16; }
+            }
+            BALLS[bi].x = BALLS[bi].x +% (TARGETS[ti].score as i16);
+            TARGETS[ti].score
+        }
+    "#;
+
+    let prog = aun_front::compile_str(0, src).expect("front");
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("z80 release");
+    let slice_fn = |name: &str| {
+        let marker = format!("{name}:\n");
+        let rest = out
+            .asm_listing
+            .split(&marker)
+            .nth(1)
+            .unwrap_or_else(|| panic!("missing {name} in:\n{}", out.asm_listing));
+        rest.split("\n\n").next().unwrap_or(rest).to_string()
+    };
+
+    let loop_e_body = slice_fn("loop_e");
+    assert!(
+        loop_e_body.contains("push iy")
+            && loop_e_body.contains("ld iy, SEGS")
+            && loop_e_body.contains("(iy +")
+            && !loop_e_body.contains(", ix"),
+        "loop_e must keep Ball in IX and SEGS in IY with no outer IX spill:\n{loop_e_body}"
+    );
+    assert_eq!(
+        loop_e_body.matches("push ix").count(),
+        1,
+        "loop_e must not double-push IX:\n{loop_e_body}"
+    );
+
+    let hit_body = slice_fn("check_target_hit");
+    assert!(
+        hit_body.contains("push iy") && hit_body.contains("(iy +"),
+        "check_target_hit must keep TARGETS[ti] in IY across branches:\n{hit_body}"
+    );
+
+    // Execute both functions on Z80 emulator to verify exact semantics.
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    // init_ball(1, 100, 22, 30)
+    let init_addr = out.symbols["init_ball"];
+    // Call loop_e(1) and check_target_hit(1, 0) via direct RAM init or call.
+    // Use stack args for init_ball(bi=1 in HL, x=100 in DE, x_px=22, y_px=30).
+    let balls_addr = out.globals.iter().find(|g| g.name == "BALLS").unwrap().addr;
+    let b1 = balls_addr + 33;
+    cpu.write16(b1, 100);
+    cpu.write8(b1 + 4, 22); // x_px
+    cpu.write16(b1 + 5, 30); // y_px
+    let _ = init_addr;
+
+    cpu.call(&mut hal, out.symbols["loop_e"], 1, 100_000);
+    // Matches SEGS[0] (+3) and SEGS[2] (+7) => 100 + 3 + 7 = 110.
+    assert_eq!(cpu.hl(), 110);
+
+    cpu.set_de(0);
+    cpu.call(&mut hal, out.symbols["check_target_hit"], 1, 100_000);
+    // bx=22, tx=20, r=6 (|22-20|<=6), by=30, ty=30 => hit! score=100, x=210.
+    assert_eq!(cpu.hl(), 100);
+    assert_eq!(cpu.read16(b1), 210);
 }

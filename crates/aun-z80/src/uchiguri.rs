@@ -898,7 +898,7 @@ pub fn allocate_uchiguri_with_analysis(
         let ix_stack = u16::from(analysis.fns[u].save_ix) * 2
             + u16::from(dual_ix_wrapper && analysis.fns[u].save_ix) * 2
             + u16::from(analysis.fns[u].uses_ix() && calls_ix_in_reg) * 2
-            + u16::from(!analysis.fns[u].iy_bb_ptrs.is_empty()) * 2;
+            + u16::from(analysis.fns[u].uses_iy()) * 2;
         let bc_stack = if (!callees[u].is_empty() || calls_extern[u])
             && analysis.fns[u].reg_alloc.uses_bc()
         {
@@ -1435,6 +1435,7 @@ fn color_fn_locals(
     for (s, local) in func.locals.iter().enumerate() {
         let sz = program.type_size(&local.ty).max(1);
         if ix_slot == Some(s as SlotId)
+            || fa.iy_local_slot.is_some_and(|(is, _)| is == s as SlotId)
             || fa.is_ix_alias_slot(s as SlotId)
             || fa.reg_alloc.slot_reg(s as SlotId).is_some()
         {
@@ -1496,7 +1497,7 @@ fn color_fn_scratch(
     let needs_outer_ix_spill = fa
         .ix_inner_region
         .as_ref()
-        .is_some_and(|r| r.spill_outer_ix);
+        .is_some_and(|r| r.spill_outer_ix && !r.use_iy);
     if nv == 0 {
         return if needs_outer_ix_spill {
             (Vec::new(), 2, 2, Some(0))
@@ -1512,7 +1513,11 @@ fn color_fn_scratch(
     let mut last_use_same_bb: Vec<Option<usize>> = vec![None; nv];
     let mut cross_block: Vec<bool> = vec![false; nv];
 
-    let ix_slot = fa.ix_slot();
+    let ix_slot = if fa.uses_iy_inner_region() {
+        fa.ix_param_slot
+    } else {
+        fa.ix_slot()
+    };
     let mut ix_vals: HashMap<ValueId, i8> = HashMap::new();
     let mut inner_ix_vals: HashMap<ValueId, i8> = HashMap::new();
     let mut outer_ix_vals: HashMap<ValueId, i8> = HashMap::new();
@@ -1542,16 +1547,21 @@ fn color_fn_scratch(
             visit_order.push(bi);
         }
     }
-    let inner_local_slot = fa.ix_inner_region.as_ref().and_then(|r| match r.kind {
-        crate::analysis::IxInnerKind::LocalSlot { .. } => fa.ix_local_slot,
-        crate::analysis::IxInnerKind::StaticElem(_) => None,
+    let inner_local_slot = fa.ix_inner_region.as_ref().and_then(|r| {
+        if r.use_iy {
+            return None;
+        }
+        match r.kind {
+            crate::analysis::IxInnerKind::LocalSlot { .. } => fa.ix_local_slot,
+            crate::analysis::IxInnerKind::StaticElem(_) => None,
+        }
     });
     for bi in visit_order {
         let bb = &func.blocks[bi];
         let in_inner = fa
             .ix_inner_region
             .as_ref()
-            .is_some_and(|r| r.inner_bbs.contains(&bb.id));
+            .is_some_and(|r| !r.use_iy && r.inner_bbs.contains(&bb.id));
         let mut ix_loaded_vals: HashSet<ValueId> = HashSet::new();
         for (ii, inst) in bb.insts.iter().enumerate() {
             if let Some(d) = inst.dst()

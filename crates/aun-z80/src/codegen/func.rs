@@ -472,7 +472,7 @@ pub(super) fn emit_function(
     } else {
         None
     };
-    let save_iy = !fa.iy_bb_ptrs.is_empty();
+    let save_iy = fa.uses_iy();
 
     // Entry: 1st param passed in A/HL (or IX); 2nd in E/DE (or IX); 3rd in C/BC (when `uses_reg_param2`);
     // remaining params live in Uchiguri parameter slots. Unpack p2 first when needed so p0/p1 don't clobber `C`/`BC`.
@@ -1487,6 +1487,7 @@ pub(super) fn emit_function(
                     && fa
                         .ix_inner_region
                         .as_ref()
+                        .filter(|r| !r.use_iy)
                         .is_none_or(|r| r.inner_bbs.contains(&bb.id) == r.inner_bbs.contains(&target_bb))
                 {
                     nonneg_ix_blocks.insert(target_bb, disp);
@@ -1642,7 +1643,7 @@ pub(super) fn emit_function(
         .into_iter()
         .flat_map(|lp| lp.body.iter().copied())
         .collect();
-    let inner_reg = fa.ix_inner_region.as_ref();
+    let inner_reg = fa.ix_inner_region.as_ref().filter(|r| !r.use_iy);
     let inner_bbs_ref = inner_reg.map(|r| &r.inner_bbs);
     let pure_exits_ref = inner_reg.map(|r| &r.pure_exit_bbs);
     let resolve_edge_target = |src_bi: usize, src_id: BlockId, target: BlockId| -> (String, bool) {
@@ -3215,7 +3216,7 @@ fn collect_bb_bitpack_plans(
     let in_inner = fa
         .ix_inner_region
         .as_ref()
-        .is_some_and(|r| r.inner_bbs.contains(&bb.id));
+        .is_some_and(|r| !r.use_iy && r.inner_bbs.contains(&bb.id));
     for (ii, inst) in bb.insts[..limit_ii].iter().enumerate() {
         if let Some(d) = inst.dst() {
             def_ii_in_bb.insert(d, ii);
