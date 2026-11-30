@@ -317,6 +317,10 @@ pub fn optimize_z80_program(program: &mut IrProgram, is_release: bool) {
         coalesce_phi_copies(func);
         schedule_loads_near_use_with_context(func, structs, machines, globals, &program.externs);
         promote_multi_use_ssa_to_slots(func, &fn_ret_tys, &ext_ret_tys);
+        // Loop rewrites above leave counters such as `n: u16 = len as u16` used only as bytes.
+        if aun_ir::opt::narrow_zero_extended_locals(func) {
+            aun_ir::opt::dce(func);
+        }
     }
 }
 

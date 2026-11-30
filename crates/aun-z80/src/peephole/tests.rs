@@ -1690,3 +1690,37 @@ keep_de:
             "must not clobber live DE:\n{got_live}"
         );
     }
+
+    #[test]
+    fn pair_copy_then_store_becomes_direct_pair_store() {
+        let input = "\
+foo:
+    ld h, d
+    ld l, e
+    ld (__aun_ram + 4), hl
+    ld hl, 0x0000
+    ld d, h
+    ld e, l
+    ld (__aun_ram + 6), de
+    ld de, 0x0001
+    ret ; @live=h,l,d,e
+";
+        let got = optimize_asm(input);
+        assert!(got.contains("ld (__aun_ram + 4), de"), "{got}");
+        assert!(got.contains("ld (__aun_ram + 6), hl"), "{got}");
+        assert!(!got.contains("ld h, d"), "{got}");
+    }
+
+    #[test]
+    fn pair_copy_then_store_kept_when_copy_is_read() {
+        let input = "\
+foo:
+    ld h, d
+    ld l, e
+    ld (__aun_ram + 4), hl
+    ld a, (hl)
+    ret ; @live=a
+";
+        let got = optimize_asm(input);
+        assert!(got.contains("ld h, d"), "{got}");
+    }

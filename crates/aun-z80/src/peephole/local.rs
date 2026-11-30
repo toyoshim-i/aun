@@ -635,6 +635,47 @@ pub(super) fn run_pass(lines: &[String]) -> (Vec<String>, bool) {
                     continue;
                 }
 
+                // Rule 3d3: `ld h, d; ld l, e; ld (addr), hl` -> `ld (addr), de` (5B -> 4B) when
+                // `HL` is dead afterward, and `ld d, h; ld e, l; ld (addr), de` -> `ld (addr), hl`
+                // (6B -> 3B) when `DE` is.
+                if mnemonic == "ld"
+                    && ops.len() == 2
+                    && let Some((src, dst)) = match (ops[0].to_ascii_lowercase().as_str(), ops[1].to_ascii_lowercase().as_str()) {
+                        ("h", "d") => Some(("de", "hl")),
+                        ("d", "h") => Some(("hl", "de")),
+                        _ => None,
+                    }
+                    && let Some(n1) = next_non_comment(&kinds, i + 1)
+                    && let LineKind::Inst {
+                        mnemonic: m1,
+                        ops: ops1,
+                    } = &kinds[n1]
+                    && m1 == "ld"
+                    && ops1.len() == 2
+                    && ops1[0].eq_ignore_ascii_case(&dst[1..])
+                    && ops1[1].eq_ignore_ascii_case(&src[1..])
+                    && let Some(n2) = next_non_comment(&kinds, n1 + 1)
+                    && let LineKind::Inst {
+                        mnemonic: m2,
+                        ops: ops2,
+                    } = &kinds[n2]
+                    && m2 == "ld"
+                    && ops2.len() == 2
+                    && let Some(addr) = parse_mem_ref(&ops2[0])
+                    && ops2[1].eq_ignore_ascii_case(dst)
+                    && (if dst == "hl" {
+                        reg_hl_dead_after(&kinds, &label_pos, n2 + 1)
+                    } else {
+                        reg8_dead_after(lines, 0, lines.len(), n2 + 1, 'd')
+                            && reg8_dead_after(lines, 0, lines.len(), n2 + 1, 'e')
+                    })
+                {
+                    out.push(format!("    ld ({}), {src}", addr.format_imm()));
+                    changed = true;
+                    i = n2 + 1;
+                    continue;
+                }
+
                 // Rule 3e: zero-init runs of `ld (ix + d), 0` (spanning A/flag-preserving `ld (ix+d), imm`) -> `xor a; ld (ix + d), a ...`
                 if mnemonic == "ld"
                     && ops.len() == 2

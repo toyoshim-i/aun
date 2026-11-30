@@ -408,6 +408,7 @@ pub(crate) fn run_cleanup_loop(func: &mut IrFunction, cfg: &OptConfig) {
         changed |= fold_constants(func, cfg);
         changed |= simplify_insts_and_branches(func);
         changed |= narrow_truncating_binops(func);
+        changed |= narrow_zero_extended_locals(func);
         changed |= simplify_cfg(func);
         changed |= forward_and_coalesce_locals(func);
         changed |= forward_memory_loads(func);
@@ -416,6 +417,168 @@ pub(crate) fn run_cleanup_loop(func: &mut IrFunction, cfg: &OptConfig) {
             break;
         }
     }
+}
+
+/// Retypes a `u16` local to `u8` when every value stored to it is a zero-extended byte and
+/// every read only feeds a truncation back to `u8` or an unsigned comparison with another
+/// zero-extended byte. Typical source: `let n: u16 = s.len();` with a byte-sized length.
+pub fn narrow_zero_extended_locals(func: &mut IrFunction) -> bool {
+    let u8t = IrType::Int(IntType::U8);
+    let u16t = IrType::Int(IntType::U16);
+    let n_slots = func.locals.len();
+    let mut defs: HashMap<ValueId, IrInst> = HashMap::new();
+    let mut ok: Vec<bool> = (0..n_slots)
+        .map(|s| s >= func.param_count && func.locals[s].ty == u16t)
+        .collect();
+    let mut loads: HashMap<ValueId, usize> = HashMap::new();
+    for inst in func.blocks.iter().flat_map(|b| &b.insts) {
+        if let Some(d) = inst.dst() {
+            defs.insert(d, inst.clone());
+        }
+        match inst {
+            IrInst::AddrLocal { slot, .. } => ok[*slot as usize] = false,
+            IrInst::LoadLocal { dst, slot, .. } => {
+                loads.insert(*dst, *slot as usize);
+            }
+            _ => {}
+        }
+    }
+    // The byte a 16-bit value is known to zero-extend: a `u8` value or a small constant.
+    let byte_of = |v: ValueId| -> Option<Result<ValueId, i64>> {
+        match defs.get(&v)? {
+            IrInst::Cast {
+                val, from_ty, to_ty, ..
+            } if *from_ty == u8t && *to_ty == u16t => Some(Ok(*val)),
+            IrInst::ConstInt { val, .. } if (0..=255).contains(val) => Some(Err(*val)),
+            _ => None,
+        }
+    };
+    let narrowable_operand = |v: ValueId| byte_of(v).is_some() || loads.contains_key(&v);
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            match inst {
+                IrInst::StoreLocal { slot, val, .. } => {
+                    if byte_of(*val).is_none() {
+                        ok[*slot as usize] = false;
+                    }
+                    if let Some(&s) = loads.get(val) {
+                        ok[s] = false;
+                    }
+                }
+                IrInst::Cast {
+                    val, from_ty, to_ty, ..
+                } if *from_ty == u16t && *to_ty == u8t => {}
+                IrInst::BinOp {
+                    op: IrBinOp::Eq | IrBinOp::Ne | IrBinOp::Lt | IrBinOp::Le | IrBinOp::Gt | IrBinOp::Ge,
+                    ty,
+                    lhs,
+                    rhs,
+                    ..
+                } if *ty == u16t && narrowable_operand(*lhs) && narrowable_operand(*rhs) => {
+                    // A load compared with another load needs both slots narrowed.
+                    if let (Some(&a), Some(&b)) = (loads.get(lhs), loads.get(rhs))
+                        && ok[a] != ok[b]
+                    {
+                        ok[a] = false;
+                        ok[b] = false;
+                    }
+                }
+                _ => inst.for_each_use(|v| {
+                    if let Some(&s) = loads.get(&v) {
+                        ok[s] = false;
+                    }
+                }),
+            }
+        }
+        if let Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } = bb.term
+            && let Some(&s) = loads.get(&v)
+        {
+            ok[s] = false;
+        }
+    }
+    // Comparisons of two loads: settle the pairing after the demotions above.
+    loop {
+        let mut again = false;
+        for inst in func.blocks.iter().flat_map(|b| &b.insts) {
+            if let IrInst::BinOp { ty, lhs, rhs, .. } = inst
+                && *ty == u16t
+                && let (Some(&a), Some(&b)) = (loads.get(lhs), loads.get(rhs))
+                && ok[a] != ok[b]
+            {
+                ok[a] = false;
+                ok[b] = false;
+                again = true;
+            }
+        }
+        if !again {
+            break;
+        }
+    }
+    if !ok.iter().any(|&f| f) {
+        return false;
+    }
+    let narrowed_load = |v: ValueId| loads.get(&v).is_some_and(|&s| ok[s]);
+
+    let mut next_val = func.next_val;
+    let mut remap: HashMap<ValueId, ValueId> = HashMap::new();
+    for bb in &mut func.blocks {
+        let mut out = Vec::with_capacity(bb.insts.len());
+        for mut inst in std::mem::take(&mut bb.insts) {
+            let mut byte = |v: ValueId, out: &mut Vec<IrInst>| -> ValueId {
+                match byte_of(v) {
+                    Some(Ok(b)) => b,
+                    Some(Err(c)) => {
+                        let d = next_val;
+                        next_val += 1;
+                        out.push(IrInst::ConstInt {
+                            dst: d,
+                            ty: u8t.clone(),
+                            val: c,
+                        });
+                        d
+                    }
+                    None => v,
+                }
+            };
+            match &mut inst {
+                IrInst::StoreLocal { slot, val, ty } if ok[*slot as usize] => {
+                    *val = byte(*val, &mut out);
+                    *ty = u8t.clone();
+                }
+                IrInst::LoadLocal { slot, ty, .. } if ok[*slot as usize] => *ty = u8t.clone(),
+                IrInst::Cast { dst, val, from_ty, .. }
+                    if *from_ty == u16t && narrowed_load(*val) =>
+                {
+                    remap.insert(*dst, *val);
+                    continue;
+                }
+                IrInst::BinOp { ty, lhs, rhs, .. }
+                    if *ty == u16t && (narrowed_load(*lhs) || narrowed_load(*rhs)) =>
+                {
+                    if !narrowed_load(*lhs) {
+                        *lhs = byte(*lhs, &mut out);
+                    }
+                    if !narrowed_load(*rhs) {
+                        *rhs = byte(*rhs, &mut out);
+                    }
+                    *ty = u8t.clone();
+                }
+                _ => {}
+            }
+            out.push(inst);
+        }
+        bb.insts = out;
+    }
+    func.next_val = next_val;
+    for (s, local) in func.locals.iter_mut().enumerate() {
+        if ok[s] {
+            local.ty = u8t.clone();
+        }
+    }
+    if !remap.is_empty() {
+        apply_val_remap(func, &remap);
+    }
+    true
 }
 
 /// Demand-narrows 16-bit bitwise/wrapping add/sub expressions whose sole consumer is a

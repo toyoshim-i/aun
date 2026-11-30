@@ -11676,7 +11676,10 @@ fn z80_e2e_issue68_state_dispatch_canonical_param_slots_no_clobber() {
         .count();
     let store_hl_cnt = body
         .lines()
-        .filter(|l| l.trim().starts_with("ld (") && l.trim().ends_with(", hl"))
+        .filter(|l| {
+            let l = l.trim();
+            l.starts_with("ld (") && (l.ends_with(", hl") || l.ends_with(", de"))
+        })
         .count();
     assert_eq!(
         store_a_cnt, 1,
@@ -15496,3 +15499,96 @@ fn z80_e2e_fourth_and_fifth_u8_params_use_b_and_d() {
         assert!(sdas.contains("ex (sp), hl"), "{tag}:\n{sdas}");
     }
 }
+
+#[test]
+fn z80_e2e_byte_sized_u16_locals_and_entry_param_shuffles() {
+    let src = r#"
+        static mut LINE: [u8; 44] = [0u8; 44];
+
+        #[inline(never)]
+        fn put(pos_in: u8, s: &const [u8]) {
+            let mut pos: u8 = pos_in;
+            let n: u16 = s.len();
+            let mut i: u16 = 0u16;
+            while i < n && pos < 44u8 {
+                let ch: u8 = s[i];
+                if ch == 0u8 {
+                    i = n;
+                } else {
+                    LINE[pos as u16] = ch;
+                    pos = pos +% 1u8;
+                    i = i +% 1u16;
+                }
+            }
+        }
+
+        #[inline(never)]
+        fn pick(a: u8, b: u8) -> u16 {
+            // A byte-valued `u16` copied into another local must stay 16-bit.
+            let t: u16 = if a != 0u8 { 2u16 } else if b != 0u8 { 1u16 } else { 0u16 };
+            let u: u16 = t;
+            (u << 8u16) +% t
+        }
+
+        #[inline(never)]
+        fn row(r: u8, s: &const [u8], x: u8) -> u16 {
+            ((r as u16) << 8u16) +% s.len() +% (x as u16)
+        }
+
+        #[inline(never)]
+        fn sum() -> u16 {
+            let mut h: u16 = 0u16;
+            for i in 0u8..44u8 {
+                h = (h *% 3u16) +% (LINE[i as u16] as u16);
+            }
+            h
+        }
+
+        pub fn run(seed: u8) -> u16 {
+            for i in 0u8..44u8 {
+                LINE[i as u16] = 0u8;
+            }
+            put(seed, b"HELLO");
+            put(40u8, b"WORLD");
+            put(2u8, b"A\x00B");
+            put(9u8, b"");
+            sum() +% pick(seed & 1u8, seed & 2u8) +% row(seed, b"xyz", seed)
+        }
+    "#;
+    let expected = |seed: u8| {
+        let mut line = [0u8; 44];
+        let mut put = |pos: u8, s: &[u8]| {
+            for (k, &ch) in s.iter().enumerate() {
+                let p = usize::from(pos) + k;
+                if p >= 44 || ch == 0 {
+                    break;
+                }
+                line[p] = ch;
+            }
+        };
+        put(seed, b"HELLO");
+        put(40, b"WORLD");
+        put(2, b"A\0B");
+        let sum = line
+            .iter()
+            .fold(0u16, |h, &v| h.wrapping_mul(3).wrapping_add(v.into()));
+        let t: u16 = if seed & 1 != 0 { 2 } else if seed & 2 != 0 { 1 } else { 0 };
+        let row = (u16::from(seed) << 8) + 3 + u16::from(seed);
+        sum.wrapping_add((t << 8) + t).wrapping_add(row)
+    };
+    for (tag, opts) in [
+        ("narrow_rel", CompileOptions::release()),
+        ("narrow_dbg", CompileOptions::default()),
+    ] {
+        let seeds = [0u8, 1, 2, 3, 41, 43, 44, 200];
+        let (sdas, got) = run_seeds(tag, src, opts, &seeds);
+        let want: Vec<u16> = seeds.iter().map(|&s| expected(s)).collect();
+        assert_eq!(got, want, "{tag}");
+        if tag == "narrow_rel" {
+            // The byte-sized length is compared as a byte.
+            let put = sdas.split("\nput:").nth(1).unwrap().split("\n\n").next().unwrap();
+            assert!(!put.contains("sbc hl"), "{put}");
+        }
+    }
+}
+

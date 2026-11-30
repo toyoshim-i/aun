@@ -473,10 +473,19 @@ pub(super) fn emit_function(
         None
     };
     let save_iy = fa.uses_iy();
+    let mut p0_unpacked = false;
+    // Whether storing params 1 and 3.. leaves `A` alone.
+    let rest_of_prologue_keeps_a = (!fa.uses_reg_param1
+        || ix_param_slot == Some(1)
+        || fa.reg_alloc.slot_reg(1).is_some()
+        || program.type_size(&func.locals[1].ty) != 1)
+        && fa
+            .extra_reg_params
+            .iter()
+            .all(|&(p, reg)| fa.reg_alloc.slot_reg(p as SlotId) == Some(reg));
 
     // Entry: 1st param passed in A/HL (or IX); 2nd in E/DE (or IX); 3rd in C/BC (when `uses_reg_param2`);
     // remaining params live in Uchiguri parameter slots. Unpack p2 first when needed so p0/p1 don't clobber `C`/`BC`.
-    let mut p0_unpacked = false;
     if fa.uses_reg_param2 && fast_skip_slot != Some(2) {
         let p2 = &func.locals[2];
         let p2_sz = program.type_size(&p2.ty);
@@ -503,7 +512,11 @@ pub(super) fn emit_function(
                     if !p0_in_a {
                         writeln!(asm, "    ld a, c").unwrap();
                         writeln!(asm, "    ld {m2}, a").unwrap();
-                    } else if fa.reg_alloc.slot_reg(0) != Some(RegLoc::C) {
+                    } else if fa.reg_alloc.slot_reg(0) != Some(RegLoc::C)
+                        && !(p0_read_once_at_entry(func) && rest_of_prologue_keeps_a)
+                    {
+                        // Placing param 0 first leaves the `ld (slot), a` form, which the
+                        // peephole can turn into a stack spill.
                         match fa.reg_alloc.slot_reg(0) {
                             Some(RegLoc::B) => writeln!(asm, "    ld b, a").unwrap(),
                             Some(RegLoc::D) => writeln!(asm, "    ld d, a").unwrap(),
@@ -521,12 +534,14 @@ pub(super) fn emit_function(
                         writeln!(asm, "    ld a, c").unwrap();
                         writeln!(asm, "    ld {m2}, a").unwrap();
                     } else {
-                        writeln!(asm, "    push af").unwrap();
-                        writeln!(asm, "    ld a, c").unwrap();
-                        writeln!(asm, "    ld {m2}, a").unwrap();
-                        writeln!(asm, "    pop af").unwrap();
-                        writeln!(asm, "    ld c, a").unwrap();
-                        p0_unpacked = true;
+                        // Keep param 0 in `A` for a register it moves to (directly or through
+                        // an entry copy); `HL` is free when param 0 is one byte.
+                        let i2 = super::fmt_uchiguri_imm(
+                            layout.ram_base,
+                            layout.slot_addrs[&(func.id, p2.id)],
+                        );
+                        writeln!(asm, "    ld hl, {i2}").unwrap();
+                        writeln!(asm, "    ld (hl), c").unwrap();
                     }
                 }
             }
@@ -3715,4 +3730,17 @@ fn ret_live_annot(ret_sz: u16, clobbers: crate::regalloc::RegMask) -> String {
     regs.sort_unstable();
     regs.dedup();
     format!(" ; @live={}", regs.join(","))
+}
+
+/// Whether param 0 is read exactly once, in the entry block, so it is still in `A` there
+/// unless the prologue clobbers it.
+fn p0_read_once_at_entry(func: &IrFunction) -> bool {
+    let reads = |insts: &[IrInst]| {
+        insts
+            .iter()
+            .filter(|i| matches!(i, IrInst::LoadLocal { slot: 0, .. } | IrInst::AddrLocal { slot: 0, .. }))
+            .count()
+    };
+    let entry = func.blocks.first().map_or(0, |b| reads(&b.insts));
+    entry == 1 && func.blocks.iter().map(|b| reads(&b.insts)).sum::<usize>() == 1
 }
