@@ -523,7 +523,27 @@ pub fn compile_z80_with_external_asms(
         checks::lower_arithmetic_checks(&mut opt_prog);
     }
     let mut opt_config = aun_ir::opt::OptConfig::for_target(opt_prog.target.as_ref());
-    opt_config.prove_private_globals = external_asms.is_empty();
+    if !external_asms.is_empty() {
+        let mut ext_idents = HashSet::new();
+        for ext in external_asms {
+            ext_idents.extend(aun_ir::finite::asm_identifiers(&ext.source));
+        }
+        if ext_idents.contains("__aun_ram") {
+            opt_config.prove_private_globals = false;
+        } else {
+            let pfx = opts.symbol_prefix.as_deref();
+            for (gid, g) in opt_prog.globals.iter().enumerate() {
+                let z80_name = analysis::z80_sym(&g.name);
+                let alias = global_export_alias(g, pfx);
+                if ext_idents.contains(g.name.as_str())
+                    || ext_idents.contains(z80_name.as_str())
+                    || alias.as_deref().is_some_and(|a| ext_idents.contains(a))
+                {
+                    opt_config.excluded_private_globals.push(gid as u32);
+                }
+            }
+        }
+    }
     opt_config.assertions_enabled = !opts.release;
     aun_ir::opt::optimize_program_with_config(&mut opt_prog, &opt_config);
     let is_release = !opts.check_bounds && !opts.check_transitions && !opts.check_overflow;

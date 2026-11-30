@@ -1817,7 +1817,7 @@ fn issue109_enum_fallback_requires_a_value_proof() {
         (
             "static mut SC: E = E::A;",
             "volatile static mut ALIAS:u8 @ 0xC000; pub fn write_alias() { ALIAS=255u8; }",
-            true,
+            false,
         ),
         (
             "static mut SC: E = E::A;",
@@ -1827,16 +1827,26 @@ fn issue109_enum_fallback_requires_a_value_proof() {
         (
             "static mut SC: E = E::A;",
             "pub fn raw_write(raw:u8) { mem_write_u8(0x9000u16, raw); }",
-            true,
+            false,
         ),
         (
             "static mut SC: E = E::A;",
             "extern \"asm\" { fn opaque(); } pub fn run() { opaque(); }",
-            true,
+            false,
         ),
         (
             "static mut SC: E = E::A;",
             "pub fn run() { asm!(\"nop\"); }",
+            false,
+        ),
+        (
+            "static mut SC: E = E::A;",
+            "pub fn run() { asm!(\"ld (_SC), a\"); }",
+            true,
+        ),
+        (
+            "static mut SC: E = E::A;",
+            "pub fn run() { asm!(\"ld (__aun_ram), a\"); }",
             true,
         ),
         ("static mut SC: E = 255u8 as E;", "", true),
@@ -1859,6 +1869,68 @@ fn issue109_enum_fallback_requires_a_value_proof() {
         });
         assert_eq!(traps, expected_trap, "{src}");
     }
+}
+
+#[test]
+fn issue112_unrelated_writers_and_isr_preserve_private_byte_enum_proof() {
+    let base = r#"
+        enum Sc : u8 { A = 0, B = 1, C = 2, D = 3 }
+        static mut SC: Sc = Sc::A;
+        static mut K: u16 = 0u16;
+        fn t0() { K = K +% 1u16; }
+        fn t1() { K = K +% 3u16; SC = Sc::B; }
+        fn t2() { K = K +% 5u16; }
+        fn t3() { K = K +% 7u16; SC = Sc::D; }
+        pub fn f() { match SC { Sc::A => t0(), Sc::B => t1(), Sc::C => t2(), Sc::D => t3() } }
+    "#;
+    for (label, extra) in [
+        ("extern_asm", r#"extern "asm" { fn _ext(); } pub fn g() { _ext(); }"#),
+        ("raw_write", "pub fn g() { mem_write_u8(0xE000u16, 1u8); }"),
+        ("fixed_static", "static mut HW: u8 @ 0xE000; pub fn g() { HW = 1u8; }"),
+        ("mem_fill", "static mut BUF: [u8; 16] = [0u8; 16]; pub fn g() { BUF = [0u8; 16]; }"),
+        (
+            "mut_ref_other_struct",
+            "struct P { a: u8, b: u8 } static mut PP: P = P { a: 0u8, b: 0u8 }; fn w(p: &mut P) { p.b = 3u8; } pub fn g() { w(&mut PP); }",
+        ),
+        ("isr_u8", "#[isr_entry] pub fn tick() { SC = Sc::C; }"),
+    ] {
+        let src = format!("{base}\n{extra}");
+        let mut p = crate::compile_str(0, &src).unwrap_or_else(|e| panic!("{label}: {e:?}"));
+        aun_ir::opt::optimize_program(&mut p);
+        aun_ir::verify::verify_program(&p).unwrap();
+        let f = p.functions.iter().find(|f| f.name == "f").unwrap();
+        let traps = f.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+            matches!(
+                i,
+                aun_ir::IrInst::Panic {
+                    code: aun_ir::PanicCode::InvalidEnum,
+                    ..
+                }
+            )
+        });
+        assert!(!traps, "{label}: unexpected InvalidEnum fallback kept");
+    }
+
+    // Multi-byte private global must still stay conservative when an ISR exists.
+    let wide_isr = r#"
+        enum Wide : u16 { A = 0, B = 2 }
+        static mut W: Wide = Wide::A;
+        #[isr_entry]
+        pub fn tick() { W = Wide::B; }
+        pub fn dispatch() -> u8 { match W { Wide::A => 1u8, Wide::B => 2u8 } }
+    "#;
+    let mut p = crate::compile_str(0, wide_isr).unwrap();
+    aun_ir::opt::optimize_program(&mut p);
+    let f = p.functions.iter().find(|f| f.name == "dispatch").unwrap();
+    assert!(f.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+        matches!(
+            i,
+            aun_ir::IrInst::Panic {
+                code: aun_ir::PanicCode::InvalidEnum,
+                ..
+            }
+        )
+    }));
 }
 
 #[test]

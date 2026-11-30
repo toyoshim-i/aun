@@ -14020,17 +14020,30 @@ fn z80_e2e_issue109_invalid_enum_calls_user_panic_handler_in_release_too() {
 }
 
 #[test]
-fn z80_e2e_issue109_linked_assembly_prevents_private_global_assumptions() {
+fn z80_e2e_issue109_linked_assembly_invalidates_only_referenced_private_globals() {
     let src = r#"
         enum E:u8 { A=0, B=2 }
         static mut SC:E=E::A;
         pub fn dispatch()->u8 { match SC { E::A=>1u8, E::B=>2u8 } }
     "#;
     let p = aun_front::compile_str(0, src).unwrap();
-    // Even an assembly startup module with no IR-visible call can change RAM.
-    let asm = "startup_extra:\n ret\n";
+
+    // Unrelated external assembly cannot name private `SC`, so the proof holds
+    // and `__aun_panic` is not linked.
+    let unrelated_asm = ".area _CODE\n_LUT::\n .ds 4\n";
     for opts in [CompileOptions::debug(), CompileOptions::release()] {
-        let out = aun_z80::compile_z80_with_options(&p, &[asm], opts).unwrap();
+        let out = aun_z80::compile_z80_with_options(&p, &[unrelated_asm], opts).unwrap();
+        assert!(
+            !out.symbols.contains_key("__aun_panic"),
+            "unrelated external asm should not pull in __aun_panic"
+        );
+    }
+
+    // External assembly referencing `__aun_ram` (or the global's exported alias)
+    // can overwrite private RAM, so the InvalidEnum fallback must be retained.
+    let ram_touch_asm = "corrupt_ram:\n ld a, #255\n ld (__aun_ram), a\n ret\n";
+    for opts in [CompileOptions::debug(), CompileOptions::release()] {
+        let out = aun_z80::compile_z80_with_options(&p, &[ram_touch_asm], opts).unwrap();
         let sc = out.globals.iter().find(|g| g.name == "SC").unwrap().addr;
         let mut cpu = Z80::new();
         let mut hal = MockHal::default();
@@ -14047,6 +14060,16 @@ fn z80_e2e_issue109_linked_assembly_prevents_private_global_assumptions() {
         assert!(!cpu.halted);
         assert_eq!(cpu.a, aun_ir::PanicCode::InvalidEnum as u8);
     }
+
+    // External assembly referencing `_SC` under `--symbol-prefix _` invalidates `SC`.
+    let sym_touch_asm = "corrupt_sc:\n ld a, #255\n ld (_SC), a\n ret\n";
+    let mut opts = CompileOptions::release();
+    opts.symbol_prefix = Some("_".to_string());
+    let out = aun_z80::compile_z80_with_options(&p, &[sym_touch_asm], opts).unwrap();
+    assert!(
+        out.symbols.contains_key("__aun_panic"),
+        "external asm referencing _SC must retain __aun_panic"
+    );
 }
 
 #[test]

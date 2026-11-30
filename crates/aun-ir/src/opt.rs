@@ -14,7 +14,7 @@ use crate::*;
 use std::collections::{HashMap, HashSet, VecDeque};
 
 /// Target optimization configuration controlling target-biased MIR passes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OptConfig {
     pub rematerialize_local_loads: bool,
     pub demote_cross_block_ssa: bool,
@@ -23,6 +23,9 @@ pub struct OptConfig {
     pub keep_test_roots: bool,
     /// False when linked assembly may write private RAM outside the IR.
     pub prove_private_globals: bool,
+    /// Specific global IDs referenced by linked external assembly that must not
+    /// be treated as private-only during finite-value proofs.
+    pub excluded_private_globals: Vec<u32>,
     /// Use successful asserts as facts only when the backend retains them.
     pub assertions_enabled: bool,
 }
@@ -36,6 +39,7 @@ impl OptConfig {
             enable_osr_u8: true,
             keep_test_roots: false,
             prove_private_globals: true,
+            excluded_private_globals: Vec::new(),
             assertions_enabled: false,
         }
     }
@@ -48,6 +52,7 @@ impl OptConfig {
             enable_osr_u8: false,
             keep_test_roots: false,
             prove_private_globals: true,
+            excluded_private_globals: Vec::new(),
             assertions_enabled: false,
         }
     }

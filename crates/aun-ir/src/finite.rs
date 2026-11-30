@@ -81,29 +81,51 @@ fn addresses(f: &IrFunction) -> HashMap<ValueId, u32> {
         .collect()
 }
 
+/// Extracts identifier-like tokens from assembly text, ignoring `;` comments.
+pub fn asm_identifiers(text: &str) -> HashSet<&str> {
+    let mut out = HashSet::new();
+    for line in text.lines() {
+        let code = line.split(';').next().unwrap_or(line);
+        let bytes = code.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | b'.') {
+                let start = i;
+                while i < bytes.len()
+                    && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'$' | b'.'))
+                {
+                    i += 1;
+                }
+                out.insert(&code[start..i]);
+            } else {
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
 // Only infer invariants for private scalar globals whose addresses are used
-// exclusively for direct, nonvolatile accesses. Any opaque writer disables
-// global reasoning, including raw pointer stores, asm and external calls.
-fn global_values(p: &IrProgram) -> HashMap<u32, Set> {
-    // Multi-byte accesses may tear across an interrupt; no target-independent
-    // atomicity assumption is available for these global invariants.
-    if p.functions.iter().any(|f| p.is_isr_root(f)) {
-        return HashMap::new();
-    }
-    // Before target layout, fixed/external/space-qualified globals may alias
-    // otherwise private storage. Do not assume their addresses are disjoint.
-    if p.globals
-        .iter()
-        .any(|g| g.fixed_addr.is_some() || g.is_extern || g.space.is_some())
-    {
-        return HashMap::new();
-    }
+// exclusively for direct, nonvolatile accesses. Invalidation is tracked per
+// global: opaque writes (extern calls, indirect/raw stores, MemFill, fixed
+// statics) do not affect unescaped, non-exported private globals unless inline
+// assembly names them or references `__aun_ram`.
+fn global_values(p: &IrProgram, excluded: &[u32]) -> HashMap<u32, Set> {
+    let has_isr = p.functions.iter().any(|f| p.is_isr_root(f));
     let mut sets = HashMap::new();
     for (g, global) in p.globals.iter().enumerate() {
         let IrType::Int(it) = global.ty else {
             continue;
         };
-        if global.volatile
+        // Multi-byte accesses may tear across an interrupt; single-byte
+        // accesses are atomic on our 8-bit targets and ISR stores are included
+        // in the function scan below.
+        if has_isr && it.byte_size() > 1 {
+            continue;
+        }
+        if excluded.contains(&(g as u32))
+            || global.volatile
             || global.fixed_addr.is_some()
             || global.is_extern
             || global.export_name.is_some()
@@ -131,23 +153,16 @@ fn global_values(p: &IrProgram) -> HashMap<u32, Set> {
         // invariants to prove the stores which establish those invariants.
         for b in &f.blocks {
             for i in &b.insts {
-                if matches!(
-                    i,
-                    IrInst::InlineAsm { .. }
-                        | IrInst::ExternCall { .. }
-                        | IrInst::CallIndirect { .. }
-                        | IrInst::MemSet { .. }
-                        | IrInst::MemCopy { .. }
-                        | IrInst::MemFill { .. }
-                        | IrInst::StateTransition { .. }
-                        | IrInst::StateDispatch { .. }
-                        | IrInst::PoolAlloc { .. }
-                        | IrInst::PoolFree { .. }
-                        | IrInst::QueuePush { .. }
-                        | IrInst::QueuePop { .. }
-                        | IrInst::BankEnter { .. }
-                ) {
-                    return HashMap::new();
+                if let IrInst::InlineAsm { template, .. } = i {
+                    let idents = asm_identifiers(template);
+                    if idents.contains("__aun_ram") {
+                        return HashMap::new();
+                    }
+                    sets.retain(|&g, _| {
+                        let name = &p.globals[g as usize].name;
+                        !idents.contains(name.as_str())
+                            && !idents.contains(format!("_{name}").as_str())
+                    });
                 }
                 if let IrInst::StorePtr {
                     addr,
@@ -156,20 +171,19 @@ fn global_values(p: &IrProgram) -> HashMap<u32, Set> {
                     volatile,
                 } = i
                 {
-                    let Some(g) = addrs.get(addr) else {
-                        return HashMap::new();
-                    };
-                    if *volatile || p.globals[*g as usize].ty != *ty {
-                        sets.remove(g);
-                    } else if let Some(vs) = env.get(val) {
-                        if let Some(s) = sets.get_mut(g) {
-                            s.extend(vs.iter().copied());
-                            if s.len() > LIMIT {
-                                sets.remove(g);
+                    if let Some(g) = addrs.get(addr) {
+                        if *volatile || p.globals[*g as usize].ty != *ty {
+                            sets.remove(g);
+                        } else if let Some(vs) = env.get(val) {
+                            if let Some(s) = sets.get_mut(g) {
+                                s.extend(vs.iter().copied());
+                                if s.len() > LIMIT {
+                                    sets.remove(g);
+                                }
                             }
+                        } else {
+                            sets.remove(g);
                         }
-                    } else {
-                        sets.remove(g);
                     }
                 }
                 i.for_each_use(|v| {
@@ -270,7 +284,7 @@ fn edge(mut env: Env, cond: ValueId, taken: bool, defs: &HashMap<ValueId, IrInst
 
 pub fn fold_proven_branches(p: &mut IrProgram, config: &crate::opt::OptConfig) -> bool {
     let globals = if config.prove_private_globals {
-        global_values(p)
+        global_values(p, &config.excluded_private_globals)
     } else {
         HashMap::new()
     };
