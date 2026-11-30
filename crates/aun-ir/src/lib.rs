@@ -9,6 +9,7 @@ pub mod licm;
 pub mod opt;
 pub mod osr;
 pub mod sccp;
+pub mod slice_params;
 pub mod ssa;
 pub mod verify;
 pub mod vrp;

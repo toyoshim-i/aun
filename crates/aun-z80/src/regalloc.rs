@@ -583,6 +583,7 @@ pub fn allocate_fn_regs_with_clobbers(
         func,
         reg_p1,
         false,
+        &[],
         ix_param_slot,
         fn_clobbers,
         &[],
@@ -598,6 +599,7 @@ pub fn allocate_fn_regs_full(
     func: &IrFunction,
     reg_p1: bool,
     reg_p2: bool,
+    extra_reg_params: &[(usize, RegLoc)],
     ix_param_slot: Option<SlotId>,
     fn_clobbers: Option<&[RegMask]>,
     byte_copy_loops: &[crate::analysis::ByteCopyLoop],
@@ -755,6 +757,32 @@ pub fn allocate_fn_regs_full(
             }
         }
     }
+
+    // An extra param stays in its incoming register until the prologue has placed params
+    // 0..3, so nothing else among the params may be assigned to that register.
+    for &(p, reg) in extra_reg_params {
+        for s in 0..func.param_count.min(n_slots) {
+            let blocked = match reg {
+                RegLoc::B => &mut blocked_b,
+                _ => &mut blocked_d,
+            };
+            blocked[s] |= s != p;
+        }
+        for (blocked, other) in [
+            (&mut blocked_b, RegLoc::B),
+            (&mut blocked_c, RegLoc::C),
+            (&mut blocked_d, RegLoc::D),
+            (&mut blocked_e, RegLoc::E),
+        ] {
+            blocked[p] |= other != reg;
+        }
+    }
+    let is_reg_param = |s: usize| {
+        s == 0
+            || (s == 1 && reg_p1)
+            || (s == 2 && reg_p2)
+            || extra_reg_params.iter().any(|&(p, _)| p == s)
+    };
 
     let mut bcl_slots: BTreeSet<SlotId> = BTreeSet::new();
     let mut bcl_bb_clobbers: HashMap<usize, RegMask> = HashMap::new();
@@ -993,9 +1021,8 @@ pub fn allocate_fn_regs_full(
     if let Some(&entry_bi) = cfg.rpo_indices().first() {
         let entry_bw = bb_weight[entry_bi];
         let mut reg_params: Vec<usize> = Vec::new();
-        for s in 0..func.param_count.min(3) {
-            let is_reg_param = s == 0 || (s == 1 && reg_p1) || (s == 2 && reg_p2);
-            if is_reg_param && !addr_taken[s] && ix_param_slot != Some(s as SlotId) {
+        for s in 0..func.param_count {
+            if is_reg_param(s) && !addr_taken[s] && ix_param_slot != Some(s as SlotId) {
                 // Only add the implicit entry-store cost for params used 2+ times in the body;
                 // single-use params stay in A/E/HL or RAM so leaf callees keep clean IPRA masks.
                 if uses[s] >= 2 {
@@ -1057,7 +1084,7 @@ pub fn allocate_fn_regs_full(
         if sz != 1 && sz != 2 {
             continue;
         }
-        if s < func.param_count && !(s == 0 || (s == 1 && reg_p1) || (s == 2 && reg_p2)) {
+        if s < func.param_count && !is_reg_param(s) {
             continue;
         }
         let u = uses[s];
@@ -1278,6 +1305,9 @@ pub fn compute_fn_clobbers(program: &IrProgram, fns: &[FnAnalysis]) -> Vec<RegMa
         if fns[i].uses_reg_param2 {
             let p2_sz = program.type_size(&func.locals[2].ty);
             mask = mask.union(if p2_sz == 1 { RegMask::C } else { RegMask::BC });
+        }
+        for &(_, reg) in &fns[i].extra_reg_params {
+            mask = mask.union(reg.mask());
         }
         for bcl in &fns[i].byte_copy_loops {
             mask = mask.union(if bcl.is_u8_cnt {

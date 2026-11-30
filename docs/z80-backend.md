@@ -18,6 +18,8 @@ Because Aun compiles the entire program as a single unit (AD-5), internal functi
 - **Register-first parameter passing**:
   - 1st 8-bit arg -> `A`; 2nd -> `E` (or `B`/`C`); 1st 16-bit arg -> `HL`; 2nd -> `DE`; 3rd -> `BC`.
   - Return values: 8-bit -> `A`; 16-bit -> `HL`; 32-bit -> `DEHL`.
+  - 4th and later 8-bit args of private functions may use `B` (when the 3rd arg is 8-bit) and `D` (when the 2nd is 8-bit), when enough call sites pass constants to pay for it. A computed value for one of these waits on the stack while args 1-3 are placed.
+  - Slice params (`&[T]`, `&const [T]`) of private functions are split into separate pointer and length params before register assignment. The length is 8-bit when every call site's slice length is statically at most 255, so a literal call is `ld de, #str; ld a, #pos; ld c, #len; call`.
   - Remaining arguments (if registers are exhausted) are placed in the callee's *Uchiguri* static parameter slots (never pushed to the stack unless `#[reentrant]`).
 - **Whole-Program Register Clobber Propagation**:
   - Bottom-up traversal of the call graph computes the exact `clobbers` set of every internal function.

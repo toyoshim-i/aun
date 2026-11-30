@@ -115,6 +115,9 @@ pub struct FnAnalysis {
     pub has_inline_asm: bool,
     pub uses_reg_param1: bool,
     pub uses_reg_param2: bool,
+    /// `(slot, B | D)` for 1-byte params past the third that arrive in a register left free
+    /// by params 1 and 2.
+    pub extra_reg_params: Vec<(usize, regalloc::RegLoc)>,
     pub ix_param_slot: Option<SlotId>,
     /// Non-escaping local slots that solely alias `IX + disp` for `ix_param_slot`
     /// (e.g. `destruct_ssa` spills of `c` or `FieldAddr(c, disp)`).
@@ -480,7 +483,14 @@ impl ProgramAnalysis {
             let escaped_locals = func.escaped_locals();
             let val_sizes = collect_val_sizes(program, func);
             let fused_cmp_dsts = collect_fused_cmp_dsts(func);
+            // `IX` arguments are placed after the others and would disturb `B` / `D`.
+            let extra_reg_params = if uses_p2 && ix_static_elem.is_none() && !ix_in_reg {
+                extra_reg_params(program, func)
+            } else {
+                Vec::new()
+            };
             fns.push(FnAnalysis {
+                extra_reg_params,
                 is_leaf,
                 is_loop_hot,
                 has_inline_asm,
@@ -981,6 +991,7 @@ impl ProgramAnalysis {
                 func,
                 fns[i].uses_reg_param1,
                 fns[i].uses_reg_param2,
+                &fns[i].extra_reg_params,
                 fns[i].ix_slot(),
                 None,
                 &fns[i].byte_copy_loops,
@@ -998,6 +1009,7 @@ impl ProgramAnalysis {
                     func,
                     fns[i].uses_reg_param1,
                     fns[i].uses_reg_param2,
+                    &fns[i].extra_reg_params,
                     fns[i].ix_slot(),
                     Some(&fn_clobbers),
                     &fns[i].byte_copy_loops,
@@ -2853,6 +2865,61 @@ fn uses_reg_param2(
     matches!(p2_sz, 1 | 2)
 }
 
+/// Value of `val` in `func` when it is defined by a constant instruction.
+pub(crate) fn const_value_of(func: &IrFunction, val: ValueId) -> Option<i64> {
+    func.blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .find_map(|i| match i {
+            IrInst::ConstInt { dst, val: c, .. } if *dst == val => Some(*c),
+            IrInst::ConstBool { dst, val: c } if *dst == val => Some(i64::from(*c)),
+            _ => None,
+        })
+}
+
+/// Registers for 1-byte params 3.. of a function already passing params 1 and 2 in registers:
+/// `B` is free beside a 1-byte param 2 (`C`), `D` beside a 1-byte param 1 (`E`).
+///
+/// A constant argument becomes `ld r, n` (saving 3B over `ld a, n; ld (slot), a`), but a
+/// computed one has to wait on the stack while the other arguments are placed (1B worse), and
+/// the callee pays 4B to store the register. A param is taken only when that is a net win.
+fn extra_reg_params(program: &IrProgram, func: &IrFunction) -> Vec<(usize, regalloc::RegLoc)> {
+    let size = |i: usize| program.type_size(&func.locals[i].ty);
+    let mut free = Vec::new();
+    if size(2) == 1 {
+        free.push(regalloc::RegLoc::B);
+    }
+    if size(1) == 1 {
+        free.push(regalloc::RegLoc::D);
+    }
+    if free.is_empty() {
+        return Vec::new();
+    }
+    let gain = |p: usize| -> i32 {
+        program
+            .functions
+            .iter()
+            .flat_map(|caller| {
+                caller
+                    .blocks
+                    .iter()
+                    .flat_map(|b| &b.insts)
+                    .filter_map(move |i| match i {
+                        IrInst::Call { func: cid, args, .. } if *cid == func.id => {
+                            let arg = *args.get(p)?;
+                            Some(if const_value_of(caller, arg).is_some() { 3 } else { -1 })
+                        }
+                        _ => None,
+                    })
+            })
+            .sum()
+    };
+    (3..func.param_count.min(func.locals.len()))
+        .filter(|&p| size(p) == 1 && gain(p) > 4)
+        .zip(free)
+        .collect()
+}
+
 /// Returns `Some(slot)` (`0` or `1`) if param `slot` is a 2-byte `&T`/`&mut T` whose value
 /// (and every transitive `FieldAddr` derived from it) is strictly consumed by `FieldAddr`
 /// (within `-128..=125`), `IndexAddr(base)`, `LoadPtr(addr)`, `StorePtr(addr)`, or `Call` (`disp == 0`).
@@ -2911,7 +2978,11 @@ fn detect_ix_param(
     }
     let max_cand = if reg_p1 { func.param_count.min(2) } else { 1 };
     for cand in 0..max_cand {
-        if !matches!(func.locals[cand].ty, IrType::Ref { .. }) {
+        let IrType::Ref { ref inner, .. } = func.locals[cand].ty else {
+            continue;
+        };
+        // A slice data pointer is walked element by element, which `(ix + d)` cannot help.
+        if matches!(**inner, IrType::Array { len: 0, .. }) {
             continue;
         }
         let cslot = cand as SlotId;

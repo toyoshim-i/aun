@@ -15260,3 +15260,239 @@ fn z80_e2e_bcd_fast_comparison_all_relations(){
         for &a in &values{for &b in &values{for(name,value)in[("A",a),("B",b)]{for(i,byte)in aun_ir::bcd::pack(value as i64,n).iter().enumerate(){cpu.write8(addr(name)+i as u16,*byte);}}cpu.call(&mut hal,out.symbols["main"],0,100000);let expected=if a==b{1|8|32}else if a<b{2|4|8}else{2|16|32};assert_eq!(cpu.read8(addr("R")),expected,"n={n}: {a} vs {b}");}}
     }
 }
+
+/// Compiles `src` and returns its sdasz80 text and the `u16` that `pub fn run(seed: u8)` yields
+/// for each seed.
+fn run_seeds(tag: &str, src: &str, opts: CompileOptions, seeds: &[u8]) -> (String, Vec<u16>) {
+    let prog = aun_front::compile_str(0, src).expect("compile should succeed");
+    let opts = CompileOptions {
+        ram_base: 0xC000,
+        ..opts
+    };
+    let (sdas, _ram, _stack) =
+        compile_z80_sdasz80(tag, &prog, opts).expect("compile_z80_sdasz80 should succeed");
+    let tmp = TempDirGuard::new(tag);
+    let s = tmp.path.join(format!("{tag}.s"));
+    let rel = tmp.path.join(format!("{tag}.rel"));
+    fs::write(&s, &sdas).unwrap();
+    assemble_sdasz80(&s, &rel);
+    // Orders the areas the linker script expects.
+    let stub_s = tmp.path.join("stub.s");
+    let stub_rel = tmp.path.join("stub.rel");
+    fs::write(
+        &stub_s,
+        "\t.module stub\n\t.area _DATA\n\t.area _INITIALIZED\n\t.area _INITIALIZER\n\t.area _CODE\n",
+    )
+    .unwrap();
+    assemble_sdasz80(&stub_s, &stub_rel);
+    let img = link_sdldz80(&tmp.path.join("img"), &[stub_rel.as_path(), rel.as_path()]);
+    let mut vm = DriverVm::from_image(img);
+    let entry = vm.sym("_run");
+    let results = seeds
+        .iter()
+        .map(|&seed| {
+            vm.cpu.sp = 0xF000;
+            vm.cpu.write8(0xFFFF, 0x76);
+            vm.cpu.push16(0xFFFF);
+            vm.cpu.a = seed;
+            vm.cpu.pc = entry;
+            vm.cpu.halted = false;
+            let start = vm.cpu.steps;
+            while !vm.cpu.halted {
+                assert!(vm.cpu.steps - start < 1_000_000);
+                vm.cpu.step(&mut vm.hal);
+            }
+            assert_eq!(vm.cpu.sp, 0xF000);
+            vm.cpu.de()
+        })
+        .collect();
+    (sdas, results)
+}
+
+#[test]
+fn z80_e2e_slice_params_are_split_into_registers() {
+    let src = format!(
+        r#"
+        static mut OUT: [u8; 8] = [0u8; 8];
+        const LONG: [u8; 300] = [3u8; 300];
+
+        #[inline(never)]
+        fn sum_at(base: u8, s: &const [u8]) -> u16 {{
+            let mut sum: u16 = base as u16;
+            let mut i: u16 = 0u16;
+            while i < s.len() {{
+                sum = sum +% (s[i] as u16);
+                i = i +% 1u16;
+            }}
+            sum
+        }}
+
+        #[inline(never)]
+        fn forward(s: &const [u8], extra: u8) -> u16 {{
+            sum_at(extra, s) +% s.len()
+        }}
+
+        #[inline(never)]
+        fn wide(s: &const [u8]) -> u16 {{
+            sum_at(0u8, s)
+        }}
+
+        #[inline(never)]
+        fn fill(dst: &mut [u8], v: u8) {{
+            let mut i: u16 = 0u16;
+            while i < dst.len() {{
+                dst[i] = v +% (i as u8);
+                i = i +% 1u16;
+            }}
+        }}
+
+        #[inline(never)]
+        fn late(a: u8, b: u8, c: u8, s: &const [u8], d: u8) -> u16 {{
+            sum_at(a +% b +% c, s) +% (d as u16)
+        }}
+
+        struct Holder {{
+            text: &const [u8],
+        }}
+
+        #[inline(never)]
+        pub fn public_len(s: &const [u8]) -> u16 {{
+            s.len()
+        }}
+
+        #[inline(never)]
+        fn identity(s: &const [u8]) -> &const [u8] {{
+            s
+        }}
+
+        #[inline(never)]
+        fn rebuilt(s: &const [u8]) -> u16 {{
+            let h: Holder = Holder {{ text: s }};
+            public_len(s) +% sum_at(0u8, h.text) +% sum_at(0u8, identity(s))
+        }}
+
+        pub fn run(seed: u8) -> u16 {{
+            fill(&mut OUT, seed);
+            let chosen: &const [u8] = if seed > 4u8 {{ b"{long}" }} else {{ b"xy" }};
+            let mut acc: u16 = forward(b"ABC", seed) +% forward(b"", 7u8);
+            acc = acc +% wide(&LONG) +% sum_at(1u8, chosen);
+            acc = acc +% late(seed, 2u8, 3u8, b"hi", seed);
+            acc = acc +% rebuilt(b"MN");
+            acc +% sum_at(seed, &OUT)
+        }}
+    "#,
+        long = "z".repeat(40)
+    );
+    let sum = |s: &[u8]| s.iter().map(|&b| u16::from(b)).sum::<u16>();
+    let expected = |seed: u8| {
+        let out: Vec<u8> = (0..8).map(|i| seed.wrapping_add(i)).collect();
+        let chosen = if seed > 4 { "z".repeat(40) } else { "xy".into() };
+        let forward = u16::from(seed) + sum(b"ABC") + 3 + 7;
+        let late = u16::from(seed.wrapping_add(5)) + sum(b"hi") + u16::from(seed);
+        forward
+            + 900
+            + 1
+            + sum(chosen.as_bytes())
+            + late
+            + 2
+            + 2 * sum(b"MN")
+            + u16::from(seed)
+            + sum(&out)
+    };
+    for (tag, opts) in [
+        ("slice_rel", CompileOptions::release()),
+        ("slice_dbg", CompileOptions::default()),
+    ] {
+        let (sdas, got) = run_seeds(tag, &src, opts, &[0, 9, 250]);
+        assert_eq!(got, [expected(0), expected(9), expected(250)], "{tag}");
+        // `forward(b"ABC", seed)`: pointer in HL, 8-bit length in E.
+        assert!(sdas.contains("ld e, #0x03"), "{tag}:\n{sdas}");
+    }
+}
+
+#[test]
+fn z80_e2e_fourth_and_fifth_u8_params_use_b_and_d() {
+    let src = r#"
+        static mut LOG: [u8; 8] = [0u8; 8];
+        const T: [u8; 4] = [11u8, 22u8, 33u8, 44u8];
+
+        #[inline(never)]
+        fn put(a: u8, b: u8, c: u8, d: u8, e: u8) {
+            LOG[0u16] = a;
+            LOG[1u16] = b;
+            LOG[2u16] = c;
+            LOG[3u16] = d;
+            LOG[4u16] = e;
+        }
+
+        #[inline(never)]
+        fn wide_first(p: u16, b: u8, c: u8, d: u8) {
+            LOG[5u16] = (p as u8) +% b;
+            LOG[6u16] = c;
+            LOG[7u16] = d;
+        }
+
+        #[inline(never)]
+        fn mix() -> u16 {
+            let mut h: u16 = 0u16;
+            for i in 0u8..8u8 {
+                h = (h *% 31u16) +% (LOG[i as u16] as u16);
+            }
+            h
+        }
+
+        pub fn run(seed: u8) -> u16 {
+            let mut h: u16 = 0u16;
+            put(1u8, 2u8, 3u8, 4u8, 5u8);
+            wide_first(0x1234u16, 1u8, 2u8, 3u8);
+            h = h +% mix();
+            put(6u8, 7u8, 8u8, 9u8, 10u8);
+            wide_first(0x0102u16, 4u8, 5u8, 6u8);
+            h = h +% mix();
+            for i in 0u8..4u8 {
+                let x: u8 = seed +% i;
+                let y: u8 = x *% 3u8;
+                put(i, x, y, y +% 1u8, T[i as u16]);
+                wide_first(seed as u16, x, y, x ^ y);
+                h = (h *% 7u16) +% mix() +% (x as u16) +% (y as u16);
+            }
+            put(1u8, 1u8, 1u8, 1u8, 1u8);
+            put(2u8, 2u8, 2u8, 2u8, 2u8);
+            h +% mix()
+        }
+    "#;
+    let expected = |seed: u8| {
+        let mix = |log: &[u8; 8]| {
+            log.iter()
+                .fold(0u16, |h, &v| h.wrapping_mul(31).wrapping_add(v.into()))
+        };
+        let mut log = [1, 2, 3, 4, 5, 0x35, 2, 3];
+        let mut h = mix(&log);
+        log = [6, 7, 8, 9, 10, 0x06, 5, 6];
+        h = h.wrapping_add(mix(&log));
+        for i in 0u8..4 {
+            let x = seed.wrapping_add(i);
+            let y = x.wrapping_mul(3);
+            let t = [11, 22, 33, 44][usize::from(i)];
+            log = [i, x, y, y.wrapping_add(1), t, seed.wrapping_add(x), y, x ^ y];
+            h = h
+                .wrapping_mul(7)
+                .wrapping_add(mix(&log))
+                .wrapping_add(x.into())
+                .wrapping_add(y.into());
+        }
+        log[..5].fill(2);
+        h.wrapping_add(mix(&log))
+    };
+    for (tag, opts) in [
+        ("regarg_rel", CompileOptions::release()),
+        ("regarg_dbg", CompileOptions::default()),
+    ] {
+        let (sdas, got) = run_seeds(tag, src, opts, &[0, 5, 200]);
+        assert_eq!(got, [expected(0), expected(5), expected(200)], "{tag}");
+        assert!(sdas.contains("ld b, #0x04"), "{tag}:\n{sdas}");
+        assert!(sdas.contains("ld d, #0x05"), "{tag}:\n{sdas}");
+        // A computed fourth argument waits on the stack until the first three are placed.
+        assert!(sdas.contains("ex (sp), hl"), "{tag}:\n{sdas}");
+    }
+}

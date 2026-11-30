@@ -927,6 +927,12 @@ pub fn allocate_uchiguri_with_analysis(
             let child_end = fn_overlay_offset[v].saturating_add(frame_sizes[v]);
             max_child_end = max_child_end.max(child_end);
             max_child_stack = max_child_stack.max(fn_stack_depth[v] + 2);
+            // Computed extra register arguments wait on the stack while the others are
+            // loaded, which can itself push `AF`.
+            let staged = analysis.fns[v].extra_reg_params.len() as u16;
+            if staged != 0 {
+                max_child_stack = max_child_stack.max(staged * 2 + 2);
+            }
         }
         fn_overlay_offset[u] = max_child_end;
         let tramp_stack = if program.functions[u].blocks.iter().any(|bb| {
@@ -1381,10 +1387,12 @@ fn color_fn_locals(
     let ix_slot = fa.ix_slot();
     let reg_p1 = fa.uses_reg_param1;
     let reg_p2 = fa.uses_reg_param2;
-    // Register-passed params (0, optionally 1, optionally 2) are live from prologue entry (`pos = 0`);
+    let is_extra_reg_param = |s: usize| fa.extra_reg_params.iter().any(|&(p, _)| p == s);
+    // Register-passed params are live from prologue entry (`pos = 0`);
     // if non-escaping and not already in IX/B/C/BC, color them so later locals can reuse their RAM!
-    for s in 0..func.param_count.min(3) {
-        let is_reg_param = s == 0 || (s == 1 && reg_p1) || (s == 2 && reg_p2);
+    for s in 0..func.param_count {
+        let is_reg_param =
+            s == 0 || (s == 1 && reg_p1) || (s == 2 && reg_p2) || is_extra_reg_param(s);
         if is_reg_param
             && !addr_escaped[s]
             && ix_slot != Some(s as SlotId)
@@ -1449,7 +1457,11 @@ fn color_fn_locals(
             continue;
         }
         let is_reg_param =
-            s < func.param_count && (s == 0 || (s == 1 && reg_p1) || (s == 2 && reg_p2));
+            s < func.param_count
+                && (s == 0
+                    || (s == 1 && reg_p1)
+                    || (s == 2 && reg_p2)
+                    || is_extra_reg_param(s));
         if (s < func.param_count && !is_reg_param) || addr_escaped[s] {
             offsets[s] = dedicated_end;
             dedicated_end = dedicated_end.wrapping_add(sz);

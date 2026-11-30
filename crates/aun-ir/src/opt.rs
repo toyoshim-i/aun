@@ -402,7 +402,7 @@ pub fn optimize_function_with_config(func: &mut IrFunction, cfg: &OptConfig) {
     run_cleanup_loop(func, cfg);
 }
 
-fn run_cleanup_loop(func: &mut IrFunction, cfg: &OptConfig) {
+pub(crate) fn run_cleanup_loop(func: &mut IrFunction, cfg: &OptConfig) {
     for _ in 0..8 {
         let mut changed = false;
         changed |= fold_constants(func, cfg);

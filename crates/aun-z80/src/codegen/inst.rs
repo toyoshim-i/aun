@@ -3139,7 +3139,9 @@ impl<'a> EmitCtx<'a> {
                 };
                 // Write arguments ram_start..N directly into callee's Uchiguri parameter slots
                 for (idx, &arg_val) in args.iter().enumerate().skip(ram_start) {
-                    if skip_fast_idx_slot == Some(idx as SlotId) {
+                    if skip_fast_idx_slot == Some(idx as SlotId)
+                        || callee_fa.extra_reg_params.iter().any(|&(p, _)| p == idx)
+                    {
                         continue;
                     }
                     let slot_info = {
@@ -3195,6 +3197,28 @@ impl<'a> EmitCtx<'a> {
                 let need_save_de = (live_regs.0 & callee_clob.0 & RegMask::DE.0) != 0;
                 if need_save_de {
                     writeln!(self.asm, "    push de").unwrap();
+                }
+                // Computed extra arguments may live in registers that later arguments
+                // overwrite, and `B` / `D` may hold sources of those: evaluate them first and
+                // keep them on the stack until arguments 0..3 are in place.
+                let mut staged_regs = Vec::new();
+                let mut const_regs = Vec::new();
+                for &(p, reg) in &callee_fa.extra_reg_params {
+                    let Some(&arg) = args.get(p) else {
+                        continue;
+                    };
+                    match crate::analysis::const_value_of(self.func, arg) {
+                        Some(c) => const_regs.push((reg, c as u8)),
+                        None => staged_regs.push((reg, arg)),
+                    }
+                }
+                let bc_saved_early = need_save_bc && !staged_regs.is_empty();
+                if bc_saved_early {
+                    writeln!(self.asm, "    push bc").unwrap();
+                }
+                for &(_, arg) in &staged_regs {
+                    self.emit_load_a_from(arg);
+                    writeln!(self.asm, "    push af").unwrap();
                 }
                 // Pass argument 1 in E (1-byte) or DE (2-byte) when eligible and not passed in IX
                 if reg_p1
@@ -3255,7 +3279,7 @@ impl<'a> EmitCtx<'a> {
                         }
                     }
                 }
-                if need_save_bc {
+                if need_save_bc && !bc_saved_early {
                     writeln!(self.asm, "    push bc").unwrap();
                 }
                 // An `IX` argument still held in `BC` must leave it before argument 2 lands in
@@ -3463,6 +3487,15 @@ impl<'a> EmitCtx<'a> {
                     writeln!(self.asm, "    push ix").unwrap();
                     writeln!(self.asm, "    ld ix, {sa_mem}").unwrap();
                 }
+                // Neither form disturbs the arguments already in place (`HL` is restored).
+                for &(reg, _) in staged_regs.iter().rev() {
+                    writeln!(self.asm, "    ex (sp), hl").unwrap();
+                    writeln!(self.asm, "    ld {}, h", reg.reg8_name()).unwrap();
+                    writeln!(self.asm, "    pop hl").unwrap();
+                }
+                for &(reg, c) in &const_regs {
+                    writeln!(self.asm, "    ld {}, 0x{c:02X}", reg.reg8_name()).unwrap();
+                }
                 let callee_sym = z80_sym(&self.program.functions[cidx].name);
                 let uses_annot = {
                     // Registers the callee may read on entry under the WPO-ABI (param 0 in A/HL/HLDE,
@@ -3495,6 +3528,9 @@ impl<'a> EmitCtx<'a> {
                             Some(_) => regs.extend(["b", "c"]),
                             None => {}
                         }
+                    }
+                    for &(_, reg) in &callee_fa.extra_reg_params {
+                        regs.push(reg.reg8_name());
                     }
                     regs.sort_unstable();
                     regs.dedup();

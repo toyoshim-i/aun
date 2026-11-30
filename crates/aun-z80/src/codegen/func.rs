@@ -602,6 +602,16 @@ pub(super) fn emit_function(
             }
         }
     }
+    // Extra params arrive in `B` / `D`. Those not allocated there go to their slots now that
+    // `A` has been consumed.
+    for &(p, reg) in &fa.extra_reg_params {
+        if fa.reg_alloc.slot_reg(p as SlotId) != Some(reg) {
+            let local = &func.locals[p];
+            let mem = fmt_uchiguri_mem(layout.ram_base, layout.slot_addrs[&(func.id, local.id)]);
+            writeln!(asm, "    ld a, {}", reg.reg8_name()).unwrap();
+            writeln!(asm, "    ld {mem}, a").unwrap();
+        }
+    }
     if save_iy {
         writeln!(asm, "    push iy").unwrap();
     }
