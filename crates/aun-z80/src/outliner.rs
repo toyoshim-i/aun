@@ -559,6 +559,20 @@ pub fn outline_lir_with_options(
     forbidden_calls: &HashSet<String>,
     helper_prefix: &str,
 ) -> usize {
+    outline_lir_with_options_and_annots(items, forbidden_calls, helper_prefix, None)
+}
+
+/// Like `outline_lir_with_options`, keeping an index-aligned `superopt::Annot` table
+/// synchronized with `items`.
+pub fn outline_lir_with_options_and_annots(
+    items: &mut Vec<LirItem>,
+    forbidden_calls: &HashSet<String>,
+    helper_prefix: &str,
+    mut annots: Option<&mut Vec<crate::superopt::Annot>>,
+) -> usize {
+    if let Some(a) = annots.as_deref_mut() {
+        a.resize(items.len(), crate::superopt::Annot::default());
+    }
     debug_assert!(helper_prefix.starts_with("__aun_out_"));
     const MIN_LEN: usize = 2;
     const MAX_LEN: usize = 16;
@@ -733,20 +747,38 @@ pub fn outline_lir_with_options(
         // Replace non-overlapping occurrences in `items`, keeping hoisted immediate loads
         // (with each occurrence's own values) in front of the call.
         let mut next_items: Vec<LirItem> = Vec::with_capacity(items.len());
+        let mut next_annots: Option<Vec<crate::superopt::Annot>> = annots
+            .as_deref()
+            .map(|_| Vec::with_capacity(items.len()));
         let mut cur = 0usize;
         for pos in chosen.positions {
             next_items.extend_from_slice(&items[cur..pos]);
+            if let (Some(na), Some(a)) = (next_annots.as_mut(), annots.as_deref()) {
+                na.extend_from_slice(&a[cur..pos]);
+            }
             for &o in &chosen.hoist {
                 next_items.push(items[pos + o].clone());
+                if let (Some(na), Some(a)) = (next_annots.as_mut(), annots.as_deref()) {
+                    na.push(a[pos + o]);
+                }
             }
             next_items.push(LirItem::Inst(LirInst::Call {
                 cond: None,
                 target: helper_name.clone(),
             }));
+            if let Some(na) = next_annots.as_mut() {
+                na.push(crate::superopt::Annot::default());
+            }
             cur = pos + len;
         }
         next_items.extend_from_slice(&items[cur..]);
+        if let (Some(na), Some(a)) = (next_annots.as_mut(), annots.as_deref()) {
+            na.extend_from_slice(&a[cur..]);
+        }
         *items = next_items;
+        if let (Some(na), Some(a)) = (next_annots, annots.as_deref_mut()) {
+            *a = na;
+        }
 
         // Emit outlined helper body.
         helpers.push(LirItem::Blank);
@@ -773,13 +805,16 @@ pub fn outline_lir_with_options(
 
     if !helpers.is_empty() {
         items.extend(helpers);
+        if let Some(a) = annots.as_deref_mut() {
+            a.resize(items.len(), crate::superopt::Annot::default());
+        }
     }
 
     // Collapse trailing `call target; ret` -> `jp target`.
-    collapse_tail_calls_lir(items, forbidden_calls);
+    collapse_tail_calls_lir(items, forbidden_calls, annots.as_deref_mut());
 
     // Share identical `ret` / `jp` tails across blocks and functions (cross-jumping).
-    merge_shared_tails(items);
+    merge_shared_tails(items, annots);
 
     helper_id
 }
@@ -816,7 +851,10 @@ struct TailRun {
 /// loop-hot function (the kept copy may be hot: it runs unchanged). The jump target is a `{fn}_tail<N>` label (or an existing label right before the
 /// shared suffix); `wcet` re-roots the owning CFG at such labels when they are entered from
 /// another function.
-fn merge_shared_tails(items: &mut Vec<LirItem>) -> usize {
+fn merge_shared_tails(
+    items: &mut Vec<LirItem>,
+    mut annots: Option<&mut Vec<crate::superopt::Annot>>,
+) -> usize {
     const MAX_ITERS: usize = 256;
     const MIN_BYTES: usize = 5;
     let mut merged = 0usize;
@@ -962,13 +1000,28 @@ fn merge_shared_tails(items: &mut Vec<LirItem>) -> usize {
             }
         };
 
+        if let Some(a) = annots.as_deref_mut() {
+            for (&vi, &ki) in v_insts[v_insts.len() - k..]
+                .iter()
+                .zip(&k_insts[k_insts.len() - k..])
+            {
+                a[ki] = crate::superopt::merge_annot(a[ki], a[vi]);
+            }
+        }
+
         let mut next: Vec<LirItem> = Vec::with_capacity(items.len() + 1);
+        let mut next_annots: Option<Vec<crate::superopt::Annot>> = annots
+            .as_deref()
+            .map(|_| Vec::with_capacity(items.len() + 1));
         for (idx, it) in items.iter().enumerate() {
             if idx == v_start {
                 next.push(LirItem::Inst(LirInst::Jp {
                     cond: None,
                     target: target.clone(),
                 }));
+                if let Some(na) = next_annots.as_mut() {
+                    na.push(crate::superopt::Annot::default());
+                }
                 continue;
             }
             if idx > v_start && idx <= v_end && matches!(it, LirItem::Inst(_)) {
@@ -976,10 +1029,19 @@ fn merge_shared_tails(items: &mut Vec<LirItem>) -> usize {
             }
             if idx == k_start && insert {
                 next.push(LirItem::Label(target.clone()));
+                if let Some(na) = next_annots.as_mut() {
+                    na.push(crate::superopt::Annot::default());
+                }
             }
             next.push(it.clone());
+            if let (Some(na), Some(a)) = (next_annots.as_mut(), annots.as_deref()) {
+                na.push(a[idx]);
+            }
         }
         *items = next;
+        if let (Some(na), Some(a)) = (next_annots, annots.as_deref_mut()) {
+            *a = na;
+        }
         merged += 1;
     }
     merged
@@ -1078,7 +1140,11 @@ fn update_sp_state_lir(inst: &LirInst, sp_depth: &mut isize, sp_unknown: &mut bo
     }
 }
 
-fn collapse_tail_calls_lir(items: &mut Vec<LirItem>, forbidden_calls: &HashSet<String>) {
+fn collapse_tail_calls_lir(
+    items: &mut Vec<LirItem>,
+    forbidden_calls: &HashSet<String>,
+    mut annots: Option<&mut Vec<crate::superopt::Annot>>,
+) {
     let mut drop = vec![false; items.len()];
     let mut in_inline_asm = false;
     let mut sp_depth: isize = 0;
@@ -1144,6 +1210,12 @@ fn collapse_tail_calls_lir(items: &mut Vec<LirItem>, forbidden_calls: &HashSet<S
                     cond: None,
                     target,
                 });
+                if let Some(a) = annots.as_deref_mut() {
+                    a[i] = crate::superopt::Annot {
+                        uses: a[i].uses,
+                        live: a[j].live,
+                    };
+                }
                 drop[j] = true;
                 continue;
             }
@@ -1159,6 +1231,14 @@ fn collapse_tail_calls_lir(items: &mut Vec<LirItem>, forbidden_calls: &HashSet<S
             idx += 1;
             keep
         });
+        if let Some(a) = annots {
+            let mut idx = 0usize;
+            a.retain(|_| {
+                let keep = !drop[idx];
+                idx += 1;
+                keep
+            });
+        }
     }
 }
 
@@ -1300,7 +1380,7 @@ f_ok:
         let mut items = parse_zilog_to_lir(src);
         let helpers = outline_lir(&mut items);
         assert_eq!(helpers, 0);
-        collapse_tail_calls_lir(&mut items, &HashSet::new());
+        collapse_tail_calls_lir(&mut items, &HashSet::new(), None);
         let formatted: Vec<String> = items
             .iter()
             .filter_map(|it| match it {
@@ -1795,7 +1875,7 @@ fn_b:
     ret
 ";
         let mut items = parse_zilog_to_lir(asm);
-        let merged = merge_shared_tails(&mut items);
+        let merged = merge_shared_tails(&mut items, None);
         assert_eq!(merged, 1, "{items:?}");
         let text = crate::lir::format_zilog_lir(&items);
         assert!(text.contains("jp fn_b_tail9500"), "{text}");
@@ -1830,7 +1910,7 @@ cold_fn:
     ret
 ";
         let mut items = parse_zilog_to_lir(asm);
-        assert_eq!(merge_shared_tails(&mut items), 1);
+        assert_eq!(merge_shared_tails(&mut items, None), 1);
         let text = crate::lir::format_zilog_lir(&items);
         assert!(text.contains("jp hot_fn_tail9500"), "{text}");
 
@@ -1838,7 +1918,7 @@ cold_fn:
         let asm_hot = asm.replace("    ret\ncold_fn:", "    call cold_fn\n    ret\ncold_fn:")
             .replace("    call hot_fn\n", "    call hot_fn\n    call cold_fn\n");
         let mut items = parse_zilog_to_lir(&asm_hot);
-        assert_eq!(merge_shared_tails(&mut items), 0, "{items:?}");
+        assert_eq!(merge_shared_tails(&mut items, None), 0, "{items:?}");
     }
 
     #[test]
@@ -2061,5 +2141,90 @@ step:
             })
             .collect();
         assert!(param_window_key(&insts).is_none());
+    }
+
+    #[test]
+    fn issue92_superopt_after_outliner_preserves_cross_site_outlining() {
+        // Both functions share an identical 11-byte sequence, but `d` is dead after `fn_a`
+        // and live after `fn_b`. Running superopt first rewrites only `fn_a` (`ld d, c; ld a, 3;
+        // sub d` -> `ld a, 3; sub c`), breaking sequence identity for the outliner. Running
+        // outliner first keeps the helper and shrinks total size.
+        let asm = "\
+fn_a:
+    ld d, c
+    ld a, 0x03
+    sub d
+    ld (0xC000), a
+    ld a, 0x05
+    ld (0xC001), a
+    ld (0xC002), a
+    ret ; @live=a
+fn_b:
+    ld d, c
+    ld a, 0x03
+    sub d
+    ld (0xC000), a
+    ld a, 0x05
+    ld (0xC001), a
+    ld (0xC003), a
+    ret ; @live=a,d
+";
+        let mut items_before = parse_zilog_to_lir(asm);
+        let mut annots_before = crate::superopt::parse_annotations(asm);
+        crate::superopt::optimize_lir(&mut items_before, &mut annots_before);
+        let helpers_before = outline_lir(&mut items_before);
+
+        let mut items_after = parse_zilog_to_lir(asm);
+        let mut annots_after = crate::superopt::parse_annotations(asm);
+        let helpers_after = outline_lir_with_options_and_annots(
+            &mut items_after,
+            &HashSet::new(),
+            "__aun_out_",
+            Some(&mut annots_after),
+        );
+        crate::superopt::optimize_lir(&mut items_after, &mut annots_after);
+
+        assert_eq!(helpers_before, 0, "superopt-first diverges the two sites");
+        assert_eq!(helpers_after, 1, "outliner-first preserves cross-site outlining");
+        let bytes_before: usize = items_before.iter().map(LirItem::byte_len).sum();
+        let bytes_after: usize = items_after.iter().map(LirItem::byte_len).sum();
+        assert!(
+            bytes_after < bytes_before,
+            "expected outliner-first ({bytes_after} B) < superopt-first ({bytes_before} B)"
+        );
+    }
+
+    #[test]
+    fn issue92_merge_shared_tails_merges_live_annotations_for_superopt() {
+        // `fn_a` leaves `d` dead on return, while `fn_b` keeps `d` live. After cross-jumping
+        // merges their identical tails, the kept `ret` must carry the union `@live=a,d` so
+        // superopt does not drop `ld d, c` and corrupt `fn_b`'s return state.
+        let asm = "\
+fn_a:
+    ld b, 0x01
+    ld d, c
+    ld a, 0x03
+    sub d
+    ld (0xC000), a
+    ret ; @live=a
+fn_b:
+    ld b, 0x02
+    ld d, c
+    ld a, 0x03
+    sub d
+    ld (0xC000), a
+    ret ; @live=a,d
+";
+        let mut items = parse_zilog_to_lir(asm);
+        let mut annots = crate::superopt::parse_annotations(asm);
+        let merged = merge_shared_tails(&mut items, Some(&mut annots));
+        assert_eq!(merged, 1);
+        let rewrites = crate::superopt::optimize_lir(&mut items, &mut annots);
+        let text = crate::lir::format_zilog_lir(&items);
+        assert_eq!(
+            rewrites, 0,
+            "superopt must not clobber D live in fn_b across shared tail:\n{text}"
+        );
+        assert!(text.contains("ld d, c"), "ld d, c must be preserved:\n{text}");
     }
 }

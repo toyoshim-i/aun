@@ -1,7 +1,6 @@
 //! Relocatable SDASZ80 `.s` emitter for linking Aun modules into existing SDCC / `sdldz80` builds.
 
 use crate::analysis::z80_sym;
-use crate::jumptable::compress_jump_tables;
 use crate::lir::{LirInst, LirItem, SymExpr, parse_zilog_to_lir, relax_jp_to_jr};
 use crate::uchiguri::RamLayout;
 use aun_ir::IrProgram;
@@ -46,10 +45,22 @@ pub fn emit_sdasz80_with_options(
 /// Shared final lowering used by emission and budget verification.
 pub(crate) fn prepare_sdasz80_lir(zilog_asm: &str, program: &IrProgram) -> Vec<LirItem> {
     let mut items = parse_zilog_to_lir(zilog_asm);
-    crate::superopt::optimize_lir(&mut items, &mut crate::superopt::parse_annotations(zilog_asm));
-    compress_jump_tables(program, &mut items);
+    let mut annots = crate::superopt::parse_annotations(zilog_asm);
+    crate::jumptable::compress_jump_tables_with_annots(
+        program,
+        &mut items,
+        "__aun_jt_",
+        false,
+        Some(&mut annots),
+    );
     let forbidden_calls = crate::outliner::collect_stack_cleanup_extern_syms(program);
-    crate::outliner::outline_lir_with_forbidden_calls(&mut items, &forbidden_calls);
+    crate::outliner::outline_lir_with_options_and_annots(
+        &mut items,
+        &forbidden_calls,
+        "__aun_out_",
+        Some(&mut annots),
+    );
+    crate::superopt::optimize_lir(&mut items, &mut annots);
     relax_jp_to_jr(&mut items);
     items
 }

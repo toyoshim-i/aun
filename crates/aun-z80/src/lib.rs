@@ -629,9 +629,21 @@ pub fn compile_z80_with_external_asms(
         )?;
         let opt_asm = peephole::optimize_asm_full(&raw_asm, private_ranges, sb_ranges, &no_bc_fns);
         let mut lir_items = lir::parse_zilog_to_lir(&opt_asm);
-        superopt::optimize_lir(&mut lir_items, &mut superopt::parse_annotations(&opt_asm));
-        jumptable::compress_jump_tables(program, &mut lir_items);
-        outliner::outline_lir_with_forbidden_calls(&mut lir_items, &forbidden_calls);
+        let mut lir_annots = superopt::parse_annotations(&opt_asm);
+        jumptable::compress_jump_tables_with_annots(
+            program,
+            &mut lir_items,
+            "__aun_jt_",
+            false,
+            Some(&mut lir_annots),
+        );
+        outliner::outline_lir_with_options_and_annots(
+            &mut lir_items,
+            &forbidden_calls,
+            "__aun_out_",
+            Some(&mut lir_annots),
+        );
+        superopt::optimize_lir(&mut lir_items, &mut lir_annots);
         let extra_stack = outliner::max_outlined_stack_bytes(&lir_items);
         lir::relax_jp_to_jr(&mut lir_items);
 
@@ -1032,24 +1044,24 @@ pub fn compile_z80_with_external_asms(
                     &no_bc_fns,
                 );
                 let mut ovl_lir_items = lir::parse_zilog_to_lir(&ovl_opt_asm);
-                superopt::optimize_lir(
-                    &mut ovl_lir_items,
-                    &mut superopt::parse_annotations(&ovl_opt_asm),
-                );
+                let mut ovl_lir_annots = superopt::parse_annotations(&ovl_opt_asm);
                 let jtbl_prefix = format!("__aun_jt_ovl{}_", blob.blob_id);
                 let reuse_dispatch = vis.contains_key("__aun_jtbl_dispatch");
-                jumptable::compress_jump_tables_with_options(
+                jumptable::compress_jump_tables_with_annots(
                     program,
                     &mut ovl_lir_items,
                     &jtbl_prefix,
                     reuse_dispatch,
+                    Some(&mut ovl_lir_annots),
                 );
                 let out_prefix = format!("__aun_out_ovl{}_", blob.blob_id);
-                outliner::outline_lir_with_options(
+                outliner::outline_lir_with_options_and_annots(
                     &mut ovl_lir_items,
                     &forbidden_calls,
                     &out_prefix,
+                    Some(&mut ovl_lir_annots),
                 );
+                superopt::optimize_lir(&mut ovl_lir_items, &mut ovl_lir_annots);
                 lir::relax_jp_to_jr(&mut ovl_lir_items);
                 let mut ovl_asm = lir::format_zilog_lir(&ovl_lir_items);
                 codegen::append_overlay_external_asms(&mut ovl_asm, blob, external_asms);
@@ -1405,24 +1417,24 @@ pub fn compile_z80_with_external_asms(
                     &no_bc_fns,
                 );
                 let mut ovl_lir_items = lir::parse_zilog_to_lir(&ovl_opt_asm);
-                superopt::optimize_lir(
-                    &mut ovl_lir_items,
-                    &mut superopt::parse_annotations(&ovl_opt_asm),
-                );
+                let mut ovl_lir_annots = superopt::parse_annotations(&ovl_opt_asm);
                 let jtbl_prefix = format!("__aun_jt_ovl{}_", blob.blob_id);
                 let reuse_dispatch = visible_syms.contains_key("__aun_jtbl_dispatch");
-                jumptable::compress_jump_tables_with_options(
+                jumptable::compress_jump_tables_with_annots(
                     program,
                     &mut ovl_lir_items,
                     &jtbl_prefix,
                     reuse_dispatch,
+                    Some(&mut ovl_lir_annots),
                 );
                 let out_prefix = format!("__aun_out_ovl{}_", blob.blob_id);
-                outliner::outline_lir_with_options(
+                outliner::outline_lir_with_options_and_annots(
                     &mut ovl_lir_items,
                     &forbidden_calls,
                     &out_prefix,
+                    Some(&mut ovl_lir_annots),
                 );
+                superopt::optimize_lir(&mut ovl_lir_items, &mut ovl_lir_annots);
                 let ovl_extra_stack = outliner::max_outlined_stack_bytes(&ovl_lir_items);
                 lir::relax_jp_to_jr(&mut ovl_lir_items);
 

@@ -55,6 +55,20 @@ pub struct Annot {
     pub live: Option<u16>,
 }
 
+/// Conservatively merges two liveness annotations when control-flow tails are shared.
+pub fn merge_annot(a: Annot, b: Annot) -> Annot {
+    Annot {
+        uses: match (a.uses, b.uses) {
+            (Some(u1), Some(u2)) => Some(u1 | u2),
+            _ => None,
+        },
+        live: match (a.live, b.live) {
+            (Some(l1), Some(l2)) => Some(l1 | l2),
+            _ => None,
+        },
+    }
+}
+
 fn parse_annot_regs(comment: &str, key: &str) -> Option<u16> {
     let pos = comment.find(key)?;
     let list = comment[pos + key.len()..].split_whitespace().next().unwrap_or("");

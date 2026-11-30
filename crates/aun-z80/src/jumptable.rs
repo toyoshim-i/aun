@@ -518,6 +518,18 @@ pub fn compress_jump_tables_with_options(
     label_prefix: &str,
     reuse_dispatch: bool,
 ) -> usize {
+    compress_jump_tables_with_annots(program, items, label_prefix, reuse_dispatch, None)
+}
+
+/// Like `compress_jump_tables_with_options`, keeping an index-aligned `superopt::Annot` table
+/// synchronized with `items`.
+pub fn compress_jump_tables_with_annots(
+    program: &IrProgram,
+    items: &mut Vec<LirItem>,
+    label_prefix: &str,
+    reuse_dispatch: bool,
+    mut annots: Option<&mut Vec<crate::superopt::Annot>>,
+) -> usize {
     let mut fn_specs: HashMap<String, FnCallSpec> = HashMap::new();
     let mut fn_ret_reg: HashMap<String, RetReg> = HashMap::new();
     for f in &program.functions {
@@ -770,12 +782,20 @@ pub fn compress_jump_tables_with_options(
 
     let count = replacements.len();
     let mut new_items: Vec<LirItem> = Vec::with_capacity(items.len());
+    let mut new_annots: Option<Vec<crate::superopt::Annot>> = annots.as_deref_mut().map(|a| {
+        a.resize(items.len(), crate::superopt::Annot::default());
+        Vec::with_capacity(items.len())
+    });
     let mut tables: Vec<LirItem> = Vec::new();
     let mut cur_pos = 0usize;
 
     for mut rep in replacements {
         new_items.extend_from_slice(&items[cur_pos..rep.replace_start]);
+        if let (Some(na), Some(a)) = (new_annots.as_mut(), annots.as_deref()) {
+            na.extend_from_slice(&a[cur_pos..rep.replace_start]);
+        }
 
+        let before_rep = new_items.len();
         // If `fallthrough_label` had placeholder empty/synthetic fix, patch entries now:
         if rep.min_v > 0 {
             new_items.push(LirItem::Inst(LirInst::Alu8 {
@@ -810,6 +830,12 @@ pub fn compress_jump_tables_with_options(
         if rep.needs_fallthrough_label {
             new_items.push(LirItem::Label(rep.fallthrough_label.clone()));
         }
+        if let Some(na) = new_annots.as_mut() {
+            na.resize(
+                na.len() + (new_items.len() - before_rep),
+                crate::superopt::Annot::default(),
+            );
+        }
 
         // Point any hole entries to the fallthrough label.
         for e in &mut rep.entries {
@@ -827,6 +853,9 @@ pub fn compress_jump_tables_with_options(
         cur_pos = rep.replace_end;
     }
     new_items.extend_from_slice(&items[cur_pos..]);
+    if let (Some(na), Some(a)) = (new_annots.as_mut(), annots.as_deref()) {
+        na.extend_from_slice(&a[cur_pos..]);
+    }
 
     // Emit shared 10-byte `__aun_jtbl_dispatch` helper (unless imported) + jump tables at the end of `_CODE`.
     if !reuse_dispatch {
@@ -863,6 +892,10 @@ pub fn compress_jump_tables_with_options(
     new_items.extend(tables);
 
     *items = new_items;
+    if let (Some(mut na), Some(a)) = (new_annots, annots) {
+        na.resize(items.len(), crate::superopt::Annot::default());
+        *a = na;
+    }
     count
 }
 
