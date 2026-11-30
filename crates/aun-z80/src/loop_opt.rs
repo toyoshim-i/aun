@@ -8173,22 +8173,120 @@ pub fn schedule_loads_near_use_with_context(
     any_changed
 }
 
-// TODO(#73): still open: count down loops whose bounds are loop-invariant but not constant
-// (trip = end - start, computed in the preheader), use value ranges to narrow trip counters
-// and live induction variables to `u8`.
-/// Narrows a `u16` countdown that starts from a constant in `1..=256` to `u8`, so the latch
-/// can use `djnz` / `dec r` instead of `dec bc; ld a, b; or c`. The slot must be used by
-/// nothing but its initialisation and the latch `s -= 1; branch if s != 0`.
-/// Encode 256 as zero and decrement with wrapping arithmetic: the counter is never
-/// observed before decrement, so it reaches zero again after exactly 256 iterations.
+/// Computes a conservative unsigned `[lo, hi]` range for a `u16` SSA value using local
+/// definitions (constants, `u8 -> u16` casts, masks, remainders, right shifts, and
+/// `end - start` differences).
+fn prove_u16_val_range(
+    func: &IrFunction,
+    v: ValueId,
+    defs: &HashMap<ValueId, IrInst>,
+    consts: &HashMap<ValueId, i64>,
+    depth: u8,
+) -> (u32, u32) {
+    if depth > 6 {
+        return (0, 65535);
+    }
+    if let Some(&c) = consts.get(&v) {
+        let u = (c as u16) as u32;
+        return (u, u);
+    }
+    let Some(inst) = defs.get(&v) else {
+        return (0, 65535);
+    };
+    match inst {
+        IrInst::ConstInt { val, .. } => {
+            let u = (*val as u16) as u32;
+            (u, u)
+        }
+        IrInst::Cast {
+            from_ty: IrType::Int(IntType::U8),
+            to_ty: IrType::Int(IntType::U16),
+            ..
+        } => (0, 255),
+        IrInst::BinOp {
+            op: IrBinOp::BitAnd,
+            lhs,
+            rhs,
+            ..
+        } => {
+            let (l_lo, l_hi) = prove_u16_val_range(func, *lhs, defs, consts, depth + 1);
+            let (r_lo, r_hi) = prove_u16_val_range(func, *rhs, defs, consts, depth + 1);
+            let _ = (l_lo, r_lo);
+            (0, l_hi.min(r_hi))
+        }
+        IrInst::BinOp {
+            op: IrBinOp::Rem,
+            rhs,
+            ..
+        } => {
+            let (_, r_hi) = prove_u16_val_range(func, *rhs, defs, consts, depth + 1);
+            if r_hi > 0 {
+                (0, r_hi - 1)
+            } else {
+                (0, 65535)
+            }
+        }
+        IrInst::BinOp {
+            op: IrBinOp::Shr,
+            lhs,
+            rhs,
+            ..
+        } => {
+            if let Some(&s) = consts.get(rhs)
+                && (0..16).contains(&s)
+            {
+                let (l_lo, l_hi) = prove_u16_val_range(func, *lhs, defs, consts, depth + 1);
+                return (l_lo >> (s as u32), l_hi >> (s as u32));
+            }
+            (0, 65535)
+        }
+        IrInst::LoadLocal { slot, .. } => {
+            // If every store to this non-escaping local has a proven range, take their union.
+            if (*slot as usize) < func.param_count as usize {
+                return (0, 65535);
+            }
+            let escaped = func.escaped_locals();
+            if escaped.get(*slot as usize).copied().unwrap_or(false) {
+                return (0, 65535);
+            }
+            let mut found = false;
+            let mut lo = u32::MAX;
+            let mut hi = 0u32;
+            for bb in &func.blocks {
+                for i in &bb.insts {
+                    if let IrInst::StoreLocal { slot: s, val, .. } = i
+                        && *s == *slot
+                    {
+                        found = true;
+                        let (slo, shi) = prove_u16_val_range(func, *val, defs, consts, depth + 1);
+                        lo = lo.min(slo);
+                        hi = hi.max(shi);
+                    }
+                }
+            }
+            if found { (lo, hi) } else { (0, 65535) }
+        }
+        _ => (0, 65535),
+    }
+}
+
+/// Narrows a `u16` countdown to `u8` when its initial trip count is proven to fit:
+/// - Constant `1..=256` (256 encoded as `0u8` with wrapping decrement),
+/// - Runtime `end -% start` guarded by `start < end` with proven `end <= 256` (so `1..=256`),
+/// - Runtime `0..=255` (e.g. `u8 as u16`, masked `<= 255`) when the only extra load is a
+///   preheader `slot != 0` empty-range guard (rewritten to `u8 != 0`).
 pub fn narrow_constant_countdowns(func: &mut IrFunction) -> bool {
     let u8t = IrType::Int(IntType::U8);
     let u16t = IrType::Int(IntType::U16);
     let escaped = func.escaped_locals();
     let mut consts: HashMap<ValueId, i64> = HashMap::new();
+    let mut defs: HashMap<ValueId, IrInst> = HashMap::new();
     let mut uses: HashMap<ValueId, usize> = HashMap::new();
     for bb in &func.blocks {
         for inst in &bb.insts {
+            if let Some(d) = inst.dst() {
+                defs.insert(d, inst.clone());
+            }
             if let IrInst::ConstInt { dst, val, .. } = inst {
                 consts.insert(*dst, *val);
             }
@@ -8239,21 +8337,102 @@ pub fn narrow_constant_countdowns(func: &mut IrFunction) -> bool {
 
     let mut changed = false;
     for (slot, latch, [load, dec, store, test]) in latches {
-        // Every other access must be a constant initialisation that fits.
-        let mut inits: Vec<(usize, usize, i64)> = Vec::new();
+        // Every other access must be either:
+        // - an initialisation StoreLocal whose value fits in `1..=256` (or `0..=255` if guarded), or
+        // - a single preheader `slot != 0` guard load (`LoadLocal` + `BinOp::Ne(_, 0)` feeding `Branch`).
+        enum InitSrc {
+            Const(i64),
+            Runtime(ValueId),
+        }
+        let mut inits: Vec<(usize, usize, InitSrc, bool)> = Vec::new();
+        // (guard_bb, load_ii, ne_ii)
+        let mut guard_ne: Option<(usize, usize, usize)> = None;
         let mut other = false;
         for (bi, bb) in func.blocks.iter().enumerate() {
             for (ii, inst) in bb.insts.iter().enumerate() {
                 match inst {
-                    IrInst::LoadLocal { slot: s, .. } if *s == slot => {
-                        other |= (bi, ii) != (latch, load);
+                    IrInst::LoadLocal { dst: ldst, slot: s, .. } if *s == slot => {
+                        if (bi, ii) == (latch, load) {
+                            continue;
+                        }
+                        // Allow one preheader `slot != 0` guard load when it feeds `Branch`.
+                        let is_guard = guard_ne.is_none()
+                            && uses.get(ldst) == Some(&1)
+                            && matches!(bb.term, Terminator::Branch { .. })
+                            && bb.insts[ii + 1..].iter().enumerate().find_map(|(off, ni)| {
+                                if let IrInst::BinOp {
+                                    dst: cdst,
+                                    op: IrBinOp::Ne,
+                                    ty: cty,
+                                    lhs,
+                                    rhs,
+                                    ..
+                                } = ni
+                                    && *cty == u16t
+                                    && lhs == ldst
+                                    && consts.get(rhs) == Some(&0)
+                                    && matches!(bb.term, Terminator::Branch { cond, .. } if cond == *cdst)
+                                {
+                                    Some(ii + 1 + off)
+                                } else {
+                                    None
+                                }
+                            }).is_some_and(|ne_ii| {
+                                guard_ne = Some((bi, ii, ne_ii));
+                                true
+                            });
+                        if !is_guard {
+                            other = true;
+                        }
                     }
                     IrInst::StoreLocal { slot: s, val, .. }
                         if *s == slot && (bi, ii) != (latch, store) =>
                     {
-                        match consts.get(val) {
-                            Some(&c) if (1..=256).contains(&c) => inits.push((bi, ii, c)),
-                            _ => other = true,
+                        if let Some(&c) = consts.get(val) {
+                            if (1..=256).contains(&c) {
+                                inits.push((bi, ii, InitSrc::Const(c), c == 256));
+                            } else {
+                                other = true;
+                            }
+                        } else {
+                            // Check if `val` is a proven-range runtime expression.
+                            let (lo, hi) = prove_u16_val_range(func, *val, &defs, &consts, 0);
+                            if hi <= 255 {
+                                // Fits in u8; if `lo == 0`, requires a `slot != 0` guard!
+                                inits.push((bi, ii, InitSrc::Runtime(*val), lo == 0));
+                            } else if let Some(IrInst::BinOp {
+                                op: IrBinOp::Sub,
+                                lhs: end_v,
+                                rhs: start_v,
+                                ..
+                            }) = defs.get(val)
+                            {
+                                // Check for `trip = end -% start` in a block whose terminator
+                                // guards `start < end` with proven `end <= 256` (so `1 <= trip <= 256`).
+                                let (_, end_hi) =
+                                    prove_u16_val_range(func, *end_v, &defs, &consts, 0);
+                                let guarded_lt = matches!(
+                                    bb.term,
+                                    Terminator::Branch { cond, .. }
+                                        if matches!(
+                                            defs.get(&cond),
+                                            Some(IrInst::BinOp {
+                                                op: IrBinOp::Lt,
+                                                ty: cty,
+                                                lhs: gl,
+                                                rhs: gr,
+                                                ..
+                                            }) if *cty == u16t && gl == start_v && gr == end_v
+                                        )
+                                );
+                                if guarded_lt && end_hi <= 256 {
+                                    inits.push((bi, ii, InitSrc::Runtime(*val), end_hi == 256));
+                                } else {
+                                    other = true;
+                                }
+                            } else {
+                                other = true;
+                            }
                         }
                     }
                     _ => {}
@@ -8261,6 +8440,29 @@ pub fn narrow_constant_countdowns(func: &mut IrFunction) -> bool {
             }
         }
         if other || inits.is_empty() {
+            continue;
+        }
+        // Soundness check for 0 vs 256:
+        // - If `guard_ne.is_some()`, the guard tests `slot != 0` on the narrowed `u8`, so
+        //   every init MUST have `hi <= 255` (never 256, which truncates to `0u8`).
+        // - If `guard_ne.is_none()`, every init MUST be `>= 1` (never 0, which would run 256x).
+        let range_ok = if guard_ne.is_some() {
+            inits.iter().all(|(_, _, src, _)| match src {
+                InitSrc::Const(c) => (0..=255).contains(c),
+                InitSrc::Runtime(v) => prove_u16_val_range(func, *v, &defs, &consts, 0).1 <= 255,
+            })
+        } else {
+            inits.iter().all(|(_, _, src, maybe_zero_or_256)| match src {
+                InitSrc::Const(c) => (1..=256).contains(c),
+                InitSrc::Runtime(v) => {
+                    let (lo, hi) = prove_u16_val_range(func, *v, &defs, &consts, 0);
+                    (lo >= 1 && hi <= 256)
+                        || matches!(defs.get(v), Some(IrInst::BinOp { op: IrBinOp::Sub, .. }))
+                            && (*maybe_zero_or_256 || hi <= 256)
+                }
+            })
+        };
+        if !range_ok {
             continue;
         }
 
@@ -8290,21 +8492,93 @@ pub fn narrow_constant_countdowns(func: &mut IrFunction) -> bool {
         }
         bb.insts.insert(load, IrInst::ConstInt { dst: zero, ty: u8t.clone(), val: 0 });
         bb.insts.insert(load, IrInst::ConstInt { dst: one, ty: u8t.clone(), val: 1 });
+
+        if let Some((g_bi, mut g_load, mut g_ne)) = guard_ne {
+            if g_bi == latch && g_load > load {
+                g_load += 2;
+                g_ne += 2;
+            }
+            let g_zero = next_val;
+            next_val += 1;
+            let gbb = &mut func.blocks[g_bi];
+            if let IrInst::LoadLocal { ty, .. } = &mut gbb.insts[g_load] {
+                *ty = u8t.clone();
+            }
+            if let IrInst::BinOp { ty, rhs, .. } = &mut gbb.insts[g_ne] {
+                *ty = u8t.clone();
+                *rhs = g_zero;
+            }
+            gbb.insts.insert(
+                g_ne,
+                IrInst::ConstInt {
+                    dst: g_zero,
+                    ty: u8t.clone(),
+                    val: 0,
+                },
+            );
+            // Adjust any init in `g_bi` after `g_ne`.
+            for (bi, ii, _, _) in &mut inits {
+                if *bi == g_bi && *ii >= g_ne {
+                    *ii += 1;
+                }
+            }
+        }
+
         // Initialisations never share the latch's rewritten indices: insert from the back.
-        inits.sort_unstable_by(|a, b| b.cmp(a));
-        for (bi, mut ii, c) in inits {
+        inits.sort_unstable_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)));
+        for (bi, mut ii, src, _) in inits {
             if bi == latch && ii > load {
                 ii += 2;
             }
-            let narrow = next_val;
-            next_val += 1;
-            if let IrInst::StoreLocal { val, ty, .. } = &mut func.blocks[bi].insts[ii] {
-                *val = narrow;
-                *ty = u8t.clone();
+            match src {
+                InitSrc::Const(c) => {
+                    let narrow = next_val;
+                    next_val += 1;
+                    if let IrInst::StoreLocal { val, ty, .. } = &mut func.blocks[bi].insts[ii] {
+                        *val = narrow;
+                        *ty = u8t.clone();
+                    }
+                    func.blocks[bi].insts.insert(
+                        ii,
+                        IrInst::ConstInt {
+                            dst: narrow,
+                            ty: u8t.clone(),
+                            val: c & 0xff,
+                        },
+                    );
+                }
+                InitSrc::Runtime(rv) => {
+                    // Unwrap redundant `u8 -> u16` cast when the source is already `u8`.
+                    if let Some(IrInst::Cast {
+                        val: u8_src,
+                        from_ty: IrType::Int(IntType::U8),
+                        to_ty: IrType::Int(IntType::U16),
+                        ..
+                    }) = defs.get(&rv)
+                    {
+                        if let IrInst::StoreLocal { val, ty, .. } = &mut func.blocks[bi].insts[ii] {
+                            *val = *u8_src;
+                            *ty = u8t.clone();
+                        }
+                    } else {
+                        let narrow = next_val;
+                        next_val += 1;
+                        if let IrInst::StoreLocal { val, ty, .. } = &mut func.blocks[bi].insts[ii] {
+                            *val = narrow;
+                            *ty = u8t.clone();
+                        }
+                        func.blocks[bi].insts.insert(
+                            ii,
+                            IrInst::Cast {
+                                dst: narrow,
+                                val: rv,
+                                from_ty: u16t.clone(),
+                                to_ty: u8t.clone(),
+                            },
+                        );
+                    }
+                }
             }
-            func.blocks[bi]
-                .insts
-                .insert(ii, IrInst::ConstInt { dst: narrow, ty: u8t.clone(), val: c & 0xff });
         }
         func.next_val = next_val;
         changed = true;
@@ -8865,17 +9139,22 @@ pub fn convert_u16_countup_to_countdown(func: &mut IrFunction) -> bool {
                     cmp_inst_idx: usize,
                     cmp_lhs_load: ValueId,
                 },
+                GuardRange {
+                    cmp_lhs_load: ValueId,
+                    cmp_rhs_val: ValueId,
+                },
             }
             let pg_kind = if matches!(func.blocks[pg_idx].term, Terminator::Goto(t) if t == header) {
                 let Some(bc) = bound_const else {
                     continue;
                 };
-                if bc <= 0
-                    || find_loop_iv_init(func, &cfg, pre_or_guard_id, iv_slot, &consts) != Some(0)
-                {
+                let Some(start_c) = find_loop_iv_init(func, &cfg, pre_or_guard_id, iv_slot, &consts) else {
+                    continue;
+                };
+                if start_c < 0 || bc <= start_c {
                     continue;
                 }
-                PgKind::UncondConst(bc)
+                PgKind::UncondConst(bc - start_c)
             } else if let Terminator::Branch {
                 cond: g_cond,
                 then_bb: g_then,
@@ -8907,9 +9186,6 @@ pub fn convert_u16_countup_to_countdown(func: &mut IrFunction) -> bool {
                         init_bb_opt = Some(pidx);
                     }
                 }
-                let Some(init_bb_idx) = init_bb_opt else {
-                    continue;
-                };
                 let pg_insts = &func.blocks[pg_idx].insts;
                 let Some(IrInst::BinOp {
                     dst: g_dst,
@@ -8933,10 +9209,20 @@ pub fn convert_u16_countup_to_countdown(func: &mut IrFunction) -> bool {
                 if !limit_matches || val_uses.get(g_lhs).copied() != Some(1) {
                     continue;
                 }
-                PgKind::Guard {
-                    init_bb_idx,
-                    cmp_inst_idx: pg_insts.len() - 1,
-                    cmp_lhs_load: *g_lhs,
+                if let Some(init_bb_idx) = init_bb_opt {
+                    PgKind::Guard {
+                        init_bb_idx,
+                        cmp_inst_idx: pg_insts.len() - 1,
+                        cmp_lhs_load: *g_lhs,
+                    }
+                } else {
+                    // Runtime or non-zero loop-invariant `start`: keep the `start < limit`
+                    // guard intact and initialize `iv_slot = limit -% start` (guaranteed >= 1
+                    // on the taken edge; `iv_slot` is dead on `else_bb`).
+                    PgKind::GuardRange {
+                        cmp_lhs_load: *g_lhs,
+                        cmp_rhs_val: *g_rhs,
+                    }
                 }
             } else {
                 continue;
@@ -9041,6 +9327,28 @@ pub fn convert_u16_countup_to_countdown(func: &mut IrFunction) -> bool {
                         then_bb: header,
                         else_bb,
                     };
+                }
+                PgKind::GuardRange {
+                    cmp_lhs_load,
+                    cmp_rhs_val,
+                } => {
+                    let trip = alloc_val();
+                    func.blocks[pg_idx].insts.extend([
+                        IrInst::BinOp {
+                            dst: trip,
+                            op: IrBinOp::Sub,
+                            mode: ArithMode::Wrapping,
+                            ty: u16t.clone(),
+                            lhs: cmp_rhs_val,
+                            rhs: cmp_lhs_load,
+                            site_id: 0,
+                        },
+                        IrInst::StoreLocal {
+                            slot: iv_slot,
+                            val: trip,
+                            ty: u16t.clone(),
+                        },
+                    ]);
                 }
             }
 

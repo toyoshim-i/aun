@@ -14474,3 +14474,106 @@ fn z80_e2e_issue74_second_struct_ptr_in_iy_loop_and_cross_block() {
     assert_eq!(cpu.hl(), 100);
     assert_eq!(cpu.read16(b1), 210);
 }
+
+#[test]
+fn z80_e2e_issue111_runtime_bound_countdowns_narrow_to_u8() {
+    let src = r#"
+        static mut BUF: [u8; 256] = [1u8; 256];
+
+        pub fn sum_u8_len(n: u8) -> u16 {
+            let mut acc: u16 = 0u16;
+            for i in 0u16..(n as u16) {
+                acc = acc +% (BUF[i] as u16);
+            }
+            acc
+        }
+
+        pub fn sum_start_to_256(start: u8) -> u16 {
+            let mut acc: u16 = 0u16;
+            for i in (start as u16)..256u16 {
+                acc = acc +% (BUF[i] as u16);
+            }
+            acc
+        }
+
+        pub fn sum_range_u8(start: u8, end: u8) -> u16 {
+            let mut acc: u16 = 0u16;
+            for i in (start as u16)..(end as u16) {
+                acc = acc +% (BUF[i] as u16);
+            }
+            acc
+        }
+
+        pub fn count_unbounded_u16(n: u16) -> u16 {
+            let mut acc: u16 = 0u16;
+            for _i in 0u16..n {
+                acc = acc +% 1u16;
+            }
+            acc
+        }
+    "#;
+
+    let prog = aun_front::compile_str(0, src).expect("front");
+    for opts in [CompileOptions::debug(), CompileOptions::release()] {
+        let is_release = opts.release;
+        let out = aun_z80::compile_z80_with_options(&prog, &[], opts).expect("z80");
+        let slice_fn = |name: &str| {
+            let marker = format!("{name}:\n");
+            let rest = out
+                .asm_listing
+                .split(&marker)
+                .nth(1)
+                .unwrap_or_else(|| panic!("missing {name} in:\n{}", out.asm_listing));
+            rest.split("\n\n").next().unwrap_or(rest).to_string()
+        };
+
+        if is_release {
+            for name in ["sum_u8_len", "sum_start_to_256", "sum_range_u8"] {
+                let body = slice_fn(name);
+                assert!(
+                    !body.contains("dec bc"),
+                    "{name} should narrow runtime countdown to 8-bit instead of dec bc:\n{body}"
+                );
+            }
+        }
+
+        let mut cpu = Z80::new();
+        let mut hal = MockHal::default();
+        cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+            .copy_from_slice(&out.resident_bin);
+        // Initialize BUF[0..256] = 1
+        let buf_addr = out.globals.iter().find(|g| g.name == "BUF").unwrap().addr;
+        for k in 0..256u16 {
+            cpu.write8(buf_addr + k, 1);
+        }
+
+        // sum_u8_len: 0, 1, 5, 255
+        for n in [0u8, 1, 5, 255] {
+            cpu.a = n;
+            cpu.call(&mut hal, out.symbols["sum_u8_len"], 0, 200_000);
+            assert_eq!(cpu.hl(), n as u16, "sum_u8_len({n})");
+        }
+
+        // sum_start_to_256: 0 (256 iters!), 1 (255 iters), 250 (6 iters), 255 (1 iter)
+        for start in [0u8, 1, 250, 255] {
+            cpu.a = start;
+            cpu.call(&mut hal, out.symbols["sum_start_to_256"], 0, 200_000);
+            assert_eq!(cpu.hl(), 256u16 - start as u16, "sum_start_to_256({start})");
+        }
+
+        // sum_range_u8: empty (0..0, 10..10, 20..5) and non-empty (3..10, 0..255)
+        for (s, e) in [(0u8, 0u8), (10, 10), (20, 5), (3, 10), (0, 255)] {
+            cpu.a = s;
+            cpu.e = e;
+            cpu.call(&mut hal, out.symbols["sum_range_u8"], e as u16, 200_000);
+            let expected = if s < e { (e - s) as u16 } else { 0 };
+            assert_eq!(cpu.hl(), expected, "sum_range_u8({s}, {e})");
+        }
+
+        // count_unbounded_u16: must still handle 0, 256, 257 accurately.
+        for n in [0u16, 1, 256, 257] {
+            cpu.call(&mut hal, out.symbols["count_unbounded_u16"], n, 200_000);
+            assert_eq!(cpu.hl(), n, "count_unbounded_u16({n})");
+        }
+    }
+}
