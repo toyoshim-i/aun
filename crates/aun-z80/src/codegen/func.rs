@@ -2858,6 +2858,8 @@ pub(crate) fn detect_countdown_latch(
     Some((skip_from, *slot, then_bb, else_bb))
 }
 
+// TODO(#125): the instruction count rejects bodies whose final `jr` proves the target is
+// in `djnz` range, leaving `dec b; jr nz` latches.
 fn can_use_direct_djnz(
     program: &IrProgram,
     func: &IrFunction,

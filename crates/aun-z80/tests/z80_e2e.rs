@@ -15675,3 +15675,95 @@ fn z80_e2e_iy_pointer_survives_32bit_mul_div_helpers() {
         assert!(step.contains("call __aun_mul32"), "{tag}:\n{step}");
     }
 }
+
+#[test]
+fn z80_e2e_issue111_runtime_start_countdowns_use_byte_latches() {
+    // The `collide_walls` shapes from #111: runtime or Phi starts and ends, an IX-strided
+    // element and `continue`. Each should count down in one byte register.
+    let src = r#"
+        struct Seg { min_x: u8, max_x: u8, min_y: u16, max_y: u16, x1: i16, y1: i16, nx: i16, ny: i16, pad: [u8; 11] }
+        const SEGS: [Seg; 4] = [
+            Seg { min_x: 1u8, max_x: 9u8, min_y: 2u16, max_y: 3u16, x1: 1i16, y1: 2i16, nx: 3i16, ny: 4i16, pad: [0u8; 11] },
+            Seg { min_x: 5u8, max_x: 9u8, min_y: 2u16, max_y: 3u16, x1: 1i16, y1: 2i16, nx: 30i16, ny: 4i16, pad: [0u8; 11] },
+            Seg { min_x: 50u8, max_x: 9u8, min_y: 2u16, max_y: 3u16, x1: 1i16, y1: 2i16, nx: 300i16, ny: 4i16, pad: [0u8; 11] },
+            Seg { min_x: 0u8, max_x: 9u8, min_y: 2u16, max_y: 3u16, x1: 1i16, y1: 2i16, nx: 3000i16, ny: 4i16, pad: [0u8; 11] },
+        ];
+        static mut HIT: u16 = 0u16;
+        static mut BIG: [u8; 300] = [1u8; 300];
+
+        #[inline(never)]
+        fn t3(start: u8, bx: u8) { for wi in (start as u16)..4u16 { if bx < SEGS[wi].min_x { continue; } HIT = HIT +% (SEGS[wi].nx as u16); } }
+        #[inline(never)]
+        fn t4(bx: u8) { let ws: u16 = if bx < 10u8 { 2u16 } else { 0u16 }; for wi in ws..4u16 { if bx < SEGS[wi].min_x { continue; } HIT = HIT +% (SEGS[wi].nx as u16); } }
+        #[inline(never)]
+        fn t5(bx: u8) { let we: u16 = if bx < 10u8 { 2u16 } else { 4u16 }; for wi in 0u16..we { if bx < SEGS[wi].min_x { continue; } HIT = HIT +% (SEGS[wi].nx as u16); } }
+        #[inline(never)]
+        fn t6(bx: u8, by: u16) {
+            let mut ws: u16 = 0u16; let mut we: u16 = 0u16;
+            if by < 161u16 { ws = 0u16; we = 1u16; }
+            else if by < 246u16 { ws = if bx < 20u8 { 2u16 } else { 0u16 }; we = 4u16; }
+            else { ws = if bx < 120u8 { 1u16 } else { 0u16 }; we = 4u16; }
+            for wi in ws..we { if bx < SEGS[wi].min_x { continue; } HIT = HIT +% (SEGS[wi].nx as u16); }
+        }
+        // More than 255 iterations: stays a 16-bit count.
+        #[inline(never)]
+        fn wide(start: u16) { for i in start..300u16 { HIT = HIT +% (BIG[i] as u16); } }
+
+        pub fn run(seed: u8) -> u16 {
+            HIT = 0u16;
+            t3(seed & 7u8, seed);
+            t4(seed);
+            t5(seed);
+            t6(seed, (seed as u16) *% 2u16);
+            wide((seed as u16) *% 3u16);
+            HIT
+        }
+    "#;
+    let segs: [(u8, u16); 4] = [(1, 3), (5, 30), (50, 300), (0, 3000)];
+    let walk = |hit: &mut u16, bx: u8, ws: u16, we: u16| {
+        for wi in ws..we {
+            let (min_x, nx) = segs[wi as usize];
+            if bx >= min_x {
+                *hit = hit.wrapping_add(nx);
+            }
+        }
+    };
+    let expected = |seed: u8| {
+        let mut hit = 0u16;
+        walk(&mut hit, seed, u16::from(seed & 7), 4);
+        walk(&mut hit, seed, if seed < 10 { 2 } else { 0 }, 4);
+        walk(&mut hit, seed, 0, if seed < 10 { 2 } else { 4 });
+        let by = u16::from(seed) * 2;
+        let (ws, we) = if by < 161 {
+            (0, 1)
+        } else if by < 246 {
+            (if seed < 20 { 2 } else { 0 }, 4)
+        } else {
+            (if seed < 120 { 1 } else { 0 }, 4)
+        };
+        walk(&mut hit, seed, ws, we);
+        hit.wrapping_add(300u16.saturating_sub(u16::from(seed) * 3))
+    };
+    for (tag, opts) in [
+        ("i111_rel", CompileOptions::release()),
+        ("i111_dbg", CompileOptions::default()),
+    ] {
+        let seeds = [0u8, 1, 3, 4, 5, 7, 9, 10, 60, 81, 100, 123, 130, 200, 255];
+        let (sdas, got) = run_seeds(tag, src, opts, &seeds);
+        let want: Vec<u16> = seeds.iter().map(|&s| expected(s)).collect();
+        assert_eq!(got, want, "{tag}");
+        if tag == "i111_rel" {
+            for name in ["t3", "t4", "t5", "t6"] {
+                let body = sdas
+                    .split(&format!("\n{name}:"))
+                    .nth(1)
+                    .unwrap()
+                    .split("\n\n")
+                    .next()
+                    .unwrap();
+                assert!(!body.contains("inc bc") && !body.contains("dec bc"), "{name}:\n{body}");
+                assert!(body.contains("dec b\n") || body.contains("djnz"), "{name}:\n{body}");
+            }
+        }
+    }
+}

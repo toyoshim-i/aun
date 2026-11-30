@@ -8229,6 +8229,13 @@ fn prove_u16_val_range(
             (0, l_hi.min(r_hi))
         }
         IrInst::BinOp {
+            op: IrBinOp::Sub,
+            mode: ArithMode::Saturating,
+            ty: IrType::Int(IntType::U16),
+            lhs,
+            ..
+        } => (0, prove_u16_val_range(func, *lhs, defs, consts, depth + 1).1),
+        IrInst::BinOp {
             op: IrBinOp::Rem,
             rhs,
             ..
@@ -8574,6 +8581,43 @@ pub fn narrow_constant_countdowns(func: &mut IrFunction) -> bool {
                             *val = *u8_src;
                             *ty = u8t.clone();
                         }
+                    } else if let Some(IrInst::BinOp {
+                        op: IrBinOp::Sub,
+                        mode: ArithMode::Saturating,
+                        lhs,
+                        rhs,
+                        ..
+                    }) = defs.get(&rv)
+                        && prove_u16_val_range(func, *lhs, &defs, &consts, 0).1 <= 255
+                        && prove_u16_val_range(func, *rhs, &defs, &consts, 0).1 <= 255
+                    {
+                        // `limit -| start` with byte-sized operands is a byte subtraction.
+                        let (l8, r8, d8) = (next_val, next_val + 1, next_val + 2);
+                        next_val += 3;
+                        if let IrInst::StoreLocal { val, ty, .. } = &mut func.blocks[bi].insts[ii] {
+                            *val = d8;
+                            *ty = u8t.clone();
+                        }
+                        let narrow = |dst, v| IrInst::Cast {
+                            dst,
+                            val: v,
+                            from_ty: u16t.clone(),
+                            to_ty: u8t.clone(),
+                        };
+                        let sub = IrInst::BinOp {
+                            dst: d8,
+                            op: IrBinOp::Sub,
+                            mode: ArithMode::Saturating,
+                            ty: u8t.clone(),
+                            lhs: l8,
+                            rhs: r8,
+                            site_id: 0,
+                        };
+                        let (lhs, rhs) = (*lhs, *rhs);
+                        let block = &mut func.blocks[bi].insts;
+                        block.insert(ii, sub);
+                        block.insert(ii, narrow(r8, rhs));
+                        block.insert(ii, narrow(l8, lhs));
                     } else {
                         let narrow = next_val;
                         next_val += 1;
@@ -8603,9 +8647,14 @@ pub fn narrow_constant_countdowns(func: &mut IrFunction) -> bool {
     changed
 }
 
-/// Converts dead count-up `u16` induction variables (`i = 0; i < limit; i += 1`) into
-/// `u16` countdowns (`rem = limit; rem != 0; rem -= 1`) so Z80 codegen keeps `rem` in `BC`
-/// (`dec bc; ld a, b; or c; jp nz`) without reloading `limit` (e.g. `s.len()`) per iteration.
+/// Converts dead count-up `u16` induction variables (`i = start; i < limit; i += 1`) into
+/// `u16` countdowns (`rem = limit -| start; rem != 0; rem -= 1`) so Z80 codegen keeps `rem`
+/// in `BC` (`dec bc; ld a, b; or c; jp nz`) without reloading `limit` (e.g. `s.len()`) per
+/// iteration. Unrotated loops are rotated so the latch tests the count and the header only
+/// guards entry, letting `narrow_constant_countdowns` turn byte-sized counts into `dec b`.
+///
+/// TODO(#125): an induction variable that stays live (e.g. as an array index) is not
+/// narrowed and keeps counting up in 16 bits.
 pub fn convert_u16_countup_to_countdown(func: &mut IrFunction) -> bool {
     if func.blocks.is_empty() {
         return false;
@@ -8775,11 +8824,14 @@ pub fn convert_u16_countup_to_countdown(func: &mut IrFunction) -> bool {
             let iv_slot = *iv_slot;
             if ((iv_slot as usize) < escaped.len() && escaped[iv_slot as usize])
                 || !is_u16_slot(iv_slot)
-                || find_loop_iv_init(func, &cfg, pre_or_guard_id, iv_slot, &consts) != Some(0)
                 || slot_live_out_at_any_exit(func, &cfg, &body, iv_slot)
             {
                 continue;
             }
+            // Any other start counts `limit -| start` times: the saturating difference is zero
+            // exactly when `start >= limit` would skip the loop.
+            let starts_at_zero =
+                find_loop_iv_init(func, &cfg, pre_or_guard_id, iv_slot, &consts) == Some(0);
 
             // Check `limit` (`rhs`) can be materialized in `pre_or_guard_id`.
             fn can_inv_hdr(
@@ -8894,7 +8946,8 @@ pub fn convert_u16_countup_to_countdown(func: &mut IrFunction) -> bool {
                     break;
                 }
             }
-            let Some((_, latch_add_ii, _, l_v, one_v)) = latch_add_info else {
+            let Some((latch_store_ii, latch_add_ii, latch_new_v, l_v, one_v)) = latch_add_info
+            else {
                 continue;
             };
             if bad_iv || iv_loads_body != 2 || val_uses.get(lhs).copied() != Some(1) {
@@ -8945,20 +8998,58 @@ pub fn convert_u16_countup_to_countdown(func: &mut IrFunction) -> bool {
                 &mut pre_extra,
                 &mut alloc_val,
             );
+            let pre_count_v = if starts_at_zero {
+                pre_limit_v
+            } else {
+                let start = alloc_val();
+                let count = alloc_val();
+                pre_extra.push(IrInst::LoadLocal {
+                    dst: start,
+                    slot: iv_slot,
+                    ty: u16t.clone(),
+                });
+                pre_extra.push(IrInst::BinOp {
+                    dst: count,
+                    op: IrBinOp::Sub,
+                    mode: ArithMode::Saturating,
+                    ty: u16t.clone(),
+                    lhs: pre_limit_v,
+                    rhs: start,
+                    site_id: 0,
+                });
+                count
+            };
             // Replace trailing `iv_slot = 0` store in preheader if nothing after it reads `iv_slot`.
             let pre_insts = &mut func.blocks[pg_idx].insts;
-            if let Some(pos) = pre_insts.iter().rposition(
-                |i| matches!(i, IrInst::StoreLocal { slot, .. } if *slot == iv_slot),
-            ) && !pre_insts[pos + 1..]
-                .iter()
-                .any(|i| matches!(i, IrInst::LoadLocal { slot, .. } if *slot == iv_slot))
+            if starts_at_zero
+                && let Some(pos) = pre_insts.iter().rposition(
+                    |i| matches!(i, IrInst::StoreLocal { slot, .. } if *slot == iv_slot),
+                )
+                && !pre_insts[pos + 1..]
+                    .iter()
+                    .any(|i| matches!(i, IrInst::LoadLocal { slot, .. } if *slot == iv_slot))
             {
                 pre_insts.remove(pos);
             }
             pre_insts.extend(pre_extra);
+            // A nonzero start is read from `iv_slot` above, so the count gets a slot of its own
+            // whose only other reads are the entry guard and the latch.
+            let cnt_slot = if starts_at_zero {
+                iv_slot
+            } else {
+                let id = func.locals.len() as SlotId;
+                func.locals.push(LocalSlot {
+                    id,
+                    name: format!("__cd_{id}"),
+                    ty: u16t.clone(),
+                    mutable: true,
+                });
+                id
+            };
+            let pre_insts = &mut func.blocks[pg_idx].insts;
             pre_insts.push(IrInst::StoreLocal {
-                slot: iv_slot,
-                val: pre_limit_v,
+                slot: cnt_slot,
+                val: pre_count_v,
                 ty: u16t.clone(),
             });
 
@@ -8968,7 +9059,7 @@ pub fn convert_u16_countup_to_countdown(func: &mut IrFunction) -> bool {
             func.blocks[hdr_idx].insts = vec![
                 IrInst::LoadLocal {
                     dst: h_cur,
-                    slot: iv_slot,
+                    slot: cnt_slot,
                     ty: u16t.clone(),
                 },
                 IrInst::ConstInt {
@@ -8996,6 +9087,48 @@ pub fn convert_u16_countup_to_countdown(func: &mut IrFunction) -> bool {
                 *al = l_v;
                 *ar = one_v;
             }
+            // Rotate: the latch tests the decremented count itself and the header only guards
+            // entry, which is the shape `narrow_constant_countdowns` and `djnz` lowering expect.
+            // The counter update moves to the end of the latch; nothing else reads `iv_slot`.
+            let latch_insts = &mut func.blocks[latch_idx].insts;
+            let latch_load_ii = latch_insts
+                .iter()
+                .position(|i| matches!(i, IrInst::LoadLocal { dst, .. } if *dst == l_v))
+                .expect("latch counter load");
+            let mut moved: Vec<IrInst> = Vec::new();
+            let mut idxs = [latch_load_ii, latch_add_ii, latch_store_ii];
+            idxs.sort_unstable();
+            for &i in idxs.iter().rev() {
+                moved.push(latch_insts.remove(i));
+            }
+            moved.reverse();
+            for inst in &mut moved {
+                if let IrInst::LoadLocal { slot, .. } | IrInst::StoreLocal { slot, .. } = inst {
+                    *slot = cnt_slot;
+                }
+            }
+            latch_insts.extend(moved);
+            let l_zero = alloc_val();
+            let l_nz = alloc_val();
+            latch_insts.push(IrInst::ConstInt {
+                dst: l_zero,
+                ty: u16t.clone(),
+                val: 0,
+            });
+            latch_insts.push(IrInst::BinOp {
+                dst: l_nz,
+                op: IrBinOp::Ne,
+                mode: ArithMode::Wrapping,
+                ty: u16t.clone(),
+                lhs: latch_new_v,
+                rhs: l_zero,
+                site_id: 0,
+            });
+            func.blocks[latch_idx].term = Terminator::Branch {
+                cond: l_nz,
+                then_bb,
+                else_bb,
+            };
             func.next_val = next_val;
             any_changed = true;
             continue;
