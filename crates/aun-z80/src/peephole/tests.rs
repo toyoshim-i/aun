@@ -1619,3 +1619,74 @@ foo:
         assert!(got.contains("ld e, (iy + 4)"), "{got}");
         assert!(!got.contains("ld e, a"), "{got}");
     }
+
+    #[test]
+    fn issue75_ix_store_forwarded_via_free_de_and_private_ram_reload() {
+        // Mirrors `step_ball_substep_bb9` from #75:
+        // 1. `(ix + 7)` stored from HL, then HL overwritten by `(ix + 5)`, then `(ix + 7)` reloaded.
+        //    DE is free in between and overwritten by the later `(ix + 5)` reload -> save HL to DE
+        //    right after the store so the `(ix + 7)` reload becomes `ld h, d; ld l, e`.
+        // 2. `(ix + 5)` is spilled to private scratch `(__aun_ram + 337)` and later reloaded into DE
+        //    -> `ld de, (__aun_ram + 337)` instead of `ld e, (ix + 5); ld d, (ix + 6)`.
+        let input = "\
+step_ball_substep:
+    ld l, (ix + 7)
+    ld h, (ix + 8)
+    ld de, (__aun_ram + 337)
+    add hl, de
+    ld (ix + 7), l
+    ld (ix + 8), h
+    ld l, (ix + 5)
+    ld h, (ix + 6)
+    ld (__aun_ram + 337), hl
+    ld l, (ix + 7)
+    ld h, (ix + 8)
+    ld b, h
+    ld c, l
+    ld hl, 0x0400
+    ld e, (ix + 5)
+    ld d, (ix + 6)
+    ret ; @live=b,c,d,e,h,l
+";
+        let lines: Vec<String> = input.lines().map(String::from).collect();
+        let mut ranges = HashMap::new();
+        ranges.insert("step_ball_substep".to_string(), vec![(0xC000u16, 0xC200u16)]);
+        let mut with_base = vec!["__aun_ram = 0xC000".to_string()];
+        with_base.extend(lines);
+        let (out, changed) = super::reg_cache::eliminate_redundant_reg_reloads(&with_base, &ranges);
+        assert!(changed);
+        let got = out.join("\n");
+        assert!(
+            got.contains("ld d, h\n    ld e, l") && got.contains("ld h, d\n    ld l, e"),
+            "expected (ix+7) forwarded via DE:\n{got}"
+        );
+        assert!(
+            got.contains("ld de, (__aun_ram + 337)"),
+            "expected (ix+5) reloaded from private scratch:\n{got}"
+        );
+        assert!(
+            !got.contains("ld e, (ix + 5)"),
+            "redundant (ix+5) reload should be eliminated:\n{got}"
+        );
+
+        // Soundness: if DE is live after the `(ix + 7)` reload into HL, do NOT clobber DE.
+        let live_de = "\
+keep_de:
+    ld (ix + 7), l
+    ld (ix + 8), h
+    ld l, (ix + 5)
+    ld h, (ix + 6)
+    ld l, (ix + 7)
+    ld h, (ix + 8)
+    add hl, de
+    ret ; @live=h,l
+";
+        let lines_live: Vec<String> = live_de.lines().map(String::from).collect();
+        let (out_live, _) =
+            super::reg_cache::eliminate_redundant_reg_reloads(&lines_live, &HashMap::new());
+        let got_live = out_live.join("\n");
+        assert!(
+            !got_live.contains("ld d, h"),
+            "must not clobber live DE:\n{got_live}"
+        );
+    }

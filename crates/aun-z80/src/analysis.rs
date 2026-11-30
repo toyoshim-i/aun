@@ -488,17 +488,28 @@ impl ProgramAnalysis {
         }
 
         // Interprocedural fixpoint: synthesize forwarding-only callers (`step_substep`) and promote
-        // low-access / inner-region callees when resident callers share matching `IX`.
+        // low-access / inner-region callees when callers in the same overlay (or calling into
+        // resident code) share matching `IX`.
+        let can_direct_fast_ix_call = |caller: &IrFunction, callee: &IrFunction| -> bool {
+            if caller.blocks.is_empty()
+                || callee.blocks.is_empty()
+                || callee.interrupt_source.is_some()
+            {
+                return false;
+            }
+            let callee_is_resident =
+                callee.overlay_state.is_none() && callee.owner_state.is_none();
+            callee_is_resident
+                || (caller.overlay_state == callee.overlay_state
+                    && caller.owner_state == callee.owner_state)
+        };
         for _round in 0..4 {
             let mut changed = false;
 
             // (a) Forwarding-only caller synthesis.
             for caller_idx in 0..n {
                 let caller = &program.functions[caller_idx];
-                let caller_is_resident = !caller.blocks.is_empty()
-                    && caller.overlay_state.is_none()
-                    && caller.owner_state.is_none();
-                if !caller_is_resident
+                if caller.blocks.is_empty()
                     || fns[caller_idx].ix_param_slot.is_some()
                     || fns[caller_idx].ix_local_slot.is_some()
                     || fns[caller_idx].ix_static_elem.is_some()
@@ -529,11 +540,7 @@ impl ProgramAnalysis {
                             continue;
                         }
                         let callee = &program.functions[cidx];
-                        if callee.blocks.is_empty()
-                            || callee.interrupt_source.is_some()
-                            || callee.overlay_state.is_some()
-                            || callee.owner_state.is_some()
-                        {
+                        if !can_direct_fast_ix_call(caller, callee) {
                             continue;
                         }
                         let mut cands_iter: Vec<&IxStaticElem> = Vec::new();
@@ -628,8 +635,6 @@ impl ProgramAnalysis {
                 if fns[cidx].ix_param_slot.is_some()
                     || callee.blocks.is_empty()
                     || callee.interrupt_source.is_some()
-                    || callee.overlay_state.is_some()
-                    || callee.owner_state.is_some()
                 {
                     continue;
                 }
@@ -639,10 +644,7 @@ impl ProgramAnalysis {
                             return false;
                         }
                         let caller = &program.functions[caller_idx];
-                        if caller.blocks.is_empty()
-                            || caller.overlay_state.is_some()
-                            || caller.owner_state.is_some()
-                        {
+                        if !can_direct_fast_ix_call(caller, callee) {
                             return false;
                         }
                         let cfg_opt: Option<aun_ir::cfg::Cfg> = if fns[caller_idx]
@@ -744,17 +746,15 @@ impl ProgramAnalysis {
             }
         }
 
-        // Identify resident call sites where caller and callee share the same hoisted
-        // static-struct-array `IX` base and caller passes its hoisted index param/local directly,
-        // enabling a zero-recompute internal `{sym}__ix` / direct `IX`-in-reg fast ABI.
+        // Identify direct call sites (resident->resident, overlay->resident, or same-overlay)
+        // where caller and callee share the same hoisted static-struct-array `IX` base and caller
+        // passes its hoisted index param/local directly, enabling `{sym}__ix` / direct `IX` ABI.
         let mut fast_call_count = vec![0usize; n];
         let mut normal_call_count = vec![0usize; n];
         for (caller_idx, caller) in program.functions.iter().enumerate() {
             if caller.blocks.is_empty() {
                 continue;
             }
-            let caller_is_resident =
-                caller.overlay_state.is_none() && caller.owner_state.is_none();
             let cfg_opt: Option<aun_ir::cfg::Cfg> = if fns[caller_idx]
                 .ix_static_elem
                 .as_ref()
@@ -776,12 +776,8 @@ impl ProgramAnalysis {
                         continue;
                     }
                     let callee = &program.functions[cidx];
-                    let qualified = caller_is_resident
-                        && cidx != caller_idx
-                        && !callee.blocks.is_empty()
-                        && callee.interrupt_source.is_none()
-                        && callee.overlay_state.is_none()
-                        && callee.owner_state.is_none()
+                    let qualified = cidx != caller_idx
+                        && can_direct_fast_ix_call(caller, callee)
                         && fns[cidx].ix_static_elem.as_ref().is_some_and(|k_ise| {
                             k_ise.hoist_param.is_some_and(|k_hp| {
                                 call_site_matches_callee_ix(
@@ -820,16 +816,14 @@ impl ProgramAnalysis {
         for (i, func) in program.functions.iter().enumerate() {
             if fast_call_count[i] > 0 {
                 fns[i].has_ix_static_fast_entry = true;
-                let is_private_resident = !func.is_pub
+                let is_private_direct = !func.is_pub
                     && func.export_name.is_none()
                     && func.name != "main"
                     && !func.is_test
                     && func.interrupt_source.is_none()
-                    && func.overlay_state.is_none()
-                    && func.owner_state.is_none()
                     && !addr_taken_fns.contains(&i)
                     && !machine_method_fns.contains(&i);
-                if normal_call_count[i] == 0 && is_private_resident {
+                if normal_call_count[i] == 0 && is_private_direct {
                     fns[i].ix_static_only_fast = true;
                 }
             }

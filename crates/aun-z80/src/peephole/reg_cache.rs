@@ -1,11 +1,9 @@
 use super::*;
 
-// TODO(#75): a field just stored from `HL` is reloaded if `HL` is overwritten before the
-// next use. Keeping it needs a copy into a free register pair, chosen by register allocation.
 /// CFG-aware register-value cache across basic blocks within each function:
 /// Tracks which fixed/relocatable memory addresses currently match `HL`, `DE`, and `A`
-/// (and which `(ix + d)` 16-bit pair currently matches `HL`), propagating states into
-/// intra-function `_bb<digits>` labels via predecessor intersection.
+/// (and which `(ix + d)` 16-bit pair currently matches `HL`, `DE`, `BC`, or private RAM),
+/// propagating states into intra-function `_bb<digits>` labels via predecessor intersection.
 #[derive(Clone, Default, PartialEq, Eq)]
 struct RegCache {
     hl_addrs: HashSet<MemAddr>,
@@ -13,7 +11,10 @@ struct RegCache {
     a_addrs: HashSet<MemAddr>,
     hl_ix_disp: Option<i8>,
     de_ix_disp: Option<i8>,
+    bc_ix_disp: Option<i8>,
     a_ix_disp: Option<i8>,
+    /// Private RAM slots currently holding the exact 16-bit value of `(ix + d)`.
+    ix_disp_in_mem: HashMap<i8, MemAddr>,
     a_eq_reg: Option<char>,
     a_imm: Option<u8>,
     a_zero_flags: bool,
@@ -28,12 +29,45 @@ impl RegCache {
         self.a_addrs.clear();
         self.hl_ix_disp = None;
         self.de_ix_disp = None;
+        self.bc_ix_disp = None;
         self.a_ix_disp = None;
+        self.ix_disp_in_mem.clear();
         self.a_eq_reg = None;
         self.a_imm = None;
         self.a_zero_flags = false;
         self.hl_base_off = None;
         self.de_imm = None;
+    }
+
+    fn clear_ix_caches(&mut self) {
+        self.hl_ix_disp = None;
+        self.de_ix_disp = None;
+        self.bc_ix_disp = None;
+        self.a_ix_disp = None;
+        self.ix_disp_in_mem.clear();
+    }
+
+    fn invalidate_ix_byte(&mut self, wd: i8) {
+        if let Some(hd) = self.hl_ix_disp
+            && (wd == hd || hd.checked_add(1) == Some(wd))
+        {
+            self.hl_ix_disp = None;
+        }
+        if let Some(dd) = self.de_ix_disp
+            && (wd == dd || dd.checked_add(1) == Some(wd))
+        {
+            self.de_ix_disp = None;
+        }
+        if let Some(bd) = self.bc_ix_disp
+            && (wd == bd || bd.checked_add(1) == Some(wd))
+        {
+            self.bc_ix_disp = None;
+        }
+        if self.a_ix_disp == Some(wd) {
+            self.a_ix_disp = None;
+        }
+        self.ix_disp_in_mem
+            .retain(|&d, _| wd != d && d.checked_add(1) != Some(wd));
     }
 
     fn intersect_with(&mut self, other: &RegCache) {
@@ -46,9 +80,14 @@ impl RegCache {
         if self.de_ix_disp != other.de_ix_disp {
             self.de_ix_disp = None;
         }
+        if self.bc_ix_disp != other.bc_ix_disp {
+            self.bc_ix_disp = None;
+        }
         if self.a_ix_disp != other.a_ix_disp {
             self.a_ix_disp = None;
         }
+        self.ix_disp_in_mem
+            .retain(|k, v| other.ix_disp_in_mem.get(k) == Some(v));
         if self.a_eq_reg != other.a_eq_reg {
             self.a_eq_reg = None;
         }
@@ -72,35 +111,167 @@ impl RegCache {
             MemAddr::Fixed(a) => (false, a as u32),
         };
         let a_end = a_start + width as u32;
-        let bad = |set: &mut HashSet<MemAddr>, reg_w: u16| {
-            set.retain(|&x| {
-                let (x_u, x_start) = match x {
-                    MemAddr::Uchiguri(o) => (true, o as u32),
-                    MemAddr::Fixed(a) => (false, a as u32),
-                };
-                if x_u != is_u {
-                    return true;
-                }
-                let x_end = x_start + reg_w as u32;
-                x_end <= a_start || a_end <= x_start
-            });
-        };
-        bad(&mut self.hl_addrs, 2);
-        bad(&mut self.de_addrs, 2);
-        bad(&mut self.a_addrs, 1);
-        if let Some((base, _)) = self.hl_base_off {
-            let (b_u, b_start) = match base {
+        let overlaps = |x: MemAddr, reg_w: u16| -> bool {
+            let (x_u, x_start) = match x {
                 MemAddr::Uchiguri(o) => (true, o as u32),
                 MemAddr::Fixed(a) => (false, a as u32),
             };
-            if b_u == is_u {
-                let b_end = b_start + 2;
-                if !(b_end <= a_start || a_end <= b_start) {
-                    self.hl_base_off = None;
+            if x_u != is_u {
+                return false;
+            }
+            let x_end = x_start + reg_w as u32;
+            !(x_end <= a_start || a_end <= x_start)
+        };
+        self.hl_addrs.retain(|&x| !overlaps(x, 2));
+        self.de_addrs.retain(|&x| !overlaps(x, 2));
+        self.a_addrs.retain(|&x| !overlaps(x, 1));
+        self.ix_disp_in_mem.retain(|_, &mut x| !overlaps(x, 2));
+        if let Some((base, _)) = self.hl_base_off
+            && overlaps(base, 2)
+        {
+            self.hl_base_off = None;
+        }
+    }
+}
+
+fn format_mem_addr(addr: MemAddr) -> String {
+    match addr {
+        MemAddr::Uchiguri(0) => "(__aun_ram)".to_string(),
+        MemAddr::Uchiguri(off) => format!("(__aun_ram + {off})"),
+        MemAddr::Fixed(a) => format!("(0x{a:04X})"),
+    }
+}
+
+fn inst_touches_de(mnemonic: &str, ops: &[String]) -> bool {
+    if matches!(mnemonic, "ldir" | "lddr" | "exx") {
+        return true;
+    }
+    if mnemonic == "ex" {
+        return true;
+    }
+    ops.iter().any(|op| {
+        let o = op.trim().to_ascii_lowercase();
+        matches!(o.as_str(), "d" | "e" | "de" | "(de)")
+    })
+}
+
+fn inst_writes_hl(mnemonic: &str, ops: &[String]) -> bool {
+    match mnemonic {
+        "ld" => ops.first().is_some_and(|o| {
+            matches!(o.trim().to_ascii_lowercase().as_str(), "hl" | "h" | "l")
+        }),
+        "add" | "adc" | "sbc" => ops.first().is_some_and(|o| o.eq_ignore_ascii_case("hl")),
+        "inc" | "dec" | "pop" | "sla" | "sra" | "srl" | "rl" | "rr" | "rlc" | "rrc" => ops
+            .first()
+            .is_some_and(|o| matches!(o.trim().to_ascii_lowercase().as_str(), "hl" | "h" | "l")),
+        "set" | "res" => ops
+            .get(1)
+            .is_some_and(|o| matches!(o.trim().to_ascii_lowercase().as_str(), "h" | "l")),
+        "ex" | "exx" | "ldir" | "lddr" => true,
+        _ => false,
+    }
+}
+
+/// Checks whether a straight-line basic block after `ld (ix + wd), l; ld (ix + wd + 1), h`
+/// clobbers `HL` and then reloads `(ix + wd)` into `HL` or `DE` while `DE` is completely
+/// unused in between and dead after the reload (making `ld d, h; ld e, l` a net size & cycle win).
+#[allow(clippy::too_many_arguments)]
+fn should_save_ix_store_to_de(
+    lines: &[String],
+    kinds: &[LineKind],
+    start_idx: usize,
+    wd: i8,
+    fn_start: usize,
+    fn_end: usize,
+    cur_private: Option<&Vec<(u16, u16)>>,
+    uchiguri_base: Option<u16>,
+) -> bool {
+    let mut hl_clobbered = false;
+    let mut j = start_idx;
+    while j < kinds.len() {
+        match &kinds[j] {
+            LineKind::EmptyOrComment => {
+                if lines[j].trim().starts_with("; @aun:") {
+                    return false;
                 }
+                j += 1;
+            }
+            LineKind::Label(_) | LineKind::Directive => return false,
+            LineKind::Inst { mnemonic, ops } => {
+                // Stop at any control-flow transfer or call.
+                if matches!(
+                    mnemonic.as_str(),
+                    "jp" | "jr" | "djnz" | "call" | "ret" | "reti" | "retn" | "rst" | "halt"
+                ) {
+                    return false;
+                }
+                // Check for a 16-bit reload of `(ix + wd)` into `HL` or `DE`.
+                if mnemonic == "ld"
+                    && ops.len() == 2
+                    && (ops[0].eq_ignore_ascii_case("l") || ops[0].eq_ignore_ascii_case("e"))
+                    && parse_ix_disp(&ops[1]) == Some(wd)
+                    && let Some(nj) = next_non_comment(kinds, j + 1)
+                    && let LineKind::Inst {
+                        mnemonic: m2,
+                        ops: ops2,
+                    } = &kinds[nj]
+                    && m2 == "ld"
+                    && ops2.len() == 2
+                    && ((ops[0].eq_ignore_ascii_case("l") && ops2[0].eq_ignore_ascii_case("h"))
+                        || (ops[0].eq_ignore_ascii_case("e") && ops2[0].eq_ignore_ascii_case("d")))
+                    && parse_ix_disp(&ops2[1]) == wd.checked_add(1)
+                {
+                    if !hl_clobbered {
+                        return false;
+                    }
+                    if ops[0].eq_ignore_ascii_case("e") {
+                        // Reload writes DE directly, so DE is dead before the reload.
+                        return true;
+                    }
+                    // Reload writes HL; saving into DE is safe only if DE is dead after the reload.
+                    return reg_pair_dead_after(lines, fn_start, fn_end, nj + 1, 'd', 'e');
+                }
+
+                // If DE is touched before the reload, we cannot use DE as a free holding pair.
+                if inst_touches_de(mnemonic, ops) {
+                    return false;
+                }
+                // Stop if IX itself is modified.
+                if ops.first().is_some_and(|o| o.eq_ignore_ascii_case("ix"))
+                    && matches!(mnemonic.as_str(), "ld" | "add" | "inc" | "dec" | "pop")
+                {
+                    return false;
+                }
+                // Stop if memory that could alias `(ix + wd)` is written.
+                if mnemonic == "ld" && ops.len() == 2 && ops[0].contains('(') {
+                    if let Some(d) = parse_ix_disp(&ops[0]) {
+                        if d == wd || wd.checked_add(1) == Some(d) {
+                            return false;
+                        }
+                    } else if let Some(addr) = parse_mem_ref(&ops[0]) {
+                        if !cur_private.is_some_and(|r| in_private_ranges(addr, uchiguri_base, r)) {
+                            return false;
+                        }
+                    } else {
+                        return false;
+                    }
+                } else if matches!(
+                    mnemonic.as_str(),
+                    "inc" | "dec" | "sla" | "sra" | "srl" | "rl" | "rr" | "rlc" | "rrc"
+                        | "set" | "res"
+                ) && ops.iter().any(|o| o.contains('('))
+                {
+                    return false;
+                }
+
+                if inst_writes_hl(mnemonic, ops) {
+                    hl_clobbered = true;
+                }
+                j += 1;
             }
         }
     }
+    false
 }
 
 fn parse_imm_u16(op: &str) -> Option<u16> {
@@ -325,6 +496,46 @@ pub(super) fn eliminate_redundant_reg_reloads(
                         out.push("    ld e, l".to_string());
                         cache.de_addrs = cache.hl_addrs.clone();
                         cache.de_ix_disp = Some(d0);
+                        cache.de_imm = None;
+                        changed = true;
+                        i = ni + 1;
+                        continue;
+                    }
+                    if to_hl && cache.bc_ix_disp == Some(d0) {
+                        out.push("    ld h, b".to_string());
+                        out.push("    ld l, c".to_string());
+                        cache.hl_addrs.clear();
+                        cache.hl_ix_disp = Some(d0);
+                        cache.hl_base_off = None;
+                        changed = true;
+                        i = ni + 1;
+                        continue;
+                    }
+                    if !to_hl && cache.bc_ix_disp == Some(d0) {
+                        out.push("    ld d, b".to_string());
+                        out.push("    ld e, c".to_string());
+                        cache.de_addrs.clear();
+                        cache.de_ix_disp = Some(d0);
+                        cache.de_imm = None;
+                        changed = true;
+                        i = ni + 1;
+                        continue;
+                    }
+                    if let Some(&mem_addr) = cache.ix_disp_in_mem.get(&d0) {
+                        let mem_str = format_mem_addr(mem_addr);
+                        if to_hl {
+                            out.push(format!("    ld hl, {mem_str}"));
+                            cache.hl_addrs.clear();
+                            cache.hl_addrs.insert(mem_addr);
+                            cache.hl_ix_disp = Some(d0);
+                            cache.hl_base_off = Some((mem_addr, 0));
+                        } else {
+                            out.push(format!("    ld de, {mem_str}"));
+                            cache.de_addrs.clear();
+                            cache.de_addrs.insert(mem_addr);
+                            cache.de_ix_disp = Some(d0);
+                            cache.de_imm = None;
+                        }
                         changed = true;
                         i = ni + 1;
                         continue;
@@ -336,6 +547,7 @@ pub(super) fn eliminate_redundant_reg_reloads(
                     } else {
                         cache.de_addrs.clear();
                         cache.de_ix_disp = Some(d0);
+                        cache.de_imm = None;
                     }
                     out.push(lines[i].clone());
                     for line in &lines[i + 1..=ni] {
@@ -641,20 +853,23 @@ pub(super) fn eliminate_redundant_reg_reloads(
                                 cache.de_imm = None;
                             }
                             "b" => {
+                                cache.bc_ix_disp = None;
                                 if cache.a_eq_reg == Some('b') {
                                     cache.a_eq_reg = None;
                                 }
                             }
                             "c" => {
+                                cache.bc_ix_disp = None;
                                 if cache.a_eq_reg == Some('c') {
                                     cache.a_eq_reg = None;
                                 }
                             }
-                            "bc" => cache.a_eq_reg = None,
+                            "bc" => {
+                                cache.bc_ix_disp = None;
+                                cache.a_eq_reg = None;
+                            }
                             "ix" => {
-                                cache.hl_ix_disp = None;
-                                cache.de_ix_disp = None;
-                                cache.a_ix_disp = None;
+                                cache.clear_ix_caches();
                             }
                             _ => {}
                         }
@@ -699,17 +914,23 @@ pub(super) fn eliminate_redundant_reg_reloads(
                         }
                         cache.invalidate_addr_bytes(addr, w);
                         // Storing to a non-escaping local/scratch in this function cannot alias `(ix + d)`.
-                        if !cur_private.is_some_and(|r| in_private_ranges(addr, uchiguri_base, r)) {
-                            cache.hl_ix_disp = None;
-                            cache.de_ix_disp = None;
-                            cache.a_ix_disp = None;
+                        let is_priv_store =
+                            cur_private.is_some_and(|r| in_private_ranges(addr, uchiguri_base, r));
+                        if !is_priv_store {
+                            cache.clear_ix_caches();
                         }
                         match src_l.as_str() {
                             "hl" => {
                                 cache.hl_addrs.insert(addr);
+                                if private && let Some(d) = cache.hl_ix_disp {
+                                    cache.ix_disp_in_mem.insert(d, addr);
+                                }
                             }
                             "de" => {
                                 cache.de_addrs.insert(addr);
+                                if private && let Some(d) = cache.de_ix_disp {
+                                    cache.ix_disp_in_mem.insert(d, addr);
+                                }
                             }
                             "a" => {
                                 cache.a_addrs.insert(addr);
@@ -746,19 +967,7 @@ pub(super) fn eliminate_redundant_reg_reloads(
                             cache.hl_base_off = None;
                         }
                         if let Some(wd) = parse_ix_disp(&ops[0]) {
-                            if let Some(hd) = cache.hl_ix_disp
-                                && (wd == hd || hd.checked_add(1) == Some(wd))
-                            {
-                                cache.hl_ix_disp = None;
-                            }
-                            if let Some(dd) = cache.de_ix_disp
-                                && (wd == dd || dd.checked_add(1) == Some(wd))
-                            {
-                                cache.de_ix_disp = None;
-                            }
-                            if cache.a_ix_disp == Some(wd) {
-                                cache.a_ix_disp = None;
-                            }
+                            cache.invalidate_ix_byte(wd);
                             if src_l == "a" {
                                 cache.a_ix_disp = Some(wd);
                             } else if (src_l == "l" || src_l == "e")
@@ -774,19 +983,7 @@ pub(super) fn eliminate_redundant_reg_reloads(
                                     || (src_l == "e" && ops2[1].eq_ignore_ascii_case("d")))
                             {
                                 let wd1 = wd + 1;
-                                if let Some(hd) = cache.hl_ix_disp
-                                    && (wd1 == hd || hd.checked_add(1) == Some(wd1))
-                                {
-                                    cache.hl_ix_disp = None;
-                                }
-                                if let Some(dd) = cache.de_ix_disp
-                                    && (wd1 == dd || dd.checked_add(1) == Some(wd1))
-                                {
-                                    cache.de_ix_disp = None;
-                                }
-                                if cache.a_ix_disp == Some(wd1) {
-                                    cache.a_ix_disp = None;
-                                }
+                                cache.invalidate_ix_byte(wd1);
                                 if src_l == "l" {
                                     cache.hl_ix_disp = Some(wd);
                                 } else {
@@ -796,13 +993,34 @@ pub(super) fn eliminate_redundant_reg_reloads(
                                 for line in &lines[i + 1..=ni] {
                                     out.push(line.clone());
                                 }
+                                // If HL is about to be clobbered before a same-block reload of `(ix + wd)`
+                                // and DE is completely free in between, copy HL -> DE right after the store
+                                // so the later reload becomes a fast register copy (or is eliminated).
+                                if src_l == "l" {
+                                    let (fn_start, fn_end) = fn_bounds[i];
+                                    if should_save_ix_store_to_de(
+                                        lines,
+                                        &kinds,
+                                        ni + 1,
+                                        wd,
+                                        fn_start,
+                                        fn_end,
+                                        cur_private,
+                                        uchiguri_base,
+                                    ) {
+                                        out.push("    ld d, h".to_string());
+                                        out.push("    ld e, l".to_string());
+                                        cache.de_addrs = cache.hl_addrs.clone();
+                                        cache.de_ix_disp = Some(wd);
+                                        cache.de_imm = None;
+                                        changed = true;
+                                    }
+                                }
                                 i = ni + 1;
                                 continue;
                             }
                         } else {
-                            cache.hl_ix_disp = None;
-                            cache.de_ix_disp = None;
-                            cache.a_ix_disp = None;
+                            cache.clear_ix_caches();
                         }
                         out.push(lines[i].clone());
                         i += 1;
@@ -922,6 +1140,80 @@ pub(super) fn eliminate_redundant_reg_reloads(
                         continue;
                     }
 
+                    if ((dst_l == "b" && src_l == "h") || (dst_l == "c" && src_l == "l"))
+                        && let Some(ni) = next_plain_inst(lines, &kinds, i + 1)
+                        && let LineKind::Inst {
+                            mnemonic: m2,
+                            ops: ops2,
+                        } = &kinds[ni]
+                        && m2 == "ld"
+                        && ops2.len() == 2
+                        && ((dst_l == "b"
+                            && ops2[0].eq_ignore_ascii_case("c")
+                            && ops2[1].eq_ignore_ascii_case("l"))
+                            || (dst_l == "c"
+                                && ops2[0].eq_ignore_ascii_case("b")
+                                && ops2[1].eq_ignore_ascii_case("h")))
+                    {
+                        cache.bc_ix_disp = cache.hl_ix_disp;
+                        cache.a_eq_reg = None;
+                        out.push(lines[i].clone());
+                        for line in &lines[i + 1..=ni] {
+                            out.push(line.clone());
+                        }
+                        i = ni + 1;
+                        continue;
+                    }
+                    if ((dst_l == "b" && src_l == "d") || (dst_l == "c" && src_l == "e"))
+                        && let Some(ni) = next_plain_inst(lines, &kinds, i + 1)
+                        && let LineKind::Inst {
+                            mnemonic: m2,
+                            ops: ops2,
+                        } = &kinds[ni]
+                        && m2 == "ld"
+                        && ops2.len() == 2
+                        && ((dst_l == "b"
+                            && ops2[0].eq_ignore_ascii_case("c")
+                            && ops2[1].eq_ignore_ascii_case("e"))
+                            || (dst_l == "c"
+                                && ops2[0].eq_ignore_ascii_case("b")
+                                && ops2[1].eq_ignore_ascii_case("d")))
+                    {
+                        cache.bc_ix_disp = cache.de_ix_disp;
+                        cache.a_eq_reg = None;
+                        out.push(lines[i].clone());
+                        for line in &lines[i + 1..=ni] {
+                            out.push(line.clone());
+                        }
+                        i = ni + 1;
+                        continue;
+                    }
+                    if ((dst_l == "h" && src_l == "b") || (dst_l == "l" && src_l == "c"))
+                        && let Some(ni) = next_plain_inst(lines, &kinds, i + 1)
+                        && let LineKind::Inst {
+                            mnemonic: m2,
+                            ops: ops2,
+                        } = &kinds[ni]
+                        && m2 == "ld"
+                        && ops2.len() == 2
+                        && ((dst_l == "h"
+                            && ops2[0].eq_ignore_ascii_case("l")
+                            && ops2[1].eq_ignore_ascii_case("c"))
+                            || (dst_l == "l"
+                                && ops2[0].eq_ignore_ascii_case("h")
+                                && ops2[1].eq_ignore_ascii_case("b")))
+                    {
+                        cache.hl_addrs.clear();
+                        cache.hl_ix_disp = cache.bc_ix_disp;
+                        cache.hl_base_off = None;
+                        out.push(lines[i].clone());
+                        for line in &lines[i + 1..=ni] {
+                            out.push(line.clone());
+                        }
+                        i = ni + 1;
+                        continue;
+                    }
+
                     // Register-to-register or immediate load invalidates only the modified register
                     match dst_l.as_str() {
                         "hl" | "h" | "l" => {
@@ -959,6 +1251,7 @@ pub(super) fn eliminate_redundant_reg_reloads(
                             cache.a_imm = imm8;
                         }
                         "b" => {
+                            cache.bc_ix_disp = None;
                             cache.a_eq_reg = if src_l == "a" {
                                 Some('b')
                             } else if cache.a_eq_reg == Some('b') {
@@ -968,6 +1261,7 @@ pub(super) fn eliminate_redundant_reg_reloads(
                             };
                         }
                         "c" => {
+                            cache.bc_ix_disp = None;
                             cache.a_eq_reg = if src_l == "a" {
                                 Some('c')
                             } else if cache.a_eq_reg == Some('c') {
@@ -976,11 +1270,12 @@ pub(super) fn eliminate_redundant_reg_reloads(
                                 cache.a_eq_reg
                             };
                         }
-                        "bc" => cache.a_eq_reg = None,
+                        "bc" => {
+                            cache.bc_ix_disp = None;
+                            cache.a_eq_reg = None;
+                        }
                         "ix" => {
-                            cache.hl_ix_disp = None;
-                            cache.de_ix_disp = None;
-                            cache.a_ix_disp = None;
+                            cache.clear_ix_caches();
                         }
                         _ => {}
                     }
@@ -1030,9 +1325,7 @@ pub(super) fn eliminate_redundant_reg_reloads(
                         }
                     } else if ops.first().is_some_and(|o| o.eq_ignore_ascii_case("ix")) {
                         cache.a_zero_flags = false;
-                        cache.hl_ix_disp = None;
-                        cache.de_ix_disp = None;
-                        cache.a_ix_disp = None;
+                        cache.clear_ix_caches();
                     } else {
                         let is_or_a =
                             mnemonic == "or" && ops.len() == 1 && ops[0].eq_ignore_ascii_case("a");
@@ -1136,13 +1429,24 @@ pub(super) fn eliminate_redundant_reg_reloads(
                             cache.a_eq_reg = None;
                             cache.a_imm = None;
                         }
-                        "b" if cache.a_eq_reg == Some('b') => cache.a_eq_reg = None,
-                        "c" if cache.a_eq_reg == Some('c') => cache.a_eq_reg = None,
-                        "bc" => cache.a_eq_reg = None,
+                        "b" => {
+                            cache.bc_ix_disp = None;
+                            if cache.a_eq_reg == Some('b') {
+                                cache.a_eq_reg = None;
+                            }
+                        }
+                        "c" => {
+                            cache.bc_ix_disp = None;
+                            if cache.a_eq_reg == Some('c') {
+                                cache.a_eq_reg = None;
+                            }
+                        }
+                        "bc" => {
+                            cache.bc_ix_disp = None;
+                            cache.a_eq_reg = None;
+                        }
                         "ix" => {
-                            cache.hl_ix_disp = None;
-                            cache.de_ix_disp = None;
-                            cache.a_ix_disp = None;
+                            cache.clear_ix_caches();
                         }
                         _ => {}
                     }

@@ -14265,3 +14265,114 @@ fn z80_e2e_issue78_fixed_multiply_fast_path_costs() {
     );
     assert!(worst <= 1414);
 }
+
+#[test]
+fn z80_e2e_issue75_overlay_ptr_in_ix_abi() {
+    let src = r#"
+        target ovl_ix : z80 {
+            space MainRam : flat @ 0x0100..0xBFFF;
+            stack MainStack @ 0xBF00..0xBFFF;
+            on_swap(ops: &const [LoadOp]) => copy_swap(ops);
+        }
+
+        struct Ball {
+            x: i16,
+            y: i16,
+            vx: i16,
+            vy: i16,
+            flags: u8,
+            pad: [u8; 24],
+        }
+        static mut BALLS: [Ball; 3] = [Ball { x: 0i16, y: 0i16, vx: 0i16, vy: 0i16, flags: 0u8, pad: [0u8; 24] }; 3];
+
+        fn copy_swap(ops: &const [LoadOp]) {
+            let _ = ops.len();
+        }
+
+        #[inline(never)]
+        fn resident_bump(bi: u16) -> i16 {
+            BALLS[bi].x = BALLS[bi].x +% BALLS[bi].vx;
+            BALLS[bi].y = BALLS[bi].y +% BALLS[bi].vy;
+            BALLS[bi].x +% BALLS[bi].y
+        }
+
+        #[inline(never)]
+        fn stage1_check_target(bi: u16) -> i16 {
+            BALLS[bi].vx = BALLS[bi].vx +% 1i16;
+            BALLS[bi].vy = BALLS[bi].vy +% 2i16;
+            BALLS[bi].x +% BALLS[bi].vx +% BALLS[bi].vy
+        }
+
+        #[inline(never)]
+        fn stage1_driver(bi: u16) -> i16 {
+            let a: i16 = stage1_check_target(bi);
+            let b: i16 = resident_bump(bi);
+            BALLS[bi].x = BALLS[bi].x +% 1i16;
+            a +% b
+        }
+
+        machine Game {
+            state Idle;
+            #[swap_boundary]
+            state Stage1;
+            transitions {
+                Idle -> Stage1;
+                Stage1 -> Idle;
+            }
+            on Idle {}
+            on Stage1 {
+                fn step_ball(&mut self, bi: u16) -> i16 {
+                    stage1_driver(bi)
+                }
+            }
+        }
+        static mut G: Game = Game::Idle;
+
+        pub fn init_ball(bi: u16, x: i16, y: i16, vx: i16, vy: i16) {
+            BALLS[bi].x = x;
+            BALLS[bi].y = y;
+            BALLS[bi].vx = vx;
+            BALLS[bi].vy = vy;
+        }
+
+        pub fn resident_use(bi: u16) -> i16 {
+            resident_bump(bi)
+        }
+
+        pub fn run_step(bi: u16) -> i16 {
+            G.goto(Stage1);
+            G.step_ball(bi)
+        }
+    "#;
+
+    let prog = aun_front::compile_str(0, src).expect("front");
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("z80 release");
+    let ovl = out
+        .overlays
+        .iter()
+        .find(|o| o.state_name.contains("Stage1"))
+        .expect("Stage1 overlay");
+    // Overlay caller `step_ball` has `IX = &BALLS[bi]` (via static-elem hoisting or forwarding):
+    // both overlay->resident (`resident_bump__ix`) and same-overlay (`stage1_check_target`)
+    // must receive `IX` directly without recomputing `bi * 33`.
+    assert!(
+        ovl.asm_listing.contains("call resident_bump__ix"),
+        "overlay should call resident_bump__ix:\nRES:\n{}\nOVL:\n{}",
+        out.asm_listing,
+        ovl.asm_listing
+    );
+    let check_body = ovl
+        .asm_listing
+        .split("stage1_check_target:")
+        .nth(1)
+        .unwrap_or("")
+        .split("\n\n")
+        .next()
+        .unwrap_or("");
+    assert!(
+        !check_body.contains("push ix") && !check_body.contains("add a, a"),
+        "same-overlay private stage1_check_target should use direct IX-only fast ABI:\n{}",
+        ovl.asm_listing
+    );
+}
