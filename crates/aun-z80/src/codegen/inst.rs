@@ -1705,6 +1705,7 @@ impl<'a> EmitCtx<'a> {
                             writeln!(self.asm, "    ld h, (ix + {})", disp + 1).unwrap();
                             self.emit_store_dst_hl(*dst);
                         }
+                        // TODO(#123): `disp + 3` overflows `i8` when `disp` is 125.
                         4 => {
                             let da = self.val_addr(*dst);
                             self.clear_hl_tracking();
@@ -1800,6 +1801,24 @@ impl<'a> EmitCtx<'a> {
                             writeln!(self.asm, "    ld l, (iy + {disp})").unwrap();
                             writeln!(self.asm, "    ld h, (iy + {})", disp + 1).unwrap();
                             self.emit_store_dst_hl(*dst);
+                        }
+                        4 if slice_ptr_only => {
+                            self.clear_hl_tracking();
+                            writeln!(self.asm, "    ld l, (iy + {disp})").unwrap();
+                            writeln!(self.asm, "    ld h, (iy + {})", disp + 1).unwrap();
+                            self.emit_store_dst_hl(*dst);
+                        }
+                        // TODO(#123): `disp + 3` overflows `i8` when `disp` is 125.
+                        4 => {
+                            let da = self.val_addr(*dst);
+                            self.clear_hl_tracking();
+                            writeln!(self.asm, "    ld l, (iy + {disp})").unwrap();
+                            writeln!(self.asm, "    ld h, (iy + {})", disp + 1).unwrap();
+                            writeln!(self.asm, "    ld {}, hl", self.fmt_ram_mem(da)).unwrap();
+                            writeln!(self.asm, "    ld l, (iy + {})", disp + 2).unwrap();
+                            writeln!(self.asm, "    ld h, (iy + {})", disp + 3).unwrap();
+                            writeln!(self.asm, "    ld {}, hl", self.fmt_ram_mem(da.wrapping_add(2)))
+                                .unwrap();
                         }
                         _ => {}
                     }

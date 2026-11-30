@@ -15592,3 +15592,86 @@ fn z80_e2e_byte_sized_u16_locals_and_entry_param_shuffles() {
     }
 }
 
+
+#[test]
+fn z80_e2e_iy_pointer_survives_32bit_mul_div_helpers() {
+    // `SEGS[wi]` lives in `IY` across 32-bit helpers that use `IY` as their frame pointer.
+    let src = r#"
+        struct Seg { lo: u8, k: i16, m: u32, q: q8_8 }
+        const SEGS: [Seg; 4] = [
+            Seg { lo: 1u8, k: 3i16, m: 100003u32, q: 2.0q8_8 },
+            Seg { lo: 2u8, k: -7i16, m: 7u32, q: -2.0q8_8 },
+            Seg { lo: 0u8, k: 300i16, m: 65537u32, q: 0.5q8_8 },
+            Seg { lo: 5u8, k: -1i16, m: 3u32, q: 4.0q8_8 },
+        ];
+        struct Ball { x: i16, y: i16, px: u8, acc: u32, sat: u32, s: u32, f: q8_8 }
+        static mut BALLS: [Ball; 2] = [Ball { x: 0i16, y: 0i16, px: 0u8, acc: 0u32, sat: 0u32, s: 0u32, f: 0.0q8_8 }; 2];
+
+        #[inline(never)]
+        fn step(bi: u16) {
+            let px: u8 = BALLS[bi].px;
+            for wi in 0u16..4u16 {
+                if px < SEGS[wi].lo { continue; }
+                BALLS[bi].x = (((BALLS[bi].y as i32) *% (SEGS[wi].k as i32)) >> 4i32) as i16;
+                BALLS[bi].acc = BALLS[bi].acc *% SEGS[wi].m;
+                BALLS[bi].sat = BALLS[bi].sat *| SEGS[wi].m;
+                let a: u32 = BALLS[bi].acc;
+                let d: u32 = SEGS[wi].m +% 3u32;
+                BALLS[bi].s = BALLS[bi].s +% (a / d) +% (a % d);
+                BALLS[bi].f = BALLS[bi].f / SEGS[wi].q;
+            }
+        }
+
+        pub fn run(seed: u8) -> u16 {
+            BALLS[1u16].x = 0i16;
+            BALLS[1u16].y = (seed as i16) -% 50i16;
+            BALLS[1u16].px = seed & 7u8;
+            BALLS[1u16].acc = (seed as u32) *% 12345u32 +% 1u32;
+            BALLS[1u16].sat = (seed as u32) +% 2u32;
+            BALLS[1u16].s = 0u32;
+            BALLS[1u16].f = 3.0q8_8;
+            step(1u16);
+            let b: u32 = BALLS[1u16].acc ^ BALLS[1u16].sat ^ BALLS[1u16].s;
+            (BALLS[1u16].x as u16) ^ (b as u16) ^ ((b >> 16u32) as u16) ^ (BALLS[1u16].f.raw() as u16)
+        }
+    "#;
+    let segs: [(u8, i16, u32, i32); 4] =
+        [(1, 3, 100003, 512), (2, -7, 7, -512), (0, 300, 65537, 128), (5, -1, 3, 1024)];
+    let expected = |seed: u8| {
+        let px = seed & 7;
+        let y = i16::from(seed).wrapping_sub(50);
+        let (mut x, mut acc, mut sat, mut s, mut f) = (
+            0i16,
+            u32::from(seed).wrapping_mul(12345).wrapping_add(1),
+            u32::from(seed) + 2,
+            0u32,
+            3 * 256i32,
+        );
+        for &(lo, k, m, q) in &segs {
+            if px < lo {
+                continue;
+            }
+            x = ((i32::from(y) * i32::from(k)) >> 4) as i16;
+            acc = acc.wrapping_mul(m);
+            sat = sat.saturating_mul(m);
+            let d = m.wrapping_add(3);
+            s = s.wrapping_add(acc / d).wrapping_add(acc % d);
+            assert_eq!((f << 8) % q, 0, "test values must divide exactly");
+            f = (f << 8) / q;
+        }
+        let b = acc ^ sat ^ s;
+        (x as u16) ^ (b as u16) ^ ((b >> 16) as u16) ^ (f as i16 as u16)
+    };
+    for (tag, opts) in [
+        ("iy32_rel", CompileOptions::release()),
+        ("iy32_dbg", CompileOptions::default()),
+    ] {
+        let seeds = [0u8, 1, 2, 5, 7, 63, 200, 255];
+        let (sdas, got) = run_seeds(tag, src, opts, &seeds);
+        let want: Vec<u16> = seeds.iter().map(|&s| expected(s)).collect();
+        assert_eq!(got, want, "{tag}");
+        let step = sdas.split("\nstep:").nth(1).unwrap().split("\n\n").next().unwrap();
+        assert!(step.contains("(iy)"), "{tag}: SEGS should stay in IY:\n{step}");
+        assert!(step.contains("call __aun_mul32"), "{tag}:\n{step}");
+    }
+}

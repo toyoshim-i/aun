@@ -805,6 +805,8 @@ impl ProgramAnalysis {
                 fns[i].ix_static_elem.as_ref(),
                 fns[i].ix_inner_region.as_ref(),
             );
+            // TODO(#124): a loop-carried stride pointer (one store before the loop, one
+            // increment per iteration) reaches neither path below, as in bbb88's `collide_walls`.
             if fns[i].uses_ix() && bb_ptrs.is_empty() {
                 if let Some(pair) = detect_iy_local_slot(
                     program,
@@ -1872,12 +1874,8 @@ fn can_use_iy_in_fn(program: &IrProgram, func: &IrFunction) -> bool {
     for bb in &func.blocks {
         for inst in &bb.insts {
             match inst {
+                // 32-bit multiply/divide helpers clobber `IY`, but their callers save it.
                 IrInst::InlineAsm { .. } | IrInst::CallIndirect { .. } => return false,
-                IrInst::BinOp {
-                    op: IrBinOp::Mul | IrBinOp::Div | IrBinOp::Rem,
-                    ty,
-                    ..
-                } if program.type_size(ty) == 4 => return false,
                 IrInst::ExternCall { extern_fn, .. } => {
                     let safe = program.externs.get(*extern_fn as usize).is_some_and(|ef| {
                         ef.clobbers

@@ -890,7 +890,10 @@ pub fn allocate_uchiguri_with_analysis(
         state[u] = 1;
         let mut max_child_end = 0u16;
         let mut max_child_stack = if calls_extern[u] { 2u16 } else { 0u16 };
-        max_child_stack = max_child_stack.max(arithmetic_stack(program, &program.functions[u]));
+        let arith_stack = arithmetic_stack(program, &program.functions[u]);
+        // A function using `IY` saves it around the 32-bit multiply/divide helpers.
+        let iy_save = if arith_stack > 0 && analysis.fns[u].uses_iy() { 2 } else { 0 };
+        max_child_stack = max_child_stack.max(arith_stack + iy_save);
         // Account for callee-saved `push ix` (+2B), caller-saved `push ix` around
         // `ix_in_reg` calls (+2B), and caller-saved `push bc` (+2B for B/C-reg local).
         let calls_ix_in_reg = callees[u]
