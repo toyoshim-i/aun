@@ -165,24 +165,64 @@ fn is_outlinable_inst(inst: &IrInst) -> bool {
     )
 }
 
-fn est_inst_bytes(inst: &IrInst) -> usize {
+fn is_wide_ty(ty: &IrType) -> bool {
+    matches!(
+        ty,
+        IrType::Int(IntType::U16 | IntType::I16 | IntType::U32 | IntType::I32)
+            | IrType::Fixed {
+                base: IntType::U16 | IntType::I16 | IntType::U32 | IntType::I32,
+                ..
+            }
+            | IrType::Ref { .. }
+    )
+}
+
+fn param_setup_bytes(ty: &IrType) -> usize {
+    match ty {
+        IrType::Ref { .. } => 4, // `ld ix, #nn` (4 B) or `ld hl/de, #nn` (3 B) + setup
+        t if is_wide_ty(t) => 3, // `ld hl/de, #nn` or `(addr)`
+        _ => 2,                  // `ld a/e, #k` or reg move
+    }
+}
+
+fn est_inst_bytes(
+    inst: &IrInst,
+    const_ints: &HashMap<ValueId, i64>,
+    in_helper: bool,
+    ref_param_vals: &HashSet<ValueId>,
+) -> usize {
     match inst {
-        IrInst::ConstInt { ty, .. } => match ty {
-            IrType::Int(IntType::U8 | IntType::I8) | IrType::Bool => 2,
-            _ => 3,
-        },
-        IrInst::ConstBool { .. } => 2,
-        IrInst::BinOp { op, mode, ty, .. } => {
-            let wide = matches!(
-                ty,
-                IrType::Int(IntType::U16 | IntType::I16 | IntType::U32 | IntType::I32)
-                    | IrType::Fixed {
-                        base: IntType::U16 | IntType::I16 | IntType::U32 | IntType::I32,
-                        ..
-                    }
-            );
+        // Constants fold as immediates into consuming Z80 instructions (inc/dec, cp #k, ld #k).
+        IrInst::ConstInt { .. } | IrInst::ConstBool { .. } => 0,
+        IrInst::BinOp {
+            op,
+            mode,
+            ty,
+            lhs,
+            rhs,
+            ..
+        } => {
+            let wide = is_wide_ty(ty);
             if *mode == ArithMode::Saturating {
                 return if wide { 10 } else { 6 };
+            }
+            if matches!(op, IrBinOp::Add | IrBinOp::Sub) {
+                let c = const_ints.get(rhs).copied().or_else(|| {
+                    if *op == IrBinOp::Add {
+                        const_ints.get(lhs).copied()
+                    } else {
+                        None
+                    }
+                });
+                if let Some(k) = c {
+                    if k == 0 {
+                        return 0;
+                    }
+                    if (1..=2).contains(&k.abs()) {
+                        // `inc/dec hl` or `inc/dec a` (1 B per step)
+                        return k.unsigned_abs() as usize;
+                    }
+                }
             }
             match op {
                 IrBinOp::Mul | IrBinOp::Div | IrBinOp::Rem => 6,
@@ -195,10 +235,17 @@ fn est_inst_bytes(inst: &IrInst) -> usize {
             _ => 4,
         },
         IrInst::Cast { .. } | IrInst::FixedInt { .. } => 2,
-        IrInst::AddrGlobal { .. } => 3,
+        IrInst::AddrGlobal { .. } => 0, // folds into `(nn)` direct addressing
         IrInst::FieldAddr { byte_offset, .. } => if *byte_offset == 0 { 0 } else { 3 },
         IrInst::IndexAddr { .. } => 5,
-        IrInst::LoadPtr { .. } | IrInst::StorePtr { .. } => 3,
+        IrInst::LoadPtr { addr, ty, .. } | IrInst::StorePtr { addr, ty, .. } => {
+            if in_helper && ref_param_vals.contains(addr) && is_wide_ty(ty) {
+                // Indirect 16-bit load/store through IX: `ld l,(ix+d); ld h,(ix+d+1)` = 6 B
+                6
+            } else {
+                3
+            }
+        }
         IrInst::Call { args, .. } | IrInst::ExternCall { args, .. } => 3 + args.len() * 2,
         _ => 0,
     }
@@ -512,8 +559,8 @@ pub fn outline_semantic_mir(program: &mut IrProgram) -> usize {
         let (hot_fn, loop_blocks) = compute_hotness(program);
         let orig_fn_count = program.functions.len();
 
-        // Map canonical key -> (estimated body bytes, non-overlapping occurrences).
-        let mut candidates: HashMap<CanonKey, (usize, Vec<Occurrence>)> = HashMap::new();
+        // Map canonical key -> (inline_bytes, helper_body_bytes, non-overlapping occurrences).
+        let mut candidates: HashMap<CanonKey, (usize, usize, Vec<Occurrence>)> = HashMap::new();
 
         for fid in 0..orig_fn_count {
             let func = &program.functions[fid];
@@ -527,10 +574,14 @@ pub fn outline_semantic_mir(program: &mut IrProgram) -> usize {
                 continue;
             }
             let val_tys = collect_value_types(program, func);
+            let mut const_ints: HashMap<ValueId, i64> = HashMap::new();
             let mut total_uses: HashMap<ValueId, usize> = HashMap::new();
             let mut use_buf = Vec::new();
             for bb in &func.blocks {
                 for inst in &bb.insts {
+                    if let IrInst::ConstInt { dst, val, .. } = inst {
+                        const_ints.insert(*dst, *val);
+                    }
                     inst.for_each_use(|v| *total_uses.entry(v).or_insert(0) += 1);
                 }
                 use_buf.clear();
@@ -558,7 +609,11 @@ pub fn outline_semantic_mir(program: &mut IrProgram) -> usize {
                         if !slice.iter().all(is_outlinable_inst) {
                             continue;
                         }
-                        let est_bytes: usize = slice.iter().map(est_inst_bytes).sum();
+                        let empty_refs: HashSet<ValueId> = HashSet::new();
+                        let est_bytes: usize = slice
+                            .iter()
+                            .map(|i| est_inst_bytes(i, &const_ints, false, &empty_refs))
+                            .sum();
                         if est_bytes < MIN_BODY_BYTES {
                             continue;
                         }
@@ -666,6 +721,16 @@ pub fn outline_semantic_mir(program: &mut IrProgram) -> usize {
                         }
                         let ret_idx = live_out.map(|lo| vmap[&lo]);
 
+                        let ref_param_vals: HashSet<ValueId> = live_ins
+                            .iter()
+                            .zip(param_tys.iter())
+                            .filter_map(|(&v, ty)| matches!(ty, IrType::Ref { .. }).then_some(v))
+                            .collect();
+                        let helper_body_bytes: usize = slice
+                            .iter()
+                            .map(|i| est_inst_bytes(i, &const_ints, true, &ref_param_vals))
+                            .sum();
+
                         let key = CanonKey {
                             banks: banks.clone(),
                             requires_di,
@@ -677,12 +742,12 @@ pub fn outline_semantic_mir(program: &mut IrProgram) -> usize {
                         };
                         let entry = candidates
                             .entry(key)
-                            .or_insert_with(|| (est_bytes, Vec::new()));
-                        let overlaps_last = entry.1.last().is_some_and(|prev| {
+                            .or_insert_with(|| (est_bytes, helper_body_bytes, Vec::new()));
+                        let overlaps_last = entry.2.last().is_some_and(|prev| {
                             prev.fn_idx == fid && prev.bb_idx == bb_idx && prev.end > start
                         });
                         if !overlaps_last {
-                            entry.1.push(Occurrence {
+                            entry.2.push(Occurrence {
                                 fn_idx: fid,
                                 bb_idx,
                                 start,
@@ -698,16 +763,23 @@ pub fn outline_semantic_mir(program: &mut IrProgram) -> usize {
 
         // Pick the candidate with the highest estimated net byte savings (deterministic tie-break).
         let mut best: Option<(isize, usize, CanonKey, Vec<Occurrence>)> = None;
-        for (key, (est_bytes, occs)) in candidates {
+        for (key, (est_bytes, helper_body_bytes, occs)) in candidates {
             let count = occs.len();
             if count < 2 {
                 continue;
             }
-            let num_params = key.param_tys.len();
-            let call_site_bytes = 3 + 2 * num_params;
-            let helper_bytes = est_bytes + 1 + 2 * num_params;
-            let savings =
-                (count * est_bytes) as isize - (count * call_site_bytes + helper_bytes) as isize;
+            let call_site_bytes: usize = 3 + key.param_tys.iter().map(param_setup_bytes).sum::<usize>();
+            let has_ref_param = key.param_tys.iter().any(|ty| matches!(ty, IrType::Ref { .. }));
+            let distinct_callers: usize = if has_ref_param {
+                occs.iter().map(|o| o.fn_idx).collect::<HashSet<_>>().len()
+            } else {
+                0
+            };
+            // Each caller passing a Ref param may need `push ix; pop ix` (4 B) if IX was otherwise unused.
+            let ix_save_overhead = 4 * distinct_callers;
+            let helper_bytes = helper_body_bytes + 1;
+            let savings = (count * est_bytes) as isize
+                - (count * call_site_bytes + helper_bytes + ix_save_overhead) as isize;
             if savings < MIN_NET_SAVINGS {
                 continue;
             }

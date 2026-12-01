@@ -4132,4 +4132,53 @@ mod tests {
             "sdasz80 output must emit dual-entry label helper_dual__ix:\n{sdas}"
         );
     }
+
+    #[test]
+    fn issue137_mir_outliner_skips_fixed_addr_u16_decrements() {
+        let src = r#"
+            target pc88 : z80 {
+                space MainRam @ 0x0100..0xBFFF;
+                stack MainStack @ 0xBF80..0xBFFF;
+                bank_group HighWindow @ 0xC000..0xFFFF {
+                    bank HighWorkRam @ 0xEC00..0xEFFF;
+                    default HighWorkRam;
+                    switch(to) { HighWorkRam => { io_out(0x35, 0x00); } }
+                }
+            }
+
+            struct Timers {
+                fever: u16,
+                burst: u16,
+                combo: u16,
+                event: u16,
+                magnet: u16,
+                hud: u8,
+                combo_n: u8,
+            }
+            static mut T: Timers in HighWorkRam;
+
+            pub fn tick() {
+                if T.combo > 0u16 { T.combo = T.combo -% 1u16; if T.combo == 0u16 { T.combo_n = 0u8; } }
+                if T.event > 0u16 { T.event = T.event -% 1u16; if T.event == 0u16 { T.hud = T.hud +% 1u8; } }
+                if T.fever > 0u16 { T.fever = T.fever -% 1u16; if T.fever == 0u16 { T.hud = T.hud +% 2u8; } }
+                if T.burst > 0u16 { T.burst = T.burst -% 1u16; if T.burst == 0u16 { T.hud = T.hud +% 3u8; } }
+                if T.magnet > 0u16 { T.magnet = T.magnet -% 1u16; if T.magnet == 0u16 { T.hud = T.hud +% 4u8; } }
+            }
+            pub fn main() { tick(); }
+        "#;
+        let prog = aun_front::compile_str(0, src).expect("front compile");
+        let out = compile_z80_with_options(&prog, &[], CompileOptions::release())
+            .expect("z80 release compile");
+        assert!(
+            !out.asm_listing.contains("__aun_mir_out_"),
+            "fixed-address u16 decrements must not be outlined into an IX helper:\n{}",
+            out.asm_listing
+        );
+        assert!(
+            out.resident_bin.len() <= 120,
+            "expected compact inline binary (<= 120 B), got {} B:\n{}",
+            out.resident_bin.len(),
+            out.asm_listing
+        );
+    }
 }
