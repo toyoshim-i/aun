@@ -260,6 +260,8 @@ impl<'a> EmitCtx<'a> {
             }
         } else if self.val_in_reg.get(&v) == Some(&RegLoc::BC) {
             emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::B)).unwrap();
+        } else if self.val_in_reg.get(&v) == Some(&RegLoc::DE) {
+            emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::D)).unwrap();
         } else if let Some(&(disp, _)) = self.ix_val_loads.get(&v) {
             emit_inst!(
                 self.asm,
@@ -748,6 +750,8 @@ impl<'a> EmitCtx<'a> {
         } else {
             if self.val_in_reg.get(&var_v) == Some(&RegLoc::BC) {
                 emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::B)).unwrap();
+            } else if self.val_in_reg.get(&var_v) == Some(&RegLoc::DE) {
+                emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::D)).unwrap();
             } else if let Some(&(disp, _)) = self.ix_val_loads.get(&var_v)
                 && let Some(hi_d) = disp.checked_add(1)
             {
@@ -855,6 +859,15 @@ impl<'a> EmitCtx<'a> {
                         emit_inst!(self.asm, Or, b::r8(Reg8::B)).unwrap();
                         emit_inst!(self.asm, Or, b::r8(Reg8::C)).unwrap();
                     }
+                } else if self.val_in_reg.get(&leaf) == Some(&RegLoc::DE) {
+                    if first {
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::D)).unwrap();
+                        emit_inst!(self.asm, Or, b::r8(Reg8::E)).unwrap();
+                        first = false;
+                    } else {
+                        emit_inst!(self.asm, Or, b::r8(Reg8::D)).unwrap();
+                        emit_inst!(self.asm, Or, b::r8(Reg8::E)).unwrap();
+                    }
                 } else {
                     // Load into HL without disturbing A (direct 16-bit load).
                     let va = self.fmt_val_mem(leaf);
@@ -876,6 +889,9 @@ impl<'a> EmitCtx<'a> {
         if self.val_in_reg.get(&var_v) == Some(&RegLoc::BC) {
             emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::B)).unwrap();
             emit_inst!(self.asm, Or, b::r8(Reg8::C)).unwrap();
+        } else if self.val_in_reg.get(&var_v) == Some(&RegLoc::DE) {
+            emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::D)).unwrap();
+            emit_inst!(self.asm, Or, b::r8(Reg8::E)).unwrap();
         } else if let Some(&(disp, _)) = self.ix_val_loads.get(&var_v)
             && disp <= 126
         {
@@ -904,6 +920,9 @@ impl<'a> EmitCtx<'a> {
             emit_inst!(self.asm, Ld, b::r16(Reg16::BC), b::arg(&(c as u16))).unwrap();
         } else if self.val_in_reg.get(&v) == Some(&RegLoc::BC) {
             // already in BC
+        } else if self.val_in_reg.get(&v) == Some(&RegLoc::DE) {
+            emit_inst!(self.asm, Ld, b::r8(Reg8::B), b::r8(Reg8::D)).unwrap();
+            emit_inst!(self.asm, Ld, b::r8(Reg8::C), b::r8(Reg8::E)).unwrap();
         } else if let Some(&(disp, _)) = self.ix_val_loads.get(&v) {
             emit_inst!(
                 self.asm,
@@ -1175,6 +1194,8 @@ impl<'a> EmitCtx<'a> {
                 if h_k == 0 {
                     if self.val_in_reg.get(&var_v) == Some(&RegLoc::BC) {
                         emit_inst!(self.asm, Bit, b::imm(7), b::r8(Reg8::B)).unwrap();
+                    } else if self.val_in_reg.get(&var_v) == Some(&RegLoc::DE) {
+                        emit_inst!(self.asm, Bit, b::imm(7), b::r8(Reg8::D)).unwrap();
                     } else if let Some(&(disp, _)) = self.ix_val_loads.get(&var_v)
                         && let Some(hi_d) = disp.checked_add(1)
                     {
@@ -1257,6 +1278,8 @@ impl<'a> EmitCtx<'a> {
                 if h_k == 0 {
                     if self.val_in_reg.get(&var_v) == Some(&RegLoc::BC) {
                         emit_inst!(self.asm, Bit, b::imm(7), b::r8(Reg8::B)).unwrap();
+                    } else if self.val_in_reg.get(&var_v) == Some(&RegLoc::DE) {
+                        emit_inst!(self.asm, Bit, b::imm(7), b::r8(Reg8::D)).unwrap();
                     } else if let Some(&(disp, _)) = self.ix_val_loads.get(&var_v)
                         && let Some(hi_d) = disp.checked_add(1)
                     {

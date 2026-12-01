@@ -724,6 +724,9 @@ impl<'a> EmitCtx<'a> {
                     if let Some(RegLoc::BC) = self.fa.reg_alloc.slot_reg(*slot) {
                         emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::r8(Reg8::B)).unwrap();
                         emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::C)).unwrap();
+                    } else if let Some(RegLoc::DE) = self.fa.reg_alloc.slot_reg(*slot) {
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::r8(Reg8::D)).unwrap();
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::E)).unwrap();
                     } else {
                         let sa_mem =
                             self.fmt_ram_mem(self.layout.slot_addrs[&(self.func.id, *slot)]);
@@ -764,6 +767,12 @@ impl<'a> EmitCtx<'a> {
                             self.clear_hl_tracking();
                             emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::C)).unwrap();
                             emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::r8(Reg8::B)).unwrap();
+                            emit_inst!(self.asm, Ld, b::arg(&da_mem), b::r16(Reg16::HL)).unwrap();
+                        }
+                        RegLoc::DE => {
+                            self.clear_hl_tracking();
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::E)).unwrap();
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::r8(Reg8::D)).unwrap();
                             emit_inst!(self.asm, Ld, b::arg(&da_mem), b::r16(Reg16::HL)).unwrap();
                         }
                     }
@@ -879,6 +888,9 @@ impl<'a> EmitCtx<'a> {
                     } else if self.val_in_reg.get(val) == Some(&RegLoc::BC) {
                         emit_inst!(self.asm, Push, b::r16(Reg16::BC)).unwrap();
                         emit_inst!(self.asm, Pop, b::arg(&idx_reg)).unwrap();
+                    } else if self.val_in_reg.get(val) == Some(&RegLoc::DE) {
+                        emit_inst!(self.asm, Push, b::r16(Reg16::DE)).unwrap();
+                        emit_inst!(self.asm, Pop, b::arg(&idx_reg)).unwrap();
                     } else {
                         self.emit_load_hl_from(*val);
                         emit_inst!(self.asm, Push, b::r16(Reg16::HL)).unwrap();
@@ -913,6 +925,16 @@ impl<'a> EmitCtx<'a> {
                                     b::build(b::Opcode::Inc, vec![b::r16(Reg16::BC)])
                                 } else {
                                     b::build(b::Opcode::Dec, vec![b::r16(Reg16::BC)])
+                                };
+                                for _ in 0..k.abs() {
+                                    self.asm.emit_instruction((mnem).clone()).unwrap();
+                                }
+                            }
+                            RegLoc::DE => {
+                                let mnem = if k > 0 {
+                                    b::build(b::Opcode::Inc, vec![b::r16(Reg16::DE)])
+                                } else {
+                                    b::build(b::Opcode::Dec, vec![b::r16(Reg16::DE)])
                                 };
                                 for _ in 0..k.abs() {
                                     self.asm.emit_instruction((mnem).clone()).unwrap();
@@ -994,6 +1016,37 @@ impl<'a> EmitCtx<'a> {
                                 self.emit_load_hl_from(*val);
                                 emit_inst!(self.asm, Ld, b::r8(Reg8::B), b::r8(Reg8::H)).unwrap();
                                 emit_inst!(self.asm, Ld, b::r8(Reg8::C), b::r8(Reg8::L)).unwrap();
+                            }
+                        }
+                        RegLoc::DE => {
+                            if let Some(&c) = self.const_vals.get(val) {
+                                emit_inst!(self.asm, Ld, b::r16(Reg16::DE), b::arg(&(c as u16)))
+                                    .unwrap();
+                            } else if self.val_in_reg.get(val) == Some(&RegLoc::DE) {
+                                // already in DE
+                            } else if let Some(&(disp, _)) = self.ix_val_loads.get(val) {
+                                emit_inst!(
+                                    self.asm,
+                                    Ld,
+                                    b::r8(Reg8::E),
+                                    b::index_arg(crate::lir::IndexReg::IX, b::arg(&disp), false,)
+                                )
+                                .unwrap();
+                                emit_inst!(
+                                    self.asm,
+                                    Ld,
+                                    b::r8(Reg8::D),
+                                    b::index_arg(
+                                        crate::lir::IndexReg::IX,
+                                        b::arg(&(disp + 1)),
+                                        false,
+                                    )
+                                )
+                                .unwrap();
+                            } else {
+                                self.emit_load_hl_from(*val);
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::D), b::r8(Reg8::H)).unwrap();
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::E), b::r8(Reg8::L)).unwrap();
                             }
                         }
                     }
@@ -1613,6 +1666,9 @@ impl<'a> EmitCtx<'a> {
                     } else if self.val_in_reg.get(&eff_index) == Some(&RegLoc::BC) {
                         emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::C)).unwrap();
                         emit_mul_u8_const(*elem_size, "c", self.asm);
+                    } else if self.val_in_reg.get(&eff_index) == Some(&RegLoc::DE) {
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::E)).unwrap();
+                        emit_mul_u8_const(*elem_size, "e", self.asm);
                     } else {
                         self.emit_load_a_from(eff_index);
                         emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::A)).unwrap();
@@ -2169,6 +2225,22 @@ impl<'a> EmitCtx<'a> {
                                 if matches!(self.hl_ptr, Some((HlBase::BcReg, _))) {
                                     self.hl_ptr = None;
                                 } else if let Some((bk, off)) = self.hl_ptr {
+                                    self.hl_ptr = Some((bk, off + 1));
+                                }
+                            } else if self.fa.direct_reg_dsts.get(dst) == Some(&RegLoc::DE) {
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::E), b::mem(b::r16(Reg16::HL)))
+                                    .unwrap();
+                                emit_inst!(self.asm, Inc, b::r16(Reg16::HL)).unwrap();
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::D), b::mem(b::r16(Reg16::HL)))
+                                    .unwrap();
+                                self.val_in_reg
+                                    .retain(|_, &mut vr| !RegMask::DE.intersects(vr.mask()));
+                                self.index_cse.retain(|(_, ik, _), _| match *ik {
+                                    IndexKey::Reg(rk) => !rk.mask().intersects(RegMask::DE),
+                                    IndexKey::Mem(..) | IndexKey::Const(_) => true,
+                                });
+                                self.hl_val = None;
+                                if let Some((bk, off)) = self.hl_ptr {
                                     self.hl_ptr = Some((bk, off + 1));
                                 }
                             } else {
@@ -3124,6 +3196,8 @@ impl<'a> EmitCtx<'a> {
                         }
                     } else if self.val_in_reg.get(&src_v) == Some(&RegLoc::BC) {
                         emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::B)).unwrap();
+                    } else if self.val_in_reg.get(&src_v) == Some(&RegLoc::DE) {
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::D)).unwrap();
                     } else if let Some(&(disp, _)) = self.ix_val_loads.get(&src_v)
                         && disp <= 126
                     {
@@ -3626,6 +3700,8 @@ impl<'a> EmitCtx<'a> {
                         // q8_8::int() -> direct high-byte read (0T shift!), sign/zero extended to 16-bit
                         if self.val_in_reg.get(val) == Some(&RegLoc::BC) {
                             emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::B)).unwrap();
+                        } else if self.val_in_reg.get(val) == Some(&RegLoc::DE) {
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::D)).unwrap();
                         } else if let Some(&(disp, _)) = self.ix_val_loads.get(val)
                             && disp <= 126
                         {
@@ -4077,6 +4153,9 @@ impl<'a> EmitCtx<'a> {
                             }
                         } else if self.val_in_reg.get(&a2) == Some(&RegLoc::BC) {
                             // already in BC
+                        } else if self.val_in_reg.get(&a2) == Some(&RegLoc::DE) {
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::B), b::r8(Reg8::D)).unwrap();
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::C), b::r8(Reg8::E)).unwrap();
                         } else if let Some(&(disp, _)) = self.ix_val_loads.get(&a2) {
                             emit_inst!(
                                 self.asm,
@@ -4111,7 +4190,7 @@ impl<'a> EmitCtx<'a> {
                                     emit_inst!(self.asm, Ld, b::r8(Reg8::C), b::r8(Reg8::D))
                                         .unwrap();
                                 }
-                                RegLoc::E => {
+                                RegLoc::E | RegLoc::DE => {
                                     emit_inst!(self.asm, Ld, b::r8(Reg8::C), b::r8(Reg8::E))
                                         .unwrap();
                                 }
@@ -4232,6 +4311,9 @@ impl<'a> EmitCtx<'a> {
                     } else if self.val_in_reg.get(&ix_arg) == Some(&RegLoc::BC) {
                         // No argument 2 was loaded over `BC` (see `ix_arg_parked`).
                         emit_inst!(self.asm, Push, b::r16(Reg16::BC)).unwrap();
+                        emit_inst!(self.asm, Pop, b::r16(Reg16::IX)).unwrap();
+                    } else if self.val_in_reg.get(&ix_arg) == Some(&RegLoc::DE) {
+                        emit_inst!(self.asm, Push, b::r16(Reg16::DE)).unwrap();
                         emit_inst!(self.asm, Pop, b::r16(Reg16::IX)).unwrap();
                     } else if let Some(&(disp, _)) = self.ix_val_loads.get(&ix_arg) {
                         if p == 0 {
@@ -4615,6 +4697,17 @@ impl<'a> EmitCtx<'a> {
                             {
                                 emit_inst!(self.asm, Ld, b::r8(Reg8::D), b::r8(Reg8::B)).unwrap();
                                 emit_inst!(self.asm, Ld, b::r8(Reg8::E), b::r8(Reg8::C)).unwrap();
+                            } else if self.val_in_reg.get(arg_val) == Some(&RegLoc::DE) && r == "hl"
+                            {
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::r8(Reg8::D)).unwrap();
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::E)).unwrap();
+                            } else if self.val_in_reg.get(arg_val) == Some(&RegLoc::DE) && r == "de"
+                            {
+                                // already in DE
+                            } else if self.val_in_reg.get(arg_val) == Some(&RegLoc::DE) && r == "bc"
+                            {
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::B), b::r8(Reg8::D)).unwrap();
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::C), b::r8(Reg8::E)).unwrap();
                             } else if let Some(&(disp, _)) = self.ix_val_loads.get(arg_val)
                                 && r == "hl"
                             {

@@ -40,6 +40,7 @@ pub enum RegLoc {
     BC,
     E,
     D,
+    DE,
 }
 
 impl RegLoc {
@@ -50,13 +51,14 @@ impl RegLoc {
             RegLoc::BC => RegMask::BC,
             RegLoc::E => RegMask::E,
             RegLoc::D => RegMask::D,
+            RegLoc::DE => RegMask::DE,
         }
     }
 
     pub const fn byte_size(self) -> u16 {
         match self {
             RegLoc::C | RegLoc::B | RegLoc::E | RegLoc::D => 1,
-            RegLoc::BC => 2,
+            RegLoc::BC | RegLoc::DE => 2,
         }
     }
 
@@ -65,7 +67,7 @@ impl RegLoc {
             RegLoc::B => "b",
             RegLoc::C | RegLoc::BC => "c",
             RegLoc::D => "d",
-            RegLoc::E => "e",
+            RegLoc::E | RegLoc::DE => "e",
         }
     }
 }
@@ -743,11 +745,13 @@ pub fn allocate_fn_regs_full(
     let mut live_bc = vec![0usize; n_slots];
     let mut live_d = vec![0usize; n_slots];
     let mut live_e = vec![0usize; n_slots];
+    let mut live_de = vec![0usize; n_slots];
     let mut w_live_c = vec![0usize; n_slots];
     let mut w_live_b = vec![0usize; n_slots];
     let mut w_live_bc = vec![0usize; n_slots];
     let mut w_live_d = vec![0usize; n_slots];
     let mut w_live_e = vec![0usize; n_slots];
+    let mut w_live_de = vec![0usize; n_slots];
     let mut call_live_slots: Vec<((usize, usize), BTreeSet<usize>)> = Vec::new();
 
     if reg_p1 {
@@ -807,6 +811,15 @@ pub fn allocate_fn_regs_full(
         }
     }
 
+    let mut val_slot: HashMap<ValueId, usize> = HashMap::new();
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            if let IrInst::LoadLocal { dst, slot, .. } = inst {
+                val_slot.insert(*dst, *slot as usize);
+            }
+        }
+    }
+
     for &bi in cfg.rpo_indices() {
         let bb = &func.blocks[bi];
         let bw = bb_weight[bi];
@@ -847,7 +860,19 @@ pub fn allocate_fn_regs_full(
                         }
                     }
                 }
-                IrInst::Call { func: cid, .. } => {
+                IrInst::Call { func: cid, args, .. } => {
+                    if args.len() >= 2 {
+                        // Call lowering loads arg 1 into E/DE before args 0, 2, and IX-arg.
+                        for (i, &arg) in args.iter().enumerate() {
+                            if i != 1
+                                && let Some(&s) = val_slot.get(&arg)
+                                && s < n_slots
+                            {
+                                blocked_d[s] = true;
+                                blocked_e[s] = true;
+                            }
+                        }
+                    }
                     let cm = fn_clobbers
                         .and_then(|m| m.get(*cid as usize).copied())
                         .unwrap_or(RegMask::BC.union(RegMask::DE));
@@ -872,23 +897,46 @@ pub fn allocate_fn_regs_full(
                             live_e[s] += 1;
                             w_live_e[s] += bw;
                         }
+                        if cm.intersects(RegMask::DE) {
+                            live_de[s] += 1;
+                            w_live_de[s] += bw;
+                        }
                     }
                     if !live.is_empty() {
                         call_live_slots.push(((bi, ii), live.clone()));
                     }
                 }
-                IrInst::CallIndirect { .. } => {
+                IrInst::CallIndirect { addr, args, .. } => {
+                    if args.len() >= 2 {
+                        if let Some(&s) = val_slot.get(addr)
+                            && s < n_slots
+                        {
+                            blocked_d[s] = true;
+                            blocked_e[s] = true;
+                        }
+                        for (i, &(arg, _)) in args.iter().enumerate() {
+                            if i != 1
+                                && let Some(&s) = val_slot.get(&arg)
+                                && s < n_slots
+                            {
+                                blocked_d[s] = true;
+                                blocked_e[s] = true;
+                            }
+                        }
+                    }
                     for &s in &live {
                         live_c[s] += 1;
                         live_b[s] += 1;
                         live_bc[s] += 1;
                         live_d[s] += 1;
                         live_e[s] += 1;
+                        live_de[s] += 1;
                         w_live_c[s] += bw;
                         w_live_b[s] += bw;
                         w_live_bc[s] += bw;
                         w_live_d[s] += bw;
                         w_live_e[s] += bw;
+                        w_live_de[s] += bw;
                     }
                     if !live.is_empty() {
                         call_live_slots.push(((bi, ii), live.clone()));
@@ -916,6 +964,10 @@ pub fn allocate_fn_regs_full(
                         if em.intersects(RegMask::E) {
                             live_e[s] += 1;
                             w_live_e[s] += bw;
+                        }
+                        if em.intersects(RegMask::DE) {
+                            live_de[s] += 1;
+                            w_live_de[s] += bw;
                         }
                     }
                     if !live.is_empty() {
@@ -1069,6 +1121,7 @@ pub fn allocate_fn_regs_full(
         live_bc: usize,
         live_e: usize,
         live_d: usize,
+        live_de: usize,
         score: isize,
     }
     let is_profitable = |u: usize, lc: usize| if lc == 0 { u >= 2 } else { u > lc + 1 };
@@ -1096,6 +1149,7 @@ pub fn allocate_fn_regs_full(
         let lbc = live_bc[s];
         let le = live_e[s];
         let ld = live_d[s];
+        let lde = live_de[s];
         let w_min_calls_opt = match sz {
             1 => {
                 let mut best: Option<usize> = None;
@@ -1110,13 +1164,22 @@ pub fn allocate_fn_regs_full(
                 consider(can_use_d && !blocked_d[s] && is_profitable(u, ld), w_live_d[s]);
                 best
             }
-            2 if can_use_b
-                && can_use_c
-                && !blocked_b[s]
-                && !blocked_c[s]
-                && is_profitable(u, lbc) =>
-            {
-                Some(w_live_bc[s])
+            2 => {
+                let mut best: Option<usize> = None;
+                let mut consider = |ok: bool, w: usize| {
+                    if ok {
+                        best = Some(best.map_or(w, |b| b.min(w)));
+                    }
+                };
+                consider(
+                    can_use_b && can_use_c && !blocked_b[s] && !blocked_c[s] && is_profitable(u, lbc),
+                    w_live_bc[s],
+                );
+                consider(
+                    can_use_d && can_use_e && !blocked_d[s] && !blocked_e[s] && is_profitable(u, lde),
+                    w_live_de[s],
+                );
+                best
             }
             _ => None,
         };
@@ -1136,6 +1199,7 @@ pub fn allocate_fn_regs_full(
                 live_bc: lbc,
                 live_e: le,
                 live_d: ld,
+                live_de: lde,
                 score,
             });
         }
@@ -1219,13 +1283,72 @@ pub fn allocate_fn_regs_full(
                 }
             }
             2 => {
-                if can_use_b
+                let ok_bc = can_use_b
                     && can_use_c
                     && !blocked_b[s]
                     && !blocked_c[s]
                     && is_profitable(c.uses, c.live_bc)
-                    && !used.intersects(RegMask::BC)
-                {
+                    && !used.intersects(RegMask::BC);
+                let ok_de = can_use_d
+                    && can_use_e
+                    && !blocked_d[s]
+                    && !blocked_e[s]
+                    && is_profitable(c.uses, c.live_de)
+                    && !used.intersects(RegMask::DE);
+                // Prefer `DE` for param 1 (arrives in `DE` with zero entry copy) or when `BC` is
+                // unavailable / has more call clobbers.
+                let prefer_de = ok_de
+                    && (!ok_bc
+                        || (reg_p1 && s == 1 && c.live_de <= c.live_bc)
+                        || c.live_de < c.live_bc);
+                let mut allocated_de = false;
+                if prefer_de {
+                    // Do not let one `u16` (`DE`) candidate starve two interfering `u8` loop locals
+                    // whose combined savings exceed the single `DE` allocation.
+                    let mut sim_regs = slot_regs.clone();
+                    let mut u8_score_sum = 0isize;
+                    let mut u8_count = 0usize;
+                    for &nc in &cands[ci + 1..] {
+                        if nc.sz != 1 || !adj[s].contains(&(nc.slot as usize)) {
+                            continue;
+                        }
+                        let ns = nc.slot as usize;
+                        let nused = neighbors_use_mask(ns, &sim_regs);
+                        let ok_e = can_use_e
+                            && !blocked_e[ns]
+                            && is_profitable(nc.uses, nc.live_e)
+                            && !nused.intersects(RegMask::E);
+                        let ok_d = can_use_d
+                            && !blocked_d[ns]
+                            && is_profitable(nc.uses, nc.live_d)
+                            && !nused.intersects(RegMask::D);
+                        let npick = match (ok_e, ok_d) {
+                            (true, true) => {
+                                if nc.live_d < nc.live_e {
+                                    Some(RegLoc::D)
+                                } else {
+                                    Some(RegLoc::E)
+                                }
+                            }
+                            (true, false) => Some(RegLoc::E),
+                            (false, true) => Some(RegLoc::D),
+                            (false, false) => None,
+                        };
+                        if let Some(nreg) = npick {
+                            sim_regs.insert(nc.slot, nreg);
+                            u8_score_sum += nc.score;
+                            u8_count += 1;
+                            if u8_count >= 2 {
+                                break;
+                            }
+                        }
+                    }
+                    if !(u8_count >= 2 && u8_score_sum > c.score) {
+                        slot_regs.insert(c.slot, RegLoc::DE);
+                        allocated_de = true;
+                    }
+                }
+                if !allocated_de && ok_bc {
                     // Do not let one `u16` (`BC`) candidate starve two interfering `u8` loop locals
                     // whose combined savings exceed the single `BC` allocation.
                     let mut sim_regs = slot_regs.clone();
@@ -1265,6 +1388,8 @@ pub fn allocate_fn_regs_full(
                     }
                     if !(u8_count >= 2 && u8_score_sum > c.score) {
                         slot_regs.insert(c.slot, RegLoc::BC);
+                    } else if ok_de {
+                        slot_regs.insert(c.slot, RegLoc::DE);
                     }
                 }
             }
@@ -2132,6 +2257,36 @@ pub fn multi_live(n: u8, seed: u8) -> u8 {
         assert!(
             ra.slot_regs.values().any(|&r| r == RegLoc::E),
             "expected at least one 8-bit loop local to allocate to E across E-preserving extern/ALU ops, got {:?}",
+            ra.slot_regs
+        );
+    }
+
+    #[test]
+    fn allocates_de_for_second_16bit_local_alongside_bc() {
+        let src = "\
+extern \"asm\" {
+    fn sink_byte(v: u8 in A) clobbers(A, F);
+}
+
+pub fn two_ptrs(a: u16, b: u16) -> u16 {
+    let mut x: u16 = a;
+    let mut y: u16 = b;
+    while x != 0u16 {
+        x = x -% 1u16;
+        y = y +% 1u16;
+        sink_byte(0u8);
+    }
+    x +% y
+}
+";
+        let mut prog = aun_front::compile_str(0, src).expect("should compile");
+        aun_ir::opt::optimize_program(&mut prog);
+        let analysis = ProgramAnalysis::analyze(&prog);
+        let ra = &analysis.fns[0].reg_alloc;
+        assert!(
+            ra.slot_regs.values().any(|&r| r == RegLoc::BC)
+                && ra.slot_regs.values().any(|&r| r == RegLoc::DE),
+            "expected two live 16-bit locals to allocate BC and DE, got {:?}",
             ra.slot_regs
         );
     }

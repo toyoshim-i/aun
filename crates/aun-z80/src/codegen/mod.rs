@@ -587,6 +587,9 @@ impl<'a> EmitCtx<'a> {
         } else if self.val_in_reg.get(&v) == Some(&RegLoc::BC) {
             emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::r8(Reg8::B)).unwrap();
             emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::C)).unwrap();
+        } else if self.val_in_reg.get(&v) == Some(&RegLoc::DE) {
+            emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::r8(Reg8::D)).unwrap();
+            emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::E)).unwrap();
         } else if let Some(&(disp, _)) = self.ix_val_loads.get(&v) {
             debug_assert!(index_disp_fits(disp, 2));
             emit_inst!(
@@ -645,6 +648,8 @@ impl<'a> EmitCtx<'a> {
         } else if self.val_in_reg.get(&v) == Some(&RegLoc::BC) {
             emit_inst!(self.asm, Ld, b::r8(Reg8::D), b::r8(Reg8::B)).unwrap();
             emit_inst!(self.asm, Ld, b::r8(Reg8::E), b::r8(Reg8::C)).unwrap();
+        } else if self.val_in_reg.get(&v) == Some(&RegLoc::DE) {
+            // Already in DE.
         } else if let Some(&(disp, _)) = self.ix_val_loads.get(&v) {
             debug_assert!(index_disp_fits(disp, 2));
             emit_inst!(
@@ -824,7 +829,7 @@ impl<'a> EmitCtx<'a> {
                 RegLoc::E => {
                     emit_inst!(self.asm, Ld, b::r8(Reg8::E), b::r8(Reg8::A)).unwrap();
                 }
-                RegLoc::BC => unreachable!("1-byte direct_reg_dst cannot be BC"),
+                RegLoc::BC | RegLoc::DE => unreachable!("1-byte direct_reg_dst cannot be BC/DE"),
             }
             if matches!(self.hl_ptr, Some((HlBase::BcReg, _))) && reg.mask().intersects(RegMask::BC)
             {
@@ -863,6 +868,15 @@ impl<'a> EmitCtx<'a> {
                 .retain(|_, &mut vr| !RegMask::BC.intersects(vr.mask()));
             self.index_cse.retain(|(_, ik, _), _| match *ik {
                 IndexKey::Reg(rk) => !rk.mask().intersects(RegMask::BC),
+                IndexKey::Mem(..) | IndexKey::Const(_) => true,
+            });
+        } else if let Some(&RegLoc::DE) = self.fa.direct_reg_dsts.get(&dst) {
+            emit_inst!(self.asm, Ld, b::r8(Reg8::D), b::r8(Reg8::H)).unwrap();
+            emit_inst!(self.asm, Ld, b::r8(Reg8::E), b::r8(Reg8::L)).unwrap();
+            self.val_in_reg
+                .retain(|_, &mut vr| !RegMask::DE.intersects(vr.mask()));
+            self.index_cse.retain(|(_, ik, _), _| match *ik {
+                IndexKey::Reg(rk) => !rk.mask().intersects(RegMask::DE),
                 IndexKey::Mem(..) | IndexKey::Const(_) => true,
             });
         } else {

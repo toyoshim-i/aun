@@ -189,7 +189,7 @@ pub(super) fn emit_function(
                         };
                         if let Some((slot, reg, k)) = matched {
                             let ok = match reg {
-                                RegLoc::BC => sz == 2 && (-2..=2).contains(&k) && k != 0,
+                                RegLoc::BC | RegLoc::DE => sz == 2 && (-2..=2).contains(&k) && k != 0,
                                 RegLoc::B | RegLoc::C | RegLoc::D | RegLoc::E => {
                                     sz == 1 && (-1..=1).contains(&k) && k != 0
                                 }
@@ -525,6 +525,10 @@ pub(super) fn emit_function(
             Some(RegLoc::E) => {
                 emit_inst!(asm, Ld, b::r8(Reg8::E), b::r8(Reg8::C)).unwrap();
             }
+            Some(RegLoc::DE) => {
+                emit_inst!(asm, Ld, b::r8(Reg8::D), b::r8(Reg8::B)).unwrap();
+                emit_inst!(asm, Ld, b::r8(Reg8::E), b::r8(Reg8::C)).unwrap();
+            }
             None => {
                 let m2 = fmt_uchiguri_mem(layout.ram_base, layout.slot_addrs[&(func.id, p2.id)]);
                 if p2_sz == 2 {
@@ -607,6 +611,10 @@ pub(super) fn emit_function(
                     emit_inst!(asm, Ld, b::r8(Reg8::B), b::r8(Reg8::H)).unwrap();
                     emit_inst!(asm, Ld, b::r8(Reg8::C), b::r8(Reg8::L)).unwrap();
                 }
+                crate::regalloc::RegLoc::DE => {
+                    emit_inst!(asm, Ld, b::r8(Reg8::D), b::r8(Reg8::H)).unwrap();
+                    emit_inst!(asm, Ld, b::r8(Reg8::E), b::r8(Reg8::L)).unwrap();
+                }
             }
         } else {
             let m0 = fmt_uchiguri_mem(layout.ram_base, p0_addr);
@@ -653,6 +661,7 @@ pub(super) fn emit_function(
                     emit_inst!(asm, Ld, b::r8(Reg8::B), b::r8(Reg8::D)).unwrap();
                     emit_inst!(asm, Ld, b::r8(Reg8::C), b::r8(Reg8::E)).unwrap();
                 }
+                crate::regalloc::RegLoc::DE => {}
             }
         } else {
             let m1 = fmt_uchiguri_mem(layout.ram_base, p1_addr);
@@ -707,6 +716,9 @@ pub(super) fn emit_function(
             } else if reg_opt == Some(RegLoc::BC) {
                 emit_inst!(asm, Ld, b::r8(Reg8::A), b::r8(Reg8::C)).unwrap();
                 super::runtime::emit_mul_u8_const(ise.elem_size, "c", asm);
+            } else if reg_opt == Some(RegLoc::DE) {
+                emit_inst!(asm, Ld, b::r8(Reg8::A), b::r8(Reg8::E)).unwrap();
+                super::runtime::emit_mul_u8_const(ise.elem_size, "e", asm);
             } else {
                 let sa = layout.slot_addrs[&(func.id, idx_slot)];
                 let sa_mem = fmt_uchiguri_mem(layout.ram_base, sa);
@@ -742,6 +754,9 @@ pub(super) fn emit_function(
             } else if reg_opt == Some(RegLoc::BC) {
                 emit_inst!(asm, Ld, b::r8(Reg8::L), b::r8(Reg8::C)).unwrap();
                 emit_inst!(asm, Ld, b::r8(Reg8::H), b::r8(Reg8::B)).unwrap();
+            } else if reg_opt == Some(RegLoc::DE) {
+                emit_inst!(asm, Ld, b::r8(Reg8::L), b::r8(Reg8::E)).unwrap();
+                emit_inst!(asm, Ld, b::r8(Reg8::H), b::r8(Reg8::D)).unwrap();
             } else {
                 let sa = layout.slot_addrs[&(func.id, idx_slot)];
                 let sa_mem = fmt_uchiguri_mem(layout.ram_base, sa);
@@ -1876,7 +1891,7 @@ pub(super) fn emit_function(
                     )
                     .unwrap();
                 }
-                RegLoc::BC | RegLoc::D | RegLoc::E => unreachable!(),
+                RegLoc::BC | RegLoc::DE | RegLoc::D | RegLoc::E => unreachable!(),
             }
             if next_bb_id != Some(sl.exit_id) {
                 emit_inst!(
@@ -2011,6 +2026,13 @@ pub(super) fn emit_function(
                     emit_inst!(ctx.asm, Dec, b::r16(Reg16::BC)).unwrap();
                     emit_inst!(ctx.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::B)).unwrap();
                     emit_inst!(ctx.asm, Or, b::r8(Reg8::C)).unwrap();
+                    emit_inst!(ctx.asm, Jp, b::symbol("nz".to_string()), b::arg(&then_lbl))
+                        .unwrap();
+                }
+                RegLoc::DE => {
+                    emit_inst!(ctx.asm, Dec, b::r16(Reg16::DE)).unwrap();
+                    emit_inst!(ctx.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::D)).unwrap();
+                    emit_inst!(ctx.asm, Or, b::r8(Reg8::E)).unwrap();
                     emit_inst!(ctx.asm, Jp, b::symbol("nz".to_string()), b::arg(&then_lbl))
                         .unwrap();
                 }
