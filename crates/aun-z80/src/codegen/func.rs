@@ -1,3 +1,4 @@
+use crate::lir::LirEmission;
 use super::inst::{eval_inst_possible_bits, type_possible_mask};
 use super::runtime::emit_port_write_op;
 use super::{BitPackAction, EmitCtx, EmitGlobalEnv, RuntimeNeeds, U8PackTerm, fmt_uchiguri_mem};
@@ -5,13 +6,12 @@ use crate::analysis::{count_val_uses, is_signed_ty, z80_sym};
 use crate::regalloc::{RegLoc, RegMask};
 use aun_ir::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::fmt::Write;
 
 pub(super) fn emit_function(
     env: &EmitGlobalEnv<'_>,
     func: &IrFunction,
     runtime_needs: &mut RuntimeNeeds,
-    asm: &mut String,
+    asm: &mut LirEmission,
 ) -> Result<(), String> {
     let program = env.program;
     let analysis = env.analysis;
@@ -23,7 +23,7 @@ pub(super) fn emit_function(
         .unwrap_or(layout.ram_end);
 
     let fname = z80_sym(&func.name);
-    writeln!(asm, "\n{fname}:").unwrap();
+    emit!(asm, "\n{fname}:").unwrap();
     // IPRA clobber set callers rely on (registers outside it must survive this function).
     let fn_clobber_mask = analysis
         .fn_clobbers
@@ -33,12 +33,12 @@ pub(super) fn emit_function(
 
     if func.interrupt_source.is_some() {
         // Preserve IY even when only a transitive callee or runtime helper writes it.
-        writeln!(asm, "    push af").unwrap();
-        writeln!(asm, "    push bc").unwrap();
-        writeln!(asm, "    push de").unwrap();
-        writeln!(asm, "    push hl").unwrap();
-        writeln!(asm, "    push ix").unwrap();
-        writeln!(asm, "    push iy").unwrap();
+        emit!(asm, "    push af").unwrap();
+        emit!(asm, "    push bc").unwrap();
+        emit!(asm, "    push de").unwrap();
+        emit!(asm, "    push hl").unwrap();
+        emit!(asm, "    push ix").unwrap();
+        emit!(asm, "    push iy").unwrap();
     }
 
     let fa = &analysis.fns[func.id as usize];
@@ -51,7 +51,7 @@ pub(super) fn emit_function(
     let only_fast = fa.uses_ix_static_only_fast(env.opts.check_bounds);
     let body_save_ix = if use_fast_entry { false } else { save_ix };
     if ix_param_slot.is_none() && body_save_ix {
-        writeln!(asm, "    push ix").unwrap();
+        emit!(asm, "    push ix").unwrap();
     }
     let mut fused_skip_insts: HashSet<(usize, usize)> = HashSet::new();
 
@@ -319,7 +319,7 @@ pub(super) fn emit_function(
         && let Some(idx_slot) = ise.hoist_param
     {
         if save_ix {
-            writeln!(asm, "    push ix").unwrap();
+            emit!(asm, "    push ix").unwrap();
         }
         let p0_sz = if func.param_count > 0 {
             program.type_size(&func.locals[0].ty)
@@ -332,20 +332,20 @@ pub(super) fn emit_function(
         let preserve_p2 = fa.uses_reg_param2 && (idx_slot != 2 || !ise.hoist_param_dead_in_body);
         if preserve_p0 {
             match p0_sz {
-                1 => writeln!(asm, "    push af").unwrap(),
-                2 => writeln!(asm, "    push hl").unwrap(),
+                1 => emit!(asm, "    push af").unwrap(),
+                2 => emit!(asm, "    push hl").unwrap(),
                 4 => {
-                    writeln!(asm, "    push hl").unwrap();
-                    writeln!(asm, "    push de").unwrap();
+                    emit!(asm, "    push hl").unwrap();
+                    emit!(asm, "    push de").unwrap();
                 }
                 _ => {}
             }
         }
         if preserve_p1 {
-            writeln!(asm, "    push de").unwrap();
+            emit!(asm, "    push de").unwrap();
         }
         if preserve_p2 {
-            writeln!(asm, "    push bc").unwrap();
+            emit!(asm, "    push bc").unwrap();
         }
 
         let idx_size = program.type_size(&func.locals[idx_slot as usize].ty);
@@ -355,65 +355,65 @@ pub(super) fn emit_function(
         if small_u8_mul {
             if idx_slot == 0 {
                 if idx_size == 1 {
-                    writeln!(asm, "    ld l, a").unwrap();
+                    emit!(asm, "    ld l, a").unwrap();
                 } else {
-                    writeln!(asm, "    ld a, l").unwrap();
+                    emit!(asm, "    ld a, l").unwrap();
                 }
             } else if idx_slot == 1 && fa.uses_reg_param1 {
-                writeln!(asm, "    ld a, e").unwrap();
-                writeln!(asm, "    ld l, a").unwrap();
+                emit!(asm, "    ld a, e").unwrap();
+                emit!(asm, "    ld l, a").unwrap();
             } else if idx_slot == 2 && fa.uses_reg_param2 {
-                writeln!(asm, "    ld a, c").unwrap();
-                writeln!(asm, "    ld l, a").unwrap();
+                emit!(asm, "    ld a, c").unwrap();
+                emit!(asm, "    ld l, a").unwrap();
             } else {
                 let sa = layout.slot_addrs[&(func.id, idx_slot)];
                 let sa_mem = fmt_uchiguri_mem(layout.ram_base, sa);
-                writeln!(asm, "    ld a, {sa_mem}").unwrap();
-                writeln!(asm, "    ld l, a").unwrap();
+                emit!(asm, "    ld a, {sa_mem}").unwrap();
+                emit!(asm, "    ld l, a").unwrap();
             }
             super::runtime::emit_mul_u8_const(ise.elem_size, "l", asm);
         } else if use_mul_a {
             if idx_slot == 0 {
                 // `idx` is already in `A`.
             } else if idx_slot == 1 && fa.uses_reg_param1 {
-                writeln!(asm, "    ld a, e").unwrap();
+                emit!(asm, "    ld a, e").unwrap();
             } else if idx_slot == 2 && fa.uses_reg_param2 {
-                writeln!(asm, "    ld a, c").unwrap();
+                emit!(asm, "    ld a, c").unwrap();
             } else {
                 let sa = layout.slot_addrs[&(func.id, idx_slot)];
                 let sa_mem = fmt_uchiguri_mem(layout.ram_base, sa);
-                writeln!(asm, "    ld a, {sa_mem}").unwrap();
+                emit!(asm, "    ld a, {sa_mem}").unwrap();
             }
-            writeln!(asm, "    call __aun_mul_a_{}", ise.elem_size).unwrap();
+            emit!(asm, "    call __aun_mul_a_{}", ise.elem_size).unwrap();
         } else {
             if idx_size == 1 {
                 if idx_slot == 0 {
-                    writeln!(asm, "    ld l, a").unwrap();
+                    emit!(asm, "    ld l, a").unwrap();
                 } else if idx_slot == 1 && fa.uses_reg_param1 {
-                    writeln!(asm, "    ld l, e").unwrap();
+                    emit!(asm, "    ld l, e").unwrap();
                 } else if idx_slot == 2 && fa.uses_reg_param2 {
-                    writeln!(asm, "    ld l, c").unwrap();
+                    emit!(asm, "    ld l, c").unwrap();
                 } else {
                     let sa = layout.slot_addrs[&(func.id, idx_slot)];
                     let sa_mem = fmt_uchiguri_mem(layout.ram_base, sa);
-                    writeln!(asm, "    ld a, {sa_mem}").unwrap();
-                    writeln!(asm, "    ld l, a").unwrap();
+                    emit!(asm, "    ld a, {sa_mem}").unwrap();
+                    emit!(asm, "    ld l, a").unwrap();
                 }
-                writeln!(asm, "    ld h, 0").unwrap();
+                emit!(asm, "    ld h, 0").unwrap();
             } else if idx_slot == 0 {
                 // `idx` is already in `HL`.
             } else if idx_slot == 1 && fa.uses_reg_param1 {
-                writeln!(asm, "    ex de, hl").unwrap();
+                emit!(asm, "    ex de, hl").unwrap();
             } else if idx_slot == 2 && fa.uses_reg_param2 {
-                writeln!(asm, "    ld h, b").unwrap();
-                writeln!(asm, "    ld l, c").unwrap();
+                emit!(asm, "    ld h, b").unwrap();
+                emit!(asm, "    ld l, c").unwrap();
             } else {
                 let sa = layout.slot_addrs[&(func.id, idx_slot)];
                 let sa_mem = fmt_uchiguri_mem(layout.ram_base, sa);
-                writeln!(asm, "    ld hl, {sa_mem}").unwrap();
+                emit!(asm, "    ld hl, {sa_mem}").unwrap();
             }
             if env.shared_muls.contains(&ise.elem_size) {
-                writeln!(asm, "    call __aun_mul_hl_{}", ise.elem_size).unwrap();
+                emit!(asm, "    call __aun_mul_hl_{}", ise.elem_size).unwrap();
             } else {
                 super::runtime::emit_mul_hl_const(ise.elem_size, asm);
             }
@@ -421,9 +421,9 @@ pub(super) fn emit_function(
         let g = &program.globals[ise.global as usize];
         if g.in_rom || g.is_extern {
             if ise.base_offset == 0 {
-                writeln!(asm, "    ld de, {}", g.name).unwrap();
+                emit!(asm, "    ld de, {}", g.name).unwrap();
             } else {
-                writeln!(asm, "    ld de, {} + {}", g.name, ise.base_offset).unwrap();
+                emit!(asm, "    ld de, {} + {}", g.name, ise.base_offset).unwrap();
             }
         } else {
             let ga = layout.global_addrs[&ise.global].wrapping_add(ise.base_offset);
@@ -433,35 +433,35 @@ pub(super) fn emit_function(
             } else {
                 format!("0x{ga:04X}")
             };
-            writeln!(asm, "    ld de, {imm}").unwrap();
+            emit!(asm, "    ld de, {imm}").unwrap();
         }
-        writeln!(asm, "    add hl, de").unwrap();
-        writeln!(asm, "    push hl").unwrap();
-        writeln!(asm, "    pop ix").unwrap();
+        emit!(asm, "    add hl, de").unwrap();
+        emit!(asm, "    push hl").unwrap();
+        emit!(asm, "    pop ix").unwrap();
 
         if preserve_p2 {
-            writeln!(asm, "    pop bc").unwrap();
+            emit!(asm, "    pop bc").unwrap();
         }
         if preserve_p1 {
-            writeln!(asm, "    pop de").unwrap();
+            emit!(asm, "    pop de").unwrap();
         }
         if preserve_p0 {
             match p0_sz {
-                1 => writeln!(asm, "    pop af").unwrap(),
-                2 => writeln!(asm, "    pop hl").unwrap(),
+                1 => emit!(asm, "    pop af").unwrap(),
+                2 => emit!(asm, "    pop hl").unwrap(),
                 4 => {
-                    writeln!(asm, "    pop de").unwrap();
-                    writeln!(asm, "    pop hl").unwrap();
+                    emit!(asm, "    pop de").unwrap();
+                    emit!(asm, "    pop hl").unwrap();
                 }
                 _ => {}
             }
         }
         if save_ix {
-            writeln!(asm, "    call {fname}__ix").unwrap();
-            writeln!(asm, "    pop ix").unwrap();
-            writeln!(asm, "    ret").unwrap();
+            emit!(asm, "    call {fname}__ix").unwrap();
+            emit!(asm, "    pop ix").unwrap();
+            emit!(asm, "    ret").unwrap();
         }
-        writeln!(asm, "{fname}__ix:").unwrap();
+        emit!(asm, "{fname}__ix:").unwrap();
     }
 
     let fast_skip_slot = if use_fast_entry {
@@ -492,47 +492,47 @@ pub(super) fn emit_function(
         match fa.reg_alloc.slot_reg(2) {
             Some(RegLoc::C | RegLoc::BC) => {}
             Some(RegLoc::B) => {
-                writeln!(asm, "    ld b, c").unwrap();
+                emit!(asm, "    ld b, c").unwrap();
             }
             Some(RegLoc::D) => {
-                writeln!(asm, "    ld d, c").unwrap();
+                emit!(asm, "    ld d, c").unwrap();
             }
             Some(RegLoc::E) => {
-                writeln!(asm, "    ld e, c").unwrap();
+                emit!(asm, "    ld e, c").unwrap();
             }
             None => {
                 let m2 = fmt_uchiguri_mem(layout.ram_base, layout.slot_addrs[&(func.id, p2.id)]);
                 if p2_sz == 2 {
-                    writeln!(asm, "    ld {m2}, bc").unwrap();
+                    emit!(asm, "    ld {m2}, bc").unwrap();
                 } else {
                     let p0_in_a = func.param_count > 0
                         && fast_skip_slot != Some(0)
                         && ix_param_slot != Some(0)
                         && program.type_size(&func.locals[0].ty) == 1;
                     if !p0_in_a {
-                        writeln!(asm, "    ld a, c").unwrap();
-                        writeln!(asm, "    ld {m2}, a").unwrap();
+                        emit!(asm, "    ld a, c").unwrap();
+                        emit!(asm, "    ld {m2}, a").unwrap();
                     } else if fa.reg_alloc.slot_reg(0) != Some(RegLoc::C)
                         && !(p0_read_once_at_entry(func) && rest_of_prologue_keeps_a)
                     {
                         // Placing param 0 first leaves the `ld (slot), a` form, which the
                         // peephole can turn into a stack spill.
                         match fa.reg_alloc.slot_reg(0) {
-                            Some(RegLoc::B) => writeln!(asm, "    ld b, a").unwrap(),
-                            Some(RegLoc::D) => writeln!(asm, "    ld d, a").unwrap(),
-                            Some(RegLoc::E) => writeln!(asm, "    ld e, a").unwrap(),
+                            Some(RegLoc::B) => emit!(asm, "    ld b, a").unwrap(),
+                            Some(RegLoc::D) => emit!(asm, "    ld d, a").unwrap(),
+                            Some(RegLoc::E) => emit!(asm, "    ld e, a").unwrap(),
                             None => {
                                 let m0 = fmt_uchiguri_mem(
                                     layout.ram_base,
                                     layout.slot_addrs[&(func.id, func.locals[0].id)],
                                 );
-                                writeln!(asm, "    ld {m0}, a").unwrap();
+                                emit!(asm, "    ld {m0}, a").unwrap();
                             }
                             _ => {}
                         }
                         p0_unpacked = true;
-                        writeln!(asm, "    ld a, c").unwrap();
-                        writeln!(asm, "    ld {m2}, a").unwrap();
+                        emit!(asm, "    ld a, c").unwrap();
+                        emit!(asm, "    ld {m2}, a").unwrap();
                     } else {
                         // Keep param 0 in `A` for a register it moves to (directly or through
                         // an entry copy); `HL` is free when param 0 is one byte.
@@ -540,8 +540,8 @@ pub(super) fn emit_function(
                             layout.ram_base,
                             layout.slot_addrs[&(func.id, p2.id)],
                         );
-                        writeln!(asm, "    ld hl, {i2}").unwrap();
-                        writeln!(asm, "    ld (hl), c").unwrap();
+                        emit!(asm, "    ld hl, {i2}").unwrap();
+                        emit!(asm, "    ld (hl), c").unwrap();
                     }
                 }
             }
@@ -553,31 +553,31 @@ pub(super) fn emit_function(
         if ix_param_slot == Some(0) {
             if !fa.ix_in_reg {
                 if save_ix {
-                    writeln!(asm, "    push ix").unwrap();
+                    emit!(asm, "    push ix").unwrap();
                 }
-                writeln!(asm, "    push hl").unwrap();
-                writeln!(asm, "    pop ix").unwrap();
+                emit!(asm, "    push hl").unwrap();
+                emit!(asm, "    pop ix").unwrap();
             }
         } else if let Some(reg) = fa.reg_alloc.slot_reg(0) {
             match reg {
-                crate::regalloc::RegLoc::C => writeln!(asm, "    ld c, a").unwrap(),
-                crate::regalloc::RegLoc::B => writeln!(asm, "    ld b, a").unwrap(),
-                crate::regalloc::RegLoc::D => writeln!(asm, "    ld d, a").unwrap(),
-                crate::regalloc::RegLoc::E => writeln!(asm, "    ld e, a").unwrap(),
+                crate::regalloc::RegLoc::C => emit!(asm, "    ld c, a").unwrap(),
+                crate::regalloc::RegLoc::B => emit!(asm, "    ld b, a").unwrap(),
+                crate::regalloc::RegLoc::D => emit!(asm, "    ld d, a").unwrap(),
+                crate::regalloc::RegLoc::E => emit!(asm, "    ld e, a").unwrap(),
                 crate::regalloc::RegLoc::BC => {
-                    writeln!(asm, "    ld b, h").unwrap();
-                    writeln!(asm, "    ld c, l").unwrap();
+                    emit!(asm, "    ld b, h").unwrap();
+                    emit!(asm, "    ld c, l").unwrap();
                 }
             }
         } else {
             let m0 = fmt_uchiguri_mem(layout.ram_base, p0_addr);
             match program.type_size(&p0.ty) {
-                1 => writeln!(asm, "    ld {m0}, a").unwrap(),
-                2 => writeln!(asm, "    ld {m0}, hl").unwrap(),
+                1 => emit!(asm, "    ld {m0}, a").unwrap(),
+                2 => emit!(asm, "    ld {m0}, hl").unwrap(),
                 4 => {
                     let m2 = fmt_uchiguri_mem(layout.ram_base, p0_addr.wrapping_add(2));
-                    writeln!(asm, "    ld {m0}, de").unwrap();
-                    writeln!(asm, "    ld {m2}, hl").unwrap();
+                    emit!(asm, "    ld {m0}, de").unwrap();
+                    emit!(asm, "    ld {m2}, hl").unwrap();
                 }
                 _ => {}
             }
@@ -589,30 +589,30 @@ pub(super) fn emit_function(
         if ix_param_slot == Some(1) {
             if !fa.ix_in_reg {
                 if save_ix {
-                    writeln!(asm, "    push ix").unwrap();
+                    emit!(asm, "    push ix").unwrap();
                 }
-                writeln!(asm, "    push de").unwrap();
-                writeln!(asm, "    pop ix").unwrap();
+                emit!(asm, "    push de").unwrap();
+                emit!(asm, "    pop ix").unwrap();
             }
         } else if let Some(reg) = fa.reg_alloc.slot_reg(1) {
             match reg {
-                crate::regalloc::RegLoc::C => writeln!(asm, "    ld c, e").unwrap(),
-                crate::regalloc::RegLoc::B => writeln!(asm, "    ld b, e").unwrap(),
-                crate::regalloc::RegLoc::D => writeln!(asm, "    ld d, e").unwrap(),
+                crate::regalloc::RegLoc::C => emit!(asm, "    ld c, e").unwrap(),
+                crate::regalloc::RegLoc::B => emit!(asm, "    ld b, e").unwrap(),
+                crate::regalloc::RegLoc::D => emit!(asm, "    ld d, e").unwrap(),
                 crate::regalloc::RegLoc::E => {}
                 crate::regalloc::RegLoc::BC => {
-                    writeln!(asm, "    ld b, d").unwrap();
-                    writeln!(asm, "    ld c, e").unwrap();
+                    emit!(asm, "    ld b, d").unwrap();
+                    emit!(asm, "    ld c, e").unwrap();
                 }
             }
         } else {
             let m1 = fmt_uchiguri_mem(layout.ram_base, p1_addr);
             match program.type_size(&p1.ty) {
                 1 => {
-                    writeln!(asm, "    ld a, e").unwrap();
-                    writeln!(asm, "    ld {m1}, a").unwrap();
+                    emit!(asm, "    ld a, e").unwrap();
+                    emit!(asm, "    ld {m1}, a").unwrap();
                 }
-                2 => writeln!(asm, "    ld {m1}, de").unwrap(),
+                2 => emit!(asm, "    ld {m1}, de").unwrap(),
                 _ => {}
             }
         }
@@ -623,12 +623,12 @@ pub(super) fn emit_function(
         if fa.reg_alloc.slot_reg(p as SlotId) != Some(reg) {
             let local = &func.locals[p];
             let mem = fmt_uchiguri_mem(layout.ram_base, layout.slot_addrs[&(func.id, local.id)]);
-            writeln!(asm, "    ld a, {}", reg.reg8_name()).unwrap();
-            writeln!(asm, "    ld {mem}, a").unwrap();
+            emit!(asm, "    ld a, {}", reg.reg8_name()).unwrap();
+            emit!(asm, "    ld {mem}, a").unwrap();
         }
     }
     if save_iy {
-        writeln!(asm, "    push iy").unwrap();
+        emit!(asm, "    push iy").unwrap();
     }
 
     if hoisted_static_ix
@@ -645,55 +645,55 @@ pub(super) fn emit_function(
             if idx_size == 1 {
                 if let Some(r) = reg_opt {
                     let rname = r.reg8_name();
-                    writeln!(asm, "    ld a, {rname}").unwrap();
+                    emit!(asm, "    ld a, {rname}").unwrap();
                     super::runtime::emit_mul_u8_const(ise.elem_size, rname, asm);
                 } else {
                     let sa = layout.slot_addrs[&(func.id, idx_slot)];
                     let sa_mem = fmt_uchiguri_mem(layout.ram_base, sa);
-                    writeln!(asm, "    ld a, {sa_mem}").unwrap();
-                    writeln!(asm, "    ld l, a").unwrap();
+                    emit!(asm, "    ld a, {sa_mem}").unwrap();
+                    emit!(asm, "    ld l, a").unwrap();
                     super::runtime::emit_mul_u8_const(ise.elem_size, "l", asm);
                 }
             } else if reg_opt == Some(RegLoc::BC) {
-                writeln!(asm, "    ld a, c").unwrap();
+                emit!(asm, "    ld a, c").unwrap();
                 super::runtime::emit_mul_u8_const(ise.elem_size, "c", asm);
             } else {
                 let sa = layout.slot_addrs[&(func.id, idx_slot)];
                 let sa_mem = fmt_uchiguri_mem(layout.ram_base, sa);
-                writeln!(asm, "    ld a, {sa_mem}").unwrap();
-                writeln!(asm, "    ld l, a").unwrap();
+                emit!(asm, "    ld a, {sa_mem}").unwrap();
+                emit!(asm, "    ld l, a").unwrap();
                 super::runtime::emit_mul_u8_const(ise.elem_size, "l", asm);
             }
         } else if use_mul_a {
             if let Some(r) = reg_opt {
-                writeln!(asm, "    ld a, {}", r.reg8_name()).unwrap();
+                emit!(asm, "    ld a, {}", r.reg8_name()).unwrap();
             } else {
                 let sa = layout.slot_addrs[&(func.id, idx_slot)];
                 let sa_mem = fmt_uchiguri_mem(layout.ram_base, sa);
-                writeln!(asm, "    ld a, {sa_mem}").unwrap();
+                emit!(asm, "    ld a, {sa_mem}").unwrap();
             }
-            writeln!(asm, "    call __aun_mul_a_{}", ise.elem_size).unwrap();
+            emit!(asm, "    call __aun_mul_a_{}", ise.elem_size).unwrap();
         } else {
             if idx_size == 1 {
                 if let Some(r) = reg_opt {
-                    writeln!(asm, "    ld l, {}", r.reg8_name()).unwrap();
+                    emit!(asm, "    ld l, {}", r.reg8_name()).unwrap();
                 } else {
                     let sa = layout.slot_addrs[&(func.id, idx_slot)];
                     let sa_mem = fmt_uchiguri_mem(layout.ram_base, sa);
-                    writeln!(asm, "    ld a, {sa_mem}").unwrap();
-                    writeln!(asm, "    ld l, a").unwrap();
+                    emit!(asm, "    ld a, {sa_mem}").unwrap();
+                    emit!(asm, "    ld l, a").unwrap();
                 }
-                writeln!(asm, "    ld h, 0").unwrap();
+                emit!(asm, "    ld h, 0").unwrap();
             } else if reg_opt == Some(RegLoc::BC) {
-                writeln!(asm, "    ld l, c").unwrap();
-                writeln!(asm, "    ld h, b").unwrap();
+                emit!(asm, "    ld l, c").unwrap();
+                emit!(asm, "    ld h, b").unwrap();
             } else {
                 let sa = layout.slot_addrs[&(func.id, idx_slot)];
                 let sa_mem = fmt_uchiguri_mem(layout.ram_base, sa);
-                writeln!(asm, "    ld hl, {sa_mem}").unwrap();
+                emit!(asm, "    ld hl, {sa_mem}").unwrap();
             }
             if env.shared_muls.contains(&ise.elem_size) {
-                writeln!(asm, "    call __aun_mul_hl_{}", ise.elem_size).unwrap();
+                emit!(asm, "    call __aun_mul_hl_{}", ise.elem_size).unwrap();
             } else {
                 super::runtime::emit_mul_hl_const(ise.elem_size, asm);
             }
@@ -701,9 +701,9 @@ pub(super) fn emit_function(
         let g = &program.globals[ise.global as usize];
         if g.in_rom || g.is_extern {
             if ise.base_offset == 0 {
-                writeln!(asm, "    ld de, {}", g.name).unwrap();
+                emit!(asm, "    ld de, {}", g.name).unwrap();
             } else {
-                writeln!(asm, "    ld de, {} + {}", g.name, ise.base_offset).unwrap();
+                emit!(asm, "    ld de, {} + {}", g.name, ise.base_offset).unwrap();
             }
         } else {
             let ga = layout.global_addrs[&ise.global].wrapping_add(ise.base_offset);
@@ -713,11 +713,11 @@ pub(super) fn emit_function(
             } else {
                 format!("0x{ga:04X}")
             };
-            writeln!(asm, "    ld de, {imm}").unwrap();
+            emit!(asm, "    ld de, {imm}").unwrap();
         }
-        writeln!(asm, "    add hl, de").unwrap();
-        writeln!(asm, "    push hl").unwrap();
-        writeln!(asm, "    pop ix").unwrap();
+        emit!(asm, "    add hl, de").unwrap();
+        emit!(asm, "    push hl").unwrap();
+        emit!(asm, "    pop ix").unwrap();
     }
 
     if hoisted_static_ix && let Some(ise) = fa.ix_static_elem.as_ref() {
@@ -1610,7 +1610,7 @@ pub(super) fn emit_function(
         cur_bb_inst_len: 0,
         use_cmp_s16_helper: env.use_cmp_s16_helper && !fa.is_loop_hot,
         tail_jumped_trampoline: false,
-        tail_cold_stubs: String::new(),
+        tail_cold_stubs: LirEmission::new(),
         runtime_needs,
         asm,
     };
@@ -1695,53 +1695,53 @@ pub(super) fn emit_function(
     for (order_pos, &bb_idx) in bb_order.iter().enumerate() {
         let bb = &func.blocks[bb_idx];
         ctx.cur_bb_in_loop = loop_bbs.contains(&bb.id);
-        writeln!(ctx.asm, "{fname}_bb{}:", bb.id).unwrap();
+        emit!(ctx.asm, "{fname}_bb{}:", bb.id).unwrap();
         if pure_exits_ref.is_some_and(|exits| exits.contains(&bb.id)) {
-            writeln!(ctx.asm, "    pop ix").unwrap();
+            emit!(ctx.asm, "    pop ix").unwrap();
         }
         let next_bb_id = bb_order.get(order_pos + 1).map(|&idx| func.blocks[idx].id);
 
         if let Some(&bcl) = bcl_by_hdr.get(&bb.id) {
-            writeln!(ctx.asm, "    ld a, (hl)").unwrap();
+            emit!(ctx.asm, "    ld a, (hl)").unwrap();
             if let Some((sval, exit_on_eq)) = bcl.sentinel {
                 if sval == 0 {
-                    writeln!(ctx.asm, "    or a").unwrap();
+                    emit!(ctx.asm, "    or a").unwrap();
                 } else {
-                    writeln!(ctx.asm, "    cp 0x{sval:02X}").unwrap();
+                    emit!(ctx.asm, "    cp 0x{sval:02X}").unwrap();
                 }
                 let exit_s = bcl.exit_sentinel_bb.unwrap();
                 let cc = if exit_on_eq { "z" } else { "nz" };
                 if bcl.dst_live_out {
                     let spill_lbl = ctx.fresh_label("bcl_exit");
-                    writeln!(ctx.asm, "    jp {cc}, {spill_lbl}").unwrap();
+                    emit!(ctx.asm, "    jp {cc}, {spill_lbl}").unwrap();
                     bcl_spill_tramps.push((spill_lbl, bcl.dst_slot, exit_s));
                 } else {
-                    writeln!(ctx.asm, "    jp {cc}, {fname}_bb{exit_s}").unwrap();
+                    emit!(ctx.asm, "    jp {cc}, {fname}_bb{exit_s}").unwrap();
                 }
             }
-            writeln!(ctx.asm, "    ld (de), a").unwrap();
-            writeln!(ctx.asm, "    inc hl").unwrap();
+            emit!(ctx.asm, "    ld (de), a").unwrap();
+            emit!(ctx.asm, "    inc hl").unwrap();
             let inc_e = bcl.inc_e_fixed || (bcl.inc_e_ram_global && !ctx.opts.relocatable_ram);
             if inc_e {
-                writeln!(ctx.asm, "    inc e").unwrap();
+                emit!(ctx.asm, "    inc e").unwrap();
             } else {
-                writeln!(ctx.asm, "    inc de").unwrap();
+                emit!(ctx.asm, "    inc de").unwrap();
             }
             if bcl.is_u8_cnt {
-                writeln!(ctx.asm, "    djnz {fname}_bb{}", bcl.hdr_bb).unwrap();
+                emit!(ctx.asm, "    djnz {fname}_bb{}", bcl.hdr_bb).unwrap();
             } else {
-                writeln!(ctx.asm, "    dec bc").unwrap();
-                writeln!(ctx.asm, "    ld a, b").unwrap();
-                writeln!(ctx.asm, "    or c").unwrap();
-                writeln!(ctx.asm, "    jp nz, {fname}_bb{}", bcl.hdr_bb).unwrap();
+                emit!(ctx.asm, "    dec bc").unwrap();
+                emit!(ctx.asm, "    ld a, b").unwrap();
+                emit!(ctx.asm, "    or c").unwrap();
+                emit!(ctx.asm, "    jp nz, {fname}_bb{}", bcl.hdr_bb).unwrap();
             }
             if bcl.dst_live_out {
                 let dst_mem =
                     fmt_uchiguri_mem(layout.ram_base, layout.slot_addrs[&(func.id, bcl.dst_slot)]);
-                writeln!(ctx.asm, "    ld {dst_mem}, de").unwrap();
+                emit!(ctx.asm, "    ld {dst_mem}, de").unwrap();
             }
             if next_bb_id != Some(bcl.exit_bound_bb) {
-                writeln!(ctx.asm, "    jp {fname}_bb{}", bcl.exit_bound_bb).unwrap();
+                emit!(ctx.asm, "    jp {fname}_bb{}", bcl.exit_bound_bb).unwrap();
             }
             continue;
         }
@@ -1749,19 +1749,19 @@ pub(super) fn emit_function(
         if let Some(&si) = scan_by_header.get(&bb_idx) {
             let sl = &scan_loops[si];
             ctx.reset_bb(None, bb.id);
-            writeln!(ctx.asm, "    ld a, (hl)").unwrap();
+            emit!(ctx.asm, "    ld a, (hl)").unwrap();
             match sl.cmp_imm {
-                None | Some(0) => writeln!(ctx.asm, "    or a").unwrap(),
-                Some(k) => writeln!(ctx.asm, "    cp 0x{k:02X}").unwrap(),
+                None | Some(0) => emit!(ctx.asm, "    or a").unwrap(),
+                Some(k) => emit!(ctx.asm, "    cp 0x{k:02X}").unwrap(),
             }
             let cold_entry = if sl.needs_cold_save {
                 format!("__scan_cold_save_{fname}_{}", sl.header_id)
             } else {
                 format!("{fname}_bb{}", sl.cold_id)
             };
-            writeln!(ctx.asm, "    jp {}, {cold_entry}", sl.jp_cc_to_cold).unwrap();
+            emit!(ctx.asm, "    jp {}, {cold_entry}", sl.jp_cc_to_cold).unwrap();
             if next_bb_id != Some(sl.latch_id) {
-                writeln!(ctx.asm, "    jp {fname}_bb{}", sl.latch_id).unwrap();
+                emit!(ctx.asm, "    jp {fname}_bb{}", sl.latch_id).unwrap();
             }
             continue;
         }
@@ -1769,30 +1769,30 @@ pub(super) fn emit_function(
         if let Some(&si) = scan_by_latch.get(&bb_idx) {
             let sl = &scan_loops[si];
             ctx.reset_bb(None, bb.id);
-            writeln!(ctx.asm, "    add hl, de").unwrap();
+            emit!(ctx.asm, "    add hl, de").unwrap();
             match sl.countdown_reg {
-                RegLoc::B => writeln!(ctx.asm, "    djnz {fname}_bb{}", sl.header_id).unwrap(),
+                RegLoc::B => emit!(ctx.asm, "    djnz {fname}_bb{}", sl.header_id).unwrap(),
                 RegLoc::C => {
-                    writeln!(ctx.asm, "    dec c").unwrap();
-                    writeln!(ctx.asm, "    jp nz, {fname}_bb{}", sl.header_id).unwrap();
+                    emit!(ctx.asm, "    dec c").unwrap();
+                    emit!(ctx.asm, "    jp nz, {fname}_bb{}", sl.header_id).unwrap();
                 }
                 RegLoc::BC | RegLoc::D | RegLoc::E => unreachable!(),
             }
             if next_bb_id != Some(sl.exit_id) {
-                writeln!(ctx.asm, "    jp {fname}_bb{}", sl.exit_id).unwrap();
+                emit!(ctx.asm, "    jp {fname}_bb{}", sl.exit_id).unwrap();
             }
             if sl.needs_cold_save {
-                writeln!(ctx.asm, "__scan_cold_save_{fname}_{}:", sl.header_id).unwrap();
+                emit!(ctx.asm, "__scan_cold_save_{fname}_{}:", sl.header_id).unwrap();
                 emit_scan_hl_sub_field_off(ctx.asm, sl.field_off);
                 if sl.ptr_is_ix {
-                    writeln!(ctx.asm, "    push hl").unwrap();
-                    writeln!(ctx.asm, "    pop ix").unwrap();
+                    emit!(ctx.asm, "    push hl").unwrap();
+                    emit!(ctx.asm, "    pop ix").unwrap();
                 } else {
                     let mem = fmt_uchiguri_mem(layout.ram_base, sl.ptr_addr);
-                    writeln!(ctx.asm, "    ld {mem}, hl").unwrap();
+                    emit!(ctx.asm, "    ld {mem}, hl").unwrap();
                 }
                 if next_bb_id != Some(sl.cold_id) {
-                    writeln!(ctx.asm, "    jp {fname}_bb{}", sl.cold_id).unwrap();
+                    emit!(ctx.asm, "    jp {fname}_bb{}", sl.cold_id).unwrap();
                 }
             }
             continue;
@@ -1856,7 +1856,7 @@ pub(super) fn emit_function(
             let sl = &scan_loops[si];
             emit_scan_load_hl_and_de(ctx.asm, layout.ram_base, sl);
             if next_bb_id != Some(sl.header_id) {
-                writeln!(ctx.asm, "    jp {fname}_bb{}", sl.header_id).unwrap();
+                emit!(ctx.asm, "    jp {fname}_bb{}", sl.header_id).unwrap();
             }
             continue;
         }
@@ -1869,22 +1869,22 @@ pub(super) fn emit_function(
                     if !then_redir
                         && can_use_direct_djnz(program, func, &bb_order, order_pos, then_bb) =>
                 {
-                    writeln!(ctx.asm, "    djnz {then_lbl}").unwrap();
+                    emit!(ctx.asm, "    djnz {then_lbl}").unwrap();
                 }
                 RegLoc::B | RegLoc::C | RegLoc::D | RegLoc::E => {
                     let r_ch = reg.reg8_name();
-                    writeln!(ctx.asm, "    dec {r_ch}").unwrap();
-                    writeln!(ctx.asm, "    jp nz, {then_lbl}").unwrap();
+                    emit!(ctx.asm, "    dec {r_ch}").unwrap();
+                    emit!(ctx.asm, "    jp nz, {then_lbl}").unwrap();
                 }
                 RegLoc::BC => {
-                    writeln!(ctx.asm, "    dec bc").unwrap();
-                    writeln!(ctx.asm, "    ld a, b").unwrap();
-                    writeln!(ctx.asm, "    or c").unwrap();
-                    writeln!(ctx.asm, "    jp nz, {then_lbl}").unwrap();
+                    emit!(ctx.asm, "    dec bc").unwrap();
+                    emit!(ctx.asm, "    ld a, b").unwrap();
+                    emit!(ctx.asm, "    or c").unwrap();
+                    emit!(ctx.asm, "    jp nz, {then_lbl}").unwrap();
                 }
             }
             if else_redir || next_bb_id != Some(else_bb) {
-                writeln!(ctx.asm, "    jp {else_lbl}").unwrap();
+                emit!(ctx.asm, "    jp {else_lbl}").unwrap();
             }
             continue;
         }
@@ -1905,15 +1905,15 @@ pub(super) fn emit_function(
                     }
                 }
                 if save_iy {
-                    writeln!(ctx.asm, "    pop iy").unwrap();
+                    emit!(ctx.asm, "    pop iy").unwrap();
                 }
                 if in_inner_ix_region {
-                    writeln!(ctx.asm, "    pop ix").unwrap();
+                    emit!(ctx.asm, "    pop ix").unwrap();
                 }
                 if body_save_ix {
-                    writeln!(ctx.asm, "    pop ix").unwrap();
+                    emit!(ctx.asm, "    pop ix").unwrap();
                 }
-                writeln!(ctx.asm, "    ret{}", ret_live_annot(ret_sz, fn_clobber_mask)).unwrap();
+                emit!(ctx.asm, "    ret{}", ret_live_annot(ret_sz, fn_clobber_mask)).unwrap();
             }
             Terminator::Return(None) => {
                 if let Some(src_name) = &func.interrupt_source {
@@ -1927,25 +1927,25 @@ pub(super) fn emit_function(
                             }
                         }
                     }
-                    writeln!(ctx.asm, "    pop iy").unwrap();
-                    writeln!(ctx.asm, "    pop ix").unwrap();
-                    writeln!(ctx.asm, "    pop hl").unwrap();
-                    writeln!(ctx.asm, "    pop de").unwrap();
-                    writeln!(ctx.asm, "    pop bc").unwrap();
-                    writeln!(ctx.asm, "    pop af").unwrap();
-                    writeln!(ctx.asm, "    ei").unwrap();
-                    writeln!(ctx.asm, "    reti").unwrap();
+                    emit!(ctx.asm, "    pop iy").unwrap();
+                    emit!(ctx.asm, "    pop ix").unwrap();
+                    emit!(ctx.asm, "    pop hl").unwrap();
+                    emit!(ctx.asm, "    pop de").unwrap();
+                    emit!(ctx.asm, "    pop bc").unwrap();
+                    emit!(ctx.asm, "    pop af").unwrap();
+                    emit!(ctx.asm, "    ei").unwrap();
+                    emit!(ctx.asm, "    reti").unwrap();
                 } else if !ctx.tail_jumped_trampoline {
                     if save_iy {
-                        writeln!(ctx.asm, "    pop iy").unwrap();
+                        emit!(ctx.asm, "    pop iy").unwrap();
                     }
                     if in_inner_ix_region {
-                        writeln!(ctx.asm, "    pop ix").unwrap();
+                        emit!(ctx.asm, "    pop ix").unwrap();
                     }
                     if body_save_ix {
-                        writeln!(ctx.asm, "    pop ix").unwrap();
+                        emit!(ctx.asm, "    pop ix").unwrap();
                     }
-                    writeln!(ctx.asm, "    ret{}", ret_live_annot(0, fn_clobber_mask)).unwrap();
+                    emit!(ctx.asm, "    ret{}", ret_live_annot(0, fn_clobber_mask)).unwrap();
                 }
             }
             Terminator::Goto(target) => {
@@ -1962,13 +1962,13 @@ pub(super) fn emit_function(
                         layout.ram_base,
                         layout.slot_addrs[&(func.id, bcl.cnt_slot)],
                     );
-                    writeln!(ctx.asm, "    ld hl, {src_mem}").unwrap();
-                    writeln!(ctx.asm, "    ld de, {dst_mem}").unwrap();
+                    emit!(ctx.asm, "    ld hl, {src_mem}").unwrap();
+                    emit!(ctx.asm, "    ld de, {dst_mem}").unwrap();
                     if bcl.is_u8_cnt {
-                        writeln!(ctx.asm, "    ld a, {cnt_mem}").unwrap();
-                        writeln!(ctx.asm, "    ld b, a").unwrap();
+                        emit!(ctx.asm, "    ld a, {cnt_mem}").unwrap();
+                        emit!(ctx.asm, "    ld b, a").unwrap();
                     } else {
-                        writeln!(ctx.asm, "    ld bc, {cnt_mem}").unwrap();
+                        emit!(ctx.asm, "    ld bc, {cnt_mem}").unwrap();
                     }
                 }
                 if let Some(&si) = scan_block_to_loop.get(&bb.id)
@@ -1976,7 +1976,7 @@ pub(super) fn emit_function(
                 {
                     let is_cold_end = scan_by_cold_end.get(&bb_idx) == Some(&si);
                     if !is_cold_end {
-                        writeln!(
+                        emit!(
                             ctx.asm,
                             "    jp __scan_reenter_{fname}_{}",
                             scan_loops[si].header_id
@@ -1990,15 +1990,15 @@ pub(super) fn emit_function(
                         && reg.pre_branch_skip_bb.is_none()
                         && *target == reg.header_id
                     {
-                        writeln!(ctx.asm, "    push ix").unwrap();
+                        emit!(ctx.asm, "    push ix").unwrap();
                         if reg.spill_outer_ix && let Some(sa) = ctx.outer_ix_spill_addr {
                             let sa_mem = fmt_uchiguri_mem(layout.ram_base, sa);
-                            writeln!(ctx.asm, "    ld {sa_mem}, ix").unwrap();
+                            emit!(ctx.asm, "    ld {sa_mem}, ix").unwrap();
                         }
                     }
                     let (t_lbl, redir) = resolve_edge_target(bb_idx, bb.id, *target);
                     if redir || next_bb_id != Some(*target) {
-                        writeln!(ctx.asm, "    jp {t_lbl}").unwrap();
+                        emit!(ctx.asm, "    jp {t_lbl}").unwrap();
                     }
                 }
             }
@@ -2008,31 +2008,31 @@ pub(super) fn emit_function(
                 else_bb,
             } => {
                 ctx.emit_load_a_from(*cond);
-                writeln!(ctx.asm, "    or a").unwrap();
+                emit!(ctx.asm, "    or a").unwrap();
                 let (then_lbl, then_redir) = resolve_edge_target(bb_idx, bb.id, *then_bb);
                 let (else_lbl, else_redir) = resolve_edge_target(bb_idx, bb.id, *else_bb);
                 if !then_redir && next_bb_id == Some(*then_bb) {
-                    writeln!(ctx.asm, "    jp z, {else_lbl}").unwrap();
+                    emit!(ctx.asm, "    jp z, {else_lbl}").unwrap();
                 } else {
-                    writeln!(ctx.asm, "    jp nz, {then_lbl}").unwrap();
+                    emit!(ctx.asm, "    jp nz, {then_lbl}").unwrap();
                     if else_redir || next_bb_id != Some(*else_bb) {
-                        writeln!(ctx.asm, "    jp {else_lbl}").unwrap();
+                        emit!(ctx.asm, "    jp {else_lbl}").unwrap();
                     }
                 }
             }
             Terminator::Unreachable => {
-                writeln!(ctx.asm, "    halt").unwrap();
+                emit!(ctx.asm, "    halt").unwrap();
             }
         }
         if let Some(&si) = scan_by_cold_end.get(&bb_idx) {
             let sl = &scan_loops[si];
-            writeln!(ctx.asm, "__scan_reenter_{fname}_{}:", sl.header_id).unwrap();
+            emit!(ctx.asm, "__scan_reenter_{fname}_{}:", sl.header_id).unwrap();
             emit_scan_load_hl_and_de(ctx.asm, layout.ram_base, sl);
-            writeln!(ctx.asm, "    jp {fname}_bb{}", sl.latch_id).unwrap();
+            emit!(ctx.asm, "    jp {fname}_bb{}", sl.latch_id).unwrap();
         }
     }
     if !ctx.tail_cold_stubs.is_empty() {
-        ctx.asm.push_str(&ctx.tail_cold_stubs);
+        ctx.asm.append(&mut ctx.tail_cold_stubs);
     }
     if let Some(reg) = inner_reg {
         let mut pop_targets: BTreeSet<BlockId> = reg.mixed_exit_bbs.iter().copied().collect();
@@ -2042,27 +2042,27 @@ pub(super) fn emit_function(
             pop_targets.insert(skip);
         }
         for eb in pop_targets {
-            writeln!(ctx.asm, "{fname}_ixpop_{eb}:").unwrap();
-            writeln!(ctx.asm, "    pop ix").unwrap();
-            writeln!(ctx.asm, "    jp {fname}_bb{eb}").unwrap();
+            emit!(ctx.asm, "{fname}_ixpop_{eb}:").unwrap();
+            emit!(ctx.asm, "    pop ix").unwrap();
+            emit!(ctx.asm, "    jp {fname}_bb{eb}").unwrap();
         }
         if matches!(reg.kind, crate::analysis::IxInnerKind::StaticElem(_))
             && reg.pre_branch_skip_bb.is_some()
         {
-            writeln!(ctx.asm, "{fname}_ixpush_{}:", reg.header_id).unwrap();
-            writeln!(ctx.asm, "    push ix").unwrap();
+            emit!(ctx.asm, "{fname}_ixpush_{}:", reg.header_id).unwrap();
+            emit!(ctx.asm, "    push ix").unwrap();
             if reg.spill_outer_ix && let Some(sa) = ctx.outer_ix_spill_addr {
                 let sa_mem = fmt_uchiguri_mem(layout.ram_base, sa);
-                writeln!(ctx.asm, "    ld {sa_mem}, ix").unwrap();
+                emit!(ctx.asm, "    ld {sa_mem}, ix").unwrap();
             }
-            writeln!(ctx.asm, "    jp {fname}_bb{}", reg.header_id).unwrap();
+            emit!(ctx.asm, "    jp {fname}_bb{}", reg.header_id).unwrap();
         }
     }
     for (spill_lbl, dst_slot, exit_s) in bcl_spill_tramps {
-        writeln!(ctx.asm, "{spill_lbl}:").unwrap();
+        emit!(ctx.asm, "{spill_lbl}:").unwrap();
         let dst_mem = fmt_uchiguri_mem(layout.ram_base, layout.slot_addrs[&(func.id, dst_slot)]);
-        writeln!(ctx.asm, "    ld {dst_mem}, de").unwrap();
-        writeln!(ctx.asm, "    jp {fname}_bb{exit_s}").unwrap();
+        emit!(ctx.asm, "    ld {dst_mem}, de").unwrap();
+        emit!(ctx.asm, "    jp {fname}_bb{exit_s}").unwrap();
     }
     Ok(())
 }
@@ -2087,38 +2087,38 @@ struct ScanLoopInfo {
     reenters_latch: bool,
 }
 
-fn emit_scan_hl_sub_field_off(asm: &mut String, field_off: u16) {
+fn emit_scan_hl_sub_field_off(asm: &mut LirEmission, field_off: u16) {
     if field_off == 0 {
         return;
     }
     if field_off <= 4 {
         for _ in 0..field_off {
-            writeln!(asm, "    dec hl").unwrap();
+            emit!(asm, "    dec hl").unwrap();
         }
     } else {
-        writeln!(asm, "    or a").unwrap();
-        writeln!(asm, "    ld de, 0x{field_off:04X}").unwrap();
-        writeln!(asm, "    sbc hl, de").unwrap();
+        emit!(asm, "    or a").unwrap();
+        emit!(asm, "    ld de, 0x{field_off:04X}").unwrap();
+        emit!(asm, "    sbc hl, de").unwrap();
     }
 }
 
-fn emit_scan_load_hl_and_de(asm: &mut String, ram_base: u16, sl: &ScanLoopInfo) {
+fn emit_scan_load_hl_and_de(asm: &mut LirEmission, ram_base: u16, sl: &ScanLoopInfo) {
     if sl.ptr_is_ix {
-        writeln!(asm, "    push ix").unwrap();
-        writeln!(asm, "    pop hl").unwrap();
+        emit!(asm, "    push ix").unwrap();
+        emit!(asm, "    pop hl").unwrap();
     } else {
         let mem = fmt_uchiguri_mem(ram_base, sl.ptr_addr);
-        writeln!(asm, "    ld hl, {mem}").unwrap();
+        emit!(asm, "    ld hl, {mem}").unwrap();
     }
     if sl.field_off > 0 && sl.field_off <= 3 {
         for _ in 0..sl.field_off {
-            writeln!(asm, "    inc hl").unwrap();
+            emit!(asm, "    inc hl").unwrap();
         }
     } else if sl.field_off > 3 {
-        writeln!(asm, "    ld de, 0x{:04X}", sl.field_off).unwrap();
-        writeln!(asm, "    add hl, de").unwrap();
+        emit!(asm, "    ld de, 0x{:04X}", sl.field_off).unwrap();
+        emit!(asm, "    add hl, de").unwrap();
     }
-    writeln!(asm, "    ld de, 0x{:04X}", sl.stride as u16).unwrap();
+    emit!(asm, "    ld de, 0x{:04X}", sl.stride as u16).unwrap();
 }
 
 fn detect_scan_loops(

@@ -394,7 +394,8 @@ pub fn compile_z80_sdasz80(
     }
     let analysis = analysis::ProgramAnalysis::analyze(program);
     let layout = uchiguri::allocate_uchiguri_with_analysis(program, &analysis, opts.ram_base)?;
-    let raw_asm = codegen::emit_z80_asm_with_analysis(program, &analysis, &layout, opts.clone())?;
+    let raw_asm = codegen::emit_z80_lir_with_analysis(program, &analysis, &layout, opts.clone())?
+        .into_text();
     let fn_private_ranges = build_fn_private_ranges(program, &analysis, &layout);
     let fn_sb_ranges = build_fn_sb_ranges(&analysis, &layout);
     let no_bc_fns = analysis.no_bc_fns(program);
@@ -662,7 +663,7 @@ pub fn compile_z80_with_external_asms(
                 ram_global_aliases.push((alias, entry.addr));
             }
         }
-        let raw_asm = codegen::emit_z80_asm_with_overlays(
+        let raw_asm = codegen::emit_z80_lir_with_overlays(
             program,
             &analysis,
             cur_layout,
@@ -671,7 +672,8 @@ pub fn compile_z80_with_external_asms(
             resolved_syms,
             resolved_spans,
             pass1,
-        )?;
+        )?
+        .into_text();
         let opt_asm = peephole::optimize_asm_full(&raw_asm, private_ranges, sb_ranges, &no_bc_fns);
         let mut lir_items = lir::parse_zilog_to_lir(&opt_asm);
         let mut lir_annots = superopt::parse_annotations(&opt_asm);
@@ -1086,7 +1088,7 @@ pub fn compile_z80_with_external_asms(
                         }
                     }
                 }
-                let raw_ovl = codegen::emit_overlay_blob_z80_asm(
+                let raw_ovl = codegen::emit_overlay_blob_z80_lir(
                     program,
                     &analysis,
                     &layout,
@@ -1095,7 +1097,8 @@ pub fn compile_z80_with_external_asms(
                     blob,
                     origin,
                     &vis,
-                )?;
+                )?
+                .into_text();
                 let ovl_opt_asm = peephole::optimize_asm_full(
                     &raw_ovl,
                     &fn_private_ranges,
@@ -1464,7 +1467,7 @@ pub fn compile_z80_with_external_asms(
                     }
                 }
 
-                let raw_ovl = codegen::emit_overlay_blob_z80_asm(
+                let raw_ovl = codegen::emit_overlay_blob_z80_lir(
                     program,
                     &analysis,
                     &layout,
@@ -1473,7 +1476,8 @@ pub fn compile_z80_with_external_asms(
                     blob,
                     origin,
                     &visible_syms,
-                )?;
+                )?
+                .into_text();
                 let ovl_opt_asm = peephole::optimize_asm_full(
                     &raw_ovl,
                     &fn_private_ranges,

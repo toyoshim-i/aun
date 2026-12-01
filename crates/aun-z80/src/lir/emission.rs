@@ -60,6 +60,9 @@ impl LirAnnotations {
 pub struct LirLine {
     pub item: LirItem,
     pub annotations: LirAnnotations,
+    /// Includes target-defined interrupt-controller snippets, which have no
+    /// textual region markers in the legacy output.
+    pub inline_asm: bool,
     spelling: String,
 }
 
@@ -91,6 +94,15 @@ impl LirEmission {
         Ok(())
     }
 
+    /// Emits a target-defined assembly snippet without changing its legacy text.
+    pub fn emit_inline_fmt(&mut self, args: fmt::Arguments<'_>) -> fmt::Result {
+        let previous = self.in_asm;
+        self.in_asm = true;
+        let result = self.emit_fmt(args);
+        self.in_asm = previous;
+        result
+    }
+
     /// Emits complete lines, preserving comments, whitespace and newline spelling.
     /// Unknown generated instructions are compiler bugs; only inline asm may be raw.
     #[track_caller]
@@ -117,6 +129,7 @@ impl LirEmission {
             self.lines.push(LirLine {
                 item,
                 annotations,
+                inline_asm: self.in_asm,
                 spelling: spelling.to_string(),
             });
         }
@@ -187,5 +200,15 @@ mod tests {
     #[should_panic(expected = "unparsed codegen instruction")]
     fn rejects_unknown_generated_instructions() {
         LirEmission::new().emit_text("    custom_op\n");
+    }
+
+    #[test]
+    fn target_snippets_are_inline_asm_without_adding_text_markers() {
+        let mut emission = LirEmission::new();
+        emission.emit_inline_fmt(format_args!("    im 1")).unwrap();
+        emission.emit_text("    ret\n");
+        assert!(emission.lines()[0].inline_asm);
+        assert!(!emission.lines()[1].inline_asm);
+        assert_eq!(emission.into_text(), "    im 1\n    ret\n");
     }
 }

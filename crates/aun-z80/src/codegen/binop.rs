@@ -1,9 +1,9 @@
+use crate::lir::LirEmission;
 use super::runtime::emit_mul_hl_const;
 use super::{BitPackAction, EmitCtx, U8PackTerm};
 use crate::analysis::is_signed_ty;
 use crate::regalloc::RegLoc;
 use aun_ir::*;
-use std::fmt::Write;
 
 fn invert_cc(cc: &'static str) -> &'static str {
     match cc {
@@ -16,107 +16,107 @@ fn invert_cc(cc: &'static str) -> &'static str {
 }
 
 /// Emits constant left shift of `A` by `k in 0..=8` (clobbers `F`; preserves `BC, DE, HL, IX`).
-fn emit_shift_a_left_const(asm: &mut String, k: u8) {
+fn emit_shift_a_left_const(asm: &mut LirEmission, k: u8) {
     emit_shift_a_left_const_for_bits(asm, k, 0x00FF);
 }
 
 /// Emits constant left shift of `A` by `k in 0..=8`, omitting the `and` mask after `rrca`
 /// when `eff_x_bits` proves all bits shifted past bit 7 are already zero.
-fn emit_shift_a_left_const_for_bits(asm: &mut String, k: u8, eff_x_bits: u16) {
+fn emit_shift_a_left_const_for_bits(asm: &mut LirEmission, k: u8, eff_x_bits: u16) {
     match k {
         0 => {}
         1..=4 => {
             for _ in 0..k {
-                writeln!(asm, "    add a, a").unwrap();
+                emit!(asm, "    add a, a").unwrap();
             }
         }
         5..=7 => {
             for _ in 0..(8 - k) {
-                writeln!(asm, "    rrca").unwrap();
+                emit!(asm, "    rrca").unwrap();
             }
             if (eff_x_bits & !(0xFFu16 >> k)) != 0 {
-                writeln!(asm, "    and 0x{:02X}", 0xFFu8 << k).unwrap();
+                emit!(asm, "    and 0x{:02X}", 0xFFu8 << k).unwrap();
             }
         }
-        8.. => writeln!(asm, "    xor a").unwrap(),
+        8.. => emit!(asm, "    xor a").unwrap(),
     }
 }
 
-fn emit_finish_byte_into_reg(asm: &mut String, reg_dst: &str, reg_src: &str, init: bool, c: u8) {
+fn emit_finish_byte_into_reg(asm: &mut LirEmission, reg_dst: &str, reg_src: &str, init: bool, c: u8) {
     match (init, c) {
-        (false, 0) => writeln!(asm, "    ld {reg_dst}, 0").unwrap(),
-        (false, _) | (true, 0xFF) => writeln!(asm, "    ld {reg_dst}, 0x{c:02X}").unwrap(),
-        (true, 0) => writeln!(asm, "    ld {reg_dst}, {reg_src}").unwrap(),
+        (false, 0) => emit!(asm, "    ld {reg_dst}, 0").unwrap(),
+        (false, _) | (true, 0xFF) => emit!(asm, "    ld {reg_dst}, 0x{c:02X}").unwrap(),
+        (true, 0) => emit!(asm, "    ld {reg_dst}, {reg_src}").unwrap(),
         (true, _) => {
-            writeln!(asm, "    ld a, {reg_src}").unwrap();
-            writeln!(asm, "    or 0x{c:02X}").unwrap();
-            writeln!(asm, "    ld {reg_dst}, a").unwrap();
+            emit!(asm, "    ld a, {reg_src}").unwrap();
+            emit!(asm, "    or 0x{c:02X}").unwrap();
+            emit!(asm, "    ld {reg_dst}, a").unwrap();
         }
     }
 }
 
-fn emit_apply_const_to_hl_byte(asm: &mut String, reg: &str, c: u8) {
+fn emit_apply_const_to_hl_byte(asm: &mut LirEmission, reg: &str, c: u8) {
     match c {
         0 => {}
-        0xFF => writeln!(asm, "    ld {reg}, 0xFF").unwrap(),
+        0xFF => emit!(asm, "    ld {reg}, 0xFF").unwrap(),
         _ => {
-            writeln!(asm, "    ld a, {reg}").unwrap();
-            writeln!(asm, "    or 0x{c:02X}").unwrap();
-            writeln!(asm, "    ld {reg}, a").unwrap();
+            emit!(asm, "    ld a, {reg}").unwrap();
+            emit!(asm, "    or 0x{c:02X}").unwrap();
+            emit!(asm, "    ld {reg}, a").unwrap();
         }
     }
 }
 
 /// Computes `(A as u16) << k` (`k in 1..=7`) into `HL`, optionally ORing with `DE` (`HL = DE | (A << k)`).
-fn emit_u8_shl16_from_a(asm: &mut String, k: u8, or_into_de: bool) {
+fn emit_u8_shl16_from_a(asm: &mut LirEmission, k: u8, or_into_de: bool) {
     match k {
         1..=4 => {
-            writeln!(asm, "    ld l, a").unwrap();
-            writeln!(asm, "    ld h, 0").unwrap();
+            emit!(asm, "    ld l, a").unwrap();
+            emit!(asm, "    ld h, 0").unwrap();
             for _ in 0..k {
-                writeln!(asm, "    add hl, hl").unwrap();
+                emit!(asm, "    add hl, hl").unwrap();
             }
             if or_into_de {
-                writeln!(asm, "    ld a, l").unwrap();
-                writeln!(asm, "    or e").unwrap();
-                writeln!(asm, "    ld l, a").unwrap();
-                writeln!(asm, "    ld a, h").unwrap();
-                writeln!(asm, "    or d").unwrap();
-                writeln!(asm, "    ld h, a").unwrap();
+                emit!(asm, "    ld a, l").unwrap();
+                emit!(asm, "    or e").unwrap();
+                emit!(asm, "    ld l, a").unwrap();
+                emit!(asm, "    ld a, h").unwrap();
+                emit!(asm, "    or d").unwrap();
+                emit!(asm, "    ld h, a").unwrap();
             }
         }
         5 | 6 => {
             for _ in 0..(8 - k) {
-                writeln!(asm, "    rrca").unwrap();
+                emit!(asm, "    rrca").unwrap();
             }
-            writeln!(asm, "    ld l, a").unwrap();
-            writeln!(asm, "    and 0x{:02X}", (1u8 << k) - 1).unwrap();
-            writeln!(asm, "    ld h, a").unwrap();
-            writeln!(asm, "    ld a, l").unwrap();
-            writeln!(asm, "    and 0x{:02X}", 0xFFu8 << k).unwrap();
+            emit!(asm, "    ld l, a").unwrap();
+            emit!(asm, "    and 0x{:02X}", (1u8 << k) - 1).unwrap();
+            emit!(asm, "    ld h, a").unwrap();
+            emit!(asm, "    ld a, l").unwrap();
+            emit!(asm, "    and 0x{:02X}", 0xFFu8 << k).unwrap();
             if or_into_de {
-                writeln!(asm, "    or e").unwrap();
-                writeln!(asm, "    ld l, a").unwrap();
-                writeln!(asm, "    ld a, h").unwrap();
-                writeln!(asm, "    or d").unwrap();
-                writeln!(asm, "    ld h, a").unwrap();
+                emit!(asm, "    or e").unwrap();
+                emit!(asm, "    ld l, a").unwrap();
+                emit!(asm, "    ld a, h").unwrap();
+                emit!(asm, "    or d").unwrap();
+                emit!(asm, "    ld h, a").unwrap();
             } else {
-                writeln!(asm, "    ld l, a").unwrap();
+                emit!(asm, "    ld l, a").unwrap();
             }
         }
         7 => {
-            writeln!(asm, "    srl a").unwrap();
-            writeln!(asm, "    ld h, a").unwrap();
-            writeln!(asm, "    ld a, 0").unwrap();
-            writeln!(asm, "    rra").unwrap();
+            emit!(asm, "    srl a").unwrap();
+            emit!(asm, "    ld h, a").unwrap();
+            emit!(asm, "    ld a, 0").unwrap();
+            emit!(asm, "    rra").unwrap();
             if or_into_de {
-                writeln!(asm, "    or e").unwrap();
-                writeln!(asm, "    ld l, a").unwrap();
-                writeln!(asm, "    ld a, h").unwrap();
-                writeln!(asm, "    or d").unwrap();
-                writeln!(asm, "    ld h, a").unwrap();
+                emit!(asm, "    or e").unwrap();
+                emit!(asm, "    ld l, a").unwrap();
+                emit!(asm, "    ld a, h").unwrap();
+                emit!(asm, "    or d").unwrap();
+                emit!(asm, "    ld h, a").unwrap();
             } else {
-                writeln!(asm, "    ld l, a").unwrap();
+                emit!(asm, "    ld l, a").unwrap();
             }
         }
         _ => unreachable!(),
@@ -124,107 +124,107 @@ fn emit_u8_shl16_from_a(asm: &mut String, k: u8, or_into_de: bool) {
 }
 
 /// Emits unrolled constant shift on `HL` for `k in 0..=16` (clobbers `A, F`; preserves `BC, DE, IX`).
-pub(super) fn emit_shift16_hl_const(asm: &mut String, op: IrBinOp, signed: bool, k: u8) {
+pub(super) fn emit_shift16_hl_const(asm: &mut LirEmission, op: IrBinOp, signed: bool, k: u8) {
     match (op, k) {
         (_, 0) => {}
-        (IrBinOp::Shl, 16..) => writeln!(asm, "    ld hl, 0").unwrap(),
+        (IrBinOp::Shl, 16..) => emit!(asm, "    ld hl, 0").unwrap(),
         (IrBinOp::Shl, 1..=6) => {
             for _ in 0..k {
-                writeln!(asm, "    add hl, hl").unwrap();
+                emit!(asm, "    add hl, hl").unwrap();
             }
         }
         (IrBinOp::Shl, 7) => {
             // (HL << 7): H = (H<<7)|(L>>1), L = (L<<7)
-            writeln!(asm, "    ld a, h").unwrap();
-            writeln!(asm, "    rra").unwrap();
-            writeln!(asm, "    ld a, l").unwrap();
-            writeln!(asm, "    rra").unwrap();
-            writeln!(asm, "    ld h, a").unwrap();
-            writeln!(asm, "    ld a, 0").unwrap();
-            writeln!(asm, "    rra").unwrap();
-            writeln!(asm, "    ld l, a").unwrap();
+            emit!(asm, "    ld a, h").unwrap();
+            emit!(asm, "    rra").unwrap();
+            emit!(asm, "    ld a, l").unwrap();
+            emit!(asm, "    rra").unwrap();
+            emit!(asm, "    ld h, a").unwrap();
+            emit!(asm, "    ld a, 0").unwrap();
+            emit!(asm, "    rra").unwrap();
+            emit!(asm, "    ld l, a").unwrap();
         }
         (IrBinOp::Shl, 8) => {
-            writeln!(asm, "    ld h, l").unwrap();
-            writeln!(asm, "    ld l, 0").unwrap();
+            emit!(asm, "    ld h, l").unwrap();
+            emit!(asm, "    ld l, 0").unwrap();
         }
         (IrBinOp::Shl, 9..=15) => {
-            writeln!(asm, "    ld h, l").unwrap();
-            writeln!(asm, "    ld l, 0").unwrap();
+            emit!(asm, "    ld h, l").unwrap();
+            emit!(asm, "    ld l, 0").unwrap();
             for _ in 0..(k - 8) {
-                writeln!(asm, "    sla h").unwrap();
+                emit!(asm, "    sla h").unwrap();
             }
         }
         (IrBinOp::Shr, 1..=3) => {
             for _ in 0..k {
                 if signed {
-                    writeln!(asm, "    sra h").unwrap();
+                    emit!(asm, "    sra h").unwrap();
                 } else {
-                    writeln!(asm, "    srl h").unwrap();
+                    emit!(asm, "    srl h").unwrap();
                 }
-                writeln!(asm, "    rr l").unwrap();
+                emit!(asm, "    rr l").unwrap();
             }
         }
         (IrBinOp::Shr, 4..=6) => {
             let n = 8 - k;
             if signed {
-                writeln!(asm, "    ld a, h").unwrap();
-                writeln!(asm, "    add a, a").unwrap();
-                writeln!(asm, "    sbc a, a").unwrap();
+                emit!(asm, "    ld a, h").unwrap();
+                emit!(asm, "    add a, a").unwrap();
+                emit!(asm, "    sbc a, a").unwrap();
             } else {
-                writeln!(asm, "    xor a").unwrap();
+                emit!(asm, "    xor a").unwrap();
             }
             for _ in 0..n {
-                writeln!(asm, "    add hl, hl").unwrap();
-                writeln!(asm, "    rla").unwrap();
+                emit!(asm, "    add hl, hl").unwrap();
+                emit!(asm, "    rla").unwrap();
             }
-            writeln!(asm, "    ld l, h").unwrap();
-            writeln!(asm, "    ld h, a").unwrap();
+            emit!(asm, "    ld l, h").unwrap();
+            emit!(asm, "    ld h, a").unwrap();
         }
         (IrBinOp::Shr, 7) => {
-            writeln!(asm, "    add hl, hl").unwrap();
-            writeln!(asm, "    ld l, h").unwrap();
+            emit!(asm, "    add hl, hl").unwrap();
+            emit!(asm, "    ld l, h").unwrap();
             if signed {
-                writeln!(asm, "    sbc a, a").unwrap();
+                emit!(asm, "    sbc a, a").unwrap();
             } else {
-                writeln!(asm, "    ld a, 0").unwrap();
-                writeln!(asm, "    rla").unwrap();
+                emit!(asm, "    ld a, 0").unwrap();
+                emit!(asm, "    rla").unwrap();
             }
-            writeln!(asm, "    ld h, a").unwrap();
+            emit!(asm, "    ld h, a").unwrap();
         }
         (IrBinOp::Shr, 8..=14) => {
-            writeln!(asm, "    ld l, h").unwrap();
+            emit!(asm, "    ld l, h").unwrap();
             if signed {
-                writeln!(asm, "    ld a, h").unwrap();
-                writeln!(asm, "    add a, a").unwrap();
-                writeln!(asm, "    sbc a, a").unwrap();
-                writeln!(asm, "    ld h, a").unwrap();
+                emit!(asm, "    ld a, h").unwrap();
+                emit!(asm, "    add a, a").unwrap();
+                emit!(asm, "    sbc a, a").unwrap();
+                emit!(asm, "    ld h, a").unwrap();
                 for _ in 0..(k - 8) {
-                    writeln!(asm, "    sra l").unwrap();
+                    emit!(asm, "    sra l").unwrap();
                 }
             } else {
-                writeln!(asm, "    ld h, 0").unwrap();
+                emit!(asm, "    ld h, 0").unwrap();
                 for _ in 0..(k - 8) {
-                    writeln!(asm, "    srl l").unwrap();
+                    emit!(asm, "    srl l").unwrap();
                 }
             }
         }
         (IrBinOp::Shr, 15) if !signed => {
-            writeln!(asm, "    add hl, hl").unwrap();
-            writeln!(asm, "    ld a, 0").unwrap();
-            writeln!(asm, "    rla").unwrap();
-            writeln!(asm, "    ld l, a").unwrap();
-            writeln!(asm, "    ld h, 0").unwrap();
+            emit!(asm, "    add hl, hl").unwrap();
+            emit!(asm, "    ld a, 0").unwrap();
+            emit!(asm, "    rla").unwrap();
+            emit!(asm, "    ld l, a").unwrap();
+            emit!(asm, "    ld h, 0").unwrap();
         }
         (IrBinOp::Shr, 16..) if !signed => {
-            writeln!(asm, "    ld hl, 0").unwrap();
+            emit!(asm, "    ld hl, 0").unwrap();
         }
         (IrBinOp::Shr, 15..) => {
-            writeln!(asm, "    ld a, h").unwrap();
-            writeln!(asm, "    add a, a").unwrap();
-            writeln!(asm, "    sbc a, a").unwrap();
-            writeln!(asm, "    ld l, a").unwrap();
-            writeln!(asm, "    ld h, a").unwrap();
+            emit!(asm, "    ld a, h").unwrap();
+            emit!(asm, "    add a, a").unwrap();
+            emit!(asm, "    sbc a, a").unwrap();
+            emit!(asm, "    ld l, a").unwrap();
+            emit!(asm, "    ld h, a").unwrap();
         }
         _ => unreachable!(),
     }
@@ -235,17 +235,17 @@ impl<'a> EmitCtx<'a> {
         if let Some(&c) = self.const_vals.get(&v) {
             let b = ((c as u16) >> 8) as u8;
             if b == 0 {
-                writeln!(self.asm, "    xor a").unwrap();
+                emit!(self.asm, "    xor a").unwrap();
             } else {
-                writeln!(self.asm, "    ld a, 0x{b:02X}").unwrap();
+                emit!(self.asm, "    ld a, 0x{b:02X}").unwrap();
             }
         } else if self.val_in_reg.get(&v) == Some(&RegLoc::BC) {
-            writeln!(self.asm, "    ld a, b").unwrap();
+            emit!(self.asm, "    ld a, b").unwrap();
         } else if let Some(&(disp, _)) = self.ix_val_loads.get(&v) {
-            writeln!(self.asm, "    ld a, (ix + {})", disp + 1).unwrap();
+            emit!(self.asm, "    ld a, (ix + {})", disp + 1).unwrap();
         } else {
             let hi_mem = self.fmt_val_addr_mem(v, 1);
-            writeln!(self.asm, "    ld a, {hi_mem}").unwrap();
+            emit!(self.asm, "    ld a, {hi_mem}").unwrap();
         }
     }
 
@@ -253,24 +253,24 @@ impl<'a> EmitCtx<'a> {
         let orig_bits = self.possible_bits(term.x_v) & 0x00FF;
         let eff_bits = orig_bits & (term.mask8 as u16);
         if eff_bits == 0 || term.k >= 16 {
-            writeln!(self.asm, "    xor a").unwrap();
+            emit!(self.asm, "    xor a").unwrap();
             return 0;
         }
         if let Some(&c) = self.const_vals.get(&term.x_v) {
             let b = ((c as u16) & (term.mask8 as u16)) as u8;
             if b == 0 {
-                writeln!(self.asm, "    xor a").unwrap();
+                emit!(self.asm, "    xor a").unwrap();
             } else {
-                writeln!(self.asm, "    ld a, 0x{b:02X}").unwrap();
+                emit!(self.asm, "    ld a, 0x{b:02X}").unwrap();
             }
             return eff_bits;
         }
         self.emit_load_a_from(term.x_v);
         if (orig_bits & !(term.mask8 as u16)) != 0 {
             if term.mask8 == 0 {
-                writeln!(self.asm, "    xor a").unwrap();
+                emit!(self.asm, "    xor a").unwrap();
             } else {
-                writeln!(self.asm, "    and 0x{:02X}", term.mask8).unwrap();
+                emit!(self.asm, "    and 0x{:02X}", term.mask8).unwrap();
             }
         }
         eff_bits
@@ -284,17 +284,17 @@ impl<'a> EmitCtx<'a> {
             eff_bits.wrapping_shl(term.k as u32)
         };
         if term_bits == 0 {
-            writeln!(self.asm, "    ld hl, 0").unwrap();
+            emit!(self.asm, "    ld hl, 0").unwrap();
         } else if (term_bits & 0xFF00) == 0 {
             let eff = self.emit_load_masked_u8_term_into_a(term);
             emit_shift_a_left_const_for_bits(self.asm, term.k, eff);
-            writeln!(self.asm, "    ld l, a").unwrap();
-            writeln!(self.asm, "    ld h, 0").unwrap();
+            emit!(self.asm, "    ld l, a").unwrap();
+            emit!(self.asm, "    ld h, 0").unwrap();
         } else if (term_bits & 0x00FF) == 0 {
             let eff = self.emit_load_masked_u8_term_into_a(term);
             emit_shift_a_left_const_for_bits(self.asm, term.k - 8, eff);
-            writeln!(self.asm, "    ld h, a").unwrap();
-            writeln!(self.asm, "    ld l, 0").unwrap();
+            emit!(self.asm, "    ld h, a").unwrap();
+            emit!(self.asm, "    ld l, 0").unwrap();
         } else {
             let _eff = self.emit_load_masked_u8_term_into_a(term);
             emit_u8_shl16_from_a(self.asm, term.k, false);
@@ -307,10 +307,10 @@ impl<'a> EmitCtx<'a> {
             return false;
         }
         if let Some(&reg) = self.val_in_reg.get(&term.x_v) {
-            writeln!(self.asm, "    ld {reg_dst}, {}", reg.reg8_name()).unwrap();
+            emit!(self.asm, "    ld {reg_dst}, {}", reg.reg8_name()).unwrap();
             true
         } else if let Some(&(disp, _)) = self.ix_val_loads.get(&term.x_v) {
-            writeln!(self.asm, "    ld {reg_dst}, (ix + {disp})").unwrap();
+            emit!(self.asm, "    ld {reg_dst}, (ix + {disp})").unwrap();
             true
         } else {
             false
@@ -335,9 +335,9 @@ impl<'a> EmitCtx<'a> {
             let eff = self.emit_load_masked_u8_term_into_a(term);
             emit_shift_a_left_const_for_bits(self.asm, term.k, eff);
             if self.de_e_init {
-                writeln!(self.asm, "    or e").unwrap();
+                emit!(self.asm, "    or e").unwrap();
             }
-            writeln!(self.asm, "    ld e, a").unwrap();
+            emit!(self.asm, "    ld e, a").unwrap();
             self.de_e_init = true;
         } else if (term_bits & 0x00FF) == 0 {
             if !self.de_d_init && term.k == 8 && self.emit_load_u8_term_direct_reg("d", term) {
@@ -347,34 +347,34 @@ impl<'a> EmitCtx<'a> {
             let eff = self.emit_load_masked_u8_term_into_a(term);
             emit_shift_a_left_const_for_bits(self.asm, term.k - 8, eff);
             if self.de_d_init {
-                writeln!(self.asm, "    or d").unwrap();
+                emit!(self.asm, "    or d").unwrap();
             }
-            writeln!(self.asm, "    ld d, a").unwrap();
+            emit!(self.asm, "    ld d, a").unwrap();
             self.de_d_init = true;
         } else {
             let _eff = self.emit_load_masked_u8_term_into_a(term);
             match (self.de_d_init, self.de_e_init) {
                 (false, false) => {
                     emit_u8_shl16_from_a(self.asm, term.k, false);
-                    writeln!(self.asm, "    ex de, hl").unwrap();
+                    emit!(self.asm, "    ex de, hl").unwrap();
                 }
                 (true, true) => {
                     emit_u8_shl16_from_a(self.asm, term.k, true);
-                    writeln!(self.asm, "    ex de, hl").unwrap();
+                    emit!(self.asm, "    ex de, hl").unwrap();
                 }
                 (false, true) => {
                     emit_u8_shl16_from_a(self.asm, term.k, false);
-                    writeln!(self.asm, "    ld a, l").unwrap();
-                    writeln!(self.asm, "    or e").unwrap();
-                    writeln!(self.asm, "    ld e, a").unwrap();
-                    writeln!(self.asm, "    ld d, h").unwrap();
+                    emit!(self.asm, "    ld a, l").unwrap();
+                    emit!(self.asm, "    or e").unwrap();
+                    emit!(self.asm, "    ld e, a").unwrap();
+                    emit!(self.asm, "    ld d, h").unwrap();
                 }
                 (true, false) => {
                     emit_u8_shl16_from_a(self.asm, term.k, false);
-                    writeln!(self.asm, "    ld a, h").unwrap();
-                    writeln!(self.asm, "    or d").unwrap();
-                    writeln!(self.asm, "    ld d, a").unwrap();
-                    writeln!(self.asm, "    ld e, l").unwrap();
+                    emit!(self.asm, "    ld a, h").unwrap();
+                    emit!(self.asm, "    or d").unwrap();
+                    emit!(self.asm, "    ld d, a").unwrap();
+                    emit!(self.asm, "    ld e, l").unwrap();
                 }
             }
             self.de_d_init = true;
@@ -391,9 +391,9 @@ impl<'a> EmitCtx<'a> {
         if (bits & 0xFF00) == 0 && non_addr {
             self.emit_load_a_from(val);
             if self.de_e_init {
-                writeln!(self.asm, "    or e").unwrap();
+                emit!(self.asm, "    or e").unwrap();
             }
-            writeln!(self.asm, "    ld e, a").unwrap();
+            emit!(self.asm, "    ld e, a").unwrap();
             self.de_e_init = true;
         } else if (bits & 0x00FF) == 0
             && non_addr
@@ -401,9 +401,9 @@ impl<'a> EmitCtx<'a> {
         {
             self.emit_load_hi_byte_a_from(val);
             if self.de_d_init {
-                writeln!(self.asm, "    or d").unwrap();
+                emit!(self.asm, "    or d").unwrap();
             }
-            writeln!(self.asm, "    ld d, a").unwrap();
+            emit!(self.asm, "    ld d, a").unwrap();
             self.de_d_init = true;
         } else if !self.de_d_init && !self.de_e_init {
             self.emit_load_de_from(val);
@@ -412,18 +412,18 @@ impl<'a> EmitCtx<'a> {
         } else {
             self.emit_load_hl_from(val);
             if self.de_e_init {
-                writeln!(self.asm, "    ld a, l").unwrap();
-                writeln!(self.asm, "    or e").unwrap();
-                writeln!(self.asm, "    ld e, a").unwrap();
+                emit!(self.asm, "    ld a, l").unwrap();
+                emit!(self.asm, "    or e").unwrap();
+                emit!(self.asm, "    ld e, a").unwrap();
             } else {
-                writeln!(self.asm, "    ld e, l").unwrap();
+                emit!(self.asm, "    ld e, l").unwrap();
             }
             if self.de_d_init {
-                writeln!(self.asm, "    ld a, h").unwrap();
-                writeln!(self.asm, "    or d").unwrap();
-                writeln!(self.asm, "    ld d, a").unwrap();
+                emit!(self.asm, "    ld a, h").unwrap();
+                emit!(self.asm, "    or d").unwrap();
+                emit!(self.asm, "    ld d, a").unwrap();
             } else {
-                writeln!(self.asm, "    ld d, h").unwrap();
+                emit!(self.asm, "    ld d, h").unwrap();
             }
             self.de_d_init = true;
             self.de_e_init = true;
@@ -469,15 +469,15 @@ impl<'a> EmitCtx<'a> {
                             let eff = self.emit_load_masked_u8_term_into_a(term);
                             emit_shift_a_left_const_for_bits(self.asm, term.k, eff);
                             if self.de_e_init {
-                                writeln!(self.asm, "    or e").unwrap();
+                                emit!(self.asm, "    or e").unwrap();
                             }
                             if const_lo == 0xFF {
-                                writeln!(self.asm, "    ld l, 0xFF").unwrap();
+                                emit!(self.asm, "    ld l, 0xFF").unwrap();
                             } else {
                                 if const_lo != 0 {
-                                    writeln!(self.asm, "    or 0x{const_lo:02X}").unwrap();
+                                    emit!(self.asm, "    or 0x{const_lo:02X}").unwrap();
                                 }
-                                writeln!(self.asm, "    ld l, a").unwrap();
+                                emit!(self.asm, "    ld l, a").unwrap();
                             }
                         }
                         emit_finish_byte_into_reg(self.asm, "h", "d", self.de_d_init, const_hi);
@@ -497,15 +497,15 @@ impl<'a> EmitCtx<'a> {
                             let eff = self.emit_load_masked_u8_term_into_a(term);
                             emit_shift_a_left_const_for_bits(self.asm, term.k - 8, eff);
                             if self.de_d_init {
-                                writeln!(self.asm, "    or d").unwrap();
+                                emit!(self.asm, "    or d").unwrap();
                             }
                             if const_hi == 0xFF {
-                                writeln!(self.asm, "    ld h, 0xFF").unwrap();
+                                emit!(self.asm, "    ld h, 0xFF").unwrap();
                             } else {
                                 if const_hi != 0 {
-                                    writeln!(self.asm, "    or 0x{const_hi:02X}").unwrap();
+                                    emit!(self.asm, "    or 0x{const_hi:02X}").unwrap();
                                 }
-                                writeln!(self.asm, "    ld h, a").unwrap();
+                                emit!(self.asm, "    ld h, a").unwrap();
                             }
                         }
                         emit_finish_byte_into_reg(self.asm, "l", "e", self.de_e_init, const_lo);
@@ -520,11 +520,11 @@ impl<'a> EmitCtx<'a> {
                             (false, false) => emit_u8_shl16_from_a(self.asm, term.k, false),
                             (true, true) => emit_u8_shl16_from_a(self.asm, term.k, true),
                             (false, true) => {
-                                writeln!(self.asm, "    ld d, 0").unwrap();
+                                emit!(self.asm, "    ld d, 0").unwrap();
                                 emit_u8_shl16_from_a(self.asm, term.k, true);
                             }
                             (true, false) => {
-                                writeln!(self.asm, "    ld e, 0").unwrap();
+                                emit!(self.asm, "    ld e, 0").unwrap();
                                 emit_u8_shl16_from_a(self.asm, term.k, true);
                             }
                         }
@@ -555,10 +555,10 @@ impl<'a> EmitCtx<'a> {
                 }
 
                 if self.de_d_init && self.de_e_init && const_lo == 0 && const_hi == 0 {
-                    writeln!(self.asm, "    ex de, hl").unwrap();
+                    emit!(self.asm, "    ex de, hl").unwrap();
                 } else if !self.de_d_init && !self.de_e_init {
                     let w = ((const_hi as u16) << 8) | (const_lo as u16);
-                    writeln!(self.asm, "    ld hl, 0x{w:04X}").unwrap();
+                    emit!(self.asm, "    ld hl, 0x{w:04X}").unwrap();
                 } else {
                     emit_finish_byte_into_reg(self.asm, "l", "e", self.de_e_init, const_lo);
                     emit_finish_byte_into_reg(self.asm, "h", "d", self.de_d_init, const_hi);
@@ -582,30 +582,30 @@ impl<'a> EmitCtx<'a> {
         if next_bb_id == Some(then_bb) {
             let no_ovf_false = if want_lt { "p" } else { "m" };
             let ovf_false = if want_lt { "m" } else { "p" };
-            writeln!(self.asm, "    jp pe, {ovf_lbl}").unwrap();
-            writeln!(self.asm, "    jp {no_ovf_false}, {fname}_bb{else_bb}").unwrap();
-            writeln!(self.tail_cold_stubs, "{ovf_lbl}:").unwrap();
-            writeln!(
+            emit!(self.asm, "    jp pe, {ovf_lbl}").unwrap();
+            emit!(self.asm, "    jp {no_ovf_false}, {fname}_bb{else_bb}").unwrap();
+            emit!(self.tail_cold_stubs, "{ovf_lbl}:").unwrap();
+            emit!(
                 self.tail_cold_stubs,
                 "    jp {ovf_false}, {fname}_bb{else_bb}"
             )
             .unwrap();
-            writeln!(self.tail_cold_stubs, "    jp {fname}_bb{then_bb}").unwrap();
+            emit!(self.tail_cold_stubs, "    jp {fname}_bb{then_bb}").unwrap();
         } else {
             let no_ovf_true = if want_lt { "m" } else { "p" };
             let ovf_true = if want_lt { "p" } else { "m" };
-            writeln!(self.asm, "    jp pe, {ovf_lbl}").unwrap();
-            writeln!(self.asm, "    jp {no_ovf_true}, {fname}_bb{then_bb}").unwrap();
+            emit!(self.asm, "    jp pe, {ovf_lbl}").unwrap();
+            emit!(self.asm, "    jp {no_ovf_true}, {fname}_bb{then_bb}").unwrap();
             if next_bb_id != Some(else_bb) {
-                writeln!(self.asm, "    jp {fname}_bb{else_bb}").unwrap();
+                emit!(self.asm, "    jp {fname}_bb{else_bb}").unwrap();
             }
-            writeln!(self.tail_cold_stubs, "{ovf_lbl}:").unwrap();
-            writeln!(
+            emit!(self.tail_cold_stubs, "{ovf_lbl}:").unwrap();
+            emit!(
                 self.tail_cold_stubs,
                 "    jp {ovf_true}, {fname}_bb{then_bb}"
             )
             .unwrap();
-            writeln!(self.tail_cold_stubs, "    jp {fname}_bb{else_bb}").unwrap();
+            emit!(self.tail_cold_stubs, "    jp {fname}_bb{else_bb}").unwrap();
         }
     }
 
@@ -615,17 +615,17 @@ impl<'a> EmitCtx<'a> {
         let done_lbl = self.fresh_label("cmp");
         let no_ovf_true = if want_lt { "m" } else { "p" };
         let ovf_true = if want_lt { "p" } else { "m" };
-        writeln!(self.asm, "    ld a, 1").unwrap();
-        writeln!(self.asm, "    jp pe, {ovf_lbl}").unwrap();
-        writeln!(self.asm, "    jp {no_ovf_true}, {done_lbl}").unwrap();
-        writeln!(self.asm, "{false_lbl}:").unwrap();
-        writeln!(self.asm, "    xor a").unwrap();
-        writeln!(self.asm, "{done_lbl}:").unwrap();
+        emit!(self.asm, "    ld a, 1").unwrap();
+        emit!(self.asm, "    jp pe, {ovf_lbl}").unwrap();
+        emit!(self.asm, "    jp {no_ovf_true}, {done_lbl}").unwrap();
+        emit!(self.asm, "{false_lbl}:").unwrap();
+        emit!(self.asm, "    xor a").unwrap();
+        emit!(self.asm, "{done_lbl}:").unwrap();
         self.emit_store_dst_a(dst);
 
-        writeln!(self.tail_cold_stubs, "{ovf_lbl}:").unwrap();
-        writeln!(self.tail_cold_stubs, "    jp {ovf_true}, {done_lbl}").unwrap();
-        writeln!(self.tail_cold_stubs, "    jp {false_lbl}").unwrap();
+        emit!(self.tail_cold_stubs, "{ovf_lbl}:").unwrap();
+        emit!(self.tail_cold_stubs, "    jp {ovf_true}, {done_lbl}").unwrap();
+        emit!(self.tail_cold_stubs, "    jp {false_lbl}").unwrap();
     }
 
     /// Matches signed `i16` ordered comparisons reducible to an exact signed high-byte `H`
@@ -673,41 +673,41 @@ impl<'a> EmitCtx<'a> {
     fn emit_signed_i16_high_byte_xor_cp(&mut self, var_v: ValueId, h_k: i8) {
         if let Some(&cv) = self.const_vals.get(&var_v) {
             let hb = (((cv as i16) >> 8) as u8) ^ 0x80;
-            writeln!(self.asm, "    ld a, 0x{hb:02X}").unwrap();
+            emit!(self.asm, "    ld a, 0x{hb:02X}").unwrap();
         } else {
             if self.val_in_reg.get(&var_v) == Some(&RegLoc::BC) {
-                writeln!(self.asm, "    ld a, b").unwrap();
+                emit!(self.asm, "    ld a, b").unwrap();
             } else if let Some(&(disp, _)) = self.ix_val_loads.get(&var_v)
                 && let Some(hi_d) = disp.checked_add(1)
             {
-                writeln!(self.asm, "    ld a, (ix + {hi_d})").unwrap();
+                emit!(self.asm, "    ld a, (ix + {hi_d})").unwrap();
             } else {
                 let hi_mem = self.fmt_val_addr_mem(var_v, 1);
-                writeln!(self.asm, "    ld a, {hi_mem}").unwrap();
+                emit!(self.asm, "    ld a, {hi_mem}").unwrap();
             }
-            writeln!(self.asm, "    xor 0x80").unwrap();
+            emit!(self.asm, "    xor 0x80").unwrap();
         }
         let cb = (h_k as u8) ^ 0x80;
-        writeln!(self.asm, "    cp 0x{cb:02X}").unwrap();
+        emit!(self.asm, "    cp 0x{cb:02X}").unwrap();
     }
 
     fn emit_bool_from_cc(&mut self, cc: &str, dst: ValueId) {
         match cc {
             "c" => {
-                writeln!(self.asm, "    ld a, 0").unwrap();
-                writeln!(self.asm, "    rla").unwrap();
+                emit!(self.asm, "    ld a, 0").unwrap();
+                emit!(self.asm, "    rla").unwrap();
             }
             "nc" => {
-                writeln!(self.asm, "    ccf").unwrap();
-                writeln!(self.asm, "    ld a, 0").unwrap();
-                writeln!(self.asm, "    rla").unwrap();
+                emit!(self.asm, "    ccf").unwrap();
+                emit!(self.asm, "    ld a, 0").unwrap();
+                emit!(self.asm, "    rla").unwrap();
             }
             _ => {
                 let done = self.fresh_label("cmp");
-                writeln!(self.asm, "    ld a, 1").unwrap();
-                writeln!(self.asm, "    jr {cc}, {done}").unwrap();
-                writeln!(self.asm, "    xor a").unwrap();
-                writeln!(self.asm, "{done}:").unwrap();
+                emit!(self.asm, "    ld a, 1").unwrap();
+                emit!(self.asm, "    jr {cc}, {done}").unwrap();
+                emit!(self.asm, "    xor a").unwrap();
+                emit!(self.asm, "{done}:").unwrap();
             }
         }
         self.emit_store_dst_a(dst);
@@ -726,79 +726,79 @@ impl<'a> EmitCtx<'a> {
                     let combined = lo | hi;
                     if first {
                         if combined == 0 {
-                            writeln!(self.asm, "    xor a").unwrap();
+                            emit!(self.asm, "    xor a").unwrap();
                         } else {
-                            writeln!(self.asm, "    ld a, 0x{combined:02X}").unwrap();
-                            writeln!(self.asm, "    or a").unwrap();
+                            emit!(self.asm, "    ld a, 0x{combined:02X}").unwrap();
+                            emit!(self.asm, "    or a").unwrap();
                         }
                         first = false;
                     } else if combined != 0 {
-                        writeln!(self.asm, "    or 0x{combined:02X}").unwrap();
+                        emit!(self.asm, "    or 0x{combined:02X}").unwrap();
                     }
                 } else if let Some(&(disp, _)) = self.ix_val_loads.get(&leaf)
                     && disp <= 126
                 {
                     if first {
-                        writeln!(self.asm, "    ld a, (ix + {disp})").unwrap();
-                        writeln!(self.asm, "    or (ix + {})", disp + 1).unwrap();
+                        emit!(self.asm, "    ld a, (ix + {disp})").unwrap();
+                        emit!(self.asm, "    or (ix + {})", disp + 1).unwrap();
                         first = false;
                     } else {
-                        writeln!(self.asm, "    or (ix + {disp})").unwrap();
-                        writeln!(self.asm, "    or (ix + {})", disp + 1).unwrap();
+                        emit!(self.asm, "    or (ix + {disp})").unwrap();
+                        emit!(self.asm, "    or (ix + {})", disp + 1).unwrap();
                     }
                 } else if self.val_in_reg.get(&leaf) == Some(&RegLoc::BC) {
                     if first {
-                        writeln!(self.asm, "    ld a, b").unwrap();
-                        writeln!(self.asm, "    or c").unwrap();
+                        emit!(self.asm, "    ld a, b").unwrap();
+                        emit!(self.asm, "    or c").unwrap();
                         first = false;
                     } else {
-                        writeln!(self.asm, "    or b").unwrap();
-                        writeln!(self.asm, "    or c").unwrap();
+                        emit!(self.asm, "    or b").unwrap();
+                        emit!(self.asm, "    or c").unwrap();
                     }
                 } else {
                     // Load into HL without disturbing A (direct 16-bit load).
                     let va = self.fmt_val_mem(leaf);
-                    writeln!(self.asm, "    ld hl, {va}").unwrap();
+                    emit!(self.asm, "    ld hl, {va}").unwrap();
                     self.hl_ptr = None;
                     self.hl_val = None;
                     if first {
-                        writeln!(self.asm, "    ld a, h").unwrap();
-                        writeln!(self.asm, "    or l").unwrap();
+                        emit!(self.asm, "    ld a, h").unwrap();
+                        emit!(self.asm, "    or l").unwrap();
                         first = false;
                     } else {
-                        writeln!(self.asm, "    or h").unwrap();
-                        writeln!(self.asm, "    or l").unwrap();
+                        emit!(self.asm, "    or h").unwrap();
+                        emit!(self.asm, "    or l").unwrap();
                     }
                 }
             }
             return;
         }
         if self.val_in_reg.get(&var_v) == Some(&RegLoc::BC) {
-            writeln!(self.asm, "    ld a, b").unwrap();
-            writeln!(self.asm, "    or c").unwrap();
+            emit!(self.asm, "    ld a, b").unwrap();
+            emit!(self.asm, "    or c").unwrap();
         } else if let Some(&(disp, _)) = self.ix_val_loads.get(&var_v)
             && disp <= 126
         {
-            writeln!(self.asm, "    ld a, (ix + {disp})").unwrap();
-            writeln!(self.asm, "    or (ix + {})", disp + 1).unwrap();
+            emit!(self.asm, "    ld a, (ix + {disp})").unwrap();
+            emit!(self.asm, "    or (ix + {})", disp + 1).unwrap();
         } else {
             self.emit_load_hl_from(var_v);
-            writeln!(self.asm, "    ld a, h").unwrap();
-            writeln!(self.asm, "    or l").unwrap();
+            emit!(self.asm, "    ld a, h").unwrap();
+            emit!(self.asm, "    or l").unwrap();
         }
     }
 
     fn emit_load_16_into_bc(&mut self, v: ValueId) {
         if let Some(&c) = self.const_vals.get(&v) {
-            writeln!(self.asm, "    ld bc, 0x{:04X}", c as u16).unwrap();
+            emit!(self.asm, "    ld bc, 0x{:04X}", c as u16).unwrap();
         } else if self.val_in_reg.get(&v) == Some(&RegLoc::BC) {
             // already in BC
         } else if let Some(&(disp, _)) = self.ix_val_loads.get(&v) {
-            writeln!(self.asm, "    ld c, (ix + {disp})").unwrap();
-            writeln!(self.asm, "    ld b, (ix + {})", disp + 1).unwrap();
+            emit!(self.asm, "    ld c, (ix + {disp})").unwrap();
+            emit!(self.asm, "    ld b, (ix + {})", disp + 1).unwrap();
         } else {
             let va = self.fmt_val_mem(v);
-            writeln!(self.asm, "    ld bc, {va}").unwrap();
+            emit!(self.asm, "    ld bc, {va}").unwrap();
         }
     }
 
@@ -811,13 +811,13 @@ impl<'a> EmitCtx<'a> {
                 if from_sz == 1 {
                     this.emit_load_a_from(src);
                     let (lo, hi) = if reg == "de" { ("e", "d") } else { ("c", "b") };
-                    writeln!(this.asm, "    ld {lo}, a").unwrap();
+                    emit!(this.asm, "    ld {lo}, a").unwrap();
                     if signed {
-                        writeln!(this.asm, "    add a, a").unwrap();
-                        writeln!(this.asm, "    sbc a, a").unwrap();
-                        writeln!(this.asm, "    ld {hi}, a").unwrap();
+                        emit!(this.asm, "    add a, a").unwrap();
+                        emit!(this.asm, "    sbc a, a").unwrap();
+                        emit!(this.asm, "    ld {hi}, a").unwrap();
                     } else {
-                        writeln!(this.asm, "    ld {hi}, 0").unwrap();
+                        emit!(this.asm, "    ld {hi}, 0").unwrap();
                     }
                 } else if reg == "de" {
                     this.emit_load_de_from(src);
@@ -841,25 +841,25 @@ impl<'a> EmitCtx<'a> {
             if hi && flip_msb {
                 w ^= 0x8000;
             }
-            writeln!(self.asm, "    ld {reg}, 0x{w:04X}").unwrap();
+            emit!(self.asm, "    ld {reg}, 0x{w:04X}").unwrap();
         } else if let Some(&(disp, _)) = self.ix_val_loads.get(&v) {
             let d0 = if hi { disp + 2 } else { disp };
             let (lo_r, hi_r) = if reg == "hl" { ("l", "h") } else { ("e", "d") };
-            writeln!(self.asm, "    ld {lo_r}, (ix + {d0})").unwrap();
-            writeln!(self.asm, "    ld {hi_r}, (ix + {})", d0 + 1).unwrap();
+            emit!(self.asm, "    ld {lo_r}, (ix + {d0})").unwrap();
+            emit!(self.asm, "    ld {hi_r}, (ix + {})", d0 + 1).unwrap();
             if hi && flip_msb {
-                writeln!(self.asm, "    ld a, {hi_r}").unwrap();
-                writeln!(self.asm, "    xor 0x80").unwrap();
-                writeln!(self.asm, "    ld {hi_r}, a").unwrap();
+                emit!(self.asm, "    ld a, {hi_r}").unwrap();
+                emit!(self.asm, "    xor 0x80").unwrap();
+                emit!(self.asm, "    ld {hi_r}, a").unwrap();
             }
         } else {
             let addr = self.fmt_val_addr_mem(v, if hi { 2 } else { 0 });
-            writeln!(self.asm, "    ld {reg}, {addr}").unwrap();
+            emit!(self.asm, "    ld {reg}, {addr}").unwrap();
             if hi && flip_msb {
                 let hi_r = if reg == "hl" { "h" } else { "d" };
-                writeln!(self.asm, "    ld a, {hi_r}").unwrap();
-                writeln!(self.asm, "    xor 0x80").unwrap();
-                writeln!(self.asm, "    ld {hi_r}, a").unwrap();
+                emit!(self.asm, "    ld a, {hi_r}").unwrap();
+                emit!(self.asm, "    xor 0x80").unwrap();
+                emit!(self.asm, "    ld {hi_r}, a").unwrap();
             }
         }
     }
@@ -870,10 +870,10 @@ impl<'a> EmitCtx<'a> {
                 (self.const_vals.get(&a_val), self.const_vals.get(&b_val))
             {
                 if (ca as u32) == (cb as u32) {
-                    writeln!(self.asm, "    xor a").unwrap();
+                    emit!(self.asm, "    xor a").unwrap();
                 } else {
-                    writeln!(self.asm, "    ld a, 1").unwrap();
-                    writeln!(self.asm, "    or a").unwrap();
+                    emit!(self.asm, "    ld a, 1").unwrap();
+                    emit!(self.asm, "    or a").unwrap();
                 }
                 return;
             }
@@ -888,40 +888,40 @@ impl<'a> EmitCtx<'a> {
             let ne_lbl = self.fresh_label("cmp32_ne");
             self.emit_load_word32(var_a, false, "hl", false);
             if const_b.is_some_and(|u| (u & 0xFFFF) == 0) {
-                writeln!(self.asm, "    ld a, h").unwrap();
-                writeln!(self.asm, "    or l").unwrap();
+                emit!(self.asm, "    ld a, h").unwrap();
+                emit!(self.asm, "    or l").unwrap();
             } else {
                 self.emit_load_word32(var_b, false, "de", false);
-                writeln!(self.asm, "    or a").unwrap();
-                writeln!(self.asm, "    sbc hl, de").unwrap();
+                emit!(self.asm, "    or a").unwrap();
+                emit!(self.asm, "    sbc hl, de").unwrap();
             }
-            writeln!(self.asm, "    jr nz, {ne_lbl}").unwrap();
+            emit!(self.asm, "    jr nz, {ne_lbl}").unwrap();
             self.emit_load_word32(var_a, true, "hl", false);
             if const_b.is_some_and(|u| (u >> 16) == 0) {
-                writeln!(self.asm, "    ld a, h").unwrap();
-                writeln!(self.asm, "    or l").unwrap();
+                emit!(self.asm, "    ld a, h").unwrap();
+                emit!(self.asm, "    or l").unwrap();
             } else {
                 self.emit_load_word32(var_b, true, "de", false);
-                writeln!(self.asm, "    or a").unwrap();
-                writeln!(self.asm, "    sbc hl, de").unwrap();
+                emit!(self.asm, "    or a").unwrap();
+                emit!(self.asm, "    sbc hl, de").unwrap();
             }
-            writeln!(self.asm, "{ne_lbl}:").unwrap();
+            emit!(self.asm, "{ne_lbl}:").unwrap();
             return;
         }
         self.emit_load_word32(a_val, false, "hl", false);
         self.emit_load_word32(b_val, false, "de", false);
-        writeln!(self.asm, "    or a").unwrap();
-        writeln!(self.asm, "    sbc hl, de").unwrap();
+        emit!(self.asm, "    or a").unwrap();
+        emit!(self.asm, "    sbc hl, de").unwrap();
         if signed {
-            writeln!(self.asm, "    push af").unwrap();
+            emit!(self.asm, "    push af").unwrap();
             self.emit_load_word32(a_val, true, "hl", true);
             self.emit_load_word32(b_val, true, "de", true);
-            writeln!(self.asm, "    pop af").unwrap();
+            emit!(self.asm, "    pop af").unwrap();
         } else {
             self.emit_load_word32(a_val, true, "hl", false);
             self.emit_load_word32(b_val, true, "de", false);
         }
-        writeln!(self.asm, "    sbc hl, de").unwrap();
+        emit!(self.asm, "    sbc hl, de").unwrap();
     }
 
     pub(super) fn emit_fused_cmp_branch(
@@ -937,13 +937,13 @@ impl<'a> EmitCtx<'a> {
         let signed = is_signed_ty(ty);
         let sz = self.program.type_size(ty);
 
-        let emit_branch_cc = |cc: &'static str, asm: &mut String| {
+        let emit_branch_cc = |cc: &'static str, asm: &mut LirEmission| {
             if next_bb_id == Some(then_bb) {
-                writeln!(asm, "    jp {}, {fname}_bb{else_bb}", invert_cc(cc)).unwrap();
+                emit!(asm, "    jp {}, {fname}_bb{else_bb}", invert_cc(cc)).unwrap();
             } else {
-                writeln!(asm, "    jp {cc}, {fname}_bb{then_bb}").unwrap();
+                emit!(asm, "    jp {cc}, {fname}_bb{then_bb}").unwrap();
                 if next_bb_id != Some(else_bb) {
-                    writeln!(asm, "    jp {fname}_bb{else_bb}").unwrap();
+                    emit!(asm, "    jp {fname}_bb{else_bb}").unwrap();
                 }
             }
         };
@@ -970,7 +970,7 @@ impl<'a> EmitCtx<'a> {
                 match norm_op {
                     IrBinOp::Lt | IrBinOp::Ge => {
                         self.emit_load_hl_from(var_v);
-                        writeln!(self.asm, "    bit 7, h").unwrap();
+                        emit!(self.asm, "    bit 7, h").unwrap();
                         let cc = if norm_op == IrBinOp::Lt { "nz" } else { "z" };
                         emit_branch_cc(cc, self.asm);
                         return;
@@ -982,16 +982,16 @@ impl<'a> EmitCtx<'a> {
                             (else_bb, then_bb)
                         };
                         self.emit_load_hl_from(var_v);
-                        writeln!(self.asm, "    ld a, h").unwrap();
-                        writeln!(self.asm, "    or l").unwrap();
-                        writeln!(self.asm, "    jp z, {fname}_bb{false_bb}").unwrap();
-                        writeln!(self.asm, "    bit 7, h").unwrap();
+                        emit!(self.asm, "    ld a, h").unwrap();
+                        emit!(self.asm, "    or l").unwrap();
+                        emit!(self.asm, "    jp z, {fname}_bb{false_bb}").unwrap();
+                        emit!(self.asm, "    bit 7, h").unwrap();
                         if next_bb_id == Some(true_bb) {
-                            writeln!(self.asm, "    jp nz, {fname}_bb{false_bb}").unwrap();
+                            emit!(self.asm, "    jp nz, {fname}_bb{false_bb}").unwrap();
                         } else {
-                            writeln!(self.asm, "    jp z, {fname}_bb{true_bb}").unwrap();
+                            emit!(self.asm, "    jp z, {fname}_bb{true_bb}").unwrap();
                             if next_bb_id != Some(false_bb) {
-                                writeln!(self.asm, "    jp {fname}_bb{false_bb}").unwrap();
+                                emit!(self.asm, "    jp {fname}_bb{false_bb}").unwrap();
                             }
                         }
                         return;
@@ -1002,14 +1002,14 @@ impl<'a> EmitCtx<'a> {
             if let Some((var_v, want_lt, h_k)) = self.match_signed_i16_high_byte_cmp(op, lhs, rhs) {
                 if h_k == 0 {
                     if self.val_in_reg.get(&var_v) == Some(&RegLoc::BC) {
-                        writeln!(self.asm, "    bit 7, b").unwrap();
+                        emit!(self.asm, "    bit 7, b").unwrap();
                     } else if let Some(&(disp, _)) = self.ix_val_loads.get(&var_v)
                         && let Some(hi_d) = disp.checked_add(1)
                     {
-                        writeln!(self.asm, "    bit 7, (ix + {hi_d})").unwrap();
+                        emit!(self.asm, "    bit 7, (ix + {hi_d})").unwrap();
                     } else {
                         self.emit_load_hl_from(var_v);
-                        writeln!(self.asm, "    bit 7, h").unwrap();
+                        emit!(self.asm, "    bit 7, h").unwrap();
                     }
                     emit_branch_cc(if want_lt { "nz" } else { "z" }, self.asm);
                 } else {
@@ -1056,24 +1056,24 @@ impl<'a> EmitCtx<'a> {
                     }
                     (IrBinOp::Eq | IrBinOp::Ne, 1, _) => {
                         self.emit_load_hl_from(var_v);
-                        writeln!(self.asm, "    dec hl").unwrap();
-                        writeln!(self.asm, "    ld a, h").unwrap();
-                        writeln!(self.asm, "    or l").unwrap();
+                        emit!(self.asm, "    dec hl").unwrap();
+                        emit!(self.asm, "    ld a, h").unwrap();
+                        emit!(self.asm, "    or l").unwrap();
                         let cc = if norm_op == IrBinOp::Eq { "z" } else { "nz" };
                         emit_branch_cc(cc, self.asm);
                         return;
                     }
                     (IrBinOp::Lt, 256, false) | (IrBinOp::Le, 255, false) => {
                         self.emit_load_hl_from(var_v);
-                        writeln!(self.asm, "    ld a, h").unwrap();
-                        writeln!(self.asm, "    or a").unwrap();
+                        emit!(self.asm, "    ld a, h").unwrap();
+                        emit!(self.asm, "    or a").unwrap();
                         emit_branch_cc("z", self.asm);
                         return;
                     }
                     (IrBinOp::Ge, 256, false) | (IrBinOp::Gt, 255, false) => {
                         self.emit_load_hl_from(var_v);
-                        writeln!(self.asm, "    ld a, h").unwrap();
-                        writeln!(self.asm, "    or a").unwrap();
+                        emit!(self.asm, "    ld a, h").unwrap();
+                        emit!(self.asm, "    or a").unwrap();
                         emit_branch_cc("nz", self.asm);
                         return;
                     }
@@ -1083,14 +1083,14 @@ impl<'a> EmitCtx<'a> {
             if let Some((var_v, want_lt, h_k)) = self.match_signed_i16_high_byte_cmp(op, lhs, rhs) {
                 if h_k == 0 {
                     if self.val_in_reg.get(&var_v) == Some(&RegLoc::BC) {
-                        writeln!(self.asm, "    bit 7, b").unwrap();
+                        emit!(self.asm, "    bit 7, b").unwrap();
                     } else if let Some(&(disp, _)) = self.ix_val_loads.get(&var_v)
                         && let Some(hi_d) = disp.checked_add(1)
                     {
-                        writeln!(self.asm, "    bit 7, (ix + {hi_d})").unwrap();
+                        emit!(self.asm, "    bit 7, (ix + {hi_d})").unwrap();
                     } else {
                         self.emit_load_hl_from(var_v);
-                        writeln!(self.asm, "    bit 7, h").unwrap();
+                        emit!(self.asm, "    bit 7, h").unwrap();
                     }
                     emit_branch_cc(if want_lt { "nz" } else { "z" }, self.asm);
                 } else {
@@ -1132,10 +1132,10 @@ impl<'a> EmitCtx<'a> {
             };
             if let Some((var_v, cc)) = zero_target {
                 self.emit_load_hlde_from(var_v);
-                writeln!(self.asm, "    ld a, e").unwrap();
-                writeln!(self.asm, "    or d").unwrap();
-                writeln!(self.asm, "    or l").unwrap();
-                writeln!(self.asm, "    or h").unwrap();
+                emit!(self.asm, "    ld a, e").unwrap();
+                emit!(self.asm, "    or d").unwrap();
+                emit!(self.asm, "    or l").unwrap();
+                emit!(self.asm, "    or h").unwrap();
                 emit_branch_cc(cc, self.asm);
                 return;
             }
@@ -1148,7 +1148,7 @@ impl<'a> EmitCtx<'a> {
                 || (!signed && matches!(op, IrBinOp::Gt | IrBinOp::Le)))
         {
             self.emit_load_a_from(lhs);
-            writeln!(self.asm, "    or a").unwrap();
+            emit!(self.asm, "    or a").unwrap();
             let cc = match op {
                 IrBinOp::Eq | IrBinOp::Le => "z",
                 IrBinOp::Ne | IrBinOp::Gt => "nz",
@@ -1166,7 +1166,7 @@ impl<'a> EmitCtx<'a> {
             && (0..255).contains(&c_raw)
         {
             self.emit_load_a_from(lhs);
-            writeln!(self.asm, "    cp 0x{:02X}", (c_raw + 1) as u8).unwrap();
+            emit!(self.asm, "    cp 0x{:02X}", (c_raw + 1) as u8).unwrap();
             let cc = if op == IrBinOp::Gt { "nc" } else { "c" };
             emit_branch_cc(cc, self.asm);
             return;
@@ -1177,14 +1177,14 @@ impl<'a> EmitCtx<'a> {
             self.emit_load_a_from(lhs);
             match op {
                 IrBinOp::Lt | IrBinOp::Ge => {
-                    writeln!(self.asm, "    bit 7, a").unwrap();
+                    emit!(self.asm, "    bit 7, a").unwrap();
                     let cc = if op == IrBinOp::Lt { "nz" } else { "z" };
                     emit_branch_cc(cc, self.asm);
                     return;
                 }
                 IrBinOp::Gt | IrBinOp::Le => {
-                    writeln!(self.asm, "    dec a").unwrap();
-                    writeln!(self.asm, "    cp 0x7F").unwrap();
+                    emit!(self.asm, "    dec a").unwrap();
+                    emit!(self.asm, "    cp 0x7F").unwrap();
                     let cc = if op == IrBinOp::Gt { "c" } else { "nc" };
                     emit_branch_cc(cc, self.asm);
                     return;
@@ -1209,41 +1209,41 @@ impl<'a> EmitCtx<'a> {
                 if !signed || !ordered {
                     if let Some(&c) = self.const_vals.get(&b_val) {
                         self.emit_load_a_from(a_val);
-                        writeln!(self.asm, "    cp 0x{:02X}", (c & 0xFF) as u8).unwrap();
+                        emit!(self.asm, "    cp 0x{:02X}", (c & 0xFF) as u8).unwrap();
                     } else if let Some(&reg) = self.val_in_reg.get(&b_val)
                         && reg.byte_size() == 1
                     {
                         self.emit_load_a_from(a_val);
-                        writeln!(self.asm, "    cp {}", reg.reg8_name()).unwrap();
+                        emit!(self.asm, "    cp {}", reg.reg8_name()).unwrap();
                     } else if let Some(&(disp, _)) = self.ix_val_loads.get(&b_val) {
                         self.emit_load_a_from(a_val);
-                        writeln!(self.asm, "    cp (ix + {disp})").unwrap();
+                        emit!(self.asm, "    cp (ix + {disp})").unwrap();
                     } else {
                         self.emit_load_a_from(b_val);
-                        writeln!(self.asm, "    ld d, a").unwrap();
+                        emit!(self.asm, "    ld d, a").unwrap();
                         self.emit_load_a_from(a_val);
-                        writeln!(self.asm, "    cp d").unwrap();
+                        emit!(self.asm, "    cp d").unwrap();
                     }
                 } else if let Some(&c) = self.const_vals.get(&b_val) {
                     let cb = (c as u8) ^ 0x80;
                     if let Some(&ca) = self.const_vals.get(&a_val) {
-                        writeln!(self.asm, "    ld a, 0x{:02X}", (ca as u8) ^ 0x80).unwrap();
+                        emit!(self.asm, "    ld a, 0x{:02X}", (ca as u8) ^ 0x80).unwrap();
                     } else {
                         self.emit_load_a_from(a_val);
-                        writeln!(self.asm, "    xor 0x80").unwrap();
+                        emit!(self.asm, "    xor 0x80").unwrap();
                     }
-                    writeln!(self.asm, "    cp 0x{cb:02X}").unwrap();
+                    emit!(self.asm, "    cp 0x{cb:02X}").unwrap();
                 } else {
                     self.emit_load_a_from(b_val);
-                    writeln!(self.asm, "    xor 0x80").unwrap();
-                    writeln!(self.asm, "    ld d, a").unwrap();
+                    emit!(self.asm, "    xor 0x80").unwrap();
+                    emit!(self.asm, "    ld d, a").unwrap();
                     if let Some(&ca) = self.const_vals.get(&a_val) {
-                        writeln!(self.asm, "    ld a, 0x{:02X}", (ca as u8) ^ 0x80).unwrap();
+                        emit!(self.asm, "    ld a, 0x{:02X}", (ca as u8) ^ 0x80).unwrap();
                     } else {
                         self.emit_load_a_from(a_val);
-                        writeln!(self.asm, "    xor 0x80").unwrap();
+                        emit!(self.asm, "    xor 0x80").unwrap();
                     }
-                    writeln!(self.asm, "    cp d").unwrap();
+                    emit!(self.asm, "    cp d").unwrap();
                 }
                 emit_branch_cc(cc, self.asm);
             }
@@ -1260,19 +1260,19 @@ impl<'a> EmitCtx<'a> {
                     self.emit_load_de_from(sb);
                     if self.use_cmp_s16_helper && !self.cur_bb_in_loop {
                         self.runtime_needs.cmp_s16 = true;
-                        writeln!(self.asm, "    call __aun_cmp_s16").unwrap();
+                        emit!(self.asm, "    call __aun_cmp_s16").unwrap();
                         let cc = if want_lt { "c" } else { "nc" };
                         emit_branch_cc(cc, self.asm);
                     } else {
-                        writeln!(self.asm, "    or a").unwrap();
-                        writeln!(self.asm, "    sbc hl, de").unwrap();
+                        emit!(self.asm, "    or a").unwrap();
+                        emit!(self.asm, "    sbc hl, de").unwrap();
                         self.emit_signed_lt_branch(fname, want_lt, then_bb, else_bb, next_bb_id);
                     }
                 } else {
                     self.emit_load_hl_from(a_val);
                     self.emit_load_de_from(b_val);
-                    writeln!(self.asm, "    or a").unwrap();
-                    writeln!(self.asm, "    sbc hl, de").unwrap();
+                    emit!(self.asm, "    or a").unwrap();
+                    emit!(self.asm, "    sbc hl, de").unwrap();
                     emit_branch_cc(cc, self.asm);
                 }
             }
@@ -1295,14 +1295,14 @@ impl<'a> EmitCtx<'a> {
         lhs: ValueId,
         rhs: ValueId,
     ) {
-        let extend = |asm: &mut String, lo: &str, hi: &str| {
-            writeln!(asm, "    ld {lo}, a").unwrap();
+        let extend = |asm: &mut LirEmission, lo: &str, hi: &str| {
+            emit!(asm, "    ld {lo}, a").unwrap();
             if signed {
-                writeln!(asm, "    add a, a").unwrap();
-                writeln!(asm, "    sbc a, a").unwrap();
-                writeln!(asm, "    ld {hi}, a").unwrap();
+                emit!(asm, "    add a, a").unwrap();
+                emit!(asm, "    sbc a, a").unwrap();
+                emit!(asm, "    ld {hi}, a").unwrap();
             } else {
-                writeln!(asm, "    ld {hi}, 0").unwrap();
+                emit!(asm, "    ld {hi}, 0").unwrap();
             }
         };
         // `lhs` waits on the stack while `rhs` loads, since `rhs` may live in `D` / `E`.
@@ -1312,20 +1312,20 @@ impl<'a> EmitCtx<'a> {
         } else {
             self.emit_load_hl_from(lhs);
         }
-        writeln!(self.asm, "    push hl").unwrap();
+        emit!(self.asm, "    push hl").unwrap();
         if size == 1 {
             self.emit_load_a_from(rhs);
             extend(self.asm, "c", "b");
         } else {
             self.emit_load_hl_from(rhs);
-            writeln!(self.asm, "    ld b, h").unwrap();
-            writeln!(self.asm, "    ld c, l").unwrap();
+            emit!(self.asm, "    ld b, h").unwrap();
+            emit!(self.asm, "    ld c, l").unwrap();
         }
-        writeln!(self.asm, "    pop de").unwrap();
+        emit!(self.asm, "    pop de").unwrap();
         if frac_bits == 0 {
-            writeln!(self.asm, "    xor a").unwrap();
+            emit!(self.asm, "    xor a").unwrap();
         } else {
-            writeln!(self.asm, "    ld a, {frac_bits}").unwrap();
+            emit!(self.asm, "    ld a, {frac_bits}").unwrap();
         }
         self.runtime_needs.mulu16_32 = true;
         let prefix = if signed {
@@ -1336,7 +1336,7 @@ impl<'a> EmitCtx<'a> {
             self.runtime_needs.umulsat = true;
             "__aun_umulsat"
         };
-        writeln!(self.asm, "    call {prefix}{}", size * 8).unwrap();
+        emit!(self.asm, "    call {prefix}{}", size * 8).unwrap();
         self.val_in_reg
             .retain(|_, &mut vr| !crate::regalloc::RegMask::BC.intersects(vr.mask()));
         if size == 1 {
@@ -1352,24 +1352,24 @@ impl<'a> EmitCtx<'a> {
         let ok = self.fresh_label("sat");
         if !signed {
             let limit = if op == IrBinOp::Add { "0xFFFF" } else { "0x0000" };
-            writeln!(self.asm, "    jr nc, {ok}").unwrap();
-            writeln!(self.asm, "    ld hl, {limit}").unwrap();
-            writeln!(self.asm, "    ld {da_mem}, hl").unwrap();
+            emit!(self.asm, "    jr nc, {ok}").unwrap();
+            emit!(self.asm, "    ld hl, {limit}").unwrap();
+            emit!(self.asm, "    ld {da_mem}, hl").unwrap();
         } else {
             // A negative wrapped result means the true value overflowed upwards.
             let max = self.fresh_label("sat");
-            writeln!(self.asm, "    jp po, {ok}").unwrap();
-            writeln!(self.asm, "    jp m, {max}").unwrap();
-            writeln!(self.asm, "    ld hl, 0x0000").unwrap();
-            writeln!(self.asm, "    ld {da_mem}, hl").unwrap();
-            writeln!(self.asm, "    ld hl, 0x8000").unwrap();
-            writeln!(self.asm, "    jr {ok}").unwrap();
-            writeln!(self.asm, "{max}:").unwrap();
-            writeln!(self.asm, "    ld hl, 0xFFFF").unwrap();
-            writeln!(self.asm, "    ld {da_mem}, hl").unwrap();
-            writeln!(self.asm, "    ld hl, 0x7FFF").unwrap();
+            emit!(self.asm, "    jp po, {ok}").unwrap();
+            emit!(self.asm, "    jp m, {max}").unwrap();
+            emit!(self.asm, "    ld hl, 0x0000").unwrap();
+            emit!(self.asm, "    ld {da_mem}, hl").unwrap();
+            emit!(self.asm, "    ld hl, 0x8000").unwrap();
+            emit!(self.asm, "    jr {ok}").unwrap();
+            emit!(self.asm, "{max}:").unwrap();
+            emit!(self.asm, "    ld hl, 0xFFFF").unwrap();
+            emit!(self.asm, "    ld {da_mem}, hl").unwrap();
+            emit!(self.asm, "    ld hl, 0x7FFF").unwrap();
         }
-        writeln!(self.asm, "{ok}:").unwrap();
+        emit!(self.asm, "{ok}:").unwrap();
     }
 
     /// The 32-bit multiply/divide helpers (`__aun_mul32`, `__aun_[us]mulsat32`,
@@ -1377,13 +1377,13 @@ impl<'a> EmitCtx<'a> {
     /// `IY`. A function holding a pointer in `IY` saves it before pushing those operands.
     fn save_iy_around_runtime_call(&mut self) {
         if self.fa.uses_iy() {
-            writeln!(self.asm, "    push iy").unwrap();
+            emit!(self.asm, "    push iy").unwrap();
         }
     }
 
     fn restore_iy_after_runtime_call(&mut self) {
         if self.fa.uses_iy() {
-            writeln!(self.asm, "    pop iy").unwrap();
+            emit!(self.asm, "    pop iy").unwrap();
         }
     }
 
@@ -1425,16 +1425,16 @@ impl<'a> EmitCtx<'a> {
                     || (!signed && matches!(op, IrBinOp::Gt | IrBinOp::Le)))
             {
                 self.emit_load_a_from(lhs);
-                writeln!(self.asm, "    or a").unwrap();
+                emit!(self.asm, "    or a").unwrap();
                 let cc = match op {
                     IrBinOp::Eq | IrBinOp::Le => "z",
                     IrBinOp::Ne | IrBinOp::Gt => "nz",
                     _ => unreachable!(),
                 };
-                writeln!(self.asm, "    ld a, 1").unwrap();
-                writeln!(self.asm, "    jr {cc}, {done}").unwrap();
-                writeln!(self.asm, "    xor a").unwrap();
-                writeln!(self.asm, "{done}:").unwrap();
+                emit!(self.asm, "    ld a, 1").unwrap();
+                emit!(self.asm, "    jr {cc}, {done}").unwrap();
+                emit!(self.asm, "    xor a").unwrap();
+                emit!(self.asm, "{done}:").unwrap();
                 self.emit_store_dst_a(dst);
                 return;
             }
@@ -1459,38 +1459,38 @@ impl<'a> EmitCtx<'a> {
                     match norm_op {
                         IrBinOp::Lt | IrBinOp::Ge => {
                             self.emit_load_hl_from(var_v);
-                            writeln!(self.asm, "    add hl, hl").unwrap();
+                            emit!(self.asm, "    add hl, hl").unwrap();
                             if norm_op == IrBinOp::Ge {
-                                writeln!(self.asm, "    ccf").unwrap();
+                                emit!(self.asm, "    ccf").unwrap();
                             }
-                            writeln!(self.asm, "    ld a, 0").unwrap();
-                            writeln!(self.asm, "    rla").unwrap();
+                            emit!(self.asm, "    ld a, 0").unwrap();
+                            emit!(self.asm, "    rla").unwrap();
                             self.emit_store_dst_a(dst);
                             return;
                         }
                         IrBinOp::Gt => {
                             self.emit_load_hl_from(var_v);
-                            writeln!(self.asm, "    ld a, h").unwrap();
-                            writeln!(self.asm, "    or l").unwrap();
-                            writeln!(self.asm, "    jr z, {done}").unwrap();
-                            writeln!(self.asm, "    ld a, 1").unwrap();
-                            writeln!(self.asm, "    bit 7, h").unwrap();
-                            writeln!(self.asm, "    jr z, {done}").unwrap();
-                            writeln!(self.asm, "    xor a").unwrap();
-                            writeln!(self.asm, "{done}:").unwrap();
+                            emit!(self.asm, "    ld a, h").unwrap();
+                            emit!(self.asm, "    or l").unwrap();
+                            emit!(self.asm, "    jr z, {done}").unwrap();
+                            emit!(self.asm, "    ld a, 1").unwrap();
+                            emit!(self.asm, "    bit 7, h").unwrap();
+                            emit!(self.asm, "    jr z, {done}").unwrap();
+                            emit!(self.asm, "    xor a").unwrap();
+                            emit!(self.asm, "{done}:").unwrap();
                             self.emit_store_dst_a(dst);
                             return;
                         }
                         IrBinOp::Le => {
                             self.emit_load_hl_from(var_v);
-                            writeln!(self.asm, "    ld a, h").unwrap();
-                            writeln!(self.asm, "    or l").unwrap();
-                            writeln!(self.asm, "    ld a, 1").unwrap();
-                            writeln!(self.asm, "    jr z, {done}").unwrap();
-                            writeln!(self.asm, "    bit 7, h").unwrap();
-                            writeln!(self.asm, "    jr nz, {done}").unwrap();
-                            writeln!(self.asm, "    xor a").unwrap();
-                            writeln!(self.asm, "{done}:").unwrap();
+                            emit!(self.asm, "    ld a, h").unwrap();
+                            emit!(self.asm, "    or l").unwrap();
+                            emit!(self.asm, "    ld a, 1").unwrap();
+                            emit!(self.asm, "    jr z, {done}").unwrap();
+                            emit!(self.asm, "    bit 7, h").unwrap();
+                            emit!(self.asm, "    jr nz, {done}").unwrap();
+                            emit!(self.asm, "    xor a").unwrap();
+                            emit!(self.asm, "{done}:").unwrap();
                             self.emit_store_dst_a(dst);
                             return;
                         }
@@ -1502,12 +1502,12 @@ impl<'a> EmitCtx<'a> {
                 {
                     if h_k == 0 {
                         self.emit_load_hl_from(var_v);
-                        writeln!(self.asm, "    add hl, hl").unwrap();
+                        emit!(self.asm, "    add hl, hl").unwrap();
                         if !want_lt {
-                            writeln!(self.asm, "    ccf").unwrap();
+                            emit!(self.asm, "    ccf").unwrap();
                         }
-                        writeln!(self.asm, "    ld a, 0").unwrap();
-                        writeln!(self.asm, "    rla").unwrap();
+                        emit!(self.asm, "    ld a, 0").unwrap();
+                        emit!(self.asm, "    rla").unwrap();
                         self.emit_store_dst_a(dst);
                     } else {
                         self.emit_signed_i16_high_byte_xor_cp(var_v, h_k);
@@ -1527,10 +1527,10 @@ impl<'a> EmitCtx<'a> {
                     IrBinOp::Ne | IrBinOp::Gt => "nz",
                     _ => unreachable!(),
                 };
-                writeln!(self.asm, "    ld a, 1").unwrap();
-                writeln!(self.asm, "    jr {cc}, {done}").unwrap();
-                writeln!(self.asm, "    xor a").unwrap();
-                writeln!(self.asm, "{done}:").unwrap();
+                emit!(self.asm, "    ld a, 1").unwrap();
+                emit!(self.asm, "    jr {cc}, {done}").unwrap();
+                emit!(self.asm, "    xor a").unwrap();
+                emit!(self.asm, "{done}:").unwrap();
                 self.emit_store_dst_a(dst);
                 return;
             }
@@ -1564,14 +1564,14 @@ impl<'a> EmitCtx<'a> {
                 };
                 if let Some((var_v, cc)) = zero_target {
                     self.emit_load_hlde_from(var_v);
-                    writeln!(self.asm, "    ld a, e").unwrap();
-                    writeln!(self.asm, "    or d").unwrap();
-                    writeln!(self.asm, "    or l").unwrap();
-                    writeln!(self.asm, "    or h").unwrap();
-                    writeln!(self.asm, "    ld a, 1").unwrap();
-                    writeln!(self.asm, "    jr {cc}, {done}").unwrap();
-                    writeln!(self.asm, "    xor a").unwrap();
-                    writeln!(self.asm, "{done}:").unwrap();
+                    emit!(self.asm, "    ld a, e").unwrap();
+                    emit!(self.asm, "    or d").unwrap();
+                    emit!(self.asm, "    or l").unwrap();
+                    emit!(self.asm, "    or h").unwrap();
+                    emit!(self.asm, "    ld a, 1").unwrap();
+                    emit!(self.asm, "    jr {cc}, {done}").unwrap();
+                    emit!(self.asm, "    xor a").unwrap();
+                    emit!(self.asm, "{done}:").unwrap();
                     self.emit_store_dst_a(dst);
                     return;
                 }
@@ -1583,12 +1583,12 @@ impl<'a> EmitCtx<'a> {
                 && (0..255).contains(&c_raw)
             {
                 self.emit_load_a_from(lhs);
-                writeln!(self.asm, "    cp 0x{:02X}", (c_raw + 1) as u8).unwrap();
+                emit!(self.asm, "    cp 0x{:02X}", (c_raw + 1) as u8).unwrap();
                 let cc = if op == IrBinOp::Gt { "nc" } else { "c" };
-                writeln!(self.asm, "    ld a, 1").unwrap();
-                writeln!(self.asm, "    jr {cc}, {done}").unwrap();
-                writeln!(self.asm, "    xor a").unwrap();
-                writeln!(self.asm, "{done}:").unwrap();
+                emit!(self.asm, "    ld a, 1").unwrap();
+                emit!(self.asm, "    jr {cc}, {done}").unwrap();
+                emit!(self.asm, "    xor a").unwrap();
+                emit!(self.asm, "{done}:").unwrap();
                 self.emit_store_dst_a(dst);
                 return;
             }
@@ -1608,41 +1608,41 @@ impl<'a> EmitCtx<'a> {
                     if !signed || !ordered {
                         if let Some(&c) = self.const_vals.get(&b_val) {
                             self.emit_load_a_from(a_val);
-                            writeln!(self.asm, "    cp 0x{:02X}", (c & 0xFF) as u8).unwrap();
+                            emit!(self.asm, "    cp 0x{:02X}", (c & 0xFF) as u8).unwrap();
                         } else if let Some(&reg) = self.val_in_reg.get(&b_val)
                             && reg.byte_size() == 1
                         {
                             self.emit_load_a_from(a_val);
-                            writeln!(self.asm, "    cp {}", reg.reg8_name()).unwrap();
+                            emit!(self.asm, "    cp {}", reg.reg8_name()).unwrap();
                         } else if let Some(&(disp, _)) = self.ix_val_loads.get(&b_val) {
                             self.emit_load_a_from(a_val);
-                            writeln!(self.asm, "    cp (ix + {disp})").unwrap();
+                            emit!(self.asm, "    cp (ix + {disp})").unwrap();
                         } else {
                             self.emit_load_a_from(b_val);
-                            writeln!(self.asm, "    ld d, a").unwrap();
+                            emit!(self.asm, "    ld d, a").unwrap();
                             self.emit_load_a_from(a_val);
-                            writeln!(self.asm, "    cp d").unwrap();
+                            emit!(self.asm, "    cp d").unwrap();
                         }
                     } else if let Some(&c) = self.const_vals.get(&b_val) {
                         let cb = (c as u8) ^ 0x80;
                         if let Some(&ca) = self.const_vals.get(&a_val) {
-                            writeln!(self.asm, "    ld a, 0x{:02X}", (ca as u8) ^ 0x80).unwrap();
+                            emit!(self.asm, "    ld a, 0x{:02X}", (ca as u8) ^ 0x80).unwrap();
                         } else {
                             self.emit_load_a_from(a_val);
-                            writeln!(self.asm, "    xor 0x80").unwrap();
+                            emit!(self.asm, "    xor 0x80").unwrap();
                         }
-                        writeln!(self.asm, "    cp 0x{cb:02X}").unwrap();
+                        emit!(self.asm, "    cp 0x{cb:02X}").unwrap();
                     } else {
                         self.emit_load_a_from(b_val);
-                        writeln!(self.asm, "    xor 0x80").unwrap();
-                        writeln!(self.asm, "    ld d, a").unwrap();
+                        emit!(self.asm, "    xor 0x80").unwrap();
+                        emit!(self.asm, "    ld d, a").unwrap();
                         if let Some(&ca) = self.const_vals.get(&a_val) {
-                            writeln!(self.asm, "    ld a, 0x{:02X}", (ca as u8) ^ 0x80).unwrap();
+                            emit!(self.asm, "    ld a, 0x{:02X}", (ca as u8) ^ 0x80).unwrap();
                         } else {
                             self.emit_load_a_from(a_val);
-                            writeln!(self.asm, "    xor 0x80").unwrap();
+                            emit!(self.asm, "    xor 0x80").unwrap();
                         }
-                        writeln!(self.asm, "    cp d").unwrap();
+                        emit!(self.asm, "    cp d").unwrap();
                     }
                     self.emit_bool_from_cc(cc, dst);
                 }
@@ -1659,19 +1659,19 @@ impl<'a> EmitCtx<'a> {
                         self.emit_load_de_from(sb);
                         if self.use_cmp_s16_helper && !self.cur_bb_in_loop {
                             self.runtime_needs.cmp_s16 = true;
-                            writeln!(self.asm, "    call __aun_cmp_s16").unwrap();
+                            emit!(self.asm, "    call __aun_cmp_s16").unwrap();
                             let cc = if want_lt { "c" } else { "nc" };
                             self.emit_bool_from_cc(cc, dst);
                         } else {
-                            writeln!(self.asm, "    or a").unwrap();
-                            writeln!(self.asm, "    sbc hl, de").unwrap();
+                            emit!(self.asm, "    or a").unwrap();
+                            emit!(self.asm, "    sbc hl, de").unwrap();
                             self.emit_signed_lt_bool(want_lt, dst);
                         }
                     } else {
                         self.emit_load_hl_from(a_val);
                         self.emit_load_de_from(b_val);
-                        writeln!(self.asm, "    or a").unwrap();
-                        writeln!(self.asm, "    sbc hl, de").unwrap();
+                        emit!(self.asm, "    or a").unwrap();
+                        emit!(self.asm, "    sbc hl, de").unwrap();
                         self.emit_bool_from_cc(cc, dst);
                     }
                 }
@@ -1690,47 +1690,47 @@ impl<'a> EmitCtx<'a> {
                     if let Some(&k_raw) = self.const_vals.get(&rhs) {
                         let k = k_raw.clamp(0, 8) as u8;
                         if let Some(&cl) = self.const_vals.get(&lhs) {
-                            writeln!(self.asm, "    ld a, 0x{:02X}", (cl & 0xFF) as u8).unwrap();
+                            emit!(self.asm, "    ld a, 0x{:02X}", (cl & 0xFF) as u8).unwrap();
                         } else {
                             self.emit_load_a_from(lhs);
                         }
                         match (op, k) {
                             (_, 0) => {}
-                            (IrBinOp::Shl, 8) => writeln!(self.asm, "    xor a").unwrap(),
-                            (IrBinOp::Shr, 8) if !signed => writeln!(self.asm, "    xor a").unwrap(),
+                            (IrBinOp::Shl, 8) => emit!(self.asm, "    xor a").unwrap(),
+                            (IrBinOp::Shr, 8) if !signed => emit!(self.asm, "    xor a").unwrap(),
                             (IrBinOp::Shr, 8) => {
-                                writeln!(self.asm, "    add a, a").unwrap();
-                                writeln!(self.asm, "    sbc a, a").unwrap();
+                                emit!(self.asm, "    add a, a").unwrap();
+                                emit!(self.asm, "    sbc a, a").unwrap();
                             }
                             (IrBinOp::Shl, 1..=7) => emit_shift_a_left_const(self.asm, k),
                             (IrBinOp::Shr, 1..=3) => {
                                 for _ in 0..k {
                                     if signed {
-                                        writeln!(self.asm, "    sra a").unwrap();
+                                        emit!(self.asm, "    sra a").unwrap();
                                     } else {
-                                        writeln!(self.asm, "    srl a").unwrap();
+                                        emit!(self.asm, "    srl a").unwrap();
                                     }
                                 }
                             }
                             (IrBinOp::Shr, 4..=7) if !signed => {
                                 for _ in 0..(8 - k) {
-                                    writeln!(self.asm, "    rlca").unwrap();
+                                    emit!(self.asm, "    rlca").unwrap();
                                 }
-                                writeln!(self.asm, "    and 0x{:02X}", 0xFFu8 >> k).unwrap();
+                                emit!(self.asm, "    and 0x{:02X}", 0xFFu8 >> k).unwrap();
                             }
                             _ => {
                                 let loop_lbl = self.fresh_label("sh_lp");
-                                writeln!(self.asm, "    ld b, {k}").unwrap();
-                                writeln!(self.asm, "{loop_lbl}:").unwrap();
+                                emit!(self.asm, "    ld b, {k}").unwrap();
+                                emit!(self.asm, "{loop_lbl}:").unwrap();
                                 match op {
-                                    IrBinOp::Shl => writeln!(self.asm, "    add a, a").unwrap(),
+                                    IrBinOp::Shl => emit!(self.asm, "    add a, a").unwrap(),
                                     IrBinOp::Shr if signed => {
-                                        writeln!(self.asm, "    sra a").unwrap()
+                                        emit!(self.asm, "    sra a").unwrap()
                                     }
-                                    IrBinOp::Shr => writeln!(self.asm, "    srl a").unwrap(),
+                                    IrBinOp::Shr => emit!(self.asm, "    srl a").unwrap(),
                                     _ => unreachable!(),
                                 }
-                                writeln!(self.asm, "    djnz {loop_lbl}").unwrap();
+                                emit!(self.asm, "    djnz {loop_lbl}").unwrap();
                             }
                         }
                         self.emit_store_dst_a(dst);
@@ -1741,7 +1741,7 @@ impl<'a> EmitCtx<'a> {
                         .get(&lhs)
                         .is_some_and(|&c| (c & 0xFF) == 0)
                     {
-                        writeln!(self.asm, "    xor a").unwrap();
+                        emit!(self.asm, "    xor a").unwrap();
                         self.emit_store_dst_a(dst);
                         return;
                     }
@@ -1749,26 +1749,26 @@ impl<'a> EmitCtx<'a> {
                     let done_lbl = self.fresh_label("sh_dn");
                     if self.val_in_reg.get(&lhs) == Some(&RegLoc::B) {
                         self.emit_load_a_from(rhs);
-                        writeln!(self.asm, "    or a").unwrap();
-                        writeln!(self.asm, "    ld e, a").unwrap();
-                        writeln!(self.asm, "    ld a, b").unwrap();
-                        writeln!(self.asm, "    ld b, e").unwrap();
+                        emit!(self.asm, "    or a").unwrap();
+                        emit!(self.asm, "    ld e, a").unwrap();
+                        emit!(self.asm, "    ld a, b").unwrap();
+                        emit!(self.asm, "    ld b, e").unwrap();
                     } else {
                         self.emit_load_a_from(rhs);
-                        writeln!(self.asm, "    or a").unwrap();
-                        writeln!(self.asm, "    ld b, a").unwrap();
+                        emit!(self.asm, "    or a").unwrap();
+                        emit!(self.asm, "    ld b, a").unwrap();
                         self.emit_load_a_from(lhs);
                     }
-                    writeln!(self.asm, "    jr z, {done_lbl}").unwrap();
-                    writeln!(self.asm, "{loop_lbl}:").unwrap();
+                    emit!(self.asm, "    jr z, {done_lbl}").unwrap();
+                    emit!(self.asm, "{loop_lbl}:").unwrap();
                     match op {
-                        IrBinOp::Shl => writeln!(self.asm, "    add a, a").unwrap(),
-                        IrBinOp::Shr if signed => writeln!(self.asm, "    sra a").unwrap(),
-                        IrBinOp::Shr => writeln!(self.asm, "    srl a").unwrap(),
+                        IrBinOp::Shl => emit!(self.asm, "    add a, a").unwrap(),
+                        IrBinOp::Shr if signed => emit!(self.asm, "    sra a").unwrap(),
+                        IrBinOp::Shr => emit!(self.asm, "    srl a").unwrap(),
                         _ => unreachable!(),
                     }
-                    writeln!(self.asm, "    djnz {loop_lbl}").unwrap();
-                    writeln!(self.asm, "{done_lbl}:").unwrap();
+                    emit!(self.asm, "    djnz {loop_lbl}").unwrap();
+                    emit!(self.asm, "{done_lbl}:").unwrap();
                     self.emit_store_dst_a(dst);
                     return;
                 }
@@ -1781,18 +1781,18 @@ impl<'a> EmitCtx<'a> {
                     if let Some(&cr) = self.const_vals.get(&rhs) {
                         let b = cl.wrapping_sub((cr & 0xFF) as u8);
                         if b == 0 {
-                            writeln!(self.asm, "    xor a").unwrap();
+                            emit!(self.asm, "    xor a").unwrap();
                         } else {
-                            writeln!(self.asm, "    ld a, 0x{b:02X}").unwrap();
+                            emit!(self.asm, "    ld a, 0x{b:02X}").unwrap();
                         }
                     } else if cl == 0 {
                         self.emit_load_a_from(rhs);
-                        writeln!(self.asm, "    neg").unwrap();
+                        emit!(self.asm, "    neg").unwrap();
                     } else {
                         self.emit_load_a_from(rhs);
-                        writeln!(self.asm, "    ld d, a").unwrap();
-                        writeln!(self.asm, "    ld a, 0x{cl:02X}").unwrap();
-                        writeln!(self.asm, "    sub d").unwrap();
+                        emit!(self.asm, "    ld d, a").unwrap();
+                        emit!(self.asm, "    ld a, 0x{cl:02X}").unwrap();
+                        emit!(self.asm, "    sub d").unwrap();
                     }
                     self.emit_store_dst_a(dst);
                     return;
@@ -1830,11 +1830,11 @@ impl<'a> EmitCtx<'a> {
                     if !signed && self.const_vals.get(&s_rhs).is_some_and(|&c| c & 0xFF == 1) {
                         self.emit_load_a_from(s_lhs);
                         if op == IrBinOp::Add {
-                            writeln!(self.asm, "    add a, 0x01").unwrap();
-                            writeln!(self.asm, "    sbc a, 0x00").unwrap();
+                            emit!(self.asm, "    add a, 0x01").unwrap();
+                            emit!(self.asm, "    sbc a, 0x00").unwrap();
                         } else {
-                            writeln!(self.asm, "    sub 0x01").unwrap();
-                            writeln!(self.asm, "    adc a, 0x00").unwrap();
+                            emit!(self.asm, "    sub 0x01").unwrap();
+                            emit!(self.asm, "    adc a, 0x00").unwrap();
                         }
                         self.emit_store_dst_a(dst);
                         return;
@@ -1843,24 +1843,24 @@ impl<'a> EmitCtx<'a> {
                         self.emit_load_a_from(s_lhs);
                         let lbl = self.fresh_label("sat");
                         match op {
-                            IrBinOp::Add => writeln!(self.asm, "    add a, {rhs_op}").unwrap(),
-                            IrBinOp::Sub => writeln!(self.asm, "    sub {rhs_op}").unwrap(),
+                            IrBinOp::Add => emit!(self.asm, "    add a, {rhs_op}").unwrap(),
+                            IrBinOp::Sub => emit!(self.asm, "    sub {rhs_op}").unwrap(),
                             _ => unreachable!(),
                         }
                         if !signed {
-                            writeln!(self.asm, "    jr nc, {lbl}").unwrap();
+                            emit!(self.asm, "    jr nc, {lbl}").unwrap();
                             if op == IrBinOp::Add {
-                                writeln!(self.asm, "    ld a, 0xFF").unwrap();
+                                emit!(self.asm, "    ld a, 0xFF").unwrap();
                             } else {
-                                writeln!(self.asm, "    xor a").unwrap();
+                                emit!(self.asm, "    xor a").unwrap();
                             }
                         } else {
-                            writeln!(self.asm, "    jp po, {lbl}").unwrap();
-                            writeln!(self.asm, "    ld a, 0x7F").unwrap();
-                            writeln!(self.asm, "    jp m, {lbl}").unwrap();
-                            writeln!(self.asm, "    ld a, 0x80").unwrap();
+                            emit!(self.asm, "    jp po, {lbl}").unwrap();
+                            emit!(self.asm, "    ld a, 0x7F").unwrap();
+                            emit!(self.asm, "    jp m, {lbl}").unwrap();
+                            emit!(self.asm, "    ld a, 0x80").unwrap();
                         }
-                        writeln!(self.asm, "{lbl}:").unwrap();
+                        emit!(self.asm, "{lbl}:").unwrap();
                         self.emit_store_dst_a(dst);
                         return;
                     }
@@ -1884,25 +1884,25 @@ impl<'a> EmitCtx<'a> {
                         | (IrBinOp::Sub, 0)
                         | (IrBinOp::BitOr, 0)
                         | (IrBinOp::BitXor, 0) => {}
-                        (IrBinOp::Add, 1) => writeln!(self.asm, "    inc a").unwrap(),
+                        (IrBinOp::Add, 1) => emit!(self.asm, "    inc a").unwrap(),
                         (IrBinOp::Add, 2) => {
-                            writeln!(self.asm, "    inc a").unwrap();
-                            writeln!(self.asm, "    inc a").unwrap();
+                            emit!(self.asm, "    inc a").unwrap();
+                            emit!(self.asm, "    inc a").unwrap();
                         }
-                        (IrBinOp::Add, _) => writeln!(self.asm, "    add a, 0x{c:02X}").unwrap(),
-                        (IrBinOp::Sub, 1) => writeln!(self.asm, "    dec a").unwrap(),
+                        (IrBinOp::Add, _) => emit!(self.asm, "    add a, 0x{c:02X}").unwrap(),
+                        (IrBinOp::Sub, 1) => emit!(self.asm, "    dec a").unwrap(),
                         (IrBinOp::Sub, 2) => {
-                            writeln!(self.asm, "    dec a").unwrap();
-                            writeln!(self.asm, "    dec a").unwrap();
+                            emit!(self.asm, "    dec a").unwrap();
+                            emit!(self.asm, "    dec a").unwrap();
                         }
-                        (IrBinOp::Sub, _) => writeln!(self.asm, "    sub 0x{c:02X}").unwrap(),
-                        (IrBinOp::BitAnd, 0) => writeln!(self.asm, "    xor a").unwrap(),
+                        (IrBinOp::Sub, _) => emit!(self.asm, "    sub 0x{c:02X}").unwrap(),
+                        (IrBinOp::BitAnd, 0) => emit!(self.asm, "    xor a").unwrap(),
                         (IrBinOp::BitAnd, 0xFF) => {}
-                        (IrBinOp::BitAnd, _) => writeln!(self.asm, "    and 0x{c:02X}").unwrap(),
-                        (IrBinOp::BitOr, 0xFF) => writeln!(self.asm, "    ld a, 0xFF").unwrap(),
-                        (IrBinOp::BitOr, _) => writeln!(self.asm, "    or 0x{c:02X}").unwrap(),
-                        (IrBinOp::BitXor, 0xFF) => writeln!(self.asm, "    cpl").unwrap(),
-                        (IrBinOp::BitXor, _) => writeln!(self.asm, "    xor 0x{c:02X}").unwrap(),
+                        (IrBinOp::BitAnd, _) => emit!(self.asm, "    and 0x{c:02X}").unwrap(),
+                        (IrBinOp::BitOr, 0xFF) => emit!(self.asm, "    ld a, 0xFF").unwrap(),
+                        (IrBinOp::BitOr, _) => emit!(self.asm, "    or 0x{c:02X}").unwrap(),
+                        (IrBinOp::BitXor, 0xFF) => emit!(self.asm, "    cpl").unwrap(),
+                        (IrBinOp::BitXor, _) => emit!(self.asm, "    xor 0x{c:02X}").unwrap(),
                         _ => unreachable!(),
                     }
                     self.emit_store_dst_a(dst);
@@ -1925,11 +1925,11 @@ impl<'a> EmitCtx<'a> {
                         let r = reg.reg8_name();
                         self.emit_load_a_from(lhs);
                         match op {
-                            IrBinOp::Add => writeln!(self.asm, "    add a, {r}").unwrap(),
-                            IrBinOp::Sub => writeln!(self.asm, "    sub {r}").unwrap(),
-                            IrBinOp::BitAnd => writeln!(self.asm, "    and {r}").unwrap(),
-                            IrBinOp::BitOr => writeln!(self.asm, "    or {r}").unwrap(),
-                            IrBinOp::BitXor => writeln!(self.asm, "    xor {r}").unwrap(),
+                            IrBinOp::Add => emit!(self.asm, "    add a, {r}").unwrap(),
+                            IrBinOp::Sub => emit!(self.asm, "    sub {r}").unwrap(),
+                            IrBinOp::BitAnd => emit!(self.asm, "    and {r}").unwrap(),
+                            IrBinOp::BitOr => emit!(self.asm, "    or {r}").unwrap(),
+                            IrBinOp::BitXor => emit!(self.asm, "    xor {r}").unwrap(),
                             _ => unreachable!(),
                         }
                         self.emit_store_dst_a(dst);
@@ -1938,14 +1938,14 @@ impl<'a> EmitCtx<'a> {
                     if let Some(&(rdisp, _)) = self.ix_val_loads.get(&rhs) {
                         self.emit_load_a_from(lhs);
                         match op {
-                            IrBinOp::Add => writeln!(self.asm, "    add a, (ix + {rdisp})").unwrap(),
-                            IrBinOp::Sub => writeln!(self.asm, "    sub (ix + {rdisp})").unwrap(),
+                            IrBinOp::Add => emit!(self.asm, "    add a, (ix + {rdisp})").unwrap(),
+                            IrBinOp::Sub => emit!(self.asm, "    sub (ix + {rdisp})").unwrap(),
                             IrBinOp::BitAnd => {
-                                writeln!(self.asm, "    and (ix + {rdisp})").unwrap()
+                                emit!(self.asm, "    and (ix + {rdisp})").unwrap()
                             }
-                            IrBinOp::BitOr => writeln!(self.asm, "    or (ix + {rdisp})").unwrap(),
+                            IrBinOp::BitOr => emit!(self.asm, "    or (ix + {rdisp})").unwrap(),
                             IrBinOp::BitXor => {
-                                writeln!(self.asm, "    xor (ix + {rdisp})").unwrap()
+                                emit!(self.asm, "    xor (ix + {rdisp})").unwrap()
                             }
                             _ => unreachable!(),
                         }
@@ -1966,9 +1966,9 @@ impl<'a> EmitCtx<'a> {
                             };
                             let b = raw as u8;
                             if b == 0 {
-                                writeln!(self.asm, "    xor a").unwrap();
+                                emit!(self.asm, "    xor a").unwrap();
                             } else {
-                                writeln!(self.asm, "    ld a, 0x{b:02X}").unwrap();
+                                emit!(self.asm, "    ld a, 0x{b:02X}").unwrap();
                             }
                             self.emit_store_dst_a(dst);
                             return;
@@ -2002,16 +2002,16 @@ impl<'a> EmitCtx<'a> {
                             });
                         if let Some((x_val, c)) = pow2_side {
                             if c == 0 {
-                                writeln!(self.asm, "    xor a").unwrap();
+                                emit!(self.asm, "    xor a").unwrap();
                             } else {
                                 let p = (c as u8).trailing_zeros() as u8;
                                 self.emit_load_a_from(x_val);
                                 if p < frac_bits {
                                     for _ in 0..(frac_bits - p) {
                                         if signed {
-                                            writeln!(self.asm, "    sra a").unwrap();
+                                            emit!(self.asm, "    sra a").unwrap();
                                         } else {
-                                            writeln!(self.asm, "    srl a").unwrap();
+                                            emit!(self.asm, "    srl a").unwrap();
                                         }
                                     }
                                 } else if p > frac_bits {
@@ -2022,36 +2022,36 @@ impl<'a> EmitCtx<'a> {
                             return;
                         }
                         self.emit_load_a_from(rhs);
-                        writeln!(self.asm, "    ld l, a").unwrap();
+                        emit!(self.asm, "    ld l, a").unwrap();
                         if signed {
-                            writeln!(self.asm, "    add a, a").unwrap();
-                            writeln!(self.asm, "    sbc a, a").unwrap();
-                            writeln!(self.asm, "    ld h, a").unwrap();
+                            emit!(self.asm, "    add a, a").unwrap();
+                            emit!(self.asm, "    sbc a, a").unwrap();
+                            emit!(self.asm, "    ld h, a").unwrap();
                         } else {
-                            writeln!(self.asm, "    ld h, 0").unwrap();
+                            emit!(self.asm, "    ld h, 0").unwrap();
                         }
-                        writeln!(self.asm, "    push hl").unwrap();
+                        emit!(self.asm, "    push hl").unwrap();
                         self.emit_load_a_from(lhs);
-                        writeln!(self.asm, "    ld e, a").unwrap();
+                        emit!(self.asm, "    ld e, a").unwrap();
                         if signed {
-                            writeln!(self.asm, "    add a, a").unwrap();
-                            writeln!(self.asm, "    sbc a, a").unwrap();
-                            writeln!(self.asm, "    ld d, a").unwrap();
+                            emit!(self.asm, "    add a, a").unwrap();
+                            emit!(self.asm, "    sbc a, a").unwrap();
+                            emit!(self.asm, "    ld d, a").unwrap();
                         } else {
-                            writeln!(self.asm, "    ld d, 0").unwrap();
+                            emit!(self.asm, "    ld d, 0").unwrap();
                         }
-                        writeln!(self.asm, "    pop bc").unwrap();
+                        emit!(self.asm, "    pop bc").unwrap();
                         if signed {
                             self.runtime_needs.muls16_32 = true;
                             self.runtime_needs.mulu16_32 = true;
-                            writeln!(self.asm, "    call __aun_muls16_32").unwrap();
+                            emit!(self.asm, "    call __aun_muls16_32").unwrap();
                         } else {
                             self.runtime_needs.mulu16_32 = true;
-                            writeln!(self.asm, "    call __aun_mulu16_32").unwrap();
+                            emit!(self.asm, "    call __aun_mulu16_32").unwrap();
                         }
-                        writeln!(self.asm, "    ex de, hl").unwrap();
+                        emit!(self.asm, "    ex de, hl").unwrap();
                         emit_shift16_hl_const(self.asm, IrBinOp::Shr, signed, frac_bits);
-                        writeln!(self.asm, "    ld a, l").unwrap();
+                        emit!(self.asm, "    ld a, l").unwrap();
                         self.val_in_reg
                             .retain(|_, &mut vr| !crate::regalloc::RegMask::BC.intersects(vr.mask()));
                         self.emit_store_dst_a(dst);
@@ -2059,26 +2059,26 @@ impl<'a> EmitCtx<'a> {
                     } else {
                         // 8-bit Fixed Div: ((lhs << frac_bits) / rhs) via 16-bit signed/unsigned div.
                         self.emit_load_a_from(rhs);
-                        writeln!(self.asm, "    ld l, a").unwrap();
+                        emit!(self.asm, "    ld l, a").unwrap();
                         if signed {
-                            writeln!(self.asm, "    add a, a").unwrap();
-                            writeln!(self.asm, "    sbc a, a").unwrap();
-                            writeln!(self.asm, "    ld h, a").unwrap();
+                            emit!(self.asm, "    add a, a").unwrap();
+                            emit!(self.asm, "    sbc a, a").unwrap();
+                            emit!(self.asm, "    ld h, a").unwrap();
                         } else {
-                            writeln!(self.asm, "    ld h, 0").unwrap();
+                            emit!(self.asm, "    ld h, 0").unwrap();
                         }
-                        writeln!(self.asm, "    push hl").unwrap();
+                        emit!(self.asm, "    push hl").unwrap();
                         self.emit_load_a_from(lhs);
-                        writeln!(self.asm, "    ld l, a").unwrap();
+                        emit!(self.asm, "    ld l, a").unwrap();
                         if signed {
-                            writeln!(self.asm, "    add a, a").unwrap();
-                            writeln!(self.asm, "    sbc a, a").unwrap();
-                            writeln!(self.asm, "    ld h, a").unwrap();
+                            emit!(self.asm, "    add a, a").unwrap();
+                            emit!(self.asm, "    sbc a, a").unwrap();
+                            emit!(self.asm, "    ld h, a").unwrap();
                         } else {
-                            writeln!(self.asm, "    ld h, 0").unwrap();
+                            emit!(self.asm, "    ld h, 0").unwrap();
                         }
                         emit_shift16_hl_const(self.asm, IrBinOp::Shl, false, frac_bits);
-                        writeln!(self.asm, "    pop de").unwrap();
+                        emit!(self.asm, "    pop de").unwrap();
                         let helper = if signed {
                             self.runtime_needs.sdiv16 = true;
                             "__aun_sdiv16"
@@ -2086,8 +2086,8 @@ impl<'a> EmitCtx<'a> {
                             self.runtime_needs.udiv16 = true;
                             "__aun_udiv16"
                         };
-                        writeln!(self.asm, "    call {helper}").unwrap();
-                        writeln!(self.asm, "    ld a, l").unwrap();
+                        emit!(self.asm, "    call {helper}").unwrap();
+                        emit!(self.asm, "    ld a, l").unwrap();
                         self.val_in_reg
                             .retain(|_, &mut vr| !crate::regalloc::RegMask::BC.intersects(vr.mask()));
                         self.emit_store_dst_a(dst);
@@ -2104,31 +2104,31 @@ impl<'a> EmitCtx<'a> {
                 {
                     let k = (c_raw & 0xFF) as u8;
                     match k {
-                        0 => writeln!(self.asm, "    xor a").unwrap(),
+                        0 => emit!(self.asm, "    xor a").unwrap(),
                         1 => self.emit_load_a_from(x_val),
                         0xFF => {
                             self.emit_load_a_from(x_val);
-                            writeln!(self.asm, "    neg").unwrap();
+                            emit!(self.asm, "    neg").unwrap();
                         }
                         0x80 => {
                             self.emit_load_a_from(x_val);
-                            writeln!(self.asm, "    rrca").unwrap();
-                            writeln!(self.asm, "    and 0x80").unwrap();
+                            emit!(self.asm, "    rrca").unwrap();
+                            emit!(self.asm, "    and 0x80").unwrap();
                         }
                         _ if k.is_power_of_two() => {
                             self.emit_load_a_from(x_val);
                             for _ in 0..k.trailing_zeros() {
-                                writeln!(self.asm, "    add a, a").unwrap();
+                                emit!(self.asm, "    add a, a").unwrap();
                             }
                         }
                         _ => {
                             self.emit_load_a_from(x_val);
-                            writeln!(self.asm, "    ld d, a").unwrap();
+                            emit!(self.asm, "    ld d, a").unwrap();
                             let top_bit = 7 - k.leading_zeros() as usize;
                             for bit in (0..top_bit).rev() {
-                                writeln!(self.asm, "    add a, a").unwrap();
+                                emit!(self.asm, "    add a, a").unwrap();
                                 if (k & (1u8 << bit)) != 0 {
-                                    writeln!(self.asm, "    add a, d").unwrap();
+                                    emit!(self.asm, "    add a, d").unwrap();
                                 }
                             }
                         }
@@ -2142,49 +2142,49 @@ impl<'a> EmitCtx<'a> {
                     "d"
                 };
                 self.emit_load_a_from(rhs);
-                writeln!(self.asm, "    ld {rhs_reg}, a").unwrap();
+                emit!(self.asm, "    ld {rhs_reg}, a").unwrap();
                 self.emit_load_a_from(lhs);
                 match (op, mode) {
                     (IrBinOp::Add, ArithMode::Saturating) if !signed => {
                         let lbl = self.fresh_label("sat");
-                        writeln!(self.asm, "    add a, d").unwrap();
-                        writeln!(self.asm, "    jr nc, {lbl}").unwrap();
-                        writeln!(self.asm, "    ld a, 0xFF").unwrap();
-                        writeln!(self.asm, "{lbl}:").unwrap();
+                        emit!(self.asm, "    add a, d").unwrap();
+                        emit!(self.asm, "    jr nc, {lbl}").unwrap();
+                        emit!(self.asm, "    ld a, 0xFF").unwrap();
+                        emit!(self.asm, "{lbl}:").unwrap();
                     }
                     (IrBinOp::Sub, ArithMode::Saturating) if !signed => {
                         let lbl = self.fresh_label("sat");
-                        writeln!(self.asm, "    sub d").unwrap();
-                        writeln!(self.asm, "    jr nc, {lbl}").unwrap();
-                        writeln!(self.asm, "    xor a").unwrap();
-                        writeln!(self.asm, "{lbl}:").unwrap();
+                        emit!(self.asm, "    sub d").unwrap();
+                        emit!(self.asm, "    jr nc, {lbl}").unwrap();
+                        emit!(self.asm, "    xor a").unwrap();
+                        emit!(self.asm, "{lbl}:").unwrap();
                     }
                     (IrBinOp::Add, ArithMode::Saturating) => {
                         let lbl = self.fresh_label("sat");
-                        writeln!(self.asm, "    add a, d").unwrap();
-                        writeln!(self.asm, "    jp po, {lbl}").unwrap();
-                        writeln!(self.asm, "    ld a, 0x7F").unwrap();
-                        writeln!(self.asm, "    jp m, {lbl}").unwrap();
-                        writeln!(self.asm, "    ld a, 0x80").unwrap();
-                        writeln!(self.asm, "{lbl}:").unwrap();
+                        emit!(self.asm, "    add a, d").unwrap();
+                        emit!(self.asm, "    jp po, {lbl}").unwrap();
+                        emit!(self.asm, "    ld a, 0x7F").unwrap();
+                        emit!(self.asm, "    jp m, {lbl}").unwrap();
+                        emit!(self.asm, "    ld a, 0x80").unwrap();
+                        emit!(self.asm, "{lbl}:").unwrap();
                     }
                     (IrBinOp::Sub, ArithMode::Saturating) => {
                         let lbl = self.fresh_label("sat");
-                        writeln!(self.asm, "    sub d").unwrap();
-                        writeln!(self.asm, "    jp po, {lbl}").unwrap();
-                        writeln!(self.asm, "    ld a, 0x7F").unwrap();
-                        writeln!(self.asm, "    jp m, {lbl}").unwrap();
-                        writeln!(self.asm, "    ld a, 0x80").unwrap();
-                        writeln!(self.asm, "{lbl}:").unwrap();
+                        emit!(self.asm, "    sub d").unwrap();
+                        emit!(self.asm, "    jp po, {lbl}").unwrap();
+                        emit!(self.asm, "    ld a, 0x7F").unwrap();
+                        emit!(self.asm, "    jp m, {lbl}").unwrap();
+                        emit!(self.asm, "    ld a, 0x80").unwrap();
+                        emit!(self.asm, "{lbl}:").unwrap();
                     }
-                    (IrBinOp::Add, _) => writeln!(self.asm, "    add a, d").unwrap(),
-                    (IrBinOp::Sub, _) => writeln!(self.asm, "    sub d").unwrap(),
-                    (IrBinOp::BitAnd, _) => writeln!(self.asm, "    and d").unwrap(),
-                    (IrBinOp::BitOr, _) => writeln!(self.asm, "    or d").unwrap(),
-                    (IrBinOp::BitXor, _) => writeln!(self.asm, "    xor d").unwrap(),
+                    (IrBinOp::Add, _) => emit!(self.asm, "    add a, d").unwrap(),
+                    (IrBinOp::Sub, _) => emit!(self.asm, "    sub d").unwrap(),
+                    (IrBinOp::BitAnd, _) => emit!(self.asm, "    and d").unwrap(),
+                    (IrBinOp::BitOr, _) => emit!(self.asm, "    or d").unwrap(),
+                    (IrBinOp::BitXor, _) => emit!(self.asm, "    xor d").unwrap(),
                     (IrBinOp::Mul, _) => {
                         self.runtime_needs.mul8 = true;
-                        writeln!(self.asm, "    call __aun_mul8").unwrap();
+                        emit!(self.asm, "    call __aun_mul8").unwrap();
                         self.val_in_reg
                             .retain(|_, &mut vr| !crate::regalloc::RegMask::B.intersects(vr.mask()));
                     }
@@ -2196,7 +2196,7 @@ impl<'a> EmitCtx<'a> {
                             self.runtime_needs.udiv8 = true;
                             "__aun_udiv8"
                         };
-                        writeln!(self.asm, "    call {helper}").unwrap();
+                        emit!(self.asm, "    call {helper}").unwrap();
                         self.val_in_reg
                             .retain(|_, &mut vr| !crate::regalloc::RegMask::BC.intersects(vr.mask()));
                     }
@@ -2208,7 +2208,7 @@ impl<'a> EmitCtx<'a> {
                             self.runtime_needs.udiv8 = true;
                             "__aun_urem8"
                         };
-                        writeln!(self.asm, "    call {helper}").unwrap();
+                        emit!(self.asm, "    call {helper}").unwrap();
                         self.val_in_reg
                             .retain(|_, &mut vr| !crate::regalloc::RegMask::BC.intersects(vr.mask()));
                     }
@@ -2222,37 +2222,37 @@ impl<'a> EmitCtx<'a> {
                     && let Some(&(src_v, sop, k)) = self.fused_xor_shift.get(&dst)
                 {
                     if let Some(&c) = self.const_vals.get(&src_v) {
-                        writeln!(self.asm, "    ld hl, 0x{:04X}", c as u16).unwrap();
+                        emit!(self.asm, "    ld hl, 0x{:04X}", c as u16).unwrap();
                     } else {
                         self.emit_load_hl_from(src_v);
                     }
                     match (sop, k) {
                         (IrBinOp::Shl, 7) => {
-                            writeln!(self.asm, "    ld a, h").unwrap();
-                            writeln!(self.asm, "    rra").unwrap();
-                            writeln!(self.asm, "    ld a, l").unwrap();
-                            writeln!(self.asm, "    rra").unwrap();
-                            writeln!(self.asm, "    ld d, a").unwrap();
-                            writeln!(self.asm, "    ld a, 0").unwrap();
-                            writeln!(self.asm, "    rra").unwrap();
-                            writeln!(self.asm, "    xor l").unwrap();
-                            writeln!(self.asm, "    ld l, a").unwrap();
-                            writeln!(self.asm, "    ld a, h").unwrap();
-                            writeln!(self.asm, "    xor d").unwrap();
-                            writeln!(self.asm, "    ld h, a").unwrap();
+                            emit!(self.asm, "    ld a, h").unwrap();
+                            emit!(self.asm, "    rra").unwrap();
+                            emit!(self.asm, "    ld a, l").unwrap();
+                            emit!(self.asm, "    rra").unwrap();
+                            emit!(self.asm, "    ld d, a").unwrap();
+                            emit!(self.asm, "    ld a, 0").unwrap();
+                            emit!(self.asm, "    rra").unwrap();
+                            emit!(self.asm, "    xor l").unwrap();
+                            emit!(self.asm, "    ld l, a").unwrap();
+                            emit!(self.asm, "    ld a, h").unwrap();
+                            emit!(self.asm, "    xor d").unwrap();
+                            emit!(self.asm, "    ld h, a").unwrap();
                         }
                         (IrBinOp::Shl, 8) => {
-                            writeln!(self.asm, "    ld a, h").unwrap();
-                            writeln!(self.asm, "    xor l").unwrap();
-                            writeln!(self.asm, "    ld h, a").unwrap();
+                            emit!(self.asm, "    ld a, h").unwrap();
+                            emit!(self.asm, "    xor l").unwrap();
+                            emit!(self.asm, "    ld h, a").unwrap();
                         }
                         (IrBinOp::Shr, 8..=15) => {
-                            writeln!(self.asm, "    ld a, h").unwrap();
+                            emit!(self.asm, "    ld a, h").unwrap();
                             for _ in 0..(k - 8) {
-                                writeln!(self.asm, "    srl a").unwrap();
+                                emit!(self.asm, "    srl a").unwrap();
                             }
-                            writeln!(self.asm, "    xor l").unwrap();
-                            writeln!(self.asm, "    ld l, a").unwrap();
+                            emit!(self.asm, "    xor l").unwrap();
+                            emit!(self.asm, "    ld l, a").unwrap();
                         }
                         _ => unreachable!(),
                     }
@@ -2280,17 +2280,17 @@ impl<'a> EmitCtx<'a> {
                         self.emit_load_hl_from(acc_v);
                         let eff = self.emit_load_masked_u8_term_into_a(term);
                         emit_shift_a_left_const_for_bits(self.asm, term.k, eff);
-                        writeln!(self.asm, "    or l").unwrap();
-                        writeln!(self.asm, "    ld l, a").unwrap();
+                        emit!(self.asm, "    or l").unwrap();
+                        emit!(self.asm, "    ld l, a").unwrap();
                     } else if (term_bits & 0x00FF) == 0 {
                         self.emit_load_hl_from(acc_v);
                         let eff = self.emit_load_masked_u8_term_into_a(term);
                         emit_shift_a_left_const_for_bits(self.asm, term.k - 8, eff);
-                        writeln!(self.asm, "    or h").unwrap();
-                        writeln!(self.asm, "    ld h, a").unwrap();
+                        emit!(self.asm, "    or h").unwrap();
+                        emit!(self.asm, "    ld h, a").unwrap();
                     } else {
                         self.emit_load_hl_from(acc_v);
-                        writeln!(self.asm, "    ex de, hl").unwrap();
+                        emit!(self.asm, "    ex de, hl").unwrap();
                         let _eff = self.emit_load_masked_u8_term_into_a(term);
                         emit_u8_shl16_from_a(self.asm, term.k, true);
                     }
@@ -2308,7 +2308,7 @@ impl<'a> EmitCtx<'a> {
                             } else {
                                 (((cl as u16 as u64) * (cr as u16 as u64)) >> frac_bits) as i64
                             };
-                            writeln!(self.asm, "    ld hl, 0x{:04X}", raw as u16).unwrap();
+                            emit!(self.asm, "    ld hl, 0x{:04X}", raw as u16).unwrap();
                             self.emit_store_dst_hl(dst);
                             return;
                         }
@@ -2341,7 +2341,7 @@ impl<'a> EmitCtx<'a> {
                             });
                         if let Some((x_val, c)) = pow2_side {
                             if c == 0 {
-                                writeln!(self.asm, "    ld hl, 0").unwrap();
+                                emit!(self.asm, "    ld hl, 0").unwrap();
                             } else {
                                 let p = (c as u16).trailing_zeros() as u8;
                                 self.emit_load_hl_from(x_val);
@@ -2392,33 +2392,33 @@ impl<'a> EmitCtx<'a> {
                                         if sh > 0 {
                                             emit_shift16_hl_const(self.asm, IrBinOp::Shl, true, sh);
                                         }
-                                        writeln!(self.asm, "    xor a").unwrap();
-                                        writeln!(self.asm, "    sub l").unwrap();
-                                        writeln!(self.asm, "    ld l, a").unwrap();
-                                        writeln!(self.asm, "    ld a, 0").unwrap();
-                                        writeln!(self.asm, "    sbc a, h").unwrap();
-                                        writeln!(self.asm, "    ld h, a").unwrap();
+                                        emit!(self.asm, "    xor a").unwrap();
+                                        emit!(self.asm, "    sub l").unwrap();
+                                        emit!(self.asm, "    ld l, a").unwrap();
+                                        emit!(self.asm, "    ld a, 0").unwrap();
+                                        emit!(self.asm, "    sbc a, h").unwrap();
+                                        emit!(self.asm, "    ld h, a").unwrap();
                                     } else {
-                                        writeln!(self.asm, "    ld a, h").unwrap();
-                                        writeln!(self.asm, "    rla").unwrap();
-                                        writeln!(self.asm, "    sbc a, a").unwrap();
-                                        writeln!(self.asm, "    ld d, a").unwrap();
-                                        writeln!(self.asm, "    xor a").unwrap();
-                                        writeln!(self.asm, "    sub l").unwrap();
-                                        writeln!(self.asm, "    ld l, a").unwrap();
-                                        writeln!(self.asm, "    ld a, 0").unwrap();
-                                        writeln!(self.asm, "    sbc a, h").unwrap();
-                                        writeln!(self.asm, "    ld h, a").unwrap();
-                                        writeln!(self.asm, "    ld a, 0").unwrap();
-                                        writeln!(self.asm, "    sbc a, d").unwrap();
+                                        emit!(self.asm, "    ld a, h").unwrap();
+                                        emit!(self.asm, "    rla").unwrap();
+                                        emit!(self.asm, "    sbc a, a").unwrap();
+                                        emit!(self.asm, "    ld d, a").unwrap();
+                                        emit!(self.asm, "    xor a").unwrap();
+                                        emit!(self.asm, "    sub l").unwrap();
+                                        emit!(self.asm, "    ld l, a").unwrap();
+                                        emit!(self.asm, "    ld a, 0").unwrap();
+                                        emit!(self.asm, "    sbc a, h").unwrap();
+                                        emit!(self.asm, "    ld h, a").unwrap();
+                                        emit!(self.asm, "    ld a, 0").unwrap();
+                                        emit!(self.asm, "    sbc a, d").unwrap();
                                         if shift_r == 8 {
-                                            writeln!(self.asm, "    ld l, h").unwrap();
-                                            writeln!(self.asm, "    ld h, a").unwrap();
+                                            emit!(self.asm, "    ld l, h").unwrap();
+                                            emit!(self.asm, "    ld h, a").unwrap();
                                         } else {
                                             for _ in 0..shift_r {
-                                                writeln!(self.asm, "    sra a").unwrap();
-                                                writeln!(self.asm, "    rr h").unwrap();
-                                                writeln!(self.asm, "    rr l").unwrap();
+                                                emit!(self.asm, "    sra a").unwrap();
+                                                emit!(self.asm, "    rr h").unwrap();
+                                                emit!(self.asm, "    rr l").unwrap();
                                             }
                                         }
                                     }
@@ -2438,27 +2438,27 @@ impl<'a> EmitCtx<'a> {
                                     && shift_ok
                                 {
                                     self.emit_load_hl_from(x_val);
-                                    writeln!(self.asm, "    ld d, h").unwrap();
-                                    writeln!(self.asm, "    ld e, l").unwrap();
+                                    emit!(self.asm, "    ld d, h").unwrap();
+                                    emit!(self.asm, "    ld e, l").unwrap();
                                     if shift_r <= 0 {
                                         // Pure left-shift / integer scaling: low 16 bits do not
                                         // depend on bits 16..23.
                                         for _ in 0..k {
-                                            writeln!(self.asm, "    add hl, hl").unwrap();
+                                            emit!(self.asm, "    add hl, hl").unwrap();
                                         }
                                         if is_sub {
-                                            writeln!(self.asm, "    or a").unwrap();
-                                            writeln!(self.asm, "    sbc hl, de").unwrap();
+                                            emit!(self.asm, "    or a").unwrap();
+                                            emit!(self.asm, "    sbc hl, de").unwrap();
                                         } else {
-                                            writeln!(self.asm, "    add hl, de").unwrap();
+                                            emit!(self.asm, "    add hl, de").unwrap();
                                         }
                                         if neg {
-                                            writeln!(self.asm, "    xor a").unwrap();
-                                            writeln!(self.asm, "    sub l").unwrap();
-                                            writeln!(self.asm, "    ld l, a").unwrap();
-                                            writeln!(self.asm, "    ld a, 0").unwrap();
-                                            writeln!(self.asm, "    sbc a, h").unwrap();
-                                            writeln!(self.asm, "    ld h, a").unwrap();
+                                            emit!(self.asm, "    xor a").unwrap();
+                                            emit!(self.asm, "    sub l").unwrap();
+                                            emit!(self.asm, "    ld l, a").unwrap();
+                                            emit!(self.asm, "    ld a, 0").unwrap();
+                                            emit!(self.asm, "    sbc a, h").unwrap();
+                                            emit!(self.asm, "    ld h, a").unwrap();
                                         }
                                         if shift_r < 0 {
                                             emit_shift16_hl_const(
@@ -2470,46 +2470,46 @@ impl<'a> EmitCtx<'a> {
                                         }
                                     } else {
                                         if signed {
-                                            writeln!(self.asm, "    ld a, h").unwrap();
-                                            writeln!(self.asm, "    rla").unwrap();
-                                            writeln!(self.asm, "    sbc a, a").unwrap();
-                                            writeln!(self.asm, "    ld c, a").unwrap();
+                                            emit!(self.asm, "    ld a, h").unwrap();
+                                            emit!(self.asm, "    rla").unwrap();
+                                            emit!(self.asm, "    sbc a, a").unwrap();
+                                            emit!(self.asm, "    ld c, a").unwrap();
                                         } else {
-                                            writeln!(self.asm, "    xor a").unwrap();
-                                            writeln!(self.asm, "    ld c, a").unwrap();
+                                            emit!(self.asm, "    xor a").unwrap();
+                                            emit!(self.asm, "    ld c, a").unwrap();
                                         }
                                         for _ in 0..k {
-                                            writeln!(self.asm, "    add hl, hl").unwrap();
-                                            writeln!(self.asm, "    rla").unwrap();
+                                            emit!(self.asm, "    add hl, hl").unwrap();
+                                            emit!(self.asm, "    rla").unwrap();
                                         }
                                         if is_sub {
-                                            writeln!(self.asm, "    or a").unwrap();
-                                            writeln!(self.asm, "    sbc hl, de").unwrap();
-                                            writeln!(self.asm, "    sbc a, c").unwrap();
+                                            emit!(self.asm, "    or a").unwrap();
+                                            emit!(self.asm, "    sbc hl, de").unwrap();
+                                            emit!(self.asm, "    sbc a, c").unwrap();
                                         } else {
-                                            writeln!(self.asm, "    add hl, de").unwrap();
-                                            writeln!(self.asm, "    adc a, c").unwrap();
+                                            emit!(self.asm, "    add hl, de").unwrap();
+                                            emit!(self.asm, "    adc a, c").unwrap();
                                         }
                                         if neg {
-                                            writeln!(self.asm, "    ld c, a").unwrap();
-                                            writeln!(self.asm, "    xor a").unwrap();
-                                            writeln!(self.asm, "    sub l").unwrap();
-                                            writeln!(self.asm, "    ld l, a").unwrap();
-                                            writeln!(self.asm, "    ld a, 0").unwrap();
-                                            writeln!(self.asm, "    sbc a, h").unwrap();
-                                            writeln!(self.asm, "    ld h, a").unwrap();
-                                            writeln!(self.asm, "    ld a, 0").unwrap();
-                                            writeln!(self.asm, "    sbc a, c").unwrap();
+                                            emit!(self.asm, "    ld c, a").unwrap();
+                                            emit!(self.asm, "    xor a").unwrap();
+                                            emit!(self.asm, "    sub l").unwrap();
+                                            emit!(self.asm, "    ld l, a").unwrap();
+                                            emit!(self.asm, "    ld a, 0").unwrap();
+                                            emit!(self.asm, "    sbc a, h").unwrap();
+                                            emit!(self.asm, "    ld h, a").unwrap();
+                                            emit!(self.asm, "    ld a, 0").unwrap();
+                                            emit!(self.asm, "    sbc a, c").unwrap();
                                         }
                                         if shift_r == 8 {
-                                            writeln!(self.asm, "    ld l, h").unwrap();
-                                            writeln!(self.asm, "    ld h, a").unwrap();
+                                            emit!(self.asm, "    ld l, h").unwrap();
+                                            emit!(self.asm, "    ld h, a").unwrap();
                                         } else {
                                             let sr = if signed { "sra a" } else { "srl a" };
                                             for _ in 0..shift_r {
-                                                writeln!(self.asm, "    {sr}").unwrap();
-                                                writeln!(self.asm, "    rr h").unwrap();
-                                                writeln!(self.asm, "    rr l").unwrap();
+                                                emit!(self.asm, "    {sr}").unwrap();
+                                                emit!(self.asm, "    rr h").unwrap();
+                                                emit!(self.asm, "    rr l").unwrap();
                                             }
                                         }
                                     }
@@ -2532,39 +2532,39 @@ impl<'a> EmitCtx<'a> {
                             }
                             self.runtime_needs.mulfix16 = true;
                             let suffix = if signed { "s16" } else { "u16" };
-                            writeln!(self.asm, "    call __aun_mulfix_{suffix}").unwrap();
+                            emit!(self.asm, "    call __aun_mulfix_{suffix}").unwrap();
                             if frac_bits < 8 {
                                 for _ in 0..(8 - frac_bits) {
-                                    writeln!(self.asm, "    sla e").unwrap();
-                                    writeln!(self.asm, "    rl l").unwrap();
-                                    writeln!(self.asm, "    rl h").unwrap();
+                                    emit!(self.asm, "    sla e").unwrap();
+                                    emit!(self.asm, "    rl l").unwrap();
+                                    emit!(self.asm, "    rl h").unwrap();
                                 }
                             }
                         } else {
                             self.emit_load_hl_from(rhs);
-                            writeln!(self.asm, "    push hl").unwrap();
+                            emit!(self.asm, "    push hl").unwrap();
                             self.emit_load_de_from(lhs);
-                            writeln!(self.asm, "    pop bc").unwrap();
+                            emit!(self.asm, "    pop bc").unwrap();
                             if signed {
                                 self.runtime_needs.muls16_32 = true;
                                 self.runtime_needs.mulu16_32 = true;
-                                writeln!(self.asm, "    call __aun_muls16_32").unwrap();
+                                emit!(self.asm, "    call __aun_muls16_32").unwrap();
                             } else {
                                 self.runtime_needs.mulu16_32 = true;
-                                writeln!(self.asm, "    call __aun_mulu16_32").unwrap();
+                                emit!(self.asm, "    call __aun_mulu16_32").unwrap();
                             }
                             if frac_bits < 16 {
                                 for _ in 0..(frac_bits - 8) {
                                     if signed {
-                                        writeln!(self.asm, "    sra h").unwrap();
+                                        emit!(self.asm, "    sra h").unwrap();
                                     } else {
-                                        writeln!(self.asm, "    srl h").unwrap();
+                                        emit!(self.asm, "    srl h").unwrap();
                                     }
-                                    writeln!(self.asm, "    rr l").unwrap();
-                                    writeln!(self.asm, "    rr d").unwrap();
+                                    emit!(self.asm, "    rr l").unwrap();
+                                    emit!(self.asm, "    rr d").unwrap();
                                 }
-                                writeln!(self.asm, "    ld h, l").unwrap();
-                                writeln!(self.asm, "    ld l, d").unwrap();
+                                emit!(self.asm, "    ld h, l").unwrap();
+                                emit!(self.asm, "    ld l, d").unwrap();
                             }
                         }
                         self.val_in_reg
@@ -2576,54 +2576,54 @@ impl<'a> EmitCtx<'a> {
                         self.save_iy_around_runtime_call();
                         self.emit_load_de_from(rhs);
                         if signed {
-                            writeln!(self.asm, "    ld a, d").unwrap();
-                            writeln!(self.asm, "    add a, a").unwrap();
-                            writeln!(self.asm, "    sbc a, a").unwrap();
-                            writeln!(self.asm, "    ld h, a").unwrap();
-                            writeln!(self.asm, "    ld l, a").unwrap();
+                            emit!(self.asm, "    ld a, d").unwrap();
+                            emit!(self.asm, "    add a, a").unwrap();
+                            emit!(self.asm, "    sbc a, a").unwrap();
+                            emit!(self.asm, "    ld h, a").unwrap();
+                            emit!(self.asm, "    ld l, a").unwrap();
                         } else {
-                            writeln!(self.asm, "    ld hl, 0").unwrap();
+                            emit!(self.asm, "    ld hl, 0").unwrap();
                         }
-                        writeln!(self.asm, "    push hl").unwrap();
-                        writeln!(self.asm, "    push de").unwrap();
+                        emit!(self.asm, "    push hl").unwrap();
+                        emit!(self.asm, "    push de").unwrap();
                         self.emit_load_de_from(lhs);
                         if signed {
-                            writeln!(self.asm, "    ld a, d").unwrap();
-                            writeln!(self.asm, "    add a, a").unwrap();
-                            writeln!(self.asm, "    sbc a, a").unwrap();
-                            writeln!(self.asm, "    ld h, a").unwrap();
-                            writeln!(self.asm, "    ld l, a").unwrap();
+                            emit!(self.asm, "    ld a, d").unwrap();
+                            emit!(self.asm, "    add a, a").unwrap();
+                            emit!(self.asm, "    sbc a, a").unwrap();
+                            emit!(self.asm, "    ld h, a").unwrap();
+                            emit!(self.asm, "    ld l, a").unwrap();
                         } else {
-                            writeln!(self.asm, "    ld hl, 0").unwrap();
+                            emit!(self.asm, "    ld hl, 0").unwrap();
                         }
                         if frac_bits == 8 {
-                            writeln!(self.asm, "    ld h, l").unwrap();
-                            writeln!(self.asm, "    ld l, d").unwrap();
-                            writeln!(self.asm, "    ld d, e").unwrap();
-                            writeln!(self.asm, "    ld e, 0").unwrap();
+                            emit!(self.asm, "    ld h, l").unwrap();
+                            emit!(self.asm, "    ld l, d").unwrap();
+                            emit!(self.asm, "    ld d, e").unwrap();
+                            emit!(self.asm, "    ld e, 0").unwrap();
                         } else if frac_bits < 8 {
                             let lp = self.fresh_label("fdiv_sh");
-                            writeln!(self.asm, "    ld b, {frac_bits}").unwrap();
-                            writeln!(self.asm, "{lp}:").unwrap();
-                            writeln!(self.asm, "    sla e").unwrap();
-                            writeln!(self.asm, "    rl d").unwrap();
-                            writeln!(self.asm, "    rl l").unwrap();
-                            writeln!(self.asm, "    rl h").unwrap();
-                            writeln!(self.asm, "    djnz {lp}").unwrap();
+                            emit!(self.asm, "    ld b, {frac_bits}").unwrap();
+                            emit!(self.asm, "{lp}:").unwrap();
+                            emit!(self.asm, "    sla e").unwrap();
+                            emit!(self.asm, "    rl d").unwrap();
+                            emit!(self.asm, "    rl l").unwrap();
+                            emit!(self.asm, "    rl h").unwrap();
+                            emit!(self.asm, "    djnz {lp}").unwrap();
                         } else {
-                            writeln!(self.asm, "    ld h, l").unwrap();
-                            writeln!(self.asm, "    ld l, d").unwrap();
-                            writeln!(self.asm, "    ld d, e").unwrap();
-                            writeln!(self.asm, "    ld e, 0").unwrap();
+                            emit!(self.asm, "    ld h, l").unwrap();
+                            emit!(self.asm, "    ld l, d").unwrap();
+                            emit!(self.asm, "    ld d, e").unwrap();
+                            emit!(self.asm, "    ld e, 0").unwrap();
                             let rem_sh = frac_bits - 8;
                             if rem_sh > 0 {
                                 let lp = self.fresh_label("fdiv_sh");
-                                writeln!(self.asm, "    ld b, {rem_sh}").unwrap();
-                                writeln!(self.asm, "{lp}:").unwrap();
-                                writeln!(self.asm, "    sla d").unwrap();
-                                writeln!(self.asm, "    rl l").unwrap();
-                                writeln!(self.asm, "    rl h").unwrap();
-                                writeln!(self.asm, "    djnz {lp}").unwrap();
+                                emit!(self.asm, "    ld b, {rem_sh}").unwrap();
+                                emit!(self.asm, "{lp}:").unwrap();
+                                emit!(self.asm, "    sla d").unwrap();
+                                emit!(self.asm, "    rl l").unwrap();
+                                emit!(self.asm, "    rl h").unwrap();
+                                emit!(self.asm, "    djnz {lp}").unwrap();
                             }
                         }
                         let helper = if signed {
@@ -2634,11 +2634,11 @@ impl<'a> EmitCtx<'a> {
                             self.runtime_needs.udiv32 = true;
                             "__aun_udiv32"
                         };
-                        writeln!(self.asm, "    call {helper}").unwrap();
-                        writeln!(self.asm, "    pop bc").unwrap();
-                        writeln!(self.asm, "    pop bc").unwrap();
+                        emit!(self.asm, "    call {helper}").unwrap();
+                        emit!(self.asm, "    pop bc").unwrap();
+                        emit!(self.asm, "    pop bc").unwrap();
                         self.restore_iy_after_runtime_call();
-                        writeln!(self.asm, "    ex de, hl").unwrap();
+                        emit!(self.asm, "    ex de, hl").unwrap();
                         self.val_in_reg
                             .retain(|_, &mut vr| !crate::regalloc::RegMask::BC.intersects(vr.mask()));
                         self.emit_store_dst_hl(dst);
@@ -2649,7 +2649,7 @@ impl<'a> EmitCtx<'a> {
                 if op == IrBinOp::Mul {
                     if let Some(&c) = self.const_vals.get(&rhs) {
                         if let Some(&cl) = self.const_vals.get(&lhs) {
-                            writeln!(
+                            emit!(
                                 self.asm,
                                 "    ld hl, 0x{:04X}",
                                 (cl as u16).wrapping_mul(c as u16)
@@ -2667,19 +2667,19 @@ impl<'a> EmitCtx<'a> {
                         let sk = self.fresh_label("mul16_sk");
                         self.emit_load_de_from(lhs);
                         self.emit_load_hl_from(rhs);
-                        writeln!(self.asm, "    ld b, h").unwrap();
-                        writeln!(self.asm, "    ld c, l").unwrap();
-                        writeln!(self.asm, "    ld hl, 0").unwrap();
-                        writeln!(self.asm, "    ld a, 16").unwrap();
-                        writeln!(self.asm, "{lp}:").unwrap();
-                        writeln!(self.asm, "    add hl, hl").unwrap();
-                        writeln!(self.asm, "    sla c").unwrap();
-                        writeln!(self.asm, "    rl b").unwrap();
-                        writeln!(self.asm, "    jr nc, {sk}").unwrap();
-                        writeln!(self.asm, "    add hl, de").unwrap();
-                        writeln!(self.asm, "{sk}:").unwrap();
-                        writeln!(self.asm, "    dec a").unwrap();
-                        writeln!(self.asm, "    jr nz, {lp}").unwrap();
+                        emit!(self.asm, "    ld b, h").unwrap();
+                        emit!(self.asm, "    ld c, l").unwrap();
+                        emit!(self.asm, "    ld hl, 0").unwrap();
+                        emit!(self.asm, "    ld a, 16").unwrap();
+                        emit!(self.asm, "{lp}:").unwrap();
+                        emit!(self.asm, "    add hl, hl").unwrap();
+                        emit!(self.asm, "    sla c").unwrap();
+                        emit!(self.asm, "    rl b").unwrap();
+                        emit!(self.asm, "    jr nc, {sk}").unwrap();
+                        emit!(self.asm, "    add hl, de").unwrap();
+                        emit!(self.asm, "{sk}:").unwrap();
+                        emit!(self.asm, "    dec a").unwrap();
+                        emit!(self.asm, "    jr nz, {lp}").unwrap();
                     }
                     self.emit_store_dst_hl(dst);
                     return;
@@ -2690,16 +2690,16 @@ impl<'a> EmitCtx<'a> {
                     && self.const_vals.get(&lhs) == Some(&0)
                 {
                     if let Some(&c) = self.const_vals.get(&rhs) {
-                        writeln!(self.asm, "    ld hl, 0x{:04X}", (0u16).wrapping_sub(c as u16))
+                        emit!(self.asm, "    ld hl, 0x{:04X}", (0u16).wrapping_sub(c as u16))
                             .unwrap();
                     } else {
                         self.emit_load_hl_from(rhs);
-                        writeln!(self.asm, "    xor a").unwrap();
-                        writeln!(self.asm, "    sub l").unwrap();
-                        writeln!(self.asm, "    ld l, a").unwrap();
-                        writeln!(self.asm, "    sbc a, a").unwrap();
-                        writeln!(self.asm, "    sub h").unwrap();
-                        writeln!(self.asm, "    ld h, a").unwrap();
+                        emit!(self.asm, "    xor a").unwrap();
+                        emit!(self.asm, "    sub l").unwrap();
+                        emit!(self.asm, "    ld l, a").unwrap();
+                        emit!(self.asm, "    sbc a, a").unwrap();
+                        emit!(self.asm, "    sub h").unwrap();
+                        emit!(self.asm, "    ld h, a").unwrap();
                     }
                     self.emit_store_dst_hl(dst);
                     return;
@@ -2738,7 +2738,7 @@ impl<'a> EmitCtx<'a> {
                         };
                         if used_cse {
                             let src_mem = self.fmt_ram_mem(src_addr);
-                            writeln!(self.asm, "    ld hl, {src_mem}").unwrap();
+                            emit!(self.asm, "    ld hl, {src_mem}").unwrap();
                         } else {
                             self.emit_load_hl_from(lhs);
                         }
@@ -2758,24 +2758,24 @@ impl<'a> EmitCtx<'a> {
                     let loop_lbl = self.fresh_label("sh16_lp");
                     let done_lbl = self.fresh_label("sh16_dn");
                     self.emit_load_a_from(rhs);
-                    writeln!(self.asm, "    or a").unwrap();
-                    writeln!(self.asm, "    jr z, {done_lbl}").unwrap();
-                    writeln!(self.asm, "    ld b, a").unwrap();
-                    writeln!(self.asm, "{loop_lbl}:").unwrap();
+                    emit!(self.asm, "    or a").unwrap();
+                    emit!(self.asm, "    jr z, {done_lbl}").unwrap();
+                    emit!(self.asm, "    ld b, a").unwrap();
+                    emit!(self.asm, "{loop_lbl}:").unwrap();
                     match op {
-                        IrBinOp::Shl => writeln!(self.asm, "    add hl, hl").unwrap(),
+                        IrBinOp::Shl => emit!(self.asm, "    add hl, hl").unwrap(),
                         IrBinOp::Shr if signed => {
-                            writeln!(self.asm, "    sra h").unwrap();
-                            writeln!(self.asm, "    rr l").unwrap();
+                            emit!(self.asm, "    sra h").unwrap();
+                            emit!(self.asm, "    rr l").unwrap();
                         }
                         IrBinOp::Shr => {
-                            writeln!(self.asm, "    srl h").unwrap();
-                            writeln!(self.asm, "    rr l").unwrap();
+                            emit!(self.asm, "    srl h").unwrap();
+                            emit!(self.asm, "    rr l").unwrap();
                         }
                         _ => unreachable!(),
                     }
-                    writeln!(self.asm, "    djnz {loop_lbl}").unwrap();
-                    writeln!(self.asm, "{done_lbl}:").unwrap();
+                    emit!(self.asm, "    djnz {loop_lbl}").unwrap();
+                    emit!(self.asm, "{done_lbl}:").unwrap();
                     self.emit_store_dst_hl(dst);
                     return;
                 }
@@ -2807,7 +2807,7 @@ impl<'a> EmitCtx<'a> {
                         } else {
                             (cl as u16).wrapping_sub(c_raw as u16)
                         };
-                        writeln!(self.asm, "    ld hl, 0x{res:04X}").unwrap();
+                        emit!(self.asm, "    ld hl, 0x{res:04X}").unwrap();
                     } else {
                         self.emit_load_hl_from(lhs);
                         let inst = if op == IrBinOp::Add {
@@ -2816,7 +2816,7 @@ impl<'a> EmitCtx<'a> {
                             "dec hl"
                         };
                         for _ in 0..c_raw {
-                            writeln!(self.asm, "    {inst}").unwrap();
+                            emit!(self.asm, "    {inst}").unwrap();
                         }
                     }
                     self.emit_store_dst_hl(dst);
@@ -2841,68 +2841,68 @@ impl<'a> EmitCtx<'a> {
                             IrBinOp::BitXor => lw ^ w,
                             _ => unreachable!(),
                         };
-                        writeln!(self.asm, "    ld hl, 0x{res:04X}").unwrap();
+                        emit!(self.asm, "    ld hl, 0x{res:04X}").unwrap();
                     } else {
                         self.emit_load_hl_from(var_v);
                         match op {
                             IrBinOp::BitAnd => {
                                 match lo {
-                                    0x00 => writeln!(self.asm, "    ld l, 0").unwrap(),
+                                    0x00 => emit!(self.asm, "    ld l, 0").unwrap(),
                                     0xFF => {}
                                     _ => {
-                                        writeln!(self.asm, "    ld a, l").unwrap();
-                                        writeln!(self.asm, "    and 0x{lo:02X}").unwrap();
-                                        writeln!(self.asm, "    ld l, a").unwrap();
+                                        emit!(self.asm, "    ld a, l").unwrap();
+                                        emit!(self.asm, "    and 0x{lo:02X}").unwrap();
+                                        emit!(self.asm, "    ld l, a").unwrap();
                                     }
                                 }
                                 match hi {
-                                    0x00 => writeln!(self.asm, "    ld h, 0").unwrap(),
+                                    0x00 => emit!(self.asm, "    ld h, 0").unwrap(),
                                     0xFF => {}
                                     _ => {
-                                        writeln!(self.asm, "    ld a, h").unwrap();
-                                        writeln!(self.asm, "    and 0x{hi:02X}").unwrap();
-                                        writeln!(self.asm, "    ld h, a").unwrap();
+                                        emit!(self.asm, "    ld a, h").unwrap();
+                                        emit!(self.asm, "    and 0x{hi:02X}").unwrap();
+                                        emit!(self.asm, "    ld h, a").unwrap();
                                     }
                                 }
                             }
                             IrBinOp::BitOr => {
                                 match lo {
                                     0x00 => {}
-                                    0xFF => writeln!(self.asm, "    ld l, 0xFF").unwrap(),
+                                    0xFF => emit!(self.asm, "    ld l, 0xFF").unwrap(),
                                     _ => {
-                                        writeln!(self.asm, "    ld a, l").unwrap();
-                                        writeln!(self.asm, "    or 0x{lo:02X}").unwrap();
-                                        writeln!(self.asm, "    ld l, a").unwrap();
+                                        emit!(self.asm, "    ld a, l").unwrap();
+                                        emit!(self.asm, "    or 0x{lo:02X}").unwrap();
+                                        emit!(self.asm, "    ld l, a").unwrap();
                                     }
                                 }
                                 match hi {
                                     0x00 => {}
-                                    0xFF => writeln!(self.asm, "    ld h, 0xFF").unwrap(),
+                                    0xFF => emit!(self.asm, "    ld h, 0xFF").unwrap(),
                                     _ => {
-                                        writeln!(self.asm, "    ld a, h").unwrap();
-                                        writeln!(self.asm, "    or 0x{hi:02X}").unwrap();
-                                        writeln!(self.asm, "    ld h, a").unwrap();
+                                        emit!(self.asm, "    ld a, h").unwrap();
+                                        emit!(self.asm, "    or 0x{hi:02X}").unwrap();
+                                        emit!(self.asm, "    ld h, a").unwrap();
                                     }
                                 }
                             }
                             IrBinOp::BitXor => {
                                 if lo != 0x00 {
-                                    writeln!(self.asm, "    ld a, l").unwrap();
+                                    emit!(self.asm, "    ld a, l").unwrap();
                                     if lo == 0xFF {
-                                        writeln!(self.asm, "    cpl").unwrap();
+                                        emit!(self.asm, "    cpl").unwrap();
                                     } else {
-                                        writeln!(self.asm, "    xor 0x{lo:02X}").unwrap();
+                                        emit!(self.asm, "    xor 0x{lo:02X}").unwrap();
                                     }
-                                    writeln!(self.asm, "    ld l, a").unwrap();
+                                    emit!(self.asm, "    ld l, a").unwrap();
                                 }
                                 if hi != 0x00 {
-                                    writeln!(self.asm, "    ld a, h").unwrap();
+                                    emit!(self.asm, "    ld a, h").unwrap();
                                     if hi == 0xFF {
-                                        writeln!(self.asm, "    cpl").unwrap();
+                                        emit!(self.asm, "    cpl").unwrap();
                                     } else {
-                                        writeln!(self.asm, "    xor 0x{hi:02X}").unwrap();
+                                        emit!(self.asm, "    xor 0x{hi:02X}").unwrap();
                                     }
-                                    writeln!(self.asm, "    ld h, a").unwrap();
+                                    emit!(self.asm, "    ld h, a").unwrap();
                                 }
                             }
                             _ => unreachable!(),
@@ -2916,7 +2916,7 @@ impl<'a> EmitCtx<'a> {
                     && self.val_in_reg.get(&rhs) == Some(&RegLoc::BC)
                 {
                     self.emit_load_hl_from(lhs);
-                    writeln!(self.asm, "    add hl, bc").unwrap();
+                    emit!(self.asm, "    add hl, bc").unwrap();
                     self.emit_store_dst_hl(dst);
                     return;
                 }
@@ -2925,7 +2925,7 @@ impl<'a> EmitCtx<'a> {
                     && self.val_in_reg.get(&lhs) == Some(&RegLoc::BC)
                 {
                     self.emit_load_hl_from(rhs);
-                    writeln!(self.asm, "    add hl, bc").unwrap();
+                    emit!(self.asm, "    add hl, bc").unwrap();
                     self.emit_store_dst_hl(dst);
                     return;
                 }
@@ -2965,16 +2965,16 @@ impl<'a> EmitCtx<'a> {
                             if ix_ok {
                                 self.emit_load_hl_from(hl_op);
                                 self.emit_load_hi_byte_a_from(byte_op);
-                                writeln!(self.asm, "    or h").unwrap();
-                                writeln!(self.asm, "    ld h, a").unwrap();
+                                emit!(self.asm, "    or h").unwrap();
+                                emit!(self.asm, "    ld h, a").unwrap();
                                 self.emit_store_dst_hl(dst);
                                 return;
                             }
                         } else {
                             self.emit_load_hl_from(hl_op);
                             self.emit_load_a_from(byte_op);
-                            writeln!(self.asm, "    or l").unwrap();
-                            writeln!(self.asm, "    ld l, a").unwrap();
+                            emit!(self.asm, "    or l").unwrap();
+                            emit!(self.asm, "    ld l, a").unwrap();
                             self.emit_store_dst_hl(dst);
                             return;
                         }
@@ -2999,17 +2999,17 @@ impl<'a> EmitCtx<'a> {
                         self.emit_load_hl_from(value);
                         let lbl = self.fresh_label("sat16");
                         if op == IrBinOp::Add {
-                            writeln!(self.asm, "    inc hl").unwrap();
-                            writeln!(self.asm, "    ld a, h").unwrap();
-                            writeln!(self.asm, "    or l").unwrap();
-                            writeln!(self.asm, "    jr nz, {lbl}").unwrap();
+                            emit!(self.asm, "    inc hl").unwrap();
+                            emit!(self.asm, "    ld a, h").unwrap();
+                            emit!(self.asm, "    or l").unwrap();
+                            emit!(self.asm, "    jr nz, {lbl}").unwrap();
                         } else {
-                            writeln!(self.asm, "    ld a, h").unwrap();
-                            writeln!(self.asm, "    or l").unwrap();
-                            writeln!(self.asm, "    jr z, {lbl}").unwrap();
+                            emit!(self.asm, "    ld a, h").unwrap();
+                            emit!(self.asm, "    or l").unwrap();
+                            emit!(self.asm, "    jr z, {lbl}").unwrap();
                         }
-                        writeln!(self.asm, "    dec hl").unwrap();
-                        writeln!(self.asm, "{lbl}:").unwrap();
+                        emit!(self.asm, "    dec hl").unwrap();
+                        emit!(self.asm, "{lbl}:").unwrap();
                         self.emit_store_dst_hl(dst);
                         return;
                     }
@@ -3019,67 +3019,67 @@ impl<'a> EmitCtx<'a> {
                 match (op, mode) {
                     (IrBinOp::Add, ArithMode::Saturating) if !signed => {
                         let lbl = self.fresh_label("sat16");
-                        writeln!(self.asm, "    add hl, de").unwrap();
-                        writeln!(self.asm, "    jr nc, {lbl}").unwrap();
-                        writeln!(self.asm, "    ld hl, 0xFFFF").unwrap();
-                        writeln!(self.asm, "{lbl}:").unwrap();
+                        emit!(self.asm, "    add hl, de").unwrap();
+                        emit!(self.asm, "    jr nc, {lbl}").unwrap();
+                        emit!(self.asm, "    ld hl, 0xFFFF").unwrap();
+                        emit!(self.asm, "{lbl}:").unwrap();
                     }
                     (IrBinOp::Sub, ArithMode::Saturating) if !signed => {
                         let lbl = self.fresh_label("sat16");
-                        writeln!(self.asm, "    or a").unwrap();
-                        writeln!(self.asm, "    sbc hl, de").unwrap();
-                        writeln!(self.asm, "    jr nc, {lbl}").unwrap();
-                        writeln!(self.asm, "    ld hl, 0x0000").unwrap();
-                        writeln!(self.asm, "{lbl}:").unwrap();
+                        emit!(self.asm, "    or a").unwrap();
+                        emit!(self.asm, "    sbc hl, de").unwrap();
+                        emit!(self.asm, "    jr nc, {lbl}").unwrap();
+                        emit!(self.asm, "    ld hl, 0x0000").unwrap();
+                        emit!(self.asm, "{lbl}:").unwrap();
                     }
                     (IrBinOp::Add, ArithMode::Saturating) => {
                         let lbl = self.fresh_label("sat16");
-                        writeln!(self.asm, "    or a").unwrap();
-                        writeln!(self.asm, "    adc hl, de").unwrap();
-                        writeln!(self.asm, "    jp po, {lbl}").unwrap();
-                        writeln!(self.asm, "    ld hl, 0x7FFF").unwrap();
-                        writeln!(self.asm, "    jp m, {lbl}").unwrap();
-                        writeln!(self.asm, "    ld hl, 0x8000").unwrap();
-                        writeln!(self.asm, "{lbl}:").unwrap();
+                        emit!(self.asm, "    or a").unwrap();
+                        emit!(self.asm, "    adc hl, de").unwrap();
+                        emit!(self.asm, "    jp po, {lbl}").unwrap();
+                        emit!(self.asm, "    ld hl, 0x7FFF").unwrap();
+                        emit!(self.asm, "    jp m, {lbl}").unwrap();
+                        emit!(self.asm, "    ld hl, 0x8000").unwrap();
+                        emit!(self.asm, "{lbl}:").unwrap();
                     }
                     (IrBinOp::Sub, ArithMode::Saturating) => {
                         let lbl = self.fresh_label("sat16");
-                        writeln!(self.asm, "    or a").unwrap();
-                        writeln!(self.asm, "    sbc hl, de").unwrap();
-                        writeln!(self.asm, "    jp po, {lbl}").unwrap();
-                        writeln!(self.asm, "    ld hl, 0x7FFF").unwrap();
-                        writeln!(self.asm, "    jp m, {lbl}").unwrap();
-                        writeln!(self.asm, "    ld hl, 0x8000").unwrap();
-                        writeln!(self.asm, "{lbl}:").unwrap();
+                        emit!(self.asm, "    or a").unwrap();
+                        emit!(self.asm, "    sbc hl, de").unwrap();
+                        emit!(self.asm, "    jp po, {lbl}").unwrap();
+                        emit!(self.asm, "    ld hl, 0x7FFF").unwrap();
+                        emit!(self.asm, "    jp m, {lbl}").unwrap();
+                        emit!(self.asm, "    ld hl, 0x8000").unwrap();
+                        emit!(self.asm, "{lbl}:").unwrap();
                     }
-                    (IrBinOp::Add, _) => writeln!(self.asm, "    add hl, de").unwrap(),
+                    (IrBinOp::Add, _) => emit!(self.asm, "    add hl, de").unwrap(),
                     (IrBinOp::Sub, _) => {
-                        writeln!(self.asm, "    or a").unwrap();
-                        writeln!(self.asm, "    sbc hl, de").unwrap();
+                        emit!(self.asm, "    or a").unwrap();
+                        emit!(self.asm, "    sbc hl, de").unwrap();
                     }
                     (IrBinOp::BitAnd, _) => {
-                        writeln!(self.asm, "    ld a, l").unwrap();
-                        writeln!(self.asm, "    and e").unwrap();
-                        writeln!(self.asm, "    ld l, a").unwrap();
-                        writeln!(self.asm, "    ld a, h").unwrap();
-                        writeln!(self.asm, "    and d").unwrap();
-                        writeln!(self.asm, "    ld h, a").unwrap();
+                        emit!(self.asm, "    ld a, l").unwrap();
+                        emit!(self.asm, "    and e").unwrap();
+                        emit!(self.asm, "    ld l, a").unwrap();
+                        emit!(self.asm, "    ld a, h").unwrap();
+                        emit!(self.asm, "    and d").unwrap();
+                        emit!(self.asm, "    ld h, a").unwrap();
                     }
                     (IrBinOp::BitOr, _) => {
-                        writeln!(self.asm, "    ld a, l").unwrap();
-                        writeln!(self.asm, "    or e").unwrap();
-                        writeln!(self.asm, "    ld l, a").unwrap();
-                        writeln!(self.asm, "    ld a, h").unwrap();
-                        writeln!(self.asm, "    or d").unwrap();
-                        writeln!(self.asm, "    ld h, a").unwrap();
+                        emit!(self.asm, "    ld a, l").unwrap();
+                        emit!(self.asm, "    or e").unwrap();
+                        emit!(self.asm, "    ld l, a").unwrap();
+                        emit!(self.asm, "    ld a, h").unwrap();
+                        emit!(self.asm, "    or d").unwrap();
+                        emit!(self.asm, "    ld h, a").unwrap();
                     }
                     (IrBinOp::BitXor, _) => {
-                        writeln!(self.asm, "    ld a, l").unwrap();
-                        writeln!(self.asm, "    xor e").unwrap();
-                        writeln!(self.asm, "    ld l, a").unwrap();
-                        writeln!(self.asm, "    ld a, h").unwrap();
-                        writeln!(self.asm, "    xor d").unwrap();
-                        writeln!(self.asm, "    ld h, a").unwrap();
+                        emit!(self.asm, "    ld a, l").unwrap();
+                        emit!(self.asm, "    xor e").unwrap();
+                        emit!(self.asm, "    ld l, a").unwrap();
+                        emit!(self.asm, "    ld a, h").unwrap();
+                        emit!(self.asm, "    xor d").unwrap();
+                        emit!(self.asm, "    ld h, a").unwrap();
                     }
                     (IrBinOp::Div, _) => {
                         let helper = if signed {
@@ -3089,7 +3089,7 @@ impl<'a> EmitCtx<'a> {
                             self.runtime_needs.udiv16 = true;
                             "__aun_udiv16"
                         };
-                        writeln!(self.asm, "    call {helper}").unwrap();
+                        emit!(self.asm, "    call {helper}").unwrap();
                         self.val_in_reg
                             .retain(|_, &mut vr| !crate::regalloc::RegMask::BC.intersects(vr.mask()));
                     }
@@ -3101,7 +3101,7 @@ impl<'a> EmitCtx<'a> {
                             self.runtime_needs.udiv16 = true;
                             "__aun_urem16"
                         };
-                        writeln!(self.asm, "    call {helper}").unwrap();
+                        emit!(self.asm, "    call {helper}").unwrap();
                         self.val_in_reg
                             .retain(|_, &mut vr| !crate::regalloc::RegMask::BC.intersects(vr.mask()));
                     }
@@ -3119,8 +3119,8 @@ impl<'a> EmitCtx<'a> {
                     IrBinOp::Add => {
                         self.emit_load_word32(lhs, false, "hl", false);
                         self.emit_load_word32(rhs, false, "de", false);
-                        writeln!(self.asm, "    add hl, de").unwrap();
-                        writeln!(self.asm, "    ld {da_mem}, hl").unwrap();
+                        emit!(self.asm, "    add hl, de").unwrap();
+                        emit!(self.asm, "    ld {da_mem}, hl").unwrap();
                         self.emit_load_word32(lhs, true, "hl", false);
                         if mode != ArithMode::Saturating
                             && self
@@ -3129,24 +3129,24 @@ impl<'a> EmitCtx<'a> {
                                 .is_some_and(|&c| ((c as u32) >> 16) == 0)
                         {
                             let lbl = self.fresh_label("adc0");
-                            writeln!(self.asm, "    jr nc, {lbl}").unwrap();
-                            writeln!(self.asm, "    inc hl").unwrap();
-                            writeln!(self.asm, "{lbl}:").unwrap();
+                            emit!(self.asm, "    jr nc, {lbl}").unwrap();
+                            emit!(self.asm, "    inc hl").unwrap();
+                            emit!(self.asm, "{lbl}:").unwrap();
                         } else {
                             self.emit_load_word32(rhs, true, "de", false);
-                            writeln!(self.asm, "    adc hl, de").unwrap();
+                            emit!(self.asm, "    adc hl, de").unwrap();
                         }
                         if mode == ArithMode::Saturating {
                             self.emit_clamp32(op, signed, &da_mem);
                         }
-                        writeln!(self.asm, "    ld {da2_mem}, hl").unwrap();
+                        emit!(self.asm, "    ld {da2_mem}, hl").unwrap();
                     }
                     IrBinOp::Sub => {
                         self.emit_load_word32(lhs, false, "hl", false);
                         self.emit_load_word32(rhs, false, "de", false);
-                        writeln!(self.asm, "    or a").unwrap();
-                        writeln!(self.asm, "    sbc hl, de").unwrap();
-                        writeln!(self.asm, "    ld {da_mem}, hl").unwrap();
+                        emit!(self.asm, "    or a").unwrap();
+                        emit!(self.asm, "    sbc hl, de").unwrap();
+                        emit!(self.asm, "    ld {da_mem}, hl").unwrap();
                         self.emit_load_word32(lhs, true, "hl", false);
                         if mode != ArithMode::Saturating
                             && self
@@ -3155,17 +3155,17 @@ impl<'a> EmitCtx<'a> {
                                 .is_some_and(|&c| ((c as u32) >> 16) == 0)
                         {
                             let lbl = self.fresh_label("sbc0");
-                            writeln!(self.asm, "    jr nc, {lbl}").unwrap();
-                            writeln!(self.asm, "    dec hl").unwrap();
-                            writeln!(self.asm, "{lbl}:").unwrap();
+                            emit!(self.asm, "    jr nc, {lbl}").unwrap();
+                            emit!(self.asm, "    dec hl").unwrap();
+                            emit!(self.asm, "{lbl}:").unwrap();
                         } else {
                             self.emit_load_word32(rhs, true, "de", false);
-                            writeln!(self.asm, "    sbc hl, de").unwrap();
+                            emit!(self.asm, "    sbc hl, de").unwrap();
                         }
                         if mode == ArithMode::Saturating {
                             self.emit_clamp32(op, signed, &da_mem);
                         }
-                        writeln!(self.asm, "    ld {da2_mem}, hl").unwrap();
+                        emit!(self.asm, "    ld {da2_mem}, hl").unwrap();
                     }
                     IrBinOp::BitAnd | IrBinOp::BitOr | IrBinOp::BitXor => {
                         let op_mnem = match op {
@@ -3177,14 +3177,14 @@ impl<'a> EmitCtx<'a> {
                         for (hi, off) in [(false, 0u16), (true, 2u16)] {
                             self.emit_load_word32(lhs, hi, "hl", false);
                             self.emit_load_word32(rhs, hi, "de", false);
-                            writeln!(self.asm, "    ld a, l").unwrap();
-                            writeln!(self.asm, "    {op_mnem} e").unwrap();
-                            writeln!(self.asm, "    ld l, a").unwrap();
-                            writeln!(self.asm, "    ld a, h").unwrap();
-                            writeln!(self.asm, "    {op_mnem} d").unwrap();
-                            writeln!(self.asm, "    ld h, a").unwrap();
+                            emit!(self.asm, "    ld a, l").unwrap();
+                            emit!(self.asm, "    {op_mnem} e").unwrap();
+                            emit!(self.asm, "    ld l, a").unwrap();
+                            emit!(self.asm, "    ld a, h").unwrap();
+                            emit!(self.asm, "    {op_mnem} d").unwrap();
+                            emit!(self.asm, "    ld h, a").unwrap();
                             let d_off_mem = self.fmt_ram_mem(da.wrapping_add(off));
-                            writeln!(self.asm, "    ld {d_off_mem}, hl").unwrap();
+                            emit!(self.asm, "    ld {d_off_mem}, hl").unwrap();
                         }
                     }
                     IrBinOp::Shl | IrBinOp::Shr => {
@@ -3199,13 +3199,13 @@ impl<'a> EmitCtx<'a> {
                             } else if k >= 32 || (op == IrBinOp::Shr && signed && k >= 31) {
                                 if op == IrBinOp::Shr && signed {
                                     self.emit_load_word32(lhs, true, "hl", false);
-                                    writeln!(self.asm, "    ld a, h").unwrap();
-                                    writeln!(self.asm, "    add a, a").unwrap();
-                                    writeln!(self.asm, "    sbc a, a").unwrap();
-                                    writeln!(self.asm, "    ld e, a").unwrap();
-                                    writeln!(self.asm, "    ld d, a").unwrap();
-                                    writeln!(self.asm, "    ld l, a").unwrap();
-                                    writeln!(self.asm, "    ld h, a").unwrap();
+                                    emit!(self.asm, "    ld a, h").unwrap();
+                                    emit!(self.asm, "    add a, a").unwrap();
+                                    emit!(self.asm, "    sbc a, a").unwrap();
+                                    emit!(self.asm, "    ld e, a").unwrap();
+                                    emit!(self.asm, "    ld d, a").unwrap();
+                                    emit!(self.asm, "    ld l, a").unwrap();
+                                    emit!(self.asm, "    ld h, a").unwrap();
                                     self.emit_store_hlde_to(da, true);
                                 } else {
                                     self.emit_const32_to(da, true, 0);
@@ -3213,174 +3213,174 @@ impl<'a> EmitCtx<'a> {
                             } else if op == IrBinOp::Shl && (24..=31).contains(&k) {
                                 self.emit_load_word32(lhs, false, "hl", false);
                                 if k == 24 {
-                                    writeln!(self.asm, "    ld h, l").unwrap();
+                                    emit!(self.asm, "    ld h, l").unwrap();
                                 } else {
-                                    writeln!(self.asm, "    ld a, l").unwrap();
+                                    emit!(self.asm, "    ld a, l").unwrap();
                                     for _ in 0..(k - 24) {
-                                        writeln!(self.asm, "    add a, a").unwrap();
+                                        emit!(self.asm, "    add a, a").unwrap();
                                     }
-                                    writeln!(self.asm, "    ld h, a").unwrap();
+                                    emit!(self.asm, "    ld h, a").unwrap();
                                 }
-                                writeln!(self.asm, "    ld l, 0").unwrap();
-                                writeln!(self.asm, "    ld de, 0").unwrap();
+                                emit!(self.asm, "    ld l, 0").unwrap();
+                                emit!(self.asm, "    ld de, 0").unwrap();
                                 self.emit_store_hlde_to(da, true);
                             } else if op == IrBinOp::Shr && (24..=31).contains(&k) {
                                 self.emit_load_word32(lhs, true, "hl", false);
                                 for _ in 0..(k - 24) {
                                     if signed {
-                                        writeln!(self.asm, "    sra h").unwrap();
+                                        emit!(self.asm, "    sra h").unwrap();
                                     } else {
-                                        writeln!(self.asm, "    srl h").unwrap();
+                                        emit!(self.asm, "    srl h").unwrap();
                                     }
                                 }
-                                writeln!(self.asm, "    ld e, h").unwrap();
+                                emit!(self.asm, "    ld e, h").unwrap();
                                 if signed {
-                                    writeln!(self.asm, "    ld a, h").unwrap();
-                                    writeln!(self.asm, "    add a, a").unwrap();
-                                    writeln!(self.asm, "    sbc a, a").unwrap();
-                                    writeln!(self.asm, "    ld d, a").unwrap();
-                                    writeln!(self.asm, "    ld l, a").unwrap();
-                                    writeln!(self.asm, "    ld h, a").unwrap();
+                                    emit!(self.asm, "    ld a, h").unwrap();
+                                    emit!(self.asm, "    add a, a").unwrap();
+                                    emit!(self.asm, "    sbc a, a").unwrap();
+                                    emit!(self.asm, "    ld d, a").unwrap();
+                                    emit!(self.asm, "    ld l, a").unwrap();
+                                    emit!(self.asm, "    ld h, a").unwrap();
                                 } else {
-                                    writeln!(self.asm, "    ld d, 0").unwrap();
-                                    writeln!(self.asm, "    ld hl, 0").unwrap();
+                                    emit!(self.asm, "    ld d, 0").unwrap();
+                                    emit!(self.asm, "    ld hl, 0").unwrap();
                                 }
                                 self.emit_store_hlde_to(da, true);
                             } else if k == 16 {
                                 if op == IrBinOp::Shl {
-                                    writeln!(self.asm, "    ld hl, 0").unwrap();
-                                    writeln!(self.asm, "    ld {da_mem}, hl").unwrap();
+                                    emit!(self.asm, "    ld hl, 0").unwrap();
+                                    emit!(self.asm, "    ld {da_mem}, hl").unwrap();
                                     self.emit_load_word32(lhs, false, "hl", false);
-                                    writeln!(self.asm, "    ld {da2_mem}, hl").unwrap();
+                                    emit!(self.asm, "    ld {da2_mem}, hl").unwrap();
                                 } else {
                                     self.emit_load_word32(lhs, true, "de", false);
-                                    writeln!(self.asm, "    ld {da_mem}, de").unwrap();
+                                    emit!(self.asm, "    ld {da_mem}, de").unwrap();
                                     if signed {
-                                        writeln!(self.asm, "    ld a, d").unwrap();
-                                        writeln!(self.asm, "    add a, a").unwrap();
-                                        writeln!(self.asm, "    sbc a, a").unwrap();
-                                        writeln!(self.asm, "    ld l, a").unwrap();
-                                        writeln!(self.asm, "    ld h, a").unwrap();
+                                        emit!(self.asm, "    ld a, d").unwrap();
+                                        emit!(self.asm, "    add a, a").unwrap();
+                                        emit!(self.asm, "    sbc a, a").unwrap();
+                                        emit!(self.asm, "    ld l, a").unwrap();
+                                        emit!(self.asm, "    ld h, a").unwrap();
                                     } else {
-                                        writeln!(self.asm, "    ld hl, 0").unwrap();
+                                        emit!(self.asm, "    ld hl, 0").unwrap();
                                     }
-                                    writeln!(self.asm, "    ld {da2_mem}, hl").unwrap();
+                                    emit!(self.asm, "    ld {da2_mem}, hl").unwrap();
                                 }
                             } else if (17..=23).contains(&k) {
                                 if op == IrBinOp::Shl {
-                                    writeln!(self.asm, "    ld hl, 0").unwrap();
-                                    writeln!(self.asm, "    ld {da_mem}, hl").unwrap();
+                                    emit!(self.asm, "    ld hl, 0").unwrap();
+                                    emit!(self.asm, "    ld {da_mem}, hl").unwrap();
                                     self.emit_load_word32(lhs, false, "hl", false);
                                     emit_shift16_hl_const(self.asm, IrBinOp::Shl, false, (k - 16) as u8);
-                                    writeln!(self.asm, "    ld {da2_mem}, hl").unwrap();
+                                    emit!(self.asm, "    ld {da2_mem}, hl").unwrap();
                                 } else {
                                     self.emit_load_word32(lhs, true, "hl", false);
                                     emit_shift16_hl_const(self.asm, IrBinOp::Shr, signed, (k - 16) as u8);
-                                    writeln!(self.asm, "    ld {da_mem}, hl").unwrap();
+                                    emit!(self.asm, "    ld {da_mem}, hl").unwrap();
                                     if signed {
-                                        writeln!(self.asm, "    ld a, h").unwrap();
-                                        writeln!(self.asm, "    add a, a").unwrap();
-                                        writeln!(self.asm, "    sbc a, a").unwrap();
-                                        writeln!(self.asm, "    ld l, a").unwrap();
-                                        writeln!(self.asm, "    ld h, a").unwrap();
+                                        emit!(self.asm, "    ld a, h").unwrap();
+                                        emit!(self.asm, "    add a, a").unwrap();
+                                        emit!(self.asm, "    sbc a, a").unwrap();
+                                        emit!(self.asm, "    ld l, a").unwrap();
+                                        emit!(self.asm, "    ld h, a").unwrap();
                                     } else {
-                                        writeln!(self.asm, "    ld hl, 0").unwrap();
+                                        emit!(self.asm, "    ld hl, 0").unwrap();
                                     }
-                                    writeln!(self.asm, "    ld {da2_mem}, hl").unwrap();
+                                    emit!(self.asm, "    ld {da2_mem}, hl").unwrap();
                                 }
                             } else if k == 8 {
                                 self.emit_load_hlde_from(lhs);
                                 if op == IrBinOp::Shl {
-                                    writeln!(self.asm, "    ld h, l").unwrap();
-                                    writeln!(self.asm, "    ld l, d").unwrap();
-                                    writeln!(self.asm, "    ld d, e").unwrap();
-                                    writeln!(self.asm, "    ld e, 0").unwrap();
+                                    emit!(self.asm, "    ld h, l").unwrap();
+                                    emit!(self.asm, "    ld l, d").unwrap();
+                                    emit!(self.asm, "    ld d, e").unwrap();
+                                    emit!(self.asm, "    ld e, 0").unwrap();
                                 } else {
-                                    writeln!(self.asm, "    ld e, d").unwrap();
-                                    writeln!(self.asm, "    ld d, l").unwrap();
-                                    writeln!(self.asm, "    ld l, h").unwrap();
+                                    emit!(self.asm, "    ld e, d").unwrap();
+                                    emit!(self.asm, "    ld d, l").unwrap();
+                                    emit!(self.asm, "    ld l, h").unwrap();
                                     if signed {
-                                        writeln!(self.asm, "    ld a, h").unwrap();
-                                        writeln!(self.asm, "    add a, a").unwrap();
-                                        writeln!(self.asm, "    sbc a, a").unwrap();
-                                        writeln!(self.asm, "    ld h, a").unwrap();
+                                        emit!(self.asm, "    ld a, h").unwrap();
+                                        emit!(self.asm, "    add a, a").unwrap();
+                                        emit!(self.asm, "    sbc a, a").unwrap();
+                                        emit!(self.asm, "    ld h, a").unwrap();
                                     } else {
-                                        writeln!(self.asm, "    ld h, 0").unwrap();
+                                        emit!(self.asm, "    ld h, 0").unwrap();
                                     }
                                 }
                                 self.emit_store_hlde_to(da, true);
                             } else if op == IrBinOp::Shl && (9..=11).contains(&k) {
                                 self.emit_load_hlde_from(lhs);
-                                writeln!(self.asm, "    ld h, l").unwrap();
-                                writeln!(self.asm, "    ld l, d").unwrap();
-                                writeln!(self.asm, "    ld d, e").unwrap();
-                                writeln!(self.asm, "    ld e, 0").unwrap();
+                                emit!(self.asm, "    ld h, l").unwrap();
+                                emit!(self.asm, "    ld l, d").unwrap();
+                                emit!(self.asm, "    ld d, e").unwrap();
+                                emit!(self.asm, "    ld e, 0").unwrap();
                                 for _ in 0..(k - 8) {
-                                    writeln!(self.asm, "    sla d").unwrap();
-                                    writeln!(self.asm, "    adc hl, hl").unwrap();
+                                    emit!(self.asm, "    sla d").unwrap();
+                                    emit!(self.asm, "    adc hl, hl").unwrap();
                                 }
                                 self.emit_store_hlde_to(da, true);
                             } else if op == IrBinOp::Shl && (12..=15).contains(&k) {
                                 let lp = self.fresh_label("sh32_lp");
                                 self.emit_load_hlde_from(lhs);
-                                writeln!(self.asm, "    ld h, l").unwrap();
-                                writeln!(self.asm, "    ld l, d").unwrap();
-                                writeln!(self.asm, "    ld d, e").unwrap();
-                                writeln!(self.asm, "    ld e, 0").unwrap();
-                                writeln!(self.asm, "    ld b, {}", k - 8).unwrap();
-                                writeln!(self.asm, "{lp}:").unwrap();
-                                writeln!(self.asm, "    sla d").unwrap();
-                                writeln!(self.asm, "    adc hl, hl").unwrap();
-                                writeln!(self.asm, "    djnz {lp}").unwrap();
+                                emit!(self.asm, "    ld h, l").unwrap();
+                                emit!(self.asm, "    ld l, d").unwrap();
+                                emit!(self.asm, "    ld d, e").unwrap();
+                                emit!(self.asm, "    ld e, 0").unwrap();
+                                emit!(self.asm, "    ld b, {}", k - 8).unwrap();
+                                emit!(self.asm, "{lp}:").unwrap();
+                                emit!(self.asm, "    sla d").unwrap();
+                                emit!(self.asm, "    adc hl, hl").unwrap();
+                                emit!(self.asm, "    djnz {lp}").unwrap();
                                 self.val_in_reg
                                     .retain(|_, &mut vr| !crate::regalloc::RegMask::B.intersects(vr.mask()));
                                 self.emit_store_hlde_to(da, true);
                             } else if op == IrBinOp::Shr && (9..=10).contains(&k) {
                                 self.emit_load_hlde_from(lhs);
-                                writeln!(self.asm, "    ld e, d").unwrap();
-                                writeln!(self.asm, "    ld d, l").unwrap();
-                                writeln!(self.asm, "    ld l, h").unwrap();
+                                emit!(self.asm, "    ld e, d").unwrap();
+                                emit!(self.asm, "    ld d, l").unwrap();
+                                emit!(self.asm, "    ld l, h").unwrap();
                                 for _ in 0..(k - 8) {
                                     if signed {
-                                        writeln!(self.asm, "    sra l").unwrap();
+                                        emit!(self.asm, "    sra l").unwrap();
                                     } else {
-                                        writeln!(self.asm, "    srl l").unwrap();
+                                        emit!(self.asm, "    srl l").unwrap();
                                     }
-                                    writeln!(self.asm, "    rr d").unwrap();
-                                    writeln!(self.asm, "    rr e").unwrap();
+                                    emit!(self.asm, "    rr d").unwrap();
+                                    emit!(self.asm, "    rr e").unwrap();
                                 }
                                 if signed {
-                                    writeln!(self.asm, "    ld a, l").unwrap();
-                                    writeln!(self.asm, "    add a, a").unwrap();
-                                    writeln!(self.asm, "    sbc a, a").unwrap();
-                                    writeln!(self.asm, "    ld h, a").unwrap();
+                                    emit!(self.asm, "    ld a, l").unwrap();
+                                    emit!(self.asm, "    add a, a").unwrap();
+                                    emit!(self.asm, "    sbc a, a").unwrap();
+                                    emit!(self.asm, "    ld h, a").unwrap();
                                 } else {
-                                    writeln!(self.asm, "    ld h, 0").unwrap();
+                                    emit!(self.asm, "    ld h, 0").unwrap();
                                 }
                                 self.emit_store_hlde_to(da, true);
                             } else if op == IrBinOp::Shr && (11..=15).contains(&k) {
                                 let lp = self.fresh_label("sh32_lp");
                                 self.emit_load_hlde_from(lhs);
-                                writeln!(self.asm, "    ld e, d").unwrap();
-                                writeln!(self.asm, "    ld d, l").unwrap();
-                                writeln!(self.asm, "    ld l, h").unwrap();
-                                writeln!(self.asm, "    ld b, {}", k - 8).unwrap();
-                                writeln!(self.asm, "{lp}:").unwrap();
+                                emit!(self.asm, "    ld e, d").unwrap();
+                                emit!(self.asm, "    ld d, l").unwrap();
+                                emit!(self.asm, "    ld l, h").unwrap();
+                                emit!(self.asm, "    ld b, {}", k - 8).unwrap();
+                                emit!(self.asm, "{lp}:").unwrap();
                                 if signed {
-                                    writeln!(self.asm, "    sra l").unwrap();
+                                    emit!(self.asm, "    sra l").unwrap();
                                 } else {
-                                    writeln!(self.asm, "    srl l").unwrap();
+                                    emit!(self.asm, "    srl l").unwrap();
                                 }
-                                writeln!(self.asm, "    rr d").unwrap();
-                                writeln!(self.asm, "    rr e").unwrap();
-                                writeln!(self.asm, "    djnz {lp}").unwrap();
+                                emit!(self.asm, "    rr d").unwrap();
+                                emit!(self.asm, "    rr e").unwrap();
+                                emit!(self.asm, "    djnz {lp}").unwrap();
                                 if signed {
-                                    writeln!(self.asm, "    ld a, l").unwrap();
-                                    writeln!(self.asm, "    add a, a").unwrap();
-                                    writeln!(self.asm, "    sbc a, a").unwrap();
-                                    writeln!(self.asm, "    ld h, a").unwrap();
+                                    emit!(self.asm, "    ld a, l").unwrap();
+                                    emit!(self.asm, "    add a, a").unwrap();
+                                    emit!(self.asm, "    sbc a, a").unwrap();
+                                    emit!(self.asm, "    ld h, a").unwrap();
                                 } else {
-                                    writeln!(self.asm, "    ld h, 0").unwrap();
+                                    emit!(self.asm, "    ld h, 0").unwrap();
                                 }
                                 self.val_in_reg
                                     .retain(|_, &mut vr| !crate::regalloc::RegMask::B.intersects(vr.mask()));
@@ -3391,41 +3391,41 @@ impl<'a> EmitCtx<'a> {
                                 self.emit_load_hlde_from(lhs);
                                 for _ in 0..k {
                                     if op == IrBinOp::Shl {
-                                        writeln!(self.asm, "    sla e").unwrap();
-                                        writeln!(self.asm, "    rl d").unwrap();
-                                        writeln!(self.asm, "    adc hl, hl").unwrap();
+                                        emit!(self.asm, "    sla e").unwrap();
+                                        emit!(self.asm, "    rl d").unwrap();
+                                        emit!(self.asm, "    adc hl, hl").unwrap();
                                     } else {
                                         if signed {
-                                            writeln!(self.asm, "    sra h").unwrap();
+                                            emit!(self.asm, "    sra h").unwrap();
                                         } else {
-                                            writeln!(self.asm, "    srl h").unwrap();
+                                            emit!(self.asm, "    srl h").unwrap();
                                         }
-                                        writeln!(self.asm, "    rr l").unwrap();
-                                        writeln!(self.asm, "    rr d").unwrap();
-                                        writeln!(self.asm, "    rr e").unwrap();
+                                        emit!(self.asm, "    rr l").unwrap();
+                                        emit!(self.asm, "    rr d").unwrap();
+                                        emit!(self.asm, "    rr e").unwrap();
                                     }
                                 }
                                 self.emit_store_hlde_to(da, true);
                             } else {
                                 let lp = self.fresh_label("sh32_lp");
                                 self.emit_load_hlde_from(lhs);
-                                writeln!(self.asm, "    ld b, {k}").unwrap();
-                                writeln!(self.asm, "{lp}:").unwrap();
+                                emit!(self.asm, "    ld b, {k}").unwrap();
+                                emit!(self.asm, "{lp}:").unwrap();
                                 if op == IrBinOp::Shl {
-                                    writeln!(self.asm, "    sla e").unwrap();
-                                    writeln!(self.asm, "    rl d").unwrap();
-                                    writeln!(self.asm, "    adc hl, hl").unwrap();
+                                    emit!(self.asm, "    sla e").unwrap();
+                                    emit!(self.asm, "    rl d").unwrap();
+                                    emit!(self.asm, "    adc hl, hl").unwrap();
                                 } else {
                                     if signed {
-                                        writeln!(self.asm, "    sra h").unwrap();
+                                        emit!(self.asm, "    sra h").unwrap();
                                     } else {
-                                        writeln!(self.asm, "    srl h").unwrap();
+                                        emit!(self.asm, "    srl h").unwrap();
                                     }
-                                    writeln!(self.asm, "    rr l").unwrap();
-                                    writeln!(self.asm, "    rr d").unwrap();
-                                    writeln!(self.asm, "    rr e").unwrap();
+                                    emit!(self.asm, "    rr l").unwrap();
+                                    emit!(self.asm, "    rr d").unwrap();
+                                    emit!(self.asm, "    rr e").unwrap();
                                 }
-                                writeln!(self.asm, "    djnz {lp}").unwrap();
+                                emit!(self.asm, "    djnz {lp}").unwrap();
                                 self.val_in_reg
                                     .retain(|_, &mut vr| !crate::regalloc::RegMask::B.intersects(vr.mask()));
                                 self.emit_store_hlde_to(da, true);
@@ -3435,26 +3435,26 @@ impl<'a> EmitCtx<'a> {
                             let dn = self.fresh_label("sh32_dn");
                             self.emit_load_hlde_from(lhs);
                             self.emit_load_a_from(rhs);
-                            writeln!(self.asm, "    or a").unwrap();
-                            writeln!(self.asm, "    jr z, {dn}").unwrap();
-                            writeln!(self.asm, "    ld b, a").unwrap();
-                            writeln!(self.asm, "{lp}:").unwrap();
+                            emit!(self.asm, "    or a").unwrap();
+                            emit!(self.asm, "    jr z, {dn}").unwrap();
+                            emit!(self.asm, "    ld b, a").unwrap();
+                            emit!(self.asm, "{lp}:").unwrap();
                             if op == IrBinOp::Shl {
-                                writeln!(self.asm, "    sla e").unwrap();
-                                writeln!(self.asm, "    rl d").unwrap();
-                                writeln!(self.asm, "    adc hl, hl").unwrap();
+                                emit!(self.asm, "    sla e").unwrap();
+                                emit!(self.asm, "    rl d").unwrap();
+                                emit!(self.asm, "    adc hl, hl").unwrap();
                             } else {
                                 if signed {
-                                    writeln!(self.asm, "    sra h").unwrap();
+                                    emit!(self.asm, "    sra h").unwrap();
                                 } else {
-                                    writeln!(self.asm, "    srl h").unwrap();
+                                    emit!(self.asm, "    srl h").unwrap();
                                 }
-                                writeln!(self.asm, "    rr l").unwrap();
-                                writeln!(self.asm, "    rr d").unwrap();
-                                writeln!(self.asm, "    rr e").unwrap();
+                                emit!(self.asm, "    rr l").unwrap();
+                                emit!(self.asm, "    rr d").unwrap();
+                                emit!(self.asm, "    rr e").unwrap();
                             }
-                            writeln!(self.asm, "    djnz {lp}").unwrap();
-                            writeln!(self.asm, "{dn}:").unwrap();
+                            emit!(self.asm, "    djnz {lp}").unwrap();
+                            emit!(self.asm, "{dn}:").unwrap();
                             self.emit_store_hlde_to(da, true);
                         }
                     }
@@ -3476,13 +3476,13 @@ impl<'a> EmitCtx<'a> {
                         if let Some((src, from_sz)) = op16_src {
                             if from_sz == 1 {
                                 self.emit_load_a_from(src);
-                                writeln!(self.asm, "    ld e, a").unwrap();
-                                writeln!(self.asm, "    ld d, 0").unwrap();
+                                emit!(self.asm, "    ld e, a").unwrap();
+                                emit!(self.asm, "    ld d, 0").unwrap();
                             } else {
                                 self.emit_load_de_from(src);
                             }
                         } else if let Some(&c) = self.const_vals.get(&op16) {
-                            writeln!(self.asm, "    ld de, 0x{:04X}", (c as u32 & 0xFFFF) as u16)
+                            emit!(self.asm, "    ld de, 0x{:04X}", (c as u32 & 0xFFFF) as u16)
                                 .unwrap();
                         } else {
                             self.emit_load_de_from(op16);
@@ -3490,28 +3490,28 @@ impl<'a> EmitCtx<'a> {
                         if let Some((src, _)) = op8_src {
                             self.emit_load_a_from(src);
                         } else if let Some(&c) = self.const_vals.get(&op8) {
-                            writeln!(self.asm, "    ld a, {}", (c as u32 & 0xFF) as u8).unwrap();
+                            emit!(self.asm, "    ld a, {}", (c as u32 & 0xFF) as u8).unwrap();
                         } else {
                             self.emit_load_a_from(op8);
                         }
                         let lp = self.fresh_label("m16x8_lp");
                         let sk = self.fresh_label("m16x8_sk");
-                        writeln!(self.asm, "    ld c, a").unwrap();
-                        writeln!(self.asm, "    ld hl, 0").unwrap();
-                        writeln!(self.asm, "    xor a").unwrap();
-                        writeln!(self.asm, "    ld b, 8").unwrap();
-                        writeln!(self.asm, "{lp}:").unwrap();
-                        writeln!(self.asm, "    add hl, hl").unwrap();
-                        writeln!(self.asm, "    rla").unwrap();
-                        writeln!(self.asm, "    sla c").unwrap();
-                        writeln!(self.asm, "    jr nc, {sk}").unwrap();
-                        writeln!(self.asm, "    add hl, de").unwrap();
-                        writeln!(self.asm, "    adc a, 0").unwrap();
-                        writeln!(self.asm, "{sk}:").unwrap();
-                        writeln!(self.asm, "    djnz {lp}").unwrap();
-                        writeln!(self.asm, "    ex de, hl").unwrap();
-                        writeln!(self.asm, "    ld l, a").unwrap();
-                        writeln!(self.asm, "    ld h, 0").unwrap();
+                        emit!(self.asm, "    ld c, a").unwrap();
+                        emit!(self.asm, "    ld hl, 0").unwrap();
+                        emit!(self.asm, "    xor a").unwrap();
+                        emit!(self.asm, "    ld b, 8").unwrap();
+                        emit!(self.asm, "{lp}:").unwrap();
+                        emit!(self.asm, "    add hl, hl").unwrap();
+                        emit!(self.asm, "    rla").unwrap();
+                        emit!(self.asm, "    sla c").unwrap();
+                        emit!(self.asm, "    jr nc, {sk}").unwrap();
+                        emit!(self.asm, "    add hl, de").unwrap();
+                        emit!(self.asm, "    adc a, 0").unwrap();
+                        emit!(self.asm, "{sk}:").unwrap();
+                        emit!(self.asm, "    djnz {lp}").unwrap();
+                        emit!(self.asm, "    ex de, hl").unwrap();
+                        emit!(self.asm, "    ld l, a").unwrap();
+                        emit!(self.asm, "    ld h, 0").unwrap();
                         self.val_in_reg
                             .retain(|_, &mut vr| !crate::regalloc::RegMask::BC.intersects(vr.mask()));
                         self.emit_store_hlde_to(da, true);
@@ -3523,7 +3523,7 @@ impl<'a> EmitCtx<'a> {
                     {
                         self.emit_load_mul16_32_operands(lhs, rhs, false);
                         self.runtime_needs.mulu16_32 = true;
-                        writeln!(self.asm, "    call __aun_mulu16_32").unwrap();
+                        emit!(self.asm, "    call __aun_mulu16_32").unwrap();
                         self.val_in_reg
                             .retain(|_, &mut vr| !crate::regalloc::RegMask::BC.intersects(vr.mask()));
                         self.emit_store_hlde_to(da, true);
@@ -3536,7 +3536,7 @@ impl<'a> EmitCtx<'a> {
                         self.emit_load_mul16_32_operands(lhs, rhs, true);
                         self.runtime_needs.mulu16_32 = true;
                         self.runtime_needs.muls16_32 = true;
-                        writeln!(self.asm, "    call __aun_muls16_32").unwrap();
+                        emit!(self.asm, "    call __aun_muls16_32").unwrap();
                         self.val_in_reg
                             .retain(|_, &mut vr| !crate::regalloc::RegMask::BC.intersects(vr.mask()));
                         self.emit_store_hlde_to(da, true);
@@ -3551,23 +3551,23 @@ impl<'a> EmitCtx<'a> {
                                     && !self.const_vals.contains_key(&rhs))) =>
                     {
                         if let Some(&c) = self.const_vals.get(&rhs) {
-                            writeln!(self.asm, "    ld c, 0x{:02X}", (c & 0xFF) as u8).unwrap();
+                            emit!(self.asm, "    ld c, 0x{:02X}", (c & 0xFF) as u8).unwrap();
                         } else {
                             let rhs_m = self.fmt_val_addr_mem(rhs, 0);
-                            writeln!(self.asm, "    ld a, {rhs_m}").unwrap();
-                            writeln!(self.asm, "    ld c, a").unwrap();
+                            emit!(self.asm, "    ld a, {rhs_m}").unwrap();
+                            emit!(self.asm, "    ld c, a").unwrap();
                         }
                         self.emit_load_hlde_from(lhs);
                         self.runtime_needs.udiv32_8 = true;
-                        writeln!(self.asm, "    call __aun_udivrem32_8").unwrap();
+                        emit!(self.asm, "    call __aun_udivrem32_8").unwrap();
                         let emit_store_rem32 = |this: &mut EmitCtx<'_>, addr: u16| {
                             let r0 = this.fmt_ram_mem(addr);
                             let r2 = this.fmt_ram_mem(addr.wrapping_add(2));
-                            writeln!(this.asm, "    ld l, a").unwrap();
-                            writeln!(this.asm, "    ld h, 0").unwrap();
-                            writeln!(this.asm, "    ld {r0}, hl").unwrap();
-                            writeln!(this.asm, "    ld l, h").unwrap();
-                            writeln!(this.asm, "    ld {r2}, hl").unwrap();
+                            emit!(this.asm, "    ld l, a").unwrap();
+                            emit!(this.asm, "    ld h, 0").unwrap();
+                            emit!(this.asm, "    ld {r0}, hl").unwrap();
+                            emit!(this.asm, "    ld l, h").unwrap();
+                            emit!(this.asm, "    ld {r2}, hl").unwrap();
                         };
                         if let Some(&(_, partner_dst)) = self.fused_divrem_partner.get(&dst) {
                             let partner_addr = self.val_loc(partner_dst);
@@ -3592,11 +3592,11 @@ impl<'a> EmitCtx<'a> {
                         let (_, partner_dst) = self.fused_divrem_partner[&dst];
                         self.save_iy_around_runtime_call();
                         self.emit_load_hlde_from(rhs);
-                        writeln!(self.asm, "    push hl").unwrap();
-                        writeln!(self.asm, "    push de").unwrap();
+                        emit!(self.asm, "    push hl").unwrap();
+                        emit!(self.asm, "    push de").unwrap();
                         self.emit_load_hlde_from(lhs);
                         self.runtime_needs.udiv32 = true;
-                        writeln!(self.asm, "    call __aun_udivrem32").unwrap();
+                        emit!(self.asm, "    call __aun_udivrem32").unwrap();
                         let partner_addr = self.val_loc(partner_dst);
                         let (quot_addr, rem_addr) = if op == IrBinOp::Div {
                             (da, partner_addr)
@@ -3604,8 +3604,8 @@ impl<'a> EmitCtx<'a> {
                             (partner_addr, da)
                         };
                         self.emit_store_hlde_to(quot_addr, true);
-                        writeln!(self.asm, "    pop de").unwrap();
-                        writeln!(self.asm, "    pop hl").unwrap();
+                        emit!(self.asm, "    pop de").unwrap();
+                        emit!(self.asm, "    pop hl").unwrap();
                         self.restore_iy_after_runtime_call();
                         self.emit_store_hlde_to(rem_addr, true);
                         self.val_in_reg
@@ -3614,8 +3614,8 @@ impl<'a> EmitCtx<'a> {
                     IrBinOp::Mul | IrBinOp::Div | IrBinOp::Rem => {
                         self.save_iy_around_runtime_call();
                         self.emit_load_hlde_from(rhs);
-                        writeln!(self.asm, "    push hl").unwrap();
-                        writeln!(self.asm, "    push de").unwrap();
+                        emit!(self.asm, "    push hl").unwrap();
+                        emit!(self.asm, "    push de").unwrap();
                         self.emit_load_hlde_from(lhs);
                         let helper = match (op, signed) {
                             (IrBinOp::Mul, false) if mode == ArithMode::Saturating => {
@@ -3648,9 +3648,9 @@ impl<'a> EmitCtx<'a> {
                             }
                             _ => unreachable!(),
                         };
-                        writeln!(self.asm, "    call {helper}").unwrap();
-                        writeln!(self.asm, "    pop bc").unwrap();
-                        writeln!(self.asm, "    pop bc").unwrap();
+                        emit!(self.asm, "    call {helper}").unwrap();
+                        emit!(self.asm, "    pop bc").unwrap();
+                        emit!(self.asm, "    pop bc").unwrap();
                         self.restore_iy_after_runtime_call();
                         self.val_in_reg
                             .retain(|_, &mut vr| !crate::regalloc::RegMask::BC.intersects(vr.mask()));

@@ -1,7 +1,7 @@
+use crate::lir::LirEmission;
 use crate::analysis::z80_sym;
 use aun_ir::*;
 use std::collections::HashMap;
-use std::fmt::Write;
 
 pub(super) fn smc_methods(mdef: &MachineDef) -> Vec<String> {
     let mut methods: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
@@ -66,23 +66,23 @@ pub(super) fn smc_target_states(
     out
 }
 
-pub(super) fn emit_smc_bind_helper(mdef: &MachineDef, method_count: usize, asm: &mut String) {
+pub(super) fn emit_smc_bind_helper(mdef: &MachineDef, method_count: usize, asm: &mut LirEmission) {
     let bind_lbl = smc_bind_label(mdef);
-    writeln!(asm, "\n{bind_lbl}:").unwrap();
-    writeln!(asm, "    ld de, {}_disp_base + 1", mdef.name).unwrap();
-    writeln!(asm, "    ld b, {method_count}").unwrap();
-    writeln!(asm, "{bind_lbl}_lp:").unwrap();
-    writeln!(asm, "    ld a, (hl)").unwrap();
-    writeln!(asm, "    ld (de), a").unwrap();
-    writeln!(asm, "    inc hl").unwrap();
-    writeln!(asm, "    inc de").unwrap();
-    writeln!(asm, "    ld a, (hl)").unwrap();
-    writeln!(asm, "    ld (de), a").unwrap();
-    writeln!(asm, "    inc hl").unwrap();
-    writeln!(asm, "    inc de").unwrap();
-    writeln!(asm, "    inc de").unwrap();
-    writeln!(asm, "    djnz {bind_lbl}_lp").unwrap();
-    writeln!(asm, "    ret").unwrap();
+    emit!(asm, "\n{bind_lbl}:").unwrap();
+    emit!(asm, "    ld de, {}_disp_base + 1", mdef.name).unwrap();
+    emit!(asm, "    ld b, {method_count}").unwrap();
+    emit!(asm, "{bind_lbl}_lp:").unwrap();
+    emit!(asm, "    ld a, (hl)").unwrap();
+    emit!(asm, "    ld (de), a").unwrap();
+    emit!(asm, "    inc hl").unwrap();
+    emit!(asm, "    inc de").unwrap();
+    emit!(asm, "    ld a, (hl)").unwrap();
+    emit!(asm, "    ld (de), a").unwrap();
+    emit!(asm, "    inc hl").unwrap();
+    emit!(asm, "    inc de").unwrap();
+    emit!(asm, "    inc de").unwrap();
+    emit!(asm, "    djnz {bind_lbl}_lp").unwrap();
+    emit!(asm, "    ret").unwrap();
 }
 
 pub(super) fn emit_smc_state_table<F>(
@@ -90,12 +90,12 @@ pub(super) fn emit_smc_state_table<F>(
     state_id: u8,
     methods: &[String],
     resolve_fn: F,
-    asm: &mut String,
+    asm: &mut LirEmission,
 ) where
     F: Fn(u32) -> String,
 {
     let tbl_lbl = smc_table_label(mdef, state_id);
-    writeln!(asm, "\n{tbl_lbl}:").unwrap();
+    emit!(asm, "\n{tbl_lbl}:").unwrap();
     let st = &mdef.states[state_id as usize];
     for method in methods {
         let target = st
@@ -103,7 +103,7 @@ pub(super) fn emit_smc_state_table<F>(
             .get(method)
             .map(|&fid| resolve_fn(fid))
             .unwrap_or_else(|| "__aun_noop_ret".to_string());
-        writeln!(asm, "    .dw {target}").unwrap();
+        emit!(asm, "    .dw {target}").unwrap();
     }
 }
 
@@ -116,7 +116,7 @@ pub(super) fn emit_dispatch_stub<F>(
     method: &str,
     use_smc: bool,
     resolve_fn: F,
-    asm: &mut String,
+    asm: &mut LirEmission,
 ) where
     F: Fn(&StateDef) -> Option<u32>,
 {
@@ -124,7 +124,7 @@ pub(super) fn emit_dispatch_stub<F>(
     let disp_lbl = format!("{}_disp_{method}", mdef.name);
 
     if !use_smc {
-        writeln!(asm, "\n{vtbl_lbl}:").unwrap();
+        emit!(asm, "\n{vtbl_lbl}:").unwrap();
         for st in &mdef.states {
             let target = resolve_fn(st)
                 .map(|fid| {
@@ -137,11 +137,11 @@ pub(super) fn emit_dispatch_stub<F>(
                     )
                 })
                 .unwrap_or_else(|| "__aun_noop_ret".to_string());
-            writeln!(asm, "    .dw {target}").unwrap();
+            emit!(asm, "    .dw {target}").unwrap();
         }
     }
 
-    writeln!(asm, "{disp_lbl}:").unwrap();
+    emit!(asm, "{disp_lbl}:").unwrap();
     if use_smc {
         // Self-modifying direct JP (10T, 3B) — patched in RAM on every transition
         let init_target = resolve_fn(&mdef.states[mdef.initial_state as usize])
@@ -155,26 +155,26 @@ pub(super) fn emit_dispatch_stub<F>(
                 )
             })
             .unwrap_or_else(|| "__aun_noop_ret".to_string());
-        writeln!(asm, "    jp {init_target}").unwrap();
+        emit!(asm, "    jp {init_target}").unwrap();
     } else {
         // Table-driven dispatch preserving HL = self
-        writeln!(asm, "    push hl").unwrap();
+        emit!(asm, "    push hl").unwrap();
         if mdef.tag_offset > 0 {
-            writeln!(asm, "    ld de, 0x{:04X}", mdef.tag_offset).unwrap();
-            writeln!(asm, "    add hl, de").unwrap();
+            emit!(asm, "    ld de, 0x{:04X}", mdef.tag_offset).unwrap();
+            emit!(asm, "    add hl, de").unwrap();
         }
-        writeln!(asm, "    ld a, (hl)").unwrap();
-        writeln!(asm, "    add a, a").unwrap();
-        writeln!(asm, "    ld e, a").unwrap();
-        writeln!(asm, "    ld d, 0").unwrap();
-        writeln!(asm, "    ld hl, {vtbl_lbl}").unwrap();
-        writeln!(asm, "    add hl, de").unwrap();
-        writeln!(asm, "    ld e, (hl)").unwrap();
-        writeln!(asm, "    inc hl").unwrap();
-        writeln!(asm, "    ld d, (hl)").unwrap();
-        writeln!(asm, "    pop hl").unwrap();
-        writeln!(asm, "    push de").unwrap();
-        writeln!(asm, "    ret").unwrap();
+        emit!(asm, "    ld a, (hl)").unwrap();
+        emit!(asm, "    add a, a").unwrap();
+        emit!(asm, "    ld e, a").unwrap();
+        emit!(asm, "    ld d, 0").unwrap();
+        emit!(asm, "    ld hl, {vtbl_lbl}").unwrap();
+        emit!(asm, "    add hl, de").unwrap();
+        emit!(asm, "    ld e, (hl)").unwrap();
+        emit!(asm, "    inc hl").unwrap();
+        emit!(asm, "    ld d, (hl)").unwrap();
+        emit!(asm, "    pop hl").unwrap();
+        emit!(asm, "    push de").unwrap();
+        emit!(asm, "    ret").unwrap();
     }
 }
 
@@ -182,7 +182,7 @@ pub(super) fn emit_bank_switch(
     program: &IrProgram,
     group: &str,
     banks: &[String],
-    asm: &mut String,
+    asm: &mut LirEmission,
 ) {
     let Some(target) = &program.target else {
         return;
@@ -203,35 +203,35 @@ pub(super) fn emit_bank_switch(
     }
 }
 
-pub(super) fn emit_port_write_op(op: &PortWriteOp, asm: &mut String) {
+pub(super) fn emit_port_write_op(op: &PortWriteOp, asm: &mut LirEmission) {
     let expr = op.val_expr.trim();
     if let Some(hex) = expr.strip_prefix("0x").or_else(|| expr.strip_prefix("0X"))
         && let Ok(val) = u8::from_str_radix(hex, 16)
     {
         if val == 0 {
-            writeln!(asm, "    xor a").unwrap();
+            emit!(asm, "    xor a").unwrap();
         } else {
-            writeln!(asm, "    ld a, 0x{val:02X}").unwrap();
+            emit!(asm, "    ld a, 0x{val:02X}").unwrap();
         }
-        writeln!(asm, "    out (0x{:02X}), a", op.port).unwrap();
+        emit!(asm, "    out (0x{:02X}), a", op.port).unwrap();
     } else if let Ok(val) = expr.parse::<u8>() {
         if val == 0 {
-            writeln!(asm, "    xor a").unwrap();
+            emit!(asm, "    xor a").unwrap();
         } else {
-            writeln!(asm, "    ld a, 0x{val:02X}").unwrap();
+            emit!(asm, "    ld a, 0x{val:02X}").unwrap();
         }
-        writeln!(asm, "    out (0x{:02X}), a", op.port).unwrap();
+        emit!(asm, "    out (0x{:02X}), a", op.port).unwrap();
     } else if let Some((sym, mask)) = expr.split_once('|') {
-        writeln!(asm, "    ld a, ({})", sym.trim()).unwrap();
-        writeln!(asm, "    or {}", mask.trim()).unwrap();
-        writeln!(asm, "    out (0x{:02X}), a", op.port).unwrap();
+        emit!(asm, "    ld a, ({})", sym.trim()).unwrap();
+        emit!(asm, "    or {}", mask.trim()).unwrap();
+        emit!(asm, "    out (0x{:02X}), a", op.port).unwrap();
     } else if let Some((sym, mask)) = expr.split_once('&') {
-        writeln!(asm, "    ld a, ({})", sym.trim()).unwrap();
-        writeln!(asm, "    and {}", mask.trim()).unwrap();
-        writeln!(asm, "    out (0x{:02X}), a", op.port).unwrap();
+        emit!(asm, "    ld a, ({})", sym.trim()).unwrap();
+        emit!(asm, "    and {}", mask.trim()).unwrap();
+        emit!(asm, "    out (0x{:02X}), a", op.port).unwrap();
     } else {
-        writeln!(asm, "    ld a, ({expr})").unwrap();
-        writeln!(asm, "    out (0x{:02X}), a", op.port).unwrap();
+        emit!(asm, "    ld a, ({expr})").unwrap();
+        emit!(asm, "    out (0x{:02X}), a", op.port).unwrap();
     }
 }
 
@@ -250,62 +250,62 @@ pub(super) fn is_small_u8_array_mul(len: u16, elem_size: u16) -> bool {
 ///
 /// Precondition: `(A as u16) * k <= 255` for all valid runtime inputs.
 /// Clobbers `A, F, H, L`; preserves `B, C, D, E, IX, IY`.
-pub(super) fn emit_mul_u8_const(k: u16, src_reg: &str, asm: &mut String) {
+pub(super) fn emit_mul_u8_const(k: u16, src_reg: &str, asm: &mut LirEmission) {
     debug_assert!((1..=255).contains(&k));
     debug_assert!(src_reg != "a" && src_reg != "h");
     if k == 1 {
         if src_reg != "l" {
-            writeln!(asm, "    ld l, a").unwrap();
+            emit!(asm, "    ld l, a").unwrap();
         }
-        writeln!(asm, "    ld h, 0").unwrap();
+        emit!(asm, "    ld h, 0").unwrap();
         return;
     }
     let msb = 7 - (k as u8).leading_zeros();
     for bit in (0..msb).rev() {
-        writeln!(asm, "    add a, a").unwrap();
+        emit!(asm, "    add a, a").unwrap();
         if ((k >> bit) & 1) != 0 {
-            writeln!(asm, "    add a, {src_reg}").unwrap();
+            emit!(asm, "    add a, {src_reg}").unwrap();
         }
     }
-    writeln!(asm, "    ld l, a").unwrap();
-    writeln!(asm, "    ld h, 0").unwrap();
+    emit!(asm, "    ld l, a").unwrap();
+    emit!(asm, "    ld h, 0").unwrap();
 }
 
 /// Multiplies `HL` by a compile-time constant `k` in-place (clobbers `DE`).
-pub(super) fn emit_mul_hl_const(k: u16, asm: &mut String) {
+pub(super) fn emit_mul_hl_const(k: u16, asm: &mut LirEmission) {
     match k {
-        0 => writeln!(asm, "    ld hl, 0").unwrap(),
+        0 => emit!(asm, "    ld hl, 0").unwrap(),
         1 => {}
         n if n.is_power_of_two() => {
             for _ in 0..n.trailing_zeros() {
-                writeln!(asm, "    add hl, hl").unwrap();
+                emit!(asm, "    add hl, hl").unwrap();
             }
         }
         n => {
             // Binary shift-and-add: DE = original HL, start from MSB
-            writeln!(asm, "    ld d, h").unwrap();
-            writeln!(asm, "    ld e, l").unwrap();
+            emit!(asm, "    ld d, h").unwrap();
+            emit!(asm, "    ld e, l").unwrap();
             let msb = 15 - n.leading_zeros();
             for bit in (0..msb).rev() {
-                writeln!(asm, "    add hl, hl").unwrap();
+                emit!(asm, "    add hl, hl").unwrap();
                 if ((n >> bit) & 1) != 0 {
-                    writeln!(asm, "    add hl, de").unwrap();
+                    emit!(asm, "    add hl, de").unwrap();
                 }
             }
         }
     }
 }
 
-pub(super) fn emit_cmp_s16_helper(asm: &mut String) {
+pub(super) fn emit_cmp_s16_helper(asm: &mut LirEmission) {
     // Compare signed i16 HL < DE -> Carry = 1 (7 bytes, preserves A).
     // `add hl, hl` moves bit 7 of H into C while leaving P/V intact from `sbc hl, de`.
-    writeln!(asm, "\n__aun_cmp_s16:").unwrap();
-    writeln!(asm, "    or a").unwrap();
-    writeln!(asm, "    sbc hl, de").unwrap();
-    writeln!(asm, "    add hl, hl").unwrap();
-    writeln!(asm, "    ret po").unwrap();
-    writeln!(asm, "    ccf").unwrap();
-    writeln!(asm, "    ret").unwrap();
+    emit!(asm, "\n__aun_cmp_s16:").unwrap();
+    emit!(asm, "    or a").unwrap();
+    emit!(asm, "    sbc hl, de").unwrap();
+    emit!(asm, "    add hl, hl").unwrap();
+    emit!(asm, "    ret po").unwrap();
+    emit!(asm, "    ccf").unwrap();
+    emit!(asm, "    ret").unwrap();
 }
 
 pub(super) fn ranges_overlap(a_start: u16, a_len: u16, b_start: u16, b_len: u16) -> bool {
@@ -317,12 +317,12 @@ pub(super) fn ranges_overlap(a_start: u16, a_len: u16, b_start: u16, b_len: u16)
 }
 
 /// Writes one assembly line per entry; entries ending in `:` are labels.
-fn emit_lines(asm: &mut String, lines: &[&str]) {
+fn emit_lines(asm: &mut LirEmission, lines: &[&str]) {
     for line in lines {
         if line.ends_with(':') {
-            writeln!(asm, "{line}").unwrap();
+            emit!(asm, "{line}").unwrap();
         } else {
-            writeln!(asm, "    {line}").unwrap();
+            emit!(asm, "    {line}").unwrap();
         }
     }
 }
@@ -331,7 +331,7 @@ fn emit_lines(asm: &mut String, lines: &[&str]) {
 /// Entry: `DE` = lhs, `BC` = rhs (zero-extended for 8-bit), `A` = fraction bits (0 for integers).
 /// Return: `HL` (16-bit) or `A` (8-bit) = `min((lhs * rhs) >> frac, MAX)`.
 /// Clobbers `A, BC, DE, HL, F`. Requires `__aun_mulu16_32`.
-pub(super) fn emit_umulsat_helper(asm: &mut String) {
+pub(super) fn emit_umulsat_helper(asm: &mut LirEmission) {
     emit_lines(asm, &[
         "\n__aun_umulsat16:",
         "call __aun_umulsat_wide",
@@ -371,7 +371,7 @@ pub(super) fn emit_umulsat_helper(asm: &mut String) {
 /// Entry: `DE` = lhs, `BC` = rhs (sign-extended for 8-bit), `A` = fraction bits (0 for integers).
 /// Return: `HL` (16-bit) or `A` (8-bit) = `clamp((lhs * rhs) >> frac, MIN, MAX)`.
 /// Clobbers `A, BC, DE, HL, F`. Requires `__aun_muls16_32`.
-pub(super) fn emit_smulsat_helper(asm: &mut String) {
+pub(super) fn emit_smulsat_helper(asm: &mut LirEmission) {
     emit_lines(asm, &[
         // In range only if `HL` is the sign extension of `DE`.
         "\n__aun_smulsat16:",
@@ -431,7 +431,7 @@ pub(super) fn emit_smulsat_helper(asm: &mut String) {
 /// Emits `__aun_umulsat32`: 32x32->32 unsigned saturating multiply.
 /// ABI matches `__aun_mul32`: `HLDE` = lhs, stacked rhs (destroyed, caller cleans),
 /// result in `HLDE`. Clobbers `A, B, C, F, IY`. Preserves `IX`.
-pub(super) fn emit_umulsat32_helper(asm: &mut String) {
+pub(super) fn emit_umulsat32_helper(asm: &mut LirEmission) {
     // MSB-first shift-add: the accumulator only grows, so any carry out of it saturates.
     emit_lines(asm, &[
         "\n__aun_umulsat32:",
@@ -483,7 +483,7 @@ pub(super) fn emit_umulsat32_helper(asm: &mut String) {
 
 /// Emits `__aun_smulsat32`: 32x32->32 signed saturating multiply (same ABI as `__aun_mul32`).
 /// Multiplies magnitudes with `__aun_umulsat32`, then clamps by the sign of the product.
-pub(super) fn emit_smulsat32_helper(asm: &mut String) {
+pub(super) fn emit_smulsat32_helper(asm: &mut LirEmission) {
     emit_lines(asm, &[
         "\n__aun_smulsat32:",
         "ld iy, 0",
@@ -553,140 +553,140 @@ pub(super) fn emit_smulsat32_helper(asm: &mut String) {
 /// Emits `__aun_mul32`: 32x32->32 wrapping multiply.
 /// Entry: `HLDE` = lhs (`HL` hi16, `DE` lo16), `[sp+2..3]` = rhs_lo, `[sp+4..5]` = rhs_hi.
 /// Return: `HLDE` = product (caller cleans stacked rhs). Clobbers `A, B, C, F, IY`. Preserves `IX`.
-pub(super) fn emit_mul32_helper(asm: &mut String) {
-    writeln!(asm, "\n__aun_mul32:").unwrap();
-    writeln!(asm, "    push hl").unwrap();
-    writeln!(asm, "    push de").unwrap();
-    writeln!(asm, "    ld iy, 0").unwrap();
-    writeln!(asm, "    add iy, sp").unwrap();
-    writeln!(asm, "    ld de, 0").unwrap();
-    writeln!(asm, "    ld h, d").unwrap();
-    writeln!(asm, "    ld l, e").unwrap();
-    writeln!(asm, "    ld b, 32").unwrap();
-    writeln!(asm, "__aun_mul32_lp:").unwrap();
-    writeln!(asm, "    sla e").unwrap();
-    writeln!(asm, "    rl d").unwrap();
-    writeln!(asm, "    rl l").unwrap();
-    writeln!(asm, "    rl h").unwrap();
-    writeln!(asm, "    sla (iy + 6)").unwrap();
-    writeln!(asm, "    rl (iy + 7)").unwrap();
-    writeln!(asm, "    rl (iy + 8)").unwrap();
-    writeln!(asm, "    rl (iy + 9)").unwrap();
-    writeln!(asm, "    jr nc, __aun_mul32_sk").unwrap();
-    writeln!(asm, "    push hl").unwrap();
-    writeln!(asm, "    ld l, (iy + 0)").unwrap();
-    writeln!(asm, "    ld h, (iy + 1)").unwrap();
-    writeln!(asm, "    add hl, de").unwrap();
-    writeln!(asm, "    ex de, hl").unwrap();
-    writeln!(asm, "    pop hl").unwrap();
-    writeln!(asm, "    ld a, l").unwrap();
-    writeln!(asm, "    adc a, (iy + 2)").unwrap();
-    writeln!(asm, "    ld l, a").unwrap();
-    writeln!(asm, "    ld a, h").unwrap();
-    writeln!(asm, "    adc a, (iy + 3)").unwrap();
-    writeln!(asm, "    ld h, a").unwrap();
-    writeln!(asm, "__aun_mul32_sk:").unwrap();
-    writeln!(asm, "    djnz __aun_mul32_lp").unwrap();
-    writeln!(asm, "    pop bc").unwrap();
-    writeln!(asm, "    pop bc").unwrap();
-    writeln!(asm, "    ret").unwrap();
+pub(super) fn emit_mul32_helper(asm: &mut LirEmission) {
+    emit!(asm, "\n__aun_mul32:").unwrap();
+    emit!(asm, "    push hl").unwrap();
+    emit!(asm, "    push de").unwrap();
+    emit!(asm, "    ld iy, 0").unwrap();
+    emit!(asm, "    add iy, sp").unwrap();
+    emit!(asm, "    ld de, 0").unwrap();
+    emit!(asm, "    ld h, d").unwrap();
+    emit!(asm, "    ld l, e").unwrap();
+    emit!(asm, "    ld b, 32").unwrap();
+    emit!(asm, "__aun_mul32_lp:").unwrap();
+    emit!(asm, "    sla e").unwrap();
+    emit!(asm, "    rl d").unwrap();
+    emit!(asm, "    rl l").unwrap();
+    emit!(asm, "    rl h").unwrap();
+    emit!(asm, "    sla (iy + 6)").unwrap();
+    emit!(asm, "    rl (iy + 7)").unwrap();
+    emit!(asm, "    rl (iy + 8)").unwrap();
+    emit!(asm, "    rl (iy + 9)").unwrap();
+    emit!(asm, "    jr nc, __aun_mul32_sk").unwrap();
+    emit!(asm, "    push hl").unwrap();
+    emit!(asm, "    ld l, (iy + 0)").unwrap();
+    emit!(asm, "    ld h, (iy + 1)").unwrap();
+    emit!(asm, "    add hl, de").unwrap();
+    emit!(asm, "    ex de, hl").unwrap();
+    emit!(asm, "    pop hl").unwrap();
+    emit!(asm, "    ld a, l").unwrap();
+    emit!(asm, "    adc a, (iy + 2)").unwrap();
+    emit!(asm, "    ld l, a").unwrap();
+    emit!(asm, "    ld a, h").unwrap();
+    emit!(asm, "    adc a, (iy + 3)").unwrap();
+    emit!(asm, "    ld h, a").unwrap();
+    emit!(asm, "__aun_mul32_sk:").unwrap();
+    emit!(asm, "    djnz __aun_mul32_lp").unwrap();
+    emit!(asm, "    pop bc").unwrap();
+    emit!(asm, "    pop bc").unwrap();
+    emit!(asm, "    ret").unwrap();
 }
 
 /// Emits `__aun_mulu16_32`: unsigned widening 16x16->32 multiply.
 /// Entry: `DE` = multiplier (u16), `BC` = multiplicand (u16).
 /// Return: `HLDE` = product (`HL` hi16, `DE` lo16). Clobbers `A, B, C, F`. Preserves `IX`.
-pub(super) fn emit_mulu16_32_helper(asm: &mut String) {
-    writeln!(asm, "\n__aun_mulu16_32:").unwrap();
-    writeln!(asm, "    ld a, d").unwrap();
-    writeln!(asm, "    or a").unwrap();
-    writeln!(asm, "    jr z, __aun_mulu16_32_de8").unwrap();
-    writeln!(asm, "    ld a, b").unwrap();
-    writeln!(asm, "    or a").unwrap();
-    writeln!(asm, "    jr nz, __aun_mulu16_32_16x16").unwrap();
-    writeln!(asm, "__aun_mulu16_32_8x16:").unwrap();
-    writeln!(asm, "    ld hl, 0").unwrap();
-    writeln!(asm, "    xor a").unwrap();
-    writeln!(asm, "    ld b, 8").unwrap();
-    writeln!(asm, "__aun_mulu16_32_8lp:").unwrap();
-    writeln!(asm, "    add hl, hl").unwrap();
-    writeln!(asm, "    rla").unwrap();
-    writeln!(asm, "    sla c").unwrap();
-    writeln!(asm, "    jr nc, __aun_mulu16_32_8sk").unwrap();
-    writeln!(asm, "    add hl, de").unwrap();
-    writeln!(asm, "    adc a, 0").unwrap();
-    writeln!(asm, "__aun_mulu16_32_8sk:").unwrap();
-    writeln!(asm, "    djnz __aun_mulu16_32_8lp").unwrap();
-    writeln!(asm, "    ex de, hl").unwrap();
-    writeln!(asm, "    ld l, a").unwrap();
-    writeln!(asm, "    ld h, 0").unwrap();
-    writeln!(asm, "    ret").unwrap();
-    writeln!(asm, "__aun_mulu16_32_de8:").unwrap();
-    writeln!(asm, "    ld d, b").unwrap();
-    writeln!(asm, "    ld b, e").unwrap();
-    writeln!(asm, "    ld e, c").unwrap();
-    writeln!(asm, "    ld c, b").unwrap();
-    writeln!(asm, "    jr __aun_mulu16_32_8x16").unwrap();
-    writeln!(asm, "__aun_mulu16_32_16x16:").unwrap();
-    writeln!(asm, "    ld hl, 0").unwrap();
-    writeln!(asm, "    ld a, 16").unwrap();
-    writeln!(asm, "__aun_mulu16_32_lp:").unwrap();
-    writeln!(asm, "    add hl, hl").unwrap();
-    writeln!(asm, "    rl e").unwrap();
-    writeln!(asm, "    rl d").unwrap();
-    writeln!(asm, "    jr nc, __aun_mulu16_32_sk").unwrap();
-    writeln!(asm, "    add hl, bc").unwrap();
-    writeln!(asm, "    jr nc, __aun_mulu16_32_sk").unwrap();
-    writeln!(asm, "    inc de").unwrap();
-    writeln!(asm, "__aun_mulu16_32_sk:").unwrap();
-    writeln!(asm, "    dec a").unwrap();
-    writeln!(asm, "    jr nz, __aun_mulu16_32_lp").unwrap();
-    writeln!(asm, "    ex de, hl").unwrap();
-    writeln!(asm, "    ret").unwrap();
+pub(super) fn emit_mulu16_32_helper(asm: &mut LirEmission) {
+    emit!(asm, "\n__aun_mulu16_32:").unwrap();
+    emit!(asm, "    ld a, d").unwrap();
+    emit!(asm, "    or a").unwrap();
+    emit!(asm, "    jr z, __aun_mulu16_32_de8").unwrap();
+    emit!(asm, "    ld a, b").unwrap();
+    emit!(asm, "    or a").unwrap();
+    emit!(asm, "    jr nz, __aun_mulu16_32_16x16").unwrap();
+    emit!(asm, "__aun_mulu16_32_8x16:").unwrap();
+    emit!(asm, "    ld hl, 0").unwrap();
+    emit!(asm, "    xor a").unwrap();
+    emit!(asm, "    ld b, 8").unwrap();
+    emit!(asm, "__aun_mulu16_32_8lp:").unwrap();
+    emit!(asm, "    add hl, hl").unwrap();
+    emit!(asm, "    rla").unwrap();
+    emit!(asm, "    sla c").unwrap();
+    emit!(asm, "    jr nc, __aun_mulu16_32_8sk").unwrap();
+    emit!(asm, "    add hl, de").unwrap();
+    emit!(asm, "    adc a, 0").unwrap();
+    emit!(asm, "__aun_mulu16_32_8sk:").unwrap();
+    emit!(asm, "    djnz __aun_mulu16_32_8lp").unwrap();
+    emit!(asm, "    ex de, hl").unwrap();
+    emit!(asm, "    ld l, a").unwrap();
+    emit!(asm, "    ld h, 0").unwrap();
+    emit!(asm, "    ret").unwrap();
+    emit!(asm, "__aun_mulu16_32_de8:").unwrap();
+    emit!(asm, "    ld d, b").unwrap();
+    emit!(asm, "    ld b, e").unwrap();
+    emit!(asm, "    ld e, c").unwrap();
+    emit!(asm, "    ld c, b").unwrap();
+    emit!(asm, "    jr __aun_mulu16_32_8x16").unwrap();
+    emit!(asm, "__aun_mulu16_32_16x16:").unwrap();
+    emit!(asm, "    ld hl, 0").unwrap();
+    emit!(asm, "    ld a, 16").unwrap();
+    emit!(asm, "__aun_mulu16_32_lp:").unwrap();
+    emit!(asm, "    add hl, hl").unwrap();
+    emit!(asm, "    rl e").unwrap();
+    emit!(asm, "    rl d").unwrap();
+    emit!(asm, "    jr nc, __aun_mulu16_32_sk").unwrap();
+    emit!(asm, "    add hl, bc").unwrap();
+    emit!(asm, "    jr nc, __aun_mulu16_32_sk").unwrap();
+    emit!(asm, "    inc de").unwrap();
+    emit!(asm, "__aun_mulu16_32_sk:").unwrap();
+    emit!(asm, "    dec a").unwrap();
+    emit!(asm, "    jr nz, __aun_mulu16_32_lp").unwrap();
+    emit!(asm, "    ex de, hl").unwrap();
+    emit!(asm, "    ret").unwrap();
 }
 
 /// Emits `__aun_muls16_32`: signed widening 16x16->32 multiply.
 /// Entry: `DE` = lhs (i16), `BC` = rhs (i16).
 /// Return: `HLDE` = product (`HL` hi16, `DE` lo16). Clobbers `A, B, C, F`. Preserves `IX`.
-pub(super) fn emit_muls16_32_helper(asm: &mut String) {
-    writeln!(asm, "\n__aun_muls16_32:").unwrap();
-    writeln!(asm, "    ld a, d").unwrap();
-    writeln!(asm, "    xor b").unwrap();
-    writeln!(asm, "    push af").unwrap();
-    writeln!(asm, "    bit 7, d").unwrap();
-    writeln!(asm, "    jr z, __aun_muls16_32_pos1").unwrap();
-    writeln!(asm, "    xor a").unwrap();
-    writeln!(asm, "    sub e").unwrap();
-    writeln!(asm, "    ld e, a").unwrap();
-    writeln!(asm, "    sbc a, a").unwrap();
-    writeln!(asm, "    sub d").unwrap();
-    writeln!(asm, "    ld d, a").unwrap();
-    writeln!(asm, "__aun_muls16_32_pos1:").unwrap();
-    writeln!(asm, "    bit 7, b").unwrap();
-    writeln!(asm, "    jr z, __aun_muls16_32_pos2").unwrap();
-    writeln!(asm, "    xor a").unwrap();
-    writeln!(asm, "    sub c").unwrap();
-    writeln!(asm, "    ld c, a").unwrap();
-    writeln!(asm, "    sbc a, a").unwrap();
-    writeln!(asm, "    sub b").unwrap();
-    writeln!(asm, "    ld b, a").unwrap();
-    writeln!(asm, "__aun_muls16_32_pos2:").unwrap();
-    writeln!(asm, "    call __aun_mulu16_32").unwrap();
-    writeln!(asm, "    pop af").unwrap();
-    writeln!(asm, "    rla").unwrap();
-    writeln!(asm, "    ret nc").unwrap();
-    writeln!(asm, "    xor a").unwrap();
-    writeln!(asm, "    sub e").unwrap();
-    writeln!(asm, "    ld e, a").unwrap();
-    writeln!(asm, "    ld a, 0").unwrap();
-    writeln!(asm, "    sbc a, d").unwrap();
-    writeln!(asm, "    ld d, a").unwrap();
-    writeln!(asm, "    ld a, 0").unwrap();
-    writeln!(asm, "    sbc a, l").unwrap();
-    writeln!(asm, "    ld l, a").unwrap();
-    writeln!(asm, "    ld a, 0").unwrap();
-    writeln!(asm, "    sbc a, h").unwrap();
-    writeln!(asm, "    ld h, a").unwrap();
-    writeln!(asm, "    ret").unwrap();
+pub(super) fn emit_muls16_32_helper(asm: &mut LirEmission) {
+    emit!(asm, "\n__aun_muls16_32:").unwrap();
+    emit!(asm, "    ld a, d").unwrap();
+    emit!(asm, "    xor b").unwrap();
+    emit!(asm, "    push af").unwrap();
+    emit!(asm, "    bit 7, d").unwrap();
+    emit!(asm, "    jr z, __aun_muls16_32_pos1").unwrap();
+    emit!(asm, "    xor a").unwrap();
+    emit!(asm, "    sub e").unwrap();
+    emit!(asm, "    ld e, a").unwrap();
+    emit!(asm, "    sbc a, a").unwrap();
+    emit!(asm, "    sub d").unwrap();
+    emit!(asm, "    ld d, a").unwrap();
+    emit!(asm, "__aun_muls16_32_pos1:").unwrap();
+    emit!(asm, "    bit 7, b").unwrap();
+    emit!(asm, "    jr z, __aun_muls16_32_pos2").unwrap();
+    emit!(asm, "    xor a").unwrap();
+    emit!(asm, "    sub c").unwrap();
+    emit!(asm, "    ld c, a").unwrap();
+    emit!(asm, "    sbc a, a").unwrap();
+    emit!(asm, "    sub b").unwrap();
+    emit!(asm, "    ld b, a").unwrap();
+    emit!(asm, "__aun_muls16_32_pos2:").unwrap();
+    emit!(asm, "    call __aun_mulu16_32").unwrap();
+    emit!(asm, "    pop af").unwrap();
+    emit!(asm, "    rla").unwrap();
+    emit!(asm, "    ret nc").unwrap();
+    emit!(asm, "    xor a").unwrap();
+    emit!(asm, "    sub e").unwrap();
+    emit!(asm, "    ld e, a").unwrap();
+    emit!(asm, "    ld a, 0").unwrap();
+    emit!(asm, "    sbc a, d").unwrap();
+    emit!(asm, "    ld d, a").unwrap();
+    emit!(asm, "    ld a, 0").unwrap();
+    emit!(asm, "    sbc a, l").unwrap();
+    emit!(asm, "    ld l, a").unwrap();
+    emit!(asm, "    ld a, 0").unwrap();
+    emit!(asm, "    sbc a, h").unwrap();
+    emit!(asm, "    ld h, a").unwrap();
+    emit!(asm, "    ret").unwrap();
 }
 
 /// Emits `__aun_mulfix_u16` / `__aun_mulfix_s16`: bits 0..23 of a 16x16 product, which is
@@ -700,8 +700,8 @@ pub(super) fn emit_muls16_32_helper(asm: &mut String) {
 /// (rounding toward minus infinity). Fast paths handle 8x8 (`|a|, |b| < 1.0`), 8x16,
 /// zero, raw 1, and 1.0 (`0x0100`); the 8-bit fraction loop is unrolled so `B` stays live
 /// without saving `BC`, and the integer loop exits as soon as `srl a` clears `A`.
-pub(super) fn emit_mulfix16_helper(asm: &mut String) {
-    asm.push_str(
+pub(super) fn emit_mulfix16_helper(asm: &mut LirEmission) {
+    asm.emit_text(
         "
 __aun_mulfix_s16:
     ld a, h
@@ -942,353 +942,353 @@ __aun_mulfix_8x8_7:
 /// Return: `HLDE` = quotient (`__aun_udiv32` / `__aun_udivrem32`) or remainder (`__aun_urem32`).
 /// For `__aun_udivrem32`, `[sp+2..5]` (the stacked divisor frame) is overwritten with remainder.
 /// Clobbers `A, B, C, F, IY`. Preserves `IX`.
-pub(super) fn emit_udiv32_helper(asm: &mut String) {
-    writeln!(asm, "\n__aun_udiv32:").unwrap();
-    writeln!(asm, "    xor a").unwrap();
-    writeln!(asm, "    jr __aun_udivmod32").unwrap();
-    writeln!(asm, "__aun_urem32:").unwrap();
-    writeln!(asm, "    ld a, 1").unwrap();
-    writeln!(asm, "    jr __aun_udivmod32").unwrap();
-    writeln!(asm, "__aun_udivrem32:").unwrap();
-    writeln!(asm, "    ld a, 2").unwrap();
-    writeln!(asm, "__aun_udivmod32:").unwrap();
-    writeln!(asm, "    ld bc, 0").unwrap();
-    writeln!(asm, "    push bc").unwrap();
-    writeln!(asm, "    push bc").unwrap();
-    writeln!(asm, "    ld iy, 0").unwrap();
-    writeln!(asm, "    add iy, sp").unwrap();
-    writeln!(asm, "    ld c, a").unwrap();
-    writeln!(asm, "    ld b, 32").unwrap();
-    writeln!(asm, "__aun_udiv32_lp:").unwrap();
-    writeln!(asm, "    sla e").unwrap();
-    writeln!(asm, "    rl d").unwrap();
-    writeln!(asm, "    rl l").unwrap();
-    writeln!(asm, "    rl h").unwrap();
-    writeln!(asm, "    rl (iy + 0)").unwrap();
-    writeln!(asm, "    rl (iy + 1)").unwrap();
-    writeln!(asm, "    rl (iy + 2)").unwrap();
-    writeln!(asm, "    rl (iy + 3)").unwrap();
-    writeln!(asm, "    jr c, __aun_udiv32_do_sub").unwrap();
-    writeln!(asm, "    ld a, (iy + 3)").unwrap();
-    writeln!(asm, "    cp (iy + 9)").unwrap();
-    writeln!(asm, "    jr c, __aun_udiv32_no_sub").unwrap();
-    writeln!(asm, "    jr nz, __aun_udiv32_do_sub").unwrap();
-    writeln!(asm, "    ld a, (iy + 2)").unwrap();
-    writeln!(asm, "    cp (iy + 8)").unwrap();
-    writeln!(asm, "    jr c, __aun_udiv32_no_sub").unwrap();
-    writeln!(asm, "    jr nz, __aun_udiv32_do_sub").unwrap();
-    writeln!(asm, "    ld a, (iy + 1)").unwrap();
-    writeln!(asm, "    cp (iy + 7)").unwrap();
-    writeln!(asm, "    jr c, __aun_udiv32_no_sub").unwrap();
-    writeln!(asm, "    jr nz, __aun_udiv32_do_sub").unwrap();
-    writeln!(asm, "    ld a, (iy + 0)").unwrap();
-    writeln!(asm, "    cp (iy + 6)").unwrap();
-    writeln!(asm, "    jr c, __aun_udiv32_no_sub").unwrap();
-    writeln!(asm, "__aun_udiv32_do_sub:").unwrap();
-    writeln!(asm, "    ld a, (iy + 0)").unwrap();
-    writeln!(asm, "    sub (iy + 6)").unwrap();
-    writeln!(asm, "    ld (iy + 0), a").unwrap();
-    writeln!(asm, "    ld a, (iy + 1)").unwrap();
-    writeln!(asm, "    sbc a, (iy + 7)").unwrap();
-    writeln!(asm, "    ld (iy + 1), a").unwrap();
-    writeln!(asm, "    ld a, (iy + 2)").unwrap();
-    writeln!(asm, "    sbc a, (iy + 8)").unwrap();
-    writeln!(asm, "    ld (iy + 2), a").unwrap();
-    writeln!(asm, "    ld a, (iy + 3)").unwrap();
-    writeln!(asm, "    sbc a, (iy + 9)").unwrap();
-    writeln!(asm, "    ld (iy + 3), a").unwrap();
-    writeln!(asm, "    inc e").unwrap();
-    writeln!(asm, "__aun_udiv32_no_sub:").unwrap();
-    writeln!(asm, "    djnz __aun_udiv32_lp").unwrap();
-    writeln!(asm, "    bit 0, c").unwrap();
-    writeln!(asm, "    jr nz, __aun_udiv32_want_rem").unwrap();
-    writeln!(asm, "    bit 1, c").unwrap();
-    writeln!(asm, "    jr z, __aun_udiv32_done").unwrap();
-    writeln!(asm, "    ld a, (iy + 0)").unwrap();
-    writeln!(asm, "    ld (iy + 6), a").unwrap();
-    writeln!(asm, "    ld a, (iy + 1)").unwrap();
-    writeln!(asm, "    ld (iy + 7), a").unwrap();
-    writeln!(asm, "    ld a, (iy + 2)").unwrap();
-    writeln!(asm, "    ld (iy + 8), a").unwrap();
-    writeln!(asm, "    ld a, (iy + 3)").unwrap();
-    writeln!(asm, "    ld (iy + 9), a").unwrap();
-    writeln!(asm, "    jr __aun_udiv32_done").unwrap();
-    writeln!(asm, "__aun_udiv32_want_rem:").unwrap();
-    writeln!(asm, "    ld e, (iy + 0)").unwrap();
-    writeln!(asm, "    ld d, (iy + 1)").unwrap();
-    writeln!(asm, "    ld l, (iy + 2)").unwrap();
-    writeln!(asm, "    ld h, (iy + 3)").unwrap();
-    writeln!(asm, "__aun_udiv32_done:").unwrap();
-    writeln!(asm, "    pop bc").unwrap();
-    writeln!(asm, "    pop bc").unwrap();
-    writeln!(asm, "    ret").unwrap();
+pub(super) fn emit_udiv32_helper(asm: &mut LirEmission) {
+    emit!(asm, "\n__aun_udiv32:").unwrap();
+    emit!(asm, "    xor a").unwrap();
+    emit!(asm, "    jr __aun_udivmod32").unwrap();
+    emit!(asm, "__aun_urem32:").unwrap();
+    emit!(asm, "    ld a, 1").unwrap();
+    emit!(asm, "    jr __aun_udivmod32").unwrap();
+    emit!(asm, "__aun_udivrem32:").unwrap();
+    emit!(asm, "    ld a, 2").unwrap();
+    emit!(asm, "__aun_udivmod32:").unwrap();
+    emit!(asm, "    ld bc, 0").unwrap();
+    emit!(asm, "    push bc").unwrap();
+    emit!(asm, "    push bc").unwrap();
+    emit!(asm, "    ld iy, 0").unwrap();
+    emit!(asm, "    add iy, sp").unwrap();
+    emit!(asm, "    ld c, a").unwrap();
+    emit!(asm, "    ld b, 32").unwrap();
+    emit!(asm, "__aun_udiv32_lp:").unwrap();
+    emit!(asm, "    sla e").unwrap();
+    emit!(asm, "    rl d").unwrap();
+    emit!(asm, "    rl l").unwrap();
+    emit!(asm, "    rl h").unwrap();
+    emit!(asm, "    rl (iy + 0)").unwrap();
+    emit!(asm, "    rl (iy + 1)").unwrap();
+    emit!(asm, "    rl (iy + 2)").unwrap();
+    emit!(asm, "    rl (iy + 3)").unwrap();
+    emit!(asm, "    jr c, __aun_udiv32_do_sub").unwrap();
+    emit!(asm, "    ld a, (iy + 3)").unwrap();
+    emit!(asm, "    cp (iy + 9)").unwrap();
+    emit!(asm, "    jr c, __aun_udiv32_no_sub").unwrap();
+    emit!(asm, "    jr nz, __aun_udiv32_do_sub").unwrap();
+    emit!(asm, "    ld a, (iy + 2)").unwrap();
+    emit!(asm, "    cp (iy + 8)").unwrap();
+    emit!(asm, "    jr c, __aun_udiv32_no_sub").unwrap();
+    emit!(asm, "    jr nz, __aun_udiv32_do_sub").unwrap();
+    emit!(asm, "    ld a, (iy + 1)").unwrap();
+    emit!(asm, "    cp (iy + 7)").unwrap();
+    emit!(asm, "    jr c, __aun_udiv32_no_sub").unwrap();
+    emit!(asm, "    jr nz, __aun_udiv32_do_sub").unwrap();
+    emit!(asm, "    ld a, (iy + 0)").unwrap();
+    emit!(asm, "    cp (iy + 6)").unwrap();
+    emit!(asm, "    jr c, __aun_udiv32_no_sub").unwrap();
+    emit!(asm, "__aun_udiv32_do_sub:").unwrap();
+    emit!(asm, "    ld a, (iy + 0)").unwrap();
+    emit!(asm, "    sub (iy + 6)").unwrap();
+    emit!(asm, "    ld (iy + 0), a").unwrap();
+    emit!(asm, "    ld a, (iy + 1)").unwrap();
+    emit!(asm, "    sbc a, (iy + 7)").unwrap();
+    emit!(asm, "    ld (iy + 1), a").unwrap();
+    emit!(asm, "    ld a, (iy + 2)").unwrap();
+    emit!(asm, "    sbc a, (iy + 8)").unwrap();
+    emit!(asm, "    ld (iy + 2), a").unwrap();
+    emit!(asm, "    ld a, (iy + 3)").unwrap();
+    emit!(asm, "    sbc a, (iy + 9)").unwrap();
+    emit!(asm, "    ld (iy + 3), a").unwrap();
+    emit!(asm, "    inc e").unwrap();
+    emit!(asm, "__aun_udiv32_no_sub:").unwrap();
+    emit!(asm, "    djnz __aun_udiv32_lp").unwrap();
+    emit!(asm, "    bit 0, c").unwrap();
+    emit!(asm, "    jr nz, __aun_udiv32_want_rem").unwrap();
+    emit!(asm, "    bit 1, c").unwrap();
+    emit!(asm, "    jr z, __aun_udiv32_done").unwrap();
+    emit!(asm, "    ld a, (iy + 0)").unwrap();
+    emit!(asm, "    ld (iy + 6), a").unwrap();
+    emit!(asm, "    ld a, (iy + 1)").unwrap();
+    emit!(asm, "    ld (iy + 7), a").unwrap();
+    emit!(asm, "    ld a, (iy + 2)").unwrap();
+    emit!(asm, "    ld (iy + 8), a").unwrap();
+    emit!(asm, "    ld a, (iy + 3)").unwrap();
+    emit!(asm, "    ld (iy + 9), a").unwrap();
+    emit!(asm, "    jr __aun_udiv32_done").unwrap();
+    emit!(asm, "__aun_udiv32_want_rem:").unwrap();
+    emit!(asm, "    ld e, (iy + 0)").unwrap();
+    emit!(asm, "    ld d, (iy + 1)").unwrap();
+    emit!(asm, "    ld l, (iy + 2)").unwrap();
+    emit!(asm, "    ld h, (iy + 3)").unwrap();
+    emit!(asm, "__aun_udiv32_done:").unwrap();
+    emit!(asm, "    pop bc").unwrap();
+    emit!(asm, "    pop bc").unwrap();
+    emit!(asm, "    ret").unwrap();
 }
 
 /// Emits `__aun_sdiv32` and `__aun_srem32` wrapping `__aun_udiv32`/`__aun_urem32`.
 /// Truncates toward zero; remainder carries dividend sign.
-pub(super) fn emit_sdiv32_helper(asm: &mut String) {
-    writeln!(asm, "\n__aun_sdiv32:").unwrap();
-    writeln!(asm, "    ld c, 0").unwrap();
-    writeln!(asm, "    jr __aun_sdivmod32").unwrap();
-    writeln!(asm, "__aun_srem32:").unwrap();
-    writeln!(asm, "    ld c, 1").unwrap();
-    writeln!(asm, "__aun_sdivmod32:").unwrap();
-    writeln!(asm, "    ld iy, 0").unwrap();
-    writeln!(asm, "    add iy, sp").unwrap();
-    writeln!(asm, "    bit 7, h").unwrap();
-    writeln!(asm, "    jr z, __aun_sdiv_lhs_ok").unwrap();
-    writeln!(asm, "    set 1, c").unwrap();
-    writeln!(asm, "    set 2, c").unwrap();
-    writeln!(asm, "    call __aun_neg_hlde").unwrap();
-    writeln!(asm, "__aun_sdiv_lhs_ok:").unwrap();
-    writeln!(asm, "    ld a, (iy + 5)").unwrap();
-    writeln!(asm, "    bit 7, a").unwrap();
-    writeln!(asm, "    jr z, __aun_sdiv_rhs_ok").unwrap();
-    writeln!(asm, "    ld a, c").unwrap();
-    writeln!(asm, "    xor 4").unwrap();
-    writeln!(asm, "    ld c, a").unwrap();
-    writeln!(asm, "    xor a").unwrap();
-    writeln!(asm, "    sub (iy + 2)").unwrap();
-    writeln!(asm, "    ld (iy + 2), a").unwrap();
-    writeln!(asm, "    ld a, 0").unwrap();
-    writeln!(asm, "    sbc a, (iy + 3)").unwrap();
-    writeln!(asm, "    ld (iy + 3), a").unwrap();
-    writeln!(asm, "    ld a, 0").unwrap();
-    writeln!(asm, "    sbc a, (iy + 4)").unwrap();
-    writeln!(asm, "    ld (iy + 4), a").unwrap();
-    writeln!(asm, "    ld a, 0").unwrap();
-    writeln!(asm, "    sbc a, (iy + 5)").unwrap();
-    writeln!(asm, "    ld (iy + 5), a").unwrap();
-    writeln!(asm, "__aun_sdiv_rhs_ok:").unwrap();
-    writeln!(asm, "    push bc").unwrap();
-    writeln!(asm, "    ld a, c").unwrap();
-    writeln!(asm, "    ld c, (iy + 4)").unwrap();
-    writeln!(asm, "    ld b, (iy + 5)").unwrap();
-    writeln!(asm, "    push bc").unwrap();
-    writeln!(asm, "    ld c, (iy + 2)").unwrap();
-    writeln!(asm, "    ld b, (iy + 3)").unwrap();
-    writeln!(asm, "    push bc").unwrap();
-    writeln!(asm, "    bit 0, a").unwrap();
-    writeln!(asm, "    jr nz, __aun_sdiv_call_rem").unwrap();
-    writeln!(asm, "    call __aun_udiv32").unwrap();
-    writeln!(asm, "    jr __aun_sdiv_after_call").unwrap();
-    writeln!(asm, "__aun_sdiv_call_rem:").unwrap();
-    writeln!(asm, "    call __aun_urem32").unwrap();
-    writeln!(asm, "__aun_sdiv_after_call:").unwrap();
-    writeln!(asm, "    pop bc").unwrap();
-    writeln!(asm, "    pop bc").unwrap();
-    writeln!(asm, "    pop bc").unwrap();
-    writeln!(asm, "    bit 0, c").unwrap();
-    writeln!(asm, "    jr nz, __aun_sdiv_chk_rem").unwrap();
-    writeln!(asm, "    bit 2, c").unwrap();
-    writeln!(asm, "    ret z").unwrap();
-    writeln!(asm, "    jr __aun_neg_hlde").unwrap();
-    writeln!(asm, "__aun_sdiv_chk_rem:").unwrap();
-    writeln!(asm, "    bit 1, c").unwrap();
-    writeln!(asm, "    ret z").unwrap();
-    writeln!(asm, "__aun_neg_hlde:").unwrap();
-    writeln!(asm, "    xor a").unwrap();
-    writeln!(asm, "    sub e").unwrap();
-    writeln!(asm, "    ld e, a").unwrap();
-    writeln!(asm, "    ld a, 0").unwrap();
-    writeln!(asm, "    sbc a, d").unwrap();
-    writeln!(asm, "    ld d, a").unwrap();
-    writeln!(asm, "    ld a, 0").unwrap();
-    writeln!(asm, "    sbc a, l").unwrap();
-    writeln!(asm, "    ld l, a").unwrap();
-    writeln!(asm, "    ld a, 0").unwrap();
-    writeln!(asm, "    sbc a, h").unwrap();
-    writeln!(asm, "    ld h, a").unwrap();
-    writeln!(asm, "    ret").unwrap();
+pub(super) fn emit_sdiv32_helper(asm: &mut LirEmission) {
+    emit!(asm, "\n__aun_sdiv32:").unwrap();
+    emit!(asm, "    ld c, 0").unwrap();
+    emit!(asm, "    jr __aun_sdivmod32").unwrap();
+    emit!(asm, "__aun_srem32:").unwrap();
+    emit!(asm, "    ld c, 1").unwrap();
+    emit!(asm, "__aun_sdivmod32:").unwrap();
+    emit!(asm, "    ld iy, 0").unwrap();
+    emit!(asm, "    add iy, sp").unwrap();
+    emit!(asm, "    bit 7, h").unwrap();
+    emit!(asm, "    jr z, __aun_sdiv_lhs_ok").unwrap();
+    emit!(asm, "    set 1, c").unwrap();
+    emit!(asm, "    set 2, c").unwrap();
+    emit!(asm, "    call __aun_neg_hlde").unwrap();
+    emit!(asm, "__aun_sdiv_lhs_ok:").unwrap();
+    emit!(asm, "    ld a, (iy + 5)").unwrap();
+    emit!(asm, "    bit 7, a").unwrap();
+    emit!(asm, "    jr z, __aun_sdiv_rhs_ok").unwrap();
+    emit!(asm, "    ld a, c").unwrap();
+    emit!(asm, "    xor 4").unwrap();
+    emit!(asm, "    ld c, a").unwrap();
+    emit!(asm, "    xor a").unwrap();
+    emit!(asm, "    sub (iy + 2)").unwrap();
+    emit!(asm, "    ld (iy + 2), a").unwrap();
+    emit!(asm, "    ld a, 0").unwrap();
+    emit!(asm, "    sbc a, (iy + 3)").unwrap();
+    emit!(asm, "    ld (iy + 3), a").unwrap();
+    emit!(asm, "    ld a, 0").unwrap();
+    emit!(asm, "    sbc a, (iy + 4)").unwrap();
+    emit!(asm, "    ld (iy + 4), a").unwrap();
+    emit!(asm, "    ld a, 0").unwrap();
+    emit!(asm, "    sbc a, (iy + 5)").unwrap();
+    emit!(asm, "    ld (iy + 5), a").unwrap();
+    emit!(asm, "__aun_sdiv_rhs_ok:").unwrap();
+    emit!(asm, "    push bc").unwrap();
+    emit!(asm, "    ld a, c").unwrap();
+    emit!(asm, "    ld c, (iy + 4)").unwrap();
+    emit!(asm, "    ld b, (iy + 5)").unwrap();
+    emit!(asm, "    push bc").unwrap();
+    emit!(asm, "    ld c, (iy + 2)").unwrap();
+    emit!(asm, "    ld b, (iy + 3)").unwrap();
+    emit!(asm, "    push bc").unwrap();
+    emit!(asm, "    bit 0, a").unwrap();
+    emit!(asm, "    jr nz, __aun_sdiv_call_rem").unwrap();
+    emit!(asm, "    call __aun_udiv32").unwrap();
+    emit!(asm, "    jr __aun_sdiv_after_call").unwrap();
+    emit!(asm, "__aun_sdiv_call_rem:").unwrap();
+    emit!(asm, "    call __aun_urem32").unwrap();
+    emit!(asm, "__aun_sdiv_after_call:").unwrap();
+    emit!(asm, "    pop bc").unwrap();
+    emit!(asm, "    pop bc").unwrap();
+    emit!(asm, "    pop bc").unwrap();
+    emit!(asm, "    bit 0, c").unwrap();
+    emit!(asm, "    jr nz, __aun_sdiv_chk_rem").unwrap();
+    emit!(asm, "    bit 2, c").unwrap();
+    emit!(asm, "    ret z").unwrap();
+    emit!(asm, "    jr __aun_neg_hlde").unwrap();
+    emit!(asm, "__aun_sdiv_chk_rem:").unwrap();
+    emit!(asm, "    bit 1, c").unwrap();
+    emit!(asm, "    ret z").unwrap();
+    emit!(asm, "__aun_neg_hlde:").unwrap();
+    emit!(asm, "    xor a").unwrap();
+    emit!(asm, "    sub e").unwrap();
+    emit!(asm, "    ld e, a").unwrap();
+    emit!(asm, "    ld a, 0").unwrap();
+    emit!(asm, "    sbc a, d").unwrap();
+    emit!(asm, "    ld d, a").unwrap();
+    emit!(asm, "    ld a, 0").unwrap();
+    emit!(asm, "    sbc a, l").unwrap();
+    emit!(asm, "    ld l, a").unwrap();
+    emit!(asm, "    ld a, 0").unwrap();
+    emit!(asm, "    sbc a, h").unwrap();
+    emit!(asm, "    ld h, a").unwrap();
+    emit!(asm, "    ret").unwrap();
 }
 
 /// Emits `__aun_udiv16` and `__aun_urem16`: unsigned 16-bit div/rem.
 /// Entry: `HL` = dividend, `DE` = divisor.
 /// Return: `HL` = quotient (`__aun_udiv16`) or remainder (`__aun_urem16`).
 /// Clobbers `A, B, C, D, E, H, L, F`. Preserves `IX, IY`.
-pub(super) fn emit_udiv16_helper(asm: &mut String) {
-    writeln!(asm, "\n__aun_udiv16:").unwrap();
-    writeln!(asm, "    call __aun_udivmod16").unwrap();
-    writeln!(asm, "    ld h, b").unwrap();
-    writeln!(asm, "    ld l, c").unwrap();
-    writeln!(asm, "    ret").unwrap();
-    writeln!(asm, "__aun_urem16:").unwrap();
-    writeln!(asm, "__aun_udivmod16:").unwrap();
-    writeln!(asm, "    ld b, h").unwrap();
-    writeln!(asm, "    ld c, l").unwrap();
-    writeln!(asm, "    ld hl, 0").unwrap();
-    writeln!(asm, "    ld a, 16").unwrap();
-    writeln!(asm, "__aun_udiv16_lp:").unwrap();
-    writeln!(asm, "    sla c").unwrap();
-    writeln!(asm, "    rl b").unwrap();
-    writeln!(asm, "    adc hl, hl").unwrap();
-    writeln!(asm, "    or a").unwrap();
-    writeln!(asm, "    sbc hl, de").unwrap();
-    writeln!(asm, "    jr nc, __aun_udiv16_set").unwrap();
-    writeln!(asm, "    add hl, de").unwrap();
-    writeln!(asm, "    jr __aun_udiv16_next").unwrap();
-    writeln!(asm, "__aun_udiv16_set:").unwrap();
-    writeln!(asm, "    inc c").unwrap();
-    writeln!(asm, "__aun_udiv16_next:").unwrap();
-    writeln!(asm, "    dec a").unwrap();
-    writeln!(asm, "    jr nz, __aun_udiv16_lp").unwrap();
-    writeln!(asm, "    ret").unwrap();
+pub(super) fn emit_udiv16_helper(asm: &mut LirEmission) {
+    emit!(asm, "\n__aun_udiv16:").unwrap();
+    emit!(asm, "    call __aun_udivmod16").unwrap();
+    emit!(asm, "    ld h, b").unwrap();
+    emit!(asm, "    ld l, c").unwrap();
+    emit!(asm, "    ret").unwrap();
+    emit!(asm, "__aun_urem16:").unwrap();
+    emit!(asm, "__aun_udivmod16:").unwrap();
+    emit!(asm, "    ld b, h").unwrap();
+    emit!(asm, "    ld c, l").unwrap();
+    emit!(asm, "    ld hl, 0").unwrap();
+    emit!(asm, "    ld a, 16").unwrap();
+    emit!(asm, "__aun_udiv16_lp:").unwrap();
+    emit!(asm, "    sla c").unwrap();
+    emit!(asm, "    rl b").unwrap();
+    emit!(asm, "    adc hl, hl").unwrap();
+    emit!(asm, "    or a").unwrap();
+    emit!(asm, "    sbc hl, de").unwrap();
+    emit!(asm, "    jr nc, __aun_udiv16_set").unwrap();
+    emit!(asm, "    add hl, de").unwrap();
+    emit!(asm, "    jr __aun_udiv16_next").unwrap();
+    emit!(asm, "__aun_udiv16_set:").unwrap();
+    emit!(asm, "    inc c").unwrap();
+    emit!(asm, "__aun_udiv16_next:").unwrap();
+    emit!(asm, "    dec a").unwrap();
+    emit!(asm, "    jr nz, __aun_udiv16_lp").unwrap();
+    emit!(asm, "    ret").unwrap();
 }
 
 /// Emits `__aun_sdiv16` and `__aun_srem16` wrapping `__aun_udivmod16`.
 /// Entry: `HL` = dividend, `DE` = divisor.
 /// Return: `HL` = signed quotient (`__aun_sdiv16`) or remainder (`__aun_srem16`, dividend sign).
 /// Clobbers `A, B, C, D, E, H, L, F`. Preserves `IX, IY`.
-pub(super) fn emit_sdiv16_helper(asm: &mut String) {
-    writeln!(asm, "\n__aun_sdiv16:").unwrap();
-    writeln!(asm, "    ld a, h").unwrap();
-    writeln!(asm, "    xor d").unwrap();
-    writeln!(asm, "    push af").unwrap();
-    writeln!(asm, "    call __aun_sdivmod16_abs").unwrap();
-    writeln!(asm, "    ld h, b").unwrap();
-    writeln!(asm, "    ld l, c").unwrap();
-    writeln!(asm, "    pop af").unwrap();
-    writeln!(asm, "    bit 7, a").unwrap();
-    writeln!(asm, "    ret z").unwrap();
-    writeln!(asm, "    jr __aun_neg_hl").unwrap();
-    writeln!(asm, "__aun_srem16:").unwrap();
-    writeln!(asm, "    ld a, h").unwrap();
-    writeln!(asm, "    push af").unwrap();
-    writeln!(asm, "    call __aun_sdivmod16_abs").unwrap();
-    writeln!(asm, "    pop af").unwrap();
-    writeln!(asm, "    bit 7, a").unwrap();
-    writeln!(asm, "    ret z").unwrap();
-    writeln!(asm, "    jr __aun_neg_hl").unwrap();
-    writeln!(asm, "__aun_sdivmod16_abs:").unwrap();
-    writeln!(asm, "    bit 7, h").unwrap();
-    writeln!(asm, "    jr z, __aun_sdiv16_lhs_ok").unwrap();
-    writeln!(asm, "    call __aun_neg_hl").unwrap();
-    writeln!(asm, "__aun_sdiv16_lhs_ok:").unwrap();
-    writeln!(asm, "    bit 7, d").unwrap();
-    writeln!(asm, "    jr z, __aun_sdiv16_rhs_ok").unwrap();
-    writeln!(asm, "    ex de, hl").unwrap();
-    writeln!(asm, "    call __aun_neg_hl").unwrap();
-    writeln!(asm, "    ex de, hl").unwrap();
-    writeln!(asm, "__aun_sdiv16_rhs_ok:").unwrap();
-    writeln!(asm, "    jp __aun_udivmod16").unwrap();
-    writeln!(asm, "__aun_neg_hl:").unwrap();
-    writeln!(asm, "    xor a").unwrap();
-    writeln!(asm, "    sub l").unwrap();
-    writeln!(asm, "    ld l, a").unwrap();
-    writeln!(asm, "    sbc a, a").unwrap();
-    writeln!(asm, "    sub h").unwrap();
-    writeln!(asm, "    ld h, a").unwrap();
-    writeln!(asm, "    ret").unwrap();
+pub(super) fn emit_sdiv16_helper(asm: &mut LirEmission) {
+    emit!(asm, "\n__aun_sdiv16:").unwrap();
+    emit!(asm, "    ld a, h").unwrap();
+    emit!(asm, "    xor d").unwrap();
+    emit!(asm, "    push af").unwrap();
+    emit!(asm, "    call __aun_sdivmod16_abs").unwrap();
+    emit!(asm, "    ld h, b").unwrap();
+    emit!(asm, "    ld l, c").unwrap();
+    emit!(asm, "    pop af").unwrap();
+    emit!(asm, "    bit 7, a").unwrap();
+    emit!(asm, "    ret z").unwrap();
+    emit!(asm, "    jr __aun_neg_hl").unwrap();
+    emit!(asm, "__aun_srem16:").unwrap();
+    emit!(asm, "    ld a, h").unwrap();
+    emit!(asm, "    push af").unwrap();
+    emit!(asm, "    call __aun_sdivmod16_abs").unwrap();
+    emit!(asm, "    pop af").unwrap();
+    emit!(asm, "    bit 7, a").unwrap();
+    emit!(asm, "    ret z").unwrap();
+    emit!(asm, "    jr __aun_neg_hl").unwrap();
+    emit!(asm, "__aun_sdivmod16_abs:").unwrap();
+    emit!(asm, "    bit 7, h").unwrap();
+    emit!(asm, "    jr z, __aun_sdiv16_lhs_ok").unwrap();
+    emit!(asm, "    call __aun_neg_hl").unwrap();
+    emit!(asm, "__aun_sdiv16_lhs_ok:").unwrap();
+    emit!(asm, "    bit 7, d").unwrap();
+    emit!(asm, "    jr z, __aun_sdiv16_rhs_ok").unwrap();
+    emit!(asm, "    ex de, hl").unwrap();
+    emit!(asm, "    call __aun_neg_hl").unwrap();
+    emit!(asm, "    ex de, hl").unwrap();
+    emit!(asm, "__aun_sdiv16_rhs_ok:").unwrap();
+    emit!(asm, "    jp __aun_udivmod16").unwrap();
+    emit!(asm, "__aun_neg_hl:").unwrap();
+    emit!(asm, "    xor a").unwrap();
+    emit!(asm, "    sub l").unwrap();
+    emit!(asm, "    ld l, a").unwrap();
+    emit!(asm, "    sbc a, a").unwrap();
+    emit!(asm, "    sub h").unwrap();
+    emit!(asm, "    ld h, a").unwrap();
+    emit!(asm, "    ret").unwrap();
 }
 
 /// Emits `__aun_udiv8` and `__aun_urem8`: unsigned 8-bit div/rem.
 /// Entry: `A` = dividend, `E` = divisor.
 /// Return: `A` = quotient (`__aun_udiv8`) or remainder (`__aun_urem8`).
 /// Clobbers `A, B, D, E, F`. Preserves `BC`'s `C` (clobbers `B`), `HL, IX, IY`.
-pub(super) fn emit_udiv8_helper(asm: &mut String) {
-    writeln!(asm, "\n__aun_udiv8:").unwrap();
-    writeln!(asm, "    call __aun_udivmod8").unwrap();
-    writeln!(asm, "    ld a, d").unwrap();
-    writeln!(asm, "    ret").unwrap();
-    writeln!(asm, "__aun_urem8:").unwrap();
-    writeln!(asm, "__aun_udivmod8:").unwrap();
-    writeln!(asm, "    ld d, a").unwrap();
-    writeln!(asm, "    xor a").unwrap();
-    writeln!(asm, "    ld b, 8").unwrap();
-    writeln!(asm, "__aun_udiv8_lp:").unwrap();
-    writeln!(asm, "    sla d").unwrap();
-    writeln!(asm, "    rla").unwrap();
-    writeln!(asm, "    cp e").unwrap();
-    writeln!(asm, "    jr c, __aun_udiv8_next").unwrap();
-    writeln!(asm, "    sub e").unwrap();
-    writeln!(asm, "    inc d").unwrap();
-    writeln!(asm, "__aun_udiv8_next:").unwrap();
-    writeln!(asm, "    djnz __aun_udiv8_lp").unwrap();
-    writeln!(asm, "    ret").unwrap();
+pub(super) fn emit_udiv8_helper(asm: &mut LirEmission) {
+    emit!(asm, "\n__aun_udiv8:").unwrap();
+    emit!(asm, "    call __aun_udivmod8").unwrap();
+    emit!(asm, "    ld a, d").unwrap();
+    emit!(asm, "    ret").unwrap();
+    emit!(asm, "__aun_urem8:").unwrap();
+    emit!(asm, "__aun_udivmod8:").unwrap();
+    emit!(asm, "    ld d, a").unwrap();
+    emit!(asm, "    xor a").unwrap();
+    emit!(asm, "    ld b, 8").unwrap();
+    emit!(asm, "__aun_udiv8_lp:").unwrap();
+    emit!(asm, "    sla d").unwrap();
+    emit!(asm, "    rla").unwrap();
+    emit!(asm, "    cp e").unwrap();
+    emit!(asm, "    jr c, __aun_udiv8_next").unwrap();
+    emit!(asm, "    sub e").unwrap();
+    emit!(asm, "    inc d").unwrap();
+    emit!(asm, "__aun_udiv8_next:").unwrap();
+    emit!(asm, "    djnz __aun_udiv8_lp").unwrap();
+    emit!(asm, "    ret").unwrap();
 }
 
 /// Emits `__aun_sdiv8` and `__aun_srem8` wrapping `__aun_udivmod8`.
 /// Entry: `A` = dividend, `E` = divisor.
 /// Return: `A` = signed quotient (`__aun_sdiv8`) or remainder (`__aun_srem8`, dividend sign).
 /// Clobbers `A, B, C, D, E, F`. Preserves `HL, IX, IY`.
-pub(super) fn emit_sdiv8_helper(asm: &mut String) {
-    writeln!(asm, "\n__aun_sdiv8:").unwrap();
-    writeln!(asm, "    ld c, a").unwrap();
-    writeln!(asm, "    xor e").unwrap();
-    writeln!(asm, "    push af").unwrap();
-    writeln!(asm, "    ld a, c").unwrap();
-    writeln!(asm, "    call __aun_sdivmod8_abs").unwrap();
-    writeln!(asm, "    ld a, d").unwrap();
-    writeln!(asm, "    pop bc").unwrap();
-    writeln!(asm, "    bit 7, b").unwrap();
-    writeln!(asm, "    ret z").unwrap();
-    writeln!(asm, "    neg").unwrap();
-    writeln!(asm, "    ret").unwrap();
-    writeln!(asm, "__aun_srem8:").unwrap();
-    writeln!(asm, "    push af").unwrap();
-    writeln!(asm, "    call __aun_sdivmod8_abs").unwrap();
-    writeln!(asm, "    pop bc").unwrap();
-    writeln!(asm, "    bit 7, b").unwrap();
-    writeln!(asm, "    ret z").unwrap();
-    writeln!(asm, "    neg").unwrap();
-    writeln!(asm, "    ret").unwrap();
-    writeln!(asm, "__aun_sdivmod8_abs:").unwrap();
-    writeln!(asm, "    bit 7, a").unwrap();
-    writeln!(asm, "    jr z, __aun_sdiv8_lhs_ok").unwrap();
-    writeln!(asm, "    neg").unwrap();
-    writeln!(asm, "__aun_sdiv8_lhs_ok:").unwrap();
-    writeln!(asm, "    bit 7, e").unwrap();
-    writeln!(asm, "    jr z, __aun_sdiv8_rhs_ok").unwrap();
-    writeln!(asm, "    ld c, a").unwrap();
-    writeln!(asm, "    ld a, e").unwrap();
-    writeln!(asm, "    neg").unwrap();
-    writeln!(asm, "    ld e, a").unwrap();
-    writeln!(asm, "    ld a, c").unwrap();
-    writeln!(asm, "__aun_sdiv8_rhs_ok:").unwrap();
-    writeln!(asm, "    jp __aun_udivmod8").unwrap();
+pub(super) fn emit_sdiv8_helper(asm: &mut LirEmission) {
+    emit!(asm, "\n__aun_sdiv8:").unwrap();
+    emit!(asm, "    ld c, a").unwrap();
+    emit!(asm, "    xor e").unwrap();
+    emit!(asm, "    push af").unwrap();
+    emit!(asm, "    ld a, c").unwrap();
+    emit!(asm, "    call __aun_sdivmod8_abs").unwrap();
+    emit!(asm, "    ld a, d").unwrap();
+    emit!(asm, "    pop bc").unwrap();
+    emit!(asm, "    bit 7, b").unwrap();
+    emit!(asm, "    ret z").unwrap();
+    emit!(asm, "    neg").unwrap();
+    emit!(asm, "    ret").unwrap();
+    emit!(asm, "__aun_srem8:").unwrap();
+    emit!(asm, "    push af").unwrap();
+    emit!(asm, "    call __aun_sdivmod8_abs").unwrap();
+    emit!(asm, "    pop bc").unwrap();
+    emit!(asm, "    bit 7, b").unwrap();
+    emit!(asm, "    ret z").unwrap();
+    emit!(asm, "    neg").unwrap();
+    emit!(asm, "    ret").unwrap();
+    emit!(asm, "__aun_sdivmod8_abs:").unwrap();
+    emit!(asm, "    bit 7, a").unwrap();
+    emit!(asm, "    jr z, __aun_sdiv8_lhs_ok").unwrap();
+    emit!(asm, "    neg").unwrap();
+    emit!(asm, "__aun_sdiv8_lhs_ok:").unwrap();
+    emit!(asm, "    bit 7, e").unwrap();
+    emit!(asm, "    jr z, __aun_sdiv8_rhs_ok").unwrap();
+    emit!(asm, "    ld c, a").unwrap();
+    emit!(asm, "    ld a, e").unwrap();
+    emit!(asm, "    neg").unwrap();
+    emit!(asm, "    ld e, a").unwrap();
+    emit!(asm, "    ld a, c").unwrap();
+    emit!(asm, "__aun_sdiv8_rhs_ok:").unwrap();
+    emit!(asm, "    jp __aun_udivmod8").unwrap();
 }
 
 /// Emits `__aun_mul8`: unsigned/wrapping 8x8->8 multiply.
 /// Entry: `A` = lhs, `E` = rhs.
 /// Return: `A` = low 8 bits of product. Clobbers `B, D, E, F`. Preserves `C, HL, IX, IY`.
-pub(super) fn emit_mul8_helper(asm: &mut String) {
-    writeln!(asm, "\n__aun_mul8:").unwrap();
-    writeln!(asm, "    ld d, a").unwrap();
-    writeln!(asm, "    xor a").unwrap();
-    writeln!(asm, "    ld b, 8").unwrap();
-    writeln!(asm, "__aun_mul8_lp:").unwrap();
-    writeln!(asm, "    srl d").unwrap();
-    writeln!(asm, "    jr nc, __aun_mul8_skip").unwrap();
-    writeln!(asm, "    add a, e").unwrap();
-    writeln!(asm, "__aun_mul8_skip:").unwrap();
-    writeln!(asm, "    sla e").unwrap();
-    writeln!(asm, "    djnz __aun_mul8_lp").unwrap();
-    writeln!(asm, "    ret").unwrap();
+pub(super) fn emit_mul8_helper(asm: &mut LirEmission) {
+    emit!(asm, "\n__aun_mul8:").unwrap();
+    emit!(asm, "    ld d, a").unwrap();
+    emit!(asm, "    xor a").unwrap();
+    emit!(asm, "    ld b, 8").unwrap();
+    emit!(asm, "__aun_mul8_lp:").unwrap();
+    emit!(asm, "    srl d").unwrap();
+    emit!(asm, "    jr nc, __aun_mul8_skip").unwrap();
+    emit!(asm, "    add a, e").unwrap();
+    emit!(asm, "__aun_mul8_skip:").unwrap();
+    emit!(asm, "    sla e").unwrap();
+    emit!(asm, "    djnz __aun_mul8_lp").unwrap();
+    emit!(asm, "    ret").unwrap();
 }
 
 /// Emits `__aun_udivrem32_8`: register-only unsigned `u32 / u8` div/rem (`divisor` in `1..=255`).
 /// Entry: `HLDE` = 32-bit unsigned dividend, `C` = non-zero 8-bit unsigned divisor.
 /// Return: `HLDE` = 32-bit quotient, `A` = 8-bit remainder.
 /// Clobbers `B, F`. Preserves `C, IX, IY` (0 stack, 0 RAM, 0 `IY`).
-pub(super) fn emit_udiv32_8_helper(asm: &mut String) {
-    writeln!(asm, "\n__aun_udivrem32_8:").unwrap();
-    writeln!(asm, "    xor a").unwrap();
-    writeln!(asm, "    ld b, 32").unwrap();
-    writeln!(asm, "__aun_udivrem32_8_lp:").unwrap();
-    writeln!(asm, "    sla e").unwrap();
-    writeln!(asm, "    rl d").unwrap();
-    writeln!(asm, "    rl l").unwrap();
-    writeln!(asm, "    rl h").unwrap();
-    writeln!(asm, "    rla").unwrap();
-    writeln!(asm, "    jr c, __aun_udivrem32_8_sub").unwrap();
-    writeln!(asm, "    cp c").unwrap();
-    writeln!(asm, "    jr c, __aun_udivrem32_8_next").unwrap();
-    writeln!(asm, "__aun_udivrem32_8_sub:").unwrap();
-    writeln!(asm, "    sub c").unwrap();
-    writeln!(asm, "    inc e").unwrap();
-    writeln!(asm, "__aun_udivrem32_8_next:").unwrap();
-    writeln!(asm, "    djnz __aun_udivrem32_8_lp").unwrap();
-    writeln!(asm, "    ret").unwrap();
+pub(super) fn emit_udiv32_8_helper(asm: &mut LirEmission) {
+    emit!(asm, "\n__aun_udivrem32_8:").unwrap();
+    emit!(asm, "    xor a").unwrap();
+    emit!(asm, "    ld b, 32").unwrap();
+    emit!(asm, "__aun_udivrem32_8_lp:").unwrap();
+    emit!(asm, "    sla e").unwrap();
+    emit!(asm, "    rl d").unwrap();
+    emit!(asm, "    rl l").unwrap();
+    emit!(asm, "    rl h").unwrap();
+    emit!(asm, "    rla").unwrap();
+    emit!(asm, "    jr c, __aun_udivrem32_8_sub").unwrap();
+    emit!(asm, "    cp c").unwrap();
+    emit!(asm, "    jr c, __aun_udivrem32_8_next").unwrap();
+    emit!(asm, "__aun_udivrem32_8_sub:").unwrap();
+    emit!(asm, "    sub c").unwrap();
+    emit!(asm, "    inc e").unwrap();
+    emit!(asm, "__aun_udivrem32_8_next:").unwrap();
+    emit!(asm, "    djnz __aun_udivrem32_8_lp").unwrap();
+    emit!(asm, "    ret").unwrap();
 }
 
 /// Returns `true` if `state_id` owns any mutable non-ROM `#[zero_on_enter]` buffer.
@@ -1305,7 +1305,7 @@ pub(super) fn has_zero_state_buffers(program: &IrProgram, machine_id: u32, state
 /// Emits Z80 zero-initialization sequences for any `#[zero_on_enter]` state buffers
 /// belonging to states in `enter_states`. Clobbers `A`, `HL`, `DE`, `BC` when returning `true`.
 pub(super) fn emit_zero_state_buffers(
-    asm: &mut String,
+    asm: &mut LirEmission,
     program: &IrProgram,
     layout: &crate::uchiguri::RamLayout,
     machine_id: u32,
@@ -1341,19 +1341,19 @@ pub(super) fn emit_zero_state_buffers(
         };
         match entry.size {
             1 => {
-                writeln!(asm, "    xor a").unwrap();
-                writeln!(asm, "    ld ({addr_expr}), a").unwrap();
+                emit!(asm, "    xor a").unwrap();
+                emit!(asm, "    ld ({addr_expr}), a").unwrap();
             }
             2 => {
-                writeln!(asm, "    ld hl, 0").unwrap();
-                writeln!(asm, "    ld ({addr_expr}), hl").unwrap();
+                emit!(asm, "    ld hl, 0").unwrap();
+                emit!(asm, "    ld ({addr_expr}), hl").unwrap();
             }
             n => {
-                writeln!(asm, "    ld hl, {addr_expr}").unwrap();
-                writeln!(asm, "    ld (hl), 0").unwrap();
-                writeln!(asm, "    ld de, {addr_next}").unwrap();
-                writeln!(asm, "    ld bc, {}", n - 1).unwrap();
-                writeln!(asm, "    ldir").unwrap();
+                emit!(asm, "    ld hl, {addr_expr}").unwrap();
+                emit!(asm, "    ld (hl), 0").unwrap();
+                emit!(asm, "    ld de, {addr_next}").unwrap();
+                emit!(asm, "    ld bc, {}", n - 1).unwrap();
+                emit!(asm, "    ldir").unwrap();
             }
         }
         emitted = true;
@@ -1375,7 +1375,7 @@ pub(super) fn emit_swap_tables_and_trampolines(
     pass1_placeholders: bool,
     trampolines: &std::collections::BTreeSet<super::TrampolineKey>,
     panic_stub: &mut bool,
-    asm: &mut String,
+    asm: &mut LirEmission,
 ) {
     let swap_fn_sym: Option<String> = program
         .target
@@ -1395,17 +1395,17 @@ pub(super) fn emit_swap_tables_and_trampolines(
             if all_blobs.is_empty() {
                 continue;
             }
-            writeln!(asm, "\n__aun_swap_m{}_t{}:", key.machine_id, key.to_state).unwrap();
+            emit!(asm, "\n__aun_swap_m{}_t{}:", key.machine_id, key.to_state).unwrap();
             for &bi in &all_blobs {
                 let spec = &plan.blobs[bi];
                 let (dst, size) = resolved_blob_spans.get(bi).copied().unwrap_or((0, 0));
-                writeln!(asm, "    .db 0x{:02X}, 0x{:02X}", spec.blob_id, spec.space_id).unwrap();
-                writeln!(asm, "    .dw 0x{dst:04X}, 0x{size:04X}").unwrap();
+                emit!(asm, "    .db 0x{:02X}, 0x{:02X}", spec.blob_id, spec.space_id).unwrap();
+                emit!(asm, "    .dw 0x{dst:04X}, 0x{size:04X}").unwrap();
             }
         }
     }
 
-    let emit_swap_slice = |asm: &mut String, mid: u32, to_state: u8, lca: Option<u8>| {
+    let emit_swap_slice = |asm: &mut LirEmission, mid: u32, to_state: u8, lca: Option<u8>| {
         let enter_blobs = plan.blobs_for_enter_chain(program, mid, lca, to_state);
         if enter_blobs.is_empty() {
             return;
@@ -1416,12 +1416,12 @@ pub(super) fn emit_swap_tables_and_trampolines(
             let count = enter_blobs.len();
             let tbl_lbl = format!("__aun_swap_m{mid}_t{to_state}");
             if skip == 0 {
-                writeln!(asm, "    ld de, {tbl_lbl}").unwrap();
+                emit!(asm, "    ld de, {tbl_lbl}").unwrap();
             } else {
-                writeln!(asm, "    ld de, {tbl_lbl} + {}", skip * 6).unwrap();
+                emit!(asm, "    ld de, {tbl_lbl} + {}", skip * 6).unwrap();
             }
-            writeln!(asm, "    ld hl, {count}").unwrap();
-            writeln!(asm, "    call {ssym}").unwrap();
+            emit!(asm, "    ld hl, {count}").unwrap();
+            emit!(asm, "    call {ssym}").unwrap();
         } else {
             for &bi in &enter_blobs {
                 let spec = &plan.blobs[bi];
@@ -1437,52 +1437,52 @@ pub(super) fn emit_swap_tables_and_trampolines(
                         } else {
                             spec.blob_id
                         };
-                        writeln!(asm, "    ld a, {arg_val}").unwrap();
-                        writeln!(asm, "    call {load_fn}").unwrap();
+                        emit!(asm, "    ld a, {arg_val}").unwrap();
+                        emit!(asm, "    call {load_fn}").unwrap();
                     }
                 }
             }
         }
     };
 
-    let emit_copy_tag_smc = |asm: &mut String, mdef: &MachineDef, key: super::TrampolineKey| {
+    let emit_copy_tag_smc = |asm: &mut LirEmission, mdef: &MachineDef, key: super::TrampolineKey| {
         if key.copy_end > key.copy_start
             && let Some(stage_base) = layout.machine_stage_addr
         {
             let copy_len = key.copy_end - key.copy_start;
             let src_addr = stage_base.wrapping_add(key.copy_start);
             let dst_off = mdef.payload_offset.wrapping_add(key.copy_start);
-            writeln!(asm, "    pop hl").unwrap();
-            writeln!(asm, "    push hl").unwrap();
+            emit!(asm, "    pop hl").unwrap();
+            emit!(asm, "    push hl").unwrap();
             if dst_off > 0 {
-                writeln!(asm, "    ld de, 0x{dst_off:04X}").unwrap();
-                writeln!(asm, "    add hl, de").unwrap();
+                emit!(asm, "    ld de, 0x{dst_off:04X}").unwrap();
+                emit!(asm, "    add hl, de").unwrap();
             }
-            writeln!(asm, "    ex de, hl").unwrap();
-            writeln!(
+            emit!(asm, "    ex de, hl").unwrap();
+            emit!(
                 asm,
                 "    ld hl, {}",
                 super::fmt_uchiguri_imm(layout.ram_base, src_addr)
             )
             .unwrap();
             if copy_len == 1 {
-                writeln!(asm, "    ld a, (hl)").unwrap();
-                writeln!(asm, "    ld (de), a").unwrap();
+                emit!(asm, "    ld a, (hl)").unwrap();
+                emit!(asm, "    ld (de), a").unwrap();
             } else {
-                writeln!(asm, "    ld bc, {copy_len}").unwrap();
-                writeln!(asm, "    ldir").unwrap();
+                emit!(asm, "    ld bc, {copy_len}").unwrap();
+                emit!(asm, "    ldir").unwrap();
             }
         }
 
-        writeln!(asm, "    pop hl").unwrap();
-        writeln!(asm, "    push hl").unwrap();
+        emit!(asm, "    pop hl").unwrap();
+        emit!(asm, "    push hl").unwrap();
         if mdef.tag_offset > 0 {
-            writeln!(asm, "    ld de, 0x{:04X}", mdef.tag_offset).unwrap();
-            writeln!(asm, "    add hl, de").unwrap();
+            emit!(asm, "    ld de, 0x{:04X}", mdef.tag_offset).unwrap();
+            emit!(asm, "    add hl, de").unwrap();
         }
-        writeln!(asm, "    ld (hl), {}", key.to_state).unwrap();
-        writeln!(asm, "    inc hl").unwrap();
-        writeln!(asm, "    ld (hl), 0").unwrap();
+        emit!(asm, "    ld (hl), {}", key.to_state).unwrap();
+        emit!(asm, "    inc hl").unwrap();
+        emit!(asm, "    ld (hl), 0").unwrap();
 
         if mdef.smc {
             let methods = smc_methods(mdef);
@@ -1501,8 +1501,8 @@ pub(super) fn emit_swap_tables_and_trampolines(
                     } else {
                         tbl_sym
                     };
-                writeln!(asm, "    ld hl, {tbl_ref}").unwrap();
-                writeln!(asm, "    call {}", smc_bind_label(mdef)).unwrap();
+                emit!(asm, "    ld hl, {tbl_ref}").unwrap();
+                emit!(asm, "    call {}", smc_bind_label(mdef)).unwrap();
             } else {
                 for method in methods {
                     let target = mdef.states[key.to_state as usize]
@@ -1518,16 +1518,16 @@ pub(super) fn emit_swap_tables_and_trampolines(
                             )
                         })
                         .unwrap_or_else(|| "__aun_noop_ret".to_string());
-                    writeln!(asm, "    ld hl, {target}").unwrap();
-                    writeln!(asm, "    ld ({}_disp_{method}+1), hl", mdef.name).unwrap();
+                    emit!(asm, "    ld hl, {target}").unwrap();
+                    emit!(asm, "    ld ({}_disp_{method}+1), hl", mdef.name).unwrap();
                 }
             }
         }
     };
 
-    let emit_enter_chain = |asm: &mut String, fns: &[u32]| {
+    let emit_enter_chain = |asm: &mut LirEmission, fns: &[u32]| {
         if fns.is_empty() {
-            writeln!(asm, "    ret").unwrap();
+            emit!(asm, "    ret").unwrap();
             return;
         }
         for (i, &fid) in fns.iter().enumerate() {
@@ -1539,11 +1539,11 @@ pub(super) fn emit_swap_tables_and_trampolines(
                 fid,
             );
             if i + 1 < fns.len() {
-                writeln!(asm, "    push hl").unwrap();
-                writeln!(asm, "    call {tgt}").unwrap();
-                writeln!(asm, "    pop hl").unwrap();
+                emit!(asm, "    push hl").unwrap();
+                emit!(asm, "    call {tgt}").unwrap();
+                emit!(asm, "    pop hl").unwrap();
             } else {
-                writeln!(asm, "    jp {tgt}").unwrap();
+                emit!(asm, "    jp {tgt}").unwrap();
             }
         }
     };
@@ -1552,10 +1552,10 @@ pub(super) fn emit_swap_tables_and_trampolines(
     for &key in trampolines {
         let lbl = key.label();
         let mdef = &program.machines[key.machine_id as usize];
-        writeln!(asm, "\n{lbl}:").unwrap();
+        emit!(asm, "\n{lbl}:").unwrap();
 
         if let Some(from) = key.from_state {
-            writeln!(asm, "    push hl").unwrap();
+            emit!(asm, "    push hl").unwrap();
             let lca = mdef.lca(from, key.to_state);
             for anc in mdef.ancestors(from).into_iter().rev() {
                 let below_lca = lca.is_none_or(|l| anc != l && mdef.is_ancestor(l, anc));
@@ -1567,9 +1567,9 @@ pub(super) fn emit_swap_tables_and_trampolines(
                         pass1_placeholders,
                         exit_fn,
                     );
-                    writeln!(asm, "    pop hl").unwrap();
-                    writeln!(asm, "    push hl").unwrap();
-                    writeln!(asm, "    call {tgt}").unwrap();
+                    emit!(asm, "    pop hl").unwrap();
+                    emit!(asm, "    push hl").unwrap();
+                    emit!(asm, "    call {tgt}").unwrap();
                 }
             }
 
@@ -1581,7 +1581,7 @@ pub(super) fn emit_swap_tables_and_trampolines(
                 .filter(|&a| lca.is_none_or(|l| a != l && mdef.is_ancestor(l, a)))
                 .collect();
             emit_zero_state_buffers(asm, program, layout, key.machine_id, &enter_states);
-            writeln!(asm, "    pop hl").unwrap();
+            emit!(asm, "    pop hl").unwrap();
 
             let enter_fns: Vec<u32> = enter_states
                 .iter()
@@ -1630,65 +1630,65 @@ pub(super) fn emit_swap_tables_and_trampolines(
         let need_read_tag = opts.check_transitions || !exit_cases.is_empty() || need_old_state_saved;
 
         if !need_read_tag {
-            writeln!(asm, "    push hl").unwrap();
+            emit!(asm, "    push hl").unwrap();
         } else if mdef.tag_offset == 0 && !opts.check_transitions {
-            writeln!(asm, "    ld a, (hl)").unwrap();
+            emit!(asm, "    ld a, (hl)").unwrap();
             if need_old_state_saved {
-                writeln!(asm, "    push af").unwrap();
+                emit!(asm, "    push af").unwrap();
             }
-            writeln!(asm, "    push hl").unwrap();
+            emit!(asm, "    push hl").unwrap();
         } else {
-            writeln!(asm, "    push hl").unwrap();
+            emit!(asm, "    push hl").unwrap();
             if mdef.tag_offset > 0 {
-                writeln!(asm, "    ld bc, 0x{:04X}", mdef.tag_offset).unwrap();
-                writeln!(asm, "    add hl, bc").unwrap();
+                emit!(asm, "    ld bc, 0x{:04X}", mdef.tag_offset).unwrap();
+                emit!(asm, "    add hl, bc").unwrap();
             }
-            writeln!(asm, "    ld a, (hl)").unwrap();
+            emit!(asm, "    ld a, (hl)").unwrap();
 
             if opts.check_transitions {
                 *panic_stub = true;
-                writeln!(asm, "    push af").unwrap();
-                writeln!(asm, "    add a, a").unwrap();
-                writeln!(asm, "    ld c, a").unwrap();
-                writeln!(asm, "    ld b, 0").unwrap();
-                writeln!(asm, "    ld hl, {}_tmask", mdef.name).unwrap();
-                writeln!(asm, "    add hl, bc").unwrap();
+                emit!(asm, "    push af").unwrap();
+                emit!(asm, "    add a, a").unwrap();
+                emit!(asm, "    ld c, a").unwrap();
+                emit!(asm, "    ld b, 0").unwrap();
+                emit!(asm, "    ld hl, {}_tmask", mdef.name).unwrap();
+                emit!(asm, "    add hl, bc").unwrap();
                 let bit = key.to_state;
                 if bit < 8 {
-                    writeln!(asm, "    ld a, (hl)").unwrap();
-                    writeln!(asm, "    bit {bit}, a").unwrap();
+                    emit!(asm, "    ld a, (hl)").unwrap();
+                    emit!(asm, "    bit {bit}, a").unwrap();
                 } else {
-                    writeln!(asm, "    inc hl").unwrap();
-                    writeln!(asm, "    ld a, (hl)").unwrap();
-                    writeln!(asm, "    bit {}, a", bit - 8).unwrap();
+                    emit!(asm, "    inc hl").unwrap();
+                    emit!(asm, "    ld a, (hl)").unwrap();
+                    emit!(asm, "    bit {}, a", bit - 8).unwrap();
                 }
-                writeln!(asm, "    jr nz, {lbl}_ok").unwrap();
-                writeln!(asm, "    pop af").unwrap();
-                writeln!(asm, "    pop hl").unwrap();
-                writeln!(asm, "    ex de, hl").unwrap();
-                writeln!(asm, "    ld a, {}", PanicCode::InvalidTransition as u8).unwrap();
-                writeln!(asm, "    call __aun_panic").unwrap();
-                writeln!(asm, "{lbl}_ok:").unwrap();
-                writeln!(asm, "    pop af").unwrap();
+                emit!(asm, "    jr nz, {lbl}_ok").unwrap();
+                emit!(asm, "    pop af").unwrap();
+                emit!(asm, "    pop hl").unwrap();
+                emit!(asm, "    ex de, hl").unwrap();
+                emit!(asm, "    ld a, {}", PanicCode::InvalidTransition as u8).unwrap();
+                emit!(asm, "    call __aun_panic").unwrap();
+                emit!(asm, "{lbl}_ok:").unwrap();
+                emit!(asm, "    pop af").unwrap();
             }
 
             if need_old_state_saved {
                 // Keep Stack as [ret_pc, old_state, maddr] with A = old_state
-                writeln!(asm, "    pop bc").unwrap();
-                writeln!(asm, "    push af").unwrap();
-                writeln!(asm, "    push bc").unwrap();
+                emit!(asm, "    pop bc").unwrap();
+                emit!(asm, "    push af").unwrap();
+                emit!(asm, "    push bc").unwrap();
             }
         }
 
         // Dynamic bottom-up on_exit
         if has_flat_exit {
-            writeln!(asm, "    pop hl").unwrap();
-            writeln!(asm, "    push hl").unwrap();
-            writeln!(asm, "    call {}_disp_on_exit", mdef.name).unwrap();
+            emit!(asm, "    pop hl").unwrap();
+            emit!(asm, "    push hl").unwrap();
+            emit!(asm, "    call {}_disp_on_exit", mdef.name).unwrap();
         } else if !exit_cases.is_empty() {
             for (ci, (sid, fns)) in exit_cases.iter().enumerate() {
-                writeln!(asm, "    cp {sid}").unwrap();
-                writeln!(asm, "    jr nz, {lbl}_ex_nx{ci}").unwrap();
+                emit!(asm, "    cp {sid}").unwrap();
+                emit!(asm, "    jr nz, {lbl}_ex_nx{ci}").unwrap();
                 for &fid in fns {
                     let tgt = super::resolve_fn_target(
                         program,
@@ -1697,56 +1697,56 @@ pub(super) fn emit_swap_tables_and_trampolines(
                         pass1_placeholders,
                         fid,
                     );
-                    writeln!(asm, "    pop hl").unwrap();
-                    writeln!(asm, "    push hl").unwrap();
-                    writeln!(asm, "    call {tgt}").unwrap();
+                    emit!(asm, "    pop hl").unwrap();
+                    emit!(asm, "    push hl").unwrap();
+                    emit!(asm, "    call {tgt}").unwrap();
                 }
-                writeln!(asm, "    jp {lbl}_ex_done").unwrap();
-                writeln!(asm, "{lbl}_ex_nx{ci}:").unwrap();
+                emit!(asm, "    jp {lbl}_ex_done").unwrap();
+                emit!(asm, "{lbl}_ex_nx{ci}:").unwrap();
             }
-            writeln!(asm, "{lbl}_ex_done:").unwrap();
+            emit!(asm, "{lbl}_ex_done:").unwrap();
         }
 
         // Dynamic overlay swap suffix strictly below runtime enclosing-boundary LCA
         if !all_blobs.is_empty() {
             if has_exit_call {
-                writeln!(asm, "    pop de").unwrap();
-                writeln!(asm, "    pop af").unwrap();
-                writeln!(asm, "    push af").unwrap();
-                writeln!(asm, "    push de").unwrap();
+                emit!(asm, "    pop de").unwrap();
+                emit!(asm, "    pop af").unwrap();
+                emit!(asm, "    push af").unwrap();
+                emit!(asm, "    push de").unwrap();
             }
             for (rev_k, &bi) in all_blobs.iter().enumerate().rev() {
                 let b_state = plan.blobs[bi].state_id;
                 let st_b = &mdef.states[b_state as usize];
                 let (lo, hi) = st_b.leaf_range;
                 if lo > 0 {
-                    writeln!(asm, "    cp {lo}").unwrap();
-                    writeln!(asm, "    jr c, {lbl}_sw_nx{rev_k}").unwrap();
+                    emit!(asm, "    cp {lo}").unwrap();
+                    emit!(asm, "    jr c, {lbl}_sw_nx{rev_k}").unwrap();
                 }
                 if hi < 255 {
-                    writeln!(asm, "    cp {}", hi + 1).unwrap();
-                    writeln!(asm, "    jr nc, {lbl}_sw_nx{rev_k}").unwrap();
+                    emit!(asm, "    cp {}", hi + 1).unwrap();
+                    emit!(asm, "    jr nc, {lbl}_sw_nx{rev_k}").unwrap();
                 }
                 emit_swap_slice(asm, key.machine_id, key.to_state, Some(b_state));
-                writeln!(asm, "    jp {lbl}_sw_done").unwrap();
-                writeln!(asm, "{lbl}_sw_nx{rev_k}:").unwrap();
+                emit!(asm, "    jp {lbl}_sw_done").unwrap();
+                emit!(asm, "{lbl}_sw_nx{rev_k}:").unwrap();
             }
             emit_swap_slice(asm, key.machine_id, key.to_state, None);
-            writeln!(asm, "{lbl}_sw_done:").unwrap();
+            emit!(asm, "{lbl}_sw_done:").unwrap();
         }
 
         // Staged copy, tag write, SMC patch
         emit_copy_tag_smc(asm, mdef, key);
 
         // Pop maddr into HL (and old_state into A when saved — stack clean!)
-        writeln!(asm, "    pop hl").unwrap();
+        emit!(asm, "    pop hl").unwrap();
         if need_old_state_saved {
-            writeln!(asm, "    pop af").unwrap();
+            emit!(asm, "    pop af").unwrap();
         }
 
         // Dynamic top-down on_enter strictly below runtime LCA
         if !any_enter && !any_zero {
-            writeln!(asm, "    ret").unwrap();
+            emit!(asm, "    ret").unwrap();
         } else if mdef.states.iter().all(|s| s.parent.is_none()) {
             let enter_fns: Vec<u32> = ancs
                 .iter()
@@ -1754,11 +1754,11 @@ pub(super) fn emit_swap_tables_and_trampolines(
                 .collect();
             if any_zero {
                 if !enter_fns.is_empty() {
-                    writeln!(asm, "    push hl").unwrap();
+                    emit!(asm, "    push hl").unwrap();
                 }
                 emit_zero_state_buffers(asm, program, layout, key.machine_id, &ancs);
                 if !enter_fns.is_empty() {
-                    writeln!(asm, "    pop hl").unwrap();
+                    emit!(asm, "    pop hl").unwrap();
                 }
             }
             emit_enter_chain(asm, &enter_fns);
@@ -1767,12 +1767,12 @@ pub(super) fn emit_swap_tables_and_trampolines(
                 let st_anc = &mdef.states[anc as usize];
                 let (lo, hi) = st_anc.leaf_range;
                 if lo > 0 {
-                    writeln!(asm, "    cp {lo}").unwrap();
-                    writeln!(asm, "    jr c, {lbl}_en_nx{ci}").unwrap();
+                    emit!(asm, "    cp {lo}").unwrap();
+                    emit!(asm, "    jr c, {lbl}_en_nx{ci}").unwrap();
                 }
                 if hi < 255 {
-                    writeln!(asm, "    cp {}", hi + 1).unwrap();
-                    writeln!(asm, "    jr nc, {lbl}_en_nx{ci}").unwrap();
+                    emit!(asm, "    cp {}", hi + 1).unwrap();
+                    emit!(asm, "    jr nc, {lbl}_en_nx{ci}").unwrap();
                 }
                 let enter_states: Vec<u8> = ancs
                     .iter()
@@ -1788,15 +1788,15 @@ pub(super) fn emit_swap_tables_and_trampolines(
                     .any(|&a| has_zero_state_buffers(program, key.machine_id, a))
                 {
                     if !enter_fns.is_empty() {
-                        writeln!(asm, "    push hl").unwrap();
+                        emit!(asm, "    push hl").unwrap();
                     }
                     emit_zero_state_buffers(asm, program, layout, key.machine_id, &enter_states);
                     if !enter_fns.is_empty() {
-                        writeln!(asm, "    pop hl").unwrap();
+                        emit!(asm, "    pop hl").unwrap();
                     }
                 }
                 emit_enter_chain(asm, &enter_fns);
-                writeln!(asm, "{lbl}_en_nx{ci}:").unwrap();
+                emit!(asm, "{lbl}_en_nx{ci}:").unwrap();
             }
             let enter_fns: Vec<u32> = ancs
                 .iter()
@@ -1804,11 +1804,11 @@ pub(super) fn emit_swap_tables_and_trampolines(
                 .collect();
             if any_zero {
                 if !enter_fns.is_empty() {
-                    writeln!(asm, "    push hl").unwrap();
+                    emit!(asm, "    push hl").unwrap();
                 }
                 emit_zero_state_buffers(asm, program, layout, key.machine_id, &ancs);
                 if !enter_fns.is_empty() {
-                    writeln!(asm, "    pop hl").unwrap();
+                    emit!(asm, "    pop hl").unwrap();
                 }
             }
             emit_enter_chain(asm, &enter_fns);

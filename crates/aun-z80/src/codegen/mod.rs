@@ -1,5 +1,12 @@
 //! Phase 1 Z80 code generator lowering `aun-ir` + *Uchiguri* static RAM layout to Z80 assembly.
 
+// Transitional spelling-preserving emission. Each line becomes LIR immediately.
+macro_rules! emit {
+    ($dst:expr, $($arg:tt)*) => {
+        $dst.emit_fmt(format_args!($($arg)*))
+    };
+}
+
 mod bcd;
 mod binop;
 pub(crate) mod func;
@@ -8,13 +15,13 @@ mod runtime;
 
 pub use crate::analysis::z80_sym;
 use crate::analysis::{ConstAddrSrc, FnAnalysis, ProgramAnalysis};
+use crate::lir::LirEmission;
 use crate::overlay::{ExternalAsm, LoadOpSpec, OverlayOwner, OverlayPlan};
 use crate::regalloc::{RegLoc, RegMask};
 use crate::uchiguri::RamLayout;
 use crate::CompileOptions;
 use aun_ir::*;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::fmt::Write;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub(super) struct TrampolineKey {
@@ -208,44 +215,44 @@ fn count_cold_signed_i16_cmps(program: &IrProgram, analysis: &ProgramAnalysis) -
     count
 }
 
-pub(super) fn emit_add_hl_disp_preserve_de(asm: &mut String, disp: i8) {
+pub(super) fn emit_add_hl_disp_preserve_de(asm: &mut LirEmission, disp: i8) {
     match disp {
         0 => {}
         1..=3 => {
             for _ in 0..disp {
-                writeln!(asm, "    inc hl").unwrap();
+                emit!(asm, "    inc hl").unwrap();
             }
         }
         -3..=-1 => {
             for _ in 0..(-disp) {
-                writeln!(asm, "    dec hl").unwrap();
+                emit!(asm, "    dec hl").unwrap();
             }
         }
         _ => {
-            writeln!(asm, "    push de").unwrap();
-            writeln!(asm, "    ld de, 0x{:04X}", disp as i16 as u16).unwrap();
-            writeln!(asm, "    add hl, de").unwrap();
-            writeln!(asm, "    pop de").unwrap();
+            emit!(asm, "    push de").unwrap();
+            emit!(asm, "    ld de, 0x{:04X}", disp as i16 as u16).unwrap();
+            emit!(asm, "    add hl, de").unwrap();
+            emit!(asm, "    pop de").unwrap();
         }
     }
 }
 
-pub(super) fn emit_add_hl_disp_clobber_de(asm: &mut String, disp: i8) {
+pub(super) fn emit_add_hl_disp_clobber_de(asm: &mut LirEmission, disp: i8) {
     match disp {
         0 => {}
         1..=3 => {
             for _ in 0..disp {
-                writeln!(asm, "    inc hl").unwrap();
+                emit!(asm, "    inc hl").unwrap();
             }
         }
         -3..=-1 => {
             for _ in 0..(-disp) {
-                writeln!(asm, "    dec hl").unwrap();
+                emit!(asm, "    dec hl").unwrap();
             }
         }
         _ => {
-            writeln!(asm, "    ld de, 0x{:04X}", disp as i16 as u16).unwrap();
-            writeln!(asm, "    add hl, de").unwrap();
+            emit!(asm, "    ld de, 0x{:04X}", disp as i16 as u16).unwrap();
+            emit!(asm, "    add hl, de").unwrap();
         }
     }
 }
@@ -340,9 +347,9 @@ pub(super) struct EmitCtx<'a> {
     pub cur_bb_inst_len: usize,
     pub use_cmp_s16_helper: bool,
     pub tail_jumped_trampoline: bool,
-    pub tail_cold_stubs: String,
+    pub tail_cold_stubs: LirEmission,
     pub runtime_needs: &'a mut RuntimeNeeds,
-    pub asm: &'a mut String,
+    pub asm: &'a mut LirEmission,
 }
 
 impl<'a> EmitCtx<'a> {
@@ -532,17 +539,17 @@ impl<'a> EmitCtx<'a> {
         if let Some(&c) = self.const_vals.get(&v) {
             let b = (c & 0xFF) as u8;
             if b == 0 {
-                writeln!(self.asm, "    xor a").unwrap();
+                emit!(self.asm, "    xor a").unwrap();
             } else {
-                writeln!(self.asm, "    ld a, 0x{b:02X}").unwrap();
+                emit!(self.asm, "    ld a, 0x{b:02X}").unwrap();
             }
         } else if let Some(&reg) = self.val_in_reg.get(&v) {
-            writeln!(self.asm, "    ld a, {}", reg.reg8_name()).unwrap();
+            emit!(self.asm, "    ld a, {}", reg.reg8_name()).unwrap();
         } else if let Some(&(disp, _)) = self.ix_val_loads.get(&v) {
-            writeln!(self.asm, "    ld a, (ix + {disp})").unwrap();
+            emit!(self.asm, "    ld a, (ix + {disp})").unwrap();
         } else {
             let va = self.fmt_val_mem(v);
-            writeln!(self.asm, "    ld a, {va}").unwrap();
+            emit!(self.asm, "    ld a, {va}").unwrap();
         }
     }
 
@@ -553,84 +560,84 @@ impl<'a> EmitCtx<'a> {
         self.hl_ptr = None;
         self.hl_val = None;
         if let Some(&c) = self.const_vals.get(&v) {
-            writeln!(self.asm, "    ld hl, 0x{:04X}", c as u16).unwrap();
+            emit!(self.asm, "    ld hl, 0x{:04X}", c as u16).unwrap();
         } else if let Some(&(addr, is_u)) = self.const_addrs.get(&v) {
             let imm = self.fmt_addr_imm(addr, is_u);
-            writeln!(self.asm, "    ld hl, {imm}").unwrap();
+            emit!(self.asm, "    ld hl, {imm}").unwrap();
         } else if let Some((sym, off)) = self.rom_addrs.get(&v) {
             if *off == 0 {
-                writeln!(self.asm, "    ld hl, {sym}").unwrap();
+                emit!(self.asm, "    ld hl, {sym}").unwrap();
             } else {
-                writeln!(self.asm, "    ld hl, {sym} + {off}").unwrap();
+                emit!(self.asm, "    ld hl, {sym} + {off}").unwrap();
             }
         } else if self.val_in_reg.get(&v) == Some(&RegLoc::BC) {
-            writeln!(self.asm, "    ld h, b").unwrap();
-            writeln!(self.asm, "    ld l, c").unwrap();
+            emit!(self.asm, "    ld h, b").unwrap();
+            emit!(self.asm, "    ld l, c").unwrap();
         } else if let Some(&(disp, _)) = self.ix_val_loads.get(&v) {
-            writeln!(self.asm, "    ld l, (ix + {disp})").unwrap();
-            writeln!(self.asm, "    ld h, (ix + {})", disp + 1).unwrap();
+            emit!(self.asm, "    ld l, (ix + {disp})").unwrap();
+            emit!(self.asm, "    ld h, (ix + {})", disp + 1).unwrap();
         } else if let Some(&disp) = self.ix_addrs.get(&v) {
-            writeln!(self.asm, "    push ix").unwrap();
-            writeln!(self.asm, "    pop hl").unwrap();
+            emit!(self.asm, "    push ix").unwrap();
+            emit!(self.asm, "    pop hl").unwrap();
             emit_add_hl_disp_preserve_de(self.asm, disp);
         } else if let Some(&disp) = self.iy_addrs.get(&v) {
-            writeln!(self.asm, "    push iy").unwrap();
-            writeln!(self.asm, "    pop hl").unwrap();
+            emit!(self.asm, "    push iy").unwrap();
+            emit!(self.asm, "    pop hl").unwrap();
             emit_add_hl_disp_preserve_de(self.asm, disp);
         } else if self.in_inner_ix_region
             && let Some(&disp) = self.outer_ix_addrs.get(&v)
             && let Some(sa) = self.outer_ix_spill_addr
         {
             let sa_mem = self.fmt_ram_mem(sa);
-            writeln!(self.asm, "    ld hl, {sa_mem}").unwrap();
+            emit!(self.asm, "    ld hl, {sa_mem}").unwrap();
             emit_add_hl_disp_preserve_de(self.asm, disp);
         } else {
             let va = self.fmt_val_mem(v);
-            writeln!(self.asm, "    ld hl, {va}").unwrap();
+            emit!(self.asm, "    ld hl, {va}").unwrap();
         }
     }
 
     pub(super) fn emit_load_de_from(&mut self, v: ValueId) {
         if let Some(&c) = self.const_vals.get(&v) {
-            writeln!(self.asm, "    ld de, 0x{:04X}", c as u16).unwrap();
+            emit!(self.asm, "    ld de, 0x{:04X}", c as u16).unwrap();
         } else if let Some(&(addr, is_u)) = self.const_addrs.get(&v) {
             let imm = self.fmt_addr_imm(addr, is_u);
-            writeln!(self.asm, "    ld de, {imm}").unwrap();
+            emit!(self.asm, "    ld de, {imm}").unwrap();
         } else if let Some((sym, off)) = self.rom_addrs.get(&v) {
             if *off == 0 {
-                writeln!(self.asm, "    ld de, {sym}").unwrap();
+                emit!(self.asm, "    ld de, {sym}").unwrap();
             } else {
-                writeln!(self.asm, "    ld de, {sym} + {off}").unwrap();
+                emit!(self.asm, "    ld de, {sym} + {off}").unwrap();
             }
         } else if self.val_in_reg.get(&v) == Some(&RegLoc::BC) {
-            writeln!(self.asm, "    ld d, b").unwrap();
-            writeln!(self.asm, "    ld e, c").unwrap();
+            emit!(self.asm, "    ld d, b").unwrap();
+            emit!(self.asm, "    ld e, c").unwrap();
         } else if let Some(&(disp, _)) = self.ix_val_loads.get(&v) {
-            writeln!(self.asm, "    ld e, (ix + {disp})").unwrap();
-            writeln!(self.asm, "    ld d, (ix + {})", disp + 1).unwrap();
+            emit!(self.asm, "    ld e, (ix + {disp})").unwrap();
+            emit!(self.asm, "    ld d, (ix + {})", disp + 1).unwrap();
         } else if let Some(&disp) = self.ix_addrs.get(&v) {
             if disp == 0 {
-                writeln!(self.asm, "    push ix").unwrap();
-                writeln!(self.asm, "    pop de").unwrap();
+                emit!(self.asm, "    push ix").unwrap();
+                emit!(self.asm, "    pop de").unwrap();
             } else {
-                writeln!(self.asm, "    push hl").unwrap();
-                writeln!(self.asm, "    push ix").unwrap();
-                writeln!(self.asm, "    pop hl").unwrap();
+                emit!(self.asm, "    push hl").unwrap();
+                emit!(self.asm, "    push ix").unwrap();
+                emit!(self.asm, "    pop hl").unwrap();
                 emit_add_hl_disp_clobber_de(self.asm, disp);
-                writeln!(self.asm, "    ex de, hl").unwrap();
-                writeln!(self.asm, "    pop hl").unwrap();
+                emit!(self.asm, "    ex de, hl").unwrap();
+                emit!(self.asm, "    pop hl").unwrap();
             }
         } else if let Some(&disp) = self.iy_addrs.get(&v) {
             if disp == 0 {
-                writeln!(self.asm, "    push iy").unwrap();
-                writeln!(self.asm, "    pop de").unwrap();
+                emit!(self.asm, "    push iy").unwrap();
+                emit!(self.asm, "    pop de").unwrap();
             } else {
-                writeln!(self.asm, "    push hl").unwrap();
-                writeln!(self.asm, "    push iy").unwrap();
-                writeln!(self.asm, "    pop hl").unwrap();
+                emit!(self.asm, "    push hl").unwrap();
+                emit!(self.asm, "    push iy").unwrap();
+                emit!(self.asm, "    pop hl").unwrap();
                 emit_add_hl_disp_clobber_de(self.asm, disp);
-                writeln!(self.asm, "    ex de, hl").unwrap();
-                writeln!(self.asm, "    pop hl").unwrap();
+                emit!(self.asm, "    ex de, hl").unwrap();
+                emit!(self.asm, "    pop hl").unwrap();
             }
         } else if self.in_inner_ix_region
             && let Some(&disp) = self.outer_ix_addrs.get(&v)
@@ -638,17 +645,17 @@ impl<'a> EmitCtx<'a> {
         {
             let sa_mem = self.fmt_ram_mem(sa);
             if disp == 0 {
-                writeln!(self.asm, "    ld de, {sa_mem}").unwrap();
+                emit!(self.asm, "    ld de, {sa_mem}").unwrap();
             } else {
-                writeln!(self.asm, "    push hl").unwrap();
-                writeln!(self.asm, "    ld hl, {sa_mem}").unwrap();
+                emit!(self.asm, "    push hl").unwrap();
+                emit!(self.asm, "    ld hl, {sa_mem}").unwrap();
                 emit_add_hl_disp_clobber_de(self.asm, disp);
-                writeln!(self.asm, "    ex de, hl").unwrap();
-                writeln!(self.asm, "    pop hl").unwrap();
+                emit!(self.asm, "    ex de, hl").unwrap();
+                emit!(self.asm, "    pop hl").unwrap();
             }
         } else {
             let va = self.fmt_val_mem(v);
-            writeln!(self.asm, "    ld de, {va}").unwrap();
+            emit!(self.asm, "    ld de, {va}").unwrap();
         }
     }
 
@@ -660,24 +667,24 @@ impl<'a> EmitCtx<'a> {
             self.emit_load_hl_from(len);
         } else if let Some(&c) = self.const_vals.get(&v) {
             let u = c as u32;
-            writeln!(self.asm, "    ld de, 0x{:04X}", (u & 0xFFFF) as u16).unwrap();
-            writeln!(self.asm, "    ld hl, 0x{:04X}", (u >> 16) as u16).unwrap();
+            emit!(self.asm, "    ld de, 0x{:04X}", (u & 0xFFFF) as u16).unwrap();
+            emit!(self.asm, "    ld hl, 0x{:04X}", (u >> 16) as u16).unwrap();
         } else if let Some(&(disp, _)) = self.ix_val_loads.get(&v) {
-            writeln!(self.asm, "    ld e, (ix + {disp})").unwrap();
-            writeln!(self.asm, "    ld d, (ix + {})", disp + 1).unwrap();
-            writeln!(self.asm, "    ld l, (ix + {})", disp + 2).unwrap();
-            writeln!(self.asm, "    ld h, (ix + {})", disp + 3).unwrap();
+            emit!(self.asm, "    ld e, (ix + {disp})").unwrap();
+            emit!(self.asm, "    ld d, (ix + {})", disp + 1).unwrap();
+            emit!(self.asm, "    ld l, (ix + {})", disp + 2).unwrap();
+            emit!(self.asm, "    ld h, (ix + {})", disp + 3).unwrap();
         } else if let Some(&(va, is_u)) = self.const_addr_loads.get(&v) {
             let m0 = self.fmt_addr_mem(va, is_u);
             let m2 = self.fmt_addr_mem(va.wrapping_add(2), is_u);
-            writeln!(self.asm, "    ld de, {m0}").unwrap();
-            writeln!(self.asm, "    ld hl, {m2}").unwrap();
+            emit!(self.asm, "    ld de, {m0}").unwrap();
+            emit!(self.asm, "    ld hl, {m2}").unwrap();
         } else {
             let va = self.val_loc(v);
             let m0 = self.fmt_ram_mem(va);
             let m2 = self.fmt_ram_mem(va.wrapping_add(2));
-            writeln!(self.asm, "    ld de, {m0}").unwrap();
-            writeln!(self.asm, "    ld hl, {m2}").unwrap();
+            emit!(self.asm, "    ld de, {m0}").unwrap();
+            emit!(self.asm, "    ld hl, {m2}").unwrap();
         }
     }
 
@@ -687,12 +694,12 @@ impl<'a> EmitCtx<'a> {
         } else if let Some(&(disp, _)) = self.ix_val_loads.get(&v) {
             let d0 = self.fmt_addr_mem(dst, dst_uchiguri);
             let d2 = self.fmt_addr_mem(dst.wrapping_add(2), dst_uchiguri);
-            writeln!(self.asm, "    ld l, (ix + {disp})").unwrap();
-            writeln!(self.asm, "    ld h, (ix + {})", disp + 1).unwrap();
-            writeln!(self.asm, "    ld {d0}, hl").unwrap();
-            writeln!(self.asm, "    ld l, (ix + {})", disp + 2).unwrap();
-            writeln!(self.asm, "    ld h, (ix + {})", disp + 3).unwrap();
-            writeln!(self.asm, "    ld {d2}, hl").unwrap();
+            emit!(self.asm, "    ld l, (ix + {disp})").unwrap();
+            emit!(self.asm, "    ld h, (ix + {})", disp + 1).unwrap();
+            emit!(self.asm, "    ld {d0}, hl").unwrap();
+            emit!(self.asm, "    ld l, (ix + {})", disp + 2).unwrap();
+            emit!(self.asm, "    ld h, (ix + {})", disp + 3).unwrap();
+            emit!(self.asm, "    ld {d2}, hl").unwrap();
         } else if let Some(&(va, is_u)) = self.const_addr_loads.get(&v) {
             self.emit_copy32(va, is_u, dst, dst_uchiguri);
         } else {
@@ -703,10 +710,10 @@ impl<'a> EmitCtx<'a> {
     pub(super) fn emit_store_dst_a(&mut self, dst: ValueId) {
         if let Some(&reg) = self.fa.direct_reg_dsts.get(&dst) {
             match reg {
-                RegLoc::B => writeln!(self.asm, "    ld b, a").unwrap(),
-                RegLoc::C => writeln!(self.asm, "    ld c, a").unwrap(),
-                RegLoc::D => writeln!(self.asm, "    ld d, a").unwrap(),
-                RegLoc::E => writeln!(self.asm, "    ld e, a").unwrap(),
+                RegLoc::B => emit!(self.asm, "    ld b, a").unwrap(),
+                RegLoc::C => emit!(self.asm, "    ld c, a").unwrap(),
+                RegLoc::D => emit!(self.asm, "    ld d, a").unwrap(),
+                RegLoc::E => emit!(self.asm, "    ld e, a").unwrap(),
                 RegLoc::BC => unreachable!("1-byte direct_reg_dst cannot be BC"),
             }
             if matches!(self.hl_ptr, Some((HlBase::BcReg, _)))
@@ -724,7 +731,7 @@ impl<'a> EmitCtx<'a> {
             let da = self.val_addr(dst);
             self.invalidate_hl_ram(da, 1);
             let da_mem = self.fmt_dst_mem(dst);
-            writeln!(self.asm, "    ld {da_mem}, a").unwrap();
+            emit!(self.asm, "    ld {da_mem}, a").unwrap();
         }
     }
 
@@ -732,8 +739,8 @@ impl<'a> EmitCtx<'a> {
         self.hl_ptr = None;
         self.hl_val = None;
         if self.iy_target_matches(dst) {
-            writeln!(self.asm, "    push hl").unwrap();
-            writeln!(self.asm, "    pop iy").unwrap();
+            emit!(self.asm, "    push hl").unwrap();
+            emit!(self.asm, "    pop iy").unwrap();
             self.iy_addrs.insert(dst, 0);
             if self.iy_bb_ptr_target == Some(dst) {
                 self.iy_bb_ptr_target = None;
@@ -741,8 +748,8 @@ impl<'a> EmitCtx<'a> {
             return;
         }
         if let Some(&RegLoc::BC) = self.fa.direct_reg_dsts.get(&dst) {
-            writeln!(self.asm, "    ld b, h").unwrap();
-            writeln!(self.asm, "    ld c, l").unwrap();
+            emit!(self.asm, "    ld b, h").unwrap();
+            emit!(self.asm, "    ld c, l").unwrap();
             self.val_in_reg
                 .retain(|_, &mut vr| !RegMask::BC.intersects(vr.mask()));
             self.index_cse.retain(|(_, ik, _), _| match *ik {
@@ -751,15 +758,15 @@ impl<'a> EmitCtx<'a> {
             });
         } else {
             let da_mem = self.fmt_dst_mem(dst);
-            writeln!(self.asm, "    ld {da_mem}, hl").unwrap();
+            emit!(self.asm, "    ld {da_mem}, hl").unwrap();
         }
     }
 
     pub(super) fn emit_store_hlde_to(&mut self, addr: u16, is_uchiguri: bool) {
         let m0 = self.fmt_addr_mem(addr, is_uchiguri);
         let m2 = self.fmt_addr_mem(addr.wrapping_add(2), is_uchiguri);
-        writeln!(self.asm, "    ld {m0}, de").unwrap();
-        writeln!(self.asm, "    ld {m2}, hl").unwrap();
+        emit!(self.asm, "    ld {m0}, de").unwrap();
+        emit!(self.asm, "    ld {m2}, hl").unwrap();
     }
 
     pub(super) fn emit_const32_to(&mut self, addr: u16, is_uchiguri: bool, val: i64) {
@@ -770,12 +777,12 @@ impl<'a> EmitCtx<'a> {
         let hi = (u >> 16) as u16;
         let m0 = self.fmt_addr_mem(addr, is_uchiguri);
         let m2 = self.fmt_addr_mem(addr.wrapping_add(2), is_uchiguri);
-        writeln!(self.asm, "    ld hl, 0x{lo:04X}").unwrap();
-        writeln!(self.asm, "    ld {m0}, hl").unwrap();
+        emit!(self.asm, "    ld hl, 0x{lo:04X}").unwrap();
+        emit!(self.asm, "    ld {m0}, hl").unwrap();
         if hi != lo {
-            writeln!(self.asm, "    ld hl, 0x{hi:04X}").unwrap();
+            emit!(self.asm, "    ld hl, 0x{hi:04X}").unwrap();
         }
-        writeln!(self.asm, "    ld {m2}, hl").unwrap();
+        emit!(self.asm, "    ld {m2}, hl").unwrap();
     }
 
     pub(super) fn emit_copy32(
@@ -794,10 +801,10 @@ impl<'a> EmitCtx<'a> {
         let d0 = self.fmt_addr_mem(dst, dst_uchiguri);
         let s2 = self.fmt_addr_mem(src.wrapping_add(2), src_uchiguri);
         let d2 = self.fmt_addr_mem(dst.wrapping_add(2), dst_uchiguri);
-        writeln!(self.asm, "    ld hl, {s0}").unwrap();
-        writeln!(self.asm, "    ld {d0}, hl").unwrap();
-        writeln!(self.asm, "    ld hl, {s2}").unwrap();
-        writeln!(self.asm, "    ld {d2}, hl").unwrap();
+        emit!(self.asm, "    ld hl, {s0}").unwrap();
+        emit!(self.asm, "    ld {d0}, hl").unwrap();
+        emit!(self.asm, "    ld hl, {s2}").unwrap();
+        emit!(self.asm, "    ld {d2}, hl").unwrap();
     }
 }
 
@@ -834,9 +841,19 @@ pub fn emit_z80_asm_with_analysis(
     layout: &RamLayout,
     opts: CompileOptions,
 ) -> Result<String, String> {
+    emit_z80_lir_with_analysis(program, analysis, layout, opts).map(LirEmission::into_text)
+}
+
+/// Emits typed LIR; original spelling is retained only for the text peephole adapter.
+pub fn emit_z80_lir_with_analysis(
+    program: &IrProgram,
+    analysis: &ProgramAnalysis,
+    layout: &RamLayout,
+    opts: CompileOptions,
+) -> Result<LirEmission, String> {
     let plan = crate::overlay::partition_program(program, &[])?;
     let empty_syms = HashMap::new();
-    emit_z80_asm_with_overlays(
+    emit_z80_lir_with_overlays(
         program,
         analysis,
         layout,
@@ -861,11 +878,36 @@ pub fn emit_z80_asm_with_overlays(
     resolved_blob_spans: &[(u16, u16)],
     pass1_placeholders: bool,
 ) -> Result<String, String> {
-    let mut asm = String::new();
+    emit_z80_lir_with_overlays(
+        program,
+        analysis,
+        layout,
+        opts,
+        plan,
+        resolved_overlay_syms,
+        resolved_blob_spans,
+        pass1_placeholders,
+    )
+    .map(LirEmission::into_text)
+}
+
+/// Emits typed LIR; original spelling is retained only for the text peephole adapter.
+#[allow(clippy::too_many_arguments)]
+pub fn emit_z80_lir_with_overlays(
+    program: &IrProgram,
+    analysis: &ProgramAnalysis,
+    layout: &RamLayout,
+    opts: CompileOptions,
+    plan: &OverlayPlan,
+    resolved_overlay_syms: &HashMap<String, u16>,
+    resolved_blob_spans: &[(u16, u16)],
+    pass1_placeholders: bool,
+) -> Result<LirEmission, String> {
+    let mut asm = LirEmission::new();
     let mode = if opts.release { "release" } else { "debug" };
-    writeln!(asm, "; Generated by aun-z80 ({mode})").unwrap();
-    writeln!(asm, ".org 0x{:04X}", opts.code_origin).unwrap();
-    writeln!(
+    emit!(asm, "; Generated by aun-z80 ({mode})").unwrap();
+    emit!(asm, ".org 0x{:04X}", opts.code_origin).unwrap();
+    emit!(
         asm,
         "; Uchiguri RAM: 0x{:04X}..0x{:04X} ({} bytes), max stack: {} bytes",
         layout.ram_base,
@@ -874,9 +916,9 @@ pub fn emit_z80_asm_with_overlays(
         layout.max_stack_bytes
     )
     .unwrap();
-    writeln!(asm, "__aun_ram = 0x{:04X}", layout.ram_base).unwrap();
+    emit!(asm, "__aun_ram = 0x{:04X}", layout.ram_base).unwrap();
     for g in &layout.global_entries {
-        writeln!(asm, "{} = 0x{:04X}", g.name, g.addr).unwrap();
+        emit!(asm, "{} = 0x{:04X}", g.name, g.addr).unwrap();
     }
 
     let mut runtime_needs = RuntimeNeeds::default();
@@ -936,8 +978,8 @@ pub fn emit_z80_asm_with_overlays(
     }
 
     if runtime_needs.jp_iy {
-        writeln!(asm, "\n__aun_jp_iy:").unwrap();
-        writeln!(asm, "    jp (iy)").unwrap();
+        emit!(asm, "\n__aun_jp_iy:").unwrap();
+        emit!(asm, "    jp (iy)").unwrap();
     }
     if runtime_needs.cmp_s16 || (use_cmp_s16_helper && !plan.blobs.is_empty()) {
         runtime::emit_cmp_s16_helper(&mut asm);
@@ -993,12 +1035,12 @@ pub fn emit_z80_asm_with_overlays(
 
     // Emit shared `__aun_mul_a_<k>` / `__aun_mul_hl_<k>` helpers (clobbers HL, DE; preserves A/BC/IX)
     for &k in &shared_muls {
-        writeln!(asm, "\n__aun_mul_a_{k}:").unwrap();
-        writeln!(asm, "    ld l, a").unwrap();
-        writeln!(asm, "    ld h, 0").unwrap();
-        writeln!(asm, "__aun_mul_hl_{k}:").unwrap();
+        emit!(asm, "\n__aun_mul_a_{k}:").unwrap();
+        emit!(asm, "    ld l, a").unwrap();
+        emit!(asm, "    ld h, 0").unwrap();
+        emit!(asm, "__aun_mul_hl_{k}:").unwrap();
         runtime::emit_mul_hl_const(k, &mut asm);
-        writeln!(asm, "    ret").unwrap();
+        emit!(asm, "    ret").unwrap();
     }
 
     // Emit state machine dispatch tables, SMC stubs, and transition bitmasks
@@ -1015,9 +1057,9 @@ pub fn emit_z80_asm_with_overlays(
         }
         // Transition bitmask table (omitted in Release when transition checks are disabled!)
         if opts.check_transitions {
-            writeln!(asm, "\n{}_tmask:", mdef.name).unwrap();
+            emit!(asm, "\n{}_tmask:", mdef.name).unwrap();
             for &mask in &mdef.transitions {
-                writeln!(asm, "    .dw 0x{:04X}", (mask & 0xFFFF) as u16).unwrap();
+                emit!(asm, "    .dw 0x{:04X}", (mask & 0xFFFF) as u16).unwrap();
             }
         }
         if has_on_exit {
@@ -1043,7 +1085,7 @@ pub fn emit_z80_asm_with_overlays(
         let use_smc_binder =
             runtime::smc_uses_table_binder(mdef, methods.len(), has_boundaries);
         if use_smc_binder {
-            writeln!(asm, "\n{}_disp_base:", mdef.name).unwrap();
+            emit!(asm, "\n{}_disp_base:", mdef.name).unwrap();
         }
         for method in &methods {
             needs_noop_ret = true;
@@ -1084,8 +1126,8 @@ pub fn emit_z80_asm_with_overlays(
     }
 
     if needs_noop_ret {
-        writeln!(asm, "\n__aun_noop_ret:").unwrap();
-        writeln!(asm, "    ret").unwrap();
+        emit!(asm, "\n__aun_noop_ret:").unwrap();
+        emit!(asm, "    ret").unwrap();
     }
 
     // Ensure Resident emits swap trampolines referenced by ANY function (including overlays)
@@ -1152,10 +1194,10 @@ pub fn emit_z80_asm_with_overlays(
         {
             continue;
         }
-        writeln!(asm, "\n{}:", g.name).unwrap();
+        emit!(asm, "\n{}:", g.name).unwrap();
         for chunk in g.init.chunks(16) {
             let bytes: Vec<String> = chunk.iter().map(|b| format!("0x{b:02X}")).collect();
-            writeln!(asm, "    .db {}", bytes.join(", ")).unwrap();
+            emit!(asm, "    .db {}", bytes.join(", ")).unwrap();
         }
     }
 
@@ -1163,9 +1205,9 @@ pub fn emit_z80_asm_with_overlays(
         program.functions.iter().any(|f| !f.is_test && f.name == "__aun_panic")
             || program.externs.iter().any(|e| e.name == "__aun_panic");
     if runtime_needs.panic_stub && !user_defined_panic {
-        writeln!(asm, "\n__aun_panic:").unwrap();
-        writeln!(asm, "    di").unwrap();
-        writeln!(asm, "    halt").unwrap();
+        emit!(asm, "\n__aun_panic:").unwrap();
+        emit!(asm, "    di").unwrap();
+        emit!(asm, "    halt").unwrap();
     }
 
     Ok(asm)
@@ -1186,23 +1228,48 @@ pub fn emit_overlay_blob_z80_asm(
     origin: u16,
     visible_syms: &HashMap<String, u16>,
 ) -> Result<String, String> {
-    let mut asm = String::new();
-    writeln!(
+    emit_overlay_blob_z80_lir(
+        program,
+        analysis,
+        layout,
+        opts,
+        plan,
+        blob,
+        origin,
+        visible_syms,
+    )
+    .map(LirEmission::into_text)
+}
+
+/// Emits typed LIR; original spelling is retained only for the text peephole adapter.
+#[allow(clippy::too_many_arguments)]
+pub fn emit_overlay_blob_z80_lir(
+    program: &IrProgram,
+    analysis: &ProgramAnalysis,
+    layout: &RamLayout,
+    opts: CompileOptions,
+    plan: &OverlayPlan,
+    blob: &LoadOpSpec,
+    origin: u16,
+    visible_syms: &HashMap<String, u16>,
+) -> Result<LirEmission, String> {
+    let mut asm = LirEmission::new();
+    emit!(
         asm,
         "; Overlay blob #{} ({}) in space `{}` linked at 0x{:04X}",
         blob.blob_id, blob.state_name, blob.space_name, origin
     )
     .unwrap();
-    writeln!(asm, ".org 0x{:04X}", origin).unwrap();
+    emit!(asm, ".org 0x{:04X}", origin).unwrap();
 
-    writeln!(asm, "__aun_ram = 0x{:04X}", layout.ram_base).unwrap();
+    emit!(asm, "__aun_ram = 0x{:04X}", layout.ram_base).unwrap();
     let global_names: HashSet<&str> = layout
         .global_entries
         .iter()
         .map(|g| g.name.as_str())
         .collect();
     for g in &layout.global_entries {
-        writeln!(asm, "{} = 0x{:04X}", g.name, g.addr).unwrap();
+        emit!(asm, "{} = 0x{:04X}", g.name, g.addr).unwrap();
     }
 
     // Collect local definitions belonging to this blob so we never duplicate them as `.equ`
@@ -1224,7 +1291,7 @@ pub fn emit_overlay_blob_z80_asm(
         .collect();
     sorted_syms.sort_by_key(|(k, _)| k.as_str());
     for (name, addr) in sorted_syms {
-        writeln!(asm, "{name} = 0x{addr:04X}").unwrap();
+        emit!(asm, "{name} = 0x{addr:04X}").unwrap();
     }
 
     let mut runtime_needs = RuntimeNeeds::default();
@@ -1252,14 +1319,14 @@ pub fn emit_overlay_blob_z80_asm(
     for &gid in &blob.rom_global_ids {
         let g = &program.globals[gid];
         if let Some(alias) = crate::global_export_alias(g, opts.symbol_prefix.as_deref()) {
-            writeln!(asm, "\n{alias}:").unwrap();
-            writeln!(asm, "{}:", g.name).unwrap();
+            emit!(asm, "\n{alias}:").unwrap();
+            emit!(asm, "{}:", g.name).unwrap();
         } else {
-            writeln!(asm, "\n{}:", g.name).unwrap();
+            emit!(asm, "\n{}:", g.name).unwrap();
         }
         for chunk in g.init.chunks(16) {
             let bytes: Vec<String> = chunk.iter().map(|b| format!("0x{b:02X}")).collect();
-            writeln!(asm, "    .db {}", bytes.join(", ")).unwrap();
+            emit!(asm, "    .db {}", bytes.join(", ")).unwrap();
         }
     }
 
@@ -1289,8 +1356,8 @@ pub fn emit_overlay_blob_z80_asm(
     }
 
     if runtime_needs.jp_iy && !visible_syms.contains_key("__aun_jp_iy") {
-        writeln!(asm, "\n__aun_jp_iy:").unwrap();
-        writeln!(asm, "    jp (iy)").unwrap();
+        emit!(asm, "\n__aun_jp_iy:").unwrap();
+        emit!(asm, "    jp (iy)").unwrap();
     }
     if runtime_needs.cmp_s16 && !visible_syms.contains_key("__aun_cmp_s16") {
         runtime::emit_cmp_s16_helper(&mut asm);
@@ -1350,9 +1417,9 @@ pub fn emit_overlay_blob_z80_asm(
         runtime::emit_sdiv8_helper(&mut asm);
     }
     if runtime_needs.panic_stub && !visible_syms.contains_key("__aun_panic") {
-        writeln!(asm, "\n__aun_panic:").unwrap();
-        writeln!(asm, "    di").unwrap();
-        writeln!(asm, "    halt").unwrap();
+        emit!(asm, "\n__aun_panic:").unwrap();
+        emit!(asm, "    di").unwrap();
+        emit!(asm, "    halt").unwrap();
     }
 
     Ok(asm)
@@ -1367,17 +1434,15 @@ pub fn append_overlay_external_asms(
 ) {
     for &ext_idx in &blob.ext_asm_indices {
         if let Some(ext) = external_asms.get(ext_idx) {
-            writeln!(
-                asm,
-                "\n        ; external asm `{}`\n        .area _CODE\n; @aun:ext_begin {}",
+            asm.push_str(&format!(
+                "\n        ; external asm `{}`\n        .area _CODE\n; @aun:ext_begin {}\n",
                 ext.name, ext_idx
-            )
-            .unwrap();
+            ));
             asm.push_str(&ext.source);
             if !asm.ends_with('\n') {
                 asm.push('\n');
             }
-            writeln!(asm, "; @aun:ext_end").unwrap();
+            asm.push_str("; @aun:ext_end\n");
         }
     }
 }
@@ -1398,26 +1463,51 @@ pub fn emit_overlay_z80_asm(
     slot_origin: u16,
     resident_symbols: &HashMap<String, u16>,
 ) -> Result<String, String> {
-    let mut asm = String::new();
-    writeln!(
+    emit_overlay_z80_lir(
+        program,
+        analysis,
+        layout,
+        opts,
+        slot_name,
+        state_name,
+        slot_origin,
+        resident_symbols,
+    )
+    .map(LirEmission::into_text)
+}
+
+/// Emits typed LIR; original spelling is retained only for the text peephole adapter.
+#[allow(clippy::too_many_arguments)]
+pub fn emit_overlay_z80_lir(
+    program: &IrProgram,
+    analysis: &ProgramAnalysis,
+    layout: &RamLayout,
+    opts: CompileOptions,
+    slot_name: &str,
+    state_name: &str,
+    slot_origin: u16,
+    resident_symbols: &HashMap<String, u16>,
+) -> Result<LirEmission, String> {
+    let mut asm = LirEmission::new();
+    emit!(
         asm,
         "; Overlay {slot_name}::{state_name} linked at 0x{slot_origin:04X}"
     )
     .unwrap();
-    writeln!(asm, ".org 0x{slot_origin:04X}").unwrap();
+    emit!(asm, ".org 0x{slot_origin:04X}").unwrap();
 
     // Import resident symbols and global RAM addresses as `.equ`
     if !resident_symbols.contains_key("__aun_ram") {
-        writeln!(asm, "__aun_ram = 0x{:04X}", layout.ram_base).unwrap();
+        emit!(asm, "__aun_ram = 0x{:04X}", layout.ram_base).unwrap();
     }
     let mut sorted_syms: Vec<(&String, &u16)> = resident_symbols.iter().collect();
     sorted_syms.sort_by_key(|(k, _)| k.as_str());
     for (name, addr) in sorted_syms {
-        writeln!(asm, "{name} = 0x{addr:04X}").unwrap();
+        emit!(asm, "{name} = 0x{addr:04X}").unwrap();
     }
     for g in &layout.global_entries {
         if !resident_symbols.contains_key(&g.name) {
-            writeln!(asm, "{} = 0x{:04X}", g.name, g.addr).unwrap();
+            emit!(asm, "{} = 0x{:04X}", g.name, g.addr).unwrap();
         }
     }
 
@@ -1433,13 +1523,13 @@ pub fn emit_overlay_z80_asm(
         .collect();
 
     // Fixed jump-table header at `slot_origin`
-    writeln!(asm, "ovl_{state_name}_entry:").unwrap();
+    emit!(asm, "ovl_{state_name}_entry:").unwrap();
     if ovl_fns.is_empty() {
-        writeln!(asm, "    ret").unwrap();
+        emit!(asm, "    ret").unwrap();
         return Ok(asm);
     }
     for f in &ovl_fns {
-        writeln!(asm, "    jp {}", z80_sym(&f.name)).unwrap();
+        emit!(asm, "    jp {}", z80_sym(&f.name)).unwrap();
     }
 
     let mut runtime_needs = RuntimeNeeds::default();
@@ -1462,8 +1552,8 @@ pub fn emit_overlay_z80_asm(
         func::emit_function(&env, func, &mut runtime_needs, &mut asm)?;
     }
     if runtime_needs.jp_iy && !resident_symbols.contains_key("__aun_jp_iy") {
-        writeln!(asm, "\n__aun_jp_iy:").unwrap();
-        writeln!(asm, "    jp (iy)").unwrap();
+        emit!(asm, "\n__aun_jp_iy:").unwrap();
+        emit!(asm, "    jp (iy)").unwrap();
     }
     if runtime_needs.cmp_s16 && !resident_symbols.contains_key("__aun_cmp_s16") {
         runtime::emit_cmp_s16_helper(&mut asm);
