@@ -488,7 +488,7 @@ fn extract_units_and_tables(
                      next_fn: Option<&str>,
                      units: &mut HashMap<String, FnUnit>| {
         if let Some(mut u) = cur_opt.take()
-            && has_inst
+            && (has_inst || next_fn.is_some())
         {
             u.fallthrough_next = next_fn.map(str::to_string);
             units.insert(u.name.clone(), u);

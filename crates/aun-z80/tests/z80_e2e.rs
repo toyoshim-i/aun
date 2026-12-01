@@ -16921,7 +16921,7 @@ fn z80_e2e_issue127_scan_loops_avoid_unnecessary_ix_promotion() {
     let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
         .expect("z80 release");
     let slice_fn = |name: &str| {
-        let marker = format!("{name}:\n");
+        let marker = format!("\n{name}:\n");
         out.asm_listing
             .split(&marker)
             .nth(1)

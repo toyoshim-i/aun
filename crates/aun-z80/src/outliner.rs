@@ -1054,9 +1054,323 @@ pub fn outline_lir_with_options_and_annots(
     collapse_tail_calls_lir(items, forbidden_calls, annots.as_deref_mut());
 
     // Share identical `ret` / `jp` tails across blocks and functions (cross-jumping).
-    merge_shared_tails(items, annots);
+    merge_shared_tails(items, annots.as_deref_mut());
+
+    // Reorder movable functions/helpers so unconditional tail `jp` edges fall through (#101).
+    layout_fallthrough_units(items, annots);
 
     helper_id
+}
+
+/// Reorders movable top-level code units (functions and outlined helpers) within contiguous
+/// unpinned code sections so that unconditional tail jumps `jp target` become zero-byte
+/// fallthroughs into `target` (-3 B, -10 T per eliminated jump).
+fn layout_fallthrough_units(
+    items: &mut Vec<LirItem>,
+    mut annots: Option<&mut Vec<crate::superopt::Annot>>,
+) -> usize {
+    struct Unit {
+        start: usize,
+        end: usize,
+        entry_labels: Vec<String>,
+        all_labels: HashSet<String>,
+        last_inst_idx: Option<usize>,
+        pinned: bool,
+    }
+
+    // Collect labels referenced with a non-zero offset (e.g. `stub + 1` for SMC patching).
+    let mut offset_refs: HashSet<String> = HashSet::new();
+    let mut record_sym_expr = |e: &SymExpr| {
+        if let SymExpr::SymOffset(s, k) = e
+            && *k != 0
+        {
+            offset_refs.insert(s.clone());
+        }
+    };
+    for it in items.iter() {
+        match it {
+            LirItem::Inst(LirInst::Ld16Imm { val, .. }) => record_sym_expr(val),
+            LirItem::Inst(
+                LirInst::Ld16Mem { addr, .. }
+                | LirInst::St16Mem { addr, .. }
+                | LirInst::LdMem8 { addr, .. }
+                | LirInst::StMem8 { addr, .. },
+            ) => record_sym_expr(addr),
+            LirItem::DataWords(words) => {
+                for w in words {
+                    record_sym_expr(w);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Partition `items` into top-level units. Consecutive top-level labels (e.g. `_foo:` + `foo:`)
+    // before any instruction stay in the same unit as multiple entry labels.
+    let mut units: Vec<Unit> = Vec::new();
+    let mut cur_fn: Option<String> = None;
+    let mut cur_start = 0usize;
+    let mut cur_has_body = false;
+    let mut seen_any_label = false;
+
+    let push_unit = |units: &mut Vec<Unit>, start: usize, end: usize, items: &[LirItem]| {
+        if start >= end {
+            return;
+        }
+        let mut entry_labels = Vec::new();
+        let mut all_labels = HashSet::new();
+        let mut seen_body = false;
+        let mut last_inst_idx = None;
+        let mut pinned = false;
+        for (idx, it) in items.iter().enumerate().take(end).skip(start) {
+            match it {
+                LirItem::Label(l) => {
+                    if !seen_body {
+                        entry_labels.push(l.clone());
+                    }
+                    all_labels.insert(l.clone());
+                }
+                LirItem::Blank | LirItem::Comment(_) => {}
+                LirItem::Inst(LirInst::Raw(_))
+                | LirItem::Org(_)
+                | LirItem::Region(_)
+                | LirItem::DataBytes(_)
+                | LirItem::DataWords(_)
+                | LirItem::Equ(..) => {
+                    seen_body = true;
+                    pinned = true;
+                }
+                LirItem::Inst(_) => {
+                    seen_body = true;
+                    last_inst_idx = Some(idx);
+                }
+            }
+        }
+        if entry_labels.is_empty() || last_inst_idx.is_none() {
+            pinned = true;
+        }
+        units.push(Unit {
+            start,
+            end,
+            entry_labels,
+            all_labels,
+            last_inst_idx,
+            pinned,
+        });
+    };
+
+    for (idx, it) in items.iter().enumerate() {
+        match it {
+            LirItem::Label(l) => {
+                let is_top = !crate::peephole::is_intra_fn_label(l, cur_fn.as_deref());
+                if is_top {
+                    if !seen_any_label {
+                        if idx > cur_start {
+                            push_unit(&mut units, cur_start, idx, items);
+                            cur_start = idx;
+                        }
+                        seen_any_label = true;
+                    } else if cur_has_body {
+                        push_unit(&mut units, cur_start, idx, items);
+                        cur_start = idx;
+                        cur_has_body = false;
+                    }
+                    cur_fn = Some(l.clone());
+                }
+            }
+            LirItem::Blank | LirItem::Comment(_) => {}
+            _ => {
+                cur_has_body = true;
+            }
+        }
+    }
+    push_unit(&mut units, cur_start, items.len(), items);
+
+    if units.len() < 2 {
+        return 0;
+    }
+
+    // Pin the first unit that contains instructions (entry point at origin 0), any unit with
+    // offset-referenced labels, any unit with external `jr`/`djnz`, and any existing fallthrough.
+    if let Some(first_code) = units.iter_mut().find(|u| u.last_inst_idx.is_some()) {
+        first_code.pinned = true;
+    }
+    for ui in 0..units.len() {
+        if units[ui].all_labels.iter().any(|l| offset_refs.contains(l)) {
+            units[ui].pinned = true;
+        }
+        let mut ext_short_branch = false;
+        for it in &items[units[ui].start..units[ui].end] {
+            if let LirItem::Inst(LirInst::Jr { target, .. } | LirInst::Djnz(target)) = it
+                && !units[ui].all_labels.contains(target)
+            {
+                ext_short_branch = true;
+                break;
+            }
+        }
+        if ext_short_branch {
+            units[ui].pinned = true;
+        }
+        if let Some(li) = units[ui].last_inst_idx {
+            let uncond_term = matches!(
+                &items[li],
+                LirItem::Inst(
+                    LirInst::Ret(None)
+                        | LirInst::Reti
+                        | LirInst::Retn
+                        | LirInst::Halt
+                        | LirInst::Jp { cond: None, .. }
+                        | LirInst::Jr { cond: None, .. }
+                        | LirInst::JpInd(_)
+                )
+            );
+            if !uncond_term {
+                units[ui].pinned = true;
+                if ui + 1 < units.len() {
+                    units[ui + 1].pinned = true;
+                }
+            }
+        }
+    }
+
+    let tail_jp_target = |u: &Unit| -> Option<&str> {
+        let li = u.last_inst_idx?;
+        match &items[li] {
+            LirItem::Inst(LirInst::Jp {
+                cond: None,
+                target,
+            }) => Some(target.as_str()),
+            _ => None,
+        }
+    };
+
+    // Process each contiguous run of unpinned units.
+    let mut order: Vec<usize> = Vec::with_capacity(units.len());
+    let mut drop_tail: Vec<bool> = vec![false; units.len()];
+    let mut eliminated = 0usize;
+    let mut ui = 0usize;
+    while ui < units.len() {
+        if units[ui].pinned {
+            order.push(ui);
+            ui += 1;
+            continue;
+        }
+        let run_start = ui;
+        while ui < units.len() && !units[ui].pinned {
+            ui += 1;
+        }
+        let run_end = ui;
+
+        let mut label_to_unit: HashMap<&str, usize> = HashMap::new();
+        for u in run_start..run_end {
+            for lbl in &units[u].entry_labels {
+                label_to_unit.insert(lbl.as_str(), u);
+            }
+        }
+
+        // If the immediately preceding pinned unit ends with `jp v` into this run, keep `v`
+        // as the first chain head so that pinned unit also falls through into `v`.
+        let pinned_pred = if run_start > 0 {
+            let p = run_start - 1;
+            tail_jp_target(&units[p]).and_then(|t| label_to_unit.get(t).copied())
+        } else {
+            None
+        };
+
+        let mut next_of: HashMap<usize, usize> = HashMap::new();
+        let mut prev_of: HashMap<usize, usize> = HashMap::new();
+        for u in run_start..run_end {
+            let Some(tgt) = tail_jp_target(&units[u]) else {
+                continue;
+            };
+            let Some(&v) = label_to_unit.get(tgt) else {
+                continue;
+            };
+            if v == u || prev_of.contains_key(&v) || pinned_pred == Some(v) {
+                continue;
+            }
+            // Reject cycles (walking backward from `u` must not reach `v`).
+            let mut cur = u;
+            let mut creates_cycle = false;
+            while let Some(&p) = prev_of.get(&cur) {
+                if p == v {
+                    creates_cycle = true;
+                    break;
+                }
+                cur = p;
+            }
+            if creates_cycle {
+                continue;
+            }
+            next_of.insert(u, v);
+            prev_of.insert(v, u);
+        }
+
+        let mut emitted: HashSet<usize> = HashSet::new();
+        let mut emit_chain = |head: usize,
+                              order: &mut Vec<usize>,
+                              drop_tail: &mut [bool],
+                              eliminated: &mut usize| {
+            let mut cur = head;
+            loop {
+                if !emitted.insert(cur) {
+                    break;
+                }
+                order.push(cur);
+                if let Some(&nx) = next_of.get(&cur) {
+                    drop_tail[cur] = true;
+                    *eliminated += 1;
+                    cur = nx;
+                } else {
+                    break;
+                }
+            }
+        };
+
+        if let Some(v) = pinned_pred
+            && !prev_of.contains_key(&v)
+        {
+            drop_tail[run_start - 1] = true;
+            eliminated += 1;
+            emit_chain(v, &mut order, &mut drop_tail, &mut eliminated);
+        }
+        for u in run_start..run_end {
+            if !prev_of.contains_key(&u) {
+                emit_chain(u, &mut order, &mut drop_tail, &mut eliminated);
+            }
+        }
+    }
+
+    if eliminated == 0 {
+        return 0;
+    }
+
+    let mut next_items = Vec::with_capacity(items.len());
+    let mut next_annots = annots
+        .as_deref()
+        .map(|_| Vec::with_capacity(items.len()));
+    for u_idx in order {
+        let u = &units[u_idx];
+        let skip_idx = if drop_tail[u_idx] {
+            u.last_inst_idx
+        } else {
+            None
+        };
+        for idx in u.start..u.end {
+            if Some(idx) == skip_idx {
+                continue;
+            }
+            next_items.push(items[idx].clone());
+            if let (Some(na), Some(a)) = (next_annots.as_mut(), annots.as_deref()) {
+                na.push(a[idx]);
+            }
+        }
+    }
+    *items = next_items;
+    if let (Some(na), Some(a)) = (next_annots, annots.as_deref_mut()) {
+        *a = na;
+    }
+    eliminated
 }
 
 fn is_tail_terminator(inst: &LirInst) -> bool {
@@ -1436,11 +1750,17 @@ fn_b:
         let helpers = outline_lir(&mut items);
         assert!(helpers >= 1);
         assert!(items.iter().any(|it| matches!(it, LirItem::Label(l) if l == "__aun_out_0")));
-        // fn_a's trailing `call __aun_out_0; ret` collapses into `jp __aun_out_0`!
-        assert!(items.iter().any(|it| matches!(
-            it,
-            LirItem::Inst(LirInst::Jp { cond: None, target }) if target == "__aun_out_0"
-        )));
+        // fn_a's trailing `call __aun_out_0; ret` collapses into `jp __aun_out_0`, which
+        // fallthrough layout then eliminates by placing `fn_a:` right before `__aun_out_0:`!
+        let text = crate::lir::format_zilog_lir(&items);
+        assert!(
+            text.contains("fn_a:\n__aun_out_0:")
+                || items.iter().any(|it| matches!(
+                    it,
+                    LirItem::Inst(LirInst::Jp { cond: None, target }) if target == "__aun_out_0"
+                )),
+            "expected fn_a to tail-jump or fall through into __aun_out_0:\n{text}"
+        );
     }
 
     #[test]
@@ -1767,13 +2087,16 @@ cold_y:
         let mut mixed_items = parse_zilog_to_lir(mixed_asm);
         let helpers = outline_lir(&mut mixed_items);
         assert_eq!(helpers, 1);
+        let text = crate::lir::format_zilog_lir(&mixed_items);
         let outlined_calls: usize = mixed_items
             .iter()
             .filter(|it| matches!(it, LirItem::Inst(LirInst::Call { target, .. } | LirInst::Jp { target, .. }) if target == "__aun_out_0"))
             .count();
+        let fallthroughs = usize::from(text.contains("cold_x:\n__aun_out_0:"));
         assert_eq!(
-            outlined_calls, 2,
-            "only cold occurrences (cold_x, cold_y) should be outlined; loop body untouched:\n{mixed_items:?}"
+            outlined_calls + fallthroughs,
+            2,
+            "only cold occurrences (cold_x, cold_y) should be outlined; loop body untouched:\n{text}"
         );
 
         // Tiny 4-byte `srl h; rr l` repeated outside any loop must NOT be outlined.
@@ -1846,6 +2169,7 @@ cold_init_b:
         let mut items = parse_zilog_to_lir(asm);
         let helpers = outline_lir(&mut items);
         assert_eq!(helpers, 1, "only cold duplicates should outline");
+        let text = crate::lir::format_zilog_lir(&items);
         let outlined_calls: usize = items
             .iter()
             .filter(|it| {
@@ -1856,9 +2180,11 @@ cold_init_b:
                 )
             })
             .count();
+        let fallthroughs = usize::from(text.contains("cold_init_a:\n__aun_out_0:"));
         assert_eq!(
-            outlined_calls, 2,
-            "loop-hot callees must not outline, only cold_init_a/b:\n{items:?}"
+            outlined_calls + fallthroughs,
+            2,
+            "loop-hot callees must not outline, only cold_init_a/b:\n{text}"
         );
     }
 
@@ -1971,6 +2297,7 @@ ui_screen_b:
         let mut items = parse_zilog_to_lir(asm);
         let helpers = outline_lir(&mut items);
         assert_eq!(helpers, 1, "cold ui handlers must outline even from main event loop");
+        let text = crate::lir::format_zilog_lir(&items);
         let outlined_calls: usize = items
             .iter()
             .filter(|it| {
@@ -1981,9 +2308,11 @@ ui_screen_b:
                 )
             })
             .count();
+        let fallthroughs = usize::from(text.contains("ui_screen_a:\n__aun_out_0:"));
         assert_eq!(
-            outlined_calls, 2,
-            "only ui_screen_a and ui_screen_b should outline; inner_hot stays hot:\n{items:?}"
+            outlined_calls + fallthroughs,
+            2,
+            "only ui_screen_a and ui_screen_b should outline; inner_hot stays hot:\n{text}"
         );
     }
 
@@ -2276,7 +2605,13 @@ step:
         for imm in ["0x11", "0x22", "0x33"] {
             assert!(text.contains(&format!("ld a, {imm}")), "{imm} must stay at its call site:\n{text}");
         }
-        let helper = text.split("__aun_out_0:").nth(1).expect("helper emitted");
+        let helper = text
+            .split("__aun_out_0:")
+            .nth(1)
+            .expect("helper emitted")
+            .split("ret\n")
+            .next()
+            .unwrap();
         assert!(!helper.contains("ld a,"), "hoisted loads must not be in the helper:\n{text}");
         assert!(helper.contains("ld e, (hl)") && helper.contains("add a, e"), "{text}");
         let now: usize = items.iter().map(LirItem::byte_len).sum();
@@ -2426,9 +2761,21 @@ fn_c:
         let helpers = outline_lir(&mut items);
         let text = crate::lir::format_zilog_lir(&items);
         assert_eq!(helpers, 1, "expected 1 shared helper across imm/(ix+d)/reg loads:\n{text}");
-        assert!(text.contains("ld a, 0x11\n    jp __aun_out_0"), "{text}");
-        assert!(text.contains("ld a, (ix + 4)\n    jp __aun_out_0"), "{text}");
-        assert!(text.contains("ld a, b\n    jp __aun_out_0"), "{text}");
+        assert!(
+            text.contains("ld a, 0x11\n    jp __aun_out_0")
+                || text.contains("ld a, 0x11\n__aun_out_0:"),
+            "{text}"
+        );
+        assert!(
+            text.contains("ld a, (ix + 4)\n    jp __aun_out_0")
+                || text.contains("ld a, (ix + 4)\n__aun_out_0:"),
+            "{text}"
+        );
+        assert!(
+            text.contains("ld a, b\n    jp __aun_out_0")
+                || text.contains("ld a, b\n__aun_out_0:"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -2584,5 +2931,31 @@ tick_a_3:
             mem_loads, 2,
             "invariant `ld hl, (0xC000)` must live inside the two helpers rather than being hoisted to all 6 call sites:\n{out}"
         );
+    }
+
+    #[test]
+    fn layout_fallthrough_units_eliminates_tail_jumps_across_functions() {
+        let asm = "\
+entry_fn:
+    call fn_a
+    ret
+fn_b:
+    inc a
+    ret
+fn_a:
+    add a, b
+    jp fn_b
+";
+        let mut items = parse_zilog_to_lir(asm);
+        let eliminated = layout_fallthrough_units(&mut items, None);
+        let out = crate::lir::format_zilog_lir(&items);
+        assert_eq!(eliminated, 1, "expected fn_a -> fn_b fallthrough:\n{out}");
+        assert!(
+            !out.contains("jp fn_b"),
+            "trailing `jp fn_b` should be eliminated by fallthrough layout:\n{out}"
+        );
+        let pos_a = out.find("fn_a:").unwrap();
+        let pos_b = out.find("fn_b:").unwrap();
+        assert!(pos_a < pos_b, "fn_a must precede fn_b:\n{out}");
     }
 }

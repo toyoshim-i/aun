@@ -93,7 +93,7 @@ pub(super) fn rewrite_cond_returns(lines: &[LirLine]) -> (Vec<LirLine>, bool) {
         }
     }
     let mut changed = false;
-    let out = lines
+    let rewritten: Vec<LirLine> = lines
         .iter()
         .map(|line| {
             if let LirItem::Inst(LirInst::Jp { cond, target } | LirInst::Jr { cond, target }) =
@@ -106,6 +106,26 @@ pub(super) fn rewrite_cond_returns(lines: &[LirLine]) -> (Vec<LirLine>, bool) {
             line.clone()
         })
         .collect();
+    // Fold branch-over-ret: `jr/jp cc, next; ret; next:` -> `ret !cc; next:` (-2/-3 B).
+    let mut out = Vec::with_capacity(rewritten.len());
+    let mut i = 0;
+    while i < rewritten.len() {
+        if let Some((_, Some(cond), target)) = direct_branch(&rewritten[i].item)
+            && let Some(j) = next_non_trivia(&rewritten, i + 1)
+            && matches!(rewritten[j].item, LirItem::Inst(LirInst::Ret(None)))
+            && let Some(k) = next_non_trivia(&rewritten, j + 1)
+            && let LirItem::Label(label) = &rewritten[k].item
+            && label == target
+        {
+            out.push(rewritten[i].rewrite_instruction(LirInst::Ret(Some(cond.inverted()))));
+            out.extend_from_slice(&rewritten[i + 1..j]);
+            changed = true;
+            i = j + 1;
+            continue;
+        }
+        out.push(rewritten[i].clone());
+        i += 1;
+    }
     (out, changed)
 }
 
@@ -627,5 +647,14 @@ mod tests {
         let result = text(out);
         assert_eq!(result, source);
         assert!(crate::asm::assemble_z80(&result, 0).is_ok());
+    }
+
+    #[test]
+    fn cond_return_folds_branch_over_ret() {
+        let source = " jr z, f_bb1\n ret\nf_bb1:\n nop\n jp nc, f_bb2\n ret\nf_bb2:\n nop";
+        let (out, changed) = rewrite_cond_returns(&lines(source));
+        assert!(changed);
+        let rendered = text(out);
+        assert!(rendered.contains("ret nz\nf_bb1:\n nop\n    ret c\nf_bb2:\n nop"), "{rendered}");
     }
 }
