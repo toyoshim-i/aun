@@ -397,8 +397,12 @@ pub fn format_memory_report(report: &MemoryReport) -> String {
         }
     }
     let stack_note = match &report.stack_budget {
-        Some((name, b)) => format!("stack `{name}`: {} / {b} B{}", crate::stack_depth::format_bound(report.max_stack_bytes), if report.max_stack_bytes.is_none() {" (unverified)"} else {""}),
-        None => format!("static stack: {} B", crate::stack_depth::format_bound(report.max_stack_bytes)),
+        Some((name, b)) => format!(
+            "stack `{name}`: {} / {b} B{}",
+            report.stack_analysis,
+            if report.max_stack_bytes.is_none() { " (unverified)" } else { "" }
+        ),
+        None => format!("static stack: {} B", report.stack_analysis),
     };
     let _ = writeln!(
         out,
@@ -406,7 +410,6 @@ pub fn format_memory_report(report: &MemoryReport) -> String {
         report.ram_bytes, report.ram_base, stack_note
     );
     if report.max_stack_bytes.is_none() {
-        let _=writeln!(out,"  Known stack contribution: {} B (not a whole-program upper bound)",report.stack_analysis.known_stack_bytes);
         for unknown in &report.stack_analysis.unknowns {
             let _=writeln!(out,"  Unresolved stack {}: {}",unknown.symbol,unknown.reason);
         }

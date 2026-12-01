@@ -1307,7 +1307,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
         out.resident_bin.len(),
         out.total_tstates,
         out.ram_bytes,
-        stack_text(out.max_stack_bytes),
+        out.stack_analysis,
         out.overlays.len()
     );
     println!("  bin:      {}", bin_path.display());
@@ -1455,9 +1455,8 @@ fn cmd_inspect(args: &[String]) -> ExitCode {
         out.resident_bin.len(),
         out.code_origin
     );
-    println!("Max Stack:   {} bytes", stack_text(out.max_stack_bytes));
+    println!("Max Stack:   {} bytes", out.stack_analysis);
     if out.max_stack_bytes.is_none() {
-        println!("Known stack contribution: {} bytes (whole-program upper bound unknown)",out.stack_analysis.known_stack_bytes);
         for unknown in &out.stack_analysis.unknowns {
             println!("  unresolved {}: {}",unknown.symbol,unknown.reason);
         }

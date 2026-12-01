@@ -1792,8 +1792,13 @@ pub fn compile_z80_with_external_asms(
         let budget_note=if program.target.as_ref().is_some_and(|target|!target.stacks.is_empty()) {
             "; declared stack budget is unverified"
         } else {""};
-        layout_warnings.push(format!("stack upper bound is unknown ({} unresolved symbols){budget_note}; known contribution: {} bytes; {}: {}",
-            stack_analysis.unknowns.len(),stack_analysis.known_stack_bytes,first.symbol,first.reason));
+        layout_warnings.push(format!(
+            "stack upper bound is {} ({} unresolved symbols){budget_note}; {}: {}",
+            stack_analysis,
+            stack_analysis.unknowns.len(),
+            first.symbol,
+            first.reason
+        ));
     }
     let mut fn_frames=layout.fn_frames.clone();
     for frame in &mut fn_frames {

@@ -23,6 +23,12 @@ use aun_ir::IrProgram;
 use crate::analysis::z80_sym;
 use crate::lir::{ControlFlow, LirInst, LirItem, StackEffect, SymExpr};
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DepthOutcome {
+    bytes: u16,
+    unknown: Option<String>,
+}
+
 /// Depth of one code label: the most bytes below `SP` at entry that its execution uses,
 /// excluding the return address its caller pushed.
 pub struct StackDepths<'a> {
@@ -30,7 +36,7 @@ pub struct StackDepths<'a> {
     labels: HashMap<&'a str, usize>,
     /// Labels defined more than once (e.g. in two overlay blobs); jumps to them are ambiguous.
     duplicates: HashSet<&'a str>,
-    memo: HashMap<String, Result<u16, String>>,
+    memo: HashMap<String, DepthOutcome>,
     in_progress: HashSet<String>,
     /// External routine -> bytes of stacked arguments it removes before returning.
     externs: HashMap<String, u16>,
@@ -124,43 +130,82 @@ impl<'a> StackDepths<'a> {
         self.indirect_targets=Some(targets);self.memo.clear();self
     }
 
-    fn any_target_depth(&mut self) -> Result<u16, String> {
-        let targets=self.indirect_targets.clone().filter(|targets|!targets.is_empty())
-            .ok_or_else(||"indirect target set has no proven contract".to_string())?;
-        let mut deepest=0;
-        for target in targets {deepest=deepest.max(self.depth(&target)?);}
-        Ok(deepest)
+    fn any_target_depth(&mut self) -> DepthOutcome {
+        let Some(targets) = self
+            .indirect_targets
+            .clone()
+            .filter(|targets| !targets.is_empty())
+        else {
+            return DepthOutcome {
+                bytes: 0,
+                unknown: Some("indirect target set has no proven contract".to_string()),
+            };
+        };
+        let mut deepest = 0u16;
+        let mut first_unknown: Option<String> = None;
+        for target in targets {
+            let out = self.depth_outcome(&target);
+            deepest = deepest.max(out.bytes);
+            if first_unknown.is_none() {
+                first_unknown = out.unknown;
+            }
+        }
+        DepthOutcome {
+            bytes: deepest,
+            unknown: first_unknown,
+        }
     }
 
     pub fn has_label(&self, label: &str) -> bool {
         self.labels.contains_key(label)
     }
 
-    /// Bytes below the entry `SP` used by code entered at `label`, or why it cannot be bounded.
-    pub fn depth(&mut self, label: &str) -> Result<u16, String> {
+    fn depth_outcome(&mut self, label: &str) -> DepthOutcome {
         if let Some(r) = self.memo.get(label) {
             return r.clone();
         }
         if !self.in_progress.insert(label.to_string()) {
-            return Err(format!("`{label}` is reached recursively"));
+            return DepthOutcome {
+                bytes: 0,
+                unknown: Some(format!("`{label}` is reached recursively")),
+            };
         }
         let r = match self.labels.get(label) {
-            _ if self.duplicates.contains(label) => {
-                Err(format!("`{label}` is defined more than once"))
-            }
+            _ if self.duplicates.contains(label) => DepthOutcome {
+                bytes: 0,
+                unknown: Some(format!("`{label}` is defined more than once")),
+            },
             Some(&i) => self.walk(i + 1, label),
-            None => Err(format!("`{label}` is not in the analyzed code")),
+            None => DepthOutcome {
+                bytes: 0,
+                unknown: Some(format!("`{label}` is not in the analyzed code")),
+            },
         };
         self.in_progress.remove(label);
         self.memo.insert(label.to_string(), r.clone());
         r
     }
 
-    fn walk(&mut self, start: usize, entry: &str) -> Result<u16, String> {
+    /// Bytes below the entry `SP` used by code entered at `label`, or why it cannot be bounded.
+    pub fn depth(&mut self, label: &str) -> Result<u16, String> {
+        let out = self.depth_outcome(label);
+        match out.unknown {
+            None => Ok(out.bytes),
+            Some(reason) => Err(reason),
+        }
+    }
+
+    fn walk(&mut self, start: usize, entry: &str) -> DepthOutcome {
         let items = self.items;
         let mut seen: HashMap<usize, i32> = HashMap::new();
         let mut work: Vec<(usize, i32)> = vec![(start, 0)];
         let mut max_depth: i32 = 0;
+        let mut first_unknown: Option<String> = None;
+        let mut note_unknown = |reason: String| {
+            if first_unknown.is_none() {
+                first_unknown = Some(reason);
+            }
+        };
         while let Some((mut i, mut d)) = work.pop() {
             loop {
                 if i >= items.len() {
@@ -169,9 +214,10 @@ impl<'a> StackDepths<'a> {
                 match seen.get(&i) {
                     Some(&prev) if prev == d => break,
                     Some(&prev) => {
-                        return Err(format!(
+                        note_unknown(format!(
                             "`{entry}` reaches the same instruction with stack depths {prev} and {d}"
                         ));
+                        break;
                     }
                     None => {
                         seen.insert(i, d);
@@ -181,54 +227,89 @@ impl<'a> StackDepths<'a> {
                 let inst = match &items[i] {
                     LirItem::Inst(inst) => inst,
                     // Labels, comments and equates fall through to the next item.
-                    LirItem::Label(_) | LirItem::Blank | LirItem::Comment(_) | LirItem::Region(_) | LirItem::Equ(..) => {
+                    LirItem::Label(_)
+                    | LirItem::Blank
+                    | LirItem::Comment(_)
+                    | LirItem::Region(_)
+                    | LirItem::Equ(..) => {
                         i += 1;
                         continue;
                     }
                     LirItem::Org(_) | LirItem::DataBytes(_) | LirItem::DataWords(_) => {
-                        return Err(format!("`{entry}` runs into data"));
+                        note_unknown(format!("`{entry}` runs into data"));
+                        break;
                     }
                 };
                 let effects = inst.effects();
                 // The entry return address is at entry-SP .. entry-SP+2.
                 // Once code reads it into a register or overwrites it, treating
                 // a later RET as a normal return requires a value-flow proof.
-                if matches!(inst,LirInst::Pop(_)) && (-2..2).contains(&d) {
-                    return Err(format!("{entry} pops its entry return address; saved-return tracking is unknown"));
+                if matches!(inst, LirInst::Pop(_)) && (-2..2).contains(&d) {
+                    note_unknown(format!(
+                        "{entry} pops its entry return address; saved-return tracking is unknown"
+                    ));
+                    break;
                 }
+                let mut bad_stack_write = false;
                 for access in effects.memory.iter().flatten() {
-                    use crate::lir::{MemoryAddress,MemoryKind,MemorySize,Reg16};
-                    if access.kind!=MemoryKind::Read
-                        && let MemoryAddress::Indirect{base:Reg16::SP,displacement}=access.address {
-                        let start=-d+i32::from(displacement);
-                        let size=match access.size {MemorySize::Bytes(n)=>i32::from(n),_=>return Err(format!("{entry} has an unknown stack write"))};
-                        if start<2 && start+size>0 {
-                            return Err(format!("{entry} overwrites its entry return address"));
+                    use crate::lir::{MemoryAddress, MemoryKind, MemorySize, Reg16};
+                    if access.kind != MemoryKind::Read
+                        && let MemoryAddress::Indirect {
+                            base: Reg16::SP,
+                            displacement,
+                        } = access.address
+                    {
+                        let start_off = -d + i32::from(displacement);
+                        let size = match access.size {
+                            MemorySize::Bytes(n) => i32::from(n),
+                            _ => {
+                                note_unknown(format!("{entry} has an unknown stack write"));
+                                bad_stack_write = true;
+                                break;
+                            }
+                        };
+                        if start_off < 2 && start_off + size > 0 {
+                            note_unknown(format!("{entry} overwrites its entry return address"));
+                            bad_stack_write = true;
+                            break;
                         }
                     }
+                }
+                if bad_stack_write {
+                    break;
                 }
                 // Control-flow stack effects are handled at the call/return
                 // boundary below, not as an enduring change in the caller.
                 if effects.flow == ControlFlow::Next {
                     match effects.stack {
                         StackEffect::Adjust(delta) => d -= i32::from(delta),
-                        StackEffect::Assign => return Err(format!("`{entry}` loads SP")),
+                        StackEffect::Assign => {
+                            note_unknown(format!("`{entry}` loads SP"));
+                            break;
+                        }
                         StackEffect::Unknown | StackEffect::ConditionalAdjust(_) => {
-                            return Err(format!("`{entry}` has an unknown SP change"));
+                            note_unknown(format!("`{entry}` has an unknown SP change"));
+                            break;
                         }
                     }
                 }
                 match effects.flow {
                     ControlFlow::Call { .. } if self.patched.contains(&i) => {
-                        let callee = self.any_target_depth()?;
-                        max_depth =
-                            max_depth.max(d + call_stack_bytes(effects.stack) + i32::from(callee));
+                        let callee = self.any_target_depth();
+                        if let Some(reason) = callee.unknown {
+                            note_unknown(reason);
+                        }
+                        max_depth = max_depth
+                            .max(d + call_stack_bytes(effects.stack) + i32::from(callee.bytes));
                     }
                     ControlFlow::Branch {
                         conditional: false, ..
                     } if self.patched.contains(&i) && matches!(inst, LirInst::Jp { .. }) => {
-                        let target = self.any_target_depth()?;
-                        max_depth = max_depth.max(d + i32::from(target));
+                        let target = self.any_target_depth();
+                        if let Some(reason) = target.unknown {
+                            note_unknown(reason);
+                        }
+                        max_depth = max_depth.max(d + i32::from(target.bytes));
                         break;
                     }
                     ControlFlow::Call { target, .. } if self.is_extern(target) => {
@@ -236,9 +317,12 @@ impl<'a> StackDepths<'a> {
                         d -= i32::from(self.externs.get(target).copied().unwrap_or(0));
                     }
                     ControlFlow::Call { target, .. } => {
-                        let callee = self.depth(target)?;
-                        max_depth =
-                            max_depth.max(d + call_stack_bytes(effects.stack) + i32::from(callee));
+                        let callee = self.depth_outcome(target);
+                        if let Some(reason) = callee.unknown {
+                            note_unknown(reason);
+                        }
+                        max_depth = max_depth
+                            .max(d + call_stack_bytes(effects.stack) + i32::from(callee.bytes));
                     }
                     ControlFlow::Branch {
                         conditional,
@@ -254,11 +338,24 @@ impl<'a> StackDepths<'a> {
                         target,
                     } => {
                         let Some(&t) = self.labels.get(target) else {
-                            self.memo.entry(target.to_string()).or_insert_with(||Err("target is outside the analyzed code".into()));
-                            return Err(format!("`{entry}` jumps to `{target}` outside the code"));
+                            self.memo.entry(target.to_string()).or_insert_with(|| DepthOutcome {
+                                bytes: 0,
+                                unknown: Some("target is outside the analyzed code".into()),
+                            });
+                            note_unknown(format!("`{entry}` jumps to `{target}` outside the code"));
+                            if !conditional {
+                                break;
+                            }
+                            i += 1;
+                            continue;
                         };
                         if self.duplicates.contains(target) {
-                            return Err(format!("`{target}` is defined more than once"));
+                            note_unknown(format!("`{target}` is defined more than once"));
+                            if !conditional {
+                                break;
+                            }
+                            i += 1;
+                            continue;
                         }
                         if !conditional {
                             i = t;
@@ -267,19 +364,37 @@ impl<'a> StackDepths<'a> {
                         work.push((t, d));
                     }
                     ControlFlow::Indirect { .. } => {
-                        if d!=0 {return Err(format!("{entry} jumps indirectly with live stack data"));}
-                        let target = self.any_target_depth()?;
-                        max_depth = max_depth.max(d + i32::from(target));
+                        if d != 0 {
+                            note_unknown(format!("{entry} jumps indirectly with live stack data"));
+                            break;
+                        }
+                        let target = self.any_target_depth();
+                        if let Some(reason) = target.unknown {
+                            note_unknown(reason);
+                        }
+                        max_depth = max_depth.max(d + i32::from(target.bytes));
                         break;
                     }
-                    ControlFlow::Return { conditional } if d!=0 => {
+                    ControlFlow::Return { conditional } if d != 0 => {
                         // PUSH target; RET is an indirect tail jump, not a
                         // return. Only this balanced shape can reuse the entry
                         // return address for a callee with a complete target set.
-                        if d!=2 {return Err(format!("{entry} returns at unknown stack depth {d}"));}
-                        let target=self.any_target_depth()?;
-                        max_depth=max_depth.max(i32::from(target));
-                        if !conditional {break;}
+                        if d != 2 {
+                            note_unknown(format!("{entry} returns at unknown stack depth {d}"));
+                            if !conditional {
+                                break;
+                            }
+                            i += 1;
+                            continue;
+                        }
+                        let target = self.any_target_depth();
+                        if let Some(reason) = target.unknown {
+                            note_unknown(reason);
+                        }
+                        max_depth = max_depth.max(i32::from(target.bytes));
+                        if !conditional {
+                            break;
+                        }
                     }
                     ControlFlow::Return { conditional: false } => break,
                     ControlFlow::Unknown => {
@@ -287,7 +402,8 @@ impl<'a> StackDepths<'a> {
                             LirInst::Raw(text) => text.trim().to_string(),
                             _ => inst.format_zilog(),
                         };
-                        return Err(format!("`{entry}` contains unparsed `{text}`"));
+                        note_unknown(format!("`{entry}` contains unparsed `{text}`"));
+                        break;
                     }
                     // Preserve the existing conservative fallthrough at HALT.
                     ControlFlow::Next
@@ -297,7 +413,17 @@ impl<'a> StackDepths<'a> {
                 i += 1;
             }
         }
-        u16::try_from(max_depth.max(0)).map_err(|_|format!("stack usage from {entry} exceeds 65535 bytes"))
+        match u16::try_from(max_depth.max(0)) {
+            Ok(bytes) => DepthOutcome {
+                bytes,
+                unknown: first_unknown,
+            },
+            Err(_) => DepthOutcome {
+                bytes: u16::MAX,
+                unknown: first_unknown
+                    .or_else(|| Some(format!("stack usage from {entry} exceeds 65535 bytes"))),
+            },
+        }
     }
 }
 
@@ -344,7 +470,7 @@ impl std::fmt::Display for StackAnalysis {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.max_stack_bytes {
             Some(n) => write!(f, "{n}"),
-            None => write!(f, "unknown"),
+            None => write!(f, "unknown ({} + unmanaged)", self.known_stack_bytes),
         }
     }
 }
@@ -376,23 +502,28 @@ pub fn analyze_program(
         roots.push(("__aun_start".into(), None, 0));
     }
     for (symbol, priority, entry_bytes) in roots {
-        let bound = sd.depth(&symbol).and_then(|n| {
-            n.checked_add(entry_bytes)
-                .ok_or_else(|| "entry return address exceeds stack address space".into())
-        });
-        match bound {
-            Ok(n) => {
-                function_bounds.insert(symbol, n);
-                match priority {
-                    Some(p) => {
-                        let group = groups.entry(p).or_default();
-                        *group = (*group).max(n);
-                    }
-                    None => main = main.max(n),
-                }
+        let outcome = sd.depth_outcome(&symbol);
+        let total_bytes = outcome.bytes.checked_add(entry_bytes);
+        let bytes = total_bytes.unwrap_or(u16::MAX);
+        match priority {
+            Some(p) => {
+                let group = groups.entry(p).or_default();
+                *group = (*group).max(bytes);
             }
-            Err(reason) => {
+            None => main = main.max(bytes),
+        }
+        match (outcome.unknown, total_bytes) {
+            (None, Some(n)) => {
+                function_bounds.insert(symbol, n);
+            }
+            (Some(reason), _) => {
                 failures.insert(symbol, reason);
+            }
+            (None, None) => {
+                failures.insert(
+                    symbol,
+                    "entry return address exceeds stack address space".into(),
+                );
             }
         }
     }
@@ -412,8 +543,8 @@ pub fn analyze_program(
             }
         }
     }
-    for (symbol, result) in sd.memo {
-        if let Err(reason) = result {
+    for (symbol, outcome) in sd.memo {
+        if let Some(reason) = outcome.unknown {
             failures.entry(symbol).or_insert(reason);
         }
     }
@@ -634,5 +765,25 @@ mod report_tests {
         }
         let tail=parse_zilog_to_lir("f:\n jp f\n");
         assert_eq!(analyze_program(&tail,&program,&[]).max_stack_bytes,Some(2));
+    }
+
+    #[test]
+    fn managed_stack_accumulates_across_unmanaged_calls_and_formats_display() {
+        let program = aun_front::compile_str(
+            0,
+            "pub fn outer() { inner(); } fn inner() {}",
+        )
+        .unwrap();
+        // outer: entry(2) + push ix(2) + call inner(2) + inner[push bc(2) + call ext(2) + push de(2)] = 10 B
+        let items = parse_zilog_to_lir(
+            "outer:\n push ix\n call inner\n pop ix\n ret\ninner:\n push bc\n call ext\n push de\n pop de\n pop bc\n ret\n",
+        );
+        let report = analyze_program(&items, &program, &[]);
+        assert_eq!(report.max_stack_bytes, None);
+        assert_eq!(report.known_stack_bytes, 10);
+        assert_eq!(report.to_string(), "unknown (10 + unmanaged)");
+        assert!(report.unknowns.iter().any(|u| u.symbol == "ext"));
+        assert!(!report.function_bounds.contains_key("outer"));
+        assert!(!report.function_bounds.contains_key("inner"));
     }
 }
