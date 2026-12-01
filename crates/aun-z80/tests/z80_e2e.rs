@@ -14683,8 +14683,8 @@ fn z80_e2e_issue111_runtime_bound_countdowns_narrow_to_u8() {
             for name in ["sum_u8_len", "sum_start_to_256", "sum_range_u8"] {
                 let body = slice_fn(name);
                 assert!(
-                    !body.contains("dec bc"),
-                    "{name} should narrow runtime countdown to 8-bit instead of dec bc:\n{body}"
+                    !body.contains("dec bc") && !body.contains("inc bc") && body.contains("djnz "),
+                    "{name} should OSR and narrow runtime countdown to djnz:\n{body}"
                 );
             }
         }
@@ -14726,6 +14726,109 @@ fn z80_e2e_issue111_runtime_bound_countdowns_narrow_to_u8() {
         for n in [0u16, 1, 256, 257] {
             cpu.call(&mut hal, out.symbols["count_unbounded_u16"], n, 200_000);
             assert_eq!(cpu.hl(), n, "count_unbounded_u16({n})");
+        }
+    }
+}
+
+#[test]
+fn z80_e2e_issue125_djnz_and_live_iv_narrowing() {
+    let src = r#"
+        struct Seg { lo: u8, hi: u8, v: u16, pad: [u8; 12] }
+        const SEGS: [Seg; 4] = [
+            Seg { lo: 1u8, hi: 50u8, v: 3u16, pad: [0u8; 12] },
+            Seg { lo: 10u8, hi: 60u8, v: 5u16, pad: [0u8; 12] },
+            Seg { lo: 20u8, hi: 70u8, v: 7u16, pad: [0u8; 12] },
+            Seg { lo: 30u8, hi: 80u8, v: 11u16, pad: [0u8; 12] },
+        ];
+        static mut BUF: [u8; 256] = [2u8; 256];
+
+        pub fn scan_segs(bx: u8) -> u16 {
+            let ws: u16 = if bx < 15u8 { 1u16 } else { 0u16 };
+            let mut acc: u16 = 0u16;
+            for wi in ws..4u16 {
+                if bx < SEGS[wi].lo || bx > SEGS[wi].hi { continue; }
+                acc = acc +% SEGS[wi].v;
+            }
+            acc
+        }
+
+        pub fn weighted_range_u8(start: u8, end: u8) -> u16 {
+            let mut acc: u16 = 0u16;
+            for i in (start as u16)..(end as u16) {
+                acc = acc +% (BUF[i] as u16) +% i;
+            }
+            acc
+        }
+
+        pub fn weighted_to_256(start: u8) -> u16 {
+            let mut acc: u16 = 0u16;
+            for i in (start as u16)..256u16 {
+                acc = acc +% (BUF[i] as u16) +% i;
+            }
+            acc
+        }
+    "#;
+
+    let prog = aun_front::compile_str(0, src).expect("front");
+    for opts in [CompileOptions::debug(), CompileOptions::release()] {
+        let is_release = opts.release;
+        let out = aun_z80::compile_z80_with_options(&prog, &[], opts).expect("z80");
+        let slice_fn = |name: &str| {
+            let marker = format!("{name}:\n");
+            let rest = out
+                .asm_listing
+                .split(&marker)
+                .nth(1)
+                .unwrap_or_else(|| panic!("missing {name} in:\n{}", out.asm_listing));
+            rest.split("\n\n").next().unwrap_or(rest).to_string()
+        };
+
+        if is_release {
+            let scan_body = slice_fn("scan_segs");
+            assert!(
+                scan_body.contains("djnz ") && !scan_body.contains("dec b\n"),
+                "scan_segs should fuse dec b; jr nz into djnz:\n{scan_body}"
+            );
+            for name in ["weighted_range_u8", "weighted_to_256"] {
+                let body = slice_fn(name);
+                assert!(
+                    body.contains("djnz ") && !body.contains("inc bc"),
+                    "{name} should narrow live u16 IV to byte countdown djnz:\n{body}"
+                );
+            }
+        }
+
+        let mut cpu = Z80::new();
+        let mut hal = MockHal::default();
+        cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+            .copy_from_slice(&out.resident_bin);
+        if let Some(&init_addr) = out.symbols.get("__aun_startup_init") {
+            cpu.call(&mut hal, init_addr, 0, 100_000);
+        }
+
+        // scan_segs: bx=12 (ws=1, matches seg1=5), bx=25 (ws=0, matches seg0+seg1+seg2=15)
+        cpu.a = 12;
+        cpu.call(&mut hal, out.symbols["scan_segs"], 0, 50_000);
+        assert_eq!(cpu.hl(), 5);
+        cpu.a = 25;
+        cpu.call(&mut hal, out.symbols["scan_segs"], 0, 50_000);
+        assert_eq!(cpu.hl(), 15);
+
+        // weighted_range_u8: empty and non-empty ranges
+        for (s, e) in [(0u8, 0u8), (10, 10), (20, 5), (3, 10), (0, 255)] {
+            cpu.a = s;
+            cpu.e = e;
+            cpu.call(&mut hal, out.symbols["weighted_range_u8"], e as u16, 300_000);
+            let expected: u16 = (s as u16..e as u16).fold(0u16, |acc, i| acc.wrapping_add(2 + i));
+            assert_eq!(cpu.hl(), expected, "weighted_range_u8({s}, {e})");
+        }
+
+        // weighted_to_256: 0 (256 iters!), 1, 250, 255
+        for s in [0u8, 1, 250, 255] {
+            cpu.a = s;
+            cpu.call(&mut hal, out.symbols["weighted_to_256"], 0, 300_000);
+            let expected: u16 = (s as u16..256u16).fold(0u16, |acc, i| acc.wrapping_add(2 + i));
+            assert_eq!(cpu.hl(), expected, "weighted_to_256({s})");
         }
     }
 }

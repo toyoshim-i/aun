@@ -671,8 +671,15 @@ pub fn format_zilog_lir(items: &[LirItem]) -> String {
 }
 
 /// Iteratively relaxes short intra-function `_bb<digits>` `jp [cc,] target` into
-/// 2-byte `jr [cc,] target` using exact per-instruction byte lengths until convergence.
-pub fn relax_jp_to_jr(items: &mut [LirItem]) {
+/// 2-byte `jr [cc,] target` using exact per-instruction byte lengths until convergence,
+/// and fuses `dec b; jr nz, target` latches into 2-byte `djnz target` when flags are dead (#125).
+pub fn relax_jp_to_jr(items: &mut Vec<LirItem>) {
+    let is_relax_target = |target: &str| {
+        is_bb_label(target)
+            || is_tail_label(target)
+            || target.starts_with("__scan_cold_save_")
+            || target.starts_with("__scan_reenter_")
+    };
     loop {
         let mut label_pos: HashMap<String, (usize, usize)> = HashMap::new(); // lbl -> (item_idx, byte_pos)
         let mut item_byte_pos: Vec<usize> = Vec::with_capacity(items.len());
@@ -701,12 +708,7 @@ pub fn relax_jp_to_jr(items: &mut [LirItem]) {
             let LirInst::Jp { cond, target } = inst else {
                 continue;
             };
-            if !cond.is_none_or(Cond::is_jr_compatible)
-                || (!is_bb_label(target)
-                    && !is_tail_label(target)
-                    && !target.starts_with("__scan_cold_save_")
-                    && !target.starts_with("__scan_reenter_"))
-            {
+            if !cond.is_none_or(Cond::is_jr_compatible) || !is_relax_target(target) {
                 continue;
             }
             let Some(&(t_idx, t_pos)) = label_pos.get(target.as_str()) else {
@@ -726,10 +728,124 @@ pub fn relax_jp_to_jr(items: &mut [LirItem]) {
                 changed = true;
             }
         }
+        // Fuse `dec b; jr nz, target` into `djnz target` once `jr nz` proves the target is in
+        // range and `S/Z/H/PV/N` flags written by `dec b` are dead on both exit and loop entry.
+        let mut djnz_fuse: Vec<(usize, usize, String)> = Vec::new();
+        let mut idx = 0usize;
+        while idx < items.len() {
+            if matches!(items[idx], LirItem::Inst(LirInst::Dec8(Op8::Reg(Reg8::B)))) {
+                let mut nxt = idx + 1;
+                while nxt < items.len()
+                    && matches!(items[nxt], LirItem::Blank | LirItem::Comment(_))
+                {
+                    nxt += 1;
+                }
+                if nxt < items.len()
+                    && let LirItem::Inst(LirInst::Jr {
+                        cond: Some(Cond::NZ),
+                        target,
+                    }) = &items[nxt]
+                    && is_relax_target(target)
+                    && let Some(&(t_idx, t_pos)) = label_pos.get(target.as_str())
+                    && t_idx != idx
+                {
+                    let lo = idx.min(t_idx);
+                    let hi = nxt.max(t_idx);
+                    let new_disp = if t_idx < idx {
+                        (t_pos as isize) - ((item_byte_pos[idx] + 2) as isize)
+                    } else {
+                        ((t_pos as isize) - 1) - ((item_byte_pos[idx] + 2) as isize)
+                    };
+                    if raw_prefix[hi + 1] == raw_prefix[lo]
+                        && (-126..=126).contains(&new_disp)
+                        && szhpvn_dead_from(items, nxt + 1, &label_pos)
+                        && szhpvn_dead_from(items, t_idx + 1, &label_pos)
+                    {
+                        djnz_fuse.push((idx, nxt, target.clone()));
+                        idx = nxt + 1;
+                        continue;
+                    }
+                }
+            }
+            idx += 1;
+        }
+        if !djnz_fuse.is_empty() {
+            for (dec_idx, jr_idx, target) in djnz_fuse.into_iter().rev() {
+                items[jr_idx] = LirItem::Inst(LirInst::Djnz(target));
+                items.remove(dec_idx);
+            }
+            changed = true;
+        }
         if !changed {
             break;
         }
     }
+}
+
+/// Returns `true` when the `S, Z, H, P/V, N` flags modified by `dec b` are guaranteed
+/// overwritten (or discarded by `ret` / `call`) before any instruction can read them.
+fn szhpvn_dead_from(
+    items: &[LirItem],
+    start: usize,
+    label_pos: &HashMap<String, (usize, usize)>,
+) -> bool {
+    let szhpvn = FlagSet::S | FlagSet::Z | FlagSet::H | FlagSet::PV | FlagSet::N;
+    let mut cur = start;
+    let mut steps = 0usize;
+    while cur < items.len() && steps < 24 {
+        match &items[cur] {
+            LirItem::Blank | LirItem::Comment(_) | LirItem::Label(_) => {
+                cur += 1;
+            }
+            LirItem::Region(_)
+            | LirItem::Org(_)
+            | LirItem::Equ(_, _)
+            | LirItem::DataBytes(_)
+            | LirItem::DataWords(_) => {
+                return false;
+            }
+            LirItem::Inst(inst) => {
+                steps += 1;
+                let eff = inst.effects();
+                if eff.unknown {
+                    return false;
+                }
+                if eff.flags_read.intersects(szhpvn) {
+                    return false;
+                }
+                if eff.flags_written.contains(szhpvn) {
+                    return true;
+                }
+                match eff.flow {
+                    ControlFlow::Next => cur += 1,
+                    ControlFlow::Return { conditional: false }
+                    | ControlFlow::Call {
+                        conditional: false, ..
+                    } => return true,
+                    ControlFlow::Branch {
+                        target,
+                        conditional: false,
+                    } => {
+                        let Some(&(t_idx, _)) = label_pos.get(target) else {
+                            return false;
+                        };
+                        cur = t_idx + 1;
+                    }
+                    ControlFlow::Branch {
+                        conditional: true, ..
+                    }
+                    | ControlFlow::Call {
+                        conditional: true, ..
+                    }
+                    | ControlFlow::Return { conditional: true }
+                    | ControlFlow::Indirect { .. }
+                    | ControlFlow::Halt
+                    | ControlFlow::Unknown => return false,
+                }
+            }
+        }
+    }
+    false
 }
 
 pub(crate) fn is_bb_label(lbl: &str) -> bool {
