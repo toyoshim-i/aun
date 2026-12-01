@@ -16477,5 +16477,103 @@ hal_copy_blob:
     assert_eq!(trace, vec![200, 100, 207, 900]);
 }
 
+#[test]
+fn z80_e2e_issue127_scan_loops_avoid_unnecessary_ix_promotion() {
+    let src = r#"
+        struct Line { active: u8, x: u8, y: u8, len: u8, pat: u8 }
+        static mut LINES: [Line; 4] = [Line { active: 0u8, x: 0u8, y: 0u8, len: 0u8, pat: 0u8 }; 4];
+        static mut MASK: u8 = 0u8;
+
+        #[inline(never)]
+        fn toggle(idx: u8) {
+            MASK = MASK | (1u8 << idx);
+        }
+
+        pub fn clear_lines() {
+            for i in 0u8..4u8 {
+                if LINES[i].active != 0u8 {
+                    toggle(i);
+                    LINES[i].active = 0u8;
+                }
+            }
+        }
+
+        struct Sh { act: [u8; 4], x: [i16; 4], y: [i16; 4] }
+        static mut ST: Sh = Sh { act: [0u8; 4], x: [0i16; 4], y: [0i16; 4] };
+
+        #[inline(never)]
+        pub fn spawn(x: i16, y: i16, parried: bool, clr: u8) {
+            for i in 0u8..4u8 {
+                if ST.act[i] == 0u8 {
+                    let mut flags: u8 = 0x01u8 | ((clr & 0x07u8) << 4u8);
+                    if parried { flags = flags | 0x02u8; }
+                    ST.act[i] = flags;
+                    ST.x[i] = x;
+                    ST.y[i] = y;
+                    return;
+                }
+            }
+        }
+
+        pub fn run_spawn() {
+            spawn(120i16, -40i16, true, 5u8);
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front");
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("z80 release");
+    let slice_fn = |name: &str| {
+        let marker = format!("{name}:\n");
+        out.asm_listing
+            .split(&marker)
+            .nth(1)
+            .unwrap_or_else(|| panic!("missing {name}"))
+            .split("\n\n")
+            .next()
+            .unwrap()
+            .to_string()
+    };
+    let cl = slice_fn("clear_lines");
+    assert!(
+        !cl.contains("push ix") && !cl.contains("ld b, 0x00"),
+        "clear_lines should keep HL without IX plumbing or dead ld b, 0:\n{cl}"
+    );
+    assert!(
+        cl.contains("push hl") && cl.contains("pop hl") && cl.contains("ld (hl), 0x00"),
+        "clear_lines should save HL on stack around call and write (hl):\n{cl}"
+    );
+    let sp = slice_fn("spawn");
+    assert!(
+        !sp.contains("push ix") && !sp.contains("ld b, 0x00") && sp.contains("ld (hl), a"),
+        "spawn should keep HL directly without IX plumbing:\n{sp}"
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    let addr = |name: &str| out.globals.iter().find(|g| g.name == name).unwrap().addr;
+    // Mark LINES[1] and LINES[3] active.
+    cpu.write8(addr("LINES") + 5, 1);
+    cpu.write8(addr("LINES") + 15, 1);
+    cpu.call(&mut hal, out.symbols["clear_lines"], 0, 20_000);
+    assert_eq!(cpu.read8(addr("MASK")), 0b1010);
+    for i in 0..4u16 {
+        assert_eq!(cpu.read8(addr("LINES") + i * 5), 0);
+    }
+    // Pre-fill ST.act[0] = 1 so spawn picks slot 1.
+    cpu.write8(addr("ST"), 1);
+    cpu.call(&mut hal, out.symbols["run_spawn"], 0, 20_000);
+    assert_eq!(cpu.read8(addr("ST") + 1), 0x53);
+    assert_eq!(
+        u16::from_le_bytes([cpu.read8(addr("ST") + 4 + 2), cpu.read8(addr("ST") + 4 + 3)]),
+        120
+    );
+    assert_eq!(
+        u16::from_le_bytes([cpu.read8(addr("ST") + 12 + 2), cpu.read8(addr("ST") + 12 + 3)]),
+        (-40i16) as u16
+    );
+}
+
 #[path = "support/lir_effects.rs"]
 mod lir_effects;

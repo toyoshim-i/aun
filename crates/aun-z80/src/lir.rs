@@ -702,7 +702,10 @@ pub fn relax_jp_to_jr(items: &mut [LirItem]) {
                 continue;
             };
             if !cond.is_none_or(Cond::is_jr_compatible)
-                || (!is_bb_label(target) && !is_tail_label(target))
+                || (!is_bb_label(target)
+                    && !is_tail_label(target)
+                    && !target.starts_with("__scan_cold_save_")
+                    && !target.starts_with("__scan_reenter_"))
             {
                 continue;
             }

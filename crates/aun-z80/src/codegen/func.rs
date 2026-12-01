@@ -1694,6 +1694,7 @@ pub(super) fn emit_function(
     let mut scan_by_latch: HashMap<usize, usize> = HashMap::new();
     let mut scan_by_cold_end: HashMap<usize, usize> = HashMap::new();
     let mut scan_block_to_loop: HashMap<BlockId, usize> = HashMap::new();
+    let mut scan_reenter_referenced: HashSet<usize> = HashSet::new();
     for (si, sl) in scan_loops.iter().enumerate() {
         scan_by_preheader.insert(sl.preheader_bi, si);
         scan_by_header.insert(sl.header_bi, si);
@@ -1959,8 +1960,13 @@ pub(super) fn emit_function(
             && inst_count == bb.insts.len();
         ctx.cur_bb_inst_len = inst_count;
 
+        let scan_skip_ii = scan_by_preheader
+            .get(&bb_idx)
+            .and_then(|&si| scan_loops[si].preheader_ix_init.map(|(ii, _)| ii));
         for (inst_idx, inst) in bb.insts[..inst_count].iter().enumerate() {
-            if ctx.fused_skip_insts.contains(&(bb_idx, inst_idx)) {
+            if ctx.fused_skip_insts.contains(&(bb_idx, inst_idx))
+                || scan_skip_ii == Some(inst_idx)
+            {
                 continue;
             }
             ctx.emit_inst(bb_idx, inst_idx, inst)?;
@@ -1968,7 +1974,12 @@ pub(super) fn emit_function(
 
         if let Some(&si) = scan_by_preheader.get(&bb_idx) {
             let sl = &scan_loops[si];
-            emit_scan_load_hl_and_de(ctx.asm, layout.ram_base, sl);
+            if let Some((_, init_val)) = sl.preheader_ix_init {
+                ctx.emit_load_hl_from(init_val);
+                emit_scan_field_off_and_de(ctx.asm, sl);
+            } else {
+                emit_scan_load_hl_and_de(ctx.asm, layout.ram_base, sl);
+            }
             if next_bb_id != Some(sl.header_id) {
                 emit_inst!(
                     ctx.asm,
@@ -2109,6 +2120,7 @@ pub(super) fn emit_function(
                 {
                     let is_cold_end = scan_by_cold_end.get(&bb_idx) == Some(&si);
                     if !is_cold_end {
+                        scan_reenter_referenced.insert(si);
                         emit_inst!(
                             ctx.asm,
                             Jp,
@@ -2165,12 +2177,14 @@ pub(super) fn emit_function(
         }
         if let Some(&si) = scan_by_cold_end.get(&bb_idx) {
             let sl = &scan_loops[si];
-            ctx.asm
-                .emit_item(crate::lir::LirItem::Label(format!(
-                    "__scan_reenter_{}_{}",
-                    fname, sl.header_id
-                )))
-                .unwrap();
+            if scan_reenter_referenced.contains(&si) {
+                ctx.asm
+                    .emit_item(crate::lir::LirItem::Label(format!(
+                        "__scan_reenter_{}_{}",
+                        fname, sl.header_id
+                    )))
+                    .unwrap();
+            }
             emit_scan_load_hl_and_de(ctx.asm, layout.ram_base, sl);
             emit_inst!(
                 ctx.asm,
@@ -2246,6 +2260,7 @@ struct ScanLoopInfo {
     cold_region: BTreeSet<BlockId>,
     ptr_addr: u16,
     ptr_is_ix: bool,
+    preheader_ix_init: Option<(usize, ValueId)>,
     countdown_reg: RegLoc,
     field_off: u16,
     stride: i16,
@@ -2270,14 +2285,7 @@ fn emit_scan_hl_sub_field_off(asm: &mut LirEmission, field_off: u16) {
     }
 }
 
-fn emit_scan_load_hl_and_de(asm: &mut LirEmission, ram_base: u16, sl: &ScanLoopInfo) {
-    if sl.ptr_is_ix {
-        emit_inst!(asm, Push, b::r16(Reg16::IX)).unwrap();
-        emit_inst!(asm, Pop, b::r16(Reg16::HL)).unwrap();
-    } else {
-        let mem = fmt_uchiguri_mem(ram_base, sl.ptr_addr);
-        emit_inst!(asm, Ld, b::r16(Reg16::HL), b::arg(&mem)).unwrap();
-    }
+fn emit_scan_field_off_and_de(asm: &mut LirEmission, sl: &ScanLoopInfo) {
     if sl.field_off > 0 && sl.field_off <= 3 {
         for _ in 0..sl.field_off {
             emit_inst!(asm, Inc, b::r16(Reg16::HL)).unwrap();
@@ -2287,6 +2295,17 @@ fn emit_scan_load_hl_and_de(asm: &mut LirEmission, ram_base: u16, sl: &ScanLoopI
         emit_inst!(asm, Add, b::r16(Reg16::HL), b::r16(Reg16::DE)).unwrap();
     }
     emit_inst!(asm, Ld, b::r16(Reg16::DE), b::arg(&(sl.stride as u16))).unwrap();
+}
+
+fn emit_scan_load_hl_and_de(asm: &mut LirEmission, ram_base: u16, sl: &ScanLoopInfo) {
+    if sl.ptr_is_ix {
+        emit_inst!(asm, Push, b::r16(Reg16::IX)).unwrap();
+        emit_inst!(asm, Pop, b::r16(Reg16::HL)).unwrap();
+    } else {
+        let mem = fmt_uchiguri_mem(ram_base, sl.ptr_addr);
+        emit_inst!(asm, Ld, b::r16(Reg16::HL), b::arg(&mem)).unwrap();
+    }
+    emit_scan_field_off_and_de(asm, sl);
 }
 
 fn detect_scan_loops(
@@ -2785,6 +2804,27 @@ fn detect_scan_loops(
         }
         used_blocks.extend(touches);
 
+        let preheader_ix_init = if ptr_is_ix {
+            let pre_insts = &func.blocks[preheader_bi].insts;
+            pre_insts.iter().enumerate().rev().find_map(|(ii, inst)| {
+                let IrInst::StoreLocal { slot, val, .. } = inst else {
+                    return None;
+                };
+                if *slot != ptr_slot {
+                    return None;
+                }
+                // Safe to defer `emit_load_hl_from(val)` to the preheader end when nothing after
+                // `ii` can clobber memory or the register holding `val`.
+                let trailing_pure = pre_insts[ii + 1..].iter().all(|ti| {
+                    matches!(ti, IrInst::ConstInt { .. } | IrInst::ConstBool { .. })
+                        || matches!(ti, IrInst::StoreLocal { slot: s, .. } if *s == counter_slot)
+                });
+                trailing_pure.then_some((ii, *val))
+            })
+        } else {
+            None
+        };
+
         result.push(ScanLoopInfo {
             preheader_bi,
             header_bi,
@@ -2796,6 +2836,7 @@ fn detect_scan_loops(
             cold_region,
             ptr_addr,
             ptr_is_ix,
+            preheader_ix_init,
             countdown_reg,
             field_off,
             stride,

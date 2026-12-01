@@ -6940,7 +6940,7 @@ pub fn convert_trip_counters_to_countdown(func: &mut IrFunction) -> bool {
                 }
             }
         }
-        let Some((init_bb_idx, _init_inst_idx, init_v)) = init_store_loc else {
+        let Some((init_bb_idx, init_inst_idx, init_v)) = init_store_loc else {
             continue;
         };
         if init_v < 0 || init_v >= excl_bound {
@@ -7027,6 +7027,19 @@ pub fn convert_trip_counters_to_countdown(func: &mut IrFunction) -> bool {
             v
         };
         let count_c = alloc_val();
+        // Drop the now-overwritten initial store (e.g. `i = 0u8`) when nothing in the
+        // preheader reads `iv_slot` between it and the new countdown init (#127).
+        let init_read_after = func.blocks[init_bb_idx].insts[init_inst_idx + 1..]
+            .iter()
+            .any(|inst| {
+                matches!(
+                    inst,
+                    IrInst::LoadLocal { slot, .. } | IrInst::AddrLocal { slot, .. } if *slot == iv_slot
+                )
+            });
+        if !init_read_after {
+            func.blocks[init_bb_idx].insts.remove(init_inst_idx);
+        }
         func.blocks[init_bb_idx].insts.push(IrInst::ConstInt {
             dst: count_c,
             ty: u8t.clone(),

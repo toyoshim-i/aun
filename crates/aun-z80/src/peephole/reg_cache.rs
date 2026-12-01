@@ -397,6 +397,8 @@ pub(super) fn eliminate_redundant_reg_reloads(
                 } else if !cur_fn_prefix
                     .as_deref()
                     .is_some_and(|p| lbl.starts_with(p))
+                    && !lbl.starts_with("__scan_cold_save_")
+                    && !lbl.starts_with("__scan_reenter_")
                 {
                     cur_private = None;
                     cur_fn_prefix = None;

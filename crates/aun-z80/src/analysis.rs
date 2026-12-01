@@ -3424,6 +3424,16 @@ fn detect_ix_local(
                         })
                     })
             });
+            // In a scan loop (`header` guards a 1-byte field and jumps directly to `latch`
+            // `ptr += stride`), the hot loop already runs in `HL`. With only `(ix + 0)`
+            // accesses and no IX callee to feed, promoting to `IX` only adds `push/pop ix`,
+            // `HL<->IX` transfers, and 3-4 B indexed encodings in the cold path (#127).
+            if !feeds_ix_callee
+                && !has_nonzero_field
+                && is_scan_loop_ptr_slot(program, func, &cfg, cslot)
+            {
+                continue;
+            }
             let rank = (feeds_ix_callee, has_nonzero_field, score);
             if best.is_none_or(|(br, _)| rank > br) {
                 best = Some((rank, cslot));
@@ -3431,6 +3441,80 @@ fn detect_ix_local(
         }
     }
     best.map(|(_, s)| s)
+}
+
+/// Returns `true` when `ptr_slot` is the stepped pointer of a scan-loop shape (`header` loads
+/// a single 1-byte field from `ptr_slot` and branches directly to `latch`, where `ptr_slot` is
+/// incremented by a constant stride), so `detect_scan_loops` will keep it in `HL` on the hot path.
+fn is_scan_loop_ptr_slot(
+    program: &IrProgram,
+    func: &IrFunction,
+    cfg: &aun_ir::cfg::Cfg,
+    ptr_slot: SlotId,
+) -> bool {
+    let id_to_idx: HashMap<BlockId, usize> = func
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.id, i))
+        .collect();
+    for lp in cfg.natural_loops() {
+        let (Some(&hdr_bi), Some(&latch_bi)) =
+            (id_to_idx.get(&lp.header), id_to_idx.get(&lp.latch))
+        else {
+            continue;
+        };
+        if hdr_bi == latch_bi {
+            continue;
+        }
+        let hdr_bb = &func.blocks[hdr_bi];
+        let Terminator::Branch {
+            then_bb, else_bb, ..
+        } = hdr_bb.term
+        else {
+            continue;
+        };
+        if then_bb != lp.latch && else_bb != lp.latch {
+            continue;
+        }
+        let latch_bb = &func.blocks[latch_bi];
+        let latch_updates_ptr = latch_bb
+            .insts
+            .iter()
+            .any(|i| matches!(i, IrInst::StoreLocal { slot, .. } if *slot == ptr_slot));
+        if !latch_updates_ptr {
+            continue;
+        }
+        // Header reads `ptr_slot` and performs a single 1-byte `LoadPtr` (no calls or stores).
+        let mut reads_ptr = false;
+        let mut load1_count = 0usize;
+        let mut hdr_ok = true;
+        for inst in &hdr_bb.insts {
+            match inst {
+                IrInst::LoadLocal { slot, .. } if *slot == ptr_slot => reads_ptr = true,
+                IrInst::LoadPtr {
+                    ty,
+                    volatile: false,
+                    ..
+                } if program.type_size(ty) == 1 => load1_count += 1,
+                IrInst::ConstInt { .. }
+                | IrInst::ConstBool { .. }
+                | IrInst::FieldAddr { .. }
+                | IrInst::BinOp {
+                    op: IrBinOp::Eq | IrBinOp::Ne,
+                    ..
+                } => {}
+                _ => {
+                    hdr_ok = false;
+                    break;
+                }
+            }
+        }
+        if hdr_ok && reads_ptr && load1_count == 1 {
+            return true;
+        }
+    }
+    false
 }
 
 fn is_plain_2b_cast(program: &IrProgram, from_ty: &IrType, to_ty: &IrType) -> bool {
