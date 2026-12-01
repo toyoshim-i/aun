@@ -1,0 +1,102 @@
+// Self-contained Aun tracking workload; see bench/README.md.
+// Nested child machine on_exit on parent state transitions and Pool::free().
+static mut SEED_VAL: u8;
+static mut ACC: u16;
+
+fn record(code: u16) {
+    ACC = ACC *% 31u16 +% code;
+}
+
+machine Channel {
+    id: u8,
+    state Closed;
+    state Open { tag: u8 };
+    initial Closed;
+    transitions {
+        Closed -> Open;
+        Open -> Closed;
+    }
+    on Open {
+        fn on_exit(&mut self) {
+            record(10u16 +% (self.id as u16) +% (self.tag as u16));
+        }
+    }
+}
+
+machine Audit {
+    id: u8,
+    state Armed;
+    initial Armed;
+    on Armed {
+        fn on_exit(&mut self) {
+            record(50u16 +% (self.id as u16));
+        }
+    }
+}
+
+machine Job {
+    audit: Audit,
+    state Idle;
+    state Active {
+        ch: Channel,
+        ttl: u8,
+    };
+    initial Idle;
+    transitions {
+        Idle -> Active;
+        Active -> Idle;
+    }
+    on Idle {
+        fn tick(&mut self) {}
+    }
+    on Active {
+        fn on_exit(&mut self) {
+            record(90u16 +% (self.ttl as u16));
+        }
+        fn tick(&mut self) {
+            if self.ttl == 0u8 {
+                goto Idle;
+            }
+            self.ttl = self.ttl -% 1u8;
+        }
+    }
+}
+
+static mut JOBS: Pool<Job, 4>;
+static mut HANDLES: [Handle<Job>; 4];
+
+fn open_channel(id: u8, tag: u8) -> Channel {
+    let mut c: Channel = Channel::new();
+    c.id = id;
+    c.goto(Open { tag: tag });
+    c
+}
+
+pub fn setup(seed: u16) {
+    SEED_VAL = (seed as u8) +% 1u8;
+}
+
+pub fn bench() -> u16 {
+    ACC = 0u16;
+    let s: u8 = SEED_VAL;
+    for i in 0u8..4u8 {
+        let mut j: Job = Job::new();
+        j.audit = Audit::new();
+        j.audit.id = i +% s;
+        let h: Handle<Job> = JOBS.alloc_or_panic(j);
+        JOBS.get_mut(h).goto(Active {
+            ch: open_channel(i, i +% s),
+            ttl: (i & 1u8) +% 1u8,
+        });
+        HANDLES[i as u16] = h;
+    }
+    for _ in 0u8..2u8 {
+        for i in 0u8..4u8 {
+            JOBS.get_mut(HANDLES[i as u16]).tick();
+        }
+    }
+    for i in 0u8..4u8 {
+        JOBS.free(HANDLES[i as u16]);
+    }
+    ACC
+}

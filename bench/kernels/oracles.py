@@ -69,9 +69,35 @@ def expected(name, seed):
                 ys[i]+=vys[i]>>2
             sums.append(sum(y>>6 for y in ys))
         return hash16(sums+[0,0,0])
+    if name == 'lifecycle':
+        s=(seed+1)&255
+        acc=0
+        def rec(v):
+            nonlocal acc
+            acc=(acc*31+v)&65535
+        active=[True]*4
+        ttl=[(i&1)+1 for i in range(4)]
+        tag=[(i+s)&255 for i in range(4)]
+        audit=[(i+s)&255 for i in range(4)]
+        for _ in range(2):
+            for i in range(4):
+                if active[i]:
+                    if ttl[i]==0:
+                        rec(10+i+tag[i])
+                        rec(90+ttl[i])
+                        active[i]=False
+                    else:
+                        ttl[i]-=1
+        for i in range(4):
+            if active[i]:
+                rec(10+i+tag[i])
+                rec(90+ttl[i])
+                active[i]=False
+            rec(50+audit[i])
+        return acc
     raise ValueError(name)
 
 if __name__ == '__main__':
     from pathlib import Path
     path=Path(__file__).with_name('vectors.tsv')
-    path.write_text(''.join(f'{name}\t{seed}\t{expected(name,seed)}\n' for name in ('crc16','sort','matrix','huffman','parse','physics','score','entity') for seed in SEEDS))
+    path.write_text(''.join(f'{name}\t{seed}\t{expected(name,seed)}\n' for name in ('crc16','sort','matrix','huffman','parse','physics','score','entity','lifecycle') for seed in SEEDS))

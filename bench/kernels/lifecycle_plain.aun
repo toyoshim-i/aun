@@ -1,0 +1,60 @@
+// Self-contained Aun tracking workload; see bench/README.md.
+static mut SEED_VAL: u8;
+static mut ACC: u16;
+static mut JOB_ACTIVE: [u8; 4];
+static mut JOB_TTL: [u8; 4];
+static mut CH_OPEN: [u8; 4];
+static mut CH_ID: [u8; 4];
+static mut CH_TAG: [u8; 4];
+static mut AUDIT_ID: [u8; 4];
+
+fn record(code: u16) {
+    ACC = ACC *% 31u16 +% code;
+}
+
+fn exit_active(i: u16) {
+    if CH_OPEN[i] != 0u8 {
+        record(10u16 +% (CH_ID[i] as u16) +% (CH_TAG[i] as u16));
+        CH_OPEN[i] = 0u8;
+    }
+    record(90u16 +% (JOB_TTL[i] as u16));
+    JOB_ACTIVE[i] = 0u8;
+}
+
+pub fn setup(seed: u16) {
+    SEED_VAL = (seed as u8) +% 1u8;
+}
+
+pub fn bench() -> u16 {
+    ACC = 0u16;
+    let s: u8 = SEED_VAL;
+    for i in 0u8..4u8 {
+        let idx: u16 = i as u16;
+        AUDIT_ID[idx] = i +% s;
+        CH_ID[idx] = i;
+        CH_TAG[idx] = i +% s;
+        CH_OPEN[idx] = 1u8;
+        JOB_TTL[idx] = (i & 1u8) +% 1u8;
+        JOB_ACTIVE[idx] = 1u8;
+    }
+    for _ in 0u8..2u8 {
+        for i in 0u8..4u8 {
+            let idx: u16 = i as u16;
+            if JOB_ACTIVE[idx] != 0u8 {
+                if JOB_TTL[idx] == 0u8 {
+                    exit_active(idx);
+                } else {
+                    JOB_TTL[idx] = JOB_TTL[idx] -% 1u8;
+                }
+            }
+        }
+    }
+    for i in 0u8..4u8 {
+        let idx: u16 = i as u16;
+        if JOB_ACTIVE[idx] != 0u8 {
+            exit_active(idx);
+        }
+        record(50u16 +% (AUDIT_ID[idx] as u16));
+    }
+    ACC
+}

@@ -56,6 +56,7 @@ alternatives do not inflate the other variant's code size.
 | physics | Four balls, two substeps, wall reflection and hull handling | Mutable Ball references instead of repeated global indices |
 | score | Point calculation, score/high-score update and nine-column HUD | `bcd<10>`, saturating addition and digit traversal versus u32 formatting |
 | entity | Eight actors, launch, four active ticks, expiry and reclamation | `machine`, Pool/Handle and fixed-point positions/velocities |
+| lifecycle | Four pooled jobs with child channel and audit cleanup on transitions and free | Nested child `machine` `on_exit`, shared child fields and `Pool::free()` |
 
 The original `sfx_dispatch`, `game_tally` and `entity_pool` exported-API samples
 also retain CODE/RAM/stack tracking as `code_only` rows. Execution time and result

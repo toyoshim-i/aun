@@ -1,14 +1,14 @@
 {
   "schema": 1,
-  "utc": "2026-12-01T11:34:44.779271+00:00",
-  "revision": "10d973f21f844281c276b2e50705c0b683897192",
+  "utc": "2026-12-01T13:18:48.084925+00:00",
+  "revision": "5df701541c24190598847f128ff8a6551a7dfdd5",
   "dirty": true,
-  "compiler_sha256": "afc1dfa4e4e3d8acd3da5f7b8e9bfbc5a4cc2ffbbf19a810b113ed064d1aa694",
+  "compiler_sha256": "2aa64153d9be0a63834b341a513586d3482de134ea27cf682202aebed53a5cc1",
   "rustc": "rustc 1.93.1 (01f6ddf75 2026-02-11)",
   "sdasz80": "sdas Assembler V02.00 + NoICE + SDCC mods  (Zilog Z80 / Hitachi HD64180 / ZX-Next / eZ80 / R800)",
   "sdldz80": "sdld Linker V03.00/V05.40 + sdld",
   "configuration": "CompileOptions::release; origin=0x0100; RAM=0xC000; Z80 emulator; no wait states",
-  "workload_sha256": "9314f2941564d3a1c1e3d5b0cc546f3157c1a3879341b759b2991ceb393dfba0",
+  "workload_sha256": "73e17654377ee558ea3efd8d305ebb1a6cfa972c2b3c56c9b2826d311f53a4ea",
   "rows": [
     {
       "case": "crc16",
@@ -489,6 +489,66 @@
       "stack_bytes": null,
       "tstates": 68998,
       "result": 60842
+    },
+    {
+      "case": "lifecycle",
+      "variant": "plain",
+      "input": "0",
+      "code_bytes": 427,
+      "ram_bytes": 45,
+      "stack_bytes": 6,
+      "tstates": 7592,
+      "result": 56710
+    },
+    {
+      "case": "lifecycle",
+      "variant": "plain",
+      "input": "1",
+      "code_bytes": 427,
+      "ram_bytes": 45,
+      "stack_bytes": 6,
+      "tstates": 7592,
+      "result": 60358
+    },
+    {
+      "case": "lifecycle",
+      "variant": "plain",
+      "input": "7",
+      "code_bytes": 427,
+      "ram_bytes": 45,
+      "stack_bytes": 6,
+      "tstates": 7592,
+      "result": 16710
+    },
+    {
+      "case": "lifecycle",
+      "variant": "aun",
+      "input": "0",
+      "code_bytes": 737,
+      "ram_bytes": 134,
+      "stack_bytes": null,
+      "tstates": 20486,
+      "result": 56710
+    },
+    {
+      "case": "lifecycle",
+      "variant": "aun",
+      "input": "1",
+      "code_bytes": 737,
+      "ram_bytes": 134,
+      "stack_bytes": null,
+      "tstates": 20486,
+      "result": 60358
+    },
+    {
+      "case": "lifecycle",
+      "variant": "aun",
+      "input": "7",
+      "code_bytes": 737,
+      "ram_bytes": 134,
+      "stack_bytes": null,
+      "tstates": 20486,
+      "result": 16710
     },
     {
       "case": "sfx_dispatch",

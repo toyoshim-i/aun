@@ -15,7 +15,7 @@ fn track_workloads() {
     .unwrap();
     let vectors = fs::read_to_string(root.join("bench/kernels/vectors.tsv")).unwrap();
     for name in [
-        "crc16", "sort", "matrix", "huffman", "parse", "physics", "score", "entity",
+        "crc16", "sort", "matrix", "huffman", "parse", "physics", "score", "entity", "lifecycle",
     ] {
         for variant in ["plain", "aun"] {
             let path = root.join(format!("bench/kernels/{name}_{variant}.aun"));
@@ -29,11 +29,12 @@ fn track_workloads() {
             let unresolved_dispatch=match(name,variant) {
                 ("parse","aun")=>Some("Scanner_disp_feed"),
                 ("entity","aun")=>Some("Actor_disp_step"),
+                ("lifecycle","aun")=>Some("Channel_disp_on_exit"),
                 _=>None,
             };
             if let Some(symbol)=unresolved_dispatch {
                 assert!(bound.is_none());
-                assert!(out.stack_analysis.unknowns.iter().any(|u|u.symbol==symbol));
+                assert!(out.stack_analysis.unknowns.iter().any(|u|u.symbol==symbol), "expected {symbol} in {:?}", out.stack_analysis.unknowns);
                 assert!(out.stack_analysis.unknowns.iter().all(|u|u.reason.contains("indirect target set has no proven contract")));
             } else {assert!(bound.is_some(),"unexpected unresolved stack bound: {:?}",out.stack_analysis.unknowns);}
             let stack_csv=bound.map(|n|n.to_string()).unwrap_or_default();
