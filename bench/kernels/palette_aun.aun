@@ -1,0 +1,89 @@
+// Self-contained Aun tracking workload; see bench/README.md.
+struct Pal {
+    pal_rb: [u8; 8],
+    pal_g: [u8; 8],
+}
+
+const PALS: [Pal; 4] = [
+    Pal {
+        pal_rb: [0x00u8, 0x09u8, 0x12u8, 0x1Bu8, 0x24u8, 0x2Du8, 0x36u8, 0x3Fu8],
+        pal_g:  [0x40u8, 0x41u8, 0x42u8, 0x43u8, 0x44u8, 0x45u8, 0x46u8, 0x47u8],
+    },
+    Pal {
+        pal_rb: [0x38u8, 0x31u8, 0x2Au8, 0x23u8, 0x1Cu8, 0x15u8, 0x0Eu8, 0x07u8],
+        pal_g:  [0x47u8, 0x46u8, 0x45u8, 0x44u8, 0x43u8, 0x42u8, 0x41u8, 0x40u8],
+    },
+    Pal {
+        pal_rb: [0x04u8, 0x15u8, 0x26u8, 0x37u8, 0x0Bu8, 0x1Cu8, 0x2Du8, 0x3Eu8],
+        pal_g:  [0x42u8, 0x45u8, 0x41u8, 0x46u8, 0x43u8, 0x47u8, 0x40u8, 0x44u8],
+    },
+    Pal {
+        pal_rb: [0x3Fu8, 0x2Eu8, 0x1Du8, 0x0Cu8, 0x3Bu8, 0x2Au8, 0x19u8, 0x08u8],
+        pal_g:  [0x46u8, 0x43u8, 0x47u8, 0x42u8, 0x45u8, 0x40u8, 0x44u8, 0x41u8],
+    },
+];
+
+static mut RB: [u8; 8];
+static mut G: [u8; 8];
+static mut ACC: u16;
+static mut PAL_IDX: u8;
+static mut FADE_DIR: u8;
+
+#[inline(never)]
+fn commit_pal() {
+    let mut h: u16 = ACC;
+    for i in 0u16..8u16 {
+        h = (h *% 31u16) +% (RB[i] as u16) +% ((G[i] as u16) << 1u16);
+    }
+    ACC = h;
+}
+
+#[inline(never)]
+fn fade_palette(pal_idx: u8, dir: u8) {
+    let p: u16 = pal_idx as u16;
+    for step in 0u8..8u8 {
+        let lv: u8 = if dir != 0u8 { step } else { 7u8 -% step };
+        for i in 0u8..8u8 {
+            let prb: u8 = PALS[p].pal_rb[i as u16];
+            let pg: u8 = PALS[p].pal_g[i as u16];
+            let r: u8 = (((prb >> 3u8) & 7u8) *% lv) / 7u8;
+            let b: u8 = ((prb & 7u8) *% lv) / 7u8;
+            let gv: u8 = ((pg & 7u8) *% lv) / 7u8;
+            RB[i as u16] = (r << 3u8) | b;
+            G[i as u16] = 0x40u8 | gv;
+        }
+        commit_pal();
+    }
+}
+
+#[inline(never)]
+fn flash_to_palette(pal_idx: u8) {
+    let p: u16 = pal_idx as u16;
+    for step in 0u8..8u8 {
+        for i in 0u8..8u8 {
+            let prb: u8 = PALS[p].pal_rb[i as u16];
+            let pg: u8 = PALS[p].pal_g[i as u16];
+            let r0: u8 = (prb >> 3u8) & 7u8;
+            let b0: u8 = prb & 7u8;
+            let g0: u8 = pg & 7u8;
+            let r: u8 = 7u8 -% (((7u8 -% r0) *% step) / 7u8);
+            let b: u8 = 7u8 -% (((7u8 -% b0) *% step) / 7u8);
+            let gv: u8 = 7u8 -% (((7u8 -% g0) *% step) / 7u8);
+            RB[i as u16] = (r << 3u8) | b;
+            G[i as u16] = 0x40u8 | gv;
+        }
+        commit_pal();
+    }
+}
+
+pub fn setup(seed: u16) {
+    PAL_IDX = (seed as u8) & 3u8;
+    FADE_DIR = ((seed as u8) >> 2u8) & 1u8;
+    ACC = seed;
+}
+
+pub fn bench() -> u16 {
+    fade_palette(PAL_IDX, FADE_DIR);
+    flash_to_palette((PAL_IDX +% 1u8) & 3u8);
+    ACC
+}

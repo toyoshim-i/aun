@@ -61,6 +61,7 @@ alternatives do not inflate the other variant's code size.
 | cooldown | Per-slot stage cooldown decrements and charge saturation across four ticks | Unsigned saturating `-|` / `+|` steps on IX-addressed array elements vs guarded branches |
 | walls | Three orbs checked against runtime-ranged wall segments with reflection callbacks | `&mut Orb` in `IX` alongside a loop-carried wall-segment pointer (`IY` promotion target) |
 | range | Runtime-ranged segment scan and byte-bounded buffer sums (dead and live IVs) | `djnz` byte countdown latches and `u8`-ranged live induction variables |
+| palette | 8x8 nested analog palette fade and white-flash interpolation across two channel arrays | Typed two-level `PALS[p].pal_rb[i]` / `PALS[p].pal_g[i]` indexing vs `mem_read_u8(base +% i)` |
 
 The original `sfx_dispatch`, `game_tally` and `entity_pool` exported-API samples
 also retain CODE/RAM/stack tracking as `code_only` rows. Execution time and result

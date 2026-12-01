@@ -213,9 +213,43 @@ def expected(name, seed):
         b = sum(buf[i] for i in range(start, end)) & 0xFFFF
         c = sum(buf[i] + i for i in range(start, end)) & 0xFFFF
         return (a * 31 + b * 7 + c) & 0xFFFF
+    if name == 'palette':
+        pals = [
+            ([0x00, 0x09, 0x12, 0x1B, 0x24, 0x2D, 0x36, 0x3F], [0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47]),
+            ([0x38, 0x31, 0x2A, 0x23, 0x1C, 0x15, 0x0E, 0x07], [0x47, 0x46, 0x45, 0x44, 0x43, 0x42, 0x41, 0x40]),
+            ([0x04, 0x15, 0x26, 0x37, 0x0B, 0x1C, 0x2D, 0x3E], [0x42, 0x45, 0x41, 0x46, 0x43, 0x47, 0x40, 0x44]),
+            ([0x3F, 0x2E, 0x1D, 0x0C, 0x3B, 0x2A, 0x19, 0x08], [0x46, 0x43, 0x47, 0x42, 0x45, 0x40, 0x44, 0x41]),
+        ]
+        pal_idx = seed & 3
+        fade_dir = (seed >> 2) & 1
+        acc = seed & 0xFFFF
+        def commit(rb, g):
+            nonlocal acc
+            h = acc
+            for i in range(8):
+                h = (h * 31 + rb[i] + (g[i] << 1)) & 0xFFFF
+            acc = h
+        prbs, pgs = pals[pal_idx]
+        for step in range(8):
+            lv = step if fade_dir else (7 - step)
+            rb = [((((prbs[i] >> 3) & 7) * lv // 7) << 3) | (((prbs[i] & 7) * lv) // 7) for i in range(8)]
+            g = [0x40 | (((pgs[i] & 7) * lv) // 7) for i in range(8)]
+            commit(rb, g)
+        prbs, pgs = pals[(pal_idx + 1) & 3]
+        for step in range(8):
+            rb, g = [], []
+            for i in range(8):
+                r0, b0, g0 = (prbs[i] >> 3) & 7, prbs[i] & 7, pgs[i] & 7
+                r = 7 - (((7 - r0) * step) // 7)
+                b = 7 - (((7 - b0) * step) // 7)
+                gv = 7 - (((7 - g0) * step) // 7)
+                rb.append((r << 3) | b)
+                g.append(0x40 | gv)
+            commit(rb, g)
+        return acc
     raise ValueError(name)
 
 if __name__ == '__main__':
     from pathlib import Path
     path=Path(__file__).with_name('vectors.tsv')
-    path.write_text(''.join(f'{name}\t{seed}\t{expected(name,seed)}\n' for name in ('crc16','sort','matrix','huffman','parse','physics','score','entity','lifecycle','scan','cooldown','walls','range') for seed in SEEDS))
+    path.write_text(''.join(f'{name}\t{seed}\t{expected(name,seed)}\n' for name in ('crc16','sort','matrix','huffman','parse','physics','score','entity','lifecycle','scan','cooldown','walls','range','palette') for seed in SEEDS))
