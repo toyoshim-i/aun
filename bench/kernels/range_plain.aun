@@ -1,0 +1,73 @@
+// Self-contained Aun tracking workload; see bench/README.md.
+struct Seg {
+    min_x: u8, max_x: u8, min_y: u16, max_y: u16, nx: i16, ny: i16, pad: [u8; 6],
+}
+const SEGS: [Seg; 8] = [
+    Seg { min_x: 1u8, max_x: 200u8, min_y: 0u16, max_y: 300u16, nx: 3i16, ny: 1i16, pad: [0u8; 6] },
+    Seg { min_x: 5u8, max_x: 180u8, min_y: 0u16, max_y: 300u16, nx: 7i16, ny: 2i16, pad: [0u8; 6] },
+    Seg { min_x: 10u8, max_x: 160u8, min_y: 0u16, max_y: 300u16, nx: 11i16, ny: 3i16, pad: [0u8; 6] },
+    Seg { min_x: 20u8, max_x: 140u8, min_y: 0u16, max_y: 300u16, nx: 13i16, ny: 4i16, pad: [0u8; 6] },
+    Seg { min_x: 0u8, max_x: 255u8, min_y: 0u16, max_y: 300u16, nx: 17i16, ny: 5i16, pad: [0u8; 6] },
+    Seg { min_x: 4u8, max_x: 220u8, min_y: 0u16, max_y: 300u16, nx: 19i16, ny: 6i16, pad: [0u8; 6] },
+    Seg { min_x: 8u8, max_x: 190u8, min_y: 0u16, max_y: 300u16, nx: 23i16, ny: 7i16, pad: [0u8; 6] },
+    Seg { min_x: 12u8, max_x: 170u8, min_y: 0u16, max_y: 300u16, nx: 29i16, ny: 8i16, pad: [0u8; 6] },
+];
+static mut BUF: [u8; 256];
+static mut START: u8;
+static mut END: u8;
+static mut BX: u8;
+
+#[inline(never)]
+fn scan_segs(bx: u8) -> u16 {
+    let ws: u16 = if bx < 10u8 { 2u16 } else { 0u16 };
+    let mut acc: u16 = 0u16;
+    let mut wi: u16 = ws;
+    while wi < 8u16 {
+        if bx >= SEGS[wi].min_x && bx <= SEGS[wi].max_x {
+            acc = acc +% (SEGS[wi].nx as u16) +% (SEGS[wi].ny as u16);
+        }
+        wi = wi +% 1u16;
+    }
+    acc
+}
+
+#[inline(never)]
+fn sum_range_u8(start: u8, end: u8) -> u16 {
+    let mut acc: u16 = 0u16;
+    let mut i: u16 = start as u16;
+    let lim: u16 = end as u16;
+    while i < lim {
+        acc = acc +% (BUF[i] as u16);
+        i = i +% 1u16;
+    }
+    acc
+}
+
+#[inline(never)]
+fn weighted_range_u8(start: u8, end: u8) -> u16 {
+    let mut acc: u16 = 0u16;
+    let mut i: u16 = start as u16;
+    let lim: u16 = end as u16;
+    while i < lim {
+        acc = acc +% (BUF[i] as u16) +% i;
+        i = i +% 1u16;
+    }
+    acc
+}
+
+pub fn setup(seed: u16) {
+    let s: u8 = seed as u8;
+    for i in 0u16..256u16 {
+        BUF[i] = ((i as u8) *% 3u8) ^ s;
+    }
+    START = (s & 7u8) +% 2u8;
+    END = 40u8 +% ((s & 7u8) *% 4u8);
+    BX = 8u8 +% (s *% 5u8);
+}
+
+pub fn bench() -> u16 {
+    let a: u16 = scan_segs(BX);
+    let b: u16 = sum_range_u8(START, END);
+    let c: u16 = weighted_range_u8(START, END);
+    (a *% 31u16) +% (b *% 7u16) +% c
+}

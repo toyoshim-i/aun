@@ -60,6 +60,7 @@ alternatives do not inflate the other variant's code size.
 | scan | Active-streak scan with per-hit callback and SoA slot-table spawn scan | Range loops over struct array and SoA tables (single-field cold writes) |
 | cooldown | Per-slot stage cooldown decrements and charge saturation across four ticks | Unsigned saturating `-|` / `+|` steps on IX-addressed array elements vs guarded branches |
 | walls | Three orbs checked against runtime-ranged wall segments with reflection callbacks | `&mut Orb` in `IX` alongside a loop-carried wall-segment pointer (`IY` promotion target) |
+| range | Runtime-ranged segment scan and byte-bounded buffer sums (dead and live IVs) | `djnz` byte countdown latches and `u8`-ranged live induction variables |
 
 The original `sfx_dispatch`, `game_tally` and `entity_pool` exported-API samples
 also retain CODE/RAM/stack tracking as `code_only` rows. Execution time and result

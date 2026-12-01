@@ -198,9 +198,24 @@ def expected(name, seed):
             h = (h * 31 + (o[0] & 0xFFFF) + (o[1] & 0xFFFF)) & 0xFFFF
             h = (h * 31 + (o[2] & 0xFFFF) + (o[3] & 0xFFFF)) & 0xFFFF
         return h
+    if name == 'range':
+        s = seed & 255
+        segs = [
+            (1, 200, 3, 1), (5, 180, 7, 2), (10, 160, 11, 3), (20, 140, 13, 4),
+            (0, 255, 17, 5), (4, 220, 19, 6), (8, 190, 23, 7), (12, 170, 29, 8),
+        ]
+        buf = [((i * 3) & 255) ^ s for i in range(256)]
+        start = ((s & 7) + 2) & 255
+        end = (40 + ((s & 7) * 4)) & 255
+        bx = (8 + s * 5) & 255
+        ws = 2 if bx < 10 else 0
+        a = sum((nx + ny) for mn, mx, nx, ny in segs[ws:] if mn <= bx <= mx) & 0xFFFF
+        b = sum(buf[i] for i in range(start, end)) & 0xFFFF
+        c = sum(buf[i] + i for i in range(start, end)) & 0xFFFF
+        return (a * 31 + b * 7 + c) & 0xFFFF
     raise ValueError(name)
 
 if __name__ == '__main__':
     from pathlib import Path
     path=Path(__file__).with_name('vectors.tsv')
-    path.write_text(''.join(f'{name}\t{seed}\t{expected(name,seed)}\n' for name in ('crc16','sort','matrix','huffman','parse','physics','score','entity','lifecycle','scan','cooldown','walls') for seed in SEEDS))
+    path.write_text(''.join(f'{name}\t{seed}\t{expected(name,seed)}\n' for name in ('crc16','sort','matrix','huffman','parse','physics','score','entity','lifecycle','scan','cooldown','walls','range') for seed in SEEDS))
