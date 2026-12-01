@@ -1724,3 +1724,27 @@ foo:
         let got = optimize_asm(input);
         assert!(got.contains("ld h, d"), "{got}");
     }
+
+    #[test]
+    fn duplicate_spill_forwarding_sees_word_store_into_tracked_byte() {
+        // `(0xC001)` also has byte accesses, so it is not a tracked private slot, but the word
+        // store to it overwrites `(0xC002)`. The copy in `(0xC004)` must not be read back as
+        // `(0xC002)` afterwards.
+        let mut priv_ranges = HashMap::new();
+        priv_ranges.insert("fn_a".to_string(), vec![(0xC002u16, 0xC008u16)]);
+        let asm = [
+            "fn_a:",
+            "    ld a, (0xC001)",
+            "    ld b, a",
+            "    ld hl, (0xC002)",
+            "    ld (0xC004), hl",
+            "    ld hl, (0xC006)",
+            "    ld (0xC001), hl",
+            "    ld hl, (0xC004)",
+            "    ld a, (hl)",
+            "    ret ; @live=a,b",
+        ]
+        .join("\n");
+        let got = optimize_asm_full(&asm, &priv_ranges, &HashMap::new(), &HashSet::new());
+        assert!(!got.contains("ld hl, (0xC002)\n    ld a, (hl)"), "{got}");
+    }

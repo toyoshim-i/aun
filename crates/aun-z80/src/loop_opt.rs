@@ -317,12 +317,195 @@ pub fn optimize_z80_program(program: &mut IrProgram, is_release: bool) {
         coalesce_phi_copies(func);
         schedule_loads_near_use_with_context(func, structs, machines, globals, &program.externs);
         promote_multi_use_ssa_to_slots(func, &fn_ret_tys, &ext_ret_tys);
+        rematerialize_cross_block_local_loads(func);
         sink_join_copies_into_preds(func);
         // Loop rewrites above leave counters such as `n: u16 = len as u16` used only as bytes.
         if aun_ir::opt::narrow_zero_extended_locals(func) {
             aun_ir::opt::dce(func);
         }
     }
+}
+
+/// Re-reads a local in each block that uses an earlier block's `LoadLocal` of it, or a field
+/// address derived from one, when no path from that load to the use writes the local. A value
+/// crossing blocks otherwise goes through a scratch slot (a store and a reload), and per-block
+/// passes such as `IX` local promotion only follow loads made in the same block.
+pub fn rematerialize_cross_block_local_loads(func: &mut IrFunction) -> bool {
+    if func.blocks.len() < 2 {
+        return false;
+    }
+    let escaped = func.escaped_locals();
+    let cfg = Cfg::build(func);
+    let idx_of: HashMap<BlockId, usize> =
+        func.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
+    let block_stores: Vec<HashSet<SlotId>> = func
+        .blocks
+        .iter()
+        .map(|b| {
+            b.insts
+                .iter()
+                .filter_map(|i| match i {
+                    IrInst::StoreLocal { slot, .. } => Some(*slot),
+                    _ => None,
+                })
+                .collect()
+        })
+        .collect();
+    // (value, slot, type, def block) for loads of non-escaped locals with no later store
+    // to the same slot in their own block.
+    let mut loads: HashMap<ValueId, (SlotId, IrType, usize)> = HashMap::new();
+    for (bi, bb) in func.blocks.iter().enumerate() {
+        for (ii, inst) in bb.insts.iter().enumerate() {
+            if let IrInst::LoadLocal { dst, slot, ty } = inst
+                && !escaped.get(*slot as usize).copied().unwrap_or(true)
+                && !bb.insts[ii + 1..]
+                    .iter()
+                    .any(|i| matches!(i, IrInst::StoreLocal { slot: s, .. } if s == slot))
+            {
+                loads.insert(*dst, (*slot, ty.clone(), bi));
+            }
+        }
+    }
+    // Field addresses off such a load: value -> (root load, summed offset, defining block).
+    let mut fields: HashMap<ValueId, (ValueId, u16, usize)> = HashMap::new();
+    for (bi, bb) in func.blocks.iter().enumerate() {
+        for inst in &bb.insts {
+            if let IrInst::FieldAddr { dst, base, byte_offset } = inst {
+                let root = if loads.contains_key(base) {
+                    Some((*base, 0u16))
+                } else {
+                    fields.get(base).map(|&(r, o, _)| (r, o))
+                };
+                if let Some((r, o)) = root
+                    && let Some(off) = o.checked_add(*byte_offset)
+                {
+                    fields.insert(*dst, (r, off, bi));
+                }
+            }
+        }
+    }
+    let def_block = |v: ValueId| {
+        loads
+            .get(&v)
+            .map(|&(_, _, d)| d)
+            .or_else(|| fields.get(&v).map(|&(_, _, d)| d))
+    };
+    // Uses in other blocks than the value's own: (use block, value).
+    let mut cross: Vec<(usize, ValueId)> = Vec::new();
+    for (bi, bb) in func.blocks.iter().enumerate() {
+        let mut seen: HashSet<ValueId> = HashSet::new();
+        let mut note = |v: ValueId| {
+            if def_block(v).is_some_and(|d| d != bi) && seen.insert(v) {
+                cross.push((bi, v));
+            }
+        };
+        for inst in &bb.insts {
+            inst.for_each_use(&mut note);
+        }
+        if let Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } = bb.term {
+            note(v);
+        }
+    }
+    let mut next_val = func.next_val;
+    let mut changed = false;
+    for (ui, v) in cross {
+        let (root, field_off) = match fields.get(&v) {
+            Some(&(r, o, _)) => (r, Some(o)),
+            None => (v, None),
+        };
+        let (slot, ty, di) = loads[&root].clone();
+        let (def_id, use_id) = (func.blocks[di].id, func.blocks[ui].id);
+        if di == ui || !cfg.dominates(def_id, use_id) {
+            continue;
+        }
+        // The use block must not write the slot before its first use of `v`.
+        let first_use = func.blocks[ui].insts.iter().position(|i| i.uses_val(v));
+        let upto = first_use.unwrap_or(func.blocks[ui].insts.len());
+        if func.blocks[ui].insts[..upto]
+            .iter()
+            .any(|i| matches!(i, IrInst::StoreLocal { slot: s, .. } if *s == slot))
+        {
+            continue;
+        }
+        // Every block on a path from the load to the use, not passing the load's block again,
+        // must leave the slot alone.
+        let mut stack: Vec<BlockId> = cfg.succs(def_id).to_vec();
+        let mut visited: HashSet<BlockId> = HashSet::new();
+        let mut ok = true;
+        while let Some(b) = stack.pop() {
+            if b == def_id || b == use_id || !visited.insert(b) {
+                continue;
+            }
+            let Some(&bi) = idx_of.get(&b) else {
+                continue;
+            };
+            // Only blocks that can still reach the use matter.
+            if !cfg_reaches_avoiding(&cfg, b, use_id, def_id) {
+                continue;
+            }
+            if block_stores[bi].contains(&slot) {
+                ok = false;
+                break;
+            }
+            stack.extend(cfg.succs(b).iter().copied());
+        }
+        if !ok {
+            continue;
+        }
+        let nv = next_val;
+        next_val += 1;
+        let block = &mut func.blocks[ui];
+        for inst in &mut block.insts {
+            inst.for_each_use_mut(|u| {
+                if *u == v {
+                    *u = nv;
+                }
+            });
+        }
+        if let Terminator::Return(Some(t)) | Terminator::Branch { cond: t, .. } = &mut block.term
+            && *t == v
+        {
+            *t = nv;
+        }
+        match field_off {
+            None => block.insts.insert(upto, IrInst::LoadLocal { dst: nv, slot, ty }),
+            Some(off) => {
+                let base = next_val;
+                next_val += 1;
+                block.insts.insert(
+                    upto,
+                    IrInst::FieldAddr {
+                        dst: nv,
+                        base,
+                        byte_offset: off,
+                    },
+                );
+                block.insts.insert(upto, IrInst::LoadLocal { dst: base, slot, ty });
+            }
+        }
+        changed = true;
+    }
+    func.next_val = next_val;
+    if changed {
+        remove_dead_pure_insts(func);
+    }
+    changed
+}
+
+/// Whether `to` is reachable from `from` without passing through `avoid`.
+fn cfg_reaches_avoiding(cfg: &Cfg, from: BlockId, to: BlockId, avoid: BlockId) -> bool {
+    let mut stack = vec![from];
+    let mut seen: HashSet<BlockId> = HashSet::new();
+    while let Some(b) = stack.pop() {
+        if b == to {
+            return true;
+        }
+        if b == avoid || !seen.insert(b) {
+            continue;
+        }
+        stack.extend(cfg.succs(b).iter().copied());
+    }
+    false
 }
 
 /// Sinks a join-block copy `h = p` into the predecessors that set `p`. Loop-carried values

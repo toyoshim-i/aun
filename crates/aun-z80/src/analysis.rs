@@ -3367,7 +3367,9 @@ fn detect_ix_local(
                             }
                             IrInst::Call { .. } => disp == 0,
                             IrInst::BinOp { dst, .. } if step_vals.contains_key(dst) => disp == 0,
-                            IrInst::StoreLocal { slot, val, .. } => *slot == cslot && *val == v,
+                            // Another local may take a copy (e.g. the start of an inner loop
+                            // over a field array); codegen materializes `IX + disp` for it.
+                            IrInst::StoreLocal { val, .. } => *val == v,
                             _ => false,
                         };
                         if !ok {

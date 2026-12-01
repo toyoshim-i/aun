@@ -925,10 +925,12 @@ impl DupSpillState {
             // Store `ld (addr), reg`
             if let Some(addr) = parse_mem_ref(&ops[0]) {
                 let w = reg_byte_width(&ops[1]);
+                // Any store ends what is known about the bytes it writes, even one outside the
+                // tracked ranges: a word store just below a tracked slot overlaps its first byte.
+                for off in 0..w {
+                    self.kill_addr_byte(addr.add(off));
+                }
                 if in_private_ranges(addr, uchiguri_base, ranges) {
-                    for off in 0..w {
-                        self.kill_addr_byte(addr.add(off));
-                    }
                     if let Some(r_bytes) = reg_byte_indices(&ops[1]) {
                         for (off, r_idx) in r_bytes {
                             let ba = addr.add(off);

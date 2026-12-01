@@ -942,6 +942,13 @@ pub fn compile_z80_with_external_asms(
     if !plan.blobs.is_empty() {
         let is_internal_lir_sym =
             |name: &str| name.starts_with("__aun_out_") || name.starts_with("__aun_jt_");
+        // A function with a separate static-`IX` entry also exports `{sym}__ix`, which callers
+        // in a sibling blob of the same state may call before that blob is assembled.
+        let has_ix_entry_label = |fid: usize| {
+            let fa = &analysis.fns[fid];
+            fa.uses_ix_static_fast_entry(opts.check_bounds)
+                && !fa.uses_ix_static_only_fast(opts.check_bounds)
+        };
         let primary_space_name = program
             .target
             .as_ref()
@@ -1039,6 +1046,10 @@ pub fn compile_z80_with_external_asms(
                         for &fid in &cur_plan.blobs[sbi].fn_ids {
                             let f = &program.functions[fid];
                             vis.entry(analysis::z80_sym(&f.name)).or_insert(0xBEEF);
+                            if has_ix_entry_label(fid) {
+                                vis.entry(format!("{}__ix", analysis::z80_sym(&f.name)))
+                                    .or_insert(0xBEEF);
+                            }
                             if let Some(alias) = fn_export_alias(f, pfx) {
                                 vis.entry(alias).or_insert(0xBEEF);
                             }
@@ -1405,6 +1416,11 @@ pub fn compile_z80_with_external_asms(
                             for &fid in &plan.blobs[abi].fn_ids {
                                 let f = &program.functions[fid];
                                 let sym = analysis::z80_sym(&f.name);
+                                if has_ix_entry_label(fid) {
+                                    let ix_sym = format!("{sym}__ix");
+                                    visible_syms.insert(ix_sym.clone(), 0xBEEF);
+                                    inherited_names.insert(ix_sym);
+                                }
                                 visible_syms.insert(sym.clone(), 0xBEEF);
                                 inherited_names.insert(sym);
                                 if let Some(alias) = fn_export_alias(f, pfx) {

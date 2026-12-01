@@ -1406,6 +1406,26 @@ fn color_fn_locals(
         }
     }
 
+    // A byte-copy loop reads its source, destination and count slots together when its
+    // preheader jumps into the loop, but the IR shows only their stores. Keep all three live
+    // to the end of that block so they never share RAM with each other.
+    for bcl in &fa.byte_copy_loops {
+        for bb in &func.blocks {
+            if bb.id == bcl.step_bb || !matches!(bb.term, Terminator::Goto(t) if t == bcl.hdr_bb) {
+                continue;
+            }
+            let Some(&(_, end)) = bb_pos.get(&bb.id) else {
+                continue;
+            };
+            for slot in [bcl.src_slot, bcl.dst_slot, bcl.cnt_slot] {
+                let s = slot as usize;
+                if s < n_slots && min_pos[s].is_some() {
+                    max_pos[s] = Some(max_pos[s].map_or(end, |m| m.max(end)));
+                }
+            }
+        }
+    }
+
     // Collect natural loop intervals from CFG dominance analysis (ignoring forward edges in Vec order)
     let mut loops: Vec<(usize, usize)> = Vec::new();
     for lp in cfg.natural_loops() {

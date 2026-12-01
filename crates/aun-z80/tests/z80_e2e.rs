@@ -15840,3 +15840,144 @@ fn z80_e2e_loop_carried_copies_skip_continue_edges() {
 
 #[path = "support/tracking_bench.rs"]
 mod tracking_bench;
+
+#[test]
+fn z80_e2e_loop_element_pointer_passes_ix_to_index_callee() {
+    // #75: a loop over `BALLS[bi]` keeps the element pointer in `IX` and calls a callee that
+    // takes `bi` through its `IX` entry, also when an inner loop walks a field array of the
+    // same element.
+    let src = r#"
+        struct Ball { x: i16, y: i16, vx: i16, vy: i16, active: u8, cd: [u8; 4], pad: [u8; 20] }
+        static mut BALLS: [Ball; 3] = [Ball { x: 0i16, y: 0i16, vx: 0i16, vy: 0i16, active: 0u8, cd: [0u8; 4], pad: [0u8; 20] }; 3];
+        static mut T: u16 = 0u16;
+
+        #[inline(never)]
+        fn step(bi: u16, sh: u8) -> u8 {
+            BALLS[bi].vy = BALLS[bi].vy +% 3i16;
+            BALLS[bi].x = BALLS[bi].x +% (BALLS[bi].vx >> (sh as i16));
+            BALLS[bi].y = BALLS[bi].y +% (BALLS[bi].vy >> (sh as i16));
+            if BALLS[bi].y > 100i16 { 0u8 } else { 1u8 }
+        }
+
+        #[inline(never)]
+        fn frame_a() {
+            for bi in 0u16..3u16 {
+                if BALLS[bi].active == 0u8 { continue; }
+                for _k in 0u8..2u8 { if step(bi, 1u8) == 0u8 { break; } }
+                if BALLS[bi].vx > 10i16 { T = T +% 1u16; }
+            }
+        }
+
+        #[inline(never)]
+        fn frame_b() {
+            for bi in 0u16..3u16 {
+                if BALLS[bi].active == 0u8 { continue; }
+                for s in 0u16..4u16 { if BALLS[bi].cd[s] > 0u8 { BALLS[bi].cd[s] = BALLS[bi].cd[s] -% 1u8; } }
+                for _k in 0u8..2u8 { if step(bi, 1u8) == 0u8 { break; } }
+                if BALLS[bi].vx > 10i16 { T = T +% 1u16; }
+            }
+        }
+
+        pub fn run(seed: u8) -> u16 {
+            T = 0u16;
+            for i in 0u16..3u16 {
+                let k: u8 = seed +% (i as u8);
+                BALLS[i].x = (k as i16) *% 3i16;
+                BALLS[i].y = (k as i16) -% 60i16;
+                BALLS[i].vx = ((k & 31u8) as i16) -% 8i16;
+                BALLS[i].vy = (k >> 3u8) as i16;
+                BALLS[i].active = k & 1u8;
+                for s in 0u16..4u16 { BALLS[i].cd[s] = (k >> (s as u8)) & 3u8; }
+            }
+            frame_a();
+            frame_b();
+            let mut h: u16 = T;
+            for i in 0u16..3u16 {
+                h = (h *% 31u16) +% (BALLS[i].x as u16) +% (BALLS[i].y as u16) *% 7u16 +% (BALLS[i].vy as u16);
+                for s in 0u16..4u16 { h = (h *% 3u16) +% (BALLS[i].cd[s] as u16); }
+            }
+            h
+        }
+    "#;
+    #[derive(Clone, Copy)]
+    struct B {
+        x: i16,
+        y: i16,
+        vx: i16,
+        vy: i16,
+        active: u8,
+        cd: [u8; 4],
+    }
+    let expected = |seed: u8| {
+        let mut balls = [B { x: 0, y: 0, vx: 0, vy: 0, active: 0, cd: [0; 4] }; 3];
+        for (i, b) in balls.iter_mut().enumerate() {
+            let k = seed.wrapping_add(i as u8);
+            b.x = i16::from(k).wrapping_mul(3);
+            b.y = i16::from(k).wrapping_sub(60);
+            b.vx = i16::from(k & 31) - 8;
+            b.vy = i16::from(k >> 3);
+            b.active = k & 1;
+            for s in 0..4 {
+                b.cd[s] = (k >> s) & 3;
+            }
+        }
+        let step = |b: &mut B| {
+            b.vy = b.vy.wrapping_add(3);
+            b.x = b.x.wrapping_add(b.vx >> 1);
+            b.y = b.y.wrapping_add(b.vy >> 1);
+            if b.y > 100 { 0 } else { 1 }
+        };
+        let mut t = 0u16;
+        for inner in [false, true] {
+            for b in balls.iter_mut() {
+                if b.active == 0 {
+                    continue;
+                }
+                if inner {
+                    for c in b.cd.iter_mut() {
+                        *c = c.saturating_sub(1);
+                    }
+                }
+                for _ in 0..2 {
+                    if step(b) == 0 {
+                        break;
+                    }
+                }
+                if b.vx > 10 {
+                    t = t.wrapping_add(1);
+                }
+            }
+        }
+        let mut h = t;
+        for b in &balls {
+            h = h
+                .wrapping_mul(31)
+                .wrapping_add(b.x as u16)
+                .wrapping_add((b.y as u16).wrapping_mul(7))
+                .wrapping_add(b.vy as u16);
+            for &c in &b.cd {
+                h = h.wrapping_mul(3).wrapping_add(c.into());
+            }
+        }
+        h
+    };
+    for (tag, opts) in [
+        ("i75_rel", CompileOptions::release()),
+        ("i75_dbg", CompileOptions::default()),
+    ] {
+        let seeds = [0u8, 1, 7, 33, 64, 99, 128, 200, 255];
+        let (sdas, got) = run_seeds(tag, src, opts, &seeds);
+        let want: Vec<u16> = seeds.iter().map(|&s| expected(s)).collect();
+        assert_eq!(got, want, "{tag}");
+        if tag == "i75_rel" {
+            // Neither caller rebuilds the element pointer from `bi` for `step`: it is entered
+            // with `IX` already pointing at the element.
+            let step = sdas.split("\nstep:").nth(1).unwrap().split("\n\n").next().unwrap();
+            assert!(!step.lines().take(4).any(|l| l.contains("pop ix")), "{step}");
+            for name in ["frame_a", "frame_b"] {
+                let body = sdas.split(&format!("\n{name}:")).nth(1).unwrap().split("\n\n").next().unwrap();
+                assert!(body.contains("add ix, de"), "{name}:\n{body}");
+            }
+        }
+    }
+}
