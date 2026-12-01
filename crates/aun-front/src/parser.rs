@@ -332,6 +332,8 @@ impl Parser {
         let mut interrupt_controllers = Vec::new();
         let mut overlay_slots = Vec::new();
         let mut on_swap_fn = None;
+        let mut reserved_regs = Vec::new();
+        let mut allow_alt_regs = false;
 
         while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
             match self.peek_kind() {
@@ -370,6 +372,24 @@ impl Parser {
                     if let Some(os) = self.parse_overlay_slot() {
                         overlay_slots.push(os);
                     }
+                }
+                TokenKind::Ident(s) if s == "reserved_regs" => {
+                    self.bump();
+                    if self.eat(&TokenKind::LParen) {
+                        while !self.check(&TokenKind::RParen) && !self.check(&TokenKind::Eof) {
+                            if let TokenKind::Ident(reg) = self.bump().kind {
+                                reserved_regs.push(reg);
+                            }
+                            self.eat(&TokenKind::Comma);
+                        }
+                        self.eat(&TokenKind::RParen);
+                    }
+                    self.eat(&TokenKind::Semi);
+                }
+                TokenKind::Ident(s) if s == "allow_alt_regs" => {
+                    self.bump();
+                    allow_alt_regs = true;
+                    self.eat(&TokenKind::Semi);
                 }
                 TokenKind::Ident(s) if s == "on_swap" => {
                     self.bump();
@@ -412,6 +432,8 @@ impl Parser {
             interrupt_controllers,
             overlay_slots,
             on_swap_fn,
+            reserved_regs,
+            allow_alt_regs,
             span: Span::new(start.file_id, start.start, end.end),
         })
     }

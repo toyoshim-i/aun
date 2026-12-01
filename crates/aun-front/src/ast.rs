@@ -84,6 +84,8 @@ pub struct TargetDecl {
     pub interrupt_controllers: Vec<IntCtrlDecl>,
     pub overlay_slots: Vec<OverlaySlotDecl>,
     pub on_swap_fn: Option<String>,
+    pub reserved_regs: Vec<String>,
+    pub allow_alt_regs: bool,
     pub span: Span,
 }
 

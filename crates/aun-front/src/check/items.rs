@@ -302,6 +302,8 @@ impl Checker {
                         })
                         .collect(),
                     on_swap_fn: t.on_swap_fn.clone(),
+                    reserved_regs: t.reserved_regs.clone(),
+                    allow_alt_regs: t.allow_alt_regs,
                 });
                 if let Some(ref td) = self.program.target {
                     let u8t = IrType::Int(IntType::U8);

@@ -1001,7 +1001,9 @@ impl ProgramAnalysis {
         }
         for (i, func) in program.functions.iter().enumerate() {
             let calls_ix_in_reg = callees[i].iter().any(|&c| fns[c].ix_in_reg);
-            let modifies_ix = (fns[i].uses_ix() && !fns[i].ix_in_reg)
+            let pinned_fast_only = fns[i].ix_static_only_fast
+                && fns[i].ix_inner_region.as_ref().is_none_or(|r| r.use_iy);
+            let modifies_ix = (fns[i].uses_ix() && !fns[i].ix_in_reg && !pinned_fast_only)
                 || (!fns[i].uses_ix() && calls_ix_in_reg);
             fns[i].save_ix = modifies_ix && func.interrupt_source.is_none() && must_preserve_ix[i];
         }
@@ -1891,6 +1893,13 @@ fn can_use_ix_in_fn(program: &IrProgram, func: &IrFunction) -> bool {
 
 fn can_use_iy_in_fn(program: &IrProgram, func: &IrFunction) -> bool {
     if func.interrupt_source.is_some() {
+        return false;
+    }
+    if program.target.as_ref().is_some_and(|t| {
+        t.reserved_regs
+            .iter()
+            .any(|r| r.eq_ignore_ascii_case("iy"))
+    }) {
         return false;
     }
     for bb in &func.blocks {
@@ -6314,5 +6323,30 @@ mod tests {
             .position(|f| f.name == "step_channel")
             .unwrap();
         assert!(an.fns[step_idx].iy_bb_ptrs.is_empty());
+    }
+
+    #[test]
+    fn target_reserved_regs_iy_disables_iy_promotion() {
+        let src = r#"
+            target no_iy : z80 {
+                space MainRam @ 0x0100..0x7FFF;
+                reserved_regs(IY);
+                allow_alt_regs;
+            }
+            struct Pair { a: u8, b: u8, c: u8, d: u8 }
+            pub fn sum_two(p: &Pair, q: &Pair) -> u8 {
+                let mut s: u8 = p.a +% p.b +% p.c +% p.d;
+                s = s +% q.a +% q.b +% q.c +% q.d;
+                s
+            }
+        "#;
+        let mut prog = aun_front::compile_str(0, src).unwrap();
+        assert!(prog.target.as_ref().unwrap().allow_alt_regs);
+        assert_eq!(prog.target.as_ref().unwrap().reserved_regs, vec!["IY"]);
+        aun_ir::opt::optimize_program(&mut prog);
+        let an = ProgramAnalysis::analyze(&prog);
+        let idx = prog.functions.iter().position(|f| f.name == "sum_two").unwrap();
+        assert!(an.fns[idx].iy_bb_ptrs.is_empty());
+        assert!(an.fns[idx].iy_stepped_slot.is_none());
     }
 }

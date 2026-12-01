@@ -1332,7 +1332,9 @@ pub fn compute_fn_clobbers(program: &IrProgram, fns: &[FnAnalysis]) -> Vec<RegMa
         let calls_ix_in_reg = callees[i]
             .iter()
             .any(|&c| fns.get(c).is_some_and(|cf| cf.ix_in_reg));
-        let modifies_ix = (fns[i].uses_ix() && !fns[i].ix_in_reg)
+        let pinned_fast_only = fns[i].ix_static_only_fast
+            && fns[i].ix_inner_region.as_ref().is_none_or(|r| r.use_iy);
+        let modifies_ix = (fns[i].uses_ix() && !fns[i].ix_in_reg && !pinned_fast_only)
             || (!fns[i].uses_ix() && calls_ix_in_reg);
         if modifies_ix && !fns[i].save_ix {
             clobbers[i] = clobbers[i].union(RegMask::IX);

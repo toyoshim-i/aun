@@ -3451,6 +3451,8 @@ mod tests {
                 interrupt_controllers: Vec::new(),
                 overlay_slots: Vec::new(),
                 on_swap_fn: None,
+                reserved_regs: Vec::new(),
+                allow_alt_regs: false,
             }),
             ..IrProgram::default()
         };
