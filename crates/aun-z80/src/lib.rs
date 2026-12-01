@@ -65,7 +65,8 @@ pub struct LinkOutput {
     pub overlay_base: u16,
     pub ram_end: u16,
     pub ram_bytes: u16,
-    pub max_stack_bytes: u16,
+    pub max_stack_bytes: Option<u16>,
+    pub stack_analysis: stack_depth::StackAnalysis,
     pub total_tstates: u32,
     pub fn_tstates: HashMap<String, u32>,
     pub fn_wcet_tstates: HashMap<String, u32>,
@@ -366,7 +367,7 @@ pub fn compile_z80_sdasz80(
     module_name: &str,
     program: &IrProgram,
     mut opts: CompileOptions,
-) -> Result<(String, u16, u16), String> {
+) -> Result<(String, u16, stack_depth::StackAnalysis), String> {
     validate_fixed32_arithmetic(program)?;
     opts.relocatable_ram = true;
     let mut opt_prog = program.clone();
@@ -400,47 +401,12 @@ pub fn compile_z80_sdasz80(
     let no_bc_fns = analysis.no_bc_fns(program);
     let opt_asm = peephole::optimize_lir_full(raw_asm, &fn_private_ranges, &fn_sb_ranges, &no_bc_fns);
     let items = sdasz80::prepare_sdasz80_emission(opt_asm, program);
-    let extra_stack = outliner::max_outlined_stack_bytes(&items);
-    let model_stack = layout.max_stack_bytes.saturating_add(extra_stack);
-    // The bound is proven on the code that is emitted, C entry wrappers included. The IR-level
-    // model stays as a floor while both exist.
-    let trampolines =
-        sdasz80::pub_trampolines(program, &layout, opts.symbol_prefix.as_deref());
-    let mut final_items = items.clone();
-    let mut entries = Vec::new();
-    for (c_sym, _, code) in &trampolines {
-        final_items.push(lir::LirItem::Label(c_sym.clone()));
-        final_items.extend(code.iter().cloned().map(lir::LirItem::Inst));
-        entries.push(c_sym.clone());
-    }
-    let code_stack = stack_depth::program_bound(&final_items, program, &entries);
-    let max_stack = match &code_stack {
-        Ok(b) => model_stack.max(*b),
-        Err(_) => model_stack,
-    };
-    if let Some(stack) = program.target.as_ref().and_then(|t| t.stacks.first()) {
-        if let Err(e) = &code_stack {
-            return Err(format!(
-                "cannot verify stack `{}` budget from the generated code: {e}",
-                stack.name
-            ));
-        }
-        let budget = stack.end.saturating_sub(stack.start).saturating_add(1);
-        if max_stack > budget {
-            return Err(format!(
-                "static stack depth {} bytes exceeds stack `{}` budget ({} bytes)",
-                max_stack, stack.name, budget
-            ));
-        }
-        // External bodies are supplied only at link time, and the IR has no external
-        // stack-depth contract. Do not present their unknown usage as a verified bound.
-        if program.functions.iter().flat_map(|f| &f.blocks).flat_map(|b| &b.insts)
-            .any(|i| matches!(i, aun_ir::IrInst::ExternCall { .. }))
-        {
-            return Err(format!(
-                "cannot verify stack `{}` budget for sdasz80 output: external assembly stack usage is unknown until linking",
-                stack.name
-            ));
+    let stack_analysis=sdasz80::analyze_stack(&items,program,&layout,opts.symbol_prefix.as_deref());
+    if let Some(stack)=program.target.as_ref().and_then(|t|t.stacks.first()) {
+        let budget=stack.end.saturating_sub(stack.start).saturating_add(1);
+        if stack_analysis.known_stack_bytes>budget {
+            return Err(format!("static stack depth {} bytes exceeds stack `{}` budget ({} bytes)",
+                stack_analysis.known_stack_bytes,stack.name,budget));
         }
     }
     let wcet_res = wcet::compute_relocatable_wcet(program, &items);
@@ -448,7 +414,7 @@ pub fn compile_z80_sdasz80(
     let (sdas, ram_bytes) = sdasz80::emit_sdasz80_lir_with_size(
         module_name, &items, program, &layout, opts.symbol_prefix.as_deref(),
     );
-    Ok((sdas, ram_bytes, max_stack))
+    Ok((sdas, ram_bytes, stack_analysis))
 }
 
 fn build_fn_sb_ranges(
@@ -651,7 +617,7 @@ pub fn compile_z80_with_external_asms(
                              resolved_syms: &HashMap<String, u16>,
                              resolved_spans: &[(u16, u16)],
                              pass1: bool|
-     -> Result<(asm::AssemblyInput, asm::AsmOutput, u16, Vec<String>, Vec<lir::LirItem>), String> {
+     -> Result<(asm::AssemblyInput, asm::AsmOutput, Vec<String>, Vec<lir::LirItem>), String> {
         let mut ram_global_aliases: Vec<(String, u16)> = Vec::new();
         for entry in &cur_layout.global_entries {
             if let Some(g) = program.globals.get(entry.global_id as usize)
@@ -687,9 +653,7 @@ pub fn compile_z80_with_external_asms(
             Some(&mut lir_annots),
         );
         superopt::optimize_lir(&mut lir_items, &mut lir_annots);
-        let extra_stack = outliner::max_outlined_stack_bytes(&lir_items);
         lir::relax_jp_to_jr(&mut lir_items);
-        let final_lir = lir_items.clone();
 
         let mut aliased_items = Vec::with_capacity(
             lir_items.len() + fn_aliases.len() + rom_global_aliases.len(),
@@ -778,7 +742,8 @@ pub fn compile_z80_with_external_asms(
             }
         }
         let assembled = asm::assemble_input(&assembly, cur_opts.code_origin, cur_layout.ram_end, &implicit_global_externs)?;
-        Ok((assembly, assembled, extra_stack, packed.warnings, final_lir))
+        let final_lir = assembly.generated_items().to_vec();
+        Ok((assembly, assembled, packed.warnings, final_lir))
     };
 
     if opts.auto_ram_base {
@@ -821,7 +786,7 @@ pub fn compile_z80_with_external_asms(
             ..opts.clone()
         };
         let empty_syms = HashMap::new();
-        let (_, probe_assembled, _, _, _) = assemble_resident(
+        let (_, probe_assembled, _, _) = assemble_resident(
             &plan,
             &probe_layout,
             &probe_opts,
@@ -869,7 +834,7 @@ pub fn compile_z80_with_external_asms(
                           resolved_syms: &HashMap<String, u16>,
                           resolved_spans: &[(u16, u16)],
                           pass1: bool|
-     -> Result<(asm::AssemblyInput, asm::AsmOutput, u16, Vec<String>, Vec<lir::LirItem>), String> {
+     -> Result<(asm::AssemblyInput, asm::AsmOutput, Vec<String>, Vec<lir::LirItem>), String> {
         assemble_resident(
             cur_plan,
             &layout,
@@ -884,10 +849,9 @@ pub fn compile_z80_with_external_asms(
 
     // Pass 1: assemble Resident (emitting unique placeholders for unresolved overlay calls)
     let empty_syms = HashMap::new();
-    let (mut full_asm, mut assembled, mut extra_stack, mut layout_warnings, mut resident_lir) =
+    let (mut full_asm, mut assembled, mut layout_warnings, mut resident_lir) =
         build_resident(&plan, &empty_syms, &[], true)?;
     let mut overlays = Vec::new();
-    let mut overlay_extra_stack: u16 = 0;
     // Final code of each overlay blob, for the stack bound over the whole program.
     let mut blob_lir: HashMap<usize, Vec<lir::LirItem>> = HashMap::new();
     let mut blob_inputs: HashMap<usize, asm::AssemblyInput> = HashMap::new();
@@ -1303,7 +1267,6 @@ pub fn compile_z80_with_external_asms(
             let mut resolved_blob_spans: Vec<(u16, u16)> = vec![(0, 0); plan.blobs.len()];
             let mut blob_syms: Vec<HashMap<String, u16>> = vec![HashMap::new(); plan.blobs.len()];
             let mut pass_overlays = Vec::with_capacity(plan.blobs.len());
-            let mut blob_extra_stacks: Vec<u16> = vec![0; plan.blobs.len()];
 
             for (bi, blob) in plan.blobs.iter().enumerate() {
                 let mdef = &program.machines[blob.machine_id as usize];
@@ -1441,7 +1404,6 @@ pub fn compile_z80_with_external_asms(
                     Some(&mut ovl_lir_annots),
                 );
                 superopt::optimize_lir(&mut ovl_lir_items, &mut ovl_lir_annots);
-                let ovl_extra_stack = outliner::max_outlined_stack_bytes(&ovl_lir_items);
                 lir::relax_jp_to_jr(&mut ovl_lir_items);
                 blob_lir.insert(bi, ovl_lir_items.clone());
 
@@ -1476,6 +1438,7 @@ pub fn compile_z80_with_external_asms(
                 codegen::append_overlay_external_asms(&mut external_text, blob, external_asms);
                 ovl_input.push_external_text(&external_text);
                 let ovl_asm = ovl_input.listing().to_string();
+                blob_lir.insert(bi, ovl_input.generated_items().to_vec());
                 blob_inputs.insert(bi, ovl_input.clone());
 
                 let ovl_assembled = asm::assemble_input(
@@ -1571,7 +1534,6 @@ pub fn compile_z80_with_external_asms(
                 }
 
                 resolved_blob_spans[bi] = (origin, size as u16);
-                blob_extra_stacks[bi] = ovl_extra_stack;
                 let mut own_syms = HashMap::new();
                 for (k, &v) in &ovl_assembled.symbols {
                     if !assembled.symbols.contains_key(k)
@@ -1622,29 +1584,11 @@ pub fn compile_z80_with_external_asms(
                 });
             }
 
-            let mut machine_max_extra: HashMap<u32, u16> = HashMap::new();
-            for (_bi, blob) in plan.blobs.iter().enumerate() {
-                let mdef = &program.machines[blob.machine_id as usize];
-                let path_stack: u16 = mdef
-                    .ancestors(blob.state_id)
-                    .into_iter()
-                    .flat_map(|aid| plan.blobs_for_state(blob.machine_id, aid).iter().copied())
-                    .fold(0u16, |acc, abi| acc.saturating_add(blob_extra_stacks[abi]));
-                machine_max_extra
-                    .entry(blob.machine_id)
-                    .and_modify(|cur| *cur = (*cur).max(path_stack))
-                    .or_insert(path_stack);
-            }
-            overlay_extra_stack = machine_max_extra
-                .values()
-                .copied()
-                .fold(0u16, |acc, v| acc.saturating_add(v));
-
             let syms_converged = blob_syms == prev_blob_syms;
             prev_blob_syms = blob_syms;
 
             // Pass 3: re-assemble Resident with concrete overlay addresses & LoadOp (dst, size)
-            let (new_full_asm, new_assembled, new_extra_stack, new_layout_warnings, new_lir) =
+            let (new_full_asm, new_assembled, new_layout_warnings, new_lir) =
                 build_resident(&plan, &resolved_overlay_syms, &resolved_blob_spans, false)?;
             resident_lir = new_lir;
             let new_res_end = new_assembled
@@ -1652,7 +1596,6 @@ pub fn compile_z80_with_external_asms(
                 .wrapping_add(new_assembled.bytes.len() as u16);
             full_asm = new_full_asm;
             assembled = new_assembled;
-            extra_stack = new_extra_stack;
             layout_warnings = new_layout_warnings;
             overlays = pass_overlays;
             if new_res_end == res_end && (!has_multi_space_state || syms_converged) {
@@ -1712,27 +1655,32 @@ pub fn compile_z80_with_external_asms(
         fn_tstates.insert(name.clone(), ts);
     }
 
-    let model_stack = layout
-        .max_stack_bytes
-        .saturating_add(extra_stack)
-        .saturating_add(overlay_extra_stack);
-    // The bound is proven on the code that is emitted (resident and every overlay blob). The
-    // IR-level model stays as a floor while both exist.
     let mut final_items = resident_lir;
     let mut blob_ids: Vec<_> = blob_lir.keys().copied().collect();
     blob_ids.sort_unstable();
     for bi in blob_ids {
         final_items.extend(blob_lir.remove(&bi).unwrap_or_default());
     }
-    let max_stack_bytes = match stack_depth::program_bound(&final_items, program, &[]) {
-        Ok(b) => model_stack.max(b),
-        Err(e) => {
-            layout_warnings.push(format!(
-                "stack bound is the IR-level estimate; the generated code could not be analyzed: {e}"
-            ));
-            model_stack
+    let mut stack_analysis=stack_depth::analyze_program(&final_items,program,&[]);
+    for (ei,ext) in external_asms.iter().enumerate() {
+        if plan.ext_asm_owner.get(ei)==Some(&overlay::OverlayOwner::Resident)
+            && (ext.is_startup || overlay::contains_header_area(&ext.source)) {
+            stack_analysis.note_unknown(format!("<startup:{}>",ext.name),
+                "external startup is outside the analyzed typed code".into());
         }
-    };
+    }
+    let max_stack_bytes=stack_analysis.max_stack_bytes;
+    if let Some(first)=stack_analysis.unknowns.first() {
+        let budget_note=if program.target.as_ref().is_some_and(|target|!target.stacks.is_empty()) {
+            "; declared stack budget is unverified"
+        } else {""};
+        layout_warnings.push(format!("stack upper bound is unknown ({} unresolved symbols){budget_note}; known contribution: {} bytes; {}: {}",
+            stack_analysis.unknowns.len(),stack_analysis.known_stack_bytes,first.symbol,first.reason));
+    }
+    let mut fn_frames=layout.fn_frames.clone();
+    for frame in &mut fn_frames {
+        frame.stack_depth=stack_analysis.function_bounds.get(&analysis::z80_sym(&frame.name)).copied();
+    }
     let ram_top = mem_report::build_ram_top(&layout.global_entries, 8);
     let stack_budget = program
         .target
@@ -1758,10 +1706,10 @@ pub fn compile_z80_with_external_asms(
         && let Some(stack) = target.stacks.first()
     {
         let budget = stack.end.saturating_sub(stack.start).saturating_add(1);
-        if max_stack_bytes > budget {
+        if stack_analysis.known_stack_bytes > budget {
             let msg = format!(
                 "static stack depth {} bytes exceeds stack `{}` budget ({} bytes)",
-                max_stack_bytes, stack.name, budget
+                stack_analysis.known_stack_bytes, stack.name, budget
             );
             if opts.allow_budget_overflow {
                 budget_errors.push(msg);
@@ -1914,6 +1862,7 @@ pub fn compile_z80_with_external_asms(
         ram_bytes: ram_bytes as usize,
         ram_top,
         max_stack_bytes,
+        stack_analysis: stack_analysis.clone(),
         stack_budget,
         budget_errors,
         layout_warnings,
@@ -1930,11 +1879,12 @@ pub fn compile_z80_with_external_asms(
         ram_end: final_ram_end,
         ram_bytes,
         max_stack_bytes,
+        stack_analysis,
         total_tstates: assembled.total_tstates,
         fn_tstates,
         fn_wcet_tstates: wcet_res.fn_wcet_tstates,
         globals: layout.global_entries.clone(),
-        fn_frames: layout.fn_frames.clone(),
+        fn_frames,
         asm_layout_equates: collect_asm_layout_equates(
             program,
             &layout,
@@ -2024,8 +1974,9 @@ mod tests {
         assert!(out.total_tstates > 0);
         // Peephole should optimize `call hal_out_fe; ret` -> `jp hal_out_fe`
         assert!(out.asm_listing.contains("jp hal_out_fe"));
-        // Stack depth accounts for ExternCall
-        assert_eq!(out.max_stack_bytes, 4);
+        // A linked external body has no implicit zero-stack contract.
+        assert!(out.max_stack_bytes.is_none());
+        assert!(out.stack_analysis.unknowns.iter().any(|u|u.symbol=="hal_out_fe"));
     }
 
     #[test]
@@ -3673,29 +3624,11 @@ mod tests {
                 "expected at least one overlay to emit namespaced __aun_out_ovl<id>_* helpers"
             );
 
-            // Verify overlay stack accounting includes active-path overlay extra stack
-            let res_lir = lir::parse_zilog_to_lir(&out.asm_listing);
-            let res_out_extra = outliner::max_outlined_stack_bytes(&res_lir);
-            let ovl_extras: Vec<u16> = out
-                .overlays
-                .iter()
-                .map(|o| {
-                    let items = lir::parse_zilog_to_lir(&o.asm_listing);
-                    outliner::max_outlined_stack_bytes(&items)
-                })
-                .collect();
-            let worst_path = ovl_extras[0] + ovl_extras[1].max(ovl_extras[2]);
-            let base_no_res_or_ovl = crate::uchiguri::allocate_uchiguri(&prog, 0x9000)
-                .unwrap()
-                .max_stack_bytes;
-            assert!(
-                out.max_stack_bytes >= res_out_extra + worst_path,
-                "max_stack_bytes ({}) must reflect overlay outlined stack (base={}, res_out={}, ovl={:?})",
-                out.max_stack_bytes,
-                base_no_res_or_ovl,
-                res_out_extra,
-                ovl_extras
-            );
+            // Absolute overlay targets and external bodies must remain explicit
+            // unknowns until target sets/contracts are provided.
+            assert!(out.max_stack_bytes.is_none());
+            assert!(!out.stack_analysis.unknowns.is_empty());
+
         }
     }
 

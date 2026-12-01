@@ -1,4 +1,4 @@
-//! *Uchiguri* v1: Call-graph static RAM overlay allocator and stack depth verifier.
+//! *Uchiguri* v1: Call-graph static RAM overlay allocator.
 
 use aun_ir::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -21,7 +21,8 @@ pub struct FnRamFrame {
     pub locals_size: u16,
     pub scratch_base: u16,
     pub scratch_size: u16,
-    pub stack_depth: u16,
+    /// Filled from final-code analysis after emission; allocation never estimates it.
+    pub stack_depth: Option<u16>,
 }
 
 #[derive(Debug, Clone)]
@@ -44,7 +45,6 @@ pub struct RamLayout {
     pub fn_val_offsets: HashMap<u32, Vec<u16>>,
     pub global_entries: Vec<GlobalRamEntry>,
     pub fn_frames: Vec<FnRamFrame>,
-    pub max_stack_bytes: u16,
     pub machine_stage_addr: Option<u16>,
 }
 
@@ -290,60 +290,6 @@ pub fn allocate_uchiguri(program: &IrProgram, requested_ram_base: u16) -> Result
 
 /// Conservative peak stack bytes of arithmetic lowering in `func`, counted
 /// from the calling function: return addresses, saved registers, and any stacked argument.
-fn arithmetic_stack(program: &IrProgram, func: &IrFunction) -> u16 {
-    func.blocks
-        .iter()
-        .flat_map(|bb| &bb.insts)
-        .map(|inst| match inst {
-            IrInst::BcdCompare{..} | IrInst::BcdRight{..} => 2,
-            IrInst::BcdFromInt{int,..} => if int.byte_size()==4 {16}else if int.is_signed(){6}else{2},
-            IrInst::BcdByte { .. } | IrInst::BcdChain { .. } => 4,
-            IrInst::BcdShiftByte { .. } => 2,
-            IrInst::Check { .. } => 2,
-            IrInst::BinOp {
-                op: IrBinOp::Mul,
-                mode: ArithMode::Saturating,
-                ty,
-                ..
-            } => match (program.type_size(ty), crate::analysis::is_signed_ty(ty)) {
-                (4, true) => 20,
-                (4, false) | (_, true) => 12,
-                _ => 8,
-            },
-            IrInst::BinOp { op: IrBinOp::Mul, ty, .. } => {
-                match (program.type_size(ty), crate::analysis::is_signed_ty(ty), ty) {
-                    // Fixed-point multiplication widens before scaling. Signed widening
-                    // saves AF and calls the unsigned helper (6B including both returns).
-                    // `__aun_mulfix_s16` saves AF and calls the unsigned entry, which
-                    // uses no stack beyond the return address (6B signed, 2B unsigned).
-                    (2, true, IrType::Fixed { frac_bits: 1..=8, .. }) => 6,
-                    (2, false, IrType::Fixed { frac_bits: 1..=8, .. }) => 2,
-                    (1 | 2, true, IrType::Fixed { .. }) => 6,
-                    (4, _, _) => 12, // 4B argument + 2B return + 4B locals + 2B saved HL
-                    _ => 2, // mul8 helper or inline multiply operand staging
-                }
-            }
-            IrInst::BinOp { op: IrBinOp::Div | IrBinOp::Rem, ty, .. } => {
-                let signed = crate::analysis::is_signed_ty(ty);
-                let size = match ty {
-                    IrType::Fixed { frac_bits, .. } if *frac_bits != 0 => program.type_size(ty) * 2,
-                    _ => program.type_size(ty),
-                };
-                match (size, signed) {
-                    // Signed wrappers include saved signs and nested helper calls.
-                    (1, true) => 6,
-                    (2, true) => 8,
-                    (4, true) => 18,
-                    (4, false) => 10,
-                    _ => 4,
-                }
-            }
-            _ => 0,
-        })
-        .max()
-        .unwrap_or(0)
-}
-
 /// Allocates Uchiguri RAM using precomputed `ProgramAnalysis`.
 pub fn allocate_uchiguri_with_analysis(
     program: &IrProgram,
@@ -687,7 +633,6 @@ pub fn allocate_uchiguri_with_analysis(
         }
     }
     let mut callees: Vec<Vec<usize>> = vec![Vec::new(); n];
-    let mut calls_extern = vec![false; n];
     let mut calls_callback_extern = vec![false; n];
     let swap_and_load_fids: Vec<usize> = program
         .target
@@ -722,7 +667,7 @@ pub fn allocate_uchiguri_with_analysis(
                         }
                     }
                     IrInst::CallIndirect { .. } => {
-                        calls_extern[i] = true;
+
                         calls_callback_extern[i] = true;
                         for &c in &addr_taken_fns {
                             if c != i && seen.insert(c) {
@@ -761,7 +706,7 @@ pub fn allocate_uchiguri_with_analysis(
                                 }
                             }
                         } else {
-                            calls_extern[i] = true; // dynamic check may call __aun_panic / disp_on_exit
+
                             for st in &mdef.states {
                                 if let Some(exit_fn) = st.on_exit {
                                     let c = exit_fn as usize;
@@ -776,7 +721,7 @@ pub fn allocate_uchiguri_with_analysis(
                             .iter()
                             .any(|s| s.swap_boundary || s.overlay_slot.is_some())
                         {
-                            calls_extern[i] = true;
+
                             for &c in &swap_and_load_fids {
                                 if seen.insert(c) {
                                     callees[i].push(c);
@@ -787,7 +732,7 @@ pub fn allocate_uchiguri_with_analysis(
                     IrInst::StateDispatch {
                         machine_id, method, ..
                     } => {
-                        calls_extern[i] = true; // dispatch stub return address
+
                         let mdef = &program.machines[*machine_id as usize];
                         for st in &mdef.states {
                             if let Some(&fid) = st.methods.get(method) {
@@ -799,7 +744,7 @@ pub fn allocate_uchiguri_with_analysis(
                         }
                     }
                     IrInst::ExternCall { extern_fn, .. } => {
-                        calls_extern[i] = true;
+
                         let ef = &program.externs[*extern_fn as usize];
                         if !ef.no_callback {
                             let em = crate::regalloc::extern_clobber_mask(ef);
@@ -807,28 +752,6 @@ pub fn allocate_uchiguri_with_analysis(
                                 calls_callback_extern[i] = true;
                             }
                         }
-                    }
-                    IrInst::Assert { .. }
-                    | IrInst::Check { .. }
-                    | IrInst::Panic { .. }
-                    | IrInst::IndexAddr { .. }
-                    | IrInst::PoolAlloc { .. }
-                    | IrInst::PoolFree { .. }
-                    | IrInst::PoolElemAddr { .. }
-                    | IrInst::QueuePush { .. }
-                    | IrInst::QueuePop { .. }
-                    | IrInst::BinOp {
-                        op: IrBinOp::Div | IrBinOp::Rem,
-                        ..
-                    } => {
-                        calls_extern[i] = true;
-                    }
-                    IrInst::BinOp {
-                        op: IrBinOp::Mul,
-                        ty,
-                        ..
-                    } if program.type_size(ty) == 4 => {
-                        calls_extern[i] = true;
                     }
                     _ => {}
                 }
@@ -858,118 +781,25 @@ pub fn allocate_uchiguri_with_analysis(
         frame_sizes[i] = loc_sz.saturating_add(scratch);
     }
 
-    // 4. Bottom-up call-tree overlay offset & stack depth (with recursion check)
-    let mut state = vec![0u8; n]; // 0 = unvisited, 1 = visiting, 2 = done
+    // 4. Bottom-up call-tree RAM overlay offsets, retaining recursion checks.
+    let mut state = vec![0u8; n];
     let mut fn_overlay_offset = vec![0u16; n];
-    let mut fn_stack_depth = vec![0u16; n];
-
-    #[allow(clippy::too_many_arguments)]
-    fn dfs(
-        u: usize,
-        program: &IrProgram,
-        analysis: &crate::analysis::ProgramAnalysis,
-        callees: &[Vec<usize>],
-        calls_extern: &[bool],
-        frame_sizes: &[u16],
-        state: &mut [u8],
-        fn_overlay_offset: &mut [u16],
-        fn_stack_depth: &mut [u16],
-    ) -> Result<(), String> {
-        if state[u] == 2 {
-            return Ok(());
-        }
-        if state[u] == 1 {
+    fn dfs(u:usize,program:&IrProgram,callees:&[Vec<usize>],frame_sizes:&[u16],
+        state:&mut[u8],fn_overlay_offset:&mut[u16])->Result<(),String> {
+        if state[u]==2 {return Ok(())}
+        if state[u]==1 {
             if !program.functions[u].is_reentrant {
-                return Err(format!(
-                    "recursion detected in non-#[reentrant] function `{}`",
-                    program.functions[u].name
-                ));
+                return Err(format!("recursion detected in non-#[reentrant] function `{}`",program.functions[u].name));
             }
             return Ok(());
         }
-        state[u] = 1;
-        let mut max_child_end = 0u16;
-        let mut max_child_stack = if calls_extern[u] { 2u16 } else { 0u16 };
-        let arith_stack = arithmetic_stack(program, &program.functions[u]);
-        // A function using `IY` saves it around the 32-bit multiply/divide helpers.
-        let iy_save = if arith_stack > 0 && analysis.fns[u].uses_iy() { 2 } else { 0 };
-        max_child_stack = max_child_stack.max(arith_stack + iy_save);
-        // Account for callee-saved `push ix` (+2B), caller-saved `push ix` around
-        // `ix_in_reg` calls (+2B), and caller-saved `push bc` (+2B for B/C-reg local).
-        let calls_ix_in_reg = callees[u]
-            .iter()
-            .any(|&v| analysis.fns[v].ix_in_reg);
-        let dual_ix_wrapper = analysis.fns[u].has_ix_static_fast_entry
-            && !analysis.fns[u].ix_static_only_fast;
-        if dual_ix_wrapper {
-            max_child_stack = max_child_stack.max(6);
-        }
-        let ix_stack = u16::from(analysis.fns[u].save_ix) * 2
-            + u16::from(dual_ix_wrapper && analysis.fns[u].save_ix) * 2
-            + u16::from(analysis.fns[u].uses_ix() && calls_ix_in_reg) * 2
-            + u16::from(analysis.fns[u].uses_iy()) * 2;
-        let bc_stack = if (!callees[u].is_empty() || calls_extern[u])
-            && analysis.fns[u].reg_alloc.uses_bc()
-        {
-            2u16
-        } else {
-            0u16
-        };
+        state[u]=1;
+        let mut max_child_end=0u16;
         for &v in &callees[u] {
-            dfs(
-                v,
-                program,
-                analysis,
-                callees,
-                calls_extern,
-                frame_sizes,
-                state,
-                fn_overlay_offset,
-                fn_stack_depth,
-            )?;
-            let child_end = fn_overlay_offset[v].saturating_add(frame_sizes[v]);
-            max_child_end = max_child_end.max(child_end);
-            max_child_stack = max_child_stack.max(fn_stack_depth[v] + 2);
-            // Computed extra register arguments wait on the stack while the others are
-            // loaded, which can itself push `AF`.
-            let staged = analysis.fns[v].extra_reg_params.len() as u16;
-            if staged != 0 {
-                max_child_stack = max_child_stack.max(staged * 2 + 2);
-            }
+            dfs(v,program,callees,frame_sizes,state,fn_overlay_offset)?;
+            max_child_end=max_child_end.max(fn_overlay_offset[v].saturating_add(frame_sizes[v]));
         }
-        fn_overlay_offset[u] = max_child_end;
-        let tramp_stack = if program.functions[u].blocks.iter().any(|bb| {
-            bb.insts.iter().any(|inst| {
-                matches!(
-                    inst,
-                    IrInst::StateTransition { machine_id, .. }
-                        if program.machines[*machine_id as usize]
-                            .states
-                            .iter()
-                            .any(|s| s.swap_boundary || s.overlay_slot.is_some())
-                )
-            })
-        }) {
-            4u16
-        } else {
-            0u16
-        };
-        let queue_stack = if program.functions[u].blocks.iter().any(|bb| {
-            bb.insts
-                .iter()
-                .any(|inst| matches!(inst, IrInst::QueuePush { .. } | IrInst::QueuePop { .. }))
-        }) {
-            4u16
-        } else {
-            0u16
-        };
-        fn_stack_depth[u] = max_child_stack
-            .saturating_add(ix_stack)
-            .saturating_add(bc_stack)
-            .saturating_add(tramp_stack)
-            .saturating_add(queue_stack);
-        state[u] = 2;
-        Ok(())
+        fn_overlay_offset[u]=max_child_end;state[u]=2;Ok(())
     }
 
     for i in 0..n {
@@ -977,13 +807,10 @@ pub fn allocate_uchiguri_with_analysis(
             dfs(
                 i,
                 program,
-                analysis,
                 &callees,
-                &calls_extern,
                 &frame_sizes,
                 &mut state,
                 &mut fn_overlay_offset,
-                &mut fn_stack_depth,
             )?;
         }
     }
@@ -1100,7 +927,6 @@ pub fn allocate_uchiguri_with_analysis(
     let mut fn_outer_ix_spill_addrs = HashMap::new();
     let mut fn_frames = Vec::new();
     let mut main_end = overlay_base;
-    let mut max_main_stack = 0u16;
 
     for i in 0..n {
         if program.functions[i].is_test || in_any_isr[i] {
@@ -1128,8 +954,6 @@ pub fn allocate_uchiguri_with_analysis(
         }
         let fn_end = fn_base.wrapping_add(frame_sizes[i]);
         main_end = main_end.max(fn_end);
-        let total_stack = fn_stack_depth[i] + 2;
-        max_main_stack = max_main_stack.max(total_stack);
         fn_frames.push(FnRamFrame {
             func_id: func.id,
             name: func.name.clone(),
@@ -1137,17 +961,15 @@ pub fn allocate_uchiguri_with_analysis(
             locals_size: locals_sizes[i],
             scratch_base,
             scratch_size: scratch_sizes[i],
-            stack_depth: total_stack,
+            stack_depth: None,
         });
     }
 
     // Place each ISR priority group strictly after main and other ISR priority groups
     let mut cur_isr_base = main_end;
     let mut max_end = main_end;
-    let mut max_isr_stack = 0u16;
     for group_reach in isr_groups.values() {
         let mut group_end = cur_isr_base;
-        let mut group_max_stack = 0u16;
         for i in 0..n {
             if program.functions[i].is_test || !group_reach[i] {
                 continue;
@@ -1174,10 +996,6 @@ pub fn allocate_uchiguri_with_analysis(
             }
             let fn_end = fn_base.wrapping_add(frame_sizes[i]);
             group_end = group_end.max(fn_end);
-            // Hardware INT return addr (2B) + PUSH AF/BC/DE/HL/IX/IY (12B) = 14B; C-side #[isr_entry] = 2B
-            let entry_overhead = if func.interrupt_source.is_some() { 14 } else { 2 };
-            let total_stack = fn_stack_depth[i] + entry_overhead;
-            group_max_stack = group_max_stack.max(total_stack);
             fn_frames.push(FnRamFrame {
                 func_id: func.id,
                 name: func.name.clone(),
@@ -1185,15 +1003,13 @@ pub fn allocate_uchiguri_with_analysis(
                 locals_size: locals_sizes[i],
                 scratch_base,
                 scratch_size: scratch_sizes[i],
-                stack_depth: total_stack,
+                stack_depth: None,
             });
         }
         cur_isr_base = group_end;
         max_end = max_end.max(group_end);
-        max_isr_stack = max_isr_stack.saturating_add(group_max_stack);
     }
 
-    let max_stack = max_main_stack.saturating_add(max_isr_stack);
 
     // Verify unbanked Uchiguri RAM does not collide with any declared `stack` or `bank_group`
     if let Some(target) = &program.target
@@ -1232,7 +1048,6 @@ pub fn allocate_uchiguri_with_analysis(
         fn_val_offsets,
         global_entries,
         fn_frames,
-        max_stack_bytes: max_stack,
         machine_stage_addr,
     })
 }
@@ -2214,7 +2029,7 @@ mod tests {
         // main sits above both at 0xC004 (total 6 bytes instead of 10 bytes!)
         assert_eq!(layout.slot_addrs[&(2, 0)], 0xC004);
         assert_eq!(layout.ram_end, 0xC006);
-        assert_eq!(layout.max_stack_bytes, 4);
+        assert!(layout.fn_frames.iter().all(|frame| frame.stack_depth.is_none()));
     }
 
     #[test]
@@ -2756,7 +2571,7 @@ mod tests {
             layout.slot_addrs[&(1, 0)],
             "ISRs at distinct priority levels must not share RAM"
         );
-        // Each hardware ISR adds 14B save/return stack -> >= 28B total ISR stack.
-        assert!(layout.max_stack_bytes >= 28);
+        // Stack usage is measured only after the ISR wrappers have been emitted.
+        assert!(layout.fn_frames.iter().all(|frame| frame.stack_depth.is_none()));
     }
 }

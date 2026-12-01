@@ -25,6 +25,18 @@ fn track_workloads() {
             // Only setup and bench are exported. Private unused alternatives are removed.
             let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
                 .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            let bound=out.max_stack_bytes;
+            let unresolved_dispatch=match(name,variant) {
+                ("parse","aun")=>Some("Scanner_disp_feed"),
+                ("entity","aun")=>Some("Actor_disp_step"),
+                _=>None,
+            };
+            if let Some(symbol)=unresolved_dispatch {
+                assert!(bound.is_none());
+                assert!(out.stack_analysis.unknowns.iter().any(|u|u.symbol==symbol));
+                assert!(out.stack_analysis.unknowns.iter().all(|u|u.reason.contains("indirect target set has no proven contract")));
+            } else {assert!(bound.is_some(),"unexpected unresolved stack bound: {:?}",out.stack_analysis.unknowns);}
+            let stack_csv=bound.map(|n|n.to_string()).unwrap_or_default();
             for line in vectors
                 .lines()
                 .filter(|l| l.starts_with(&format!("{name}\t")))
@@ -39,9 +51,9 @@ fn track_workloads() {
                     .copy_from_slice(&out.resident_bin);
                 // Internal whole-program ABI takes the first u16 in HL and returns it in HL.
                 cpu.call(&mut hal, out.symbols["setup"], seed, 10_000_000);
-                assert_stack_within_bound(&cpu, out.max_stack_bytes, &format!("{name}/{variant} setup"));
+                assert_stack_within_bound(&cpu,*out.stack_analysis.function_bounds.get("setup").expect("setup bound"),&format!("{name}/{variant} setup"));
                 let cycles = cpu.call(&mut hal, out.symbols["bench"], 0, 10_000_000) - 4;
-                assert_stack_within_bound(&cpu, out.max_stack_bytes, &format!("{name}/{variant} bench"));
+                if let Some(bound)=bound {assert_stack_within_bound(&cpu,bound,&format!("{name}/{variant} bench"));}
                 assert_eq!(cpu.sp, 0xF000, "{name}/{variant}: stack cleanup");
                 assert_eq!(cpu.hl(), expected, "{name}/{variant} seed={seed}");
                 writeln!(
@@ -49,7 +61,7 @@ fn track_workloads() {
                     "{name},{variant},{seed},{},{},{},{cycles},{}",
                     out.resident_bin.len(),
                     out.ram_bytes,
-                    out.max_stack_bytes,
+                    stack_csv,
                     cpu.hl()
                 )
                 .unwrap();
@@ -69,6 +81,7 @@ fn track_workloads() {
         fs::write(&source_path, asm).unwrap();
         assemble_sdasz80(&source_path, &rel);
         let code = code_area_size(&rel);
+        let stack = stack.max_stack_bytes.map(|n|n.to_string()).unwrap_or_default();
         writeln!(csv, "{name},aun,code_only,{code},{ram},{stack},,").unwrap();
     }
     track_mdxnt(&root, &mut csv);
@@ -126,6 +139,7 @@ fn track_mdxnt(root: &Path, csv: &mut fs::File) {
         row[7].parse::<u64>().unwrap(),
         "MDXNT observable output changed"
     );
+    let stack = stack.max_stack_bytes.map(|n|n.to_string()).unwrap_or_default();
     writeln!(
         csv,
         "mdxnt,aun,fm_ssg,{code},{ram},{stack},{},{hash}",

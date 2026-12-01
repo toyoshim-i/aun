@@ -537,14 +537,33 @@ fn overlay_file_stem(ovl: &aun_z80::OverlayOutput, all: &[aun_z80::OverlayOutput
     }
 }
 
+fn stack_json(value:Option<u16>)->String {
+    value.map_or_else(||"null".into(),|n|n.to_string())
+}
+fn stack_text(value:Option<u16>)->String {aun_z80::stack_depth::format_bound(value)}
+
 fn format_manifest_json(path: &str, src: &str, program: &IrProgram, out: &LinkOutput) -> String {
     let mut buf = String::new();
     let _ = writeln!(buf, "{{");
     let _ = writeln!(buf, "  \"source\": \"{}\",", json_escape(path));
     let _ = writeln!(buf, "  \"code_origin\": \"0x{:04X}\",", out.code_origin);
     let _ = writeln!(buf, "  \"binary_size\": {},", out.resident_bin.len());
-    let _ = writeln!(buf, "  \"max_stack_bytes\": {},", out.max_stack_bytes);
+    let _ = writeln!(buf, "  \"max_stack_bytes\": {},", stack_json(out.max_stack_bytes));
     let _ = writeln!(buf, "  \"total_tstates\": {},", out.total_tstates);
+
+    let _=writeln!(buf,"  \"known_stack_bytes\": {},",out.stack_analysis.known_stack_bytes);
+    let _=writeln!(buf,"  \"stack_function_bounds\": {{");
+    for (i,(symbol,bytes)) in out.stack_analysis.function_bounds.iter().enumerate() {
+        let comma=if i+1==out.stack_analysis.function_bounds.len(){""}else{","};
+        let _=writeln!(buf,"    \"{}\": {}{comma}",json_escape(symbol),bytes);
+    }
+    let _=writeln!(buf,"  }},");
+    let _=writeln!(buf,"  \"stack_unknowns\": [");
+    for (i,unknown) in out.stack_analysis.unknowns.iter().enumerate() {
+        let comma=if i+1==out.stack_analysis.unknowns.len(){""}else{","};
+        let _=writeln!(buf,"    {{ \"symbol\": \"{}\", \"reason\": \"{}\" }}{comma}",json_escape(&unknown.symbol),json_escape(&unknown.reason));
+    }
+    let _=writeln!(buf,"  ],");
 
     // Uchiguri RAM section
     let _ = writeln!(buf, "  \"uchiguri_ram\": {{");
@@ -577,7 +596,7 @@ fn format_manifest_json(path: &str, src: &str, program: &IrProgram, out: &LinkOu
             f.locals_size,
             f.scratch_base,
             f.scratch_size,
-            f.stack_depth
+            stack_json(f.stack_depth)
         );
     }
     let _ = writeln!(buf, "    ]");
@@ -1123,6 +1142,9 @@ fn cmd_build(args: &[String]) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
+        for unknown in &max_stack.unknowns {
+            eprintln!("warning: stack upper bound unresolved for {}: {}",unknown.symbol,unknown.reason);
+        }
         if let Err(e) = fs::create_dir_all(&out_dir) {
             eprintln!(
                 "error: failed to create output directory `{}`: {e}",
@@ -1285,7 +1307,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
         out.resident_bin.len(),
         out.total_tstates,
         out.ram_bytes,
-        out.max_stack_bytes,
+        stack_text(out.max_stack_bytes),
         out.overlays.len()
     );
     println!("  bin:      {}", bin_path.display());
@@ -1422,7 +1444,7 @@ fn cmd_inspect(args: &[String]) -> ExitCode {
                 frame.scratch_base.wrapping_add(frame.scratch_size),
                 frame.scratch_size
             );
-            println!("  stack:   {} bytes", frame.stack_depth);
+            println!("  stack:   {} bytes", stack_text(frame.stack_depth));
         }
         return ExitCode::SUCCESS;
     }
@@ -1433,7 +1455,13 @@ fn cmd_inspect(args: &[String]) -> ExitCode {
         out.resident_bin.len(),
         out.code_origin
     );
-    println!("Max Stack:   {} bytes", out.max_stack_bytes);
+    println!("Max Stack:   {} bytes", stack_text(out.max_stack_bytes));
+    if out.max_stack_bytes.is_none() {
+        println!("Known stack contribution: {} bytes (whole-program upper bound unknown)",out.stack_analysis.known_stack_bytes);
+        for unknown in &out.stack_analysis.unknowns {
+            println!("  unresolved {}: {}",unknown.symbol,unknown.reason);
+        }
+    }
     println!("Total T:     {} T-states", out.total_tstates);
 
     println!(
@@ -1457,7 +1485,7 @@ fn cmd_inspect(args: &[String]) -> ExitCode {
         let frame_end = f.scratch_base.wrapping_add(f.scratch_size);
         println!(
             "  fn     {:<20} 0x{:04X}..0x{:04X} (locals {}B, scratch {}B, stack {}B)",
-            f.name, f.locals_base, frame_end, f.locals_size, f.scratch_size, f.stack_depth
+            f.name, f.locals_base, frame_end, f.locals_size, f.scratch_size, stack_text(f.stack_depth)
         );
     }
 

@@ -43,7 +43,8 @@ pub struct MemoryReport {
     pub ram_base: u16,
     pub ram_bytes: usize,
     pub ram_top: Vec<SymbolSizeEntry>,
-    pub max_stack_bytes: u16,
+    pub max_stack_bytes: Option<u16>,
+    pub stack_analysis: crate::stack_depth::StackAnalysis,
     pub stack_budget: Option<(String, u16)>,
     pub budget_errors: Vec<String>,
     /// Non-fatal layout notes, such as an alignment gap backfill that had to be skipped.
@@ -318,8 +319,9 @@ pub fn format_overlay_overflow_summary(
 pub fn format_ram_overflow_summary(
     ram_bytes: u16,
     ram_top: &[SymbolSizeEntry],
-    max_stack_bytes: u16,
+    max_stack_bytes: Option<u16>,
 ) -> String {
+    let max_stack_bytes = crate::stack_depth::format_bound(max_stack_bytes);
     let mut out = String::new();
     let top_s = fmt_top_inline(ram_top, 5);
     if top_s.is_empty() {
@@ -395,14 +397,20 @@ pub fn format_memory_report(report: &MemoryReport) -> String {
         }
     }
     let stack_note = match &report.stack_budget {
-        Some((name, b)) => format!("stack `{name}`: {} / {b} B", report.max_stack_bytes),
-        None => format!("static stack: {} B", report.max_stack_bytes),
+        Some((name, b)) => format!("stack `{name}`: {} / {b} B{}", crate::stack_depth::format_bound(report.max_stack_bytes), if report.max_stack_bytes.is_none() {" (unverified)"} else {""}),
+        None => format!("static stack: {} B", crate::stack_depth::format_bound(report.max_stack_bytes)),
     };
     let _ = writeln!(
         out,
         "RAM: {} B (base 0x{:04X}), {}",
         report.ram_bytes, report.ram_base, stack_note
     );
+    if report.max_stack_bytes.is_none() {
+        let _=writeln!(out,"  Known stack contribution: {} B (not a whole-program upper bound)",report.stack_analysis.known_stack_bytes);
+        for unknown in &report.stack_analysis.unknowns {
+            let _=writeln!(out,"  Unresolved stack {}: {}",unknown.symbol,unknown.reason);
+        }
+    }
     if !report.ram_top.is_empty() {
         let _ = writeln!(out, "  Top RAM globals/buffers:");
         for e in &report.ram_top {

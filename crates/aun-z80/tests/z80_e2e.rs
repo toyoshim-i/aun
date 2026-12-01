@@ -3414,7 +3414,7 @@ fn z80_e2e_if_else_struct_copy() {
 }
 
 #[test]
-fn z80_e2e_bin_format_runs_outliner_and_tracks_extra_stack() {
+fn z80_e2e_bin_format_runs_outliner_and_reports_unknown_external_stack() {
     let ext_s = r#"
         .module ext_out_sink
         .optsdcc -mz80 sdcccall(1)
@@ -3469,11 +3469,8 @@ _emit_row::
         "expected outline_lir to emit __aun_out_* helpers in --format bin:\n{}",
         out.asm_listing
     );
-    assert!(
-        out.max_stack_bytes >= 2,
-        "expected extra stack bytes from outlined helpers, got {}",
-        out.max_stack_bytes
-    );
+    assert!(out.max_stack_bytes.is_none());
+    assert!(out.stack_analysis.unknowns.iter().any(|unknown|unknown.symbol=="_emit_row"));
 
     let mut cpu = Z80::new();
     let mut hal = MockHal::default();
@@ -12553,9 +12550,9 @@ fn z80_e2e_saturating_mul_helpers_stay_within_static_stack_depth() {
         }
         let used = 0xF000 - min_sp;
         assert!(
-            used <= out.max_stack_bytes,
+            used <= out.max_stack_bytes.expect("complete final-code stack bound"),
             "{ty}: `*|` used {used} stack bytes, static bound is {}",
-            out.max_stack_bytes
+            out.max_stack_bytes.expect("complete final-code stack bound")
         );
     }
 }
@@ -12900,8 +12897,9 @@ fn z80_e2e_issue88_sdasz80_requires_external_budget_contracts() {
         {}
     "#, source("#[wcet(1200T)]", 2000));
     let prog = aun_front::compile_str(0, &src).expect("front");
-    let err = compile_z80_sdasz80("unknown_stack", &prog, CompileOptions::release()).unwrap_err();
-    assert!(err.contains("external assembly stack usage is unknown until linking"), "{err}");
+    let (_, _, stack) = compile_z80_sdasz80("unknown_stack", &prog, CompileOptions::release()).unwrap();
+    assert!(stack.max_stack_bytes.is_none());
+    assert!(stack.unknowns.iter().any(|unknown| unknown.symbol == "ext"));
     // Without a declared budget, external assembly remains usable without a contract.
     let prog = aun_front::compile_str(0, "extern \"asm\" { fn ext(); } pub fn main() { ext(); }")
         .expect("front");
@@ -12948,8 +12946,8 @@ fn z80_e2e_issue85_runtime_arithmetic_stays_within_static_stack_depth() {
                 if !cpu.halted { min_sp = min_sp.min(cpu.sp); }
             }
             let used = 0xF000 - min_sp;
-            assert!(used <= out.max_stack_bytes,
-                "{ty}: {expression} used {used} bytes, bound {}", out.max_stack_bytes);
+            assert!(used <= out.max_stack_bytes.expect("complete final-code stack bound"),
+                "{ty}: {expression} used {used} bytes, bound {}", out.max_stack_bytes.expect("complete final-code stack bound"));
         }
     }
 }
@@ -13044,7 +13042,7 @@ fn z80_e2e_issue89_arithmetic_traps_match_wide_integer_model() {
                     cpu.step(&mut hal);
                     if !cpu.halted { min_sp = min_sp.min(cpu.sp); }
                 }
-                assert!(0xF000 - min_sp <= out.max_stack_bytes,
+                assert!(0xF000 - min_sp <= out.max_stack_bytes.expect("complete final-code stack bound"),
                     "{ty} {entry}: checks exceed static stack bound");
                 let trap = (!cpu.halted).then_some(cpu.a);
                 if trap.is_some() {
@@ -14230,7 +14228,7 @@ fn z80_e2e_issue78_fixed_multiply_fast_path_costs() {
     // helper cost for 4-7 B saved at every call site (HL/DE -> HL ABI).
     assert!(out.resident_bin.len() <= 305, "helper code-size regression: {}", out.resident_bin.len());
     assert!(out.fn_wcet_tstates["main"] <= 1300);
-    assert!(out.max_stack_bytes <= 8);
+    assert!(out.max_stack_bytes.expect("complete final-code stack bound") <= 8);
     let addr = |name: &str| out.globals.iter().find(|g| g.name == name).unwrap().addr;
     let mut cpu = Z80::new();
     let mut hal = MockHal::default();
@@ -14825,10 +14823,10 @@ fn z80_e2e_bcd_odd_even_arithmetic_and_decimal_shifts() {
             }
             assert_eq!(cpu.sp, 0xf000);
             assert!(
-                0xf000 - min_sp <= out.max_stack_bytes,
+                0xf000 - min_sp <= out.max_stack_bytes.expect("complete final-code stack bound"),
                 "digits={digits}: used {}, bound {}",
                 0xf000 - min_sp,
-                out.max_stack_bytes
+                out.max_stack_bytes.expect("complete final-code stack bound")
             );
             for (name, v) in [
                 ("SUM", (a + b) % modulus),
@@ -15030,7 +15028,7 @@ fn z80_e2e_bcd_digit_traversal_cost_and_directions() {
             assert!(lsd <= budget, "LSD {lsd} exceeds {budget}");
             assert!(msd <= budget, "MSD {msd} exceeds {budget}");
             assert!(out.resident_bin.len() <= 900);
-            assert!(out.max_stack_bytes <= 32);
+            assert!(out.max_stack_bytes.expect("complete final-code stack bound") <= 32);
             for value in [0u64, 12, 123] {
                 for (i, byte) in aun_ir::bcd::pack(value as i64, n).iter().enumerate() {
                     cpu.write8(addr + i as u16, *byte);
@@ -15113,7 +15111,7 @@ fn z80_e2e_bcd_add_chain_costs() {
                     }
                 }
                 assert_eq!(cpu.sp, 0xf000);
-                assert!(0xf000 - min_sp <= out.max_stack_bytes);
+                assert!(0xf000 - min_sp <= out.max_stack_bytes.expect("complete final-code stack bound"));
                 let cycles = cpu.tstates - start;
                 let budget = match (n, op.contains('|')) {
                     (3, false) => 1150,
@@ -15135,7 +15133,7 @@ fn z80_e2e_bcd_add_chain_costs() {
                             _ => 920,
                         }
                 );
-                assert!(out.max_stack_bytes <= 12);
+                assert!(out.max_stack_bytes.expect("complete final-code stack bound") <= 12);
                 let expected = match op {
                     "+%" => (a + b) % modulus,
                     "-%" => (a + modulus - b) % modulus,
@@ -15150,7 +15148,7 @@ fn z80_e2e_bcd_add_chain_costs() {
                     eprintln!(
                         "BCD n={n} op={op} a={a} b={b}: cycles={cycles} bytes={} stack={}",
                         out.resident_bin.len(),
-                        out.max_stack_bytes
+                        out.max_stack_bytes.expect("complete final-code stack bound")
                     );
                 }
             }
@@ -15246,7 +15244,7 @@ fn z80_e2e_bcd_fast_integer_conversion_all_widths(){
                 for(i,b)in bits.to_le_bytes().iter().take(len).enumerate(){cpu.write8(addr(&format!("V{ty}"))+i as u16,*b);}
                 cpu.sp=0xf000;cpu.write8(0xffff,0x76);cpu.push16(0xffff);cpu.pc=out.symbols[&format!("cv{ty}")];cpu.halted=false;let start=cpu.steps;let mut min=cpu.sp;
                 while !cpu.halted{assert!(cpu.steps-start<100000);cpu.step(&mut hal);if !cpu.halted{min=min.min(cpu.sp);}}
-                assert_eq!(cpu.sp,0xf000);assert!(0xf000-min<=out.max_stack_bytes,"{ty} n={n}: used {}, bound {}",0xf000-min,out.max_stack_bytes);
+                assert_eq!(cpu.sp,0xf000);assert!(0xf000-min<=out.max_stack_bytes.expect("complete final-code stack bound"),"{ty} n={n}: used {}, bound {}",0xf000-min,out.max_stack_bytes.expect("complete final-code stack bound"));
                 let value=match ty{"i8"=>bits as i8 as i64,"u8"=>bits as u8 as i64,"i16"=>bits as i16 as i64,"u16"=>bits as u16 as i64,"i32"=>bits as i32 as i64,_=>i64::from(bits)};
                 let got:Vec<_>=(0..n.div_ceil(2)).map(|i|cpu.read8(addr("R")+u16::from(i))).collect();assert_eq!(got,aun_ir::bcd::pack(value,n),"{ty} n={n} bits={bits:x}");
             }
@@ -15296,7 +15294,7 @@ fn z80_e2e_bcd_issue121_whole_score_path(){
             assert!(new<old,"whole path regressed: {new} >= {old}");
         }
     }
-    eprintln!("SCOREPATH total: u32={total_old} bcd={total_bcd}, code={} stack={}",out.resident_bin.len(),out.max_stack_bytes);
+    eprintln!("SCOREPATH total: u32={total_old} bcd={total_bcd}, code={} stack={}",out.resident_bin.len(),out.max_stack_bytes.expect("complete final-code stack bound"));
 }
 
 #[test]
@@ -15356,7 +15354,7 @@ fn run_seeds(tag: &str, src: &str, opts: CompileOptions, seeds: &[u8]) -> (Strin
             assert_eq!(vm.cpu.sp, 0xF000);
             // The static bound is a guarantee for a caller entering the exported `_run`.
             let used = 0xF000 - min_sp;
-            assert!(used <= stack_bound, "{tag}: used {used} B of stack, bound {stack_bound} B");
+            assert!(used <= *stack_bound.function_bounds.get("_run").expect("complete final-code bound for the tested entry"), "{tag}: used {used} B of stack, bound {stack_bound} B");
             vm.cpu.de()
         })
         .collect();

@@ -11,6 +11,7 @@ pub(super) enum InputLine {
 #[derive(Clone, Debug)]
 pub(crate) struct AssemblyInput {
     listing: String,
+    generated_items: Vec<LirItem>,
     pub(super) lines: Vec<(usize, InputLine)>,
     next_line: usize,
 }
@@ -18,6 +19,7 @@ impl Default for AssemblyInput {
     fn default() -> Self {
         Self {
             listing: String::new(),
+            generated_items: Vec::new(),
             lines: Vec::new(),
             next_line: 1,
         }
@@ -27,6 +29,7 @@ impl AssemblyInput {
     pub fn new() -> Self {
         Self::default()
     }
+    pub fn generated_items(&self)->&[LirItem] {&self.generated_items}
     pub fn listing(&self) -> &str {
         &self.listing
     }
@@ -35,6 +38,7 @@ impl AssemblyInput {
         let offset = self.next_line - 1;
         self.lines
             .extend(other.lines.iter().map(|(n, l)| (n + offset, l.clone())));
+        self.generated_items.extend_from_slice(&other.generated_items);
         self.listing.push_str(&other.listing);
         self.next_line += other.next_line - 1;
     }
@@ -66,6 +70,7 @@ impl AssemblyInput {
         }
     }
     pub fn push_item(&mut self, item: LirItem) {
+        self.generated_items.push(item.clone());
         let text = lir::format_zilog_lir(std::slice::from_ref(&item));
         let line_no = self.next_line;
         let parsed = match item {

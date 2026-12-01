@@ -1011,11 +1011,10 @@ pub fn emit_z80_lir_with_overlays(
     ))))
     .unwrap();
     asm.emit_item(crate::lir::LirItem::Comment(format!(
-        "; Uchiguri RAM: 0x{:04X}..0x{:04X} ({} bytes), max stack: {} bytes",
+        "; Uchiguri RAM: 0x{:04X}..0x{:04X} ({} bytes)",
         layout.ram_base,
         layout.ram_end,
-        layout.ram_end.saturating_sub(layout.ram_base),
-        layout.max_stack_bytes
+        layout.ram_end.saturating_sub(layout.ram_base)
     )))
     .unwrap();
     asm.emit_item(crate::lir::LirItem::Equ(

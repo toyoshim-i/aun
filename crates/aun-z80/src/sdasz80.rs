@@ -14,16 +14,16 @@ pub fn emit_sdasz80(
     program: &IrProgram,
     layout: &RamLayout,
 ) -> String {
-    emit_sdasz80_with_extra_stack(module_name, zilog_asm, program, layout).0
+    emit_sdasz80_with_metrics(module_name, zilog_asm, program, layout).0
 }
 
-/// Same as `emit_sdasz80`, also returning `(extra_stack_bytes, trimmed_ram_bytes)`.
+/// Same as `emit_sdasz80`, also returning final stack analysis and trimmed RAM bytes.
 pub fn emit_sdasz80_with_metrics(
     module_name: &str,
     zilog_asm: &str,
     program: &IrProgram,
     layout: &RamLayout,
-) -> (String, u16, u16) {
+) -> (String, crate::stack_depth::StackAnalysis, u16) {
     emit_sdasz80_with_options(module_name, zilog_asm, program, layout, None)
 }
 
@@ -34,12 +34,12 @@ pub fn emit_sdasz80_with_options(
     program: &IrProgram,
     layout: &RamLayout,
     symbol_prefix: Option<&str>,
-) -> (String, u16, u16) {
+) -> (String, crate::stack_depth::StackAnalysis, u16) {
     let items = prepare_sdasz80_lir(zilog_asm, program);
-    let extra_stack = crate::outliner::max_outlined_stack_bytes(&items);
+    let stack = analyze_stack(&items, program, layout, symbol_prefix);
     let (asm, used_ram_bytes) =
         emit_sdasz80_lir_with_size(module_name, &items, program, layout, symbol_prefix);
-    (asm, extra_stack, used_ram_bytes)
+    (asm, stack, used_ram_bytes)
 }
 
 /// Shared final lowering used by emission and budget verification.
@@ -74,15 +74,16 @@ fn prepare_items(mut items: Vec<LirItem>, mut annots: Vec<crate::superopt::Annot
     items
 }
 
-/// Same as `emit_sdasz80`, also returning any additional stack bytes used by outlined helpers.
-pub fn emit_sdasz80_with_extra_stack(
-    module_name: &str,
-    zilog_asm: &str,
-    program: &IrProgram,
-    layout: &RamLayout,
-) -> (String, u16) {
-    let (asm, extra_stack, _) = emit_sdasz80_with_metrics(module_name, zilog_asm, program, layout);
-    (asm, extra_stack)
+/// Analyze exactly the C entry wrappers and lowered instructions emitted below.
+pub(crate) fn analyze_stack(items:&[LirItem],program:&IrProgram,layout:&RamLayout,prefix:Option<&str>)
+    ->crate::stack_depth::StackAnalysis {
+    let mut final_items=Vec::new();let mut entries=Vec::new();
+    for (name,_,code) in pub_trampolines(program,layout,prefix) {
+        final_items.push(LirItem::Label(name.clone()));
+        final_items.extend(code.into_iter().map(LirItem::Inst));entries.push(name);
+    }
+    final_items.extend_from_slice(items);
+    crate::stack_depth::analyze_program(&final_items,program,&entries)
 }
 
 /// Emits relocatable SDASZ80 `.s` assembly directly from relaxed typed `LirItem`s:
@@ -502,4 +503,17 @@ pub(crate) fn emit_sdasz80_lir_with_size(
     }
 
     (out, used_ram_bytes)
+}
+
+
+#[cfg(test)]
+mod stack_order_tests {
+    #[test]
+    fn panic_at_module_end_does_not_fall_through_to_c_entry_wrappers() {
+        let source="const TABLE: [u8; 2] = [1u8, 2u8]; pub fn run(index: u8) -> u16 { TABLE[index as u16] as u16 }";
+        let program=aun_front::compile_str(0,source).unwrap();
+        let (text,_,stack)=crate::compile_z80_sdasz80("stack_order",&program,crate::CompileOptions::debug()).unwrap();
+        assert!(text.find("_run::").unwrap()<text.find("\nrun:").unwrap());
+        assert!(stack.max_stack_bytes.is_some(),"{:?}",stack.unknowns);
+    }
 }

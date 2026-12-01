@@ -191,3 +191,21 @@ before publishing the byte. Operand setup uses at most four stack bytes and
 clobbers BC/DE/HL/A, which are included in allocation and stack accounting.
 The common frontend may direct wrapping/saturating output to its final
 place, while checked syntax retains staging for failure preservation.
+
+
+### Final-code stack reporting
+
+Stack figures are derived from the final typed instructions, including optimizer
+helpers and C entry wrappers. No IR-level estimate is used as a floor or fallback.
+The manifest field `max_stack_bytes` is a number only when a whole-program upper
+bound is available; otherwise it is `null`. `known_stack_bytes` and
+`stack_function_bounds` retain the known contributions, and `stack_unknowns`
+lists unresolved symbols with reasons. Function RAM records also use `null` for
+an unknown `stack_depth`.
+
+External assembly has no implicit zero-stack contract. Recursion, an unknown
+target, return-address manipulation (including return-based dispatch), opaque
+assembly or an untracked SP assignment can leave a bound unknown.
+Such a build reports that its stack budget is unverified; a known contribution
+already above the budget still fails. `--memory-report` and `inspect` show the
+details. Runtime recursion budgets and profiling are separate follow-up work.

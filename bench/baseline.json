@@ -1,14 +1,14 @@
 {
   "schema": 1,
-  "utc": "2026-12-01T04:41:29.062051+00:00",
-  "revision": "436d8c1bb54e554803deb8766f41418fb5f3eb26",
-  "dirty": false,
-  "compiler_sha256": "7b5f28a4625d3f3a493b706a153caf76d0be9d3cb720ca53042e80c4b37b1e7b",
+  "utc": "2026-12-01T11:34:44.779271+00:00",
+  "revision": "10d973f21f844281c276b2e50705c0b683897192",
+  "dirty": true,
+  "compiler_sha256": "afc1dfa4e4e3d8acd3da5f7b8e9bfbc5a4cc2ffbbf19a810b113ed064d1aa694",
   "rustc": "rustc 1.93.1 (01f6ddf75 2026-02-11)",
   "sdasz80": "sdas Assembler V02.00 + NoICE + SDCC mods  (Zilog Z80 / Hitachi HD64180 / ZX-Next / eZ80 / R800)",
   "sdldz80": "sdld Linker V03.00/V05.40 + sdld",
   "configuration": "CompileOptions::release; origin=0x0100; RAM=0xC000; Z80 emulator; no wait states",
-  "workload_sha256": "a284e2e0e035eb89de04529dfd2d3e9376f6b147f4a9a84a638b6fae5f015dc2",
+  "workload_sha256": "9314f2941564d3a1c1e3d5b0cc546f3157c1a3879341b759b2991ceb393dfba0",
   "rows": [
     {
       "case": "crc16",
@@ -16,7 +16,7 @@
       "input": "0",
       "code_bytes": 125,
       "ram_bytes": 267,
-      "stack_bytes": 6,
+      "stack_bytes": 2,
       "tstates": 278684,
       "result": 32341
     },
@@ -26,7 +26,7 @@
       "input": "1",
       "code_bytes": 125,
       "ram_bytes": 267,
-      "stack_bytes": 6,
+      "stack_bytes": 2,
       "tstates": 279045,
       "result": 21297
     },
@@ -36,7 +36,7 @@
       "input": "7",
       "code_bytes": 125,
       "ram_bytes": 267,
-      "stack_bytes": 6,
+      "stack_bytes": 2,
       "tstates": 279615,
       "result": 48233
     },
@@ -76,7 +76,7 @@
       "input": "0",
       "code_bytes": 321,
       "ram_bytes": 144,
-      "stack_bytes": 8,
+      "stack_bytes": 6,
       "tstates": 42689,
       "result": 49184
     },
@@ -86,7 +86,7 @@
       "input": "1",
       "code_bytes": 321,
       "ram_bytes": 144,
-      "stack_bytes": 8,
+      "stack_bytes": 6,
       "tstates": 654167,
       "result": 49184
     },
@@ -96,7 +96,7 @@
       "input": "7",
       "code_bytes": 321,
       "ram_bytes": 144,
-      "stack_bytes": 8,
+      "stack_bytes": 6,
       "tstates": 213629,
       "result": 45142
     },
@@ -106,7 +106,7 @@
       "input": "0",
       "code_bytes": 329,
       "ram_bytes": 144,
-      "stack_bytes": 8,
+      "stack_bytes": 6,
       "tstates": 42973,
       "result": 49184
     },
@@ -116,7 +116,7 @@
       "input": "1",
       "code_bytes": 329,
       "ram_bytes": 144,
-      "stack_bytes": 8,
+      "stack_bytes": 6,
       "tstates": 707245,
       "result": 49184
     },
@@ -126,7 +126,7 @@
       "input": "7",
       "code_bytes": 329,
       "ram_bytes": 144,
-      "stack_bytes": 8,
+      "stack_bytes": 6,
       "tstates": 228343,
       "result": 45142
     },
@@ -136,7 +136,7 @@
       "input": "0",
       "code_bytes": 352,
       "ram_bytes": 403,
-      "stack_bytes": 8,
+      "stack_bytes": 4,
       "tstates": 740505,
       "result": 34432
     },
@@ -146,7 +146,7 @@
       "input": "1",
       "code_bytes": 352,
       "ram_bytes": 403,
-      "stack_bytes": 8,
+      "stack_bytes": 4,
       "tstates": 740505,
       "result": 43136
     },
@@ -156,7 +156,7 @@
       "input": "7",
       "code_bytes": 352,
       "ram_bytes": 403,
-      "stack_bytes": 8,
+      "stack_bytes": 4,
       "tstates": 740505,
       "result": 18560
     },
@@ -166,7 +166,7 @@
       "input": "0",
       "code_bytes": 380,
       "ram_bytes": 413,
-      "stack_bytes": 14,
+      "stack_bytes": 10,
       "tstates": 754075,
       "result": 34432
     },
@@ -176,7 +176,7 @@
       "input": "1",
       "code_bytes": 380,
       "ram_bytes": 413,
-      "stack_bytes": 14,
+      "stack_bytes": 10,
       "tstates": 754075,
       "result": 43136
     },
@@ -186,7 +186,7 @@
       "input": "7",
       "code_bytes": 380,
       "ram_bytes": 413,
-      "stack_bytes": 14,
+      "stack_bytes": 10,
       "tstates": 754075,
       "result": 18560
     },
@@ -196,7 +196,7 @@
       "input": "0",
       "code_bytes": 250,
       "ram_bytes": 143,
-      "stack_bytes": 6,
+      "stack_bytes": 4,
       "tstates": 379060,
       "result": 22829
     },
@@ -206,7 +206,7 @@
       "input": "1",
       "code_bytes": 250,
       "ram_bytes": 143,
-      "stack_bytes": 6,
+      "stack_bytes": 4,
       "tstates": 379049,
       "result": 59364
     },
@@ -216,7 +216,7 @@
       "input": "7",
       "code_bytes": 250,
       "ram_bytes": 143,
-      "stack_bytes": 6,
+      "stack_bytes": 4,
       "tstates": 379628,
       "result": 55518
     },
@@ -226,7 +226,7 @@
       "input": "0",
       "code_bytes": 250,
       "ram_bytes": 143,
-      "stack_bytes": 6,
+      "stack_bytes": 4,
       "tstates": 379060,
       "result": 22829
     },
@@ -236,7 +236,7 @@
       "input": "1",
       "code_bytes": 250,
       "ram_bytes": 143,
-      "stack_bytes": 6,
+      "stack_bytes": 4,
       "tstates": 379049,
       "result": 59364
     },
@@ -246,7 +246,7 @@
       "input": "7",
       "code_bytes": 250,
       "ram_bytes": 143,
-      "stack_bytes": 6,
+      "stack_bytes": 4,
       "tstates": 379628,
       "result": 55518
     },
@@ -256,7 +256,7 @@
       "input": "0",
       "code_bytes": 211,
       "ram_bytes": 65,
-      "stack_bytes": 6,
+      "stack_bytes": 4,
       "tstates": 14939,
       "result": 13730
     },
@@ -266,7 +266,7 @@
       "input": "1",
       "code_bytes": 211,
       "ram_bytes": 65,
-      "stack_bytes": 6,
+      "stack_bytes": 4,
       "tstates": 14939,
       "result": 13740
     },
@@ -276,7 +276,7 @@
       "input": "7",
       "code_bytes": 211,
       "ram_bytes": 65,
-      "stack_bytes": 6,
+      "stack_bytes": 4,
       "tstates": 14939,
       "result": 13800
     },
@@ -286,7 +286,7 @@
       "input": "0",
       "code_bytes": 349,
       "ram_bytes": 85,
-      "stack_bytes": 10,
+      "stack_bytes": null,
       "tstates": 26349,
       "result": 13730
     },
@@ -296,7 +296,7 @@
       "input": "1",
       "code_bytes": 349,
       "ram_bytes": 85,
-      "stack_bytes": 10,
+      "stack_bytes": null,
       "tstates": 26349,
       "result": 13740
     },
@@ -306,7 +306,7 @@
       "input": "7",
       "code_bytes": 349,
       "ram_bytes": 85,
-      "stack_bytes": 10,
+      "stack_bytes": null,
       "tstates": 26349,
       "result": 13800
     },
@@ -316,7 +316,7 @@
       "input": "0",
       "code_bytes": 579,
       "ram_bytes": 64,
-      "stack_bytes": 8,
+      "stack_bytes": 6,
       "tstates": 8501,
       "result": 710
     },
@@ -326,7 +326,7 @@
       "input": "1",
       "code_bytes": 579,
       "ram_bytes": 64,
-      "stack_bytes": 8,
+      "stack_bytes": 6,
       "tstates": 8501,
       "result": 710
     },
@@ -336,7 +336,7 @@
       "input": "7",
       "code_bytes": 579,
       "ram_bytes": 64,
-      "stack_bytes": 8,
+      "stack_bytes": 6,
       "tstates": 8501,
       "result": 710
     },
@@ -346,7 +346,7 @@
       "input": "0",
       "code_bytes": 673,
       "ram_bytes": 67,
-      "stack_bytes": 10,
+      "stack_bytes": 8,
       "tstates": 9593,
       "result": 710
     },
@@ -356,7 +356,7 @@
       "input": "1",
       "code_bytes": 673,
       "ram_bytes": 67,
-      "stack_bytes": 10,
+      "stack_bytes": 8,
       "tstates": 9593,
       "result": 710
     },
@@ -366,7 +366,7 @@
       "input": "7",
       "code_bytes": 673,
       "ram_bytes": 67,
-      "stack_bytes": 10,
+      "stack_bytes": 8,
       "tstates": 9593,
       "result": 710
     },
@@ -376,7 +376,7 @@
       "input": "0",
       "code_bytes": 720,
       "ram_bytes": 59,
-      "stack_bytes": 20,
+      "stack_bytes": 18,
       "tstates": 31067,
       "result": 45904
     },
@@ -386,7 +386,7 @@
       "input": "1",
       "code_bytes": 720,
       "ram_bytes": 59,
-      "stack_bytes": 20,
+      "stack_bytes": 18,
       "tstates": 31327,
       "result": 45905
     },
@@ -396,7 +396,7 @@
       "input": "7",
       "code_bytes": 720,
       "ram_bytes": 59,
-      "stack_bytes": 20,
+      "stack_bytes": 18,
       "tstates": 30513,
       "result": 45932
     },
@@ -406,7 +406,7 @@
       "input": "0",
       "code_bytes": 1206,
       "ram_bytes": 80,
-      "stack_bytes": 22,
+      "stack_bytes": 18,
       "tstates": 28554,
       "result": 45904
     },
@@ -416,7 +416,7 @@
       "input": "1",
       "code_bytes": 1206,
       "ram_bytes": 80,
-      "stack_bytes": 22,
+      "stack_bytes": 18,
       "tstates": 28554,
       "result": 45905
     },
@@ -426,7 +426,7 @@
       "input": "7",
       "code_bytes": 1206,
       "ram_bytes": 80,
-      "stack_bytes": 22,
+      "stack_bytes": 18,
       "tstates": 28554,
       "result": 45932
     },
@@ -466,7 +466,7 @@
       "input": "0",
       "code_bytes": 811,
       "ram_bytes": 142,
-      "stack_bytes": 14,
+      "stack_bytes": null,
       "tstates": 68998,
       "result": 10978
     },
@@ -476,7 +476,7 @@
       "input": "1",
       "code_bytes": 811,
       "ram_bytes": 142,
-      "stack_bytes": 14,
+      "stack_bytes": null,
       "tstates": 68998,
       "result": 36826
     },
@@ -486,7 +486,7 @@
       "input": "7",
       "code_bytes": 811,
       "ram_bytes": 142,
-      "stack_bytes": 14,
+      "stack_bytes": null,
       "tstates": 68998,
       "result": 60842
     },
@@ -496,7 +496,7 @@
       "input": "code_only",
       "code_bytes": 124,
       "ram_bytes": 1,
-      "stack_bytes": 6,
+      "stack_bytes": null,
       "tstates": null,
       "result": null
     },
@@ -506,7 +506,7 @@
       "input": "code_only",
       "code_bytes": 334,
       "ram_bytes": 19,
-      "stack_bytes": 18,
+      "stack_bytes": 6,
       "tstates": null,
       "result": null
     },
@@ -516,7 +516,7 @@
       "input": "code_only",
       "code_bytes": 781,
       "ram_bytes": 130,
-      "stack_bytes": 14,
+      "stack_bytes": null,
       "tstates": null,
       "result": null
     },
@@ -526,7 +526,7 @@
       "input": "fm_ssg",
       "code_bytes": 5326,
       "ram_bytes": 481,
-      "stack_bytes": 30,
+      "stack_bytes": null,
       "tstates": 90290,
       "result": 8272128253492109308
     },
