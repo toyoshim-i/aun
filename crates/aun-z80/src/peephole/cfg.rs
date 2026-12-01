@@ -266,14 +266,6 @@ pub(super) fn merge_ret_tails(lines: &[String]) -> (Vec<String>, bool) {
     (cur_lines, any_changed)
 }
 
-/// Jump-threading for compiler-generated `_bb<digits>` trampoline labels:
-/// if a `_bb<digits>` label `L1` is immediately followed by an unconditional `jp L2` / `jr L2`
-/// (where `L2` is also `_bb<digits>` and `L2 != L1`), rewrites all `jp/jr [cc,] L1` to target `L2`.
-pub(super) fn thread_empty_jumps(lines: &[String]) -> (Vec<String>, bool) {
-    let (out, changed) = typed::thread_empty_jumps(&LirLine::parse_legacy_lines(lines));
-    (LirLine::into_legacy_lines(out), changed)
-}
-
 fn is_uncond_term(kind: &LineKind) -> bool {
     match kind {
         LineKind::Directive => true,
@@ -285,7 +277,6 @@ fn is_uncond_term(kind: &LineKind) -> bool {
         _ => false,
     }
 }
-
 
 fn deduplicate_identical_blocks(lines: &[String]) -> (Vec<String>, bool) {
     let kinds: Vec<LineKind> = lines.iter().map(|l| classify_line(l)).collect();
@@ -417,115 +408,18 @@ fn deduplicate_identical_blocks(lines: &[String]) -> (Vec<String>, bool) {
     (out, true)
 }
 
-fn invert_cond(cc: &str) -> Option<&'static str> {
-    match cc.trim().to_ascii_lowercase().as_str() {
-        "z" => Some("nz"),
-        "nz" => Some("z"),
-        "c" => Some("nc"),
-        "nc" => Some("c"),
-        "pe" => Some("po"),
-        "po" => Some("pe"),
-        "p" => Some("m"),
-        "m" => Some("p"),
-        _ => None,
-    }
-}
-
-fn next_non_empty(kinds: &[LineKind], mut idx: usize) -> Option<usize> {
-    while idx < kinds.len() && matches!(kinds[idx], LineKind::EmptyOrComment) {
-        idx += 1;
-    }
-    (idx < kinds.len()).then_some(idx)
-}
-
-/// Strips unreferenced compiler-generated `_bb<digits>` labels (preserving fallthrough
-/// instructions) and folds branch-over-unconditional-jump sequences (`jp/jr cc, L1; jp/jr L2; L1:`)
-/// into `jp/jr !cc, L2`.
-pub(super) fn strip_unreferenced_bb_labels_and_invert_branches(
-    lines: &[String],
-) -> (Vec<String>, bool) {
-    let kinds: Vec<LineKind> = lines.iter().map(|l| classify_line(l)).collect();
-    let mut referenced: HashSet<String> = HashSet::new();
-    for (idx, kind) in kinds.iter().enumerate() {
-        if matches!(kind, LineKind::Label(_) | LineKind::EmptyOrComment) {
-            continue;
-        }
-        let code = lines[idx].split(';').next().unwrap_or("");
-        for tok in code.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
-            if !tok.is_empty() {
-                referenced.insert(tok.to_string());
-            }
-        }
-    }
-
-    let mut cur_lines: Vec<String> = Vec::with_capacity(lines.len());
-    let mut changed = false;
-    for (idx, line) in lines.iter().enumerate() {
-        if let LineKind::Label(lbl) = &kinds[idx]
-            && is_bb_label(lbl)
-            && !referenced.contains(lbl)
-        {
-            changed = true;
-            continue;
-        }
-        cur_lines.push(line.clone());
-    }
-
-    let kinds: Vec<LineKind> = if changed {
-        cur_lines.iter().map(|l| classify_line(l)).collect()
-    } else {
-        kinds
-    };
-
-    let mut out = Vec::with_capacity(cur_lines.len());
-    let mut i = 0usize;
-    while i < cur_lines.len() {
-        if let LineKind::Inst {
-            mnemonic: m1,
-            ops: o1,
-        } = &kinds[i]
-            && o1.len() == 2
-            && (m1 == "jp" || m1 == "jr")
-            && let Some(inv) = invert_cond(&o1[0])
-            && (m1 == "jp" || matches!(inv, "z" | "nz" | "c" | "nc"))
-            && let Some(j) = next_non_empty(&kinds, i + 1)
-            && let LineKind::Inst {
-                mnemonic: m2,
-                ops: o2,
-            } = &kinds[j]
-            && (m2 == "jp" || m2 == "jr")
-            && o2.len() == 1
-            && o2[0] != o1[1]
-            && let Some(k) = next_non_empty(&kinds, j + 1)
-            && let LineKind::Label(lbl) = &kinds[k]
-            && lbl == &o1[1]
-        {
-            let jmp_mnem = if m1 == "jr" && m2 == "jr" { "jr" } else { "jp" };
-            out.push(format!("    {jmp_mnem} {inv}, {}", o2[0]));
-            for mid in (i + 1)..j {
-                out.push(cur_lines[mid].clone());
-            }
-            changed = true;
-            i = j + 1;
-            continue;
-        }
-        out.push(cur_lines[i].clone());
-        i += 1;
-    }
-
-    (out, changed)
-}
-
 /// Simplifies conditional/unconditional jumps targeting pure `ret` blocks into `ret [cc]`,
 /// deduplicates identical `ret`/`jp`-terminated `_bb` blocks, deletes orphaned `_bb` blocks,
-/// strips unreferenced `_bb` labels, and inverts branch-over-jump sequences.
-pub(super) fn simplify_cond_returns_and_dedup_blocks(lines: &[String]) -> (Vec<String>, bool) {
+/// strips unreferenced `_bb` labels, inverts branch-over-jump sequences, and threads JP edges.
+pub(super) fn simplify_and_thread_blocks(lines: &[String]) -> (Vec<String>, bool) {
     // Keep adjacent migrated passes on one typed stream. The remaining text
     // adapters disappear as the other CFG/local/spill passes move to LIR.
     let stream = LirLine::parse_legacy_lines(lines);
     let (s1, c1) = typed::rewrite_cond_returns(&stream);
     let (s2, c2) = typed::remove_unreachable_bb_blocks(&s1);
     let (s3, c3) = deduplicate_identical_blocks(&LirLine::into_legacy_lines(s2));
-    let (s4, c4) = strip_unreferenced_bb_labels_and_invert_branches(&s3);
-    (s4, c1 || c2 || c3 || c4)
+    let (s4, c4) =
+        typed::strip_unreferenced_bb_labels_and_invert_branches(&LirLine::parse_legacy_lines(&s3));
+    let (s5, c5) = typed::thread_empty_jumps(&s4);
+    (LirLine::into_legacy_lines(s5), c1 || c2 || c3 || c4 || c5)
 }

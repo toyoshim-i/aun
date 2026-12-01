@@ -142,6 +142,19 @@ impl Cond {
         matches!(self, Cond::Z | Cond::NZ | Cond::C | Cond::NC)
     }
 
+    pub fn inverted(self) -> Self {
+        match self {
+            Cond::Z => Cond::NZ,
+            Cond::NZ => Cond::Z,
+            Cond::C => Cond::NC,
+            Cond::NC => Cond::C,
+            Cond::PO => Cond::PE,
+            Cond::PE => Cond::PO,
+            Cond::P => Cond::M,
+            Cond::M => Cond::P,
+        }
+    }
+
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "z" => Some(Cond::Z),

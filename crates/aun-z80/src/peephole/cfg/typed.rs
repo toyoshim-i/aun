@@ -160,6 +160,127 @@ pub(super) fn remove_unreachable_bb_blocks(lines: &[LirLine]) -> (Vec<LirLine>, 
     (out, changed)
 }
 
+// Label stripping must retain address-taken and opaque-assembly references,
+// unlike unreachable-block removal's historical control/table-only policy.
+fn record_tokens(text: &str, referenced: &mut HashSet<String>) {
+    for token in text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+        if !token.is_empty() {
+            referenced.insert(token.to_string());
+        }
+    }
+}
+
+fn record_expression(expr: &crate::lir::SymExpr, referenced: &mut HashSet<String>) {
+    match expr {
+        crate::lir::SymExpr::Sym(symbol) | crate::lir::SymExpr::SymOffset(symbol, _) => {
+            record_tokens(symbol, referenced);
+        }
+        crate::lir::SymExpr::Addr(_) => {}
+    }
+}
+
+fn referenced_symbols(lines: &[LirLine]) -> HashSet<String> {
+    let mut referenced = HashSet::new();
+    for line in lines {
+        match &line.item {
+            LirItem::Inst(LirInst::Raw(code)) => record_tokens(code, &mut referenced),
+            LirItem::Inst(inst) => {
+                let effects = inst.effects();
+                match effects.flow {
+                    ControlFlow::Branch { target, .. } | ControlFlow::Call { target, .. } => {
+                        record_tokens(target, &mut referenced);
+                    }
+                    _ => {}
+                }
+                for access in effects.memory.into_iter().flatten() {
+                    if let crate::lir::MemoryAddress::Fixed(expr) = access.address {
+                        record_expression(expr, &mut referenced);
+                    }
+                }
+                if let LirInst::Ld16Imm { val, .. } = inst {
+                    record_expression(val, &mut referenced);
+                }
+            }
+            LirItem::DataWords(words) => {
+                for word in words {
+                    record_expression(word, &mut referenced);
+                }
+            }
+            LirItem::Equ(name, _) => record_tokens(name, &mut referenced),
+            _ => {}
+        }
+    }
+    referenced
+}
+
+fn next_non_trivia(lines: &[LirLine], mut i: usize) -> Option<usize> {
+    while i < lines.len() && is_trivia(&lines[i]) {
+        i += 1;
+    }
+    (i < lines.len()).then_some(i)
+}
+
+fn direct_branch(item: &LirItem) -> Option<(bool, Option<crate::lir::Cond>, &str)> {
+    match item {
+        LirItem::Inst(LirInst::Jp { cond, target }) => Some((false, *cond, target)),
+        LirItem::Inst(LirInst::Jr { cond, target }) => Some((true, *cond, target)),
+        _ => None,
+    }
+}
+
+/// Preserve fallthrough code while dropping unreferenced BB labels, then fold
+/// branch-over-jump pairs. A result stays short only when both input edges were
+/// short and its condition is encodable by JR.
+pub(super) fn strip_unreferenced_bb_labels_and_invert_branches(
+    lines: &[LirLine],
+) -> (Vec<LirLine>, bool) {
+    let referenced = referenced_symbols(lines);
+    let mut changed = false;
+    let kept: Vec<LirLine> = lines
+        .iter()
+        .filter(|line| {
+            if let LirItem::Label(label) = &line.item
+                && is_bb_label(label)
+                && !referenced.contains(label)
+            {
+                changed = true;
+                return false;
+            }
+            true
+        })
+        .cloned()
+        .collect();
+    let mut out = Vec::with_capacity(kept.len());
+    let mut i = 0;
+    while i < kept.len() {
+        if let Some((short1, Some(cond), target1)) = direct_branch(&kept[i].item)
+            && (!short1 || cond.is_jr_compatible())
+            && let Some(j) = next_non_trivia(&kept, i + 1)
+            && let Some((short2, None, target2)) = direct_branch(&kept[j].item)
+            && target1 != target2
+            && let Some(k) = next_non_trivia(&kept, j + 1)
+            && let LirItem::Label(label) = &kept[k].item
+            && label == target1
+        {
+            let cond = Some(cond.inverted());
+            let target = target2.to_string();
+            let inst = if short1 && short2 {
+                LirInst::Jr { cond, target }
+            } else {
+                LirInst::Jp { cond, target }
+            };
+            out.push(kept[i].rewrite_instruction(inst));
+            out.extend_from_slice(&kept[i + 1..j]);
+            changed = true;
+            i = j + 1;
+            continue;
+        }
+        out.push(kept[i].clone());
+        i += 1;
+    }
+    (out, changed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -232,5 +353,58 @@ mod tests {
         assert!(out[1].inline_asm);
         assert_eq!(out[1].annotations.uses, None);
         assert_eq!(out[1].item, LirItem::Inst(LirInst::Ret(Some(Cond::Z))));
+    }
+
+    #[test]
+    fn label_stripping_retains_symbol_expressions_and_opaque_references() {
+        let source = " ld hl, f_bb0 + 1\n ld a, (f_bb1 - 2)\n .dw f_bb2 + 3\n .opaque f_bb3\nf_bb0:\n nop\nf_bb1:\n nop\nf_bb2:\n nop\nf_bb3:\n nop\nf_bb4:\n ret";
+        let (out, changed) = strip_unreferenced_bb_labels_and_invert_branches(&lines(source));
+        assert!(changed);
+        assert_eq!(text(out), source.replace("f_bb4:\n", ""));
+    }
+
+    #[test]
+    fn inverts_all_conditions_and_preserves_comments_between_edges() {
+        for (cond, inverse) in [
+            ("z", "nz"),
+            ("nz", "z"),
+            ("c", "nc"),
+            ("nc", "c"),
+            ("po", "pe"),
+            ("pe", "po"),
+            ("p", "m"),
+            ("m", "p"),
+        ] {
+            let source = format!(
+                " jp {cond}, f_bb0 ; @live=a\n ; before jump\n jp f_bb1\n ; after jump\nf_bb0:\n ret\nf_bb1:\n nop"
+            );
+            let (out, changed) = strip_unreferenced_bb_labels_and_invert_branches(&lines(&source));
+            assert!(changed);
+            assert_eq!(out[0].annotations.live, None);
+            assert_eq!(
+                text(out),
+                format!(
+                    "    jp {inverse}, f_bb1\n ; before jump\n ; after jump\nf_bb0:\n ret\nf_bb1:\n nop"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn inverted_edges_keep_short_range_restrictions_and_indirect_jumps() {
+        for (first, second, result) in [("jr", "jr", "jr"), ("jp", "jr", "jp"), ("jr", "jp", "jp")]
+        {
+            let source = format!(" {first} z, f_bb0\n {second} f_bb1\nf_bb0:\n ret\nf_bb1:\n nop");
+            let (out, changed) = strip_unreferenced_bb_labels_and_invert_branches(&lines(&source));
+            assert!(changed);
+            assert!(text(out).starts_with(&format!("    {result} nz, f_bb1\n")));
+        }
+        // JP (HL) has no conditional encoding. Never invent JP cc,(HL).
+        let source = " jp z, f_bb0\n jp (hl)\nf_bb0:\n ret";
+        let (out, changed) = strip_unreferenced_bb_labels_and_invert_branches(&lines(source));
+        assert!(!changed);
+        let result = text(out);
+        assert_eq!(result, source);
+        assert!(crate::asm::assemble_z80(&result, 0).is_ok());
     }
 }
