@@ -13424,6 +13424,7 @@ fn z80_e2e_issue79_saturating_steps_by_one() {
         static mut D16: u16;
         static mut C8: u8;
         static mut C16: u16;
+        static mut CD: [u8; 4];
         pub fn values() {
             I8 = A8 +| 1u8;
             D8 = A8 -| 1u8;
@@ -13438,6 +13439,11 @@ fn z80_e2e_issue79_saturating_steps_by_one() {
             C8 = C8 -| 1u8;
             C16 = C16 -| 1u16;
         }
+        pub fn arr_sat() {
+            for i in 0u8..4u8 {
+                CD[i as u16] = CD[i as u16] -| 1u8;
+            }
+        }
     "#;
     let p = aun_front::compile_str(0, src).expect("front");
     for (mode, opts) in [("debug", CompileOptions::debug()), ("release", CompileOptions::release())] {
@@ -13446,6 +13452,18 @@ fn z80_e2e_issue79_saturating_steps_by_one() {
         if mode == "release" {
             assert!(out.asm_listing.contains("adc a, 0x00"), "branchless u8 decrement");
             assert!(!out.asm_listing.contains("ld de, 0x0001"), "u16 step loads no constant");
+            let arr_asm = out
+                .asm_listing
+                .split("arr_sat:\n")
+                .nth(1)
+                .expect("arr_sat")
+                .split("\n\n")
+                .next()
+                .unwrap();
+            assert!(
+                arr_asm.contains("ld a, (ix + 0)") && !arr_asm.contains("ld e, (ix + 0)"),
+                "arr_sat should load (ix + 0) directly into A without hopping through E:\n{arr_asm}"
+            );
         }
         let mut cpu = Z80::new();
         let mut hal = MockHal::default();

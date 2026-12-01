@@ -1456,7 +1456,8 @@ pub(crate) fn can_alias_ix_load(
                     let sz = program.type_size(ty);
                     match sz {
                         1 => {
-                            *mode != ArithMode::Saturating
+                            (*mode != ArithMode::Saturating
+                                || matches!(op, IrBinOp::Add | IrBinOp::Sub))
                                 && matches!(
                                     op,
                                     IrBinOp::Add
