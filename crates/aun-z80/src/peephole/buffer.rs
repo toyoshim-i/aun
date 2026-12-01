@@ -5,11 +5,11 @@ impl LineBuffer {
     pub fn with_capacity(n: usize) -> Self {
         Self(Vec::with_capacity(n))
     }
-    pub fn push<T: Into<LirLine>>(&mut self, line: T) {
-        self.0.push(line.into());
+    pub fn push(&mut self, line: LirLine) {
+        self.0.push(line);
     }
-    pub fn extend<T: Into<LirLine>, I: IntoIterator<Item = T>>(&mut self, lines: I) {
-        self.0.extend(lines.into_iter().map(Into::into));
+    pub fn extend<I: IntoIterator<Item = LirLine>>(&mut self, lines: I) {
+        self.0.extend(lines);
     }
     pub fn extend_from_slice(&mut self, lines: &[LirLine]) {
         self.0.extend_from_slice(lines);
@@ -29,9 +29,9 @@ impl From<Vec<LirLine>> for LineBuffer {
         Self(v)
     }
 }
-impl<T: Into<LirLine>> FromIterator<T> for LineBuffer {
-    fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
-        Self(iter.into_iter().map(Into::into).collect())
+impl FromIterator<LirLine> for LineBuffer {
+    fn from_iter<I: IntoIterator<Item = LirLine>>(iter: I) -> Self {
+        Self(iter.into_iter().collect())
     }
 }
 

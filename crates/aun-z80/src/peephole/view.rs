@@ -261,3 +261,22 @@ pub(super) fn view(line: &LirLine) -> RuleKind {
         inst: inst.clone(),
     }
 }
+
+impl crate::lir::builder::ToArg for Operand {
+    fn arg(&self) -> crate::lir::builder::Arg {
+        use crate::lir::builder::{self as b, Arg};
+        match &self.value {
+            OperandValue::Reg8(r) => Arg::R8(*r),
+            OperandValue::Reg16(r) => Arg::R16(*r),
+            OperandValue::Indexed(r, d) => Arg::Index(*r, *d),
+            OperandValue::Indirect(r) => Arg::Ind(*r),
+            OperandValue::Memory(e) => Arg::Mem(e.clone()),
+            OperandValue::Immediate(e) => Arg::Imm(e.clone()),
+            OperandValue::Condition(c) => Arg::Name(c.as_str().into()),
+            OperandValue::Target(s) => b::symbol(s.clone()),
+            OperandValue::PortImm(n) => b::mem(b::imm((*n).into())),
+            OperandValue::PortC => Arg::PortC,
+            OperandValue::Bit(n) => b::imm((*n).into()),
+        }
+    }
+}

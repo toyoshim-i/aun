@@ -467,3 +467,7 @@ mod tests {
         );
     }
 }
+
+impl ToArg for char {
+    fn arg(&self) -> Arg { Arg::R8(Reg8::parse(&self.to_string()).expect("ABI byte register")) }
+}

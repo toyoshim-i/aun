@@ -1796,3 +1796,17 @@ foo:
         let index = items.iter().position(|item| matches!(item, LirItem::Inst(crate::lir::LirInst::Jp { target, .. }) if target=="g")).unwrap();
         assert_eq!(annots[index], crate::superopt::Annot { uses:Some(1),live:Some((1<<2)|(1<<3)) });
     }
+
+    #[test]
+    fn typed_pair_step_replacement_uses_the_matched_step() {
+        for (step, expected) in [
+            ("inc", LirInst::Inc16(crate::lir::Reg16::BC)),
+            ("dec", LirInst::Dec16(crate::lir::Reg16::BC)),
+        ] {
+            let source = format!("f:\n ld h, b\n ld l, c\n {step} hl\n ld b, h\n ld c, l\n ld hl, 0\n ret");
+            let lines: Vec<LirLine> = source.lines().map(LirLine::from).collect();
+            let (out, changed) = run_pass(&lines);
+            assert!(changed);
+            assert!(out.iter().any(|line| line.item == LirItem::Inst(expected.clone())));
+        }
+    }

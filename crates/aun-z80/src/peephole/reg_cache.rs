@@ -1,3 +1,4 @@
+use crate::lir::builder as b;
 use super::*;
 
 /// CFG-aware register-value cache across basic blocks within each function:
@@ -134,13 +135,7 @@ impl RegCache {
     }
 }
 
-fn format_mem_addr(addr: MemAddr) -> String {
-    match addr {
-        MemAddr::Uchiguri(0) => "(__aun_ram)".to_string(),
-        MemAddr::Uchiguri(off) => format!("(__aun_ram + {off})"),
-        MemAddr::Fixed(a) => format!("(0x{a:04X})"),
-    }
-}
+fn format_mem_addr(addr: MemAddr) -> b::Arg { b::mem(addr.format_imm()) }
 
 fn inst_touches_de(inst: &crate::lir::LirInst) -> bool {
     use crate::lir::{LirInst, Reg16, RegSet};
@@ -453,8 +448,8 @@ pub(super) fn eliminate_redundant_reg_reloads(
                         continue;
                     }
                     if to_hl && cache.de_ix_disp == Some(d0) {
-                        out.push("    ld h, d".to_string());
-                        out.push("    ld l, e".to_string());
+                        out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::H), b::Arg::R8(crate::lir::Reg8::D)])));
+                        out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::L), b::Arg::R8(crate::lir::Reg8::E)])));
                         cache.hl_addrs = cache.de_addrs.clone();
                         cache.hl_ix_disp = Some(d0);
                         cache.hl_base_off = None;
@@ -463,8 +458,8 @@ pub(super) fn eliminate_redundant_reg_reloads(
                         continue;
                     }
                     if !to_hl && cache.hl_ix_disp == Some(d0) {
-                        out.push("    ld d, h".to_string());
-                        out.push("    ld e, l".to_string());
+                        out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::D), b::Arg::R8(crate::lir::Reg8::H)])));
+                        out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::E), b::Arg::R8(crate::lir::Reg8::L)])));
                         cache.de_addrs = cache.hl_addrs.clone();
                         cache.de_ix_disp = Some(d0);
                         cache.de_imm = None;
@@ -473,8 +468,8 @@ pub(super) fn eliminate_redundant_reg_reloads(
                         continue;
                     }
                     if to_hl && cache.bc_ix_disp == Some(d0) {
-                        out.push("    ld h, b".to_string());
-                        out.push("    ld l, c".to_string());
+                        out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::H), b::Arg::R8(crate::lir::Reg8::B)])));
+                        out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::L), b::Arg::R8(crate::lir::Reg8::C)])));
                         cache.hl_addrs.clear();
                         cache.hl_ix_disp = Some(d0);
                         cache.hl_base_off = None;
@@ -483,8 +478,8 @@ pub(super) fn eliminate_redundant_reg_reloads(
                         continue;
                     }
                     if !to_hl && cache.bc_ix_disp == Some(d0) {
-                        out.push("    ld d, b".to_string());
-                        out.push("    ld e, c".to_string());
+                        out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::D), b::Arg::R8(crate::lir::Reg8::B)])));
+                        out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::E), b::Arg::R8(crate::lir::Reg8::C)])));
                         cache.de_addrs.clear();
                         cache.de_ix_disp = Some(d0);
                         cache.de_imm = None;
@@ -495,13 +490,13 @@ pub(super) fn eliminate_redundant_reg_reloads(
                     if let Some(&mem_addr) = cache.ix_disp_in_mem.get(&d0) {
                         let mem_str = format_mem_addr(mem_addr);
                         if to_hl {
-                            out.push(format!("    ld hl, {mem_str}"));
+                            out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R16(crate::lir::Reg16::HL), b::arg(&(mem_str))])));
                             cache.hl_addrs.clear();
                             cache.hl_addrs.insert(mem_addr);
                             cache.hl_ix_disp = Some(d0);
                             cache.hl_base_off = Some((mem_addr, 0));
                         } else {
-                            out.push(format!("    ld de, {mem_str}"));
+                            out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R16(crate::lir::Reg16::DE), b::arg(&(mem_str))])));
                             cache.de_addrs.clear();
                             cache.de_addrs.insert(mem_addr);
                             cache.de_ix_disp = Some(d0);
@@ -541,7 +536,7 @@ pub(super) fn eliminate_redundant_reg_reloads(
                             continue;
                         }
                         if cache.hl_ix_disp == Some(d) {
-                            out.push("    ld a, l".to_string());
+                            out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::A), b::Arg::R8(crate::lir::Reg8::L)])));
                             cache.a_addrs.clear();
                             cache.a_ix_disp = Some(d);
                             cache.a_eq_reg = None;
@@ -551,7 +546,7 @@ pub(super) fn eliminate_redundant_reg_reloads(
                             continue;
                         }
                         if cache.hl_ix_disp.and_then(|hd| hd.checked_add(1)) == Some(d) {
-                            out.push("    ld a, h".to_string());
+                            out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::A), b::Arg::R8(crate::lir::Reg8::H)])));
                             cache.a_addrs.clear();
                             cache.a_ix_disp = Some(d);
                             cache.a_eq_reg = None;
@@ -561,7 +556,7 @@ pub(super) fn eliminate_redundant_reg_reloads(
                             continue;
                         }
                         if cache.de_ix_disp == Some(d) {
-                            out.push("    ld a, e".to_string());
+                            out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::A), b::Arg::R8(crate::lir::Reg8::E)])));
                             cache.a_addrs.clear();
                             cache.a_ix_disp = Some(d);
                             cache.a_eq_reg = None;
@@ -571,7 +566,7 @@ pub(super) fn eliminate_redundant_reg_reloads(
                             continue;
                         }
                         if cache.de_ix_disp.and_then(|dd| dd.checked_add(1)) == Some(d) {
-                            out.push("    ld a, d".to_string());
+                            out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::A), b::Arg::R8(crate::lir::Reg8::D)])));
                             cache.a_addrs.clear();
                             cache.a_ix_disp = Some(d);
                             cache.a_eq_reg = None;
@@ -629,12 +624,12 @@ pub(super) fn eliminate_redundant_reg_reloads(
                                     && flags_carry_dead_after(lines, fn_start, fn_end, i2 + 1)
                                 {
                                     let step_inst = if delta > 0 {
-                                        "    inc hl"
+                                        LirInst::Inc16(crate::lir::Reg16::HL)
                                     } else {
-                                        "    dec hl"
+                                        LirInst::Dec16(crate::lir::Reg16::HL)
                                     };
                                     for _ in 0..delta.abs() {
-                                        out.push(step_inst.to_string());
+                                        out.push(LirLine::from(step_inst.clone()));
                                     }
                                     cache.hl_addrs.clear();
                                     cache.hl_ix_disp = None;
@@ -690,12 +685,12 @@ pub(super) fn eliminate_redundant_reg_reloads(
                             if can_fold && !(k == 0 && delta == 0 && cache.hl_addrs.contains(&addr))
                             {
                                 let step_inst = if delta > 0 {
-                                    "    inc hl"
+                                    LirInst::Inc16(crate::lir::Reg16::HL)
                                 } else {
-                                    "    dec hl"
+                                    LirInst::Dec16(crate::lir::Reg16::HL)
                                 };
                                 for _ in 0..delta.abs() {
-                                    out.push(step_inst.to_string());
+                                    out.push(LirLine::from(step_inst.clone()));
                                 }
                                 cache.hl_addrs.clear();
                                 cache.hl_ix_disp = None;
@@ -719,8 +714,8 @@ pub(super) fn eliminate_redundant_reg_reloads(
                         }
                         // Cross-register copy from already-cached 16-bit pair (2B/8T vs 3B/16T)
                         if dst_l == "hl" && cache.de_addrs.contains(&addr) {
-                            out.push("    ld h, d".to_string());
-                            out.push("    ld l, e".to_string());
+                            out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::H), b::Arg::R8(crate::lir::Reg8::D)])));
+                            out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::L), b::Arg::R8(crate::lir::Reg8::E)])));
                             cache.hl_addrs = cache.de_addrs.clone();
                             cache.hl_ix_disp = cache.de_ix_disp;
                             cache.hl_base_off = None;
@@ -729,8 +724,8 @@ pub(super) fn eliminate_redundant_reg_reloads(
                             continue;
                         }
                         if dst_l == "de" && cache.hl_addrs.contains(&addr) {
-                            out.push("    ld d, h".to_string());
-                            out.push("    ld e, l".to_string());
+                            out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::D), b::Arg::R8(crate::lir::Reg8::H)])));
+                            out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::E), b::Arg::R8(crate::lir::Reg8::L)])));
                             cache.de_addrs = cache.hl_addrs.clone();
                             cache.de_ix_disp = cache.hl_ix_disp;
                             cache.de_imm = None;
@@ -741,7 +736,7 @@ pub(super) fn eliminate_redundant_reg_reloads(
                         // Byte-slice reload from already-cached 16-bit register (e.g., 16->8 cast!)
                         if dst_l == "a" {
                             if cache.hl_addrs.contains(&addr) {
-                                out.push("    ld a, l".to_string());
+                                out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::A), b::Arg::R8(crate::lir::Reg8::L)])));
                                 cache.a_addrs.clear();
                                 cache.a_addrs.insert(addr);
                                 cache.a_ix_disp = None;
@@ -754,7 +749,7 @@ pub(super) fn eliminate_redundant_reg_reloads(
                             if let Some(prev) = addr.sub_one()
                                 && cache.hl_addrs.contains(&prev)
                             {
-                                out.push("    ld a, h".to_string());
+                                out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::A), b::Arg::R8(crate::lir::Reg8::H)])));
                                 cache.a_addrs.clear();
                                 cache.a_addrs.insert(addr);
                                 cache.a_ix_disp = None;
@@ -765,7 +760,7 @@ pub(super) fn eliminate_redundant_reg_reloads(
                                 continue;
                             }
                             if cache.de_addrs.contains(&addr) {
-                                out.push("    ld a, e".to_string());
+                                out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::A), b::Arg::R8(crate::lir::Reg8::E)])));
                                 cache.a_addrs.clear();
                                 cache.a_addrs.insert(addr);
                                 cache.a_ix_disp = None;
@@ -778,7 +773,7 @@ pub(super) fn eliminate_redundant_reg_reloads(
                             if let Some(prev) = addr.sub_one()
                                 && cache.de_addrs.contains(&prev)
                             {
-                                out.push("    ld a, d".to_string());
+                                out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::A), b::Arg::R8(crate::lir::Reg8::D)])));
                                 cache.a_addrs.clear();
                                 cache.a_addrs.insert(addr);
                                 cache.a_ix_disp = None;
@@ -975,8 +970,8 @@ pub(super) fn eliminate_redundant_reg_reloads(
                                         cur_private,
                                         uchiguri_base,
                                     ) {
-                                        out.push("    ld d, h".to_string());
-                                        out.push("    ld e, l".to_string());
+                                        out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::D), b::Arg::R8(crate::lir::Reg8::H)])));
+                                        out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::E), b::Arg::R8(crate::lir::Reg8::L)])));
                                         cache.de_addrs = cache.hl_addrs.clone();
                                         cache.de_ix_disp = Some(wd);
                                         cache.de_imm = None;
@@ -1043,7 +1038,7 @@ pub(super) fn eliminate_redundant_reg_reloads(
                     {
                         let hi = (base >> 8) as u8;
                         out.push(lines[i].clone());
-                        out.push(format!("    ld h, 0x{hi:02X}"));
+                        out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::H), b::arg(&(hi))])));
                         cache.hl_addrs.clear();
                         cache.hl_ix_disp = None;
                         cache.hl_base_off = None;

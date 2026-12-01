@@ -1,3 +1,4 @@
+use crate::lir::builder as b;
 use super::*;
 
 fn update_sp_state(kind: &RuleKind, sp_depth: &mut isize, sp_unknown: &mut bool) {
@@ -48,7 +49,7 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                         && ix_displacement(&ops[0]).is_some()
                         && is_zero_imm(&ops[1])
                     {
-                        out.push(format!("    ld {}, a", ops[0]));
+                        out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::arg(&(ops[0])), b::Arg::R8(crate::lir::Reg8::A)])));
                         changed = true;
                         i += 1;
                         continue;
@@ -124,7 +125,7 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                             && ops[0].eq_ignore_ascii_case("a")
                             && is_zero_imm(&ops[1])))
                 {
-                    out.push("    or a".to_string());
+                    out.push(LirLine::from(b::build(b::Opcode::Or, vec![b::Arg::R8(crate::lir::Reg8::A)])));
                     changed = true;
                     i += 1;
                     continue;
@@ -177,7 +178,7 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                     && is_zero_imm(&ops[1])
                     && flags_dead_after(&kinds, i + 1)
                 {
-                    out.push("    xor a".to_string());
+                    out.push(LirLine::from(b::build(b::Opcode::Xor, vec![b::Arg::R8(crate::lir::Reg8::A)])));
                     a_is_zero = true;
                     changed = true;
                     i += 1;
@@ -238,7 +239,7 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                     && ops3[0].eq_ignore_ascii_case("af")
                 {
                     let dst_r = ops2[0].to_ascii_lowercase();
-                    out.push(format!("    ld {dst_r}, {}", ops1[1]));
+                    out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::arg(&(dst_r)), b::arg(&(ops1[1]))])));
                     a_is_zero = next_a_is_zero;
                     changed = true;
                     i = n3 + 1;
@@ -288,10 +289,7 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                     if let Some((rr, partner, load_off)) = plan
                         && reg8_dead_after(lines, 0, lines.len(), n3 + 1, partner)
                     {
-                        out.push(format!(
-                            "    ld {rr}, ({})",
-                            MemAddr::Uchiguri(load_off).format_imm()
-                        ));
+                        out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::arg(&(rr)), b::mem(b::arg(&(MemAddr::Uchiguri(load_off).format_imm())))])));
                         a_is_zero = next_a_is_zero;
                         changed = true;
                         i = n3 + 1;
@@ -379,7 +377,7 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                             && !matches!(src_l.as_str(), "a" | "i" | "r" | "(bc)" | "(de)"));
                     if valid_src && reg8_dead_after(lines, 0, lines.len(), ni + 1, 'a') {
                         let dst_r = ops2[0].trim().to_ascii_lowercase();
-                        out.push(format!("    ld {dst_r}, {}", ops[1].trim()));
+                        out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::arg(&(dst_r)), b::arg(&(ops[1]))])));
                         for line in &lines[i + 1..ni] {
                             out.push(line.clone());
                         }
@@ -439,7 +437,7 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                         && matches!(ops5[0].to_ascii_lowercase().as_str(), "z" | "nz")
                         && is_bb_label(&ops5[1])
                     {
-                        out.push(format!("    {m1} {ix_op}"));
+                        out.push(LirLine::from(b::build(rule_opcode(&kinds[n1]), vec![b::arg(&(ix_op))])));
                         changed = true;
                         i = n4 + 1;
                         folded_test = true;
@@ -466,7 +464,7 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                         _ => false,
                     });
                     if a_dead {
-                        out.push(format!("    {m1} {ix_op}"));
+                        out.push(LirLine::from(b::build(rule_opcode(&kinds[n1]), vec![b::arg(&(ix_op))])));
                         changed = true;
                         i = n2 + 1;
                         continue;
@@ -513,7 +511,7 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                         _ => false,
                     });
                     if a_dead {
-                        out.push(format!("    {m1} (hl)"));
+                        out.push(LirLine::from(b::build(rule_opcode(&kinds[n1]), vec![b::mem(b::Arg::R16(crate::lir::Reg16::HL))])));
                         changed = true;
                         i = n2 + 1;
                         continue;
@@ -561,7 +559,7 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                         _ => false,
                     });
                     if a_dead {
-                        out.push(format!("    {m1} {reg}"));
+                        out.push(LirLine::from(b::build(rule_opcode(&kinds[n1]), vec![b::arg(&(reg))])));
                         changed = true;
                         i = n2 + 1;
                         continue;
@@ -592,8 +590,8 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                     && reg_a_dead_after(&kinds, &label_pos, n2 + 1)
                     && reg_hl_dead_after(&kinds, &label_pos, n2 + 1)
                 {
-                    out.push(format!("    ld hl, {}", addr.format_imm()));
-                    out.push(format!("    {m1} (hl)"));
+                    out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R16(crate::lir::Reg16::HL), b::arg(&(addr.format_imm()))])));
+                    out.push(LirLine::from(b::build(rule_opcode(&kinds[n1]), vec![b::mem(b::Arg::R16(crate::lir::Reg16::HL))])));
                     a_is_zero = false;
                     changed = true;
                     i = n2 + 1;
@@ -633,7 +631,7 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                             && reg8_dead_after(lines, 0, lines.len(), n2 + 1, 'e')
                     })
                 {
-                    out.push(format!("    ld ({}), {src}", addr.format_imm()));
+                    out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::mem(b::arg(&(addr.format_imm()))), b::arg(&(src))])));
                     changed = true;
                     i = n2 + 1;
                     continue;
@@ -676,11 +674,11 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                                 matches!(&kinds[n3], RuleKind::Label(lbl) if is_bb_label(lbl))
                             });
                         if a_dead && flags_dead_after(&kinds, last_idx + 1) {
-                            out.push("    xor a".to_string());
+                            out.push(LirLine::from(b::build(b::Opcode::Xor, vec![b::Arg::R8(crate::lir::Reg8::A)])));
                             for &ri in &span_idxs {
                                 if let RuleKind::Inst { ops: rops, .. } = &kinds[ri] {
                                     if is_zero_imm(&rops[1]) {
-                                        out.push(format!("    ld {}, a", rops[0]));
+                                        out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::arg(&(rops[0])), b::Arg::R8(crate::lir::Reg8::A)])));
                                     } else {
                                         out.push(lines[ri].clone());
                                     }
@@ -791,7 +789,7 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                         let r1 = ops[1].to_ascii_lowercase();
                         let r2 = ops2[0].to_ascii_lowercase();
                         if r1 != r2 {
-                            out.push(format!("    ld {r2}, {r1}"));
+                            out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::arg(&(r2)), b::arg(&(r1))])));
                         }
                         for line in &lines[i + 1..ni] {
                             out.push(line.clone());
@@ -829,7 +827,7 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                         && ops3[0].eq_ignore_ascii_case(&ops[0])
                     {
                         out.push(lines[i].clone());
-                        out.push(format!("    {m3} {}", ops2[1]));
+                        out.push(LirLine::from(b::build(rule_opcode(&kinds[ni2]), vec![b::arg(&(ops2[1]))])));
                         changed = true;
                         i = ni2 + 1;
                         continue;
@@ -886,7 +884,7 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                             && ops3[1].eq_ignore_ascii_case(&ops[0])
                         {
                             out.push(lines[i].clone());
-                            out.push("    ex de, hl".to_string());
+                            out.push(LirLine::from(b::build(b::Opcode::Ex, vec![b::Arg::R16(crate::lir::Reg16::DE), b::Arg::R16(crate::lir::Reg16::HL)])));
                             out.push(lines[ni].clone());
                             changed = true;
                             i = ni2 + 1;
@@ -920,7 +918,7 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                             && ops4[1].eq_ignore_ascii_case(&ops[0])
                         {
                             out.push(lines[i].clone());
-                            out.push("    ex de, hl".to_string());
+                            out.push(LirLine::from(b::build(b::Opcode::Ex, vec![b::Arg::R16(crate::lir::Reg16::DE), b::Arg::R16(crate::lir::Reg16::HL)])));
                             out.push(lines[ni].clone());
                             out.push(lines[ni2].clone());
                             changed = true;
@@ -981,17 +979,17 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                                 && ops5[1].eq_ignore_ascii_case("hl")
                             {
                                 // Pattern A
-                                out.push(format!("    ld e, {}", ops3[1]));
-                                out.push(format!("    ld d, {}", ops4[1]));
-                                out.push(format!("    ld l, {}", ops[1]));
-                                out.push(format!("    ld h, {}", ops1[1]));
+                                out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::E), b::arg(&(ops3[1]))])));
+                                out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::D), b::arg(&(ops4[1]))])));
+                                out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::L), b::arg(&(ops[1]))])));
+                                out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::H), b::arg(&(ops1[1]))])));
                                 changed = true;
                                 i = ni5 + 1;
                                 continue;
                             } else {
                                 // Pattern B (followed by ld l,(ix+..); ld h,(ix+..))
-                                out.push(format!("    ld e, {}", ops[1]));
-                                out.push(format!("    ld d, {}", ops1[1]));
+                                out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::E), b::arg(&(ops[1]))])));
+                                out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::D), b::arg(&(ops1[1]))])));
                                 changed = true;
                                 i = ni2 + 1;
                                 continue;
@@ -1004,8 +1002,8 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                             && ops3[0].eq_ignore_ascii_case("hl")
                         {
                             // Pattern B (followed by `ld hl, ...`, which fully overwrites HL)
-                            out.push(format!("    ld e, {}", ops[1]));
-                            out.push(format!("    ld d, {}", ops1[1]));
+                            out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::E), b::arg(&(ops[1]))])));
+                            out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::D), b::arg(&(ops1[1]))])));
                             changed = true;
                             i = ni2 + 1;
                             continue;
@@ -1071,7 +1069,7 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                         && ops4[1].eq_ignore_ascii_case("l")
                         && reg_hl_dead_after(&kinds, &label_pos, ni4 + 1)
                     {
-                        out.push(format!("    {m2} bc"));
+                        out.push(LirLine::from(b::build(rule_opcode(&kinds[ni2]), vec![b::Arg::R16(crate::lir::Reg16::BC)])));
                         changed = true;
                         i = ni4 + 1;
                         continue;
@@ -1106,11 +1104,7 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                             l.is_barrier()
                         })
                     {
-                        out.push(format!(
-                            "    jp {}{}",
-                            ops1[0],
-                            tail_jump_annot(&lines[ni], &lines[ni3])
-                        ));
+                        out.push(tail_jump(&ops1[0], &lines[ni], &lines[ni3]));
                         for line in &lines[i + 1..ni] {
                             out.push(line.clone());
                         }
@@ -1264,11 +1258,11 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                                         l_written |= wl;
                                     }
                                     if de_untouched_and_hl_redef && h_written && l_written {
-                                        out.push("    ex de, hl".to_string());
+                                        out.push(LirLine::from(b::build(b::Opcode::Ex, vec![b::Arg::R16(crate::lir::Reg16::DE), b::Arg::R16(crate::lir::Reg16::HL)])));
                                         for line in &lines[i + 1..p2] {
                                             out.push(line.clone());
                                         }
-                                        out.push("    ex de, hl".to_string());
+                                        out.push(LirLine::from(b::build(b::Opcode::Ex, vec![b::Arg::R16(crate::lir::Reg16::DE), b::Arg::R16(crate::lir::Reg16::HL)])));
                                         a_is_zero = false;
                                         changed = true;
                                         i = pj + 1;
@@ -1294,11 +1288,7 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                             l.is_barrier()
                         })
                     {
-                        out.push(format!(
-                            "    jp {}{}",
-                            ops[0],
-                            tail_jump_annot(&lines[i], &lines[ni])
-                        ));
+                        out.push(tail_jump(&ops[0], &lines[i], &lines[ni]));
                         for line in &lines[i + 1..ni] {
                             out.push(line.clone());
                         }

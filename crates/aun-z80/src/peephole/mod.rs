@@ -1,10 +1,11 @@
-//! Lightweight Z80 peephole optimizer operating on emitted assembly text.
+//! Z80 peephole optimizer over typed instructions and emission metadata.
 //!
 //! Transformations are strictly local within basic blocks (never crossing labels
 //! or directives) and preserve Z80 flag semantics.
 
+use crate::lir::builder as b;
 use std::collections::{HashMap, HashSet};
-use crate::lir::{LirEmission, LirItem, LirLine, LirRegion};
+use crate::lir::{LirEmission, LirInst, LirItem, LirLine, LirRegion};
 mod buffer;
 use buffer::LineBuffer;
 
@@ -172,13 +173,13 @@ impl MemAddr {
         }
     }
 
-    pub(super) fn format_imm(self) -> String {
+    pub(super) fn format_imm(self) -> b::Arg {
         match self {
-            MemAddr::Fixed(a) => format!("0x{a:04X}"),
-            MemAddr::Uchiguri(0) => "__aun_ram".to_string(),
-            MemAddr::Uchiguri(o) => format!("__aun_ram + {o}"),
+            MemAddr::Fixed(a) => b::imm(a),
+            MemAddr::Uchiguri(o) => b::offset(b::symbol("__aun_ram"), i32::from(o)),
         }
     }
+
 }
 
 pub(super) fn detect_uchiguri_base(lines: &[LirLine]) -> Option<u16> {
@@ -592,28 +593,29 @@ pub(super) fn annot_regs(line: &LirLine, key: &str) -> Option<String> {
     Some(regs.iter().map(|r|r.as_str()).collect())
 }
 
-/// Formats a register annotation value (`a,l` or `-` when empty).
-pub(super) fn fmt_annot_regs(regs: &str) -> String {
-    if regs.is_empty() {
-        "-".to_string()
-    } else {
-        regs.chars().map(String::from).collect::<Vec<_>>().join(",")
-    }
+/// Keep both call inputs and return outputs when fusing a tail jump.
+pub(super) fn tail_jump(target: &Operand, call: &LirLine, ret: &LirLine) -> LirLine {
+    let (uses, live) = match (&call.annotations.uses, &ret.annotations.live) {
+        (Some(u), Some(l)) => (Some(u.clone()), Some(l.clone())),
+        _ => (None, None),
+    };
+    LirLine::annotated_instruction(LirInst::Jp { cond: None, target: target.to_string() }, uses, live)
 }
 
-/// Builds the annotation comment for a tail jump created from `call sym ; @uses=..` followed by
-/// `ret ; @live=..`. Returns an empty string unless both annotations are present.
-pub(super) fn tail_jump_annot(call_line: &LirLine, ret_line: &LirLine) -> String {
-    match (
-        annot_regs(call_line, "@uses="),
-        annot_regs(ret_line, "@live="),
-    ) {
-        (Some(u), Some(l)) => format!(
-            " ; @uses={} @live={}",
-            fmt_annot_regs(&u),
-            fmt_annot_regs(&l)
-        ),
-        _ => String::new(),
+/// The replacement retains the matched typed operation and changes its operand.
+pub(super) fn rule_opcode(kind: &RuleKind) -> b::Opcode {
+    let RuleKind::Inst { inst, .. } = kind else { unreachable!("typed instruction rule") };
+    use crate::lir::AluOp8;
+    match inst {
+        LirInst::Inc8(_) | LirInst::Inc16(_) => b::Opcode::Inc,
+        LirInst::Dec8(_) | LirInst::Dec16(_) => b::Opcode::Dec,
+        LirInst::Alu8 { op, .. } => match op {
+            AluOp8::Add => b::Opcode::Add, AluOp8::Adc => b::Opcode::Adc,
+            AluOp8::Sub => b::Opcode::Sub, AluOp8::Sbc => b::Opcode::Sbc,
+            AluOp8::And => b::Opcode::And, AluOp8::Or => b::Opcode::Or,
+            AluOp8::Xor => b::Opcode::Xor, AluOp8::Cp => b::Opcode::Cp,
+        },
+        _ => panic!("unexpected unary rule source: {inst:?}"),
     }
 }
 

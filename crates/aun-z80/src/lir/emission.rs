@@ -97,6 +97,12 @@ impl LirLine {
             .collect()
     }
 
+    pub(crate) fn annotated_instruction(inst: LirInst, uses: Option<Vec<Reg8>>, live: Option<Vec<Reg8>>) -> Self {
+        let mut emission = LirEmission::new();
+        emission.emit_annotated(inst, uses, live).unwrap();
+        emission.into_lines().pop().unwrap()
+    }
+
     /// Replacements use the existing peephole's canonical indentation and drop
     /// attached comments, just as its old text rewrites did. Origin is retained.
     pub(crate) fn rewrite_instruction(&self, inst: LirInst) -> Self {
@@ -148,11 +154,19 @@ impl std::borrow::Borrow<str> for LirLine {
         &self.spelling
     }
 }
+impl From<LirInst> for LirLine {
+    fn from(inst: LirInst) -> Self {
+        Self { spelling: format!("    {}", inst.format_zilog()),
+            item: LirItem::Inst(inst), annotations: LirAnnotations::default(), inline_asm: false }
+    }
+}
+#[cfg(test)]
 impl From<String> for LirLine {
     fn from(text: String) -> Self {
         Self::parse(text)
     }
 }
+#[cfg(test)]
 impl From<&str> for LirLine {
     fn from(text: &str) -> Self {
         Self::parse(text.to_string())

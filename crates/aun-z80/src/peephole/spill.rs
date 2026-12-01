@@ -1,3 +1,4 @@
+use crate::lir::builder as b;
 use super::*;
 
 fn reg_byte_width(op: &Operand) -> u16 {
@@ -340,8 +341,8 @@ pub(super) fn promote_single_block_spills_to_de(
                                 if untouched
                                     && reg8_dead_after(lines, start, end, load_idx + 1, r)
                                 {
-                                    replace.insert(i, vec![format!("    ld {r}, {src_hl}").into()]);
-                                    replace.insert(load_idx, vec![format!("    ld a, {r}").into()]);
+                                    replace.insert(i, vec![LirLine::from(b::build(b::Opcode::Ld, vec![b::arg(&(r)), b::arg(&(src_hl))]))]);
+                                    replace.insert(load_idx, vec![LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::A), b::arg(&(r))]))]);
                                     changed = true;
                                     did_promote = true;
                                     break;
@@ -353,9 +354,9 @@ pub(super) fn promote_single_block_spills_to_de(
                             }
                         } else if load_dst == "de" {
                             let store_repl = if hl_overwritten_before_read(lines, i + 1, load_idx) {
-                                vec!["    ex de, hl".into()]
+                                vec![LirLine::from(b::build(b::Opcode::Ex, vec![b::Arg::R16(crate::lir::Reg16::DE), b::Arg::R16(crate::lir::Reg16::HL)]))]
                             } else {
-                                vec!["    ld d, h".into(), "    ld e, l".into()]
+                                vec![LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::D), b::Arg::R8(crate::lir::Reg8::H)])), LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::E), b::Arg::R8(crate::lir::Reg8::L)]))]
                             };
                             replace.insert(i, store_repl);
                             replace.insert(load_idx, Vec::new());
@@ -366,12 +367,12 @@ pub(super) fn promote_single_block_spills_to_de(
                             && reg_pair_dead_after(lines, start, end, load_idx + 1, 'd', 'e')
                         {
                             let store_repl = if hl_overwritten_before_read(lines, i + 1, load_idx) {
-                                vec!["    ex de, hl".into()]
+                                vec![LirLine::from(b::build(b::Opcode::Ex, vec![b::Arg::R16(crate::lir::Reg16::DE), b::Arg::R16(crate::lir::Reg16::HL)]))]
                             } else {
-                                vec!["    ld d, h".into(), "    ld e, l".into()]
+                                vec![LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::D), b::Arg::R8(crate::lir::Reg8::H)])), LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::E), b::Arg::R8(crate::lir::Reg8::L)]))]
                             };
                             replace.insert(i, store_repl);
-                            replace.insert(load_idx, vec!["    ex de, hl".into()]);
+                            replace.insert(load_idx, vec![LirLine::from(b::build(b::Opcode::Ex, vec![b::Arg::R16(crate::lir::Reg16::DE), b::Arg::R16(crate::lir::Reg16::HL)]))]);
                             changed = true;
                             i = load_idx + 1;
                             continue;
@@ -448,13 +449,13 @@ pub(super) fn promote_single_block_spills_to_de(
                                 && (dst_char == r
                                     || reg8_dead_after(lines, start, end, load_idx + 1, r))
                             {
-                                replace.insert(i, vec![format!("    ld {r}, a").into()]);
+                                replace.insert(i, vec![LirLine::from(b::build(b::Opcode::Ld, vec![b::arg(&(r)), b::Arg::R8(crate::lir::Reg8::A)]))]);
                                 replace.insert(
                                     load_idx,
                                     if dst_char == r {
                                         Vec::new()
                                     } else {
-                                        vec![format!("    ld {dst_char}, {r}").into()]
+                                        vec![LirLine::from(b::build(b::Opcode::Ld, vec![b::arg(&(dst_char)), b::arg(&(r))]))]
                                     },
                                 );
                                 changed = true;
@@ -612,11 +613,11 @@ pub(super) fn promote_single_block_spills_to_bc(
                         && (load_dst == "bc"
                             || reg_pair_dead_after(lines, start, end, j + 1, 'b', 'c'))
                     {
-                        replace.insert(i, vec!["    ld b, h".into(), "    ld c, l".into()]);
+                        replace.insert(i, vec![LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::B), b::Arg::R8(crate::lir::Reg8::H)])), LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::C), b::Arg::R8(crate::lir::Reg8::L)]))]);
                         let load_repl = match load_dst.as_str() {
                             "bc" => Vec::new(),
-                            "hl" => vec!["    ld h, b".into(), "    ld l, c".into()],
-                            "de" => vec!["    ld d, b".into(), "    ld e, c".into()],
+                            "hl" => vec![LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::H), b::Arg::R8(crate::lir::Reg8::B)])), LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::L), b::Arg::R8(crate::lir::Reg8::C)]))],
+                            "de" => vec![LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::D), b::Arg::R8(crate::lir::Reg8::B)])), LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::E), b::Arg::R8(crate::lir::Reg8::C)]))],
                             _ => unreachable!(),
                         };
                         replace.insert(j, load_repl);
@@ -1212,7 +1213,7 @@ pub(super) fn coalesce_duplicate_private_spills(
                 .min_by_key(|&y| rank_slot(y, w))
                 && let RuleKind::Inst { ops, .. } = &kinds[idx]
             {
-                replace_line.insert(idx, format!("    ld {}, ({})", ops[0], best_y.format_imm()).into());
+                replace_line.insert(idx, LirLine::from(b::build(b::Opcode::Ld, vec![b::arg(&(ops[0])), b::mem(b::arg(&(best_y.format_imm())))])));
                 changed = true;
             }
         }
@@ -1650,15 +1651,15 @@ impl StackSpillKind {
 
     fn push_lines(self) -> Vec<LirLine> {
         match self {
-            Self::Reg16(r) => vec![format!("    push {r}").into()],
-            Self::RegA => vec!["    push af".into()],
+            Self::Reg16(r) => vec![LirLine::from(b::build(b::Opcode::Push, vec![b::arg(&(r))]))],
+            Self::RegA => vec![LirLine::from(b::build(b::Opcode::Push, vec![b::Arg::R16(crate::lir::Reg16::AF)]))],
         }
     }
 
     fn pop_lines(self) -> Vec<LirLine> {
         match self {
-            Self::Reg16(r) => vec![format!("    pop {r}").into()],
-            Self::RegA => vec!["    pop af".into()],
+            Self::Reg16(r) => vec![LirLine::from(b::build(b::Opcode::Pop, vec![b::arg(&(r))]))],
+            Self::RegA => vec![LirLine::from(b::build(b::Opcode::Pop, vec![b::Arg::R16(crate::lir::Reg16::AF)]))],
         }
     }
 }
@@ -1917,17 +1918,17 @@ pub(super) fn promote_single_block_spills_to_stack(
 
                 let (push_lines, pop_lines) = if sz == 2 && matches!(load_kind, StackSpillKind::RegA) {
                     if is_hi_byte {
-                        (store_kind.push_lines(), vec!["    pop af".into()])
+                        (store_kind.push_lines(), vec![LirLine::from(b::build(b::Opcode::Pop, vec![b::Arg::R16(crate::lir::Reg16::AF)]))])
                     } else {
                         if !reg_a_dead_after(&kinds[..reg_end], &label_pos, i + 1) {
                             continue;
                         }
                         (
                             vec![
-                                format!("    ld a, {}", store_kind.lo_reg8()).into(),
-                                "    push af".into(),
+                                LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::A), b::arg(&(store_kind.lo_reg8()))])),
+                                LirLine::from(b::build(b::Opcode::Push, vec![b::Arg::R16(crate::lir::Reg16::AF)])),
                             ],
-                            vec!["    pop af".into()],
+                            vec![LirLine::from(b::build(b::Opcode::Pop, vec![b::Arg::R16(crate::lir::Reg16::AF)]))],
                         )
                     }
                 } else {
@@ -2087,7 +2088,7 @@ pub(super) fn coalesce_forward_store_copies(
             // Scan forward within the same straight-line block for `ld r, (S1); ld (S2), r`.
             let mut saw_indirect_write = false;
             let mut scan_guard = false;
-            let mut found: Option<(usize, usize, MemAddr, String)> = None;
+            let mut found: Option<(usize, usize, MemAddr, Operand)> = None;
 
             for k in (idx + 1)..end {
                 let kt = lines[k].annotations.region;
@@ -2130,7 +2131,7 @@ pub(super) fn coalesce_forward_store_copies(
                                 && s2 != s1
                                 && !mem_ranges_overlap(s1, sz, s2, sz)
                             {
-                                found = Some((k, copy_idx, s2, cops[0].trim().to_string()));
+                                found = Some((k, copy_idx, s2, cops[0].clone()));
                             }
                             break;
                         }
@@ -2207,12 +2208,12 @@ pub(super) fn coalesce_forward_store_copies(
             for k in idx..=copy_idx {
                 touched.insert(k);
             }
-            replace.insert(idx, Some(format!("    ld {s2_text}, {reg_lower}").into()));
+            replace.insert(idx, Some(LirLine::from(b::build(b::Opcode::Ld, vec![b::arg(&(s2_text)), b::arg(&(reg_lower))]))));
             if reg_dead {
                 replace.insert(load_idx, None);
                 replace.insert(copy_idx, None);
             } else {
-                replace.insert(load_idx, Some(format!("    ld {reg_lower}, {s2_text}").into()));
+                replace.insert(load_idx, Some(LirLine::from(b::build(b::Opcode::Ld, vec![b::arg(&(reg_lower)), b::arg(&(s2_text))]))));
                 replace.insert(copy_idx, None);
             }
             changed = true;
@@ -2368,8 +2369,8 @@ pub(super) fn rematerialize_indexed_spills(
         replace.insert(
             rk,
             [
-                format!("    ld {lo}, {}", lo_src.trim()).into(),
-                format!("    ld {hi}, {}", hi_src.trim()).into(),
+                LirLine::from(b::build(b::Opcode::Ld, vec![b::arg(&(lo)), b::arg(&(lo_src))])),
+                LirLine::from(b::build(b::Opcode::Ld, vec![b::arg(&(hi)), b::arg(&(hi_src))])),
             ],
         );
     }
