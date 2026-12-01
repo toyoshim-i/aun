@@ -1250,6 +1250,7 @@ impl<'a> EmitCtx<'a> {
                     }
                     (IrBinOp::Eq | IrBinOp::Ne, 1, _) => {
                         self.emit_load_hl_from(var_v);
+                        self.clear_hl_tracking();
                         emit_inst!(self.asm, Dec, b::r16(Reg16::HL)).unwrap();
                         emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::H)).unwrap();
                         emit_inst!(self.asm, Or, b::r8(Reg8::L)).unwrap();
@@ -1467,6 +1468,7 @@ impl<'a> EmitCtx<'a> {
                     };
                     self.emit_load_hl_from(sa);
                     self.emit_load_de_from(sb);
+                    self.clear_hl_tracking();
                     if self.use_cmp_s16_helper && !self.cur_bb_in_loop {
                         self.runtime_needs.cmp_s16 = true;
                         emit_inst!(self.asm, Call, b::symbol("__aun_cmp_s16".to_string())).unwrap();
@@ -1480,12 +1482,14 @@ impl<'a> EmitCtx<'a> {
                 } else {
                     self.emit_load_hl_from(a_val);
                     self.emit_load_de_from(b_val);
+                    self.clear_hl_tracking();
                     emit_inst!(self.asm, Or, b::r8(Reg8::A)).unwrap();
                     emit_inst!(self.asm, Sbc, b::r16(Reg16::HL), b::r16(Reg16::DE)).unwrap();
                     emit_branch_cc(cc, self.asm);
                 }
             }
             4 => {
+                self.clear_hl_tracking();
                 self.emit_cmp32_flags(a_val, b_val, signed, ordered);
                 emit_branch_cc(cc, self.asm);
             }

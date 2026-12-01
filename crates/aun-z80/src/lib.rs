@@ -3374,6 +3374,16 @@ mod tests {
                 let w2: u16 = b.w2;
                 w1 +% w2
             }
+
+            pub fn walk_across_branch(bi: u8, dummy: &mut Item) -> u8 {
+                dummy.tag = 1u8;
+                let b: &mut Item = &mut ITEMS[bi as u16];
+                let x: u8 = b.x_px;
+                if x != 0u8 {
+                    OUT_Y = b.y_px;
+                }
+                x
+            }
         "#;
         let prog = aun_front::compile_str(0, src).expect("front compile");
         let out = compile_z80_with_options(&prog, &[], CompileOptions::release())
@@ -3410,6 +3420,12 @@ mod tests {
         assert!(
             !w16.contains("0x000D") && w16.matches("inc hl").count() >= 2,
             "walk_after_16bit_read should update HL offset after 16-bit read (+11..+12 -> +13 via inc hl without 0x000D add):\n{w16}"
+        );
+
+        let cross_bb = fn_body("walk_across_branch");
+        assert!(
+            cross_bb.contains("inc hl") && !cross_bb.contains("0x000A"),
+            "walk_across_branch should propagate HL across BB boundary and walk +9 -> +10 via inc hl:\n{cross_bb}"
         );
     }
 

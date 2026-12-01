@@ -1320,18 +1320,31 @@ impl<'a> EmitCtx<'a> {
                     let walked = if let (Some(bk), Some((cur_bk, cur_off))) =
                         (base_key, self.hl_ptr)
                         && bk == cur_bk
-                        && (-2..=2).contains(&(target_off - cur_off))
                     {
                         let delta = target_off - cur_off;
-                        let step = if delta > 0 {
-                            b::build(b::Opcode::Inc, vec![b::r16(Reg16::HL)])
+                        let walk_bytes = delta.abs();
+                        let reload_base_bytes = if matches!(bk, HlBase::BcReg) { 2 } else { 3 };
+                        let reload_off_bytes = if target_off == 0 {
+                            0
+                        } else if target_off <= 3 {
+                            target_off
                         } else {
-                            b::build(b::Opcode::Dec, vec![b::r16(Reg16::HL)])
+                            4
                         };
-                        for _ in 0..delta.abs() {
-                            self.asm.emit_instruction((step).clone()).unwrap();
+                        let reload_bytes = reload_base_bytes + reload_off_bytes;
+                        if walk_bytes <= 4 && (walk_bytes <= 2 || walk_bytes < reload_bytes) {
+                            let step = if delta > 0 {
+                                b::build(b::Opcode::Inc, vec![b::r16(Reg16::HL)])
+                            } else {
+                                b::build(b::Opcode::Dec, vec![b::r16(Reg16::HL)])
+                            };
+                            for _ in 0..walk_bytes {
+                                self.asm.emit_instruction((step).clone()).unwrap();
+                            }
+                            true
+                        } else {
+                            false
                         }
-                        true
                     } else {
                         false
                     };

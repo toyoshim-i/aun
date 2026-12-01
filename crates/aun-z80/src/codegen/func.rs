@@ -1761,6 +1761,31 @@ pub(super) fn emit_function(
         }
         (format!("{fname}_bb{target}"), false)
     };
+    let mut bb_preds: HashMap<BlockId, Vec<BlockId>> = HashMap::new();
+    for &bi in &bb_order {
+        let src_id = func.blocks[bi].id;
+        match func.blocks[bi].term {
+            Terminator::Goto(t) => {
+                let entry = bb_preds.entry(t).or_default();
+                if !entry.contains(&src_id) {
+                    entry.push(src_id);
+                }
+            }
+            Terminator::Branch {
+                then_bb, else_bb, ..
+            } => {
+                for t in [then_bb, else_bb] {
+                    let entry = bb_preds.entry(t).or_default();
+                    if !entry.contains(&src_id) {
+                        entry.push(src_id);
+                    }
+                }
+            }
+            Terminator::Return(_) | Terminator::Unreachable => {}
+        }
+    }
+    let mut bb_exit_hl_ptr: HashMap<BlockId, Option<(super::HlBase, i32)>> = HashMap::new();
+
     for (order_pos, &bb_idx) in bb_order.iter().enumerate() {
         let bb = &func.blocks[bb_idx];
         ctx.cur_bb_in_loop = loop_bbs.contains(&bb.id);
@@ -1836,6 +1861,7 @@ pub(super) fn emit_function(
                 )
                 .unwrap();
             }
+            bb_exit_hl_ptr.insert(bb.id, None);
             continue;
         }
 
@@ -1865,6 +1891,7 @@ pub(super) fn emit_function(
                 )
                 .unwrap();
             }
+            bb_exit_hl_ptr.insert(bb.id, None);
             continue;
         }
 
@@ -1925,6 +1952,7 @@ pub(super) fn emit_function(
                     .unwrap();
                 }
             }
+            bb_exit_hl_ptr.insert(bb.id, None);
             continue;
         }
 
@@ -1967,6 +1995,16 @@ pub(super) fn emit_function(
         };
 
         ctx.reset_bb(nonneg_ix_blocks.get(&bb.id).copied(), bb.id);
+        if bb_idx != 0
+            && let Some(preds) = bb_preds.get(&bb.id)
+            && !preds.is_empty()
+            && preds.iter().all(|p| bb_exit_hl_ptr.contains_key(p))
+        {
+            let first = bb_exit_hl_ptr[&preds[0]];
+            if first.is_some() && preds[1..].iter().all(|p| bb_exit_hl_ptr[p] == first) {
+                ctx.hl_ptr = first;
+            }
+        }
         ctx.iy_bb_ptr_target = fa.iy_bb_ptrs.get(&bb_idx).copied();
         let in_inner_ix_region = inner_bbs_ref.is_some_and(|inner| inner.contains(&bb.id));
         ctx.cur_bb_is_tail_return_none = matches!(bb.term, Terminator::Return(None))
@@ -2003,6 +2041,7 @@ pub(super) fn emit_function(
                 )
                 .unwrap();
             }
+            bb_exit_hl_ptr.insert(bb.id, None);
             continue;
         }
 
@@ -2040,13 +2079,26 @@ pub(super) fn emit_function(
             if else_redir || next_bb_id != Some(else_bb) {
                 emit_inst!(ctx.asm, Jp, b::arg(&else_lbl)).unwrap();
             }
+            if reg == RegLoc::BC && matches!(ctx.hl_ptr, Some((super::HlBase::BcReg, _))) {
+                ctx.hl_ptr = None;
+            }
+            bb_exit_hl_ptr.insert(
+                bb.id,
+                if then_redir || else_redir {
+                    None
+                } else {
+                    ctx.hl_ptr
+                },
+            );
             continue;
         }
 
         if let Some((op, ty, lhs, rhs, then_bb, else_bb)) = fused_cmp_branch {
             ctx.emit_fused_cmp_branch(&fname, op, &ty, lhs, rhs, (then_bb, else_bb, next_bb_id));
+            bb_exit_hl_ptr.insert(bb.id, ctx.hl_ptr);
             continue;
         }
+        let mut term_exit_hl = None;
         match &bb.term {
             Terminator::Return(Some(v)) => {
                 let ret_sz = program.type_size(&func.ret_ty);
@@ -2172,6 +2224,9 @@ pub(super) fn emit_function(
                     if redir || next_bb_id != Some(*target) {
                         emit_inst!(ctx.asm, Jp, b::arg(&t_lbl)).unwrap();
                     }
+                    if !bcl_by_hdr.contains_key(target) && !redir {
+                        term_exit_hl = ctx.hl_ptr;
+                    }
                 }
             }
             Terminator::Branch {
@@ -2192,11 +2247,15 @@ pub(super) fn emit_function(
                         emit_inst!(ctx.asm, Jp, b::arg(&else_lbl)).unwrap();
                     }
                 }
+                if !then_redir && !else_redir {
+                    term_exit_hl = ctx.hl_ptr;
+                }
             }
             Terminator::Unreachable => {
                 emit_inst!(ctx.asm, Halt).unwrap();
             }
         }
+        bb_exit_hl_ptr.insert(bb.id, term_exit_hl);
         if let Some(&si) = scan_by_cold_end.get(&bb_idx) {
             let sl = &scan_loops[si];
             if scan_reenter_referenced.contains(&si) {
