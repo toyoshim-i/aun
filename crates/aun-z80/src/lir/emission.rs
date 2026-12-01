@@ -1,0 +1,191 @@
+//! Lossless bridge while the peephole still consumes codegen's original spelling.
+//!
+//! Every emitted line is parsed immediately. The spelling is temporary presentation
+//! data: annotations and instructions are also available without parsing that text.
+
+use super::{LirInst, LirItem, Reg8, parse_line};
+use std::fmt::{self, Write};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LirRegion {
+    AsmBegin,
+    AsmEnd,
+    VolatileBegin,
+    VolatileEnd,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LirAnnotations {
+    /// `None` means unknown; `Some([])` explicitly means no registers.
+    pub uses: Option<Vec<Reg8>>,
+    pub live: Option<Vec<Reg8>>,
+    pub region: Option<LirRegion>,
+}
+
+impl LirAnnotations {
+    fn parse(line: &str) -> Self {
+        let Some((_, comment)) = line.split_once(';') else {
+            return Self::default();
+        };
+        let regs = |key: &str| -> Option<Vec<Reg8>> {
+            let start = comment.find(key)? + key.len();
+            let list = comment[start..].split_whitespace().next().unwrap_or("");
+            let mut regs = Vec::new();
+            for name in list.split(',') {
+                if name.is_empty() || name == "-" {
+                    continue;
+                }
+                let reg = Reg8::parse(name)?;
+                if !regs.contains(&reg) {
+                    regs.push(reg);
+                }
+            }
+            Some(regs)
+        };
+        Self {
+            uses: regs("@uses="),
+            live: regs("@live="),
+            region: match comment.trim() {
+                "@aun:asm_begin" => Some(LirRegion::AsmBegin),
+                "@aun:asm_end" => Some(LirRegion::AsmEnd),
+                "@aun:volatile_begin" => Some(LirRegion::VolatileBegin),
+                "@aun:volatile_end" => Some(LirRegion::VolatileEnd),
+                _ => None,
+            },
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct LirLine {
+    pub item: LirItem,
+    pub annotations: LirAnnotations,
+    spelling: String,
+}
+
+#[derive(Default)]
+pub struct LirEmission {
+    lines: Vec<LirLine>,
+    in_asm: bool,
+}
+
+impl LirEmission {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn lines(&self) -> &[LirLine] {
+        &self.lines
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.lines.is_empty()
+    }
+
+    /// Emits a formatted line (which can itself contain embedded newlines).
+    pub fn emit_fmt(&mut self, args: fmt::Arguments<'_>) -> fmt::Result {
+        let mut text = String::new();
+        text.write_fmt(args)?;
+        text.push('\n');
+        self.emit_text(&text);
+        Ok(())
+    }
+
+    /// Emits complete lines, preserving comments, whitespace and newline spelling.
+    /// Unknown generated instructions are compiler bugs; only inline asm may be raw.
+    #[track_caller]
+    pub fn emit_text(&mut self, text: &str) {
+        for spelling in text.split_inclusive('\n') {
+            let item = parse_line(spelling.trim_end_matches(['\r', '\n']));
+            let annotations = LirAnnotations::parse(spelling);
+            match annotations.region {
+                Some(LirRegion::AsmBegin) => {
+                    assert!(!self.in_asm, "nested inline assembly region");
+                    self.in_asm = true;
+                }
+                Some(LirRegion::AsmEnd) => {
+                    assert!(self.in_asm, "unmatched inline assembly end");
+                    self.in_asm = false;
+                }
+                _ => {}
+            }
+            assert!(
+                self.in_asm || !matches!(item, LirItem::Inst(LirInst::Raw(_))),
+                "unparsed codegen instruction: {}",
+                spelling.trim(),
+            );
+            self.lines.push(LirLine {
+                item,
+                annotations,
+                spelling: spelling.to_string(),
+            });
+        }
+    }
+
+    /// Joins an already parsed, complete sequence, e.g. deferred cold stubs.
+    pub fn append(&mut self, other: &mut Self) {
+        assert!(!self.in_asm && !other.in_asm, "unfinished inline assembly");
+        self.lines.append(&mut other.lines);
+    }
+
+    /// Temporary adapter for text-based peephole passes. Do not canonicalize here:
+    /// those passes still depend on original comments and instruction spelling.
+    pub fn into_text(self) -> String {
+        assert!(!self.in_asm, "unfinished inline assembly");
+        self.lines.into_iter().map(|line| line.spelling).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preserves_spelling_and_attached_annotations() {
+        let source = "\n f:\n  call g ; @uses=a,l @live=-\n\tret ; @live=b,c\n";
+        let mut emission = LirEmission::new();
+        emission.emit_text(source);
+        assert_eq!(
+            emission.lines()[2].annotations.uses,
+            Some(vec![Reg8::A, Reg8::L])
+        );
+        assert_eq!(emission.lines()[2].annotations.live, Some(vec![]));
+        assert_eq!(
+            emission.lines()[3].annotations.live,
+            Some(vec![Reg8::B, Reg8::C])
+        );
+        assert!(matches!(
+            emission.lines()[2].item,
+            LirItem::Inst(LirInst::Call { .. })
+        ));
+        assert_eq!(emission.into_text(), source);
+    }
+
+    #[test]
+    fn preserves_unknown_and_empty_register_sets_distinctly() {
+        assert_eq!(LirAnnotations::parse("ret").live, None);
+        assert_eq!(LirAnnotations::parse("ret ; @live=ix").live, None);
+        assert_eq!(LirAnnotations::parse("ret ; @live=-").live, Some(vec![]));
+    }
+
+    #[test]
+    fn raw_only_inside_explicit_inline_asm() {
+        let mut emission = LirEmission::new();
+        emission.emit_text("; @aun:asm_begin\n    custom_op\n; @aun:asm_end\n");
+        assert_eq!(
+            emission.lines()[0].annotations.region,
+            Some(LirRegion::AsmBegin)
+        );
+        assert!(matches!(
+            emission.lines()[1].item,
+            LirItem::Inst(LirInst::Raw(_))
+        ));
+        emission.emit_text("    ret\n");
+    }
+
+    #[test]
+    #[should_panic(expected = "unparsed codegen instruction")]
+    fn rejects_unknown_generated_instructions() {
+        LirEmission::new().emit_text("    custom_op\n");
+    }
+}

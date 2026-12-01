@@ -9,6 +9,9 @@
 use std::collections::HashMap;
 use std::fmt::Write;
 
+mod emission;
+pub use emission::{LirAnnotations, LirEmission, LirLine, LirRegion};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Reg8 {
     A,
@@ -720,7 +723,7 @@ pub fn parse_zilog_to_lir(src: &str) -> Vec<LirItem> {
     src.lines().map(parse_line).collect()
 }
 
-fn parse_line(raw: &str) -> LirItem {
+pub(super) fn parse_line(raw: &str) -> LirItem {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return LirItem::Blank;
