@@ -5,7 +5,10 @@
 //! (accounting for `call` overhead + helper `ret`/tail-`jp`) decrease, and collapses
 //! trailing `call target; ret` sequences into `jp target`.
 
-use crate::lir::{LirRegion, ControlFlow, LirInst, LirItem, Reg16, RegSet, StackEffect};
+use crate::lir::{
+    ControlFlow, IndexReg, LirInst, LirItem, LirRegion, MemoryKind, Op8, Reg16, RegSet,
+    StackEffect, SymExpr,
+};
 use std::collections::{HashMap, HashSet, VecDeque};
 
 /// Collects Z80 symbol names for `extern "asm"` functions that take any `in stack` argument.
@@ -70,9 +73,15 @@ fn fp_r16(reg: Reg16) -> u16 {
     RegSet::r16(reg).bits() | if reg == Reg16::AF { 2 } else { 0 }
 }
 
-/// Conservative hoisting footprint from shared effects, retaining the existing
-/// barriers rather than enabling new hoists as part of this migration.
-fn reg_footprint(inst: &LirInst) -> u16 {
+fn fp_index_reg(reg: IndexReg) -> u16 {
+    match reg {
+        IndexReg::IX => fp_r16(Reg16::IX),
+        IndexReg::IY => fp_r16(Reg16::IY),
+    }
+}
+
+/// Conservative `(uses, defs)` register footprint from shared effects, plus memory barrier flags.
+fn inst_reg_mem_info(inst: &LirInst) -> (u16, u16, bool, bool) {
     let effects = inst.effects();
     if effects.unknown
         || effects.io
@@ -83,65 +92,200 @@ fn reg_footprint(inst: &LirInst) -> u16 {
             LirInst::Daa | LirInst::Rld | LirInst::Rrd | LirInst::ExSpHl | LirInst::ExSpIndex(_)
         )
     {
-        return FP_ALL;
+        return (FP_ALL, FP_ALL, true, true);
     }
     let (uses, defs) = effects.whole_register_uses_defs();
-    uses | defs
+    let mut reads_mem = false;
+    let mut writes_mem = false;
+    for acc in effects.memory.iter().flatten() {
+        match acc.kind {
+            MemoryKind::Read => reads_mem = true,
+            MemoryKind::Write => writes_mem = true,
+            MemoryKind::ReadWrite => {
+                reads_mem = true;
+                writes_mem = true;
+            }
+        }
+    }
+    (uses, defs, reads_mem, writes_mem)
 }
 
-/// Destination registers of an immediate load that may become a helper parameter.
-fn imm_load_dst(inst: &LirInst) -> Option<u16> {
+/// Returns `(dst_fp, use_fp, reads_mem)` for a load/copy that may become a hoisted helper parameter.
+fn hoistable_load_spec(inst: &LirInst) -> Option<(u16, u16, bool)> {
     match inst {
         LirInst::Ld8 {
             dst,
-            src: crate::lir::Op8::Imm(_),
-        } => Some(fp_r8(*dst)),
-        LirInst::Ld16Imm { dst, .. } if *dst != Reg16::SP => Some(fp_r16(*dst)),
+            src: Op8::Imm(_),
+        } => Some((fp_r8(*dst), 0, false)),
+        LirInst::Ld8 {
+            dst,
+            src: Op8::Reg(src),
+        } if dst != src => Some((fp_r8(*dst), fp_r8(*src), false)),
+        LirInst::Ld8 {
+            dst,
+            src: Op8::Indexed(ir, _),
+        } => Some((fp_r8(*dst), fp_index_reg(*ir), true)),
+        LirInst::LdMem8 { dst, .. } => Some((fp_r8(*dst), 0, true)),
+        LirInst::Ld16Imm { dst, .. } if *dst != Reg16::SP => Some((fp_r16(*dst), 0, false)),
+        LirInst::Ld16Mem { dst, .. } if *dst != Reg16::SP => Some((fp_r16(*dst), 0, true)),
         _ => None,
     }
 }
 
-/// Parameterized-outlining view of a window: immediate loads that can be hoisted to the
-/// window start (no earlier non-hoisted instruction touches their destination) are left at
-/// the call site, so occurrences that differ only in those immediates share one helper.
-/// Returns the hoisted offsets and the window key with their values zeroed, or `None` when
-/// hoisting would not differ from outlining an exact sub-window (nothing hoisted past a
-/// non-hoisted instruction).
-fn param_window_key(slice: &[LirInst]) -> Option<(Vec<usize>, Vec<LirInst>)> {
+/// Returns `(dst_fp, use_fp, writes_mem)` for a store/copy that may be sunk after the helper call.
+fn sinkable_store_spec(inst: &LirInst) -> Option<(u16, u16, bool)> {
+    match inst {
+        LirInst::StMem8 { src, .. } => Some((0, fp_r8(*src), true)),
+        LirInst::St16Mem { src, .. } if *src != Reg16::SP => Some((0, fp_r16(*src), true)),
+        LirInst::LdInd8 { reg, src, .. } => {
+            let src_fp = match src {
+                Op8::Reg(r) => fp_r8(*r),
+                Op8::Imm(_) => 0,
+                _ => return None,
+            };
+            Some((0, fp_index_reg(*reg) | src_fp, true))
+        }
+        LirInst::Ld8 {
+            dst,
+            src: Op8::Reg(src),
+        } if dst != src => Some((fp_r8(*dst), fp_r8(*src), false)),
+        _ => None,
+    }
+}
+
+/// Parameterized-outlining view of a window:
+/// - loads/copies (`ld r, imm/reg/(ix/iy+d)/(addr)`, `ld rr, imm/(addr)`) that can be hoisted
+///   to the window start stay in front of the `call` at each call site (unified by destination
+///   register so immediate, register, and memory sources share one helper);
+/// - stores/copies (`ld (addr), r/rr`, `ld (ix/iy+d), r/imm`, `ld dst, src`) that can be sunk
+///   to the window end stay after the `call` at each call site.
+/// Returns `(hoist_offsets, sink_offsets, normalized_key)`, or `None` when hoisting/sinking would
+/// not cross any non-parameterized body instruction (equivalent to an exact sub-window).
+fn param_window_key(slice: &[LirInst]) -> Option<(Vec<usize>, Vec<usize>, Vec<LirInst>)> {
     let mut hoist: Vec<usize> = Vec::new();
     let mut prefix_fp = 0u16;
-    let mut crosses = false;
+    let mut prefix_defs = 0u16;
+    let mut hoisted_defs = 0u16;
+    let mut prefix_writes_mem = false;
+    let mut hoist_crosses = false;
     for (j, inst) in slice.iter().enumerate() {
-        if let Some(dst) = imm_load_dst(inst)
-            && prefix_fp & dst == 0
+        if let Some((dst_fp, use_fp, reads_mem)) = hoistable_load_spec(inst)
+            && (prefix_fp & dst_fp) == 0
+            && (prefix_defs & use_fp) == 0
+            && (hoisted_defs & dst_fp) == 0
+            && (hoisted_defs & use_fp) == 0
+            && (!reads_mem || !prefix_writes_mem)
         {
             if j != hoist.len() {
-                crosses = true;
+                hoist_crosses = true;
             }
             hoist.push(j);
+            hoisted_defs |= dst_fp;
         } else {
-            prefix_fp |= reg_footprint(inst);
+            let (uses, defs, _, writes_mem) = inst_reg_mem_info(inst);
+            prefix_fp |= uses | defs;
+            prefix_defs |= defs;
+            prefix_writes_mem |= writes_mem;
         }
     }
-    if !crosses || slice.len() - hoist.len() < 2 {
+    if !hoist_crosses {
+        hoist.clear();
+    }
+
+    let mut sink: Vec<usize> = Vec::new();
+    let mut suffix_fp = 0u16;
+    let mut suffix_defs = 0u16;
+    let mut sunk_uses = 0u16;
+    let mut sunk_defs = 0u16;
+    let mut suffix_touches_mem = false;
+    let mut sink_crosses = false;
+    for (j, inst) in slice.iter().enumerate().rev() {
+        if hoist.contains(&j) {
+            continue;
+        }
+        if let Some((dst_fp, use_fp, writes_mem)) = sinkable_store_spec(inst)
+            && (!writes_mem || !suffix_touches_mem)
+            && (suffix_defs & use_fp) == 0
+            && (suffix_fp & dst_fp) == 0
+            && (sunk_uses & dst_fp) == 0
+            && (sunk_defs & dst_fp) == 0
+            && (sunk_defs & use_fp) == 0
+        {
+            if j + 1 + sink.len() != slice.len() {
+                sink_crosses = true;
+            }
+            sink.push(j);
+            sunk_uses |= use_fp;
+            sunk_defs |= dst_fp;
+        } else {
+            let (uses, defs, reads_mem, writes_mem) = inst_reg_mem_info(inst);
+            suffix_fp |= uses | defs;
+            suffix_defs |= defs;
+            suffix_touches_mem |= reads_mem || writes_mem;
+        }
+    }
+    sink.reverse();
+    if !sink_crosses {
+        sink.clear();
+    }
+
+    if (!hoist_crosses && !sink_crosses) || slice.len() - hoist.len() - sink.len() < 2 {
         return None;
     }
     let key = slice
         .iter()
         .enumerate()
-        .map(|(j, inst)| match inst {
-            LirInst::Ld8 { dst, .. } if hoist.contains(&j) => LirInst::Ld8 {
-                dst: *dst,
-                src: crate::lir::Op8::Imm(0),
-            },
-            LirInst::Ld16Imm { dst, .. } if hoist.contains(&j) => LirInst::Ld16Imm {
-                dst: *dst,
-                val: crate::lir::SymExpr::Addr(0),
-            },
-            _ => inst.clone(),
+        .map(|(j, inst)| {
+            if hoist.contains(&j) {
+                match inst {
+                    LirInst::Ld8 { dst, .. } | LirInst::LdMem8 { dst, .. } => LirInst::Ld8 {
+                        dst: *dst,
+                        src: Op8::Imm(0),
+                    },
+                    LirInst::Ld16Imm { dst, .. } | LirInst::Ld16Mem { dst, .. } => {
+                        LirInst::Ld16Imm {
+                            dst: *dst,
+                            val: SymExpr::Addr(0),
+                        }
+                    }
+                    _ => inst.clone(),
+                }
+            } else if sink.contains(&j) {
+                match inst {
+                    LirInst::StMem8 { src, .. }
+                    | LirInst::Ld8 {
+                        src: Op8::Reg(src), ..
+                    } => LirInst::StMem8 {
+                        addr: SymExpr::Addr(0),
+                        src: *src,
+                    },
+                    LirInst::St16Mem { src, .. } => LirInst::St16Mem {
+                        addr: SymExpr::Addr(0),
+                        src: *src,
+                    },
+                    LirInst::LdInd8 {
+                        src: Op8::Reg(src), ..
+                    } => LirInst::StMem8 {
+                        addr: SymExpr::Addr(0),
+                        src: *src,
+                    },
+                    LirInst::LdInd8 { reg, src, .. } => LirInst::LdInd8 {
+                        reg: *reg,
+                        disp: 0,
+                        src: if matches!(src, Op8::Imm(_)) {
+                            Op8::Imm(0)
+                        } else {
+                            *src
+                        },
+                    },
+                    _ => inst.clone(),
+                }
+            } else {
+                inst.clone()
+            }
         })
         .collect();
-    Some((hoist, key))
+    Some((hoist, sink, key))
 }
 
 fn is_stack_balanced(slice: &[LirInst]) -> bool {
@@ -561,8 +705,8 @@ pub fn outline_lir_with_options_and_annots(
 
         // Count non-overlapping occurrences of each sub-slice of length `MIN_LEN..=MAX_LEN`.
         let mut occs: HashMap<&[LirInst], Vec<usize>> = HashMap::new();
-        // Parameterized windows: normalized key -> (hoisted offsets, positions).
-        let mut pocc: HashMap<Vec<LirInst>, (Vec<usize>, Vec<usize>)> = HashMap::new();
+        // Parameterized windows: normalized key -> (hoisted offsets, sunk offsets, positions).
+        let mut pocc: HashMap<Vec<LirInst>, (Vec<usize>, Vec<usize>, Vec<usize>)> = HashMap::new();
         for (run_start, run_insts) in &runs {
             let rlen = run_insts.len();
             let max_w = MAX_LEN.min(rlen);
@@ -577,10 +721,12 @@ pub fn outline_lir_with_options_and_annots(
                     if entry.last().is_none_or(|&prev| prev + w <= item_pos) {
                         entry.push(item_pos);
                     }
-                    if let Some((hoist, key)) = param_window_key(slice) {
-                        let entry = pocc.entry(key).or_insert_with(|| (hoist, Vec::new()));
-                        if entry.1.last().is_none_or(|&prev| prev + w <= item_pos) {
-                            entry.1.push(item_pos);
+                    if let Some((hoist, sink, key)) = param_window_key(slice) {
+                        let entry = pocc
+                            .entry(key)
+                            .or_insert_with(|| (hoist, sink, Vec::new()));
+                        if entry.2.last().is_none_or(|&prev| prev + w <= item_pos) {
+                            entry.2.push(item_pos);
                         }
                     }
                 }
@@ -593,25 +739,27 @@ pub fn outline_lir_with_options_and_annots(
             positions: Vec<usize>,
             /// Window length in `items` at each position.
             len: usize,
-            /// Window offsets that stay at each call site (hoisted immediate loads).
+            /// Window offsets that stay before the call (hoisted loads).
             hoist: Vec<usize>,
-            /// Helper body (the window minus `hoist`).
+            /// Window offsets that stay after the call (sunk stores).
+            sink: Vec<usize>,
+            /// Helper body (the window minus `hoist` and `sink`).
             seq: Vec<LirInst>,
         }
         let mut best: Option<BestCand> = None;
 
         let exact = occs
             .into_iter()
-            .map(|(slice, positions)| (slice.to_vec(), Vec::new(), positions));
+            .map(|(slice, positions)| (slice.to_vec(), Vec::new(), Vec::new(), positions));
         let param = pocc
             .into_iter()
-            .map(|(key, (hoist, positions))| (key, hoist, positions));
-        for (window, hoist, positions) in exact.chain(param) {
+            .map(|(key, (hoist, sink, positions))| (key, hoist, sink, positions));
+        for (window, hoist, sink, positions) in exact.chain(param) {
             let len = window.len();
             let slice: Vec<LirInst> = window
                 .into_iter()
                 .enumerate()
-                .filter(|(j, _)| !hoist.contains(j))
+                .filter(|(j, _)| !hoist.contains(j) && !sink.contains(j))
                 .map(|(_, inst)| inst)
                 .collect();
             // Never outline occurrences inside detected loops or inside loop-hot callees
@@ -651,13 +799,13 @@ pub fn outline_lir_with_options_and_annots(
                         savings,
                         seq_bytes,
                         std::cmp::Reverse(positions[0]),
-                        std::cmp::Reverse(hoist.len()),
+                        std::cmp::Reverse(hoist.len() + sink.len()),
                         len,
                     ) > (
                         b.savings,
                         b.seq_bytes,
                         std::cmp::Reverse(b.positions[0]),
-                        std::cmp::Reverse(b.hoist.len()),
+                        std::cmp::Reverse(b.hoist.len() + b.sink.len()),
                         b.len,
                     )
                 }
@@ -669,6 +817,7 @@ pub fn outline_lir_with_options_and_annots(
                     positions,
                     len,
                     hoist,
+                    sink,
                     seq: slice,
                 });
             }
@@ -682,8 +831,8 @@ pub fn outline_lir_with_options_and_annots(
         helper_id += 1;
         let len = chosen.len;
 
-        // Replace non-overlapping occurrences in `items`, keeping hoisted immediate loads
-        // (with each occurrence's own values) in front of the call.
+        // Replace non-overlapping occurrences in `items`, keeping hoisted loads in front of the
+        // call and sunk stores after the call (each occurrence retaining its own values).
         let mut next_items: Vec<LirItem> = Vec::with_capacity(items.len());
         let mut next_annots: Option<Vec<crate::superopt::Annot>> = annots
             .as_deref()
@@ -706,6 +855,12 @@ pub fn outline_lir_with_options_and_annots(
             }));
             if let Some(na) = next_annots.as_mut() {
                 na.push(crate::superopt::Annot::default());
+            }
+            for &o in &chosen.sink {
+                next_items.push(items[pos + o].clone());
+                if let (Some(na), Some(a)) = (next_annots.as_mut(), annots.as_deref()) {
+                    na.push(a[pos + o]);
+                }
             }
             cur = pos + len;
         }
@@ -2088,5 +2243,117 @@ fn_b:
             "superopt must not clobber D live in fn_b across shared tail:\n{text}"
         );
         assert!(text.contains("ld d, c"), "ld d, c must be preserved:\n{text}");
+    }
+
+    #[test]
+    fn parameterized_outlining_unifies_imm_mem_and_reg_hoisted_loads() {
+        // Three cold call sites share the same body (`ld e, (hl); inc hl; add a, e; ld (0xC000), a;
+        // ld (0xC002), hl`) while loading `a` from different sources: immediate, `(ix + d)`, and `b`.
+        let asm = "\
+fn_a:
+    ld e, (hl)
+    inc hl
+    ld a, 0x11
+    add a, e
+    ld (0xC000), a
+    ld (0xC002), hl
+    ret
+fn_b:
+    ld e, (hl)
+    inc hl
+    ld a, (ix + 4)
+    add a, e
+    ld (0xC000), a
+    ld (0xC002), hl
+    ret
+fn_c:
+    ld e, (hl)
+    inc hl
+    ld a, b
+    add a, e
+    ld (0xC000), a
+    ld (0xC002), hl
+    ret
+";
+        let mut items = parse_zilog_to_lir(asm);
+        let helpers = outline_lir(&mut items);
+        let text = crate::lir::format_zilog_lir(&items);
+        assert_eq!(helpers, 1, "expected 1 shared helper across imm/(ix+d)/reg loads:\n{text}");
+        assert!(text.contains("ld a, 0x11\n    jp __aun_out_0"), "{text}");
+        assert!(text.contains("ld a, (ix + 4)\n    jp __aun_out_0"), "{text}");
+        assert!(text.contains("ld a, b\n    jp __aun_out_0"), "{text}");
+    }
+
+    #[test]
+    fn parameterized_outlining_sinks_differing_stores_and_reg_copies() {
+        // Three cold sites share the same computation + trailing `inc b; inc b` while storing `a`
+        // into different destinations (`(0xC010)`, `(ix + 6)`, and `c`) before the trailing `inc b`s.
+        let asm = "\
+fn_a:
+    add a, e
+    ld e, (hl)
+    inc hl
+    add a, e
+    ld (0xC010), a
+    inc b
+    inc b
+    inc b
+    ret
+fn_b:
+    add a, e
+    ld e, (hl)
+    inc hl
+    add a, e
+    ld (ix + 6), a
+    inc b
+    inc b
+    inc b
+    ret
+fn_c:
+    add a, e
+    ld e, (hl)
+    inc hl
+    add a, e
+    ld c, a
+    inc b
+    inc b
+    inc b
+    ret
+";
+        let mut items = parse_zilog_to_lir(asm);
+        let helpers = outline_lir(&mut items);
+        let text = crate::lir::format_zilog_lir(&items);
+        assert_eq!(helpers, 1, "expected 1 shared helper with sunk stores/copies:\n{text}");
+        assert!(text.contains("call __aun_out_0\n    ld (0xC010), a"), "{text}");
+        assert!(text.contains("call __aun_out_0\n    ld (ix + 6), a"), "{text}");
+        assert!(text.contains("call __aun_out_0\n    ld c, a"), "{text}");
+    }
+
+    #[test]
+    fn param_window_key_respects_memory_and_reg_dependencies() {
+        let parse_insts = |asm: &str| -> Vec<LirInst> {
+            parse_zilog_to_lir(asm)
+                .into_iter()
+                .filter_map(|it| match it {
+                    LirItem::Inst(i) => Some(i),
+                    _ => None,
+                })
+                .collect()
+        };
+        // Memory load must NOT hoist past a memory write (`ld (0xC000), a`).
+        let mem_waw = parse_insts("ld (0xC000), a\nld c, (ix + 4)\nadd a, c");
+        assert!(param_window_key(&mem_waw).is_none());
+
+        // Memory store must NOT sink past a subsequent memory read (`ld e, (hl)`).
+        let store_raw = parse_insts("add a, b\nld (0xC000), a\nld e, (hl)");
+        assert!(param_window_key(&store_raw).is_none());
+
+        // Memory store must NOT sink past an instruction that overwrites its source register (`inc a`).
+        let store_war = parse_insts("add a, b\nld (0xC000), a\ninc a");
+        assert!(param_window_key(&store_war).is_none());
+
+        // Reg-to-reg copy must NOT hoist past an instruction that overwrites its source (`inc b`).
+        let copy_raw = parse_insts("inc b\nld a, b\nadd a, c");
+        assert!(param_window_key(&copy_raw).is_none());
     }
 }
