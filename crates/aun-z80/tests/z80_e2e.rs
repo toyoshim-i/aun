@@ -16593,5 +16593,92 @@ fn z80_e2e_issue127_scan_loops_avoid_unnecessary_ix_promotion() {
     );
 }
 
+#[test]
+fn z80_e2e_issue124_collide_walls_loop_carried_ptr_in_iy() {
+    let src = r#"
+        struct Orb { x: i16, y: i16, vx: i16, vy: i16, x_px: u8, y_px: u16 }
+        struct Seg {
+            x1: i16, y1: i16, x2: i16, y2: i16,
+            dx: i16, dy: i16, nx: i16, ny: i16,
+            min_x: u8, max_x: u8, min_y: u16, max_y: u16,
+            kind: u8,
+        }
+        const SEGS: [Seg; 4] = [
+            Seg { x1: 10i16, y1: 10i16, x2: 50i16, y2: 50i16, dx: 40i16, dy: 40i16, nx: 3i16, ny: -2i16, min_x: 5u8, max_x: 80u8, min_y: 5u16, max_y: 120u16, kind: 1u8 },
+            Seg { x1: 20i16, y1: 20i16, x2: 60i16, y2: 60i16, dx: 40i16, dy: 40i16, nx: 7i16, ny: 4i16, min_x: 5u8, max_x: 80u8, min_y: 5u16, max_y: 120u16, kind: 2u8 },
+            Seg { x1: 30i16, y1: 30i16, x2: 70i16, y2: 70i16, dx: 40i16, dy: 40i16, nx: -5i16, ny: 6i16, min_x: 90u8, max_x: 120u8, min_y: 5u16, max_y: 120u16, kind: 1u8 },
+            Seg { x1: 15i16, y1: 15i16, x2: 55i16, y2: 55i16, dx: 40i16, dy: 40i16, nx: 11i16, ny: -3i16, min_x: 5u8, max_x: 80u8, min_y: 5u16, max_y: 120u16, kind: 2u8 },
+        ];
+        static mut ORBS: [Orb; 2] = [
+            Orb { x: 25i16, y: 25i16, vx: 0i16, vy: 0i16, x_px: 40u8, y_px: 40u16 },
+            Orb { x: 25i16, y: 25i16, vx: 0i16, vy: 0i16, x_px: 40u8, y_px: 40u16 },
+        ];
+        static mut HITS: u16 = 0u16;
+
+        #[inline(never)]
+        fn nudge(orb: &mut Orb, seg: &Seg) {
+            orb.vx = orb.vx +% seg.nx;
+            orb.vy = orb.vy +% seg.ny;
+            HITS = HITS +% (seg.kind as u16);
+        }
+
+        #[inline(never)]
+        fn collide_ref(orb: &mut Orb, ws: u16, we: u16) {
+            let bx_px: u8 = orb.x_px;
+            let by_px: u16 = orb.y_px;
+            for wi in ws..we {
+                if bx_px < SEGS[wi].min_x || bx_px > SEGS[wi].max_x || by_px < SEGS[wi].min_y || by_px > SEGS[wi].max_y {
+                    continue;
+                }
+                orb.x = orb.x +% SEGS[wi].nx;
+                orb.y = orb.y +% SEGS[wi].ny;
+                if SEGS[wi].kind == 2u8 {
+                    nudge(orb, &SEGS[wi]);
+                }
+                HITS = HITS +% (SEGS[wi].kind as u16);
+            }
+        }
+
+        pub fn run(ws: u16) -> u16 {
+            HITS = 0u16;
+            collide_ref(&mut ORBS[0], ws, 4u16);
+            (ORBS[0].x as u16) +% (ORBS[0].vx as u16) +% HITS
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front");
+    for (mode, opts) in [("debug", CompileOptions::debug()), ("release", CompileOptions::release())] {
+        let out = aun_z80::compile_z80_with_options(&prog, &[], opts)
+            .unwrap_or_else(|e| panic!("[{mode}]: {e}"));
+        if mode == "release" {
+            let body = out
+                .asm_listing
+                .split("collide_ref:\n")
+                .nth(1)
+                .expect("collide_ref")
+                .split("\n\n")
+                .next()
+                .unwrap();
+            assert!(
+                body.contains("push iy")
+                    && body.contains("add iy, de")
+                    && body.contains("(iy + 20)")
+                    && body.contains("(iy + 22)"),
+                "collide_ref should promote loop-carried wall pointer to IY:\n{body}"
+            );
+        }
+        let mut cpu = Z80::new();
+        let mut hal = MockHal::default();
+        cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+            .copy_from_slice(&out.resident_bin);
+        if let Some(&init) = out.symbols.get("__aun_startup_init") {
+            cpu.call(&mut hal, init, 0, 50_000);
+        }
+        // ws=0: seg0 (x+=3, HITS+=1), seg1 (x+=7, vx+=7, HITS+=4), seg2 skip, seg3 (x+=11, vx+=11, HITS+=4)
+        // x = 25 + 3 + 7 + 11 = 46, vx = 7 + 11 = 18, HITS = 1 + 4 + 4 = 9 => 73
+        cpu.call(&mut hal, out.symbols["run"], 0, 50_000);
+        assert_eq!(cpu.hl(), 73, "[{mode}]");
+    }
+}
+
 #[path = "support/lir_effects.rs"]
 mod lir_effects;

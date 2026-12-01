@@ -585,6 +585,7 @@ pub fn allocate_fn_regs_with_clobbers(
         false,
         &[],
         ix_param_slot,
+        None,
         fn_clobbers,
         &[],
         &empty_iy,
@@ -601,6 +602,7 @@ pub fn allocate_fn_regs_full(
     reg_p2: bool,
     extra_reg_params: &[(usize, RegLoc)],
     ix_param_slot: Option<SlotId>,
+    iy_stepped_slot: Option<SlotId>,
     fn_clobbers: Option<&[RegMask]>,
     byte_copy_loops: &[crate::analysis::ByteCopyLoop],
     iy_bb_ptrs: &HashMap<usize, ValueId>,
@@ -658,7 +660,7 @@ pub fn allocate_fn_regs_full(
                     }
                 }
                 IrInst::LoadLocal { dst, slot, .. } => {
-                    if ix_param_slot == Some(*slot) {
+                    if ix_param_slot == Some(*slot) || iy_stepped_slot == Some(*slot) {
                         ix_vals.insert(*dst, 0);
                     }
                     let s = *slot as usize;
@@ -1075,6 +1077,7 @@ pub fn allocate_fn_regs_full(
         let sid = s as SlotId;
         if addr_taken[s]
             || ix_param_slot == Some(sid)
+            || iy_stepped_slot == Some(sid)
             || bcl_slots.contains(&sid)
             || uses[s] == 0
         {

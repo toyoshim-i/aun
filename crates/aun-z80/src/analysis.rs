@@ -141,6 +141,9 @@ pub struct FnAnalysis {
     pub iy_bb_ptrs: HashMap<usize, ValueId>,
     /// Function-wide multi-block local pointer slot promoted to `IY` (`(slot, index_val)`).
     pub iy_local_slot: Option<(SlotId, ValueId)>,
+    /// Multi-store loop-carried 2-byte local pointer (e.g. OSR stride pointer) promoted to `IY`
+    /// across the whole function when `IX` is already occupied (#124).
+    pub iy_stepped_slot: Option<SlotId>,
     /// Function-wide multi-block SSA `IndexAddr` promoted to `IY` at its dominating definition.
     pub iy_fn_ptr: Option<ValueId>,
     pub reg_alloc: FnRegAlloc,
@@ -220,6 +223,7 @@ impl FnAnalysis {
         !self.iy_bb_ptrs.is_empty()
             || self.uses_iy_inner_region()
             || self.iy_local_slot.is_some()
+            || self.iy_stepped_slot.is_some()
             || self.iy_fn_ptr.is_some()
     }
 
@@ -509,6 +513,7 @@ impl ProgramAnalysis {
                 save_ix: false,
                 iy_bb_ptrs,
                 iy_local_slot: None,
+                iy_stepped_slot: None,
                 iy_fn_ptr: None,
                 reg_alloc: regalloc::FnRegAlloc::default(),
                 escaped_locals,
@@ -794,9 +799,25 @@ impl ProgramAnalysis {
                 reg.spill_outer_ix = false;
                 fns[i].iy_bb_ptrs.clear();
                 fns[i].iy_local_slot = None;
+                fns[i].iy_stepped_slot = None;
                 continue;
             }
             let ix_slot = fns[i].ix_slot();
+            if fns[i].uses_ix()
+                && let Some(stepped) = detect_iy_stepped_slot(
+                    program,
+                    func,
+                    &fns[i].byte_copy_loops,
+                    ix_slot,
+                    &fns[i].ix_param_alias_slots,
+                    fns[i].ix_static_elem.as_ref(),
+                )
+            {
+                fns[i].iy_stepped_slot = Some(stepped);
+                fns[i].iy_bb_ptrs.clear();
+                fns[i].iy_local_slot = None;
+                continue;
+            }
             let bb_ptrs = detect_iy_bb_ptrs(
                 program,
                 func,
@@ -805,8 +826,6 @@ impl ProgramAnalysis {
                 fns[i].ix_static_elem.as_ref(),
                 fns[i].ix_inner_region.as_ref(),
             );
-            // TODO(#124): a loop-carried stride pointer (one store before the loop, one
-            // increment per iteration) reaches neither path below, as in bbb88's `collide_walls`.
             if fns[i].uses_ix() && bb_ptrs.is_empty() {
                 if let Some(pair) = detect_iy_local_slot(
                     program,
@@ -995,6 +1014,7 @@ impl ProgramAnalysis {
                 fns[i].uses_reg_param2,
                 &fns[i].extra_reg_params,
                 fns[i].ix_slot(),
+                fns[i].iy_stepped_slot,
                 None,
                 &fns[i].byte_copy_loops,
                 &fns[i].iy_bb_ptrs,
@@ -1013,6 +1033,7 @@ impl ProgramAnalysis {
                     fns[i].uses_reg_param2,
                     &fns[i].extra_reg_params,
                     fns[i].ix_slot(),
+                    fns[i].iy_stepped_slot,
                     Some(&fn_clobbers),
                     &fns[i].byte_copy_loops,
                     &fns[i].iy_bb_ptrs,
@@ -2144,6 +2165,266 @@ fn detect_iy_local_slot(
         }
     }
     best.map(|(pair, _)| pair)
+}
+
+/// Promotes a multi-store loop-carried 2-byte local pointer (e.g. an OSR stride pointer
+/// initialized before a loop and stepped by `+elem_size` at the latch) to `IY` when `IX`
+/// is already occupied (#124).
+fn detect_iy_stepped_slot(
+    program: &IrProgram,
+    func: &IrFunction,
+    byte_copy_loops: &[ByteCopyLoop],
+    ix_slot: Option<SlotId>,
+    ix_param_alias_slots: &HashMap<SlotId, i8>,
+    ix_static_elem: Option<&IxStaticElem>,
+) -> Option<SlotId> {
+    if func.blocks.len() < 2 {
+        return None;
+    }
+    let cfg = aun_ir::cfg::Cfg::build(func);
+    let mut in_loop: HashSet<BlockId> = HashSet::new();
+    for lp in cfg.natural_loops() {
+        in_loop.extend(lp.body.iter().copied());
+    }
+    if in_loop.is_empty() {
+        return None;
+    }
+    let escaped = func.escaped_locals();
+    let num_returns = func
+        .blocks
+        .iter()
+        .filter(|b| matches!(b.term, Terminator::Return(_)))
+        .count();
+    let iy_save_overhead = 2 + 2 * num_returns;
+
+    let mut best: Option<((bool, usize), SlotId)> = None;
+    for s in func.param_count..func.locals.len() {
+        let local = &func.locals[s];
+        let cslot = s as SlotId;
+        if escaped.get(s).copied().unwrap_or(false)
+            || ix_slot == Some(cslot)
+            || ix_param_alias_slots.contains_key(&cslot)
+            || ix_static_elem.is_some_and(|ise| ise.alias_slots.contains_key(&cslot))
+            || byte_copy_loops
+                .iter()
+                .any(|b| b.src_slot == cslot || b.dst_slot == cslot || b.cnt_slot == cslot)
+            || program.type_size(&local.ty) != 2
+            || !matches!(local.ty, IrType::Ref { .. } | IrType::Int(IntType::U16))
+        {
+            continue;
+        }
+        let mut iy_vals: HashMap<ValueId, (i32, usize, u32)> = HashMap::new();
+        let mut step_vals: HashMap<ValueId, (usize, u32)> = HashMap::new();
+        let mut store_count = 0usize;
+        let mut bad = false;
+
+        for (bi, bb) in func.blocks.iter().enumerate() {
+            let mut epoch = 0u32;
+            let mut const_ints: HashMap<ValueId, i64> = HashMap::new();
+            for inst in &bb.insts {
+                match inst {
+                    IrInst::ConstInt { dst, val, .. } => {
+                        const_ints.insert(*dst, *val);
+                    }
+                    IrInst::LoadLocal { dst, slot, .. } if *slot == cslot => {
+                        iy_vals.insert(*dst, (0, bi, epoch));
+                    }
+                    IrInst::FieldAddr {
+                        dst,
+                        base,
+                        byte_offset,
+                    } if iy_vals.contains_key(base) => {
+                        let (d, b, e) = iy_vals[base];
+                        if b != bi || e != epoch {
+                            bad = true;
+                            break;
+                        }
+                        let new_disp = d + (*byte_offset as i32);
+                        if !(-128..=124).contains(&new_disp) {
+                            bad = true;
+                            break;
+                        }
+                        iy_vals.insert(*dst, (new_disp, bi, epoch));
+                    }
+                    IrInst::BinOp {
+                        dst,
+                        op: IrBinOp::Add,
+                        mode,
+                        ty,
+                        lhs,
+                        rhs,
+                        ..
+                    } if *mode != ArithMode::Saturating && program.type_size(ty) == 2 => {
+                        let is_step = (iy_vals.get(lhs) == Some(&(0, bi, epoch))
+                            && const_ints
+                                .get(rhs)
+                                .is_some_and(|&k| (-32768..=32767).contains(&k)))
+                            || (iy_vals.get(rhs) == Some(&(0, bi, epoch))
+                                && const_ints
+                                    .get(lhs)
+                                    .is_some_and(|&k| (-32768..=32767).contains(&k)));
+                        if is_step {
+                            step_vals.insert(*dst, (bi, epoch));
+                        }
+                    }
+                    IrInst::StoreLocal { slot, val, .. } if *slot == cslot => {
+                        store_count += 1;
+                        if let Some(&(sb, se)) = step_vals.get(val)
+                            && (sb != bi || se != epoch)
+                        {
+                            bad = true;
+                            break;
+                        }
+                        if let Some(&(_, vb, ve)) = iy_vals.get(val)
+                            && (vb != bi || ve != epoch)
+                        {
+                            bad = true;
+                            break;
+                        }
+                        epoch += 1;
+                    }
+                    _ => {}
+                }
+            }
+            if bad {
+                break;
+            }
+        }
+        if bad || store_count < 2 || step_vals.is_empty() {
+            continue;
+        }
+        if step_vals.keys().any(|&v| count_val_uses(func, v) != 1) {
+            continue;
+        }
+
+        let mut score = 0usize;
+        let mut deref_count = 0usize;
+        let mut has_nonzero_field = false;
+        let mut est_savings = 0usize;
+        for (bi, bb) in func.blocks.iter().enumerate() {
+            let weight = if in_loop.contains(&bb.id) { 8 } else { 1 };
+            let mut epoch = 0u32;
+            for inst in &bb.insts {
+                for (&v, &(def_bi, def_ep)) in &step_vals {
+                    if inst.uses_val(v) {
+                        let ok = bi == def_bi
+                            && epoch == def_ep
+                            && matches!(
+                                inst,
+                                IrInst::StoreLocal { slot, val, .. } if *slot == cslot && *val == v
+                            );
+                        if !ok {
+                            bad = true;
+                            break;
+                        }
+                    }
+                }
+                if bad {
+                    break;
+                }
+                for (&v, &(disp, def_bi, def_ep)) in &iy_vals {
+                    if inst.uses_val(v) {
+                        if bi != def_bi || epoch != def_ep {
+                            bad = true;
+                            break;
+                        }
+                        if disp != 0 {
+                            has_nonzero_field = true;
+                        }
+                        let ok = match inst {
+                            IrInst::FieldAddr {
+                                base, byte_offset, ..
+                            } => {
+                                if *base == v {
+                                    if *byte_offset != 0 {
+                                        has_nonzero_field = true;
+                                    }
+                                    score += weight;
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            IrInst::LoadPtr {
+                                addr,
+                                ty,
+                                volatile: false,
+                                ..
+                            } => {
+                                let sz = program.type_size(ty);
+                                if *addr == v
+                                    && matches!(sz, 1 | 2 | 4)
+                                    && disp + (sz as i32) - 1 <= 127
+                                {
+                                    score += weight;
+                                    deref_count += 1;
+                                    est_savings += if disp == 0 { 2 } else { 5 };
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            IrInst::StorePtr {
+                                addr,
+                                val,
+                                ty,
+                                volatile: false,
+                            } => {
+                                let sz = program.type_size(ty);
+                                if *addr == v
+                                    && *val != v
+                                    && matches!(sz, 1 | 2 | 4)
+                                    && disp + (sz as i32) - 1 <= 127
+                                {
+                                    score += weight;
+                                    deref_count += 1;
+                                    est_savings += if disp == 0 { 2 } else { 5 };
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            IrInst::Call { .. } => disp == 0,
+                            IrInst::BinOp { dst, .. } if step_vals.contains_key(dst) => disp == 0,
+                            IrInst::StoreLocal { val, .. } => *val == v,
+                            _ => false,
+                        };
+                        if !ok {
+                            bad = true;
+                            break;
+                        }
+                    }
+                }
+                if bad {
+                    break;
+                }
+                if matches!(inst, IrInst::StoreLocal { slot, .. } if *slot == cslot) {
+                    epoch += 1;
+                }
+            }
+            if bad {
+                break;
+            }
+            if let Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } = bb.term
+                && (iy_vals.contains_key(&v) || step_vals.contains_key(&v))
+            {
+                bad = true;
+                break;
+            }
+        }
+        if !bad
+            && has_nonzero_field
+            && deref_count >= 2
+            && est_savings > iy_save_overhead
+            && !is_scan_loop_ptr_slot(program, func, &cfg, cslot)
+        {
+            let rank = (has_nonzero_field, score);
+            if best.is_none_or(|(br, _)| rank > br) {
+                best = Some((rank, cslot));
+            }
+        }
+    }
+    best.map(|(_, s)| s)
 }
 
 /// Promotes a single multi-block SSA `IndexAddr` (`elem_size > 1`, not already IX-promoted)

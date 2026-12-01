@@ -59,9 +59,9 @@ pub(super) fn emit_function(
     }
     let mut fused_skip_insts: HashSet<(usize, usize)> = HashSet::new();
 
-    // Pre-collect same-block fused `p = p + k` pointer step updates for `ix_local_slot`.
+    // Pre-collect same-block fused `p = p + k` pointer step updates for `ix_local_slot` / `iy_stepped_slot`.
     let mut fused_ix_step: HashMap<ValueId, i16> = HashMap::new();
-    if let Some(cslot) = fa.ix_local_slot {
+    for cslot in [fa.ix_local_slot, fa.iy_stepped_slot].into_iter().flatten() {
         for (bi, bb) in func.blocks.iter().enumerate() {
             let mut blk_consts: HashMap<ValueId, i64> = HashMap::new();
             let mut blk_ix_loads: HashSet<ValueId> = HashSet::new();
@@ -2470,6 +2470,7 @@ fn detect_scan_loops(
         if (ps_idx < escaped.len() && escaped[ps_idx])
             || fa.reg_alloc.slot_reg(ptr_slot).is_some()
             || fa.ix_param_slot == Some(ptr_slot)
+            || fa.iy_stepped_slot == Some(ptr_slot)
         {
             continue;
         }

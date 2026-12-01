@@ -423,7 +423,9 @@ impl<'a> EmitCtx<'a> {
             self.ix_addrs.clear();
         }
         self.ix_val_loads.clear();
-        if self.fa.iy_local_slot.is_none() && self.fa.iy_fn_ptr.is_none() {
+        if (self.fa.iy_local_slot.is_none() && self.fa.iy_fn_ptr.is_none())
+            || self.fa.iy_stepped_slot.is_some()
+        {
             let keep_iy_inner = self
                 .fa
                 .ix_inner_region
