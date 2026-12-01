@@ -8,6 +8,7 @@ pub mod inline;
 pub mod licm;
 pub mod opt;
 pub mod osr;
+pub mod outline;
 pub mod sccp;
 pub mod slice_params;
 pub mod ssa;

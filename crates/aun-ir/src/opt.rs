@@ -88,6 +88,7 @@ pub fn optimize_program_with_config(program: &mut IrProgram, cfg: &OptConfig) {
             run_cleanup_loop(func, cfg);
         }
     }
+    crate::outline::outline_semantic_mir(program);
     eliminate_unreachable_functions_with_options(program, cfg.keep_test_roots);
 }
 

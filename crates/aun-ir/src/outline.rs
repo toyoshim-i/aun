@@ -1,0 +1,953 @@
+//! Semantic MIR outlining (#100): factors recurring cold SSA instruction slices
+//! (e.g., clamped arithmetic, repeated global/pointer updates, multi-step expressions)
+//! into private `#[inline(never)]` helper functions before register allocation and
+//! Uchiguri RAM layout.
+//!
+//! Unlike LIR outlining (which runs after register/slot assignment and requires matching
+//! physical registers or hoistable loads), MIR outlining matches alpha-equivalent SSA
+//! slices regardless of how each caller's values are later allocated.
+
+use crate::cfg::Cfg;
+use crate::{
+    ArithMode, BasicBlock, BlockId, InlineHint, IntType, IrBinOp, IrFunction, IrInst, IrProgram,
+    IrType, IrUnOp, LocalSlot, Terminator, ValueId,
+};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+
+const MIN_SLICE_LEN: usize = 4;
+const MAX_SLICE_LEN: usize = 12;
+const MAX_PARAMS: usize = 2;
+const MIN_BODY_BYTES: usize = 12;
+const MIN_NET_SAVINGS: isize = 8;
+const MAX_HELPERS: usize = 32;
+
+/// Canonicalized, alpha-normalized representation of an outlinable MIR instruction.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum CanonInst {
+    ConstInt {
+        ty: IrType,
+        val: i64,
+    },
+    ConstBool {
+        val: bool,
+    },
+    BinOp {
+        op: IrBinOp,
+        mode: ArithMode,
+        ty: IrType,
+        lhs: u32,
+        rhs: u32,
+        site_id: u16,
+    },
+    UnOp {
+        op: IrUnOp,
+        mode: ArithMode,
+        ty: IrType,
+        val: u32,
+        site_id: u16,
+    },
+    Cast {
+        val: u32,
+        from_ty: IrType,
+        to_ty: IrType,
+    },
+    FixedInt {
+        val: u32,
+        base: IntType,
+        frac_bits: u8,
+    },
+    AddrGlobal {
+        global: u32,
+    },
+    FieldAddr {
+        base: u32,
+        byte_offset: u16,
+    },
+    IndexAddr {
+        base: u32,
+        index: u32,
+        elem_size: u16,
+        len: u16,
+        site_id: u16,
+    },
+    LoadPtr {
+        addr: u32,
+        ty: IrType,
+        volatile: bool,
+    },
+    StorePtr {
+        addr: u32,
+        val: u32,
+        ty: IrType,
+        volatile: bool,
+    },
+    Call {
+        has_dst: bool,
+        func: u32,
+        args: Vec<u32>,
+    },
+    ExternCall {
+        has_dst: bool,
+        extern_fn: u32,
+        args: Vec<u32>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CanonKey {
+    /// Overlay/bank isolation key: `(requires_banks, requires_di, intra_fn_scope)`.
+    banks: Vec<String>,
+    requires_di: bool,
+    scope_fn: Option<usize>,
+    param_tys: Vec<IrType>,
+    ret_ty: IrType,
+    ret_idx: Option<u32>,
+    insts: Vec<CanonInst>,
+}
+
+#[derive(Debug, Clone)]
+struct Occurrence {
+    fn_idx: usize,
+    bb_idx: usize,
+    start: usize,
+    end: usize,
+    live_ins: Vec<ValueId>,
+    live_out: Option<ValueId>,
+}
+
+fn is_scalar_reg_ty(ty: &IrType) -> bool {
+    matches!(
+        ty,
+        IrType::Bool
+            | IrType::Int(IntType::U8 | IntType::I8 | IntType::U16 | IntType::I16)
+            | IrType::Fixed {
+                base: IntType::U8 | IntType::I8 | IntType::U16 | IntType::I16,
+                ..
+            }
+            | IrType::Handle(_)
+            | IrType::Ref { .. }
+    )
+}
+
+fn inst_dst(inst: &IrInst) -> Option<ValueId> {
+    match inst {
+        IrInst::ConstInt { dst, .. }
+        | IrInst::ConstBool { dst, .. }
+        | IrInst::BinOp { dst, .. }
+        | IrInst::UnOp { dst, .. }
+        | IrInst::Cast { dst, .. }
+        | IrInst::FixedInt { dst, .. }
+        | IrInst::AddrGlobal { dst, .. }
+        | IrInst::FieldAddr { dst, .. }
+        | IrInst::IndexAddr { dst, .. }
+        | IrInst::LoadPtr { dst, .. } => Some(*dst),
+        IrInst::Call { dst, .. } | IrInst::ExternCall { dst, .. } => *dst,
+        _ => None,
+    }
+}
+
+fn is_outlinable_inst(inst: &IrInst) -> bool {
+    matches!(
+        inst,
+        IrInst::ConstInt { .. }
+            | IrInst::ConstBool { .. }
+            | IrInst::BinOp { .. }
+            | IrInst::UnOp { .. }
+            | IrInst::Cast { .. }
+            | IrInst::FixedInt { .. }
+            | IrInst::AddrGlobal { .. }
+            | IrInst::FieldAddr { .. }
+            | IrInst::IndexAddr { .. }
+            | IrInst::LoadPtr { .. }
+            | IrInst::StorePtr { .. }
+            | IrInst::Call { .. }
+            | IrInst::ExternCall { .. }
+    )
+}
+
+fn est_inst_bytes(inst: &IrInst) -> usize {
+    match inst {
+        IrInst::ConstInt { ty, .. } => match ty {
+            IrType::Int(IntType::U8 | IntType::I8) | IrType::Bool => 2,
+            _ => 3,
+        },
+        IrInst::ConstBool { .. } => 2,
+        IrInst::BinOp { op, mode, ty, .. } => {
+            let wide = matches!(
+                ty,
+                IrType::Int(IntType::U16 | IntType::I16 | IntType::U32 | IntType::I32)
+                    | IrType::Fixed {
+                        base: IntType::U16 | IntType::I16 | IntType::U32 | IntType::I32,
+                        ..
+                    }
+            );
+            if *mode == ArithMode::Saturating {
+                return if wide { 10 } else { 6 };
+            }
+            match op {
+                IrBinOp::Mul | IrBinOp::Div | IrBinOp::Rem => 6,
+                IrBinOp::Shl | IrBinOp::Shr => if wide { 4 } else { 3 },
+                _ => if wide { 4 } else { 2 },
+            }
+        }
+        IrInst::UnOp { ty, .. } => match ty {
+            IrType::Int(IntType::U8 | IntType::I8) | IrType::Bool => 2,
+            _ => 4,
+        },
+        IrInst::Cast { .. } | IrInst::FixedInt { .. } => 2,
+        IrInst::AddrGlobal { .. } => 3,
+        IrInst::FieldAddr { byte_offset, .. } => if *byte_offset == 0 { 0 } else { 3 },
+        IrInst::IndexAddr { .. } => 5,
+        IrInst::LoadPtr { .. } | IrInst::StorePtr { .. } => 3,
+        IrInst::Call { args, .. } | IrInst::ExternCall { args, .. } => 3 + args.len() * 2,
+        _ => 0,
+    }
+}
+
+fn collect_value_types(program: &IrProgram, func: &IrFunction) -> HashMap<ValueId, IrType> {
+    let mut tys = HashMap::new();
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            match inst {
+                IrInst::ConstInt { dst, ty, .. }
+                | IrInst::BinOp { dst, ty, .. }
+                | IrInst::UnOp { dst, ty, .. }
+                | IrInst::LoadLocal { dst, ty, .. }
+                | IrInst::LoadPtr { dst, ty, .. }
+                | IrInst::Phi { dst, ty, .. } => {
+                    tys.insert(*dst, ty.clone());
+                }
+                IrInst::ConstBool { dst, .. } => {
+                    tys.insert(*dst, IrType::Bool);
+                }
+                IrInst::Cast { dst, to_ty, .. } => {
+                    tys.insert(*dst, to_ty.clone());
+                }
+                IrInst::FixedInt { dst, base, .. } => {
+                    tys.insert(*dst, IrType::Int(*base));
+                }
+                IrInst::AddrLocal { dst, slot } => {
+                    if let Some(l) = func.locals.get(*slot as usize) {
+                        tys.insert(
+                            *dst,
+                            IrType::Ref {
+                                mutable: l.mutable,
+                                inner: Box::new(l.ty.clone()),
+                            },
+                        );
+                    }
+                }
+                IrInst::AddrGlobal { dst, global } => {
+                    if let Some(g) = program.globals.get(*global as usize) {
+                        tys.insert(
+                            *dst,
+                            IrType::Ref {
+                                mutable: g.mutable,
+                                inner: Box::new(g.ty.clone()),
+                            },
+                        );
+                    }
+                }
+                IrInst::FieldAddr { dst, .. } | IrInst::IndexAddr { dst, .. } => {
+                    tys.insert(
+                        *dst,
+                        IrType::Ref {
+                            mutable: true,
+                            inner: Box::new(IrType::Int(IntType::U8)),
+                        },
+                    );
+                }
+                IrInst::Call {
+                    dst: Some(dst),
+                    func: fid,
+                    ..
+                } => {
+                    if let Some(callee) = program.functions.get(*fid as usize) {
+                        tys.insert(*dst, callee.ret_ty.clone());
+                    }
+                }
+                IrInst::ExternCall {
+                    dst: Some(dst),
+                    extern_fn,
+                    ..
+                } => {
+                    if let Some(ext) = program.externs.get(*extern_fn as usize)
+                        && let Some((ref rty, _)) = ext.ret
+                    {
+                        tys.insert(*dst, rty.clone());
+                    }
+                }
+                IrInst::PortIn { dst, .. } | IrInst::StateTag { dst, .. } => {
+                    tys.insert(*dst, IrType::Int(IntType::U8));
+                }
+                _ => {}
+            }
+        }
+    }
+    tys
+}
+
+fn collect_term_uses(term: &Terminator, out: &mut Vec<ValueId>) {
+    match term {
+        Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => out.push(*v),
+        Terminator::Return(None) | Terminator::Goto(_) | Terminator::Unreachable => {}
+    }
+}
+
+fn canon_inst(inst: &IrInst, vmap: &HashMap<ValueId, u32>) -> Option<CanonInst> {
+    let m = |v: &ValueId| *vmap.get(v).expect("value must be mapped");
+    Some(match inst {
+        IrInst::ConstInt { ty, val, .. } => CanonInst::ConstInt {
+            ty: ty.clone(),
+            val: *val,
+        },
+        IrInst::ConstBool { val, .. } => CanonInst::ConstBool { val: *val },
+        IrInst::BinOp {
+            op,
+            mode,
+            ty,
+            lhs,
+            rhs,
+            site_id,
+            ..
+        } => CanonInst::BinOp {
+            op: *op,
+            mode: *mode,
+            ty: ty.clone(),
+            lhs: m(lhs),
+            rhs: m(rhs),
+            site_id: if *mode == ArithMode::Checked {
+                *site_id
+            } else {
+                0
+            },
+        },
+        IrInst::UnOp {
+            op,
+            mode,
+            ty,
+            val,
+            site_id,
+            ..
+        } => CanonInst::UnOp {
+            op: *op,
+            mode: *mode,
+            ty: ty.clone(),
+            val: m(val),
+            site_id: if *mode == ArithMode::Checked {
+                *site_id
+            } else {
+                0
+            },
+        },
+        IrInst::Cast {
+            val,
+            from_ty,
+            to_ty,
+            ..
+        } => CanonInst::Cast {
+            val: m(val),
+            from_ty: from_ty.clone(),
+            to_ty: to_ty.clone(),
+        },
+        IrInst::FixedInt {
+            val,
+            base,
+            frac_bits,
+            ..
+        } => CanonInst::FixedInt {
+            val: m(val),
+            base: *base,
+            frac_bits: *frac_bits,
+        },
+        IrInst::AddrGlobal { global, .. } => CanonInst::AddrGlobal { global: *global },
+        IrInst::FieldAddr {
+            base, byte_offset, ..
+        } => CanonInst::FieldAddr {
+            base: m(base),
+            byte_offset: *byte_offset,
+        },
+        IrInst::IndexAddr {
+            base,
+            index,
+            elem_size,
+            len,
+            site_id,
+            ..
+        } => CanonInst::IndexAddr {
+            base: m(base),
+            index: m(index),
+            elem_size: *elem_size,
+            len: *len,
+            site_id: *site_id,
+        },
+        IrInst::LoadPtr {
+            addr, ty, volatile, ..
+        } => CanonInst::LoadPtr {
+            addr: m(addr),
+            ty: ty.clone(),
+            volatile: *volatile,
+        },
+        IrInst::StorePtr {
+            addr,
+            val,
+            ty,
+            volatile,
+        } => CanonInst::StorePtr {
+            addr: m(addr),
+            val: m(val),
+            ty: ty.clone(),
+            volatile: *volatile,
+        },
+        IrInst::Call { dst, func, args } => CanonInst::Call {
+            has_dst: dst.is_some(),
+            func: *func,
+            args: args.iter().map(m).collect(),
+        },
+        IrInst::ExternCall {
+            dst,
+            extern_fn,
+            args,
+        } => CanonInst::ExternCall {
+            has_dst: dst.is_some(),
+            extern_fn: *extern_fn,
+            args: args.iter().map(m).collect(),
+        },
+        _ => return None,
+    })
+}
+
+fn remap_inst(inst: &IrInst, vmap: &HashMap<ValueId, ValueId>) -> IrInst {
+    let mut cloned = inst.clone();
+    cloned.for_each_use_mut(|v| *v = *vmap.get(v).expect("remapped use must exist"));
+    match &mut cloned {
+        IrInst::ConstInt { dst, .. }
+        | IrInst::ConstBool { dst, .. }
+        | IrInst::BinOp { dst, .. }
+        | IrInst::UnOp { dst, .. }
+        | IrInst::Cast { dst, .. }
+        | IrInst::FixedInt { dst, .. }
+        | IrInst::AddrGlobal { dst, .. }
+        | IrInst::FieldAddr { dst, .. }
+        | IrInst::IndexAddr { dst, .. }
+        | IrInst::LoadPtr { dst, .. } => {
+            *dst = *vmap.get(dst).expect("remapped dst must exist");
+        }
+        IrInst::Call { dst, .. } | IrInst::ExternCall { dst, .. } => {
+            if let Some(d) = dst {
+                *d = *vmap.get(d).expect("remapped call dst must exist");
+            }
+        }
+        IrInst::StorePtr { .. } => {}
+        _ => unreachable!("non-outlinable instruction in MIR outliner"),
+    }
+    cloned
+}
+
+/// Computes which functions and basic blocks are hot (inside natural loops or transitively
+/// reachable from loops / ISRs / cycle-budgeted functions).
+fn compute_hotness(program: &IrProgram) -> (Vec<bool>, Vec<HashSet<BlockId>>) {
+    let n = program.functions.len();
+    let mut loop_blocks: Vec<HashSet<BlockId>> = vec![HashSet::new(); n];
+    let mut hot_fn = vec![false; n];
+    let mut work = VecDeque::new();
+    let mut callees: Vec<Vec<usize>> = vec![Vec::new(); n];
+
+    for (fid, func) in program.functions.iter().enumerate() {
+        if func.blocks.is_empty() {
+            continue;
+        }
+        let cfg = Cfg::build(func);
+        for lp in cfg.natural_loops() {
+            for &bid in &lp.body {
+                loop_blocks[fid].insert(bid);
+            }
+        }
+        if func.interrupt_source.is_some()
+            || program.is_isr_root(func)
+            || func.cycle_budget.is_some()
+        {
+            if !hot_fn[fid] {
+                hot_fn[fid] = true;
+                work.push_back(fid);
+            }
+        }
+        for bb in &func.blocks {
+            let in_lp = loop_blocks[fid].contains(&bb.id);
+            for inst in &bb.insts {
+                if let IrInst::Call { func: cid, .. } = inst {
+                    let cid = *cid as usize;
+                    if cid < n {
+                        callees[fid].push(cid);
+                        if in_lp && !hot_fn[cid] {
+                            hot_fn[cid] = true;
+                            work.push_back(cid);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    while let Some(fid) = work.pop_front() {
+        for &cid in &callees[fid] {
+            if !hot_fn[cid] {
+                hot_fn[cid] = true;
+                work.push_back(cid);
+            }
+        }
+    }
+    (hot_fn, loop_blocks)
+}
+
+/// Outlines recurring cold semantic MIR slices into private helper functions.
+/// Returns the number of helpers created.
+pub fn outline_semantic_mir(program: &mut IrProgram) -> usize {
+    let has_overlays = program
+        .machines
+        .iter()
+        .any(|m| m.states.iter().any(|s| s.swap_boundary || s.overlay_slot.is_some()));
+
+    let mut helper_count = 0usize;
+    for _ in 0..MAX_HELPERS {
+        let (hot_fn, loop_blocks) = compute_hotness(program);
+        let orig_fn_count = program.functions.len();
+
+        // Map canonical key -> (estimated body bytes, non-overlapping occurrences).
+        let mut candidates: HashMap<CanonKey, (usize, Vec<Occurrence>)> = HashMap::new();
+
+        for fid in 0..orig_fn_count {
+            let func = &program.functions[fid];
+            if func.blocks.is_empty()
+                || func.is_test
+                || func.mock_target.is_some()
+                || func.inline_hint == InlineHint::Always
+                || func.name.starts_with("__aun_mir_out_")
+                || hot_fn[fid]
+            {
+                continue;
+            }
+            let val_tys = collect_value_types(program, func);
+            let mut total_uses: HashMap<ValueId, usize> = HashMap::new();
+            let mut use_buf = Vec::new();
+            for bb in &func.blocks {
+                for inst in &bb.insts {
+                    inst.for_each_use(|v| *total_uses.entry(v).or_insert(0) += 1);
+                }
+                use_buf.clear();
+                collect_term_uses(&bb.term, &mut use_buf);
+                for &v in &use_buf {
+                    *total_uses.entry(v).or_insert(0) += 1;
+                }
+            }
+
+            let scope_fn = if has_overlays { Some(fid) } else { None };
+            let banks = func.requires_banks.clone();
+            let requires_di = func.requires_di;
+
+            for (bb_idx, bb) in func.blocks.iter().enumerate() {
+                if loop_blocks[fid].contains(&bb.id) || bb.insts.len() < MIN_SLICE_LEN {
+                    continue;
+                }
+                let blen = bb.insts.len();
+                let max_w = MAX_SLICE_LEN.min(blen);
+
+                for w in MIN_SLICE_LEN..=max_w {
+                    for start in 0..=(blen - w) {
+                        let end = start + w;
+                        let slice = &bb.insts[start..end];
+                        if !slice.iter().all(is_outlinable_inst) {
+                            continue;
+                        }
+                        let est_bytes: usize = slice.iter().map(est_inst_bytes).sum();
+                        if est_bytes < MIN_BODY_BYTES {
+                            continue;
+                        }
+
+                        // Collect defs and internal uses inside `slice`.
+                        let mut defs_in_slice: HashSet<ValueId> = HashSet::new();
+                        let mut slice_use_counts: HashMap<ValueId, usize> = HashMap::new();
+                        let mut live_ins: Vec<ValueId> = Vec::new();
+                        let mut live_in_set: HashSet<ValueId> = HashSet::new();
+                        let mut ok = true;
+
+                        for inst in slice {
+                            use_buf.clear();
+                            inst.for_each_use(|v| use_buf.push(v));
+                            for &v in &use_buf {
+                                *slice_use_counts.entry(v).or_insert(0) += 1;
+                                if !defs_in_slice.contains(&v) && live_in_set.insert(v) {
+                                    live_ins.push(v);
+                                    if live_ins.len() > MAX_PARAMS {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if !ok {
+                                break;
+                            }
+                            if let Some(d) = inst_dst(inst) {
+                                defs_in_slice.insert(d);
+                            }
+                        }
+                        if !ok {
+                            continue;
+                        }
+
+                        // Check parameter types (must fit in scalar Z80 registers).
+                        let mut param_tys = Vec::with_capacity(live_ins.len());
+                        for &v in &live_ins {
+                            let Some(ty) = val_tys.get(&v) else {
+                                ok = false;
+                                break;
+                            };
+                            if !is_scalar_reg_ty(ty) {
+                                ok = false;
+                                break;
+                            }
+                            param_tys.push(ty.clone());
+                        }
+                        if !ok {
+                            continue;
+                        }
+
+                        // Find live-outs: values defined in `slice` with total uses > uses inside `slice`.
+                        let mut live_outs: Vec<ValueId> = Vec::new();
+                        for inst in slice {
+                            if let Some(d) = inst_dst(inst) {
+                                let total = total_uses.get(&d).copied().unwrap_or(0);
+                                let inside = slice_use_counts.get(&d).copied().unwrap_or(0);
+                                if total > inside {
+                                    live_outs.push(d);
+                                    if live_outs.len() > 1 {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if !ok {
+                            continue;
+                        }
+
+                        let (live_out, ret_ty) = if let Some(&lo) = live_outs.first() {
+                            let Some(ty) = val_tys.get(&lo) else {
+                                continue;
+                            };
+                            if !is_scalar_reg_ty(ty) {
+                                continue;
+                            }
+                            (Some(lo), ty.clone())
+                        } else {
+                            (None, IrType::Unit)
+                        };
+
+                        // Build alpha-normalized value map.
+                        let mut vmap: HashMap<ValueId, u32> = HashMap::new();
+                        let mut next_cid = 0u32;
+                        for &v in &live_ins {
+                            vmap.insert(v, next_cid);
+                            next_cid += 1;
+                        }
+                        let mut canon_insts = Vec::with_capacity(w);
+                        for inst in slice {
+                            let Some(ci) = canon_inst(inst, &vmap) else {
+                                ok = false;
+                                break;
+                            };
+                            canon_insts.push(ci);
+                            if let Some(d) = inst_dst(inst) {
+                                vmap.insert(d, next_cid);
+                                next_cid += 1;
+                            }
+                        }
+                        if !ok {
+                            continue;
+                        }
+                        let ret_idx = live_out.map(|lo| vmap[&lo]);
+
+                        let key = CanonKey {
+                            banks: banks.clone(),
+                            requires_di,
+                            scope_fn,
+                            param_tys,
+                            ret_ty,
+                            ret_idx,
+                            insts: canon_insts,
+                        };
+                        let entry = candidates
+                            .entry(key)
+                            .or_insert_with(|| (est_bytes, Vec::new()));
+                        let overlaps_last = entry.1.last().is_some_and(|prev| {
+                            prev.fn_idx == fid && prev.bb_idx == bb_idx && prev.end > start
+                        });
+                        if !overlaps_last {
+                            entry.1.push(Occurrence {
+                                fn_idx: fid,
+                                bb_idx,
+                                start,
+                                end,
+                                live_ins,
+                                live_out,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        // Pick the candidate with the highest estimated net byte savings (deterministic tie-break).
+        let mut best: Option<(isize, usize, CanonKey, Vec<Occurrence>)> = None;
+        for (key, (est_bytes, occs)) in candidates {
+            let count = occs.len();
+            if count < 2 {
+                continue;
+            }
+            let num_params = key.param_tys.len();
+            let call_site_bytes = 3 + 2 * num_params;
+            let helper_bytes = est_bytes + 1 + 2 * num_params;
+            let savings =
+                (count * est_bytes) as isize - (count * call_site_bytes + helper_bytes) as isize;
+            if savings < MIN_NET_SAVINGS {
+                continue;
+            }
+            let first = &occs[0];
+            let rank = (
+                savings,
+                est_bytes,
+                std::cmp::Reverse((first.fn_idx, first.bb_idx, first.start)),
+                key.insts.len(),
+            );
+            let better = match &best {
+                None => true,
+                Some((bs, bb, bk, bo)) => {
+                    let bf = &bo[0];
+                    rank > (
+                        *bs,
+                        *bb,
+                        std::cmp::Reverse((bf.fn_idx, bf.bb_idx, bf.start)),
+                        bk.insts.len(),
+                    )
+                }
+            };
+            if better {
+                best = Some((savings, est_bytes, key, occs));
+            }
+        }
+
+        let Some((_, _, key, occs)) = best else {
+            break;
+        };
+
+        // Synthesize the helper function from the first occurrence.
+        let helper_id = program.functions.len() as u32;
+        let helper_name = format!("__aun_mir_out_{helper_count}");
+        helper_count += 1;
+
+        let first = &occs[0];
+        let template_slice =
+            program.functions[first.fn_idx].blocks[first.bb_idx].insts[first.start..first.end]
+                .to_vec();
+
+        let mut locals = Vec::with_capacity(key.param_tys.len());
+        let mut body_insts = Vec::with_capacity(key.param_tys.len() + template_slice.len());
+        let mut vmap: HashMap<ValueId, ValueId> = HashMap::new();
+        let mut next_val: ValueId = 0;
+
+        for (pi, ty) in key.param_tys.iter().enumerate() {
+            let slot_id = pi as u32;
+            locals.push(LocalSlot {
+                id: slot_id,
+                name: format!("p{pi}"),
+                ty: ty.clone(),
+                mutable: false,
+            });
+            let dst = next_val;
+            next_val += 1;
+            body_insts.push(IrInst::LoadLocal {
+                dst,
+                slot: slot_id,
+                ty: ty.clone(),
+            });
+            vmap.insert(first.live_ins[pi], dst);
+        }
+
+        for inst in &template_slice {
+            if let Some(d) = inst_dst(inst) {
+                let nd = next_val;
+                next_val += 1;
+                vmap.insert(d, nd);
+            }
+            body_insts.push(remap_inst(inst, &vmap));
+        }
+        let ret_val = first.live_out.map(|lo| vmap[&lo]);
+
+        let helper_fn = IrFunction {
+            id: helper_id,
+            name: helper_name,
+            is_pub: false,
+            inline_hint: InlineHint::Never,
+            param_count: key.param_tys.len(),
+            locals,
+            ret_ty: key.ret_ty.clone(),
+            is_test: false,
+            expected_panic: None,
+            is_reentrant: false,
+            interrupt_source: None,
+            isr_using: None,
+            requires_banks: key.banks,
+            requires_di: key.requires_di,
+            overlay_state: None,
+            owner_state: None,
+            mock_target: None,
+            export_name: None,
+            cycle_budget: None,
+            loop_bounds: HashMap::new(),
+            blocks: vec![BasicBlock {
+                id: 0,
+                insts: body_insts,
+                term: Terminator::Return(ret_val),
+            }],
+            next_val,
+        };
+        program.functions.push(helper_fn);
+
+        // Replace occurrences in reverse order per `(fn_idx, bb_idx)` so indices stay valid.
+        let mut by_block: BTreeMap<(usize, usize), Vec<Occurrence>> = BTreeMap::new();
+        for occ in occs {
+            by_block
+                .entry((occ.fn_idx, occ.bb_idx))
+                .or_default()
+                .push(occ);
+        }
+        for ((fn_idx, bb_idx), mut list) in by_block {
+            list.sort_by(|a, b| b.start.cmp(&a.start));
+            let bb = &mut program.functions[fn_idx].blocks[bb_idx];
+            for occ in list {
+                let call = IrInst::Call {
+                    dst: occ.live_out,
+                    func: helper_id,
+                    args: occ.live_ins,
+                };
+                bb.insts.splice(occ.start..occ.end, std::iter::once(call));
+            }
+        }
+    }
+
+    helper_count
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::verify::verify_program;
+
+    #[test]
+    fn outlines_repeated_cold_semantic_arithmetic_and_verifies_ssa() {
+        let make_fn = |id: u32, name: &str| -> IrFunction {
+            IrFunction {
+                id,
+                name: name.to_string(),
+                is_pub: true,
+                inline_hint: InlineHint::Auto,
+                param_count: 2,
+                locals: vec![
+                    LocalSlot {
+                        id: 0,
+                        name: "a".into(),
+                        ty: IrType::Int(IntType::U8),
+                        mutable: false,
+                    },
+                    LocalSlot {
+                        id: 1,
+                        name: "b".into(),
+                        ty: IrType::Int(IntType::U8),
+                        mutable: false,
+                    },
+                ],
+                ret_ty: IrType::Int(IntType::U8),
+                is_test: false,
+                expected_panic: None,
+                is_reentrant: false,
+                interrupt_source: None,
+                isr_using: None,
+                requires_banks: Vec::new(),
+                requires_di: false,
+                overlay_state: None,
+                owner_state: None,
+                mock_target: None,
+                export_name: None,
+                cycle_budget: None,
+                loop_bounds: HashMap::new(),
+                blocks: vec![BasicBlock {
+                    id: 0,
+                    insts: vec![
+                        IrInst::LoadLocal {
+                            dst: 0,
+                            slot: 0,
+                            ty: IrType::Int(IntType::U8),
+                        },
+                        IrInst::LoadLocal {
+                            dst: 1,
+                            slot: 1,
+                            ty: IrType::Int(IntType::U8),
+                        },
+                        IrInst::ConstInt {
+                            dst: 2,
+                            ty: IrType::Int(IntType::U8),
+                            val: 3,
+                        },
+                        IrInst::BinOp {
+                            dst: 3,
+                            op: IrBinOp::Add,
+                            mode: ArithMode::Saturating,
+                            ty: IrType::Int(IntType::U8),
+                            lhs: 0,
+                            rhs: 1,
+                            site_id: 1,
+                        },
+                        IrInst::BinOp {
+                            dst: 4,
+                            op: IrBinOp::Sub,
+                            mode: ArithMode::Saturating,
+                            ty: IrType::Int(IntType::U8),
+                            lhs: 3,
+                            rhs: 2,
+                            site_id: 2,
+                        },
+                        IrInst::BinOp {
+                            dst: 5,
+                            op: IrBinOp::Add,
+                            mode: ArithMode::Saturating,
+                            ty: IrType::Int(IntType::U8),
+                            lhs: 4,
+                            rhs: 0,
+                            site_id: 3,
+                        },
+                        IrInst::BinOp {
+                            dst: 6,
+                            op: IrBinOp::BitXor,
+                            mode: ArithMode::Wrapping,
+                            ty: IrType::Int(IntType::U8),
+                            lhs: 5,
+                            rhs: 2,
+                            site_id: 4,
+                        },
+                    ],
+                    term: Terminator::Return(Some(6)),
+                }],
+                next_val: 7,
+            }
+        };
+
+        let mut prog = IrProgram {
+            functions: vec![make_fn(0, "cold_a"), make_fn(1, "cold_b"), make_fn(2, "cold_c")],
+            ..Default::default()
+        };
+        let helpers = outline_semantic_mir(&mut prog);
+        assert_eq!(helpers, 1, "expected 1 semantic MIR helper");
+        assert_eq!(prog.functions.len(), 4);
+        assert_eq!(prog.functions[3].name, "__aun_mir_out_0");
+        verify_program(&prog).expect("outlined MIR program must pass SSA verification");
+    }
+}

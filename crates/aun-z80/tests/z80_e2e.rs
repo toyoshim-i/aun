@@ -5456,14 +5456,16 @@ _hw_tick::
         if out.symbols.contains_key(hot_fn) {
             let body = extract_fn_body(hot_fn);
             assert!(
-                !body.contains("__aun_out_"),
-                "loop-hot function {hot_fn} must not call __aun_out_* helpers:\n{body}"
+                !body.contains("__aun_out_") && !body.contains("__aun_mir_out_"),
+                "loop-hot function {hot_fn} must not call outlined helpers:\n{body}"
             );
         }
     }
     assert!(
-        out.symbols.keys().any(|k| k.starts_with("__aun_out_")),
-        "cold_stage_a/b should still emit __aun_out_* helper:\n{}",
+        out.symbols
+            .keys()
+            .any(|k| k.starts_with("__aun_out_") || k.starts_with("__aun_mir_out_")),
+        "cold_stage_a/b should still emit an outlined helper:\n{}",
         out.asm_listing
     );
 
