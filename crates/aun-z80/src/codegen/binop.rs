@@ -1,7 +1,8 @@
-use crate::lir::LirEmission;
 use super::runtime::emit_mul_hl_const;
 use super::{BitPackAction, EmitCtx, U8PackTerm};
 use crate::analysis::is_signed_ty;
+use crate::lir::builder as b;
+use crate::lir::{LirEmission, Reg8, Reg16};
 use crate::regalloc::RegLoc;
 use aun_ir::*;
 
@@ -27,30 +28,44 @@ fn emit_shift_a_left_const_for_bits(asm: &mut LirEmission, k: u8, eff_x_bits: u1
         0 => {}
         1..=4 => {
             for _ in 0..k {
-                emit!(asm, "    add a, a").unwrap();
+                emit_inst!(asm, Add, b::r8(Reg8::A), b::r8(Reg8::A)).unwrap();
             }
         }
         5..=7 => {
             for _ in 0..(8 - k) {
-                emit!(asm, "    rrca").unwrap();
+                emit_inst!(asm, Rrca).unwrap();
             }
             if (eff_x_bits & !(0xFFu16 >> k)) != 0 {
-                emit!(asm, "    and 0x{:02X}", 0xFFu8 << k).unwrap();
+                emit_inst!(asm, And, b::arg(&(0xFFu8 << k))).unwrap();
             }
         }
-        8.. => emit!(asm, "    xor a").unwrap(),
+        8.. => {
+            emit_inst!(asm, Xor, b::r8(Reg8::A)).unwrap();
+        }
     }
 }
 
-fn emit_finish_byte_into_reg(asm: &mut LirEmission, reg_dst: &str, reg_src: &str, init: bool, c: u8) {
+fn emit_finish_byte_into_reg(
+    asm: &mut LirEmission,
+    reg_dst: &str,
+    reg_src: &str,
+    init: bool,
+    c: u8,
+) {
     match (init, c) {
-        (false, 0) => emit!(asm, "    ld {reg_dst}, 0").unwrap(),
-        (false, _) | (true, 0xFF) => emit!(asm, "    ld {reg_dst}, 0x{c:02X}").unwrap(),
-        (true, 0) => emit!(asm, "    ld {reg_dst}, {reg_src}").unwrap(),
+        (false, 0) => {
+            emit_inst!(asm, Ld, b::arg(&reg_dst), b::imm(0)).unwrap();
+        }
+        (false, _) | (true, 0xFF) => {
+            emit_inst!(asm, Ld, b::arg(&reg_dst), b::arg(&c)).unwrap();
+        }
+        (true, 0) => {
+            emit_inst!(asm, Ld, b::arg(&reg_dst), b::arg(&reg_src)).unwrap();
+        }
         (true, _) => {
-            emit!(asm, "    ld a, {reg_src}").unwrap();
-            emit!(asm, "    or 0x{c:02X}").unwrap();
-            emit!(asm, "    ld {reg_dst}, a").unwrap();
+            emit_inst!(asm, Ld, b::r8(Reg8::A), b::arg(&reg_src)).unwrap();
+            emit_inst!(asm, Or, b::arg(&c)).unwrap();
+            emit_inst!(asm, Ld, b::arg(&reg_dst), b::r8(Reg8::A)).unwrap();
         }
     }
 }
@@ -58,11 +73,13 @@ fn emit_finish_byte_into_reg(asm: &mut LirEmission, reg_dst: &str, reg_src: &str
 fn emit_apply_const_to_hl_byte(asm: &mut LirEmission, reg: &str, c: u8) {
     match c {
         0 => {}
-        0xFF => emit!(asm, "    ld {reg}, 0xFF").unwrap(),
+        0xFF => {
+            emit_inst!(asm, Ld, b::arg(&reg), b::imm(0xFF)).unwrap();
+        }
         _ => {
-            emit!(asm, "    ld a, {reg}").unwrap();
-            emit!(asm, "    or 0x{c:02X}").unwrap();
-            emit!(asm, "    ld {reg}, a").unwrap();
+            emit_inst!(asm, Ld, b::r8(Reg8::A), b::arg(&reg)).unwrap();
+            emit_inst!(asm, Or, b::arg(&c)).unwrap();
+            emit_inst!(asm, Ld, b::arg(&reg), b::r8(Reg8::A)).unwrap();
         }
     }
 }
@@ -71,52 +88,52 @@ fn emit_apply_const_to_hl_byte(asm: &mut LirEmission, reg: &str, c: u8) {
 fn emit_u8_shl16_from_a(asm: &mut LirEmission, k: u8, or_into_de: bool) {
     match k {
         1..=4 => {
-            emit!(asm, "    ld l, a").unwrap();
-            emit!(asm, "    ld h, 0").unwrap();
+            emit_inst!(asm, Ld, b::r8(Reg8::L), b::r8(Reg8::A)).unwrap();
+            emit_inst!(asm, Ld, b::r8(Reg8::H), b::imm(0)).unwrap();
             for _ in 0..k {
-                emit!(asm, "    add hl, hl").unwrap();
+                emit_inst!(asm, Add, b::r16(Reg16::HL), b::r16(Reg16::HL)).unwrap();
             }
             if or_into_de {
-                emit!(asm, "    ld a, l").unwrap();
-                emit!(asm, "    or e").unwrap();
-                emit!(asm, "    ld l, a").unwrap();
-                emit!(asm, "    ld a, h").unwrap();
-                emit!(asm, "    or d").unwrap();
-                emit!(asm, "    ld h, a").unwrap();
+                emit_inst!(asm, Ld, b::r8(Reg8::A), b::r8(Reg8::L)).unwrap();
+                emit_inst!(asm, Or, b::r8(Reg8::E)).unwrap();
+                emit_inst!(asm, Ld, b::r8(Reg8::L), b::r8(Reg8::A)).unwrap();
+                emit_inst!(asm, Ld, b::r8(Reg8::A), b::r8(Reg8::H)).unwrap();
+                emit_inst!(asm, Or, b::r8(Reg8::D)).unwrap();
+                emit_inst!(asm, Ld, b::r8(Reg8::H), b::r8(Reg8::A)).unwrap();
             }
         }
         5 | 6 => {
             for _ in 0..(8 - k) {
-                emit!(asm, "    rrca").unwrap();
+                emit_inst!(asm, Rrca).unwrap();
             }
-            emit!(asm, "    ld l, a").unwrap();
-            emit!(asm, "    and 0x{:02X}", (1u8 << k) - 1).unwrap();
-            emit!(asm, "    ld h, a").unwrap();
-            emit!(asm, "    ld a, l").unwrap();
-            emit!(asm, "    and 0x{:02X}", 0xFFu8 << k).unwrap();
+            emit_inst!(asm, Ld, b::r8(Reg8::L), b::r8(Reg8::A)).unwrap();
+            emit_inst!(asm, And, b::arg(&((1u8 << k) - 1))).unwrap();
+            emit_inst!(asm, Ld, b::r8(Reg8::H), b::r8(Reg8::A)).unwrap();
+            emit_inst!(asm, Ld, b::r8(Reg8::A), b::r8(Reg8::L)).unwrap();
+            emit_inst!(asm, And, b::arg(&(0xFFu8 << k))).unwrap();
             if or_into_de {
-                emit!(asm, "    or e").unwrap();
-                emit!(asm, "    ld l, a").unwrap();
-                emit!(asm, "    ld a, h").unwrap();
-                emit!(asm, "    or d").unwrap();
-                emit!(asm, "    ld h, a").unwrap();
+                emit_inst!(asm, Or, b::r8(Reg8::E)).unwrap();
+                emit_inst!(asm, Ld, b::r8(Reg8::L), b::r8(Reg8::A)).unwrap();
+                emit_inst!(asm, Ld, b::r8(Reg8::A), b::r8(Reg8::H)).unwrap();
+                emit_inst!(asm, Or, b::r8(Reg8::D)).unwrap();
+                emit_inst!(asm, Ld, b::r8(Reg8::H), b::r8(Reg8::A)).unwrap();
             } else {
-                emit!(asm, "    ld l, a").unwrap();
+                emit_inst!(asm, Ld, b::r8(Reg8::L), b::r8(Reg8::A)).unwrap();
             }
         }
         7 => {
-            emit!(asm, "    srl a").unwrap();
-            emit!(asm, "    ld h, a").unwrap();
-            emit!(asm, "    ld a, 0").unwrap();
-            emit!(asm, "    rra").unwrap();
+            emit_inst!(asm, Srl, b::r8(Reg8::A)).unwrap();
+            emit_inst!(asm, Ld, b::r8(Reg8::H), b::r8(Reg8::A)).unwrap();
+            emit_inst!(asm, Ld, b::r8(Reg8::A), b::imm(0)).unwrap();
+            emit_inst!(asm, Rra).unwrap();
             if or_into_de {
-                emit!(asm, "    or e").unwrap();
-                emit!(asm, "    ld l, a").unwrap();
-                emit!(asm, "    ld a, h").unwrap();
-                emit!(asm, "    or d").unwrap();
-                emit!(asm, "    ld h, a").unwrap();
+                emit_inst!(asm, Or, b::r8(Reg8::E)).unwrap();
+                emit_inst!(asm, Ld, b::r8(Reg8::L), b::r8(Reg8::A)).unwrap();
+                emit_inst!(asm, Ld, b::r8(Reg8::A), b::r8(Reg8::H)).unwrap();
+                emit_inst!(asm, Or, b::r8(Reg8::D)).unwrap();
+                emit_inst!(asm, Ld, b::r8(Reg8::H), b::r8(Reg8::A)).unwrap();
             } else {
-                emit!(asm, "    ld l, a").unwrap();
+                emit_inst!(asm, Ld, b::r8(Reg8::L), b::r8(Reg8::A)).unwrap();
             }
         }
         _ => unreachable!(),
@@ -127,104 +144,106 @@ fn emit_u8_shl16_from_a(asm: &mut LirEmission, k: u8, or_into_de: bool) {
 pub(super) fn emit_shift16_hl_const(asm: &mut LirEmission, op: IrBinOp, signed: bool, k: u8) {
     match (op, k) {
         (_, 0) => {}
-        (IrBinOp::Shl, 16..) => emit!(asm, "    ld hl, 0").unwrap(),
+        (IrBinOp::Shl, 16..) => {
+            emit_inst!(asm, Ld, b::r16(Reg16::HL), b::imm(0)).unwrap();
+        }
         (IrBinOp::Shl, 1..=6) => {
             for _ in 0..k {
-                emit!(asm, "    add hl, hl").unwrap();
+                emit_inst!(asm, Add, b::r16(Reg16::HL), b::r16(Reg16::HL)).unwrap();
             }
         }
         (IrBinOp::Shl, 7) => {
             // (HL << 7): H = (H<<7)|(L>>1), L = (L<<7)
-            emit!(asm, "    ld a, h").unwrap();
-            emit!(asm, "    rra").unwrap();
-            emit!(asm, "    ld a, l").unwrap();
-            emit!(asm, "    rra").unwrap();
-            emit!(asm, "    ld h, a").unwrap();
-            emit!(asm, "    ld a, 0").unwrap();
-            emit!(asm, "    rra").unwrap();
-            emit!(asm, "    ld l, a").unwrap();
+            emit_inst!(asm, Ld, b::r8(Reg8::A), b::r8(Reg8::H)).unwrap();
+            emit_inst!(asm, Rra).unwrap();
+            emit_inst!(asm, Ld, b::r8(Reg8::A), b::r8(Reg8::L)).unwrap();
+            emit_inst!(asm, Rra).unwrap();
+            emit_inst!(asm, Ld, b::r8(Reg8::H), b::r8(Reg8::A)).unwrap();
+            emit_inst!(asm, Ld, b::r8(Reg8::A), b::imm(0)).unwrap();
+            emit_inst!(asm, Rra).unwrap();
+            emit_inst!(asm, Ld, b::r8(Reg8::L), b::r8(Reg8::A)).unwrap();
         }
         (IrBinOp::Shl, 8) => {
-            emit!(asm, "    ld h, l").unwrap();
-            emit!(asm, "    ld l, 0").unwrap();
+            emit_inst!(asm, Ld, b::r8(Reg8::H), b::r8(Reg8::L)).unwrap();
+            emit_inst!(asm, Ld, b::r8(Reg8::L), b::imm(0)).unwrap();
         }
         (IrBinOp::Shl, 9..=15) => {
-            emit!(asm, "    ld h, l").unwrap();
-            emit!(asm, "    ld l, 0").unwrap();
+            emit_inst!(asm, Ld, b::r8(Reg8::H), b::r8(Reg8::L)).unwrap();
+            emit_inst!(asm, Ld, b::r8(Reg8::L), b::imm(0)).unwrap();
             for _ in 0..(k - 8) {
-                emit!(asm, "    sla h").unwrap();
+                emit_inst!(asm, Sla, b::r8(Reg8::H)).unwrap();
             }
         }
         (IrBinOp::Shr, 1..=3) => {
             for _ in 0..k {
                 if signed {
-                    emit!(asm, "    sra h").unwrap();
+                    emit_inst!(asm, Sra, b::r8(Reg8::H)).unwrap();
                 } else {
-                    emit!(asm, "    srl h").unwrap();
+                    emit_inst!(asm, Srl, b::r8(Reg8::H)).unwrap();
                 }
-                emit!(asm, "    rr l").unwrap();
+                emit_inst!(asm, Rr, b::r8(Reg8::L)).unwrap();
             }
         }
         (IrBinOp::Shr, 4..=6) => {
             let n = 8 - k;
             if signed {
-                emit!(asm, "    ld a, h").unwrap();
-                emit!(asm, "    add a, a").unwrap();
-                emit!(asm, "    sbc a, a").unwrap();
+                emit_inst!(asm, Ld, b::r8(Reg8::A), b::r8(Reg8::H)).unwrap();
+                emit_inst!(asm, Add, b::r8(Reg8::A), b::r8(Reg8::A)).unwrap();
+                emit_inst!(asm, Sbc, b::r8(Reg8::A), b::r8(Reg8::A)).unwrap();
             } else {
-                emit!(asm, "    xor a").unwrap();
+                emit_inst!(asm, Xor, b::r8(Reg8::A)).unwrap();
             }
             for _ in 0..n {
-                emit!(asm, "    add hl, hl").unwrap();
-                emit!(asm, "    rla").unwrap();
+                emit_inst!(asm, Add, b::r16(Reg16::HL), b::r16(Reg16::HL)).unwrap();
+                emit_inst!(asm, Rla).unwrap();
             }
-            emit!(asm, "    ld l, h").unwrap();
-            emit!(asm, "    ld h, a").unwrap();
+            emit_inst!(asm, Ld, b::r8(Reg8::L), b::r8(Reg8::H)).unwrap();
+            emit_inst!(asm, Ld, b::r8(Reg8::H), b::r8(Reg8::A)).unwrap();
         }
         (IrBinOp::Shr, 7) => {
-            emit!(asm, "    add hl, hl").unwrap();
-            emit!(asm, "    ld l, h").unwrap();
+            emit_inst!(asm, Add, b::r16(Reg16::HL), b::r16(Reg16::HL)).unwrap();
+            emit_inst!(asm, Ld, b::r8(Reg8::L), b::r8(Reg8::H)).unwrap();
             if signed {
-                emit!(asm, "    sbc a, a").unwrap();
+                emit_inst!(asm, Sbc, b::r8(Reg8::A), b::r8(Reg8::A)).unwrap();
             } else {
-                emit!(asm, "    ld a, 0").unwrap();
-                emit!(asm, "    rla").unwrap();
+                emit_inst!(asm, Ld, b::r8(Reg8::A), b::imm(0)).unwrap();
+                emit_inst!(asm, Rla).unwrap();
             }
-            emit!(asm, "    ld h, a").unwrap();
+            emit_inst!(asm, Ld, b::r8(Reg8::H), b::r8(Reg8::A)).unwrap();
         }
         (IrBinOp::Shr, 8..=14) => {
-            emit!(asm, "    ld l, h").unwrap();
+            emit_inst!(asm, Ld, b::r8(Reg8::L), b::r8(Reg8::H)).unwrap();
             if signed {
-                emit!(asm, "    ld a, h").unwrap();
-                emit!(asm, "    add a, a").unwrap();
-                emit!(asm, "    sbc a, a").unwrap();
-                emit!(asm, "    ld h, a").unwrap();
+                emit_inst!(asm, Ld, b::r8(Reg8::A), b::r8(Reg8::H)).unwrap();
+                emit_inst!(asm, Add, b::r8(Reg8::A), b::r8(Reg8::A)).unwrap();
+                emit_inst!(asm, Sbc, b::r8(Reg8::A), b::r8(Reg8::A)).unwrap();
+                emit_inst!(asm, Ld, b::r8(Reg8::H), b::r8(Reg8::A)).unwrap();
                 for _ in 0..(k - 8) {
-                    emit!(asm, "    sra l").unwrap();
+                    emit_inst!(asm, Sra, b::r8(Reg8::L)).unwrap();
                 }
             } else {
-                emit!(asm, "    ld h, 0").unwrap();
+                emit_inst!(asm, Ld, b::r8(Reg8::H), b::imm(0)).unwrap();
                 for _ in 0..(k - 8) {
-                    emit!(asm, "    srl l").unwrap();
+                    emit_inst!(asm, Srl, b::r8(Reg8::L)).unwrap();
                 }
             }
         }
         (IrBinOp::Shr, 15) if !signed => {
-            emit!(asm, "    add hl, hl").unwrap();
-            emit!(asm, "    ld a, 0").unwrap();
-            emit!(asm, "    rla").unwrap();
-            emit!(asm, "    ld l, a").unwrap();
-            emit!(asm, "    ld h, 0").unwrap();
+            emit_inst!(asm, Add, b::r16(Reg16::HL), b::r16(Reg16::HL)).unwrap();
+            emit_inst!(asm, Ld, b::r8(Reg8::A), b::imm(0)).unwrap();
+            emit_inst!(asm, Rla).unwrap();
+            emit_inst!(asm, Ld, b::r8(Reg8::L), b::r8(Reg8::A)).unwrap();
+            emit_inst!(asm, Ld, b::r8(Reg8::H), b::imm(0)).unwrap();
         }
         (IrBinOp::Shr, 16..) if !signed => {
-            emit!(asm, "    ld hl, 0").unwrap();
+            emit_inst!(asm, Ld, b::r16(Reg16::HL), b::imm(0)).unwrap();
         }
         (IrBinOp::Shr, 15..) => {
-            emit!(asm, "    ld a, h").unwrap();
-            emit!(asm, "    add a, a").unwrap();
-            emit!(asm, "    sbc a, a").unwrap();
-            emit!(asm, "    ld l, a").unwrap();
-            emit!(asm, "    ld h, a").unwrap();
+            emit_inst!(asm, Ld, b::r8(Reg8::A), b::r8(Reg8::H)).unwrap();
+            emit_inst!(asm, Add, b::r8(Reg8::A), b::r8(Reg8::A)).unwrap();
+            emit_inst!(asm, Sbc, b::r8(Reg8::A), b::r8(Reg8::A)).unwrap();
+            emit_inst!(asm, Ld, b::r8(Reg8::L), b::r8(Reg8::A)).unwrap();
+            emit_inst!(asm, Ld, b::r8(Reg8::H), b::r8(Reg8::A)).unwrap();
         }
         _ => unreachable!(),
     }
@@ -235,17 +254,23 @@ impl<'a> EmitCtx<'a> {
         if let Some(&c) = self.const_vals.get(&v) {
             let b = ((c as u16) >> 8) as u8;
             if b == 0 {
-                emit!(self.asm, "    xor a").unwrap();
+                emit_inst!(self.asm, Xor, b::r8(Reg8::A)).unwrap();
             } else {
-                emit!(self.asm, "    ld a, 0x{b:02X}").unwrap();
+                emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::arg(&b)).unwrap();
             }
         } else if self.val_in_reg.get(&v) == Some(&RegLoc::BC) {
-            emit!(self.asm, "    ld a, b").unwrap();
+            emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::B)).unwrap();
         } else if let Some(&(disp, _)) = self.ix_val_loads.get(&v) {
-            emit!(self.asm, "    ld a, (ix + {})", disp + 1).unwrap();
+            emit_inst!(
+                self.asm,
+                Ld,
+                b::r8(Reg8::A),
+                b::index_arg(crate::lir::IndexReg::IX, b::arg(&(disp + 1)), false)
+            )
+            .unwrap();
         } else {
             let hi_mem = self.fmt_val_addr_mem(v, 1);
-            emit!(self.asm, "    ld a, {hi_mem}").unwrap();
+            emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::arg(&hi_mem)).unwrap();
         }
     }
 
@@ -253,24 +278,24 @@ impl<'a> EmitCtx<'a> {
         let orig_bits = self.possible_bits(term.x_v) & 0x00FF;
         let eff_bits = orig_bits & (term.mask8 as u16);
         if eff_bits == 0 || term.k >= 16 {
-            emit!(self.asm, "    xor a").unwrap();
+            emit_inst!(self.asm, Xor, b::r8(Reg8::A)).unwrap();
             return 0;
         }
         if let Some(&c) = self.const_vals.get(&term.x_v) {
             let b = ((c as u16) & (term.mask8 as u16)) as u8;
             if b == 0 {
-                emit!(self.asm, "    xor a").unwrap();
+                emit_inst!(self.asm, Xor, b::r8(Reg8::A)).unwrap();
             } else {
-                emit!(self.asm, "    ld a, 0x{b:02X}").unwrap();
+                emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::arg(&b)).unwrap();
             }
             return eff_bits;
         }
         self.emit_load_a_from(term.x_v);
         if (orig_bits & !(term.mask8 as u16)) != 0 {
             if term.mask8 == 0 {
-                emit!(self.asm, "    xor a").unwrap();
+                emit_inst!(self.asm, Xor, b::r8(Reg8::A)).unwrap();
             } else {
-                emit!(self.asm, "    and 0x{:02X}", term.mask8).unwrap();
+                emit_inst!(self.asm, And, b::arg(&term.mask8)).unwrap();
             }
         }
         eff_bits
@@ -284,17 +309,17 @@ impl<'a> EmitCtx<'a> {
             eff_bits.wrapping_shl(term.k as u32)
         };
         if term_bits == 0 {
-            emit!(self.asm, "    ld hl, 0").unwrap();
+            emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::imm(0)).unwrap();
         } else if (term_bits & 0xFF00) == 0 {
             let eff = self.emit_load_masked_u8_term_into_a(term);
             emit_shift_a_left_const_for_bits(self.asm, term.k, eff);
-            emit!(self.asm, "    ld l, a").unwrap();
-            emit!(self.asm, "    ld h, 0").unwrap();
+            emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::A)).unwrap();
+            emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::imm(0)).unwrap();
         } else if (term_bits & 0x00FF) == 0 {
             let eff = self.emit_load_masked_u8_term_into_a(term);
             emit_shift_a_left_const_for_bits(self.asm, term.k - 8, eff);
-            emit!(self.asm, "    ld h, a").unwrap();
-            emit!(self.asm, "    ld l, 0").unwrap();
+            emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::r8(Reg8::A)).unwrap();
+            emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::imm(0)).unwrap();
         } else {
             let _eff = self.emit_load_masked_u8_term_into_a(term);
             emit_u8_shl16_from_a(self.asm, term.k, false);
@@ -307,10 +332,16 @@ impl<'a> EmitCtx<'a> {
             return false;
         }
         if let Some(&reg) = self.val_in_reg.get(&term.x_v) {
-            emit!(self.asm, "    ld {reg_dst}, {}", reg.reg8_name()).unwrap();
+            emit_inst!(self.asm, Ld, b::arg(&reg_dst), b::arg(&reg.reg8_name())).unwrap();
             true
         } else if let Some(&(disp, _)) = self.ix_val_loads.get(&term.x_v) {
-            emit!(self.asm, "    ld {reg_dst}, (ix + {disp})").unwrap();
+            emit_inst!(
+                self.asm,
+                Ld,
+                b::arg(&reg_dst),
+                b::index_arg(crate::lir::IndexReg::IX, b::arg(&disp), false)
+            )
+            .unwrap();
             true
         } else {
             false
@@ -335,9 +366,9 @@ impl<'a> EmitCtx<'a> {
             let eff = self.emit_load_masked_u8_term_into_a(term);
             emit_shift_a_left_const_for_bits(self.asm, term.k, eff);
             if self.de_e_init {
-                emit!(self.asm, "    or e").unwrap();
+                emit_inst!(self.asm, Or, b::r8(Reg8::E)).unwrap();
             }
-            emit!(self.asm, "    ld e, a").unwrap();
+            emit_inst!(self.asm, Ld, b::r8(Reg8::E), b::r8(Reg8::A)).unwrap();
             self.de_e_init = true;
         } else if (term_bits & 0x00FF) == 0 {
             if !self.de_d_init && term.k == 8 && self.emit_load_u8_term_direct_reg("d", term) {
@@ -347,34 +378,34 @@ impl<'a> EmitCtx<'a> {
             let eff = self.emit_load_masked_u8_term_into_a(term);
             emit_shift_a_left_const_for_bits(self.asm, term.k - 8, eff);
             if self.de_d_init {
-                emit!(self.asm, "    or d").unwrap();
+                emit_inst!(self.asm, Or, b::r8(Reg8::D)).unwrap();
             }
-            emit!(self.asm, "    ld d, a").unwrap();
+            emit_inst!(self.asm, Ld, b::r8(Reg8::D), b::r8(Reg8::A)).unwrap();
             self.de_d_init = true;
         } else {
             let _eff = self.emit_load_masked_u8_term_into_a(term);
             match (self.de_d_init, self.de_e_init) {
                 (false, false) => {
                     emit_u8_shl16_from_a(self.asm, term.k, false);
-                    emit!(self.asm, "    ex de, hl").unwrap();
+                    emit_inst!(self.asm, Ex, b::r16(Reg16::DE), b::r16(Reg16::HL)).unwrap();
                 }
                 (true, true) => {
                     emit_u8_shl16_from_a(self.asm, term.k, true);
-                    emit!(self.asm, "    ex de, hl").unwrap();
+                    emit_inst!(self.asm, Ex, b::r16(Reg16::DE), b::r16(Reg16::HL)).unwrap();
                 }
                 (false, true) => {
                     emit_u8_shl16_from_a(self.asm, term.k, false);
-                    emit!(self.asm, "    ld a, l").unwrap();
-                    emit!(self.asm, "    or e").unwrap();
-                    emit!(self.asm, "    ld e, a").unwrap();
-                    emit!(self.asm, "    ld d, h").unwrap();
+                    emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::L)).unwrap();
+                    emit_inst!(self.asm, Or, b::r8(Reg8::E)).unwrap();
+                    emit_inst!(self.asm, Ld, b::r8(Reg8::E), b::r8(Reg8::A)).unwrap();
+                    emit_inst!(self.asm, Ld, b::r8(Reg8::D), b::r8(Reg8::H)).unwrap();
                 }
                 (true, false) => {
                     emit_u8_shl16_from_a(self.asm, term.k, false);
-                    emit!(self.asm, "    ld a, h").unwrap();
-                    emit!(self.asm, "    or d").unwrap();
-                    emit!(self.asm, "    ld d, a").unwrap();
-                    emit!(self.asm, "    ld e, l").unwrap();
+                    emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::H)).unwrap();
+                    emit_inst!(self.asm, Or, b::r8(Reg8::D)).unwrap();
+                    emit_inst!(self.asm, Ld, b::r8(Reg8::D), b::r8(Reg8::A)).unwrap();
+                    emit_inst!(self.asm, Ld, b::r8(Reg8::E), b::r8(Reg8::L)).unwrap();
                 }
             }
             self.de_d_init = true;
@@ -391,9 +422,9 @@ impl<'a> EmitCtx<'a> {
         if (bits & 0xFF00) == 0 && non_addr {
             self.emit_load_a_from(val);
             if self.de_e_init {
-                emit!(self.asm, "    or e").unwrap();
+                emit_inst!(self.asm, Or, b::r8(Reg8::E)).unwrap();
             }
-            emit!(self.asm, "    ld e, a").unwrap();
+            emit_inst!(self.asm, Ld, b::r8(Reg8::E), b::r8(Reg8::A)).unwrap();
             self.de_e_init = true;
         } else if (bits & 0x00FF) == 0
             && non_addr
@@ -401,9 +432,9 @@ impl<'a> EmitCtx<'a> {
         {
             self.emit_load_hi_byte_a_from(val);
             if self.de_d_init {
-                emit!(self.asm, "    or d").unwrap();
+                emit_inst!(self.asm, Or, b::r8(Reg8::D)).unwrap();
             }
-            emit!(self.asm, "    ld d, a").unwrap();
+            emit_inst!(self.asm, Ld, b::r8(Reg8::D), b::r8(Reg8::A)).unwrap();
             self.de_d_init = true;
         } else if !self.de_d_init && !self.de_e_init {
             self.emit_load_de_from(val);
@@ -412,18 +443,18 @@ impl<'a> EmitCtx<'a> {
         } else {
             self.emit_load_hl_from(val);
             if self.de_e_init {
-                emit!(self.asm, "    ld a, l").unwrap();
-                emit!(self.asm, "    or e").unwrap();
-                emit!(self.asm, "    ld e, a").unwrap();
+                emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::L)).unwrap();
+                emit_inst!(self.asm, Or, b::r8(Reg8::E)).unwrap();
+                emit_inst!(self.asm, Ld, b::r8(Reg8::E), b::r8(Reg8::A)).unwrap();
             } else {
-                emit!(self.asm, "    ld e, l").unwrap();
+                emit_inst!(self.asm, Ld, b::r8(Reg8::E), b::r8(Reg8::L)).unwrap();
             }
             if self.de_d_init {
-                emit!(self.asm, "    ld a, h").unwrap();
-                emit!(self.asm, "    or d").unwrap();
-                emit!(self.asm, "    ld d, a").unwrap();
+                emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::H)).unwrap();
+                emit_inst!(self.asm, Or, b::r8(Reg8::D)).unwrap();
+                emit_inst!(self.asm, Ld, b::r8(Reg8::D), b::r8(Reg8::A)).unwrap();
             } else {
-                emit!(self.asm, "    ld d, h").unwrap();
+                emit_inst!(self.asm, Ld, b::r8(Reg8::D), b::r8(Reg8::H)).unwrap();
             }
             self.de_d_init = true;
             self.de_e_init = true;
@@ -469,15 +500,15 @@ impl<'a> EmitCtx<'a> {
                             let eff = self.emit_load_masked_u8_term_into_a(term);
                             emit_shift_a_left_const_for_bits(self.asm, term.k, eff);
                             if self.de_e_init {
-                                emit!(self.asm, "    or e").unwrap();
+                                emit_inst!(self.asm, Or, b::r8(Reg8::E)).unwrap();
                             }
                             if const_lo == 0xFF {
-                                emit!(self.asm, "    ld l, 0xFF").unwrap();
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::imm(0xFF)).unwrap();
                             } else {
                                 if const_lo != 0 {
-                                    emit!(self.asm, "    or 0x{const_lo:02X}").unwrap();
+                                    emit_inst!(self.asm, Or, b::arg(&const_lo)).unwrap();
                                 }
-                                emit!(self.asm, "    ld l, a").unwrap();
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::A)).unwrap();
                             }
                         }
                         emit_finish_byte_into_reg(self.asm, "h", "d", self.de_d_init, const_hi);
@@ -497,15 +528,15 @@ impl<'a> EmitCtx<'a> {
                             let eff = self.emit_load_masked_u8_term_into_a(term);
                             emit_shift_a_left_const_for_bits(self.asm, term.k - 8, eff);
                             if self.de_d_init {
-                                emit!(self.asm, "    or d").unwrap();
+                                emit_inst!(self.asm, Or, b::r8(Reg8::D)).unwrap();
                             }
                             if const_hi == 0xFF {
-                                emit!(self.asm, "    ld h, 0xFF").unwrap();
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::imm(0xFF)).unwrap();
                             } else {
                                 if const_hi != 0 {
-                                    emit!(self.asm, "    or 0x{const_hi:02X}").unwrap();
+                                    emit_inst!(self.asm, Or, b::arg(&const_hi)).unwrap();
                                 }
-                                emit!(self.asm, "    ld h, a").unwrap();
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::r8(Reg8::A)).unwrap();
                             }
                         }
                         emit_finish_byte_into_reg(self.asm, "l", "e", self.de_e_init, const_lo);
@@ -520,11 +551,11 @@ impl<'a> EmitCtx<'a> {
                             (false, false) => emit_u8_shl16_from_a(self.asm, term.k, false),
                             (true, true) => emit_u8_shl16_from_a(self.asm, term.k, true),
                             (false, true) => {
-                                emit!(self.asm, "    ld d, 0").unwrap();
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::D), b::imm(0)).unwrap();
                                 emit_u8_shl16_from_a(self.asm, term.k, true);
                             }
                             (true, false) => {
-                                emit!(self.asm, "    ld e, 0").unwrap();
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::E), b::imm(0)).unwrap();
                                 emit_u8_shl16_from_a(self.asm, term.k, true);
                             }
                         }
@@ -555,10 +586,10 @@ impl<'a> EmitCtx<'a> {
                 }
 
                 if self.de_d_init && self.de_e_init && const_lo == 0 && const_hi == 0 {
-                    emit!(self.asm, "    ex de, hl").unwrap();
+                    emit_inst!(self.asm, Ex, b::r16(Reg16::DE), b::r16(Reg16::HL)).unwrap();
                 } else if !self.de_d_init && !self.de_e_init {
                     let w = ((const_hi as u16) << 8) | (const_lo as u16);
-                    emit!(self.asm, "    ld hl, 0x{w:04X}").unwrap();
+                    emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::arg(&w)).unwrap();
                 } else {
                     emit_finish_byte_into_reg(self.asm, "l", "e", self.de_e_init, const_lo);
                     emit_finish_byte_into_reg(self.asm, "h", "d", self.de_d_init, const_hi);
@@ -582,30 +613,60 @@ impl<'a> EmitCtx<'a> {
         if next_bb_id == Some(then_bb) {
             let no_ovf_false = if want_lt { "p" } else { "m" };
             let ovf_false = if want_lt { "m" } else { "p" };
-            emit!(self.asm, "    jp pe, {ovf_lbl}").unwrap();
-            emit!(self.asm, "    jp {no_ovf_false}, {fname}_bb{else_bb}").unwrap();
-            emit!(self.tail_cold_stubs, "{ovf_lbl}:").unwrap();
-            emit!(
-                self.tail_cold_stubs,
-                "    jp {ovf_false}, {fname}_bb{else_bb}"
+            emit_inst!(self.asm, Jp, b::symbol("pe".to_string()), b::arg(&ovf_lbl)).unwrap();
+            emit_inst!(
+                self.asm,
+                Jp,
+                b::arg(&no_ovf_false),
+                b::symbol(format!("{}_bb{}", fname, else_bb))
             )
             .unwrap();
-            emit!(self.tail_cold_stubs, "    jp {fname}_bb{then_bb}").unwrap();
+            self.tail_cold_stubs
+                .emit_item(crate::lir::LirItem::Label(format!("{}", ovf_lbl)))
+                .unwrap();
+            emit_inst!(
+                self.tail_cold_stubs,
+                Jp,
+                b::arg(&ovf_false),
+                b::symbol(format!("{}_bb{}", fname, else_bb))
+            )
+            .unwrap();
+            emit_inst!(
+                self.tail_cold_stubs,
+                Jp,
+                b::symbol(format!("{}_bb{}", fname, then_bb))
+            )
+            .unwrap();
         } else {
             let no_ovf_true = if want_lt { "m" } else { "p" };
             let ovf_true = if want_lt { "p" } else { "m" };
-            emit!(self.asm, "    jp pe, {ovf_lbl}").unwrap();
-            emit!(self.asm, "    jp {no_ovf_true}, {fname}_bb{then_bb}").unwrap();
-            if next_bb_id != Some(else_bb) {
-                emit!(self.asm, "    jp {fname}_bb{else_bb}").unwrap();
-            }
-            emit!(self.tail_cold_stubs, "{ovf_lbl}:").unwrap();
-            emit!(
-                self.tail_cold_stubs,
-                "    jp {ovf_true}, {fname}_bb{then_bb}"
+            emit_inst!(self.asm, Jp, b::symbol("pe".to_string()), b::arg(&ovf_lbl)).unwrap();
+            emit_inst!(
+                self.asm,
+                Jp,
+                b::arg(&no_ovf_true),
+                b::symbol(format!("{}_bb{}", fname, then_bb))
             )
             .unwrap();
-            emit!(self.tail_cold_stubs, "    jp {fname}_bb{else_bb}").unwrap();
+            if next_bb_id != Some(else_bb) {
+                emit_inst!(self.asm, Jp, b::symbol(format!("{}_bb{}", fname, else_bb))).unwrap();
+            }
+            self.tail_cold_stubs
+                .emit_item(crate::lir::LirItem::Label(format!("{}", ovf_lbl)))
+                .unwrap();
+            emit_inst!(
+                self.tail_cold_stubs,
+                Jp,
+                b::arg(&ovf_true),
+                b::symbol(format!("{}_bb{}", fname, then_bb))
+            )
+            .unwrap();
+            emit_inst!(
+                self.tail_cold_stubs,
+                Jp,
+                b::symbol(format!("{}_bb{}", fname, else_bb))
+            )
+            .unwrap();
         }
     }
 
@@ -615,17 +676,29 @@ impl<'a> EmitCtx<'a> {
         let done_lbl = self.fresh_label("cmp");
         let no_ovf_true = if want_lt { "m" } else { "p" };
         let ovf_true = if want_lt { "p" } else { "m" };
-        emit!(self.asm, "    ld a, 1").unwrap();
-        emit!(self.asm, "    jp pe, {ovf_lbl}").unwrap();
-        emit!(self.asm, "    jp {no_ovf_true}, {done_lbl}").unwrap();
-        emit!(self.asm, "{false_lbl}:").unwrap();
-        emit!(self.asm, "    xor a").unwrap();
-        emit!(self.asm, "{done_lbl}:").unwrap();
+        emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::imm(1)).unwrap();
+        emit_inst!(self.asm, Jp, b::symbol("pe".to_string()), b::arg(&ovf_lbl)).unwrap();
+        emit_inst!(self.asm, Jp, b::arg(&no_ovf_true), b::arg(&done_lbl)).unwrap();
+        self.asm
+            .emit_item(crate::lir::LirItem::Label(format!("{}", false_lbl)))
+            .unwrap();
+        emit_inst!(self.asm, Xor, b::r8(Reg8::A)).unwrap();
+        self.asm
+            .emit_item(crate::lir::LirItem::Label(format!("{}", done_lbl)))
+            .unwrap();
         self.emit_store_dst_a(dst);
 
-        emit!(self.tail_cold_stubs, "{ovf_lbl}:").unwrap();
-        emit!(self.tail_cold_stubs, "    jp {ovf_true}, {done_lbl}").unwrap();
-        emit!(self.tail_cold_stubs, "    jp {false_lbl}").unwrap();
+        self.tail_cold_stubs
+            .emit_item(crate::lir::LirItem::Label(format!("{}", ovf_lbl)))
+            .unwrap();
+        emit_inst!(
+            self.tail_cold_stubs,
+            Jp,
+            b::arg(&ovf_true),
+            b::arg(&done_lbl)
+        )
+        .unwrap();
+        emit_inst!(self.tail_cold_stubs, Jp, b::arg(&false_lbl)).unwrap();
     }
 
     /// Matches signed `i16` ordered comparisons reducible to an exact signed high-byte `H`
@@ -661,9 +734,7 @@ impl<'a> EmitCtx<'a> {
             IrBinOp::Lt | IrBinOp::Ge if (c_i16 as u16) & 0x00FF == 0 => {
                 Some((var_v, norm_op == IrBinOp::Lt, (c_i16 >> 8) as i8))
             }
-            IrBinOp::Le | IrBinOp::Gt
-                if c_i16 < i16::MAX && ((c_i16 + 1) as u16) & 0x00FF == 0 =>
-            {
+            IrBinOp::Le | IrBinOp::Gt if c_i16 < i16::MAX && ((c_i16 + 1) as u16) & 0x00FF == 0 => {
                 Some((var_v, norm_op == IrBinOp::Le, ((c_i16 + 1) >> 8) as i8))
             }
             _ => None,
@@ -673,41 +744,49 @@ impl<'a> EmitCtx<'a> {
     fn emit_signed_i16_high_byte_xor_cp(&mut self, var_v: ValueId, h_k: i8) {
         if let Some(&cv) = self.const_vals.get(&var_v) {
             let hb = (((cv as i16) >> 8) as u8) ^ 0x80;
-            emit!(self.asm, "    ld a, 0x{hb:02X}").unwrap();
+            emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::arg(&hb)).unwrap();
         } else {
             if self.val_in_reg.get(&var_v) == Some(&RegLoc::BC) {
-                emit!(self.asm, "    ld a, b").unwrap();
+                emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::B)).unwrap();
             } else if let Some(&(disp, _)) = self.ix_val_loads.get(&var_v)
                 && let Some(hi_d) = disp.checked_add(1)
             {
-                emit!(self.asm, "    ld a, (ix + {hi_d})").unwrap();
+                emit_inst!(
+                    self.asm,
+                    Ld,
+                    b::r8(Reg8::A),
+                    b::index_arg(crate::lir::IndexReg::IX, b::arg(&hi_d), false)
+                )
+                .unwrap();
             } else {
                 let hi_mem = self.fmt_val_addr_mem(var_v, 1);
-                emit!(self.asm, "    ld a, {hi_mem}").unwrap();
+                emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::arg(&hi_mem)).unwrap();
             }
-            emit!(self.asm, "    xor 0x80").unwrap();
+            emit_inst!(self.asm, Xor, b::imm(0x80)).unwrap();
         }
         let cb = (h_k as u8) ^ 0x80;
-        emit!(self.asm, "    cp 0x{cb:02X}").unwrap();
+        emit_inst!(self.asm, Cp, b::arg(&cb)).unwrap();
     }
 
     fn emit_bool_from_cc(&mut self, cc: &str, dst: ValueId) {
         match cc {
             "c" => {
-                emit!(self.asm, "    ld a, 0").unwrap();
-                emit!(self.asm, "    rla").unwrap();
+                emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::imm(0)).unwrap();
+                emit_inst!(self.asm, Rla).unwrap();
             }
             "nc" => {
-                emit!(self.asm, "    ccf").unwrap();
-                emit!(self.asm, "    ld a, 0").unwrap();
-                emit!(self.asm, "    rla").unwrap();
+                emit_inst!(self.asm, Ccf).unwrap();
+                emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::imm(0)).unwrap();
+                emit_inst!(self.asm, Rla).unwrap();
             }
             _ => {
                 let done = self.fresh_label("cmp");
-                emit!(self.asm, "    ld a, 1").unwrap();
-                emit!(self.asm, "    jr {cc}, {done}").unwrap();
-                emit!(self.asm, "    xor a").unwrap();
-                emit!(self.asm, "{done}:").unwrap();
+                emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::imm(1)).unwrap();
+                emit_inst!(self.asm, Jr, b::arg(&cc), b::arg(&done)).unwrap();
+                emit_inst!(self.asm, Xor, b::r8(Reg8::A)).unwrap();
+                self.asm
+                    .emit_item(crate::lir::LirItem::Label(format!("{}", done)))
+                    .unwrap();
             }
         }
         self.emit_store_dst_a(dst);
@@ -726,79 +805,123 @@ impl<'a> EmitCtx<'a> {
                     let combined = lo | hi;
                     if first {
                         if combined == 0 {
-                            emit!(self.asm, "    xor a").unwrap();
+                            emit_inst!(self.asm, Xor, b::r8(Reg8::A)).unwrap();
                         } else {
-                            emit!(self.asm, "    ld a, 0x{combined:02X}").unwrap();
-                            emit!(self.asm, "    or a").unwrap();
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::arg(&combined)).unwrap();
+                            emit_inst!(self.asm, Or, b::r8(Reg8::A)).unwrap();
                         }
                         first = false;
                     } else if combined != 0 {
-                        emit!(self.asm, "    or 0x{combined:02X}").unwrap();
+                        emit_inst!(self.asm, Or, b::arg(&combined)).unwrap();
                     }
                 } else if let Some(&(disp, _)) = self.ix_val_loads.get(&leaf)
                     && disp <= 126
                 {
                     if first {
-                        emit!(self.asm, "    ld a, (ix + {disp})").unwrap();
-                        emit!(self.asm, "    or (ix + {})", disp + 1).unwrap();
+                        emit_inst!(
+                            self.asm,
+                            Ld,
+                            b::r8(Reg8::A),
+                            b::index_arg(crate::lir::IndexReg::IX, b::arg(&disp), false)
+                        )
+                        .unwrap();
+                        emit_inst!(
+                            self.asm,
+                            Or,
+                            b::index_arg(crate::lir::IndexReg::IX, b::arg(&(disp + 1)), false,)
+                        )
+                        .unwrap();
                         first = false;
                     } else {
-                        emit!(self.asm, "    or (ix + {disp})").unwrap();
-                        emit!(self.asm, "    or (ix + {})", disp + 1).unwrap();
+                        emit_inst!(
+                            self.asm,
+                            Or,
+                            b::index_arg(crate::lir::IndexReg::IX, b::arg(&disp), false,)
+                        )
+                        .unwrap();
+                        emit_inst!(
+                            self.asm,
+                            Or,
+                            b::index_arg(crate::lir::IndexReg::IX, b::arg(&(disp + 1)), false,)
+                        )
+                        .unwrap();
                     }
                 } else if self.val_in_reg.get(&leaf) == Some(&RegLoc::BC) {
                     if first {
-                        emit!(self.asm, "    ld a, b").unwrap();
-                        emit!(self.asm, "    or c").unwrap();
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::B)).unwrap();
+                        emit_inst!(self.asm, Or, b::r8(Reg8::C)).unwrap();
                         first = false;
                     } else {
-                        emit!(self.asm, "    or b").unwrap();
-                        emit!(self.asm, "    or c").unwrap();
+                        emit_inst!(self.asm, Or, b::r8(Reg8::B)).unwrap();
+                        emit_inst!(self.asm, Or, b::r8(Reg8::C)).unwrap();
                     }
                 } else {
                     // Load into HL without disturbing A (direct 16-bit load).
                     let va = self.fmt_val_mem(leaf);
-                    emit!(self.asm, "    ld hl, {va}").unwrap();
+                    emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::arg(&va)).unwrap();
                     self.hl_ptr = None;
                     self.hl_val = None;
                     if first {
-                        emit!(self.asm, "    ld a, h").unwrap();
-                        emit!(self.asm, "    or l").unwrap();
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::H)).unwrap();
+                        emit_inst!(self.asm, Or, b::r8(Reg8::L)).unwrap();
                         first = false;
                     } else {
-                        emit!(self.asm, "    or h").unwrap();
-                        emit!(self.asm, "    or l").unwrap();
+                        emit_inst!(self.asm, Or, b::r8(Reg8::H)).unwrap();
+                        emit_inst!(self.asm, Or, b::r8(Reg8::L)).unwrap();
                     }
                 }
             }
             return;
         }
         if self.val_in_reg.get(&var_v) == Some(&RegLoc::BC) {
-            emit!(self.asm, "    ld a, b").unwrap();
-            emit!(self.asm, "    or c").unwrap();
+            emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::B)).unwrap();
+            emit_inst!(self.asm, Or, b::r8(Reg8::C)).unwrap();
         } else if let Some(&(disp, _)) = self.ix_val_loads.get(&var_v)
             && disp <= 126
         {
-            emit!(self.asm, "    ld a, (ix + {disp})").unwrap();
-            emit!(self.asm, "    or (ix + {})", disp + 1).unwrap();
+            emit_inst!(
+                self.asm,
+                Ld,
+                b::r8(Reg8::A),
+                b::index_arg(crate::lir::IndexReg::IX, b::arg(&disp), false)
+            )
+            .unwrap();
+            emit_inst!(
+                self.asm,
+                Or,
+                b::index_arg(crate::lir::IndexReg::IX, b::arg(&(disp + 1)), false,)
+            )
+            .unwrap();
         } else {
             self.emit_load_hl_from(var_v);
-            emit!(self.asm, "    ld a, h").unwrap();
-            emit!(self.asm, "    or l").unwrap();
+            emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::H)).unwrap();
+            emit_inst!(self.asm, Or, b::r8(Reg8::L)).unwrap();
         }
     }
 
     fn emit_load_16_into_bc(&mut self, v: ValueId) {
         if let Some(&c) = self.const_vals.get(&v) {
-            emit!(self.asm, "    ld bc, 0x{:04X}", c as u16).unwrap();
+            emit_inst!(self.asm, Ld, b::r16(Reg16::BC), b::arg(&(c as u16))).unwrap();
         } else if self.val_in_reg.get(&v) == Some(&RegLoc::BC) {
             // already in BC
         } else if let Some(&(disp, _)) = self.ix_val_loads.get(&v) {
-            emit!(self.asm, "    ld c, (ix + {disp})").unwrap();
-            emit!(self.asm, "    ld b, (ix + {})", disp + 1).unwrap();
+            emit_inst!(
+                self.asm,
+                Ld,
+                b::r8(Reg8::C),
+                b::index_arg(crate::lir::IndexReg::IX, b::arg(&disp), false)
+            )
+            .unwrap();
+            emit_inst!(
+                self.asm,
+                Ld,
+                b::r8(Reg8::B),
+                b::index_arg(crate::lir::IndexReg::IX, b::arg(&(disp + 1)), false)
+            )
+            .unwrap();
         } else {
             let va = self.fmt_val_mem(v);
-            emit!(self.asm, "    ld bc, {va}").unwrap();
+            emit_inst!(self.asm, Ld, b::r16(Reg16::BC), b::arg(&va)).unwrap();
         }
     }
 
@@ -811,13 +934,13 @@ impl<'a> EmitCtx<'a> {
                 if from_sz == 1 {
                     this.emit_load_a_from(src);
                     let (lo, hi) = if reg == "de" { ("e", "d") } else { ("c", "b") };
-                    emit!(this.asm, "    ld {lo}, a").unwrap();
+                    emit_inst!(this.asm, Ld, b::arg(&lo), b::r8(Reg8::A)).unwrap();
                     if signed {
-                        emit!(this.asm, "    add a, a").unwrap();
-                        emit!(this.asm, "    sbc a, a").unwrap();
-                        emit!(this.asm, "    ld {hi}, a").unwrap();
+                        emit_inst!(this.asm, Add, b::r8(Reg8::A), b::r8(Reg8::A)).unwrap();
+                        emit_inst!(this.asm, Sbc, b::r8(Reg8::A), b::r8(Reg8::A)).unwrap();
+                        emit_inst!(this.asm, Ld, b::arg(&hi), b::r8(Reg8::A)).unwrap();
                     } else {
-                        emit!(this.asm, "    ld {hi}, 0").unwrap();
+                        emit_inst!(this.asm, Ld, b::arg(&hi), b::imm(0)).unwrap();
                     }
                 } else if reg == "de" {
                     this.emit_load_de_from(src);
@@ -841,25 +964,37 @@ impl<'a> EmitCtx<'a> {
             if hi && flip_msb {
                 w ^= 0x8000;
             }
-            emit!(self.asm, "    ld {reg}, 0x{w:04X}").unwrap();
+            emit_inst!(self.asm, Ld, b::arg(&reg), b::arg(&w)).unwrap();
         } else if let Some(&(disp, _)) = self.ix_val_loads.get(&v) {
             let d0 = if hi { disp + 2 } else { disp };
             let (lo_r, hi_r) = if reg == "hl" { ("l", "h") } else { ("e", "d") };
-            emit!(self.asm, "    ld {lo_r}, (ix + {d0})").unwrap();
-            emit!(self.asm, "    ld {hi_r}, (ix + {})", d0 + 1).unwrap();
+            emit_inst!(
+                self.asm,
+                Ld,
+                b::arg(&lo_r),
+                b::index_arg(crate::lir::IndexReg::IX, b::arg(&d0), false)
+            )
+            .unwrap();
+            emit_inst!(
+                self.asm,
+                Ld,
+                b::arg(&hi_r),
+                b::index_arg(crate::lir::IndexReg::IX, b::arg(&(d0 + 1)), false)
+            )
+            .unwrap();
             if hi && flip_msb {
-                emit!(self.asm, "    ld a, {hi_r}").unwrap();
-                emit!(self.asm, "    xor 0x80").unwrap();
-                emit!(self.asm, "    ld {hi_r}, a").unwrap();
+                emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::arg(&hi_r)).unwrap();
+                emit_inst!(self.asm, Xor, b::imm(0x80)).unwrap();
+                emit_inst!(self.asm, Ld, b::arg(&hi_r), b::r8(Reg8::A)).unwrap();
             }
         } else {
             let addr = self.fmt_val_addr_mem(v, if hi { 2 } else { 0 });
-            emit!(self.asm, "    ld {reg}, {addr}").unwrap();
+            emit_inst!(self.asm, Ld, b::arg(&reg), b::arg(&addr)).unwrap();
             if hi && flip_msb {
                 let hi_r = if reg == "hl" { "h" } else { "d" };
-                emit!(self.asm, "    ld a, {hi_r}").unwrap();
-                emit!(self.asm, "    xor 0x80").unwrap();
-                emit!(self.asm, "    ld {hi_r}, a").unwrap();
+                emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::arg(&hi_r)).unwrap();
+                emit_inst!(self.asm, Xor, b::imm(0x80)).unwrap();
+                emit_inst!(self.asm, Ld, b::arg(&hi_r), b::r8(Reg8::A)).unwrap();
             }
         }
     }
@@ -870,58 +1005,59 @@ impl<'a> EmitCtx<'a> {
                 (self.const_vals.get(&a_val), self.const_vals.get(&b_val))
             {
                 if (ca as u32) == (cb as u32) {
-                    emit!(self.asm, "    xor a").unwrap();
+                    emit_inst!(self.asm, Xor, b::r8(Reg8::A)).unwrap();
                 } else {
-                    emit!(self.asm, "    ld a, 1").unwrap();
-                    emit!(self.asm, "    or a").unwrap();
+                    emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::imm(1)).unwrap();
+                    emit_inst!(self.asm, Or, b::r8(Reg8::A)).unwrap();
                 }
                 return;
             }
-            let (var_a, var_b) = if self.const_vals.contains_key(&a_val)
-                && !self.const_vals.contains_key(&b_val)
-            {
-                (b_val, a_val)
-            } else {
-                (a_val, b_val)
-            };
+            let (var_a, var_b) =
+                if self.const_vals.contains_key(&a_val) && !self.const_vals.contains_key(&b_val) {
+                    (b_val, a_val)
+                } else {
+                    (a_val, b_val)
+                };
             let const_b = self.const_vals.get(&var_b).map(|&c| c as u32);
             let ne_lbl = self.fresh_label("cmp32_ne");
             self.emit_load_word32(var_a, false, "hl", false);
             if const_b.is_some_and(|u| (u & 0xFFFF) == 0) {
-                emit!(self.asm, "    ld a, h").unwrap();
-                emit!(self.asm, "    or l").unwrap();
+                emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::H)).unwrap();
+                emit_inst!(self.asm, Or, b::r8(Reg8::L)).unwrap();
             } else {
                 self.emit_load_word32(var_b, false, "de", false);
-                emit!(self.asm, "    or a").unwrap();
-                emit!(self.asm, "    sbc hl, de").unwrap();
+                emit_inst!(self.asm, Or, b::r8(Reg8::A)).unwrap();
+                emit_inst!(self.asm, Sbc, b::r16(Reg16::HL), b::r16(Reg16::DE)).unwrap();
             }
-            emit!(self.asm, "    jr nz, {ne_lbl}").unwrap();
+            emit_inst!(self.asm, Jr, b::symbol("nz".to_string()), b::arg(&ne_lbl)).unwrap();
             self.emit_load_word32(var_a, true, "hl", false);
             if const_b.is_some_and(|u| (u >> 16) == 0) {
-                emit!(self.asm, "    ld a, h").unwrap();
-                emit!(self.asm, "    or l").unwrap();
+                emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::H)).unwrap();
+                emit_inst!(self.asm, Or, b::r8(Reg8::L)).unwrap();
             } else {
                 self.emit_load_word32(var_b, true, "de", false);
-                emit!(self.asm, "    or a").unwrap();
-                emit!(self.asm, "    sbc hl, de").unwrap();
+                emit_inst!(self.asm, Or, b::r8(Reg8::A)).unwrap();
+                emit_inst!(self.asm, Sbc, b::r16(Reg16::HL), b::r16(Reg16::DE)).unwrap();
             }
-            emit!(self.asm, "{ne_lbl}:").unwrap();
+            self.asm
+                .emit_item(crate::lir::LirItem::Label(format!("{}", ne_lbl)))
+                .unwrap();
             return;
         }
         self.emit_load_word32(a_val, false, "hl", false);
         self.emit_load_word32(b_val, false, "de", false);
-        emit!(self.asm, "    or a").unwrap();
-        emit!(self.asm, "    sbc hl, de").unwrap();
+        emit_inst!(self.asm, Or, b::r8(Reg8::A)).unwrap();
+        emit_inst!(self.asm, Sbc, b::r16(Reg16::HL), b::r16(Reg16::DE)).unwrap();
         if signed {
-            emit!(self.asm, "    push af").unwrap();
+            emit_inst!(self.asm, Push, b::r16(Reg16::AF)).unwrap();
             self.emit_load_word32(a_val, true, "hl", true);
             self.emit_load_word32(b_val, true, "de", true);
-            emit!(self.asm, "    pop af").unwrap();
+            emit_inst!(self.asm, Pop, b::r16(Reg16::AF)).unwrap();
         } else {
             self.emit_load_word32(a_val, true, "hl", false);
             self.emit_load_word32(b_val, true, "de", false);
         }
-        emit!(self.asm, "    sbc hl, de").unwrap();
+        emit_inst!(self.asm, Sbc, b::r16(Reg16::HL), b::r16(Reg16::DE)).unwrap();
     }
 
     pub(super) fn emit_fused_cmp_branch(
@@ -939,11 +1075,23 @@ impl<'a> EmitCtx<'a> {
 
         let emit_branch_cc = |cc: &'static str, asm: &mut LirEmission| {
             if next_bb_id == Some(then_bb) {
-                emit!(asm, "    jp {}, {fname}_bb{else_bb}", invert_cc(cc)).unwrap();
+                emit_inst!(
+                    asm,
+                    Jp,
+                    b::arg(&invert_cc(cc)),
+                    b::symbol(format!("{}_bb{}", fname, else_bb))
+                )
+                .unwrap();
             } else {
-                emit!(asm, "    jp {cc}, {fname}_bb{then_bb}").unwrap();
+                emit_inst!(
+                    asm,
+                    Jp,
+                    b::arg(&cc),
+                    b::symbol(format!("{}_bb{}", fname, then_bb))
+                )
+                .unwrap();
                 if next_bb_id != Some(else_bb) {
-                    emit!(asm, "    jp {fname}_bb{else_bb}").unwrap();
+                    emit_inst!(asm, Jp, b::symbol(format!("{}_bb{}", fname, else_bb))).unwrap();
                 }
             }
         };
@@ -970,7 +1118,7 @@ impl<'a> EmitCtx<'a> {
                 match norm_op {
                     IrBinOp::Lt | IrBinOp::Ge => {
                         self.emit_load_hl_from(var_v);
-                        emit!(self.asm, "    bit 7, h").unwrap();
+                        emit_inst!(self.asm, Bit, b::imm(7), b::r8(Reg8::H)).unwrap();
                         let cc = if norm_op == IrBinOp::Lt { "nz" } else { "z" };
                         emit_branch_cc(cc, self.asm);
                         return;
@@ -982,16 +1130,39 @@ impl<'a> EmitCtx<'a> {
                             (else_bb, then_bb)
                         };
                         self.emit_load_hl_from(var_v);
-                        emit!(self.asm, "    ld a, h").unwrap();
-                        emit!(self.asm, "    or l").unwrap();
-                        emit!(self.asm, "    jp z, {fname}_bb{false_bb}").unwrap();
-                        emit!(self.asm, "    bit 7, h").unwrap();
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::H)).unwrap();
+                        emit_inst!(self.asm, Or, b::r8(Reg8::L)).unwrap();
+                        emit_inst!(
+                            self.asm,
+                            Jp,
+                            b::symbol("z".to_string()),
+                            b::symbol(format!("{}_bb{}", fname, false_bb))
+                        )
+                        .unwrap();
+                        emit_inst!(self.asm, Bit, b::imm(7), b::r8(Reg8::H)).unwrap();
                         if next_bb_id == Some(true_bb) {
-                            emit!(self.asm, "    jp nz, {fname}_bb{false_bb}").unwrap();
+                            emit_inst!(
+                                self.asm,
+                                Jp,
+                                b::symbol("nz".to_string()),
+                                b::symbol(format!("{}_bb{}", fname, false_bb))
+                            )
+                            .unwrap();
                         } else {
-                            emit!(self.asm, "    jp z, {fname}_bb{true_bb}").unwrap();
+                            emit_inst!(
+                                self.asm,
+                                Jp,
+                                b::symbol("z".to_string()),
+                                b::symbol(format!("{}_bb{}", fname, true_bb))
+                            )
+                            .unwrap();
                             if next_bb_id != Some(false_bb) {
-                                emit!(self.asm, "    jp {fname}_bb{false_bb}").unwrap();
+                                emit_inst!(
+                                    self.asm,
+                                    Jp,
+                                    b::symbol(format!("{}_bb{}", fname, false_bb))
+                                )
+                                .unwrap();
                             }
                         }
                         return;
@@ -1002,14 +1173,20 @@ impl<'a> EmitCtx<'a> {
             if let Some((var_v, want_lt, h_k)) = self.match_signed_i16_high_byte_cmp(op, lhs, rhs) {
                 if h_k == 0 {
                     if self.val_in_reg.get(&var_v) == Some(&RegLoc::BC) {
-                        emit!(self.asm, "    bit 7, b").unwrap();
+                        emit_inst!(self.asm, Bit, b::imm(7), b::r8(Reg8::B)).unwrap();
                     } else if let Some(&(disp, _)) = self.ix_val_loads.get(&var_v)
                         && let Some(hi_d) = disp.checked_add(1)
                     {
-                        emit!(self.asm, "    bit 7, (ix + {hi_d})").unwrap();
+                        emit_inst!(
+                            self.asm,
+                            Bit,
+                            b::imm(7),
+                            b::index_arg(crate::lir::IndexReg::IX, b::arg(&hi_d), false)
+                        )
+                        .unwrap();
                     } else {
                         self.emit_load_hl_from(var_v);
-                        emit!(self.asm, "    bit 7, h").unwrap();
+                        emit_inst!(self.asm, Bit, b::imm(7), b::r8(Reg8::H)).unwrap();
                     }
                     emit_branch_cc(if want_lt { "nz" } else { "z" }, self.asm);
                 } else {
@@ -1022,58 +1199,53 @@ impl<'a> EmitCtx<'a> {
 
         // Fast idiom 2: 16-bit compact unsigned/equality constant compares
         if sz == 2 {
-            let (norm_op, var_v, const_opt) = if self.const_vals.contains_key(&lhs)
-                && !self.const_vals.contains_key(&rhs)
-            {
-                let flipped = match op {
-                    IrBinOp::Eq => IrBinOp::Eq,
-                    IrBinOp::Ne => IrBinOp::Ne,
-                    IrBinOp::Lt => IrBinOp::Gt,
-                    IrBinOp::Le => IrBinOp::Ge,
-                    IrBinOp::Gt => IrBinOp::Lt,
-                    IrBinOp::Ge => IrBinOp::Le,
-                    _ => unreachable!(),
+            let (norm_op, var_v, const_opt) =
+                if self.const_vals.contains_key(&lhs) && !self.const_vals.contains_key(&rhs) {
+                    let flipped = match op {
+                        IrBinOp::Eq => IrBinOp::Eq,
+                        IrBinOp::Ne => IrBinOp::Ne,
+                        IrBinOp::Lt => IrBinOp::Gt,
+                        IrBinOp::Le => IrBinOp::Ge,
+                        IrBinOp::Gt => IrBinOp::Lt,
+                        IrBinOp::Ge => IrBinOp::Le,
+                        _ => unreachable!(),
+                    };
+                    (flipped, rhs, self.const_vals.get(&lhs).copied())
+                } else {
+                    (op, lhs, self.const_vals.get(&rhs).copied())
                 };
-                (flipped, rhs, self.const_vals.get(&lhs).copied())
-            } else {
-                (op, lhs, self.const_vals.get(&rhs).copied())
-            };
             if let Some(c_raw) = const_opt {
                 match (norm_op, c_raw, signed) {
-                    (IrBinOp::Eq, 0, _)
-                    | (IrBinOp::Lt, 1, false)
-                    | (IrBinOp::Le, 0, false) => {
+                    (IrBinOp::Eq, 0, _) | (IrBinOp::Lt, 1, false) | (IrBinOp::Le, 0, false) => {
                         self.emit_or_zero_16_var(var_v);
                         emit_branch_cc("z", self.asm);
                         return;
                     }
-                    (IrBinOp::Ne, 0, _)
-                    | (IrBinOp::Ge, 1, false)
-                    | (IrBinOp::Gt, 0, false) => {
+                    (IrBinOp::Ne, 0, _) | (IrBinOp::Ge, 1, false) | (IrBinOp::Gt, 0, false) => {
                         self.emit_or_zero_16_var(var_v);
                         emit_branch_cc("nz", self.asm);
                         return;
                     }
                     (IrBinOp::Eq | IrBinOp::Ne, 1, _) => {
                         self.emit_load_hl_from(var_v);
-                        emit!(self.asm, "    dec hl").unwrap();
-                        emit!(self.asm, "    ld a, h").unwrap();
-                        emit!(self.asm, "    or l").unwrap();
+                        emit_inst!(self.asm, Dec, b::r16(Reg16::HL)).unwrap();
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::H)).unwrap();
+                        emit_inst!(self.asm, Or, b::r8(Reg8::L)).unwrap();
                         let cc = if norm_op == IrBinOp::Eq { "z" } else { "nz" };
                         emit_branch_cc(cc, self.asm);
                         return;
                     }
                     (IrBinOp::Lt, 256, false) | (IrBinOp::Le, 255, false) => {
                         self.emit_load_hl_from(var_v);
-                        emit!(self.asm, "    ld a, h").unwrap();
-                        emit!(self.asm, "    or a").unwrap();
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::H)).unwrap();
+                        emit_inst!(self.asm, Or, b::r8(Reg8::A)).unwrap();
                         emit_branch_cc("z", self.asm);
                         return;
                     }
                     (IrBinOp::Ge, 256, false) | (IrBinOp::Gt, 255, false) => {
                         self.emit_load_hl_from(var_v);
-                        emit!(self.asm, "    ld a, h").unwrap();
-                        emit!(self.asm, "    or a").unwrap();
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::H)).unwrap();
+                        emit_inst!(self.asm, Or, b::r8(Reg8::A)).unwrap();
                         emit_branch_cc("nz", self.asm);
                         return;
                     }
@@ -1083,14 +1255,20 @@ impl<'a> EmitCtx<'a> {
             if let Some((var_v, want_lt, h_k)) = self.match_signed_i16_high_byte_cmp(op, lhs, rhs) {
                 if h_k == 0 {
                     if self.val_in_reg.get(&var_v) == Some(&RegLoc::BC) {
-                        emit!(self.asm, "    bit 7, b").unwrap();
+                        emit_inst!(self.asm, Bit, b::imm(7), b::r8(Reg8::B)).unwrap();
                     } else if let Some(&(disp, _)) = self.ix_val_loads.get(&var_v)
                         && let Some(hi_d) = disp.checked_add(1)
                     {
-                        emit!(self.asm, "    bit 7, (ix + {hi_d})").unwrap();
+                        emit_inst!(
+                            self.asm,
+                            Bit,
+                            b::imm(7),
+                            b::index_arg(crate::lir::IndexReg::IX, b::arg(&hi_d), false)
+                        )
+                        .unwrap();
                     } else {
                         self.emit_load_hl_from(var_v);
-                        emit!(self.asm, "    bit 7, h").unwrap();
+                        emit_inst!(self.asm, Bit, b::imm(7), b::r8(Reg8::H)).unwrap();
                     }
                     emit_branch_cc(if want_lt { "nz" } else { "z" }, self.asm);
                 } else {
@@ -1132,10 +1310,10 @@ impl<'a> EmitCtx<'a> {
             };
             if let Some((var_v, cc)) = zero_target {
                 self.emit_load_hlde_from(var_v);
-                emit!(self.asm, "    ld a, e").unwrap();
-                emit!(self.asm, "    or d").unwrap();
-                emit!(self.asm, "    or l").unwrap();
-                emit!(self.asm, "    or h").unwrap();
+                emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::E)).unwrap();
+                emit_inst!(self.asm, Or, b::r8(Reg8::D)).unwrap();
+                emit_inst!(self.asm, Or, b::r8(Reg8::L)).unwrap();
+                emit_inst!(self.asm, Or, b::r8(Reg8::H)).unwrap();
                 emit_branch_cc(cc, self.asm);
                 return;
             }
@@ -1148,7 +1326,7 @@ impl<'a> EmitCtx<'a> {
                 || (!signed && matches!(op, IrBinOp::Gt | IrBinOp::Le)))
         {
             self.emit_load_a_from(lhs);
-            emit!(self.asm, "    or a").unwrap();
+            emit_inst!(self.asm, Or, b::r8(Reg8::A)).unwrap();
             let cc = match op {
                 IrBinOp::Eq | IrBinOp::Le => "z",
                 IrBinOp::Ne | IrBinOp::Gt => "nz",
@@ -1166,7 +1344,7 @@ impl<'a> EmitCtx<'a> {
             && (0..255).contains(&c_raw)
         {
             self.emit_load_a_from(lhs);
-            emit!(self.asm, "    cp 0x{:02X}", (c_raw + 1) as u8).unwrap();
+            emit_inst!(self.asm, Cp, b::arg(&((c_raw + 1) as u8))).unwrap();
             let cc = if op == IrBinOp::Gt { "nc" } else { "c" };
             emit_branch_cc(cc, self.asm);
             return;
@@ -1177,14 +1355,14 @@ impl<'a> EmitCtx<'a> {
             self.emit_load_a_from(lhs);
             match op {
                 IrBinOp::Lt | IrBinOp::Ge => {
-                    emit!(self.asm, "    bit 7, a").unwrap();
+                    emit_inst!(self.asm, Bit, b::imm(7), b::r8(Reg8::A)).unwrap();
                     let cc = if op == IrBinOp::Lt { "nz" } else { "z" };
                     emit_branch_cc(cc, self.asm);
                     return;
                 }
                 IrBinOp::Gt | IrBinOp::Le => {
-                    emit!(self.asm, "    dec a").unwrap();
-                    emit!(self.asm, "    cp 0x7F").unwrap();
+                    emit_inst!(self.asm, Dec, b::r8(Reg8::A)).unwrap();
+                    emit_inst!(self.asm, Cp, b::imm(0x7F)).unwrap();
                     let cc = if op == IrBinOp::Gt { "c" } else { "nc" };
                     emit_branch_cc(cc, self.asm);
                     return;
@@ -1209,41 +1387,48 @@ impl<'a> EmitCtx<'a> {
                 if !signed || !ordered {
                     if let Some(&c) = self.const_vals.get(&b_val) {
                         self.emit_load_a_from(a_val);
-                        emit!(self.asm, "    cp 0x{:02X}", (c & 0xFF) as u8).unwrap();
+                        emit_inst!(self.asm, Cp, b::arg(&((c & 0xFF) as u8))).unwrap();
                     } else if let Some(&reg) = self.val_in_reg.get(&b_val)
                         && reg.byte_size() == 1
                     {
                         self.emit_load_a_from(a_val);
-                        emit!(self.asm, "    cp {}", reg.reg8_name()).unwrap();
+                        emit_inst!(self.asm, Cp, b::arg(&reg.reg8_name())).unwrap();
                     } else if let Some(&(disp, _)) = self.ix_val_loads.get(&b_val) {
                         self.emit_load_a_from(a_val);
-                        emit!(self.asm, "    cp (ix + {disp})").unwrap();
+                        emit_inst!(
+                            self.asm,
+                            Cp,
+                            b::index_arg(crate::lir::IndexReg::IX, b::arg(&disp), false,)
+                        )
+                        .unwrap();
                     } else {
                         self.emit_load_a_from(b_val);
-                        emit!(self.asm, "    ld d, a").unwrap();
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::D), b::r8(Reg8::A)).unwrap();
                         self.emit_load_a_from(a_val);
-                        emit!(self.asm, "    cp d").unwrap();
+                        emit_inst!(self.asm, Cp, b::r8(Reg8::D)).unwrap();
                     }
                 } else if let Some(&c) = self.const_vals.get(&b_val) {
                     let cb = (c as u8) ^ 0x80;
                     if let Some(&ca) = self.const_vals.get(&a_val) {
-                        emit!(self.asm, "    ld a, 0x{:02X}", (ca as u8) ^ 0x80).unwrap();
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::arg(&((ca as u8) ^ 0x80)))
+                            .unwrap();
                     } else {
                         self.emit_load_a_from(a_val);
-                        emit!(self.asm, "    xor 0x80").unwrap();
+                        emit_inst!(self.asm, Xor, b::imm(0x80)).unwrap();
                     }
-                    emit!(self.asm, "    cp 0x{cb:02X}").unwrap();
+                    emit_inst!(self.asm, Cp, b::arg(&cb)).unwrap();
                 } else {
                     self.emit_load_a_from(b_val);
-                    emit!(self.asm, "    xor 0x80").unwrap();
-                    emit!(self.asm, "    ld d, a").unwrap();
+                    emit_inst!(self.asm, Xor, b::imm(0x80)).unwrap();
+                    emit_inst!(self.asm, Ld, b::r8(Reg8::D), b::r8(Reg8::A)).unwrap();
                     if let Some(&ca) = self.const_vals.get(&a_val) {
-                        emit!(self.asm, "    ld a, 0x{:02X}", (ca as u8) ^ 0x80).unwrap();
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::arg(&((ca as u8) ^ 0x80)))
+                            .unwrap();
                     } else {
                         self.emit_load_a_from(a_val);
-                        emit!(self.asm, "    xor 0x80").unwrap();
+                        emit_inst!(self.asm, Xor, b::imm(0x80)).unwrap();
                     }
-                    emit!(self.asm, "    cp d").unwrap();
+                    emit_inst!(self.asm, Cp, b::r8(Reg8::D)).unwrap();
                 }
                 emit_branch_cc(cc, self.asm);
             }
@@ -1260,19 +1445,19 @@ impl<'a> EmitCtx<'a> {
                     self.emit_load_de_from(sb);
                     if self.use_cmp_s16_helper && !self.cur_bb_in_loop {
                         self.runtime_needs.cmp_s16 = true;
-                        emit!(self.asm, "    call __aun_cmp_s16").unwrap();
+                        emit_inst!(self.asm, Call, b::symbol("__aun_cmp_s16".to_string())).unwrap();
                         let cc = if want_lt { "c" } else { "nc" };
                         emit_branch_cc(cc, self.asm);
                     } else {
-                        emit!(self.asm, "    or a").unwrap();
-                        emit!(self.asm, "    sbc hl, de").unwrap();
+                        emit_inst!(self.asm, Or, b::r8(Reg8::A)).unwrap();
+                        emit_inst!(self.asm, Sbc, b::r16(Reg16::HL), b::r16(Reg16::DE)).unwrap();
                         self.emit_signed_lt_branch(fname, want_lt, then_bb, else_bb, next_bb_id);
                     }
                 } else {
                     self.emit_load_hl_from(a_val);
                     self.emit_load_de_from(b_val);
-                    emit!(self.asm, "    or a").unwrap();
-                    emit!(self.asm, "    sbc hl, de").unwrap();
+                    emit_inst!(self.asm, Or, b::r8(Reg8::A)).unwrap();
+                    emit_inst!(self.asm, Sbc, b::r16(Reg16::HL), b::r16(Reg16::DE)).unwrap();
                     emit_branch_cc(cc, self.asm);
                 }
             }
@@ -1296,13 +1481,13 @@ impl<'a> EmitCtx<'a> {
         rhs: ValueId,
     ) {
         let extend = |asm: &mut LirEmission, lo: &str, hi: &str| {
-            emit!(asm, "    ld {lo}, a").unwrap();
+            emit_inst!(asm, Ld, b::arg(&lo), b::r8(Reg8::A)).unwrap();
             if signed {
-                emit!(asm, "    add a, a").unwrap();
-                emit!(asm, "    sbc a, a").unwrap();
-                emit!(asm, "    ld {hi}, a").unwrap();
+                emit_inst!(asm, Add, b::r8(Reg8::A), b::r8(Reg8::A)).unwrap();
+                emit_inst!(asm, Sbc, b::r8(Reg8::A), b::r8(Reg8::A)).unwrap();
+                emit_inst!(asm, Ld, b::arg(&hi), b::r8(Reg8::A)).unwrap();
             } else {
-                emit!(asm, "    ld {hi}, 0").unwrap();
+                emit_inst!(asm, Ld, b::arg(&hi), b::imm(0)).unwrap();
             }
         };
         // `lhs` waits on the stack while `rhs` loads, since `rhs` may live in `D` / `E`.
@@ -1312,20 +1497,20 @@ impl<'a> EmitCtx<'a> {
         } else {
             self.emit_load_hl_from(lhs);
         }
-        emit!(self.asm, "    push hl").unwrap();
+        emit_inst!(self.asm, Push, b::r16(Reg16::HL)).unwrap();
         if size == 1 {
             self.emit_load_a_from(rhs);
             extend(self.asm, "c", "b");
         } else {
             self.emit_load_hl_from(rhs);
-            emit!(self.asm, "    ld b, h").unwrap();
-            emit!(self.asm, "    ld c, l").unwrap();
+            emit_inst!(self.asm, Ld, b::r8(Reg8::B), b::r8(Reg8::H)).unwrap();
+            emit_inst!(self.asm, Ld, b::r8(Reg8::C), b::r8(Reg8::L)).unwrap();
         }
-        emit!(self.asm, "    pop de").unwrap();
+        emit_inst!(self.asm, Pop, b::r16(Reg16::DE)).unwrap();
         if frac_bits == 0 {
-            emit!(self.asm, "    xor a").unwrap();
+            emit_inst!(self.asm, Xor, b::r8(Reg8::A)).unwrap();
         } else {
-            emit!(self.asm, "    ld a, {frac_bits}").unwrap();
+            emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::arg(&frac_bits)).unwrap();
         }
         self.runtime_needs.mulu16_32 = true;
         let prefix = if signed {
@@ -1336,7 +1521,7 @@ impl<'a> EmitCtx<'a> {
             self.runtime_needs.umulsat = true;
             "__aun_umulsat"
         };
-        emit!(self.asm, "    call {prefix}{}", size * 8).unwrap();
+        emit_inst!(self.asm, Call, b::symbol(format!("{}{}", prefix, size * 8))).unwrap();
         self.val_in_reg
             .retain(|_, &mut vr| !crate::regalloc::RegMask::BC.intersects(vr.mask()));
         if size == 1 {
@@ -1348,28 +1533,36 @@ impl<'a> EmitCtx<'a> {
 
     /// Clamps a 32-bit saturating add/sub from the flags of the high-word `adc`/`sbc`. On entry
     /// the wrapped low word is stored and the high word is in `HL`; the caller stores `HL`.
-    fn emit_clamp32(&mut self, op: IrBinOp, signed: bool, da_mem: &str) {
+    fn emit_clamp32(&mut self, op: IrBinOp, signed: bool, da_mem: &b::Arg) {
         let ok = self.fresh_label("sat");
         if !signed {
-            let limit = if op == IrBinOp::Add { "0xFFFF" } else { "0x0000" };
-            emit!(self.asm, "    jr nc, {ok}").unwrap();
-            emit!(self.asm, "    ld hl, {limit}").unwrap();
-            emit!(self.asm, "    ld {da_mem}, hl").unwrap();
+            let limit = if op == IrBinOp::Add {
+                "0xFFFF"
+            } else {
+                "0x0000"
+            };
+            emit_inst!(self.asm, Jr, b::symbol("nc".to_string()), b::arg(&ok)).unwrap();
+            emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::arg(&limit)).unwrap();
+            emit_inst!(self.asm, Ld, b::arg(&da_mem), b::r16(Reg16::HL)).unwrap();
         } else {
             // A negative wrapped result means the true value overflowed upwards.
             let max = self.fresh_label("sat");
-            emit!(self.asm, "    jp po, {ok}").unwrap();
-            emit!(self.asm, "    jp m, {max}").unwrap();
-            emit!(self.asm, "    ld hl, 0x0000").unwrap();
-            emit!(self.asm, "    ld {da_mem}, hl").unwrap();
-            emit!(self.asm, "    ld hl, 0x8000").unwrap();
-            emit!(self.asm, "    jr {ok}").unwrap();
-            emit!(self.asm, "{max}:").unwrap();
-            emit!(self.asm, "    ld hl, 0xFFFF").unwrap();
-            emit!(self.asm, "    ld {da_mem}, hl").unwrap();
-            emit!(self.asm, "    ld hl, 0x7FFF").unwrap();
+            emit_inst!(self.asm, Jp, b::symbol("po".to_string()), b::arg(&ok)).unwrap();
+            emit_inst!(self.asm, Jp, b::symbol("m".to_string()), b::arg(&max)).unwrap();
+            emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::imm(0x0000)).unwrap();
+            emit_inst!(self.asm, Ld, b::arg(&da_mem), b::r16(Reg16::HL)).unwrap();
+            emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::imm(0x8000)).unwrap();
+            emit_inst!(self.asm, Jr, b::arg(&ok)).unwrap();
+            self.asm
+                .emit_item(crate::lir::LirItem::Label(format!("{}", max)))
+                .unwrap();
+            emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::imm(0xFFFF)).unwrap();
+            emit_inst!(self.asm, Ld, b::arg(&da_mem), b::r16(Reg16::HL)).unwrap();
+            emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::imm(0x7FFF)).unwrap();
         }
-        emit!(self.asm, "{ok}:").unwrap();
+        self.asm
+            .emit_item(crate::lir::LirItem::Label(format!("{}", ok)))
+            .unwrap();
     }
 
     /// The 32-bit multiply/divide helpers (`__aun_mul32`, `__aun_[us]mulsat32`,
@@ -1377,13 +1570,13 @@ impl<'a> EmitCtx<'a> {
     /// `IY`. A function holding a pointer in `IY` saves it before pushing those operands.
     fn save_iy_around_runtime_call(&mut self) {
         if self.fa.uses_iy() {
-            emit!(self.asm, "    push iy").unwrap();
+            emit_inst!(self.asm, Push, b::r16(Reg16::IY)).unwrap();
         }
     }
 
     fn restore_iy_after_runtime_call(&mut self) {
         if self.fa.uses_iy() {
-            emit!(self.asm, "    pop iy").unwrap();
+            emit_inst!(self.asm, Pop, b::r16(Reg16::IY)).unwrap();
         }
     }
 
@@ -1425,16 +1618,18 @@ impl<'a> EmitCtx<'a> {
                     || (!signed && matches!(op, IrBinOp::Gt | IrBinOp::Le)))
             {
                 self.emit_load_a_from(lhs);
-                emit!(self.asm, "    or a").unwrap();
+                emit_inst!(self.asm, Or, b::r8(Reg8::A)).unwrap();
                 let cc = match op {
                     IrBinOp::Eq | IrBinOp::Le => "z",
                     IrBinOp::Ne | IrBinOp::Gt => "nz",
                     _ => unreachable!(),
                 };
-                emit!(self.asm, "    ld a, 1").unwrap();
-                emit!(self.asm, "    jr {cc}, {done}").unwrap();
-                emit!(self.asm, "    xor a").unwrap();
-                emit!(self.asm, "{done}:").unwrap();
+                emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::imm(1)).unwrap();
+                emit_inst!(self.asm, Jr, b::arg(&cc), b::arg(&done)).unwrap();
+                emit_inst!(self.asm, Xor, b::r8(Reg8::A)).unwrap();
+                self.asm
+                    .emit_item(crate::lir::LirItem::Label(format!("{}", done)))
+                    .unwrap();
                 self.emit_store_dst_a(dst);
                 return;
             }
@@ -1459,38 +1654,47 @@ impl<'a> EmitCtx<'a> {
                     match norm_op {
                         IrBinOp::Lt | IrBinOp::Ge => {
                             self.emit_load_hl_from(var_v);
-                            emit!(self.asm, "    add hl, hl").unwrap();
+                            emit_inst!(self.asm, Add, b::r16(Reg16::HL), b::r16(Reg16::HL))
+                                .unwrap();
                             if norm_op == IrBinOp::Ge {
-                                emit!(self.asm, "    ccf").unwrap();
+                                emit_inst!(self.asm, Ccf).unwrap();
                             }
-                            emit!(self.asm, "    ld a, 0").unwrap();
-                            emit!(self.asm, "    rla").unwrap();
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::imm(0)).unwrap();
+                            emit_inst!(self.asm, Rla).unwrap();
                             self.emit_store_dst_a(dst);
                             return;
                         }
                         IrBinOp::Gt => {
                             self.emit_load_hl_from(var_v);
-                            emit!(self.asm, "    ld a, h").unwrap();
-                            emit!(self.asm, "    or l").unwrap();
-                            emit!(self.asm, "    jr z, {done}").unwrap();
-                            emit!(self.asm, "    ld a, 1").unwrap();
-                            emit!(self.asm, "    bit 7, h").unwrap();
-                            emit!(self.asm, "    jr z, {done}").unwrap();
-                            emit!(self.asm, "    xor a").unwrap();
-                            emit!(self.asm, "{done}:").unwrap();
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::H)).unwrap();
+                            emit_inst!(self.asm, Or, b::r8(Reg8::L)).unwrap();
+                            emit_inst!(self.asm, Jr, b::symbol("z".to_string()), b::arg(&done))
+                                .unwrap();
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::imm(1)).unwrap();
+                            emit_inst!(self.asm, Bit, b::imm(7), b::r8(Reg8::H)).unwrap();
+                            emit_inst!(self.asm, Jr, b::symbol("z".to_string()), b::arg(&done))
+                                .unwrap();
+                            emit_inst!(self.asm, Xor, b::r8(Reg8::A)).unwrap();
+                            self.asm
+                                .emit_item(crate::lir::LirItem::Label(format!("{}", done)))
+                                .unwrap();
                             self.emit_store_dst_a(dst);
                             return;
                         }
                         IrBinOp::Le => {
                             self.emit_load_hl_from(var_v);
-                            emit!(self.asm, "    ld a, h").unwrap();
-                            emit!(self.asm, "    or l").unwrap();
-                            emit!(self.asm, "    ld a, 1").unwrap();
-                            emit!(self.asm, "    jr z, {done}").unwrap();
-                            emit!(self.asm, "    bit 7, h").unwrap();
-                            emit!(self.asm, "    jr nz, {done}").unwrap();
-                            emit!(self.asm, "    xor a").unwrap();
-                            emit!(self.asm, "{done}:").unwrap();
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::H)).unwrap();
+                            emit_inst!(self.asm, Or, b::r8(Reg8::L)).unwrap();
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::imm(1)).unwrap();
+                            emit_inst!(self.asm, Jr, b::symbol("z".to_string()), b::arg(&done))
+                                .unwrap();
+                            emit_inst!(self.asm, Bit, b::imm(7), b::r8(Reg8::H)).unwrap();
+                            emit_inst!(self.asm, Jr, b::symbol("nz".to_string()), b::arg(&done))
+                                .unwrap();
+                            emit_inst!(self.asm, Xor, b::r8(Reg8::A)).unwrap();
+                            self.asm
+                                .emit_item(crate::lir::LirItem::Label(format!("{}", done)))
+                                .unwrap();
                             self.emit_store_dst_a(dst);
                             return;
                         }
@@ -1502,12 +1706,12 @@ impl<'a> EmitCtx<'a> {
                 {
                     if h_k == 0 {
                         self.emit_load_hl_from(var_v);
-                        emit!(self.asm, "    add hl, hl").unwrap();
+                        emit_inst!(self.asm, Add, b::r16(Reg16::HL), b::r16(Reg16::HL)).unwrap();
                         if !want_lt {
-                            emit!(self.asm, "    ccf").unwrap();
+                            emit_inst!(self.asm, Ccf).unwrap();
                         }
-                        emit!(self.asm, "    ld a, 0").unwrap();
-                        emit!(self.asm, "    rla").unwrap();
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::imm(0)).unwrap();
+                        emit_inst!(self.asm, Rla).unwrap();
                         self.emit_store_dst_a(dst);
                     } else {
                         self.emit_signed_i16_high_byte_xor_cp(var_v, h_k);
@@ -1527,10 +1731,12 @@ impl<'a> EmitCtx<'a> {
                     IrBinOp::Ne | IrBinOp::Gt => "nz",
                     _ => unreachable!(),
                 };
-                emit!(self.asm, "    ld a, 1").unwrap();
-                emit!(self.asm, "    jr {cc}, {done}").unwrap();
-                emit!(self.asm, "    xor a").unwrap();
-                emit!(self.asm, "{done}:").unwrap();
+                emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::imm(1)).unwrap();
+                emit_inst!(self.asm, Jr, b::arg(&cc), b::arg(&done)).unwrap();
+                emit_inst!(self.asm, Xor, b::r8(Reg8::A)).unwrap();
+                self.asm
+                    .emit_item(crate::lir::LirItem::Label(format!("{}", done)))
+                    .unwrap();
                 self.emit_store_dst_a(dst);
                 return;
             }
@@ -1564,14 +1770,16 @@ impl<'a> EmitCtx<'a> {
                 };
                 if let Some((var_v, cc)) = zero_target {
                     self.emit_load_hlde_from(var_v);
-                    emit!(self.asm, "    ld a, e").unwrap();
-                    emit!(self.asm, "    or d").unwrap();
-                    emit!(self.asm, "    or l").unwrap();
-                    emit!(self.asm, "    or h").unwrap();
-                    emit!(self.asm, "    ld a, 1").unwrap();
-                    emit!(self.asm, "    jr {cc}, {done}").unwrap();
-                    emit!(self.asm, "    xor a").unwrap();
-                    emit!(self.asm, "{done}:").unwrap();
+                    emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::E)).unwrap();
+                    emit_inst!(self.asm, Or, b::r8(Reg8::D)).unwrap();
+                    emit_inst!(self.asm, Or, b::r8(Reg8::L)).unwrap();
+                    emit_inst!(self.asm, Or, b::r8(Reg8::H)).unwrap();
+                    emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::imm(1)).unwrap();
+                    emit_inst!(self.asm, Jr, b::arg(&cc), b::arg(&done)).unwrap();
+                    emit_inst!(self.asm, Xor, b::r8(Reg8::A)).unwrap();
+                    self.asm
+                        .emit_item(crate::lir::LirItem::Label(format!("{}", done)))
+                        .unwrap();
                     self.emit_store_dst_a(dst);
                     return;
                 }
@@ -1583,12 +1791,14 @@ impl<'a> EmitCtx<'a> {
                 && (0..255).contains(&c_raw)
             {
                 self.emit_load_a_from(lhs);
-                emit!(self.asm, "    cp 0x{:02X}", (c_raw + 1) as u8).unwrap();
+                emit_inst!(self.asm, Cp, b::arg(&((c_raw + 1) as u8))).unwrap();
                 let cc = if op == IrBinOp::Gt { "nc" } else { "c" };
-                emit!(self.asm, "    ld a, 1").unwrap();
-                emit!(self.asm, "    jr {cc}, {done}").unwrap();
-                emit!(self.asm, "    xor a").unwrap();
-                emit!(self.asm, "{done}:").unwrap();
+                emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::imm(1)).unwrap();
+                emit_inst!(self.asm, Jr, b::arg(&cc), b::arg(&done)).unwrap();
+                emit_inst!(self.asm, Xor, b::r8(Reg8::A)).unwrap();
+                self.asm
+                    .emit_item(crate::lir::LirItem::Label(format!("{}", done)))
+                    .unwrap();
                 self.emit_store_dst_a(dst);
                 return;
             }
@@ -1608,41 +1818,48 @@ impl<'a> EmitCtx<'a> {
                     if !signed || !ordered {
                         if let Some(&c) = self.const_vals.get(&b_val) {
                             self.emit_load_a_from(a_val);
-                            emit!(self.asm, "    cp 0x{:02X}", (c & 0xFF) as u8).unwrap();
+                            emit_inst!(self.asm, Cp, b::arg(&((c & 0xFF) as u8))).unwrap();
                         } else if let Some(&reg) = self.val_in_reg.get(&b_val)
                             && reg.byte_size() == 1
                         {
                             self.emit_load_a_from(a_val);
-                            emit!(self.asm, "    cp {}", reg.reg8_name()).unwrap();
+                            emit_inst!(self.asm, Cp, b::arg(&reg.reg8_name())).unwrap();
                         } else if let Some(&(disp, _)) = self.ix_val_loads.get(&b_val) {
                             self.emit_load_a_from(a_val);
-                            emit!(self.asm, "    cp (ix + {disp})").unwrap();
+                            emit_inst!(
+                                self.asm,
+                                Cp,
+                                b::index_arg(crate::lir::IndexReg::IX, b::arg(&disp), false,)
+                            )
+                            .unwrap();
                         } else {
                             self.emit_load_a_from(b_val);
-                            emit!(self.asm, "    ld d, a").unwrap();
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::D), b::r8(Reg8::A)).unwrap();
                             self.emit_load_a_from(a_val);
-                            emit!(self.asm, "    cp d").unwrap();
+                            emit_inst!(self.asm, Cp, b::r8(Reg8::D)).unwrap();
                         }
                     } else if let Some(&c) = self.const_vals.get(&b_val) {
                         let cb = (c as u8) ^ 0x80;
                         if let Some(&ca) = self.const_vals.get(&a_val) {
-                            emit!(self.asm, "    ld a, 0x{:02X}", (ca as u8) ^ 0x80).unwrap();
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::arg(&((ca as u8) ^ 0x80)))
+                                .unwrap();
                         } else {
                             self.emit_load_a_from(a_val);
-                            emit!(self.asm, "    xor 0x80").unwrap();
+                            emit_inst!(self.asm, Xor, b::imm(0x80)).unwrap();
                         }
-                        emit!(self.asm, "    cp 0x{cb:02X}").unwrap();
+                        emit_inst!(self.asm, Cp, b::arg(&cb)).unwrap();
                     } else {
                         self.emit_load_a_from(b_val);
-                        emit!(self.asm, "    xor 0x80").unwrap();
-                        emit!(self.asm, "    ld d, a").unwrap();
+                        emit_inst!(self.asm, Xor, b::imm(0x80)).unwrap();
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::D), b::r8(Reg8::A)).unwrap();
                         if let Some(&ca) = self.const_vals.get(&a_val) {
-                            emit!(self.asm, "    ld a, 0x{:02X}", (ca as u8) ^ 0x80).unwrap();
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::arg(&((ca as u8) ^ 0x80)))
+                                .unwrap();
                         } else {
                             self.emit_load_a_from(a_val);
-                            emit!(self.asm, "    xor 0x80").unwrap();
+                            emit_inst!(self.asm, Xor, b::imm(0x80)).unwrap();
                         }
-                        emit!(self.asm, "    cp d").unwrap();
+                        emit_inst!(self.asm, Cp, b::r8(Reg8::D)).unwrap();
                     }
                     self.emit_bool_from_cc(cc, dst);
                 }
@@ -1659,19 +1876,21 @@ impl<'a> EmitCtx<'a> {
                         self.emit_load_de_from(sb);
                         if self.use_cmp_s16_helper && !self.cur_bb_in_loop {
                             self.runtime_needs.cmp_s16 = true;
-                            emit!(self.asm, "    call __aun_cmp_s16").unwrap();
+                            emit_inst!(self.asm, Call, b::symbol("__aun_cmp_s16".to_string()))
+                                .unwrap();
                             let cc = if want_lt { "c" } else { "nc" };
                             self.emit_bool_from_cc(cc, dst);
                         } else {
-                            emit!(self.asm, "    or a").unwrap();
-                            emit!(self.asm, "    sbc hl, de").unwrap();
+                            emit_inst!(self.asm, Or, b::r8(Reg8::A)).unwrap();
+                            emit_inst!(self.asm, Sbc, b::r16(Reg16::HL), b::r16(Reg16::DE))
+                                .unwrap();
                             self.emit_signed_lt_bool(want_lt, dst);
                         }
                     } else {
                         self.emit_load_hl_from(a_val);
                         self.emit_load_de_from(b_val);
-                        emit!(self.asm, "    or a").unwrap();
-                        emit!(self.asm, "    sbc hl, de").unwrap();
+                        emit_inst!(self.asm, Or, b::r8(Reg8::A)).unwrap();
+                        emit_inst!(self.asm, Sbc, b::r16(Reg16::HL), b::r16(Reg16::DE)).unwrap();
                         self.emit_bool_from_cc(cc, dst);
                     }
                 }
@@ -1690,58 +1909,69 @@ impl<'a> EmitCtx<'a> {
                     if let Some(&k_raw) = self.const_vals.get(&rhs) {
                         let k = k_raw.clamp(0, 8) as u8;
                         if let Some(&cl) = self.const_vals.get(&lhs) {
-                            emit!(self.asm, "    ld a, 0x{:02X}", (cl & 0xFF) as u8).unwrap();
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::arg(&((cl & 0xFF) as u8)))
+                                .unwrap();
                         } else {
                             self.emit_load_a_from(lhs);
                         }
                         match (op, k) {
                             (_, 0) => {}
-                            (IrBinOp::Shl, 8) => emit!(self.asm, "    xor a").unwrap(),
-                            (IrBinOp::Shr, 8) if !signed => emit!(self.asm, "    xor a").unwrap(),
+                            (IrBinOp::Shl, 8) => {
+                                emit_inst!(self.asm, Xor, b::r8(Reg8::A)).unwrap();
+                            }
+                            (IrBinOp::Shr, 8) if !signed => {
+                                emit_inst!(self.asm, Xor, b::r8(Reg8::A)).unwrap();
+                            }
                             (IrBinOp::Shr, 8) => {
-                                emit!(self.asm, "    add a, a").unwrap();
-                                emit!(self.asm, "    sbc a, a").unwrap();
+                                emit_inst!(self.asm, Add, b::r8(Reg8::A), b::r8(Reg8::A)).unwrap();
+                                emit_inst!(self.asm, Sbc, b::r8(Reg8::A), b::r8(Reg8::A)).unwrap();
                             }
                             (IrBinOp::Shl, 1..=7) => emit_shift_a_left_const(self.asm, k),
                             (IrBinOp::Shr, 1..=3) => {
                                 for _ in 0..k {
                                     if signed {
-                                        emit!(self.asm, "    sra a").unwrap();
+                                        emit_inst!(self.asm, Sra, b::r8(Reg8::A)).unwrap();
                                     } else {
-                                        emit!(self.asm, "    srl a").unwrap();
+                                        emit_inst!(self.asm, Srl, b::r8(Reg8::A)).unwrap();
                                     }
                                 }
                             }
                             (IrBinOp::Shr, 4..=7) if !signed => {
                                 for _ in 0..(8 - k) {
-                                    emit!(self.asm, "    rlca").unwrap();
+                                    emit_inst!(self.asm, Rlca).unwrap();
                                 }
-                                emit!(self.asm, "    and 0x{:02X}", 0xFFu8 >> k).unwrap();
+                                emit_inst!(self.asm, And, b::arg(&(0xFFu8 >> k))).unwrap();
                             }
                             _ => {
                                 let loop_lbl = self.fresh_label("sh_lp");
-                                emit!(self.asm, "    ld b, {k}").unwrap();
-                                emit!(self.asm, "{loop_lbl}:").unwrap();
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::B), b::arg(&k)).unwrap();
+                                self.asm
+                                    .emit_item(crate::lir::LirItem::Label(format!("{}", loop_lbl)))
+                                    .unwrap();
                                 match op {
-                                    IrBinOp::Shl => emit!(self.asm, "    add a, a").unwrap(),
-                                    IrBinOp::Shr if signed => {
-                                        emit!(self.asm, "    sra a").unwrap()
+                                    IrBinOp::Shl => {
+                                        emit_inst!(self.asm, Add, b::r8(Reg8::A), b::r8(Reg8::A))
+                                            .unwrap();
                                     }
-                                    IrBinOp::Shr => emit!(self.asm, "    srl a").unwrap(),
+                                    IrBinOp::Shr if signed => (|| -> std::fmt::Result {
+                                        emit_inst!(self.asm, Sra, b::r8(Reg8::A))?;
+                                        Ok(())
+                                    })(
+                                    )
+                                    .unwrap(),
+                                    IrBinOp::Shr => {
+                                        emit_inst!(self.asm, Srl, b::r8(Reg8::A)).unwrap();
+                                    }
                                     _ => unreachable!(),
                                 }
-                                emit!(self.asm, "    djnz {loop_lbl}").unwrap();
+                                emit_inst!(self.asm, Djnz, b::arg(&loop_lbl)).unwrap();
                             }
                         }
                         self.emit_store_dst_a(dst);
                         return;
                     }
-                    if self
-                        .const_vals
-                        .get(&lhs)
-                        .is_some_and(|&c| (c & 0xFF) == 0)
-                    {
-                        emit!(self.asm, "    xor a").unwrap();
+                    if self.const_vals.get(&lhs).is_some_and(|&c| (c & 0xFF) == 0) {
+                        emit_inst!(self.asm, Xor, b::r8(Reg8::A)).unwrap();
                         self.emit_store_dst_a(dst);
                         return;
                     }
@@ -1749,26 +1979,37 @@ impl<'a> EmitCtx<'a> {
                     let done_lbl = self.fresh_label("sh_dn");
                     if self.val_in_reg.get(&lhs) == Some(&RegLoc::B) {
                         self.emit_load_a_from(rhs);
-                        emit!(self.asm, "    or a").unwrap();
-                        emit!(self.asm, "    ld e, a").unwrap();
-                        emit!(self.asm, "    ld a, b").unwrap();
-                        emit!(self.asm, "    ld b, e").unwrap();
+                        emit_inst!(self.asm, Or, b::r8(Reg8::A)).unwrap();
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::E), b::r8(Reg8::A)).unwrap();
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::B)).unwrap();
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::B), b::r8(Reg8::E)).unwrap();
                     } else {
                         self.emit_load_a_from(rhs);
-                        emit!(self.asm, "    or a").unwrap();
-                        emit!(self.asm, "    ld b, a").unwrap();
+                        emit_inst!(self.asm, Or, b::r8(Reg8::A)).unwrap();
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::B), b::r8(Reg8::A)).unwrap();
                         self.emit_load_a_from(lhs);
                     }
-                    emit!(self.asm, "    jr z, {done_lbl}").unwrap();
-                    emit!(self.asm, "{loop_lbl}:").unwrap();
+                    emit_inst!(self.asm, Jr, b::symbol("z".to_string()), b::arg(&done_lbl))
+                        .unwrap();
+                    self.asm
+                        .emit_item(crate::lir::LirItem::Label(format!("{}", loop_lbl)))
+                        .unwrap();
                     match op {
-                        IrBinOp::Shl => emit!(self.asm, "    add a, a").unwrap(),
-                        IrBinOp::Shr if signed => emit!(self.asm, "    sra a").unwrap(),
-                        IrBinOp::Shr => emit!(self.asm, "    srl a").unwrap(),
+                        IrBinOp::Shl => {
+                            emit_inst!(self.asm, Add, b::r8(Reg8::A), b::r8(Reg8::A)).unwrap();
+                        }
+                        IrBinOp::Shr if signed => {
+                            emit_inst!(self.asm, Sra, b::r8(Reg8::A)).unwrap();
+                        }
+                        IrBinOp::Shr => {
+                            emit_inst!(self.asm, Srl, b::r8(Reg8::A)).unwrap();
+                        }
                         _ => unreachable!(),
                     }
-                    emit!(self.asm, "    djnz {loop_lbl}").unwrap();
-                    emit!(self.asm, "{done_lbl}:").unwrap();
+                    emit_inst!(self.asm, Djnz, b::arg(&loop_lbl)).unwrap();
+                    self.asm
+                        .emit_item(crate::lir::LirItem::Label(format!("{}", done_lbl)))
+                        .unwrap();
                     self.emit_store_dst_a(dst);
                     return;
                 }
@@ -1781,18 +2022,18 @@ impl<'a> EmitCtx<'a> {
                     if let Some(&cr) = self.const_vals.get(&rhs) {
                         let b = cl.wrapping_sub((cr & 0xFF) as u8);
                         if b == 0 {
-                            emit!(self.asm, "    xor a").unwrap();
+                            emit_inst!(self.asm, Xor, b::r8(Reg8::A)).unwrap();
                         } else {
-                            emit!(self.asm, "    ld a, 0x{b:02X}").unwrap();
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::arg(&b)).unwrap();
                         }
                     } else if cl == 0 {
                         self.emit_load_a_from(rhs);
-                        emit!(self.asm, "    neg").unwrap();
+                        emit_inst!(self.asm, Neg).unwrap();
                     } else {
                         self.emit_load_a_from(rhs);
-                        emit!(self.asm, "    ld d, a").unwrap();
-                        emit!(self.asm, "    ld a, 0x{cl:02X}").unwrap();
-                        emit!(self.asm, "    sub d").unwrap();
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::D), b::r8(Reg8::A)).unwrap();
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::arg(&cl)).unwrap();
+                        emit_inst!(self.asm, Sub, b::r8(Reg8::D)).unwrap();
                     }
                     self.emit_store_dst_a(dst);
                     return;
@@ -1808,33 +2049,33 @@ impl<'a> EmitCtx<'a> {
                     } else {
                         (lhs, rhs)
                     };
-                    let direct_rhs: Option<String> = if let Some(&c_raw) = self.const_vals.get(&s_rhs)
-                    {
-                        let c = (c_raw & 0xFF) as u8;
-                        if c == 0 {
-                            self.emit_load_a_from(s_lhs);
-                            self.emit_store_dst_a(dst);
-                            return;
-                        }
-                        Some(format!("0x{c:02X}"))
-                    } else if let Some(&reg) = self.val_in_reg.get(&s_rhs)
-                        && reg.byte_size() == 1
-                    {
-                        Some(reg.reg8_name().to_string())
-                    } else if let Some(&(disp, _)) = self.ix_val_loads.get(&s_rhs) {
-                        Some(format!("(ix + {disp})"))
-                    } else {
-                        None
-                    };
+                    let direct_rhs: Option<b::Arg> =
+                        if let Some(&c_raw) = self.const_vals.get(&s_rhs) {
+                            let c = (c_raw & 0xFF) as u8;
+                            if c == 0 {
+                                self.emit_load_a_from(s_lhs);
+                                self.emit_store_dst_a(dst);
+                                return;
+                            }
+                            Some(b::imm(c.into()))
+                        } else if let Some(&reg) = self.val_in_reg.get(&s_rhs)
+                            && reg.byte_size() == 1
+                        {
+                            Some(b::arg(reg.reg8_name()))
+                        } else if let Some(&(disp, _)) = self.ix_val_loads.get(&s_rhs) {
+                            Some(b::index(crate::lir::IndexReg::IX, i16::from(disp)))
+                        } else {
+                            None
+                        };
                     // Unsigned ±1 needs no branch: the carry of the step folds it back.
                     if !signed && self.const_vals.get(&s_rhs).is_some_and(|&c| c & 0xFF == 1) {
                         self.emit_load_a_from(s_lhs);
                         if op == IrBinOp::Add {
-                            emit!(self.asm, "    add a, 0x01").unwrap();
-                            emit!(self.asm, "    sbc a, 0x00").unwrap();
+                            emit_inst!(self.asm, Add, b::r8(Reg8::A), b::imm(0x01)).unwrap();
+                            emit_inst!(self.asm, Sbc, b::r8(Reg8::A), b::imm(0x00)).unwrap();
                         } else {
-                            emit!(self.asm, "    sub 0x01").unwrap();
-                            emit!(self.asm, "    adc a, 0x00").unwrap();
+                            emit_inst!(self.asm, Sub, b::imm(0x01)).unwrap();
+                            emit_inst!(self.asm, Adc, b::r8(Reg8::A), b::imm(0x00)).unwrap();
                         }
                         self.emit_store_dst_a(dst);
                         return;
@@ -1843,24 +2084,33 @@ impl<'a> EmitCtx<'a> {
                         self.emit_load_a_from(s_lhs);
                         let lbl = self.fresh_label("sat");
                         match op {
-                            IrBinOp::Add => emit!(self.asm, "    add a, {rhs_op}").unwrap(),
-                            IrBinOp::Sub => emit!(self.asm, "    sub {rhs_op}").unwrap(),
+                            IrBinOp::Add => {
+                                emit_inst!(self.asm, Add, b::r8(Reg8::A), b::arg(&rhs_op)).unwrap();
+                            }
+                            IrBinOp::Sub => {
+                                emit_inst!(self.asm, Sub, b::arg(&rhs_op)).unwrap();
+                            }
                             _ => unreachable!(),
                         }
                         if !signed {
-                            emit!(self.asm, "    jr nc, {lbl}").unwrap();
+                            emit_inst!(self.asm, Jr, b::symbol("nc".to_string()), b::arg(&lbl))
+                                .unwrap();
                             if op == IrBinOp::Add {
-                                emit!(self.asm, "    ld a, 0xFF").unwrap();
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::imm(0xFF)).unwrap();
                             } else {
-                                emit!(self.asm, "    xor a").unwrap();
+                                emit_inst!(self.asm, Xor, b::r8(Reg8::A)).unwrap();
                             }
                         } else {
-                            emit!(self.asm, "    jp po, {lbl}").unwrap();
-                            emit!(self.asm, "    ld a, 0x7F").unwrap();
-                            emit!(self.asm, "    jp m, {lbl}").unwrap();
-                            emit!(self.asm, "    ld a, 0x80").unwrap();
+                            emit_inst!(self.asm, Jp, b::symbol("po".to_string()), b::arg(&lbl))
+                                .unwrap();
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::imm(0x7F)).unwrap();
+                            emit_inst!(self.asm, Jp, b::symbol("m".to_string()), b::arg(&lbl))
+                                .unwrap();
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::imm(0x80)).unwrap();
                         }
-                        emit!(self.asm, "{lbl}:").unwrap();
+                        self.asm
+                            .emit_item(crate::lir::LirItem::Label(format!("{}", lbl)))
+                            .unwrap();
                         self.emit_store_dst_a(dst);
                         return;
                     }
@@ -1884,25 +2134,45 @@ impl<'a> EmitCtx<'a> {
                         | (IrBinOp::Sub, 0)
                         | (IrBinOp::BitOr, 0)
                         | (IrBinOp::BitXor, 0) => {}
-                        (IrBinOp::Add, 1) => emit!(self.asm, "    inc a").unwrap(),
+                        (IrBinOp::Add, 1) => {
+                            emit_inst!(self.asm, Inc, b::r8(Reg8::A)).unwrap();
+                        }
                         (IrBinOp::Add, 2) => {
-                            emit!(self.asm, "    inc a").unwrap();
-                            emit!(self.asm, "    inc a").unwrap();
+                            emit_inst!(self.asm, Inc, b::r8(Reg8::A)).unwrap();
+                            emit_inst!(self.asm, Inc, b::r8(Reg8::A)).unwrap();
                         }
-                        (IrBinOp::Add, _) => emit!(self.asm, "    add a, 0x{c:02X}").unwrap(),
-                        (IrBinOp::Sub, 1) => emit!(self.asm, "    dec a").unwrap(),
+                        (IrBinOp::Add, _) => {
+                            emit_inst!(self.asm, Add, b::r8(Reg8::A), b::arg(&c)).unwrap();
+                        }
+                        (IrBinOp::Sub, 1) => {
+                            emit_inst!(self.asm, Dec, b::r8(Reg8::A)).unwrap();
+                        }
                         (IrBinOp::Sub, 2) => {
-                            emit!(self.asm, "    dec a").unwrap();
-                            emit!(self.asm, "    dec a").unwrap();
+                            emit_inst!(self.asm, Dec, b::r8(Reg8::A)).unwrap();
+                            emit_inst!(self.asm, Dec, b::r8(Reg8::A)).unwrap();
                         }
-                        (IrBinOp::Sub, _) => emit!(self.asm, "    sub 0x{c:02X}").unwrap(),
-                        (IrBinOp::BitAnd, 0) => emit!(self.asm, "    xor a").unwrap(),
+                        (IrBinOp::Sub, _) => {
+                            emit_inst!(self.asm, Sub, b::arg(&c)).unwrap();
+                        }
+                        (IrBinOp::BitAnd, 0) => {
+                            emit_inst!(self.asm, Xor, b::r8(Reg8::A)).unwrap();
+                        }
                         (IrBinOp::BitAnd, 0xFF) => {}
-                        (IrBinOp::BitAnd, _) => emit!(self.asm, "    and 0x{c:02X}").unwrap(),
-                        (IrBinOp::BitOr, 0xFF) => emit!(self.asm, "    ld a, 0xFF").unwrap(),
-                        (IrBinOp::BitOr, _) => emit!(self.asm, "    or 0x{c:02X}").unwrap(),
-                        (IrBinOp::BitXor, 0xFF) => emit!(self.asm, "    cpl").unwrap(),
-                        (IrBinOp::BitXor, _) => emit!(self.asm, "    xor 0x{c:02X}").unwrap(),
+                        (IrBinOp::BitAnd, _) => {
+                            emit_inst!(self.asm, And, b::arg(&c)).unwrap();
+                        }
+                        (IrBinOp::BitOr, 0xFF) => {
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::imm(0xFF)).unwrap();
+                        }
+                        (IrBinOp::BitOr, _) => {
+                            emit_inst!(self.asm, Or, b::arg(&c)).unwrap();
+                        }
+                        (IrBinOp::BitXor, 0xFF) => {
+                            emit_inst!(self.asm, Cpl).unwrap();
+                        }
+                        (IrBinOp::BitXor, _) => {
+                            emit_inst!(self.asm, Xor, b::arg(&c)).unwrap();
+                        }
                         _ => unreachable!(),
                     }
                     self.emit_store_dst_a(dst);
@@ -1925,11 +2195,21 @@ impl<'a> EmitCtx<'a> {
                         let r = reg.reg8_name();
                         self.emit_load_a_from(lhs);
                         match op {
-                            IrBinOp::Add => emit!(self.asm, "    add a, {r}").unwrap(),
-                            IrBinOp::Sub => emit!(self.asm, "    sub {r}").unwrap(),
-                            IrBinOp::BitAnd => emit!(self.asm, "    and {r}").unwrap(),
-                            IrBinOp::BitOr => emit!(self.asm, "    or {r}").unwrap(),
-                            IrBinOp::BitXor => emit!(self.asm, "    xor {r}").unwrap(),
+                            IrBinOp::Add => {
+                                emit_inst!(self.asm, Add, b::r8(Reg8::A), b::arg(&r)).unwrap();
+                            }
+                            IrBinOp::Sub => {
+                                emit_inst!(self.asm, Sub, b::arg(&r)).unwrap();
+                            }
+                            IrBinOp::BitAnd => {
+                                emit_inst!(self.asm, And, b::arg(&r)).unwrap();
+                            }
+                            IrBinOp::BitOr => {
+                                emit_inst!(self.asm, Or, b::arg(&r)).unwrap();
+                            }
+                            IrBinOp::BitXor => {
+                                emit_inst!(self.asm, Xor, b::arg(&r)).unwrap();
+                            }
                             _ => unreachable!(),
                         }
                         self.emit_store_dst_a(dst);
@@ -1938,14 +2218,46 @@ impl<'a> EmitCtx<'a> {
                     if let Some(&(rdisp, _)) = self.ix_val_loads.get(&rhs) {
                         self.emit_load_a_from(lhs);
                         match op {
-                            IrBinOp::Add => emit!(self.asm, "    add a, (ix + {rdisp})").unwrap(),
-                            IrBinOp::Sub => emit!(self.asm, "    sub (ix + {rdisp})").unwrap(),
-                            IrBinOp::BitAnd => {
-                                emit!(self.asm, "    and (ix + {rdisp})").unwrap()
+                            IrBinOp::Add => {
+                                emit_inst!(
+                                    self.asm,
+                                    Add,
+                                    b::r8(Reg8::A),
+                                    b::index_arg(crate::lir::IndexReg::IX, b::arg(&rdisp), false,)
+                                )
+                                .unwrap();
                             }
-                            IrBinOp::BitOr => emit!(self.asm, "    or (ix + {rdisp})").unwrap(),
+                            IrBinOp::Sub => {
+                                emit_inst!(
+                                    self.asm,
+                                    Sub,
+                                    b::index_arg(crate::lir::IndexReg::IX, b::arg(&rdisp), false,)
+                                )
+                                .unwrap();
+                            }
+                            IrBinOp::BitAnd => {
+                                emit_inst!(
+                                    self.asm,
+                                    And,
+                                    b::index_arg(crate::lir::IndexReg::IX, b::arg(&rdisp), false,)
+                                )
+                                .unwrap();
+                            }
+                            IrBinOp::BitOr => {
+                                emit_inst!(
+                                    self.asm,
+                                    Or,
+                                    b::index_arg(crate::lir::IndexReg::IX, b::arg(&rdisp), false,)
+                                )
+                                .unwrap();
+                            }
                             IrBinOp::BitXor => {
-                                emit!(self.asm, "    xor (ix + {rdisp})").unwrap()
+                                emit_inst!(
+                                    self.asm,
+                                    Xor,
+                                    b::index_arg(crate::lir::IndexReg::IX, b::arg(&rdisp), false,)
+                                )
+                                .unwrap();
                             }
                             _ => unreachable!(),
                         }
@@ -1966,9 +2278,9 @@ impl<'a> EmitCtx<'a> {
                             };
                             let b = raw as u8;
                             if b == 0 {
-                                emit!(self.asm, "    xor a").unwrap();
+                                emit_inst!(self.asm, Xor, b::r8(Reg8::A)).unwrap();
                             } else {
-                                emit!(self.asm, "    ld a, 0x{b:02X}").unwrap();
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::arg(&b)).unwrap();
                             }
                             self.emit_store_dst_a(dst);
                             return;
@@ -2002,16 +2314,16 @@ impl<'a> EmitCtx<'a> {
                             });
                         if let Some((x_val, c)) = pow2_side {
                             if c == 0 {
-                                emit!(self.asm, "    xor a").unwrap();
+                                emit_inst!(self.asm, Xor, b::r8(Reg8::A)).unwrap();
                             } else {
                                 let p = (c as u8).trailing_zeros() as u8;
                                 self.emit_load_a_from(x_val);
                                 if p < frac_bits {
                                     for _ in 0..(frac_bits - p) {
                                         if signed {
-                                            emit!(self.asm, "    sra a").unwrap();
+                                            emit_inst!(self.asm, Sra, b::r8(Reg8::A)).unwrap();
                                         } else {
-                                            emit!(self.asm, "    srl a").unwrap();
+                                            emit_inst!(self.asm, Srl, b::r8(Reg8::A)).unwrap();
                                         }
                                     }
                                 } else if p > frac_bits {
@@ -2022,63 +2334,66 @@ impl<'a> EmitCtx<'a> {
                             return;
                         }
                         self.emit_load_a_from(rhs);
-                        emit!(self.asm, "    ld l, a").unwrap();
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::A)).unwrap();
                         if signed {
-                            emit!(self.asm, "    add a, a").unwrap();
-                            emit!(self.asm, "    sbc a, a").unwrap();
-                            emit!(self.asm, "    ld h, a").unwrap();
+                            emit_inst!(self.asm, Add, b::r8(Reg8::A), b::r8(Reg8::A)).unwrap();
+                            emit_inst!(self.asm, Sbc, b::r8(Reg8::A), b::r8(Reg8::A)).unwrap();
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::r8(Reg8::A)).unwrap();
                         } else {
-                            emit!(self.asm, "    ld h, 0").unwrap();
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::imm(0)).unwrap();
                         }
-                        emit!(self.asm, "    push hl").unwrap();
+                        emit_inst!(self.asm, Push, b::r16(Reg16::HL)).unwrap();
                         self.emit_load_a_from(lhs);
-                        emit!(self.asm, "    ld e, a").unwrap();
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::E), b::r8(Reg8::A)).unwrap();
                         if signed {
-                            emit!(self.asm, "    add a, a").unwrap();
-                            emit!(self.asm, "    sbc a, a").unwrap();
-                            emit!(self.asm, "    ld d, a").unwrap();
+                            emit_inst!(self.asm, Add, b::r8(Reg8::A), b::r8(Reg8::A)).unwrap();
+                            emit_inst!(self.asm, Sbc, b::r8(Reg8::A), b::r8(Reg8::A)).unwrap();
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::D), b::r8(Reg8::A)).unwrap();
                         } else {
-                            emit!(self.asm, "    ld d, 0").unwrap();
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::D), b::imm(0)).unwrap();
                         }
-                        emit!(self.asm, "    pop bc").unwrap();
+                        emit_inst!(self.asm, Pop, b::r16(Reg16::BC)).unwrap();
                         if signed {
                             self.runtime_needs.muls16_32 = true;
                             self.runtime_needs.mulu16_32 = true;
-                            emit!(self.asm, "    call __aun_muls16_32").unwrap();
+                            emit_inst!(self.asm, Call, b::symbol("__aun_muls16_32".to_string()))
+                                .unwrap();
                         } else {
                             self.runtime_needs.mulu16_32 = true;
-                            emit!(self.asm, "    call __aun_mulu16_32").unwrap();
+                            emit_inst!(self.asm, Call, b::symbol("__aun_mulu16_32".to_string()))
+                                .unwrap();
                         }
-                        emit!(self.asm, "    ex de, hl").unwrap();
+                        emit_inst!(self.asm, Ex, b::r16(Reg16::DE), b::r16(Reg16::HL)).unwrap();
                         emit_shift16_hl_const(self.asm, IrBinOp::Shr, signed, frac_bits);
-                        emit!(self.asm, "    ld a, l").unwrap();
-                        self.val_in_reg
-                            .retain(|_, &mut vr| !crate::regalloc::RegMask::BC.intersects(vr.mask()));
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::L)).unwrap();
+                        self.val_in_reg.retain(|_, &mut vr| {
+                            !crate::regalloc::RegMask::BC.intersects(vr.mask())
+                        });
                         self.emit_store_dst_a(dst);
                         return;
                     } else {
                         // 8-bit Fixed Div: ((lhs << frac_bits) / rhs) via 16-bit signed/unsigned div.
                         self.emit_load_a_from(rhs);
-                        emit!(self.asm, "    ld l, a").unwrap();
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::A)).unwrap();
                         if signed {
-                            emit!(self.asm, "    add a, a").unwrap();
-                            emit!(self.asm, "    sbc a, a").unwrap();
-                            emit!(self.asm, "    ld h, a").unwrap();
+                            emit_inst!(self.asm, Add, b::r8(Reg8::A), b::r8(Reg8::A)).unwrap();
+                            emit_inst!(self.asm, Sbc, b::r8(Reg8::A), b::r8(Reg8::A)).unwrap();
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::r8(Reg8::A)).unwrap();
                         } else {
-                            emit!(self.asm, "    ld h, 0").unwrap();
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::imm(0)).unwrap();
                         }
-                        emit!(self.asm, "    push hl").unwrap();
+                        emit_inst!(self.asm, Push, b::r16(Reg16::HL)).unwrap();
                         self.emit_load_a_from(lhs);
-                        emit!(self.asm, "    ld l, a").unwrap();
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::A)).unwrap();
                         if signed {
-                            emit!(self.asm, "    add a, a").unwrap();
-                            emit!(self.asm, "    sbc a, a").unwrap();
-                            emit!(self.asm, "    ld h, a").unwrap();
+                            emit_inst!(self.asm, Add, b::r8(Reg8::A), b::r8(Reg8::A)).unwrap();
+                            emit_inst!(self.asm, Sbc, b::r8(Reg8::A), b::r8(Reg8::A)).unwrap();
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::r8(Reg8::A)).unwrap();
                         } else {
-                            emit!(self.asm, "    ld h, 0").unwrap();
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::imm(0)).unwrap();
                         }
                         emit_shift16_hl_const(self.asm, IrBinOp::Shl, false, frac_bits);
-                        emit!(self.asm, "    pop de").unwrap();
+                        emit_inst!(self.asm, Pop, b::r16(Reg16::DE)).unwrap();
                         let helper = if signed {
                             self.runtime_needs.sdiv16 = true;
                             "__aun_sdiv16"
@@ -2086,10 +2401,11 @@ impl<'a> EmitCtx<'a> {
                             self.runtime_needs.udiv16 = true;
                             "__aun_udiv16"
                         };
-                        emit!(self.asm, "    call {helper}").unwrap();
-                        emit!(self.asm, "    ld a, l").unwrap();
-                        self.val_in_reg
-                            .retain(|_, &mut vr| !crate::regalloc::RegMask::BC.intersects(vr.mask()));
+                        emit_inst!(self.asm, Call, b::arg(&helper)).unwrap();
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::L)).unwrap();
+                        self.val_in_reg.retain(|_, &mut vr| {
+                            !crate::regalloc::RegMask::BC.intersects(vr.mask())
+                        });
                         self.emit_store_dst_a(dst);
                         return;
                     }
@@ -2104,31 +2420,34 @@ impl<'a> EmitCtx<'a> {
                 {
                     let k = (c_raw & 0xFF) as u8;
                     match k {
-                        0 => emit!(self.asm, "    xor a").unwrap(),
+                        0 => {
+                            emit_inst!(self.asm, Xor, b::r8(Reg8::A)).unwrap();
+                        }
                         1 => self.emit_load_a_from(x_val),
                         0xFF => {
                             self.emit_load_a_from(x_val);
-                            emit!(self.asm, "    neg").unwrap();
+                            emit_inst!(self.asm, Neg).unwrap();
                         }
                         0x80 => {
                             self.emit_load_a_from(x_val);
-                            emit!(self.asm, "    rrca").unwrap();
-                            emit!(self.asm, "    and 0x80").unwrap();
+                            emit_inst!(self.asm, Rrca).unwrap();
+                            emit_inst!(self.asm, And, b::imm(0x80)).unwrap();
                         }
                         _ if k.is_power_of_two() => {
                             self.emit_load_a_from(x_val);
                             for _ in 0..k.trailing_zeros() {
-                                emit!(self.asm, "    add a, a").unwrap();
+                                emit_inst!(self.asm, Add, b::r8(Reg8::A), b::r8(Reg8::A)).unwrap();
                             }
                         }
                         _ => {
                             self.emit_load_a_from(x_val);
-                            emit!(self.asm, "    ld d, a").unwrap();
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::D), b::r8(Reg8::A)).unwrap();
                             let top_bit = 7 - k.leading_zeros() as usize;
                             for bit in (0..top_bit).rev() {
-                                emit!(self.asm, "    add a, a").unwrap();
+                                emit_inst!(self.asm, Add, b::r8(Reg8::A), b::r8(Reg8::A)).unwrap();
                                 if (k & (1u8 << bit)) != 0 {
-                                    emit!(self.asm, "    add a, d").unwrap();
+                                    emit_inst!(self.asm, Add, b::r8(Reg8::A), b::r8(Reg8::D))
+                                        .unwrap();
                                 }
                             }
                         }
@@ -2142,51 +2461,74 @@ impl<'a> EmitCtx<'a> {
                     "d"
                 };
                 self.emit_load_a_from(rhs);
-                emit!(self.asm, "    ld {rhs_reg}, a").unwrap();
+                emit_inst!(self.asm, Ld, b::arg(&rhs_reg), b::r8(Reg8::A)).unwrap();
                 self.emit_load_a_from(lhs);
                 match (op, mode) {
                     (IrBinOp::Add, ArithMode::Saturating) if !signed => {
                         let lbl = self.fresh_label("sat");
-                        emit!(self.asm, "    add a, d").unwrap();
-                        emit!(self.asm, "    jr nc, {lbl}").unwrap();
-                        emit!(self.asm, "    ld a, 0xFF").unwrap();
-                        emit!(self.asm, "{lbl}:").unwrap();
+                        emit_inst!(self.asm, Add, b::r8(Reg8::A), b::r8(Reg8::D)).unwrap();
+                        emit_inst!(self.asm, Jr, b::symbol("nc".to_string()), b::arg(&lbl))
+                            .unwrap();
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::imm(0xFF)).unwrap();
+                        self.asm
+                            .emit_item(crate::lir::LirItem::Label(format!("{}", lbl)))
+                            .unwrap();
                     }
                     (IrBinOp::Sub, ArithMode::Saturating) if !signed => {
                         let lbl = self.fresh_label("sat");
-                        emit!(self.asm, "    sub d").unwrap();
-                        emit!(self.asm, "    jr nc, {lbl}").unwrap();
-                        emit!(self.asm, "    xor a").unwrap();
-                        emit!(self.asm, "{lbl}:").unwrap();
+                        emit_inst!(self.asm, Sub, b::r8(Reg8::D)).unwrap();
+                        emit_inst!(self.asm, Jr, b::symbol("nc".to_string()), b::arg(&lbl))
+                            .unwrap();
+                        emit_inst!(self.asm, Xor, b::r8(Reg8::A)).unwrap();
+                        self.asm
+                            .emit_item(crate::lir::LirItem::Label(format!("{}", lbl)))
+                            .unwrap();
                     }
                     (IrBinOp::Add, ArithMode::Saturating) => {
                         let lbl = self.fresh_label("sat");
-                        emit!(self.asm, "    add a, d").unwrap();
-                        emit!(self.asm, "    jp po, {lbl}").unwrap();
-                        emit!(self.asm, "    ld a, 0x7F").unwrap();
-                        emit!(self.asm, "    jp m, {lbl}").unwrap();
-                        emit!(self.asm, "    ld a, 0x80").unwrap();
-                        emit!(self.asm, "{lbl}:").unwrap();
+                        emit_inst!(self.asm, Add, b::r8(Reg8::A), b::r8(Reg8::D)).unwrap();
+                        emit_inst!(self.asm, Jp, b::symbol("po".to_string()), b::arg(&lbl))
+                            .unwrap();
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::imm(0x7F)).unwrap();
+                        emit_inst!(self.asm, Jp, b::symbol("m".to_string()), b::arg(&lbl)).unwrap();
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::imm(0x80)).unwrap();
+                        self.asm
+                            .emit_item(crate::lir::LirItem::Label(format!("{}", lbl)))
+                            .unwrap();
                     }
                     (IrBinOp::Sub, ArithMode::Saturating) => {
                         let lbl = self.fresh_label("sat");
-                        emit!(self.asm, "    sub d").unwrap();
-                        emit!(self.asm, "    jp po, {lbl}").unwrap();
-                        emit!(self.asm, "    ld a, 0x7F").unwrap();
-                        emit!(self.asm, "    jp m, {lbl}").unwrap();
-                        emit!(self.asm, "    ld a, 0x80").unwrap();
-                        emit!(self.asm, "{lbl}:").unwrap();
+                        emit_inst!(self.asm, Sub, b::r8(Reg8::D)).unwrap();
+                        emit_inst!(self.asm, Jp, b::symbol("po".to_string()), b::arg(&lbl))
+                            .unwrap();
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::imm(0x7F)).unwrap();
+                        emit_inst!(self.asm, Jp, b::symbol("m".to_string()), b::arg(&lbl)).unwrap();
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::imm(0x80)).unwrap();
+                        self.asm
+                            .emit_item(crate::lir::LirItem::Label(format!("{}", lbl)))
+                            .unwrap();
                     }
-                    (IrBinOp::Add, _) => emit!(self.asm, "    add a, d").unwrap(),
-                    (IrBinOp::Sub, _) => emit!(self.asm, "    sub d").unwrap(),
-                    (IrBinOp::BitAnd, _) => emit!(self.asm, "    and d").unwrap(),
-                    (IrBinOp::BitOr, _) => emit!(self.asm, "    or d").unwrap(),
-                    (IrBinOp::BitXor, _) => emit!(self.asm, "    xor d").unwrap(),
+                    (IrBinOp::Add, _) => {
+                        emit_inst!(self.asm, Add, b::r8(Reg8::A), b::r8(Reg8::D)).unwrap();
+                    }
+                    (IrBinOp::Sub, _) => {
+                        emit_inst!(self.asm, Sub, b::r8(Reg8::D)).unwrap();
+                    }
+                    (IrBinOp::BitAnd, _) => {
+                        emit_inst!(self.asm, And, b::r8(Reg8::D)).unwrap();
+                    }
+                    (IrBinOp::BitOr, _) => {
+                        emit_inst!(self.asm, Or, b::r8(Reg8::D)).unwrap();
+                    }
+                    (IrBinOp::BitXor, _) => {
+                        emit_inst!(self.asm, Xor, b::r8(Reg8::D)).unwrap();
+                    }
                     (IrBinOp::Mul, _) => {
                         self.runtime_needs.mul8 = true;
-                        emit!(self.asm, "    call __aun_mul8").unwrap();
-                        self.val_in_reg
-                            .retain(|_, &mut vr| !crate::regalloc::RegMask::B.intersects(vr.mask()));
+                        emit_inst!(self.asm, Call, b::symbol("__aun_mul8".to_string())).unwrap();
+                        self.val_in_reg.retain(|_, &mut vr| {
+                            !crate::regalloc::RegMask::B.intersects(vr.mask())
+                        });
                     }
                     (IrBinOp::Div, _) => {
                         let helper = if signed {
@@ -2196,9 +2538,10 @@ impl<'a> EmitCtx<'a> {
                             self.runtime_needs.udiv8 = true;
                             "__aun_udiv8"
                         };
-                        emit!(self.asm, "    call {helper}").unwrap();
-                        self.val_in_reg
-                            .retain(|_, &mut vr| !crate::regalloc::RegMask::BC.intersects(vr.mask()));
+                        emit_inst!(self.asm, Call, b::arg(&helper)).unwrap();
+                        self.val_in_reg.retain(|_, &mut vr| {
+                            !crate::regalloc::RegMask::BC.intersects(vr.mask())
+                        });
                     }
                     (IrBinOp::Rem, _) => {
                         let helper = if signed {
@@ -2208,9 +2551,10 @@ impl<'a> EmitCtx<'a> {
                             self.runtime_needs.udiv8 = true;
                             "__aun_urem8"
                         };
-                        emit!(self.asm, "    call {helper}").unwrap();
-                        self.val_in_reg
-                            .retain(|_, &mut vr| !crate::regalloc::RegMask::BC.intersects(vr.mask()));
+                        emit_inst!(self.asm, Call, b::arg(&helper)).unwrap();
+                        self.val_in_reg.retain(|_, &mut vr| {
+                            !crate::regalloc::RegMask::BC.intersects(vr.mask())
+                        });
                     }
                     other => unreachable!("unhandled 1-byte binop {other:?}"),
                 }
@@ -2222,37 +2566,37 @@ impl<'a> EmitCtx<'a> {
                     && let Some(&(src_v, sop, k)) = self.fused_xor_shift.get(&dst)
                 {
                     if let Some(&c) = self.const_vals.get(&src_v) {
-                        emit!(self.asm, "    ld hl, 0x{:04X}", c as u16).unwrap();
+                        emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::arg(&(c as u16))).unwrap();
                     } else {
                         self.emit_load_hl_from(src_v);
                     }
                     match (sop, k) {
                         (IrBinOp::Shl, 7) => {
-                            emit!(self.asm, "    ld a, h").unwrap();
-                            emit!(self.asm, "    rra").unwrap();
-                            emit!(self.asm, "    ld a, l").unwrap();
-                            emit!(self.asm, "    rra").unwrap();
-                            emit!(self.asm, "    ld d, a").unwrap();
-                            emit!(self.asm, "    ld a, 0").unwrap();
-                            emit!(self.asm, "    rra").unwrap();
-                            emit!(self.asm, "    xor l").unwrap();
-                            emit!(self.asm, "    ld l, a").unwrap();
-                            emit!(self.asm, "    ld a, h").unwrap();
-                            emit!(self.asm, "    xor d").unwrap();
-                            emit!(self.asm, "    ld h, a").unwrap();
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::H)).unwrap();
+                            emit_inst!(self.asm, Rra).unwrap();
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::L)).unwrap();
+                            emit_inst!(self.asm, Rra).unwrap();
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::D), b::r8(Reg8::A)).unwrap();
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::imm(0)).unwrap();
+                            emit_inst!(self.asm, Rra).unwrap();
+                            emit_inst!(self.asm, Xor, b::r8(Reg8::L)).unwrap();
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::A)).unwrap();
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::H)).unwrap();
+                            emit_inst!(self.asm, Xor, b::r8(Reg8::D)).unwrap();
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::r8(Reg8::A)).unwrap();
                         }
                         (IrBinOp::Shl, 8) => {
-                            emit!(self.asm, "    ld a, h").unwrap();
-                            emit!(self.asm, "    xor l").unwrap();
-                            emit!(self.asm, "    ld h, a").unwrap();
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::H)).unwrap();
+                            emit_inst!(self.asm, Xor, b::r8(Reg8::L)).unwrap();
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::r8(Reg8::A)).unwrap();
                         }
                         (IrBinOp::Shr, 8..=15) => {
-                            emit!(self.asm, "    ld a, h").unwrap();
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::H)).unwrap();
                             for _ in 0..(k - 8) {
-                                emit!(self.asm, "    srl a").unwrap();
+                                emit_inst!(self.asm, Srl, b::r8(Reg8::A)).unwrap();
                             }
-                            emit!(self.asm, "    xor l").unwrap();
-                            emit!(self.asm, "    ld l, a").unwrap();
+                            emit_inst!(self.asm, Xor, b::r8(Reg8::L)).unwrap();
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::A)).unwrap();
                         }
                         _ => unreachable!(),
                     }
@@ -2280,17 +2624,17 @@ impl<'a> EmitCtx<'a> {
                         self.emit_load_hl_from(acc_v);
                         let eff = self.emit_load_masked_u8_term_into_a(term);
                         emit_shift_a_left_const_for_bits(self.asm, term.k, eff);
-                        emit!(self.asm, "    or l").unwrap();
-                        emit!(self.asm, "    ld l, a").unwrap();
+                        emit_inst!(self.asm, Or, b::r8(Reg8::L)).unwrap();
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::A)).unwrap();
                     } else if (term_bits & 0x00FF) == 0 {
                         self.emit_load_hl_from(acc_v);
                         let eff = self.emit_load_masked_u8_term_into_a(term);
                         emit_shift_a_left_const_for_bits(self.asm, term.k - 8, eff);
-                        emit!(self.asm, "    or h").unwrap();
-                        emit!(self.asm, "    ld h, a").unwrap();
+                        emit_inst!(self.asm, Or, b::r8(Reg8::H)).unwrap();
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::r8(Reg8::A)).unwrap();
                     } else {
                         self.emit_load_hl_from(acc_v);
-                        emit!(self.asm, "    ex de, hl").unwrap();
+                        emit_inst!(self.asm, Ex, b::r16(Reg16::DE), b::r16(Reg16::HL)).unwrap();
                         let _eff = self.emit_load_masked_u8_term_into_a(term);
                         emit_u8_shl16_from_a(self.asm, term.k, true);
                     }
@@ -2308,7 +2652,8 @@ impl<'a> EmitCtx<'a> {
                             } else {
                                 (((cl as u16 as u64) * (cr as u16 as u64)) >> frac_bits) as i64
                             };
-                            emit!(self.asm, "    ld hl, 0x{:04X}", raw as u16).unwrap();
+                            emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::arg(&(raw as u16)))
+                                .unwrap();
                             self.emit_store_dst_hl(dst);
                             return;
                         }
@@ -2341,7 +2686,7 @@ impl<'a> EmitCtx<'a> {
                             });
                         if let Some((x_val, c)) = pow2_side {
                             if c == 0 {
-                                emit!(self.asm, "    ld hl, 0").unwrap();
+                                emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::imm(0)).unwrap();
                             } else {
                                 let p = (c as u16).trailing_zeros() as u8;
                                 self.emit_load_hl_from(x_val);
@@ -2392,33 +2737,73 @@ impl<'a> EmitCtx<'a> {
                                         if sh > 0 {
                                             emit_shift16_hl_const(self.asm, IrBinOp::Shl, true, sh);
                                         }
-                                        emit!(self.asm, "    xor a").unwrap();
-                                        emit!(self.asm, "    sub l").unwrap();
-                                        emit!(self.asm, "    ld l, a").unwrap();
-                                        emit!(self.asm, "    ld a, 0").unwrap();
-                                        emit!(self.asm, "    sbc a, h").unwrap();
-                                        emit!(self.asm, "    ld h, a").unwrap();
+                                        emit_inst!(self.asm, Xor, b::r8(Reg8::A)).unwrap();
+                                        emit_inst!(self.asm, Sub, b::r8(Reg8::L)).unwrap();
+                                        emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::A))
+                                            .unwrap();
+                                        emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::imm(0))
+                                            .unwrap();
+                                        emit_inst!(self.asm, Sbc, b::r8(Reg8::A), b::r8(Reg8::H))
+                                            .unwrap();
+                                        emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::r8(Reg8::A))
+                                            .unwrap();
                                     } else {
-                                        emit!(self.asm, "    ld a, h").unwrap();
-                                        emit!(self.asm, "    rla").unwrap();
-                                        emit!(self.asm, "    sbc a, a").unwrap();
-                                        emit!(self.asm, "    ld d, a").unwrap();
-                                        emit!(self.asm, "    xor a").unwrap();
-                                        emit!(self.asm, "    sub l").unwrap();
-                                        emit!(self.asm, "    ld l, a").unwrap();
-                                        emit!(self.asm, "    ld a, 0").unwrap();
-                                        emit!(self.asm, "    sbc a, h").unwrap();
-                                        emit!(self.asm, "    ld h, a").unwrap();
-                                        emit!(self.asm, "    ld a, 0").unwrap();
-                                        emit!(self.asm, "    sbc a, d").unwrap();
+                                        emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::H))
+                                            .unwrap();
+                                        emit_inst!(self.asm, Rla).unwrap();
+                                        emit_inst!(self.asm, Sbc, b::r8(Reg8::A), b::r8(Reg8::A))
+                                            .unwrap();
+                                        emit_inst!(self.asm, Ld, b::r8(Reg8::D), b::r8(Reg8::A))
+                                            .unwrap();
+                                        emit_inst!(self.asm, Xor, b::r8(Reg8::A)).unwrap();
+                                        emit_inst!(self.asm, Sub, b::r8(Reg8::L)).unwrap();
+                                        emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::A))
+                                            .unwrap();
+                                        emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::imm(0))
+                                            .unwrap();
+                                        emit_inst!(self.asm, Sbc, b::r8(Reg8::A), b::r8(Reg8::H))
+                                            .unwrap();
+                                        emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::r8(Reg8::A))
+                                            .unwrap();
+                                        emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::imm(0))
+                                            .unwrap();
+                                        emit_inst!(self.asm, Sbc, b::r8(Reg8::A), b::r8(Reg8::D))
+                                            .unwrap();
                                         if shift_r == 8 {
-                                            emit!(self.asm, "    ld l, h").unwrap();
-                                            emit!(self.asm, "    ld h, a").unwrap();
+                                            emit_inst!(
+                                                self.asm,
+                                                Ld,
+                                                b::r8(Reg8::L),
+                                                b::r8(Reg8::H)
+                                            )
+                                            .unwrap();
+                                            emit_inst!(
+                                                self.asm,
+                                                Ld,
+                                                b::r8(Reg8::H),
+                                                b::r8(Reg8::A)
+                                            )
+                                            .unwrap();
                                         } else {
                                             for _ in 0..shift_r {
-                                                emit!(self.asm, "    sra a").unwrap();
-                                                emit!(self.asm, "    rr h").unwrap();
-                                                emit!(self.asm, "    rr l").unwrap();
+                                                (|| -> std::fmt::Result {
+                                                    emit_inst!(self.asm, Sra, b::r8(Reg8::A))?;
+                                                    Ok(())
+                                                })(
+                                                )
+                                                .unwrap();
+                                                (|| -> std::fmt::Result {
+                                                    emit_inst!(self.asm, Rr, b::r8(Reg8::H))?;
+                                                    Ok(())
+                                                })(
+                                                )
+                                                .unwrap();
+                                                (|| -> std::fmt::Result {
+                                                    emit_inst!(self.asm, Rr, b::r8(Reg8::L))?;
+                                                    Ok(())
+                                                })(
+                                                )
+                                                .unwrap();
                                             }
                                         }
                                     }
@@ -2438,27 +2823,66 @@ impl<'a> EmitCtx<'a> {
                                     && shift_ok
                                 {
                                     self.emit_load_hl_from(x_val);
-                                    emit!(self.asm, "    ld d, h").unwrap();
-                                    emit!(self.asm, "    ld e, l").unwrap();
+                                    emit_inst!(self.asm, Ld, b::r8(Reg8::D), b::r8(Reg8::H))
+                                        .unwrap();
+                                    emit_inst!(self.asm, Ld, b::r8(Reg8::E), b::r8(Reg8::L))
+                                        .unwrap();
                                     if shift_r <= 0 {
                                         // Pure left-shift / integer scaling: low 16 bits do not
                                         // depend on bits 16..23.
                                         for _ in 0..k {
-                                            emit!(self.asm, "    add hl, hl").unwrap();
+                                            emit_inst!(
+                                                self.asm,
+                                                Add,
+                                                b::r16(Reg16::HL),
+                                                b::r16(Reg16::HL)
+                                            )
+                                            .unwrap();
                                         }
                                         if is_sub {
-                                            emit!(self.asm, "    or a").unwrap();
-                                            emit!(self.asm, "    sbc hl, de").unwrap();
+                                            emit_inst!(self.asm, Or, b::r8(Reg8::A)).unwrap();
+                                            emit_inst!(
+                                                self.asm,
+                                                Sbc,
+                                                b::r16(Reg16::HL),
+                                                b::r16(Reg16::DE)
+                                            )
+                                            .unwrap();
                                         } else {
-                                            emit!(self.asm, "    add hl, de").unwrap();
+                                            emit_inst!(
+                                                self.asm,
+                                                Add,
+                                                b::r16(Reg16::HL),
+                                                b::r16(Reg16::DE)
+                                            )
+                                            .unwrap();
                                         }
                                         if neg {
-                                            emit!(self.asm, "    xor a").unwrap();
-                                            emit!(self.asm, "    sub l").unwrap();
-                                            emit!(self.asm, "    ld l, a").unwrap();
-                                            emit!(self.asm, "    ld a, 0").unwrap();
-                                            emit!(self.asm, "    sbc a, h").unwrap();
-                                            emit!(self.asm, "    ld h, a").unwrap();
+                                            emit_inst!(self.asm, Xor, b::r8(Reg8::A)).unwrap();
+                                            emit_inst!(self.asm, Sub, b::r8(Reg8::L)).unwrap();
+                                            emit_inst!(
+                                                self.asm,
+                                                Ld,
+                                                b::r8(Reg8::L),
+                                                b::r8(Reg8::A)
+                                            )
+                                            .unwrap();
+                                            emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::imm(0))
+                                                .unwrap();
+                                            emit_inst!(
+                                                self.asm,
+                                                Sbc,
+                                                b::r8(Reg8::A),
+                                                b::r8(Reg8::H)
+                                            )
+                                            .unwrap();
+                                            emit_inst!(
+                                                self.asm,
+                                                Ld,
+                                                b::r8(Reg8::H),
+                                                b::r8(Reg8::A)
+                                            )
+                                            .unwrap();
                                         }
                                         if shift_r < 0 {
                                             emit_shift16_hl_const(
@@ -2470,46 +2894,163 @@ impl<'a> EmitCtx<'a> {
                                         }
                                     } else {
                                         if signed {
-                                            emit!(self.asm, "    ld a, h").unwrap();
-                                            emit!(self.asm, "    rla").unwrap();
-                                            emit!(self.asm, "    sbc a, a").unwrap();
-                                            emit!(self.asm, "    ld c, a").unwrap();
+                                            emit_inst!(
+                                                self.asm,
+                                                Ld,
+                                                b::r8(Reg8::A),
+                                                b::r8(Reg8::H)
+                                            )
+                                            .unwrap();
+                                            emit_inst!(self.asm, Rla).unwrap();
+                                            emit_inst!(
+                                                self.asm,
+                                                Sbc,
+                                                b::r8(Reg8::A),
+                                                b::r8(Reg8::A)
+                                            )
+                                            .unwrap();
+                                            emit_inst!(
+                                                self.asm,
+                                                Ld,
+                                                b::r8(Reg8::C),
+                                                b::r8(Reg8::A)
+                                            )
+                                            .unwrap();
                                         } else {
-                                            emit!(self.asm, "    xor a").unwrap();
-                                            emit!(self.asm, "    ld c, a").unwrap();
+                                            emit_inst!(self.asm, Xor, b::r8(Reg8::A)).unwrap();
+                                            emit_inst!(
+                                                self.asm,
+                                                Ld,
+                                                b::r8(Reg8::C),
+                                                b::r8(Reg8::A)
+                                            )
+                                            .unwrap();
                                         }
                                         for _ in 0..k {
-                                            emit!(self.asm, "    add hl, hl").unwrap();
-                                            emit!(self.asm, "    rla").unwrap();
+                                            emit_inst!(
+                                                self.asm,
+                                                Add,
+                                                b::r16(Reg16::HL),
+                                                b::r16(Reg16::HL)
+                                            )
+                                            .unwrap();
+                                            emit_inst!(self.asm, Rla).unwrap();
                                         }
                                         if is_sub {
-                                            emit!(self.asm, "    or a").unwrap();
-                                            emit!(self.asm, "    sbc hl, de").unwrap();
-                                            emit!(self.asm, "    sbc a, c").unwrap();
+                                            emit_inst!(self.asm, Or, b::r8(Reg8::A)).unwrap();
+                                            emit_inst!(
+                                                self.asm,
+                                                Sbc,
+                                                b::r16(Reg16::HL),
+                                                b::r16(Reg16::DE)
+                                            )
+                                            .unwrap();
+                                            emit_inst!(
+                                                self.asm,
+                                                Sbc,
+                                                b::r8(Reg8::A),
+                                                b::r8(Reg8::C)
+                                            )
+                                            .unwrap();
                                         } else {
-                                            emit!(self.asm, "    add hl, de").unwrap();
-                                            emit!(self.asm, "    adc a, c").unwrap();
+                                            emit_inst!(
+                                                self.asm,
+                                                Add,
+                                                b::r16(Reg16::HL),
+                                                b::r16(Reg16::DE)
+                                            )
+                                            .unwrap();
+                                            emit_inst!(
+                                                self.asm,
+                                                Adc,
+                                                b::r8(Reg8::A),
+                                                b::r8(Reg8::C)
+                                            )
+                                            .unwrap();
                                         }
                                         if neg {
-                                            emit!(self.asm, "    ld c, a").unwrap();
-                                            emit!(self.asm, "    xor a").unwrap();
-                                            emit!(self.asm, "    sub l").unwrap();
-                                            emit!(self.asm, "    ld l, a").unwrap();
-                                            emit!(self.asm, "    ld a, 0").unwrap();
-                                            emit!(self.asm, "    sbc a, h").unwrap();
-                                            emit!(self.asm, "    ld h, a").unwrap();
-                                            emit!(self.asm, "    ld a, 0").unwrap();
-                                            emit!(self.asm, "    sbc a, c").unwrap();
+                                            emit_inst!(
+                                                self.asm,
+                                                Ld,
+                                                b::r8(Reg8::C),
+                                                b::r8(Reg8::A)
+                                            )
+                                            .unwrap();
+                                            emit_inst!(self.asm, Xor, b::r8(Reg8::A)).unwrap();
+                                            emit_inst!(self.asm, Sub, b::r8(Reg8::L)).unwrap();
+                                            emit_inst!(
+                                                self.asm,
+                                                Ld,
+                                                b::r8(Reg8::L),
+                                                b::r8(Reg8::A)
+                                            )
+                                            .unwrap();
+                                            emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::imm(0))
+                                                .unwrap();
+                                            emit_inst!(
+                                                self.asm,
+                                                Sbc,
+                                                b::r8(Reg8::A),
+                                                b::r8(Reg8::H)
+                                            )
+                                            .unwrap();
+                                            emit_inst!(
+                                                self.asm,
+                                                Ld,
+                                                b::r8(Reg8::H),
+                                                b::r8(Reg8::A)
+                                            )
+                                            .unwrap();
+                                            emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::imm(0))
+                                                .unwrap();
+                                            emit_inst!(
+                                                self.asm,
+                                                Sbc,
+                                                b::r8(Reg8::A),
+                                                b::r8(Reg8::C)
+                                            )
+                                            .unwrap();
                                         }
                                         if shift_r == 8 {
-                                            emit!(self.asm, "    ld l, h").unwrap();
-                                            emit!(self.asm, "    ld h, a").unwrap();
+                                            emit_inst!(
+                                                self.asm,
+                                                Ld,
+                                                b::r8(Reg8::L),
+                                                b::r8(Reg8::H)
+                                            )
+                                            .unwrap();
+                                            emit_inst!(
+                                                self.asm,
+                                                Ld,
+                                                b::r8(Reg8::H),
+                                                b::r8(Reg8::A)
+                                            )
+                                            .unwrap();
                                         } else {
-                                            let sr = if signed { "sra a" } else { "srl a" };
+                                            let sr = if signed {
+                                                b::build(b::Opcode::Sra, vec![b::r8(Reg8::A)])
+                                            } else {
+                                                b::build(b::Opcode::Srl, vec![b::r8(Reg8::A)])
+                                            };
                                             for _ in 0..shift_r {
-                                                emit!(self.asm, "    {sr}").unwrap();
-                                                emit!(self.asm, "    rr h").unwrap();
-                                                emit!(self.asm, "    rr l").unwrap();
+                                                (|| -> std::fmt::Result {
+                                                    self.asm.emit_instruction((sr).clone())?;
+                                                    Ok(())
+                                                })(
+                                                )
+                                                .unwrap();
+                                                (|| -> std::fmt::Result {
+                                                    emit_inst!(self.asm, Rr, b::r8(Reg8::H))?;
+                                                    Ok(())
+                                                })(
+                                                )
+                                                .unwrap();
+                                                (|| -> std::fmt::Result {
+                                                    emit_inst!(self.asm, Rr, b::r8(Reg8::L))?;
+                                                    Ok(())
+                                                })(
+                                                )
+                                                .unwrap();
                                             }
                                         }
                                     }
@@ -2532,43 +3073,59 @@ impl<'a> EmitCtx<'a> {
                             }
                             self.runtime_needs.mulfix16 = true;
                             let suffix = if signed { "s16" } else { "u16" };
-                            emit!(self.asm, "    call __aun_mulfix_{suffix}").unwrap();
+                            emit_inst!(
+                                self.asm,
+                                Call,
+                                b::symbol(format!("__aun_mulfix_{}", suffix))
+                            )
+                            .unwrap();
                             if frac_bits < 8 {
                                 for _ in 0..(8 - frac_bits) {
-                                    emit!(self.asm, "    sla e").unwrap();
-                                    emit!(self.asm, "    rl l").unwrap();
-                                    emit!(self.asm, "    rl h").unwrap();
+                                    emit_inst!(self.asm, Sla, b::r8(Reg8::E)).unwrap();
+                                    emit_inst!(self.asm, Rl, b::r8(Reg8::L)).unwrap();
+                                    emit_inst!(self.asm, Rl, b::r8(Reg8::H)).unwrap();
                                 }
                             }
                         } else {
                             self.emit_load_hl_from(rhs);
-                            emit!(self.asm, "    push hl").unwrap();
+                            emit_inst!(self.asm, Push, b::r16(Reg16::HL)).unwrap();
                             self.emit_load_de_from(lhs);
-                            emit!(self.asm, "    pop bc").unwrap();
+                            emit_inst!(self.asm, Pop, b::r16(Reg16::BC)).unwrap();
                             if signed {
                                 self.runtime_needs.muls16_32 = true;
                                 self.runtime_needs.mulu16_32 = true;
-                                emit!(self.asm, "    call __aun_muls16_32").unwrap();
+                                emit_inst!(
+                                    self.asm,
+                                    Call,
+                                    b::symbol("__aun_muls16_32".to_string())
+                                )
+                                .unwrap();
                             } else {
                                 self.runtime_needs.mulu16_32 = true;
-                                emit!(self.asm, "    call __aun_mulu16_32").unwrap();
+                                emit_inst!(
+                                    self.asm,
+                                    Call,
+                                    b::symbol("__aun_mulu16_32".to_string())
+                                )
+                                .unwrap();
                             }
                             if frac_bits < 16 {
                                 for _ in 0..(frac_bits - 8) {
                                     if signed {
-                                        emit!(self.asm, "    sra h").unwrap();
+                                        emit_inst!(self.asm, Sra, b::r8(Reg8::H)).unwrap();
                                     } else {
-                                        emit!(self.asm, "    srl h").unwrap();
+                                        emit_inst!(self.asm, Srl, b::r8(Reg8::H)).unwrap();
                                     }
-                                    emit!(self.asm, "    rr l").unwrap();
-                                    emit!(self.asm, "    rr d").unwrap();
+                                    emit_inst!(self.asm, Rr, b::r8(Reg8::L)).unwrap();
+                                    emit_inst!(self.asm, Rr, b::r8(Reg8::D)).unwrap();
                                 }
-                                emit!(self.asm, "    ld h, l").unwrap();
-                                emit!(self.asm, "    ld l, d").unwrap();
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::r8(Reg8::L)).unwrap();
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::D)).unwrap();
                             }
                         }
-                        self.val_in_reg
-                            .retain(|_, &mut vr| !crate::regalloc::RegMask::BC.intersects(vr.mask()));
+                        self.val_in_reg.retain(|_, &mut vr| {
+                            !crate::regalloc::RegMask::BC.intersects(vr.mask())
+                        });
                         self.emit_store_dst_hl(dst);
                         return;
                     } else {
@@ -2576,54 +3133,58 @@ impl<'a> EmitCtx<'a> {
                         self.save_iy_around_runtime_call();
                         self.emit_load_de_from(rhs);
                         if signed {
-                            emit!(self.asm, "    ld a, d").unwrap();
-                            emit!(self.asm, "    add a, a").unwrap();
-                            emit!(self.asm, "    sbc a, a").unwrap();
-                            emit!(self.asm, "    ld h, a").unwrap();
-                            emit!(self.asm, "    ld l, a").unwrap();
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::D)).unwrap();
+                            emit_inst!(self.asm, Add, b::r8(Reg8::A), b::r8(Reg8::A)).unwrap();
+                            emit_inst!(self.asm, Sbc, b::r8(Reg8::A), b::r8(Reg8::A)).unwrap();
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::r8(Reg8::A)).unwrap();
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::A)).unwrap();
                         } else {
-                            emit!(self.asm, "    ld hl, 0").unwrap();
+                            emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::imm(0)).unwrap();
                         }
-                        emit!(self.asm, "    push hl").unwrap();
-                        emit!(self.asm, "    push de").unwrap();
+                        emit_inst!(self.asm, Push, b::r16(Reg16::HL)).unwrap();
+                        emit_inst!(self.asm, Push, b::r16(Reg16::DE)).unwrap();
                         self.emit_load_de_from(lhs);
                         if signed {
-                            emit!(self.asm, "    ld a, d").unwrap();
-                            emit!(self.asm, "    add a, a").unwrap();
-                            emit!(self.asm, "    sbc a, a").unwrap();
-                            emit!(self.asm, "    ld h, a").unwrap();
-                            emit!(self.asm, "    ld l, a").unwrap();
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::D)).unwrap();
+                            emit_inst!(self.asm, Add, b::r8(Reg8::A), b::r8(Reg8::A)).unwrap();
+                            emit_inst!(self.asm, Sbc, b::r8(Reg8::A), b::r8(Reg8::A)).unwrap();
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::r8(Reg8::A)).unwrap();
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::A)).unwrap();
                         } else {
-                            emit!(self.asm, "    ld hl, 0").unwrap();
+                            emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::imm(0)).unwrap();
                         }
                         if frac_bits == 8 {
-                            emit!(self.asm, "    ld h, l").unwrap();
-                            emit!(self.asm, "    ld l, d").unwrap();
-                            emit!(self.asm, "    ld d, e").unwrap();
-                            emit!(self.asm, "    ld e, 0").unwrap();
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::r8(Reg8::L)).unwrap();
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::D)).unwrap();
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::D), b::r8(Reg8::E)).unwrap();
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::E), b::imm(0)).unwrap();
                         } else if frac_bits < 8 {
                             let lp = self.fresh_label("fdiv_sh");
-                            emit!(self.asm, "    ld b, {frac_bits}").unwrap();
-                            emit!(self.asm, "{lp}:").unwrap();
-                            emit!(self.asm, "    sla e").unwrap();
-                            emit!(self.asm, "    rl d").unwrap();
-                            emit!(self.asm, "    rl l").unwrap();
-                            emit!(self.asm, "    rl h").unwrap();
-                            emit!(self.asm, "    djnz {lp}").unwrap();
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::B), b::arg(&frac_bits)).unwrap();
+                            self.asm
+                                .emit_item(crate::lir::LirItem::Label(format!("{}", lp)))
+                                .unwrap();
+                            emit_inst!(self.asm, Sla, b::r8(Reg8::E)).unwrap();
+                            emit_inst!(self.asm, Rl, b::r8(Reg8::D)).unwrap();
+                            emit_inst!(self.asm, Rl, b::r8(Reg8::L)).unwrap();
+                            emit_inst!(self.asm, Rl, b::r8(Reg8::H)).unwrap();
+                            emit_inst!(self.asm, Djnz, b::arg(&lp)).unwrap();
                         } else {
-                            emit!(self.asm, "    ld h, l").unwrap();
-                            emit!(self.asm, "    ld l, d").unwrap();
-                            emit!(self.asm, "    ld d, e").unwrap();
-                            emit!(self.asm, "    ld e, 0").unwrap();
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::r8(Reg8::L)).unwrap();
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::D)).unwrap();
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::D), b::r8(Reg8::E)).unwrap();
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::E), b::imm(0)).unwrap();
                             let rem_sh = frac_bits - 8;
                             if rem_sh > 0 {
                                 let lp = self.fresh_label("fdiv_sh");
-                                emit!(self.asm, "    ld b, {rem_sh}").unwrap();
-                                emit!(self.asm, "{lp}:").unwrap();
-                                emit!(self.asm, "    sla d").unwrap();
-                                emit!(self.asm, "    rl l").unwrap();
-                                emit!(self.asm, "    rl h").unwrap();
-                                emit!(self.asm, "    djnz {lp}").unwrap();
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::B), b::arg(&rem_sh)).unwrap();
+                                self.asm
+                                    .emit_item(crate::lir::LirItem::Label(format!("{}", lp)))
+                                    .unwrap();
+                                emit_inst!(self.asm, Sla, b::r8(Reg8::D)).unwrap();
+                                emit_inst!(self.asm, Rl, b::r8(Reg8::L)).unwrap();
+                                emit_inst!(self.asm, Rl, b::r8(Reg8::H)).unwrap();
+                                emit_inst!(self.asm, Djnz, b::arg(&lp)).unwrap();
                             }
                         }
                         let helper = if signed {
@@ -2634,13 +3195,14 @@ impl<'a> EmitCtx<'a> {
                             self.runtime_needs.udiv32 = true;
                             "__aun_udiv32"
                         };
-                        emit!(self.asm, "    call {helper}").unwrap();
-                        emit!(self.asm, "    pop bc").unwrap();
-                        emit!(self.asm, "    pop bc").unwrap();
+                        emit_inst!(self.asm, Call, b::arg(&helper)).unwrap();
+                        emit_inst!(self.asm, Pop, b::r16(Reg16::BC)).unwrap();
+                        emit_inst!(self.asm, Pop, b::r16(Reg16::BC)).unwrap();
                         self.restore_iy_after_runtime_call();
-                        emit!(self.asm, "    ex de, hl").unwrap();
-                        self.val_in_reg
-                            .retain(|_, &mut vr| !crate::regalloc::RegMask::BC.intersects(vr.mask()));
+                        emit_inst!(self.asm, Ex, b::r16(Reg16::DE), b::r16(Reg16::HL)).unwrap();
+                        self.val_in_reg.retain(|_, &mut vr| {
+                            !crate::regalloc::RegMask::BC.intersects(vr.mask())
+                        });
                         self.emit_store_dst_hl(dst);
                         return;
                     }
@@ -2649,10 +3211,11 @@ impl<'a> EmitCtx<'a> {
                 if op == IrBinOp::Mul {
                     if let Some(&c) = self.const_vals.get(&rhs) {
                         if let Some(&cl) = self.const_vals.get(&lhs) {
-                            emit!(
+                            emit_inst!(
                                 self.asm,
-                                "    ld hl, 0x{:04X}",
-                                (cl as u16).wrapping_mul(c as u16)
+                                Ld,
+                                b::r16(Reg16::HL),
+                                b::arg(&((cl as u16).wrapping_mul(c as u16)))
                             )
                             .unwrap();
                         } else {
@@ -2667,19 +3230,23 @@ impl<'a> EmitCtx<'a> {
                         let sk = self.fresh_label("mul16_sk");
                         self.emit_load_de_from(lhs);
                         self.emit_load_hl_from(rhs);
-                        emit!(self.asm, "    ld b, h").unwrap();
-                        emit!(self.asm, "    ld c, l").unwrap();
-                        emit!(self.asm, "    ld hl, 0").unwrap();
-                        emit!(self.asm, "    ld a, 16").unwrap();
-                        emit!(self.asm, "{lp}:").unwrap();
-                        emit!(self.asm, "    add hl, hl").unwrap();
-                        emit!(self.asm, "    sla c").unwrap();
-                        emit!(self.asm, "    rl b").unwrap();
-                        emit!(self.asm, "    jr nc, {sk}").unwrap();
-                        emit!(self.asm, "    add hl, de").unwrap();
-                        emit!(self.asm, "{sk}:").unwrap();
-                        emit!(self.asm, "    dec a").unwrap();
-                        emit!(self.asm, "    jr nz, {lp}").unwrap();
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::B), b::r8(Reg8::H)).unwrap();
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::C), b::r8(Reg8::L)).unwrap();
+                        emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::imm(0)).unwrap();
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::imm(16)).unwrap();
+                        self.asm
+                            .emit_item(crate::lir::LirItem::Label(format!("{}", lp)))
+                            .unwrap();
+                        emit_inst!(self.asm, Add, b::r16(Reg16::HL), b::r16(Reg16::HL)).unwrap();
+                        emit_inst!(self.asm, Sla, b::r8(Reg8::C)).unwrap();
+                        emit_inst!(self.asm, Rl, b::r8(Reg8::B)).unwrap();
+                        emit_inst!(self.asm, Jr, b::symbol("nc".to_string()), b::arg(&sk)).unwrap();
+                        emit_inst!(self.asm, Add, b::r16(Reg16::HL), b::r16(Reg16::DE)).unwrap();
+                        self.asm
+                            .emit_item(crate::lir::LirItem::Label(format!("{}", sk)))
+                            .unwrap();
+                        emit_inst!(self.asm, Dec, b::r8(Reg8::A)).unwrap();
+                        emit_inst!(self.asm, Jr, b::symbol("nz".to_string()), b::arg(&lp)).unwrap();
                     }
                     self.emit_store_dst_hl(dst);
                     return;
@@ -2690,16 +3257,21 @@ impl<'a> EmitCtx<'a> {
                     && self.const_vals.get(&lhs) == Some(&0)
                 {
                     if let Some(&c) = self.const_vals.get(&rhs) {
-                        emit!(self.asm, "    ld hl, 0x{:04X}", (0u16).wrapping_sub(c as u16))
-                            .unwrap();
+                        emit_inst!(
+                            self.asm,
+                            Ld,
+                            b::r16(Reg16::HL),
+                            b::arg(&((0u16).wrapping_sub(c as u16)))
+                        )
+                        .unwrap();
                     } else {
                         self.emit_load_hl_from(rhs);
-                        emit!(self.asm, "    xor a").unwrap();
-                        emit!(self.asm, "    sub l").unwrap();
-                        emit!(self.asm, "    ld l, a").unwrap();
-                        emit!(self.asm, "    sbc a, a").unwrap();
-                        emit!(self.asm, "    sub h").unwrap();
-                        emit!(self.asm, "    ld h, a").unwrap();
+                        emit_inst!(self.asm, Xor, b::r8(Reg8::A)).unwrap();
+                        emit_inst!(self.asm, Sub, b::r8(Reg8::L)).unwrap();
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::A)).unwrap();
+                        emit_inst!(self.asm, Sbc, b::r8(Reg8::A), b::r8(Reg8::A)).unwrap();
+                        emit_inst!(self.asm, Sub, b::r8(Reg8::H)).unwrap();
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::r8(Reg8::A)).unwrap();
                     }
                     self.emit_store_dst_hl(dst);
                     return;
@@ -2738,7 +3310,7 @@ impl<'a> EmitCtx<'a> {
                         };
                         if used_cse {
                             let src_mem = self.fmt_ram_mem(src_addr);
-                            emit!(self.asm, "    ld hl, {src_mem}").unwrap();
+                            emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::arg(&src_mem)).unwrap();
                         } else {
                             self.emit_load_hl_from(lhs);
                         }
@@ -2758,24 +3330,32 @@ impl<'a> EmitCtx<'a> {
                     let loop_lbl = self.fresh_label("sh16_lp");
                     let done_lbl = self.fresh_label("sh16_dn");
                     self.emit_load_a_from(rhs);
-                    emit!(self.asm, "    or a").unwrap();
-                    emit!(self.asm, "    jr z, {done_lbl}").unwrap();
-                    emit!(self.asm, "    ld b, a").unwrap();
-                    emit!(self.asm, "{loop_lbl}:").unwrap();
+                    emit_inst!(self.asm, Or, b::r8(Reg8::A)).unwrap();
+                    emit_inst!(self.asm, Jr, b::symbol("z".to_string()), b::arg(&done_lbl))
+                        .unwrap();
+                    emit_inst!(self.asm, Ld, b::r8(Reg8::B), b::r8(Reg8::A)).unwrap();
+                    self.asm
+                        .emit_item(crate::lir::LirItem::Label(format!("{}", loop_lbl)))
+                        .unwrap();
                     match op {
-                        IrBinOp::Shl => emit!(self.asm, "    add hl, hl").unwrap(),
+                        IrBinOp::Shl => {
+                            emit_inst!(self.asm, Add, b::r16(Reg16::HL), b::r16(Reg16::HL))
+                                .unwrap();
+                        }
                         IrBinOp::Shr if signed => {
-                            emit!(self.asm, "    sra h").unwrap();
-                            emit!(self.asm, "    rr l").unwrap();
+                            emit_inst!(self.asm, Sra, b::r8(Reg8::H)).unwrap();
+                            emit_inst!(self.asm, Rr, b::r8(Reg8::L)).unwrap();
                         }
                         IrBinOp::Shr => {
-                            emit!(self.asm, "    srl h").unwrap();
-                            emit!(self.asm, "    rr l").unwrap();
+                            emit_inst!(self.asm, Srl, b::r8(Reg8::H)).unwrap();
+                            emit_inst!(self.asm, Rr, b::r8(Reg8::L)).unwrap();
                         }
                         _ => unreachable!(),
                     }
-                    emit!(self.asm, "    djnz {loop_lbl}").unwrap();
-                    emit!(self.asm, "{done_lbl}:").unwrap();
+                    emit_inst!(self.asm, Djnz, b::arg(&loop_lbl)).unwrap();
+                    self.asm
+                        .emit_item(crate::lir::LirItem::Label(format!("{}", done_lbl)))
+                        .unwrap();
                     self.emit_store_dst_hl(dst);
                     return;
                 }
@@ -2807,16 +3387,16 @@ impl<'a> EmitCtx<'a> {
                         } else {
                             (cl as u16).wrapping_sub(c_raw as u16)
                         };
-                        emit!(self.asm, "    ld hl, 0x{res:04X}").unwrap();
+                        emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::arg(&res)).unwrap();
                     } else {
                         self.emit_load_hl_from(lhs);
                         let inst = if op == IrBinOp::Add {
-                            "inc hl"
+                            b::build(b::Opcode::Inc, vec![b::r16(Reg16::HL)])
                         } else {
-                            "dec hl"
+                            b::build(b::Opcode::Dec, vec![b::r16(Reg16::HL)])
                         };
                         for _ in 0..c_raw {
-                            emit!(self.asm, "    {inst}").unwrap();
+                            self.asm.emit_instruction((inst).clone()).unwrap();
                         }
                     }
                     self.emit_store_dst_hl(dst);
@@ -2841,68 +3421,92 @@ impl<'a> EmitCtx<'a> {
                             IrBinOp::BitXor => lw ^ w,
                             _ => unreachable!(),
                         };
-                        emit!(self.asm, "    ld hl, 0x{res:04X}").unwrap();
+                        emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::arg(&res)).unwrap();
                     } else {
                         self.emit_load_hl_from(var_v);
                         match op {
                             IrBinOp::BitAnd => {
                                 match lo {
-                                    0x00 => emit!(self.asm, "    ld l, 0").unwrap(),
+                                    0x00 => {
+                                        emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::imm(0))
+                                            .unwrap();
+                                    }
                                     0xFF => {}
                                     _ => {
-                                        emit!(self.asm, "    ld a, l").unwrap();
-                                        emit!(self.asm, "    and 0x{lo:02X}").unwrap();
-                                        emit!(self.asm, "    ld l, a").unwrap();
+                                        emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::L))
+                                            .unwrap();
+                                        emit_inst!(self.asm, And, b::arg(&lo)).unwrap();
+                                        emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::A))
+                                            .unwrap();
                                     }
                                 }
                                 match hi {
-                                    0x00 => emit!(self.asm, "    ld h, 0").unwrap(),
+                                    0x00 => {
+                                        emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::imm(0))
+                                            .unwrap();
+                                    }
                                     0xFF => {}
                                     _ => {
-                                        emit!(self.asm, "    ld a, h").unwrap();
-                                        emit!(self.asm, "    and 0x{hi:02X}").unwrap();
-                                        emit!(self.asm, "    ld h, a").unwrap();
+                                        emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::H))
+                                            .unwrap();
+                                        emit_inst!(self.asm, And, b::arg(&hi)).unwrap();
+                                        emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::r8(Reg8::A))
+                                            .unwrap();
                                     }
                                 }
                             }
                             IrBinOp::BitOr => {
                                 match lo {
                                     0x00 => {}
-                                    0xFF => emit!(self.asm, "    ld l, 0xFF").unwrap(),
+                                    0xFF => {
+                                        emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::imm(0xFF))
+                                            .unwrap();
+                                    }
                                     _ => {
-                                        emit!(self.asm, "    ld a, l").unwrap();
-                                        emit!(self.asm, "    or 0x{lo:02X}").unwrap();
-                                        emit!(self.asm, "    ld l, a").unwrap();
+                                        emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::L))
+                                            .unwrap();
+                                        emit_inst!(self.asm, Or, b::arg(&lo)).unwrap();
+                                        emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::A))
+                                            .unwrap();
                                     }
                                 }
                                 match hi {
                                     0x00 => {}
-                                    0xFF => emit!(self.asm, "    ld h, 0xFF").unwrap(),
+                                    0xFF => {
+                                        emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::imm(0xFF))
+                                            .unwrap();
+                                    }
                                     _ => {
-                                        emit!(self.asm, "    ld a, h").unwrap();
-                                        emit!(self.asm, "    or 0x{hi:02X}").unwrap();
-                                        emit!(self.asm, "    ld h, a").unwrap();
+                                        emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::H))
+                                            .unwrap();
+                                        emit_inst!(self.asm, Or, b::arg(&hi)).unwrap();
+                                        emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::r8(Reg8::A))
+                                            .unwrap();
                                     }
                                 }
                             }
                             IrBinOp::BitXor => {
                                 if lo != 0x00 {
-                                    emit!(self.asm, "    ld a, l").unwrap();
+                                    emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::L))
+                                        .unwrap();
                                     if lo == 0xFF {
-                                        emit!(self.asm, "    cpl").unwrap();
+                                        emit_inst!(self.asm, Cpl).unwrap();
                                     } else {
-                                        emit!(self.asm, "    xor 0x{lo:02X}").unwrap();
+                                        emit_inst!(self.asm, Xor, b::arg(&lo)).unwrap();
                                     }
-                                    emit!(self.asm, "    ld l, a").unwrap();
+                                    emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::A))
+                                        .unwrap();
                                 }
                                 if hi != 0x00 {
-                                    emit!(self.asm, "    ld a, h").unwrap();
+                                    emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::H))
+                                        .unwrap();
                                     if hi == 0xFF {
-                                        emit!(self.asm, "    cpl").unwrap();
+                                        emit_inst!(self.asm, Cpl).unwrap();
                                     } else {
-                                        emit!(self.asm, "    xor 0x{hi:02X}").unwrap();
+                                        emit_inst!(self.asm, Xor, b::arg(&hi)).unwrap();
                                     }
-                                    emit!(self.asm, "    ld h, a").unwrap();
+                                    emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::r8(Reg8::A))
+                                        .unwrap();
                                 }
                             }
                             _ => unreachable!(),
@@ -2916,7 +3520,7 @@ impl<'a> EmitCtx<'a> {
                     && self.val_in_reg.get(&rhs) == Some(&RegLoc::BC)
                 {
                     self.emit_load_hl_from(lhs);
-                    emit!(self.asm, "    add hl, bc").unwrap();
+                    emit_inst!(self.asm, Add, b::r16(Reg16::HL), b::r16(Reg16::BC)).unwrap();
                     self.emit_store_dst_hl(dst);
                     return;
                 }
@@ -2925,7 +3529,7 @@ impl<'a> EmitCtx<'a> {
                     && self.val_in_reg.get(&lhs) == Some(&RegLoc::BC)
                 {
                     self.emit_load_hl_from(rhs);
-                    emit!(self.asm, "    add hl, bc").unwrap();
+                    emit_inst!(self.asm, Add, b::r16(Reg16::HL), b::r16(Reg16::BC)).unwrap();
                     self.emit_store_dst_hl(dst);
                     return;
                 }
@@ -2965,16 +3569,16 @@ impl<'a> EmitCtx<'a> {
                             if ix_ok {
                                 self.emit_load_hl_from(hl_op);
                                 self.emit_load_hi_byte_a_from(byte_op);
-                                emit!(self.asm, "    or h").unwrap();
-                                emit!(self.asm, "    ld h, a").unwrap();
+                                emit_inst!(self.asm, Or, b::r8(Reg8::H)).unwrap();
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::r8(Reg8::A)).unwrap();
                                 self.emit_store_dst_hl(dst);
                                 return;
                             }
                         } else {
                             self.emit_load_hl_from(hl_op);
                             self.emit_load_a_from(byte_op);
-                            emit!(self.asm, "    or l").unwrap();
-                            emit!(self.asm, "    ld l, a").unwrap();
+                            emit_inst!(self.asm, Or, b::r8(Reg8::L)).unwrap();
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::A)).unwrap();
                             self.emit_store_dst_hl(dst);
                             return;
                         }
@@ -2999,17 +3603,21 @@ impl<'a> EmitCtx<'a> {
                         self.emit_load_hl_from(value);
                         let lbl = self.fresh_label("sat16");
                         if op == IrBinOp::Add {
-                            emit!(self.asm, "    inc hl").unwrap();
-                            emit!(self.asm, "    ld a, h").unwrap();
-                            emit!(self.asm, "    or l").unwrap();
-                            emit!(self.asm, "    jr nz, {lbl}").unwrap();
+                            emit_inst!(self.asm, Inc, b::r16(Reg16::HL)).unwrap();
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::H)).unwrap();
+                            emit_inst!(self.asm, Or, b::r8(Reg8::L)).unwrap();
+                            emit_inst!(self.asm, Jr, b::symbol("nz".to_string()), b::arg(&lbl))
+                                .unwrap();
                         } else {
-                            emit!(self.asm, "    ld a, h").unwrap();
-                            emit!(self.asm, "    or l").unwrap();
-                            emit!(self.asm, "    jr z, {lbl}").unwrap();
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::H)).unwrap();
+                            emit_inst!(self.asm, Or, b::r8(Reg8::L)).unwrap();
+                            emit_inst!(self.asm, Jr, b::symbol("z".to_string()), b::arg(&lbl))
+                                .unwrap();
                         }
-                        emit!(self.asm, "    dec hl").unwrap();
-                        emit!(self.asm, "{lbl}:").unwrap();
+                        emit_inst!(self.asm, Dec, b::r16(Reg16::HL)).unwrap();
+                        self.asm
+                            .emit_item(crate::lir::LirItem::Label(format!("{}", lbl)))
+                            .unwrap();
                         self.emit_store_dst_hl(dst);
                         return;
                     }
@@ -3019,67 +3627,81 @@ impl<'a> EmitCtx<'a> {
                 match (op, mode) {
                     (IrBinOp::Add, ArithMode::Saturating) if !signed => {
                         let lbl = self.fresh_label("sat16");
-                        emit!(self.asm, "    add hl, de").unwrap();
-                        emit!(self.asm, "    jr nc, {lbl}").unwrap();
-                        emit!(self.asm, "    ld hl, 0xFFFF").unwrap();
-                        emit!(self.asm, "{lbl}:").unwrap();
+                        emit_inst!(self.asm, Add, b::r16(Reg16::HL), b::r16(Reg16::DE)).unwrap();
+                        emit_inst!(self.asm, Jr, b::symbol("nc".to_string()), b::arg(&lbl))
+                            .unwrap();
+                        emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::imm(0xFFFF)).unwrap();
+                        self.asm
+                            .emit_item(crate::lir::LirItem::Label(format!("{}", lbl)))
+                            .unwrap();
                     }
                     (IrBinOp::Sub, ArithMode::Saturating) if !signed => {
                         let lbl = self.fresh_label("sat16");
-                        emit!(self.asm, "    or a").unwrap();
-                        emit!(self.asm, "    sbc hl, de").unwrap();
-                        emit!(self.asm, "    jr nc, {lbl}").unwrap();
-                        emit!(self.asm, "    ld hl, 0x0000").unwrap();
-                        emit!(self.asm, "{lbl}:").unwrap();
+                        emit_inst!(self.asm, Or, b::r8(Reg8::A)).unwrap();
+                        emit_inst!(self.asm, Sbc, b::r16(Reg16::HL), b::r16(Reg16::DE)).unwrap();
+                        emit_inst!(self.asm, Jr, b::symbol("nc".to_string()), b::arg(&lbl))
+                            .unwrap();
+                        emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::imm(0x0000)).unwrap();
+                        self.asm
+                            .emit_item(crate::lir::LirItem::Label(format!("{}", lbl)))
+                            .unwrap();
                     }
                     (IrBinOp::Add, ArithMode::Saturating) => {
                         let lbl = self.fresh_label("sat16");
-                        emit!(self.asm, "    or a").unwrap();
-                        emit!(self.asm, "    adc hl, de").unwrap();
-                        emit!(self.asm, "    jp po, {lbl}").unwrap();
-                        emit!(self.asm, "    ld hl, 0x7FFF").unwrap();
-                        emit!(self.asm, "    jp m, {lbl}").unwrap();
-                        emit!(self.asm, "    ld hl, 0x8000").unwrap();
-                        emit!(self.asm, "{lbl}:").unwrap();
+                        emit_inst!(self.asm, Or, b::r8(Reg8::A)).unwrap();
+                        emit_inst!(self.asm, Adc, b::r16(Reg16::HL), b::r16(Reg16::DE)).unwrap();
+                        emit_inst!(self.asm, Jp, b::symbol("po".to_string()), b::arg(&lbl))
+                            .unwrap();
+                        emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::imm(0x7FFF)).unwrap();
+                        emit_inst!(self.asm, Jp, b::symbol("m".to_string()), b::arg(&lbl)).unwrap();
+                        emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::imm(0x8000)).unwrap();
+                        self.asm
+                            .emit_item(crate::lir::LirItem::Label(format!("{}", lbl)))
+                            .unwrap();
                     }
                     (IrBinOp::Sub, ArithMode::Saturating) => {
                         let lbl = self.fresh_label("sat16");
-                        emit!(self.asm, "    or a").unwrap();
-                        emit!(self.asm, "    sbc hl, de").unwrap();
-                        emit!(self.asm, "    jp po, {lbl}").unwrap();
-                        emit!(self.asm, "    ld hl, 0x7FFF").unwrap();
-                        emit!(self.asm, "    jp m, {lbl}").unwrap();
-                        emit!(self.asm, "    ld hl, 0x8000").unwrap();
-                        emit!(self.asm, "{lbl}:").unwrap();
+                        emit_inst!(self.asm, Or, b::r8(Reg8::A)).unwrap();
+                        emit_inst!(self.asm, Sbc, b::r16(Reg16::HL), b::r16(Reg16::DE)).unwrap();
+                        emit_inst!(self.asm, Jp, b::symbol("po".to_string()), b::arg(&lbl))
+                            .unwrap();
+                        emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::imm(0x7FFF)).unwrap();
+                        emit_inst!(self.asm, Jp, b::symbol("m".to_string()), b::arg(&lbl)).unwrap();
+                        emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::imm(0x8000)).unwrap();
+                        self.asm
+                            .emit_item(crate::lir::LirItem::Label(format!("{}", lbl)))
+                            .unwrap();
                     }
-                    (IrBinOp::Add, _) => emit!(self.asm, "    add hl, de").unwrap(),
+                    (IrBinOp::Add, _) => {
+                        emit_inst!(self.asm, Add, b::r16(Reg16::HL), b::r16(Reg16::DE)).unwrap();
+                    }
                     (IrBinOp::Sub, _) => {
-                        emit!(self.asm, "    or a").unwrap();
-                        emit!(self.asm, "    sbc hl, de").unwrap();
+                        emit_inst!(self.asm, Or, b::r8(Reg8::A)).unwrap();
+                        emit_inst!(self.asm, Sbc, b::r16(Reg16::HL), b::r16(Reg16::DE)).unwrap();
                     }
                     (IrBinOp::BitAnd, _) => {
-                        emit!(self.asm, "    ld a, l").unwrap();
-                        emit!(self.asm, "    and e").unwrap();
-                        emit!(self.asm, "    ld l, a").unwrap();
-                        emit!(self.asm, "    ld a, h").unwrap();
-                        emit!(self.asm, "    and d").unwrap();
-                        emit!(self.asm, "    ld h, a").unwrap();
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::L)).unwrap();
+                        emit_inst!(self.asm, And, b::r8(Reg8::E)).unwrap();
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::A)).unwrap();
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::H)).unwrap();
+                        emit_inst!(self.asm, And, b::r8(Reg8::D)).unwrap();
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::r8(Reg8::A)).unwrap();
                     }
                     (IrBinOp::BitOr, _) => {
-                        emit!(self.asm, "    ld a, l").unwrap();
-                        emit!(self.asm, "    or e").unwrap();
-                        emit!(self.asm, "    ld l, a").unwrap();
-                        emit!(self.asm, "    ld a, h").unwrap();
-                        emit!(self.asm, "    or d").unwrap();
-                        emit!(self.asm, "    ld h, a").unwrap();
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::L)).unwrap();
+                        emit_inst!(self.asm, Or, b::r8(Reg8::E)).unwrap();
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::A)).unwrap();
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::H)).unwrap();
+                        emit_inst!(self.asm, Or, b::r8(Reg8::D)).unwrap();
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::r8(Reg8::A)).unwrap();
                     }
                     (IrBinOp::BitXor, _) => {
-                        emit!(self.asm, "    ld a, l").unwrap();
-                        emit!(self.asm, "    xor e").unwrap();
-                        emit!(self.asm, "    ld l, a").unwrap();
-                        emit!(self.asm, "    ld a, h").unwrap();
-                        emit!(self.asm, "    xor d").unwrap();
-                        emit!(self.asm, "    ld h, a").unwrap();
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::L)).unwrap();
+                        emit_inst!(self.asm, Xor, b::r8(Reg8::E)).unwrap();
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::A)).unwrap();
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::H)).unwrap();
+                        emit_inst!(self.asm, Xor, b::r8(Reg8::D)).unwrap();
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::r8(Reg8::A)).unwrap();
                     }
                     (IrBinOp::Div, _) => {
                         let helper = if signed {
@@ -3089,9 +3711,10 @@ impl<'a> EmitCtx<'a> {
                             self.runtime_needs.udiv16 = true;
                             "__aun_udiv16"
                         };
-                        emit!(self.asm, "    call {helper}").unwrap();
-                        self.val_in_reg
-                            .retain(|_, &mut vr| !crate::regalloc::RegMask::BC.intersects(vr.mask()));
+                        emit_inst!(self.asm, Call, b::arg(&helper)).unwrap();
+                        self.val_in_reg.retain(|_, &mut vr| {
+                            !crate::regalloc::RegMask::BC.intersects(vr.mask())
+                        });
                     }
                     (IrBinOp::Rem, _) => {
                         let helper = if signed {
@@ -3101,9 +3724,10 @@ impl<'a> EmitCtx<'a> {
                             self.runtime_needs.udiv16 = true;
                             "__aun_urem16"
                         };
-                        emit!(self.asm, "    call {helper}").unwrap();
-                        self.val_in_reg
-                            .retain(|_, &mut vr| !crate::regalloc::RegMask::BC.intersects(vr.mask()));
+                        emit_inst!(self.asm, Call, b::arg(&helper)).unwrap();
+                        self.val_in_reg.retain(|_, &mut vr| {
+                            !crate::regalloc::RegMask::BC.intersects(vr.mask())
+                        });
                     }
                     other => unreachable!("unhandled 2-byte binop {other:?}"),
                 }
@@ -3119,8 +3743,8 @@ impl<'a> EmitCtx<'a> {
                     IrBinOp::Add => {
                         self.emit_load_word32(lhs, false, "hl", false);
                         self.emit_load_word32(rhs, false, "de", false);
-                        emit!(self.asm, "    add hl, de").unwrap();
-                        emit!(self.asm, "    ld {da_mem}, hl").unwrap();
+                        emit_inst!(self.asm, Add, b::r16(Reg16::HL), b::r16(Reg16::DE)).unwrap();
+                        emit_inst!(self.asm, Ld, b::arg(&da_mem), b::r16(Reg16::HL)).unwrap();
                         self.emit_load_word32(lhs, true, "hl", false);
                         if mode != ArithMode::Saturating
                             && self
@@ -3129,24 +3753,28 @@ impl<'a> EmitCtx<'a> {
                                 .is_some_and(|&c| ((c as u32) >> 16) == 0)
                         {
                             let lbl = self.fresh_label("adc0");
-                            emit!(self.asm, "    jr nc, {lbl}").unwrap();
-                            emit!(self.asm, "    inc hl").unwrap();
-                            emit!(self.asm, "{lbl}:").unwrap();
+                            emit_inst!(self.asm, Jr, b::symbol("nc".to_string()), b::arg(&lbl))
+                                .unwrap();
+                            emit_inst!(self.asm, Inc, b::r16(Reg16::HL)).unwrap();
+                            self.asm
+                                .emit_item(crate::lir::LirItem::Label(format!("{}", lbl)))
+                                .unwrap();
                         } else {
                             self.emit_load_word32(rhs, true, "de", false);
-                            emit!(self.asm, "    adc hl, de").unwrap();
+                            emit_inst!(self.asm, Adc, b::r16(Reg16::HL), b::r16(Reg16::DE))
+                                .unwrap();
                         }
                         if mode == ArithMode::Saturating {
                             self.emit_clamp32(op, signed, &da_mem);
                         }
-                        emit!(self.asm, "    ld {da2_mem}, hl").unwrap();
+                        emit_inst!(self.asm, Ld, b::arg(&da2_mem), b::r16(Reg16::HL)).unwrap();
                     }
                     IrBinOp::Sub => {
                         self.emit_load_word32(lhs, false, "hl", false);
                         self.emit_load_word32(rhs, false, "de", false);
-                        emit!(self.asm, "    or a").unwrap();
-                        emit!(self.asm, "    sbc hl, de").unwrap();
-                        emit!(self.asm, "    ld {da_mem}, hl").unwrap();
+                        emit_inst!(self.asm, Or, b::r8(Reg8::A)).unwrap();
+                        emit_inst!(self.asm, Sbc, b::r16(Reg16::HL), b::r16(Reg16::DE)).unwrap();
+                        emit_inst!(self.asm, Ld, b::arg(&da_mem), b::r16(Reg16::HL)).unwrap();
                         self.emit_load_word32(lhs, true, "hl", false);
                         if mode != ArithMode::Saturating
                             && self
@@ -3155,36 +3783,45 @@ impl<'a> EmitCtx<'a> {
                                 .is_some_and(|&c| ((c as u32) >> 16) == 0)
                         {
                             let lbl = self.fresh_label("sbc0");
-                            emit!(self.asm, "    jr nc, {lbl}").unwrap();
-                            emit!(self.asm, "    dec hl").unwrap();
-                            emit!(self.asm, "{lbl}:").unwrap();
+                            emit_inst!(self.asm, Jr, b::symbol("nc".to_string()), b::arg(&lbl))
+                                .unwrap();
+                            emit_inst!(self.asm, Dec, b::r16(Reg16::HL)).unwrap();
+                            self.asm
+                                .emit_item(crate::lir::LirItem::Label(format!("{}", lbl)))
+                                .unwrap();
                         } else {
                             self.emit_load_word32(rhs, true, "de", false);
-                            emit!(self.asm, "    sbc hl, de").unwrap();
+                            emit_inst!(self.asm, Sbc, b::r16(Reg16::HL), b::r16(Reg16::DE))
+                                .unwrap();
                         }
                         if mode == ArithMode::Saturating {
                             self.emit_clamp32(op, signed, &da_mem);
                         }
-                        emit!(self.asm, "    ld {da2_mem}, hl").unwrap();
+                        emit_inst!(self.asm, Ld, b::arg(&da2_mem), b::r16(Reg16::HL)).unwrap();
                     }
                     IrBinOp::BitAnd | IrBinOp::BitOr | IrBinOp::BitXor => {
                         let op_mnem = match op {
-                            IrBinOp::BitAnd => "and",
-                            IrBinOp::BitOr => "or",
-                            IrBinOp::BitXor => "xor",
+                            IrBinOp::BitAnd => b::Opcode::And,
+                            IrBinOp::BitOr => b::Opcode::Or,
+                            IrBinOp::BitXor => b::Opcode::Xor,
                             _ => unreachable!(),
                         };
                         for (hi, off) in [(false, 0u16), (true, 2u16)] {
                             self.emit_load_word32(lhs, hi, "hl", false);
                             self.emit_load_word32(rhs, hi, "de", false);
-                            emit!(self.asm, "    ld a, l").unwrap();
-                            emit!(self.asm, "    {op_mnem} e").unwrap();
-                            emit!(self.asm, "    ld l, a").unwrap();
-                            emit!(self.asm, "    ld a, h").unwrap();
-                            emit!(self.asm, "    {op_mnem} d").unwrap();
-                            emit!(self.asm, "    ld h, a").unwrap();
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::L)).unwrap();
+                            self.asm
+                                .emit_instruction(b::build(op_mnem, vec![b::r8(Reg8::E)]))
+                                .unwrap();
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::A)).unwrap();
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::H)).unwrap();
+                            self.asm
+                                .emit_instruction(b::build(op_mnem, vec![b::r8(Reg8::D)]))
+                                .unwrap();
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::r8(Reg8::A)).unwrap();
                             let d_off_mem = self.fmt_ram_mem(da.wrapping_add(off));
-                            emit!(self.asm, "    ld {d_off_mem}, hl").unwrap();
+                            emit_inst!(self.asm, Ld, b::arg(&d_off_mem), b::r16(Reg16::HL))
+                                .unwrap();
                         }
                     }
                     IrBinOp::Shl | IrBinOp::Shr => {
@@ -3199,13 +3836,20 @@ impl<'a> EmitCtx<'a> {
                             } else if k >= 32 || (op == IrBinOp::Shr && signed && k >= 31) {
                                 if op == IrBinOp::Shr && signed {
                                     self.emit_load_word32(lhs, true, "hl", false);
-                                    emit!(self.asm, "    ld a, h").unwrap();
-                                    emit!(self.asm, "    add a, a").unwrap();
-                                    emit!(self.asm, "    sbc a, a").unwrap();
-                                    emit!(self.asm, "    ld e, a").unwrap();
-                                    emit!(self.asm, "    ld d, a").unwrap();
-                                    emit!(self.asm, "    ld l, a").unwrap();
-                                    emit!(self.asm, "    ld h, a").unwrap();
+                                    emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::H))
+                                        .unwrap();
+                                    emit_inst!(self.asm, Add, b::r8(Reg8::A), b::r8(Reg8::A))
+                                        .unwrap();
+                                    emit_inst!(self.asm, Sbc, b::r8(Reg8::A), b::r8(Reg8::A))
+                                        .unwrap();
+                                    emit_inst!(self.asm, Ld, b::r8(Reg8::E), b::r8(Reg8::A))
+                                        .unwrap();
+                                    emit_inst!(self.asm, Ld, b::r8(Reg8::D), b::r8(Reg8::A))
+                                        .unwrap();
+                                    emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::A))
+                                        .unwrap();
+                                    emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::r8(Reg8::A))
+                                        .unwrap();
                                     self.emit_store_hlde_to(da, true);
                                 } else {
                                     self.emit_const32_to(da, true, 0);
@@ -3213,177 +3857,244 @@ impl<'a> EmitCtx<'a> {
                             } else if op == IrBinOp::Shl && (24..=31).contains(&k) {
                                 self.emit_load_word32(lhs, false, "hl", false);
                                 if k == 24 {
-                                    emit!(self.asm, "    ld h, l").unwrap();
+                                    emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::r8(Reg8::L))
+                                        .unwrap();
                                 } else {
-                                    emit!(self.asm, "    ld a, l").unwrap();
+                                    emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::L))
+                                        .unwrap();
                                     for _ in 0..(k - 24) {
-                                        emit!(self.asm, "    add a, a").unwrap();
+                                        emit_inst!(self.asm, Add, b::r8(Reg8::A), b::r8(Reg8::A))
+                                            .unwrap();
                                     }
-                                    emit!(self.asm, "    ld h, a").unwrap();
+                                    emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::r8(Reg8::A))
+                                        .unwrap();
                                 }
-                                emit!(self.asm, "    ld l, 0").unwrap();
-                                emit!(self.asm, "    ld de, 0").unwrap();
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::imm(0)).unwrap();
+                                emit_inst!(self.asm, Ld, b::r16(Reg16::DE), b::imm(0)).unwrap();
                                 self.emit_store_hlde_to(da, true);
                             } else if op == IrBinOp::Shr && (24..=31).contains(&k) {
                                 self.emit_load_word32(lhs, true, "hl", false);
                                 for _ in 0..(k - 24) {
                                     if signed {
-                                        emit!(self.asm, "    sra h").unwrap();
+                                        emit_inst!(self.asm, Sra, b::r8(Reg8::H)).unwrap();
                                     } else {
-                                        emit!(self.asm, "    srl h").unwrap();
+                                        emit_inst!(self.asm, Srl, b::r8(Reg8::H)).unwrap();
                                     }
                                 }
-                                emit!(self.asm, "    ld e, h").unwrap();
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::E), b::r8(Reg8::H)).unwrap();
                                 if signed {
-                                    emit!(self.asm, "    ld a, h").unwrap();
-                                    emit!(self.asm, "    add a, a").unwrap();
-                                    emit!(self.asm, "    sbc a, a").unwrap();
-                                    emit!(self.asm, "    ld d, a").unwrap();
-                                    emit!(self.asm, "    ld l, a").unwrap();
-                                    emit!(self.asm, "    ld h, a").unwrap();
+                                    emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::H))
+                                        .unwrap();
+                                    emit_inst!(self.asm, Add, b::r8(Reg8::A), b::r8(Reg8::A))
+                                        .unwrap();
+                                    emit_inst!(self.asm, Sbc, b::r8(Reg8::A), b::r8(Reg8::A))
+                                        .unwrap();
+                                    emit_inst!(self.asm, Ld, b::r8(Reg8::D), b::r8(Reg8::A))
+                                        .unwrap();
+                                    emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::A))
+                                        .unwrap();
+                                    emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::r8(Reg8::A))
+                                        .unwrap();
                                 } else {
-                                    emit!(self.asm, "    ld d, 0").unwrap();
-                                    emit!(self.asm, "    ld hl, 0").unwrap();
+                                    emit_inst!(self.asm, Ld, b::r8(Reg8::D), b::imm(0)).unwrap();
+                                    emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::imm(0)).unwrap();
                                 }
                                 self.emit_store_hlde_to(da, true);
                             } else if k == 16 {
                                 if op == IrBinOp::Shl {
-                                    emit!(self.asm, "    ld hl, 0").unwrap();
-                                    emit!(self.asm, "    ld {da_mem}, hl").unwrap();
+                                    emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::imm(0)).unwrap();
+                                    emit_inst!(self.asm, Ld, b::arg(&da_mem), b::r16(Reg16::HL))
+                                        .unwrap();
                                     self.emit_load_word32(lhs, false, "hl", false);
-                                    emit!(self.asm, "    ld {da2_mem}, hl").unwrap();
+                                    emit_inst!(self.asm, Ld, b::arg(&da2_mem), b::r16(Reg16::HL))
+                                        .unwrap();
                                 } else {
                                     self.emit_load_word32(lhs, true, "de", false);
-                                    emit!(self.asm, "    ld {da_mem}, de").unwrap();
+                                    emit_inst!(self.asm, Ld, b::arg(&da_mem), b::r16(Reg16::DE))
+                                        .unwrap();
                                     if signed {
-                                        emit!(self.asm, "    ld a, d").unwrap();
-                                        emit!(self.asm, "    add a, a").unwrap();
-                                        emit!(self.asm, "    sbc a, a").unwrap();
-                                        emit!(self.asm, "    ld l, a").unwrap();
-                                        emit!(self.asm, "    ld h, a").unwrap();
+                                        emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::D))
+                                            .unwrap();
+                                        emit_inst!(self.asm, Add, b::r8(Reg8::A), b::r8(Reg8::A))
+                                            .unwrap();
+                                        emit_inst!(self.asm, Sbc, b::r8(Reg8::A), b::r8(Reg8::A))
+                                            .unwrap();
+                                        emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::A))
+                                            .unwrap();
+                                        emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::r8(Reg8::A))
+                                            .unwrap();
                                     } else {
-                                        emit!(self.asm, "    ld hl, 0").unwrap();
+                                        emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::imm(0))
+                                            .unwrap();
                                     }
-                                    emit!(self.asm, "    ld {da2_mem}, hl").unwrap();
+                                    emit_inst!(self.asm, Ld, b::arg(&da2_mem), b::r16(Reg16::HL))
+                                        .unwrap();
                                 }
                             } else if (17..=23).contains(&k) {
                                 if op == IrBinOp::Shl {
-                                    emit!(self.asm, "    ld hl, 0").unwrap();
-                                    emit!(self.asm, "    ld {da_mem}, hl").unwrap();
+                                    emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::imm(0)).unwrap();
+                                    emit_inst!(self.asm, Ld, b::arg(&da_mem), b::r16(Reg16::HL))
+                                        .unwrap();
                                     self.emit_load_word32(lhs, false, "hl", false);
-                                    emit_shift16_hl_const(self.asm, IrBinOp::Shl, false, (k - 16) as u8);
-                                    emit!(self.asm, "    ld {da2_mem}, hl").unwrap();
+                                    emit_shift16_hl_const(
+                                        self.asm,
+                                        IrBinOp::Shl,
+                                        false,
+                                        (k - 16) as u8,
+                                    );
+                                    emit_inst!(self.asm, Ld, b::arg(&da2_mem), b::r16(Reg16::HL))
+                                        .unwrap();
                                 } else {
                                     self.emit_load_word32(lhs, true, "hl", false);
-                                    emit_shift16_hl_const(self.asm, IrBinOp::Shr, signed, (k - 16) as u8);
-                                    emit!(self.asm, "    ld {da_mem}, hl").unwrap();
+                                    emit_shift16_hl_const(
+                                        self.asm,
+                                        IrBinOp::Shr,
+                                        signed,
+                                        (k - 16) as u8,
+                                    );
+                                    emit_inst!(self.asm, Ld, b::arg(&da_mem), b::r16(Reg16::HL))
+                                        .unwrap();
                                     if signed {
-                                        emit!(self.asm, "    ld a, h").unwrap();
-                                        emit!(self.asm, "    add a, a").unwrap();
-                                        emit!(self.asm, "    sbc a, a").unwrap();
-                                        emit!(self.asm, "    ld l, a").unwrap();
-                                        emit!(self.asm, "    ld h, a").unwrap();
+                                        emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::H))
+                                            .unwrap();
+                                        emit_inst!(self.asm, Add, b::r8(Reg8::A), b::r8(Reg8::A))
+                                            .unwrap();
+                                        emit_inst!(self.asm, Sbc, b::r8(Reg8::A), b::r8(Reg8::A))
+                                            .unwrap();
+                                        emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::A))
+                                            .unwrap();
+                                        emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::r8(Reg8::A))
+                                            .unwrap();
                                     } else {
-                                        emit!(self.asm, "    ld hl, 0").unwrap();
+                                        emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::imm(0))
+                                            .unwrap();
                                     }
-                                    emit!(self.asm, "    ld {da2_mem}, hl").unwrap();
+                                    emit_inst!(self.asm, Ld, b::arg(&da2_mem), b::r16(Reg16::HL))
+                                        .unwrap();
                                 }
                             } else if k == 8 {
                                 self.emit_load_hlde_from(lhs);
                                 if op == IrBinOp::Shl {
-                                    emit!(self.asm, "    ld h, l").unwrap();
-                                    emit!(self.asm, "    ld l, d").unwrap();
-                                    emit!(self.asm, "    ld d, e").unwrap();
-                                    emit!(self.asm, "    ld e, 0").unwrap();
+                                    emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::r8(Reg8::L))
+                                        .unwrap();
+                                    emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::D))
+                                        .unwrap();
+                                    emit_inst!(self.asm, Ld, b::r8(Reg8::D), b::r8(Reg8::E))
+                                        .unwrap();
+                                    emit_inst!(self.asm, Ld, b::r8(Reg8::E), b::imm(0)).unwrap();
                                 } else {
-                                    emit!(self.asm, "    ld e, d").unwrap();
-                                    emit!(self.asm, "    ld d, l").unwrap();
-                                    emit!(self.asm, "    ld l, h").unwrap();
+                                    emit_inst!(self.asm, Ld, b::r8(Reg8::E), b::r8(Reg8::D))
+                                        .unwrap();
+                                    emit_inst!(self.asm, Ld, b::r8(Reg8::D), b::r8(Reg8::L))
+                                        .unwrap();
+                                    emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::H))
+                                        .unwrap();
                                     if signed {
-                                        emit!(self.asm, "    ld a, h").unwrap();
-                                        emit!(self.asm, "    add a, a").unwrap();
-                                        emit!(self.asm, "    sbc a, a").unwrap();
-                                        emit!(self.asm, "    ld h, a").unwrap();
+                                        emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::H))
+                                            .unwrap();
+                                        emit_inst!(self.asm, Add, b::r8(Reg8::A), b::r8(Reg8::A))
+                                            .unwrap();
+                                        emit_inst!(self.asm, Sbc, b::r8(Reg8::A), b::r8(Reg8::A))
+                                            .unwrap();
+                                        emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::r8(Reg8::A))
+                                            .unwrap();
                                     } else {
-                                        emit!(self.asm, "    ld h, 0").unwrap();
+                                        emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::imm(0))
+                                            .unwrap();
                                     }
                                 }
                                 self.emit_store_hlde_to(da, true);
                             } else if op == IrBinOp::Shl && (9..=11).contains(&k) {
                                 self.emit_load_hlde_from(lhs);
-                                emit!(self.asm, "    ld h, l").unwrap();
-                                emit!(self.asm, "    ld l, d").unwrap();
-                                emit!(self.asm, "    ld d, e").unwrap();
-                                emit!(self.asm, "    ld e, 0").unwrap();
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::r8(Reg8::L)).unwrap();
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::D)).unwrap();
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::D), b::r8(Reg8::E)).unwrap();
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::E), b::imm(0)).unwrap();
                                 for _ in 0..(k - 8) {
-                                    emit!(self.asm, "    sla d").unwrap();
-                                    emit!(self.asm, "    adc hl, hl").unwrap();
+                                    emit_inst!(self.asm, Sla, b::r8(Reg8::D)).unwrap();
+                                    emit_inst!(self.asm, Adc, b::r16(Reg16::HL), b::r16(Reg16::HL))
+                                        .unwrap();
                                 }
                                 self.emit_store_hlde_to(da, true);
                             } else if op == IrBinOp::Shl && (12..=15).contains(&k) {
                                 let lp = self.fresh_label("sh32_lp");
                                 self.emit_load_hlde_from(lhs);
-                                emit!(self.asm, "    ld h, l").unwrap();
-                                emit!(self.asm, "    ld l, d").unwrap();
-                                emit!(self.asm, "    ld d, e").unwrap();
-                                emit!(self.asm, "    ld e, 0").unwrap();
-                                emit!(self.asm, "    ld b, {}", k - 8).unwrap();
-                                emit!(self.asm, "{lp}:").unwrap();
-                                emit!(self.asm, "    sla d").unwrap();
-                                emit!(self.asm, "    adc hl, hl").unwrap();
-                                emit!(self.asm, "    djnz {lp}").unwrap();
-                                self.val_in_reg
-                                    .retain(|_, &mut vr| !crate::regalloc::RegMask::B.intersects(vr.mask()));
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::r8(Reg8::L)).unwrap();
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::D)).unwrap();
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::D), b::r8(Reg8::E)).unwrap();
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::E), b::imm(0)).unwrap();
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::B), b::arg(&(k - 8))).unwrap();
+                                self.asm
+                                    .emit_item(crate::lir::LirItem::Label(format!("{}", lp)))
+                                    .unwrap();
+                                emit_inst!(self.asm, Sla, b::r8(Reg8::D)).unwrap();
+                                emit_inst!(self.asm, Adc, b::r16(Reg16::HL), b::r16(Reg16::HL))
+                                    .unwrap();
+                                emit_inst!(self.asm, Djnz, b::arg(&lp)).unwrap();
+                                self.val_in_reg.retain(|_, &mut vr| {
+                                    !crate::regalloc::RegMask::B.intersects(vr.mask())
+                                });
                                 self.emit_store_hlde_to(da, true);
                             } else if op == IrBinOp::Shr && (9..=10).contains(&k) {
                                 self.emit_load_hlde_from(lhs);
-                                emit!(self.asm, "    ld e, d").unwrap();
-                                emit!(self.asm, "    ld d, l").unwrap();
-                                emit!(self.asm, "    ld l, h").unwrap();
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::E), b::r8(Reg8::D)).unwrap();
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::D), b::r8(Reg8::L)).unwrap();
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::H)).unwrap();
                                 for _ in 0..(k - 8) {
                                     if signed {
-                                        emit!(self.asm, "    sra l").unwrap();
+                                        emit_inst!(self.asm, Sra, b::r8(Reg8::L)).unwrap();
                                     } else {
-                                        emit!(self.asm, "    srl l").unwrap();
+                                        emit_inst!(self.asm, Srl, b::r8(Reg8::L)).unwrap();
                                     }
-                                    emit!(self.asm, "    rr d").unwrap();
-                                    emit!(self.asm, "    rr e").unwrap();
+                                    emit_inst!(self.asm, Rr, b::r8(Reg8::D)).unwrap();
+                                    emit_inst!(self.asm, Rr, b::r8(Reg8::E)).unwrap();
                                 }
                                 if signed {
-                                    emit!(self.asm, "    ld a, l").unwrap();
-                                    emit!(self.asm, "    add a, a").unwrap();
-                                    emit!(self.asm, "    sbc a, a").unwrap();
-                                    emit!(self.asm, "    ld h, a").unwrap();
+                                    emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::L))
+                                        .unwrap();
+                                    emit_inst!(self.asm, Add, b::r8(Reg8::A), b::r8(Reg8::A))
+                                        .unwrap();
+                                    emit_inst!(self.asm, Sbc, b::r8(Reg8::A), b::r8(Reg8::A))
+                                        .unwrap();
+                                    emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::r8(Reg8::A))
+                                        .unwrap();
                                 } else {
-                                    emit!(self.asm, "    ld h, 0").unwrap();
+                                    emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::imm(0)).unwrap();
                                 }
                                 self.emit_store_hlde_to(da, true);
                             } else if op == IrBinOp::Shr && (11..=15).contains(&k) {
                                 let lp = self.fresh_label("sh32_lp");
                                 self.emit_load_hlde_from(lhs);
-                                emit!(self.asm, "    ld e, d").unwrap();
-                                emit!(self.asm, "    ld d, l").unwrap();
-                                emit!(self.asm, "    ld l, h").unwrap();
-                                emit!(self.asm, "    ld b, {}", k - 8).unwrap();
-                                emit!(self.asm, "{lp}:").unwrap();
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::E), b::r8(Reg8::D)).unwrap();
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::D), b::r8(Reg8::L)).unwrap();
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::H)).unwrap();
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::B), b::arg(&(k - 8))).unwrap();
+                                self.asm
+                                    .emit_item(crate::lir::LirItem::Label(format!("{}", lp)))
+                                    .unwrap();
                                 if signed {
-                                    emit!(self.asm, "    sra l").unwrap();
+                                    emit_inst!(self.asm, Sra, b::r8(Reg8::L)).unwrap();
                                 } else {
-                                    emit!(self.asm, "    srl l").unwrap();
+                                    emit_inst!(self.asm, Srl, b::r8(Reg8::L)).unwrap();
                                 }
-                                emit!(self.asm, "    rr d").unwrap();
-                                emit!(self.asm, "    rr e").unwrap();
-                                emit!(self.asm, "    djnz {lp}").unwrap();
+                                emit_inst!(self.asm, Rr, b::r8(Reg8::D)).unwrap();
+                                emit_inst!(self.asm, Rr, b::r8(Reg8::E)).unwrap();
+                                emit_inst!(self.asm, Djnz, b::arg(&lp)).unwrap();
                                 if signed {
-                                    emit!(self.asm, "    ld a, l").unwrap();
-                                    emit!(self.asm, "    add a, a").unwrap();
-                                    emit!(self.asm, "    sbc a, a").unwrap();
-                                    emit!(self.asm, "    ld h, a").unwrap();
+                                    emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::L))
+                                        .unwrap();
+                                    emit_inst!(self.asm, Add, b::r8(Reg8::A), b::r8(Reg8::A))
+                                        .unwrap();
+                                    emit_inst!(self.asm, Sbc, b::r8(Reg8::A), b::r8(Reg8::A))
+                                        .unwrap();
+                                    emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::r8(Reg8::A))
+                                        .unwrap();
                                 } else {
-                                    emit!(self.asm, "    ld h, 0").unwrap();
+                                    emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::imm(0)).unwrap();
                                 }
-                                self.val_in_reg
-                                    .retain(|_, &mut vr| !crate::regalloc::RegMask::B.intersects(vr.mask()));
+                                self.val_in_reg.retain(|_, &mut vr| {
+                                    !crate::regalloc::RegMask::B.intersects(vr.mask())
+                                });
                                 self.emit_store_hlde_to(da, true);
                             } else if (op == IrBinOp::Shl && k <= 3)
                                 || (op == IrBinOp::Shr && k <= 2)
@@ -3391,43 +4102,53 @@ impl<'a> EmitCtx<'a> {
                                 self.emit_load_hlde_from(lhs);
                                 for _ in 0..k {
                                     if op == IrBinOp::Shl {
-                                        emit!(self.asm, "    sla e").unwrap();
-                                        emit!(self.asm, "    rl d").unwrap();
-                                        emit!(self.asm, "    adc hl, hl").unwrap();
+                                        emit_inst!(self.asm, Sla, b::r8(Reg8::E)).unwrap();
+                                        emit_inst!(self.asm, Rl, b::r8(Reg8::D)).unwrap();
+                                        emit_inst!(
+                                            self.asm,
+                                            Adc,
+                                            b::r16(Reg16::HL),
+                                            b::r16(Reg16::HL)
+                                        )
+                                        .unwrap();
                                     } else {
                                         if signed {
-                                            emit!(self.asm, "    sra h").unwrap();
+                                            emit_inst!(self.asm, Sra, b::r8(Reg8::H)).unwrap();
                                         } else {
-                                            emit!(self.asm, "    srl h").unwrap();
+                                            emit_inst!(self.asm, Srl, b::r8(Reg8::H)).unwrap();
                                         }
-                                        emit!(self.asm, "    rr l").unwrap();
-                                        emit!(self.asm, "    rr d").unwrap();
-                                        emit!(self.asm, "    rr e").unwrap();
+                                        emit_inst!(self.asm, Rr, b::r8(Reg8::L)).unwrap();
+                                        emit_inst!(self.asm, Rr, b::r8(Reg8::D)).unwrap();
+                                        emit_inst!(self.asm, Rr, b::r8(Reg8::E)).unwrap();
                                     }
                                 }
                                 self.emit_store_hlde_to(da, true);
                             } else {
                                 let lp = self.fresh_label("sh32_lp");
                                 self.emit_load_hlde_from(lhs);
-                                emit!(self.asm, "    ld b, {k}").unwrap();
-                                emit!(self.asm, "{lp}:").unwrap();
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::B), b::arg(&k)).unwrap();
+                                self.asm
+                                    .emit_item(crate::lir::LirItem::Label(format!("{}", lp)))
+                                    .unwrap();
                                 if op == IrBinOp::Shl {
-                                    emit!(self.asm, "    sla e").unwrap();
-                                    emit!(self.asm, "    rl d").unwrap();
-                                    emit!(self.asm, "    adc hl, hl").unwrap();
+                                    emit_inst!(self.asm, Sla, b::r8(Reg8::E)).unwrap();
+                                    emit_inst!(self.asm, Rl, b::r8(Reg8::D)).unwrap();
+                                    emit_inst!(self.asm, Adc, b::r16(Reg16::HL), b::r16(Reg16::HL))
+                                        .unwrap();
                                 } else {
                                     if signed {
-                                        emit!(self.asm, "    sra h").unwrap();
+                                        emit_inst!(self.asm, Sra, b::r8(Reg8::H)).unwrap();
                                     } else {
-                                        emit!(self.asm, "    srl h").unwrap();
+                                        emit_inst!(self.asm, Srl, b::r8(Reg8::H)).unwrap();
                                     }
-                                    emit!(self.asm, "    rr l").unwrap();
-                                    emit!(self.asm, "    rr d").unwrap();
-                                    emit!(self.asm, "    rr e").unwrap();
+                                    emit_inst!(self.asm, Rr, b::r8(Reg8::L)).unwrap();
+                                    emit_inst!(self.asm, Rr, b::r8(Reg8::D)).unwrap();
+                                    emit_inst!(self.asm, Rr, b::r8(Reg8::E)).unwrap();
                                 }
-                                emit!(self.asm, "    djnz {lp}").unwrap();
-                                self.val_in_reg
-                                    .retain(|_, &mut vr| !crate::regalloc::RegMask::B.intersects(vr.mask()));
+                                emit_inst!(self.asm, Djnz, b::arg(&lp)).unwrap();
+                                self.val_in_reg.retain(|_, &mut vr| {
+                                    !crate::regalloc::RegMask::B.intersects(vr.mask())
+                                });
                                 self.emit_store_hlde_to(da, true);
                             }
                         } else {
@@ -3435,26 +4156,32 @@ impl<'a> EmitCtx<'a> {
                             let dn = self.fresh_label("sh32_dn");
                             self.emit_load_hlde_from(lhs);
                             self.emit_load_a_from(rhs);
-                            emit!(self.asm, "    or a").unwrap();
-                            emit!(self.asm, "    jr z, {dn}").unwrap();
-                            emit!(self.asm, "    ld b, a").unwrap();
-                            emit!(self.asm, "{lp}:").unwrap();
+                            emit_inst!(self.asm, Or, b::r8(Reg8::A)).unwrap();
+                            emit_inst!(self.asm, Jr, b::symbol("z".to_string()), b::arg(&dn))
+                                .unwrap();
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::B), b::r8(Reg8::A)).unwrap();
+                            self.asm
+                                .emit_item(crate::lir::LirItem::Label(format!("{}", lp)))
+                                .unwrap();
                             if op == IrBinOp::Shl {
-                                emit!(self.asm, "    sla e").unwrap();
-                                emit!(self.asm, "    rl d").unwrap();
-                                emit!(self.asm, "    adc hl, hl").unwrap();
+                                emit_inst!(self.asm, Sla, b::r8(Reg8::E)).unwrap();
+                                emit_inst!(self.asm, Rl, b::r8(Reg8::D)).unwrap();
+                                emit_inst!(self.asm, Adc, b::r16(Reg16::HL), b::r16(Reg16::HL))
+                                    .unwrap();
                             } else {
                                 if signed {
-                                    emit!(self.asm, "    sra h").unwrap();
+                                    emit_inst!(self.asm, Sra, b::r8(Reg8::H)).unwrap();
                                 } else {
-                                    emit!(self.asm, "    srl h").unwrap();
+                                    emit_inst!(self.asm, Srl, b::r8(Reg8::H)).unwrap();
                                 }
-                                emit!(self.asm, "    rr l").unwrap();
-                                emit!(self.asm, "    rr d").unwrap();
-                                emit!(self.asm, "    rr e").unwrap();
+                                emit_inst!(self.asm, Rr, b::r8(Reg8::L)).unwrap();
+                                emit_inst!(self.asm, Rr, b::r8(Reg8::D)).unwrap();
+                                emit_inst!(self.asm, Rr, b::r8(Reg8::E)).unwrap();
                             }
-                            emit!(self.asm, "    djnz {lp}").unwrap();
-                            emit!(self.asm, "{dn}:").unwrap();
+                            emit_inst!(self.asm, Djnz, b::arg(&lp)).unwrap();
+                            self.asm
+                                .emit_item(crate::lir::LirItem::Label(format!("{}", dn)))
+                                .unwrap();
                             self.emit_store_hlde_to(da, true);
                         }
                     }
@@ -3476,44 +4203,60 @@ impl<'a> EmitCtx<'a> {
                         if let Some((src, from_sz)) = op16_src {
                             if from_sz == 1 {
                                 self.emit_load_a_from(src);
-                                emit!(self.asm, "    ld e, a").unwrap();
-                                emit!(self.asm, "    ld d, 0").unwrap();
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::E), b::r8(Reg8::A)).unwrap();
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::D), b::imm(0)).unwrap();
                             } else {
                                 self.emit_load_de_from(src);
                             }
                         } else if let Some(&c) = self.const_vals.get(&op16) {
-                            emit!(self.asm, "    ld de, 0x{:04X}", (c as u32 & 0xFFFF) as u16)
-                                .unwrap();
+                            emit_inst!(
+                                self.asm,
+                                Ld,
+                                b::r16(Reg16::DE),
+                                b::arg(&((c as u32 & 0xFFFF) as u16))
+                            )
+                            .unwrap();
                         } else {
                             self.emit_load_de_from(op16);
                         }
                         if let Some((src, _)) = op8_src {
                             self.emit_load_a_from(src);
                         } else if let Some(&c) = self.const_vals.get(&op8) {
-                            emit!(self.asm, "    ld a, {}", (c as u32 & 0xFF) as u8).unwrap();
+                            emit_inst!(
+                                self.asm,
+                                Ld,
+                                b::r8(Reg8::A),
+                                b::arg(&((c as u32 & 0xFF) as u8))
+                            )
+                            .unwrap();
                         } else {
                             self.emit_load_a_from(op8);
                         }
                         let lp = self.fresh_label("m16x8_lp");
                         let sk = self.fresh_label("m16x8_sk");
-                        emit!(self.asm, "    ld c, a").unwrap();
-                        emit!(self.asm, "    ld hl, 0").unwrap();
-                        emit!(self.asm, "    xor a").unwrap();
-                        emit!(self.asm, "    ld b, 8").unwrap();
-                        emit!(self.asm, "{lp}:").unwrap();
-                        emit!(self.asm, "    add hl, hl").unwrap();
-                        emit!(self.asm, "    rla").unwrap();
-                        emit!(self.asm, "    sla c").unwrap();
-                        emit!(self.asm, "    jr nc, {sk}").unwrap();
-                        emit!(self.asm, "    add hl, de").unwrap();
-                        emit!(self.asm, "    adc a, 0").unwrap();
-                        emit!(self.asm, "{sk}:").unwrap();
-                        emit!(self.asm, "    djnz {lp}").unwrap();
-                        emit!(self.asm, "    ex de, hl").unwrap();
-                        emit!(self.asm, "    ld l, a").unwrap();
-                        emit!(self.asm, "    ld h, 0").unwrap();
-                        self.val_in_reg
-                            .retain(|_, &mut vr| !crate::regalloc::RegMask::BC.intersects(vr.mask()));
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::C), b::r8(Reg8::A)).unwrap();
+                        emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::imm(0)).unwrap();
+                        emit_inst!(self.asm, Xor, b::r8(Reg8::A)).unwrap();
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::B), b::imm(8)).unwrap();
+                        self.asm
+                            .emit_item(crate::lir::LirItem::Label(format!("{}", lp)))
+                            .unwrap();
+                        emit_inst!(self.asm, Add, b::r16(Reg16::HL), b::r16(Reg16::HL)).unwrap();
+                        emit_inst!(self.asm, Rla).unwrap();
+                        emit_inst!(self.asm, Sla, b::r8(Reg8::C)).unwrap();
+                        emit_inst!(self.asm, Jr, b::symbol("nc".to_string()), b::arg(&sk)).unwrap();
+                        emit_inst!(self.asm, Add, b::r16(Reg16::HL), b::r16(Reg16::DE)).unwrap();
+                        emit_inst!(self.asm, Adc, b::r8(Reg8::A), b::imm(0)).unwrap();
+                        self.asm
+                            .emit_item(crate::lir::LirItem::Label(format!("{}", sk)))
+                            .unwrap();
+                        emit_inst!(self.asm, Djnz, b::arg(&lp)).unwrap();
+                        emit_inst!(self.asm, Ex, b::r16(Reg16::DE), b::r16(Reg16::HL)).unwrap();
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::A)).unwrap();
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::imm(0)).unwrap();
+                        self.val_in_reg.retain(|_, &mut vr| {
+                            !crate::regalloc::RegMask::BC.intersects(vr.mask())
+                        });
                         self.emit_store_hlde_to(da, true);
                     }
                     IrBinOp::Mul
@@ -3523,9 +4266,11 @@ impl<'a> EmitCtx<'a> {
                     {
                         self.emit_load_mul16_32_operands(lhs, rhs, false);
                         self.runtime_needs.mulu16_32 = true;
-                        emit!(self.asm, "    call __aun_mulu16_32").unwrap();
-                        self.val_in_reg
-                            .retain(|_, &mut vr| !crate::regalloc::RegMask::BC.intersects(vr.mask()));
+                        emit_inst!(self.asm, Call, b::symbol("__aun_mulu16_32".to_string()))
+                            .unwrap();
+                        self.val_in_reg.retain(|_, &mut vr| {
+                            !crate::regalloc::RegMask::BC.intersects(vr.mask())
+                        });
                         self.emit_store_hlde_to(da, true);
                     }
                     IrBinOp::Mul
@@ -3536,9 +4281,11 @@ impl<'a> EmitCtx<'a> {
                         self.emit_load_mul16_32_operands(lhs, rhs, true);
                         self.runtime_needs.mulu16_32 = true;
                         self.runtime_needs.muls16_32 = true;
-                        emit!(self.asm, "    call __aun_muls16_32").unwrap();
-                        self.val_in_reg
-                            .retain(|_, &mut vr| !crate::regalloc::RegMask::BC.intersects(vr.mask()));
+                        emit_inst!(self.asm, Call, b::symbol("__aun_muls16_32".to_string()))
+                            .unwrap();
+                        self.val_in_reg.retain(|_, &mut vr| {
+                            !crate::regalloc::RegMask::BC.intersects(vr.mask())
+                        });
                         self.emit_store_hlde_to(da, true);
                     }
                     op @ (IrBinOp::Div | IrBinOp::Rem)
@@ -3551,23 +4298,25 @@ impl<'a> EmitCtx<'a> {
                                     && !self.const_vals.contains_key(&rhs))) =>
                     {
                         if let Some(&c) = self.const_vals.get(&rhs) {
-                            emit!(self.asm, "    ld c, 0x{:02X}", (c & 0xFF) as u8).unwrap();
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::C), b::arg(&((c & 0xFF) as u8)))
+                                .unwrap();
                         } else {
                             let rhs_m = self.fmt_val_addr_mem(rhs, 0);
-                            emit!(self.asm, "    ld a, {rhs_m}").unwrap();
-                            emit!(self.asm, "    ld c, a").unwrap();
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::arg(&rhs_m)).unwrap();
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::C), b::r8(Reg8::A)).unwrap();
                         }
                         self.emit_load_hlde_from(lhs);
                         self.runtime_needs.udiv32_8 = true;
-                        emit!(self.asm, "    call __aun_udivrem32_8").unwrap();
+                        emit_inst!(self.asm, Call, b::symbol("__aun_udivrem32_8".to_string()))
+                            .unwrap();
                         let emit_store_rem32 = |this: &mut EmitCtx<'_>, addr: u16| {
                             let r0 = this.fmt_ram_mem(addr);
                             let r2 = this.fmt_ram_mem(addr.wrapping_add(2));
-                            emit!(this.asm, "    ld l, a").unwrap();
-                            emit!(this.asm, "    ld h, 0").unwrap();
-                            emit!(this.asm, "    ld {r0}, hl").unwrap();
-                            emit!(this.asm, "    ld l, h").unwrap();
-                            emit!(this.asm, "    ld {r2}, hl").unwrap();
+                            emit_inst!(this.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::A)).unwrap();
+                            emit_inst!(this.asm, Ld, b::r8(Reg8::H), b::imm(0)).unwrap();
+                            emit_inst!(this.asm, Ld, b::arg(&r0), b::r16(Reg16::HL)).unwrap();
+                            emit_inst!(this.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::H)).unwrap();
+                            emit_inst!(this.asm, Ld, b::arg(&r2), b::r16(Reg16::HL)).unwrap();
                         };
                         if let Some(&(_, partner_dst)) = self.fused_divrem_partner.get(&dst) {
                             let partner_addr = self.val_loc(partner_dst);
@@ -3583,8 +4332,9 @@ impl<'a> EmitCtx<'a> {
                         } else {
                             emit_store_rem32(self, da);
                         }
-                        self.val_in_reg
-                            .retain(|_, &mut vr| !crate::regalloc::RegMask::BC.intersects(vr.mask()));
+                        self.val_in_reg.retain(|_, &mut vr| {
+                            !crate::regalloc::RegMask::BC.intersects(vr.mask())
+                        });
                     }
                     op @ (IrBinOp::Div | IrBinOp::Rem)
                         if !signed && self.fused_divrem_partner.contains_key(&dst) =>
@@ -3592,11 +4342,12 @@ impl<'a> EmitCtx<'a> {
                         let (_, partner_dst) = self.fused_divrem_partner[&dst];
                         self.save_iy_around_runtime_call();
                         self.emit_load_hlde_from(rhs);
-                        emit!(self.asm, "    push hl").unwrap();
-                        emit!(self.asm, "    push de").unwrap();
+                        emit_inst!(self.asm, Push, b::r16(Reg16::HL)).unwrap();
+                        emit_inst!(self.asm, Push, b::r16(Reg16::DE)).unwrap();
                         self.emit_load_hlde_from(lhs);
                         self.runtime_needs.udiv32 = true;
-                        emit!(self.asm, "    call __aun_udivrem32").unwrap();
+                        emit_inst!(self.asm, Call, b::symbol("__aun_udivrem32".to_string()))
+                            .unwrap();
                         let partner_addr = self.val_loc(partner_dst);
                         let (quot_addr, rem_addr) = if op == IrBinOp::Div {
                             (da, partner_addr)
@@ -3604,18 +4355,19 @@ impl<'a> EmitCtx<'a> {
                             (partner_addr, da)
                         };
                         self.emit_store_hlde_to(quot_addr, true);
-                        emit!(self.asm, "    pop de").unwrap();
-                        emit!(self.asm, "    pop hl").unwrap();
+                        emit_inst!(self.asm, Pop, b::r16(Reg16::DE)).unwrap();
+                        emit_inst!(self.asm, Pop, b::r16(Reg16::HL)).unwrap();
                         self.restore_iy_after_runtime_call();
                         self.emit_store_hlde_to(rem_addr, true);
-                        self.val_in_reg
-                            .retain(|_, &mut vr| !crate::regalloc::RegMask::BC.intersects(vr.mask()));
+                        self.val_in_reg.retain(|_, &mut vr| {
+                            !crate::regalloc::RegMask::BC.intersects(vr.mask())
+                        });
                     }
                     IrBinOp::Mul | IrBinOp::Div | IrBinOp::Rem => {
                         self.save_iy_around_runtime_call();
                         self.emit_load_hlde_from(rhs);
-                        emit!(self.asm, "    push hl").unwrap();
-                        emit!(self.asm, "    push de").unwrap();
+                        emit_inst!(self.asm, Push, b::r16(Reg16::HL)).unwrap();
+                        emit_inst!(self.asm, Push, b::r16(Reg16::DE)).unwrap();
                         self.emit_load_hlde_from(lhs);
                         let helper = match (op, signed) {
                             (IrBinOp::Mul, false) if mode == ArithMode::Saturating => {
@@ -3648,12 +4400,13 @@ impl<'a> EmitCtx<'a> {
                             }
                             _ => unreachable!(),
                         };
-                        emit!(self.asm, "    call {helper}").unwrap();
-                        emit!(self.asm, "    pop bc").unwrap();
-                        emit!(self.asm, "    pop bc").unwrap();
+                        emit_inst!(self.asm, Call, b::arg(&helper)).unwrap();
+                        emit_inst!(self.asm, Pop, b::r16(Reg16::BC)).unwrap();
+                        emit_inst!(self.asm, Pop, b::r16(Reg16::BC)).unwrap();
                         self.restore_iy_after_runtime_call();
-                        self.val_in_reg
-                            .retain(|_, &mut vr| !crate::regalloc::RegMask::BC.intersects(vr.mask()));
+                        self.val_in_reg.retain(|_, &mut vr| {
+                            !crate::regalloc::RegMask::BC.intersects(vr.mask())
+                        });
                         self.emit_store_hlde_to(da, true);
                     }
                     other => unreachable!("unhandled 4-byte binop {other:?}"),

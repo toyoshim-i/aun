@@ -1,7 +1,7 @@
-//! Lossless bridge while the peephole still consumes codegen's original spelling.
+//! Typed codegen and peephole stream with presentation spelling for legacy APIs.
 //!
-//! Every emitted line is parsed immediately. The spelling is temporary presentation
-//! data: annotations and instructions are also available without parsing that text.
+//! Generated instructions and metadata are constructed directly. Parsing is only
+//! used by explicit assembly ingress and compatibility text APIs.
 
 use super::{LirInst, LirItem, Reg8, parse_line};
 use std::fmt::{self, Write};
@@ -168,6 +168,72 @@ pub struct LirEmission {
 impl LirEmission {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn emit_item(&mut self, item: LirItem) -> fmt::Result {
+        let spelling = super::format_zilog_lir(std::slice::from_ref(&item));
+        self.lines.push(LirLine {
+            item,
+            annotations: LirAnnotations::default(),
+            inline_asm: self.in_asm,
+            spelling,
+        });
+        Ok(())
+    }
+    pub(crate) fn emit_instruction(&mut self, inst: LirInst) -> fmt::Result {
+        self.emit_item(LirItem::Inst(inst))
+    }
+    pub(crate) fn emit_annotated(
+        &mut self,
+        inst: LirInst,
+        uses: Option<Vec<Reg8>>,
+        live: Option<Vec<Reg8>>,
+    ) -> fmt::Result {
+        self.emit_instruction(inst)?;
+        let line = self.lines.last_mut().unwrap();
+        line.annotations.uses = uses;
+        line.annotations.live = live;
+        let mut comment = String::new();
+        for (key, regs) in [
+            ("@uses=", &line.annotations.uses),
+            ("@live=", &line.annotations.live),
+        ] {
+            if let Some(regs) = regs {
+                let names: Vec<_> = regs.iter().map(|r| r.as_str()).collect();
+                if !comment.is_empty() {
+                    comment.push(' ');
+                }
+                comment.push_str(key);
+                comment.push_str(&if names.is_empty() {
+                    "-".into()
+                } else {
+                    names.join(",")
+                });
+            }
+        }
+        if !comment.is_empty() {
+            line.spelling =
+                line.spelling.trim_end_matches('\n').to_string() + " ; " + &comment + "\n";
+        }
+        Ok(())
+    }
+    pub(crate) fn emit_region(&mut self, region: LirRegion) -> fmt::Result {
+        let name = match region {
+            LirRegion::AsmBegin => "asm_begin",
+            LirRegion::AsmEnd => "asm_end",
+            LirRegion::VolatileBegin => "volatile_begin",
+            LirRegion::VolatileEnd => "volatile_end",
+        };
+        match region {
+            LirRegion::AsmBegin => self.in_asm = true,
+            LirRegion::AsmEnd => self.in_asm = false,
+            _ => {}
+        }
+        self.emit_item(LirItem::Comment(format!("; @aun:{name}")))?;
+        let line = self.lines.last_mut().unwrap();
+        line.annotations.region = Some(region);
+        line.annotations.barrier = true;
+        Ok(())
     }
 
     pub(crate) fn into_lines(self) -> Vec<LirLine> {

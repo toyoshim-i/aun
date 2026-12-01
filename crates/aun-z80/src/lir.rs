@@ -11,6 +11,7 @@ use std::fmt::Write;
 
 mod effects;
 mod emission;
+pub(crate) mod builder;
 pub use effects::{
     ControlFlow, FlagSet, InstEffects, MemoryAccess, MemoryAddress, MemoryKind, MemorySize, RegSet,
     StackEffect,
