@@ -12,7 +12,7 @@
 use crate::cfg::Cfg;
 use crate::opt::apply_val_remap;
 use crate::{
-    ArithMode, BlockId, IrBinOp, IrFunction, IrInst, IrType, IrUnOp, Terminator, ValueId,
+    ArithMode, BlockId, IntType, IrBinOp, IrFunction, IrInst, IrType, IrUnOp, Terminator, ValueId,
 };
 use std::collections::HashMap;
 
@@ -612,22 +612,75 @@ pub fn vrp_with_assertions(func: &mut IrFunction, assertions_enabled: bool) -> b
     let mut changed = false;
     let mut remap: HashMap<ValueId, ValueId> = HashMap::new();
 
-    for &bi in cfg.rpo_indices() {
-        let bb = &mut func.blocks[bi];
-        let mut env = std::mem::take(&mut block_in_env[bi]);
-        let mut drop = vec![false; bb.insts.len()];
+    // Track `u8 -> u16` casts, small `u16` constants, `u16` `BitOr` operands (so we do not
+    // break Z80 `u16` bit-pack `BitOr` chains), and `Phi` cycle values (so `osr` and
+    // `loop_opt` can narrow entire `u16` induction-variable loops cleanly) (#96).
+    let mut u8_origin: HashMap<ValueId, ValueId> = HashMap::new();
+    let mut u16_const: HashMap<ValueId, i64> = HashMap::new();
+    let mut used_in_u16_bitor: std::collections::HashSet<ValueId> =
+        std::collections::HashSet::new();
+    let mut phi_vals: std::collections::HashSet<ValueId> = std::collections::HashSet::new();
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            match inst {
+                IrInst::Phi { dst, incoming, .. } => {
+                    phi_vals.insert(*dst);
+                    for &(_, v) in incoming {
+                        phi_vals.insert(v);
+                    }
+                }
+                IrInst::Cast {
+                    dst,
+                    from_ty: IrType::Int(IntType::U8),
+                    to_ty: IrType::Int(IntType::U16),
+                    val,
+                } => {
+                    u8_origin.insert(*dst, *val);
+                }
+                IrInst::ConstInt {
+                    dst,
+                    ty: IrType::Int(IntType::U16),
+                    val,
+                } if (0..=255).contains(val) => {
+                    u16_const.insert(*dst, *val);
+                }
+                IrInst::BinOp {
+                    op: IrBinOp::BitOr,
+                    ty: IrType::Int(IntType::U16),
+                    lhs,
+                    rhs,
+                    ..
+                } => {
+                    used_in_u16_bitor.insert(*lhs);
+                    used_in_u16_bitor.insert(*rhs);
+                }
+                _ => {}
+            }
+        }
+    }
 
-        for (ii, inst) in bb.insts.iter_mut().enumerate() {
-            refine_after_assert(inst, assertions_enabled, &cmp_defs, &mut env);
+    let mut next_val = func.next_val;
+    let u8_ty = IrType::Int(IntType::U8);
+    let u16_ty = IrType::Int(IntType::U16);
+
+    for &bi in cfg.rpo_indices() {
+        let old_insts = std::mem::take(&mut func.blocks[bi].insts);
+        let mut new_insts = Vec::with_capacity(old_insts.len());
+        let mut env = std::mem::take(&mut block_in_env[bi]);
+
+        for mut inst in old_insts {
+            refine_after_assert(&inst, assertions_enabled, &cmp_defs, &mut env);
             if !matches!(inst, IrInst::Phi { .. })
                 && let Some(dst) = inst.dst()
-                && let Some(iv) = eval_inst_interval(inst, &env)
-                    .or_else(|| inst_result_type(inst).and_then(|t| type_bounds(&t)))
+                && let Some(iv) = eval_inst_interval(&inst, &env)
+                    .or_else(|| inst_result_type(&inst).and_then(|t| type_bounds(&t)))
             {
                 env.insert(dst, iv);
             }
 
-            match inst {
+            let mut dropped = false;
+            let mut extra_insts: Vec<IrInst> = Vec::new();
+            match &mut inst {
                 IrInst::BinOp {
                     dst,
                     op,
@@ -635,16 +688,17 @@ pub fn vrp_with_assertions(func: &mut IrFunction, assertions_enabled: bool) -> b
                     ty,
                     lhs,
                     rhs,
-                    ..
+                    site_id,
                 } => {
                     if invert_cmp(*op).is_some()
                         && let (Some(&l), Some(&r)) = (env.get(lhs), env.get(rhs))
                         && let Some(b) = eval_cmp_interval(*op, l, r)
                     {
                         let d = *dst;
-                        *inst = IrInst::ConstBool { dst: d, val: b };
+                        inst = IrInst::ConstBool { dst: d, val: b };
                         env.insert(d, Interval::const_val(i64::from(b)));
                         changed = true;
+                        new_insts.push(inst);
                         continue;
                     }
                     if *op == IrBinOp::BitAnd
@@ -667,12 +721,12 @@ pub fn vrp_with_assertions(func: &mut IrFunction, assertions_enabled: bool) -> b
                         };
                         if let Some(keep) = elim {
                             remap.insert(*dst, keep);
-                            drop[ii] = true;
+                            dropped = true;
                             changed = true;
-                            continue;
                         }
                     }
-                    if *op == IrBinOp::Rem
+                    if !dropped
+                        && *op == IrBinOp::Rem
                         && let IrType::Int(_) = ty
                         && let (Some(&l), Some(&r)) = (env.get(lhs), env.get(rhs))
                         && l.lo >= 0
@@ -681,11 +735,11 @@ pub fn vrp_with_assertions(func: &mut IrFunction, assertions_enabled: bool) -> b
                         && l.hi < r.lo
                     {
                         remap.insert(*dst, *lhs);
-                        drop[ii] = true;
+                        dropped = true;
                         changed = true;
-                        continue;
                     }
-                    if matches!(op, IrBinOp::Add | IrBinOp::Sub | IrBinOp::Mul)
+                    if !dropped
+                        && matches!(op, IrBinOp::Add | IrBinOp::Sub | IrBinOp::Mul)
                         && matches!(mode, ArithMode::Checked | ArithMode::Saturating)
                         && let IrType::Int(it) = ty
                         && let (Some(&l), Some(&r)) = (env.get(lhs), env.get(rhs))
@@ -695,6 +749,106 @@ pub fn vrp_with_assertions(func: &mut IrFunction, assertions_enabled: bool) -> b
                     {
                         *mode = ArithMode::Wrapping;
                         changed = true;
+                    }
+                    // General 16->8-bit VRP narrowing (#96): when both operands of a `u16` op
+                    // are proven in `[0, 255]`, lower comparisons and in-range arithmetic/div/rem
+                    // to native `u8` instructions.
+                    if !dropped
+                        && *ty == u16_ty
+                        && !phi_vals.contains(dst)
+                        && !phi_vals.contains(lhs)
+                        && !phi_vals.contains(rhs)
+                        && let (Some(&l), Some(&r)) = (env.get(lhs), env.get(rhs))
+                        && l.lo >= 0
+                        && l.hi <= 255
+                        && r.lo >= 0
+                        && r.hi <= 255
+                    {
+                        let mut narrow_op = |v: ValueId, out: &mut Vec<IrInst>| -> ValueId {
+                            if let Some(&orig) = u8_origin.get(&v) {
+                                orig
+                            } else if let Some(&c) = u16_const.get(&v) {
+                                let nv = next_val;
+                                next_val += 1;
+                                out.push(IrInst::ConstInt {
+                                    dst: nv,
+                                    ty: u8_ty.clone(),
+                                    val: c,
+                                });
+                                nv
+                            } else {
+                                let nv = next_val;
+                                next_val += 1;
+                                out.push(IrInst::Cast {
+                                    dst: nv,
+                                    val: v,
+                                    from_ty: u16_ty.clone(),
+                                    to_ty: u8_ty.clone(),
+                                });
+                                nv
+                            }
+                        };
+
+                        if invert_cmp(*op).is_some() {
+                            let nl = narrow_op(*lhs, &mut new_insts);
+                            let nr = narrow_op(*rhs, &mut new_insts);
+                            *ty = u8_ty.clone();
+                            *lhs = nl;
+                            *rhs = nr;
+                            changed = true;
+                        } else {
+                            let is_cheap_u8 = |v: ValueId| {
+                                u8_origin.contains_key(&v) || u16_const.contains_key(&v)
+                            };
+                            let result_fits_u8 = match *op {
+                                IrBinOp::Add | IrBinOp::Sub | IrBinOp::Mul => {
+                                    arith_raw_bounds(*op, l, r).is_some_and(|(lo, hi)| {
+                                        lo >= 0 && hi <= 255
+                                    })
+                                }
+                                IrBinOp::BitAnd | IrBinOp::BitOr | IrBinOp::BitXor => true,
+                                IrBinOp::Shr => r.lo >= 0 && r.hi <= 7,
+                                IrBinOp::Shl => {
+                                    r.lo >= 0
+                                        && r.hi <= 7
+                                        && ((l.hi as i128) << (r.hi as u32)) <= 255
+                                }
+                                IrBinOp::Div | IrBinOp::Rem => r.lo >= 1,
+                                _ => false,
+                            };
+                            let worth_narrowing = !used_in_u16_bitor.contains(dst)
+                                && (matches!(
+                                    *op,
+                                    IrBinOp::Mul | IrBinOp::Div | IrBinOp::Rem
+                                ) || is_cheap_u8(*lhs)
+                                    || is_cheap_u8(*rhs));
+                            if result_fits_u8 && worth_narrowing {
+                                let orig_dst = *dst;
+                                let orig_op = *op;
+                                let orig_site = *site_id;
+                                let nl = narrow_op(*lhs, &mut new_insts);
+                                let nr = narrow_op(*rhs, &mut new_insts);
+                                let narrow_dst = next_val;
+                                next_val += 1;
+                                inst = IrInst::BinOp {
+                                    dst: narrow_dst,
+                                    op: orig_op,
+                                    mode: ArithMode::Wrapping,
+                                    ty: u8_ty.clone(),
+                                    lhs: nl,
+                                    rhs: nr,
+                                    site_id: orig_site,
+                                };
+                                extra_insts.push(IrInst::Cast {
+                                    dst: orig_dst,
+                                    val: narrow_dst,
+                                    from_ty: u8_ty.clone(),
+                                    to_ty: u16_ty.clone(),
+                                });
+                                u8_origin.insert(orig_dst, narrow_dst);
+                                changed = true;
+                            }
+                        }
                     }
                 }
                 IrInst::UnOp {
@@ -722,11 +876,11 @@ pub fn vrp_with_assertions(func: &mut IrFunction, assertions_enabled: bool) -> b
                     if let Some(&iv) = env.get(val) {
                         let d = *dst;
                         if iv.lo == 0 && iv.hi == 0 {
-                            *inst = IrInst::ConstBool { dst: d, val: false };
+                            inst = IrInst::ConstBool { dst: d, val: false };
                             env.insert(d, Interval::const_val(0));
                             changed = true;
                         } else if iv.lo > 0 || iv.hi < 0 {
-                            *inst = IrInst::ConstBool { dst: d, val: true };
+                            inst = IrInst::ConstBool { dst: d, val: true };
                             env.insert(d, Interval::const_val(1));
                             changed = true;
                         }
@@ -734,17 +888,15 @@ pub fn vrp_with_assertions(func: &mut IrFunction, assertions_enabled: bool) -> b
                 }
                 _ => {}
             }
+            if !dropped {
+                new_insts.push(inst);
+                new_insts.extend(extra_insts);
+            }
         }
 
-        if drop.iter().any(|&d| d) {
-            let mut idx = 0usize;
-            bb.insts.retain(|_| {
-                let keep = !drop[idx];
-                idx += 1;
-                keep
-            });
-        }
+        func.blocks[bi].insts = new_insts;
     }
+    func.next_val = next_val;
 
     if !remap.is_empty() {
         apply_val_remap(func, &remap);
@@ -1012,6 +1164,133 @@ mod tests {
         assert!(!func.blocks[2].insts.iter().any(|i| matches!(
             i,
             IrInst::BinOp { op: IrBinOp::BitAnd, .. }
+        )));
+    }
+
+    #[test]
+    fn vrp_narrows_u16_add_and_cmp_in_u8_range() {
+        let u8t = IrType::Int(IntType::U8);
+        let u16t = IrType::Int(IntType::U16);
+        // ((tl & 127) as u16) + ((atten & 127) as u16) > 127u16  --> both Add and Gt become u8!
+        let mut func = IrFunction {
+            id: 0,
+            name: "tl_atten".into(),
+            is_pub: false,
+            inline_hint: Default::default(),
+            param_count: 2,
+            locals: vec![
+                LocalSlot {
+                    id: 0,
+                    name: "tl".into(),
+                    ty: u8t.clone(),
+                    mutable: false,
+                },
+                LocalSlot {
+                    id: 1,
+                    name: "atten".into(),
+                    ty: u8t.clone(),
+                    mutable: false,
+                },
+            ],
+            ret_ty: IrType::Bool,
+            is_test: false,
+            expected_panic: None,
+            is_reentrant: false,
+            interrupt_source: None,
+            isr_using: None,
+            requires_banks: vec![],
+            requires_di: false,
+            overlay_state: None,
+            owner_state: None,
+            mock_target: None,
+            export_name: None,
+            cycle_budget: None,
+            loop_bounds: HashMap::new(),
+            blocks: vec![BasicBlock {
+                id: 0,
+                insts: vec![
+                    IrInst::LoadLocal {
+                        dst: 0,
+                        slot: 0,
+                        ty: u8t.clone(),
+                    },
+                    IrInst::LoadLocal {
+                        dst: 1,
+                        slot: 1,
+                        ty: u8t.clone(),
+                    },
+                    IrInst::ConstInt {
+                        dst: 2,
+                        ty: u8t.clone(),
+                        val: 127,
+                    },
+                    IrInst::BinOp {
+                        dst: 3,
+                        op: IrBinOp::BitAnd,
+                        mode: ArithMode::Wrapping,
+                        ty: u8t.clone(),
+                        lhs: 0,
+                        rhs: 2,
+                        site_id: 1,
+                    },
+                    IrInst::BinOp {
+                        dst: 4,
+                        op: IrBinOp::BitAnd,
+                        mode: ArithMode::Wrapping,
+                        ty: u8t.clone(),
+                        lhs: 1,
+                        rhs: 2,
+                        site_id: 2,
+                    },
+                    IrInst::Cast {
+                        dst: 5,
+                        val: 3,
+                        from_ty: u8t.clone(),
+                        to_ty: u16t.clone(),
+                    },
+                    IrInst::Cast {
+                        dst: 6,
+                        val: 4,
+                        from_ty: u8t.clone(),
+                        to_ty: u16t.clone(),
+                    },
+                    IrInst::BinOp {
+                        dst: 7,
+                        op: IrBinOp::Add,
+                        mode: ArithMode::Wrapping,
+                        ty: u16t.clone(),
+                        lhs: 5,
+                        rhs: 6,
+                        site_id: 3,
+                    },
+                    IrInst::ConstInt {
+                        dst: 8,
+                        ty: u16t.clone(),
+                        val: 127,
+                    },
+                    IrInst::BinOp {
+                        dst: 9,
+                        op: IrBinOp::Gt,
+                        mode: ArithMode::Wrapping,
+                        ty: u16t.clone(),
+                        lhs: 7,
+                        rhs: 8,
+                        site_id: 4,
+                    },
+                ],
+                term: Terminator::Return(Some(9)),
+            }],
+            next_val: 10,
+        };
+
+        assert!(vrp(&mut func));
+        assert!(func.blocks[0].insts.iter().any(|i| matches!(
+            i,
+            IrInst::BinOp { op: IrBinOp::Add, ty: IrType::Int(IntType::U8), .. }
+        )));
+        assert!(func.blocks[0].insts.iter().any(|i| matches!(
+            i,
+            IrInst::BinOp { op: IrBinOp::Gt, ty: IrType::Int(IntType::U8), .. }
         )));
     }
 }
