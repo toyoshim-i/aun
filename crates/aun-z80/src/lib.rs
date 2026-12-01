@@ -4181,4 +4181,29 @@ mod tests {
             out.asm_listing
         );
     }
+
+    #[test]
+    fn issue126_bcd_in_place_no_ldir_snapshots() {
+        let src = r#"
+            static mut BSCORE10: bcd<10> = 0;
+            static mut BPTS10: bcd<10> = 0;
+            static mut BPEAK: bcd<10> = 0;
+            static mut FLAG: u8 = 0u8;
+
+            pub fn i_add_bcd() { BSCORE10 = BSCORE10 +| BPTS10; }
+            pub fn cmp_gt() { if BSCORE10 > BPEAK { FLAG = 1u8; } }
+            pub fn shr1() { BSCORE10 = BSCORE10 >> 1u8; }
+        "#;
+        let prog = aun_front::compile_str(0, src).expect("front compile");
+        let (sdas, _, _) = compile_z80_sdasz80("bcd126", &prog, CompileOptions::release())
+            .expect("sdasz80 release compile");
+        assert!(
+            !sdas.contains("ldir"),
+            "BCD add/compare/shr1 on non-overlapping globals must not emit ldir operand copies:\n{sdas}"
+        );
+        assert!(
+            sdas.contains("rrd"),
+            "shr1 should emit in-place rrd:\n{sdas}"
+        );
+    }
 }

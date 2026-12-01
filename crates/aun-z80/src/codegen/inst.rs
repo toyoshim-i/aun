@@ -453,16 +453,29 @@ impl<'a> EmitCtx<'a> {
                 digits,
                 subtract,
             } => {
-                self.emit_load_hl_from(*lhs);
-                emit_inst!(self.asm, Push, b::r16(Reg16::HL)).unwrap();
-                self.clear_hl_tracking();
-                self.emit_load_hl_from(*rhs);
-                emit_inst!(self.asm, Push, b::r16(Reg16::HL)).unwrap();
-                self.clear_hl_tracking();
-                self.emit_load_hl_from(*out);
-                emit_inst!(self.asm, Ex, b::r16(Reg16::DE), b::r16(Reg16::HL)).unwrap();
-                emit_inst!(self.asm, Pop, b::r16(Reg16::HL)).unwrap();
-                emit_inst!(self.asm, Pop, b::r16(Reg16::BC)).unwrap();
+                if let (Some(&(la, lu)), Some(&(ra, ru)), Some(&(oa, ou))) = (
+                    self.const_addrs.get(lhs),
+                    self.const_addrs.get(rhs),
+                    self.const_addrs.get(out),
+                ) {
+                    let l_imm = self.fmt_addr_imm(la, lu);
+                    let r_imm = self.fmt_addr_imm(ra, ru);
+                    let o_imm = self.fmt_addr_imm(oa, ou);
+                    emit_inst!(self.asm, Ld, b::r16(Reg16::BC), b::arg(&l_imm)).unwrap();
+                    emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::arg(&r_imm)).unwrap();
+                    emit_inst!(self.asm, Ld, b::r16(Reg16::DE), b::arg(&o_imm)).unwrap();
+                } else {
+                    self.emit_load_hl_from(*lhs);
+                    emit_inst!(self.asm, Push, b::r16(Reg16::HL)).unwrap();
+                    self.clear_hl_tracking();
+                    self.emit_load_hl_from(*rhs);
+                    emit_inst!(self.asm, Push, b::r16(Reg16::HL)).unwrap();
+                    self.clear_hl_tracking();
+                    self.emit_load_hl_from(*out);
+                    emit_inst!(self.asm, Ex, b::r16(Reg16::DE), b::r16(Reg16::HL)).unwrap();
+                    emit_inst!(self.asm, Pop, b::r16(Reg16::HL)).unwrap();
+                    emit_inst!(self.asm, Pop, b::r16(Reg16::BC)).unwrap();
+                }
                 emit_inst!(self.asm, Or, b::r8(Reg8::A)).unwrap();
                 let bytes = digits.div_ceil(2);
                 for i in 0..bytes {
@@ -3635,8 +3648,14 @@ impl<'a> EmitCtx<'a> {
                         }
                     }
                     (2, 2) => {
-                        self.emit_load_hl_from(*val);
-                        self.emit_store_dst_hl(*dst);
+                        if let Some(&ca) = self.const_addrs.get(val)
+                            && !self.fa.direct_reg_dsts.contains_key(dst)
+                        {
+                            self.const_addrs.insert(*dst, ca);
+                        } else {
+                            self.emit_load_hl_from(*val);
+                            self.emit_store_dst_hl(*dst);
+                        }
                     }
                     (1, 4) => {
                         self.clear_hl_tracking();

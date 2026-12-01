@@ -257,19 +257,57 @@ impl EmitCtx<'_> {
         digits: u8,
         op: IrBinOp,
     ) {
-        self.emit_load_hl_from(lhs);
-        emit_inst!(self.asm, Push, b::r16(Reg16::HL)).unwrap();
-        self.clear_hl_tracking();
-        self.emit_load_hl_from(rhs);
-        emit_inst!(self.asm, Ex, b::r16(Reg16::DE), b::r16(Reg16::HL)).unwrap();
-        emit_inst!(self.asm, Pop, b::r16(Reg16::HL)).unwrap();
         let n = digits.div_ceil(2);
-        if n > 1 {
-            emit_inst!(self.asm, Ld, b::r16(Reg16::BC), b::arg(&(n - 1))).unwrap();
-            emit_inst!(self.asm, Add, b::r16(Reg16::HL), b::r16(Reg16::BC)).unwrap();
+        let top_off = u16::from(n.saturating_sub(1));
+        if let (Some(&(la, lu)), Some(&(ra, ru))) =
+            (self.const_addrs.get(&lhs), self.const_addrs.get(&rhs))
+        {
+            // Keep local Uchiguri base symbols visible to LIR dead-store elimination by
+            // folding `+ top_off` into the immediate only for globals (or `top_off == 0`).
+            let l_fold = top_off == 0 || !lu || self.layout.global_addrs.values().any(|&ga| ga == la);
+            let r_fold = top_off == 0 || !ru || self.layout.global_addrs.values().any(|&ga| ga == ra);
+            let l_imm = self.fmt_addr_imm(if l_fold { la.wrapping_add(top_off) } else { la }, lu);
+            let r_imm = self.fmt_addr_imm(if r_fold { ra.wrapping_add(top_off) } else { ra }, ru);
+            emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::arg(&l_imm)).unwrap();
+            emit_inst!(self.asm, Ld, b::r16(Reg16::DE), b::arg(&r_imm)).unwrap();
+            if !l_fold || !r_fold {
+                if top_off <= 3 {
+                    if !l_fold {
+                        for _ in 0..top_off {
+                            emit_inst!(self.asm, Inc, b::r16(Reg16::HL)).unwrap();
+                        }
+                    }
+                    if !r_fold {
+                        for _ in 0..top_off {
+                            emit_inst!(self.asm, Inc, b::r16(Reg16::DE)).unwrap();
+                        }
+                    }
+                } else {
+                    emit_inst!(self.asm, Ld, b::r16(Reg16::BC), b::arg(&(n - 1))).unwrap();
+                    if !l_fold {
+                        emit_inst!(self.asm, Add, b::r16(Reg16::HL), b::r16(Reg16::BC)).unwrap();
+                    }
+                    if !r_fold {
+                        emit_inst!(self.asm, Ex, b::r16(Reg16::DE), b::r16(Reg16::HL)).unwrap();
+                        emit_inst!(self.asm, Add, b::r16(Reg16::HL), b::r16(Reg16::BC)).unwrap();
+                        emit_inst!(self.asm, Ex, b::r16(Reg16::DE), b::r16(Reg16::HL)).unwrap();
+                    }
+                }
+            }
+        } else {
+            self.emit_load_hl_from(lhs);
+            emit_inst!(self.asm, Push, b::r16(Reg16::HL)).unwrap();
+            self.clear_hl_tracking();
+            self.emit_load_hl_from(rhs);
             emit_inst!(self.asm, Ex, b::r16(Reg16::DE), b::r16(Reg16::HL)).unwrap();
-            emit_inst!(self.asm, Add, b::r16(Reg16::HL), b::r16(Reg16::BC)).unwrap();
-            emit_inst!(self.asm, Ex, b::r16(Reg16::DE), b::r16(Reg16::HL)).unwrap();
+            emit_inst!(self.asm, Pop, b::r16(Reg16::HL)).unwrap();
+            if n > 1 {
+                emit_inst!(self.asm, Ld, b::r16(Reg16::BC), b::arg(&(n - 1))).unwrap();
+                emit_inst!(self.asm, Add, b::r16(Reg16::HL), b::r16(Reg16::BC)).unwrap();
+                emit_inst!(self.asm, Ex, b::r16(Reg16::DE), b::r16(Reg16::HL)).unwrap();
+                emit_inst!(self.asm, Add, b::r16(Reg16::HL), b::r16(Reg16::BC)).unwrap();
+                emit_inst!(self.asm, Ex, b::r16(Reg16::DE), b::r16(Reg16::HL)).unwrap();
+            }
         }
         let diff = self.fresh_label("bcd_cmp_diff");
         let done = self.fresh_label("bcd_cmp_done");
@@ -328,37 +366,96 @@ impl EmitCtx<'_> {
                 }
             }
         } else {
-            self.emit_load_hl_from(val);
-            emit_inst!(self.asm, Push, b::r16(Reg16::HL)).unwrap();
-            self.clear_hl_tracking();
-            self.emit_load_hl_from(out);
-            emit_inst!(self.asm, Ex, b::r16(Reg16::DE), b::r16(Reg16::HL)).unwrap();
-            emit_inst!(self.asm, Pop, b::r16(Reg16::HL)).unwrap();
             let offset = amount / 2;
-            for _ in 0..offset {
-                emit_inst!(self.asm, Inc, b::r16(Reg16::HL)).unwrap();
-            }
-            let copy = n - offset;
-            if copy == 1 {
-                emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::mem(b::r16(Reg16::HL))).unwrap();
-                emit_inst!(self.asm, Ld, b::mem(b::r16(Reg16::DE)), b::r8(Reg8::A)).unwrap();
-                emit_inst!(self.asm, Inc, b::r16(Reg16::DE)).unwrap();
+            let same_addr = out == val
+                || (self.const_addrs.contains_key(&out)
+                    && self.const_addrs.get(&out) == self.const_addrs.get(&val));
+            if same_addr && offset == 0 {
+                // In-place shift by 0 or 1 nibble: no copy needed.
+                if amount % 2 == 1 {
+                    let top_off = u16::from(n.saturating_sub(1));
+                    if let Some(&(oa, ou)) = self.const_addrs.get(&out) {
+                        let o_fold = top_off == 0
+                            || !ou
+                            || self.layout.global_addrs.values().any(|&ga| ga == oa);
+                        let o_imm =
+                            self.fmt_addr_imm(if o_fold { oa.wrapping_add(top_off) } else { oa }, ou);
+                        emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::arg(&o_imm)).unwrap();
+                        if !o_fold {
+                            for _ in 0..top_off {
+                                emit_inst!(self.asm, Inc, b::r16(Reg16::HL)).unwrap();
+                            }
+                        }
+                    } else {
+                        self.emit_load_hl_from(out);
+                        for _ in 0..top_off {
+                            emit_inst!(self.asm, Inc, b::r16(Reg16::HL)).unwrap();
+                        }
+                    }
+                    emit_inst!(self.asm, Xor, b::r8(Reg8::A)).unwrap();
+                    for i in 0..n {
+                        emit_inst!(self.asm, Rrd).unwrap();
+                        if i + 1 < n {
+                            emit_inst!(self.asm, Dec, b::r16(Reg16::HL)).unwrap();
+                        }
+                    }
+                }
             } else {
-                emit_inst!(self.asm, Ld, b::r16(Reg16::BC), b::arg(&copy)).unwrap();
-                emit_inst!(self.asm, Ldir).unwrap();
-            }
-            emit_inst!(self.asm, Ex, b::r16(Reg16::DE), b::r16(Reg16::HL)).unwrap();
-            emit_inst!(self.asm, Xor, b::r8(Reg8::A)).unwrap();
-            for _ in 0..offset {
-                emit_inst!(self.asm, Ld, b::mem(b::r16(Reg16::HL)), b::r8(Reg8::A)).unwrap();
-                emit_inst!(self.asm, Inc, b::r16(Reg16::HL)).unwrap();
-            }
-            if amount % 2 == 1 {
-                emit_inst!(self.asm, Dec, b::r16(Reg16::HL)).unwrap();
-                for i in 0..n {
-                    emit_inst!(self.asm, Rrd).unwrap();
-                    if i + 1 < n {
-                        emit_inst!(self.asm, Dec, b::r16(Reg16::HL)).unwrap();
+                if let (Some(&(va, vu)), Some(&(oa, ou))) =
+                    (self.const_addrs.get(&val), self.const_addrs.get(&out))
+                {
+                    let v_fold = offset == 0
+                        || !vu
+                        || self.layout.global_addrs.values().any(|&ga| ga == va);
+                    let v_imm = self.fmt_addr_imm(
+                        if v_fold {
+                            va.wrapping_add(u16::from(offset))
+                        } else {
+                            va
+                        },
+                        vu,
+                    );
+                    let o_imm = self.fmt_addr_imm(oa, ou);
+                    emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::arg(&v_imm)).unwrap();
+                    if !v_fold {
+                        for _ in 0..offset {
+                            emit_inst!(self.asm, Inc, b::r16(Reg16::HL)).unwrap();
+                        }
+                    }
+                    emit_inst!(self.asm, Ld, b::r16(Reg16::DE), b::arg(&o_imm)).unwrap();
+                } else {
+                    self.emit_load_hl_from(val);
+                    emit_inst!(self.asm, Push, b::r16(Reg16::HL)).unwrap();
+                    self.clear_hl_tracking();
+                    self.emit_load_hl_from(out);
+                    emit_inst!(self.asm, Ex, b::r16(Reg16::DE), b::r16(Reg16::HL)).unwrap();
+                    emit_inst!(self.asm, Pop, b::r16(Reg16::HL)).unwrap();
+                    for _ in 0..offset {
+                        emit_inst!(self.asm, Inc, b::r16(Reg16::HL)).unwrap();
+                    }
+                }
+                let copy = n - offset;
+                if copy == 1 {
+                    emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::mem(b::r16(Reg16::HL))).unwrap();
+                    emit_inst!(self.asm, Ld, b::mem(b::r16(Reg16::DE)), b::r8(Reg8::A)).unwrap();
+                    emit_inst!(self.asm, Inc, b::r16(Reg16::DE)).unwrap();
+                } else {
+                    emit_inst!(self.asm, Ld, b::r16(Reg16::BC), b::arg(&copy)).unwrap();
+                    emit_inst!(self.asm, Ldir).unwrap();
+                }
+                emit_inst!(self.asm, Ex, b::r16(Reg16::DE), b::r16(Reg16::HL)).unwrap();
+                emit_inst!(self.asm, Xor, b::r8(Reg8::A)).unwrap();
+                for _ in 0..offset {
+                    emit_inst!(self.asm, Ld, b::mem(b::r16(Reg16::HL)), b::r8(Reg8::A)).unwrap();
+                    emit_inst!(self.asm, Inc, b::r16(Reg16::HL)).unwrap();
+                }
+                if amount % 2 == 1 {
+                    emit_inst!(self.asm, Dec, b::r16(Reg16::HL)).unwrap();
+                    for i in 0..n {
+                        emit_inst!(self.asm, Rrd).unwrap();
+                        if i + 1 < n {
+                            emit_inst!(self.asm, Dec, b::r16(Reg16::HL)).unwrap();
+                        }
                     }
                 }
             }

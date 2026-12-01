@@ -2199,6 +2199,36 @@ impl<'a> FnLowerer<'a> {
                 self.bcd_binary_to(l, *digits, r, rty, *op, *mode, expr.span, Some(dst_addr))?;
                 Some(())
             }
+            (
+                ExprKind::Binary {
+                    op: BinOp::Shr,
+                    mode,
+                    lhs,
+                    rhs,
+                },
+                IrType::Bcd { digits },
+            ) => {
+                let (l, lty) = self.lower_expr(lhs, Some(expected_ty))?;
+                let (r, rty) = self.lower_expr(rhs, Some(&IrType::Int(IntType::U8)))?;
+                if lty != *expected_ty || rty != IrType::Int(IntType::U8) {
+                    self.checker.error(
+                        "BCD operands require identical digit widths; decimal shift counts must be u8",
+                        expr.span,
+                    );
+                    return None;
+                }
+                self.bcd_binary_to(
+                    l,
+                    *digits,
+                    r,
+                    rty,
+                    BinOp::Shr,
+                    *mode,
+                    expr.span,
+                    Some(dst_addr),
+                )?;
+                Some(())
+            }
             (ExprKind::StructLit { name, fields }, IrType::Struct(sid)) => {
                 let sdef = self.checker.program.structs[*sid as usize].clone();
                 if &sdef.name != name {
