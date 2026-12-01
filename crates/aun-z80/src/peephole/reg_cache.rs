@@ -257,18 +257,7 @@ fn should_save_ix_store_to_de(
     false
 }
 
-fn parse_imm_u16(op: &str) -> Option<u16> {
-    let t = op.trim().trim_start_matches('#').trim();
-    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
-        u16::from_str_radix(hex, 16).ok()
-    } else if let Some(hex) = t.strip_prefix('$') {
-        u16::from_str_radix(hex, 16).ok()
-    } else {
-        t.parse::<u16>()
-            .ok()
-            .or_else(|| t.parse::<i16>().ok().map(|v| v as u16))
-    }
-}
+fn parse_imm_u16(op: &Operand) -> Option<u16> { op.immediate() }
 
 fn next_plain_inst(lines: &[String], kinds: &[LineKind], start: usize) -> Option<usize> {
     for idx in start..kinds.len() {
@@ -350,10 +339,10 @@ pub(super) fn eliminate_redundant_reg_reloads(
                 if matches!(mnemonic.as_str(), "jp" | "jr" | "djnz") {
                     if !in_cmp_ovf_stub
                         && let Some(target) = ops.last()
-                        && let Some(&tpos) = label_pos.get(target)
+                        && let Some(&tpos) = label_pos.get(target.as_str())
                         && tpos <= idx
                     {
-                        has_back_edge.insert(target.clone());
+                        has_back_edge.insert(target.to_string());
                     }
                 } else if mnemonic != "ret" {
                     in_cmp_ovf_stub = false;

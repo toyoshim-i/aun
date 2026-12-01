@@ -93,7 +93,7 @@ fn sb_slot_dead_after_load(
                         }
                         continue;
                     }
-                    if let Some(&tp) = label_pos.get(&kops[0])
+                    if let Some(&tp) = label_pos.get(kops[0].as_str())
                         && tp > k
                         && tp < end
                     {
@@ -111,7 +111,7 @@ fn sb_slot_dead_after_load(
                         continue;
                     }
                     if let Some(t) = kops.last()
-                        && let Some(&tp) = label_pos.get(t)
+                        && let Some(&tp) = label_pos.get(t.as_str())
                         && tp > k
                         && tp < end
                     {
@@ -215,10 +215,10 @@ pub(super) fn promote_single_block_spills_to_de(
                     }
                 } else if matches!(mnemonic.as_str(), "jp" | "jr" | "djnz" | "call")
                     && let Some(t) = ops.last()
-                    && label_pos.contains_key(t)
+                    && label_pos.contains_key(t.as_str())
                 {
                     span_label_refs
-                        .entry(t.clone())
+                        .entry(t.to_string())
                         .and_modify(|(mn, mx)| {
                             *mn = (*mn).min(abs_idx);
                             *mx = (*mx).max(abs_idx);
@@ -661,14 +661,7 @@ struct PrivateFnCfg {
     safe_ranges: Vec<(u16, u16)>,
 }
 
-fn parse_u16_imm(op: &str) -> Option<u16> {
-    let t = op.trim().trim_start_matches('#');
-    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
-        u16::from_str_radix(hex, 16).ok()
-    } else {
-        None
-    }
-}
+fn parse_u16_imm(op: &Operand) -> Option<u16> { op.immediate() }
 
 fn build_private_fn_cfg(
     lines: &[String],
@@ -781,7 +774,7 @@ fn build_private_fn_cfg(
                 break;
             }
             if matches!(mnemonic.as_str(), "jp" | "jr") && ops.len() == 1 {
-                if let Some(&tgt) = label_to_blk.get(&ops[0]) {
+                if let Some(&tgt) = label_to_blk.get(ops[0].as_str()) {
                     succs[b].push(tgt);
                 }
                 falls_through = false;
@@ -790,7 +783,7 @@ fn build_private_fn_cfg(
             }
             if matches!(mnemonic.as_str(), "jp" | "jr" | "djnz")
                 && let Some(t) = ops.last()
-                && let Some(&tgt) = label_to_blk.get(t)
+                && let Some(&tgt) = label_to_blk.get(t.as_str())
             {
                 succs[b].push(tgt);
             }
@@ -985,7 +978,7 @@ impl DupSpillState {
         }
         if mnemonic == "call" {
             self.clear_regs();
-            if ops.len() != 1 || ops.last().map(String::as_str) == fn_name {
+            if ops.len() != 1 || ops.last().map(Operand::as_str) == fn_name {
                 self.equiv.clear();
             }
             return;
@@ -1525,9 +1518,9 @@ pub(super) fn eliminate_dead_bb_scratch_stores(
             if let LineKind::Inst { mnemonic, ops, .. } = kind
                 && matches!(mnemonic.as_str(), "jp" | "jr" | "djnz")
                 && let Some(t) = ops.last()
-                && label_pos.get(t).is_some_and(|&lp| lp < idx)
+                && label_pos.get(t.as_str()).is_some_and(|&lp| lp < idx)
             {
-                has_backward_ref.insert(t.clone());
+                has_backward_ref.insert(t.to_string());
             }
         }
 
@@ -1548,7 +1541,7 @@ pub(super) fn eliminate_dead_bb_scratch_stores(
                         live_bytes.clear();
                         all_sb_live = false;
                         live_at_label.clear();
-                    } else if has_backward_ref.contains(lbl) {
+                    } else if has_backward_ref.contains(lbl.as_str()) {
                         all_sb_live = true;
                         live_at_label.insert(lbl.clone(), (live_bytes.clone(), true));
                     } else {
@@ -1567,7 +1560,7 @@ pub(super) fn eliminate_dead_bb_scratch_stores(
                         {
                             live_bytes.clear();
                             all_sb_live = false;
-                        } else if let Some((tl, ta)) = live_at_label.get(&ops[0]) {
+                        } else if let Some((tl, ta)) = live_at_label.get(ops[0].as_str()) {
                             live_bytes = tl.clone();
                             all_sb_live = *ta;
                         } else {
@@ -1584,7 +1577,7 @@ pub(super) fn eliminate_dead_bb_scratch_stores(
                                 || is_pure_bb_branch_stub(&kinds, &label_pos, t, end)
                             {
                                 continue;
-                            } else if let Some((tl, ta)) = live_at_label.get(t) {
+                            } else if let Some((tl, ta)) = live_at_label.get(t.as_str()) {
                                 live_bytes.extend(tl.iter().copied());
                                 all_sb_live |= *ta;
                                 continue;
@@ -2329,7 +2322,7 @@ pub(super) fn rematerialize_indexed_spills(
             continue;
         };
         let idx_reg = if parse_ix_disp(lo_src).is_some() { "ix" } else { "iy" };
-        let disp = |op: &str| if idx_reg == "ix" { parse_ix_disp(op) } else { parse_iy_disp(op) };
+        let disp = |op: &Operand| if idx_reg == "ix" { parse_ix_disp(op) } else { parse_iy_disp(op) };
         let (Some(d), Some(d1)) = (disp(lo_src), disp(hi_src)) else { continue };
         let Some(slot) = parse_mem_ref(st_dst) else { continue };
         if !lo_reg.eq_ignore_ascii_case("l")

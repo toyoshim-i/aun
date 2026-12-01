@@ -6,6 +6,8 @@
 use std::collections::{HashMap, HashSet};
 
 mod cfg;
+mod view;
+use view::{Operand, OperandValue};
 mod local;
 mod reg_cache;
 mod spill;
@@ -124,32 +126,8 @@ pub(super) fn is_bb_label(lbl: &str) -> bool {
         .is_some_and(|(_, d)| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
 }
 
-fn parse_idx_disp(op: &str, reg: &str) -> Option<i8> {
-    let inner = op.trim().strip_prefix('(')?.strip_suffix(')')?.trim();
-    let upper = reg.to_ascii_uppercase();
-    let rest = inner
-        .strip_prefix(reg)
-        .or_else(|| inner.strip_prefix(&upper))?
-        .trim();
-    if rest.is_empty() {
-        return Some(0);
-    }
-    if let Some(p) = rest.strip_prefix('+') {
-        p.trim().parse::<i8>().ok()
-    } else if let Some(m) = rest.strip_prefix('-') {
-        m.trim().parse::<i8>().ok().and_then(|v| v.checked_neg())
-    } else {
-        None
-    }
-}
-
-pub(super) fn parse_ix_disp(op: &str) -> Option<i8> {
-    parse_idx_disp(op, "ix")
-}
-
-pub(super) fn parse_iy_disp(op: &str) -> Option<i8> {
-    parse_idx_disp(op, "iy")
-}
+pub(super) fn parse_ix_disp(op: &Operand) -> Option<i8> { op.indexed(crate::lir::IndexReg::IX) }
+pub(super) fn parse_iy_disp(op: &Operand) -> Option<i8> { op.indexed(crate::lir::IndexReg::IY) }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) enum MemAddr {
@@ -199,49 +177,8 @@ pub(super) fn detect_uchiguri_base(lines: &[String]) -> Option<u16> {
     None
 }
 
-pub(super) fn parse_imm_uchiguri_off(op: &str) -> Option<u16> {
-    let trimmed = op.trim();
-    let (has_hash, t) = match trimmed.strip_prefix('#') {
-        Some(rest) => (true, rest.trim()),
-        None => (false, trimmed),
-    };
-    if t == "__aun_ram" {
-        return Some(0);
-    }
-    let inner = if has_hash {
-        t.strip_prefix('(')
-            .and_then(|s| s.strip_suffix(')'))
-            .map(|s| s.trim())
-            .unwrap_or(t)
-    } else {
-        t
-    };
-    if inner == "__aun_ram" {
-        return Some(0);
-    }
-    if let Some(rest) = inner.strip_prefix("__aun_ram")
-        && let Some(off_str) = rest.trim().strip_prefix('+')
-    {
-        return off_str.trim().parse::<u16>().ok();
-    }
-    None
-}
-
-pub(super) fn parse_mem_ref(op: &str) -> Option<MemAddr> {
-    let inner = op.trim().strip_prefix('(')?.strip_suffix(')')?.trim();
-    if let Some(hex) = inner.strip_prefix("0x").or_else(|| inner.strip_prefix("0X")) {
-        return u16::from_str_radix(hex, 16).ok().map(MemAddr::Fixed);
-    }
-    if inner == "__aun_ram" {
-        return Some(MemAddr::Uchiguri(0));
-    }
-    if let Some(rest) = inner.strip_prefix("__aun_ram")
-        && let Some(off_str) = rest.trim().strip_prefix('+')
-    {
-        return off_str.trim().parse::<u16>().ok().map(MemAddr::Uchiguri);
-    }
-    None
-}
+pub(super) fn parse_imm_uchiguri_off(op: &Operand) -> Option<u16> { op.uchiguri_immediate() }
+pub(super) fn parse_mem_ref(op: &Operand) -> Option<MemAddr> { op.memory_ref() }
 
 pub(super) fn in_ranges(addr: u16, ranges: &[(u16, u16)]) -> bool {
     ranges.iter().any(|&(lo, hi)| addr >= lo && addr < hi)
@@ -349,54 +286,17 @@ pub(super) enum LineKind {
     EmptyOrComment,
     Label(String),
     Directive,
-    Inst { mnemonic: String, ops: Vec<String>, inst: crate::lir::LirInst },
+    Inst { mnemonic: String, ops: Vec<Operand>, inst: crate::lir::LirInst },
 }
 
 pub(super) fn classify_line(raw: &str) -> LineKind {
-    let code = raw.split(';').next().unwrap_or("").trim();
-    if code.is_empty() {
-        return LineKind::EmptyOrComment;
-    }
-    if code.starts_with('.') {
-        return LineKind::Directive;
-    }
-    if let Some(lbl) = code.strip_suffix(':') {
-        let lbl = lbl.trim();
-        if !lbl.is_empty() && !lbl.contains(' ') {
-            return LineKind::Label(lbl.to_string());
-        }
-    }
-    // If a line has `label: inst`, treat as directive/opaque boundary
-    if code.contains(':') {
-        return LineKind::Directive;
-    }
-    let mut parts = code.splitn(2, |c: char| c.is_whitespace());
-    let mnemonic = parts.next().unwrap().to_ascii_lowercase();
-    let tail = parts.next().unwrap_or("").trim();
-    let ops = if tail.is_empty() {
-        Vec::new()
-    } else {
-        tail.split(',').map(|s| s.trim().to_string()).collect()
-    };
-    LineKind::Inst { mnemonic, ops, inst: match crate::lir::parse_line(raw) {
-        crate::lir::LirItem::Inst(inst) => inst,
-        _ => crate::lir::LirInst::Raw(code.to_string()),
-    }}
+    view::view(&crate::lir::LirLine::parse_legacy_lines(&[raw.to_string()]).remove(0))
 }
 
-pub(super) fn is_mem_operand(op: &str) -> bool {
-    let t = op.trim();
-    t.starts_with('(') && t.ends_with(')') && !t.eq_ignore_ascii_case("(hl)")
-        && !t.eq_ignore_ascii_case("(bc)")
-        && !t.eq_ignore_ascii_case("(de)")
-        && !t.eq_ignore_ascii_case("(sp)")
-        && !t.eq_ignore_ascii_case("(c)")
+pub(super) fn is_mem_operand(op: &Operand) -> bool {
+    matches!(op.value, OperandValue::Memory(_) | OperandValue::Indexed(..))
 }
-
-pub(super) fn is_zero_imm(op: &str) -> bool {
-    let t = op.trim().trim_start_matches('#');
-    matches!(t, "0" | "0x0" | "0x00" | "0X0" | "0X00" | "$0" | "$00")
-}
+pub(super) fn is_zero_imm(op: &Operand) -> bool { op.immediate() == Some(0) }
 
 pub(super) fn reads_flags(kind: &LineKind) -> bool {
     matches!(kind, LineKind::Inst { inst, .. } if inst.effects().flags_read != crate::lir::FlagSet::NONE)
@@ -530,14 +430,14 @@ fn reg_a_dead_dfs(
                 if matches!(mnemonic.as_str(), "jp" | "jr") {
                     if ops.len() == 1
                         && is_bb_label(&ops[0])
-                        && let Some(&tp) = label_pos.get(&ops[0])
+                        && let Some(&tp) = label_pos.get(ops[0].as_str())
                     {
                         k = tp + 1;
                         continue;
                     }
                     if ops.len() == 2
                         && is_bb_label(&ops[1])
-                        && let Some(&tp) = label_pos.get(&ops[1])
+                        && let Some(&tp) = label_pos.get(ops[1].as_str())
                     {
                         return reg_a_dead_dfs(kinds, label_pos, k + 1, visited, budget)
                             && reg_a_dead_dfs(kinds, label_pos, tp + 1, visited, budget);
@@ -604,14 +504,14 @@ fn reg_hl_dead_dfs(
                 if matches!(mnemonic.as_str(), "jp" | "jr") {
                     if ops.len() == 1
                         && is_bb_label(&ops[0])
-                        && let Some(&tp) = label_pos.get(&ops[0])
+                        && let Some(&tp) = label_pos.get(ops[0].as_str())
                     {
                         k = tp + 1;
                         continue;
                     }
                     if ops.len() == 2
                         && is_bb_label(&ops[1])
-                        && let Some(&tp) = label_pos.get(&ops[1])
+                        && let Some(&tp) = label_pos.get(ops[1].as_str())
                     {
                         return reg_hl_dead_dfs(kinds, label_pos, k + 1, h_dead, l_dead, visited, budget)
                             && reg_hl_dead_dfs(
@@ -742,7 +642,7 @@ pub(super) enum AnnotEffect {
 pub(super) fn annotated_effect(
     line: &str,
     mnemonic: &str,
-    ops: &[String],
+    ops: &[Operand],
     label_pos: &HashMap<&str, usize>,
     reg: char,
 ) -> Option<AnnotEffect> {

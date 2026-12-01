@@ -1341,7 +1341,7 @@ pub(super) fn run_pass(lines: &[String]) -> (Vec<String>, bool) {
                         && kinds[else_inst_idx] == kinds[i]
                         && let Some(after_else) = next_non_comment(&kinds, else_inst_idx + 1)
                         && let LineKind::Label(next_lbl) = &kinds[after_else]
-                        && next_lbl == &jops[0]
+                        && next_lbl.as_str() == jops[0].as_str()
                     {
                         changed = true;
                         i = lbl_idx;
@@ -1363,7 +1363,7 @@ pub(super) fn run_pass(lines: &[String]) -> (Vec<String>, bool) {
                             match &kinds[k] {
                                 LineKind::EmptyOrComment => k += 1,
                                 LineKind::Label(lbl) => {
-                                    if lbl == target {
+                                    if lbl.as_str() == target.as_str() {
                                         falls_through = true;
                                         break;
                                     }
