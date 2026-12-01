@@ -159,17 +159,39 @@ fn sinkable_store_spec(inst: &LirInst) -> Option<(u16, u16, bool)> {
 ///   register so immediate, register, and memory sources share one helper);
 /// - stores/copies (`ld (addr), r/rr`, `ld (ix/iy+d), r/imm`, `ld dst, src`) that can be sunk
 ///   to the window end stay after the `call` at each call site.
-/// Returns `(hoist_offsets, sink_offsets, normalized_key)`, or `None` when hoisting/sinking would
-/// not cross any non-parameterized body instruction (equivalent to an exact sub-window).
-fn param_window_key(slice: &[LirInst]) -> Option<(Vec<usize>, Vec<usize>, Vec<LirInst>)> {
+/// When `imm_only` is true, only immediate loads (`ld r, imm`, `ld rr, imm`) are parameterized,
+/// preserving exact memory/register loads inside the helper body so sites sharing an identical
+/// memory load are not merged with unrelated sites that load a different address.
+/// Returns `(hoist_offsets, sink_offsets, normalized_key, used_extended)`.
+fn param_window_key_mode(
+    slice: &[LirInst],
+    imm_only: bool,
+) -> Option<(Vec<usize>, Vec<usize>, Vec<LirInst>, bool)> {
     let mut hoist: Vec<usize> = Vec::new();
     let mut prefix_fp = 0u16;
     let mut prefix_defs = 0u16;
     let mut hoisted_defs = 0u16;
     let mut prefix_writes_mem = false;
     let mut hoist_crosses = false;
+    let mut used_extended = false;
     for (j, inst) in slice.iter().enumerate() {
-        if let Some((dst_fp, use_fp, reads_mem)) = hoistable_load_spec(inst)
+        let is_imm_load = matches!(
+            inst,
+            LirInst::Ld8 {
+                src: Op8::Imm(_),
+                ..
+            } | LirInst::Ld16Imm { .. }
+        );
+        let spec = if imm_only {
+            if is_imm_load {
+                hoistable_load_spec(inst)
+            } else {
+                None
+            }
+        } else {
+            hoistable_load_spec(inst)
+        };
+        if let Some((dst_fp, use_fp, reads_mem)) = spec
             && (prefix_fp & dst_fp) == 0
             && (prefix_defs & use_fp) == 0
             && (hoisted_defs & dst_fp) == 0
@@ -178,6 +200,9 @@ fn param_window_key(slice: &[LirInst]) -> Option<(Vec<usize>, Vec<usize>, Vec<Li
         {
             if j != hoist.len() {
                 hoist_crosses = true;
+            }
+            if !is_imm_load {
+                used_extended = true;
             }
             hoist.push(j);
             hoisted_defs |= dst_fp;
@@ -188,48 +213,56 @@ fn param_window_key(slice: &[LirInst]) -> Option<(Vec<usize>, Vec<usize>, Vec<Li
             prefix_writes_mem |= writes_mem;
         }
     }
-    if !hoist_crosses {
+    // Keep a multi-load prefix (`hoist.len() >= 2`) in extended mode so that when an earlier
+    // load is invariant across sites and a later load varies, invariant pruning can fold the
+    // earlier load back into the helper body and hoist only the varying load past it (#134).
+    if !hoist_crosses && (imm_only || hoist.len() < 2) {
         hoist.clear();
     }
 
     let mut sink: Vec<usize> = Vec::new();
-    let mut suffix_fp = 0u16;
-    let mut suffix_defs = 0u16;
-    let mut sunk_uses = 0u16;
-    let mut sunk_defs = 0u16;
-    let mut suffix_touches_mem = false;
     let mut sink_crosses = false;
-    for (j, inst) in slice.iter().enumerate().rev() {
-        if hoist.contains(&j) {
-            continue;
-        }
-        if let Some((dst_fp, use_fp, writes_mem)) = sinkable_store_spec(inst)
-            && (!writes_mem || !suffix_touches_mem)
-            && (suffix_defs & use_fp) == 0
-            && (suffix_fp & dst_fp) == 0
-            && (sunk_uses & dst_fp) == 0
-            && (sunk_defs & dst_fp) == 0
-            && (sunk_defs & use_fp) == 0
-        {
-            if j + 1 + sink.len() != slice.len() {
-                sink_crosses = true;
+    if !imm_only {
+        let mut suffix_fp = 0u16;
+        let mut suffix_defs = 0u16;
+        let mut sunk_uses = 0u16;
+        let mut sunk_defs = 0u16;
+        let mut suffix_touches_mem = false;
+        for (j, inst) in slice.iter().enumerate().rev() {
+            if hoist.contains(&j) {
+                continue;
             }
-            sink.push(j);
-            sunk_uses |= use_fp;
-            sunk_defs |= dst_fp;
-        } else {
-            let (uses, defs, reads_mem, writes_mem) = inst_reg_mem_info(inst);
-            suffix_fp |= uses | defs;
-            suffix_defs |= defs;
-            suffix_touches_mem |= reads_mem || writes_mem;
+            if let Some((dst_fp, use_fp, writes_mem)) = sinkable_store_spec(inst)
+                && (!writes_mem || !suffix_touches_mem)
+                && (suffix_defs & use_fp) == 0
+                && (suffix_fp & dst_fp) == 0
+                && (sunk_uses & dst_fp) == 0
+                && (sunk_defs & dst_fp) == 0
+                && (sunk_defs & use_fp) == 0
+            {
+                if j + 1 + sink.len() != slice.len() {
+                    sink_crosses = true;
+                }
+                sink.push(j);
+                sunk_uses |= use_fp;
+                sunk_defs |= dst_fp;
+            } else {
+                let (uses, defs, reads_mem, writes_mem) = inst_reg_mem_info(inst);
+                suffix_fp |= uses | defs;
+                suffix_defs |= defs;
+                suffix_touches_mem |= reads_mem || writes_mem;
+            }
         }
-    }
-    sink.reverse();
-    if !sink_crosses {
-        sink.clear();
+        sink.reverse();
+        if !sink_crosses && sink.len() < 2 {
+            sink.clear();
+        }
+        if !sink.is_empty() {
+            used_extended = true;
+        }
     }
 
-    if (!hoist_crosses && !sink_crosses) || slice.len() - hoist.len() - sink.len() < 2 {
+    if (hoist.is_empty() && sink.is_empty()) || slice.len() - hoist.len() - sink.len() < 2 {
         return None;
     }
     let key = slice
@@ -285,7 +318,12 @@ fn param_window_key(slice: &[LirInst]) -> Option<(Vec<usize>, Vec<usize>, Vec<Li
             }
         })
         .collect();
-    Some((hoist, sink, key))
+    Some((hoist, sink, key, used_extended))
+}
+
+#[cfg(test)]
+fn param_window_key(slice: &[LirInst]) -> Option<(Vec<usize>, Vec<usize>, Vec<LirInst>)> {
+    param_window_key_mode(slice, false).map(|(h, s, k, _)| (h, s, k))
 }
 
 fn is_stack_balanced(slice: &[LirInst]) -> bool {
@@ -721,12 +759,25 @@ pub fn outline_lir_with_options_and_annots(
                     if entry.last().is_none_or(|&prev| prev + w <= item_pos) {
                         entry.push(item_pos);
                     }
-                    if let Some((hoist, sink, key)) = param_window_key(slice) {
+                    if let Some((hoist, sink, key, used_extended)) =
+                        param_window_key_mode(slice, false)
+                    {
                         let entry = pocc
                             .entry(key)
                             .or_insert_with(|| (hoist, sink, Vec::new()));
                         if entry.2.last().is_none_or(|&prev| prev + w <= item_pos) {
                             entry.2.push(item_pos);
+                        }
+                        if used_extended
+                            && let Some((hoist_imm, sink_imm, key_imm, _)) =
+                                param_window_key_mode(slice, true)
+                        {
+                            let entry = pocc
+                                .entry(key_imm)
+                                .or_insert_with(|| (hoist_imm, sink_imm, Vec::new()));
+                            if entry.2.last().is_none_or(|&prev| prev + w <= item_pos) {
+                                entry.2.push(item_pos);
+                            }
                         }
                     }
                 }
@@ -754,14 +805,8 @@ pub fn outline_lir_with_options_and_annots(
         let param = pocc
             .into_iter()
             .map(|(key, (hoist, sink, positions))| (key, hoist, sink, positions));
-        for (window, hoist, sink, positions) in exact.chain(param) {
+        for (window, mut hoist, mut sink, positions) in exact.chain(param) {
             let len = window.len();
-            let slice: Vec<LirInst> = window
-                .into_iter()
-                .enumerate()
-                .filter(|(j, _)| !hoist.contains(j) && !sink.contains(j))
-                .map(|(_, inst)| inst)
-                .collect();
             // Never outline occurrences inside detected loops or inside loop-hot callees
             // reachable from a loop (avoid +27T call/ret per iteration).
             let positions: Vec<usize> = positions
@@ -774,6 +819,108 @@ pub fn outline_lir_with_options_and_annots(
             if positions.len() < 2 {
                 continue;
             }
+            let is_param = !hoist.is_empty() || !sink.is_empty();
+            if is_param {
+                // Fold back any hoisted load / sunk store that is identical across all sites
+                // when doing so preserves instruction dependencies (#134).
+                if !hoist.is_empty() {
+                    let mut kept_hoist: Vec<usize> = Vec::with_capacity(hoist.len());
+                    let mut later_hoist_defs = 0u16;
+                    for &o in hoist.iter().rev() {
+                        let first_item = &items[positions[0] + o];
+                        let is_invariant = positions[1..]
+                            .iter()
+                            .all(|&p| &items[p + o] == first_item);
+                        let can_unhoist = if is_invariant {
+                            if let LirItem::Inst(inst) = first_item {
+                                let (_, use_fp, _) =
+                                    hoistable_load_spec(inst).unwrap_or((0, u16::MAX, true));
+                                (later_hoist_defs & use_fp) == 0
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if !can_unhoist {
+                            for &p in &positions {
+                                if let LirItem::Inst(inst) = &items[p + o]
+                                    && let Some((dst_fp, _, _)) = hoistable_load_spec(inst)
+                                {
+                                    later_hoist_defs |= dst_fp;
+                                }
+                            }
+                            kept_hoist.push(o);
+                        }
+                    }
+                    kept_hoist.reverse();
+                    hoist = kept_hoist;
+                }
+                if !sink.is_empty() {
+                    let mut kept_sink: Vec<usize> = Vec::with_capacity(sink.len());
+                    let mut earlier_sunk_uses = 0u16;
+                    let mut earlier_sunk_defs = 0u16;
+                    let mut earlier_sunk_writes_mem = false;
+                    for &o in &sink {
+                        let first_item = &items[positions[0] + o];
+                        let is_invariant = positions[1..]
+                            .iter()
+                            .all(|&p| &items[p + o] == first_item);
+                        let can_unsink = if is_invariant {
+                            if let LirItem::Inst(inst) = first_item {
+                                let (dst_fp, use_fp, writes_mem) = sinkable_store_spec(inst)
+                                    .unwrap_or((u16::MAX, u16::MAX, true));
+                                !(writes_mem && earlier_sunk_writes_mem)
+                                    && (earlier_sunk_uses & dst_fp) == 0
+                                    && (earlier_sunk_defs & dst_fp) == 0
+                                    && (earlier_sunk_defs & use_fp) == 0
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if !can_unsink {
+                            for &p in &positions {
+                                if let LirItem::Inst(inst) = &items[p + o]
+                                    && let Some((dst_fp, use_fp, writes_mem)) =
+                                        sinkable_store_spec(inst)
+                                {
+                                    earlier_sunk_uses |= use_fp;
+                                    earlier_sunk_defs |= dst_fp;
+                                    earlier_sunk_writes_mem |= writes_mem;
+                                }
+                            }
+                            kept_sink.push(o);
+                        }
+                    }
+                    sink = kept_sink;
+                }
+                let hoist_crosses = hoist.iter().enumerate().any(|(idx, &o)| o != idx);
+                let sink_crosses = sink
+                    .iter()
+                    .rev()
+                    .enumerate()
+                    .any(|(idx, &o)| o + 1 + idx != len);
+                if !hoist_crosses && !sink_crosses {
+                    continue;
+                }
+            }
+            let slice: Vec<LirInst> = if is_param {
+                let p0 = positions[0];
+                let mut body = Vec::with_capacity(len - hoist.len() - sink.len());
+                for j in 0..len {
+                    if !hoist.contains(&j)
+                        && !sink.contains(&j)
+                        && let LirItem::Inst(inst) = &items[p0 + j]
+                    {
+                        body.push(inst.clone());
+                    }
+                }
+                body
+            } else {
+                window
+            };
             let seq_bytes: usize = slice.iter().map(LirInst::byte_len).sum();
             // Suppress tiny <= 5 B fragments even in cold code; require >= 3B net savings for 6..=9B.
             if seq_bytes < 6 {
@@ -2355,5 +2502,87 @@ fn_c:
         // Reg-to-reg copy must NOT hoist past an instruction that overwrites its source (`inc b`).
         let copy_raw = parse_insts("inc b\nld a, b\nadd a, c");
         assert!(param_window_key(&copy_raw).is_none());
+    }
+
+    #[test]
+    fn issue134_invariant_leading_mem_load_stays_in_helper_while_varying_imm_hoists() {
+        // Issue #134: When every call site loads the same memory address into HL before a
+        // varying `ld de, imm`, `ld hl, (0xC000)` must stay inside the outlined helper while
+        // only `ld de, imm` is hoisted to each call site.
+        let src = "\
+tick_a:
+    ld hl, (0xC000)
+    ld de, 0x0030
+    or a
+    sbc hl, de
+    jr c, tick_a_1
+    ld hl, (0xC000)
+    ld de, 0x0030
+    or a
+    sbc hl, de
+    srl h
+    rr l
+    srl h
+    rr l
+    ld a, l
+tick_a_1:
+    ld hl, (0xC000)
+    ld de, 0x00E0
+    or a
+    sbc hl, de
+    jr c, tick_a_2
+    ld hl, (0xC000)
+    ld de, 0x00E0
+    or a
+    sbc hl, de
+    srl h
+    rr l
+    srl h
+    rr l
+    ld a, l
+tick_a_2:
+    ld hl, (0xC000)
+    ld de, 0x01A0
+    or a
+    sbc hl, de
+    jr c, tick_a_3
+    ld hl, (0xC000)
+    ld de, 0x01A0
+    or a
+    sbc hl, de
+    srl h
+    rr l
+    srl h
+    rr l
+    ld a, l
+tick_a_3:
+    ld hl, (0xC000)
+    ld de, 0x0240
+    or a
+    sbc hl, de
+    ret c
+    ld hl, (0xC000)
+    ld de, 0x0240
+    or a
+    sbc hl, de
+    srl h
+    rr l
+    srl h
+    rr l
+    ld a, l
+    ret
+";
+        let mut items = parse_zilog_to_lir(src);
+        let helpers = outline_lir(&mut items);
+        let out = crate::lir::format_zilog_lir(&items);
+        assert!(
+            helpers >= 2,
+            "expected both the shift helper and the 7 B compare helper to be outlined:\n{out}"
+        );
+        let mem_loads = out.matches("ld hl, (0xC000)").count();
+        assert_eq!(
+            mem_loads, 2,
+            "invariant `ld hl, (0xC000)` must live inside the two helpers rather than being hoisted to all 6 call sites:\n{out}"
+        );
     }
 }
