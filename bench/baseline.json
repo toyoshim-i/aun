@@ -1,14 +1,14 @@
 {
   "schema": 1,
-  "utc": "2026-12-01T13:18:48.084925+00:00",
-  "revision": "5df701541c24190598847f128ff8a6551a7dfdd5",
+  "utc": "2026-12-01T13:46:50.001723+00:00",
+  "revision": "d1019fc1adc2e523944b0331e2cdcd3ee58c20cc",
   "dirty": true,
   "compiler_sha256": "2aa64153d9be0a63834b341a513586d3482de134ea27cf682202aebed53a5cc1",
   "rustc": "rustc 1.93.1 (01f6ddf75 2026-02-11)",
   "sdasz80": "sdas Assembler V02.00 + NoICE + SDCC mods  (Zilog Z80 / Hitachi HD64180 / ZX-Next / eZ80 / R800)",
   "sdldz80": "sdld Linker V03.00/V05.40 + sdld",
   "configuration": "CompileOptions::release; origin=0x0100; RAM=0xC000; Z80 emulator; no wait states",
-  "workload_sha256": "73e17654377ee558ea3efd8d305ebb1a6cfa972c2b3c56c9b2826d311f53a4ea",
+  "workload_sha256": "d2519887d614b61f6cf85edfe5cdd20ec71589d5c1f8b47d980a539af1a9faec",
   "rows": [
     {
       "case": "crc16",
@@ -549,6 +549,66 @@
       "stack_bytes": null,
       "tstates": 20486,
       "result": 16710
+    },
+    {
+      "case": "scan",
+      "variant": "plain",
+      "input": "0",
+      "code_bytes": 592,
+      "ram_bytes": 74,
+      "stack_bytes": 14,
+      "tstates": 5030,
+      "result": 34938
+    },
+    {
+      "case": "scan",
+      "variant": "plain",
+      "input": "1",
+      "code_bytes": 592,
+      "ram_bytes": 74,
+      "stack_bytes": 14,
+      "tstates": 5164,
+      "result": 1768
+    },
+    {
+      "case": "scan",
+      "variant": "plain",
+      "input": "7",
+      "code_bytes": 592,
+      "ram_bytes": 74,
+      "stack_bytes": 14,
+      "tstates": 5117,
+      "result": 44541
+    },
+    {
+      "case": "scan",
+      "variant": "aun",
+      "input": "0",
+      "code_bytes": 604,
+      "ram_bytes": 74,
+      "stack_bytes": 14,
+      "tstates": 5132,
+      "result": 34938
+    },
+    {
+      "case": "scan",
+      "variant": "aun",
+      "input": "1",
+      "code_bytes": 604,
+      "ram_bytes": 74,
+      "stack_bytes": 14,
+      "tstates": 5222,
+      "result": 1768
+    },
+    {
+      "case": "scan",
+      "variant": "aun",
+      "input": "7",
+      "code_bytes": 604,
+      "ram_bytes": 74,
+      "stack_bytes": 14,
+      "tstates": 5061,
+      "result": 44541
     },
     {
       "case": "sfx_dispatch",
