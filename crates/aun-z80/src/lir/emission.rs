@@ -66,6 +66,62 @@ pub struct LirLine {
     spelling: String,
 }
 
+impl LirLine {
+    fn parse(spelling: String) -> Self {
+        Self {
+            item: parse_line(spelling.trim_end_matches(['\r', '\n'])),
+            annotations: LirAnnotations::parse(&spelling),
+            inline_asm: false,
+            spelling,
+        }
+    }
+
+    /// Temporary ingress from the remaining text passes. Unlike generated-code
+    /// emission, this accepts opaque legacy assembly and retains its spelling.
+    pub(crate) fn parse_legacy_lines(lines: &[String]) -> Vec<Self> {
+        let mut in_asm = false;
+        lines
+            .iter()
+            .map(|text| {
+                let mut line = Self::parse(text.clone());
+                match line.annotations.region {
+                    Some(LirRegion::AsmBegin) => in_asm = true,
+                    Some(LirRegion::AsmEnd) => in_asm = false,
+                    _ => {}
+                }
+                line.inline_asm = in_asm;
+                line
+            })
+            .collect()
+    }
+
+    /// Replacements use the existing peephole's canonical indentation and drop
+    /// attached comments, just as its old text rewrites did. Origin is retained.
+    pub(crate) fn rewrite_instruction(&self, inst: LirInst) -> Self {
+        Self {
+            spelling: format!("    {}", inst.format_zilog()),
+            item: LirItem::Inst(inst),
+            annotations: LirAnnotations::default(),
+            inline_asm: self.inline_asm,
+        }
+    }
+
+    pub(crate) fn into_legacy_lines(lines: Vec<Self>) -> Vec<String> {
+        lines.into_iter().map(|line| line.spelling).collect()
+    }
+
+    /// Unsupported directives and label-plus-instruction syntax remain opaque
+    /// boundaries, matching the legacy text API. Equates keep their old position
+    /// in a block; they must not silently change CFG decisions during migration.
+    pub(crate) fn is_legacy_directive(&self) -> bool {
+        match &self.item {
+            LirItem::Org(_) | LirItem::DataBytes(_) | LirItem::DataWords(_) => true,
+            LirItem::Inst(LirInst::Raw(code)) => code.starts_with('.') || code.contains(':'),
+            _ => false,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct LirEmission {
     lines: Vec<LirLine>,
@@ -108,9 +164,8 @@ impl LirEmission {
     #[track_caller]
     pub fn emit_text(&mut self, text: &str) {
         for spelling in text.split_inclusive('\n') {
-            let item = parse_line(spelling.trim_end_matches(['\r', '\n']));
-            let annotations = LirAnnotations::parse(spelling);
-            match annotations.region {
+            let mut line = LirLine::parse(spelling.to_string());
+            match line.annotations.region {
                 Some(LirRegion::AsmBegin) => {
                     assert!(!self.in_asm, "nested inline assembly region");
                     self.in_asm = true;
@@ -122,16 +177,12 @@ impl LirEmission {
                 _ => {}
             }
             assert!(
-                self.in_asm || !matches!(item, LirItem::Inst(LirInst::Raw(_))),
+                self.in_asm || !matches!(line.item, LirItem::Inst(LirInst::Raw(_))),
                 "unparsed codegen instruction: {}",
                 spelling.trim(),
             );
-            self.lines.push(LirLine {
-                item,
-                annotations,
-                inline_asm: self.in_asm,
-                spelling: spelling.to_string(),
-            });
+            line.inline_asm = self.in_asm;
+            self.lines.push(line);
         }
     }
 

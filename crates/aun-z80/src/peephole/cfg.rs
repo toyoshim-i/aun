@@ -1,4 +1,8 @@
 use super::*;
+use crate::lir::{ControlFlow, LirInst, LirItem, LirLine};
+
+mod typed;
+
 
 fn est_inst_bytes(kind: &LineKind) -> usize {
     let LineKind::Inst { mnemonic, ops } = kind else {
@@ -266,56 +270,8 @@ pub(super) fn merge_ret_tails(lines: &[String]) -> (Vec<String>, bool) {
 /// if a `_bb<digits>` label `L1` is immediately followed by an unconditional `jp L2` / `jr L2`
 /// (where `L2` is also `_bb<digits>` and `L2 != L1`), rewrites all `jp/jr [cc,] L1` to target `L2`.
 pub(super) fn thread_empty_jumps(lines: &[String]) -> (Vec<String>, bool) {
-    let kinds: Vec<LineKind> = lines.iter().map(|l| classify_line(l)).collect();
-    let mut redirect: HashMap<String, String> = HashMap::new();
-
-    for i in 0..kinds.len() {
-        if let LineKind::Label(lbl) = &kinds[i]
-            && is_bb_label(lbl)
-        {
-            // Skip past comments and adjacent labels to find the first instruction
-            let mut k = i + 1;
-            while k < kinds.len()
-                && matches!(kinds[k], LineKind::EmptyOrComment | LineKind::Label(_))
-            {
-                k += 1;
-            }
-            if k < kinds.len()
-                && let LineKind::Inst { mnemonic, ops } = &kinds[k]
-                && (mnemonic == "jp" || mnemonic == "jr")
-                && ops.len() == 1
-                && is_bb_label(&ops[0])
-                && &ops[0] != lbl
-            {
-                redirect.insert(lbl.clone(), ops[0].clone());
-            }
-        }
-    }
-    if redirect.is_empty() {
-        return (lines.to_vec(), false);
-    }
-
-    let mut out = Vec::with_capacity(lines.len());
-    let mut changed = false;
-    for (i, line) in lines.iter().enumerate() {
-        // Only thread `jp` (never `jr`, which has a +-127 byte range limit) and guard cycles
-        if let LineKind::Inst { mnemonic, ops } = &kinds[i]
-            && mnemonic == "jp"
-            && let Some(target) = ops.last()
-            && let Some(new_tgt) = redirect.get(target)
-            && redirect.get(new_tgt).map(String::as_str) != Some(target.as_str())
-        {
-            if ops.len() == 1 {
-                out.push(format!("    jp {new_tgt}"));
-            } else {
-                out.push(format!("    jp {}, {new_tgt}", ops[0]));
-            }
-            changed = true;
-            continue;
-        }
-        out.push(line.clone());
-    }
-    (out, changed)
+    let (out, changed) = typed::thread_empty_jumps(&LirLine::parse_legacy_lines(lines));
+    (LirLine::into_legacy_lines(out), changed)
 }
 
 fn is_uncond_term(kind: &LineKind) -> bool {
@@ -330,131 +286,6 @@ fn is_uncond_term(kind: &LineKind) -> bool {
     }
 }
 
-fn rewrite_cond_returns(lines: &[String]) -> (Vec<String>, bool) {
-    let kinds: Vec<LineKind> = lines.iter().map(|l| classify_line(l)).collect();
-    let mut pure_ret_labels: HashSet<String> = HashSet::new();
-
-    let mut i = 0usize;
-    while i < kinds.len() {
-        if let LineKind::Label(lbl) = &kinds[i]
-            && is_bb_label(lbl)
-        {
-            let mut k = i + 1;
-            while k < kinds.len() && matches!(kinds[k], LineKind::EmptyOrComment) {
-                k += 1;
-            }
-            if k < kinds.len()
-                && let LineKind::Inst { mnemonic, ops } = &kinds[k]
-                && mnemonic == "ret"
-                && ops.is_empty()
-            {
-                pure_ret_labels.insert(lbl.clone());
-            }
-        }
-        i += 1;
-    }
-
-    if pure_ret_labels.is_empty() {
-        return (lines.to_vec(), false);
-    }
-
-    let mut out = Vec::with_capacity(lines.len());
-    let mut changed = false;
-    for (idx, line) in lines.iter().enumerate() {
-        if let LineKind::Inst { mnemonic, ops } = &kinds[idx]
-            && matches!(mnemonic.as_str(), "jp" | "jr")
-            && let Some(target) = ops.last()
-            && pure_ret_labels.contains(target)
-        {
-            if ops.len() == 1 {
-                out.push("    ret".to_string());
-                changed = true;
-                continue;
-            }
-            if ops.len() == 2 {
-                let cc = ops[0].to_ascii_lowercase();
-                if matches!(cc.as_str(), "z" | "nz" | "c" | "nc" | "po" | "pe" | "p" | "m") {
-                    out.push(format!("    ret {cc}"));
-                    changed = true;
-                    continue;
-                }
-            }
-        }
-        out.push(line.clone());
-    }
-    (out, changed)
-}
-
-fn remove_unreachable_bb_blocks(lines: &[String]) -> (Vec<String>, bool) {
-    let kinds: Vec<LineKind> = lines.iter().map(|l| classify_line(l)).collect();
-    let mut referenced: HashSet<String> = HashSet::new();
-    for kind in &kinds {
-        if let LineKind::Inst { mnemonic, ops } = kind {
-            if matches!(mnemonic.as_str(), "jp" | "jr" | "djnz" | "call")
-                && let Some(t) = ops.last()
-            {
-                referenced.insert(t.clone());
-            }
-        }
-    }
-    for raw in lines {
-        let code = raw.split(';').next().unwrap_or("").trim();
-        if let Some(rest) = code.strip_prefix(".dw ") {
-            for part in rest.split(',') {
-                referenced.insert(part.trim().to_string());
-            }
-        }
-    }
-
-    let mut drop = vec![false; lines.len()];
-    let mut changed = false;
-    let mut i = 0usize;
-    while i < kinds.len() {
-        if let LineKind::Label(lbl) = &kinds[i]
-            && is_bb_label(lbl)
-            && !referenced.contains(lbl)
-        {
-            // Only remove if immediately preceded (ignoring blanks/comments) by an unconditional
-            // terminator or directive (so control cannot fall through into `lbl`).
-            let mut p = i;
-            let mut has_fallthrough = true;
-            while p > 0 {
-                p -= 1;
-                match &kinds[p] {
-                    LineKind::EmptyOrComment => continue,
-                    other => {
-                        has_fallthrough = !is_uncond_term(other);
-                        break;
-                    }
-                }
-            }
-            if !has_fallthrough {
-                drop[i] = true;
-                changed = true;
-                let mut k = i + 1;
-                while k < kinds.len()
-                    && !matches!(kinds[k], LineKind::Label(_) | LineKind::Directive)
-                {
-                    drop[k] = true;
-                    k += 1;
-                }
-                i = k;
-                continue;
-            }
-        }
-        i += 1;
-    }
-    if !changed {
-        return (lines.to_vec(), false);
-    }
-    let out = lines
-        .iter()
-        .enumerate()
-        .filter(|&(idx, _)| !drop[idx])
-        .map(|(_, l)| l.clone())
-        .collect();
-    (out, true)
-}
 
 fn deduplicate_identical_blocks(lines: &[String]) -> (Vec<String>, bool) {
     let kinds: Vec<LineKind> = lines.iter().map(|l| classify_line(l)).collect();
@@ -689,9 +520,12 @@ pub(super) fn strip_unreferenced_bb_labels_and_invert_branches(
 /// deduplicates identical `ret`/`jp`-terminated `_bb` blocks, deletes orphaned `_bb` blocks,
 /// strips unreferenced `_bb` labels, and inverts branch-over-jump sequences.
 pub(super) fn simplify_cond_returns_and_dedup_blocks(lines: &[String]) -> (Vec<String>, bool) {
-    let (s1, c1) = rewrite_cond_returns(lines);
-    let (s2, c2) = remove_unreachable_bb_blocks(&s1);
-    let (s3, c3) = deduplicate_identical_blocks(&s2);
+    // Keep adjacent migrated passes on one typed stream. The remaining text
+    // adapters disappear as the other CFG/local/spill passes move to LIR.
+    let stream = LirLine::parse_legacy_lines(lines);
+    let (s1, c1) = typed::rewrite_cond_returns(&stream);
+    let (s2, c2) = typed::remove_unreachable_bb_blocks(&s1);
+    let (s3, c3) = deduplicate_identical_blocks(&LirLine::into_legacy_lines(s2));
     let (s4, c4) = strip_unreferenced_bb_labels_and_invert_branches(&s3);
     (s4, c1 || c2 || c3 || c4)
 }
