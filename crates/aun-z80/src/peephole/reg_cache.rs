@@ -161,8 +161,8 @@ fn inst_writes_hl(inst: &crate::lir::LirInst) -> bool {
 /// unused in between and dead after the reload (making `ld d, h; ld e, l` a net size & cycle win).
 #[allow(clippy::too_many_arguments)]
 fn should_save_ix_store_to_de(
-    lines: &[String],
-    kinds: &[LineKind],
+    lines: &[LirLine],
+    kinds: &[RuleKind],
     start_idx: usize,
     wd: i8,
     fn_start: usize,
@@ -174,14 +174,14 @@ fn should_save_ix_store_to_de(
     let mut j = start_idx;
     while j < kinds.len() {
         match &kinds[j] {
-            LineKind::EmptyOrComment => {
-                if lines[j].trim().starts_with("; @aun:") {
+            RuleKind::EmptyOrComment => {
+                if lines[j].is_barrier() {
                     return false;
                 }
                 j += 1;
             }
-            LineKind::Label(_) | LineKind::Directive => return false,
-            LineKind::Inst { mnemonic, ops, inst } => {
+            RuleKind::Label(_) | RuleKind::Directive => return false,
+            RuleKind::Inst { mnemonic, ops, inst } => {
                 // Stop at any control-flow transfer or call.
                 if matches!(
                     mnemonic.as_str(),
@@ -193,16 +193,16 @@ fn should_save_ix_store_to_de(
                 if mnemonic == "ld"
                     && ops.len() == 2
                     && (ops[0].eq_ignore_ascii_case("l") || ops[0].eq_ignore_ascii_case("e"))
-                    && parse_ix_disp(&ops[1]) == Some(wd)
+                    && ix_displacement(&ops[1]) == Some(wd)
                     && let Some(nj) = next_non_comment(kinds, j + 1)
-                    && let LineKind::Inst {
+                    && let RuleKind::Inst {
                         mnemonic: m2,
                         ops: ops2, .. } = &kinds[nj]
                     && m2 == "ld"
                     && ops2.len() == 2
                     && ((ops[0].eq_ignore_ascii_case("l") && ops2[0].eq_ignore_ascii_case("h"))
                         || (ops[0].eq_ignore_ascii_case("e") && ops2[0].eq_ignore_ascii_case("d")))
-                    && parse_ix_disp(&ops2[1]) == wd.checked_add(1)
+                    && ix_displacement(&ops2[1]) == wd.checked_add(1)
                 {
                     if !hl_clobbered {
                         return false;
@@ -227,11 +227,11 @@ fn should_save_ix_store_to_de(
                 }
                 // Stop if memory that could alias `(ix + wd)` is written.
                 if mnemonic == "ld" && ops.len() == 2 && ops[0].contains('(') {
-                    if let Some(d) = parse_ix_disp(&ops[0]) {
+                    if let Some(d) = ix_displacement(&ops[0]) {
                         if d == wd || wd.checked_add(1) == Some(d) {
                             return false;
                         }
-                    } else if let Some(addr) = parse_mem_ref(&ops[0]) {
+                    } else if let Some(addr) = memory_address(&ops[0]) {
                         if !cur_private.is_some_and(|r| in_private_ranges(addr, uchiguri_base, r)) {
                             return false;
                         }
@@ -257,41 +257,41 @@ fn should_save_ix_store_to_de(
     false
 }
 
-fn parse_imm_u16(op: &Operand) -> Option<u16> { op.immediate() }
+fn immediate_value(op: &Operand) -> Option<u16> { op.immediate() }
 
-fn next_plain_inst(lines: &[String], kinds: &[LineKind], start: usize) -> Option<usize> {
+fn next_plain_inst(lines: &[LirLine], kinds: &[RuleKind], start: usize) -> Option<usize> {
     for idx in start..kinds.len() {
         match &kinds[idx] {
-            LineKind::EmptyOrComment => {
-                if lines[idx].trim().starts_with("; @aun:") {
+            RuleKind::EmptyOrComment => {
+                if lines[idx].is_barrier() {
                     return None;
                 }
             }
-            LineKind::Inst { .. } => return Some(idx),
-            LineKind::Label(_) | LineKind::Directive => return None,
+            RuleKind::Inst { .. } => return Some(idx),
+            RuleKind::Label(_) | RuleKind::Directive => return None,
         }
     }
     None
 }
 
 pub(super) fn eliminate_redundant_reg_reloads(
-    lines: &[String],
+    lines: &[LirLine],
     fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
-) -> (Vec<String>, bool) {
+) -> (LineBuffer, bool) {
     let uchiguri_base = detect_uchiguri_base(lines);
-    let kinds: Vec<LineKind> = lines.iter().map(|l| classify_line(l)).collect();
+    let kinds: Vec<RuleKind> = lines.iter().map(|l| rule_view(l)).collect();
     let mut fn_bounds: Vec<(usize, usize)> = vec![(0, lines.len()); lines.len()];
     {
         let mut cur_start = 0usize;
         let mut cur_fn_name: Option<&str> = None;
         for (idx, kind) in kinds.iter().enumerate() {
             let is_new_fn = match kind {
-                LineKind::Label(lbl) => {
+                RuleKind::Label(lbl) => {
                     cur_fn_name.is_none()
                         || fn_private_ranges.contains_key(lbl)
                         || !is_intra_fn_label(lbl, cur_fn_name)
                 }
-                LineKind::Directive => true,
+                RuleKind::Directive => true,
                 _ => false,
             };
             if is_new_fn {
@@ -300,7 +300,7 @@ pub(super) fn eliminate_redundant_reg_reloads(
                         *b = (cur_start, idx);
                     }
                 }
-                if let LineKind::Label(lbl) = kind {
+                if let RuleKind::Label(lbl) = kind {
                     cur_start = idx;
                     cur_fn_name = Some(lbl.as_str());
                 } else {
@@ -320,7 +320,7 @@ pub(super) fn eliminate_redundant_reg_reloads(
     // seen all predecessors (straight-line / forward-DAG blocks only; loop headers reset).
     let mut label_pos: HashMap<String, usize> = HashMap::new();
     for (idx, k) in kinds.iter().enumerate() {
-        if let LineKind::Label(lbl) = k {
+        if let RuleKind::Label(lbl) = k {
             label_pos.insert(lbl.clone(), idx);
         }
     }
@@ -328,14 +328,14 @@ pub(super) fn eliminate_redundant_reg_reloads(
     let mut in_cmp_ovf_stub = false;
     for (idx, k) in kinds.iter().enumerate() {
         match k {
-            LineKind::EmptyOrComment => {}
-            LineKind::Label(lbl) => {
+            RuleKind::EmptyOrComment => {}
+            RuleKind::Label(lbl) => {
                 in_cmp_ovf_stub = lbl.contains("_cmp_ovf_");
             }
-            LineKind::Directive => {
+            RuleKind::Directive => {
                 in_cmp_ovf_stub = false;
             }
-            LineKind::Inst { mnemonic, ops, .. } => {
+            RuleKind::Inst { mnemonic, ops, .. } => {
                 if matches!(mnemonic.as_str(), "jp" | "jr" | "djnz") {
                     if !in_cmp_ovf_stub
                         && let Some(target) = ops.last()
@@ -367,7 +367,7 @@ pub(super) fn eliminate_redundant_reg_reloads(
         }
     };
 
-    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    let mut out: LineBuffer = LineBuffer::with_capacity(lines.len());
     let mut changed = false;
     let mut cache = RegCache::default();
     let mut cur_private: Option<&Vec<(u16, u16)>> = None;
@@ -378,19 +378,19 @@ pub(super) fn eliminate_redundant_reg_reloads(
     let mut i = 0usize;
     while i < lines.len() {
         match &kinds[i] {
-            LineKind::EmptyOrComment => {
-                let t = lines[i].trim();
-                if t == "; @aun:volatile_begin" {
+            RuleKind::EmptyOrComment => {
+                let t = lines[i].annotations.region;
+                if t == Some(LirRegion::VolatileBegin) {
                     cache.clear();
                     in_volatile = true;
-                } else if t == "; @aun:volatile_end" {
+                } else if t == Some(LirRegion::VolatileEnd) {
                     cache.clear();
                     in_volatile = false;
                 }
                 out.push(lines[i].clone());
                 i += 1;
             }
-            LineKind::Directive => {
+            RuleKind::Directive => {
                 cache.clear();
                 cur_private = None;
                 cur_fn_prefix = None;
@@ -398,7 +398,7 @@ pub(super) fn eliminate_redundant_reg_reloads(
                 out.push(lines[i].clone());
                 i += 1;
             }
-            LineKind::Label(lbl) => {
+            RuleKind::Label(lbl) => {
                 if let Some(ranges) = fn_private_ranges.get(lbl) {
                     cur_private = Some(ranges);
                     cur_fn_prefix = Some(format!("{lbl}_"));
@@ -421,7 +421,7 @@ pub(super) fn eliminate_redundant_reg_reloads(
                 out.push(lines[i].clone());
                 i += 1;
             }
-            LineKind::Inst { mnemonic, ops, .. } => {
+            RuleKind::Inst { mnemonic, ops, .. } => {
                 if in_volatile {
                     cache.clear();
                     out.push(lines[i].clone());
@@ -432,9 +432,9 @@ pub(super) fn eliminate_redundant_reg_reloads(
                 if mnemonic == "ld"
                     && ops.len() == 2
                     && (ops[0].eq_ignore_ascii_case("l") || ops[0].eq_ignore_ascii_case("e"))
-                    && let Some(d0) = parse_ix_disp(&ops[1])
+                    && let Some(d0) = ix_displacement(&ops[1])
                     && let Some(ni) = next_non_comment(&kinds, i + 1)
-                    && let LineKind::Inst {
+                    && let RuleKind::Inst {
                         mnemonic: m2,
                         ops: ops2, .. } = &kinds[ni]
                     && m2 == "ld"
@@ -442,7 +442,7 @@ pub(super) fn eliminate_redundant_reg_reloads(
                     && ((ops[0].eq_ignore_ascii_case("l") && ops2[0].eq_ignore_ascii_case("h"))
                         || (ops[0].eq_ignore_ascii_case("e")
                             && ops2[0].eq_ignore_ascii_case("d")))
-                    && parse_ix_disp(&ops2[1]) == d0.checked_add(1)
+                    && ix_displacement(&ops2[1]) == d0.checked_add(1)
                 {
                     let to_hl = ops[0].eq_ignore_ascii_case("l");
                     if (to_hl && cache.hl_ix_disp == Some(d0))
@@ -533,7 +533,7 @@ pub(super) fn eliminate_redundant_reg_reloads(
                     let src_l = ops[1].to_ascii_lowercase();
 
                     if dst_l == "a"
-                        && let Some(d) = parse_ix_disp(&ops[1])
+                        && let Some(d) = ix_displacement(&ops[1])
                     {
                         if cache.a_ix_disp == Some(d) {
                             changed = true;
@@ -590,7 +590,7 @@ pub(super) fn eliminate_redundant_reg_reloads(
                     }
 
                     // Check if `ld reg, (mem)` is already satisfied by the register cache!
-                    if let Some(addr) = parse_mem_ref(&ops[1]) {
+                    if let Some(addr) = memory_address(&ops[1]) {
                         // Sequential `(HL)` pointer walking (Patterns A and B)
                         if dst_l == "hl"
                             && let Some((cur_base, cur_off)) = cache.hl_base_off
@@ -599,15 +599,15 @@ pub(super) fn eliminate_redundant_reg_reloads(
                             let (fn_start, fn_end) = fn_bounds[i];
                             // Pattern B: `ld hl, (cur_base); ld de, <imm>; add hl, de`
                             if let Some(i1) = next_plain_inst(lines, &kinds, i + 1)
-                                && let LineKind::Inst {
+                                && let RuleKind::Inst {
                                     mnemonic: m1,
                                     ops: ops1, .. } = &kinds[i1]
                                 && m1 == "ld"
                                 && ops1.len() == 2
                                 && ops1[0].eq_ignore_ascii_case("de")
-                                && let Some(imm) = parse_imm_u16(&ops1[1])
+                                && let Some(imm) = immediate_value(&ops1[1])
                                 && let Some(i2) = next_plain_inst(lines, &kinds, i1 + 1)
-                                && let LineKind::Inst {
+                                && let RuleKind::Inst {
                                     mnemonic: m2,
                                     ops: ops2, .. } = &kinds[i2]
                                 && m2 == "add"
@@ -655,7 +655,7 @@ pub(super) fn eliminate_redundant_reg_reloads(
                                 let Some(ni) = next_plain_inst(lines, &kinds, cur + 1) else {
                                     break;
                                 };
-                                let LineKind::Inst {
+                                let RuleKind::Inst {
                                     mnemonic: nm,
                                     ops: nops, .. } = &kinds[ni]
                                 else {
@@ -847,7 +847,7 @@ pub(super) fn eliminate_redundant_reg_reloads(
                     }
 
                     // Store `ld (mem), reg`: invalidate overlapping cached addresses, then record `addr`
-                    if let Some(addr) = parse_mem_ref(&ops[0]) {
+                    if let Some(addr) = memory_address(&ops[0]) {
                         let w = if matches!(src_l.as_str(), "hl" | "de" | "bc" | "sp" | "ix" | "iy")
                         {
                             2
@@ -934,18 +934,18 @@ pub(super) fn eliminate_redundant_reg_reloads(
                             cache.a_addrs.clear();
                             cache.hl_base_off = None;
                         }
-                        if let Some(wd) = parse_ix_disp(&ops[0]) {
+                        if let Some(wd) = ix_displacement(&ops[0]) {
                             cache.invalidate_ix_byte(wd);
                             if src_l == "a" {
                                 cache.a_ix_disp = Some(wd);
                             } else if (src_l == "l" || src_l == "e")
                                 && let Some(ni) = next_plain_inst(lines, &kinds, i + 1)
-                                && let LineKind::Inst {
+                                && let RuleKind::Inst {
                                     mnemonic: m2,
                                     ops: ops2, .. } = &kinds[ni]
                                 && m2 == "ld"
                                 && ops2.len() == 2
-                                && parse_ix_disp(&ops2[0]) == wd.checked_add(1)
+                                && ix_displacement(&ops2[0]) == wd.checked_add(1)
                                 && ((src_l == "l" && ops2[1].eq_ignore_ascii_case("h"))
                                     || (src_l == "e" && ops2[1].eq_ignore_ascii_case("d")))
                             {
@@ -1011,24 +1011,24 @@ pub(super) fn eliminate_redundant_reg_reloads(
                     // Fold `ld l, <op8>; ld h, 0; ld de, 0xXX00; add hl, de` -> `ld l, <op8>; ld h, 0xXX`
                     if dst_l == "l"
                         && let Some(i1) = next_plain_inst(lines, &kinds, i + 1)
-                        && let LineKind::Inst {
+                        && let RuleKind::Inst {
                             mnemonic: m1,
                             ops: ops1, .. } = &kinds[i1]
                         && m1 == "ld"
                         && ops1.len() == 2
                         && ops1[0].eq_ignore_ascii_case("h")
-                        && parse_imm_u16(&ops1[1]) == Some(0)
+                        && immediate_value(&ops1[1]) == Some(0)
                         && let Some(i2) = next_plain_inst(lines, &kinds, i1 + 1)
-                        && let LineKind::Inst {
+                        && let RuleKind::Inst {
                             mnemonic: m2,
                             ops: ops2, .. } = &kinds[i2]
                         && m2 == "ld"
                         && ops2.len() == 2
                         && ops2[0].eq_ignore_ascii_case("de")
-                        && let Some(base) = parse_imm_u16(&ops2[1])
+                        && let Some(base) = immediate_value(&ops2[1])
                         && (base & 0xFF) == 0
                         && let Some(i3) = next_plain_inst(lines, &kinds, i2 + 1)
-                        && let LineKind::Inst {
+                        && let RuleKind::Inst {
                             mnemonic: m3,
                             ops: ops3, .. } = &kinds[i3]
                         && m3 == "add"
@@ -1055,7 +1055,7 @@ pub(super) fn eliminate_redundant_reg_reloads(
                     // Propagate `HL <-> DE` 16-bit register copies (`ld d, h; ld e, l` or `ld h, d; ld l, e`)
                     if ((dst_l == "d" && src_l == "h") || (dst_l == "e" && src_l == "l"))
                         && let Some(ni) = next_plain_inst(lines, &kinds, i + 1)
-                        && let LineKind::Inst {
+                        && let RuleKind::Inst {
                             mnemonic: m2,
                             ops: ops2, .. } = &kinds[ni]
                         && m2 == "ld"
@@ -1079,7 +1079,7 @@ pub(super) fn eliminate_redundant_reg_reloads(
                     }
                     if ((dst_l == "h" && src_l == "d") || (dst_l == "l" && src_l == "e"))
                         && let Some(ni) = next_plain_inst(lines, &kinds, i + 1)
-                        && let LineKind::Inst {
+                        && let RuleKind::Inst {
                             mnemonic: m2,
                             ops: ops2, .. } = &kinds[ni]
                         && m2 == "ld"
@@ -1104,7 +1104,7 @@ pub(super) fn eliminate_redundant_reg_reloads(
 
                     if ((dst_l == "b" && src_l == "h") || (dst_l == "c" && src_l == "l"))
                         && let Some(ni) = next_plain_inst(lines, &kinds, i + 1)
-                        && let LineKind::Inst {
+                        && let RuleKind::Inst {
                             mnemonic: m2,
                             ops: ops2, .. } = &kinds[ni]
                         && m2 == "ld"
@@ -1127,7 +1127,7 @@ pub(super) fn eliminate_redundant_reg_reloads(
                     }
                     if ((dst_l == "b" && src_l == "d") || (dst_l == "c" && src_l == "e"))
                         && let Some(ni) = next_plain_inst(lines, &kinds, i + 1)
-                        && let LineKind::Inst {
+                        && let RuleKind::Inst {
                             mnemonic: m2,
                             ops: ops2, .. } = &kinds[ni]
                         && m2 == "ld"
@@ -1150,7 +1150,7 @@ pub(super) fn eliminate_redundant_reg_reloads(
                     }
                     if ((dst_l == "h" && src_l == "b") || (dst_l == "l" && src_l == "c"))
                         && let Some(ni) = next_plain_inst(lines, &kinds, i + 1)
-                        && let LineKind::Inst {
+                        && let RuleKind::Inst {
                             mnemonic: m2,
                             ops: ops2, .. } = &kinds[ni]
                         && m2 == "ld"
@@ -1183,7 +1183,7 @@ pub(super) fn eliminate_redundant_reg_reloads(
                         "de" => {
                             cache.de_addrs.clear();
                             cache.de_ix_disp = None;
-                            cache.de_imm = parse_imm_u16(&ops[1]);
+                            cache.de_imm = immediate_value(&ops[1]);
                         }
                         "d" | "e" => {
                             cache.de_addrs.clear();
@@ -1191,7 +1191,7 @@ pub(super) fn eliminate_redundant_reg_reloads(
                             cache.de_imm = None;
                         }
                         "a" => {
-                            let imm8 = parse_imm_u16(&ops[1]).and_then(|v| u8::try_from(v).ok());
+                            let imm8 = immediate_value(&ops[1]).and_then(|v| u8::try_from(v).ok());
                             if let Some(k) = imm8
                                 && cache.a_imm == Some(k)
                             {

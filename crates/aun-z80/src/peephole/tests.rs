@@ -10,7 +10,7 @@
                 let asm = format!(
                     "{base}foo:\n ld {reg}, ({mem})\n jp foo_bb1\nfoo_bb1:\n ld ({mem}), {reg}\n ret"
                 );
-                let lines: Vec<String> = asm.lines().map(String::from).collect();
+                let lines: Vec<LirLine> = asm.lines().map(LirLine::from).collect();
                 let private = HashMap::from([("foo".to_string(), vec![(0xC000, 0xC002)])]);
                 let (out, changed) = super::reg_cache::eliminate_redundant_reg_reloads(&lines, &private);
                 assert!(changed);
@@ -31,7 +31,7 @@
             ("ld hl, (0xC000)\n jr z, foo_bb1\n inc l\nfoo_bb1:\n ld (0xC000), hl", vec![(0xC000, 0xC002)]),
         ] {
             let asm = format!("foo:\n {body}\n ret");
-            let lines: Vec<String> = asm.lines().map(String::from).collect();
+            let lines: Vec<LirLine> = asm.lines().map(LirLine::from).collect();
             let ranges = HashMap::from([("foo".to_string(), private)]);
             let (out, _) = super::reg_cache::eliminate_redundant_reg_reloads(&lines, &ranges);
             assert!(out.join("\n").contains("ld (0xC000), hl"), "{asm}");
@@ -197,7 +197,7 @@ baz:
         let mut sb_ranges = HashMap::new();
         sb_ranges.insert("f".to_string(), (0xC100, 0xC102));
 
-        let non_hl_lines: Vec<String> = vec![
+        let non_hl_lines: Vec<LirLine> = vec![
             "f:".into(),
             "    ld (0xC100), hl".into(),
             "    ld hl, (0xD000)".into(),
@@ -217,7 +217,7 @@ baz:
             out1.join("\n")
         );
 
-        let overwrite_lines: Vec<String> = vec![
+        let overwrite_lines: Vec<LirLine> = vec![
             "f:".into(),
             "    ld (0xC100), hl".into(),
             "    ld (0xC100), de".into(),
@@ -1057,7 +1057,7 @@ bc_fn_bb1:
         priv_ranges.insert("neg".to_string(), vec![(0xC010, 0xC014)]);
 
         // 1. DE live after `ld hl, (0xC010)` -> must NOT promote to ex de, hl
-        let de_live: Vec<String> = vec![
+        let de_live: Vec<LirLine> = vec![
             "neg:".into(),
             "    ld (0xC010), hl".into(),
             "    ld hl, (0xD000)".into(),
@@ -1071,7 +1071,7 @@ bc_fn_bb1:
         assert!(!ch1 && out1 == de_live, "DE live after must block DE promotion:\n{}", out1.join("\n"));
 
         // 2. Both E and D live after 8-bit `ld a, (0xC010)` -> must NOT promote
-        let ed_live: Vec<String> = vec![
+        let ed_live: Vec<LirLine> = vec![
             "neg:".into(),
             "    ld (0xC010), a".into(),
             "    ld a, (0xD000)".into(),
@@ -1085,7 +1085,7 @@ bc_fn_bb1:
         assert!(!ch2 && out2 == ed_live, "E and D live after must block 8-bit spill:\n{}", out2.join("\n"));
 
         // 3. C live after `ld hl, (0xC010)` -> must NOT promote to BC
-        let bc_live: Vec<String> = vec![
+        let bc_live: Vec<LirLine> = vec![
             "neg:".into(),
             "    ld (0xC010), hl".into(),
             "    ld de, 0x0001".into(),
@@ -1157,7 +1157,7 @@ pack_fn:
             "fn_a".to_string(),
             vec![(0xC000u16, 0xC020u16)],
         );
-        let dup_asm: Vec<String> = vec![
+        let dup_asm: Vec<LirLine> = vec![
             "fn_a:".into(),
             "fn_a_bb0:".into(),
             "    ld e, (ix + 4)".into(),
@@ -1192,7 +1192,7 @@ pack_fn:
         );
 
         // 2. Redundant IX reloads into HL, DE, and A (and invalidation after `ld (ix + 4), a`).
-        let ix_asm: Vec<String> = vec![
+        let ix_asm: Vec<LirLine> = vec![
             "fn_ix:".into(),
             "fn_ix_bb0:".into(),
             "    ld l, (ix + 4)".into(),
@@ -1381,7 +1381,7 @@ pack_fn:
         let mut cmp_sb = HashMap::new();
         cmp_sb.insert("cmp_fn".to_string(), (0xC000u16, 0xC010u16));
         let (opt_cmp_lines, changed_cmp) =
-            super::spill::eliminate_dead_bb_scratch_stores(&cmp_asm.lines().map(String::from).collect::<Vec<_>>(), &cmp_sb);
+            super::spill::eliminate_dead_bb_scratch_stores(&cmp_asm.lines().map(LirLine::from).collect::<Vec<_>>(), &cmp_sb);
         let opt_cmp = opt_cmp_lines.join("\n");
         assert!(
             changed_cmp && !opt_cmp.contains("__aun_ram + 4"),
@@ -1436,7 +1436,7 @@ pack_fn:
             "    ret",
         ]
         .join("\n");
-        let lines_u8: Vec<String> = asm_u8.lines().map(String::from).collect();
+        let lines_u8: Vec<LirLine> = asm_u8.lines().map(LirLine::from).collect();
         let (coal_u8, ch_u8) = super::spill::coalesce_forward_store_copies(&lines_u8, &priv_r, &sb_r);
         let coal_u8_str = coal_u8.join("\n");
         assert!(
@@ -1468,7 +1468,7 @@ pack_fn:
             "    ret",
         ]
         .join("\n");
-        let lines_u16: Vec<String> = asm_u16.lines().map(String::from).collect();
+        let lines_u16: Vec<LirLine> = asm_u16.lines().map(LirLine::from).collect();
         let (coal_u16, ch_u16) =
             super::spill::coalesce_forward_store_copies(&lines_u16, &priv_r, &sb_r);
         let coal_u16_str = coal_u16.join("\n");
@@ -1648,10 +1648,10 @@ step_ball_substep:
     ld d, (ix + 6)
     ret ; @live=b,c,d,e,h,l
 ";
-        let lines: Vec<String> = input.lines().map(String::from).collect();
+        let lines: Vec<LirLine> = input.lines().map(LirLine::from).collect();
         let mut ranges = HashMap::new();
         ranges.insert("step_ball_substep".to_string(), vec![(0xC000u16, 0xC200u16)]);
-        let mut with_base = vec!["__aun_ram = 0xC000".to_string()];
+        let mut with_base = vec![LirLine::from("__aun_ram = 0xC000")];
         with_base.extend(lines);
         let (out, changed) = super::reg_cache::eliminate_redundant_reg_reloads(&with_base, &ranges);
         assert!(changed);
@@ -1681,7 +1681,7 @@ keep_de:
     add hl, de
     ret ; @live=h,l
 ";
-        let lines_live: Vec<String> = live_de.lines().map(String::from).collect();
+        let lines_live: Vec<LirLine> = live_de.lines().map(LirLine::from).collect();
         let (out_live, _) =
             super::reg_cache::eliminate_redundant_reg_reloads(&lines_live, &HashMap::new());
         let got_live = out_live.join("\n");
@@ -1774,14 +1774,25 @@ foo:
 
     #[test]
     fn shared_effects_include_implicit_port_inputs_and_zeroing() {
-        assert_eq!(inst_reads_writes_reg8(&classify_line("in a, (c)"), 'b'), (true, false));
-        assert_eq!(inst_reads_writes_reg8(&classify_line("in a, (0xF0)"), 'a'), (true, true));
-        assert_eq!(inst_reads_writes_reg8(&classify_line("xor a"), 'a'), (false, true));
-        assert_eq!(inst_reads_writes_reg8(&classify_line("ex (sp), ix"), 'h'), (false, false));
-        assert!(reads_flags(&classify_line("push af")));
-        assert!(!clobbers_all_flags(&classify_line("inc a")));
-        assert!(clobbers_all_flags(&classify_line("xor a")));
+        assert_eq!(inst_reads_writes_reg8(&rule_view(&LirLine::from("in a, (c)")), 'b'), (true, false));
+        assert_eq!(inst_reads_writes_reg8(&rule_view(&LirLine::from("in a, (0xF0)")), 'a'), (true, true));
+        assert_eq!(inst_reads_writes_reg8(&rule_view(&LirLine::from("xor a")), 'a'), (false, true));
+        assert_eq!(inst_reads_writes_reg8(&rule_view(&LirLine::from("ex (sp), ix")), 'h'), (false, false));
+        assert!(reads_flags(&rule_view(&LirLine::from("push af"))));
+        assert!(!clobbers_all_flags(&rule_view(&LirLine::from("inc a"))));
+        assert!(clobbers_all_flags(&rule_view(&LirLine::from("xor a"))));
         // A is the high port-address byte for immediate IN, so the old A is
         // consumed even though the instruction also replaces A with its result.
-        assert!(!inst_writes_a_without_reading(&classify_line("in a, (0xF0)")));
+        assert!(!inst_writes_a_without_reading(&rule_view(&LirLine::from("in a, (0xF0)"))));
+    }
+
+    #[test]
+    fn typed_pipeline_preserves_tail_call_liveness_without_text_reparsing() {
+        let mut stream = LirEmission::new();
+        stream.emit_text("f:\n call g ; @uses=a\n ret ; @live=b,c\n");
+        let optimized = optimize_lir_full(stream, &HashMap::new(), &HashMap::new(), &HashSet::new());
+        let (items, annots) = crate::superopt::emission_parts(optimized);
+        assert_eq!(items.len(), annots.len());
+        let index = items.iter().position(|item| matches!(item, LirItem::Inst(crate::lir::LirInst::Jp { target, .. }) if target=="g")).unwrap();
+        assert_eq!(annots[index], crate::superopt::Annot { uses:Some(1),live:Some((1<<2)|(1<<3)) });
     }

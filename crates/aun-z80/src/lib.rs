@@ -394,13 +394,12 @@ pub fn compile_z80_sdasz80(
     }
     let analysis = analysis::ProgramAnalysis::analyze(program);
     let layout = uchiguri::allocate_uchiguri_with_analysis(program, &analysis, opts.ram_base)?;
-    let raw_asm = codegen::emit_z80_lir_with_analysis(program, &analysis, &layout, opts.clone())?
-        .into_text();
+    let raw_asm = codegen::emit_z80_lir_with_analysis(program, &analysis, &layout, opts.clone())?;
     let fn_private_ranges = build_fn_private_ranges(program, &analysis, &layout);
     let fn_sb_ranges = build_fn_sb_ranges(&analysis, &layout);
     let no_bc_fns = analysis.no_bc_fns(program);
-    let opt_asm = peephole::optimize_asm_full(&raw_asm, &fn_private_ranges, &fn_sb_ranges, &no_bc_fns);
-    let items = sdasz80::prepare_sdasz80_lir(&opt_asm, program);
+    let opt_asm = peephole::optimize_lir_full(raw_asm, &fn_private_ranges, &fn_sb_ranges, &no_bc_fns);
+    let items = sdasz80::prepare_sdasz80_emission(opt_asm, program);
     let extra_stack = outliner::max_outlined_stack_bytes(&items);
     let model_stack = layout.max_stack_bytes.saturating_add(extra_stack);
     // The bound is proven on the code that is emitted, C entry wrappers included. The IR-level
@@ -672,11 +671,9 @@ pub fn compile_z80_with_external_asms(
             resolved_syms,
             resolved_spans,
             pass1,
-        )?
-        .into_text();
-        let opt_asm = peephole::optimize_asm_full(&raw_asm, private_ranges, sb_ranges, &no_bc_fns);
-        let mut lir_items = lir::parse_zilog_to_lir(&opt_asm);
-        let mut lir_annots = superopt::parse_annotations(&opt_asm);
+        )?;
+        let opt_asm = peephole::optimize_lir_full(raw_asm, private_ranges, sb_ranges, &no_bc_fns);
+        let (mut lir_items, mut lir_annots) = superopt::emission_parts(opt_asm);
         jumptable::compress_jump_tables_with_annots(
             program,
             &mut lir_items,
@@ -1097,16 +1094,14 @@ pub fn compile_z80_with_external_asms(
                     blob,
                     origin,
                     &vis,
-                )?
-                .into_text();
-                let ovl_opt_asm = peephole::optimize_asm_full(
-                    &raw_ovl,
+                )?;
+                let ovl_opt_asm = peephole::optimize_lir_full(
+                    raw_ovl,
                     &fn_private_ranges,
                     &fn_sb_ranges,
                     &no_bc_fns,
                 );
-                let mut ovl_lir_items = lir::parse_zilog_to_lir(&ovl_opt_asm);
-                let mut ovl_lir_annots = superopt::parse_annotations(&ovl_opt_asm);
+                let (mut ovl_lir_items, mut ovl_lir_annots) = superopt::emission_parts(ovl_opt_asm);
                 let jtbl_prefix = format!("__aun_jt_ovl{}_", blob.blob_id);
                 let reuse_dispatch = vis.contains_key("__aun_jtbl_dispatch");
                 jumptable::compress_jump_tables_with_annots(
@@ -1476,16 +1471,14 @@ pub fn compile_z80_with_external_asms(
                     blob,
                     origin,
                     &visible_syms,
-                )?
-                .into_text();
-                let ovl_opt_asm = peephole::optimize_asm_full(
-                    &raw_ovl,
+                )?;
+                let ovl_opt_asm = peephole::optimize_lir_full(
+                    raw_ovl,
                     &fn_private_ranges,
                     &fn_sb_ranges,
                     &no_bc_fns,
                 );
-                let mut ovl_lir_items = lir::parse_zilog_to_lir(&ovl_opt_asm);
-                let mut ovl_lir_annots = superopt::parse_annotations(&ovl_opt_asm);
+                let (mut ovl_lir_items, mut ovl_lir_annots) = superopt::emission_parts(ovl_opt_asm);
                 let jtbl_prefix = format!("__aun_jt_ovl{}_", blob.blob_id);
                 let reuse_dispatch = visible_syms.contains_key("__aun_jtbl_dispatch");
                 jumptable::compress_jump_tables_with_annots(

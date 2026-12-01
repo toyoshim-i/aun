@@ -1,8 +1,8 @@
 use super::*;
 
-fn update_sp_state(kind: &LineKind, sp_depth: &mut isize, sp_unknown: &mut bool) {
+fn update_sp_state(kind: &RuleKind, sp_depth: &mut isize, sp_unknown: &mut bool) {
     use crate::lir::{ControlFlow, MemoryAddress, Reg16, StackEffect};
-    let LineKind::Inst { inst, .. } = kind else { return; };
+    let RuleKind::Inst { inst, .. } = kind else { return; };
     let effects = inst.effects();
     if effects.unknown { *sp_unknown = true; return; }
     // EX (SP),rr changes the saved return-address region even though SP is unchanged.
@@ -18,10 +18,10 @@ fn update_sp_state(kind: &LineKind, sp_depth: &mut isize, sp_unknown: &mut bool)
     }
 }
 
-pub(super) fn run_pass(lines: &[String]) -> (Vec<String>, bool) {
-    let kinds: Vec<LineKind> = lines.iter().map(|l| classify_line(l)).collect();
+pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
+    let kinds: Vec<RuleKind> = lines.iter().map(|l| rule_view(l)).collect();
     let label_pos = build_label_positions(&kinds);
-    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    let mut out: LineBuffer = LineBuffer::with_capacity(lines.len());
     let mut changed = false;
     let mut i = 0usize;
     let mut a_is_zero = false;
@@ -32,7 +32,7 @@ pub(super) fn run_pass(lines: &[String]) -> (Vec<String>, bool) {
 
     while i < lines.len() {
         match &kinds[i] {
-            LineKind::Inst { mnemonic, ops, .. } => {
+            RuleKind::Inst { mnemonic, ops, .. } => {
                 if in_inline_asm || in_volatile {
                     out.push(lines[i].clone());
                     update_sp_state(&kinds[i], &mut sp_depth, &mut sp_unknown);
@@ -45,7 +45,7 @@ pub(super) fn run_pass(lines: &[String]) -> (Vec<String>, bool) {
                 if a_is_zero {
                     if mnemonic == "ld"
                         && ops.len() == 2
-                        && parse_ix_disp(&ops[0]).is_some()
+                        && ix_displacement(&ops[0]).is_some()
                         && is_zero_imm(&ops[1])
                     {
                         out.push(format!("    ld {}, a", ops[0]));
@@ -135,7 +135,7 @@ pub(super) fn run_pass(lines: &[String]) -> (Vec<String>, bool) {
                 // - After `sub`/`add a`/`inc a`/`dec a`/`srl a`/`sla a`/`sra a`: drop `or a` when
                 //   the immediately next instruction only reads Z/NZ (or flags are dead).
                 if let Some(ni) = next_non_comment(&kinds, i + 1)
-                    && let LineKind::Inst {
+                    && let RuleKind::Inst {
                         mnemonic: nm,
                         ops: nops, .. } = &kinds[ni]
                     && nm == "or"
@@ -144,7 +144,7 @@ pub(super) fn run_pass(lines: &[String]) -> (Vec<String>, bool) {
                 {
                     let is_bitwise_a = matches!(mnemonic.as_str(), "and" | "or" | "xor");
                     let next_is_daa = next_non_comment(&kinds, ni + 1).is_some_and(|nn| {
-                        matches!(&kinds[nn], LineKind::Inst { mnemonic: dm, .. } if dm == "daa")
+                        matches!(&kinds[nn], RuleKind::Inst { mnemonic: dm, .. } if dm == "daa")
                     });
                     let sets_z_from_a = (mnemonic == "sub")
                         || (mnemonic == "add"
@@ -156,7 +156,7 @@ pub(super) fn run_pass(lines: &[String]) -> (Vec<String>, bool) {
                     let only_z_after = next_non_comment(&kinds, ni + 1).is_some_and(|nn| {
                         matches!(
                             &kinds[nn],
-                            LineKind::Inst { mnemonic: jm, ops: jops, .. }
+                            RuleKind::Inst { mnemonic: jm, ops: jops, .. }
                             if matches!(jm.as_str(), "jp" | "jr" | "call" | "ret")
                                 && jops.first().is_some_and(|c| matches!(c.to_ascii_lowercase().as_str(), "z" | "nz"))
                         )
@@ -189,7 +189,7 @@ pub(super) fn run_pass(lines: &[String]) -> (Vec<String>, bool) {
                     && ops.len() == 1
                     && ops[0].eq_ignore_ascii_case("a")
                     && let Some(ni) = next_non_comment(&kinds, i + 1)
-                    && let LineKind::Inst {
+                    && let RuleKind::Inst {
                         mnemonic: nm,
                         ops: nops, .. } = &kinds[ni]
                     && nm == "xor"
@@ -211,15 +211,15 @@ pub(super) fn run_pass(lines: &[String]) -> (Vec<String>, bool) {
                     && ops.len() == 1
                     && ops[0].eq_ignore_ascii_case("af")
                     && let Some(n1) = next_non_comment(&kinds, i + 1)
-                    && let LineKind::Inst {
+                    && let RuleKind::Inst {
                         mnemonic: m1,
                         ops: ops1, .. } = &kinds[n1]
                     && m1 == "ld"
                     && ops1.len() == 2
                     && ops1[0].eq_ignore_ascii_case("a")
-                    && parse_ix_disp(&ops1[1]).is_some()
+                    && ix_displacement(&ops1[1]).is_some()
                     && let Some(n2) = next_non_comment(&kinds, n1 + 1)
-                    && let LineKind::Inst {
+                    && let RuleKind::Inst {
                         mnemonic: m2,
                         ops: ops2, .. } = &kinds[n2]
                     && m2 == "ld"
@@ -230,7 +230,7 @@ pub(super) fn run_pass(lines: &[String]) -> (Vec<String>, bool) {
                         "b" | "c" | "d" | "e" | "h" | "l"
                     )
                     && let Some(n3) = next_non_comment(&kinds, n2 + 1)
-                    && let LineKind::Inst {
+                    && let RuleKind::Inst {
                         mnemonic: m3,
                         ops: ops3, .. } = &kinds[n3]
                     && m3 == "pop"
@@ -253,22 +253,22 @@ pub(super) fn run_pass(lines: &[String]) -> (Vec<String>, bool) {
                     && ops.len() == 1
                     && ops[0].eq_ignore_ascii_case("af")
                     && let Some(n1) = next_non_comment(&kinds, i + 1)
-                    && let LineKind::Inst {
+                    && let RuleKind::Inst {
                         mnemonic: m1,
                         ops: ops1, .. } = &kinds[n1]
                     && m1 == "ld"
                     && ops1.len() == 2
                     && ops1[0].eq_ignore_ascii_case("a")
-                    && let Some(MemAddr::Uchiguri(off)) = parse_mem_ref(&ops1[1])
+                    && let Some(MemAddr::Uchiguri(off)) = memory_address(&ops1[1])
                     && let Some(n2) = next_non_comment(&kinds, n1 + 1)
-                    && let LineKind::Inst {
+                    && let RuleKind::Inst {
                         mnemonic: m2,
                         ops: ops2, .. } = &kinds[n2]
                     && m2 == "ld"
                     && ops2.len() == 2
                     && ops2[1].eq_ignore_ascii_case("a")
                     && let Some(n3) = next_non_comment(&kinds, n2 + 1)
-                    && let LineKind::Inst {
+                    && let RuleKind::Inst {
                         mnemonic: m3,
                         ops: ops3, .. } = &kinds[n3]
                     && m3 == "pop"
@@ -306,14 +306,14 @@ pub(super) fn run_pass(lines: &[String]) -> (Vec<String>, bool) {
                     let mut ok = false;
                     while j < kinds.len() {
                         match &kinds[j] {
-                            LineKind::EmptyOrComment => {
-                                let t = lines[j].trim();
-                                if t.starts_with("; @aun:") {
+                            RuleKind::EmptyOrComment => {
+                                let t = lines[j].annotations.region;
+                                if t.is_some() {
                                     break;
                                 }
                                 j += 1;
                             }
-                            LineKind::Inst {
+                            RuleKind::Inst {
                                 mnemonic: mj,
                                 ops: oj, .. } => {
                                 if mj == "pop" && oj.len() == 1 && oj[0].eq_ignore_ascii_case("af")
@@ -355,7 +355,7 @@ pub(super) fn run_pass(lines: &[String]) -> (Vec<String>, bool) {
                     && ops.len() == 2
                     && ops[0].eq_ignore_ascii_case("a")
                     && let Some(ni) = next_non_comment(&kinds, i + 1)
-                    && let LineKind::Inst {
+                    && let RuleKind::Inst {
                         mnemonic: m2,
                         ops: ops2, .. } = &kinds[ni]
                     && m2 == "ld"
@@ -366,21 +366,15 @@ pub(super) fn run_pass(lines: &[String]) -> (Vec<String>, bool) {
                         "b" | "c" | "d" | "e" | "h" | "l"
                     )
                     && !lines[i + 1..ni].iter().any(|l| {
-                        matches!(
-                            l.trim(),
-                            "; @aun:asm_begin"
-                                | "; @aun:asm_end"
-                                | "; @aun:volatile_begin"
-                                | "; @aun:volatile_end"
-                        )
+                        l.is_barrier()
                     })
                 {
                     let src_l = ops[1].trim().to_ascii_lowercase();
                     let valid_src = matches!(
                         src_l.as_str(),
                         "b" | "c" | "d" | "e" | "h" | "l" | "(hl)"
-                    ) || parse_ix_disp(&ops[1]).is_some()
-                        || parse_iy_disp(&ops[1]).is_some()
+                    ) || ix_displacement(&ops[1]).is_some()
+                        || iy_displacement(&ops[1]).is_some()
                         || (!is_mem_operand(&ops[1])
                             && !matches!(src_l.as_str(), "a" | "i" | "r" | "(bc)" | "(de)"));
                     if valid_src && reg8_dead_after(lines, 0, lines.len(), ni + 1, 'a') {
@@ -401,43 +395,43 @@ pub(super) fn run_pass(lines: &[String]) -> (Vec<String>, bool) {
                 if mnemonic == "ld"
                     && ops.len() == 2
                     && ops[0].eq_ignore_ascii_case("a")
-                    && let Some(disp) = parse_ix_disp(&ops[1])
+                    && let Some(disp) = ix_displacement(&ops[1])
                     && let Some(n1) = next_non_comment(&kinds, i + 1)
-                    && let LineKind::Inst {
+                    && let RuleKind::Inst {
                         mnemonic: m1,
                         ops: ops1, .. } = &kinds[n1]
                     && matches!(m1.as_str(), "inc" | "dec")
                     && ops1.len() == 1
                     && ops1[0].eq_ignore_ascii_case("a")
                     && let Some(n2) = next_non_comment(&kinds, n1 + 1)
-                    && let LineKind::Inst {
+                    && let RuleKind::Inst {
                         mnemonic: m2,
                         ops: ops2, .. } = &kinds[n2]
                     && m2 == "ld"
                     && ops2.len() == 2
-                    && parse_ix_disp(&ops2[0]) == Some(disp)
+                    && ix_displacement(&ops2[0]) == Some(disp)
                     && ops2[1].eq_ignore_ascii_case("a")
                 {
                     let ix_op = ops[1].clone();
                     // Check if immediately followed by `ld a, (ix + d); or a; jp/jr z/nz _bb`
                     let mut folded_test = false;
                     if let Some(n3) = next_non_comment(&kinds, n2 + 1)
-                        && let LineKind::Inst {
+                        && let RuleKind::Inst {
                             mnemonic: m3,
                             ops: ops3, .. } = &kinds[n3]
                         && m3 == "ld"
                         && ops3.len() == 2
                         && ops3[0].eq_ignore_ascii_case("a")
-                        && parse_ix_disp(&ops3[1]) == Some(disp)
+                        && ix_displacement(&ops3[1]) == Some(disp)
                         && let Some(n4) = next_non_comment(&kinds, n3 + 1)
-                        && let LineKind::Inst {
+                        && let RuleKind::Inst {
                             mnemonic: m4,
                             ops: ops4, .. } = &kinds[n4]
                         && m4 == "or"
                         && ops4.len() == 1
                         && ops4[0].eq_ignore_ascii_case("a")
                         && let Some(n5) = next_non_comment(&kinds, n4 + 1)
-                        && let LineKind::Inst {
+                        && let RuleKind::Inst {
                             mnemonic: m5,
                             ops: ops5, .. } = &kinds[n5]
                         && matches!(m5.as_str(), "jp" | "jr")
@@ -454,8 +448,8 @@ pub(super) fn run_pass(lines: &[String]) -> (Vec<String>, bool) {
                         continue;
                     }
                     let a_dead = next_non_comment(&kinds, n2 + 1).is_some_and(|n3| match &kinds[n3] {
-                        LineKind::Label(lbl) => is_bb_label(lbl),
-                        LineKind::Inst {
+                        RuleKind::Label(lbl) => is_bb_label(lbl),
+                        RuleKind::Inst {
                             mnemonic: m3,
                             ops: ops3, .. } => {
                             (m3 == "ld"
@@ -485,14 +479,14 @@ pub(super) fn run_pass(lines: &[String]) -> (Vec<String>, bool) {
                     && ops[0].eq_ignore_ascii_case("a")
                     && ops[1].eq_ignore_ascii_case("(hl)")
                     && let Some(n1) = next_non_comment(&kinds, i + 1)
-                    && let LineKind::Inst {
+                    && let RuleKind::Inst {
                         mnemonic: m1,
                         ops: ops1, .. } = &kinds[n1]
                     && matches!(m1.as_str(), "inc" | "dec")
                     && ops1.len() == 1
                     && ops1[0].eq_ignore_ascii_case("a")
                     && let Some(n2) = next_non_comment(&kinds, n1 + 1)
-                    && let LineKind::Inst {
+                    && let RuleKind::Inst {
                         mnemonic: m2,
                         ops: ops2, .. } = &kinds[n2]
                     && m2 == "ld"
@@ -501,8 +495,8 @@ pub(super) fn run_pass(lines: &[String]) -> (Vec<String>, bool) {
                     && ops2[1].eq_ignore_ascii_case("a")
                 {
                     let a_dead = next_non_comment(&kinds, n2 + 1).is_some_and(|n3| match &kinds[n3] {
-                        LineKind::Label(lbl) => is_bb_label(lbl),
-                        LineKind::Inst {
+                        RuleKind::Label(lbl) => is_bb_label(lbl),
+                        RuleKind::Inst {
                             mnemonic: m3,
                             ops: ops3, .. } => {
                             (m3 == "ld"
@@ -532,14 +526,14 @@ pub(super) fn run_pass(lines: &[String]) -> (Vec<String>, bool) {
                     && ops[0].eq_ignore_ascii_case("a")
                     && (ops[1].eq_ignore_ascii_case("c") || ops[1].eq_ignore_ascii_case("b"))
                     && let Some(n1) = next_non_comment(&kinds, i + 1)
-                    && let LineKind::Inst {
+                    && let RuleKind::Inst {
                         mnemonic: m1,
                         ops: ops1, .. } = &kinds[n1]
                     && matches!(m1.as_str(), "inc" | "dec")
                     && ops1.len() == 1
                     && ops1[0].eq_ignore_ascii_case("a")
                     && let Some(n2) = next_non_comment(&kinds, n1 + 1)
-                    && let LineKind::Inst {
+                    && let RuleKind::Inst {
                         mnemonic: m2,
                         ops: ops2, .. } = &kinds[n2]
                     && m2 == "ld"
@@ -549,8 +543,8 @@ pub(super) fn run_pass(lines: &[String]) -> (Vec<String>, bool) {
                 {
                     let reg = ops[1].to_ascii_lowercase();
                     let a_dead = next_non_comment(&kinds, n2 + 1).is_some_and(|n3| match &kinds[n3] {
-                        LineKind::Label(lbl) => is_bb_label(lbl),
-                        LineKind::Inst {
+                        RuleKind::Label(lbl) => is_bb_label(lbl),
+                        RuleKind::Inst {
                             mnemonic: m3,
                             ops: ops3, .. } => {
                             (m3 == "ld"
@@ -579,21 +573,21 @@ pub(super) fn run_pass(lines: &[String]) -> (Vec<String>, bool) {
                 if mnemonic == "ld"
                     && ops.len() == 2
                     && ops[0].eq_ignore_ascii_case("a")
-                    && let Some(addr) = parse_mem_ref(&ops[1])
+                    && let Some(addr) = memory_address(&ops[1])
                     && let Some(n1) = next_non_comment(&kinds, i + 1)
-                    && let LineKind::Inst {
+                    && let RuleKind::Inst {
                         mnemonic: m1,
                         ops: ops1, .. } = &kinds[n1]
                     && matches!(m1.as_str(), "inc" | "dec")
                     && ops1.len() == 1
                     && ops1[0].eq_ignore_ascii_case("a")
                     && let Some(n2) = next_non_comment(&kinds, n1 + 1)
-                    && let LineKind::Inst {
+                    && let RuleKind::Inst {
                         mnemonic: m2,
                         ops: ops2, .. } = &kinds[n2]
                     && m2 == "ld"
                     && ops2.len() == 2
-                    && parse_mem_ref(&ops2[0]) == Some(addr)
+                    && memory_address(&ops2[0]) == Some(addr)
                     && ops2[1].eq_ignore_ascii_case("a")
                     && reg_a_dead_after(&kinds, &label_pos, n2 + 1)
                     && reg_hl_dead_after(&kinds, &label_pos, n2 + 1)
@@ -617,7 +611,7 @@ pub(super) fn run_pass(lines: &[String]) -> (Vec<String>, bool) {
                         _ => None,
                     }
                     && let Some(n1) = next_non_comment(&kinds, i + 1)
-                    && let LineKind::Inst {
+                    && let RuleKind::Inst {
                         mnemonic: m1,
                         ops: ops1, .. } = &kinds[n1]
                     && m1 == "ld"
@@ -625,12 +619,12 @@ pub(super) fn run_pass(lines: &[String]) -> (Vec<String>, bool) {
                     && ops1[0].eq_ignore_ascii_case(&dst[1..])
                     && ops1[1].eq_ignore_ascii_case(&src[1..])
                     && let Some(n2) = next_non_comment(&kinds, n1 + 1)
-                    && let LineKind::Inst {
+                    && let RuleKind::Inst {
                         mnemonic: m2,
                         ops: ops2, .. } = &kinds[n2]
                     && m2 == "ld"
                     && ops2.len() == 2
-                    && let Some(addr) = parse_mem_ref(&ops2[0])
+                    && let Some(addr) = memory_address(&ops2[0])
                     && ops2[1].eq_ignore_ascii_case(dst)
                     && (if dst == "hl" {
                         reg_hl_dead_after(&kinds, &label_pos, n2 + 1)
@@ -648,7 +642,7 @@ pub(super) fn run_pass(lines: &[String]) -> (Vec<String>, bool) {
                 // Rule 3e: zero-init runs of `ld (ix + d), 0` (spanning A/flag-preserving `ld (ix+d), imm`) -> `xor a; ld (ix + d), a ...`
                 if mnemonic == "ld"
                     && ops.len() == 2
-                    && parse_ix_disp(&ops[0]).is_some()
+                    && ix_displacement(&ops[0]).is_some()
                     && is_zero_imm(&ops[1])
                 {
                     let mut span_idxs = vec![i];
@@ -656,12 +650,12 @@ pub(super) fn run_pass(lines: &[String]) -> (Vec<String>, bool) {
                     let mut last_zero_end = span_idxs.len();
                     let mut cur = i;
                     while let Some(ni) = next_non_comment(&kinds, cur + 1) {
-                        if let LineKind::Inst {
+                        if let RuleKind::Inst {
                             mnemonic: nm,
                             ops: nops, .. } = &kinds[ni]
                             && nm == "ld"
                             && nops.len() == 2
-                            && parse_ix_disp(&nops[0]).is_some()
+                            && ix_displacement(&nops[0]).is_some()
                             && !nops[1].eq_ignore_ascii_case("a")
                         {
                             span_idxs.push(ni);
@@ -679,12 +673,12 @@ pub(super) fn run_pass(lines: &[String]) -> (Vec<String>, bool) {
                         let last_idx = *span_idxs.last().unwrap();
                         let a_dead = reg_a_dead_after(&kinds, &label_pos, last_idx + 1)
                             || next_non_comment(&kinds, last_idx + 1).is_some_and(|n3| {
-                                matches!(&kinds[n3], LineKind::Label(lbl) if is_bb_label(lbl))
+                                matches!(&kinds[n3], RuleKind::Label(lbl) if is_bb_label(lbl))
                             });
                         if a_dead && flags_dead_after(&kinds, last_idx + 1) {
                             out.push("    xor a".to_string());
                             for &ri in &span_idxs {
-                                if let LineKind::Inst { ops: rops, .. } = &kinds[ri] {
+                                if let RuleKind::Inst { ops: rops, .. } = &kinds[ri] {
                                     if is_zero_imm(&rops[1]) {
                                         out.push(format!("    ld {}, a", rops[0]));
                                     } else {
@@ -706,7 +700,7 @@ pub(super) fn run_pass(lines: &[String]) -> (Vec<String>, bool) {
                     // completely overwrites `dst1` without `src2` reading any byte of `dst1`.
                     if mnemonic == "ld"
                         && ops.len() == 2
-                        && let LineKind::Inst {
+                        && let RuleKind::Inst {
                             mnemonic: m2,
                             ops: ops2, .. } = &kinds[ni]
                         && m2 == "ld"
@@ -757,7 +751,7 @@ pub(super) fn run_pass(lines: &[String]) -> (Vec<String>, bool) {
                             ops[1].to_ascii_lowercase().as_str(),
                             "a" | "b" | "c" | "d" | "e" | "h" | "l"
                         )
-                        && let LineKind::Inst {
+                        && let RuleKind::Inst {
                             mnemonic: m2,
                             ops: ops2, .. } = &kinds[ni]
                         && m2 == "ld"
@@ -782,7 +776,7 @@ pub(super) fn run_pass(lines: &[String]) -> (Vec<String>, bool) {
                             ops[1].to_ascii_lowercase().as_str(),
                             "b" | "c" | "d" | "e" | "h" | "l"
                         )
-                        && let LineKind::Inst {
+                        && let RuleKind::Inst {
                             mnemonic: m2,
                             ops: ops2, .. } = &kinds[ni]
                         && m2 == "ld"
@@ -815,7 +809,7 @@ pub(super) fn run_pass(lines: &[String]) -> (Vec<String>, bool) {
                             "b" | "c" | "d" | "e" | "h" | "l"
                         )
                         && ops[1].eq_ignore_ascii_case("a")
-                        && let LineKind::Inst {
+                        && let RuleKind::Inst {
                             mnemonic: m2,
                             ops: ops2, .. } = &kinds[ni]
                         && m2 == "ld"
@@ -827,7 +821,7 @@ pub(super) fn run_pass(lines: &[String]) -> (Vec<String>, bool) {
                         )
                         && !ops2[1].eq_ignore_ascii_case(&ops[0])
                         && let Some(ni2) = next_non_comment(&kinds, ni + 1)
-                        && let LineKind::Inst {
+                        && let RuleKind::Inst {
                             mnemonic: m3,
                             ops: ops3, .. } = &kinds[ni2]
                         && matches!(m3.as_str(), "xor" | "and" | "or")
@@ -849,7 +843,7 @@ pub(super) fn run_pass(lines: &[String]) -> (Vec<String>, bool) {
                             ops[1].to_ascii_lowercase().as_str(),
                             "a" | "hl" | "de"
                         )
-                        && let LineKind::Inst {
+                        && let RuleKind::Inst {
                             mnemonic: m2,
                             ops: ops2, .. } = &kinds[ni]
                         && m2 == "ld"
@@ -874,7 +868,7 @@ pub(super) fn run_pass(lines: &[String]) -> (Vec<String>, bool) {
                         && ops.len() == 2
                         && is_mem_operand(&ops[0])
                         && ops[1].eq_ignore_ascii_case("hl")
-                        && let LineKind::Inst {
+                        && let RuleKind::Inst {
                             mnemonic: m2,
                             ops: ops2, .. } = &kinds[ni]
                         && m2 == "ld"
@@ -883,7 +877,7 @@ pub(super) fn run_pass(lines: &[String]) -> (Vec<String>, bool) {
                         if ops2[0].eq_ignore_ascii_case("hl")
                             && !ops2[1].eq_ignore_ascii_case(&ops[0])
                             && let Some(ni2) = next_non_comment(&kinds, ni + 1)
-                            && let LineKind::Inst {
+                            && let RuleKind::Inst {
                                 mnemonic: m3,
                                 ops: ops3, .. } = &kinds[ni2]
                             && m3 == "ld"
@@ -905,7 +899,7 @@ pub(super) fn run_pass(lines: &[String]) -> (Vec<String>, bool) {
                                 "d" | "e" | "de" | "(de)" | "h" | "l" | "hl" | "(hl)"
                             )
                             && let Some(ni2) = next_non_comment(&kinds, ni + 1)
-                            && let LineKind::Inst {
+                            && let RuleKind::Inst {
                                 mnemonic: m3,
                                 ops: ops3, .. } = &kinds[ni2]
                             && m3 == "ld"
@@ -917,7 +911,7 @@ pub(super) fn run_pass(lines: &[String]) -> (Vec<String>, bool) {
                                 "d" | "e" | "de" | "(de)" | "h" | "l" | "hl" | "(hl)"
                             )
                             && let Some(ni3) = next_non_comment(&kinds, ni2 + 1)
-                            && let LineKind::Inst {
+                            && let RuleKind::Inst {
                                 mnemonic: m4,
                                 ops: ops4, .. } = &kinds[ni3]
                             && m4 == "ld"
@@ -944,7 +938,7 @@ pub(super) fn run_pass(lines: &[String]) -> (Vec<String>, bool) {
                         && ops.len() == 2
                         && ops[0].eq_ignore_ascii_case("l")
                         && (ops[1].starts_with("(ix") || ops[1].starts_with("(iy"))
-                        && let LineKind::Inst {
+                        && let RuleKind::Inst {
                             mnemonic: m1,
                             ops: ops1, .. } = &kinds[ni]
                         && m1 == "ld"
@@ -952,7 +946,7 @@ pub(super) fn run_pass(lines: &[String]) -> (Vec<String>, bool) {
                         && ops1[0].eq_ignore_ascii_case("h")
                         && (ops1[1].starts_with("(ix") || ops1[1].starts_with("(iy"))
                         && let Some(ni2) = next_non_comment(&kinds, ni + 1)
-                        && let LineKind::Inst {
+                        && let RuleKind::Inst {
                             mnemonic: m2,
                             ops: ops2, .. } = &kinds[ni2]
                         && m2 == "ex"
@@ -961,7 +955,7 @@ pub(super) fn run_pass(lines: &[String]) -> (Vec<String>, bool) {
                         && ops2[1].eq_ignore_ascii_case("hl")
                         && let Some(ni3) = next_non_comment(&kinds, ni2 + 1)
                     {
-                        if let LineKind::Inst {
+                        if let RuleKind::Inst {
                             mnemonic: m3,
                             ops: ops3, .. } = &kinds[ni3]
                             && m3 == "ld"
@@ -969,7 +963,7 @@ pub(super) fn run_pass(lines: &[String]) -> (Vec<String>, bool) {
                             && ops3[0].eq_ignore_ascii_case("l")
                             && (ops3[1].starts_with("(ix") || ops3[1].starts_with("(iy"))
                             && let Some(ni4) = next_non_comment(&kinds, ni3 + 1)
-                            && let LineKind::Inst {
+                            && let RuleKind::Inst {
                                 mnemonic: m4,
                                 ops: ops4, .. } = &kinds[ni4]
                             && m4 == "ld"
@@ -978,7 +972,7 @@ pub(super) fn run_pass(lines: &[String]) -> (Vec<String>, bool) {
                             && (ops4[1].starts_with("(ix") || ops4[1].starts_with("(iy"))
                         {
                             if let Some(ni5) = next_non_comment(&kinds, ni4 + 1)
-                                && let LineKind::Inst {
+                                && let RuleKind::Inst {
                                     mnemonic: m5,
                                     ops: ops5, .. } = &kinds[ni5]
                                 && m5 == "ex"
@@ -1002,7 +996,7 @@ pub(super) fn run_pass(lines: &[String]) -> (Vec<String>, bool) {
                                 i = ni2 + 1;
                                 continue;
                             }
-                        } else if let LineKind::Inst {
+                        } else if let RuleKind::Inst {
                             mnemonic: m3,
                             ops: ops3, .. } = &kinds[ni3]
                             && m3 == "ld"
@@ -1023,7 +1017,7 @@ pub(super) fn run_pass(lines: &[String]) -> (Vec<String>, bool) {
                         && ops.len() == 2
                         && ops[0].eq_ignore_ascii_case("de")
                         && ops[1].eq_ignore_ascii_case("hl")
-                        && let LineKind::Inst {
+                        && let RuleKind::Inst {
                             mnemonic: m2,
                             ops: ops2, .. } = &kinds[ni]
                         && m2 == "ex"
@@ -1045,7 +1039,7 @@ pub(super) fn run_pass(lines: &[String]) -> (Vec<String>, bool) {
                         && ops.len() == 2
                         && ops[0].eq_ignore_ascii_case("h")
                         && ops[1].eq_ignore_ascii_case("b")
-                        && let LineKind::Inst {
+                        && let RuleKind::Inst {
                             mnemonic: m1,
                             ops: ops1, .. } = &kinds[ni]
                         && m1 == "ld"
@@ -1053,14 +1047,14 @@ pub(super) fn run_pass(lines: &[String]) -> (Vec<String>, bool) {
                         && ops1[0].eq_ignore_ascii_case("l")
                         && ops1[1].eq_ignore_ascii_case("c")
                         && let Some(ni2) = next_non_comment(&kinds, ni + 1)
-                        && let LineKind::Inst {
+                        && let RuleKind::Inst {
                             mnemonic: m2,
                             ops: ops2, .. } = &kinds[ni2]
                         && matches!(m2.as_str(), "inc" | "dec")
                         && ops2.len() == 1
                         && ops2[0].eq_ignore_ascii_case("hl")
                         && let Some(ni3) = next_non_comment(&kinds, ni2 + 1)
-                        && let LineKind::Inst {
+                        && let RuleKind::Inst {
                             mnemonic: m3,
                             ops: ops3, .. } = &kinds[ni3]
                         && m3 == "ld"
@@ -1068,7 +1062,7 @@ pub(super) fn run_pass(lines: &[String]) -> (Vec<String>, bool) {
                         && ops3[0].eq_ignore_ascii_case("b")
                         && ops3[1].eq_ignore_ascii_case("h")
                         && let Some(ni4) = next_non_comment(&kinds, ni3 + 1)
-                        && let LineKind::Inst {
+                        && let RuleKind::Inst {
                             mnemonic: m4,
                             ops: ops4, .. } = &kinds[ni4]
                         && m4 == "ld"
@@ -1090,32 +1084,26 @@ pub(super) fn run_pass(lines: &[String]) -> (Vec<String>, bool) {
                         && mnemonic == "push"
                         && ops.len() == 1
                         && ops[0].eq_ignore_ascii_case("bc")
-                        && let LineKind::Inst {
+                        && let RuleKind::Inst {
                             mnemonic: m1,
                             ops: ops1, .. } = &kinds[ni]
                         && m1 == "call"
                         && ops1.len() == 1
                         && let Some(ni2) = next_non_comment(&kinds, ni + 1)
-                        && let LineKind::Inst {
+                        && let RuleKind::Inst {
                             mnemonic: m2,
                             ops: ops2, .. } = &kinds[ni2]
                         && m2 == "pop"
                         && ops2.len() == 1
                         && ops2[0].eq_ignore_ascii_case("bc")
                         && let Some(ni3) = next_non_comment(&kinds, ni2 + 1)
-                        && let LineKind::Inst {
+                        && let RuleKind::Inst {
                             mnemonic: m3,
                             ops: ops3, .. } = &kinds[ni3]
                         && m3 == "ret"
                         && ops3.is_empty()
                         && !lines[i + 1..ni3].iter().any(|l| {
-                            matches!(
-                                l.trim(),
-                                "; @aun:asm_begin"
-                                    | "; @aun:asm_end"
-                                    | "; @aun:volatile_begin"
-                                    | "; @aun:volatile_end"
-                            )
+                            l.is_barrier()
                         })
                     {
                         out.push(format!(
@@ -1154,13 +1142,13 @@ pub(super) fn run_pass(lines: &[String]) -> (Vec<String>, bool) {
                         let mut writes_rr = false;
                         for (k, kind) in kinds.iter().enumerate().skip(i + 1) {
                             match kind {
-                                LineKind::EmptyOrComment => {
-                                    if lines[k].trim().starts_with("; @aun:") {
+                                RuleKind::EmptyOrComment => {
+                                    if lines[k].is_barrier() {
                                         break;
                                     }
                                 }
-                                LineKind::Label(_) | LineKind::Directive => break,
-                                LineKind::Inst {
+                                RuleKind::Label(_) | RuleKind::Directive => break,
+                                RuleKind::Inst {
                                     mnemonic: km,
                                     ops: kops, .. } => {
                                     if matches!(
@@ -1225,18 +1213,18 @@ pub(super) fn run_pass(lines: &[String]) -> (Vec<String>, bool) {
                                 // Check for trailing `ld d, h; ld e, l` (or `ld e, l; ld d, h`) before `pop hl`
                                 let prev1 = (i + 1..pj)
                                     .rev()
-                                    .find(|&idx| !matches!(kinds[idx], LineKind::EmptyOrComment));
+                                    .find(|&idx| !matches!(kinds[idx], RuleKind::EmptyOrComment));
                                 let prev2 = prev1.and_then(|p1| {
                                     (i + 1..p1)
                                         .rev()
-                                        .find(|&idx| !matches!(kinds[idx], LineKind::EmptyOrComment))
+                                        .find(|&idx| !matches!(kinds[idx], RuleKind::EmptyOrComment))
                                 });
                                 if let (Some(p2), Some(p1)) = (prev2, prev1)
                                     && let (
-                                        LineKind::Inst {
+                                        RuleKind::Inst {
                                             mnemonic: m1,
                                             ops: o1, .. },
-                                        LineKind::Inst {
+                                        RuleKind::Inst {
                                             mnemonic: m2,
                                             ops: o2, .. },
                                     ) = (&kinds[p2], &kinds[p1])
@@ -1257,7 +1245,7 @@ pub(super) fn run_pass(lines: &[String]) -> (Vec<String>, bool) {
                                     let mut l_written = false;
                                     let mut de_untouched_and_hl_redef = true;
                                     for k in (i + 1)..p2 {
-                                        if !matches!(kinds[k], LineKind::Inst { .. }) {
+                                        if !matches!(kinds[k], RuleKind::Inst { .. }) {
                                             continue;
                                         }
                                         if inst_reads_writes_reg8(&kinds[k], 'd') != (false, false)
@@ -1297,19 +1285,13 @@ pub(super) fn run_pass(lines: &[String]) -> (Vec<String>, bool) {
                         && sp_depth == 0
                         && mnemonic == "call"
                         && ops.len() == 1
-                        && let LineKind::Inst {
+                        && let RuleKind::Inst {
                             mnemonic: m2,
                             ops: ops2, .. } = &kinds[ni]
                         && m2 == "ret"
                         && ops2.is_empty()
                         && !lines[i + 1..ni].iter().any(|l| {
-                            matches!(
-                                l.trim(),
-                                "; @aun:asm_begin"
-                                    | "; @aun:asm_end"
-                                    | "; @aun:volatile_begin"
-                                    | "; @aun:volatile_end"
-                            )
+                            l.is_barrier()
                         })
                     {
                         out.push(format!(
@@ -1328,19 +1310,19 @@ pub(super) fn run_pass(lines: &[String]) -> (Vec<String>, bool) {
                     // Rule 7: Diamond tail-merging — if `<inst>; jp L_next` is immediately followed by
                     // `L_else: <inst>; L_next:` (identical instruction!), drop `<inst>; jp L_next` so
                     // control falls through into `L_else`!
-                    if let LineKind::Inst {
+                    if let RuleKind::Inst {
                         mnemonic: jm,
                         ops: jops, .. } = &kinds[ni]
                         && (jm == "jp" || jm == "jr")
                         && jops.len() == 1
                         && is_bb_label(&jops[0])
                         && let Some(lbl_idx) = next_non_comment(&kinds, ni + 1)
-                        && let LineKind::Label(else_lbl) = &kinds[lbl_idx]
+                        && let RuleKind::Label(else_lbl) = &kinds[lbl_idx]
                         && is_bb_label(else_lbl)
                         && let Some(else_inst_idx) = next_non_comment(&kinds, lbl_idx + 1)
                         && kinds[else_inst_idx] == kinds[i]
                         && let Some(after_else) = next_non_comment(&kinds, else_inst_idx + 1)
-                        && let LineKind::Label(next_lbl) = &kinds[after_else]
+                        && let RuleKind::Label(next_lbl) = &kinds[after_else]
                         && next_lbl.as_str() == jops[0].as_str()
                     {
                         changed = true;
@@ -1361,8 +1343,8 @@ pub(super) fn run_pass(lines: &[String]) -> (Vec<String>, bool) {
                         let mut falls_through = false;
                         while k < kinds.len() {
                             match &kinds[k] {
-                                LineKind::EmptyOrComment => k += 1,
-                                LineKind::Label(lbl) => {
+                                RuleKind::EmptyOrComment => k += 1,
+                                RuleKind::Label(lbl) => {
                                     if lbl.as_str() == target.as_str() {
                                         falls_through = true;
                                         break;
@@ -1388,7 +1370,7 @@ pub(super) fn run_pass(lines: &[String]) -> (Vec<String>, bool) {
                 a_is_zero = next_a_is_zero;
                 i += 1;
             }
-            LineKind::Label(_) | LineKind::Directive => {
+            RuleKind::Label(_) | RuleKind::Directive => {
                 out.push(lines[i].clone());
                 a_is_zero = false;
                 if !in_inline_asm {
@@ -1397,18 +1379,18 @@ pub(super) fn run_pass(lines: &[String]) -> (Vec<String>, bool) {
                 }
                 i += 1;
             }
-            LineKind::EmptyOrComment => {
-                let t = lines[i].trim();
-                if t == "; @aun:asm_begin" {
+            RuleKind::EmptyOrComment => {
+                let t = lines[i].annotations.region;
+                if t == Some(LirRegion::AsmBegin) {
                     in_inline_asm = true;
                     a_is_zero = false;
-                } else if t == "; @aun:asm_end" {
+                } else if t == Some(LirRegion::AsmEnd) {
                     in_inline_asm = false;
                     a_is_zero = false;
-                } else if t == "; @aun:volatile_begin" {
+                } else if t == Some(LirRegion::VolatileBegin) {
                     in_volatile = true;
                     a_is_zero = false;
-                } else if t == "; @aun:volatile_end" {
+                } else if t == Some(LirRegion::VolatileEnd) {
                     in_volatile = false;
                     a_is_zero = false;
                 }

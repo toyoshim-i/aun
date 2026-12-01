@@ -4,6 +4,9 @@
 //! or directives) and preserve Z80 flag semantics.
 
 use std::collections::{HashMap, HashSet};
+use crate::lir::{LirEmission, LirItem, LirLine, LirRegion};
+mod buffer;
+use buffer::LineBuffer;
 
 mod cfg;
 mod view;
@@ -53,7 +56,29 @@ pub fn optimize_asm_full(
     fn_sb_ranges: &HashMap<String, (u16, u16)>,
     no_bc_fns: &HashSet<String>,
 ) -> String {
-    let mut lines: Vec<String> = src.lines().map(String::from).collect();
+    let lines = LirLine::parse_legacy_lines(&src.lines().map(String::from).collect::<Vec<_>>());
+    let lines = optimize_lines(lines, fn_private_ranges, fn_sb_ranges, no_bc_fns);
+    let mut out = LirLine::into_legacy_lines(lines).join("\n");
+    if src.ends_with('\n') { out.push('\n'); }
+    out
+}
+
+pub(crate) fn optimize_lir_full(
+    stream: LirEmission,
+    fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
+    fn_sb_ranges: &HashMap<String, (u16, u16)>,
+    no_bc_fns: &HashSet<String>,
+) -> LirEmission {
+    LirEmission::from_lines(optimize_lines(stream.into_lines(), fn_private_ranges, fn_sb_ranges, no_bc_fns))
+}
+
+fn optimize_lines(
+    lines: Vec<LirLine>,
+    fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
+    fn_sb_ranges: &HashMap<String, (u16, u16)>,
+    no_bc_fns: &HashSet<String>,
+) -> Vec<LirLine> {
+    let mut lines: LineBuffer = lines.into();
     for _ in 0..10 {
         let (next, changed1) = run_pass(&lines);
         let (next1b, changed1b) = eliminate_redundant_reg_reloads(&next, fn_private_ranges);
@@ -114,11 +139,7 @@ pub fn optimize_asm_full(
             break;
         }
     }
-    let mut out = lines.join("\n");
-    if src.ends_with('\n') {
-        out.push('\n');
-    }
-    out
+    lines.into_vec()
 }
 
 pub(super) fn is_bb_label(lbl: &str) -> bool {
@@ -126,8 +147,8 @@ pub(super) fn is_bb_label(lbl: &str) -> bool {
         .is_some_and(|(_, d)| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
 }
 
-pub(super) fn parse_ix_disp(op: &Operand) -> Option<i8> { op.indexed(crate::lir::IndexReg::IX) }
-pub(super) fn parse_iy_disp(op: &Operand) -> Option<i8> { op.indexed(crate::lir::IndexReg::IY) }
+pub(super) fn ix_displacement(op: &Operand) -> Option<i8> { op.indexed(crate::lir::IndexReg::IX) }
+pub(super) fn iy_displacement(op: &Operand) -> Option<i8> { op.indexed(crate::lir::IndexReg::IY) }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) enum MemAddr {
@@ -160,25 +181,12 @@ impl MemAddr {
     }
 }
 
-pub(super) fn detect_uchiguri_base(lines: &[String]) -> Option<u16> {
-    for line in lines {
-        let code = line.split(';').next().unwrap_or("").trim();
-        if let Some(rest) = code.strip_prefix("__aun_ram")
-            && let Some(val) = rest.trim().strip_prefix('=')
-        {
-            let v = val.trim();
-            if let Some(hex) = v.strip_prefix("0x").or_else(|| v.strip_prefix("0X"))
-                && let Ok(n) = u16::from_str_radix(hex, 16)
-            {
-                return Some(n);
-            }
-        }
-    }
-    None
+pub(super) fn detect_uchiguri_base(lines: &[LirLine]) -> Option<u16> {
+    lines.iter().find_map(|line| match &line.item { LirItem::Equ(name, value) if name=="__aun_ram" => Some(*value), _=>None })
 }
 
-pub(super) fn parse_imm_uchiguri_off(op: &Operand) -> Option<u16> { op.uchiguri_immediate() }
-pub(super) fn parse_mem_ref(op: &Operand) -> Option<MemAddr> { op.memory_ref() }
+pub(super) fn uchiguri_immediate(op: &Operand) -> Option<u16> { op.uchiguri_immediate() }
+pub(super) fn memory_address(op: &Operand) -> Option<MemAddr> { op.memory_ref() }
 
 pub(super) fn in_ranges(addr: u16, ranges: &[(u16, u16)]) -> bool {
     ranges.iter().any(|&(lo, hi)| addr >= lo && addr < hi)
@@ -246,7 +254,7 @@ pub(crate) fn is_intra_fn_label(lbl: &str, cur_fn_name: Option<&str>) -> bool {
 }
 
 pub(super) fn partition_fn_spans<'a>(
-    kinds: &[LineKind],
+    kinds: &[RuleKind],
     fn_private_ranges: &'a HashMap<String, Vec<(u16, u16)>>,
 ) -> Vec<(usize, usize, Option<&'a [(u16, u16)]>)> {
     let mut fn_spans: Vec<(usize, usize, Option<&'a [(u16, u16)]>)> = Vec::new();
@@ -254,7 +262,7 @@ pub(super) fn partition_fn_spans<'a>(
     let mut cur_range: Option<&'a [(u16, u16)]> = None;
     let mut cur_fn_name: Option<&str> = None;
     for (idx, kind) in kinds.iter().enumerate() {
-        if let LineKind::Label(lbl) = kind
+        if let RuleKind::Label(lbl) = kind
             && let Some(ranges) = fn_private_ranges.get(lbl)
         {
             if idx > cur_start {
@@ -263,7 +271,7 @@ pub(super) fn partition_fn_spans<'a>(
             cur_start = idx;
             cur_range = Some(ranges.as_slice());
             cur_fn_name = Some(lbl.as_str());
-        } else if let LineKind::Label(lbl) = kind
+        } else if let RuleKind::Label(lbl) = kind
             && cur_range.is_some()
             && !is_intra_fn_label(lbl, cur_fn_name)
         {
@@ -282,15 +290,15 @@ pub(super) fn partition_fn_spans<'a>(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum LineKind {
+pub(super) enum RuleKind {
     EmptyOrComment,
     Label(String),
     Directive,
     Inst { mnemonic: String, ops: Vec<Operand>, inst: crate::lir::LirInst },
 }
 
-pub(super) fn classify_line(raw: &str) -> LineKind {
-    view::view(&crate::lir::LirLine::parse_legacy_lines(&[raw.to_string()]).remove(0))
+pub(super) fn rule_view(raw: &LirLine) -> RuleKind {
+    view::view(raw)
 }
 
 pub(super) fn is_mem_operand(op: &Operand) -> bool {
@@ -298,14 +306,14 @@ pub(super) fn is_mem_operand(op: &Operand) -> bool {
 }
 pub(super) fn is_zero_imm(op: &Operand) -> bool { op.immediate() == Some(0) }
 
-pub(super) fn reads_flags(kind: &LineKind) -> bool {
-    matches!(kind, LineKind::Inst { inst, .. } if inst.effects().flags_read != crate::lir::FlagSet::NONE)
+pub(super) fn reads_flags(kind: &RuleKind) -> bool {
+    matches!(kind, RuleKind::Inst { inst, .. } if inst.effects().flags_read != crate::lir::FlagSet::NONE)
 }
 
 /// Keep the old rule-selection boundary while sourcing flag facts from LIR.
-pub(super) fn clobbers_all_flags(kind: &LineKind) -> bool {
+pub(super) fn clobbers_all_flags(kind: &RuleKind) -> bool {
     use crate::lir::{AluOp8, FlagSet, LirInst, ShiftOp};
-    let LineKind::Inst { inst, ops, .. } = kind else { return false; };
+    let RuleKind::Inst { inst, ops, .. } = kind else { return false; };
     let eligible = matches!(inst,
         LirInst::Alu8 { op: AluOp8::And | AluOp8::Or | AluOp8::Xor | AluOp8::Cp | AluOp8::Sub, .. }
         | LirInst::Neg | LirInst::Shift8 { op: ShiftOp::Srl | ShiftOp::Sra | ShiftOp::Sla, .. })
@@ -317,13 +325,13 @@ pub(super) fn clobbers_all_flags(kind: &LineKind) -> bool {
 
 /// Returns `true` if modifying flags at `start` cannot affect any subsequent flag consumer
 /// within the current basic block.
-pub(super) fn flags_dead_after(kinds: &[LineKind], start: usize) -> bool {
+pub(super) fn flags_dead_after(kinds: &[RuleKind], start: usize) -> bool {
     let mut k = start;
     while k < kinds.len() {
         match &kinds[k] {
-            LineKind::EmptyOrComment => k += 1,
-            LineKind::Label(_) | LineKind::Directive => return false,
-            kind @ LineKind::Inst { mnemonic, .. } => {
+            RuleKind::EmptyOrComment => k += 1,
+            RuleKind::Label(_) | RuleKind::Directive => return false,
+            kind @ RuleKind::Inst { mnemonic, .. } => {
                 if reads_flags(kind) {
                     return false;
                 }
@@ -343,23 +351,23 @@ pub(super) fn flags_dead_after(kinds: &[LineKind], start: usize) -> bool {
     false
 }
 
-pub(super) fn next_non_comment(kinds: &[LineKind], start: usize) -> Option<usize> {
-    (start..kinds.len()).find(|&idx| !matches!(kinds[idx], LineKind::EmptyOrComment))
+pub(super) fn next_non_comment(kinds: &[RuleKind], start: usize) -> Option<usize> {
+    (start..kinds.len()).find(|&idx| !matches!(kinds[idx], RuleKind::EmptyOrComment))
 }
 
-pub(super) fn build_label_positions(kinds: &[LineKind]) -> HashMap<String, usize> {
+pub(super) fn build_label_positions(kinds: &[RuleKind]) -> HashMap<String, usize> {
     let mut map = HashMap::new();
     for (idx, kind) in kinds.iter().enumerate() {
-        if let LineKind::Label(lbl) = kind {
+        if let RuleKind::Label(lbl) = kind {
             map.insert(lbl.clone(), idx);
         }
     }
     map
 }
 
-pub(super) fn inst_reads_a(kind: &LineKind) -> bool {
+pub(super) fn inst_reads_a(kind: &RuleKind) -> bool {
     use crate::lir::{AluOp8, LirInst, Op8, Reg8, RegSet};
-    let LineKind::Inst { inst, .. } = kind else { return true; };
+    let RuleKind::Inst { inst, .. } = kind else { return true; };
     if matches!(inst, LirInst::Alu8 { op: AluOp8::Xor | AluOp8::Sub, src: Op8::Reg(Reg8::A) }) { return false; }
     // Retain this DFS's deliberately narrow scan policy. These instruction forms
     // previously consulted operands; other forms remain conservative barriers.
@@ -376,9 +384,9 @@ pub(super) fn inst_reads_a(kind: &LineKind) -> bool {
     }
 }
 
-pub(super) fn inst_writes_a_without_reading(kind: &LineKind) -> bool {
+pub(super) fn inst_writes_a_without_reading(kind: &RuleKind) -> bool {
     use crate::lir::{AluOp8, LirInst, Op8, Reg8, Reg16, RegSet};
-    let LineKind::Inst { inst, .. } = kind else { return false; };
+    let RuleKind::Inst { inst, .. } = kind else { return false; };
     if matches!(inst, LirInst::Alu8 { op: AluOp8::Xor | AluOp8::Sub, src: Op8::Reg(Reg8::A) }) { return true; }
     let eligible = matches!(inst, LirInst::Ld8 { dst: Reg8::A, .. } | LirInst::LdMem8 { dst: Reg8::A, .. }
         | LirInst::LdAInd16(_) | LirInst::Pop(Reg16::AF) | LirInst::InAImm(_) | LirInst::InAC);
@@ -389,7 +397,7 @@ pub(super) fn inst_writes_a_without_reading(kind: &LineKind) -> bool {
 /// Returns `true` if `A` is provably overwritten before being read on all reachable
 /// intra-function control-flow paths starting at `start` (bounded DFS across conditional branches).
 pub(super) fn reg_a_dead_after(
-    kinds: &[LineKind],
+    kinds: &[RuleKind],
     label_pos: &HashMap<String, usize>,
     start: usize,
 ) -> bool {
@@ -399,7 +407,7 @@ pub(super) fn reg_a_dead_after(
 }
 
 fn reg_a_dead_dfs(
-    kinds: &[LineKind],
+    kinds: &[RuleKind],
     label_pos: &HashMap<String, usize>,
     mut k: usize,
     visited: &mut HashSet<usize>,
@@ -414,16 +422,16 @@ fn reg_a_dead_dfs(
             return true;
         }
         match &kinds[k] {
-            LineKind::EmptyOrComment => k += 1,
-            LineKind::Label(lbl) => {
+            RuleKind::EmptyOrComment => k += 1,
+            RuleKind::Label(lbl) => {
                 if is_bb_label(lbl) {
                     k += 1;
                 } else {
                     return false;
                 }
             }
-            LineKind::Directive => return false,
-            LineKind::Inst { mnemonic, ops, .. } => {
+            RuleKind::Directive => return false,
+            RuleKind::Inst { mnemonic, ops, .. } => {
                 if inst_writes_a_without_reading(&kinds[k]) {
                     return true;
                 }
@@ -457,7 +465,7 @@ fn reg_a_dead_dfs(
 /// Returns `true` if both `H` and `L` are provably overwritten before being read on all reachable
 /// intra-function control-flow paths starting at `start` (bounded DFS across conditional branches).
 pub(super) fn reg_hl_dead_after(
-    kinds: &[LineKind],
+    kinds: &[RuleKind],
     label_pos: &HashMap<String, usize>,
     start: usize,
 ) -> bool {
@@ -467,7 +475,7 @@ pub(super) fn reg_hl_dead_after(
 }
 
 fn reg_hl_dead_dfs(
-    kinds: &[LineKind],
+    kinds: &[RuleKind],
     label_pos: &HashMap<String, usize>,
     mut k: usize,
     mut h_dead: bool,
@@ -488,16 +496,16 @@ fn reg_hl_dead_dfs(
             return true;
         }
         match &kinds[k] {
-            LineKind::EmptyOrComment => k += 1,
-            LineKind::Label(lbl) => {
+            RuleKind::EmptyOrComment => k += 1,
+            RuleKind::Label(lbl) => {
                 if is_bb_label(lbl) {
                     k += 1;
                 } else {
                     return false;
                 }
             }
-            LineKind::Directive => return false,
-            LineKind::Inst { mnemonic, ops, .. } => {
+            RuleKind::Directive => return false,
+            RuleKind::Inst { mnemonic, ops, .. } => {
                 if ops.iter().any(|o| o.eq_ignore_ascii_case("(hl)")) {
                     return false;
                 }
@@ -579,26 +587,9 @@ fn reg_hl_dead_dfs(
 /// Parses a codegen register annotation (`@uses=a,l` / `@live=h,l,b,c` / `@uses=-`) from the
 /// comment part of `line`. Returns `None` when the annotation is absent (callers must then
 /// treat the instruction conservatively).
-pub(super) fn annot_regs(line: &str, key: &str) -> Option<String> {
-    let (_, comment) = line.split_once(';')?;
-    let pos = comment.find(key)?;
-    let rest = &comment[pos + key.len()..];
-    let list = rest.split_whitespace().next().unwrap_or("");
-    let mut regs = String::new();
-    for r in list.split(',') {
-        let r = r.trim().to_ascii_lowercase();
-        if r == "-" || r.is_empty() {
-            continue;
-        }
-        for c in r.chars() {
-            if matches!(c, 'a' | 'b' | 'c' | 'd' | 'e' | 'h' | 'l') && !regs.contains(c) {
-                regs.push(c);
-            } else if !matches!(c, 'a' | 'b' | 'c' | 'd' | 'e' | 'h' | 'l') {
-                return None;
-            }
-        }
-    }
-    Some(regs)
+pub(super) fn annot_regs(line: &LirLine, key: &str) -> Option<String> {
+    let regs = match key { "@uses=" => line.annotations.uses.as_ref(), "@live=" => line.annotations.live.as_ref(), _=>None }?;
+    Some(regs.iter().map(|r|r.as_str()).collect())
 }
 
 /// Formats a register annotation value (`a,l` or `-` when empty).
@@ -612,7 +603,7 @@ pub(super) fn fmt_annot_regs(regs: &str) -> String {
 
 /// Builds the annotation comment for a tail jump created from `call sym ; @uses=..` followed by
 /// `ret ; @live=..`. Returns an empty string unless both annotations are present.
-pub(super) fn tail_jump_annot(call_line: &str, ret_line: &str) -> String {
+pub(super) fn tail_jump_annot(call_line: &LirLine, ret_line: &LirLine) -> String {
     match (
         annot_regs(call_line, "@uses="),
         annot_regs(ret_line, "@live="),
@@ -640,7 +631,7 @@ pub(super) enum AnnotEffect {
 }
 
 pub(super) fn annotated_effect(
-    line: &str,
+    line: &LirLine,
     mnemonic: &str,
     ops: &[Operand],
     label_pos: &HashMap<&str, usize>,
@@ -678,13 +669,13 @@ pub(super) fn annotated_effect(
 
 /// Shared instruction effects, with the same conservative interprocedural
 /// barriers and value-sensitive zeroing rule used by this pass before migration.
-pub(super) fn inst_reads_writes_reg8(kind: &LineKind, reg: char) -> (bool, bool) {
+pub(super) fn inst_reads_writes_reg8(kind: &RuleKind, reg: char) -> (bool, bool) {
     use crate::lir::{AluOp8, ControlFlow, LirInst, Op8, Reg8, RegSet};
     let Some(reg) = Reg8::parse(&reg.to_string()) else { return (true, true); };
     match kind {
-        LineKind::EmptyOrComment => (false, false),
-        LineKind::Label(_) | LineKind::Directive => (true, true),
-        LineKind::Inst { inst, .. } => {
+        RuleKind::EmptyOrComment => (false, false),
+        RuleKind::Label(_) | RuleKind::Directive => (true, true),
+        RuleKind::Inst { inst, .. } => {
             let effects = inst.effects();
             if effects.unknown || !matches!(effects.flow, ControlFlow::Next | ControlFlow::Branch { .. }) {
                 return (true, true);
@@ -699,7 +690,7 @@ pub(super) fn inst_reads_writes_reg8(kind: &LineKind, reg: char) -> (bool, bool)
 /// Returns `true` if `reg` is provably overwritten before being read on all reachable
 /// intra-function paths starting at `start_idx` within `fn_start..fn_end` (bounded DFS).
 pub(super) fn reg8_dead_after(
-    lines: &[String],
+    lines: &[LirLine],
     fn_start: usize,
     fn_end: usize,
     start_idx: usize,
@@ -710,10 +701,10 @@ pub(super) fn reg8_dead_after(
         return false;
     }
     let fn_lines = &lines[fn_start..fn_end];
-    let fn_kinds: Vec<LineKind> = fn_lines.iter().map(|l| classify_line(l)).collect();
+    let fn_kinds: Vec<RuleKind> = fn_lines.iter().map(|l| rule_view(l)).collect();
     let mut label_pos: HashMap<&str, usize> = HashMap::new();
     for (idx, kind) in fn_kinds.iter().enumerate() {
-        if let LineKind::Label(lbl) = kind {
+        if let RuleKind::Label(lbl) = kind {
             label_pos.insert(lbl.as_str(), idx);
         }
     }
@@ -731,8 +722,8 @@ pub(super) fn reg8_dead_after(
 }
 
 fn reg8_dead_dfs(
-    fn_lines: &[String],
-    fn_kinds: &[LineKind],
+    fn_lines: &[LirLine],
+    fn_kinds: &[RuleKind],
     label_pos: &HashMap<&str, usize>,
     mut k: usize,
     reg: char,
@@ -747,14 +738,14 @@ fn reg8_dead_dfs(
         if !visited.insert(k) {
             return true;
         }
-        let t = fn_lines[k].trim();
-        if t == "; @aun:volatile_begin" || t == "; @aun:asm_begin" {
+        let t = fn_lines[k].annotations.region;
+        if t == Some(LirRegion::VolatileBegin) || t == Some(LirRegion::AsmBegin) {
             return false;
         }
         match &fn_kinds[k] {
-            LineKind::EmptyOrComment | LineKind::Label(_) => k += 1,
-            LineKind::Directive => return false,
-            LineKind::Inst { mnemonic, ops, .. } => {
+            RuleKind::EmptyOrComment | RuleKind::Label(_) => k += 1,
+            RuleKind::Directive => return false,
+            RuleKind::Inst { mnemonic, ops, .. } => {
                 if let Some(eff) = annotated_effect(&fn_lines[k], mnemonic, ops, label_pos, reg) {
                     match eff {
                         AnnotEffect::Continue { reads } | AnnotEffect::CondExit { reads } => {
@@ -841,7 +832,7 @@ fn reg8_dead_dfs(
 /// Returns `true` if both `hi` and `lo` 8-bit registers are provably overwritten before being read
 /// on all reachable intra-function paths starting at `start_idx` within `fn_start..fn_end` (bounded DFS).
 pub(super) fn reg_pair_dead_after(
-    lines: &[String],
+    lines: &[LirLine],
     fn_start: usize,
     fn_end: usize,
     start_idx: usize,
@@ -854,10 +845,10 @@ pub(super) fn reg_pair_dead_after(
         return false;
     }
     let fn_lines = &lines[fn_start..fn_end];
-    let fn_kinds: Vec<LineKind> = fn_lines.iter().map(|l| classify_line(l)).collect();
+    let fn_kinds: Vec<RuleKind> = fn_lines.iter().map(|l| rule_view(l)).collect();
     let mut label_pos: HashMap<&str, usize> = HashMap::new();
     for (idx, kind) in fn_kinds.iter().enumerate() {
-        if let LineKind::Label(lbl) = kind {
+        if let RuleKind::Label(lbl) = kind {
             label_pos.insert(lbl.as_str(), idx);
         }
     }
@@ -879,8 +870,8 @@ pub(super) fn reg_pair_dead_after(
 
 #[allow(clippy::too_many_arguments)]
 fn reg_pair_dead_dfs(
-    fn_lines: &[String],
-    fn_kinds: &[LineKind],
+    fn_lines: &[LirLine],
+    fn_kinds: &[RuleKind],
     label_pos: &HashMap<&str, usize>,
     mut k: usize,
     hi: char,
@@ -902,14 +893,14 @@ fn reg_pair_dead_dfs(
         if !visited.insert((k, state)) {
             return true;
         }
-        let t = fn_lines[k].trim();
-        if t == "; @aun:volatile_begin" || t == "; @aun:asm_begin" {
+        let t = fn_lines[k].annotations.region;
+        if t == Some(LirRegion::VolatileBegin) || t == Some(LirRegion::AsmBegin) {
             return false;
         }
         match &fn_kinds[k] {
-            LineKind::EmptyOrComment | LineKind::Label(_) => k += 1,
-            LineKind::Directive => return false,
-            LineKind::Inst { mnemonic, ops, .. } => {
+            RuleKind::EmptyOrComment | RuleKind::Label(_) => k += 1,
+            RuleKind::Directive => return false,
+            RuleKind::Inst { mnemonic, ops, .. } => {
                 let eff_hi = annotated_effect(&fn_lines[k], mnemonic, ops, label_pos, hi);
                 let eff_lo = annotated_effect(&fn_lines[k], mnemonic, ops, label_pos, lo);
                 if let (Some(eh), Some(el)) = (eff_hi, eff_lo) {
@@ -993,7 +984,7 @@ fn reg_pair_dead_dfs(
 /// Returns `true` if the carry flag (`C`) is provably overwritten before being read on all
 /// reachable intra-function paths starting at `start_idx` within `fn_start..fn_end` (bounded DFS).
 pub(super) fn flags_carry_dead_after(
-    lines: &[String],
+    lines: &[LirLine],
     fn_start: usize,
     fn_end: usize,
     start_idx: usize,
@@ -1002,12 +993,12 @@ pub(super) fn flags_carry_dead_after(
         return false;
     }
     let fn_lines = &lines[fn_start..fn_end];
-    let fn_kinds: Vec<LineKind> = fn_lines.iter().map(|l| classify_line(l)).collect();
+    let fn_kinds: Vec<RuleKind> = fn_lines.iter().map(|l| rule_view(l)).collect();
     let is_aun_helper =
-        matches!(fn_kinds.first(), Some(LineKind::Label(l)) if l.starts_with("__aun_"));
+        matches!(fn_kinds.first(), Some(RuleKind::Label(l)) if l.starts_with("__aun_"));
     let mut label_pos: HashMap<&str, usize> = HashMap::new();
     for (idx, kind) in fn_kinds.iter().enumerate() {
-        if let LineKind::Label(lbl) = kind {
+        if let RuleKind::Label(lbl) = kind {
             label_pos.insert(lbl.as_str(), idx);
         }
     }
@@ -1025,8 +1016,8 @@ pub(super) fn flags_carry_dead_after(
 }
 
 fn flags_carry_dead_dfs(
-    fn_lines: &[String],
-    fn_kinds: &[LineKind],
+    fn_lines: &[LirLine],
+    fn_kinds: &[RuleKind],
     label_pos: &HashMap<&str, usize>,
     mut k: usize,
     is_aun_helper: bool,
@@ -1041,14 +1032,14 @@ fn flags_carry_dead_dfs(
         if !visited.insert(k) {
             return true;
         }
-        let t = fn_lines[k].trim();
-        if t == "; @aun:volatile_begin" || t == "; @aun:asm_begin" {
+        let t = fn_lines[k].annotations.region;
+        if t == Some(LirRegion::VolatileBegin) || t == Some(LirRegion::AsmBegin) {
             return false;
         }
         match &fn_kinds[k] {
-            LineKind::EmptyOrComment | LineKind::Label(_) => k += 1,
-            LineKind::Directive => return false,
-            LineKind::Inst { mnemonic, ops, .. } => match mnemonic.as_str() {
+            RuleKind::EmptyOrComment | RuleKind::Label(_) => k += 1,
+            RuleKind::Directive => return false,
+            RuleKind::Inst { mnemonic, ops, .. } => match mnemonic.as_str() {
                 "adc" | "sbc" | "rla" | "rra" | "rl" | "rr" | "scf" | "ccf" | "daa" => {
                     return false;
                 }

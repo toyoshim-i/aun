@@ -1,41 +1,31 @@
 use super::*;
 
-fn reg_byte_width(op: &str) -> u16 {
-    if matches!(
-        op.trim().to_ascii_lowercase().as_str(),
-        "hl" | "de" | "bc" | "ix" | "iy" | "sp"
-    ) {
-        2
-    } else {
-        1
-    }
+fn reg_byte_width(op: &Operand) -> u16 {
+    if matches!(op.value, OperandValue::Reg16(_)) { 2 } else { 1 }
 }
 
 fn mem_ranges_overlap(a0: MemAddr, w0: u16, a1: MemAddr, w1: u16) -> bool {
-    match (a0, a1) {
-        (MemAddr::Fixed(x), MemAddr::Fixed(y))
-        | (MemAddr::Uchiguri(x), MemAddr::Uchiguri(y)) => {
-            let s0 = x as u32;
-            let e0 = s0 + w0 as u32;
-            let s1 = y as u32;
-            let e1 = s1 + w1 as u32;
-            s0 < e1 && s1 < e0
-        }
-        _ => false,
-    }
+    use crate::lir::{MemoryAccess, MemoryAddress, MemoryKind, MemorySize, SymExpr};
+    let (x,y)=match (a0,a1) {
+        (MemAddr::Fixed(x),MemAddr::Fixed(y)) | (MemAddr::Uchiguri(x),MemAddr::Uchiguri(y)) => (x,y),
+        _=>return false,
+    };
+    let (x,y)=(SymExpr::Addr(x),SymExpr::Addr(y));
+    MemoryAccess { address:MemoryAddress::Fixed(&x),size:MemorySize::Bytes(w0),kind:MemoryKind::Read }
+        .may_overlap(MemoryAccess { address:MemoryAddress::Fixed(&y),size:MemorySize::Bytes(w1),kind:MemoryKind::Read })
 }
 
-fn inst_touches_mem_range_sz(kind: &LineKind, addr: MemAddr, sz: u16) -> bool {
-    let LineKind::Inst { mnemonic, ops, .. } = kind else {
+fn inst_touches_mem_range_sz(kind: &RuleKind, addr: MemAddr, sz: u16) -> bool {
+    let RuleKind::Inst { mnemonic, ops, .. } = kind else {
         return false;
     };
     if mnemonic == "ld" && ops.len() == 2 {
-        if let Some(wa) = parse_mem_ref(&ops[0])
+        if let Some(wa) = memory_address(&ops[0])
             && mem_ranges_overlap(wa, reg_byte_width(&ops[1]), addr, sz)
         {
             return true;
         }
-        if let Some(ra) = parse_mem_ref(&ops[1])
+        if let Some(ra) = memory_address(&ops[1])
             && mem_ranges_overlap(ra, reg_byte_width(&ops[0]), addr, sz)
         {
             return true;
@@ -55,7 +45,7 @@ fn addr_in_sb(addr: MemAddr, uchiguri_base: Option<u16>, sz: u16, lo: u16, hi: u
 
 /// Verifies `[addr, addr + sz)` is not read again after `load_idx` before overwrite or IR BB end.
 fn sb_slot_dead_after_load(
-    kinds: &[LineKind],
+    kinds: &[RuleKind],
     label_pos: &HashMap<String, usize>,
     load_idx: usize,
     end: usize,
@@ -66,8 +56,8 @@ fn sb_slot_dead_after_load(
     let mut max_fwd_target = load_idx;
     for k in (load_idx + 1)..end {
         match &kinds[k] {
-            LineKind::EmptyOrComment => {}
-            LineKind::Label(lbl) => {
+            RuleKind::EmptyOrComment => {}
+            RuleKind::Label(lbl) => {
                 if is_bb_label(lbl) && k >= max_fwd_target {
                     return true;
                 }
@@ -76,8 +66,8 @@ fn sb_slot_dead_after_load(
                 }
                 saw_branch_or_synth = true;
             }
-            LineKind::Directive => return k >= max_fwd_target,
-            LineKind::Inst {
+            RuleKind::Directive => return k >= max_fwd_target,
+            RuleKind::Inst {
                 mnemonic: km,
                 ops: kops, .. } => {
                 if matches!(km.as_str(), "ret" | "reti" | "halt") && kops.is_empty() {
@@ -122,13 +112,13 @@ fn sb_slot_dead_after_load(
                     return false;
                 }
                 if km == "ld" && kops.len() == 2 {
-                    if let Some(ra) = parse_mem_ref(&kops[1])
+                    if let Some(ra) = memory_address(&kops[1])
                         && mem_ranges_overlap(ra, reg_byte_width(&kops[0]), addr, sz)
                     {
                         return false;
                     }
                     if !saw_branch_or_synth
-                        && let Some(wa) = parse_mem_ref(&kops[0])
+                        && let Some(wa) = memory_address(&kops[0])
                         && wa == addr
                         && reg_byte_width(&kops[1]) >= sz
                     {
@@ -142,11 +132,11 @@ fn sb_slot_dead_after_load(
 }
 
 /// Returns `true` if both `H` and `L` are overwritten before being read across `[start..end)`.
-fn hl_overwritten_before_read(lines: &[String], start: usize, end: usize) -> bool {
+fn hl_overwritten_before_read(lines: &[LirLine], start: usize, end: usize) -> bool {
     let mut h_dead = false;
     let mut l_dead = false;
     for raw in &lines[start..end] {
-        let line = classify_line(raw);
+        let line = rule_view(raw);
         let (rh, wh) = inst_reads_writes_reg8(&line, 'h');
         let (rl, wl) = inst_reads_writes_reg8(&line, 'l');
         if (rh && !h_dead) || (rl && !l_dead) {
@@ -170,12 +160,12 @@ fn hl_overwritten_before_read(lines: &[String], start: usize, end: usize) -> boo
 /// in `fn_private_ranges`) to `DE`, `E`, or `D` when the target register(s) are untouched
 /// in between and safe afterward.
 pub(super) fn promote_single_block_spills_to_de(
-    lines: &[String],
+    lines: &[LirLine],
     fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
     fn_sb_ranges: &HashMap<String, (u16, u16)>,
-) -> (Vec<String>, bool) {
+) -> (LineBuffer, bool) {
     let uchiguri_base = detect_uchiguri_base(lines);
-    let kinds: Vec<LineKind> = lines.iter().map(|l| classify_line(l)).collect();
+    let kinds: Vec<RuleKind> = lines.iter().map(|l| rule_view(l)).collect();
     let label_pos = build_label_positions(&kinds);
     let mut combined_ranges: HashMap<String, Vec<(u16, u16)>> = fn_private_ranges.clone();
     for (k, &r) in fn_sb_ranges {
@@ -183,16 +173,16 @@ pub(super) fn promote_single_block_spills_to_de(
     }
     let fn_spans = partition_fn_spans(&kinds, &combined_ranges);
 
-    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    let mut out: LineBuffer = LineBuffer::with_capacity(lines.len());
     let mut changed = false;
 
     for (start, end, _) in fn_spans {
-        let sb_range = if let LineKind::Label(lbl) = &kinds[start] {
+        let sb_range = if let RuleKind::Label(lbl) = &kinds[start] {
             fn_sb_ranges.get(lbl).copied()
         } else {
             None
         };
-        let priv_ranges = if let LineKind::Label(lbl) = &kinds[start] {
+        let priv_ranges = if let RuleKind::Label(lbl) = &kinds[start] {
             fn_private_ranges.get(lbl).map(Vec::as_slice)
         } else {
             None
@@ -206,10 +196,10 @@ pub(super) fn promote_single_block_spills_to_de(
         let mut span_label_refs: HashMap<String, (usize, usize)> = HashMap::new();
         for (idx, kind) in kinds[start..end].iter().enumerate() {
             let abs_idx = start + idx;
-            if let LineKind::Inst { mnemonic, ops, .. } = kind {
+            if let RuleKind::Inst { mnemonic, ops, .. } = kind {
                 if mnemonic == "ld" && ops.len() == 2 {
                     for op in ops {
-                        if let Some(a) = parse_mem_ref(op) {
+                        if let Some(a) = memory_address(op) {
                             *ref_count.entry(a).or_insert(0) += 1;
                         }
                     }
@@ -228,15 +218,15 @@ pub(super) fn promote_single_block_spills_to_de(
             }
         }
 
-        let mut replace: HashMap<usize, Vec<String>> = HashMap::new();
+        let mut replace: HashMap<usize, Vec<LirLine>> = HashMap::new();
         let mut in_guarded = false;
         let mut i = start;
         while i < end {
-            if matches!(kinds[i], LineKind::EmptyOrComment) {
-                let t = lines[i].trim();
-                if t == "; @aun:volatile_begin" || t == "; @aun:asm_begin" {
+            if matches!(kinds[i], RuleKind::EmptyOrComment) {
+                let t = lines[i].annotations.region;
+                if t == Some(LirRegion::VolatileBegin) || t == Some(LirRegion::AsmBegin) {
                     in_guarded = true;
-                } else if t == "; @aun:volatile_end" || t == "; @aun:asm_end" {
+                } else if t == Some(LirRegion::VolatileEnd) || t == Some(LirRegion::AsmEnd) {
                     in_guarded = false;
                 }
                 i += 1;
@@ -246,10 +236,10 @@ pub(super) fn promote_single_block_spills_to_de(
                 i += 1;
                 continue;
             }
-            if let LineKind::Inst { mnemonic, ops, .. } = &kinds[i]
+            if let RuleKind::Inst { mnemonic, ops, .. } = &kinds[i]
                 && mnemonic == "ld"
                 && ops.len() == 2
-                && let Some(addr) = parse_mem_ref(&ops[0])
+                && let Some(addr) = memory_address(&ops[0])
             {
                 let is_sb16 =
                     sb_range.is_some_and(|(lo, hi)| addr_in_sb(addr, uchiguri_base, 2, lo, hi));
@@ -275,12 +265,12 @@ pub(super) fn promote_single_block_spills_to_de(
                     let mut crossed_syn: Vec<String> = Vec::new();
                     for j in (i + 1)..end {
                         match &kinds[j] {
-                            LineKind::EmptyOrComment => {
-                                if lines[j].trim().starts_with("; @aun:") {
+                            RuleKind::EmptyOrComment => {
+                                if lines[j].is_barrier() {
                                     break;
                                 }
                             }
-                            LineKind::Label(lbl) => {
+                            RuleKind::Label(lbl) => {
                                 if is_bb_label(lbl)
                                     || span_label_refs
                                         .get(lbl)
@@ -290,13 +280,13 @@ pub(super) fn promote_single_block_spills_to_de(
                                 }
                                 crossed_syn.push(lbl.clone());
                             }
-                            LineKind::Directive => break,
-                            LineKind::Inst {
+                            RuleKind::Directive => break,
+                            RuleKind::Inst {
                                 mnemonic: m2,
                                 ops: ops2, .. } => {
                                 if m2 == "ld"
                                     && ops2.len() == 2
-                                    && let Some(ra) = parse_mem_ref(&ops2[1])
+                                    && let Some(ra) = memory_address(&ops2[1])
                                     && (ra == addr
                                         || (ra == addr.add(1) && ops2[0].eq_ignore_ascii_case("a")))
                                 {
@@ -350,8 +340,8 @@ pub(super) fn promote_single_block_spills_to_de(
                                 if untouched
                                     && reg8_dead_after(lines, start, end, load_idx + 1, r)
                                 {
-                                    replace.insert(i, vec![format!("    ld {r}, {src_hl}")]);
-                                    replace.insert(load_idx, vec![format!("    ld a, {r}")]);
+                                    replace.insert(i, vec![format!("    ld {r}, {src_hl}").into()]);
+                                    replace.insert(load_idx, vec![format!("    ld a, {r}").into()]);
                                     changed = true;
                                     did_promote = true;
                                     break;
@@ -363,9 +353,9 @@ pub(super) fn promote_single_block_spills_to_de(
                             }
                         } else if load_dst == "de" {
                             let store_repl = if hl_overwritten_before_read(lines, i + 1, load_idx) {
-                                vec!["    ex de, hl".to_string()]
+                                vec!["    ex de, hl".into()]
                             } else {
-                                vec!["    ld d, h".to_string(), "    ld e, l".to_string()]
+                                vec!["    ld d, h".into(), "    ld e, l".into()]
                             };
                             replace.insert(i, store_repl);
                             replace.insert(load_idx, Vec::new());
@@ -376,12 +366,12 @@ pub(super) fn promote_single_block_spills_to_de(
                             && reg_pair_dead_after(lines, start, end, load_idx + 1, 'd', 'e')
                         {
                             let store_repl = if hl_overwritten_before_read(lines, i + 1, load_idx) {
-                                vec!["    ex de, hl".to_string()]
+                                vec!["    ex de, hl".into()]
                             } else {
-                                vec!["    ld d, h".to_string(), "    ld e, l".to_string()]
+                                vec!["    ld d, h".into(), "    ld e, l".into()]
                             };
                             replace.insert(i, store_repl);
-                            replace.insert(load_idx, vec!["    ex de, hl".to_string()]);
+                            replace.insert(load_idx, vec!["    ex de, hl".into()]);
                             changed = true;
                             i = load_idx + 1;
                             continue;
@@ -392,12 +382,12 @@ pub(super) fn promote_single_block_spills_to_de(
                     let mut crossed_syn: Vec<String> = Vec::new();
                     for j in (i + 1)..end {
                         match &kinds[j] {
-                            LineKind::EmptyOrComment => {
-                                if lines[j].trim().starts_with("; @aun:") {
+                            RuleKind::EmptyOrComment => {
+                                if lines[j].is_barrier() {
                                     break;
                                 }
                             }
-                            LineKind::Label(lbl) => {
+                            RuleKind::Label(lbl) => {
                                 if is_bb_label(lbl)
                                     || span_label_refs
                                         .get(lbl)
@@ -407,13 +397,13 @@ pub(super) fn promote_single_block_spills_to_de(
                                 }
                                 crossed_syn.push(lbl.clone());
                             }
-                            LineKind::Directive => break,
-                            LineKind::Inst {
+                            RuleKind::Directive => break,
+                            RuleKind::Inst {
                                 mnemonic: m2,
                                 ops: ops2, .. } => {
                                 if m2 == "ld"
                                     && ops2.len() == 2
-                                    && parse_mem_ref(&ops2[1]) == Some(addr)
+                                    && memory_address(&ops2[1]) == Some(addr)
                                 {
                                     let dst = ops2[0].trim().to_ascii_lowercase();
                                     if dst.len() == 1
@@ -458,13 +448,13 @@ pub(super) fn promote_single_block_spills_to_de(
                                 && (dst_char == r
                                     || reg8_dead_after(lines, start, end, load_idx + 1, r))
                             {
-                                replace.insert(i, vec![format!("    ld {r}, a")]);
+                                replace.insert(i, vec![format!("    ld {r}, a").into()]);
                                 replace.insert(
                                     load_idx,
                                     if dst_char == r {
                                         Vec::new()
                                     } else {
-                                        vec![format!("    ld {dst_char}, {r}")]
+                                        vec![format!("    ld {dst_char}, {r}").into()]
                                     },
                                 );
                                 changed = true;
@@ -499,17 +489,17 @@ pub(super) fn promote_single_block_spills_to_de(
 /// `BC` is untouched in between, `BC` is dead afterward (or overwritten by `ld bc, (S)`),
 /// and `S` is referenced nowhere else in the function (or is single-block scratch dead after load).
 pub(super) fn promote_single_block_spills_to_bc(
-    lines: &[String],
+    lines: &[LirLine],
     fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
     fn_sb_ranges: &HashMap<String, (u16, u16)>,
     no_bc_fns: &HashSet<String>,
-) -> (Vec<String>, bool) {
+) -> (LineBuffer, bool) {
     let uchiguri_base = detect_uchiguri_base(lines);
-    let kinds: Vec<LineKind> = lines.iter().map(|l| classify_line(l)).collect();
+    let kinds: Vec<RuleKind> = lines.iter().map(|l| rule_view(l)).collect();
     let label_pos = build_label_positions(&kinds);
     let fn_spans = partition_fn_spans(&kinds, fn_private_ranges);
 
-    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    let mut out: LineBuffer = LineBuffer::with_capacity(lines.len());
     let mut changed = false;
 
     for (start, end, range_opt) in fn_spans {
@@ -517,12 +507,12 @@ pub(super) fn promote_single_block_spills_to_bc(
             out.extend_from_slice(&lines[start..end]);
             continue;
         };
-        let is_no_bc = matches!(&kinds[start], LineKind::Label(l) if no_bc_fns.contains(l));
+        let is_no_bc = matches!(&kinds[start], RuleKind::Label(l) if no_bc_fns.contains(l));
         if is_no_bc {
             out.extend_from_slice(&lines[start..end]);
             continue;
         }
-        let sb_range = if let LineKind::Label(lbl) = &kinds[start] {
+        let sb_range = if let RuleKind::Label(lbl) = &kinds[start] {
             fn_sb_ranges.get(lbl).copied()
         } else {
             None
@@ -531,12 +521,12 @@ pub(super) fn promote_single_block_spills_to_bc(
         // Count all memory references (reads and writes) to each address in this function.
         let mut ref_count: HashMap<MemAddr, usize> = HashMap::new();
         for kind in &kinds[start..end] {
-            if let LineKind::Inst { mnemonic, ops, .. } = kind
+            if let RuleKind::Inst { mnemonic, ops, .. } = kind
                 && mnemonic == "ld"
                 && ops.len() == 2
             {
                 for op in ops {
-                    if let Some(a) = parse_mem_ref(op) {
+                    if let Some(a) = memory_address(op) {
                         *ref_count.entry(a).or_insert(0) += 1;
                     }
                 }
@@ -544,15 +534,15 @@ pub(super) fn promote_single_block_spills_to_bc(
         }
 
         // Map line indices to replacement lines when a pair is promoted.
-        let mut replace: HashMap<usize, Vec<String>> = HashMap::new();
+        let mut replace: HashMap<usize, Vec<LirLine>> = HashMap::new();
         let mut in_guarded = false;
         let mut i = start;
         while i < end {
-            if matches!(kinds[i], LineKind::EmptyOrComment) {
-                let t = lines[i].trim();
-                if t == "; @aun:volatile_begin" || t == "; @aun:asm_begin" {
+            if matches!(kinds[i], RuleKind::EmptyOrComment) {
+                let t = lines[i].annotations.region;
+                if t == Some(LirRegion::VolatileBegin) || t == Some(LirRegion::AsmBegin) {
                     in_guarded = true;
-                } else if t == "; @aun:volatile_end" || t == "; @aun:asm_end" {
+                } else if t == Some(LirRegion::VolatileEnd) || t == Some(LirRegion::AsmEnd) {
                     in_guarded = false;
                 }
                 i += 1;
@@ -562,10 +552,10 @@ pub(super) fn promote_single_block_spills_to_bc(
                 i += 1;
                 continue;
             }
-            if let LineKind::Inst { mnemonic, ops, .. } = &kinds[i]
+            if let RuleKind::Inst { mnemonic, ops, .. } = &kinds[i]
                 && mnemonic == "ld"
                 && ops.len() == 2
-                && let Some(addr) = parse_mem_ref(&ops[0])
+                && let Some(addr) = memory_address(&ops[0])
                 && ops[1].eq_ignore_ascii_case("hl")
                 && in_private_ranges(addr, uchiguri_base, ranges)
                 && ref_count.get(&addr.add(1)).copied().unwrap_or(0) == 0
@@ -579,18 +569,18 @@ pub(super) fn promote_single_block_spills_to_bc(
                     let mut found_read: Option<(usize, String)> = None;
                     for j in (i + 1)..end {
                         match &kinds[j] {
-                            LineKind::Label(_) | LineKind::Directive => break,
-                            LineKind::EmptyOrComment => {
-                                if lines[j].trim().starts_with("; @aun:") {
+                            RuleKind::Label(_) | RuleKind::Directive => break,
+                            RuleKind::EmptyOrComment => {
+                                if lines[j].is_barrier() {
                                     break;
                                 }
                             }
-                            LineKind::Inst {
+                            RuleKind::Inst {
                                 mnemonic: m2,
                                 ops: ops2, .. } => {
                                 if m2 == "ld"
                                     && ops2.len() == 2
-                                    && parse_mem_ref(&ops2[1]) == Some(addr)
+                                    && memory_address(&ops2[1]) == Some(addr)
                                 {
                                     let dst = ops2[0].trim().to_ascii_lowercase();
                                     if matches!(dst.as_str(), "hl" | "de" | "bc") {
@@ -622,11 +612,11 @@ pub(super) fn promote_single_block_spills_to_bc(
                         && (load_dst == "bc"
                             || reg_pair_dead_after(lines, start, end, j + 1, 'b', 'c'))
                     {
-                        replace.insert(i, vec!["    ld b, h".to_string(), "    ld c, l".to_string()]);
+                        replace.insert(i, vec!["    ld b, h".into(), "    ld c, l".into()]);
                         let load_repl = match load_dst.as_str() {
                             "bc" => Vec::new(),
-                            "hl" => vec!["    ld h, b".to_string(), "    ld l, c".to_string()],
-                            "de" => vec!["    ld d, b".to_string(), "    ld e, c".to_string()],
+                            "hl" => vec!["    ld h, b".into(), "    ld l, c".into()],
+                            "de" => vec!["    ld d, b".into(), "    ld e, c".into()],
                             _ => unreachable!(),
                         };
                         replace.insert(j, load_repl);
@@ -661,11 +651,11 @@ struct PrivateFnCfg {
     safe_ranges: Vec<(u16, u16)>,
 }
 
-fn parse_u16_imm(op: &Operand) -> Option<u16> { op.immediate() }
+fn immediate_value(op: &Operand) -> Option<u16> { op.immediate() }
 
 fn build_private_fn_cfg(
-    lines: &[String],
-    kinds: &[LineKind],
+    lines: &[LirLine],
+    kinds: &[RuleKind],
     start: usize,
     end: usize,
     uchiguri_base: Option<u16>,
@@ -681,7 +671,7 @@ fn build_private_fn_cfg(
 
     for idx in start..end {
         match &kinds[idx] {
-            LineKind::Label(lbl) => {
+            RuleKind::Label(lbl) => {
                 if idx > cur_blk_start {
                     blk_ranges.push((cur_blk_start, idx));
                 }
@@ -689,18 +679,18 @@ fn build_private_fn_cfg(
                 label_to_blk.insert(lbl.clone(), bid);
                 cur_blk_start = idx;
             }
-            LineKind::Inst { mnemonic, ops, .. } => {
+            RuleKind::Inst { mnemonic, ops, .. } => {
                 if mnemonic == "jp" && ops.len() == 1 && ops[0].trim().starts_with('(') {
                     return None;
                 }
                 if mnemonic == "ld" && ops.len() == 2 {
                     let priv_imm = if uchiguri_base.is_none() {
-                        parse_u16_imm(&ops[1])
+                        immediate_value(&ops[1])
                             .filter(|&imm| in_ranges(imm, ranges))
                             .map(|imm| (imm, MemAddr::Fixed(imm)))
                     } else {
                         uchiguri_base.and_then(|base| {
-                            parse_imm_uchiguri_off(&ops[1])
+                            uchiguri_immediate(&ops[1])
                                 .filter(|&off| in_ranges(base.wrapping_add(off), ranges))
                                 .map(|off| (base.wrapping_add(off), MemAddr::Uchiguri(off)))
                         })
@@ -710,7 +700,7 @@ fn build_private_fn_cfg(
                             && next_non_comment(&kinds[..end], idx + 1).is_some_and(|ni| {
                                 matches!(
                                     &kinds[ni],
-                                    LineKind::Inst { mnemonic: nm, ops: nops, .. }
+                                    RuleKind::Inst { mnemonic: nm, ops: nops, .. }
                                         if matches!(nm.as_str(), "inc" | "dec")
                                             && nops.len() == 1
                                             && nops[0].eq_ignore_ascii_case("(hl)")
@@ -737,10 +727,7 @@ fn build_private_fn_cfg(
                 }
             }
             _ => {
-                let code = lines[idx].split(';').next().unwrap_or("").trim();
-                if let Some(rest) = code.strip_prefix(".dw ")
-                    && rest.split(',').any(|p| !p.trim().is_empty())
-                {
+                if matches!(&lines[idx].item, LirItem::DataWords(words) if !words.is_empty()) {
                     dw_targets = true;
                 }
             }
@@ -765,7 +752,7 @@ fn build_private_fn_cfg(
         let mut falls_through = true;
         let mut blk_end = be;
         for idx in bs..be {
-            let LineKind::Inst { mnemonic, ops, .. } = &kinds[idx] else {
+            let RuleKind::Inst { mnemonic, ops, .. } = &kinds[idx] else {
                 continue;
             };
             if matches!(mnemonic.as_str(), "ret" | "reti" | "retn" | "halt") && ops.is_empty() {
@@ -803,32 +790,18 @@ fn build_private_fn_cfg(
     })
 }
 
-fn reg8_slot_index(r: &str) -> Option<usize> {
-    match r.trim().to_ascii_lowercase().as_str() {
-        "a" => Some(0),
-        "b" => Some(1),
-        "c" => Some(2),
-        "d" => Some(3),
-        "e" => Some(4),
-        "h" => Some(5),
-        "l" => Some(6),
-        _ => None,
-    }
+fn reg8_slot_index(op: &Operand) -> Option<usize> {
+    use crate::lir::Reg8;
+    match op.value { OperandValue::Reg8(reg) => Some(match reg { Reg8::A=>0,Reg8::B=>1,Reg8::C=>2,Reg8::D=>3,Reg8::E=>4,Reg8::H=>5,Reg8::L=>6 }), _=>None }
 }
-
-fn reg_byte_indices(op: &str) -> Option<Vec<(u16, usize)>> {
-    match op.trim().to_ascii_lowercase().as_str() {
-        "a" => Some(vec![(0, 0)]),
-        "b" => Some(vec![(0, 1)]),
-        "c" => Some(vec![(0, 2)]),
-        "d" => Some(vec![(0, 3)]),
-        "e" => Some(vec![(0, 4)]),
-        "h" => Some(vec![(0, 5)]),
-        "l" => Some(vec![(0, 6)]),
-        "hl" => Some(vec![(0, 6), (1, 5)]),
-        "de" => Some(vec![(0, 4), (1, 3)]),
-        "bc" => Some(vec![(0, 2), (1, 1)]),
-        _ => None,
+fn reg_byte_indices(op: &Operand) -> Option<Vec<(u16, usize)>> {
+    use crate::lir::Reg16;
+    if let Some(index)=reg8_slot_index(op) { return Some(vec![(0,index)]); }
+    match op.value {
+        OperandValue::Reg16(Reg16::HL)=>Some(vec![(0,6),(1,5)]),
+        OperandValue::Reg16(Reg16::DE)=>Some(vec![(0,4),(1,3)]),
+        OperandValue::Reg16(Reg16::BC)=>Some(vec![(0,2),(1,1)]),
+        _=>None,
     }
 }
 
@@ -902,18 +875,18 @@ impl DupSpillState {
 
     fn step(
         &mut self,
-        line: &str,
-        kind: &LineKind,
+        line: &LirLine,
+        kind: &RuleKind,
         uchiguri_base: Option<u16>,
         ranges: &[(u16, u16)],
         fn_name: Option<&str>,
     ) {
-        let LineKind::Inst { mnemonic, ops, .. } = kind else {
+        let RuleKind::Inst { mnemonic, ops, .. } = kind else {
             return;
         };
         if mnemonic == "ld" && ops.len() == 2 {
             // Store `ld (addr), reg`
-            if let Some(addr) = parse_mem_ref(&ops[0]) {
+            if let Some(addr) = memory_address(&ops[0]) {
                 let w = reg_byte_width(&ops[1]);
                 // Any store ends what is known about the bytes it writes, even one outside the
                 // tracked ranges: a word store just below a tracked slot overlaps its first byte.
@@ -936,7 +909,7 @@ impl DupSpillState {
                 return;
             }
             // Load `ld reg, (addr)`
-            if let Some(addr) = parse_mem_ref(&ops[1]) {
+            if let Some(addr) = memory_address(&ops[1]) {
                 if let Some(r_bytes) = reg_byte_indices(&ops[0]) {
                     let is_priv = in_private_ranges(addr, uchiguri_base, ranges);
                     for (off, r_idx) in r_bytes {
@@ -990,10 +963,10 @@ impl DupSpillState {
         self.clear_regs_written_by(line);
     }
 
-    fn clear_regs_written_by(&mut self, line: &str) {
+    fn clear_regs_written_by(&mut self, line: &LirLine) {
         const REGS: [char; 7] = ['a', 'b', 'c', 'd', 'e', 'h', 'l'];
         for (idx, r) in REGS.into_iter().enumerate() {
-            if inst_reads_writes_reg8(&classify_line(line), r).1 {
+            if inst_reads_writes_reg8(&rule_view(line), r).1 {
                 self.reg_bytes[idx].clear();
             }
         }
@@ -1004,15 +977,15 @@ impl DupSpillState {
 /// within `fn_private_ranges` by forwarding reads of redundant copies to a canonical private slot,
 /// allowing `eliminate_dead_scratch_stores` to delete the redundant spill store.
 pub(super) fn coalesce_duplicate_private_spills(
-    lines: &[String],
+    lines: &[LirLine],
     fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
     fn_sb_ranges: &HashMap<String, (u16, u16)>,
-) -> (Vec<String>, bool) {
+) -> (LineBuffer, bool) {
     let uchiguri_base = detect_uchiguri_base(lines);
-    let kinds: Vec<LineKind> = lines.iter().map(|l| classify_line(l)).collect();
+    let kinds: Vec<RuleKind> = lines.iter().map(|l| rule_view(l)).collect();
     let fn_spans = partition_fn_spans(&kinds, fn_private_ranges);
 
-    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    let mut out: LineBuffer = LineBuffer::with_capacity(lines.len());
     let mut changed = false;
 
     for (start, end, range_opt) in fn_spans {
@@ -1021,7 +994,7 @@ pub(super) fn coalesce_duplicate_private_spills(
             continue;
         };
         let fn_name = match &kinds[start] {
-            LineKind::Label(lbl) => Some(lbl.as_str()),
+            RuleKind::Label(lbl) => Some(lbl.as_str()),
             _ => None,
         };
         let Some(cfg) = build_private_fn_cfg(lines, &kinds, start, end, uchiguri_base, ranges)
@@ -1034,10 +1007,10 @@ pub(super) fn coalesce_duplicate_private_spills(
         let mut guarded = vec![false; end - start];
         let mut in_guard = false;
         for idx in start..end {
-            let t = lines[idx].trim();
-            if t == "; @aun:volatile_begin" || t == "; @aun:asm_begin" {
+            let t = lines[idx].annotations.region;
+            if t == Some(LirRegion::VolatileBegin) || t == Some(LirRegion::AsmBegin) {
                 in_guard = true;
-            } else if t == "; @aun:volatile_end" || t == "; @aun:asm_end" {
+            } else if t == Some(LirRegion::VolatileEnd) || t == Some(LirRegion::AsmEnd) {
                 in_guard = false;
             }
             guarded[idx - start] = in_guard;
@@ -1104,11 +1077,11 @@ pub(super) fn coalesce_duplicate_private_spills(
         // Collect private slot bases `(addr, width)` and check for overlapping byte accesses.
         let mut slot_access_widths: HashMap<MemAddr, BTreeSet<u16>> = HashMap::new();
         for idx in start..end {
-            if let LineKind::Inst { mnemonic, ops, .. } = &kinds[idx]
+            if let RuleKind::Inst { mnemonic, ops, .. } = &kinds[idx]
                 && mnemonic == "ld"
                 && ops.len() == 2
             {
-                if let Some(a) = parse_mem_ref(&ops[0])
+                if let Some(a) = memory_address(&ops[0])
                     && in_private_ranges(a, uchiguri_base, safe_ranges)
                 {
                     slot_access_widths
@@ -1116,7 +1089,7 @@ pub(super) fn coalesce_duplicate_private_spills(
                         .or_default()
                         .insert(reg_byte_width(&ops[1]));
                 }
-                if let Some(a) = parse_mem_ref(&ops[1])
+                if let Some(a) = memory_address(&ops[1])
                     && in_private_ranges(a, uchiguri_base, safe_ranges)
                 {
                     slot_access_widths
@@ -1157,10 +1130,10 @@ pub(super) fn coalesce_duplicate_private_spills(
                     cur.clear_all();
                     continue;
                 }
-                if let LineKind::Inst { mnemonic, ops, .. } = &kinds[idx]
+                if let RuleKind::Inst { mnemonic, ops, .. } = &kinds[idx]
                     && mnemonic == "ld"
                     && ops.len() == 2
-                    && let Some(addr) = parse_mem_ref(&ops[1])
+                    && let Some(addr) = memory_address(&ops[1])
                     && in_private_ranges(addr, uchiguri_base, safe_ranges)
                     && reg_byte_indices(&ops[0]).is_some()
                 {
@@ -1227,7 +1200,7 @@ pub(super) fn coalesce_duplicate_private_spills(
             )
         };
 
-        let mut replace_line: HashMap<usize, String> = HashMap::new();
+        let mut replace_line: HashMap<usize, LirLine> = HashMap::new();
         for (idx, (addr, w, partners)) in read_candidates {
             let my_rank = rank_slot(addr, w);
             if let Some(best_y) = partners
@@ -1237,9 +1210,9 @@ pub(super) fn coalesce_duplicate_private_spills(
                 .filter(|&y| is_sb(addr, w) || !is_sb(y, w))
                 .filter(|&y| rank_slot(y, w) < my_rank)
                 .min_by_key(|&y| rank_slot(y, w))
-                && let LineKind::Inst { ops, .. } = &kinds[idx]
+                && let RuleKind::Inst { ops, .. } = &kinds[idx]
             {
-                replace_line.insert(idx, format!("    ld {}, ({})", ops[0], best_y.format_imm()));
+                replace_line.insert(idx, format!("    ld {}, ({})", ops[0], best_y.format_imm()).into());
                 changed = true;
             }
         }
@@ -1261,14 +1234,14 @@ pub(super) fn coalesce_duplicate_private_spills(
 /// byte addresses, along with an immediately preceding pure `ld reg, imm` when the very next
 /// surviving instruction overwrites `reg` without reading it.
 pub(super) fn eliminate_dead_scratch_stores(
-    lines: &[String],
+    lines: &[LirLine],
     fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
-) -> (Vec<String>, bool) {
+) -> (LineBuffer, bool) {
     let uchiguri_base = detect_uchiguri_base(lines);
-    let kinds: Vec<LineKind> = lines.iter().map(|l| classify_line(l)).collect();
+    let kinds: Vec<RuleKind> = lines.iter().map(|l| rule_view(l)).collect();
     let fn_spans = partition_fn_spans(&kinds, fn_private_ranges);
 
-    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    let mut out: LineBuffer = LineBuffer::with_capacity(lines.len());
     let mut changed = false;
     let label_pos = build_label_positions(&kinds);
 
@@ -1294,7 +1267,7 @@ pub(super) fn eliminate_dead_scratch_stores(
 
         for (b, &(bs, _)) in blk_ranges.iter().enumerate() {
             for idx in bs..eff_ends[b] {
-                let LineKind::Inst { mnemonic, ops, .. } = &kinds[idx] else {
+                let RuleKind::Inst { mnemonic, ops, .. } = &kinds[idx] else {
                     continue;
                 };
                 if let Some(&addr) = hl_rmw_insts.get(&idx) {
@@ -1304,7 +1277,7 @@ pub(super) fn eliminate_dead_scratch_stores(
                     kill_bytes[b].insert(addr);
                 }
                 if mnemonic == "ld" && ops.len() == 2 {
-                    if let Some(addr) = parse_mem_ref(&ops[1]) {
+                    if let Some(addr) = memory_address(&ops[1]) {
                         let w = reg_byte_width(&ops[0]);
                         for off in 0..w {
                             let byte_a = addr.add(off);
@@ -1313,7 +1286,7 @@ pub(super) fn eliminate_dead_scratch_stores(
                             }
                         }
                     }
-                    if let Some(addr) = parse_mem_ref(&ops[0]) {
+                    if let Some(addr) = memory_address(&ops[0]) {
                         let w = reg_byte_width(&ops[1]);
                         for off in 0..w {
                             kill_bytes[b].insert(addr.add(off));
@@ -1356,7 +1329,7 @@ pub(super) fn eliminate_dead_scratch_stores(
         for (b, &(bs, _)) in blk_ranges.iter().enumerate() {
             let mut live = live_out[b].clone();
             for idx in (bs..eff_ends[b]).rev() {
-                let LineKind::Inst { mnemonic, ops, .. } = &kinds[idx] else {
+                let RuleKind::Inst { mnemonic, ops, .. } = &kinds[idx] else {
                     continue;
                 };
                 if let Some(&addr) = hl_rmw_insts.get(&idx) {
@@ -1364,7 +1337,7 @@ pub(super) fn eliminate_dead_scratch_stores(
                     continue;
                 }
                 if mnemonic == "ld" && ops.len() == 2 {
-                    if let Some(addr) = parse_mem_ref(&ops[0])
+                    if let Some(addr) = memory_address(&ops[0])
                         && in_private_ranges(addr, uchiguri_base, &safe_ranges)
                     {
                         let w = reg_byte_width(&ops[1]);
@@ -1374,12 +1347,12 @@ pub(super) fn eliminate_dead_scratch_stores(
                             changed = true;
                             let reg = ops[1].to_ascii_lowercase();
                             let next_surviving = ((idx + 1)..end).find(|&ni| {
-                                !matches!(kinds[ni], LineKind::EmptyOrComment)
+                                !matches!(kinds[ni], RuleKind::EmptyOrComment)
                                     && !drop[ni - start]
                             });
                             let next_overwrites = next_surviving.is_some_and(|ni| {
                                 match &kinds[ni] {
-                                    LineKind::Inst {
+                                    RuleKind::Inst {
                                         mnemonic: nm,
                                         ops: nops, .. } => {
                                         (nm == "ld"
@@ -1406,9 +1379,9 @@ pub(super) fn eliminate_dead_scratch_stores(
                             if reg_dead
                                 && let Some(prev_inst) = (bs..idx)
                                     .rev()
-                                    .find(|&pi| !matches!(kinds[pi], LineKind::EmptyOrComment))
+                                    .find(|&pi| !matches!(kinds[pi], RuleKind::EmptyOrComment))
                                 && !drop[prev_inst - start]
-                                && let LineKind::Inst {
+                                && let RuleKind::Inst {
                                     mnemonic: pm,
                                     ops: pops, .. } = &kinds[prev_inst]
                                 && ((pm == "ld"
@@ -1416,7 +1389,7 @@ pub(super) fn eliminate_dead_scratch_stores(
                                     && pops[0].eq_ignore_ascii_case(&reg)
                                     && !pops[1].eq_ignore_ascii_case(&reg)
                                     && (!pops[1].starts_with('(')
-                                        || parse_mem_ref(&pops[1]).is_some_and(|src_a| {
+                                        || memory_address(&pops[1]).is_some_and(|src_a| {
                                             in_private_ranges(src_a, uchiguri_base, &safe_ranges)
                                         })))
                                     || (pm == "xor"
@@ -1432,13 +1405,13 @@ pub(super) fn eliminate_dead_scratch_stores(
                         for off in 0..w {
                             live.remove(&addr.add(off));
                         }
-                    } else if let Some(addr) = parse_mem_ref(&ops[0]) {
+                    } else if let Some(addr) = memory_address(&ops[0]) {
                         let w = reg_byte_width(&ops[1]);
                         for off in 0..w {
                             live.remove(&addr.add(off));
                         }
                     }
-                    if let Some(addr) = parse_mem_ref(&ops[1]) {
+                    if let Some(addr) = memory_address(&ops[1]) {
                         let w = reg_byte_width(&ops[0]);
                         for off in 0..w {
                             live.insert(addr.add(off));
@@ -1458,7 +1431,7 @@ pub(super) fn eliminate_dead_scratch_stores(
 }
 
 fn is_pure_bb_branch_stub(
-    kinds: &[LineKind],
+    kinds: &[RuleKind],
     label_pos: &HashMap<String, usize>,
     target: &str,
     end: usize,
@@ -1472,9 +1445,9 @@ fn is_pure_bb_branch_stub(
     let mut saw_jump = false;
     for k in (pos + 1)..end {
         match &kinds[k] {
-            LineKind::EmptyOrComment => {}
-            LineKind::Label(_) | LineKind::Directive => break,
-            LineKind::Inst { mnemonic, ops, .. } => {
+            RuleKind::EmptyOrComment => {}
+            RuleKind::Label(_) | RuleKind::Directive => break,
+            RuleKind::Inst { mnemonic, ops, .. } => {
                 if matches!(mnemonic.as_str(), "jp" | "jr")
                     && ops.last().is_some_and(|t| is_bb_label(t))
                 {
@@ -1493,11 +1466,11 @@ fn is_pure_bb_branch_stub(
 /// boundaries (labels, jumps, returns), any store `ld (addr), reg` whose bytes are not read
 /// before the next overwrite or end of the basic block is dead and removed!
 pub(super) fn eliminate_dead_bb_scratch_stores(
-    lines: &[String],
+    lines: &[LirLine],
     fn_sb_ranges: &HashMap<String, (u16, u16)>,
-) -> (Vec<String>, bool) {
+) -> (LineBuffer, bool) {
     let uchiguri_base = detect_uchiguri_base(lines);
-    let kinds: Vec<LineKind> = lines.iter().map(|l| classify_line(l)).collect();
+    let kinds: Vec<RuleKind> = lines.iter().map(|l| rule_view(l)).collect();
     let label_pos = build_label_positions(&kinds);
     let wrapped: HashMap<String, Vec<(u16, u16)>> = fn_sb_ranges
         .iter()
@@ -1515,7 +1488,7 @@ pub(super) fn eliminate_dead_bb_scratch_stores(
         let (lo, hi) = ranges[0];
         let mut has_backward_ref: HashSet<String> = HashSet::new();
         for (idx, kind) in kinds.iter().enumerate().take(end).skip(start) {
-            if let LineKind::Inst { mnemonic, ops, .. } = kind
+            if let RuleKind::Inst { mnemonic, ops, .. } = kind
                 && matches!(mnemonic.as_str(), "jp" | "jr" | "djnz")
                 && let Some(t) = ops.last()
                 && label_pos.get(t.as_str()).is_some_and(|&lp| lp < idx)
@@ -1530,13 +1503,13 @@ pub(super) fn eliminate_dead_bb_scratch_stores(
 
         for idx in (start..end).rev() {
             match &kinds[idx] {
-                LineKind::EmptyOrComment => {}
-                LineKind::Directive => {
+                RuleKind::EmptyOrComment => {}
+                RuleKind::Directive => {
                     live_bytes.clear();
                     all_sb_live = false;
                     live_at_label.clear();
                 }
-                LineKind::Label(lbl) => {
+                RuleKind::Label(lbl) => {
                     if is_bb_label(lbl) || idx == start {
                         live_bytes.clear();
                         all_sb_live = false;
@@ -1548,7 +1521,7 @@ pub(super) fn eliminate_dead_bb_scratch_stores(
                         live_at_label.insert(lbl.clone(), (live_bytes.clone(), all_sb_live));
                     }
                 }
-                LineKind::Inst { mnemonic, ops, .. } => {
+                RuleKind::Inst { mnemonic, ops, .. } => {
                     if matches!(mnemonic.as_str(), "ret" | "reti" | "halt") && ops.is_empty() {
                         live_bytes.clear();
                         all_sb_live = false;
@@ -1588,7 +1561,7 @@ pub(super) fn eliminate_dead_bb_scratch_stores(
                     }
                     if mnemonic == "ld" && ops.len() == 2 {
                         // Store `ld (addr), reg`
-                        if let Some(addr) = parse_mem_ref(&ops[0]) {
+                        if let Some(addr) = memory_address(&ops[0]) {
                             let is_16 = matches!(
                                 ops[1].to_ascii_lowercase().as_str(),
                                 "hl" | "de" | "bc" | "ix" | "iy" | "sp"
@@ -1609,7 +1582,7 @@ pub(super) fn eliminate_dead_bb_scratch_stores(
                             continue;
                         }
                         // Load `ld reg, (addr)`
-                        if let Some(addr) = parse_mem_ref(&ops[1]) {
+                        if let Some(addr) = memory_address(&ops[1]) {
                             let is_16 = matches!(
                                 ops[0].to_ascii_lowercase().as_str(),
                                 "hl" | "de" | "bc" | "ix" | "iy" | "sp"
@@ -1627,9 +1600,9 @@ pub(super) fn eliminate_dead_bb_scratch_stores(
     }
 
     if !changed {
-        return (lines.to_vec(), false);
+        return (lines.to_vec().into(), false);
     }
-    let out: Vec<String> = lines
+    let out: LineBuffer = lines
         .iter()
         .enumerate()
         .filter(|&(i, _)| !drop[i])
@@ -1675,29 +1648,29 @@ impl StackSpillKind {
         }
     }
 
-    fn push_lines(self) -> Vec<String> {
+    fn push_lines(self) -> Vec<LirLine> {
         match self {
-            Self::Reg16(r) => vec![format!("    push {r}")],
-            Self::RegA => vec!["    push af".to_string()],
+            Self::Reg16(r) => vec![format!("    push {r}").into()],
+            Self::RegA => vec!["    push af".into()],
         }
     }
 
-    fn pop_lines(self) -> Vec<String> {
+    fn pop_lines(self) -> Vec<LirLine> {
         match self {
-            Self::Reg16(r) => vec![format!("    pop {r}")],
-            Self::RegA => vec!["    pop af".to_string()],
+            Self::Reg16(r) => vec![format!("    pop {r}").into()],
+            Self::RegA => vec!["    pop af".into()],
         }
     }
 }
 
 /// Returns `true` if `pop af` at `load_idx` cannot observe/corrupt live CPU flags.
-fn pop_af_flags_safe(kinds: &[LineKind], start: usize) -> bool {
+fn pop_af_flags_safe(kinds: &[RuleKind], start: usize) -> bool {
     let mut k = start;
     while k < kinds.len() {
         match &kinds[k] {
-            LineKind::EmptyOrComment => k += 1,
-            LineKind::Label(_) | LineKind::Directive => return false,
-            kind @ LineKind::Inst { mnemonic, ops, .. } => {
+            RuleKind::EmptyOrComment => k += 1,
+            RuleKind::Label(_) | RuleKind::Directive => return false,
+            kind @ RuleKind::Inst { mnemonic, ops, .. } => {
                 if reads_flags(kind)
                     || (mnemonic == "ex" && ops.first().is_some_and(|o| o.eq_ignore_ascii_case("af")))
                 {
@@ -1732,12 +1705,12 @@ fn pop_af_flags_safe(kinds: &[LineKind], start: usize) -> bool {
 /// ... `ld hl/de/bc/a, (nn)`) in `fn_sb_ranges` and function-unique private locals to `push`/`pop`
 /// (including 16-bit store -> 8-bit load spills via `push af`/`pop af` or `push rr`/`pop af`).
 pub(super) fn promote_single_block_spills_to_stack(
-    lines: &[String],
+    lines: &[LirLine],
     fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
     fn_sb_ranges: &HashMap<String, (u16, u16)>,
-) -> (Vec<String>, bool) {
+) -> (LineBuffer, bool) {
     let uchiguri_base = detect_uchiguri_base(lines);
-    let kinds: Vec<LineKind> = lines.iter().map(|l| classify_line(l)).collect();
+    let kinds: Vec<RuleKind> = lines.iter().map(|l| rule_view(l)).collect();
     let label_pos = build_label_positions(&kinds);
     let mut combined_ranges: HashMap<String, Vec<(u16, u16)>> = fn_private_ranges.clone();
     for (k, &r) in fn_sb_ranges {
@@ -1745,16 +1718,16 @@ pub(super) fn promote_single_block_spills_to_stack(
     }
     let fn_spans = partition_fn_spans(&kinds, &combined_ranges);
 
-    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    let mut out: LineBuffer = LineBuffer::with_capacity(lines.len());
     let mut changed = false;
 
     for (start, end, _) in fn_spans {
-        let sb_range = if let LineKind::Label(lbl) = &kinds[start] {
+        let sb_range = if let RuleKind::Label(lbl) = &kinds[start] {
             fn_sb_ranges.get(lbl).copied()
         } else {
             None
         };
-        let priv_ranges = if let LineKind::Label(lbl) = &kinds[start] {
+        let priv_ranges = if let RuleKind::Label(lbl) = &kinds[start] {
             fn_private_ranges.get(lbl).map(Vec::as_slice)
         } else {
             None
@@ -1767,21 +1740,21 @@ pub(super) fn promote_single_block_spills_to_stack(
         let mut ref_count: HashMap<MemAddr, usize> = HashMap::new();
         let mut imm_taken_ranges: Vec<(u16, u16)> = Vec::new();
         for kind in &kinds[start..end] {
-            if let LineKind::Inst { mnemonic, ops, .. } = kind
+            if let RuleKind::Inst { mnemonic, ops, .. } = kind
                 && mnemonic == "ld"
                 && ops.len() == 2
             {
                 for op in ops {
-                    if let Some(a) = parse_mem_ref(op) {
+                    if let Some(a) = memory_address(op) {
                         *ref_count.entry(a).or_insert(0) += 1;
                     }
                 }
                 if let Some(pr) = priv_ranges {
                     let abs_imm = if uchiguri_base.is_none() {
-                        parse_u16_imm(&ops[1]).filter(|&imm| in_ranges(imm, pr))
+                        immediate_value(&ops[1]).filter(|&imm| in_ranges(imm, pr))
                     } else {
                         uchiguri_base.and_then(|base| {
-                            parse_imm_uchiguri_off(&ops[1])
+                            uchiguri_immediate(&ops[1])
                                 .map(|off| base.wrapping_add(off))
                                 .filter(|&imm| in_ranges(imm, pr))
                         })
@@ -1797,17 +1770,17 @@ pub(super) fn promote_single_block_spills_to_stack(
             }
         }
 
-        let mut replace: HashMap<usize, Vec<String>> = HashMap::new();
+        let mut replace: HashMap<usize, Vec<LirLine>> = HashMap::new();
         // Partition the function into straight-line intra-block regions separated by labels/directives.
         let mut reg_start = start;
         while reg_start < end {
-            if matches!(kinds[reg_start], LineKind::Label(_) | LineKind::Directive) {
+            if matches!(kinds[reg_start], RuleKind::Label(_) | RuleKind::Directive) {
                 reg_start += 1;
                 continue;
             }
             let mut reg_end = reg_start;
             while reg_end < end
-                && !matches!(kinds[reg_end], LineKind::Label(_) | LineKind::Directive)
+                && !matches!(kinds[reg_end], RuleKind::Label(_) | RuleKind::Directive)
             {
                 reg_end += 1;
             }
@@ -1816,19 +1789,19 @@ pub(super) fn promote_single_block_spills_to_stack(
             struct StackCand {
                 store_idx: usize,
                 load_idx: usize,
-                push: Vec<String>,
-                pop: Vec<String>,
+                push: Vec<LirLine>,
+                pop: Vec<LirLine>,
             }
             let mut cands: Vec<StackCand> = Vec::new();
 
             for i in reg_start..reg_end {
-                let LineKind::Inst { mnemonic, ops, .. } = &kinds[i] else {
+                let RuleKind::Inst { mnemonic, ops, .. } = &kinds[i] else {
                     continue;
                 };
                 if mnemonic != "ld" || ops.len() != 2 {
                     continue;
                 }
-                let Some(addr) = parse_mem_ref(&ops[0]) else {
+                let Some(addr) = memory_address(&ops[0]) else {
                     continue;
                 };
                 let Some(store_kind) = StackSpillKind::from_reg(&ops[1]) else {
@@ -1851,7 +1824,7 @@ pub(super) fn promote_single_block_spills_to_stack(
                 let mut depth: isize = 0;
                 let mut found: Option<(usize, StackSpillKind, bool)> = None;
                 for j in (i + 1)..reg_end {
-                    let LineKind::Inst {
+                    let RuleKind::Inst {
                         mnemonic: m2,
                         ops: ops2, .. } = &kinds[j]
                     else {
@@ -1890,7 +1863,7 @@ pub(super) fn promote_single_block_spills_to_stack(
                     }
 
                     if m2 == "ld" && ops2.len() == 2 {
-                        if let Some(load_addr) = parse_mem_ref(&ops2[1])
+                        if let Some(load_addr) = memory_address(&ops2[1])
                             && mem_ranges_overlap(load_addr, reg_byte_width(&ops2[0]), addr, sz)
                         {
                             if depth == 0
@@ -1907,7 +1880,7 @@ pub(super) fn promote_single_block_spills_to_stack(
                             }
                             break;
                         }
-                        if let Some(st_addr) = parse_mem_ref(&ops2[0])
+                        if let Some(st_addr) = memory_address(&ops2[0])
                             && mem_ranges_overlap(st_addr, reg_byte_width(&ops2[1]), addr, sz)
                         {
                             break;
@@ -1944,17 +1917,17 @@ pub(super) fn promote_single_block_spills_to_stack(
 
                 let (push_lines, pop_lines) = if sz == 2 && matches!(load_kind, StackSpillKind::RegA) {
                     if is_hi_byte {
-                        (store_kind.push_lines(), vec!["    pop af".to_string()])
+                        (store_kind.push_lines(), vec!["    pop af".into()])
                     } else {
                         if !reg_a_dead_after(&kinds[..reg_end], &label_pos, i + 1) {
                             continue;
                         }
                         (
                             vec![
-                                format!("    ld a, {}", store_kind.lo_reg8()),
-                                "    push af".to_string(),
+                                format!("    ld a, {}", store_kind.lo_reg8()).into(),
+                                "    push af".into(),
                             ],
-                            vec!["    pop af".to_string()],
+                            vec!["    pop af".into()],
                         )
                     }
                 } else {
@@ -2017,12 +1990,12 @@ pub(super) fn promote_single_block_spills_to_stack(
 ///   when `a`/`hl` is dead after the copy (`-6 B`), or
 /// - `ld (S2), a` ... `ld a, (S2)` when `a`/`hl` is still live (`-3 B`).
 pub(super) fn coalesce_forward_store_copies(
-    lines: &[String],
+    lines: &[LirLine],
     fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
     fn_sb_ranges: &HashMap<String, (u16, u16)>,
-) -> (Vec<String>, bool) {
+) -> (LineBuffer, bool) {
     let uchiguri_base = detect_uchiguri_base(lines);
-    let kinds: Vec<LineKind> = lines.iter().map(|l| classify_line(l)).collect();
+    let kinds: Vec<RuleKind> = lines.iter().map(|l| rule_view(l)).collect();
     let label_pos = build_label_positions(&kinds);
 
     let mut fn_spans: Vec<(usize, usize, Option<(u16, u16)>, Option<&[(u16, u16)]>)> = Vec::new();
@@ -2032,13 +2005,13 @@ pub(super) fn coalesce_forward_store_copies(
     let mut cur_priv: Option<&[(u16, u16)]> = None;
     for (idx, kind) in kinds.iter().enumerate() {
         let is_new_fn = match kind {
-            LineKind::Label(lbl) => {
+            RuleKind::Label(lbl) => {
                 cur_fn.is_none()
                     || fn_sb_ranges.contains_key(lbl)
                     || fn_private_ranges.contains_key(lbl)
                     || !is_intra_fn_label(lbl, cur_fn)
             }
-            LineKind::Directive => true,
+            RuleKind::Directive => true,
             _ => false,
         };
         if is_new_fn {
@@ -2047,7 +2020,7 @@ pub(super) fn coalesce_forward_store_copies(
             }
             cur_start = idx;
             match kind {
-                LineKind::Label(lbl) => {
+                RuleKind::Label(lbl) => {
                     cur_fn = Some(lbl.as_str());
                     cur_sb = fn_sb_ranges.get(lbl).copied();
                     cur_priv = fn_private_ranges.get(lbl).map(Vec::as_slice);
@@ -2064,7 +2037,7 @@ pub(super) fn coalesce_forward_store_copies(
         fn_spans.push((cur_start, lines.len(), cur_sb, cur_priv));
     }
 
-    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    let mut out: LineBuffer = LineBuffer::with_capacity(lines.len());
     let mut changed = false;
 
     for (start, end, sb_opt, priv_opt) in fn_spans {
@@ -2074,17 +2047,17 @@ pub(super) fn coalesce_forward_store_copies(
         };
         let priv_ranges = priv_opt.unwrap_or(&[]);
 
-        let mut replace: HashMap<usize, Option<String>> = HashMap::new();
+        let mut replace: HashMap<usize, Option<LirLine>> = HashMap::new();
         let mut touched: HashSet<usize> = HashSet::new();
         let mut in_guard = false;
 
         for idx in start..end {
-            let trimmed = lines[idx].trim();
-            if trimmed == "; @aun:volatile_begin" || trimmed == "; @aun:asm_begin" {
+            let trimmed = lines[idx].annotations.region;
+            if trimmed == Some(LirRegion::VolatileBegin) || trimmed == Some(LirRegion::AsmBegin) {
                 in_guard = true;
                 continue;
             }
-            if trimmed == "; @aun:volatile_end" || trimmed == "; @aun:asm_end" {
+            if trimmed == Some(LirRegion::VolatileEnd) || trimmed == Some(LirRegion::AsmEnd) {
                 in_guard = false;
                 continue;
             }
@@ -2092,7 +2065,7 @@ pub(super) fn coalesce_forward_store_copies(
                 continue;
             }
 
-            let LineKind::Inst { mnemonic, ops, .. } = &kinds[idx] else {
+            let RuleKind::Inst { mnemonic, ops, .. } = &kinds[idx] else {
                 continue;
             };
             if mnemonic != "ld" || ops.len() != 2 {
@@ -2104,7 +2077,7 @@ pub(super) fn coalesce_forward_store_copies(
                 "hl" => 2,
                 _ => continue,
             };
-            let Some(s1) = parse_mem_ref(&ops[0]) else {
+            let Some(s1) = memory_address(&ops[0]) else {
                 continue;
             };
             if !addr_in_sb(s1, uchiguri_base, sz, sb_lo, sb_hi) {
@@ -2117,8 +2090,8 @@ pub(super) fn coalesce_forward_store_copies(
             let mut found: Option<(usize, usize, MemAddr, String)> = None;
 
             for k in (idx + 1)..end {
-                let kt = lines[k].trim();
-                if kt == "; @aun:volatile_begin" || kt == "; @aun:asm_begin" {
+                let kt = lines[k].annotations.region;
+                if kt == Some(LirRegion::VolatileBegin) || kt == Some(LirRegion::AsmBegin) {
                     scan_guard = true;
                     break;
                 }
@@ -2126,9 +2099,9 @@ pub(super) fn coalesce_forward_store_copies(
                     break;
                 }
                 match &kinds[k] {
-                    LineKind::EmptyOrComment => continue,
-                    LineKind::Label(_) | LineKind::Directive => break,
-                    LineKind::Inst {
+                    RuleKind::EmptyOrComment => continue,
+                    RuleKind::Label(_) | RuleKind::Directive => break,
+                    RuleKind::Inst {
                         mnemonic: km,
                         ops: kops, .. } => {
                         if matches!(
@@ -2141,19 +2114,19 @@ pub(super) fn coalesce_forward_store_copies(
                         if km == "ld"
                             && kops.len() == 2
                             && kops[0].trim().eq_ignore_ascii_case(&reg_lower)
-                            && parse_mem_ref(&kops[1]) == Some(s1)
+                            && memory_address(&kops[1]) == Some(s1)
                         {
                             // Found `ld r, (S1)`! Check immediately following `ld (S2), r`.
                             if let Some(copy_idx) = next_non_comment(&kinds, k + 1)
                                 && copy_idx < end
                                 && !touched.contains(&copy_idx)
-                                && let LineKind::Inst {
+                                && let RuleKind::Inst {
                                     mnemonic: cm,
                                     ops: cops, .. } = &kinds[copy_idx]
                                 && cm == "ld"
                                 && cops.len() == 2
                                 && cops[1].trim().eq_ignore_ascii_case(&reg_lower)
-                                && let Some(s2) = parse_mem_ref(&cops[0])
+                                && let Some(s2) = memory_address(&cops[0])
                                 && s2 != s1
                                 && !mem_ranges_overlap(s1, sz, s2, sz)
                             {
@@ -2211,10 +2184,10 @@ pub(super) fn coalesce_forward_store_copies(
                 if k == load_idx {
                     return false;
                 }
-                if let LineKind::Inst { mnemonic: km, ops: kops, .. } = &kinds[k]
+                if let RuleKind::Inst { mnemonic: km, ops: kops, .. } = &kinds[k]
                     && km == "ld"
                     && kops.len() == 2
-                    && let Some(ra) = parse_mem_ref(&kops[1])
+                    && let Some(ra) = memory_address(&kops[1])
                     && mem_ranges_overlap(ra, reg_byte_width(&kops[0]), s1, sz)
                 {
                     return true;
@@ -2234,12 +2207,12 @@ pub(super) fn coalesce_forward_store_copies(
             for k in idx..=copy_idx {
                 touched.insert(k);
             }
-            replace.insert(idx, Some(format!("    ld {s2_text}, {reg_lower}")));
+            replace.insert(idx, Some(format!("    ld {s2_text}, {reg_lower}").into()));
             if reg_dead {
                 replace.insert(load_idx, None);
                 replace.insert(copy_idx, None);
             } else {
-                replace.insert(load_idx, Some(format!("    ld {reg_lower}, {s2_text}")));
+                replace.insert(load_idx, Some(format!("    ld {reg_lower}, {s2_text}").into()));
                 replace.insert(copy_idx, None);
             }
             changed = true;
@@ -2272,35 +2245,35 @@ pub(super) fn coalesce_forward_store_copies(
 /// becomes `ld e, (ix + d); ld d, (ix + d + 1)` at the reload (`-7 B`, `-36 T`). Also for
 /// `IY`, and for a `bc` or `hl` reload.
 pub(super) fn rematerialize_indexed_spills(
-    lines: &[String],
+    lines: &[LirLine],
     fn_sb_ranges: &HashMap<String, (u16, u16)>,
-) -> (Vec<String>, bool) {
+) -> (LineBuffer, bool) {
     let uchiguri_base = detect_uchiguri_base(lines);
-    let kinds: Vec<LineKind> = lines.iter().map(|l| classify_line(l)).collect();
+    let kinds: Vec<RuleKind> = lines.iter().map(|l| rule_view(l)).collect();
     let label_pos = build_label_positions(&kinds);
     let mut sb: Option<(u16, u16)> = None;
     let mut cur_fn: Option<&str> = None;
     let mut drop: HashSet<usize> = HashSet::new();
-    let mut replace: HashMap<usize, [String; 2]> = HashMap::new();
+    let mut replace: HashMap<usize, [LirLine; 2]> = HashMap::new();
     let mut guard = false;
     let inst = |i: usize| match &kinds[i] {
-        LineKind::Inst { mnemonic, ops, .. } => Some((mnemonic.as_str(), ops.as_slice())),
+        RuleKind::Inst { mnemonic, ops, .. } => Some((mnemonic.as_str(), ops.as_slice())),
         _ => None,
     };
     for idx in 0..lines.len() {
-        let t = lines[idx].trim();
-        if t == "; @aun:volatile_begin" || t == "; @aun:asm_begin" {
+        let t = lines[idx].annotations.region;
+        if t == Some(LirRegion::VolatileBegin) || t == Some(LirRegion::AsmBegin) {
             guard = true;
-        } else if t == "; @aun:volatile_end" || t == "; @aun:asm_end" {
+        } else if t == Some(LirRegion::VolatileEnd) || t == Some(LirRegion::AsmEnd) {
             guard = false;
         }
         match &kinds[idx] {
-            LineKind::Label(lbl) if cur_fn.is_none() || !is_intra_fn_label(lbl, cur_fn) => {
+            RuleKind::Label(lbl) if cur_fn.is_none() || !is_intra_fn_label(lbl, cur_fn) => {
                 cur_fn = Some(lbl.as_str());
                 sb = fn_sb_ranges.get(lbl).copied();
                 continue;
             }
-            LineKind::Directive => {
+            RuleKind::Directive => {
                 cur_fn = None;
                 sb = None;
                 continue;
@@ -2321,10 +2294,10 @@ pub(super) fn rematerialize_indexed_spills(
         else {
             continue;
         };
-        let idx_reg = if parse_ix_disp(lo_src).is_some() { "ix" } else { "iy" };
-        let disp = |op: &Operand| if idx_reg == "ix" { parse_ix_disp(op) } else { parse_iy_disp(op) };
+        let idx_reg = if ix_displacement(lo_src).is_some() { "ix" } else { "iy" };
+        let disp = |op: &Operand| if idx_reg == "ix" { ix_displacement(op) } else { iy_displacement(op) };
         let (Some(d), Some(d1)) = (disp(lo_src), disp(hi_src)) else { continue };
-        let Some(slot) = parse_mem_ref(st_dst) else { continue };
+        let Some(slot) = memory_address(st_dst) else { continue };
         if !lo_reg.eq_ignore_ascii_case("l")
             || !hi_reg.eq_ignore_ascii_case("h")
             || i16::from(d1) != i16::from(d) + 1
@@ -2338,20 +2311,20 @@ pub(super) fn rematerialize_indexed_spills(
         let mut reload: Option<(usize, &str)> = None;
         let mut k = i2 + 1;
         while k < lines.len() {
-            let kt = lines[k].trim();
-            if kt.starts_with("; @aun:") {
+            let kt = lines[k].annotations.region;
+            if kt.is_some() {
                 break;
             }
             match &kinds[k] {
-                LineKind::EmptyOrComment => {
+                RuleKind::EmptyOrComment => {
                     k += 1;
                     continue;
                 }
-                LineKind::Label(_) | LineKind::Directive => break,
-                LineKind::Inst { mnemonic: m, ops, .. } => {
+                RuleKind::Label(_) | RuleKind::Directive => break,
+                RuleKind::Inst { mnemonic: m, ops, .. } => {
                     if m == "ld"
                         && ops.len() == 2
-                        && parse_mem_ref(&ops[1]) == Some(slot)
+                        && memory_address(&ops[1]) == Some(slot)
                         && let Some(pair) = ["de", "bc", "hl"]
                             .into_iter()
                             .find(|r| ops[0].eq_ignore_ascii_case(r))
@@ -2369,7 +2342,7 @@ pub(super) fn rematerialize_indexed_spills(
                     // A write may only target other fixed addresses that miss `S`.
                     let safe_write = m == "ld"
                         && ops.len() == 2
-                        && parse_mem_ref(&ops[0]).is_some_and(|a| !mem_ranges_overlap(a, 2, slot, 2));
+                        && memory_address(&ops[0]).is_some_and(|a| !mem_ranges_overlap(a, 2, slot, 2));
                     let touches_idx_reg = ops.iter().any(|o| o.trim().eq_ignore_ascii_case(idx_reg));
                     if matches!(m.as_str(), "jp" | "jr" | "djnz" | "call" | "rst" | "ret" | "reti" | "retn" | "halt")
                         || (writes_mem && !safe_write)
@@ -2395,15 +2368,15 @@ pub(super) fn rematerialize_indexed_spills(
         replace.insert(
             rk,
             [
-                format!("    ld {lo}, {}", lo_src.trim()),
-                format!("    ld {hi}, {}", hi_src.trim()),
+                format!("    ld {lo}, {}", lo_src.trim()).into(),
+                format!("    ld {hi}, {}", hi_src.trim()).into(),
             ],
         );
     }
     if replace.is_empty() {
-        return (lines.to_vec(), false);
+        return (lines.to_vec().into(), false);
     }
-    let mut out = Vec::with_capacity(lines.len());
+    let mut out = LineBuffer::with_capacity(lines.len());
     for (i, l) in lines.iter().enumerate() {
         if drop.contains(&i) {
             continue;

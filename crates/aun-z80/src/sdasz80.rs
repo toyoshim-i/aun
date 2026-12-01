@@ -44,8 +44,17 @@ pub fn emit_sdasz80_with_options(
 
 /// Shared final lowering used by emission and budget verification.
 pub(crate) fn prepare_sdasz80_lir(zilog_asm: &str, program: &IrProgram) -> Vec<LirItem> {
-    let mut items = parse_zilog_to_lir(zilog_asm);
-    let mut annots = crate::superopt::parse_annotations(zilog_asm);
+    let items = parse_zilog_to_lir(zilog_asm);
+    let annots = crate::superopt::parse_annotations(zilog_asm);
+    prepare_items(items, annots, program)
+}
+
+pub(crate) fn prepare_sdasz80_emission(stream: crate::lir::LirEmission, program: &IrProgram) -> Vec<LirItem> {
+    let (items, annots) = crate::superopt::emission_parts(stream);
+    prepare_items(items, annots, program)
+}
+
+fn prepare_items(mut items: Vec<LirItem>, mut annots: Vec<crate::superopt::Annot>, program: &IrProgram) -> Vec<LirItem> {
     crate::jumptable::compress_jump_tables_with_annots(
         program,
         &mut items,

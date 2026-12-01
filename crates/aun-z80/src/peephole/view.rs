@@ -117,13 +117,13 @@ impl fmt::Display for Operand {
     }
 }
 
-pub(super) fn view(line: &LirLine) -> LineKind {
+pub(super) fn view(line: &LirLine) -> RuleKind {
     let inst = match &line.item {
-        LirItem::Inst(LirInst::Raw(_)) => return LineKind::Directive,
+        LirItem::Inst(LirInst::Raw(_)) => return RuleKind::Directive,
         LirItem::Inst(inst) => inst,
-        LirItem::Blank | LirItem::Comment(_) => return LineKind::EmptyOrComment,
-        LirItem::Label(label) => return LineKind::Label(label.clone()),
-        _ => return LineKind::Directive,
+        LirItem::Blank | LirItem::Comment(_) => return RuleKind::EmptyOrComment,
+        LirItem::Label(label) => return RuleKind::Label(label.clone()),
+        _ => return RuleKind::Directive,
     };
     let (name, ops): (&str, Vec<Operand>) = match inst {
         LirInst::Ld8 { dst, src } => ("ld", vec![Operand::r8(*dst), Operand::op8(*src)]),
@@ -255,7 +255,7 @@ pub(super) fn view(line: &LirLine) -> LineKind {
         LirInst::Retn => ("retn", vec![]),
         LirInst::Raw(_) => unreachable!(),
     };
-    LineKind::Inst {
+    RuleKind::Inst {
         mnemonic: name.into(),
         ops,
         inst: inst.clone(),

@@ -20,6 +20,7 @@ pub struct LirAnnotations {
     pub uses: Option<Vec<Reg8>>,
     pub live: Option<Vec<Reg8>>,
     pub region: Option<LirRegion>,
+    pub barrier: bool,
 }
 
 impl LirAnnotations {
@@ -43,6 +44,7 @@ impl LirAnnotations {
             Some(regs)
         };
         Self {
+            barrier: line.trim_start().starts_with("; @aun:"),
             uses: regs("@uses="),
             live: regs("@live="),
             region: match comment.trim() {
@@ -56,7 +58,7 @@ impl LirAnnotations {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LirLine {
     pub item: LirItem,
     pub annotations: LirAnnotations,
@@ -122,12 +124,38 @@ impl LirLine {
     /// Unsupported directives and label-plus-instruction syntax remain opaque
     /// boundaries, matching the legacy text API. Equates keep their old position
     /// in a block; they must not silently change CFG decisions during migration.
+    pub(crate) fn is_barrier(&self) -> bool {
+        self.annotations.barrier || self.annotations.region.is_some()
+    }
+
     pub(crate) fn is_legacy_directive(&self) -> bool {
         match &self.item {
             LirItem::Org(_) | LirItem::DataBytes(_) | LirItem::DataWords(_) => true,
             LirItem::Inst(LirInst::Raw(code)) => code.starts_with('.') || code.contains(':'),
             _ => false,
         }
+    }
+}
+
+impl std::ops::Deref for LirLine {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.spelling
+    }
+}
+impl std::borrow::Borrow<str> for LirLine {
+    fn borrow(&self) -> &str {
+        &self.spelling
+    }
+}
+impl From<String> for LirLine {
+    fn from(text: String) -> Self {
+        Self::parse(text)
+    }
+}
+impl From<&str> for LirLine {
+    fn from(text: &str) -> Self {
+        Self::parse(text.to_string())
     }
 }
 
@@ -140,6 +168,29 @@ pub struct LirEmission {
 impl LirEmission {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn into_lines(self) -> Vec<LirLine> {
+        assert!(!self.in_asm, "unfinished inline assembly");
+        self.lines
+            .into_iter()
+            .map(|mut line| {
+                line.spelling = line.spelling.trim_end_matches(['\r', '\n']).to_string();
+                line
+            })
+            .collect()
+    }
+    pub(crate) fn from_lines(lines: Vec<LirLine>) -> Self {
+        Self {
+            lines: lines
+                .into_iter()
+                .map(|mut line| {
+                    line.spelling.push('\n');
+                    line
+                })
+                .collect(),
+            in_asm: false,
+        }
     }
 
     pub fn lines(&self) -> &[LirLine] {

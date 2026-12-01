@@ -52,6 +52,18 @@ pub struct Annot {
     pub live: Option<u16>,
 }
 
+/// Take codegen/peephole LIR directly, preserving typed liveness metadata.
+pub(crate) fn emission_parts(stream: crate::lir::LirEmission) -> (Vec<LirItem>, Vec<Annot>) {
+    let mut items = Vec::new();
+    let mut annots = Vec::new();
+    for line in stream.into_lines() {
+        let mask = |regs: Vec<Reg8>| regs.into_iter().fold(0, |bits, reg| bits | RegSet::r8(reg).bits());
+        annots.push(Annot { uses: line.annotations.uses.map(mask), live: line.annotations.live.map(mask) });
+        items.push(line.item);
+    }
+    (items, annots)
+}
+
 /// Conservatively merges two liveness annotations when control-flow tails are shared.
 pub fn merge_annot(a: Annot, b: Annot) -> Annot {
     Annot {
