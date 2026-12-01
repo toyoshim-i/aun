@@ -401,6 +401,9 @@ pub fn optimize_function_with_config(func: &mut IrFunction, cfg: &OptConfig) {
     run_cleanup_loop(func, cfg);
     optimize_function_ssa_with_config(func, cfg);
     run_cleanup_loop(func, cfg);
+    if pack_bool_locals(func) {
+        run_cleanup_loop(func, cfg);
+    }
 }
 
 pub(crate) fn run_cleanup_loop(func: &mut IrFunction, cfg: &OptConfig) {
@@ -740,6 +743,7 @@ pub fn optimize_function_ssa_with_config(func: &mut IrFunction, cfg: &OptConfig)
         let mut changed = false;
         changed |= crate::sccp::sccp(func);
         changed |= crate::vrp::vrp_with_assertions(func, cfg.assertions_enabled);
+        changed |= thread_phi_branches(func);
         changed |= crate::gvn::gvn(func);
         changed |= crate::licm::licm(func);
         changed |= crate::osr::osr_with_config(func, cfg.enable_osr_u8);
@@ -753,6 +757,336 @@ pub fn optimize_function_ssa_with_config(func: &mut IrFunction, cfg: &OptConfig)
         cfg.rematerialize_local_loads,
         cfg.demote_cross_block_ssa,
     );
+}
+
+/// B2c (#97): threads `Bool` `Phi` nodes whose sole use is a conditional branch at the end
+/// of the same block directly back into each predecessor's terminator, allowing Z80 codegen
+/// to fuse comparisons into direct conditional branches without materializing 0/1 bytes.
+fn thread_phi_branches(func: &mut IrFunction) -> bool {
+    let mut const_bools: HashMap<ValueId, bool> = HashMap::new();
+    let mut use_counts: HashMap<ValueId, usize> = HashMap::new();
+    let mut bb_idx_map: HashMap<BlockId, usize> = HashMap::new();
+    for (bi, bb) in func.blocks.iter().enumerate() {
+        bb_idx_map.insert(bb.id, bi);
+        for inst in &bb.insts {
+            if let IrInst::ConstBool { dst, val } = inst {
+                const_bools.insert(*dst, *val);
+            }
+            inst.for_each_use(|v| *use_counts.entry(v).or_insert(0) += 1);
+        }
+        match bb.term {
+            Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
+                *use_counts.entry(v).or_insert(0) += 1;
+            }
+            _ => {}
+        }
+    }
+
+    let mut changed = false;
+    let num_blocks = func.blocks.len();
+    for join_idx in 1..num_blocks {
+        let join_id = func.blocks[join_idx].id;
+        let (phi_dst, incoming, then_bb, else_bb) = {
+            let bb = &func.blocks[join_idx];
+            if bb.insts.len() != 1 {
+                continue;
+            }
+            let IrInst::Phi {
+                dst,
+                ty: IrType::Bool,
+                incoming,
+            } = &bb.insts[0]
+            else {
+                continue;
+            };
+            let Terminator::Branch {
+                cond,
+                then_bb,
+                else_bb,
+            } = bb.term
+            else {
+                continue;
+            };
+            if cond != *dst
+                || then_bb == join_id
+                || else_bb == join_id
+                || use_counts.get(dst).copied().unwrap_or(0) != 1
+            {
+                continue;
+            }
+            (*dst, incoming.clone(), then_bb, else_bb)
+        };
+
+        // Do not redirect edges into a target that has `Phi` nodes referencing `join_id`.
+        let target_has_phi_from_join = |tid: BlockId| {
+            bb_idx_map.get(&tid).is_some_and(|&ti| {
+                func.blocks[ti].insts.iter().any(|inst| {
+                    matches!(
+                        inst,
+                        IrInst::Phi { incoming, .. }
+                            if incoming.iter().any(|(pred, _)| *pred == join_id)
+                    )
+                })
+            })
+        };
+        if target_has_phi_from_join(then_bb) || target_has_phi_from_join(else_bb) {
+            continue;
+        }
+
+        let mut remaining: Vec<(BlockId, ValueId)> = Vec::with_capacity(incoming.len());
+        let mut local_changed = false;
+        for (pred_id, val_in) in incoming {
+            let Some(&pred_idx) = bb_idx_map.get(&pred_id) else {
+                remaining.push((pred_id, val_in));
+                continue;
+            };
+            if pred_id == join_id || val_in == phi_dst {
+                remaining.push((pred_id, val_in));
+                continue;
+            }
+            if let Some(&b) = const_bools.get(&val_in) {
+                let target = if b { then_bb } else { else_bb };
+                match &mut func.blocks[pred_idx].term {
+                    Terminator::Goto(t) if *t == join_id => {
+                        *t = target;
+                        local_changed = true;
+                        continue;
+                    }
+                    Terminator::Branch {
+                        then_bb: pt,
+                        else_bb: pe,
+                        ..
+                    } if *pt == join_id || *pe == join_id => {
+                        if *pt == join_id {
+                            *pt = target;
+                        }
+                        if *pe == join_id {
+                            *pe = target;
+                        }
+                        local_changed = true;
+                        continue;
+                    }
+                    _ => {}
+                }
+            } else if matches!(func.blocks[pred_idx].term, Terminator::Goto(t) if t == join_id) {
+                func.blocks[pred_idx].term = Terminator::Branch {
+                    cond: val_in,
+                    then_bb,
+                    else_bb,
+                };
+                local_changed = true;
+                continue;
+            }
+            remaining.push((pred_id, val_in));
+        }
+
+        if local_changed {
+            changed = true;
+            if remaining.is_empty() {
+                func.blocks[join_idx].insts.clear();
+                func.blocks[join_idx].term = Terminator::Unreachable;
+            } else if remaining.len() == 1 {
+                let sole_val = remaining[0].1;
+                func.blocks[join_idx].insts.clear();
+                func.blocks[join_idx].term = Terminator::Branch {
+                    cond: sole_val,
+                    then_bb,
+                    else_bb,
+                };
+            } else if let IrInst::Phi { incoming, .. } = &mut func.blocks[join_idx].insts[0] {
+                *incoming = remaining;
+            }
+        }
+    }
+    changed
+}
+
+/// B2b (#97): packs 2..=8 non-escaped `Bool` flag locals (whose stores are constant
+/// booleans) into a single `u8` bitfield local slot, reducing RAM/register pressure and
+/// letting consecutive flag initializations fold into a single `u8` mask write.
+pub fn pack_bool_locals(func: &mut IrFunction) -> bool {
+    let n_slots = func.locals.len();
+    let mut const_bools: HashMap<ValueId, bool> = HashMap::new();
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            if let IrInst::ConstBool { dst, val } = inst {
+                const_bools.insert(*dst, *val);
+            }
+        }
+    }
+
+    let mut eligible: Vec<bool> = (0..n_slots)
+        .map(|s| s >= func.param_count && func.locals[s].ty == IrType::Bool)
+        .collect();
+    let mut has_load = vec![false; n_slots];
+    let mut has_store = vec![false; n_slots];
+
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            match inst {
+                IrInst::AddrLocal { slot, .. } => {
+                    if let Some(e) = eligible.get_mut(*slot as usize) {
+                        *e = false;
+                    }
+                }
+                IrInst::LoadLocal { slot, .. } => {
+                    if let Some(l) = has_load.get_mut(*slot as usize) {
+                        *l = true;
+                    }
+                }
+                IrInst::StoreLocal { slot, val, .. } => {
+                    let s = *slot as usize;
+                    if s < n_slots {
+                        has_store[s] = true;
+                        if !const_bools.contains_key(val) {
+                            eligible[s] = false;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let cands: Vec<u32> = (0..n_slots)
+        .filter(|&s| eligible[s] && has_load[s] && has_store[s])
+        .map(|s| s as u32)
+        .collect();
+    if cands.len() < 2 {
+        return false;
+    }
+
+    let u8_ty = IrType::Int(IntType::U8);
+    let mut slot_to_pack: HashMap<u32, (u32, u8)> = HashMap::new();
+    let mut new_pack_slots: Vec<u32> = Vec::new();
+    for (gi, group) in cands.chunks(8).enumerate() {
+        if group.len() < 2 {
+            break;
+        }
+        let pack_slot = func.locals.len() as u32;
+        func.locals.push(LocalSlot {
+            id: pack_slot,
+            name: format!("__aun_bool_pack_{gi}"),
+            ty: u8_ty.clone(),
+            mutable: true,
+        });
+        new_pack_slots.push(pack_slot);
+        for (bit, &slot) in group.iter().enumerate() {
+            slot_to_pack.insert(slot, (pack_slot, bit as u8));
+        }
+    }
+    if slot_to_pack.is_empty() {
+        return false;
+    }
+
+    let mut next_val = func.next_val;
+    // Zero-initialize each packed byte at function entry (block 0).
+    let mut entry_init = Vec::with_capacity(new_pack_slots.len() * 2);
+    for &ps in &new_pack_slots {
+        let z = next_val;
+        next_val += 1;
+        entry_init.push(IrInst::ConstInt {
+            dst: z,
+            ty: u8_ty.clone(),
+            val: 0,
+        });
+        entry_init.push(IrInst::StoreLocal {
+            slot: ps,
+            val: z,
+            ty: u8_ty.clone(),
+        });
+    }
+
+    for (bi, bb) in func.blocks.iter_mut().enumerate() {
+        let old = std::mem::take(&mut bb.insts);
+        let mut out = Vec::with_capacity(old.len() + if bi == 0 { entry_init.len() } else { 0 });
+        if bi == 0 {
+            out.extend(entry_init.iter().cloned());
+        }
+        for inst in old {
+            match inst {
+                IrInst::StoreLocal { slot, val, .. } if slot_to_pack.contains_key(&slot) => {
+                    let (ps, bit) = slot_to_pack[&slot];
+                    let b = const_bools[&val];
+                    let mask = 1i64 << bit;
+                    let cur = next_val;
+                    let m = next_val + 1;
+                    let upd = next_val + 2;
+                    next_val += 3;
+                    out.push(IrInst::LoadLocal {
+                        dst: cur,
+                        slot: ps,
+                        ty: u8_ty.clone(),
+                    });
+                    out.push(IrInst::ConstInt {
+                        dst: m,
+                        ty: u8_ty.clone(),
+                        val: if b { mask } else { (!mask) & 0xFF },
+                    });
+                    out.push(IrInst::BinOp {
+                        dst: upd,
+                        op: if b { IrBinOp::BitOr } else { IrBinOp::BitAnd },
+                        mode: ArithMode::Wrapping,
+                        ty: u8_ty.clone(),
+                        lhs: cur,
+                        rhs: m,
+                        site_id: 0,
+                    });
+                    out.push(IrInst::StoreLocal {
+                        slot: ps,
+                        val: upd,
+                        ty: u8_ty.clone(),
+                    });
+                }
+                IrInst::LoadLocal { dst, slot, .. } if slot_to_pack.contains_key(&slot) => {
+                    let (ps, bit) = slot_to_pack[&slot];
+                    let mask = 1i64 << bit;
+                    let cur = next_val;
+                    let m = next_val + 1;
+                    let masked = next_val + 2;
+                    let z = next_val + 3;
+                    next_val += 4;
+                    out.push(IrInst::LoadLocal {
+                        dst: cur,
+                        slot: ps,
+                        ty: u8_ty.clone(),
+                    });
+                    out.push(IrInst::ConstInt {
+                        dst: m,
+                        ty: u8_ty.clone(),
+                        val: mask,
+                    });
+                    out.push(IrInst::BinOp {
+                        dst: masked,
+                        op: IrBinOp::BitAnd,
+                        mode: ArithMode::Wrapping,
+                        ty: u8_ty.clone(),
+                        lhs: cur,
+                        rhs: m,
+                        site_id: 0,
+                    });
+                    out.push(IrInst::ConstInt {
+                        dst: z,
+                        ty: u8_ty.clone(),
+                        val: 0,
+                    });
+                    out.push(IrInst::BinOp {
+                        dst,
+                        op: IrBinOp::Ne,
+                        mode: ArithMode::Wrapping,
+                        ty: u8_ty.clone(),
+                        lhs: masked,
+                        rhs: z,
+                        site_id: 0,
+                    });
+                }
+                other => out.push(other),
+            }
+        }
+        bb.insts = out;
+    }
+    func.next_val = next_val;
+    true
 }
 
 pub(crate) fn apply_val_remap(func: &mut IrFunction, remap: &HashMap<ValueId, ValueId>) {
@@ -3806,5 +4140,236 @@ mod tests {
         ));
         assert!(elim.iter().any(|e| e.kind == "function" && e.name == "demo_unused_pub"));
         assert!(elim.iter().any(|e| e.kind == "const" && e.name == "DEMO_TABLE" && e.est_bytes == 64));
+    }
+
+    #[test]
+    fn threads_bool_phi_directly_into_predecessor_branches() {
+        let u8t = IrType::Int(IntType::U8);
+        let mut func = IrFunction {
+            id: 0,
+            name: "phi_br".into(),
+            is_pub: false,
+            inline_hint: Default::default(),
+            param_count: 2,
+            locals: vec![
+                LocalSlot {
+                    id: 0,
+                    name: "a".into(),
+                    ty: u8t.clone(),
+                    mutable: false,
+                },
+                LocalSlot {
+                    id: 1,
+                    name: "b".into(),
+                    ty: u8t.clone(),
+                    mutable: false,
+                },
+            ],
+            ret_ty: u8t.clone(),
+            is_test: false,
+            expected_panic: None,
+            is_reentrant: false,
+            interrupt_source: None,
+            isr_using: None,
+            requires_banks: vec![],
+            requires_di: false,
+            overlay_state: None,
+            owner_state: None,
+            mock_target: None,
+            export_name: None,
+            cycle_budget: None,
+            loop_bounds: HashMap::new(),
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    insts: vec![
+                        IrInst::LoadLocal {
+                            dst: 0,
+                            slot: 0,
+                            ty: u8t.clone(),
+                        },
+                        IrInst::ConstInt {
+                            dst: 1,
+                            ty: u8t.clone(),
+                            val: 0,
+                        },
+                        IrInst::BinOp {
+                            dst: 2,
+                            op: IrBinOp::Ne,
+                            mode: ArithMode::Wrapping,
+                            ty: u8t.clone(),
+                            lhs: 0,
+                            rhs: 1,
+                            site_id: 1,
+                        },
+                        IrInst::ConstBool {
+                            dst: 3,
+                            val: false,
+                        },
+                    ],
+                    term: Terminator::Branch {
+                        cond: 2,
+                        then_bb: 1,
+                        else_bb: 2,
+                    },
+                },
+                BasicBlock {
+                    id: 1,
+                    insts: vec![
+                        IrInst::LoadLocal {
+                            dst: 4,
+                            slot: 1,
+                            ty: u8t.clone(),
+                        },
+                        IrInst::BinOp {
+                            dst: 5,
+                            op: IrBinOp::Ne,
+                            mode: ArithMode::Wrapping,
+                            ty: u8t.clone(),
+                            lhs: 4,
+                            rhs: 1,
+                            site_id: 2,
+                        },
+                    ],
+                    term: Terminator::Goto(2),
+                },
+                BasicBlock {
+                    id: 2,
+                    insts: vec![IrInst::Phi {
+                        dst: 6,
+                        ty: IrType::Bool,
+                        incoming: vec![(0, 3), (1, 5)],
+                    }],
+                    term: Terminator::Branch {
+                        cond: 6,
+                        then_bb: 3,
+                        else_bb: 4,
+                    },
+                },
+                BasicBlock {
+                    id: 3,
+                    insts: vec![IrInst::ConstInt {
+                        dst: 7,
+                        ty: u8t.clone(),
+                        val: 1,
+                    }],
+                    term: Terminator::Return(Some(7)),
+                },
+                BasicBlock {
+                    id: 4,
+                    insts: vec![IrInst::ConstInt {
+                        dst: 8,
+                        ty: u8t.clone(),
+                        val: 0,
+                    }],
+                    term: Terminator::Return(Some(8)),
+                },
+            ],
+            next_val: 9,
+        };
+        assert!(thread_phi_branches(&mut func));
+        assert!(matches!(
+            func.blocks[0].term,
+            Terminator::Branch {
+                cond: 2,
+                then_bb: 1,
+                else_bb: 4,
+            }
+        ));
+        assert!(matches!(
+            func.blocks[1].term,
+            Terminator::Branch {
+                cond: 5,
+                then_bb: 3,
+                else_bb: 4,
+            }
+        ));
+        assert!(matches!(func.blocks[2].term, Terminator::Unreachable));
+    }
+
+    #[test]
+    fn packs_multiple_bool_flag_locals_into_one_byte() {
+        let mut func = IrFunction {
+            id: 0,
+            name: "flags".into(),
+            is_pub: false,
+            inline_hint: Default::default(),
+            param_count: 0,
+            locals: vec![
+                LocalSlot {
+                    id: 0,
+                    name: "f0".into(),
+                    ty: IrType::Bool,
+                    mutable: true,
+                },
+                LocalSlot {
+                    id: 1,
+                    name: "f1".into(),
+                    ty: IrType::Bool,
+                    mutable: true,
+                },
+            ],
+            ret_ty: IrType::Bool,
+            is_test: false,
+            expected_panic: None,
+            is_reentrant: false,
+            interrupt_source: None,
+            isr_using: None,
+            requires_banks: vec![],
+            requires_di: false,
+            overlay_state: None,
+            owner_state: None,
+            mock_target: None,
+            export_name: None,
+            cycle_budget: None,
+            loop_bounds: HashMap::new(),
+            blocks: vec![BasicBlock {
+                id: 0,
+                insts: vec![
+                    IrInst::ConstBool { dst: 0, val: true },
+                    IrInst::ConstBool { dst: 1, val: false },
+                    IrInst::StoreLocal {
+                        slot: 0,
+                        val: 0,
+                        ty: IrType::Bool,
+                    },
+                    IrInst::StoreLocal {
+                        slot: 1,
+                        val: 1,
+                        ty: IrType::Bool,
+                    },
+                    IrInst::LoadLocal {
+                        dst: 2,
+                        slot: 0,
+                        ty: IrType::Bool,
+                    },
+                    IrInst::LoadLocal {
+                        dst: 3,
+                        slot: 1,
+                        ty: IrType::Bool,
+                    },
+                    IrInst::BinOp {
+                        dst: 4,
+                        op: IrBinOp::BitXor,
+                        mode: ArithMode::Wrapping,
+                        ty: IrType::Bool,
+                        lhs: 2,
+                        rhs: 3,
+                        site_id: 1,
+                    },
+                ],
+                term: Terminator::Return(Some(4)),
+            }],
+            next_val: 5,
+        };
+        assert!(pack_bool_locals(&mut func));
+        assert!(func
+            .locals
+            .iter()
+            .any(|l| l.name == "__aun_bool_pack_0" && l.ty == IrType::Int(IntType::U8)));
+        assert!(!func.blocks[0].insts.iter().any(|i| matches!(
+            i,
+            IrInst::LoadLocal { slot: 0 | 1, .. } | IrInst::StoreLocal { slot: 0 | 1, .. }
+        )));
     }
 }
