@@ -1771,3 +1771,17 @@ foo:
         );
         assert!(!got.contains("ld e, (ix + 5)"), "{got}");
     }
+
+    #[test]
+    fn shared_effects_include_implicit_port_inputs_and_zeroing() {
+        assert_eq!(inst_reads_writes_reg8(&classify_line("in a, (c)"), 'b'), (true, false));
+        assert_eq!(inst_reads_writes_reg8(&classify_line("in a, (0xF0)"), 'a'), (true, true));
+        assert_eq!(inst_reads_writes_reg8(&classify_line("xor a"), 'a'), (false, true));
+        assert_eq!(inst_reads_writes_reg8(&classify_line("ex (sp), ix"), 'h'), (false, false));
+        assert!(reads_flags(&classify_line("push af")));
+        assert!(!clobbers_all_flags(&classify_line("inc a")));
+        assert!(clobbers_all_flags(&classify_line("xor a")));
+        // A is the high port-address byte for immediate IN, so the old A is
+        // consumed even though the instruction also replaces A with its result.
+        assert!(!inst_writes_a_without_reading(&classify_line("in a, (0xF0)")));
+    }

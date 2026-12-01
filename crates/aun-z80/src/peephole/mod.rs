@@ -349,7 +349,7 @@ pub(super) enum LineKind {
     EmptyOrComment,
     Label(String),
     Directive,
-    Inst { mnemonic: String, ops: Vec<String> },
+    Inst { mnemonic: String, ops: Vec<String>, inst: crate::lir::LirInst },
 }
 
 pub(super) fn classify_line(raw: &str) -> LineKind {
@@ -378,7 +378,10 @@ pub(super) fn classify_line(raw: &str) -> LineKind {
     } else {
         tail.split(',').map(|s| s.trim().to_string()).collect()
     };
-    LineKind::Inst { mnemonic, ops }
+    LineKind::Inst { mnemonic, ops, inst: match crate::lir::parse_line(raw) {
+        crate::lir::LirItem::Inst(inst) => inst,
+        _ => crate::lir::LirInst::Raw(code.to_string()),
+    }}
 }
 
 pub(super) fn is_mem_operand(op: &str) -> bool {
@@ -396,30 +399,20 @@ pub(super) fn is_zero_imm(op: &str) -> bool {
 }
 
 pub(super) fn reads_flags(kind: &LineKind) -> bool {
-    match kind {
-        LineKind::Inst { mnemonic, ops } => match mnemonic.as_str() {
-            "jr" | "jp" | "call" => ops.len() == 2,
-            "ret" => ops.len() == 1,
-            "adc" | "sbc" | "rla" | "rra" | "rl" | "rr" | "ccf" | "daa" => true,
-            "push" => ops.first().is_some_and(|o| o.eq_ignore_ascii_case("af")),
-            _ => false,
-        },
-        _ => false,
-    }
+    matches!(kind, LineKind::Inst { inst, .. } if inst.effects().flags_read != crate::lir::FlagSet::NONE)
 }
 
-/// Returns `true` if `kind` unconditionally overwrites all arithmetic flags (`S`, `Z`, `P/V`, `C`)
-/// without reading any prior flag.
+/// Keep the old rule-selection boundary while sourcing flag facts from LIR.
 pub(super) fn clobbers_all_flags(kind: &LineKind) -> bool {
-    match kind {
-        LineKind::Inst { mnemonic, ops } => match mnemonic.as_str() {
-            "and" | "or" | "xor" | "cp" | "sub" | "neg" => true,
-            "add" => ops.first().is_some_and(|o| o.eq_ignore_ascii_case("a")),
-            "srl" | "sra" | "sla" => true,
-            _ => false,
-        },
-        _ => false,
-    }
+    use crate::lir::{AluOp8, FlagSet, LirInst, ShiftOp};
+    let LineKind::Inst { inst, ops, .. } = kind else { return false; };
+    let eligible = matches!(inst,
+        LirInst::Alu8 { op: AluOp8::And | AluOp8::Or | AluOp8::Xor | AluOp8::Cp | AluOp8::Sub, .. }
+        | LirInst::Neg | LirInst::Shift8 { op: ShiftOp::Srl | ShiftOp::Sra | ShiftOp::Sla, .. })
+        || matches!(inst, LirInst::Alu8 { op: AluOp8::Add, .. }) && ops.len() == 2;
+    let effects = inst.effects();
+    eligible && effects.flags_written.contains(FlagSet::S | FlagSet::Z | FlagSet::PV | FlagSet::C)
+        && effects.flags_read == FlagSet::NONE
 }
 
 /// Returns `true` if modifying flags at `start` cannot affect any subsequent flag consumer
@@ -464,34 +457,33 @@ pub(super) fn build_label_positions(kinds: &[LineKind]) -> HashMap<String, usize
     map
 }
 
-pub(super) fn inst_reads_a(mnemonic: &str, ops: &[String]) -> bool {
-    match mnemonic {
-        "xor" | "sub" if ops.len() == 1 && ops[0].eq_ignore_ascii_case("a") => false,
-        "and" | "or" | "xor" | "cp" | "sub" | "sbc" | "adc" | "add" | "neg" | "cpl" | "rla"
-        | "rra" | "rlca" | "rrca" | "daa" => true,
-        "inc" | "dec" | "sla" | "sra" | "srl" | "rl" | "rr" => {
-            ops.first().is_some_and(|o| o.eq_ignore_ascii_case("a"))
-        }
-        "bit" | "set" | "res" => ops.get(1).is_some_and(|o| o.eq_ignore_ascii_case("a")),
-        "ld" => ops.get(1).is_some_and(|o| o.eq_ignore_ascii_case("a")),
-        "push" => ops.first().is_some_and(|o| o.eq_ignore_ascii_case("af")),
-        "out" => ops.get(1).is_some_and(|o| o.eq_ignore_ascii_case("a")),
+pub(super) fn inst_reads_a(kind: &LineKind) -> bool {
+    use crate::lir::{AluOp8, LirInst, Op8, Reg8, RegSet};
+    let LineKind::Inst { inst, .. } = kind else { return true; };
+    if matches!(inst, LirInst::Alu8 { op: AluOp8::Xor | AluOp8::Sub, src: Op8::Reg(Reg8::A) }) { return false; }
+    // Retain this DFS's deliberately narrow scan policy. These instruction forms
+    // previously consulted operands; other forms remain conservative barriers.
+    match inst {
+        LirInst::Ld8 { .. } | LirInst::LdAInd16(_) | LirInst::StInd16A(_)
+        | LirInst::LdMem8 { .. } | LirInst::StMem8 { .. } | LirInst::LdInd8 { .. }
+        | LirInst::StHlInd8 { .. } | LirInst::Ld16Imm { .. } | LirInst::Ld16Mem { .. }
+        | LirInst::St16Mem { .. } | LirInst::LdSp(_) | LirInst::Inc8(_) | LirInst::Dec8(_)
+        | LirInst::Inc16(_) | LirInst::Dec16(_) | LirInst::Shift8 { .. }
+        | LirInst::Bit { .. } | LirInst::Set { .. } | LirInst::Res { .. }
+        | LirInst::Push(_) | LirInst::OutImmA(_) | LirInst::OutCA =>
+            inst.effects().reads.contains(RegSet::r8(Reg8::A)),
         _ => true,
     }
 }
 
-pub(super) fn inst_writes_a_without_reading(mnemonic: &str, ops: &[String]) -> bool {
-    match mnemonic {
-        "ld" => {
-            ops.len() == 2
-                && ops[0].eq_ignore_ascii_case("a")
-                && !ops[1].eq_ignore_ascii_case("a")
-        }
-        "xor" | "sub" => ops.len() == 1 && ops[0].eq_ignore_ascii_case("a"),
-        "pop" => ops.first().is_some_and(|o| o.eq_ignore_ascii_case("af")),
-        "in" => ops.first().is_some_and(|o| o.eq_ignore_ascii_case("a")),
-        _ => false,
-    }
+pub(super) fn inst_writes_a_without_reading(kind: &LineKind) -> bool {
+    use crate::lir::{AluOp8, LirInst, Op8, Reg8, Reg16, RegSet};
+    let LineKind::Inst { inst, .. } = kind else { return false; };
+    if matches!(inst, LirInst::Alu8 { op: AluOp8::Xor | AluOp8::Sub, src: Op8::Reg(Reg8::A) }) { return true; }
+    let eligible = matches!(inst, LirInst::Ld8 { dst: Reg8::A, .. } | LirInst::LdMem8 { dst: Reg8::A, .. }
+        | LirInst::LdAInd16(_) | LirInst::Pop(Reg16::AF) | LirInst::InAImm(_) | LirInst::InAC);
+    let effects = inst.effects();
+    eligible && effects.writes.contains(RegSet::r8(Reg8::A)) && !effects.reads.contains(RegSet::r8(Reg8::A))
 }
 
 /// Returns `true` if `A` is provably overwritten before being read on all reachable
@@ -531,8 +523,8 @@ fn reg_a_dead_dfs(
                 }
             }
             LineKind::Directive => return false,
-            LineKind::Inst { mnemonic, ops } => {
-                if inst_writes_a_without_reading(mnemonic, ops) {
+            LineKind::Inst { mnemonic, ops, .. } => {
+                if inst_writes_a_without_reading(&kinds[k]) {
                     return true;
                 }
                 if matches!(mnemonic.as_str(), "jp" | "jr") {
@@ -552,7 +544,7 @@ fn reg_a_dead_dfs(
                     }
                     return false;
                 }
-                if inst_reads_a(mnemonic, ops) {
+                if inst_reads_a(&kinds[k]) {
                     return false;
                 }
                 k += 1;
@@ -605,7 +597,7 @@ fn reg_hl_dead_dfs(
                 }
             }
             LineKind::Directive => return false,
-            LineKind::Inst { mnemonic, ops } => {
+            LineKind::Inst { mnemonic, ops, .. } => {
                 if ops.iter().any(|o| o.eq_ignore_ascii_case("(hl)")) {
                     return false;
                 }
@@ -682,11 +674,6 @@ fn reg_hl_dead_dfs(
         }
     }
     h_dead && l_dead
-}
-
-fn op_is_reg8(op: &str, reg: char) -> bool {
-    let t = op.trim();
-    t.len() == 1 && t.chars().next().is_some_and(|c| c.to_ascii_lowercase() == reg)
 }
 
 /// Parses a codegen register annotation (`@uses=a,l` / `@live=h,l,b,c` / `@uses=-`) from the
@@ -789,177 +776,23 @@ pub(super) fn annotated_effect(
     }
 }
 
-fn reg8_in_pair(rp: &str, reg: char) -> bool {
-    match rp.trim().to_ascii_lowercase().as_str() {
-        "af" => reg == 'a',
-        "bc" => matches!(reg, 'b' | 'c'),
-        "de" => matches!(reg, 'd' | 'e'),
-        "hl" => matches!(reg, 'h' | 'l'),
-        _ => false,
-    }
-}
-
-fn op_reads_indirect_regs(op: &str, reg: char) -> bool {
-    match op.trim().to_ascii_lowercase().as_str() {
-        "(hl)" => matches!(reg, 'h' | 'l'),
-        "(de)" => matches!(reg, 'd' | 'e'),
-        "(bc)" => matches!(reg, 'b' | 'c'),
-        "(c)" => reg == 'c',
-        _ => false,
-    }
-}
-
-/// Returns `(reads, writes)` for 8-bit register `reg` (`'a','b','c','d','e','h','l'`) on `line`.
-pub(super) fn inst_reads_writes_reg8(line: &str, reg: char) -> (bool, bool) {
-    let reg = reg.to_ascii_lowercase();
-    if !matches!(reg, 'a' | 'b' | 'c' | 'd' | 'e' | 'h' | 'l') {
-        return (true, true);
-    }
-    match classify_line(line) {
+/// Shared instruction effects, with the same conservative interprocedural
+/// barriers and value-sensitive zeroing rule used by this pass before migration.
+pub(super) fn inst_reads_writes_reg8(kind: &LineKind, reg: char) -> (bool, bool) {
+    use crate::lir::{AluOp8, ControlFlow, LirInst, Op8, Reg8, RegSet};
+    let Some(reg) = Reg8::parse(&reg.to_string()) else { return (true, true); };
+    match kind {
         LineKind::EmptyOrComment => (false, false),
         LineKind::Label(_) | LineKind::Directive => (true, true),
-        LineKind::Inst { mnemonic, ops } => match mnemonic.as_str() {
-            "call" | "ret" | "reti" | "retn" | "rst" | "exx" | "halt" => (true, true),
-            "jp" | "jr" => {
-                if ops.iter().any(|o| o.trim().starts_with('(')) {
-                    (true, true)
-                } else {
-                    (false, false)
-                }
+        LineKind::Inst { inst, .. } => {
+            let effects = inst.effects();
+            if effects.unknown || !matches!(effects.flow, ControlFlow::Next | ControlFlow::Branch { .. }) {
+                return (true, true);
             }
-            "djnz" => (reg == 'b', reg == 'b'),
-            "nop" | "di" | "ei" | "scf" | "ccf" => (false, false),
-            "daa" | "cpl" | "neg" | "rla" | "rra" | "rlca" | "rrca" => {
-                (reg == 'a', reg == 'a')
-            }
-            "rld" | "rrd" => (matches!(reg, 'a' | 'h' | 'l'), reg == 'a'),
-            "ldi" | "ldd" | "ldir" | "lddr" => {
-                let t = matches!(reg, 'b' | 'c' | 'd' | 'e' | 'h' | 'l');
-                (t, t)
-            }
-            "cpi" | "cpd" | "cpir" | "cpdr" => (
-                matches!(reg, 'a' | 'b' | 'c' | 'h' | 'l'),
-                matches!(reg, 'b' | 'c' | 'h' | 'l'),
-            ),
-            "ini" | "ind" | "inir" | "indr" | "outi" | "outd" | "otir" | "otdr" => {
-                (matches!(reg, 'b' | 'c' | 'h' | 'l'), matches!(reg, 'b' | 'h' | 'l'))
-            }
-            "push" if ops.len() == 1 => (reg8_in_pair(&ops[0], reg), false),
-            "pop" if ops.len() == 1 => (false, reg8_in_pair(&ops[0], reg)),
-            "ex" if ops.len() == 2 => {
-                let a = ops[0].trim().to_ascii_lowercase();
-                let b = ops[1].trim().to_ascii_lowercase();
-                if (a == "de" && b == "hl") || (a == "hl" && b == "de") {
-                    let t = matches!(reg, 'd' | 'e' | 'h' | 'l');
-                    (t, t)
-                } else if (a == "(sp)" && b == "hl") || (a == "hl" && b == "(sp)") {
-                    let t = matches!(reg, 'h' | 'l');
-                    (t, t)
-                } else if (a == "(sp)" && (b == "ix" || b == "iy"))
-                    || ((a == "ix" || a == "iy") && b == "(sp)")
-                {
-                    (false, false)
-                } else if a == "af" && b == "af'" {
-                    (reg == 'a', reg == 'a')
-                } else {
-                    (true, true)
-                }
-            }
-            "inc" | "dec" if ops.len() == 1 => {
-                if reg8_in_pair(&ops[0], reg) && !ops[0].eq_ignore_ascii_case("af") {
-                    (true, true)
-                } else if op_is_reg8(&ops[0], reg) {
-                    (true, true)
-                } else if op_reads_indirect_regs(&ops[0], reg) {
-                    (true, false)
-                } else {
-                    (false, false)
-                }
-            }
-            "add" | "adc" | "sbc" => {
-                if ops.len() == 2 && ops[0].eq_ignore_ascii_case("hl") {
-                    let r = matches!(reg, 'h' | 'l') || reg8_in_pair(&ops[1], reg);
-                    let w = matches!(reg, 'h' | 'l');
-                    (r, w)
-                } else if mnemonic == "add"
-                    && ops.len() == 2
-                    && (ops[0].eq_ignore_ascii_case("ix") || ops[0].eq_ignore_ascii_case("iy"))
-                {
-                    (reg8_in_pair(&ops[1], reg), false)
-                } else if ops.len() == 1 || (ops.len() == 2 && ops[0].eq_ignore_ascii_case("a")) {
-                    let src = ops.last().unwrap();
-                    let r = reg == 'a'
-                        || op_is_reg8(src, reg)
-                        || op_reads_indirect_regs(src, reg);
-                    (r, reg == 'a')
-                } else {
-                    (true, true)
-                }
-            }
-            "sub" | "and" | "or" | "xor" | "cp" => {
-                if ops.len() == 1 || (ops.len() == 2 && ops[0].eq_ignore_ascii_case("a")) {
-                    let src = ops.last().unwrap();
-                    if matches!(mnemonic.as_str(), "xor" | "sub") && src.eq_ignore_ascii_case("a")
-                    {
-                        (false, reg == 'a')
-                    } else {
-                        let r = reg == 'a'
-                            || op_is_reg8(src, reg)
-                            || op_reads_indirect_regs(src, reg);
-                        let w = mnemonic != "cp" && reg == 'a';
-                        (r, w)
-                    }
-                } else {
-                    (true, true)
-                }
-            }
-            "sla" | "sra" | "srl" | "rl" | "rr" | "rlc" | "rrc" if ops.len() == 1 => {
-                if op_is_reg8(&ops[0], reg) {
-                    (true, true)
-                } else if op_reads_indirect_regs(&ops[0], reg) {
-                    (true, false)
-                } else {
-                    (false, false)
-                }
-            }
-            "bit" if ops.len() == 2 => {
-                let r = op_is_reg8(&ops[1], reg) || op_reads_indirect_regs(&ops[1], reg);
-                (r, false)
-            }
-            "set" | "res" if ops.len() == 2 => {
-                if op_is_reg8(&ops[1], reg) {
-                    (true, true)
-                } else if op_reads_indirect_regs(&ops[1], reg) {
-                    (true, false)
-                } else {
-                    (false, false)
-                }
-            }
-            "in" => {
-                if ops.len() == 2 {
-                    (op_reads_indirect_regs(&ops[1], reg), op_is_reg8(&ops[0], reg))
-                } else if ops.len() == 1 {
-                    (op_reads_indirect_regs(&ops[0], reg), false)
-                } else {
-                    (true, true)
-                }
-            }
-            "out" if ops.len() == 2 => {
-                let r = op_reads_indirect_regs(&ops[0], reg) || op_is_reg8(&ops[1], reg);
-                (r, false)
-            }
-            "ld" if ops.len() == 2 => {
-                let dst = &ops[0];
-                let src = &ops[1];
-                let r = op_is_reg8(src, reg)
-                    || reg8_in_pair(src, reg)
-                    || op_reads_indirect_regs(src, reg)
-                    || op_reads_indirect_regs(dst, reg);
-                let w = op_is_reg8(dst, reg) || reg8_in_pair(dst, reg);
-                (r, w)
-            }
-            _ => (true, true),
-        },
+            let zeroing = matches!(inst, LirInst::Alu8 { op: AluOp8::Xor | AluOp8::Sub, src: Op8::Reg(Reg8::A) });
+            (effects.reads.contains(RegSet::r8(reg)) && !(zeroing && reg == Reg8::A),
+             effects.writes.contains(RegSet::r8(reg)))
+        }
     }
 }
 
@@ -1021,7 +854,7 @@ fn reg8_dead_dfs(
         match &fn_kinds[k] {
             LineKind::EmptyOrComment | LineKind::Label(_) => k += 1,
             LineKind::Directive => return false,
-            LineKind::Inst { mnemonic, ops } => {
+            LineKind::Inst { mnemonic, ops, .. } => {
                 if let Some(eff) = annotated_effect(&fn_lines[k], mnemonic, ops, label_pos, reg) {
                     match eff {
                         AnnotEffect::Continue { reads } | AnnotEffect::CondExit { reads } => {
@@ -1091,7 +924,7 @@ fn reg8_dead_dfs(
                     }
                     return false;
                 }
-                let (reads, writes) = inst_reads_writes_reg8(&fn_lines[k], reg);
+                let (reads, writes) = inst_reads_writes_reg8(&fn_kinds[k], reg);
                 if reads {
                     return false;
                 }
@@ -1176,7 +1009,7 @@ fn reg_pair_dead_dfs(
         match &fn_kinds[k] {
             LineKind::EmptyOrComment | LineKind::Label(_) => k += 1,
             LineKind::Directive => return false,
-            LineKind::Inst { mnemonic, ops } => {
+            LineKind::Inst { mnemonic, ops, .. } => {
                 let eff_hi = annotated_effect(&fn_lines[k], mnemonic, ops, label_pos, hi);
                 let eff_lo = annotated_effect(&fn_lines[k], mnemonic, ops, label_pos, lo);
                 if let (Some(eh), Some(el)) = (eff_hi, eff_lo) {
@@ -1239,8 +1072,8 @@ fn reg_pair_dead_dfs(
                     }
                     return false;
                 }
-                let (r_hi, w_hi) = inst_reads_writes_reg8(&fn_lines[k], hi);
-                let (r_lo, w_lo) = inst_reads_writes_reg8(&fn_lines[k], lo);
+                let (r_hi, w_hi) = inst_reads_writes_reg8(&fn_kinds[k], hi);
+                let (r_lo, w_lo) = inst_reads_writes_reg8(&fn_kinds[k], lo);
                 if (r_hi && !hi_dead) || (r_lo && !lo_dead) {
                     return false;
                 }
@@ -1315,7 +1148,7 @@ fn flags_carry_dead_dfs(
         match &fn_kinds[k] {
             LineKind::EmptyOrComment | LineKind::Label(_) => k += 1,
             LineKind::Directive => return false,
-            LineKind::Inst { mnemonic, ops } => match mnemonic.as_str() {
+            LineKind::Inst { mnemonic, ops, .. } => match mnemonic.as_str() {
                 "adc" | "sbc" | "rla" | "rra" | "rl" | "rr" | "scf" | "ccf" | "daa" => {
                     return false;
                 }

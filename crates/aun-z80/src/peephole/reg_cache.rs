@@ -142,34 +142,18 @@ fn format_mem_addr(addr: MemAddr) -> String {
     }
 }
 
-fn inst_touches_de(mnemonic: &str, ops: &[String]) -> bool {
-    if matches!(mnemonic, "ldir" | "lddr" | "exx") {
-        return true;
-    }
-    if mnemonic == "ex" {
-        return true;
-    }
-    ops.iter().any(|op| {
-        let o = op.trim().to_ascii_lowercase();
-        matches!(o.as_str(), "d" | "e" | "de" | "(de)")
-    })
+fn inst_touches_de(inst: &crate::lir::LirInst) -> bool {
+    use crate::lir::{LirInst, Reg16, RegSet};
+    let effects = inst.effects();
+    effects.unknown || (effects.reads | effects.writes).intersects(RegSet::r16(Reg16::DE))
+        || matches!(inst, LirInst::ExDeHl | LirInst::ExSpHl | LirInst::ExSpIndex(_))
 }
 
-fn inst_writes_hl(mnemonic: &str, ops: &[String]) -> bool {
-    match mnemonic {
-        "ld" => ops.first().is_some_and(|o| {
-            matches!(o.trim().to_ascii_lowercase().as_str(), "hl" | "h" | "l")
-        }),
-        "add" | "adc" | "sbc" => ops.first().is_some_and(|o| o.eq_ignore_ascii_case("hl")),
-        "inc" | "dec" | "pop" | "sla" | "sra" | "srl" | "rl" | "rr" | "rlc" | "rrc" => ops
-            .first()
-            .is_some_and(|o| matches!(o.trim().to_ascii_lowercase().as_str(), "hl" | "h" | "l")),
-        "set" | "res" => ops
-            .get(1)
-            .is_some_and(|o| matches!(o.trim().to_ascii_lowercase().as_str(), "h" | "l")),
-        "ex" | "exx" | "ldir" | "lddr" => true,
-        _ => false,
-    }
+fn inst_writes_hl(inst: &crate::lir::LirInst) -> bool {
+    use crate::lir::{LirInst, Reg16, RegSet};
+    let effects = inst.effects();
+    effects.unknown || effects.writes.intersects(RegSet::r16(Reg16::HL))
+        || matches!(inst, LirInst::ExDeHl | LirInst::ExSpHl | LirInst::ExSpIndex(_))
 }
 
 /// Checks whether a straight-line basic block after `ld (ix + wd), l; ld (ix + wd + 1), h`
@@ -197,7 +181,7 @@ fn should_save_ix_store_to_de(
                 j += 1;
             }
             LineKind::Label(_) | LineKind::Directive => return false,
-            LineKind::Inst { mnemonic, ops } => {
+            LineKind::Inst { mnemonic, ops, inst } => {
                 // Stop at any control-flow transfer or call.
                 if matches!(
                     mnemonic.as_str(),
@@ -213,8 +197,7 @@ fn should_save_ix_store_to_de(
                     && let Some(nj) = next_non_comment(kinds, j + 1)
                     && let LineKind::Inst {
                         mnemonic: m2,
-                        ops: ops2,
-                    } = &kinds[nj]
+                        ops: ops2, .. } = &kinds[nj]
                     && m2 == "ld"
                     && ops2.len() == 2
                     && ((ops[0].eq_ignore_ascii_case("l") && ops2[0].eq_ignore_ascii_case("h"))
@@ -233,7 +216,7 @@ fn should_save_ix_store_to_de(
                 }
 
                 // If DE is touched before the reload, we cannot use DE as a free holding pair.
-                if inst_touches_de(mnemonic, ops) {
+                if inst_touches_de(inst) {
                     return false;
                 }
                 // Stop if IX itself is modified.
@@ -264,7 +247,7 @@ fn should_save_ix_store_to_de(
                     return false;
                 }
 
-                if inst_writes_hl(mnemonic, ops) {
+                if inst_writes_hl(inst) {
                     hl_clobbered = true;
                 }
                 j += 1;
@@ -363,7 +346,7 @@ pub(super) fn eliminate_redundant_reg_reloads(
             LineKind::Directive => {
                 in_cmp_ovf_stub = false;
             }
-            LineKind::Inst { mnemonic, ops } => {
+            LineKind::Inst { mnemonic, ops, .. } => {
                 if matches!(mnemonic.as_str(), "jp" | "jr" | "djnz") {
                     if !in_cmp_ovf_stub
                         && let Some(target) = ops.last()
@@ -449,7 +432,7 @@ pub(super) fn eliminate_redundant_reg_reloads(
                 out.push(lines[i].clone());
                 i += 1;
             }
-            LineKind::Inst { mnemonic, ops } => {
+            LineKind::Inst { mnemonic, ops, .. } => {
                 if in_volatile {
                     cache.clear();
                     out.push(lines[i].clone());
@@ -464,8 +447,7 @@ pub(super) fn eliminate_redundant_reg_reloads(
                     && let Some(ni) = next_non_comment(&kinds, i + 1)
                     && let LineKind::Inst {
                         mnemonic: m2,
-                        ops: ops2,
-                    } = &kinds[ni]
+                        ops: ops2, .. } = &kinds[ni]
                     && m2 == "ld"
                     && ops2.len() == 2
                     && ((ops[0].eq_ignore_ascii_case("l") && ops2[0].eq_ignore_ascii_case("h"))
@@ -630,8 +612,7 @@ pub(super) fn eliminate_redundant_reg_reloads(
                             if let Some(i1) = next_plain_inst(lines, &kinds, i + 1)
                                 && let LineKind::Inst {
                                     mnemonic: m1,
-                                    ops: ops1,
-                                } = &kinds[i1]
+                                    ops: ops1, .. } = &kinds[i1]
                                 && m1 == "ld"
                                 && ops1.len() == 2
                                 && ops1[0].eq_ignore_ascii_case("de")
@@ -639,8 +620,7 @@ pub(super) fn eliminate_redundant_reg_reloads(
                                 && let Some(i2) = next_plain_inst(lines, &kinds, i1 + 1)
                                 && let LineKind::Inst {
                                     mnemonic: m2,
-                                    ops: ops2,
-                                } = &kinds[i2]
+                                    ops: ops2, .. } = &kinds[i2]
                                 && m2 == "add"
                                 && ops2.len() == 2
                                 && ops2[0].eq_ignore_ascii_case("hl")
@@ -688,8 +668,7 @@ pub(super) fn eliminate_redundant_reg_reloads(
                                 };
                                 let LineKind::Inst {
                                     mnemonic: nm,
-                                    ops: nops,
-                                } = &kinds[ni]
+                                    ops: nops, .. } = &kinds[ni]
                                 else {
                                     break;
                                 };
@@ -974,8 +953,7 @@ pub(super) fn eliminate_redundant_reg_reloads(
                                 && let Some(ni) = next_plain_inst(lines, &kinds, i + 1)
                                 && let LineKind::Inst {
                                     mnemonic: m2,
-                                    ops: ops2,
-                                } = &kinds[ni]
+                                    ops: ops2, .. } = &kinds[ni]
                                 && m2 == "ld"
                                 && ops2.len() == 2
                                 && parse_ix_disp(&ops2[0]) == wd.checked_add(1)
@@ -1046,8 +1024,7 @@ pub(super) fn eliminate_redundant_reg_reloads(
                         && let Some(i1) = next_plain_inst(lines, &kinds, i + 1)
                         && let LineKind::Inst {
                             mnemonic: m1,
-                            ops: ops1,
-                        } = &kinds[i1]
+                            ops: ops1, .. } = &kinds[i1]
                         && m1 == "ld"
                         && ops1.len() == 2
                         && ops1[0].eq_ignore_ascii_case("h")
@@ -1055,8 +1032,7 @@ pub(super) fn eliminate_redundant_reg_reloads(
                         && let Some(i2) = next_plain_inst(lines, &kinds, i1 + 1)
                         && let LineKind::Inst {
                             mnemonic: m2,
-                            ops: ops2,
-                        } = &kinds[i2]
+                            ops: ops2, .. } = &kinds[i2]
                         && m2 == "ld"
                         && ops2.len() == 2
                         && ops2[0].eq_ignore_ascii_case("de")
@@ -1065,8 +1041,7 @@ pub(super) fn eliminate_redundant_reg_reloads(
                         && let Some(i3) = next_plain_inst(lines, &kinds, i2 + 1)
                         && let LineKind::Inst {
                             mnemonic: m3,
-                            ops: ops3,
-                        } = &kinds[i3]
+                            ops: ops3, .. } = &kinds[i3]
                         && m3 == "add"
                         && ops3.len() == 2
                         && ops3[0].eq_ignore_ascii_case("hl")
@@ -1093,8 +1068,7 @@ pub(super) fn eliminate_redundant_reg_reloads(
                         && let Some(ni) = next_plain_inst(lines, &kinds, i + 1)
                         && let LineKind::Inst {
                             mnemonic: m2,
-                            ops: ops2,
-                        } = &kinds[ni]
+                            ops: ops2, .. } = &kinds[ni]
                         && m2 == "ld"
                         && ops2.len() == 2
                         && ((dst_l == "d"
@@ -1118,8 +1092,7 @@ pub(super) fn eliminate_redundant_reg_reloads(
                         && let Some(ni) = next_plain_inst(lines, &kinds, i + 1)
                         && let LineKind::Inst {
                             mnemonic: m2,
-                            ops: ops2,
-                        } = &kinds[ni]
+                            ops: ops2, .. } = &kinds[ni]
                         && m2 == "ld"
                         && ops2.len() == 2
                         && ((dst_l == "h"
@@ -1144,8 +1117,7 @@ pub(super) fn eliminate_redundant_reg_reloads(
                         && let Some(ni) = next_plain_inst(lines, &kinds, i + 1)
                         && let LineKind::Inst {
                             mnemonic: m2,
-                            ops: ops2,
-                        } = &kinds[ni]
+                            ops: ops2, .. } = &kinds[ni]
                         && m2 == "ld"
                         && ops2.len() == 2
                         && ((dst_l == "b"
@@ -1168,8 +1140,7 @@ pub(super) fn eliminate_redundant_reg_reloads(
                         && let Some(ni) = next_plain_inst(lines, &kinds, i + 1)
                         && let LineKind::Inst {
                             mnemonic: m2,
-                            ops: ops2,
-                        } = &kinds[ni]
+                            ops: ops2, .. } = &kinds[ni]
                         && m2 == "ld"
                         && ops2.len() == 2
                         && ((dst_l == "b"
@@ -1192,8 +1163,7 @@ pub(super) fn eliminate_redundant_reg_reloads(
                         && let Some(ni) = next_plain_inst(lines, &kinds, i + 1)
                         && let LineKind::Inst {
                             mnemonic: m2,
-                            ops: ops2,
-                        } = &kinds[ni]
+                            ops: ops2, .. } = &kinds[ni]
                         && m2 == "ld"
                         && ops2.len() == 2
                         && ((dst_l == "h"
