@@ -2651,7 +2651,7 @@ pub(super) fn emit_swap_tables_and_trampolines(
                     .is_some()
                 {
                     if pass1_placeholders {
-                        "0xBEEF".to_string()
+                        format!("0x{:04X}", 0xE001u16.wrapping_add(key.to_state as u16))
                     } else if let Some(&addr) = resolved_overlay_syms.get(&tbl_sym) {
                         format!("0x{addr:04X}")
                     } else {

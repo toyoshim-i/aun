@@ -12191,6 +12191,162 @@ copy_blob_stub::
     );
 }
 
+#[test]
+fn z80_e2e_issue132_multi_space_respills_after_resident_growth() {
+    // Issue #132: With `overlay_load_align = 256`, if Resident grows slightly between the
+    // initial probe (Pass 1) and the final layout (Pass 3), a multi-space state's usable
+    // primary window `floor(budget / 256) * 256` can drop by a full 256 B step.
+    // The linker must re-run multi-space spilling with the final Resident window whenever
+    // secondary spaces still have room, rather than failing with E006.
+    let ext_asm = aun_z80::ExternalAsm {
+        name: "stub.s".to_string(),
+        source: r#"
+.area _CODE
+copy_blob_stub::
+    ld a, b
+    or c
+    ret z
+    ldir
+    ret
+"#
+        .to_string(),
+        is_startup: false,
+        owner_state: None,
+    };
+
+    let build_src = |main_ram_end: u16| -> String {
+        format!(
+            r#"
+        target pc88_respill : z80 {{
+            space MainRam : flat @ 0x0100..0x{main_ram_end:04X};
+            space SecHigh : flat @ 0xD600..0xDDFF;
+            stack MainStack @ 0xBF00..0xBFFF;
+            on_swap(ops: &const [LoadOp]) => copy_swap(ops);
+        }}
+
+        extern "asm" {{
+            fn copy_blob_stub(src: u16 in HL, dst: u16 in DE, len: u16 in BC);
+        }}
+
+        fn copy_swap(ops: &const [LoadOp]) {{
+            let n: u16 = ops.len();
+            let mut i: u16 = 0u16;
+            while i < n {{
+                let op: LoadOp = ops[i];
+                let src: u16 = 0x7000u16 +% ((op.blob_id as u16) << 10u16);
+                copy_blob_stub(src, op.dst, op.size);
+                i = i +% 1u16;
+            }}
+        }}
+
+        const LUT_A: [u8; 200] = [1u8; 200];
+        const LUT_B: [u8; 200] = [2u8; 200];
+        const LUT_C: [u8; 200] = [3u8; 200];
+        const LUT_D: [u8; 200] = [4u8; 200];
+
+        #[cold]
+        fn work_a(k: u8) -> u8 {{ LUT_A[k as u16] +% LUT_B[k as u16] }}
+
+        #[cold]
+        fn work_b(k: u8) -> u8 {{ LUT_C[k as u16] +% LUT_D[k as u16] }}
+
+        #[smc]
+        machine App {{
+            initial Boot;
+            state Boot;
+            #[swap_boundary(MainRam, SecHigh)]
+            state S1;
+            #[swap_boundary(MainRam, SecHigh)]
+            state S2;
+
+            transitions {{
+                Boot -> S1;
+                Boot -> S2;
+                S1 -> S2;
+                S2 -> S1;
+                S1 -> Boot;
+                S2 -> Boot;
+            }}
+
+            on Boot {{
+                fn step(&mut self, k: u8) -> u8 {{ k }}
+                fn aux(&mut self, k: u8) -> u8 {{ k +% 1u8 }}
+            }}
+
+            on S1 {{
+                fn step(&mut self, k: u8) -> u8 {{ work_a(k) }}
+                fn aux(&mut self, k: u8) -> u8 {{ work_a(k +% 1u8) ^ 0x5Au8 }}
+            }}
+
+            on S2 {{
+                fn step(&mut self, k: u8) -> u8 {{ work_b(k) }}
+                fn aux(&mut self, k: u8) -> u8 {{ work_b(k +% 1u8) ^ 0xA5u8 }}
+            }}
+        }}
+
+        static mut G_APP: App;
+
+        pub fn main(sel: u8) -> u8 {{
+            G_APP = App::new();
+            if sel == 0u8 {{
+                G_APP.goto(S1);
+            }} else {{
+                G_APP.goto(S2);
+            }}
+            G_APP.step(4u8) +% G_APP.aux(5u8)
+        }}
+    "#
+        )
+    };
+
+    // First measure Resident end with plenty of room, then sweep `MainRam` end right across
+    // the 256 B alignment boundary where Resident growth shrinks the primary window by 256 B.
+    let probe_src = build_src(0x2FFF);
+    let probe_prog = aun_front::compile_str(0, &probe_src).expect("probe compile");
+    let probe_out = aun_z80::compile_z80_with_external_asms(
+        &probe_prog,
+        &[ext_asm.clone()],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0x6000,
+            overlay_load_align: 256,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("probe link");
+    let res_end = 0x0100u16 + probe_out.resident_bin.len() as u16;
+    // Place MainRam end so primary budget is around 512 B (2 * 256 B), straddling the
+    // 256 B alignment step across +/- 24 B in 4 B increments.
+    let boundary_end = res_end + 511;
+    for delta in (-24i32..=24i32).step_by(4) {
+        let end_addr = (boundary_end as i32 + delta) as u16;
+        let src = build_src(end_addr);
+        let prog = aun_front::compile_str(0, &src).expect("issue #132 source should compile");
+        let out = aun_z80::compile_z80_with_external_asms(
+            &prog,
+            &[ext_asm.clone()],
+            CompileOptions {
+                code_origin: 0x0100,
+                ram_base: 0x6000,
+                overlay_load_align: 256,
+                ..CompileOptions::release()
+            },
+        )
+        .unwrap_or_else(|e| {
+            panic!("issue #132 failed at MainRam end 0x{end_addr:04X} (delta={delta}):\n{e}")
+        });
+        for ovl in &out.overlays {
+            assert!(
+                ovl.origin <= ovl.budget_end
+                    && ovl.aligned_size <= (ovl.budget_end - ovl.origin) as usize + 1,
+                "overlay {} in {} exceeded budget at MainRam end 0x{end_addr:04X}",
+                ovl.state_name,
+                ovl.space_name
+            );
+        }
+    }
+}
+
 /// Cross-checks the superoptimizer's instruction semantics (`aun_z80::superopt::exec`), which its
 /// exhaustive equivalence proofs rely on, against this file's reference Z80 emulator for every
 /// modeled instruction form on random register/flag states (documented flag bits only).
