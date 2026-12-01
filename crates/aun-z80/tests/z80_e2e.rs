@@ -16032,3 +16032,6 @@ fn z80_e2e_loop_element_pointer_passes_ix_to_index_callee() {
         }
     }
 }
+
+#[path = "support/lir_effects.rs"]
+mod lir_effects;

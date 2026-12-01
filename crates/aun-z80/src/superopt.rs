@@ -14,7 +14,7 @@
 //! Liveness is a whole-program backward dataflow over the LIR, conservative at every boundary it
 //! cannot see through (`call`, `ret`, indirect or unknown jumps, data, inline asm).
 
-use crate::lir::{AluOp8, LirInst, LirItem, Op8, Reg8, Reg16, ShiftOp, SymExpr};
+use crate::lir::{AluOp8, ControlFlow, LirInst, LirItem, Op8, Reg8, Reg16, RegSet, ShiftOp, SymExpr};
 use std::collections::HashMap;
 
 /// Longest window searched.
@@ -39,9 +39,6 @@ const RH: usize = 6;
 const RL: usize = 7;
 
 // Liveness bits (bit `i` = register index `i` above, plus non-modeled registers).
-const LV_IX: u16 = 1 << 8;
-const LV_IY: u16 = 1 << 9;
-const LV_SP: u16 = 1 << 10;
 const LV_ALL: u16 = (1 << 11) - 1;
 const LV_F: u16 = 1 << RF;
 
@@ -428,97 +425,29 @@ fn tstates(inst: &LirInst) -> u32 {
     }
 }
 
-fn lv_r8(r: Reg8) -> u16 {
-    1 << reg_idx(r)
-}
-
-fn lv_r16(r: Reg16) -> u16 {
-    match r {
-        Reg16::BC => 1 << RB | 1 << RC,
-        Reg16::DE => 1 << RD | 1 << RE,
-        Reg16::HL => 1 << RH | 1 << RL,
-        Reg16::AF => 1 << RA | LV_F,
-        Reg16::IX => LV_IX,
-        Reg16::IY => LV_IY,
-        Reg16::SP => LV_SP,
-    }
-}
-
-fn lv_op8(op: &Op8) -> u16 {
-    match op {
-        Op8::Reg(r) => lv_r8(*r),
-        Op8::Imm(_) => 0,
-        Op8::HlInd => lv_r16(Reg16::HL),
-        Op8::Indexed(crate::lir::IndexReg::IX, _) => LV_IX,
-        Op8::Indexed(crate::lir::IndexReg::IY, _) => LV_IY,
-    }
-}
-
-/// `(uses, defs)` for liveness. Flags are one unit; an instruction that preserves any flag bit
-/// counts as using `F`, so only full flag writers kill it.
+/// Whole-F liveness derived from the shared instruction-local effects.
 fn uses_defs(inst: &LirInst) -> (u16, u16) {
-    let op_def = |op: &Op8| match op {
-        Op8::Reg(r) => lv_r8(*r),
-        _ => 0,
-    };
-    match inst {
-        LirInst::Ld8 { dst, src } => (lv_op8(src), lv_r8(*dst)),
-        LirInst::LdAInd16(r) => (lv_r16(*r), lv_r8(Reg8::A)),
-        LirInst::StInd16A(r) => (lv_r16(*r) | lv_r8(Reg8::A), 0),
-        LirInst::LdMem8 { dst, .. } => (0, lv_r8(*dst)),
-        LirInst::StMem8 { src, .. } => (lv_r8(*src), 0),
-        LirInst::LdInd8 { reg, src, .. } => (lv_op8(&Op8::Indexed(*reg, 0)) | lv_op8(src), 0),
-        LirInst::StHlInd8 { src } => (lv_r16(Reg16::HL) | lv_op8(src), 0),
-        LirInst::Ld16Imm { dst, .. } | LirInst::Ld16Mem { dst, .. } => (0, lv_r16(*dst)),
-        LirInst::St16Mem { src, .. } => (lv_r16(*src), 0),
-        LirInst::LdSp(r) => (lv_r16(*r), LV_SP),
-        LirInst::Alu8 { op, src } => {
-            let carry_in = matches!(op, AluOp8::Adc | AluOp8::Sbc);
-            let a_def = if *op == AluOp8::Cp { 0 } else { lv_r8(Reg8::A) };
-            (
-                lv_r8(Reg8::A) | lv_op8(src) | if carry_in { LV_F } else { 0 },
-                a_def | LV_F,
-            )
-        }
-        LirInst::Add16 { dst, src } => (lv_r16(*dst) | lv_r16(*src) | LV_F, lv_r16(*dst) | LV_F),
-        LirInst::SbcHl { src } | LirInst::AdcHl { src } => {
-            (lv_r16(Reg16::HL) | lv_r16(*src) | LV_F, lv_r16(Reg16::HL) | LV_F)
-        }
-        LirInst::Inc8(op) | LirInst::Dec8(op) => (lv_op8(op) | LV_F, op_def(op) | LV_F),
-        LirInst::Inc16(r) | LirInst::Dec16(r) => (lv_r16(*r), lv_r16(*r)),
-        LirInst::Shift8 { op, target } => {
-            let carry_in = matches!(op, ShiftOp::Rl | ShiftOp::Rr);
-            (
-                lv_op8(target) | if carry_in { LV_F } else { 0 },
-                op_def(target) | LV_F,
-            )
-        }
-        LirInst::Bit { target, .. } => (lv_op8(target) | LV_F, LV_F),
-        LirInst::Set { target, .. } | LirInst::Res { target, .. } => (lv_op8(target), op_def(target)),
-        LirInst::Neg => (lv_r8(Reg8::A), lv_r8(Reg8::A) | LV_F),
-        LirInst::Cpl | LirInst::Rla | LirInst::Rra | LirInst::Rlca | LirInst::Rrca => {
-            (lv_r8(Reg8::A) | LV_F, lv_r8(Reg8::A) | LV_F)
-        }
-        LirInst::Ccf | LirInst::Scf => (lv_r8(Reg8::A) | LV_F, LV_F),
-        LirInst::Nop => (0, 0),
-        LirInst::Ldir | LirInst::Lddr => {
-            let r = lv_r16(Reg16::BC) | lv_r16(Reg16::DE) | lv_r16(Reg16::HL);
-            (r | LV_F, r | LV_F)
-        }
-        LirInst::ExDeHl => {
-            let r = lv_r16(Reg16::DE) | lv_r16(Reg16::HL);
-            (r, r)
-        }
-        LirInst::Push(r) => (lv_r16(*r) | LV_SP, LV_SP),
-        LirInst::Pop(r) => (LV_SP, lv_r16(*r) | LV_SP),
-        LirInst::ExSpHl => (lv_r16(Reg16::HL) | LV_SP, lv_r16(Reg16::HL)),
-        LirInst::Djnz(_) => (lv_r8(Reg8::B), lv_r8(Reg8::B)),
-        LirInst::Jp { cond, .. } | LirInst::Jr { cond, .. } => {
-            (if cond.is_some() { LV_F } else { 0 }, 0)
-        }
-        // Calls, returns, indirect jumps, I/O and raw asm: everything may be read.
-        _ => (LV_ALL, 0),
+    let effects = inst.effects();
+    // Preserve this pass's historical conservative boundaries during migration.
+    // A CPU-local call description is not a callee ABI summary.
+    if effects.unknown
+        || effects.io
+        || effects.changes_interrupts
+        || !matches!(effects.flow, ControlFlow::Next | ControlFlow::Branch { .. })
+        || matches!(
+            inst,
+            LirInst::Daa | LirInst::Rld | LirInst::Rrd | LirInst::ExSpIndex(_)
+        )
+    {
+        return (LV_ALL, 0);
     }
+    let (mut uses, defs) = effects.whole_register_uses_defs();
+    // Keep the historical extra A dependency for SCF/CCF; undocumented flag
+    // dependencies are outside the shared documented-flag model.
+    if matches!(inst, LirInst::Ccf | LirInst::Scf) {
+        uses |= RegSet::r8(Reg8::A).bits();
+    }
+    (uses, defs)
 }
 
 /// Live registers after each item (whole-program backward dataflow, conservative at boundaries).

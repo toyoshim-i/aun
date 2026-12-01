@@ -5,7 +5,7 @@
 //! (accounting for `call` overhead + helper `ret`/tail-`jp`) decrease, and collapses
 //! trailing `call target; ret` sequences into `jp target`.
 
-use crate::lir::{LirInst, LirItem, Reg16};
+use crate::lir::{ControlFlow, LirInst, LirItem, Reg16, RegSet, StackEffect};
 use std::collections::{HashMap, HashSet, VecDeque};
 
 /// Collects Z80 symbol names for `extern "asm"` functions that take any `in stack` argument.
@@ -60,100 +60,33 @@ fn is_outlinable(inst: &LirInst, forbidden_calls: &HashSet<String>) -> bool {
     }
 }
 
-// Register footprint bits for hoisting legality (`reg_footprint`).
-const FP_A: u16 = 1 << 0;
-const FP_F: u16 = 1 << 1;
-const FP_B: u16 = 1 << 2;
-const FP_C: u16 = 1 << 3;
-const FP_D: u16 = 1 << 4;
-const FP_E: u16 = 1 << 5;
-const FP_H: u16 = 1 << 6;
-const FP_L: u16 = 1 << 7;
-const FP_IX: u16 = 1 << 8;
-const FP_IY: u16 = 1 << 9;
-const FP_SP: u16 = 1 << 10;
 const FP_ALL: u16 = u16::MAX;
 
-fn fp_r8(r: crate::lir::Reg8) -> u16 {
-    use crate::lir::Reg8;
-    match r {
-        Reg8::A => FP_A,
-        Reg8::B => FP_B,
-        Reg8::C => FP_C,
-        Reg8::D => FP_D,
-        Reg8::E => FP_E,
-        Reg8::H => FP_H,
-        Reg8::L => FP_L,
-    }
+fn fp_r8(reg: crate::lir::Reg8) -> u16 {
+    RegSet::r8(reg).bits()
 }
 
-fn fp_r16(r: Reg16) -> u16 {
-    match r {
-        Reg16::BC => FP_B | FP_C,
-        Reg16::DE => FP_D | FP_E,
-        Reg16::HL => FP_H | FP_L,
-        Reg16::SP => FP_SP,
-        Reg16::IX => FP_IX,
-        Reg16::IY => FP_IY,
-        Reg16::AF => FP_A | FP_F,
-    }
+fn fp_r16(reg: Reg16) -> u16 {
+    RegSet::r16(reg).bits() | if reg == Reg16::AF { 2 } else { 0 }
 }
 
-fn fp_idx(r: crate::lir::IndexReg) -> u16 {
-    match r {
-        crate::lir::IndexReg::IX => FP_IX,
-        crate::lir::IndexReg::IY => FP_IY,
-    }
-}
-
-fn fp_op8(op: &crate::lir::Op8) -> u16 {
-    use crate::lir::Op8;
-    match op {
-        Op8::Reg(r) => fp_r8(*r),
-        Op8::Imm(_) => 0,
-        Op8::HlInd => FP_H | FP_L,
-        Op8::Indexed(r, _) => fp_idx(*r),
-    }
-}
-
-/// Conservative set of registers an instruction reads or writes (memory is not tracked;
-/// calls and anything unusual touch everything).
+/// Conservative hoisting footprint from shared effects, retaining the existing
+/// barriers rather than enabling new hoists as part of this migration.
 fn reg_footprint(inst: &LirInst) -> u16 {
-    match inst {
-        LirInst::Ld8 { dst, src } => fp_r8(*dst) | fp_op8(src),
-        LirInst::LdAInd16(r) | LirInst::StInd16A(r) => FP_A | fp_r16(*r),
-        LirInst::LdMem8 { dst: r, .. } | LirInst::StMem8 { src: r, .. } => fp_r8(*r),
-        LirInst::LdInd8 { reg, src, .. } => fp_idx(*reg) | fp_op8(src),
-        LirInst::StHlInd8 { src } => FP_H | FP_L | fp_op8(src),
-        LirInst::Ld16Imm { dst: r, .. }
-        | LirInst::Ld16Mem { dst: r, .. }
-        | LirInst::St16Mem { src: r, .. }
-        | LirInst::Inc16(r)
-        | LirInst::Dec16(r) => fp_r16(*r),
-        LirInst::LdSp(r) => FP_SP | fp_r16(*r),
-        LirInst::Alu8 { src, .. } => FP_A | FP_F | fp_op8(src),
-        LirInst::Add16 { dst, src } => fp_r16(*dst) | fp_r16(*src) | FP_F,
-        LirInst::SbcHl { src } | LirInst::AdcHl { src } => FP_H | FP_L | fp_r16(*src) | FP_F,
-        LirInst::Inc8(op)
-        | LirInst::Dec8(op)
-        | LirInst::Shift8 { target: op, .. }
-        | LirInst::Bit { target: op, .. } => fp_op8(op) | FP_F,
-        LirInst::Set { target: op, .. } | LirInst::Res { target: op, .. } => fp_op8(op),
-        LirInst::Neg
-        | LirInst::Cpl
-        | LirInst::Rla
-        | LirInst::Rra
-        | LirInst::Rlca
-        | LirInst::Rrca => FP_A | FP_F,
-        LirInst::Ccf | LirInst::Scf => FP_F,
-        LirInst::Nop => 0,
-        LirInst::Ldir | LirInst::Lddr => {
-            FP_B | FP_C | FP_D | FP_E | FP_H | FP_L | FP_F
-        }
-        LirInst::ExDeHl => FP_D | FP_E | FP_H | FP_L,
-        LirInst::Push(r) | LirInst::Pop(r) => fp_r16(*r) | FP_SP,
-        _ => FP_ALL,
+    let effects = inst.effects();
+    if effects.unknown
+        || effects.io
+        || effects.changes_interrupts
+        || effects.flow != ControlFlow::Next
+        || matches!(
+            inst,
+            LirInst::Daa | LirInst::Rld | LirInst::Rrd | LirInst::ExSpHl | LirInst::ExSpIndex(_)
+        )
+    {
+        return FP_ALL;
     }
+    let (uses, defs) = effects.whole_register_uses_defs();
+    uses | defs
 }
 
 /// Destination registers of an immediate load that may become a helper parameter.
@@ -214,15 +147,20 @@ fn param_window_key(slice: &[LirInst]) -> Option<(Vec<usize>, Vec<LirInst>)> {
 fn is_stack_balanced(slice: &[LirInst]) -> bool {
     let mut depth: i32 = 0;
     for inst in slice {
-        match inst {
-            LirInst::Push(_) => depth += 1,
-            LirInst::Pop(_) => {
-                depth -= 1;
-                if depth < 0 {
-                    return false;
-                }
+        let effects = inst.effects();
+        if effects.flow != ControlFlow::Next {
+            // Calls return to the caller's SP; their ABI restrictions are
+            // checked separately by is_outlinable.
+            continue;
+        }
+        match effects.stack {
+            StackEffect::Adjust(delta) => depth -= i32::from(delta),
+            StackEffect::Assign | StackEffect::Unknown | StackEffect::ConditionalAdjust(_) => {
+                return false;
             }
-            _ => {}
+        }
+        if depth < 0 {
+            return false;
         }
     }
     depth == 0
@@ -1080,13 +1018,14 @@ pub fn max_outlined_stack_bytes(items: &[LirItem]) -> u16 {
                         cur_max = helper_depth.get(l).copied().unwrap_or(0);
                     }
                 }
-                LirItem::Inst(LirInst::Call { target, .. }) if cur_helper.is_some() => {
+                LirItem::Inst(inst @ LirInst::Call { target, .. }) if cur_helper.is_some() => {
                     let sub = if target.starts_with("__aun_out_") {
                         helper_depth.get(target).copied().unwrap_or(0)
                     } else {
                         0
                     };
-                    cur_max = cur_max.max(2u16.saturating_add(sub));
+                    let pushed = inst.effects().stack.max_push_bytes().expect("CALL stack effect");
+                    cur_max = cur_max.max(pushed.saturating_add(sub));
                 }
                 LirItem::Inst(LirInst::Jp { target, .. })
                     if cur_helper.is_some() && target.starts_with("__aun_out_") =>
@@ -1106,10 +1045,11 @@ pub fn max_outlined_stack_bytes(items: &[LirItem]) -> u16 {
     for it in items {
         match it {
             LirItem::Label(l) => in_helper = l.starts_with("__aun_out_"),
-            LirItem::Inst(LirInst::Call { target, .. })
+            LirItem::Inst(inst @ LirInst::Call { target, .. })
                 if !in_helper && target.starts_with("__aun_out_") =>
             {
-                let d = 2u16.saturating_add(helper_depth.get(target).copied().unwrap_or(0));
+                let pushed = inst.effects().stack.max_push_bytes().expect("CALL stack effect");
+                let d = pushed.saturating_add(helper_depth.get(target).copied().unwrap_or(0));
                 top_max = top_max.max(d);
             }
             LirItem::Inst(LirInst::Jp { target, .. })
@@ -1124,19 +1064,19 @@ pub fn max_outlined_stack_bytes(items: &[LirItem]) -> u16 {
 }
 
 fn update_sp_state_lir(inst: &LirInst, sp_depth: &mut isize, sp_unknown: &mut bool) {
-    match inst {
-        LirInst::Push(_) => *sp_depth += 1,
-        LirInst::Pop(_) => *sp_depth -= 1,
-        LirInst::LdSp(_) | LirInst::Raw(_) => *sp_unknown = true,
-        LirInst::Inc16(r)
-        | LirInst::Dec16(r)
-        | LirInst::Ld16Imm { dst: r, .. }
-        | LirInst::Ld16Mem { dst: r, .. }
-        | LirInst::Add16 { dst: r, .. }
-            if *r == Reg16::SP =>
-        {
-            *sp_unknown = true;
+    let effects = inst.effects();
+    match effects.stack {
+        StackEffect::Unknown | StackEffect::Assign => *sp_unknown = true,
+        StackEffect::Adjust(delta) if effects.flow == ControlFlow::Next => {
+            // This pass tracks whole pushed words. Preserve the old barrier
+            // for byte-granular SP arithmetic, even if a later pair balances.
+            if delta % 2 == 0 {
+                *sp_depth -= isize::from(delta) / 2;
+            } else {
+                *sp_unknown = true;
+            }
         }
+        // A call's instruction-local push is undone by its callee's return.
         _ => {}
     }
 }

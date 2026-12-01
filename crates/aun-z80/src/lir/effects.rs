@@ -198,6 +198,19 @@ pub enum StackEffect {
     Unknown,
 }
 
+impl StackEffect {
+    /// Maximum immediate stack growth; conditional effects include the taken path.
+    /// This excludes callee usage and does not imply a whole-function bound.
+    pub fn max_push_bytes(self) -> Option<u16> {
+        match self {
+            Self::Adjust(delta) | Self::ConditionalAdjust(delta) => {
+                Some(if delta < 0 { delta.unsigned_abs() } else { 0 })
+            }
+            Self::Assign | Self::Unknown => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ControlFlow<'a> {
     Next,

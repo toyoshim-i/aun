@@ -21,7 +21,7 @@ use std::collections::{HashMap, HashSet};
 use aun_ir::IrProgram;
 
 use crate::analysis::z80_sym;
-use crate::lir::{LirInst, LirItem, Reg16, SymExpr};
+use crate::lir::{ControlFlow, LirInst, LirItem, StackEffect, SymExpr};
 
 /// Depth of one code label: the most bytes below `SP` at entry that its execution uses,
 /// excluding the return address its caller pushed.
@@ -188,79 +188,96 @@ impl<'a> StackDepths<'a> {
                         return Err(format!("`{entry}` runs into data"));
                     }
                 };
-                match inst {
-                    LirInst::Push(_) => d += 2,
-                    LirInst::Pop(_) => d -= 2,
-                    LirInst::Inc16(Reg16::SP) => d -= 1,
-                    LirInst::Dec16(Reg16::SP) => d += 1,
-                    LirInst::LdSp(_)
-                    | LirInst::Ld16Imm { dst: Reg16::SP, .. }
-                    | LirInst::Ld16Mem { dst: Reg16::SP, .. } => {
-                        return Err(format!("`{entry}` loads SP"));
+                let effects = inst.effects();
+                // Control-flow stack effects are handled at the call/return
+                // boundary below, not as an enduring change in the caller.
+                if effects.flow == ControlFlow::Next {
+                    match effects.stack {
+                        StackEffect::Adjust(delta) => d -= i32::from(delta),
+                        StackEffect::Assign => return Err(format!("`{entry}` loads SP")),
+                        StackEffect::Unknown | StackEffect::ConditionalAdjust(_) => {
+                            return Err(format!("`{entry}` has an unknown SP change"));
+                        }
                     }
-                    LirInst::Call { .. } if self.patched.contains(&i) => {
+                }
+                match effects.flow {
+                    ControlFlow::Call { .. } if self.patched.contains(&i) => {
                         let callee = self.any_target_depth()?;
-                        max_depth = max_depth.max(d + 2 + i32::from(callee));
+                        max_depth =
+                            max_depth.max(d + call_stack_bytes(effects.stack) + i32::from(callee));
                     }
-                    LirInst::Jp { cond: None, .. } if self.patched.contains(&i) => {
+                    ControlFlow::Branch {
+                        conditional: false, ..
+                    } if self.patched.contains(&i) && matches!(inst, LirInst::Jp { .. }) => {
                         let target = self.any_target_depth()?;
                         max_depth = max_depth.max(d + i32::from(target));
                         break;
                     }
-                    LirInst::Call { target, .. } if self.is_extern(target) => {
-                        max_depth = max_depth.max(d + 2);
-                        d -= i32::from(self.externs.get(target.as_str()).copied().unwrap_or(0));
+                    ControlFlow::Call { target, .. } if self.is_extern(target) => {
+                        max_depth = max_depth.max(d + call_stack_bytes(effects.stack));
+                        d -= i32::from(self.externs.get(target).copied().unwrap_or(0));
                     }
-                    LirInst::Call { target, .. } => {
+                    ControlFlow::Call { target, .. } => {
                         let callee = self.depth(target)?;
-                        max_depth = max_depth.max(d + 2 + i32::from(callee));
+                        max_depth =
+                            max_depth.max(d + call_stack_bytes(effects.stack) + i32::from(callee));
                     }
-                    LirInst::Jp { cond, target } | LirInst::Jr { cond, target }
-                        if self.is_extern(target) =>
-                    {
+                    ControlFlow::Branch {
+                        conditional,
+                        target,
+                    } if self.is_extern(target) && !matches!(inst, LirInst::Djnz(_)) => {
                         // A tail jump into an external routine returns to our caller.
-                        if cond.is_none() {
+                        if !conditional {
                             break;
                         }
                     }
-                    LirInst::Jp { cond, target } | LirInst::Jr { cond, target } => {
-                        let Some(&t) = self.labels.get(target.as_str()) else {
+                    ControlFlow::Branch {
+                        conditional,
+                        target,
+                    } => {
+                        let Some(&t) = self.labels.get(target) else {
                             return Err(format!("`{entry}` jumps to `{target}` outside the code"));
                         };
-                        if self.duplicates.contains(target.as_str()) {
+                        if self.duplicates.contains(target) {
                             return Err(format!("`{target}` is defined more than once"));
                         }
-                        if cond.is_none() {
+                        if !conditional {
                             i = t;
                             continue;
                         }
                         work.push((t, d));
                     }
-                    LirInst::Djnz(target) => {
-                        let Some(&t) = self.labels.get(target.as_str()) else {
-                            return Err(format!("`{entry}` jumps to `{target}` outside the code"));
-                        };
-                        if self.duplicates.contains(target.as_str()) {
-                            return Err(format!("`{target}` is defined more than once"));
-                        }
-                        work.push((t, d));
-                    }
-                    LirInst::JpInd(_) => {
+                    ControlFlow::Indirect { .. } => {
                         let target = self.any_target_depth()?;
                         max_depth = max_depth.max(d + i32::from(target));
                         break;
                     }
-                    LirInst::Ret(None) | LirInst::Reti | LirInst::Retn => break,
-                    LirInst::Raw(text) => {
-                        return Err(format!("`{entry}` contains unparsed `{}`", text.trim()));
+                    ControlFlow::Return { conditional: false } => break,
+                    ControlFlow::Unknown => {
+                        let text = match inst {
+                            LirInst::Raw(text) => text.trim().to_string(),
+                            _ => inst.format_zilog(),
+                        };
+                        return Err(format!("`{entry}` contains unparsed `{text}`"));
                     }
-                    _ => {}
+                    // Preserve the existing conservative fallthrough at HALT.
+                    ControlFlow::Next
+                    | ControlFlow::Return { conditional: true }
+                    | ControlFlow::Halt => {}
                 }
                 i += 1;
             }
         }
         Ok(u16::try_from(max_depth.max(0)).unwrap_or(u16::MAX))
     }
+}
+
+fn call_stack_bytes(stack: StackEffect) -> i32 {
+    i32::from(
+        stack
+            .max_push_bytes()
+            .expect("CALL must describe its return-address push"),
+    )
 }
 
 /// Program-wide bound on the hardware stack from final code: the deepest entry into any
@@ -378,6 +395,15 @@ g:
     ret
 ";
         assert_eq!(depth_of(src, "f"), Ok(2));
+    }
+
+    #[test]
+    fn conditional_calls_and_stack_exchanges_use_instruction_local_effects() {
+        let src = "f:\n    call z, g\n    ret nz\n    dec sp\n    inc sp\n    ret\ng:\n    push ix\n    ex (sp), hl\n    pop ix\n    ret\n";
+        // The conditional call may take its 2-byte return address plus g's
+        // 2-byte push. EX touches stack memory without changing SP.
+        assert_eq!(depth_of(src, "f"), Ok(4));
+        assert_eq!(depth_of(src, "g"), Ok(2));
     }
 
     #[test]

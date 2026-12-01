@@ -6,7 +6,7 @@
 //! transforming.
 
 use crate::analysis::z80_sym;
-use crate::lir::{AluOp8, Cond, LirInst, LirItem, Op8, Reg16, Reg8, ShiftOp, SymExpr};
+use crate::lir::{AluOp8, Cond, FlagSet, LirInst, LirItem, Op8, Reg16, Reg8, RegSet, SymExpr};
 use aun_ir::{IrProgram, IrType};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -119,19 +119,51 @@ impl RegState {
         }
     }
 
-    fn reads_cond(self, cond: Cond) -> bool {
-        match cond {
-            Cond::C | Cond::NC => !self.c_flag,
-            Cond::Z | Cond::NZ | Cond::PO | Cond::PE | Cond::P | Cond::M => !self.z_flags,
-        }
+    fn reads_flags(self, flags: FlagSet) -> bool {
+        (!self.c_flag && flags.intersects(FlagSet::C))
+            || (!self.z_flags && flags.intersects(FlagSet::S | FlagSet::Z | FlagSet::PV))
     }
 
-    fn reads_op8(self, op: &Op8) -> bool {
-        match op {
-            Op8::Reg(r) => self.is_live_reg8(*r),
-            Op8::HlInd => !self.h || !self.l,
-            Op8::Imm(_) | Op8::Indexed(_, _) => false,
+    fn apply_effects(&mut self, inst: &LirInst) -> bool {
+        let effects = inst.effects();
+        if effects.unknown || self.reads_flags(effects.flags_read) {
+            return false;
         }
+        // Value-sensitive identity retained from this pass: XOR A / SUB A
+        // produce zero independently of A. The shared effects remain conservative.
+        let self_zero = matches!(
+            inst,
+            LirInst::Alu8 {
+                op: AluOp8::Xor | AluOp8::Sub,
+                src: Op8::Reg(Reg8::A),
+            }
+        );
+        let reads = effects.reads.bits()
+            & if self_zero {
+                !RegSet::r8(Reg8::A).bits()
+            } else {
+                u16::MAX
+            };
+        for reg in [Reg8::A, Reg8::D, Reg8::E, Reg8::H, Reg8::L] {
+            if reads & RegSet::r8(reg).bits() != 0 && self.is_live_reg8(reg) {
+                return false;
+            }
+        }
+        for reg in [Reg8::A, Reg8::D, Reg8::E, Reg8::H, Reg8::L] {
+            if effects.writes.contains(RegSet::r8(reg)) {
+                self.kill_reg8(reg);
+            }
+        }
+        if effects
+            .flags_written
+            .contains(FlagSet::S | FlagSet::Z | FlagSet::PV)
+        {
+            self.z_flags = true;
+        }
+        if effects.flags_written.contains(FlagSet::C) {
+            self.c_flag = true;
+        }
+        true
     }
 }
 
@@ -233,173 +265,12 @@ fn check_dead_dfs(
                 return false;
             }
             LirItem::Inst(inst) => match inst {
-                LirInst::Ld8 { dst, src } => {
-                    if k.reads_op8(src) {
-                        return false;
-                    }
-                    k.kill_reg8(*dst);
-                }
-                LirInst::LdAInd16(r) => {
-                    if k.is_live_reg16(*r) {
-                        return false;
-                    }
-                    k.a = true;
-                }
-                LirInst::StInd16A(r) => {
-                    if k.is_live_reg16(*r) || !k.a {
-                        return false;
-                    }
-                }
-                LirInst::LdMem8 { dst, .. } => {
-                    k.kill_reg8(*dst);
-                }
-                LirInst::StMem8 { src, .. } => {
-                    if k.is_live_reg8(*src) {
-                        return false;
-                    }
-                }
-                LirInst::LdInd8 { src, .. } => {
-                    if k.reads_op8(src) {
-                        return false;
-                    }
-                }
-                LirInst::StHlInd8 { src } => {
-                    if !k.h || !k.l || k.reads_op8(src) {
-                        return false;
-                    }
-                }
-                LirInst::Ld16Imm { dst, .. } | LirInst::Ld16Mem { dst, .. } => {
-                    k.kill_reg16(*dst);
-                }
-                LirInst::St16Mem { src, .. } => {
-                    if k.is_live_reg16(*src) {
-                        return false;
-                    }
-                }
-                LirInst::LdSp(r) => {
-                    if k.is_live_reg16(*r) {
-                        return false;
-                    }
-                }
-                LirInst::Alu8 { op, src } => {
-                    let self_zero = matches!((op, src), (AluOp8::Xor | AluOp8::Sub, Op8::Reg(Reg8::A)));
-                    if !self_zero && (!k.a || k.reads_op8(src)) {
-                        return false;
-                    }
-                    if matches!(op, AluOp8::Adc | AluOp8::Sbc) && !k.c_flag {
-                        return false;
-                    }
-                    k.z_flags = true;
-                    k.c_flag = true;
-                    if *op != AluOp8::Cp {
-                        k.a = true;
-                    }
-                }
-                LirInst::Add16 { dst, src } => {
-                    if k.is_live_reg16(*dst) || k.is_live_reg16(*src) {
-                        return false;
-                    }
-                    k.kill_reg16(*dst);
-                    // ADD rr, rr modifies Carry only; Z, S, P/V are preserved.
-                    k.c_flag = true;
-                }
-                LirInst::SbcHl { src } | LirInst::AdcHl { src } => {
-                    if !k.h || !k.l || !k.c_flag || k.is_live_reg16(*src) {
-                        return false;
-                    }
-                    k.h = true;
-                    k.l = true;
-                    k.z_flags = true;
-                    k.c_flag = true;
-                }
-                LirInst::Inc8(op) | LirInst::Dec8(op) => {
-                    if k.reads_op8(op) {
-                        return false;
-                    }
-                    if let Op8::Reg(r) = op {
-                        k.kill_reg8(*r);
-                    }
-                    // INC/DEC 8-bit modifies Z/S/P/V; Carry is preserved.
-                    k.z_flags = true;
-                }
-                LirInst::Shift8 { op, target } => {
-                    if matches!(op, ShiftOp::Rl | ShiftOp::Rr) && !k.c_flag {
-                        return false;
-                    }
-                    if k.reads_op8(target) {
-                        return false;
-                    }
-                    if let Op8::Reg(r) = target {
-                        k.kill_reg8(*r);
-                    }
-                    k.z_flags = true;
-                    k.c_flag = true;
-                }
-                LirInst::Bit { target, .. } => {
-                    if k.reads_op8(target) {
-                        return false;
-                    }
-                    // BIT modifies Z/S/P/V; Carry is preserved.
-                    k.z_flags = true;
-                }
-                LirInst::Set { target, .. } | LirInst::Res { target, .. } => {
-                    if k.reads_op8(target) {
-                        return false;
-                    }
-                }
-                LirInst::Inc16(r) | LirInst::Dec16(r) => {
-                    if k.is_live_reg16(*r) {
-                        return false;
-                    }
-                    k.kill_reg16(*r);
-                }
+                // Preserve this pass's existing transfer function for exchanges:
+                // it propagates which values were already overwritten.
                 LirInst::ExDeHl => {
                     std::mem::swap(&mut k.d, &mut k.h);
                     std::mem::swap(&mut k.e, &mut k.l);
                 }
-                LirInst::Neg => {
-                    if !k.a {
-                        return false;
-                    }
-                    k.a = true;
-                    k.z_flags = true;
-                    k.c_flag = true;
-                }
-                LirInst::Cpl => {
-                    if !k.a {
-                        return false;
-                    }
-                    k.a = true;
-                }
-                LirInst::Rlca | LirInst::Rrca => {
-                    if !k.a {
-                        return false;
-                    }
-                    k.a = true;
-                    k.c_flag = true;
-                }
-                LirInst::Rla | LirInst::Rra => {
-                    if !k.a || !k.c_flag {
-                        return false;
-                    }
-                    k.a = true;
-                    k.c_flag = true;
-                }
-                LirInst::Scf => {
-                    // SCF sets Carry only; Z, S, P/V are preserved.
-                    k.c_flag = true;
-                }
-                LirInst::Ccf => {
-                    if !k.c_flag {
-                        return false;
-                    }
-                }
-                LirInst::Push(r) => {
-                    if k.is_live_reg16(*r) {
-                        return false;
-                    }
-                }
-                LirInst::Pop(r) => k.kill_reg16(*r),
                 LirInst::Jp { cond: None, target } | LirInst::Jr { cond: None, target } => {
                     if let Some(&tpos) = label_pos.get(target) {
                         idx = tpos + 1;
@@ -407,15 +278,9 @@ fn check_dead_dfs(
                     }
                     return false;
                 }
-                LirInst::Jp {
-                    cond: Some(cond),
-                    target,
-                }
-                | LirInst::Jr {
-                    cond: Some(cond),
-                    target,
-                } => {
-                    if k.reads_cond(*cond) {
+                LirInst::Jp { cond: Some(_), target }
+                | LirInst::Jr { cond: Some(_), target } => {
+                    if k.reads_flags(inst.effects().flags_read) {
                         return false;
                     }
                     let Some(&tpos) = label_pos.get(target) else {
@@ -475,8 +340,21 @@ fn check_dead_dfs(
                     Some(RetReg::RegHl) => return !check_de_hl || (k.h && k.l),
                     None => return if check_de_hl { k.a && k.h && k.l } else { k.a },
                 },
-                LirInst::Nop | LirInst::Di | LirInst::Ei => {}
-                _ => return false,
+                // Retain historical barriers; more precise effects must not
+                // silently enable new jump-table transformations in this step.
+                LirInst::Daa | LirInst::Rld | LirInst::Rrd
+                | LirInst::Ldir | LirInst::Lddr | LirInst::Halt
+                | LirInst::Djnz(_) | LirInst::JpInd(_)
+                | LirInst::Call { cond: Some(_), .. } | LirInst::Ret(Some(_))
+                | LirInst::Reti | LirInst::Retn
+                | LirInst::ExSpHl | LirInst::ExSpIndex(_)
+                | LirInst::InAImm(_) | LirInst::InAC
+                | LirInst::OutImmA(_) | LirInst::OutCA | LirInst::Raw(_) => return false,
+                _ => {
+                    if !k.apply_effects(inst) {
+                        return false;
+                    }
+                }
             },
         }
         idx += 1;
