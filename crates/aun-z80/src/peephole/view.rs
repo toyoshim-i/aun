@@ -125,6 +125,11 @@ pub(super) fn view(line: &LirLine) -> RuleKind {
         LirItem::Label(label) => return RuleKind::Label(label.clone()),
         _ => return RuleKind::Directive,
     };
+    let (name, ops) = instruction_view(inst);
+    RuleKind::Inst { mnemonic: name.into(), ops, inst: inst.clone() }
+}
+
+pub(crate) fn instruction_view(inst: &LirInst) -> (&'static str, Vec<Operand>) {
     let (name, ops): (&str, Vec<Operand>) = match inst {
         LirInst::Ld8 { dst, src } => ("ld", vec![Operand::r8(*dst), Operand::op8(*src)]),
         LirInst::LdAInd16(r) => ("ld", vec![Operand::r8(Reg8::A), Operand::indirect(*r)]),
@@ -255,11 +260,7 @@ pub(super) fn view(line: &LirLine) -> RuleKind {
         LirInst::Retn => ("retn", vec![]),
         LirInst::Raw(_) => unreachable!(),
     };
-    RuleKind::Inst {
-        mnemonic: name.into(),
-        ops,
-        inst: inst.clone(),
-    }
+    (name, ops)
 }
 
 impl crate::lir::builder::ToArg for Operand {

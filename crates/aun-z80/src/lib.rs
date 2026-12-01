@@ -704,40 +704,32 @@ pub fn compile_z80_with_external_asms(
             aliased_items.push(item);
         }
 
-        let mut full_asm = String::new();
+        let mut assembly = asm::AssemblyInput::new();
         let mut resident_startups: Vec<(usize, &ExternalAsm)> = Vec::new();
         let mut resident_others: Vec<(usize, &ExternalAsm)> = Vec::new();
         for (ei, ext) in external_asms.iter().enumerate() {
             if cur_plan.ext_asm_owner.get(ei) == Some(&overlay::OverlayOwner::Resident) {
                 if ext.is_startup || overlay::contains_header_area(&ext.source) {
                     resident_startups.push((ei, ext));
-                } else {
-                    resident_others.push((ei, ext));
-                }
+                } else { resident_others.push((ei, ext)); }
             }
         }
         let mut body_items = Vec::with_capacity(aliased_items.len());
         {
-            use std::fmt::Write as _;
             let mut emitted_init_end = false;
             let mut emitted_equs: HashSet<String> = HashSet::new();
             for item in aliased_items {
                 match item {
                     lir::LirItem::Org(addr) => {
-                        if resident_startups.is_empty() {
-                            let _ = writeln!(full_asm, ".org 0x{addr:04X}");
-                        }
+                        if resident_startups.is_empty() { assembly.push_item(lir::LirItem::Org(addr)); }
                     }
                     lir::LirItem::Equ(name, addr) => {
                         emitted_equs.insert(name.clone());
-                        let _ = writeln!(full_asm, "{name} = 0x{addr:04X}");
-                        if name == "__aun_ram" && !emitted_init_end {
+                        let is_ram = name == "__aun_ram";
+                        assembly.push_item(lir::LirItem::Equ(name, addr));
+                        if is_ram && !emitted_init_end {
                             emitted_equs.insert("__aun_init_ram_end".to_string());
-                            let _ = writeln!(
-                                full_asm,
-                                "__aun_init_ram_end = 0x{:04X}",
-                                cur_layout.init_ram_end
-                            );
+                            assembly.push_item(lir::LirItem::Equ("__aun_init_ram_end".into(), cur_layout.init_ram_end));
                             emitted_init_end = true;
                         }
                     }
@@ -746,97 +738,48 @@ pub fn compile_z80_with_external_asms(
             }
             if !emitted_init_end {
                 emitted_equs.insert("__aun_init_ram_end".to_string());
-                let _ = writeln!(
-                    full_asm,
-                    "__aun_init_ram_end = 0x{:04X}",
-                    cur_layout.init_ram_end
-                );
+                assembly.push_item(lir::LirItem::Equ("__aun_init_ram_end".into(), cur_layout.init_ram_end));
             }
             for (alias, addr) in &ram_global_aliases {
-                if emitted_equs.insert(alias.clone()) {
-                    let _ = writeln!(full_asm, "{alias} = 0x{addr:04X}");
-                }
+                if emitted_equs.insert(alias.clone()) { assembly.push_item(lir::LirItem::Equ(alias.clone(), *addr)); }
             }
-            for (name, val) in collect_asm_layout_equates(
-                program,
-                cur_layout,
-                cur_opts.symbol_prefix.as_deref(),
-                true,
-            ) {
-                if emitted_equs.insert(name.clone()) {
-                    let _ = writeln!(full_asm, "{name} = 0x{val:04X}");
-                }
+            for (name, val) in collect_asm_layout_equates(program, cur_layout, cur_opts.symbol_prefix.as_deref(), true) {
+                if emitted_equs.insert(name.clone()) { assembly.push_item(lir::LirItem::Equ(name, val)); }
             }
         }
-        let mut startup_asm = String::new();
+        let mut startup = asm::AssemblyInput::new();
         if resident_startups.is_empty() {
             if has_resident_main {
-                startup_asm.push_str("__aun_start:\n");
-                startup_asm.push_str("    call __aun_startup_init\n");
-                startup_asm.push_str("    jp main\n\n");
+                startup.push_items(&[
+                    lir::LirItem::Label("__aun_start".into()),
+                    lir::LirItem::Inst(lir::LirInst::Call { cond: None, target: "__aun_startup_init".into() }),
+                    lir::LirItem::Inst(lir::LirInst::Jp { cond: None, target: "main".into() }),
+                    lir::LirItem::Blank,
+                ]);
             }
         } else {
             for (ei, ext) in &resident_startups {
-                use std::fmt::Write as _;
-                let _ = writeln!(startup_asm, "\n; @aun:ext_begin {ei}");
-                startup_asm.push_str(&ext.source);
-                if !startup_asm.ends_with('\n') {
-                    startup_asm.push('\n');
-                }
-                startup_asm.push_str("; @aun:ext_end\n");
+                let mut text = format!("\n; @aun:ext_begin {ei}\n{}", ext.source);
+                if !text.ends_with('\n') { text.push('\n'); }
+                text.push_str("; @aun:ext_end\n");startup.push_external_text(&text);
             }
         }
-
-        full_asm.push_str(&startup_asm);
-        let packed = packer::pack_resident_sections(
-            cur_opts.code_origin,
-            &startup_asm,
-            &body_items,
-            &cur_layout.init_bytes,
-            &resident_others,
-        );
-        if let Some(packed_tail) = packed.listing {
-            full_asm.push_str(&packed_tail);
-        } else {
-            if !resident_startups.is_empty() {
-                full_asm.push_str("\n        .area _CODE\n");
-            }
-            full_asm.push_str(&lir::format_zilog_lir(&body_items));
-
-            // Callable startup data initializer and resident initializer ROM bytes
-            full_asm.push_str("\n__aun_startup_init:\n");
-            if !cur_layout.init_bytes.is_empty() {
-                full_asm.push_str("    ld hl, s__INITIALIZER\n");
-                full_asm.push_str("    ld de, s__INITIALIZED\n");
-                full_asm.push_str("    ld bc, l__INITIALIZER\n");
-                full_asm.push_str("    ldir\n");
-            }
-            full_asm.push_str("    ret\n");
-            if !cur_layout.init_bytes.is_empty() {
-                use std::fmt::Write as _;
-                full_asm.push_str("\n__aun_init_rom:\n");
-                for chunk in cur_layout.init_bytes.chunks(16) {
-                    let bytes: Vec<String> = chunk.iter().map(|b| format!("0x{b:02X}")).collect();
-                    let _ = writeln!(full_asm, "    .db {}", bytes.join(", "));
-                }
-            }
-
+        assembly.append(&startup);
+        let packed = packer::pack_resident_sections(cur_opts.code_origin, &startup, &body_items,
+            &cur_layout.init_bytes, &resident_others);
+        if let Some(tail) = packed.listing { assembly.append(&tail); } else {
+            if !resident_startups.is_empty() { assembly.push_code_area(); }
+            assembly.push_items(&body_items);
+            assembly.append(&asm::startup_initializer(!cur_layout.init_bytes.is_empty()));
+            if !cur_layout.init_bytes.is_empty() { assembly.append(&asm::initializer_rom(&cur_layout.init_bytes)); }
             for (ei, ext) in &resident_others {
-                use std::fmt::Write as _;
-                let _ = writeln!(full_asm, "\n        .area _CODE\n; @aun:ext_begin {ei}");
-                full_asm.push_str(&ext.source);
-                if !full_asm.ends_with('\n') {
-                    full_asm.push('\n');
-                }
-                full_asm.push_str("; @aun:ext_end\n");
+                let mut text = format!("\n        .area _CODE\n; @aun:ext_begin {ei}\n{}", ext.source);
+                if !text.ends_with('\n') {text.push('\n');}
+                text.push_str("; @aun:ext_end\n");assembly.push_external_text(&text);
             }
         }
-        let assembled = asm::assemble_z80_with_ram_and_externs(
-            &full_asm,
-            cur_opts.code_origin,
-            cur_layout.ram_end,
-            &implicit_global_externs,
-        )?;
+        let assembled = asm::assemble_input(&assembly, cur_opts.code_origin, cur_layout.ram_end, &implicit_global_externs)?;
+        let full_asm = assembly.listing().to_string();
         Ok((full_asm, assembled, extra_stack, packed.warnings, final_lir))
     };
 
@@ -1120,10 +1063,13 @@ pub fn compile_z80_with_external_asms(
                 );
                 superopt::optimize_lir(&mut ovl_lir_items, &mut ovl_lir_annots);
                 lir::relax_jp_to_jr(&mut ovl_lir_items);
-                let mut ovl_asm = lir::format_zilog_lir(&ovl_lir_items);
-                codegen::append_overlay_external_asms(&mut ovl_asm, blob, external_asms);
-                let ovl_assembled = asm::assemble_z80_with_ram_and_externs(
-                    &ovl_asm,
+                let mut ovl_input = asm::AssemblyInput::new();
+                ovl_input.push_items(&ovl_lir_items);
+                let mut external_text = String::new();
+                codegen::append_overlay_external_asms(&mut external_text, blob, external_asms);
+                ovl_input.push_external_text(&external_text);
+                let ovl_assembled = asm::assemble_input(
+                    &ovl_input,
                     origin,
                     0xC000,
                     &implicit_global_externs,
@@ -1525,11 +1471,15 @@ pub fn compile_z80_with_external_asms(
                     out
                 };
 
-                let mut ovl_asm = lir::format_zilog_lir(&ovl_aliased_items);
-                codegen::append_overlay_external_asms(&mut ovl_asm, blob, external_asms);
+                let mut ovl_input = asm::AssemblyInput::new();
+                ovl_input.push_items(&ovl_aliased_items);
+                let mut external_text = String::new();
+                codegen::append_overlay_external_asms(&mut external_text, blob, external_asms);
+                ovl_input.push_external_text(&external_text);
+                let ovl_asm = ovl_input.listing().to_string();
 
-                let ovl_assembled = asm::assemble_z80_with_ram_and_externs(
-                    &ovl_asm,
+                let ovl_assembled = asm::assemble_input(
+                    &ovl_input,
                     origin,
                     0xC000,
                     &implicit_global_externs,

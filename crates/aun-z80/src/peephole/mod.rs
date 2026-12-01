@@ -12,6 +12,7 @@ use buffer::LineBuffer;
 mod cfg;
 mod view;
 use view::{Operand, OperandValue};
+pub(crate) use view::instruction_view;
 mod local;
 mod reg_cache;
 mod spill;

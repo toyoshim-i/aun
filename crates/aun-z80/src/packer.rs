@@ -12,14 +12,14 @@
 //! knapsack DP (with greedy Best-Fit Decreasing pre-pass for gaps > 1024B).
 
 use crate::ExternalAsm;
-use crate::asm;
+use crate::asm::{self, AssemblyInput};
 use crate::lir::{self, LirInst, LirItem};
 use std::collections::HashMap;
 use std::fmt::Write;
 
 #[derive(Debug, Clone)]
 struct RelocBlock {
-    asm: String,
+    asm: AssemblyInput,
     size: usize,
     is_external: bool,
 }
@@ -237,7 +237,7 @@ fn select_gap_fillers(pool: &[RelocBlock], used: &[bool], mut gap: usize) -> Vec
     chosen
 }
 
-fn format_ext_block(ext_idx: usize, ext: &ExternalAsm) -> String {
+fn format_ext_block(ext_idx: usize, ext: &ExternalAsm) -> AssemblyInput {
     let mut s = String::new();
     let _ = writeln!(s, "\n        .area _CODE\n; @aun:ext_begin {ext_idx}");
     s.push_str(&ext.source);
@@ -245,7 +245,7 @@ fn format_ext_block(ext_idx: usize, ext: &ExternalAsm) -> String {
         s.push('\n');
     }
     s.push_str("; @aun:ext_end\n");
-    s
+    AssemblyInput::external(&s)
 }
 
 /// Packs relocatable Resident code/data blocks around `.bndry`/`.align` external
@@ -256,7 +256,7 @@ fn format_ext_block(ext_idx: usize, ext: &ExternalAsm) -> String {
 /// layout. Every case that costs an aligned module its backfill is reported in `warnings`.
 pub fn pack_resident_sections(
     code_origin: u16,
-    startup_asm: &str,
+    startup_asm: &AssemblyInput,
     body_items: &[LirItem],
     init_bytes: &[u8],
     resident_others: &[(usize, &ExternalAsm)],
@@ -275,7 +275,7 @@ pub fn pack_resident_sections(
 
 #[derive(Debug, Default)]
 pub struct PackOutcome {
-    pub listing: Option<String>,
+    pub listing: Option<AssemblyInput>,
     pub warnings: Vec<String>,
 }
 
@@ -289,12 +289,12 @@ fn mentions_alignment(src: &str) -> bool {
 
 fn pack_listing(
     code_origin: u16,
-    startup_asm: &str,
+    startup_asm: &AssemblyInput,
     body_items: &[LirItem],
     init_bytes: &[u8],
     resident_others: &[(usize, &ExternalAsm)],
     warnings: &mut Vec<String>,
-) -> Option<String> {
+) -> Option<AssemblyInput> {
     if resident_others.is_empty() {
         return None;
     }
@@ -302,7 +302,7 @@ fn pack_listing(
     // Check whether any resident external module has a `_CODE` `.align`/`.bndry` > 1.
     let mut aligned_exts: Vec<AlignedExt<'_>> = Vec::new();
     let mut reloc_pool: Vec<RelocBlock> = Vec::new();
-    let mut unmeasured_tail: Vec<String> = Vec::new();
+    let mut unmeasured_tail: Vec<AssemblyInput> = Vec::new();
 
     for &(ei, ext) in resident_others {
         if let Some(prof) = asm::measure_code_profile(&ext.source, code_origin)
@@ -338,7 +338,7 @@ fn pack_listing(
         return None;
     }
 
-    let Some(startup_end) = asm::measure_code_advance(startup_asm, code_origin) else {
+    let Some(startup_end) = asm::measure_input_advance(startup_asm, code_origin) else {
         warnings.push(
             "alignment gap backfill skipped: the end of the startup assembly cannot be \
              determined statically"
@@ -351,7 +351,8 @@ fn pack_listing(
     // Partition Aun LIR body into indivisible relocatable chunks.
     let chunks = split_lir_into_chunks(body_items);
     for (is_measurable, sz, items) in chunks {
-        let formatted = lir::format_zilog_lir(&items);
+        let mut formatted = AssemblyInput::new();
+        formatted.push_items(&items);
         if is_measurable {
             reloc_pool.push(RelocBlock {
                 asm: formatted,
@@ -359,24 +360,15 @@ fn pack_listing(
                 is_external: false,
             });
         } else {
-            unmeasured_tail.push(format!("\n        .area _CODE\n{formatted}"));
+            let mut block = AssemblyInput::new();block.push_code_area();block.append(&formatted);
+            unmeasured_tail.push(block);
         }
     }
 
     // Add `__aun_startup_init` and `__aun_init_rom` to the relocatable pool.
     {
-        let mut init_fn = String::from("\n__aun_startup_init:\n");
-        let init_fn_size = if init_bytes.is_empty() {
-            init_fn.push_str("    ret\n");
-            1
-        } else {
-            init_fn.push_str("    ld hl, s__INITIALIZER\n");
-            init_fn.push_str("    ld de, s__INITIALIZED\n");
-            init_fn.push_str("    ld bc, l__INITIALIZER\n");
-            init_fn.push_str("    ldir\n");
-            init_fn.push_str("    ret\n");
-            12
-        };
+        let init_fn = asm::startup_initializer(!init_bytes.is_empty());
+        let init_fn_size = if init_bytes.is_empty() {1} else {12};
         reloc_pool.push(RelocBlock {
             asm: init_fn,
             size: init_fn_size,
@@ -384,11 +376,7 @@ fn pack_listing(
         });
     }
     if !init_bytes.is_empty() {
-        let mut rom = String::from("\n__aun_init_rom:\n");
-        for chunk in init_bytes.chunks(16) {
-            let bytes: Vec<String> = chunk.iter().map(|b| format!("0x{b:02X}")).collect();
-            let _ = writeln!(rom, "    .db {}", bytes.join(", "));
-        }
+        let rom = asm::initializer_rom(init_bytes);
         reloc_pool.push(RelocBlock {
             asm: rom,
             size: init_bytes.len(),
@@ -400,19 +388,19 @@ fn pack_listing(
     aligned_exts.sort_by(|a, b| b.align.cmp(&a.align));
 
     let mut used = vec![false; reloc_pool.len()];
-    let mut out = String::new();
+    let mut out = AssemblyInput::new();
     let mut need_code_area = true;
 
-    let emit_reloc = |out: &mut String, blk: &RelocBlock, need_code_area: &mut bool| {
+    let emit_reloc = |out: &mut AssemblyInput, blk: &RelocBlock, need_code_area: &mut bool| {
         if blk.is_external {
-            out.push_str(&blk.asm);
+            out.append(&blk.asm);
             *need_code_area = true;
         } else {
             if *need_code_area {
-                out.push_str("\n        .area _CODE\n");
+                out.push_code_area();
                 *need_code_area = false;
             }
-            out.push_str(&blk.asm);
+            out.append(&blk.asm);
         }
     };
 
@@ -428,7 +416,7 @@ fn pack_listing(
             cur_pc += reloc_pool[idx].size;
         }
 
-        out.push_str(&format_ext_block(aext.ext_idx, aext.ext));
+        out.append(&format_ext_block(aext.ext_idx, aext.ext));
         need_code_area = true;
         let Some(end) = asm::measure_code_advance(&aext.ext.source, cur_pc as u16) else {
             warnings.push(format!(
@@ -449,7 +437,7 @@ fn pack_listing(
 
     // Emit any non-measurable / `.org`-bearing blocks last.
     for blk in unmeasured_tail {
-        out.push_str(&blk);
+        out.append(&blk);
     }
 
     Some(out)
@@ -472,17 +460,17 @@ mod tests {
     fn reports_why_an_aligned_module_gets_no_backfill() {
         let body = lir::parse_zilog_to_lir("main:\n    ret\n");
         let lut = ext("lut.s", "    .area _CODE\n    .bndry 256\n_lut:\n    .ds 16\n");
-        let packed = pack_resident_sections(0x0100, "    jp main\n", &body, &[], &[(0, &lut)]);
+        let packed = pack_resident_sections(0x0100, &AssemblyInput::external("    jp main\n"), &body, &[], &[(0, &lut)]);
         assert!(packed.listing.is_some() && packed.warnings.is_empty(), "{packed:?}");
 
         // The aligned module itself is placed absolutely.
         let fixed = ext("fixed.s", "    .org 0x4000\n    .bndry 256\n_t:\n    .ds 4\n");
-        let packed = pack_resident_sections(0x0100, "    jp main\n", &body, &[], &[(0, &fixed)]);
+        let packed = pack_resident_sections(0x0100, &AssemblyInput::external("    jp main\n"), &body, &[], &[(0, &fixed)]);
         assert!(packed.listing.is_none());
         assert!(packed.warnings.iter().any(|w| w.contains("fixed.s")), "{packed:?}");
 
         // The startup ends at an address nothing here can evaluate.
-        let packed = pack_resident_sections(0x0100, "    .org ELSEWHERE\n", &body, &[], &[(0, &lut)]);
+        let packed = pack_resident_sections(0x0100, &AssemblyInput::external("    .org ELSEWHERE\n"), &body, &[], &[(0, &lut)]);
         assert!(packed.listing.is_none());
         assert!(packed.warnings.iter().any(|w| w.contains("startup")), "{packed:?}");
     }
@@ -491,7 +479,7 @@ mod tests {
     fn knapsack_dp_finds_exact_zero_pad_subset() {
         // Greedy would pick 60 + 30 = 90 (10B waste), whereas DP finds 60 + 40 = 100 (0B waste).
         let mk = |size| RelocBlock {
-            asm: String::new(),
+            asm: AssemblyInput::new(),
             size,
             is_external: false,
         };

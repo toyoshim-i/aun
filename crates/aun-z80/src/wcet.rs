@@ -529,6 +529,15 @@ fn extract_units_and_tables(
                     u.items.push(FnLine::Label(scoped));
                 }
             }
+            ParsedLine::TypedInst { inst, .. } => {
+                pending_data_lbl = None;
+                if let Some(ref mut u) = cur {
+                    cur_has_inst = true;
+                    let (mnemonic, operands) = crate::peephole::instruction_view(inst);
+                    u.items.push(FnLine::Inst { mnemonic: mnemonic.into(),
+                        operands: operands.iter().map(ToString::to_string).collect() });
+                }
+            }
             ParsedLine::Inst {
                 mnemonic, operands, ..
             } => {

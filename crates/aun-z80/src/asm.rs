@@ -1,5 +1,11 @@
 //! Built-in Z80 assembler with SDASZ80 (`.s`) compatibility and T-state accounting.
 
+mod input;
+mod typed;
+pub(crate) use input::{AssemblyInput, initializer_rom, startup_initializer};
+use input::InputLine;
+use crate::lir::{Cond, LirInst};
+
 use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone)]
@@ -27,6 +33,7 @@ pub(crate) enum ParsedLine {
     Ds { expr: String, line_no: usize },
     Align { expr: String, line_no: usize },
     Inst { mnemonic: String, operands: Vec<String>, line_no: usize },
+    TypedInst { inst: LirInst, line_no: usize },
 }
 
 fn private_sym_key(ext_file: usize, name: &str) -> String {
@@ -207,6 +214,13 @@ pub fn measure_code_profile(src: &str, start_pc: u16) -> Option<CodeProfile> {
                     pc = pc.wrapping_add(pad);
                 }
             }
+            ParsedLine::TypedInst {inst,..} => {
+                let size=inst.byte_len() as u16;
+                if in_data_area {ram_pc=ram_pc.wrapping_add(size)} else {
+                    if first_align.is_none(){prefix_bytes+=usize::from(size)}
+                    pc=pc.wrapping_add(size);
+                }
+            }
             ParsedLine::Inst {
                 mnemonic, operands, ..
             } => {
@@ -241,13 +255,20 @@ pub fn measure_code_profile(src: &str, start_pc: u16) -> Option<CodeProfile> {
 /// evaluated statically.
 pub fn measure_code_advance(src: &str, start_pc: u16) -> Option<u16> {
     let lines = parse_lines(src).ok()?;
+    measure_parsed_advance(&lines, start_pc)
+}
+
+pub(crate) fn measure_input_advance(input:&AssemblyInput,start_pc:u16)->Option<u16>{
+    measure_parsed_advance(&input.parse().ok()?,start_pc)
+}
+fn measure_parsed_advance(lines:&[ParsedLine],start_pc:u16)->Option<u16>{
     let mut pc = start_pc;
     let mut ram_pc = 0u16;
     let mut in_data_area = false;
     let mut eval_syms: HashMap<String, i32> = HashMap::new();
     let mut current_scope = String::new();
 
-    for line in &lines {
+    for line in lines {
         match line {
             ParsedLine::ExtScope(_) | ParsedLine::Globl(_) => {}
             ParsedLine::Area(is_data) => {
@@ -311,6 +332,10 @@ pub fn measure_code_advance(src: &str, start_pc: u16) -> Option<u16> {
                     pc = pc.wrapping_add(pad);
                 }
             }
+            ParsedLine::TypedInst {inst,..} => {
+                let size=inst.byte_len() as u16;
+                if in_data_area {ram_pc=ram_pc.wrapping_add(size)} else {pc=pc.wrapping_add(size)}
+            }
             ParsedLine::Inst {
                 mnemonic, operands, ..
             } => {
@@ -366,7 +391,16 @@ pub fn assemble_z80_with_ram_and_externs(
     initial_ram_pc: u16,
     implicit_global_externs: &HashSet<String>,
 ) -> Result<AsmOutput, String> {
-    let mut lines = parse_lines(src)?;
+    assemble_parsed(parse_lines(src)?, default_origin, initial_ram_pc, implicit_global_externs)
+}
+
+pub(crate) fn assemble_input(input: &AssemblyInput, default_origin:u16, initial_ram_pc:u16,
+    implicit_global_externs:&HashSet<String>) -> Result<AsmOutput,String> {
+    assemble_parsed(input.parse()?, default_origin, initial_ram_pc, implicit_global_externs)
+}
+
+fn assemble_parsed(mut lines: Vec<ParsedLine>, default_origin:u16, initial_ram_pc:u16,
+    implicit_global_externs:&HashSet<String>) -> Result<AsmOutput,String> {
     let mut eval_syms: HashMap<String, i32>;
 
     // Pre-scan external file `.globl` exports so single-colon `label:` and `NAME = expr`
@@ -557,7 +591,11 @@ pub fn assemble_z80_with_ram_and_externs(
                         pc = pc.wrapping_add(pad);
                     }
                 }
-                ParsedLine::Inst {
+                    ParsedLine::TypedInst {inst,..} => {
+                    let size=inst.byte_len() as u16;
+                    if in_data_area {ram_pc=ram_pc.wrapping_add(size)} else {emitted_any=true;pc=pc.wrapping_add(size)}
+                }
+            ParsedLine::Inst {
                     mnemonic,
                     operands,
                     line_no,
@@ -679,7 +717,22 @@ pub fn assemble_z80_with_ram_and_externs(
                         pc2 = pc2.wrapping_add(pad);
                     }
                 }
-                ParsedLine::Inst {
+                    ParsedLine::TypedInst {inst,..} => {
+                    let old_len=inst.byte_len() as u16;
+                    if !in_data2 {
+                        if let LirInst::Jp {cond,target}=inst {
+                            if matches!(cond,None|Some(Cond::NZ|Cond::Z|Cond::NC|Cond::C))
+                                && !scope2.contains("_disp_") && !scope2.starts_with("ovl_")
+                                && target.rsplit_once("_bb").is_some_and(|(_,d)|!d.is_empty()&&d.bytes().all(|b|b.is_ascii_digit()))
+                                && let Some(&addr)=eval_syms.get(target) {
+                                let rel=addr-(i32::from(pc2)+2);
+                                if (-120..=120).contains(&rel) {*inst=LirInst::Jr{cond:*cond,target:target.clone()};relaxed_any=true;}
+                            }
+                        }
+                    }
+                    if in_data2 {ram_pc2=ram_pc2.wrapping_add(old_len)} else {pc2=pc2.wrapping_add(old_len)}
+                }
+            ParsedLine::Inst {
                     mnemonic,
                     operands,
                     ..
@@ -813,6 +866,14 @@ pub fn assemble_z80_with_ram_and_externs(
                 } else {
                     bytes.resize(bytes.len() + pad as usize, 0);
                     pc = pc.wrapping_add(pad);
+                }
+            }
+            ParsedLine::TypedInst {inst,line_no} => {
+                let (enc,ts)=typed::encode_lir(inst,pc,&eval_syms,&current_scope,cur_ext_file,true)
+                    .map_err(|e|format!("line {line_no}: {e}"))?;
+                if in_data_area {ram_pc=ram_pc.wrapping_add(enc.len() as u16)} else {
+                    inst_tstates.push((pc,ts));pc=pc.wrapping_add(enc.len() as u16);
+                    total_tstates+=u32::from(ts);bytes.extend(enc);
                 }
             }
             ParsedLine::Inst {
@@ -956,14 +1017,28 @@ fn parse_ascii_bytes(tail: &str, nul_term: bool) -> Result<Vec<String>, String> 
 }
 
 pub(crate) fn parse_lines(src: &str) -> Result<Vec<ParsedLine>, String> {
+    parse_inputs(src.lines().enumerate().map(|(i,s)|(i+1,InputLine::Text(s.into()))))
+}
+
+fn parse_inputs(inputs: impl IntoIterator<Item=(usize,InputLine)>) -> Result<Vec<ParsedLine>,String> {
     let mut out = Vec::new();
     let mut defined_syms: HashSet<String> = HashSet::new();
     let mut file_defined_syms: HashMap<usize, HashSet<String>> = HashMap::new();
     let mut cur_ext_file: Option<usize> = None;
     let mut cond_stack: Vec<(bool /* active */, bool /* parent_active */)> = Vec::new();
 
-    for (idx, raw_line) in src.lines().enumerate() {
-        let line_no = idx + 1;
+    for (line_no, input) in inputs {
+        let raw_line = match input {
+            InputLine::Parsed(line) => {
+                if cond_stack.last().is_some_and(|&(active,_)| !active) {continue}
+                if let ParsedLine::Label { name, .. } | ParsedLine::Equ { name, .. } = &line {
+                    defined_syms.insert(name.clone());
+                }
+                out.push(line);continue;
+            }
+            InputLine::Text(text) => text,
+        };
+        let raw_line = raw_line.as_str();
         let raw_trimmed = raw_line.trim();
         if let Some(rest) = raw_trimmed.strip_prefix("; @aun:ext_begin ") {
             if let Ok(fid) = rest.trim().parse::<usize>() {
