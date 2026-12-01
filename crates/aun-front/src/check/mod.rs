@@ -6,10 +6,11 @@ use aun_ir::*;
 use std::collections::HashMap;
 
 mod bcd;
-mod expr;
 mod erase;
-mod matching;
+mod exit_hooks;
+mod expr;
 mod items;
+mod matching;
 mod stmt;
 #[cfg(test)]
 mod tests;
@@ -76,6 +77,7 @@ pub struct Checker {
     pub(super) top_fn_ids: Vec<u32>,
     pub(super) current_self_machine: Option<u32>,
     pub(super) queue_spsc_accesses: Vec<(usize, u32, bool, Span)>,
+    pub(super) type_exit_fns: HashMap<IrType, Option<u32>>,
 }
 
 impl Checker {
@@ -99,8 +101,10 @@ impl Checker {
             top_fn_ids: Vec::new(),
             current_self_machine: None,
             queue_spsc_accesses: Vec::new(),
+            type_exit_fns: HashMap::new(),
         };
         checker.collect_items(file);
+        checker.synthesize_exit_hooks();
         checker.lower_functions(file);
         checker.check_queue_spsc_safety();
         if checker.diagnostics.is_empty() {

@@ -1323,20 +1323,41 @@ impl<'a> Codegen<'a> {
                         }
                     }
                 } else {
-                    // Runtime tag dispatch for `on_exit`
-                    for st in &mdef.states {
-                        if let Some(ex) = st.on_exit {
+                    // Runtime tag dispatch for `on_exit` (leaf state IDs, bottom-up strictly below LCA)
+                    let leaf_chains: Vec<(u8, Vec<u32>)> = mdef
+                        .states
+                        .iter()
+                        .filter(|st| st.is_leaf)
+                        .filter_map(|st| {
+                            let lca = mdef.lca(st.id, target_leaf);
+                            let mut ancs = mdef.ancestors(st.id);
+                            ancs.reverse();
+                            let hooks: Vec<u32> = ancs
+                                .into_iter()
+                                .filter(|&anc| lca.is_none_or(|l| anc != l && mdef.is_ancestor(l, anc)))
+                                .filter_map(|anc| mdef.states[anc as usize].on_exit)
+                                .collect();
+                            (!hooks.is_empty()).then_some((st.id, hooks))
+                        })
+                        .collect();
+                    if !leaf_chains.is_empty() {
+                        let ex_done = self.fresh_lbl("ex_done");
+                        for (leaf_id, hooks) in leaf_chains {
                             let skip = self.fresh_lbl("ex_skip");
                             self.emit_load_region_u16(aloc, R2, R3);
                             self.emit_add_r2r3_const(mdef.tag_offset);
                             self.emit_read_u8_from_ptr_to_a(sp, tl);
-                            writeln!(self.asm, "    cjne a, #0x{:02X}, {skip}", st.id).unwrap();
-                            let ploc = self.slot_loc(ex, 0);
-                            self.emit_copy_region(ploc, aloc, 2);
-                            self.copy_slot_ptr_tag(ex, 0, sp, tl);
-                            writeln!(self.asm, "    lcall {}", fn_label(self.program, ex)).unwrap();
+                            writeln!(self.asm, "    cjne a, #0x{leaf_id:02X}, {skip}").unwrap();
+                            for ex in hooks {
+                                let ploc = self.slot_loc(ex, 0);
+                                self.emit_copy_region(ploc, aloc, 2);
+                                self.copy_slot_ptr_tag(ex, 0, sp, tl);
+                                writeln!(self.asm, "    lcall {}", fn_label(self.program, ex)).unwrap();
+                            }
+                            writeln!(self.asm, "    ljmp {ex_done}").unwrap();
                             writeln!(self.asm, "{skip}:").unwrap();
                         }
+                        writeln!(self.asm, "{ex_done}:").unwrap();
                     }
                 }
 
@@ -1349,9 +1370,22 @@ impl<'a> Codegen<'a> {
                 for &(rel_off, fv, ref fty) in field_vals {
                     let fsz = self.program.type_size(fty);
                     let fvloc = self.val_loc(fid, fv);
-                    self.emit_load_region_u16(aloc, R2, R3);
-                    self.emit_add_r2r3_const(mdef.payload_offset + rel_off);
-                    self.emit_store_to_ptr(sp, tl, fvloc, fsz);
+                    if fty.is_scalar() {
+                        self.emit_load_region_u16(aloc, R2, R3);
+                        self.emit_add_r2r3_const(mdef.payload_offset + rel_off);
+                        self.emit_store_to_ptr(sp, tl, fvloc, fsz);
+                    } else if fsz > 0 {
+                        let ssp = self.val_ptr_space(fid, fv);
+                        let stl = self.layout.val_ptr_tags.get(&(fid, fv)).copied();
+                        self.emit_load_region_u16(aloc, R2, R3);
+                        self.emit_add_r2r3_const(mdef.payload_offset + rel_off);
+                        writeln!(self.asm, "    mov a, r2").unwrap();
+                        writeln!(self.asm, "    mov r4, a").unwrap();
+                        writeln!(self.asm, "    mov a, r3").unwrap();
+                        writeln!(self.asm, "    mov r5, a").unwrap();
+                        self.emit_load_region_u16(fvloc, R2, R3);
+                        self.emit_copy_ptr_bytes(ssp, stl, sp, tl, fsz);
+                    }
                 }
 
                 // 4. Call `on_enter` hooks (top-down from LCA)
@@ -1535,7 +1569,8 @@ impl<'a> Codegen<'a> {
                 writeln!(self.asm, "    addc a, r5").unwrap();
                 writeln!(self.asm, "    mov r3, a").unwrap();
                 self.emit_store_region_u16(dloc, R2, R3);
-                self.copy_val_ptr_tag(fid, *dst, psp, None);
+                let ptl = self.layout.val_ptr_tags.get(&(fid, *pool_addr)).copied();
+                self.copy_val_ptr_tag(fid, *dst, psp, ptl);
             }
             IrInst::QueueIsEmpty {
                 dst,
@@ -1853,6 +1888,84 @@ impl<'a> Codegen<'a> {
                 writeln!(self.asm, "{l_dn}:").unwrap();
             }
             _ => unreachable!(),
+        }
+    }
+
+    /// Copies `len` bytes from pointer `R2:R3` (`src_sp`/`src_tl`) to `R4:R5` (`dst_sp`/`dst_tl`).
+    fn emit_copy_ptr_bytes(
+        &mut self,
+        src_sp: PtrSpace,
+        src_tl: Option<SlotRegion>,
+        dst_sp: PtrSpace,
+        dst_tl: Option<SlotRegion>,
+        len: u16,
+    ) {
+        if len == 0 {
+            return;
+        }
+        match (src_sp, dst_sp) {
+            (PtrSpace::Code, PtrSpace::XData) => {
+                writeln!(self.asm, "    mov r6, #0x{:02X}", (len & 0xFF) as u8).unwrap();
+                writeln!(self.asm, "    mov r7, #0x{:02X}", (len >> 8) as u8).unwrap();
+                self.used_helpers.insert("__aun_memcpy_cx");
+                writeln!(self.asm, "    lcall __aun_memcpy_cx").unwrap();
+            }
+            (PtrSpace::XData, PtrSpace::XData) => {
+                writeln!(self.asm, "    mov r6, #0x{:02X}", (len & 0xFF) as u8).unwrap();
+                writeln!(self.asm, "    mov r7, #0x{:02X}", (len >> 8) as u8).unwrap();
+                self.used_helpers.insert("__aun_memcpy_xx");
+                writeln!(self.asm, "    lcall __aun_memcpy_xx").unwrap();
+            }
+            _ => {
+                // Keep R4:R5 = src and R6:R7 = dst while R2:R3 acts as scratch for byte ops.
+                writeln!(self.asm, "    mov a, r4").unwrap();
+                writeln!(self.asm, "    mov r6, a").unwrap();
+                writeln!(self.asm, "    mov a, r5").unwrap();
+                writeln!(self.asm, "    mov r7, a").unwrap();
+                writeln!(self.asm, "    mov a, r2").unwrap();
+                writeln!(self.asm, "    mov r4, a").unwrap();
+                writeln!(self.asm, "    mov a, r3").unwrap();
+                writeln!(self.asm, "    mov r5, a").unwrap();
+                let mut rem = len;
+                while rem > 0 {
+                    let chunk = rem.min(255);
+                    rem -= chunk;
+                    let lp = self.fresh_lbl("cp_lp");
+                    let inc_s = self.fresh_lbl("cp_is");
+                    let inc_d = self.fresh_lbl("cp_id");
+                    let step = self.fresh_lbl("cp_st");
+                    let done = self.fresh_lbl("cp_dn");
+                    writeln!(self.asm, "    mov r1, #0x{:02X}", chunk as u8).unwrap();
+                    writeln!(self.asm, "{lp}:").unwrap();
+                    writeln!(self.asm, "    mov a, r4").unwrap();
+                    writeln!(self.asm, "    mov r2, a").unwrap();
+                    writeln!(self.asm, "    mov a, r5").unwrap();
+                    writeln!(self.asm, "    mov r3, a").unwrap();
+                    self.emit_read_u8_from_ptr_to_a(src_sp, src_tl);
+                    writeln!(self.asm, "    push acc").unwrap();
+                    writeln!(self.asm, "    mov a, r6").unwrap();
+                    writeln!(self.asm, "    mov r2, a").unwrap();
+                    writeln!(self.asm, "    mov a, r7").unwrap();
+                    writeln!(self.asm, "    mov r3, a").unwrap();
+                    writeln!(self.asm, "    pop acc").unwrap();
+                    self.emit_write_a_to_ptr(dst_sp, dst_tl);
+                    writeln!(self.asm, "    inc r4").unwrap();
+                    writeln!(self.asm, "    mov a, r4").unwrap();
+                    writeln!(self.asm, "    jnz {inc_s}").unwrap();
+                    writeln!(self.asm, "    inc r5").unwrap();
+                    writeln!(self.asm, "{inc_s}:").unwrap();
+                    writeln!(self.asm, "    inc r6").unwrap();
+                    writeln!(self.asm, "    mov a, r6").unwrap();
+                    writeln!(self.asm, "    jnz {inc_d}").unwrap();
+                    writeln!(self.asm, "    inc r7").unwrap();
+                    writeln!(self.asm, "{inc_d}:").unwrap();
+                    writeln!(self.asm, "    djnz r1, {step}").unwrap();
+                    writeln!(self.asm, "    sjmp {done}").unwrap();
+                    writeln!(self.asm, "{step}:").unwrap();
+                    writeln!(self.asm, "    ljmp {lp}").unwrap();
+                    writeln!(self.asm, "{done}:").unwrap();
+                }
+            }
         }
     }
 

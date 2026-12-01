@@ -818,7 +818,6 @@ pub enum IrInst {
     },
     /// First-class state machine transition.
     /// `from_state: Some(s)` = statically verified; `None` = dynamically checked in Debug.
-    // TODO(#104): hooks of child machines held in state fields are not run.
     StateTransition {
         machine_addr: ValueId,
         machine_id: u32,

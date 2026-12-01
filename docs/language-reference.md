@@ -136,7 +136,7 @@ static mut BALLS: Pool<Ball, 16>;
 
 ### 4.2 Pool Operations
 - `pool.alloc(init: T) -> Handle<T>` returns `Handle::NONE` if full. `pool.alloc_or_panic(init)` instead traps with `PanicCode::InvalidHandle` when full, including in release builds.
-- `pool.free(h: Handle<T>)` releases the slot. If `T` is a `machine`, it first runs `on_exit` for the current state and then for each parent state, innermost first. In Debug builds an invalid or already freed handle traps before any hook runs.
+- `pool.free(h: Handle<T>)` releases the slot. Before freeing, it runs exit hooks recursively for `T` (if `T` is a `machine`, `struct`, or fixed array `[M; N]` containing `machine` values): inside a `machine`, it first runs active-state `on_exit` hooks innermost-out (including state-local child machines) and then exits any shared `machine`/`struct`/array fields; inside a `struct` or fixed array, fields are exited in declaration order and elements in `0..len` index order. In Debug builds an invalid or already freed handle traps before any hook runs.
 - `pool.get(h: Handle<T>) -> &T` / `pool.get_mut(h: Handle<T>) -> &mut T` (second-class references).
 - `for h in pool.iter_handles() { ... }` / `for item in pool.iter_mut() { ... }` visit the live slots in ascending index order. `h` is a `Handle<T>`; `item` is a `&mut T` and needs a mutable pool. `break`, `continue` and `#[max_iters(N)]` work as in other loops.
   - Liveness is read when the traversal reaches a slot, so the body may free the current slot (do not use `item` after freeing its slot), and a slot allocated ahead of the traversal is visited.
@@ -216,10 +216,10 @@ machine Ball {
 ### 5.3 `goto` Control Flow Semantics
 - `goto TargetState { field: expr, ... }` is a **diverging expression of type `!` (never)**.
 - Evaluation order:
-  1. Evaluate all initializer expressions for `TargetState` (while `self`'s old state fields are still readable!).
-  2. Call `on_exit` of the current state (and any nested child machines bottom-up).
+  1. Evaluate all initializer expressions for `TargetState` (while `self`'s old state fields are still readable; constructing any `Child::new()` value here runs its `on_enter` as part of initializing that child).
+  2. Call `on_exit` bottom-up from the current leaf to `LCA`. Inside each exited state, child `machine` fields (including those nested in `struct` or fixed array `[M; N]` fields, traversed in declaration and `0..len` index order) run their `on_exit` hooks innermost-out before the enclosing state's own `on_exit`.
   3. Write `TargetState` fields into the overlaid state memory and update the state tag/dispatch pointer.
-  4. Call `on_enter` of `TargetState` (and nested child machines top-down).
+  4. Call `on_enter` of the newly entered target states top-down (`LCA .. TargetState`). Child `machine` fields do not run `on_enter` again here (`Child::new()` handles child initialization in step 1).
   5. Immediately return from the enclosing `on <State>` handler (or `match` transition helper).
 - **State-Union Overlap Safety**: Because step 1 materializes every initializer expression (e.g., `goto InPlay { vx: f(self.power) }`) into temporary SSA slots *before* `on_exit` or step 3 runs, reading fields of the outgoing state while initializing overlaid fields of `TargetState` never aliases or overwrites live data. *(Note: Z80 payload writeback for `>2`-byte fields is tracked in issue `#20`.)*
 - Because `goto` has type `!`, it can be used directly as a branch of `if` or `match`, and code following `goto` in the same block is unreachable (compile-time warning/error).
@@ -236,7 +236,7 @@ machine Ball {
 - **Hierarchical (HSM)**:
   - **Nested `state` blocks**: A `state` may declare child `state` declarations, `initial <Child>;`, and state-scoped RAM/bank buffers (`static mut BUF: [T; N] in Bank;`). Descendant blocks inherit ancestor shared fields, ancestor state methods (`on Parent { fn ... }`), and access to ancestor state-scoped buffers.
   - States and transitions use `::` paths (`InGame::Stage1`, `App::InGame::Stage1`). Transitions run `on_exit` bottom-up from the active leaf to `LCA(from, to)`, then swap overlays (if crossing `#[swap_boundary]` / `#[overlay]`), then run `on_enter` top-down along `(LCA(from, to) .. to]`.
-  - **Child `machine` fields**: A `state` field may also hold another `machine`; on parent exit, child `on_exit` runs innermost-out, and on enter, parent `on_enter` runs first.
+  - **Child `machine` fields**: A `state` field (directly, or inside a `struct` or fixed array `[M; N]` field) may hold another `machine`. On parent exit, child `machine` `on_exit` hooks run recursively innermost-out before the enclosing state's own `on_exit` (multiple fields in declaration order, array elements in `0..len` order); child `on_enter` is handled by `Child::new()`, not automatically re-run on parent transition.
 - **Orthogonal (Parallel)**: A `struct` or `state` may hold multiple independent `machine` fields side-by-side (e.g., `movement: MoveMachine, weapon: WeaponMachine`).
 
 ---

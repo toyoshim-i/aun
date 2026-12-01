@@ -346,7 +346,8 @@ fn infer_ptr_spaces(
                             changed |= join_val(&mut val_sp, (f.id, *dst), sp);
                         }
                         IrInst::FieldAddr { dst, base, .. }
-                        | IrInst::IndexAddr { dst, base, .. } => {
+                        | IrInst::IndexAddr { dst, base, .. }
+                        | IrInst::PoolElemAddr { dst, pool_addr: base, .. } => {
                             if let Some(&sp) = val_sp.get(&(f.id, *base)) {
                                 changed |= join_val(&mut val_sp, (f.id, *dst), sp);
                             }

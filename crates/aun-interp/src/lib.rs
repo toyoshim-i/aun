@@ -482,9 +482,34 @@ impl Interpreter {
                         }
 
                         // Snapshot pre-evaluated payload field values before on_exit
-                        let staged: Vec<(u16, i64, IrType)> = field_vals
+                        enum StagedField {
+                            Scalar { rel_off: u16, ty: IrType, val: i64 },
+                            Bytes { rel_off: u16, bytes: Vec<u8> },
+                        }
+                        let staged: Vec<StagedField> = field_vals
                             .iter()
-                            .map(|(off, vid, ty)| (*off, vals[*vid as usize], ty.clone()))
+                            .map(|(off, vid, ty)| {
+                                if ty.is_scalar() {
+                                    StagedField::Scalar {
+                                        rel_off: *off,
+                                        ty: ty.clone(),
+                                        val: vals[*vid as usize],
+                                    }
+                                } else {
+                                    let fsz = program.type_size(ty) as usize;
+                                    let src = vals[*vid as usize] as usize;
+                                    let end = src + fsz;
+                                    let bytes = if end <= mem.len() {
+                                        mem[src..end].to_vec()
+                                    } else {
+                                        vec![0u8; fsz]
+                                    };
+                                    StagedField::Bytes {
+                                        rel_off: *off,
+                                        bytes,
+                                    }
+                                }
+                            })
                             .collect();
 
                         // 1. Compute LCA and run on_exit hooks bottom-up (from current leaf up to LCA)
@@ -503,8 +528,19 @@ impl Interpreter {
 
                         // 2. Write target state fields into overlaid payload region
                         let payload_base = maddr + mdef.payload_offset as u32;
-                        for (rel_off, fval, fty) in staged {
-                            write_scalar(mem, payload_base + rel_off as u32, &fty, fval);
+                        for field in staged {
+                            match field {
+                                StagedField::Scalar { rel_off, ty, val } => {
+                                    write_scalar(mem, payload_base + rel_off as u32, &ty, val);
+                                }
+                                StagedField::Bytes { rel_off, bytes } => {
+                                    let dst = (payload_base + rel_off as u32) as usize;
+                                    if mem.len() < dst + bytes.len() {
+                                        mem.resize(dst + bytes.len(), 0);
+                                    }
+                                    mem[dst..dst + bytes.len()].copy_from_slice(&bytes);
+                                }
+                            }
                         }
 
                         // 3. Update state tag
@@ -1206,6 +1242,7 @@ fn write_scalar(mem: &mut Vec<u8>, addr: u32, ty: &IrType, val: i64) {
             mem[a..a + 4].copy_from_slice(&b);
         }
         IrType::Fixed { base, .. } => write_scalar(mem, addr, &IrType::Int(*base), val),
+        IrType::Enum { repr, .. } => write_scalar(mem, addr, &IrType::Int(*repr), val),
         _ => {}
     }
 }
@@ -2642,6 +2679,242 @@ mod pool_free_hook_tests {
             interp.check_bounds = true;
             let outcomes = interp.run_tests(&p);
             assert_eq!(outcomes.len(), 2);
+            for (name, result) in outcomes {
+                assert!(matches!(result, super::TestOutcome::Passed), "{name} optimize={optimize}: {result:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn issue104_child_machine_on_exit_and_pool_free_recursive() {
+        let src = r#"
+            static mut TRACE: [u16; 32];
+            static mut LEN: u8;
+
+            fn log(code: u16) {
+                let i: u8 = LEN;
+                TRACE[i as u16] = code;
+                LEN = i +% 1u8;
+            }
+            fn reset_log() { LEN = 0u8; }
+
+            machine GrandChild {
+                id: u8,
+                state Run { v: u8 };
+                state Done;
+                initial Done;
+                transitions { Run -> Done; Done -> Run; }
+                on Run {
+                    fn on_enter(&mut self) { log(100u16 +% (self.id as u16)); }
+                    fn on_exit(&mut self) { log(200u16 +% (self.id as u16) *% 10u16 +% (self.v as u16)); }
+                }
+                on Done {
+                    fn on_exit(&mut self) { log(290u16 +% (self.id as u16)); }
+                }
+            }
+
+            machine Child {
+                id: u8,
+                shared_gc: GrandChild,
+                state A { val: u8 };
+                state B;
+                initial A;
+                transitions { A -> B; B -> A; }
+                on A {
+                    fn on_enter(&mut self) { log(10u16 +% (self.id as u16)); }
+                    fn on_exit(&mut self) { log(20u16 +% (self.id as u16)); }
+                }
+                on B {
+                    fn on_exit(&mut self) { log(30u16 +% (self.id as u16)); }
+                }
+            }
+
+            fn mk_child(id: u8, gv: u8) -> Child {
+                let mut c: Child = Child::new();
+                c.id = id;
+                c.shared_gc = GrandChild::new();
+                c.shared_gc.id = id;
+                c.shared_gc.goto(Run { v: gv });
+                c
+            }
+
+            struct Wrapper {
+                mid: Child,
+                arr: [Child; 2],
+            }
+
+            // 1. Hierarchical parent with nested struct/array fields and a shared Child field
+            machine Parent {
+                shared_c: Child,
+                state Idle;
+                state Busy {
+                    first: Child,
+                    wrap: Wrapper,
+                };
+                state InGame {
+                    hud: Child,
+                    state Stage1 { boss: Child };
+                    state Stage2;
+                    initial Stage1;
+                };
+                initial Idle;
+                transitions {
+                    Idle -> Busy;
+                    Busy -> Idle;
+                    Idle -> InGame::Stage1;
+                    InGame::Stage1 -> InGame::Stage2;
+                    InGame -> Idle;
+                }
+                on Busy {
+                    fn on_exit(&mut self) { log(900u16); }
+                }
+                on InGame {
+                    fn on_exit(&mut self) { log(901u16); }
+                }
+                on InGame::Stage1 {
+                    fn on_exit(&mut self) { log(902u16); }
+                    fn next(&mut self) { goto InGame::Stage2; }
+                }
+                on InGame::Stage2 {
+                    fn on_enter(&mut self) { log(802u16); }
+                    fn on_exit(&mut self) { log(903u16); }
+                }
+            }
+
+            static mut P_PARENT: Pool<Parent, 2>;
+            static mut P_WRAP: Pool<Wrapper, 2>;
+            static mut P_ARR: Pool<[Child; 2], 2>;
+
+            #[test]
+            fn issue104_transition_order_lca_and_recursion() {
+                reset_log();
+                let mut p: Parent = Parent::new();
+                p.shared_c = mk_child(9u8, 9u8);
+                // Entering Busy constructs children (mk_child calls Child::new -> on_enter, plus shared_gc -> Run).
+                // Transition Busy -> Idle must exit:
+                //   first (21, then its shared_gc 211)
+                //   wrap.mid (22, 222)
+                //   wrap.arr[0] (23, 233)
+                //   wrap.arr[1] (24, 244)
+                //   Parent::Busy::on_exit (900)
+                // Does NOT re-run child on_enter and does NOT exit p.shared_c on goto!
+                p.goto(Busy {
+                    first: mk_child(1u8, 1u8),
+                    wrap: Wrapper {
+                        mid: mk_child(2u8, 2u8),
+                        arr: [mk_child(3u8, 3u8), mk_child(4u8, 4u8)],
+                    },
+                });
+                // Check constructor hooks happened once per mk_child:
+                // each mk_child runs Child::A::on_enter, GrandChild::Done::on_exit, GrandChild::Run::on_enter (5 * 3 = 15).
+                assert!(LEN == 15u8);
+                reset_log();
+
+                p.goto(Idle);
+                // Order:
+                // c1(21,211), c2(22,222), c3(23,233), c4(24,244), Parent::Busy(900)
+                assert!(LEN == 9u8);
+                assert!(TRACE[0] == 21u16);
+                assert!(TRACE[1] == 211u16);
+                assert!(TRACE[2] == 22u16);
+                assert!(TRACE[3] == 222u16);
+                assert!(TRACE[4] == 23u16);
+                assert!(TRACE[5] == 233u16);
+                assert!(TRACE[6] == 24u16);
+                assert!(TRACE[7] == 244u16);
+                assert!(TRACE[8] == 900u16);
+
+                // Test HSM LCA preservation: InGame::Stage1 -> InGame::Stage2 keeps InGame.hud alive!
+                p.goto(InGame::Stage1 {
+                    hud: mk_child(5u8, 5u8),
+                    boss: mk_child(6u8, 6u8),
+                });
+                reset_log();
+                p.next();
+                assert!(LEN == 4u8);
+                assert!(TRACE[0] == 26u16);  // boss A on_exit
+                assert!(TRACE[1] == 266u16); // boss shared_gc on_exit
+                assert!(TRACE[2] == 902u16); // Stage1 on_exit
+                assert!(TRACE[3] == 802u16); // Stage2 on_enter
+
+                reset_log();
+                p.goto(Idle);
+                assert!(LEN == 4u8);
+                assert!(TRACE[0] == 903u16); // Stage2 on_exit
+                assert!(TRACE[1] == 25u16);  // InGame.hud A on_exit
+                assert!(TRACE[2] == 255u16); // InGame.hud shared_gc on_exit
+                assert!(TRACE[3] == 901u16); // InGame on_exit
+            }
+
+            #[test]
+            fn issue104_pool_free_shared_fields_struct_and_array() {
+                reset_log();
+                let mut pm: Parent = Parent::new();
+                pm.shared_c = mk_child(7u8, 7u8);
+                let h = P_PARENT.alloc_or_panic(pm);
+                P_PARENT.get_mut(h).goto(Busy {
+                    first: mk_child(1u8, 1u8),
+                    wrap: Wrapper {
+                        mid: mk_child(2u8, 2u8),
+                        arr: [mk_child(3u8, 3u8), mk_child(4u8, 4u8)],
+                    },
+                });
+                reset_log();
+                P_PARENT.free(h);
+                // State Busy exits (first, mid, arr[0], arr[1], Busy::on_exit=900) BEFORE shared_c (27, 277)
+                assert!(LEN == 11u8);
+                assert!(TRACE[0] == 21u16);
+                assert!(TRACE[8] == 900u16);
+                assert!(TRACE[9] == 27u16);
+                assert!(TRACE[10] == 277u16);
+
+                let hw = P_WRAP.alloc_or_panic(Wrapper {
+                    mid: mk_child(1u8, 1u8),
+                    arr: [mk_child(2u8, 2u8), mk_child(3u8, 3u8)],
+                });
+                reset_log();
+                P_WRAP.free(hw);
+                assert!(LEN == 6u8);
+                assert!(TRACE[0] == 21u16);
+                assert!(TRACE[1] == 211u16);
+                assert!(TRACE[2] == 22u16);
+                assert!(TRACE[3] == 222u16);
+                assert!(TRACE[4] == 23u16);
+                assert!(TRACE[5] == 233u16);
+
+                let ha = P_ARR.alloc_or_panic([mk_child(4u8, 4u8), mk_child(5u8, 5u8)]);
+                reset_log();
+                P_ARR.free(ha);
+                assert!(LEN == 4u8);
+                assert!(TRACE[0] == 24u16);
+                assert!(TRACE[1] == 244u16);
+                assert!(TRACE[2] == 25u16);
+                assert!(TRACE[3] == 255u16);
+            }
+
+            #[test] #[should_panic(InvalidHandle)]
+            fn issue104_pool_free_double_free_traps_before_child_hooks() {
+                let mut pm: Parent = Parent::new();
+                pm.shared_c = mk_child(7u8, 7u8);
+                let h = P_PARENT.alloc_or_panic(pm);
+                P_PARENT.free(h);
+                reset_log();
+                P_PARENT.free(h);
+            }
+        "#;
+        let p = aun_front::compile_str(0, src).expect("front");
+        aun_ir::verify::verify_program(&p).expect("verify");
+        for optimize in [false, true] {
+            let mut p = p.clone();
+            if optimize {
+                let mut cfg = aun_ir::opt::OptConfig::for_target(p.target.as_ref());
+                cfg.keep_test_roots = true;
+                aun_ir::opt::optimize_program_with_config(&mut p, &cfg);
+            }
+            let mut interp = super::Interpreter::new();
+            interp.check_bounds = true;
+            let outcomes = interp.run_tests(&p);
+            assert_eq!(outcomes.len(), 3);
             for (name, result) in outcomes {
                 assert!(matches!(result, super::TestOutcome::Passed), "{name} optimize={optimize}: {result:?}");
             }

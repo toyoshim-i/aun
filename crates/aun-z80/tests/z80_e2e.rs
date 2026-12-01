@@ -16194,6 +16194,288 @@ fn z80_e2e_issue123_4byte_ix_iy_disp_124_and_125() {
     }
 }
 
+#[test]
+fn z80_e2e_issue104_child_machine_on_exit_and_pool_free() {
+    let src = r#"
+        static mut TRACE: [u16; 32];
+        static mut LEN: u8;
+
+        fn log(code: u16) {
+            let i: u8 = LEN;
+            TRACE[i as u16] = code;
+            LEN = i +% 1u8;
+        }
+
+        machine Child {
+            id: u8,
+            state A;
+            state B { v: u8 };
+            initial A;
+            transitions { A -> B; B -> A; }
+            on A {
+                fn on_enter(&mut self) { log(10u16 +% (self.id as u16)); }
+                fn on_exit(&mut self) { log(20u16 +% (self.id as u16)); }
+            }
+            on B {
+                fn on_exit(&mut self) { log(30u16 +% (self.id as u16) +% (self.v as u16)); }
+            }
+        }
+
+        fn mk_child(id: u8) -> Child {
+            let mut c: Child = Child::new();
+            c.id = id;
+            c
+        }
+
+        struct Wrapper {
+            mid: Child,
+            arr: [Child; 2],
+        }
+
+        machine Parent {
+            shared_c: Child,
+            state Idle;
+            state Busy {
+                first: Child,
+                wrap: Wrapper,
+            };
+            state InGame {
+                hud: Child,
+                state Stage1 { boss: Child };
+                state Stage2;
+                initial Stage1;
+            };
+            initial Idle;
+            transitions {
+                Idle -> Busy;
+                Busy -> Idle;
+                Idle -> InGame::Stage1;
+                InGame::Stage1 -> InGame::Stage2;
+                InGame -> Idle;
+            }
+            on Busy {
+                fn on_exit(&mut self) { log(900u16); }
+            }
+            on InGame {
+                fn on_exit(&mut self) { log(901u16); }
+            }
+            on InGame::Stage1 {
+                fn on_exit(&mut self) { log(902u16); }
+                fn next(&mut self) { goto InGame::Stage2; }
+            }
+            on InGame::Stage2 {
+                fn on_exit(&mut self) { log(903u16); }
+            }
+        }
+
+        static mut P_PARENT: Pool<Parent, 2>;
+        static mut P_WRAP: Pool<Wrapper, 2>;
+
+        pub fn main() {
+            let mut p: Parent = Parent::new();
+            p.shared_c = mk_child(9u8);
+            p.goto(Busy {
+                first: mk_child(1u8),
+                wrap: Wrapper {
+                    mid: mk_child(2u8),
+                    arr: [mk_child(3u8), mk_child(4u8)],
+                },
+            });
+            LEN = 0u8;
+            // Transition Busy -> Idle: first(21), mid(22), arr[0](23), arr[1](24), Busy(900)
+            p.goto(Idle);
+            // HSM LCA preservation: Stage1 -> Stage2 exits boss(26), Stage1(902) only
+            p.goto(InGame::Stage1 {
+                hud: mk_child(5u8),
+                boss: mk_child(6u8),
+            });
+            // Skip constructor logs by recording only from here:
+            p.next();
+            // Stage2 -> Idle exits Stage2(903), hud(25), InGame(901)
+            p.goto(Idle);
+
+            // Pool<Parent, 2> free: exits Busy children + Busy(900) BEFORE shared_c(27)
+            let mut pm: Parent = Parent::new();
+            pm.shared_c = mk_child(7u8);
+            let h = P_PARENT.alloc_or_panic(pm);
+            P_PARENT.get_mut(h).goto(Busy {
+                first: mk_child(8u8),
+                wrap: Wrapper {
+                    mid: mk_child(1u8),
+                    arr: [mk_child(2u8), mk_child(3u8)],
+                },
+            });
+            P_PARENT.free(h);
+
+            // Pool<Wrapper, 2> free: exits mid(24), arr[0](25), arr[1](26)
+            let hw = P_WRAP.alloc_or_panic(Wrapper {
+                mid: mk_child(4u8),
+                arr: [mk_child(5u8), mk_child(6u8)],
+            });
+            P_WRAP.free(hw);
+        }
+    "#;
+    let p = aun_front::compile_str(0, src).expect("front");
+    aun_ir::verify::verify_program(&p).expect("verify");
+    for (mode, opts) in [("debug", CompileOptions::debug()), ("release", CompileOptions::release())] {
+        let out = aun_z80::compile_z80_with_options(&p, &[], opts)
+            .unwrap_or_else(|e| panic!("[{mode}]: {e}"));
+        let mut cpu = Z80::new();
+        let mut hal = MockHal::default();
+        cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+            .copy_from_slice(&out.resident_bin);
+        let addr = |name: &str| out.globals.iter().find(|g| g.name == name).unwrap().addr;
+        let read16 = |cpu: &Z80, a: u16| u16::from_le_bytes([cpu.read8(a), cpu.read8(a + 1)]);
+        cpu.call(&mut hal, out.code_origin, 0, 400_000);
+        let len = cpu.read8(addr("LEN")) as usize;
+        let trace: Vec<u16> = (0..len)
+            .map(|i| read16(&cpu, addr("TRACE") + (i as u16) * 2))
+            .collect();
+        // Filter out Child::new() on_enter(10) logs to check exact exit sequence:
+        let exits: Vec<u16> = trace.iter().copied().filter(|&v| v != 10).collect();
+        assert_eq!(
+            exits,
+            vec![
+                // Busy -> Idle
+                21, 22, 23, 24, 900,
+                // InGame::Stage1 -> InGame::Stage2
+                26, 902,
+                // InGame::Stage2 -> Idle
+                903, 25, 901,
+                // P_PARENT.free (Busy -> shared_c)
+                28, 21, 22, 23, 900, 27,
+                // P_WRAP.free
+                24, 25, 26,
+            ],
+            "[{mode}] full trace={trace:?}"
+        );
+    }
+}
+
+#[test]
+fn z80_e2e_issue104_swap_boundary_child_machine_on_exit() {
+    let src = r#"
+        target pc88sr : z80 {
+            space MainRam   @ 0x0100..0x9FFF;
+            stack MainStack @ 0x9E00..0x9FFF;
+            on_swap(ops: &const [LoadOp]) => mock_swap(ops);
+        }
+        static mut TRACE: [u16; 8];
+        static mut TRACE_LEN: u8;
+
+        extern "asm" {
+            fn hal_copy_blob(blob_id: u8 in A, dst: u16 in DE) clobbers(AF, BC, DE, HL);
+            fn hal_set_copy_len(len: u16 in HL) clobbers(HL);
+        }
+
+        fn log_step(v: u16) {
+            let idx: u8 = TRACE_LEN;
+            TRACE[idx as u16] = v;
+            TRACE_LEN = idx +% 1u8;
+        }
+
+        fn mock_swap(ops: &const [LoadOp]) {
+            let n: u16 = ops.len();
+            let mut i: u16 = 0u16;
+            while i < n {
+                let op: LoadOp = ops[i];
+                hal_set_copy_len(op.size);
+                hal_copy_blob(op.blob_id, op.dst);
+                i = i +% 1u16;
+            }
+        }
+
+        machine Sub {
+            state Active { tag: u8 };
+            initial Active;
+            on Active {
+                fn on_exit(&mut self) { log_step(200u16 +% (self.tag as u16)); }
+            }
+        }
+
+        machine App {
+            state Home;
+            #[swap_boundary]
+            state Screen { sub: Sub };
+            initial Home;
+            transitions {
+                Home -> Screen;
+                Screen -> Home;
+            }
+            on Screen {
+                fn on_enter(&mut self) { log_step(100u16); }
+                fn on_exit(&mut self) { log_step(900u16); }
+            }
+        }
+
+        pub fn main() {
+            let mut app: App = App::new();
+            let mut s: Sub = Sub::new();
+            s.goto(Active { tag: 7u8 });
+            app.goto(Screen { sub: s });
+            app.goto(Home);
+        }
+    "#;
+    let hal_res_s = r#"
+__mock_copy_len:
+    .dw 0
+hal_set_copy_len:
+    ld (__mock_copy_len), hl
+    ret
+hal_copy_blob:
+    add a, a
+    add a, a
+    add a, 0xA0
+    ld h, a
+    ld l, 0
+    ld bc, (__mock_copy_len)
+    ld a, b
+    or c
+    ret z
+    ldir
+    ret
+"#;
+    let prog = aun_front::compile_str(0, src).expect("front");
+    aun_ir::verify::verify_program(&prog).expect("verify");
+    let ext_asms = vec![aun_z80::ExternalAsm {
+        name: "hal_disk.s".to_string(),
+        source: hal_res_s.to_string(),
+        owner_state: None,
+        is_startup: false,
+    }];
+    let out = aun_z80::compile_z80_with_external_asms(
+        &prog,
+        &ext_asms,
+        CompileOptions::release(),
+    )
+    .expect("z80 overlay compile");
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    for ovl in &out.overlays {
+        let disk_addr = 0xA000usize + (ovl.id as usize) * 0x0400;
+        cpu.ram[disk_addr..disk_addr + ovl.bin.len()].copy_from_slice(&ovl.bin);
+    }
+    cpu.sp = 0x9FFF;
+    cpu.write8(0xFFFF, 0x76);
+    cpu.push16(0xFFFF);
+    cpu.pc = out.symbols["main"];
+    cpu.halted = false;
+    while !cpu.halted {
+        assert!(cpu.steps < 100_000, "Z80 timeout");
+        cpu.step(&mut hal);
+    }
+    let addr = |name: &str| out.globals.iter().find(|g| g.name == name).unwrap().addr;
+    let read16 = |a: u16| u16::from_le_bytes([cpu.read8(a), cpu.read8(a + 1)]);
+    let len = cpu.read8(addr("TRACE_LEN")) as usize;
+    let trace: Vec<u16> = (0..len).map(|i| read16(addr("TRACE") + (i as u16) * 2)).collect();
+    // 200: s.goto(Active { tag: 7 }) self-exits initial Active(tag=0)
+    // 100: App::Screen::on_enter
+    // 207: Sub::Active::on_exit (tag=7) inside Screen before overlay swap
+    // 900: App::Screen::on_exit
+    assert_eq!(trace, vec![200, 100, 207, 900]);
+}
 
 #[path = "support/lir_effects.rs"]
 mod lir_effects;

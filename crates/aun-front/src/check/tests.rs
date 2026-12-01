@@ -1992,3 +1992,92 @@ fn bcd_from_requires_exact_packed_byte_reference(){
         "fn f(){let value:bcd<3>=123;value.validate();}",
     ] {assert!(crate::compile_str(0,src).is_err(),"accepted {src}");}
 }
+
+#[test]
+fn issue104_child_machine_exit_hooks_synthesize_and_verify() {
+    let src = r#"
+        static mut LOG: u32;
+        machine NoExitChild {
+            state Idle;
+            state Run { x: u8 };
+            initial Idle;
+            transitions { Idle -> Run; Run -> Idle; }
+        }
+        machine WithExitChild {
+            state A;
+            state B { v: u8 };
+            initial A;
+            transitions { A -> B; B -> A; }
+            on A {
+                fn on_enter(&mut self) { LOG = LOG *% 10u32 +% 1u32; }
+                fn on_exit(&mut self) { LOG = LOG *% 10u32 +% 2u32; }
+            }
+            on B { fn on_exit(&mut self) { LOG = LOG *% 10u32 +% (self.v as u32); } }
+        }
+        struct Wrap {
+            child: WithExitChild,
+            pair: [WithExitChild; 2],
+        }
+        machine Parent {
+            state Quiet { c: NoExitChild };
+            state Busy { w: Wrap };
+            initial Quiet;
+            transitions { Quiet -> Busy; Busy -> Quiet; }
+            on Busy { fn on_exit(&mut self) { LOG = LOG *% 10u32 +% 9u32; } }
+        }
+        pub fn main() {
+            let mut p: Parent = Parent::new();
+            p.goto(Busy {
+                w: Wrap {
+                    child: WithExitChild::new(),
+                    pair: [WithExitChild::new(), WithExitChild::new()],
+                },
+            });
+            p.goto(Quiet { c: NoExitChild::new() });
+        }
+    "#;
+    let mut prog = crate::compile_str(0, src).expect("front");
+    aun_ir::verify::verify_program(&prog).expect("unopt ir");
+    let parent = prog.machines.iter().find(|m| m.name == "Parent").unwrap();
+    assert!(
+        parent.states.iter().find(|s| s.name == "Quiet").unwrap().on_exit.is_none(),
+        "state holding child without on_exit must not synthesize a spurious on_exit wrapper"
+    );
+    assert!(
+        parent.states.iter().find(|s| s.name == "Busy").unwrap().on_exit.is_some(),
+        "state holding child with on_exit must synthesize wrapper"
+    );
+    aun_ir::opt::optimize_program(&mut prog);
+    aun_ir::verify::verify_program(&prog).expect("opt ir");
+
+    let spsc_violation = r#"
+        static mut Q: Queue<u8, 4>;
+        #[interrupt(VBLANK)]
+        fn isr() {
+            let _ = Q.push(1u8);
+        }
+        machine Child {
+            state Active;
+            initial Active;
+            on Active {
+                fn on_exit(&mut self) { let _ = Q.push(1u8); }
+            }
+        }
+        machine Parent {
+            state Busy { ch: Child };
+            state Idle;
+            initial Idle;
+            transitions { Idle -> Busy; Busy -> Idle; }
+        }
+        pub fn main() {
+            let mut p: Parent = Parent::new();
+            p.goto(Busy { ch: Child::new() });
+            p.goto(Idle);
+        }
+    "#;
+    let err = crate::compile_str(0, spsc_violation).unwrap_err();
+    assert!(
+        err.iter().any(|d| d.message.contains("SPSC") || d.message.contains("Queue")),
+        "expected SPSC/Queue error across parent->child on_exit, got: {err:?}"
+    );
+}

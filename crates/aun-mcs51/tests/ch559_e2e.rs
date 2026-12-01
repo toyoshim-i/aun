@@ -450,3 +450,147 @@ fn ch559_e2e_bcd_portable_arithmetic_and_display() {
         assert!(!out.asm_listing.contains("daa"));
     }
 }
+
+#[test]
+fn ch559_e2e_issue104_child_machine_on_exit_and_pool_free() {
+    let src = r#"
+        target ch559 : mcs51 {
+            space Data  : data  @ 0x08..0x7F;
+            space IData : idata @ 0x80..0xFF;
+            space XData : xdata @ 0x0000..0x17FF;
+            space Sfr   : sfr   @ 0x80..0xFF;
+            space Bit   : bit   @ 0x80..0xFF;
+            stack IStack @ 0x80..0xFF;
+        }
+
+        static mut OUT: [u8; 24] in XData @ 0x0600;
+        static mut OUT_LEN: u8 in XData @ 0x0620;
+
+        fn log(code: u8) {
+            let i: u8 = OUT_LEN;
+            OUT[i as u16] = code;
+            OUT_LEN = i +% 1u8;
+        }
+
+        machine Child {
+            id: u8,
+            state A;
+            state B;
+            initial A;
+            transitions { A -> B; B -> A; }
+            on A {
+                fn on_exit(&mut self) { log(20u8 +% self.id); }
+            }
+            on B {
+                fn on_exit(&mut self) { log(30u8 +% self.id); }
+            }
+        }
+
+        fn mk_child(id: u8) -> Child {
+            let mut c: Child = Child::new();
+            c.id = id;
+            c
+        }
+
+        struct Wrap {
+            c: Child,
+            pair: [Child; 2],
+        }
+
+        machine Parent {
+            shared_c: Child,
+            state Idle;
+            state Busy {
+                first: Child,
+                wrap: Wrap,
+            };
+            state InGame {
+                hud: Child,
+                state Stage1 { boss: Child };
+                state Stage2;
+                initial Stage1;
+            };
+            initial Idle;
+            transitions {
+                Idle -> Busy;
+                Busy -> Idle;
+                Idle -> InGame::Stage1;
+                InGame::Stage1 -> InGame::Stage2;
+                InGame -> Idle;
+            }
+            on Busy {
+                fn on_exit(&mut self) { log(90u8); }
+            }
+            on InGame {
+                fn on_exit(&mut self) { log(91u8); }
+            }
+            on InGame::Stage1 {
+                fn on_exit(&mut self) { log(92u8); }
+                fn next(&mut self) { goto InGame::Stage2; }
+            }
+            on InGame::Stage2 {
+                fn on_exit(&mut self) { log(93u8); }
+            }
+        }
+
+        static mut P_PARENT: Pool<Parent, 2> in XData;
+        static mut P_WRAP: Pool<Wrap, 2> in XData;
+
+        pub fn main() {
+            OUT_LEN = 0u8;
+            let mut p: Parent = Parent::new();
+            p.shared_c = mk_child(9u8);
+            p.goto(Busy {
+                first: mk_child(1u8),
+                wrap: Wrap {
+                    c: mk_child(2u8),
+                    pair: [mk_child(3u8), mk_child(4u8)],
+                },
+            });
+            // Busy -> Idle: 21, 22, 23, 24, 90
+            p.goto(Idle);
+            // HSM LCA: Stage1 -> Stage2 (26, 92), then Stage2 -> Idle (93, 25, 91)
+            p.goto(InGame::Stage1 {
+                hud: mk_child(5u8),
+                boss: mk_child(6u8),
+            });
+            p.next();
+            p.goto(Idle);
+
+            // Pool<Parent, 2>: Busy exits (28, 21, 22, 23, 90) BEFORE shared_c (27)
+            let mut pm: Parent = Parent::new();
+            pm.shared_c = mk_child(7u8);
+            let h = P_PARENT.alloc_or_panic(pm);
+            P_PARENT.get_mut(h).goto(Busy {
+                first: mk_child(8u8),
+                wrap: Wrap {
+                    c: mk_child(1u8),
+                    pair: [mk_child(2u8), mk_child(3u8)],
+                },
+            });
+            P_PARENT.free(h);
+
+            // Pool<Wrap, 2>: 24, 25, 26
+            let hw = P_WRAP.alloc_or_panic(Wrap {
+                c: mk_child(4u8),
+                pair: [mk_child(5u8), mk_child(6u8)],
+            });
+            P_WRAP.free(hw);
+        }
+    "#;
+    for release in [false, true] {
+        let (_out, sim) = compile_and_run_ch559(src, 2_000_000, release);
+        let len = sim.memory.xram[0x0620] as usize;
+        assert_eq!(
+            &sim.memory.xram[0x0600..0x0600 + len],
+            &[
+                21, 22, 23, 24, 90,
+                26, 92,
+                93, 25, 91,
+                28, 21, 22, 23, 90, 27,
+                24, 25, 26,
+            ],
+            "ch559 issue104 mismatch (release={release})"
+        );
+    }
+}

@@ -1284,12 +1284,9 @@ impl<'a> FnLowerer<'a> {
                                         return None;
                                     }
                                     let site_id = self.checker.program.intern_site(expr.span);
-                                    let (pool_addr, handle) = match *elem {
-                                        IrType::Machine(mid) => self.emit_pool_exit_hooks(
-                                            mid, raddr, hval, elem_size, capacity, site_id,
-                                        ),
-                                        _ => (raddr, hval),
-                                    };
+                                    let (pool_addr, handle) = self.emit_pool_exit_hooks(
+                                        &elem, raddr, hval, elem_size, capacity, site_id,
+                                    );
                                     self.emit(IrInst::PoolFree {
                                         pool_addr,
                                         handle,
@@ -2330,45 +2327,28 @@ impl<'a> FnLowerer<'a> {
         }
     }
 
-    /// Runs the `on_exit` hooks of the state a pooled machine is in, innermost first,
-    /// before its slot is released. Returns the pool address and handle reloaded for the
+    /// Runs all exit hooks (`machine` active-state chains innermost-out plus `shared_fields`,
+    /// `struct` fields in declaration order, and `[M; N]` arrays in index order) for a pooled
+    /// value before its slot is released. Returns the pool address and handle reloaded for the
     /// `PoolFree` that follows.
     fn emit_pool_exit_hooks(
         &mut self,
-        mid: u32,
+        elem: &IrType,
         pool_addr: ValueId,
         handle: ValueId,
         elem_size: u16,
         capacity: u16,
         site_id: u16,
     ) -> (ValueId, ValueId) {
-        let mdef = &self.checker.program.machines[mid as usize];
-        let chains: Vec<(u8, Vec<u32>)> = mdef
-            .states
-            .iter()
-            .filter(|state| state.is_leaf)
-            .filter_map(|leaf| {
-                let hooks: Vec<u32> = mdef
-                    .ancestors(leaf.id)
-                    .into_iter()
-                    .rev()
-                    .filter_map(|id| mdef.states[id as usize].on_exit)
-                    .collect();
-                (!hooks.is_empty()).then_some((leaf.id, hooks))
-            })
-            .collect();
-        if chains.is_empty() {
+        let Some(exit_fn) = self.checker.ensure_type_exit_fn(elem) else {
             return (pool_addr, handle);
-        }
+        };
 
-        let elem = IrType::Machine(mid);
         let pool_ty = IrType::Ref {
             mutable: true,
             inner: Box::new(IrType::Pool { elem: Box::new(elem.clone()), capacity }),
         };
         let handle_ty = IrType::Handle(Box::new(elem.clone()));
-        let item_ty = IrType::Ref { mutable: true, inner: Box::new(elem) };
-        let u8_ty = IrType::Int(IntType::U8);
         let pool_slot = self.alloc_local_slot("__free_pool".into(), pool_ty.clone(), false);
         self.emit(IrInst::StoreLocal { slot: pool_slot, val: pool_addr, ty: pool_ty.clone() });
         let handle_slot = self.alloc_local_slot("__free_handle".into(), handle_ty.clone(), false);
@@ -2384,43 +2364,7 @@ impl<'a> FnLowerer<'a> {
             capacity,
             site_id,
         });
-        let item_slot = self.alloc_local_slot("__free_item".into(), item_ty.clone(), false);
-        self.emit(IrInst::StoreLocal { slot: item_slot, val: item, ty: item_ty.clone() });
-        let tag = self.fresh_val();
-        self.emit(IrInst::StateTag { dst: tag, machine_addr: item, machine_id: mid });
-        let tag_slot = self.alloc_local_slot("__free_tag".into(), u8_ty.clone(), false);
-        self.emit(IrInst::StoreLocal { slot: tag_slot, val: tag, ty: u8_ty.clone() });
-
-        let done = self.new_block();
-        for (leaf, hooks) in chains {
-            let current = self.fresh_val();
-            self.emit(IrInst::LoadLocal { dst: current, slot: tag_slot, ty: u8_ty.clone() });
-            let want = self.fresh_val();
-            self.emit(IrInst::ConstInt { dst: want, ty: u8_ty.clone(), val: i64::from(leaf) });
-            let matches = self.fresh_val();
-            self.emit(IrInst::BinOp {
-                dst: matches,
-                op: IrBinOp::Eq,
-                mode: ArithMode::Wrapping,
-                ty: u8_ty.clone(),
-                lhs: current,
-                rhs: want,
-                site_id,
-            });
-            let run = self.new_block();
-            let next = self.new_block();
-            self.set_term(Terminator::Branch { cond: matches, then_bb: run, else_bb: next });
-            self.cur_bb = run;
-            for hook in hooks {
-                let this = self.fresh_val();
-                self.emit(IrInst::LoadLocal { dst: this, slot: item_slot, ty: item_ty.clone() });
-                self.emit(IrInst::Call { dst: None, func: hook, args: vec![this] });
-            }
-            self.set_term(Terminator::Goto(done));
-            self.cur_bb = next;
-        }
-        self.set_term(Terminator::Goto(done));
-        self.cur_bb = done;
+        self.emit(IrInst::Call { dst: None, func: exit_fn, args: vec![item] });
 
         let pool_addr = self.fresh_val();
         self.emit(IrInst::LoadLocal { dst: pool_addr, slot: pool_slot, ty: pool_ty });
