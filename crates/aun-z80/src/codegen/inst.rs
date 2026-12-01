@@ -1782,8 +1782,8 @@ impl<'a> EmitCtx<'a> {
                     && !self.iy_target_matches(*dst)
                     && !self.fa.direct_reg_dsts.contains_key(dst)
                     && let Some(&disp) = self.ix_addrs.get(addr)
-                    && (matches!(self.program.type_size(ty), 1 | 2)
-                        || (self.program.type_size(ty) == 4 && disp <= 124))
+                    && matches!(self.program.type_size(ty), 1 | 2 | 4)
+                    && super::index_disp_fits(disp, self.program.type_size(ty))
                     && can_alias_ix_load(
                         self.program,
                         self.func,
@@ -1820,9 +1820,11 @@ impl<'a> EmitCtx<'a> {
                     self.const_addr_srcs.insert(*dst, src);
                     return Ok(());
                 }
+                let sz = self.program.type_size(ty);
                 let slice_ptr_only = !*volatile
                     && matches!(ty, IrType::Slice { .. } | IrType::ConstSlice(_))
                     && slice_val_only_uses_ptr(self.func, *dst);
+                let eff_sz = if slice_ptr_only { 2 } else { sz };
                 if *volatile {
                     self.asm
                         .emit_region(crate::lir::LirRegion::VolatileBegin)
@@ -1850,8 +1852,11 @@ impl<'a> EmitCtx<'a> {
                             .unwrap();
                     }
                     self.emit_store_dst_a(*dst);
-                } else if let Some(&disp) = self.ix_addrs.get(addr) {
-                    let sz = self.program.type_size(ty);
+                } else if let Some(&disp) = self
+                    .ix_addrs
+                    .get(addr)
+                    .filter(|&&d| matches!(sz, 1 | 2 | 4) && super::index_disp_fits(d, eff_sz))
+                {
                     match sz {
                         1 => {
                             emit_inst!(
@@ -1902,7 +1907,6 @@ impl<'a> EmitCtx<'a> {
                             .unwrap();
                             self.emit_store_dst_hl(*dst);
                         }
-                        // TODO(#123): `disp + 3` overflows `i8` when `disp` is 125.
                         4 => {
                             let da = self.val_addr(*dst);
                             self.clear_hl_tracking();
@@ -2036,8 +2040,11 @@ impl<'a> EmitCtx<'a> {
                         }
                         _ => {}
                     }
-                } else if let Some(&disp) = self.iy_addrs.get(addr) {
-                    let sz = self.program.type_size(ty);
+                } else if let Some(&disp) = self
+                    .iy_addrs
+                    .get(addr)
+                    .filter(|&&d| matches!(sz, 1 | 2 | 4) && super::index_disp_fits(d, eff_sz))
+                {
                     match sz {
                         1 => {
                             emit_inst!(
@@ -2085,7 +2092,6 @@ impl<'a> EmitCtx<'a> {
                             .unwrap();
                             self.emit_store_dst_hl(*dst);
                         }
-                        // TODO(#123): `disp + 3` overflows `i8` when `disp` is 125.
                         4 => {
                             let da = self.val_addr(*dst);
                             self.clear_hl_tracking();
@@ -2356,6 +2362,7 @@ impl<'a> EmitCtx<'a> {
                     .get(addr)
                     .map(|&d| ("ix", d))
                     .or_else(|| self.iy_addrs.get(addr).map(|&d| ("iy", d)))
+                    .filter(|&(_, d)| matches!(sz, 1 | 2 | 4) && super::index_disp_fits(d, sz))
                 {
                     if let Some(&c) = self.const_vals.get(val) {
                         match sz {
@@ -2952,6 +2959,7 @@ impl<'a> EmitCtx<'a> {
                     return Ok(());
                 }
                 if let Some(&(disp, _)) = self.ix_val_loads.get(slice) {
+                    debug_assert!(super::index_disp_fits(disp, 2));
                     emit_inst!(
                         self.asm,
                         Ld,
@@ -2989,6 +2997,7 @@ impl<'a> EmitCtx<'a> {
                     return Ok(());
                 }
                 if let Some(&(disp, _)) = self.ix_val_loads.get(slice) {
+                    debug_assert!(super::index_disp_fits(disp, 4));
                     emit_inst!(
                         self.asm,
                         Ld,
@@ -6430,7 +6439,11 @@ impl<'a> EmitCtx<'a> {
                         emit_inst!(self.asm, Inc, b::r16(Reg16::HL)).unwrap();
                         emit_inst!(self.asm, Ld, b::r8(Reg8::D), b::mem(b::r16(Reg16::HL)))
                             .unwrap();
-                        if let Some(&disp) = self.ix_addrs.get(out_addr) {
+                        if let Some(&disp) = self
+                            .ix_addrs
+                            .get(out_addr)
+                            .filter(|&&d| super::index_disp_fits(d, 2))
+                        {
                             emit_inst!(
                                 self.asm,
                                 Ld,

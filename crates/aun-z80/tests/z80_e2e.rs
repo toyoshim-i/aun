@@ -16031,5 +16031,169 @@ fn z80_e2e_loop_element_pointer_passes_ix_to_index_callee() {
     }
 }
 
+#[test]
+fn z80_e2e_issue123_4byte_ix_iy_disp_124_and_125() {
+    let src = r#"
+        struct Big128 {
+            pad: [u8; 124],
+            val: u32,
+        }
+        struct ArrAt125 {
+            pad: u8,
+            arr: [u32; 32],
+            tail_u8: u8,
+        }
+        struct OuterBox {
+            acc: u32,
+            px: u8,
+            py: u16,
+        }
+        struct Pad125Val {
+            pad: [u8; 125],
+            val: u32,
+        }
+        static mut BIGS: [Big128; 2] = [
+            Big128 { pad: [0u8; 124], val: 0x11223344u32 },
+            Big128 { pad: [0u8; 124], val: 0x55667788u32 },
+        ];
+        static mut OUTERS: [OuterBox; 2] = [
+            OuterBox { acc: 0u32, px: 1u8, py: 2u16 },
+            OuterBox { acc: 0u32, px: 3u8, py: 4u16 },
+        ];
+        static mut ARR_ITEM: ArrAt125 = ArrAt125 { pad: 7u8, arr: [0u32; 32], tail_u8: 9u8 };
+        static mut INNER_125: [Pad125Val; 2] = [
+            Pad125Val { pad: [10u8; 125], val: 100u32 },
+            Pad125Val { pad: [12u8; 125], val: 200u32 },
+        ];
+        static mut OUT_A: u32;
+        static mut OUT_B: u32;
+        static mut OUT_C: u32;
+        static mut OUT_D: u32;
+
+        #[inline(never)]
+        fn bump_param_arr125(s: &mut ArrAt125, delta: u32) -> u32 {
+            // `s` is promoted to IX; `s.arr` has disp=1, `s.arr[31]` folds to disp=125!
+            let cur: u32 = s.arr[31u16];
+            let next: u32 = cur +% delta;
+            s.arr[31u16] = next;
+            s.pad = s.pad +% 1u8;
+            s.arr[0u16] = s.arr[0u16] +% 1u32;
+            s.arr[31u16]
+        }
+
+        #[inline(never)]
+        fn inner_iy_and_outer_ix(bi: u16, add_v: u32) -> u32 {
+            // `OUTERS[bi]` hoisted to IX; `BIGS[j]` promoted to IY with 4-byte `val` at disp=124.
+            let p_init: u8 = OUTERS[bi].px;
+            let py_init: u16 = OUTERS[bi].py;
+            for j in 0u16..2u16 {
+                BIGS[j].val = BIGS[j].val +% add_v;
+                OUTERS[bi].acc =
+                    OUTERS[bi].acc +% BIGS[j].val +% (BIGS[j].pad[0u16] as u32);
+                BIGS[j].pad[0u16] = BIGS[j].pad[0u16] +% 1u8;
+            }
+            OUTERS[bi].px = p_init +% 1u8;
+            OUTERS[bi].py = py_init +% 1u16;
+            OUTERS[bi].acc
+        }
+
+        #[inline(never)]
+        fn inner_iy_disp125(bi: u16, delta: u32) -> u32 {
+            // `OUTERS[bi]` hoisted to IX; `INNER_125[j]` promoted to IY with 4-byte `val` at disp=125.
+            let p_init: u8 = OUTERS[bi].px;
+            let py_init: u16 = OUTERS[bi].py;
+            for j in 0u16..2u16 {
+                INNER_125[j].val = INNER_125[j].val +% delta;
+                OUTERS[bi].acc =
+                    OUTERS[bi].acc +% INNER_125[j].val +% (INNER_125[j].pad[0u16] as u32);
+                INNER_125[j].pad[0u16] = INNER_125[j].pad[0u16] +% 1u8;
+            }
+            OUTERS[bi].px = p_init +% 1u8;
+            OUTERS[bi].py = py_init +% 1u16;
+            OUTERS[bi].acc
+        }
+
+        pub fn main() {
+            ARR_ITEM.arr[31u16] = 0x12345678u32;
+            OUT_A = bump_param_arr125(&mut ARR_ITEM, 0x01020304u32);
+            OUT_B = ARR_ITEM.arr[31u16];
+            OUTERS[0u16].acc = 10u32;
+            OUTERS[1u16].acc = 20u32;
+            OUT_C = inner_iy_and_outer_ix(0u16, 1u32) ^ inner_iy_and_outer_ix(1u16, 1u32);
+            OUT_D = inner_iy_disp125(0u16, 5u32);
+        }
+    "#;
+    let p = aun_front::compile_str(0, src).expect("front");
+    for (mode, opts) in [("debug", CompileOptions::debug()), ("release", CompileOptions::release())] {
+        let out = aun_z80::compile_z80_with_options(&p, &[], opts)
+            .unwrap_or_else(|e| panic!("[{mode}]: {e}"));
+        let slice_fn = |name: &str| -> String {
+            let marker = format!("{name}:\n");
+            let rest = out
+                .asm_listing
+                .split(&marker)
+                .nth(1)
+                .unwrap_or_else(|| panic!("missing {name} in:\n{}", out.asm_listing));
+            rest.split("\n\n").next().unwrap_or(rest).to_string()
+        };
+        assert!(
+            !out.asm_listing.contains("128)"),
+            "[{mode}] displacement must never wrap to -128:\n{}",
+            out.asm_listing
+        );
+        for fname in ["bump_param_arr125", "inner_iy_disp125"] {
+            let body = slice_fn(fname);
+            assert!(
+                !body.contains("(ix + 125)") && !body.contains("(iy + 125)"),
+                "[{mode}] {fname} must fall back to HL instead of (ix/iy + 125):\n{body}"
+            );
+        }
+        if mode == "release" {
+            let iy124_fn = slice_fn("inner_iy_and_outer_ix");
+            assert!(
+                iy124_fn.contains("(iy + 127)") && iy124_fn.contains("(iy + 124)"),
+                "[release] inner_iy_and_outer_ix should use IY at disp=124..127:\n{iy124_fn}"
+            );
+            let iy125_fn = slice_fn("inner_iy_disp125");
+            assert!(
+                iy125_fn.contains("iy") && iy125_fn.contains("0x007D"),
+                "[release] inner_iy_disp125 should use IY for small offsets and HL+0x007D fallback at disp=125:\n{iy125_fn}"
+            );
+        }
+        let mut cpu = Z80::new();
+        let mut hal = MockHal::default();
+        cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+            .copy_from_slice(&out.resident_bin);
+        let addr = |name: &str| out.globals.iter().find(|g| g.name == name).unwrap().addr;
+        let read32 = |cpu: &Z80, a: u16| {
+            u32::from_le_bytes([
+                cpu.read8(a),
+                cpu.read8(a + 1),
+                cpu.read8(a + 2),
+                cpu.read8(a + 3),
+            ])
+        };
+        cpu.call(&mut hal, out.code_origin, 0, 200_000);
+        assert_eq!(read32(&cpu, addr("OUT_A")), 0x1336597Cu32, "[{mode}] OUT_A");
+        assert_eq!(read32(&cpu, addr("OUT_B")), 0x1336597Cu32, "[{mode}] OUT_B");
+        let sum0 = 10u32.wrapping_add(0x11223345).wrapping_add(0x55667789);
+        let sum1 = 20u32
+            .wrapping_add(0x11223346 + 1)
+            .wrapping_add(0x5566778A + 1);
+        assert_eq!(
+            read32(&cpu, addr("OUT_C")),
+            sum0 ^ sum1,
+            "[{mode}] OUT_C"
+        );
+        // OUT_D = sum0 + (100 + 5 + 10) + (200 + 5 + 12) = sum0 + 332
+        assert_eq!(
+            read32(&cpu, addr("OUT_D")),
+            sum0.wrapping_add(332),
+            "[{mode}] OUT_D"
+        );
+    }
+}
+
+
 #[path = "support/lir_effects.rs"]
 mod lir_effects;

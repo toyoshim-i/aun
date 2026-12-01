@@ -966,6 +966,7 @@ impl<'a> EmitCtx<'a> {
             }
             emit_inst!(self.asm, Ld, b::arg(&reg), b::arg(&w)).unwrap();
         } else if let Some(&(disp, _)) = self.ix_val_loads.get(&v) {
+            debug_assert!(super::index_disp_fits(disp, if hi { 4 } else { 2 }));
             let d0 = if hi { disp + 2 } else { disp };
             let (lo_r, hi_r) = if reg == "hl" { ("l", "h") } else { ("e", "d") };
             emit_inst!(

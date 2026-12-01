@@ -1708,7 +1708,8 @@ fn color_fn_scratch(
                         } else if !*volatile
                             && !fa.direct_reg_dsts.contains_key(&d)
                             && let Some(&disp) = cur_ix.get(addr)
-                            && (matches!(sz, 1 | 2) || (sz == 4 && disp <= 124))
+                            && matches!(sz, 1 | 2 | 4)
+                            && crate::codegen::index_disp_fits(disp, sz)
                             && crate::analysis::can_alias_ix_load(
                                 program,
                                 func,

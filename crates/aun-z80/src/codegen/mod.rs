@@ -213,6 +213,12 @@ fn count_cold_signed_i16_cmps(program: &IrProgram, analysis: &ProgramAnalysis) -
     count
 }
 
+/// Returns `true` when all `size` bytes at `(ix/iy + disp)` fit within the signed `i8`
+/// displacement range `-128..=127`.
+pub(crate) fn index_disp_fits(disp: i8, size: u16) -> bool {
+    size > 0 && i32::from(disp) + i32::from(size) - 1 <= 127
+}
+
 pub(super) fn emit_add_hl_disp_preserve_de(asm: &mut LirEmission, disp: i8) {
     match disp {
         0 => {}
@@ -539,6 +545,7 @@ impl<'a> EmitCtx<'a> {
         } else if let Some(&reg) = self.val_in_reg.get(&v) {
             emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::arg(&reg.reg8_name())).unwrap();
         } else if let Some(&(disp, _)) = self.ix_val_loads.get(&v) {
+            debug_assert!(index_disp_fits(disp, 1));
             emit_inst!(
                 self.asm,
                 Ld,
@@ -579,6 +586,7 @@ impl<'a> EmitCtx<'a> {
             emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::r8(Reg8::B)).unwrap();
             emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::C)).unwrap();
         } else if let Some(&(disp, _)) = self.ix_val_loads.get(&v) {
+            debug_assert!(index_disp_fits(disp, 2));
             emit_inst!(
                 self.asm,
                 Ld,
@@ -636,6 +644,7 @@ impl<'a> EmitCtx<'a> {
             emit_inst!(self.asm, Ld, b::r8(Reg8::D), b::r8(Reg8::B)).unwrap();
             emit_inst!(self.asm, Ld, b::r8(Reg8::E), b::r8(Reg8::C)).unwrap();
         } else if let Some(&(disp, _)) = self.ix_val_loads.get(&v) {
+            debug_assert!(index_disp_fits(disp, 2));
             emit_inst!(
                 self.asm,
                 Ld,
@@ -711,6 +720,7 @@ impl<'a> EmitCtx<'a> {
             .unwrap();
             emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::arg(&((u >> 16) as u16))).unwrap();
         } else if let Some(&(disp, _)) = self.ix_val_loads.get(&v) {
+            debug_assert!(index_disp_fits(disp, 4));
             emit_inst!(
                 self.asm,
                 Ld,
@@ -757,6 +767,7 @@ impl<'a> EmitCtx<'a> {
         if let Some(&c) = self.const_vals.get(&v) {
             self.emit_const32_to(dst, dst_uchiguri, c);
         } else if let Some(&(disp, _)) = self.ix_val_loads.get(&v) {
+            debug_assert!(index_disp_fits(disp, 4));
             let d0 = self.fmt_addr_mem(dst, dst_uchiguri);
             let d2 = self.fmt_addr_mem(dst.wrapping_add(2), dst_uchiguri);
             emit_inst!(
@@ -1788,4 +1799,70 @@ pub fn emit_overlay_z80_lir(
     }
 
     Ok(asm)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::index_disp_fits;
+
+    #[test]
+    fn index_disp_fits_respects_i8_bounds() {
+        assert!(index_disp_fits(-128, 1));
+        assert!(index_disp_fits(-128, 4));
+        assert!(index_disp_fits(127, 1));
+        assert!(index_disp_fits(126, 2));
+        assert!(!index_disp_fits(127, 2));
+        assert!(index_disp_fits(124, 4));
+        assert!(!index_disp_fits(125, 4));
+        assert!(!index_disp_fits(126, 4));
+        assert!(!index_disp_fits(0, 0));
+    }
+
+    #[test]
+    fn disp_125_4byte_ix_falls_back_to_hl() {
+        let src = r#"
+            struct Arr125 {
+                pad: u8,
+                arr: [u32; 32],
+            }
+            struct Big124 {
+                pad: [u8; 124],
+                v: u32,
+            }
+            #[inline(never)]
+            pub fn bump125(s: &mut Arr125, x: u32) -> u32 {
+                s.arr[31u16] = s.arr[31u16] +% x;
+                s.pad = s.pad +% 1u8;
+                s.arr[0u16] = s.arr[0u16] +% 1u32;
+                s.arr[31u16]
+            }
+            #[inline(never)]
+            pub fn bump124(s: &mut Big124, x: u32) -> u32 {
+                s.v = s.v +% x;
+                s.pad[0u16] = s.pad[0u16] +% 1u8;
+                s.pad[1u16] = s.pad[1u16] +% 1u8;
+                s.v
+            }
+            pub fn main() {}
+        "#;
+        let prog = aun_front::compile_str(0, src).expect("front");
+        for opts in [crate::CompileOptions::debug(), crate::CompileOptions::release()] {
+            let out = crate::compile_z80_with_options(&prog, &[], opts).expect("z80");
+            assert!(
+                !out.asm_listing.contains("-128"),
+                "unexpected wrapping displacement -128:\n{}",
+                out.asm_listing
+            );
+            let f125 = out.asm_listing.split("bump125:").nth(1).unwrap().split("\n\n").next().unwrap();
+            assert!(
+                f125.contains("push ix") && f125.contains("0x007D") && !f125.contains("(ix + 125)"),
+                "bump125 should promote s to IX and fall back to HL + 0x007D:\n{f125}"
+            );
+            let f124 = out.asm_listing.split("bump124:").nth(1).unwrap().split("\n\n").next().unwrap();
+            assert!(
+                f124.contains("(ix + 124)") && f124.contains("(ix + 127)"),
+                "bump124 should still use (ix + 124..127):\n{f124}"
+            );
+        }
+    }
 }
