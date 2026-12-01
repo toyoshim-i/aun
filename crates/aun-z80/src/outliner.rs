@@ -5,7 +5,7 @@
 //! (accounting for `call` overhead + helper `ret`/tail-`jp`) decrease, and collapses
 //! trailing `call target; ret` sequences into `jp target`.
 
-use crate::lir::{ControlFlow, LirInst, LirItem, Reg16, RegSet, StackEffect};
+use crate::lir::{LirRegion, ControlFlow, LirInst, LirItem, Reg16, RegSet, StackEffect};
 use std::collections::{HashMap, HashSet, VecDeque};
 
 /// Collects Z80 symbol names for `extern "asm"` functions that take any `in stack` argument.
@@ -527,11 +527,10 @@ pub fn outline_lir_with_options_and_annots(
         let mut idx = 0usize;
         let mut in_inline_asm = false;
         while idx < items.len() {
-            if let LirItem::Comment(c) = &items[idx] {
-                let t = c.trim();
-                if t == "; @aun:asm_begin" {
+            if matches!(&items[idx], LirItem::Comment(_) | LirItem::Region(_)) {
+                if items[idx] == LirItem::Region(LirRegion::AsmBegin) {
                     in_inline_asm = true;
-                } else if t == "; @aun:asm_end" {
+                } else if items[idx] == LirItem::Region(LirRegion::AsmEnd) {
                     in_inline_asm = false;
                 }
                 idx += 1;
@@ -809,13 +808,13 @@ fn merge_shared_tails(
             let mut segment = 0usize;
             for (idx, it) in items.iter().enumerate() {
                 match it {
-                    LirItem::Blank => {}
-                    LirItem::Comment(c) => match c.trim() {
-                        "; @aun:asm_begin" => {
+                    LirItem::Blank | LirItem::Comment(_) => {}
+                    LirItem::Region(region) => match region {
+                        LirRegion::AsmBegin => {
                             in_inline_asm = true;
                             poisoned = true;
                         }
-                        "; @aun:asm_end" => {
+                        LirRegion::AsmEnd => {
                             in_inline_asm = false;
                             poisoned = true;
                         }
@@ -1095,11 +1094,10 @@ fn collapse_tail_calls_lir(
             continue;
         }
         match &items[i] {
-            LirItem::Comment(c) => {
-                let t = c.trim();
-                if t == "; @aun:asm_begin" {
+            LirItem::Region(region) => {
+                if *region == LirRegion::AsmBegin {
                     in_inline_asm = true;
-                } else if t == "; @aun:asm_end" {
+                } else if *region == LirRegion::AsmEnd {
                     in_inline_asm = false;
                 }
                 continue;
@@ -1115,7 +1113,7 @@ fn collapse_tail_calls_lir(
                 }
                 continue;
             }
-            LirItem::Blank => continue,
+            LirItem::Blank | LirItem::Comment(_) => continue,
             LirItem::Inst(_) => {}
         }
         if !in_inline_asm
@@ -1132,9 +1130,9 @@ fn collapse_tail_calls_lir(
             let mut crosses_asm = false;
             while j < items.len() {
                 match &items[j] {
-                    LirItem::Blank => j += 1,
-                    LirItem::Comment(c) => {
-                        if matches!(c.trim(), "; @aun:asm_begin" | "; @aun:asm_end") {
+                    LirItem::Blank | LirItem::Comment(_) => j += 1,
+                    LirItem::Region(region) => {
+                        if matches!(region, LirRegion::AsmBegin | LirRegion::AsmEnd) {
                             crosses_asm = true;
                             break;
                         }

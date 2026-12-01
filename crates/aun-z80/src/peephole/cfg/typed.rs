@@ -2,7 +2,7 @@
 use super::*;
 
 fn is_trivia(line: &LirLine) -> bool {
-    matches!(line.item, LirItem::Blank | LirItem::Comment(_))
+    matches!(line.item, LirItem::Blank | LirItem::Comment(_) | LirItem::Region(_))
 }
 
 fn is_unconditional_terminator(line: &LirLine) -> bool {

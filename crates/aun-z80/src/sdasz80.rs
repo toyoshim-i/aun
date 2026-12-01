@@ -476,6 +476,7 @@ pub(crate) fn emit_sdasz80_lir_with_size(
         match item {
             LirItem::Blank => out.push('\n'),
             LirItem::Comment(c) => writeln!(out, "{c}").unwrap(),
+            LirItem::Region(region) => writeln!(out, "{}", region.as_comment()).unwrap(),
             LirItem::Org(_) | LirItem::Equ(_, _) => {}
             LirItem::DataBytes(bytes) => {
                 let strs: Vec<String> = bytes.iter().map(|b| format!("0x{b:02X}")).collect();

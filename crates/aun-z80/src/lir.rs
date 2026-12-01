@@ -620,6 +620,7 @@ impl LirInst {
 pub enum LirItem {
     Blank,
     Comment(String),
+    Region(LirRegion),
     Org(u16),
     Equ(String, u16),
     Label(String),
@@ -633,6 +634,7 @@ impl LirItem {
         match self {
             LirItem::Blank
             | LirItem::Comment(_)
+            | LirItem::Region(_)
             | LirItem::Org(_)
             | LirItem::Equ(_, _)
             | LirItem::Label(_) => 0,
@@ -650,6 +652,7 @@ pub fn format_zilog_lir(items: &[LirItem]) -> String {
         match item {
             LirItem::Blank => out.push('\n'),
             LirItem::Comment(c) => writeln!(out, "{c}").unwrap(),
+            LirItem::Region(region) => writeln!(out, "{}", region.as_comment()).unwrap(),
             LirItem::Org(addr) => writeln!(out, ".org 0x{addr:04X}").unwrap(),
             LirItem::Equ(name, addr) => writeln!(out, "{name} = 0x{addr:04X}").unwrap(),
             LirItem::Label(lbl) => writeln!(out, "{lbl}:").unwrap(),
@@ -747,6 +750,7 @@ pub(super) fn parse_line(raw: &str) -> LirItem {
     if trimmed.is_empty() {
         return LirItem::Blank;
     }
+    if let Some(region) = LirRegion::from_comment(trimmed) { return LirItem::Region(region); }
     if trimmed.starts_with(';') {
         return LirItem::Comment(raw.to_string());
     }

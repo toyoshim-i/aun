@@ -475,10 +475,10 @@ fn compute_live_after(items: &[LirItem], annots: &[Annot]) -> Vec<u16> {
     {
         let mut cur = false;
         for (i, it) in items.iter().enumerate() {
-            if let LirItem::Comment(c) = it {
-                match c.trim() {
-                    "; @aun:asm_begin" => cur = true,
-                    "; @aun:asm_end" => cur = false,
+            if let LirItem::Region(region) = it {
+                match region {
+                    crate::lir::LirRegion::AsmBegin => cur = true,
+                    crate::lir::LirRegion::AsmEnd => cur = false,
                     _ => {}
                 }
             }
@@ -492,7 +492,7 @@ fn compute_live_after(items: &[LirItem], annots: &[Annot]) -> Vec<u16> {
         for i in (0..n).rev() {
             let next_in = if i + 1 < n { live_in[i + 1] } else { LV_ALL };
             let (out, inp) = match &items[i] {
-                LirItem::Blank | LirItem::Comment(_) | LirItem::Label(_) => (next_in, next_in),
+                LirItem::Blank | LirItem::Comment(_) | LirItem::Region(_) | LirItem::Label(_) => (next_in, next_in),
                 LirItem::Org(_) | LirItem::Equ(_, _) | LirItem::DataBytes(_) | LirItem::DataWords(_) => {
                     (LV_ALL, LV_ALL)
                 }
@@ -863,10 +863,10 @@ pub fn optimize_lir(items: &mut Vec<LirItem>, annots: &mut Vec<Annot>) -> usize 
         let mut run: Vec<usize> = Vec::new();
         for idx in 0..items.len() {
             let supported = match &items[idx] {
-                LirItem::Comment(c) => {
-                    match c.trim() {
-                        "; @aun:asm_begin" => in_asm = true,
-                        "; @aun:asm_end" => in_asm = false,
+                LirItem::Region(region) => {
+                    match region {
+                        crate::lir::LirRegion::AsmBegin => in_asm = true,
+                        crate::lir::LirRegion::AsmEnd => in_asm = false,
                         _ => {}
                     }
                     false

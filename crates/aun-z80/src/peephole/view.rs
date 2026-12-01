@@ -121,7 +121,7 @@ pub(super) fn view(line: &LirLine) -> RuleKind {
     let inst = match &line.item {
         LirItem::Inst(LirInst::Raw(_)) => return RuleKind::Directive,
         LirItem::Inst(inst) => inst,
-        LirItem::Blank | LirItem::Comment(_) => return RuleKind::EmptyOrComment,
+        LirItem::Blank | LirItem::Comment(_) | LirItem::Region(_) => return RuleKind::EmptyOrComment,
         LirItem::Label(label) => return RuleKind::Label(label.clone()),
         _ => return RuleKind::Directive,
     };

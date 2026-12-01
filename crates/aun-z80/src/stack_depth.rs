@@ -56,7 +56,7 @@ impl<'a> StackDepths<'a> {
             labels.get(l).is_some_and(|&i: &usize| {
                 items[i + 1..]
                     .iter()
-                    .find(|it| !matches!(it, LirItem::Label(_) | LirItem::Blank | LirItem::Comment(_)))
+                    .find(|it| !matches!(it, LirItem::Label(_) | LirItem::Blank | LirItem::Comment(_) | LirItem::Region(_)))
                     .is_some_and(|it| matches!(it, LirItem::Inst(_)))
             })
         };
@@ -77,7 +77,7 @@ impl<'a> StackDepths<'a> {
                 let start = labels[l.as_str()] + 1;
                 for (j, it) in items.iter().enumerate().skip(start) {
                     match it {
-                        LirItem::Label(_) | LirItem::Blank | LirItem::Comment(_) => {}
+                        LirItem::Label(_) | LirItem::Blank | LirItem::Comment(_) | LirItem::Region(_) => {}
                         LirItem::Inst(LirInst::Jp { cond: None, .. } | LirInst::Call { .. }) => {
                             patched.insert(j);
                         }
@@ -180,7 +180,7 @@ impl<'a> StackDepths<'a> {
                 let inst = match &items[i] {
                     LirItem::Inst(inst) => inst,
                     // Labels, comments and equates fall through to the next item.
-                    LirItem::Label(_) | LirItem::Blank | LirItem::Comment(_) | LirItem::Equ(..) => {
+                    LirItem::Label(_) | LirItem::Blank | LirItem::Comment(_) | LirItem::Region(_) | LirItem::Equ(..) => {
                         i += 1;
                         continue;
                     }

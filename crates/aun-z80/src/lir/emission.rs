@@ -14,6 +14,22 @@ pub enum LirRegion {
     VolatileEnd,
 }
 
+impl LirRegion {
+    pub fn as_comment(self) -> &'static str {
+        match self {
+            Self::AsmBegin => "; @aun:asm_begin", Self::AsmEnd => "; @aun:asm_end",
+            Self::VolatileBegin => "; @aun:volatile_begin", Self::VolatileEnd => "; @aun:volatile_end",
+        }
+    }
+    pub(crate) fn from_comment(comment: &str) -> Option<Self> {
+        match comment.trim() {
+            "; @aun:asm_begin" => Some(Self::AsmBegin), "; @aun:asm_end" => Some(Self::AsmEnd),
+            "; @aun:volatile_begin" => Some(Self::VolatileBegin), "; @aun:volatile_end" => Some(Self::VolatileEnd),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LirAnnotations {
     /// `None` means unknown; `Some([])` explicitly means no registers.
@@ -232,18 +248,12 @@ impl LirEmission {
         Ok(())
     }
     pub(crate) fn emit_region(&mut self, region: LirRegion) -> fmt::Result {
-        let name = match region {
-            LirRegion::AsmBegin => "asm_begin",
-            LirRegion::AsmEnd => "asm_end",
-            LirRegion::VolatileBegin => "volatile_begin",
-            LirRegion::VolatileEnd => "volatile_end",
-        };
         match region {
             LirRegion::AsmBegin => self.in_asm = true,
             LirRegion::AsmEnd => self.in_asm = false,
             _ => {}
         }
-        self.emit_item(LirItem::Comment(format!("; @aun:{name}")))?;
+        self.emit_item(LirItem::Region(region))?;
         let line = self.lines.last_mut().unwrap();
         line.annotations.region = Some(region);
         line.annotations.barrier = true;
@@ -401,5 +411,25 @@ mod tests {
         assert!(emission.lines()[0].inline_asm);
         assert!(!emission.lines()[1].inline_asm);
         assert_eq!(emission.into_text(), "    im 1\n    ret\n");
+    }
+}
+
+#[cfg(test)]
+mod typed_region_tests {
+    use super::*;
+    #[test]
+    fn regions_survive_the_final_instruction_handoff() {
+        let mut stream = LirEmission::new();
+        stream.emit_region(LirRegion::AsmBegin).unwrap();
+        stream.emit_instruction(LirInst::Nop).unwrap();
+        stream.emit_region(LirRegion::AsmEnd).unwrap();
+        stream.emit_region(LirRegion::VolatileBegin).unwrap();
+        stream.emit_region(LirRegion::VolatileEnd).unwrap();
+        let (items, _) = crate::superopt::emission_parts(stream);
+        assert_eq!(items, vec![LirItem::Region(LirRegion::AsmBegin),
+            LirItem::Inst(LirInst::Nop), LirItem::Region(LirRegion::AsmEnd),
+            LirItem::Region(LirRegion::VolatileBegin), LirItem::Region(LirRegion::VolatileEnd)]);
+        let text = super::super::format_zilog_lir(&items);
+        assert_eq!(super::super::parse_zilog_to_lir(&text), items);
     }
 }

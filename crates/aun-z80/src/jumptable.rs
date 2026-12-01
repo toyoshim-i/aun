@@ -257,7 +257,7 @@ fn check_dead_dfs(
         }
 
         match &items[idx] {
-            LirItem::Blank | LirItem::Comment(_) | LirItem::Label(_) => {
+            LirItem::Blank | LirItem::Comment(_) | LirItem::Region(_) | LirItem::Label(_) => {
                 idx += 1;
                 continue;
             }
@@ -781,7 +781,7 @@ fn find_next_label(items: &[LirItem], idx: usize) -> Option<String> {
     let mut k = idx;
     while k < items.len() {
         match &items[k] {
-            LirItem::Blank | LirItem::Comment(_) => k += 1,
+            LirItem::Blank | LirItem::Comment(_) | LirItem::Region(_) => k += 1,
             LirItem::Label(l) => return Some(l.clone()),
             _ => return None,
         }
@@ -810,7 +810,7 @@ fn prev_saved_a_into(items: &[LirItem], cp_start: usize, load_inst: &LirInst) ->
     while k > 0 {
         k -= 1;
         match &items[k] {
-            LirItem::Blank | LirItem::Comment(_) => continue,
+            LirItem::Blank | LirItem::Comment(_) | LirItem::Region(_) => continue,
             LirItem::Inst(LirInst::Ld8 { dst, src: Op8::Reg(Reg8::A) }) => {
                 return matches!(load_inst, LirInst::Ld8 { dst: Reg8::A, src: Op8::Reg(r) } if r == dst);
             }
@@ -830,7 +830,7 @@ fn parse_entry(
 ) -> Option<ChainEntry> {
     let start_idx = idx;
     if !is_first {
-        while idx < items.len() && matches!(items[idx], LirItem::Blank | LirItem::Comment(_)) {
+        while idx < items.len() && matches!(items[idx], LirItem::Blank | LirItem::Comment(_) | LirItem::Region(_)) {
             idx += 1;
         }
         if idx < items.len()
@@ -842,7 +842,7 @@ fn parse_entry(
             idx += 1;
         }
     }
-    while idx < items.len() && matches!(items[idx], LirItem::Blank | LirItem::Comment(_)) {
+    while idx < items.len() && matches!(items[idx], LirItem::Blank | LirItem::Comment(_) | LirItem::Region(_)) {
         idx += 1;
     }
 
