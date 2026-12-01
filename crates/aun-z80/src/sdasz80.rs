@@ -281,23 +281,13 @@ fn rewrite_items_for_init(items: &[LirItem], init_len: u16) -> Vec<LirItem> {
     out
 }
 
-pub(crate) fn emit_sdasz80_lir_with_size(
-    module_name: &str,
-    items: &[LirItem],
+/// `pub fn`s exported to C: internal symbol -> `(fid, return size, param count, C symbol)`.
+fn c_exports(
     program: &IrProgram,
-    layout: &RamLayout,
     symbol_prefix: Option<&str>,
-) -> (String, u16) {
-    let mut out = String::new();
-    let ram_base = layout.ram_base;
-    let init_len = layout.init_ram_end.saturating_sub(ram_base);
-    let data_base = layout.init_ram_end;
-    let ram_end = layout.ram_end;
-    let rewritten_items = rewrite_items_for_init(items, init_len);
-    let items = &rewritten_items;
-
+) -> HashMap<String, (u32, u16, usize, String)> {
     let pfx = symbol_prefix.unwrap_or("_");
-    let mut pub_fns: HashMap<String, (u32, u16, usize, String)> = HashMap::new();
+    let mut pub_fns = HashMap::new();
     for f in &program.functions {
         if !f.is_test && (f.is_pub || f.export_name.is_some()) && f.overlay_state.is_none() {
             let sym = z80_sym(&f.name);
@@ -308,12 +298,103 @@ pub(crate) fn emit_sdasz80_lir_with_size(
             } else {
                 format!("{pfx}{sym}")
             };
-            pub_fns.insert(
-                sym,
-                (f.id, program.type_size(&f.ret_ty), f.param_count, c_sym),
-            );
+            pub_fns.insert(sym, (f.id, program.type_size(&f.ret_ty), f.param_count, c_sym));
         }
     }
+    pub_fns
+}
+
+/// C entries that adapt SDCC `--sdcccall 1` to the internal ABI, as `(C symbol, internal
+/// symbol, code)`: they move stacked arguments into *Uchiguri* slots for `pub fn`s with more
+/// than the register parameters, and return 16-bit values in `DE` instead of `HL`. Other
+/// `pub fn`s are entered directly at their internal label. The code is returned as LIR so the
+/// stack analysis sees exactly what is emitted.
+pub(crate) fn pub_trampolines(
+    program: &IrProgram,
+    layout: &RamLayout,
+    symbol_prefix: Option<&str>,
+) -> Vec<(String, String, Vec<LirInst>)> {
+    use crate::lir::{Op8, Reg8, Reg16, SymExpr};
+    let data_base = layout.init_ram_end;
+    let ram_end = layout.ram_end;
+    let ram = |off: u16| SymExpr::SymOffset("__aun_ram".to_string(), off as i16);
+    let mut pubs: Vec<_> = c_exports(program, symbol_prefix).into_iter().collect();
+    pubs.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut out = Vec::new();
+    for (name, (fid, ret_sz, param_count, c_sym)) in pubs {
+        if c_sym == name {
+            continue;
+        }
+        let call_and_return = |code: &mut Vec<LirInst>| {
+            code.push(LirInst::Call { cond: None, target: name.clone() });
+            code.push(LirInst::ExDeHl);
+            code.push(LirInst::Ret(None));
+        };
+        let mut code = Vec::new();
+        if let Some(stack_slots) =
+            collect_pub_trampoline_stack_slots(program, layout, fid, param_count, data_base, ram_end)
+        {
+            code.push(LirInst::Pop(Reg16::IY));
+            let mut si = 0usize;
+            while si < stack_slots.len() {
+                let (off, sz) = stack_slots[si];
+                if sz == 4 {
+                    code.push(LirInst::Pop(Reg16::BC));
+                    code.push(LirInst::St16Mem { addr: ram(off), src: Reg16::BC });
+                    code.push(LirInst::Pop(Reg16::BC));
+                    code.push(LirInst::St16Mem { addr: ram(off + 2), src: Reg16::BC });
+                    si += 1;
+                } else if sz == 2
+                    || (si + 1 < stack_slots.len()
+                        && stack_slots[si + 1].1 == 1
+                        && stack_slots[si + 1].0 == off + 1)
+                {
+                    // A word, or two adjacent 1-byte slots popped and stored together.
+                    code.push(LirInst::Pop(Reg16::BC));
+                    code.push(LirInst::St16Mem { addr: ram(off), src: Reg16::BC });
+                    si += if sz == 2 { 1 } else { 2 };
+                } else {
+                    // Single 1-byte stack arg: pop 2 bytes, restore 1 byte on SP, preserve A.
+                    code.push(LirInst::Pop(Reg16::BC));
+                    code.push(LirInst::Dec16(Reg16::SP));
+                    code.push(LirInst::Push(Reg16::AF));
+                    code.push(LirInst::Ld8 { dst: Reg8::A, src: Op8::Reg(Reg8::C) });
+                    code.push(LirInst::StMem8 { addr: ram(off), src: Reg8::A });
+                    code.push(LirInst::Pop(Reg16::AF));
+                    si += 1;
+                }
+            }
+            code.push(LirInst::Push(Reg16::IY));
+            if ret_sz == 2 {
+                call_and_return(&mut code);
+            } else {
+                code.push(LirInst::Jp { cond: None, target: name.clone() });
+            }
+        } else if ret_sz == 2 {
+            call_and_return(&mut code);
+        } else {
+            continue;
+        }
+        out.push((c_sym, name, code));
+    }
+    out
+}
+
+pub(crate) fn emit_sdasz80_lir_with_size(
+    module_name: &str,
+    items: &[LirItem],
+    program: &IrProgram,
+    layout: &RamLayout,
+    symbol_prefix: Option<&str>,
+) -> (String, u16) {
+    let mut out = String::new();
+    let ram_base = layout.ram_base;
+    let init_len = layout.init_ram_end.saturating_sub(ram_base);
+    let ram_end = layout.ram_end;
+    let rewritten_items = rewrite_items_for_init(items, init_len);
+    let items = &rewritten_items;
+
+    let pub_fns = c_exports(program, symbol_prefix);
 
     writeln!(out, "; Generated by aun-z80 (--format sdasz80)").unwrap();
     writeln!(out, "        .module {module_name}").unwrap();
@@ -371,66 +452,14 @@ pub(crate) fn emit_sdasz80_lir_with_size(
 
     writeln!(out, "\n        .area _CODE").unwrap();
 
-    // Emit C-compatible `_name::` trampolines for:
-    // - `pub fn`s with `param_count > 2` (unpacks SDCC `--sdcccall 1` stack args into Uchiguri slots)
-    // - `pub fn`s returning 2-byte values (SDCC `--sdcccall 1` expects 16-bit return in `DE`)
-    let mut trampoline_fns: HashSet<String> = HashSet::new();
-    for &(name, &(fid, ret_sz, param_count, ref c_sym)) in &sorted_pubs {
-        if c_sym == name {
-            continue;
-        }
-        if let Some(stack_slots) =
-            collect_pub_trampoline_stack_slots(program, layout, fid, param_count, data_base, ram_end)
-        {
-            writeln!(out, "{c_sym}::").unwrap();
-            writeln!(out, "        pop     iy").unwrap();
-            let mut si = 0usize;
-            while si < stack_slots.len() {
-                let (off, sz) = stack_slots[si];
-                if sz == 4 {
-                    writeln!(out, "        pop     bc").unwrap();
-                    writeln!(out, "        ld      (__aun_ram + {off}), bc").unwrap();
-                    writeln!(out, "        pop     bc").unwrap();
-                    writeln!(out, "        ld      (__aun_ram + {}), bc", off + 2).unwrap();
-                    si += 1;
-                } else if sz == 2 {
-                    writeln!(out, "        pop     bc").unwrap();
-                    writeln!(out, "        ld      (__aun_ram + {off}), bc").unwrap();
-                    si += 1;
-                } else if si + 1 < stack_slots.len()
-                    && stack_slots[si + 1].1 == 1
-                    && stack_slots[si + 1].0 == off + 1
-                {
-                    // Two adjacent 1-byte stack slots: pop & store together via BC!
-                    writeln!(out, "        pop     bc").unwrap();
-                    writeln!(out, "        ld      (__aun_ram + {off}), bc").unwrap();
-                    si += 2;
-                } else {
-                    // Single 1-byte stack arg: pop 2 bytes, restore 1 byte on SP, preserve A
-                    writeln!(out, "        pop     bc").unwrap();
-                    writeln!(out, "        dec     sp").unwrap();
-                    writeln!(out, "        push    af").unwrap();
-                    writeln!(out, "        ld      a, c").unwrap();
-                    writeln!(out, "        ld      (__aun_ram + {off}), a").unwrap();
-                    writeln!(out, "        pop     af").unwrap();
-                    si += 1;
-                }
-            }
-            writeln!(out, "        push    iy").unwrap();
-            if ret_sz == 2 {
-                writeln!(out, "        call    {name}").unwrap();
-                writeln!(out, "        ex      de, hl").unwrap();
-                writeln!(out, "        ret").unwrap();
-            } else {
-                writeln!(out, "        jp      {name}").unwrap();
-            }
-            trampoline_fns.insert(name.clone());
-        } else if ret_sz == 2 {
-            writeln!(out, "{c_sym}::").unwrap();
-            writeln!(out, "        call    {name}").unwrap();
-            writeln!(out, "        ex      de, hl").unwrap();
-            writeln!(out, "        ret").unwrap();
-            trampoline_fns.insert(name.clone());
+    // C-compatible `_name::` entries for `pub fn`s whose internal ABI differs.
+    let trampolines = pub_trampolines(program, layout, symbol_prefix);
+    let trampoline_fns: HashSet<String> =
+        trampolines.iter().map(|(_, target, _)| target.clone()).collect();
+    for (c_sym, _, insts) in &trampolines {
+        writeln!(out, "{c_sym}::").unwrap();
+        for inst in insts {
+            writeln!(out, "        {}", inst.format_sdasz80(ram_base, ram_end)).unwrap();
         }
     }
 

@@ -372,6 +372,8 @@ pub enum LirInst {
     ExDeHl,
     /// `ex (sp), ix` / `ex (sp), iy`.
     ExSpIndex(IndexReg),
+    /// `ex (sp), hl`.
+    ExSpHl,
     Push(Reg16),
     Pop(Reg16),
     Jp { cond: Option<Cond>, target: String },
@@ -441,6 +443,7 @@ impl LirInst {
             | LirInst::Halt
             | LirInst::ExDeHl => 1,
             LirInst::ExSpIndex(_) => 2,
+            LirInst::ExSpHl => 1,
             LirInst::Raw(_) => 4,
         }
     }
@@ -507,6 +510,7 @@ impl LirInst {
             LirInst::Lddr => "lddr".to_string(),
             LirInst::ExDeHl => "ex de, hl".to_string(),
             LirInst::ExSpIndex(r) => format!("ex (sp), {}", r.as_str()),
+            LirInst::ExSpHl => "ex (sp), hl".to_string(),
             LirInst::Push(r) => format!("push {}", r.as_str()),
             LirInst::Pop(r) => format!("pop {}", r.as_str()),
             LirInst::Jp { cond: None, target } => format!("jp {target}"),
@@ -811,6 +815,9 @@ fn parse_inst(code: &str) -> LirInst {
             if a.eq_ignore_ascii_case("de") && b.eq_ignore_ascii_case("hl") =>
         {
             LirInst::ExDeHl
+        }
+        ("ex", [a, b]) if a.eq_ignore_ascii_case("(sp)") && b.eq_ignore_ascii_case("hl") => {
+            LirInst::ExSpHl
         }
         ("ex", [a, b]) if a.eq_ignore_ascii_case("(sp)") && b.eq_ignore_ascii_case("ix") => {
             LirInst::ExSpIndex(IndexReg::IX)
@@ -1143,7 +1150,7 @@ fn parse_op8(s: &str) -> Option<Op8> {
     parse_op8_non_imm(s).or_else(|| parse_u8(s).map(Op8::Imm))
 }
 
-fn parse_u16(s: &str) -> Option<u16> {
+pub(crate) fn parse_u16(s: &str) -> Option<u16> {
     let t = s.trim();
     if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
         u16::from_str_radix(hex, 16).ok()

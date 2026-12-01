@@ -39,7 +39,9 @@ fn track_workloads() {
                     .copy_from_slice(&out.resident_bin);
                 // Internal whole-program ABI takes the first u16 in HL and returns it in HL.
                 cpu.call(&mut hal, out.symbols["setup"], seed, 10_000_000);
+                assert_stack_within_bound(&cpu, out.max_stack_bytes, &format!("{name}/{variant} setup"));
                 let cycles = cpu.call(&mut hal, out.symbols["bench"], 0, 10_000_000) - 4;
+                assert_stack_within_bound(&cpu, out.max_stack_bytes, &format!("{name}/{variant} bench"));
                 assert_eq!(cpu.sp, 0xF000, "{name}/{variant}: stack cleanup");
                 assert_eq!(cpu.hl(), expected, "{name}/{variant} seed={seed}");
                 writeln!(
@@ -70,6 +72,13 @@ fn track_workloads() {
         writeln!(csv, "{name},aun,code_only,{code},{ram},{stack},,").unwrap();
     }
     track_mdxnt(&root, &mut csv);
+}
+
+/// The compiler's static stack bound is a guarantee, so the depth actually reached from the
+/// `call` entry (return address included) must never exceed it.
+fn assert_stack_within_bound(cpu: &Z80, bound: u16, what: &str) {
+    let used = 0xF000 - cpu.min_sp;
+    assert!(used <= bound, "{what}: used {used} B of stack, static bound is {bound} B");
 }
 
 fn snapshot_hash(snapshot: &ScenarioSnapshot) -> u64 {

@@ -89,7 +89,7 @@ Because the Z80 has no cheap stack-frame addressing (`(ix+d)` is 3 bytes / 19 T-
 - **Call-Graph Overlay & ISR Isolation**:
   - Bottom-up DFS computes `fn_overlay_offset[u] = max(child_end)` so sibling functions share the exact same RAM addresses; non-`#[reentrant]` recursion is rejected at compile time.
   - ISR-reachable functions are placed strictly above `main_end` (zero RAM overlap with main-thread code); non-`#[reentrant]` functions reachable from both `main` and an `#[interrupt]` ISR are rejected.
-  - Static stack depth (`max_stack_bytes`) accounts for `CALL` return addresses, ISR register saves (+12 B), callee-saved `IX` (+2 B), and caller-saved `BC` (+2 B), checked against `target.stacks`.
+  - Static stack depth (`max_stack_bytes`) is proven on the final code (`stack_depth.rs`): every `push`/`pop`/`inc sp`/`dec sp`, each call's return address and callee depth, and stacked arguments removed by external callees, along every path of each function, plus C entry wrappers; indirect jumps and run-time rewritten dispatch stubs may reach any address-taken code label. The IR-level estimate in `uchiguri.rs` remains as a floor, and the build warns and falls back to it when the final code cannot be analyzed. The result is checked against `target.stacks`.
 
 ### WPO-ABI, Register Promotion & Codegen (`crates/aun-z80/src/codegen/{mod,func,inst,binop,runtime}.rs`)
 - **Calling Convention (WPO-ABI)**:

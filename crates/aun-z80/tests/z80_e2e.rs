@@ -176,6 +176,8 @@ struct Z80 {
     halted: bool,
     tstates: u64,
     steps: u64,
+    /// Lowest `SP` seen by `call` since it set `SP` to `0xF000`.
+    min_sp: u16,
 }
 
 impl Z80 {
@@ -210,6 +212,7 @@ impl Z80 {
             halted: false,
             tstates: 0,
             steps: 0,
+            min_sp: 0xF000,
         }
     }
 
@@ -1324,6 +1327,7 @@ impl Z80 {
         self.set_hl(hl_arg);
         self.pc = addr;
         self.halted = false;
+        self.min_sp = self.sp;
         let start_t = self.tstates;
         let start_steps = self.steps;
 
@@ -1342,6 +1346,7 @@ impl Z80 {
                 );
             }
             self.step(hal);
+            self.min_sp = self.min_sp.min(self.sp);
         }
         assert_eq!(
             self.pc, 0x0000, // fetched 0x76 at 0xFFFF -> PC wrapped to 0x0000
@@ -15272,7 +15277,7 @@ fn run_seeds(tag: &str, src: &str, opts: CompileOptions, seeds: &[u8]) -> (Strin
         ram_base: 0xC000,
         ..opts
     };
-    let (sdas, _ram, _stack) =
+    let (sdas, _ram, stack_bound) =
         compile_z80_sdasz80(tag, &prog, opts).expect("compile_z80_sdasz80 should succeed");
     let tmp = TempDirGuard::new(tag);
     let s = tmp.path.join(format!("{tag}.s"));
@@ -15301,11 +15306,16 @@ fn run_seeds(tag: &str, src: &str, opts: CompileOptions, seeds: &[u8]) -> (Strin
             vm.cpu.pc = entry;
             vm.cpu.halted = false;
             let start = vm.cpu.steps;
+            let mut min_sp = vm.cpu.sp;
             while !vm.cpu.halted {
                 assert!(vm.cpu.steps - start < 1_000_000);
                 vm.cpu.step(&mut vm.hal);
+                min_sp = min_sp.min(vm.cpu.sp);
             }
             assert_eq!(vm.cpu.sp, 0xF000);
+            // The static bound is a guarantee for a caller entering the exported `_run`.
+            let used = 0xF000 - min_sp;
+            assert!(used <= stack_bound, "{tag}: used {used} B of stack, bound {stack_bound} B");
             vm.cpu.de()
         })
         .collect();

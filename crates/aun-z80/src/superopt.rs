@@ -511,6 +511,7 @@ fn uses_defs(inst: &LirInst) -> (u16, u16) {
         }
         LirInst::Push(r) => (lv_r16(*r) | LV_SP, LV_SP),
         LirInst::Pop(r) => (LV_SP, lv_r16(*r) | LV_SP),
+        LirInst::ExSpHl => (lv_r16(Reg16::HL) | LV_SP, lv_r16(Reg16::HL)),
         LirInst::Djnz(_) => (lv_r8(Reg8::B), lv_r8(Reg8::B)),
         LirInst::Jp { cond, .. } | LirInst::Jr { cond, .. } => {
             (if cond.is_some() { LV_F } else { 0 }, 0)

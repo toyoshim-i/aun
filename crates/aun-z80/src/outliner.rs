@@ -43,6 +43,7 @@ fn is_outlinable(inst: &LirInst, forbidden_calls: &HashSet<String>) -> bool {
         | LirInst::OutImmA(_)
         | LirInst::OutCA
         | LirInst::ExSpIndex(_)
+        | LirInst::ExSpHl
         | LirInst::Raw(_) => false,
         LirInst::Call { cond: Some(_), .. } => false,
         LirInst::Call { cond: None, target } => {
