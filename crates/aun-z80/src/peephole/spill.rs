@@ -17,22 +17,10 @@ fn mem_ranges_overlap(a0: MemAddr, w0: u16, a1: MemAddr, w1: u16) -> bool {
 }
 
 fn inst_touches_mem_range_sz(kind: &RuleKind, addr: MemAddr, sz: u16) -> bool {
-    let RuleKind::Inst { mnemonic, ops, .. } = kind else {
-        return false;
-    };
-    if mnemonic == "ld" && ops.len() == 2 {
-        if let Some(wa) = memory_address(&ops[0])
-            && mem_ranges_overlap(wa, reg_byte_width(&ops[1]), addr, sz)
-        {
-            return true;
-        }
-        if let Some(ra) = memory_address(&ops[1])
-            && mem_ranges_overlap(ra, reg_byte_width(&ops[0]), addr, sz)
-        {
-            return true;
-        }
-    }
-    false
+    fixed_memory_accesses(kind).any(|(other,size,_)|match size {
+        crate::lir::MemorySize::Bytes(width)=>mem_ranges_overlap(other,width,addr,sz),
+        _=>true,
+    })
 }
 
 fn addr_in_sb(addr: MemAddr, uchiguri_base: Option<u16>, sz: u16, lo: u16, hi: u16) -> bool {
@@ -2086,7 +2074,6 @@ pub(super) fn coalesce_forward_store_copies(
             }
 
             // Scan forward within the same straight-line block for `ld r, (S1); ld (S2), r`.
-            let mut saw_indirect_write = false;
             let mut scan_guard = false;
             let mut found: Option<(usize, usize, MemAddr, Operand)> = None;
 
@@ -2138,22 +2125,6 @@ pub(super) fn coalesce_forward_store_copies(
                         if inst_touches_mem_range_sz(&kinds[k], s1, sz) {
                             break;
                         }
-                        if matches!(km.as_str(), "ldir" | "lddr" | "ldi" | "ldd")
-                            || (kops.first().is_some_and(|o| {
-                                let lo = o.trim().to_ascii_lowercase();
-                                lo == "(hl)"
-                                    || lo == "(de)"
-                                    || lo == "(bc)"
-                                    || lo.starts_with("(ix")
-                                    || lo.starts_with("(iy")
-                            }) && matches!(
-                                km.as_str(),
-                                "ld" | "inc" | "dec" | "set" | "res" | "rl" | "rr" | "rlc" | "rrc"
-                                    | "sla" | "sra" | "srl"
-                            ))
-                        {
-                            saw_indirect_write = true;
-                        }
                     }
                 }
             }
@@ -2169,7 +2140,6 @@ pub(super) fn coalesce_forward_store_copies(
             if !in_private_ranges(s2, uchiguri_base, priv_ranges) {
                 continue;
             }
-            let _ = saw_indirect_write;
             let s2_touched = ((idx + 1)..load_idx)
                 .any(|k| inst_touches_mem_range_sz(&kinds[k], s2, sz));
             if s2_touched {
@@ -2333,13 +2303,8 @@ pub(super) fn rematerialize_indexed_spills(
                         reload = Some((k, pair));
                         break;
                     }
-                    let writes_mem = ops.first().is_some_and(|o| {
-                        let o = o.trim().to_ascii_lowercase();
-                        o.starts_with('(') && !matches!(m.as_str(), "jp" | "out")
-                    }) && !matches!(m.as_str(), "bit" | "cp")
-                        || matches!(m.as_str(), "ldir" | "lddr" | "ldi" | "ldd" | "push" | "pop" | "ex")
-                            && ops.iter().any(|o| o.to_ascii_lowercase().contains(idx_reg))
-                        || matches!(m.as_str(), "ldir" | "lddr" | "ldi" | "ldd" | "rld" | "rrd");
+                    let RuleKind::Inst{inst,..}=&kinds[k] else {unreachable!()};
+                    let writes_mem = writes_nonstack_memory(inst);
                     // A write may only target other fixed addresses that miss `S`.
                     let safe_write = m == "ld"
                         && ops.len() == 2
@@ -2391,3 +2356,23 @@ pub(super) fn rematerialize_indexed_spills(
     (out, true)
 }
 
+
+#[cfg(test)]
+mod memory_effect_tests {
+    use super::*;
+    use crate::lir::{Reg16,SymExpr};
+
+    #[test]
+    fn fixed_memory_queries_take_word_widths_from_shared_effects() {
+        for pair in [Reg16::BC,Reg16::DE,Reg16::HL,Reg16::IX,Reg16::IY,Reg16::SP] {
+            for inst in [
+                LirInst::St16Mem{addr:SymExpr::Addr(0xffff),src:pair},
+                LirInst::Ld16Mem{dst:pair,addr:SymExpr::Addr(0xffff)},
+            ] {
+                let kind=rule_view(&LirLine::from(inst));
+                assert!(inst_touches_mem_range_sz(&kind,MemAddr::Fixed(0),1));
+                assert!(!inst_touches_mem_range_sz(&kind,MemAddr::Fixed(1),1));
+            }
+        }
+    }
+}

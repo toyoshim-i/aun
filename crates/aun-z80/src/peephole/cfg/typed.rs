@@ -1,4 +1,4 @@
-//! CFG rewrites on parsed LIR, retaining untouched line spelling for text passes.
+//! CFG rewrites on typed LIR, retaining untouched spelling for listing adapters.
 use super::*;
 
 fn is_trivia(line: &LirLine) -> bool {

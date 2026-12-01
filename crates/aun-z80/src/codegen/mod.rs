@@ -940,7 +940,7 @@ pub fn emit_z80_asm_with_analysis(
     emit_z80_lir_with_analysis(program, analysis, layout, opts).map(LirEmission::into_text)
 }
 
-/// Emits typed LIR; original spelling is retained only for the text peephole adapter.
+/// Emits typed instructions and metadata directly; text APIs are listing adapters.
 pub fn emit_z80_lir_with_analysis(
     program: &IrProgram,
     analysis: &ProgramAnalysis,
@@ -987,7 +987,7 @@ pub fn emit_z80_asm_with_overlays(
     .map(LirEmission::into_text)
 }
 
-/// Emits typed LIR; original spelling is retained only for the text peephole adapter.
+/// Emits typed instructions and metadata directly; text APIs are listing adapters.
 #[allow(clippy::too_many_arguments)]
 pub fn emit_z80_lir_with_overlays(
     program: &IrProgram,
@@ -1372,7 +1372,7 @@ pub fn emit_overlay_blob_z80_asm(
     .map(LirEmission::into_text)
 }
 
-/// Emits typed LIR; original spelling is retained only for the text peephole adapter.
+/// Emits typed instructions and metadata directly; text APIs are listing adapters.
 #[allow(clippy::too_many_arguments)]
 pub fn emit_overlay_blob_z80_lir(
     program: &IrProgram,
@@ -1628,7 +1628,7 @@ pub fn emit_overlay_z80_asm(
     .map(LirEmission::into_text)
 }
 
-/// Emits typed LIR; original spelling is retained only for the text peephole adapter.
+/// Emits typed instructions and metadata directly; text APIs are listing adapters.
 #[allow(clippy::too_many_arguments)]
 pub fn emit_overlay_z80_lir(
     program: &IrProgram,

@@ -95,7 +95,7 @@ impl Operand {
         }
     }
 }
-fn expression_address(expr: &SymExpr) -> Option<MemAddr> {
+pub(super) fn expression_address(expr: &SymExpr) -> Option<MemAddr> {
     match expr {
         SymExpr::Addr(n) => Some(MemAddr::Fixed(*n)),
         SymExpr::Sym(s) if s == "__aun_ram" => Some(MemAddr::Uchiguri(0)),

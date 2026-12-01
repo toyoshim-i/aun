@@ -190,6 +190,28 @@ pub(super) fn detect_uchiguri_base(lines: &[LirLine]) -> Option<u16> {
 pub(super) fn uchiguri_immediate(op: &Operand) -> Option<u16> { op.uchiguri_immediate() }
 pub(super) fn memory_address(op: &Operand) -> Option<MemAddr> { op.memory_ref() }
 
+/// Accesses in the pass's fixed-address/private-RAM tracking domain. Other
+/// address classes retain their pass-specific alias and control-flow barriers.
+pub(super) fn fixed_memory_accesses(kind:&RuleKind)
+    ->impl Iterator<Item=(MemAddr,crate::lir::MemorySize,crate::lir::MemoryKind)> + '_ {
+    use crate::lir::MemoryAddress;
+    let accesses=match kind {RuleKind::Inst{inst,..}=>inst.effects().memory,_=>[None,None]};
+    accesses.into_iter().flatten().filter_map(|access| {
+        let MemoryAddress::Fixed(expr)=access.address else {return None};
+        Some((view::expression_address(expr)?,access.size,access.kind))
+    })
+}
+
+/// Private static scratch cannot alias the hardware stack. Every other write
+/// remains an alias barrier until the transformation proves a fixed disjoint span.
+pub(super) fn writes_nonstack_memory(inst:&LirInst)->bool {
+    use crate::lir::{MemoryAddress,MemoryKind,Reg16};
+    let effects=inst.effects();
+    effects.unknown || effects.memory.iter().flatten().any(|access|
+        access.kind!=MemoryKind::Read &&
+        !matches!(access.address,MemoryAddress::Indirect{base:Reg16::SP,..}))
+}
+
 pub(super) fn in_ranges(addr: u16, ranges: &[(u16, u16)]) -> bool {
     ranges.iter().any(|&(lo, hi)| addr >= lo && addr < hi)
 }
@@ -303,7 +325,7 @@ pub(super) fn rule_view(raw: &LirLine) -> RuleKind {
     view::view(raw)
 }
 
-pub(super) fn is_mem_operand(op: &Operand) -> bool {
+pub(super) fn is_fixed_or_indexed_operand(op: &Operand) -> bool {
     matches!(op.value, OperandValue::Memory(_) | OperandValue::Indexed(..))
 }
 pub(super) fn is_zero_imm(op: &Operand) -> bool { op.immediate() == Some(0) }

@@ -94,8 +94,8 @@ impl LirLine {
         }
     }
 
-    /// Temporary ingress from the remaining text passes. Unlike generated-code
-    /// emission, this accepts opaque legacy assembly and retains its spelling.
+    /// Explicit compatibility ingress for assembly text. This accepts opaque
+    /// assembly and retains its listing spelling.
     pub(crate) fn parse_legacy_lines(lines: &[String]) -> Vec<Self> {
         let mut in_asm = false;
         lines
@@ -119,8 +119,8 @@ impl LirLine {
         emission.into_lines().pop().unwrap()
     }
 
-    /// Replacements use the existing peephole's canonical indentation and drop
-    /// attached comments, just as its old text rewrites did. Origin is retained.
+    /// Replacements use canonical indentation and drop attached comments.
+    /// Assembly provenance is retained.
     pub(crate) fn rewrite_instruction(&self, inst: LirInst) -> Self {
         Self {
             spelling: format!("    {}", inst.format_zilog()),
@@ -342,7 +342,7 @@ impl LirEmission {
         self.lines.append(&mut other.lines);
     }
 
-    /// Temporary adapter for text-based peephole passes. Do not canonicalize here:
+    /// Listing adapter for compatibility text APIs. Do not canonicalize here:
     /// those passes still depend on original comments and instruction spelling.
     pub fn into_text(self) -> String {
         assert!(!self.in_asm, "unfinished inline assembly");

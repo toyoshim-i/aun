@@ -373,7 +373,7 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                         "b" | "c" | "d" | "e" | "h" | "l" | "(hl)"
                     ) || ix_displacement(&ops[1]).is_some()
                         || iy_displacement(&ops[1]).is_some()
-                        || (!is_mem_operand(&ops[1])
+                        || (!is_fixed_or_indexed_operand(&ops[1])
                             && !matches!(src_l.as_str(), "a" | "i" | "r" | "(bc)" | "(de)"));
                     if valid_src && reg8_dead_after(lines, 0, lines.len(), ni + 1, 'a') {
                         let dst_r = ops2[0].trim().to_ascii_lowercase();
@@ -836,7 +836,7 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                     // Rule 4: `ld (addr), reg` followed by `ld reg, (addr)` (reg in {a, hl, de})
                     if mnemonic == "ld"
                         && ops.len() == 2
-                        && is_mem_operand(&ops[0])
+                        && is_fixed_or_indexed_operand(&ops[0])
                         && matches!(
                             ops[1].to_ascii_lowercase().as_str(),
                             "a" | "hl" | "de"
@@ -864,7 +864,7 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                     // (when <X>/<Y> is not `(S)`, letting dead-scratch DCE subsequently drop `ld (S), hl`!)
                     if mnemonic == "ld"
                         && ops.len() == 2
-                        && is_mem_operand(&ops[0])
+                        && is_fixed_or_indexed_operand(&ops[0])
                         && ops[1].eq_ignore_ascii_case("hl")
                         && let RuleKind::Inst {
                             mnemonic: m2,

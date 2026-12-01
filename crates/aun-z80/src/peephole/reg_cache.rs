@@ -177,13 +177,8 @@ fn should_save_ix_store_to_de(
             }
             RuleKind::Label(_) | RuleKind::Directive => return false,
             RuleKind::Inst { mnemonic, ops, inst } => {
-                // Stop at any control-flow transfer or call.
-                if matches!(
-                    mnemonic.as_str(),
-                    "jp" | "jr" | "djnz" | "call" | "ret" | "reti" | "retn" | "rst" | "halt"
-                ) {
-                    return false;
-                }
+                let effects=inst.effects();
+                if effects.unknown || effects.flow!=crate::lir::ControlFlow::Next {return false;}
                 // Check for a 16-bit reload of `(ix + wd)` into `HL` or `DE`.
                 if mnemonic == "ld"
                     && ops.len() == 2
@@ -214,32 +209,34 @@ fn should_save_ix_store_to_de(
                 if inst_touches_de(inst) {
                     return false;
                 }
-                // Stop if IX itself is modified.
-                if ops.first().is_some_and(|o| o.eq_ignore_ascii_case("ix"))
-                    && matches!(mnemonic.as_str(), "ld" | "add" | "inc" | "dec" | "pop")
-                {
-                    return false;
-                }
-                // Stop if memory that could alias `(ix + wd)` is written.
-                if mnemonic == "ld" && ops.len() == 2 && ops[0].contains('(') {
-                    if let Some(d) = ix_displacement(&ops[0]) {
-                        if d == wd || wd.checked_add(1) == Some(d) {
-                            return false;
+                if effects.writes.intersects(crate::lir::RegSet::r16(crate::lir::Reg16::IX)) {return false;}
+                for access in effects.memory.iter().flatten() {
+                    use crate::lir::{MemoryAddress,MemoryKind,MemorySize,Reg16};
+                    if access.kind==MemoryKind::Read {continue}
+                    match access.address {
+                        MemoryAddress::Indirect{base:Reg16::SP,..}=>{}, // Disjoint hardware stack.
+                        MemoryAddress::Indirect{base:Reg16::IX,displacement}
+                            if matches!(inst,LirInst::LdInd8{..})=>{
+                            let MemorySize::Bytes(width)=access.size else {return false};
+                            let start=i32::from(displacement);let end=start+i32::from(width);
+                            let target=i32::from(wd);
+                            if start<target+2 && target<end {return false}
                         }
-                    } else if let Some(addr) = memory_address(&ops[0]) {
-                        if !cur_private.is_some_and(|r| in_private_ranges(addr, uchiguri_base, r)) {
-                            return false;
+                        MemoryAddress::Fixed(expr)=>{
+                            let Some(addr)=view::expression_address(expr) else {return false};
+                            let MemorySize::Bytes(width)=access.size else {return false};
+                            let start=match(addr,uchiguri_base) {
+                                (MemAddr::Fixed(a),None)=>Some(a),
+                                (MemAddr::Uchiguri(off),Some(base))=>base.checked_add(off),
+                                _=>None,
+                            };
+                            if !start.is_some_and(|start|cur_private.is_some_and(|ranges|
+                                ranges.iter().any(|&(lo,hi)|start>=lo && u32::from(start)+u32::from(width)<=u32::from(hi)))) {
+                                return false;
+                            }
                         }
-                    } else {
-                        return false;
+                        _=>return false,
                     }
-                } else if matches!(
-                    mnemonic.as_str(),
-                    "inc" | "dec" | "sla" | "sra" | "srl" | "rl" | "rr" | "rlc" | "rrc"
-                        | "set" | "res"
-                ) && ops.iter().any(|o| o.contains('('))
-                {
-                    return false;
                 }
 
                 if inst_writes_hl(inst) {
@@ -843,12 +840,10 @@ pub(super) fn eliminate_redundant_reg_reloads(
 
                     // Store `ld (mem), reg`: invalidate overlapping cached addresses, then record `addr`
                     if let Some(addr) = memory_address(&ops[0]) {
-                        let w = if matches!(src_l.as_str(), "hl" | "de" | "bc" | "sp" | "ix" | "iy")
-                        {
-                            2
-                        } else {
-                            1
-                        };
+                        let w=fixed_memory_accesses(&kinds[i]).find_map(|(target,size,kind)| {
+                            if target==addr && kind!=crate::lir::MemoryKind::Read
+                                && let crate::lir::MemorySize::Bytes(width)=size {Some(width)} else {None}
+                        }).expect("typed fixed store width");
                         // A cached value written back unchanged is a no-op only
                         // for private RAM. Preserve global/MMIO and volatile writes,
                         // and require the entire access to lie in the private range.

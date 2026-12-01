@@ -1810,3 +1810,31 @@ foo:
             assert!(out.iter().any(|line| line.item == LirItem::Inst(expected.clone())));
         }
     }
+
+    #[test]
+    fn indexed_rematerialization_stops_at_bit_memory_writes() {
+        let ranges=HashMap::from([("f".to_string(),(0xc000,0xc002))]);
+        for barrier in ["nop","set 0, (ix + 0)","res 0, (ix + 1)"] {
+            let source=format!("f:\n ld l, (ix + 0)\n ld h, (ix + 1)\n ld (0xC000), hl\n ld hl, 0\n {barrier}\n ld de, (0xC000)\n ret ; @live=d,e\n");
+            let lines:Vec<LirLine>=source.lines().map(LirLine::from).collect();
+            let (out,changed)=super::spill::rematerialize_indexed_spills(&lines,&ranges);
+            if barrier=="nop" {
+                assert!(changed);
+                assert!(out.iter().any(|line|matches!(line.item,LirItem::Inst(LirInst::Ld8{dst:crate::lir::Reg8::E,src:crate::lir::Op8::Indexed(..)}))));
+            } else {
+                assert!(!changed,"{barrier}");
+                assert_eq!(out,lines,"{barrier}");
+            }
+        }
+    }
+
+    #[test]
+    fn ix_store_cache_respects_stack_exchange_index_writes() {
+        for (barrier,expected_save) in [("ld a, 0",true),("ex (sp), ix",false)] {
+            let source=format!("f:\n ld (ix + 0), l\n ld (ix + 1), h\n ld hl, 0\n {barrier}\n ld l, (ix + 0)\n ld h, (ix + 1)\n ld de, 0\n ret ; @live=h,l\n");
+            let lines:Vec<LirLine>=source.lines().map(LirLine::from).collect();
+            let (out,_)=super::reg_cache::eliminate_redundant_reg_reloads(&lines,&HashMap::new());
+            let saved=out.iter().any(|line|line.item==LirItem::Inst(LirInst::Ld8{dst:crate::lir::Reg8::D,src:crate::lir::Op8::Reg(crate::lir::Reg8::H)}));
+            assert_eq!(saved,expected_save,"{barrier}: {}",out.join("\n"));
+        }
+    }
