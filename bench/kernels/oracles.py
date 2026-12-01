@@ -139,9 +139,68 @@ def expected(name, seed):
             h = (h * 31 + tri[i]) & 65535
             h = (h * 31 + charge[i]) & 65535
         return h
+    if name == 'walls':
+        def s16(v):
+            v &= 0xFFFF
+            return v - 0x10000 if v >= 0x8000 else v
+        segs = [
+            (100, 100, 200, 180, 100, 80, 12, -8, 10, 90, 80, 220, 1),
+            (120, 140, 220, 240, 100, 100, -10, 6, 20, 110, 90, 260, 2),
+            (160, 180, 260, 260, 100, 80, 8, 10, 30, 140, 120, 300, 1),
+            (200, 200, 300, 320, 100, 120, -6, -12, 40, 160, 150, 340, 3),
+            (40, 250, 120, 350, 80, 100, 14, -4, 10, 80, 200, 360, 2),
+            (150, 250, 230, 350, 80, 100, -14, -4, 60, 200, 200, 360, 2),
+            (80, 280, 180, 360, 100, 80, 4, 14, 20, 180, 240, 380, 1),
+            (10, 300, 240, 380, 230, 80, -4, 12, 5, 220, 250, 400, 3),
+        ]
+        s = s16(seed)
+        orbs = [
+            [s16(110 + s), s16(120 + s), 4, 8, (45 + (seed & 255)) & 255, 150, 1],
+            [s16(180 + s), 210, -6, 10, 60, 230, 1],
+            [100, s16(290 + s), 8, -4, 55, 290, 1],
+        ]
+        hits = 0
+        def nudge(o, wi):
+            nonlocal hits
+            o[2] = s16(o[2] + segs[wi][6])
+            o[3] = s16(o[3] + segs[wi][7])
+            hits = (hits + segs[wi][12]) & 0xFFFF
+        for _ in range(4):
+            for o in orbs:
+                if o[6] == 0:
+                    continue
+                bx, by = o[4], o[5]
+                if 260 <= by <= 350 and 40 <= bx <= 75:
+                    nudge(o, 4)
+                    bx, by = o[4], o[5]
+                if by < 161:
+                    ws, we = 0, 2
+                elif by < 246:
+                    ws, we = (2 if bx < 20 else 0), 4
+                else:
+                    ws, we = (4 if bx < 120 else 0), 8
+                for wi in range(ws, we):
+                    sg = segs[wi]
+                    if bx < sg[8] or bx > sg[9] or by < sg[10] or by > sg[11]:
+                        continue
+                    d = s16(s16(o[0] - sg[0]) + s16(o[1] - sg[1]))
+                    if d > 512 or d < -512:
+                        continue
+                    o[0] = s16(o[0] + sg[6])
+                    o[1] = s16(o[1] + sg[7])
+                    o[2] = s16(o[2] + (sg[4] >> 4))
+                    o[3] = s16(o[3] + (sg[5] >> 4))
+                    if sg[12] == 2:
+                        nudge(o, wi)
+                    hits = (hits + sg[12]) & 0xFFFF
+        h = hits
+        for o in orbs:
+            h = (h * 31 + (o[0] & 0xFFFF) + (o[1] & 0xFFFF)) & 0xFFFF
+            h = (h * 31 + (o[2] & 0xFFFF) + (o[3] & 0xFFFF)) & 0xFFFF
+        return h
     raise ValueError(name)
 
 if __name__ == '__main__':
     from pathlib import Path
     path=Path(__file__).with_name('vectors.tsv')
-    path.write_text(''.join(f'{name}\t{seed}\t{expected(name,seed)}\n' for name in ('crc16','sort','matrix','huffman','parse','physics','score','entity','lifecycle','scan','cooldown') for seed in SEEDS))
+    path.write_text(''.join(f'{name}\t{seed}\t{expected(name,seed)}\n' for name in ('crc16','sort','matrix','huffman','parse','physics','score','entity','lifecycle','scan','cooldown','walls') for seed in SEEDS))

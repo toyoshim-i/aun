@@ -1,14 +1,14 @@
 {
   "schema": 1,
-  "utc": "2026-12-01T14:02:35.448365+00:00",
-  "revision": "dbcb39044bfedd5e79a568b87ad078b84730e47b",
+  "utc": "2026-12-01T14:09:49.798762+00:00",
+  "revision": "28e098aa756f2f07c6b9ad6746716a53800548ea",
   "dirty": true,
-  "compiler_sha256": "94c95123b66523cc1c55765f43f5cc08cbd0af073256ed6ac230232a0680e86f",
+  "compiler_sha256": "ff8933e4675b18d401950a1ae20848a879e9ca97f8d9665c888fd7d4d9a934b3",
   "rustc": "rustc 1.93.1 (01f6ddf75 2026-02-11)",
   "sdasz80": "sdas Assembler V02.00 + NoICE + SDCC mods  (Zilog Z80 / Hitachi HD64180 / ZX-Next / eZ80 / R800)",
   "sdldz80": "sdld Linker V03.00/V05.40 + sdld",
   "configuration": "CompileOptions::release; origin=0x0100; RAM=0xC000; Z80 emulator; no wait states",
-  "workload_sha256": "68d362803c1a98808f1d0b7ff472b2d7a788d313d2fc0f33659d43709bf0018f",
+  "workload_sha256": "117ab6cd92cf8f0c3cf686e30f9192b07751ff00b6b5e39699052f5c98da8366",
   "rows": [
     {
       "case": "crc16",
@@ -644,31 +644,91 @@
       "case": "cooldown",
       "variant": "aun",
       "input": "0",
-      "code_bytes": 275,
+      "code_bytes": 274,
       "ram_bytes": 32,
       "stack_bytes": 8,
-      "tstates": 7111,
+      "tstates": 7047,
       "result": 40768
     },
     {
       "case": "cooldown",
       "variant": "aun",
       "input": "1",
-      "code_bytes": 275,
+      "code_bytes": 274,
       "ram_bytes": 32,
       "stack_bytes": 8,
-      "tstates": 7111,
+      "tstates": 7047,
       "result": 40768
     },
     {
       "case": "cooldown",
       "variant": "aun",
       "input": "7",
-      "code_bytes": 275,
+      "code_bytes": 274,
       "ram_bytes": 32,
       "stack_bytes": 8,
-      "tstates": 7111,
+      "tstates": 7047,
       "result": 40768
+    },
+    {
+      "case": "walls",
+      "variant": "plain",
+      "input": "0",
+      "code_bytes": 1048,
+      "ram_bytes": 84,
+      "stack_bytes": 12,
+      "tstates": 69099,
+      "result": 12926
+    },
+    {
+      "case": "walls",
+      "variant": "plain",
+      "input": "1",
+      "code_bytes": 1048,
+      "ram_bytes": 84,
+      "stack_bytes": 12,
+      "tstates": 69099,
+      "result": 22586
+    },
+    {
+      "case": "walls",
+      "variant": "plain",
+      "input": "7",
+      "code_bytes": 1048,
+      "ram_bytes": 84,
+      "stack_bytes": 12,
+      "tstates": 69099,
+      "result": 15010
+    },
+    {
+      "case": "walls",
+      "variant": "aun",
+      "input": "0",
+      "code_bytes": 1019,
+      "ram_bytes": 84,
+      "stack_bytes": 14,
+      "tstates": 68133,
+      "result": 12926
+    },
+    {
+      "case": "walls",
+      "variant": "aun",
+      "input": "1",
+      "code_bytes": 1019,
+      "ram_bytes": 84,
+      "stack_bytes": 14,
+      "tstates": 68133,
+      "result": 22586
+    },
+    {
+      "case": "walls",
+      "variant": "aun",
+      "input": "7",
+      "code_bytes": 1019,
+      "ram_bytes": 84,
+      "stack_bytes": 14,
+      "tstates": 68133,
+      "result": 15010
     },
     {
       "case": "sfx_dispatch",

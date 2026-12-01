@@ -1,0 +1,95 @@
+// Self-contained Aun tracking workload; see bench/README.md.
+struct Orb {
+    x: i16, y: i16, vx: i16, vy: i16, x_px: u8, y_px: u16, active: u8,
+}
+struct Seg {
+    x1: i16, y1: i16, x2: i16, y2: i16,
+    dx: i16, dy: i16, nx: i16, ny: i16,
+    min_x: u8, max_x: u8, min_y: u16, max_y: u16,
+    kind: u8,
+}
+
+const SEGS: [Seg; 8] = [
+    Seg { x1: 100i16, y1: 100i16, x2: 200i16, y2: 180i16, dx: 100i16, dy: 80i16, nx: 12i16, ny: -8i16, min_x: 10u8, max_x: 90u8, min_y: 80u16, max_y: 220u16, kind: 1u8 },
+    Seg { x1: 120i16, y1: 140i16, x2: 220i16, y2: 240i16, dx: 100i16, dy: 100i16, nx: -10i16, ny: 6i16, min_x: 20u8, max_x: 110u8, min_y: 90u16, max_y: 260u16, kind: 2u8 },
+    Seg { x1: 160i16, y1: 180i16, x2: 260i16, y2: 260i16, dx: 100i16, dy: 80i16, nx: 8i16, ny: 10i16, min_x: 30u8, max_x: 140u8, min_y: 120u16, max_y: 300u16, kind: 1u8 },
+    Seg { x1: 200i16, y1: 200i16, x2: 300i16, y2: 320i16, dx: 100i16, dy: 120i16, nx: -6i16, ny: -12i16, min_x: 40u8, max_x: 160u8, min_y: 150u16, max_y: 340u16, kind: 3u8 },
+    Seg { x1: 40i16, y1: 250i16, x2: 120i16, y2: 350i16, dx: 80i16, dy: 100i16, nx: 14i16, ny: -4i16, min_x: 10u8, max_x: 80u8, min_y: 200u16, max_y: 360u16, kind: 2u8 },
+    Seg { x1: 150i16, y1: 250i16, x2: 230i16, y2: 350i16, dx: 80i16, dy: 100i16, nx: -14i16, ny: -4i16, min_x: 60u8, max_x: 200u8, min_y: 200u16, max_y: 360u16, kind: 2u8 },
+    Seg { x1: 80i16, y1: 280i16, x2: 180i16, y2: 360i16, dx: 100i16, dy: 80i16, nx: 4i16, ny: 14i16, min_x: 20u8, max_x: 180u8, min_y: 240u16, max_y: 380u16, kind: 1u8 },
+    Seg { x1: 10i16, y1: 300i16, x2: 240i16, y2: 380i16, dx: 230i16, dy: 80i16, nx: -4i16, ny: 12i16, min_x: 5u8, max_x: 220u8, min_y: 250u16, max_y: 400u16, kind: 3u8 },
+];
+
+static mut ORBS: [Orb; 3];
+static mut HITS: u16;
+
+#[inline(never)]
+fn nudge_orb(orb: &mut Orb, seg: &Seg) {
+    orb.vx = orb.vx +% seg.nx;
+    orb.vy = orb.vy +% seg.ny;
+    HITS = HITS +% (seg.kind as u16);
+}
+
+#[inline(never)]
+fn collide_walls(orb: &mut Orb) {
+    let mut bx_px: u8 = orb.x_px;
+    let mut by_px: u16 = orb.y_px;
+    if by_px >= 260u16 && by_px <= 350u16 && bx_px >= 40u8 && bx_px <= 75u8 {
+        nudge_orb(orb, &SEGS[4]);
+        bx_px = orb.x_px;
+        by_px = orb.y_px;
+    }
+    let mut ws: u16 = 0u16;
+    let mut we: u16 = 8u16;
+    if by_px < 161u16 {
+        ws = 0u16;
+        we = 2u16;
+    } else if by_px < 246u16 {
+        ws = if bx_px < 20u8 { 2u16 } else { 0u16 };
+        we = 4u16;
+    } else {
+        ws = if bx_px < 120u8 { 4u16 } else { 0u16 };
+        we = 8u16;
+    }
+    for wi in ws..we {
+        if bx_px < SEGS[wi].min_x || bx_px > SEGS[wi].max_x || by_px < SEGS[wi].min_y || by_px > SEGS[wi].max_y {
+            continue;
+        }
+        let d: i16 = (orb.x -% SEGS[wi].x1) +% (orb.y -% SEGS[wi].y1);
+        if d > 512i16 || d < -512i16 {
+            continue;
+        }
+        orb.x = orb.x +% SEGS[wi].nx;
+        orb.y = orb.y +% SEGS[wi].ny;
+        orb.vx = orb.vx +% (SEGS[wi].dx >> 4i16);
+        orb.vy = orb.vy +% (SEGS[wi].dy >> 4i16);
+        if SEGS[wi].kind == 2u8 {
+            nudge_orb(orb, &SEGS[wi]);
+        }
+        HITS = HITS +% (SEGS[wi].kind as u16);
+    }
+}
+
+pub fn setup(seed: u16) {
+    let s: i16 = seed as i16;
+    ORBS[0] = Orb { x: 110i16 +% s, y: 120i16 +% s, vx: 4i16, vy: 8i16, x_px: 45u8 +% (seed as u8), y_px: 150u16, active: 1u8 };
+    ORBS[1] = Orb { x: 180i16 +% s, y: 210i16, vx: -6i16, vy: 10i16, x_px: 60u8, y_px: 230u16, active: 1u8 };
+    ORBS[2] = Orb { x: 100i16, y: 290i16 +% s, vx: 8i16, vy: -4i16, x_px: 55u8, y_px: 290u16, active: 1u8 };
+    HITS = 0u16;
+}
+
+pub fn bench() -> u16 {
+    for _step in 0u8..4u8 {
+        for bi in 0u16..3u16 {
+            if ORBS[bi].active != 0u8 {
+                collide_walls(&mut ORBS[bi]);
+            }
+        }
+    }
+    let mut h: u16 = HITS;
+    for bi in 0u16..3u16 {
+        h = (h *% 31u16) +% (ORBS[bi].x as u16) +% (ORBS[bi].y as u16);
+        h = (h *% 31u16) +% (ORBS[bi].vx as u16) +% (ORBS[bi].vy as u16);
+    }
+    h
+}
