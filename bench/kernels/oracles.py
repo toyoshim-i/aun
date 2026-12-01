@@ -123,9 +123,25 @@ def expected(name, seed):
             h = (h * 31 + streaks[i][0] + act[i]) & 65535
             h = (h * 31 + sx[i] + sy[i]) & 65535
         return h
+    if name == 'cooldown':
+        s = seed & 255
+        beam = [(i + s) & 3 for i in range(4)]
+        tri = [(i * 2 + s) & 3 for i in range(4)]
+        charge = [(252 + ((i + s) & 3)) & 255 for i in range(4)]
+        for _ in range(4):
+            for i in range(4):
+                beam[i] = max(0, beam[i] - 1)
+                tri[i] = max(0, tri[i] - 1)
+                charge[i] = min(255, charge[i] + 1)
+        h = 0
+        for i in range(4):
+            h = (h * 31 + beam[i]) & 65535
+            h = (h * 31 + tri[i]) & 65535
+            h = (h * 31 + charge[i]) & 65535
+        return h
     raise ValueError(name)
 
 if __name__ == '__main__':
     from pathlib import Path
     path=Path(__file__).with_name('vectors.tsv')
-    path.write_text(''.join(f'{name}\t{seed}\t{expected(name,seed)}\n' for name in ('crc16','sort','matrix','huffman','parse','physics','score','entity','lifecycle','scan') for seed in SEEDS))
+    path.write_text(''.join(f'{name}\t{seed}\t{expected(name,seed)}\n' for name in ('crc16','sort','matrix','huffman','parse','physics','score','entity','lifecycle','scan','cooldown') for seed in SEEDS))

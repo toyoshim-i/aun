@@ -16,7 +16,7 @@ fn track_workloads() {
     let vectors = fs::read_to_string(root.join("bench/kernels/vectors.tsv")).unwrap();
     for name in [
         "crc16", "sort", "matrix", "huffman", "parse", "physics", "score", "entity", "lifecycle",
-        "scan",
+        "scan", "cooldown",
     ] {
         for variant in ["plain", "aun"] {
             let path = root.join(format!("bench/kernels/{name}_{variant}.aun"));

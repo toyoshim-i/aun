@@ -58,6 +58,7 @@ alternatives do not inflate the other variant's code size.
 | entity | Eight actors, launch, four active ticks, expiry and reclamation | `machine`, Pool/Handle and fixed-point positions/velocities |
 | lifecycle | Four pooled jobs with child channel and audit cleanup on transitions and free | Nested child `machine` `on_exit`, shared child fields and `Pool::free()` |
 | scan | Active-streak scan with per-hit callback and SoA slot-table spawn scan | Range loops over struct array and SoA tables (single-field cold writes) |
+| cooldown | Per-slot stage cooldown decrements and charge saturation across four ticks | Unsigned saturating `-|` / `+|` steps on IX-addressed array elements vs guarded branches |
 
 The original `sfx_dispatch`, `game_tally` and `entity_pool` exported-API samples
 also retain CODE/RAM/stack tracking as `code_only` rows. Execution time and result

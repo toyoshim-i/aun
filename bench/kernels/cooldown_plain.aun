@@ -1,0 +1,44 @@
+// Self-contained Aun tracking workload; see bench/README.md.
+struct StageTimers {
+    beam_cd: [u8; 4],
+    tri_cd: [u8; 4],
+    charge: [u8; 4],
+}
+static mut TIMERS: StageTimers;
+
+#[inline(never)]
+fn tick_timers() {
+    for i in 0u8..4u8 {
+        if TIMERS.beam_cd[i as u16] > 0u8 {
+            TIMERS.beam_cd[i as u16] = TIMERS.beam_cd[i as u16] -% 1u8;
+        }
+        if TIMERS.tri_cd[i as u16] > 0u8 {
+            TIMERS.tri_cd[i as u16] = TIMERS.tri_cd[i as u16] -% 1u8;
+        }
+        if TIMERS.charge[i as u16] < 255u8 {
+            TIMERS.charge[i as u16] = TIMERS.charge[i as u16] +% 1u8;
+        }
+    }
+}
+
+pub fn setup(seed: u16) {
+    let s: u8 = seed as u8;
+    for i in 0u8..4u8 {
+        TIMERS.beam_cd[i as u16] = (i +% s) & 3u8;
+        TIMERS.tri_cd[i as u16] = ((i *% 2u8) +% s) & 3u8;
+        TIMERS.charge[i as u16] = 252u8 +% ((i +% s) & 3u8);
+    }
+}
+
+pub fn bench() -> u16 {
+    for _t in 0u8..4u8 {
+        tick_timers();
+    }
+    let mut h: u16 = 0u16;
+    for i in 0u8..4u8 {
+        h = (h *% 31u16) +% (TIMERS.beam_cd[i as u16] as u16);
+        h = (h *% 31u16) +% (TIMERS.tri_cd[i as u16] as u16);
+        h = (h *% 31u16) +% (TIMERS.charge[i as u16] as u16);
+    }
+    h
+}
