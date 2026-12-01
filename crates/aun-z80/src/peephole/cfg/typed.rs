@@ -281,6 +281,227 @@ pub(super) fn strip_unreferenced_bb_labels_and_invert_branches(
     (out, changed)
 }
 
+fn is_merge_terminator(inst: &LirInst) -> bool {
+    matches!(
+        inst,
+        LirInst::Ret(None) | LirInst::Jp { cond: None, .. } | LirInst::JpInd(_)
+    )
+}
+
+pub(super) fn deduplicate_identical_blocks(lines: &[LirLine]) -> (Vec<LirLine>, bool) {
+    let mut pinned = HashSet::new();
+    for line in lines {
+        match &line.item {
+            LirItem::Inst(LirInst::Jr { target, .. } | LirInst::Djnz(target)) => {
+                pinned.insert(target.clone());
+            }
+            LirItem::DataWords(words) => {
+                pinned.extend(words.iter().map(crate::lir::SymExpr::format_zilog));
+            }
+            _ => {}
+        }
+    }
+    struct Block {
+        prefix: String,
+        label: String,
+        start: usize,
+        end: usize,
+        body: Vec<LirInst>,
+        removable: bool,
+    }
+    let mut blocks: Vec<Block> = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        if let LirItem::Label(label) = &lines[i].item
+            && is_bb_label(label)
+            && let Some((prefix, _)) = label.rsplit_once("_bb")
+        {
+            let previous = lines[..i].iter().rev().find(|line| !is_trivia(line));
+            let mut k = i + 1;
+            let mut body = Vec::new();
+            while k < lines.len()
+                && !matches!(lines[k].item, LirItem::Label(_))
+                && !lines[k].is_legacy_directive()
+            {
+                if let LirItem::Inst(inst) = &lines[k].item {
+                    body.push(inst.clone());
+                }
+                k += 1;
+            }
+            if body.last().is_some_and(is_merge_terminator)
+                && !body.iter().any(|inst| matches!(inst, LirInst::Raw(_)))
+            {
+                blocks.push(Block {
+                    prefix: prefix.to_string(),
+                    label: label.clone(),
+                    start: i,
+                    end: k,
+                    body,
+                    removable: previous.is_some_and(is_unconditional_terminator)
+                        && !pinned.contains(label),
+                });
+            }
+            i = k;
+        } else {
+            i += 1;
+        }
+    }
+    let mut canonical: Vec<usize> = Vec::new();
+    let mut redirect = HashMap::new();
+    let mut drop = vec![false; lines.len()];
+    for (i, block) in blocks.iter().enumerate() {
+        if let Some(&c) = canonical
+            .iter()
+            .find(|&&c| blocks[c].prefix == block.prefix && blocks[c].body == block.body)
+            && block.removable
+            && block.label != blocks[c].label
+        {
+            redirect.insert(block.label.clone(), blocks[c].label.clone());
+            drop[block.start..block.end].fill(true);
+        } else {
+            canonical.push(i);
+        }
+    }
+    let changed = !redirect.is_empty();
+    let out = lines
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !drop[*i])
+        .map(|(_, line)| {
+            if let LirItem::Inst(LirInst::Jp { cond, target }) = &line.item
+                && let Some(target) = redirect.get(target)
+            {
+                line.rewrite_instruction(LirInst::Jp {
+                    cond: *cond,
+                    target: target.clone(),
+                })
+            } else {
+                line.clone()
+            }
+        })
+        .collect();
+    (out, changed)
+}
+
+pub(super) fn merge_ret_tails(lines: &[LirLine]) -> (Vec<LirLine>, bool) {
+    let mut current = lines.to_vec();
+    let mut changed = false;
+    for _ in 0..64 {
+        let mut tails: Vec<(String, Vec<usize>)> = Vec::new();
+        let mut labels = HashSet::new();
+        let mut prefix: Option<String> = None;
+        let mut insts = Vec::new();
+        for (i, line) in current.iter().enumerate() {
+            if line.is_legacy_directive() {
+                prefix = None;
+                insts.clear();
+                continue;
+            }
+            match &line.item {
+                LirItem::Label(label) => {
+                    labels.insert(label.clone());
+                    insts.clear();
+                    prefix = label
+                        .rsplit_once("_bb")
+                        .filter(|_| is_bb_label(label))
+                        .map(|(p, _)| p.to_string());
+                }
+                LirItem::Inst(LirInst::Raw(_)) | LirItem::Equ(..) => {
+                    prefix = None;
+                    insts.clear();
+                }
+                LirItem::Inst(inst) if prefix.is_some() => {
+                    insts.push(i);
+                    if is_merge_terminator(inst) {
+                        tails.push((prefix.take().unwrap(), std::mem::take(&mut insts)));
+                    } else if matches!(
+                        inst,
+                        LirInst::Jr { cond: None, .. }
+                            | LirInst::Reti
+                            | LirInst::Retn
+                            | LirInst::Halt
+                    ) {
+                        prefix = None;
+                        insts.clear();
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut best: Option<(usize, usize, usize, usize)> = None;
+        for a in 0..tails.len() {
+            for b in a + 1..tails.len() {
+                if tails[a].0 != tails[b].0 {
+                    continue;
+                }
+                let (ia, ib) = (&tails[a].1, &tails[b].1);
+                let (mut n, mut bytes) = (0, 0);
+                while n < ia.len() && n < ib.len() {
+                    match (
+                        &current[ia[ia.len() - 1 - n]].item,
+                        &current[ib[ib.len() - 1 - n]].item,
+                    ) {
+                        (LirItem::Inst(a), LirItem::Inst(b)) if a == b => {
+                            bytes += a.byte_len();
+                            n += 1;
+                        }
+                        _ => break,
+                    }
+                }
+                if n >= 2
+                    && bytes >= 5
+                    && best.is_none_or(|(_, _, old_bytes, old_n)| (bytes, n) > (old_bytes, old_n))
+                {
+                    best = Some((a, b, bytes, n));
+                }
+            }
+        }
+        let Some((a, b, _, n)) = best else {
+            break;
+        };
+        let (ia, ib) = (&tails[a].1, &tails[b].1);
+        let (start, end, target) = (ia[ia.len() - n], *ia.last().unwrap(), ib[ib.len() - n]);
+        let reused = if n == ib.len() {
+            current[..target]
+                .iter()
+                .rev()
+                .find(|line| !is_trivia(line))
+                .and_then(|line| match &line.item {
+                    LirItem::Label(label) if is_bb_label(label) => Some(label.clone()),
+                    _ => None,
+                })
+        } else {
+            None
+        };
+        let insert = reused.is_none();
+        let label = reused.unwrap_or_else(|| {
+            (9000..)
+                .map(|n| format!("{}_tail{n}", tails[a].0))
+                .find(|s| !labels.contains(s))
+                .unwrap()
+        });
+        let mut next = Vec::with_capacity(current.len() + 1);
+        for (i, line) in current.iter().enumerate() {
+            if i == start {
+                next.push(line.rewrite_instruction(LirInst::Jp {
+                    cond: None,
+                    target: label.clone(),
+                }));
+            } else if i > start && i <= end {
+                continue;
+            } else {
+                if i == target && insert {
+                    next.push(line.insert_label(label.clone()));
+                }
+                next.push(line.clone());
+            }
+        }
+        current = next;
+        changed = true;
+    }
+    (current, changed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

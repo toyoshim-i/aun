@@ -110,6 +110,15 @@ impl LirLine {
         lines.into_iter().map(|line| line.spelling).collect()
     }
 
+    pub(crate) fn insert_label(&self, label: String) -> Self {
+        Self {
+            spelling: format!("{label}:"),
+            item: LirItem::Label(label),
+            annotations: LirAnnotations::default(),
+            inline_asm: self.inline_asm,
+        }
+    }
+
     /// Unsupported directives and label-plus-instruction syntax remain opaque
     /// boundaries, matching the legacy text API. Equates keep their old position
     /// in a block; they must not silently change CFG decisions during migration.

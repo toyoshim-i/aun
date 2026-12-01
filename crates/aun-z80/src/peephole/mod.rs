@@ -12,7 +12,7 @@ mod spill;
 #[cfg(test)]
 mod tests;
 
-use cfg::{merge_ret_tails, simplify_and_thread_blocks};
+use cfg::optimize_cfg;
 use local::run_pass;
 use reg_cache::eliminate_redundant_reg_reloads;
 use spill::{
@@ -95,9 +95,8 @@ pub fn optimize_asm_full(
         } else {
             promote_single_block_spills_to_stack(&next3, fn_private_ranges, fn_sb_ranges)
         };
-        let (next4, changed4) = merge_ret_tails(&next3b);
-        let (next4b, changed4b) = simplify_and_thread_blocks(&next4);
-        lines = next4b;
+        let (next4, changed4) = optimize_cfg(&next3b);
+        lines = next4;
         if !changed1
             && !changed1b
             && !changed1c
@@ -109,7 +108,6 @@ pub fn optimize_asm_full(
             && !changed3
             && !changed3b
             && !changed4
-            && !changed4b
         {
             break;
         }
