@@ -303,8 +303,8 @@ pub fn optimize_z80_program(program: &mut IrProgram, is_release: bool) {
         lower_memset_memcpy_loops_with_globals(func, globals, is_release);
         osr_byte_copy_loops(func, globals, is_release);
         reassociate_base_disp(func);
-        reduce_loop_index_addrs(func, is_release);
         hoist_invariant_static_index_addrs(func, is_release);
+        reduce_loop_index_addrs(func, is_release);
         reduce_loop_bitmask_shifts(func);
         coalesce_zero_field_stores(func);
         sink_cold_guard_spills_with_context(func, structs, machines, globals);
@@ -5395,6 +5395,7 @@ pub fn reduce_loop_index_addrs(func: &mut IrFunction, is_release: bool) -> bool 
         let mut def_block: HashMap<ValueId, BlockId> = HashMap::new();
         let mut addr_global_of: HashMap<ValueId, u32> = HashMap::new();
         let mut addr_local_of: HashMap<ValueId, SlotId> = HashMap::new();
+        let mut field_addr_of: HashMap<ValueId, (ValueId, u16)> = HashMap::new();
         for bb in &func.blocks {
             for inst in &bb.insts {
                 if let Some(d) = inst.dst() {
@@ -5409,6 +5410,13 @@ pub fn reduce_loop_index_addrs(func: &mut IrFunction, is_release: bool) -> bool 
                     }
                     IrInst::AddrLocal { dst, slot } => {
                         addr_local_of.insert(*dst, *slot);
+                    }
+                    IrInst::FieldAddr {
+                        dst,
+                        base,
+                        byte_offset,
+                    } => {
+                        field_addr_of.insert(*dst, (*base, *byte_offset));
                     }
                     _ => {}
                 }
@@ -5506,7 +5514,9 @@ pub fn reduce_loop_index_addrs(func: &mut IrFunction, is_release: bool) -> bool 
             /// `None` when only known at run time; the preheader then scales the IV.
             init: Option<i64>,
             step: i64,
-            sites: Vec<(BlockId, usize, ValueId)>,
+            /// `(block, inst_idx, dst, field_disp)` where `field_disp <= 127` is a constant
+            /// byte offset peeled from `FieldAddr` so sibling array fields share one pointer.
+            sites: Vec<(BlockId, usize, ValueId, u16)>,
         }
         let mut groups: Vec<OsrGroup> = Vec::new();
         let mut group_idx_map: HashMap<(OsrBaseKey, SlotId, u16), usize> = HashMap::new();
@@ -5744,7 +5754,27 @@ pub fn reduce_loop_index_addrs(func: &mut IrFunction, is_release: bool) -> bool 
                     if bid == latch && ii >= latch_store_ii {
                         continue;
                     }
-                    let Some((base_key, is_runtime_ptr)) = can_materialize_osr_base(*base) else {
+                    // Peel constant `FieldAddr` offsets (`<= 127` bytes so they fit Z80 `(ix+d)`)
+                    // off a runtime/hoisted base pointer so sibling array fields like
+                    // `T[p].pal_rb[i]` and `T[p].pal_g[i]` share a single stepped pointer (#116).
+                    // Do not peel off `AddrGlobal`: `Global + off` is already a free constant
+                    // symbol address (`GlobalField`) and peeling would break `ptr_in_ix` ABI.
+                    let mut root_base = *base;
+                    let mut field_disp = 0u16;
+                    while let Some(&(inner, off)) = field_addr_of.get(&root_base) {
+                        if !addr_global_of.contains_key(&inner)
+                            && let Some(sum) = field_disp.checked_add(off)
+                            && sum <= 127
+                            && can_materialize_osr_base(inner).is_some()
+                        {
+                            root_base = inner;
+                            field_disp = sum;
+                        } else {
+                            break;
+                        }
+                    }
+                    let Some((base_key, is_runtime_ptr)) = can_materialize_osr_base(root_base)
+                    else {
                         continue;
                     };
                     let init_opt = *init_cache
@@ -5779,19 +5809,19 @@ pub fn reduce_loop_index_addrs(func: &mut IrFunction, is_release: bool) -> bool 
                     }
                     let key = (base_key.clone(), iv_slot, *elem_size);
                     if let Some(&gi) = group_idx_map.get(&key) {
-                        groups[gi].sites.push((bid, ii, *dst));
+                        groups[gi].sites.push((bid, ii, *dst, field_disp));
                     } else if groups.len() < MAX_OSR_PTRS_PER_LOOP {
                         let gi = groups.len();
                         group_idx_map.insert(key, gi);
                         groups.push(OsrGroup {
                             base_key,
-                            base_val: *base,
+                            base_val: root_base,
                             is_runtime_ptr,
                             iv_slot,
                             elem_size: *elem_size,
                             init: init_opt,
                             step,
-                            sites: vec![(bid, ii, *dst)],
+                            sites: vec![(bid, ii, *dst, field_disp)],
                         });
                     }
                 }
@@ -5800,7 +5830,7 @@ pub fn reduce_loop_index_addrs(func: &mut IrFunction, is_release: bool) -> bool 
 
         let group_site_set: HashSet<(BlockId, usize)> = groups
             .iter()
-            .flat_map(|g| g.sites.iter().map(|&(bid, ii, _)| (bid, ii)))
+            .flat_map(|g| g.sites.iter().map(|&(bid, ii, _, _)| (bid, ii)))
             .collect();
         let has_inner_loop = cfg
             .natural_loops()
@@ -5920,6 +5950,8 @@ pub fn reduce_loop_index_addrs(func: &mut IrFunction, is_release: bool) -> bool 
         // Track latch pointer increments keyed by `latch_store_ii` so insertions preserve indices.
         let mut latch_appends: HashMap<SlotId, Vec<IrInst>> = HashMap::new();
         let mut pre_val_map: HashMap<ValueId, ValueId> = HashMap::new();
+        let mut site_rewrites: HashMap<BlockId, Vec<(usize, SlotId, ValueId, u16)>> =
+            HashMap::new();
 
         for g in &groups {
             let ptr_slot = next_slot;
@@ -6031,13 +6063,11 @@ pub fn reduce_loop_index_addrs(func: &mut IrFunction, is_release: bool) -> bool 
                 ty: u16t.clone(),
             });
 
-            for &(bid, ii, dst) in &g.sites {
-                let bi = bb_idx_map[&bid];
-                func.blocks[bi].insts[ii] = IrInst::LoadLocal {
-                    dst,
-                    slot: ptr_slot,
-                    ty: u16t.clone(),
-                };
+            for &(bid, ii, dst, field_disp) in &g.sites {
+                site_rewrites
+                    .entry(bid)
+                    .or_default()
+                    .push((ii, ptr_slot, dst, field_disp));
             }
 
             let cur_p = alloc_val();
@@ -6079,6 +6109,35 @@ pub fn reduce_loop_index_addrs(func: &mut IrFunction, is_release: bool) -> bool 
             for (store_idx, insts) in insertions {
                 let pos = store_idx + 1;
                 func.blocks[latch_idx].insts.splice(pos..pos, insts);
+            }
+        }
+
+        for (bid, mut rewrites) in site_rewrites {
+            let bi = bb_idx_map[&bid];
+            rewrites.sort_by_key(|(ii, _, _, _)| std::cmp::Reverse(*ii));
+            for (ii, ptr_slot, dst, field_disp) in rewrites {
+                if field_disp == 0 {
+                    func.blocks[bi].insts[ii] = IrInst::LoadLocal {
+                        dst,
+                        slot: ptr_slot,
+                        ty: u16t.clone(),
+                    };
+                } else {
+                    let base_v = alloc_val();
+                    func.blocks[bi].insts[ii] = IrInst::FieldAddr {
+                        dst,
+                        base: base_v,
+                        byte_offset: field_disp,
+                    };
+                    func.blocks[bi].insts.insert(
+                        ii,
+                        IrInst::LoadLocal {
+                            dst: base_v,
+                            slot: ptr_slot,
+                            ty: u16t.clone(),
+                        },
+                    );
+                }
             }
         }
 

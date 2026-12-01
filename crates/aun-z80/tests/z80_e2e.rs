@@ -14834,6 +14834,127 @@ fn z80_e2e_issue125_djnz_and_live_iv_narrowing() {
 }
 
 #[test]
+fn z80_e2e_issue116_two_level_indexing_hoist_and_osr() {
+    let src = r#"
+        struct Pal { pal_rb: [u8; 8], pal_g: [u8; 8] }
+        const PALS: [Pal; 2] = [
+            Pal {
+                pal_rb: [0x00u8, 0x09u8, 0x12u8, 0x1Bu8, 0x24u8, 0x2Du8, 0x36u8, 0x3Fu8],
+                pal_g:  [0x40u8, 0x41u8, 0x42u8, 0x43u8, 0x44u8, 0x45u8, 0x46u8, 0x47u8],
+            },
+            Pal {
+                pal_rb: [0x38u8, 0x31u8, 0x2Au8, 0x23u8, 0x1Cu8, 0x15u8, 0x0Eu8, 0x07u8],
+                pal_g:  [0x47u8, 0x46u8, 0x45u8, 0x44u8, 0x43u8, 0x42u8, 0x41u8, 0x40u8],
+            },
+        ];
+        static mut RB: [u8; 8] = [0u8; 8];
+        static mut G: [u8; 8] = [0u8; 8];
+
+        pub fn fade_a(pal_idx: u8, lv: u8) -> u16 {
+            let base: u16 = addr_of(PALS) +% ((pal_idx as u16) << 4u16);
+            for i in 0u8..8u8 {
+                let prb: u8 = mem_read_u8(base +% (i as u16));
+                let pg: u8 = mem_read_u8(base +% 8u16 +% (i as u16));
+                RB[i as u16] = ((((prb >> 3u8) & 7u8) *% lv / 7u8) << 3u8) | ((prb & 7u8) *% lv / 7u8);
+                G[i as u16] = 0x40u8 | ((pg & 7u8) *% lv / 7u8);
+            }
+            let mut h: u16 = 0u16;
+            for i in 0u16..8u16 {
+                h = (h *% 31u16) +% (RB[i] as u16) +% (G[i] as u16);
+            }
+            h
+        }
+
+        pub fn fade_b(pal_idx: u8, lv: u8) -> u16 {
+            let p: u16 = pal_idx as u16;
+            for i in 0u8..8u8 {
+                let prb: u8 = PALS[p].pal_rb[i as u16];
+                let pg: u8 = PALS[p].pal_g[i as u16];
+                RB[i as u16] = ((((prb >> 3u8) & 7u8) *% lv / 7u8) << 3u8) | ((prb & 7u8) *% lv / 7u8);
+                G[i as u16] = 0x40u8 | ((pg & 7u8) *% lv / 7u8);
+            }
+            let mut h: u16 = 0u16;
+            for i in 0u16..8u16 {
+                h = (h *% 31u16) +% (RB[i] as u16) +% (G[i] as u16);
+            }
+            h
+        }
+
+        pub fn fade_c(pal_idx: u8, lv: u8) -> u16 {
+            let pal: &Pal = &PALS[pal_idx as u16];
+            for i in 0u8..8u8 {
+                let prb: u8 = pal.pal_rb[i as u16];
+                let pg: u8 = pal.pal_g[i as u16];
+                RB[i as u16] = ((((prb >> 3u8) & 7u8) *% lv / 7u8) << 3u8) | ((prb & 7u8) *% lv / 7u8);
+                G[i as u16] = 0x40u8 | ((pg & 7u8) *% lv / 7u8);
+            }
+            let mut h: u16 = 0u16;
+            for i in 0u16..8u16 {
+                h = (h *% 31u16) +% (RB[i] as u16) +% (G[i] as u16);
+            }
+            h
+        }
+    "#;
+
+    let prog = aun_front::compile_str(0, src).expect("front");
+    for opts in [CompileOptions::debug(), CompileOptions::release()] {
+        let is_release = opts.release;
+        let out = aun_z80::compile_z80_with_options(&prog, &[], opts).expect("z80");
+        let slice_fn = |name: &str| {
+            let marker = format!("{name}:\n");
+            let rest = out
+                .asm_listing
+                .split(&marker)
+                .nth(1)
+                .unwrap_or_else(|| panic!("missing {name} in:\n{}", out.asm_listing));
+            rest.split("\n\n").next().unwrap_or(rest).to_string()
+        };
+
+        if is_release {
+            for name in ["fade_b", "fade_c"] {
+                let body = slice_fn(name);
+                assert!(
+                    body.contains("(ix + 0)")
+                        && body.contains("(ix + 8)")
+                        && body.contains("inc ix"),
+                    "{name} should share one IX stepped pointer for pal_rb[i] and pal_g[i]:\n{body}"
+                );
+            }
+        }
+
+        let mut cpu = Z80::new();
+        let mut hal = MockHal::default();
+        cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+            .copy_from_slice(&out.resident_bin);
+        if let Some(&init_addr) = out.symbols.get("__aun_startup_init") {
+            cpu.call(&mut hal, init_addr, 0, 100_000);
+        }
+
+        for pal_idx in [0u8, 1u8] {
+            for lv in [0u8, 3u8, 7u8] {
+                cpu.a = pal_idx;
+                cpu.e = lv;
+                cpu.call(&mut hal, out.symbols["fade_a"], lv as u16, 200_000);
+                let ha = cpu.hl();
+
+                cpu.a = pal_idx;
+                cpu.e = lv;
+                cpu.call(&mut hal, out.symbols["fade_b"], lv as u16, 200_000);
+                let hb = cpu.hl();
+
+                cpu.a = pal_idx;
+                cpu.e = lv;
+                cpu.call(&mut hal, out.symbols["fade_c"], lv as u16, 200_000);
+                let hc = cpu.hl();
+
+                assert_eq!(hb, ha, "fade_b({pal_idx}, {lv}) != fade_a");
+                assert_eq!(hc, ha, "fade_c({pal_idx}, {lv}) != fade_a");
+            }
+        }
+    }
+}
+
+#[test]
 fn z80_e2e_issue110_loop_carried_phi_coalescing_and_reg_retention() {
     let src = r#"
         struct Ball { x: i16, y: i16, x_px: u8, y_px: u16, pad: [u8; 26] }
