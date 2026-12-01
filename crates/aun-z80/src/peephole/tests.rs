@@ -1748,3 +1748,26 @@ foo:
         let got = optimize_asm_full(&asm, &priv_ranges, &HashMap::new(), &HashSet::new());
         assert!(!got.contains("ld hl, (0xC002)\n    ld a, (hl)"), "{got}");
     }
+
+    #[test]
+    fn indexed_spill_is_reread_from_its_source() {
+        let mut sb_ranges = HashMap::new();
+        sb_ranges.insert("fn_a".to_string(), (0xC010u16, 0xC020u16));
+        let asm = |between: &str| {
+            format!(
+                "fn_a:\n    ld l, (ix + 5)\n    ld h, (ix + 6)\n    ld (0xC010), hl\n    ld b, d\n    ld c, e\n{between}    ld hl, 0x0400\n    ld de, (0xC010)\n    or a\n    sbc hl, de\n    ret ; @live=h,l,b,c"
+            )
+        };
+        let got = optimize_asm_full(&asm(""), &HashMap::new(), &sb_ranges, &HashSet::new());
+        assert!(!got.contains("0xC010"), "{got}");
+        assert!(got.contains("ld e, (ix + 5)\n    ld d, (ix + 6)"), "{got}");
+
+        // A write to the source in between keeps the spilled value (in RAM or on the stack).
+        let got = optimize_asm_full(
+            &asm("    ld (ix + 6), 0x00\n"),
+            &HashMap::new(),
+            &sb_ranges,
+            &HashSet::new(),
+        );
+        assert!(!got.contains("ld e, (ix + 5)"), "{got}");
+    }

@@ -16,6 +16,7 @@ use cfg::{merge_ret_tails, simplify_cond_returns_and_dedup_blocks, thread_empty_
 use local::run_pass;
 use reg_cache::eliminate_redundant_reg_reloads;
 use spill::{
+    rematerialize_indexed_spills,
     coalesce_duplicate_private_spills, coalesce_forward_store_copies,
     eliminate_dead_bb_scratch_stores, eliminate_dead_scratch_stores,
     promote_single_block_spills_to_bc, promote_single_block_spills_to_de,
@@ -59,6 +60,11 @@ pub fn optimize_asm_full(
         } else {
             coalesce_forward_store_copies(&next1b, fn_private_ranges, fn_sb_ranges)
         };
+        let (next1c, changed1e) = if fn_sb_ranges.is_empty() {
+            (next1c, false)
+        } else {
+            rematerialize_indexed_spills(&next1c, fn_sb_ranges)
+        };
         let (next1d, changed1d) = if fn_private_ranges.is_empty() {
             (next1c, false)
         } else {
@@ -97,6 +103,7 @@ pub fn optimize_asm_full(
             && !changed1b
             && !changed1c
             && !changed1d
+            && !changed1e
             && !changed2
             && !changed2b
             && !changed2c

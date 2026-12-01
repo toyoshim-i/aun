@@ -2273,3 +2273,162 @@ pub(super) fn coalesce_forward_store_copies(
 
     (out, changed)
 }
+
+/// Re-reads an index-relative word instead of spilling it:
+///
+/// ```asm
+///     ld l, (ix + d)
+///     ld h, (ix + d + 1)
+///     ld (S), hl          ; S is a single-block scratch slot
+///     ...                 ; same block; S, IX and (ix + d) untouched, HL not read
+///     ld de, (S)          ; last read of S
+/// ```
+///
+/// becomes `ld e, (ix + d); ld d, (ix + d + 1)` at the reload (`-7 B`, `-36 T`). Also for
+/// `IY`, and for a `bc` or `hl` reload.
+pub(super) fn rematerialize_indexed_spills(
+    lines: &[String],
+    fn_sb_ranges: &HashMap<String, (u16, u16)>,
+) -> (Vec<String>, bool) {
+    let uchiguri_base = detect_uchiguri_base(lines);
+    let kinds: Vec<LineKind> = lines.iter().map(|l| classify_line(l)).collect();
+    let label_pos = build_label_positions(&kinds);
+    let mut sb: Option<(u16, u16)> = None;
+    let mut cur_fn: Option<&str> = None;
+    let mut drop: HashSet<usize> = HashSet::new();
+    let mut replace: HashMap<usize, [String; 2]> = HashMap::new();
+    let mut guard = false;
+    let inst = |i: usize| match &kinds[i] {
+        LineKind::Inst { mnemonic, ops } => Some((mnemonic.as_str(), ops.as_slice())),
+        _ => None,
+    };
+    for idx in 0..lines.len() {
+        let t = lines[idx].trim();
+        if t == "; @aun:volatile_begin" || t == "; @aun:asm_begin" {
+            guard = true;
+        } else if t == "; @aun:volatile_end" || t == "; @aun:asm_end" {
+            guard = false;
+        }
+        match &kinds[idx] {
+            LineKind::Label(lbl) if cur_fn.is_none() || !is_intra_fn_label(lbl, cur_fn) => {
+                cur_fn = Some(lbl.as_str());
+                sb = fn_sb_ranges.get(lbl).copied();
+                continue;
+            }
+            LineKind::Directive => {
+                cur_fn = None;
+                sb = None;
+                continue;
+            }
+            _ => {}
+        }
+        let Some((sb_lo, sb_hi)) = sb else { continue };
+        if guard || drop.contains(&idx) {
+            continue;
+        }
+        // `ld l, (xy + d)` `ld h, (xy + d + 1)` `ld (S), hl`
+        let Some(("ld", [lo_reg, lo_src])) = inst(idx) else { continue };
+        let Some(i1) = next_non_comment(&kinds, idx + 1) else { continue };
+        let Some(i2) = i1.checked_add(0).and_then(|i| next_non_comment(&kinds, i + 1)) else {
+            continue;
+        };
+        let (Some(("ld", [hi_reg, hi_src])), Some(("ld", [st_dst, st_src]))) = (inst(i1), inst(i2))
+        else {
+            continue;
+        };
+        let idx_reg = if parse_ix_disp(lo_src).is_some() { "ix" } else { "iy" };
+        let disp = |op: &str| if idx_reg == "ix" { parse_ix_disp(op) } else { parse_iy_disp(op) };
+        let (Some(d), Some(d1)) = (disp(lo_src), disp(hi_src)) else { continue };
+        let Some(slot) = parse_mem_ref(st_dst) else { continue };
+        if !lo_reg.eq_ignore_ascii_case("l")
+            || !hi_reg.eq_ignore_ascii_case("h")
+            || i16::from(d1) != i16::from(d) + 1
+            || !st_src.eq_ignore_ascii_case("hl")
+            || !addr_in_sb(slot, uchiguri_base, 2, sb_lo, sb_hi)
+            || !reg_hl_dead_after(&kinds, &label_pos, i2 + 1)
+        {
+            continue;
+        }
+        // Scan the rest of the block for the reload.
+        let mut reload: Option<(usize, &str)> = None;
+        let mut k = i2 + 1;
+        while k < lines.len() {
+            let kt = lines[k].trim();
+            if kt.starts_with("; @aun:") {
+                break;
+            }
+            match &kinds[k] {
+                LineKind::EmptyOrComment => {
+                    k += 1;
+                    continue;
+                }
+                LineKind::Label(_) | LineKind::Directive => break,
+                LineKind::Inst { mnemonic: m, ops } => {
+                    if m == "ld"
+                        && ops.len() == 2
+                        && parse_mem_ref(&ops[1]) == Some(slot)
+                        && let Some(pair) = ["de", "bc", "hl"]
+                            .into_iter()
+                            .find(|r| ops[0].eq_ignore_ascii_case(r))
+                    {
+                        reload = Some((k, pair));
+                        break;
+                    }
+                    let writes_mem = ops.first().is_some_and(|o| {
+                        let o = o.trim().to_ascii_lowercase();
+                        o.starts_with('(') && !matches!(m.as_str(), "jp" | "out")
+                    }) && !matches!(m.as_str(), "bit" | "cp")
+                        || matches!(m.as_str(), "ldir" | "lddr" | "ldi" | "ldd" | "push" | "pop" | "ex")
+                            && ops.iter().any(|o| o.to_ascii_lowercase().contains(idx_reg))
+                        || matches!(m.as_str(), "ldir" | "lddr" | "ldi" | "ldd" | "rld" | "rrd");
+                    // A write may only target other fixed addresses that miss `S`.
+                    let safe_write = m == "ld"
+                        && ops.len() == 2
+                        && parse_mem_ref(&ops[0]).is_some_and(|a| !mem_ranges_overlap(a, 2, slot, 2));
+                    let touches_idx_reg = ops.iter().any(|o| o.trim().eq_ignore_ascii_case(idx_reg));
+                    if matches!(m.as_str(), "jp" | "jr" | "djnz" | "call" | "rst" | "ret" | "reti" | "retn" | "halt")
+                        || (writes_mem && !safe_write)
+                        || touches_idx_reg
+                        || inst_touches_mem_range_sz(&kinds[k], slot, 2)
+                    {
+                        break;
+                    }
+                }
+            }
+            k += 1;
+        }
+        let Some((rk, pair)) = reload else { continue };
+        if !sb_slot_dead_after_load(&kinds, &label_pos, rk, lines.len(), slot, 2) {
+            continue;
+        }
+        let (lo, hi) = match pair {
+            "de" => ("e", "d"),
+            "bc" => ("c", "b"),
+            _ => ("l", "h"),
+        };
+        drop.extend([idx, i1, i2]);
+        replace.insert(
+            rk,
+            [
+                format!("    ld {lo}, {}", lo_src.trim()),
+                format!("    ld {hi}, {}", hi_src.trim()),
+            ],
+        );
+    }
+    if replace.is_empty() {
+        return (lines.to_vec(), false);
+    }
+    let mut out = Vec::with_capacity(lines.len());
+    for (i, l) in lines.iter().enumerate() {
+        if drop.contains(&i) {
+            continue;
+        }
+        if let Some(r) = replace.get(&i) {
+            out.extend(r.iter().cloned());
+        } else {
+            out.push(l.clone());
+        }
+    }
+    (out, true)
+}
+
