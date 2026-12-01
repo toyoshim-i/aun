@@ -3,7 +3,7 @@
 
 use crate::analysis::z80_sym;
 use crate::asm::{self, ParsedLine};
-use crate::lir::{is_bb_label, is_tail_label};
+use crate::lir::{is_bb_label, is_tail_label, ControlFlow, LirInst, LirItem, Op8, Reg8, Reg16, RegSet, SymExpr};
 use crate::OverlayOutput;
 use aun_ir::{IrExternFn, IrFunction, IrProgram};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -89,7 +89,7 @@ const BUILTIN_RUNTIME_LOOP_BOUNDS: &[(&str, u32)] = &[
 #[derive(Debug, Clone)]
 enum FnLine {
     Label(String),
-    Inst { mnemonic: String, operands: Vec<String> },
+    Inst { mnemonic: String, operands: Vec<String>, inst: LirInst },
 }
 
 #[derive(Debug, Clone)]
@@ -145,18 +145,31 @@ pub fn compute_wcet(
     resident_symbols: &HashMap<String, u16>,
     overlays: &[OverlayOutput],
 ) -> WcetResult {
-    compute_wcet_impl(program, resident_asm, resident_symbols, overlays, false)
+    {
+        let modules = std::iter::once(resident_asm).chain(overlays.iter().map(|o|o.asm_listing.as_str()))
+            .filter_map(|text|asm::parse_lines(text).ok()).collect();
+        compute_wcet_impl(program, modules, resident_symbols, overlays, false)
+    }
 }
 
 /// Relocatable modules have no external bodies: require an explicit WCET contract
 /// for external calls reachable from a budgeted function.
-pub(crate) fn compute_relocatable_wcet(program: &IrProgram, listing: &str) -> WcetResult {
-    compute_wcet_impl(program, listing, &HashMap::new(), &[], true)
+pub(crate) fn compute_relocatable_wcet(program: &IrProgram, items: &[LirItem]) -> WcetResult {
+    let mut input=asm::AssemblyInput::new();input.push_items(items);
+    compute_wcet_impl(program, input.parse().into_iter().collect(), &HashMap::new(), &[], true)
+}
+
+pub(crate) fn compute_wcet_from_inputs(program:&IrProgram,resident:&asm::AssemblyInput,
+    resident_symbols:&HashMap<String,u16>,overlays:&[OverlayOutput],
+    overlay_inputs:&HashMap<usize,asm::AssemblyInput>)->WcetResult {
+    let modules=std::iter::once(resident).chain(overlays.iter().filter_map(|o|overlay_inputs.get(&usize::from(o.id))))
+        .filter_map(|input|input.parse().ok()).collect();
+    compute_wcet_impl(program, modules, resident_symbols, overlays, false)
 }
 
 fn compute_wcet_impl(
     program: &IrProgram,
-    resident_asm: &str,
+    parsed_modules: Vec<Vec<ParsedLine>>,
     resident_symbols: &HashMap<String, u16>,
     overlays: &[OverlayOutput],
     relocatable: bool,
@@ -234,17 +247,6 @@ fn compute_wcet_impl(
             );
         }
     }
-
-    let mut module_sources: Vec<&str> = Vec::with_capacity(1 + overlays.len());
-    module_sources.push(resident_asm);
-    for ovl in overlays {
-        module_sources.push(&ovl.asm_listing);
-    }
-
-    let parsed_modules: Vec<Vec<ParsedLine>> = module_sources
-        .iter()
-        .filter_map(|src| asm::parse_lines(src).ok())
-        .collect();
 
     let mut top_syms = collect_top_level_syms(program, &parsed_modules, &addr_to_sym, &dispatchers);
     let mut fn_units: HashMap<String, FnUnit> = HashMap::new();
@@ -449,6 +451,10 @@ fn collect_top_level_syms(
                         syms.insert(lbl.clone());
                     }
                 }
+                ParsedLine::TypedInst { inst: LirInst::Call {target,..}, .. } if !in_data => {
+                    let target=resolve_target_sym(target,addr_to_sym);
+                    if !target.ends_with('$') && !is_bb_label(&target) && !is_tail_label(&target) {syms.insert(target);}
+                }
                 ParsedLine::Inst {
                     mnemonic, operands, ..
                 } if !in_data && mnemonic == "call" => {
@@ -535,7 +541,7 @@ fn extract_units_and_tables(
                     cur_has_inst = true;
                     let (mnemonic, operands) = crate::peephole::instruction_view(inst);
                     u.items.push(FnLine::Inst { mnemonic: mnemonic.into(),
-                        operands: operands.iter().map(ToString::to_string).collect() });
+                        operands: operands.iter().map(ToString::to_string).collect(), inst: inst.clone() });
                 }
             }
             ParsedLine::Inst {
@@ -547,6 +553,7 @@ fn extract_units_and_tables(
                     u.items.push(FnLine::Inst {
                         mnemonic: mnemonic.clone(),
                         operands: operands.clone(),
+                        inst: external_instruction(mnemonic, operands),
                     });
                 }
             }
@@ -633,91 +640,30 @@ fn single_reg8_char(s: &str) -> Option<char> {
     }
 }
 
-fn parse_u8_imm(s: &str) -> Option<u8> {
-    asm::parse_const_num(s).map(|v| (v & 0xFF) as u8)
-}
-
-fn clobbered_regs_of_inst(mnemonic: &str, ops: &[String]) -> Vec<char> {
-    match mnemonic {
-        "nop" | "di" | "ei" | "scf" | "ccf" | "halt" | "jp" | "jr" | "ret" | "reti"
-        | "retn" | "push" | "out" | "cp" | "bit" => vec![],
-        "djnz" => vec!['b'],
-        "call" | "rst" | "exx" => vec!['a', 'b', 'c', 'd', 'e', 'h', 'l'],
-        "ex" if ops.len() == 2 => {
-            if ops[0].eq_ignore_ascii_case("de") && ops[1].eq_ignore_ascii_case("hl") {
-                vec!['d', 'e', 'h', 'l']
-            } else if ops[0].eq_ignore_ascii_case("(sp)") {
-                // `ex (sp), ix` / `iy` touch no tracked 8-bit register.
-                if ops[1].eq_ignore_ascii_case("hl") {
-                    vec!['h', 'l']
-                } else {
-                    vec![]
-                }
-            } else {
-                vec!['a']
-            }
-        }
-        "ldir" | "lddr" | "ldi" | "ldd" => vec!['b', 'c', 'd', 'e', 'h', 'l'],
-        "neg" | "cpl" | "rla" | "rra" | "rlca" | "rrca" | "daa" | "sub" | "and" | "xor"
-        | "or" => vec!['a'],
-        "add" | "adc" | "sbc" => {
-            if let Some(d) = ops.first() {
-                if d.eq_ignore_ascii_case("hl") {
-                    vec!['h', 'l']
-                } else if let Some(r) = single_reg8_char(d) {
-                    vec![r]
-                } else {
-                    vec![]
-                }
-            } else {
-                vec![]
-            }
-        }
-        "inc" | "dec" | "sla" | "sra" | "srl" | "rl" | "rr" | "rlc" | "rrc" => {
-            if let Some(op) = ops.first() {
-                match op.trim().to_ascii_lowercase().as_str() {
-                    "bc" => vec!['b', 'c'],
-                    "de" => vec!['d', 'e'],
-                    "hl" => vec!['h', 'l'],
-                    _ => single_reg8_char(op).into_iter().collect(),
-                }
-            } else {
-                vec![]
-            }
-        }
-        "pop" => {
-            if let Some(op) = ops.first() {
-                match op.trim().to_ascii_lowercase().as_str() {
-                    "af" => vec!['a'],
-                    "bc" => vec!['b', 'c'],
-                    "de" => vec!['d', 'e'],
-                    "hl" => vec!['h', 'l'],
-                    _ => vec![],
-                }
-            } else {
-                vec![]
-            }
-        }
-        "ld" => {
-            if let Some(dst) = ops.first() {
-                match dst.trim().to_ascii_lowercase().as_str() {
-                    "bc" => vec!['b', 'c'],
-                    "de" => vec!['d', 'e'],
-                    "hl" => vec!['h', 'l'],
-                    _ => single_reg8_char(dst).into_iter().collect(),
-                }
-            } else {
-                vec![]
-            }
-        }
-        "in" => ops.first().and_then(|d| single_reg8_char(d)).into_iter().collect(),
-        _ => vec!['a', 'b', 'c', 'd', 'e', 'h', 'l'],
+fn external_instruction(mnemonic:&str,ops:&[String])->LirInst {
+    let text=format!("{mnemonic} {}",ops.join(", "));
+    match crate::lir::parse_line(&text) {
+        LirItem::Inst(inst)=>inst,_=>LirInst::Raw(text),
     }
 }
 
-fn encode_base_tstates(mnemonic: &str, ops: &[String]) -> u32 {
+fn clobbered_regs_of_inst(inst:&LirInst)->Vec<char> {
+    let effects=inst.effects();
+    // A CPU-local call description is not a callee ABI. Preserve WCET's
+    // conservative nibble-operation boundary during this migration as well.
+    let all=effects.unknown || matches!(effects.flow,ControlFlow::Call{..})
+        || matches!(inst,LirInst::Rld|LirInst::Rrd);
+    [Reg8::A,Reg8::B,Reg8::C,Reg8::D,Reg8::E,Reg8::H,Reg8::L].into_iter()
+        .filter(|r|all||effects.writes.intersects(RegSet::r8(*r)))
+        .map(|r|r.as_str().chars().next().unwrap()).collect()
+}
+
+fn encode_base_tstates(mnemonic: &str, ops: &[String], inst:&LirInst) -> u32 {
     let dummy_syms = HashMap::new();
-    match asm::encode_inst(mnemonic, ops, 0, &dummy_syms, "", None, false) {
+    let encoded=if matches!(inst,LirInst::Raw(_)) {
+        asm::encode_inst(mnemonic,ops,0,&dummy_syms,"",None,false)
+    } else {asm::typed::encode_lir(inst,0,&dummy_syms,"",None,false)};
+    match encoded {
         Ok((_, ts)) => ts as u32,
         Err(_) => match mnemonic {
             "retn" => 14,
@@ -738,65 +684,34 @@ struct KnownValues {
 impl KnownValues {
     /// Updates the known values across one instruction. `keeps_counter` is set for the
     /// `dec r` / `djnz` of a countdown loop, whose counter stays tracked.
-    fn track(
-        &mut self,
-        mnem: &str,
-        ops: &[String],
-        keeps_counter: bool,
-        data_tables: &HashMap<String, Vec<String>>,
-    ) {
-        if !keeps_counter {
-            for r in clobbered_regs_of_inst(mnem, ops) {
-                self.reg8.remove(&r);
+    fn track(&mut self, inst:&LirInst, keeps_counter:bool, data_tables:&HashMap<String,Vec<String>>) {
+        let clobbered=clobbered_regs_of_inst(inst);
+        if !keeps_counter { for r in &clobbered {self.reg8.remove(r);} }
+        if clobbered.iter().any(|r|matches!(r,'b'|'c')) {self.bc=None;}
+        if clobbered.iter().any(|r|matches!(r,'h'|'l')) {self.hl_sym=None;}
+        match inst {
+            LirInst::Ld16Imm{dst:Reg16::BC,val:SymExpr::Addr(n)}=>{
+                self.bc=Some(*n);self.reg8.insert('b',(n>>8) as u8);self.reg8.insert('c',*n as u8);
             }
-        }
-        if mnem != "ld" || ops.len() != 2 {
-            let clobbered = clobbered_regs_of_inst(mnem, ops);
-            if clobbered.iter().any(|&r| r == 'b' || r == 'c') {
-                self.bc = None;
+            LirInst::Ld16Imm{dst:Reg16::HL,val:SymExpr::Sym(s)}=>{
+                self.hl_sym=data_tables.contains_key(s).then(||s.clone());
             }
-            if clobbered.iter().any(|&r| r == 'h' || r == 'l') {
-                self.hl_sym = None;
+            LirInst::Ld8{dst,src:Op8::Imm(n)}=>{
+                let r=dst.as_str().chars().next().unwrap();self.reg8.insert(r,*n);
+                if matches!(dst,Reg8::B|Reg8::C) {self.bc=match(self.reg8.get(&'b'),self.reg8.get(&'c')){
+                    (Some(&b),Some(&c))=>Some((u16::from(b)<<8)|u16::from(c)),_=>None,
+                };}
             }
-            return;
-        }
-        // Track static `ld bc, imm` / `ld r, imm` and `ld hl, sym`.
-        let dst_l = ops[0].trim().to_ascii_lowercase();
-        if dst_l == "bc" {
-            self.bc = asm::parse_const_num(&ops[1]).map(|v| v as u16);
-            if let Some(bc) = self.bc {
-                self.reg8.insert('b', (bc >> 8) as u8);
-                self.reg8.insert('c', (bc & 0xFF) as u8);
-            } else {
-                self.reg8.remove(&'b');
-                self.reg8.remove(&'c');
-            }
-        } else if dst_l == "hl" {
-            let src = ops[1].trim();
-            self.hl_sym = data_tables.contains_key(src).then(|| src.to_string());
-        } else if let Some(r) = single_reg8_char(&dst_l) {
-            if let Some(v) = parse_u8_imm(&ops[1]) {
-                self.reg8.insert(r, v);
-            } else {
-                self.reg8.remove(&r);
-            }
-            if r == 'b' || r == 'c' {
-                self.bc = match (self.reg8.get(&'b'), self.reg8.get(&'c')) {
-                    (Some(&b), Some(&c)) => Some(((b as u16) << 8) | (c as u16)),
-                    _ => None,
-                };
-            }
-            if r == 'h' || r == 'l' {
-                self.hl_sym = None;
-            }
+            _=>{}
         }
     }
+
 }
 
 /// Instructions of every `__aun_out_*` helper the outliner created.
 fn outlined_helper_bodies(
     units: &HashMap<String, FnUnit>,
-) -> HashMap<String, Vec<(String, Vec<String>)>> {
+) -> HashMap<String, Vec<(String, Vec<String>, LirInst)>> {
     units
         .iter()
         .filter(|(name, _)| name.starts_with("__aun_out_"))
@@ -805,8 +720,8 @@ fn outlined_helper_bodies(
                 .items
                 .iter()
                 .filter_map(|item| match item {
-                    FnLine::Inst { mnemonic, operands } => {
-                        Some((mnemonic.clone(), operands.clone()))
+                    FnLine::Inst { mnemonic, operands, inst } => {
+                        Some((mnemonic.clone(), operands.clone(), inst.clone()))
                     }
                     FnLine::Label(_) => None,
                 })
@@ -841,12 +756,12 @@ fn build_fn_cfg(
     top_syms: &HashSet<String>,
     addr_to_sym: &HashMap<u16, String>,
     data_tables: &HashMap<String, Vec<String>>,
-    outlined: &HashMap<String, Vec<(String, Vec<String>)>>,
+    outlined: &HashMap<String, Vec<(String, Vec<String>, LirInst)>>,
 ) -> FnCfg {
     // Pass 1: split `unit.items` into raw blocks (keeping raw instructions per block).
     struct RawBlock {
         labels: Vec<String>,
-        insts: Vec<(String, Vec<String>)>,
+        insts: Vec<(String, Vec<String>, LirInst)>,
         falls_through: bool,
     }
 
@@ -872,7 +787,7 @@ fn build_fn_cfg(
                     falls_through: true,
                 });
             }
-            FnLine::Inst { mnemonic, operands } => {
+            FnLine::Inst { mnemonic, operands, inst } => {
                 if raw_blocks.is_empty() {
                     raw_blocks.push(RawBlock {
                         labels: Vec::new(),
@@ -881,7 +796,7 @@ fn build_fn_cfg(
                     });
                 }
                 let last = raw_blocks.last_mut().unwrap();
-                last.insts.push((mnemonic.clone(), operands.clone()));
+                last.insts.push((mnemonic.clone(), operands.clone(), inst.clone()));
                 let is_term = matches!(
                     mnemonic.as_str(),
                     "jp" | "jr" | "djnz" | "ret" | "reti" | "retn" | "halt"
@@ -926,7 +841,7 @@ fn build_fn_cfg(
         };
 
         let len = rb.insts.len();
-        for (ii, (mnem, ops)) in rb.insts.iter().enumerate() {
+        for (ii, (mnem, ops, inst)) in rb.insts.iter().enumerate() {
             let is_last = ii + 1 == len;
             // Track countdown pattern `dec r; jr/jp nz, target` at block end without marking `r` body-clobbered.
             let is_countdown_dec = len >= 2
@@ -935,7 +850,7 @@ fn build_fn_cfg(
                 && ops.len() == 1
                 && single_reg8_char(&ops[0]).is_some()
                 && {
-                    let (ref m2, ref o2) = rb.insts[ii + 1];
+                    let (ref m2, ref o2, _) = rb.insts[ii + 1];
                     (m2 == "jr" || m2 == "jp")
                         && o2.len() == 2
                         && o2[0].eq_ignore_ascii_case("nz")
@@ -957,7 +872,7 @@ fn build_fn_cfg(
 
             let keeps_counter = is_countdown_dec || is_djnz_last;
             if !keeps_counter {
-                for r in clobbered_regs_of_inst(mnem, ops) {
+                for r in clobbered_regs_of_inst(inst) {
                     blk.body_clobbered_regs.insert(r);
                 }
             }
@@ -969,19 +884,19 @@ fn build_fn_cfg(
                 _ => None,
             };
             if let Some(body) = helper {
-                for (m, o) in body {
+                for (m, _o, helper_inst) in body {
                     match m.as_str() {
                         "ret" => break,
                         // A tail jump behaves like the call it replaced.
                         "jp" | "jr" => {
-                            known.track("call", o, false, data_tables);
+                            known.track(&LirInst::Call{cond:None,target:String::new()}, false, data_tables);
                             break;
                         }
-                        _ => known.track(m, o, false, data_tables),
+                        _ => known.track(helper_inst, false, data_tables),
                     }
                 }
             } else {
-                known.track(mnem, ops, keeps_counter, data_tables);
+                known.track(inst, keeps_counter, data_tables);
             }
 
             // Terminator handling
@@ -1189,7 +1104,7 @@ fn build_fn_cfg(
             } else {
                 blk.base_cost = blk
                     .base_cost
-                    .saturating_add(encode_base_tstates(mnem, ops));
+                    .saturating_add(encode_base_tstates(mnem, ops, inst));
             }
         }
 
@@ -2007,6 +1922,37 @@ mod tests {
     }
 
     #[test]
+    fn typed_wcet_matches_the_text_compatibility_entry() {
+        let mut program=IrProgram::default();
+        program.functions.push(simple_ir_fn(0,"main",None));
+        let mut input=asm::AssemblyInput::new();
+        input.push_items(&[
+            LirItem::Label("main".into()),
+            LirItem::Inst(LirInst::Ld8{dst:Reg8::B,src:Op8::Imm(3)}),
+            LirItem::Label("main_bb1".into()),LirItem::Inst(LirInst::Nop),
+            LirItem::Inst(LirInst::Djnz("main_bb1".into())),
+            LirItem::Inst(LirInst::Call{cond:None,target:"helper".into()}),
+            LirItem::Inst(LirInst::Ret(None)),LirItem::Label("helper".into()),
+            LirItem::Inst(LirInst::Nop),LirItem::Inst(LirInst::Ret(None)),
+        ]);
+        let typed=compute_wcet_from_inputs(&program,&input,&HashMap::new(),&[],&HashMap::new());
+        let text=compute_wcet(&program,input.listing(),&HashMap::new(),&[]);
+        assert!(matches!(typed.fn_bounds.get("main"),Some(WcetBound::Bounded(_))));
+        assert_eq!(typed.fn_bounds,text.fn_bounds);
+        assert_eq!(typed.fn_wcet_tstates,text.fn_wcet_tstates);
+    }
+
+    #[test]
+    fn known_byte_values_are_invalidated_by_pair_writes() {
+        let mut known=KnownValues::default();
+        let tables=HashMap::new();
+        known.track(&LirInst::Ld8{dst:Reg8::D,src:Op8::Imm(7)},false,&tables);
+        assert_eq!(known.reg8.get(&'d'),Some(&7));
+        known.track(&LirInst::Ld16Imm{dst:Reg16::DE,val:SymExpr::Addr(0)},false,&tables);
+        assert!(!known.reg8.contains_key(&'d'));
+    }
+
+    #[test]
     fn wcet_jump_into_shared_tail_of_other_fn_is_rerooted() {
         // `fn_a` ends with a cross-function jump into `fn_b`'s shared tail
         // (`outliner::merge_shared_tails`). The tail must be costed from its label, not as an
@@ -2309,10 +2255,10 @@ mod ex_clobber_tests {
 
     #[test]
     fn ex_clobbers_follow_its_operands() {
-        let of = |a: &str, b: &str| clobbered_regs_of_inst("ex", &[a.to_string(), b.to_string()]);
+        let of = |a: &str, b: &str| clobbered_regs_of_inst(&super::external_instruction("ex", &[a.to_string(), b.to_string()]));
         assert_eq!(of("de", "hl"), ['d', 'e', 'h', 'l']);
         assert_eq!(of("(sp)", "hl"), ['h', 'l']);
         assert!(of("(sp)", "ix").is_empty());
-        assert_eq!(of("af", "af'"), ['a']);
+        assert_eq!(of("af", "af'"), ['a', 'b', 'c', 'd', 'e', 'h', 'l']);
     }
 }

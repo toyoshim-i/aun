@@ -1,7 +1,7 @@
 //! Built-in Z80 assembler with SDASZ80 (`.s`) compatibility and T-state accounting.
 
 mod input;
-mod typed;
+pub(crate) mod typed;
 pub(crate) use input::{AssemblyInput, initializer_rom, startup_initializer};
 use input::InputLine;
 use crate::lir::{Cond, LirInst};

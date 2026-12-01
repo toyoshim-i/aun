@@ -105,7 +105,7 @@ impl AssemblyInput {
         self.listing.push_str(&text);
         self.next_line += text.bytes().filter(|b| *b == b'\n').count();
     }
-    pub(super) fn parse(&self) -> Result<Vec<ParsedLine>, String> {
+    pub(crate) fn parse(&self) -> Result<Vec<ParsedLine>, String> {
         parse_inputs(self.lines.iter().cloned())
     }
 }

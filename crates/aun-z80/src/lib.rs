@@ -443,8 +443,7 @@ pub fn compile_z80_sdasz80(
             ));
         }
     }
-    let listing = lir::format_zilog_lir(&items);
-    let wcet_res = wcet::compute_relocatable_wcet(program, &listing);
+    let wcet_res = wcet::compute_relocatable_wcet(program, &items);
     wcet::verify_cycle_budgets(program, &wcet_res)?;
     let (sdas, ram_bytes) = sdasz80::emit_sdasz80_lir_with_size(
         module_name, &items, program, &layout, opts.symbol_prefix.as_deref(),
@@ -652,7 +651,7 @@ pub fn compile_z80_with_external_asms(
                              resolved_syms: &HashMap<String, u16>,
                              resolved_spans: &[(u16, u16)],
                              pass1: bool|
-     -> Result<(String, asm::AsmOutput, u16, Vec<String>, Vec<lir::LirItem>), String> {
+     -> Result<(asm::AssemblyInput, asm::AsmOutput, u16, Vec<String>, Vec<lir::LirItem>), String> {
         let mut ram_global_aliases: Vec<(String, u16)> = Vec::new();
         for entry in &cur_layout.global_entries {
             if let Some(g) = program.globals.get(entry.global_id as usize)
@@ -779,8 +778,7 @@ pub fn compile_z80_with_external_asms(
             }
         }
         let assembled = asm::assemble_input(&assembly, cur_opts.code_origin, cur_layout.ram_end, &implicit_global_externs)?;
-        let full_asm = assembly.listing().to_string();
-        Ok((full_asm, assembled, extra_stack, packed.warnings, final_lir))
+        Ok((assembly, assembled, extra_stack, packed.warnings, final_lir))
     };
 
     if opts.auto_ram_base {
@@ -871,7 +869,7 @@ pub fn compile_z80_with_external_asms(
                           resolved_syms: &HashMap<String, u16>,
                           resolved_spans: &[(u16, u16)],
                           pass1: bool|
-     -> Result<(String, asm::AsmOutput, u16, Vec<String>, Vec<lir::LirItem>), String> {
+     -> Result<(asm::AssemblyInput, asm::AsmOutput, u16, Vec<String>, Vec<lir::LirItem>), String> {
         assemble_resident(
             cur_plan,
             &layout,
@@ -892,6 +890,7 @@ pub fn compile_z80_with_external_asms(
     let mut overlay_extra_stack: u16 = 0;
     // Final code of each overlay blob, for the stack bound over the whole program.
     let mut blob_lir: HashMap<usize, Vec<lir::LirItem>> = HashMap::new();
+    let mut blob_inputs: HashMap<usize, asm::AssemblyInput> = HashMap::new();
     let mut budget_errors: Vec<String> = Vec::new();
     let mut overlay_report_entries: Vec<OverlayBudgetEntry> = Vec::new();
 
@@ -1477,6 +1476,7 @@ pub fn compile_z80_with_external_asms(
                 codegen::append_overlay_external_asms(&mut external_text, blob, external_asms);
                 ovl_input.push_external_text(&external_text);
                 let ovl_asm = ovl_input.listing().to_string();
+                blob_inputs.insert(bi, ovl_input.clone());
 
                 let ovl_assembled = asm::assemble_input(
                     &ovl_input,
@@ -1771,7 +1771,7 @@ pub fn compile_z80_with_external_asms(
         }
     }
 
-    let wcet_res = wcet::compute_wcet(program, &full_asm, &assembled.symbols, &overlays);
+    let wcet_res = wcet::compute_wcet_from_inputs(program, &full_asm, &assembled.symbols, &overlays, &blob_inputs);
     wcet::verify_cycle_budgets(program, &wcet_res)?;
 
     let final_ram_end = assembled.ram_end.max(layout.ram_end);
@@ -1922,7 +1922,7 @@ pub fn compile_z80_with_external_asms(
     Ok(LinkOutput {
         resident_bin: assembled.bytes,
         overlays,
-        asm_listing: full_asm,
+        asm_listing: full_asm.listing().to_string(),
         symbols: assembled.symbols,
         code_origin: assembled.origin,
         ram_base: layout.ram_base,

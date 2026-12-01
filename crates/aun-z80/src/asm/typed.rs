@@ -64,7 +64,7 @@ fn cb(base: u8, target: Op8, bit: bool) -> Result<(Vec<u8>, u8), String> {
     }
 }
 
-pub(super) fn encode_lir(
+pub(crate) fn encode_lir(
     inst: &LirInst,
     pc: u16,
     symbols: &HashMap<String, i32>,
