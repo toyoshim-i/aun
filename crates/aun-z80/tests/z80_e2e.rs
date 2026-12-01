@@ -12254,6 +12254,7 @@ fn z80_e2e_superopt_semantics_match_reference_emulator() {
             })
             .unwrap_or_else(|| panic!("`{text}` did not parse"));
         assert!(is_supported(&inst), "`{text}` should be modeled");
+        let effects = inst.effects();
         let code = aun_z80::asm::assemble_z80(&format!("    {}\n    halt\n", inst.format_zilog()), 0)
             .unwrap_or_else(|e| panic!("assemble `{text}`: {e}"));
         for _ in 0..400 {
@@ -12271,6 +12272,46 @@ fn z80_e2e_superopt_semantics_match_reference_emulator() {
                 cpu.step(&mut hal);
             }
             let got = [cpu.a, cpu.f, cpu.b, cpu.c, cpu.d, cpu.e, cpu.h, cpu.l];
+            // Verify the shared effect description against actual machine-code
+            // execution, independently of the instruction match in effects().
+            for i in 0..8 {
+                let written = if i == 1 {
+                    effects.flags_written.bits()
+                } else if effects.writes.bits() & (1 << i) != 0 {
+                    0xff
+                } else {
+                    0
+                };
+                let relevant = if i == 1 { F_DOCUMENTED } else { 0xff };
+                assert_eq!((r[i] ^ got[i]) & relevant & !written, 0,
+                    "undeclared write by `{text}` to register {i}");
+                // A non-input bit must not influence any declared output.
+                // exec's semantics are cross-checked against the emulator below.
+                for bit in 0..8 {
+                    let read = if i == 1 {
+                        effects.flags_read.bits() & (1 << bit) != 0
+                    } else {
+                        effects.reads.bits() & (1 << i) != 0
+                    };
+                    if read || (i == 1 && F_DOCUMENTED & (1 << bit) == 0) {
+                        continue;
+                    }
+                    let mut alternate = init;
+                    alternate.r[i] ^= 1 << bit;
+                    assert!(exec(&inst, &mut alternate));
+                    for j in 0..8 {
+                        let output = if j == 1 {
+                            effects.flags_written.bits()
+                        } else if effects.writes.bits() & (1 << j) != 0 {
+                            0xff
+                        } else {
+                            0
+                        };
+                        assert_eq!((alternate.r[j] ^ model.r[j]) & output, 0,
+                            "undeclared input to `{text}`: register {i}, bit {bit}, output {j}");
+                    }
+                }
+            }
             for i in 0..8 {
                 let mask = if i == 1 { F_DOCUMENTED } else { 0xFF };
                 assert_eq!(
