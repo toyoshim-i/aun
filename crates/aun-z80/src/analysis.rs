@@ -272,6 +272,26 @@ impl ProgramAnalysis {
                 }
             }
         }
+        // Transitive IY safety: a function cannot keep a value in `IY` across calls if it or any
+        // transitive callee executes `InlineAsm`, `CallIndirect`, or an `ExternCall` not known to
+        // preserve `IY` (those callees do not save/restore `IY`).
+        let mut can_use_iy: Vec<bool> = program
+            .functions
+            .iter()
+            .map(|f| can_use_iy_in_fn(program, f))
+            .collect();
+        loop {
+            let mut changed = false;
+            for i in 0..n {
+                if can_use_iy[i] && callees[i].iter().any(|&c| !can_use_iy[c]) {
+                    can_use_iy[i] = false;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
         let mut machine_method_fns: HashSet<usize> = HashSet::new();
         for mdef in &program.machines {
             let prefix = format!("{}::", mdef.name);
@@ -472,7 +492,7 @@ impl ProgramAnalysis {
                 && !addr_taken_fns.contains(&i)
                 && !machine_method_fns.contains(&i);
             let ix_slot = ix_param_slot.or(ix_local_slot);
-            let iy_bb_ptrs = if can_use_iy_in_fn(program, func) {
+            let iy_bb_ptrs = if can_use_iy[i] {
                 detect_iy_bb_ptrs(
                     program,
                     func,
@@ -789,7 +809,7 @@ impl ProgramAnalysis {
         // try promoting a multi-block secondary pointer (`iy_fn_ptr`) to `IY`, falling back to
         // single-block `iy_bb_ptrs`.
         for (i, func) in program.functions.iter().enumerate() {
-            if !can_use_iy_in_fn(program, func) {
+            if !can_use_iy[i] {
                 continue;
             }
             if let Some(ref mut reg) = fns[i].ix_inner_region
@@ -1905,7 +1925,7 @@ fn can_use_iy_in_fn(program: &IrProgram, func: &IrFunction) -> bool {
     for bb in &func.blocks {
         for inst in &bb.insts {
             match inst {
-                // 32-bit multiply/divide helpers clobber `IY`, but their callers save it.
+                // 32-bit multiply/divide helpers preserve `IY`.
                 IrInst::InlineAsm { .. } | IrInst::CallIndirect { .. } => return false,
                 IrInst::ExternCall { extern_fn, .. } => {
                     let safe = program.externs.get(*extern_fn as usize).is_some_and(|ef| {

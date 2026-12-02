@@ -17234,5 +17234,167 @@ fn z80_e2e_issue124_collide_walls_loop_carried_ptr_in_iy() {
     }
 }
 
+#[test]
+fn z80_e2e_issue145_iy_preserved_across_32bit_helpers_and_call_indirect() {
+    // #145: A caller holding a stepped struct-array pointer in `IY` across calls to
+    // non-inlined functions that invoke 32-bit mul/div/rem helpers (or indirect calls)
+    // must resume with `IY` intact.
+    let src = r#"
+        struct Seg { lo: i16, k: u16, n: i16 }
+        struct Ball { x: i16, acc: i16 }
+        const SEGS: [Seg; 4] = [
+            Seg { lo: 0i16, k: 300u16, n: 1i16 },
+            Seg { lo: 10i16, k: 500u16, n: 2i16 },
+            Seg { lo: 20i16, k: 700u16, n: 3i16 },
+            Seg { lo: 30i16, k: 900u16, n: 4i16 },
+        ];
+        static mut G_BALLS: [Ball; 2] = [
+            Ball { x: 25i16, acc: 0i16 },
+            Ball { x: 35i16, acc: 0i16 },
+        ];
+
+        #[inline(never)]
+        fn proj_mul32(x: i16, wi: u16) -> i16 {
+            let d: u32 = (x as u32) *% (SEGS[wi].k as u32);
+            (d >> 8u32) as i16
+        }
+
+        #[inline(never)]
+        fn proj_umulsat32(x: i16, wi: u16) -> i16 {
+            let d: u32 = (x as u32) *| (SEGS[wi].k as u32);
+            (d >> 8u32) as i16
+        }
+
+        #[inline(never)]
+        fn proj_smulsat32(x: i16, wi: u16) -> i16 {
+            let d: i32 = (x as i32) *| (SEGS[wi].k as i32);
+            (d >> 8i32) as i16
+        }
+
+        #[inline(never)]
+        fn proj_udivrem32(x: i16, wi: u16) -> i16 {
+            let num: u32 = ((x as u32) << 12u32) +% (SEGS[wi].k as u32);
+            let den: u32 = (SEGS[wi].k as u32) +% 17u32;
+            let q: u32 = num / den;
+            let r: u32 = num % den;
+            ((q +% r) & 0xFFu32) as i16
+        }
+
+        #[inline(never)]
+        fn proj_sdivrem32(x: i16, wi: u16) -> i16 {
+            let num: i32 = -(((x as i32) << 12i32) +% (SEGS[wi].k as i32));
+            let den: i32 = (SEGS[wi].k as i32) +% 19i32;
+            let q: i32 = num / den;
+            let r: i32 = num % den;
+            ((q +% r) as i16)
+        }
+
+        #[inline(never)]
+        fn walk_mul32(b: &mut Ball) {
+            for wi in 0u16..4u16 {
+                if b.x < SEGS[wi].lo {
+                    continue;
+                }
+                b.acc = b.acc +% proj_mul32(b.x, wi) +% SEGS[wi].n;
+            }
+        }
+
+        #[inline(never)]
+        fn walk_all(b: &mut Ball) {
+            for wi in 0u16..4u16 {
+                if b.x < SEGS[wi].lo {
+                    continue;
+                }
+                let t0: i16 = proj_umulsat32(b.x, wi);
+                let t1: i16 = proj_smulsat32(b.x, wi);
+                let t2: i16 = proj_udivrem32(b.x, wi);
+                let t3: i16 = proj_sdivrem32(b.x, wi);
+                b.acc = b.acc +% t0 +% t1 +% t2 +% t3 +% SEGS[wi].n;
+            }
+        }
+
+        pub fn run_mul32(i: u8) -> i16 {
+            G_BALLS[i].acc = 0i16;
+            walk_mul32(&mut G_BALLS[i]);
+            G_BALLS[i].acc
+        }
+
+        pub fn run_all(i: u8) -> i16 {
+            G_BALLS[i].acc = 0i16;
+            walk_all(&mut G_BALLS[i]);
+            G_BALLS[i].acc
+        }
+    "#;
+    let segs: [(i16, u16, i16); 4] = [(0, 300, 1), (10, 500, 2), (20, 700, 3), (30, 900, 4)];
+    let expected_all = |x: i16| -> i16 {
+        let mut acc: i16 = 0;
+        for &(lo, k, n) in &segs {
+            if x < lo {
+                continue;
+            }
+            let t0 = (((x as u32).saturating_mul(k as u32)) >> 8) as i16;
+            let t1 = (((x as i32).saturating_mul(k as i32)) >> 8) as i16;
+            let unum = ((x as u32) << 12).wrapping_add(k as u32);
+            let uden = (k as u32).wrapping_add(17);
+            let t2 = ((unum / uden).wrapping_add(unum % uden) & 0xFF) as i16;
+            let snum = -(((x as i32) << 12).wrapping_add(k as i32));
+            let sden = (k as i32).wrapping_add(19);
+            let t3 = (snum / sden).wrapping_add(snum % sden) as i16;
+            acc = acc
+                .wrapping_add(t0)
+                .wrapping_add(t1)
+                .wrapping_add(t2)
+                .wrapping_add(t3)
+                .wrapping_add(n);
+        }
+        acc
+    };
+    let prog_speed = aun_front::compile_str(0, src).expect("front");
+    let mut prog_size = prog_speed.clone();
+    prog_size.opt_goal = aun_ir::OptGoal::Size;
+    for (mode, prog, opts) in [
+        ("debug", &prog_speed, CompileOptions::debug()),
+        ("release_speed", &prog_speed, CompileOptions::release()),
+        ("release_size", &prog_size, CompileOptions::release()),
+    ] {
+        let out = aun_z80::compile_z80_with_options(prog, &[], opts)
+            .unwrap_or_else(|e| panic!("[{mode}]: {e}"));
+        if mode != "debug" {
+            let body = out
+                .asm_listing
+                .split("walk_mul32:\n")
+                .nth(1)
+                .expect("walk_mul32")
+                .split("\n\n")
+                .next()
+                .unwrap();
+            assert!(
+                body.contains("push iy") && body.contains("add iy, de"),
+                "[{mode}] walk_mul32 should keep SEGS pointer in IY across call:\n{body}"
+            );
+        }
+        let mut cpu = Z80::new();
+        let mut hal = MockHal::default();
+        cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+            .copy_from_slice(&out.resident_bin);
+        if let Some(&init) = out.symbols.get("__aun_startup_init") {
+            cpu.call(&mut hal, init, 0, 50_000);
+        }
+        cpu.a = 0;
+        cpu.call(&mut hal, out.symbols["run_mul32"], 0, 100_000);
+        assert_eq!(cpu.hl() as i16, 151, "[{mode}] run_mul32(0)");
+        cpu.a = 1;
+        cpu.call(&mut hal, out.symbols["run_mul32"], 1, 100_000);
+        assert_eq!(cpu.hl() as i16, 337, "[{mode}] run_mul32(1)");
+
+        cpu.a = 0;
+        cpu.call(&mut hal, out.symbols["run_all"], 0, 200_000);
+        assert_eq!(cpu.hl() as i16, expected_all(25), "[{mode}] run_all(0)");
+        cpu.a = 1;
+        cpu.call(&mut hal, out.symbols["run_all"], 1, 200_000);
+        assert_eq!(cpu.hl() as i16, expected_all(35), "[{mode}] run_all(1)");
+    }
+}
+
 #[path = "support/lir_effects.rs"]
 mod lir_effects;

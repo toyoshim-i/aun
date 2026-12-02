@@ -495,13 +495,14 @@ pub(super) fn emit_smulsat_helper(asm: &mut LirEmission) {
 
 /// Emits `__aun_umulsat32`: 32x32->32 unsigned saturating multiply.
 /// ABI matches `__aun_mul32`: `HLDE` = lhs, stacked rhs (destroyed, caller cleans),
-/// result in `HLDE`. Clobbers `A, B, C, F, IY`. Preserves `IX`.
+/// result in `HLDE`. Clobbers `A, B, C, F`. Preserves `IX, IY`.
 pub(super) fn emit_umulsat32_helper(asm: &mut LirEmission) {
     // MSB-first shift-add: the accumulator only grows, so any carry out of it saturates.
     {
         asm.emit_item(crate::lir::LirItem::Blank).unwrap();
         asm.emit_item(crate::lir::LirItem::Label("__aun_umulsat32".to_string()))
             .unwrap();
+        emit_inst!(asm, Push, b::r16(Reg16::IY)).unwrap();
         emit_inst!(asm, Push, b::r16(Reg16::HL)).unwrap();
         emit_inst!(asm, Push, b::r16(Reg16::DE)).unwrap();
         emit_inst!(asm, Ld, b::r16(Reg16::IY), b::imm(0)).unwrap();
@@ -526,18 +527,6 @@ pub(super) fn emit_umulsat32_helper(asm: &mut LirEmission) {
         emit_inst!(
             asm,
             Sla,
-            b::index_arg(crate::lir::IndexReg::IY, b::imm(6), false,)
-        )
-        .unwrap();
-        emit_inst!(
-            asm,
-            Rl,
-            b::index_arg(crate::lir::IndexReg::IY, b::imm(7), false,)
-        )
-        .unwrap();
-        emit_inst!(
-            asm,
-            Rl,
             b::index_arg(crate::lir::IndexReg::IY, b::imm(8), false,)
         )
         .unwrap();
@@ -545,6 +534,18 @@ pub(super) fn emit_umulsat32_helper(asm: &mut LirEmission) {
             asm,
             Rl,
             b::index_arg(crate::lir::IndexReg::IY, b::imm(9), false,)
+        )
+        .unwrap();
+        emit_inst!(
+            asm,
+            Rl,
+            b::index_arg(crate::lir::IndexReg::IY, b::imm(10), false,)
+        )
+        .unwrap();
+        emit_inst!(
+            asm,
+            Rl,
+            b::index_arg(crate::lir::IndexReg::IY, b::imm(11), false,)
         )
         .unwrap();
         emit_inst!(
@@ -614,24 +615,27 @@ pub(super) fn emit_umulsat32_helper(asm: &mut LirEmission) {
         .unwrap();
         emit_inst!(asm, Pop, b::r16(Reg16::BC)).unwrap();
         emit_inst!(asm, Pop, b::r16(Reg16::BC)).unwrap();
+        emit_inst!(asm, Pop, b::r16(Reg16::IY)).unwrap();
         emit_inst!(asm, Ret).unwrap();
     };
 }
 
 /// Emits `__aun_smulsat32`: 32x32->32 signed saturating multiply (same ABI as `__aun_mul32`).
 /// Multiplies magnitudes with `__aun_umulsat32`, then clamps by the sign of the product.
+/// Clobbers `A, B, C, F`. Preserves `IX, IY`.
 pub(super) fn emit_smulsat32_helper(asm: &mut LirEmission) {
     {
         asm.emit_item(crate::lir::LirItem::Blank).unwrap();
         asm.emit_item(crate::lir::LirItem::Label("__aun_smulsat32".to_string()))
             .unwrap();
+        emit_inst!(asm, Push, b::r16(Reg16::IY)).unwrap();
         emit_inst!(asm, Ld, b::r16(Reg16::IY), b::imm(0)).unwrap();
         emit_inst!(asm, Add, b::r16(Reg16::IY), b::r16(Reg16::SP)).unwrap();
         emit_inst!(asm, Ld, b::r8(Reg8::A), b::r8(Reg8::H)).unwrap();
         emit_inst!(
             asm,
             Xor,
-            b::index_arg(crate::lir::IndexReg::IY, b::imm(5), false,)
+            b::index_arg(crate::lir::IndexReg::IY, b::imm(7), false,)
         )
         .unwrap();
         emit_inst!(asm, Push, b::r16(Reg16::AF)).unwrap();
@@ -639,7 +643,7 @@ pub(super) fn emit_smulsat32_helper(asm: &mut LirEmission) {
             asm,
             Bit,
             b::imm(7),
-            b::index_arg(crate::lir::IndexReg::IY, b::imm(5), false)
+            b::index_arg(crate::lir::IndexReg::IY, b::imm(7), false)
         )
         .unwrap();
         emit_inst!(
@@ -653,37 +657,7 @@ pub(super) fn emit_smulsat32_helper(asm: &mut LirEmission) {
         emit_inst!(
             asm,
             Sub,
-            b::index_arg(crate::lir::IndexReg::IY, b::imm(2), false,)
-        )
-        .unwrap();
-        emit_inst!(
-            asm,
-            Ld,
-            b::index_arg(crate::lir::IndexReg::IY, b::imm(2), false),
-            b::r8(Reg8::A)
-        )
-        .unwrap();
-        emit_inst!(asm, Ld, b::r8(Reg8::A), b::imm(0)).unwrap();
-        emit_inst!(
-            asm,
-            Sbc,
-            b::r8(Reg8::A),
-            b::index_arg(crate::lir::IndexReg::IY, b::imm(3), false)
-        )
-        .unwrap();
-        emit_inst!(
-            asm,
-            Ld,
-            b::index_arg(crate::lir::IndexReg::IY, b::imm(3), false),
-            b::r8(Reg8::A)
-        )
-        .unwrap();
-        emit_inst!(asm, Ld, b::r8(Reg8::A), b::imm(0)).unwrap();
-        emit_inst!(
-            asm,
-            Sbc,
-            b::r8(Reg8::A),
-            b::index_arg(crate::lir::IndexReg::IY, b::imm(4), false)
+            b::index_arg(crate::lir::IndexReg::IY, b::imm(4), false,)
         )
         .unwrap();
         emit_inst!(
@@ -708,6 +682,36 @@ pub(super) fn emit_smulsat32_helper(asm: &mut LirEmission) {
             b::r8(Reg8::A)
         )
         .unwrap();
+        emit_inst!(asm, Ld, b::r8(Reg8::A), b::imm(0)).unwrap();
+        emit_inst!(
+            asm,
+            Sbc,
+            b::r8(Reg8::A),
+            b::index_arg(crate::lir::IndexReg::IY, b::imm(6), false)
+        )
+        .unwrap();
+        emit_inst!(
+            asm,
+            Ld,
+            b::index_arg(crate::lir::IndexReg::IY, b::imm(6), false),
+            b::r8(Reg8::A)
+        )
+        .unwrap();
+        emit_inst!(asm, Ld, b::r8(Reg8::A), b::imm(0)).unwrap();
+        emit_inst!(
+            asm,
+            Sbc,
+            b::r8(Reg8::A),
+            b::index_arg(crate::lir::IndexReg::IY, b::imm(7), false)
+        )
+        .unwrap();
+        emit_inst!(
+            asm,
+            Ld,
+            b::index_arg(crate::lir::IndexReg::IY, b::imm(7), false),
+            b::r8(Reg8::A)
+        )
+        .unwrap();
         asm.emit_item(crate::lir::LirItem::Label(
             "__aun_smulsat32_rpos".to_string(),
         ))
@@ -724,6 +728,21 @@ pub(super) fn emit_smulsat32_helper(asm: &mut LirEmission) {
             asm,
             Ld,
             b::r8(Reg8::C),
+            b::index_arg(crate::lir::IndexReg::IY, b::imm(6), false)
+        )
+        .unwrap();
+        emit_inst!(
+            asm,
+            Ld,
+            b::r8(Reg8::B),
+            b::index_arg(crate::lir::IndexReg::IY, b::imm(7), false)
+        )
+        .unwrap();
+        emit_inst!(asm, Push, b::r16(Reg16::BC)).unwrap();
+        emit_inst!(
+            asm,
+            Ld,
+            b::r8(Reg8::C),
             b::index_arg(crate::lir::IndexReg::IY, b::imm(4), false)
         )
         .unwrap();
@@ -735,25 +754,11 @@ pub(super) fn emit_smulsat32_helper(asm: &mut LirEmission) {
         )
         .unwrap();
         emit_inst!(asm, Push, b::r16(Reg16::BC)).unwrap();
-        emit_inst!(
-            asm,
-            Ld,
-            b::r8(Reg8::C),
-            b::index_arg(crate::lir::IndexReg::IY, b::imm(2), false)
-        )
-        .unwrap();
-        emit_inst!(
-            asm,
-            Ld,
-            b::r8(Reg8::B),
-            b::index_arg(crate::lir::IndexReg::IY, b::imm(3), false)
-        )
-        .unwrap();
-        emit_inst!(asm, Push, b::r16(Reg16::BC)).unwrap();
         emit_inst!(asm, Call, b::symbol("__aun_umulsat32".to_string())).unwrap();
         emit_inst!(asm, Pop, b::r16(Reg16::BC)).unwrap();
         emit_inst!(asm, Pop, b::r16(Reg16::BC)).unwrap();
         emit_inst!(asm, Pop, b::r16(Reg16::AF)).unwrap();
+        emit_inst!(asm, Pop, b::r16(Reg16::IY)).unwrap();
         emit_inst!(asm, Or, b::r8(Reg8::A)).unwrap();
         emit_inst!(
             asm,
@@ -804,11 +809,12 @@ pub(super) fn emit_smulsat32_helper(asm: &mut LirEmission) {
 
 /// Emits `__aun_mul32`: 32x32->32 wrapping multiply.
 /// Entry: `HLDE` = lhs (`HL` hi16, `DE` lo16), `[sp+2..3]` = rhs_lo, `[sp+4..5]` = rhs_hi.
-/// Return: `HLDE` = product (caller cleans stacked rhs). Clobbers `A, B, C, F, IY`. Preserves `IX`.
+/// Return: `HLDE` = product (caller cleans stacked rhs). Clobbers `A, B, C, F`. Preserves `IX, IY`.
 pub(super) fn emit_mul32_helper(asm: &mut LirEmission) {
     asm.emit_item(crate::lir::LirItem::Blank).unwrap();
     asm.emit_item(crate::lir::LirItem::Label("__aun_mul32".to_string()))
         .unwrap();
+    emit_inst!(asm, Push, b::r16(Reg16::IY)).unwrap();
     emit_inst!(asm, Push, b::r16(Reg16::HL)).unwrap();
     emit_inst!(asm, Push, b::r16(Reg16::DE)).unwrap();
     emit_inst!(asm, Ld, b::r16(Reg16::IY), b::imm(0)).unwrap();
@@ -826,18 +832,6 @@ pub(super) fn emit_mul32_helper(asm: &mut LirEmission) {
     emit_inst!(
         asm,
         Sla,
-        b::index_arg(crate::lir::IndexReg::IY, b::imm(6), false,)
-    )
-    .unwrap();
-    emit_inst!(
-        asm,
-        Rl,
-        b::index_arg(crate::lir::IndexReg::IY, b::imm(7), false,)
-    )
-    .unwrap();
-    emit_inst!(
-        asm,
-        Rl,
         b::index_arg(crate::lir::IndexReg::IY, b::imm(8), false,)
     )
     .unwrap();
@@ -845,6 +839,18 @@ pub(super) fn emit_mul32_helper(asm: &mut LirEmission) {
         asm,
         Rl,
         b::index_arg(crate::lir::IndexReg::IY, b::imm(9), false,)
+    )
+    .unwrap();
+    emit_inst!(
+        asm,
+        Rl,
+        b::index_arg(crate::lir::IndexReg::IY, b::imm(10), false,)
+    )
+    .unwrap();
+    emit_inst!(
+        asm,
+        Rl,
+        b::index_arg(crate::lir::IndexReg::IY, b::imm(11), false,)
     )
     .unwrap();
     emit_inst!(
@@ -895,6 +901,7 @@ pub(super) fn emit_mul32_helper(asm: &mut LirEmission) {
     emit_inst!(asm, Djnz, b::symbol("__aun_mul32_lp".to_string())).unwrap();
     emit_inst!(asm, Pop, b::r16(Reg16::BC)).unwrap();
     emit_inst!(asm, Pop, b::r16(Reg16::BC)).unwrap();
+    emit_inst!(asm, Pop, b::r16(Reg16::IY)).unwrap();
     emit_inst!(asm, Ret).unwrap();
 }
 
@@ -1575,7 +1582,7 @@ pub(super) fn emit_mulfix16_helper(asm: &mut LirEmission) {
 /// Entry: `HLDE` = dividend, `[sp+2..5]` = divisor (le).
 /// Return: `HLDE` = quotient (`__aun_udiv32` / `__aun_udivrem32`) or remainder (`__aun_urem32`).
 /// For `__aun_udivrem32`, `[sp+2..5]` (the stacked divisor frame) is overwritten with remainder.
-/// Clobbers `A, B, C, F, IY`. Preserves `IX`.
+/// Clobbers `A, B, C, F`. Preserves `IX, IY`.
 pub(super) fn emit_udiv32_helper(asm: &mut LirEmission) {
     asm.emit_item(crate::lir::LirItem::Blank).unwrap();
     asm.emit_item(crate::lir::LirItem::Label("__aun_udiv32".to_string()))
@@ -1591,6 +1598,7 @@ pub(super) fn emit_udiv32_helper(asm: &mut LirEmission) {
     emit_inst!(asm, Ld, b::r8(Reg8::A), b::imm(2)).unwrap();
     asm.emit_item(crate::lir::LirItem::Label("__aun_udivmod32".to_string()))
         .unwrap();
+    emit_inst!(asm, Push, b::r16(Reg16::IY)).unwrap();
     emit_inst!(asm, Ld, b::r16(Reg16::BC), b::imm(0)).unwrap();
     emit_inst!(asm, Push, b::r16(Reg16::BC)).unwrap();
     emit_inst!(asm, Push, b::r16(Reg16::BC)).unwrap();
@@ -1645,7 +1653,7 @@ pub(super) fn emit_udiv32_helper(asm: &mut LirEmission) {
     emit_inst!(
         asm,
         Cp,
-        b::index_arg(crate::lir::IndexReg::IY, b::imm(9), false,)
+        b::index_arg(crate::lir::IndexReg::IY, b::imm(11), false,)
     )
     .unwrap();
     emit_inst!(
@@ -1672,7 +1680,7 @@ pub(super) fn emit_udiv32_helper(asm: &mut LirEmission) {
     emit_inst!(
         asm,
         Cp,
-        b::index_arg(crate::lir::IndexReg::IY, b::imm(8), false,)
+        b::index_arg(crate::lir::IndexReg::IY, b::imm(10), false,)
     )
     .unwrap();
     emit_inst!(
@@ -1699,7 +1707,7 @@ pub(super) fn emit_udiv32_helper(asm: &mut LirEmission) {
     emit_inst!(
         asm,
         Cp,
-        b::index_arg(crate::lir::IndexReg::IY, b::imm(7), false,)
+        b::index_arg(crate::lir::IndexReg::IY, b::imm(9), false,)
     )
     .unwrap();
     emit_inst!(
@@ -1726,7 +1734,7 @@ pub(super) fn emit_udiv32_helper(asm: &mut LirEmission) {
     emit_inst!(
         asm,
         Cp,
-        b::index_arg(crate::lir::IndexReg::IY, b::imm(6), false,)
+        b::index_arg(crate::lir::IndexReg::IY, b::imm(8), false,)
     )
     .unwrap();
     emit_inst!(
@@ -1750,7 +1758,7 @@ pub(super) fn emit_udiv32_helper(asm: &mut LirEmission) {
     emit_inst!(
         asm,
         Sub,
-        b::index_arg(crate::lir::IndexReg::IY, b::imm(6), false,)
+        b::index_arg(crate::lir::IndexReg::IY, b::imm(8), false,)
     )
     .unwrap();
     emit_inst!(
@@ -1771,7 +1779,7 @@ pub(super) fn emit_udiv32_helper(asm: &mut LirEmission) {
         asm,
         Sbc,
         b::r8(Reg8::A),
-        b::index_arg(crate::lir::IndexReg::IY, b::imm(7), false)
+        b::index_arg(crate::lir::IndexReg::IY, b::imm(9), false)
     )
     .unwrap();
     emit_inst!(
@@ -1792,7 +1800,7 @@ pub(super) fn emit_udiv32_helper(asm: &mut LirEmission) {
         asm,
         Sbc,
         b::r8(Reg8::A),
-        b::index_arg(crate::lir::IndexReg::IY, b::imm(8), false)
+        b::index_arg(crate::lir::IndexReg::IY, b::imm(10), false)
     )
     .unwrap();
     emit_inst!(
@@ -1813,7 +1821,7 @@ pub(super) fn emit_udiv32_helper(asm: &mut LirEmission) {
         asm,
         Sbc,
         b::r8(Reg8::A),
-        b::index_arg(crate::lir::IndexReg::IY, b::imm(9), false)
+        b::index_arg(crate::lir::IndexReg::IY, b::imm(11), false)
     )
     .unwrap();
     emit_inst!(
@@ -1855,7 +1863,7 @@ pub(super) fn emit_udiv32_helper(asm: &mut LirEmission) {
     emit_inst!(
         asm,
         Ld,
-        b::index_arg(crate::lir::IndexReg::IY, b::imm(6), false),
+        b::index_arg(crate::lir::IndexReg::IY, b::imm(8), false),
         b::r8(Reg8::A)
     )
     .unwrap();
@@ -1869,7 +1877,7 @@ pub(super) fn emit_udiv32_helper(asm: &mut LirEmission) {
     emit_inst!(
         asm,
         Ld,
-        b::index_arg(crate::lir::IndexReg::IY, b::imm(7), false),
+        b::index_arg(crate::lir::IndexReg::IY, b::imm(9), false),
         b::r8(Reg8::A)
     )
     .unwrap();
@@ -1883,7 +1891,7 @@ pub(super) fn emit_udiv32_helper(asm: &mut LirEmission) {
     emit_inst!(
         asm,
         Ld,
-        b::index_arg(crate::lir::IndexReg::IY, b::imm(8), false),
+        b::index_arg(crate::lir::IndexReg::IY, b::imm(10), false),
         b::r8(Reg8::A)
     )
     .unwrap();
@@ -1897,7 +1905,7 @@ pub(super) fn emit_udiv32_helper(asm: &mut LirEmission) {
     emit_inst!(
         asm,
         Ld,
-        b::index_arg(crate::lir::IndexReg::IY, b::imm(9), false),
+        b::index_arg(crate::lir::IndexReg::IY, b::imm(11), false),
         b::r8(Reg8::A)
     )
     .unwrap();
@@ -1938,11 +1946,13 @@ pub(super) fn emit_udiv32_helper(asm: &mut LirEmission) {
         .unwrap();
     emit_inst!(asm, Pop, b::r16(Reg16::BC)).unwrap();
     emit_inst!(asm, Pop, b::r16(Reg16::BC)).unwrap();
+    emit_inst!(asm, Pop, b::r16(Reg16::IY)).unwrap();
     emit_inst!(asm, Ret).unwrap();
 }
 
 /// Emits `__aun_sdiv32` and `__aun_srem32` wrapping `__aun_udiv32`/`__aun_urem32`.
 /// Truncates toward zero; remainder carries dividend sign.
+/// Clobbers `A, B, C, F`. Preserves `IX, IY`.
 pub(super) fn emit_sdiv32_helper(asm: &mut LirEmission) {
     asm.emit_item(crate::lir::LirItem::Blank).unwrap();
     asm.emit_item(crate::lir::LirItem::Label("__aun_sdiv32".to_string()))
@@ -1954,6 +1964,7 @@ pub(super) fn emit_sdiv32_helper(asm: &mut LirEmission) {
     emit_inst!(asm, Ld, b::r8(Reg8::C), b::imm(1)).unwrap();
     asm.emit_item(crate::lir::LirItem::Label("__aun_sdivmod32".to_string()))
         .unwrap();
+    emit_inst!(asm, Push, b::r16(Reg16::IY)).unwrap();
     emit_inst!(asm, Ld, b::r16(Reg16::IY), b::imm(0)).unwrap();
     emit_inst!(asm, Add, b::r16(Reg16::IY), b::r16(Reg16::SP)).unwrap();
     emit_inst!(asm, Bit, b::imm(7), b::r8(Reg8::H)).unwrap();
@@ -1973,7 +1984,7 @@ pub(super) fn emit_sdiv32_helper(asm: &mut LirEmission) {
         asm,
         Ld,
         b::r8(Reg8::A),
-        b::index_arg(crate::lir::IndexReg::IY, b::imm(5), false)
+        b::index_arg(crate::lir::IndexReg::IY, b::imm(7), false)
     )
     .unwrap();
     emit_inst!(asm, Bit, b::imm(7), b::r8(Reg8::A)).unwrap();
@@ -1991,37 +2002,7 @@ pub(super) fn emit_sdiv32_helper(asm: &mut LirEmission) {
     emit_inst!(
         asm,
         Sub,
-        b::index_arg(crate::lir::IndexReg::IY, b::imm(2), false,)
-    )
-    .unwrap();
-    emit_inst!(
-        asm,
-        Ld,
-        b::index_arg(crate::lir::IndexReg::IY, b::imm(2), false),
-        b::r8(Reg8::A)
-    )
-    .unwrap();
-    emit_inst!(asm, Ld, b::r8(Reg8::A), b::imm(0)).unwrap();
-    emit_inst!(
-        asm,
-        Sbc,
-        b::r8(Reg8::A),
-        b::index_arg(crate::lir::IndexReg::IY, b::imm(3), false)
-    )
-    .unwrap();
-    emit_inst!(
-        asm,
-        Ld,
-        b::index_arg(crate::lir::IndexReg::IY, b::imm(3), false),
-        b::r8(Reg8::A)
-    )
-    .unwrap();
-    emit_inst!(asm, Ld, b::r8(Reg8::A), b::imm(0)).unwrap();
-    emit_inst!(
-        asm,
-        Sbc,
-        b::r8(Reg8::A),
-        b::index_arg(crate::lir::IndexReg::IY, b::imm(4), false)
+        b::index_arg(crate::lir::IndexReg::IY, b::imm(4), false,)
     )
     .unwrap();
     emit_inst!(
@@ -2046,10 +2027,55 @@ pub(super) fn emit_sdiv32_helper(asm: &mut LirEmission) {
         b::r8(Reg8::A)
     )
     .unwrap();
+    emit_inst!(asm, Ld, b::r8(Reg8::A), b::imm(0)).unwrap();
+    emit_inst!(
+        asm,
+        Sbc,
+        b::r8(Reg8::A),
+        b::index_arg(crate::lir::IndexReg::IY, b::imm(6), false)
+    )
+    .unwrap();
+    emit_inst!(
+        asm,
+        Ld,
+        b::index_arg(crate::lir::IndexReg::IY, b::imm(6), false),
+        b::r8(Reg8::A)
+    )
+    .unwrap();
+    emit_inst!(asm, Ld, b::r8(Reg8::A), b::imm(0)).unwrap();
+    emit_inst!(
+        asm,
+        Sbc,
+        b::r8(Reg8::A),
+        b::index_arg(crate::lir::IndexReg::IY, b::imm(7), false)
+    )
+    .unwrap();
+    emit_inst!(
+        asm,
+        Ld,
+        b::index_arg(crate::lir::IndexReg::IY, b::imm(7), false),
+        b::r8(Reg8::A)
+    )
+    .unwrap();
     asm.emit_item(crate::lir::LirItem::Label("__aun_sdiv_rhs_ok".to_string()))
         .unwrap();
     emit_inst!(asm, Push, b::r16(Reg16::BC)).unwrap();
     emit_inst!(asm, Ld, b::r8(Reg8::A), b::r8(Reg8::C)).unwrap();
+    emit_inst!(
+        asm,
+        Ld,
+        b::r8(Reg8::C),
+        b::index_arg(crate::lir::IndexReg::IY, b::imm(6), false)
+    )
+    .unwrap();
+    emit_inst!(
+        asm,
+        Ld,
+        b::r8(Reg8::B),
+        b::index_arg(crate::lir::IndexReg::IY, b::imm(7), false)
+    )
+    .unwrap();
+    emit_inst!(asm, Push, b::r16(Reg16::BC)).unwrap();
     emit_inst!(
         asm,
         Ld,
@@ -2062,21 +2088,6 @@ pub(super) fn emit_sdiv32_helper(asm: &mut LirEmission) {
         Ld,
         b::r8(Reg8::B),
         b::index_arg(crate::lir::IndexReg::IY, b::imm(5), false)
-    )
-    .unwrap();
-    emit_inst!(asm, Push, b::r16(Reg16::BC)).unwrap();
-    emit_inst!(
-        asm,
-        Ld,
-        b::r8(Reg8::C),
-        b::index_arg(crate::lir::IndexReg::IY, b::imm(2), false)
-    )
-    .unwrap();
-    emit_inst!(
-        asm,
-        Ld,
-        b::r8(Reg8::B),
-        b::index_arg(crate::lir::IndexReg::IY, b::imm(3), false)
     )
     .unwrap();
     emit_inst!(asm, Push, b::r16(Reg16::BC)).unwrap();
@@ -2102,6 +2113,7 @@ pub(super) fn emit_sdiv32_helper(asm: &mut LirEmission) {
     emit_inst!(asm, Pop, b::r16(Reg16::BC)).unwrap();
     emit_inst!(asm, Pop, b::r16(Reg16::BC)).unwrap();
     emit_inst!(asm, Pop, b::r16(Reg16::BC)).unwrap();
+    emit_inst!(asm, Pop, b::r16(Reg16::IY)).unwrap();
     emit_inst!(asm, Bit, b::imm(0), b::r8(Reg8::C)).unwrap();
     emit_inst!(
         asm,

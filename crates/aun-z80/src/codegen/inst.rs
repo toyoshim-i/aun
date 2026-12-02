@@ -4516,8 +4516,13 @@ impl<'a> EmitCtx<'a> {
                 } else {
                     None
                 };
-                if direct_target.is_none() {
+                let save_iy = direct_target.is_none();
+                if save_iy {
                     self.runtime_needs.jp_iy = true;
+                    // `CallIndirect` uses `IY` to jump via `__aun_jp_iy`; preserve the caller's
+                    // callee-saved `IY` across the indirect call. (`can_use_iy_in_fn` already
+                    // excludes functions containing `CallIndirect`, so `args` never read `(iy+d)`.)
+                    emit_inst!(self.asm, Push, b::r16(Reg16::IY)).unwrap();
                     self.emit_load_hl_from(*addr);
                     emit_inst!(self.asm, Push, b::r16(Reg16::HL)).unwrap();
                     emit_inst!(self.asm, Pop, b::r16(Reg16::IY)).unwrap();
@@ -4608,6 +4613,9 @@ impl<'a> EmitCtx<'a> {
                 } else {
                     self.val_in_reg
                         .retain(|_, &mut vr| !RegMask::DE.intersects(vr.mask()));
+                }
+                if save_iy {
+                    emit_inst!(self.asm, Pop, b::r16(Reg16::IY)).unwrap();
                 }
             }
             IrInst::ExternCall {

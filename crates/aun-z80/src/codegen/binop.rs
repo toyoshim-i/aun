@@ -1593,21 +1593,6 @@ impl<'a> EmitCtx<'a> {
             .unwrap();
     }
 
-    /// The 32-bit multiply/divide helpers (`__aun_mul32`, `__aun_[us]mulsat32`,
-    /// `__aun_[us]div32` and their remainder entries) address their stacked operands through
-    /// `IY`. A function holding a pointer in `IY` saves it before pushing those operands.
-    fn save_iy_around_runtime_call(&mut self) {
-        if self.fa.uses_iy() {
-            emit_inst!(self.asm, Push, b::r16(Reg16::IY)).unwrap();
-        }
-    }
-
-    fn restore_iy_after_runtime_call(&mut self) {
-        if self.fa.uses_iy() {
-            emit_inst!(self.asm, Pop, b::r16(Reg16::IY)).unwrap();
-        }
-    }
-
     pub(super) fn emit_binop(
         &mut self,
         dst: ValueId,
@@ -3158,7 +3143,6 @@ impl<'a> EmitCtx<'a> {
                         return;
                     } else {
                         // 16-bit Fixed Div: ((lhs << frac_bits) / rhs) via 32-bit signed/unsigned div.
-                        self.save_iy_around_runtime_call();
                         self.emit_load_de_from(rhs);
                         if signed {
                             emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::D)).unwrap();
@@ -3226,7 +3210,6 @@ impl<'a> EmitCtx<'a> {
                         emit_inst!(self.asm, Call, b::arg(&helper)).unwrap();
                         emit_inst!(self.asm, Pop, b::r16(Reg16::BC)).unwrap();
                         emit_inst!(self.asm, Pop, b::r16(Reg16::BC)).unwrap();
-                        self.restore_iy_after_runtime_call();
                         emit_inst!(self.asm, Ex, b::r16(Reg16::DE), b::r16(Reg16::HL)).unwrap();
                         self.val_in_reg.retain(|_, &mut vr| {
                             !crate::regalloc::RegMask::BC.intersects(vr.mask())
@@ -4368,7 +4351,6 @@ impl<'a> EmitCtx<'a> {
                         if !signed && self.fused_divrem_partner.contains_key(&dst) =>
                     {
                         let (_, partner_dst) = self.fused_divrem_partner[&dst];
-                        self.save_iy_around_runtime_call();
                         self.emit_load_hlde_from(rhs);
                         emit_inst!(self.asm, Push, b::r16(Reg16::HL)).unwrap();
                         emit_inst!(self.asm, Push, b::r16(Reg16::DE)).unwrap();
@@ -4385,14 +4367,12 @@ impl<'a> EmitCtx<'a> {
                         self.emit_store_hlde_to(quot_addr, true);
                         emit_inst!(self.asm, Pop, b::r16(Reg16::DE)).unwrap();
                         emit_inst!(self.asm, Pop, b::r16(Reg16::HL)).unwrap();
-                        self.restore_iy_after_runtime_call();
                         self.emit_store_hlde_to(rem_addr, true);
                         self.val_in_reg.retain(|_, &mut vr| {
                             !crate::regalloc::RegMask::BC.intersects(vr.mask())
                         });
                     }
                     IrBinOp::Mul | IrBinOp::Div | IrBinOp::Rem => {
-                        self.save_iy_around_runtime_call();
                         self.emit_load_hlde_from(rhs);
                         emit_inst!(self.asm, Push, b::r16(Reg16::HL)).unwrap();
                         emit_inst!(self.asm, Push, b::r16(Reg16::DE)).unwrap();
@@ -4431,7 +4411,6 @@ impl<'a> EmitCtx<'a> {
                         emit_inst!(self.asm, Call, b::arg(&helper)).unwrap();
                         emit_inst!(self.asm, Pop, b::r16(Reg16::BC)).unwrap();
                         emit_inst!(self.asm, Pop, b::r16(Reg16::BC)).unwrap();
-                        self.restore_iy_after_runtime_call();
                         self.val_in_reg.retain(|_, &mut vr| {
                             !crate::regalloc::RegMask::BC.intersects(vr.mask())
                         });
