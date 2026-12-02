@@ -150,14 +150,20 @@ pub(super) struct EmitGlobalEnv<'a> {
 fn count_cold_signed_i16_cmps(program: &IrProgram, analysis: &ProgramAnalysis) -> usize {
     let mut count = 0usize;
     for (fi, f) in program.functions.iter().enumerate() {
-        if f.is_test || f.blocks.is_empty() || analysis.fns.get(fi).is_some_and(|fa| fa.is_loop_hot)
+        let size_goal =
+            program.fn_opt_goal(f.id) == aun_ir::OptGoal::Size && f.cycle_budget.is_none();
+        if f.is_test
+            || f.blocks.is_empty()
+            || (!size_goal && analysis.fns.get(fi).is_some_and(|fa| fa.is_loop_hot))
         {
             continue;
         }
         let cfg = aun_ir::cfg::Cfg::build(f);
         let mut loop_bbs: HashSet<BlockId> = HashSet::new();
-        for lp in cfg.natural_loops() {
-            loop_bbs.extend(lp.body.iter().copied());
+        if !size_goal {
+            for lp in cfg.natural_loops() {
+                loop_bbs.extend(lp.body.iter().copied());
+            }
         }
         let mut consts: HashMap<ValueId, i64> = HashMap::new();
         for bb in &f.blocks {

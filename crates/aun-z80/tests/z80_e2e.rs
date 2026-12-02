@@ -18340,5 +18340,93 @@ fn z80_e2e_issue153_two_consecutive_clamps_on_extern_return() {
     }
 }
 
+#[test]
+fn z80_e2e_issue154_size_goal_uses_cmp_s16_helper_in_loop_hot_fn() {
+    // #154: Under OptGoal::Size, loop-hot functions (and loops) should use __aun_cmp_s16
+    // instead of expanding 15-byte inline `jp pe, *_cmp_ovf_*` stubs, while OptGoal::Speed
+    // keeps the inline form in loop-hot code.
+    let src = r#"
+        static mut A: i16 = 0i16;
+        static mut B: i16 = 0i16;
+        static mut C: i16 = 0i16;
+        static mut ACC: u8 = 0u8;
+
+        #[inline(never)]
+        fn step_hot() {
+            if A < 123i16 { ACC = ACC +% 1u8; }
+            if B > -45i16 { ACC = ACC +% 2u8; }
+            if C <= 77i16 { ACC = ACC +% 4u8; }
+        }
+
+        pub fn main() -> u8 {
+            ACC = 0u8;
+            for _ in 0u8..3u8 {
+                step_hot();
+            }
+            ACC
+        }
+    "#;
+    let mut prog_size = aun_front::compile_str(0, src).expect("front");
+    prog_size.opt_goal = aun_ir::OptGoal::Size;
+    let out_size = aun_z80::compile_z80_with_options(&prog_size, &[], CompileOptions::release())
+        .expect("compile_z80 size");
+
+    let mut prog_speed = aun_front::compile_str(0, src).expect("front");
+    prog_speed.opt_goal = aun_ir::OptGoal::Speed;
+    let out_speed = aun_z80::compile_z80_with_options(&prog_speed, &[], CompileOptions::release())
+        .expect("compile_z80 speed");
+
+    let step_size = out_size
+        .asm_listing
+        .split("step_hot:\n")
+        .nth(1)
+        .expect("step_hot size")
+        .split("\n\n")
+        .next()
+        .unwrap();
+    assert!(
+        step_size.contains("call __aun_cmp_s16"),
+        "OptGoal::Size should use __aun_cmp_s16 in loop-hot step_hot:\n{step_size}"
+    );
+    assert!(
+        !step_size.contains("_cmp_ovf_"),
+        "OptGoal::Size should not emit inline _cmp_ovf_ stubs in step_hot:\n{step_size}"
+    );
+
+    let step_speed = out_speed
+        .asm_listing
+        .split("step_hot:\n")
+        .nth(1)
+        .expect("step_hot speed")
+        .split("\n\n")
+        .next()
+        .unwrap();
+    assert!(
+        !step_speed.contains("call __aun_cmp_s16"),
+        "OptGoal::Speed should keep inline signed i16 compares in loop-hot step_hot:\n{step_speed}"
+    );
+
+    // Runtime verification under OptGoal::Size
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out_size.code_origin as usize..out_size.code_origin as usize + out_size.resident_bin.len()]
+        .copy_from_slice(&out_size.resident_bin);
+    if let Some(&init) = out_size.symbols.get("__aun_startup_init") {
+        cpu.call(&mut hal, init, 0, 50_000);
+    }
+    let write_i16 = |cpu: &mut Z80, sym: &str, v: i16| {
+        let a = out_size.symbols[sym] as usize;
+        let b = v.to_le_bytes();
+        cpu.ram[a] = b[0];
+        cpu.ram[a + 1] = b[1];
+    };
+    write_i16(&mut cpu, "A", 10);
+    write_i16(&mut cpu, "B", -10);
+    write_i16(&mut cpu, "C", 100);
+    cpu.call(&mut hal, out_size.symbols["main"], 0, 50_000);
+    // 3 iterations * (1 + 2 + 0) = 9
+    assert_eq!(cpu.a, 9);
+}
+
 #[path = "support/lir_effects.rs"]
 mod lir_effects;

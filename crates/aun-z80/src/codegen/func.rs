@@ -1726,7 +1726,10 @@ pub(super) fn emit_function(
         cur_bb_is_tail_return_none: false,
         cur_bb_in_loop: false,
         cur_bb_inst_len: 0,
-        use_cmp_s16_helper: env.use_cmp_s16_helper && !fa.is_loop_hot,
+        use_cmp_s16_helper: env.use_cmp_s16_helper
+            && ((program.fn_opt_goal(func.id) == aun_ir::OptGoal::Size
+                && func.cycle_budget.is_none())
+                || !fa.is_loop_hot),
         tail_jumped_trampoline: false,
         tail_cold_stubs: LirEmission::new(),
         runtime_needs,

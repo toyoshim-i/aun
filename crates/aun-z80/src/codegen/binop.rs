@@ -1469,7 +1469,11 @@ impl<'a> EmitCtx<'a> {
                     self.emit_load_hl_from(sa);
                     self.emit_load_de_from(sb);
                     self.clear_hl_tracking();
-                    if self.use_cmp_s16_helper && !self.cur_bb_in_loop {
+                    if self.use_cmp_s16_helper
+                        && ((self.program.fn_opt_goal(self.func.id) == aun_ir::OptGoal::Size
+                            && self.func.cycle_budget.is_none())
+                            || !self.cur_bb_in_loop)
+                    {
                         self.runtime_needs.cmp_s16 = true;
                         emit_inst!(self.asm, Call, b::symbol("__aun_cmp_s16".to_string())).unwrap();
                         let cc = if want_lt { "c" } else { "nc" };
@@ -1887,7 +1891,11 @@ impl<'a> EmitCtx<'a> {
                         };
                         self.emit_load_hl_from(sa);
                         self.emit_load_de_from(sb);
-                        if self.use_cmp_s16_helper && !self.cur_bb_in_loop {
+                        if self.use_cmp_s16_helper
+                        && ((self.program.fn_opt_goal(self.func.id) == aun_ir::OptGoal::Size
+                            && self.func.cycle_budget.is_none())
+                            || !self.cur_bb_in_loop)
+                    {
                             self.runtime_needs.cmp_s16 = true;
                             emit_inst!(self.asm, Call, b::symbol("__aun_cmp_s16".to_string()))
                                 .unwrap();
