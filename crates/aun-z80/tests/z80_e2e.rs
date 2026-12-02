@@ -19182,5 +19182,121 @@ fn z80_e2e_issue171_entry_attr_pins_function_at_code_origin() {
     assert_eq!(cpu.a, 17);
 }
 
+#[test]
+fn z80_e2e_issue166_inlined_bool_and_chain_threads_to_short_circuit_branches() {
+    let helper_src = r#"
+        struct Toc { magic: [u8; 4], n: u8 }
+        static mut TOC: Toc @ 0xC000;
+        static mut OUT: u8;
+
+        #[inline]
+        fn valid() -> bool {
+            TOC.magic[0] == 0x42u8
+                && TOC.magic[1] == 0x38u8
+                && TOC.magic[2] == 0x38u8
+                && TOC.magic[3] == 0x54u8
+        }
+
+        pub fn main() {
+            if valid() {
+                OUT = TOC.n;
+            }
+        }
+    "#;
+    let inline_src = r#"
+        struct Toc { magic: [u8; 4], n: u8 }
+        static mut TOC: Toc @ 0xC000;
+        static mut OUT: u8;
+
+        pub fn main() {
+            if TOC.magic[0] == 0x42u8
+                && TOC.magic[1] == 0x38u8
+                && TOC.magic[2] == 0x38u8
+                && TOC.magic[3] == 0x54u8
+            {
+                OUT = TOC.n;
+            }
+        }
+    "#;
+    let mut helper_prog = aun_front::compile_str(0, helper_src).expect("helper front");
+    helper_prog.opt_goal = aun_ir::OptGoal::Size;
+    let mut inline_prog = aun_front::compile_str(0, inline_src).expect("inline front");
+    inline_prog.opt_goal = aun_ir::OptGoal::Size;
+
+    let helper_out = aun_z80::compile_z80_with_options(
+        &helper_prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0x9000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("helper compile");
+    let inline_out = aun_z80::compile_z80_with_options(
+        &inline_prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0x9000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("inline compile");
+
+    assert_eq!(
+        helper_out.resident_bin.len(),
+        inline_out.resident_bin.len(),
+        "inlined bool && helper ({} B) should match inline condition ({} B):\n--- helper ---\n{}\n--- inline ---\n{}",
+        helper_out.resident_bin.len(),
+        inline_out.resident_bin.len(),
+        helper_out.asm_listing,
+        inline_out.asm_listing
+    );
+    assert!(
+        !helper_out.asm_listing.contains("or a"),
+        "inlined bool && helper must not materialize/re-test 0/1 flags:\n{}",
+        helper_out.asm_listing
+    );
+
+    // Also verify `if !valid()` and array `==` inside `#[inline] fn valid() -> bool` (#166 + #168).
+    let arr_helper_src = r#"
+        struct Toc { magic: [u8; 4], n: u8 }
+        static mut TOC: Toc @ 0xC000;
+        static mut OUT: u8;
+
+        #[inline]
+        fn valid() -> bool {
+            TOC.magic == [0x42u8, 0x38u8, 0x38u8, 0x54u8]
+        }
+
+        pub fn main() {
+            if valid() {
+                OUT = TOC.n;
+            }
+        }
+    "#;
+    let mut arr_prog = aun_front::compile_str(0, arr_helper_src).expect("arr helper front");
+    arr_prog.opt_goal = aun_ir::OptGoal::Size;
+    let arr_out = aun_z80::compile_z80_with_options(
+        &arr_prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0x9000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("arr helper compile");
+    assert_eq!(
+        arr_out.resident_bin.len(),
+        inline_out.resident_bin.len(),
+        "inlined array == helper ({} B) should match inline condition ({} B):\n{}",
+        arr_out.resident_bin.len(),
+        inline_out.resident_bin.len(),
+        arr_out.asm_listing
+    );
+}
+
 #[path = "support/lir_effects.rs"]
 mod lir_effects;

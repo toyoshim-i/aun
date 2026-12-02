@@ -548,9 +548,14 @@ impl<'a> FnLowerer<'a> {
                         self.checker.error("logical operator requires `bool`", lhs.span);
                     }
                     let res_slot = self.alloc_local("__logic_tmp".into(), IrType::Bool, true);
+                    let short_val = self.fresh_val();
+                    self.emit(IrInst::ConstBool {
+                        dst: short_val,
+                        val: *op == BinOp::Or,
+                    });
                     self.emit(IrInst::StoreLocal {
                         slot: res_slot,
-                        val: lval,
+                        val: short_val,
                         ty: IrType::Bool,
                     });
                     let rhs_bb = self.new_block();

@@ -960,6 +960,17 @@ pub fn optimize_function_ssa_with_config(func: &mut IrFunction, cfg: &OptConfig)
 /// of the same block directly back into each predecessor's terminator, allowing Z80 codegen
 /// to fuse comparisons into direct conditional branches without materializing 0/1 bytes.
 fn thread_phi_branches(func: &mut IrFunction) -> bool {
+    let mut any_changed = false;
+    loop {
+        if !thread_phi_branches_once(func) {
+            break;
+        }
+        any_changed = true;
+    }
+    any_changed
+}
+
+fn thread_phi_branches_once(func: &mut IrFunction) -> bool {
     let mut const_bools: HashMap<ValueId, bool> = HashMap::new();
     let mut use_counts: HashMap<ValueId, usize> = HashMap::new();
     let mut bb_idx_map: HashMap<BlockId, usize> = HashMap::new();
@@ -1071,6 +1082,22 @@ fn thread_phi_branches(func: &mut IrFunction) -> bool {
                     then_bb,
                     else_bb,
                 };
+                local_changed = true;
+                continue;
+            } else if let Terminator::Branch {
+                cond: pcond,
+                then_bb: pt,
+                else_bb: pe,
+            } = &mut func.blocks[pred_idx].term
+                && *pcond == val_in
+                && (*pt == join_id || *pe == join_id)
+            {
+                if *pt == join_id {
+                    *pt = then_bb;
+                }
+                if *pe == join_id {
+                    *pe = else_bb;
+                }
                 local_changed = true;
                 continue;
             }
