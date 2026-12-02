@@ -75,8 +75,8 @@ These patterns let the optimizer produce code close to hand-written assembly. Ta
 
 ### 3.1 Patterns that work today (`available`)
 
-- **Pass the context struct by reference as the first or second parameter.**
-  A `&T` / `&mut T` in parameter position 0 or 1 is eligible for promotion to the backend's base-pointer register, turning field accesses into cheap displacement addressing. Pass the **same** reference unchanged down the call tree; do not re-derive it (`&mut S_CH[i]` again) inside callees.
+- **Pass the context struct by reference (or as a `&self` / `&mut self` receiver method).**
+  Writing `impl T { fn step(&mut self, ...) { self.helper(...); } }` or passing `&T` / `&mut T` in parameter position 0 or 1 makes the pointer eligible for promotion to the backend's base-pointer register, turning field accesses into cheap displacement addressing and pinning it across the call subtree. Forward `self` (the same reference) unchanged down the call tree; do not re-derive it (`&mut S_CH[i]` again) inside callees.
 - **Use the narrowest integer width that holds the value.** `u8` arithmetic is far cheaper than `u16`/`u32` on 8-bit targets. Avoid widening to `u16` just to compare or clamp when the operands' known ranges already fit in 8 bits.
 - **Prefer `+|` / `-|` saturating operators over manual clamps** when the bounds are the type's limits.
 - **Keep hot struct arrays compact** and put the most frequently accessed fields first.

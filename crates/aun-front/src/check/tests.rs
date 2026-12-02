@@ -2134,3 +2134,76 @@ fn phase3_range_annotations_type_alias_inference_and_rejections() {
         "expected out-of-bounds range error, got: {err2:?}"
     );
 }
+
+#[test]
+fn phase3_impl_receiver_methods_and_rejections() {
+    let ok_src = r#"
+        mod audio {
+            pub enum Mode: u8 { Off = 0u8, On = 1u8 }
+            impl Mode {
+                pub fn is_on(self) -> bool { self == Self::On }
+                pub fn toggle(&mut self) {
+                    if *self == Self::Off { *self = Self::On; } else { *self = Self::Off; }
+                }
+            }
+
+            pub struct Ch {
+                vol: u8 in 0..=15,
+                acc: u16,
+                mode: Mode,
+            }
+            impl Ch {
+                pub fn new(v: u8 in 0..=15) -> Self {
+                    Self { vol: v, acc: 0u16, mode: Mode::On }
+                }
+                pub fn peek(&self) -> u16 {
+                    self.acc +% (self.vol as u16)
+                }
+                fn bump(&mut self, d: u16) {
+                    self.acc = self.acc +% d;
+                }
+            }
+            impl Ch {
+                pub fn step(&mut self, d: u16) -> u16 {
+                    if self.mode.is_on() {
+                        self.bump(d);
+                    }
+                    self.mode.toggle();
+                    self.peek()
+                }
+            }
+        }
+
+        pub fn run(x: u8) -> u16 {
+            let mut ch = audio::Ch::new(x & 15u8);
+            let a = ch.step(10u16);
+            let b = ch.step(20u16);
+            a +% b
+        }
+    "#;
+    let prog = crate::compile_str(0, ok_src).expect("impl methods should compile");
+    aun_ir::verify::verify_program(&prog).expect("impl IR must verify");
+
+    // Rejections:
+    let base = r#"
+        struct S { x: u8 }
+        impl S {
+            fn make(v: u8) -> Self { Self { x: v } }
+            fn inc(&mut self) { self.x = self.x +% 1u8; }
+        }
+    "#;
+    for bad in [
+        "fn f(s: &S) { s.inc(); }",
+        "fn f(s: &mut S) { s.make(1u8); }",
+        "fn f() { S::make(1u8).inc(); }",
+        "pub impl S { fn g(&self) {} }",
+        "impl u8 { fn g(self) {} }",
+        "impl S { fn inc(&mut self) {} }",
+        "fn f(x: Self) {}",
+    ] {
+        assert!(
+            crate::compile_str(0, &format!("{base}\n{bad}")).is_err(),
+            "expected error for: {bad}"
+        );
+    }
+}

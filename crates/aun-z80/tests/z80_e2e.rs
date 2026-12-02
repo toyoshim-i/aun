@@ -17396,5 +17396,125 @@ fn z80_e2e_issue145_iy_preserved_across_32bit_helpers_and_call_indirect() {
     }
 }
 
+#[test]
+fn z80_e2e_phase3_impl_receiver_methods_pin_ix_across_subtree() {
+    let src = r#"
+        enum EnvPhase: u8 { Attack = 0u8, Decay = 1u8, Hold = 2u8 }
+        impl EnvPhase {
+            fn is_active(self) -> bool { self != Self::Hold }
+            fn next(self) -> Self {
+                if self == Self::Attack { Self::Decay }
+                else if self == Self::Decay { Self::Hold }
+                else { Self::Hold }
+            }
+        }
+
+        struct Ch {
+            vol: u8 in 0..=15,
+            acc: u16,
+            phase: EnvPhase,
+            step_cnt: u8,
+        }
+
+        impl Ch {
+            fn new(vol: u8 in 0..=15) -> Self {
+                Self { vol: vol, acc: 0u16, phase: EnvPhase::Attack, step_cnt: 0u8 }
+            }
+
+            #[inline(never)]
+            fn advance_env(&mut self, delta: u8) {
+                if self.phase.is_active() {
+                    self.acc = self.acc +% (delta as u16) +% (self.vol as u16);
+                    self.phase = self.phase.next();
+                }
+                self.step_cnt = self.step_cnt +% 1u8;
+            }
+
+            #[inline(never)]
+            fn tick(&mut self, delta: u8) -> u16 {
+                self.advance_env(delta);
+                self.acc +% (self.step_cnt as u16)
+            }
+        }
+
+        static mut CHANNELS: [Ch; 2] = [
+            Ch { vol: 5u8, acc: 10u16, phase: EnvPhase::Attack, step_cnt: 0u8 },
+            Ch { vol: 12u8, acc: 20u16, phase: EnvPhase::Decay, step_cnt: 0u8 },
+        ];
+
+        pub fn run(idx: u8, delta: u8) -> u16 {
+            let mut tmp = Ch::new(delta & 15u8);
+            let t0 = tmp.tick(3u8);
+            let t1 = CHANNELS[idx].tick(delta);
+            t0 +% t1
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front");
+    for (mode, opts) in [
+        ("debug", CompileOptions::debug()),
+        ("release", CompileOptions::release()),
+    ] {
+        let out = aun_z80::compile_z80_with_options(&prog, &[], opts)
+            .unwrap_or_else(|e| panic!("[{mode}]: {e}"));
+        if mode == "release" {
+            // Verify `Ch::tick` and `Ch::advance_env` pin `&mut self` in `IX` across the call subtree.
+            let tick_body = out
+                .asm_listing
+                .split("Ch__tick:\n")
+                .nth(1)
+                .expect("Ch__tick label")
+                .split("\n\n")
+                .next()
+                .unwrap();
+            let adv_body = out
+                .asm_listing
+                .split("Ch__advance_env:\n")
+                .nth(1)
+                .expect("Ch__advance_env label")
+                .split("\n\n")
+                .next()
+                .unwrap();
+            assert!(
+                tick_body.contains("call Ch__advance_env")
+                    && adv_body.contains("(ix + "),
+                "expected IX-pinned receiver call subtree:\n{tick_body}\n---\n{adv_body}"
+            );
+        }
+        let mut cpu = Z80::new();
+        let mut hal = MockHal::default();
+        cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+            .copy_from_slice(&out.resident_bin);
+        if let Some(&init) = out.symbols.get("__aun_startup_init") {
+            cpu.call(&mut hal, init, 0, 50_000);
+        }
+        // idx=0, delta=7:
+        // tmp: vol=7, acc=0 -> advance_env(3): acc=0+3+7=10, step_cnt=1 -> t0 = 11
+        // CHANNELS[0]: vol=5, acc=10, Attack -> advance_env(7): acc=10+7+5=22, step_cnt=1 -> t1 = 23
+        // total = 34
+        cpu.a = 0;
+        cpu.e = 7;
+        cpu.call(&mut hal, out.symbols["run"], 0, 100_000);
+        assert_eq!(cpu.hl(), 34, "[{mode}] run(0, 7)");
+
+        // Second call idx=0, delta=4 (CHANNELS[0] is now Decay, acc=22, step_cnt=1):
+        // tmp: vol=4, acc=0 -> advance_env(3): acc=7, step_cnt=1 -> t0 = 8
+        // CHANNELS[0]: Decay -> acc=22+4+5=31, phase=Hold, step_cnt=2 -> t1 = 33
+        // total = 41
+        cpu.a = 0;
+        cpu.e = 4;
+        cpu.call(&mut hal, out.symbols["run"], 0, 100_000);
+        assert_eq!(cpu.hl(), 41, "[{mode}] run(0, 4)");
+
+        // Third call idx=0, delta=9 (CHANNELS[0] is now Hold, acc=31, step_cnt=2):
+        // tmp: vol=9 -> acc=12, step_cnt=1 -> t0 = 13
+        // CHANNELS[0]: Hold -> inactive, acc stays 31, step_cnt=3 -> t1 = 34
+        // total = 47
+        cpu.a = 0;
+        cpu.e = 9;
+        cpu.call(&mut hal, out.symbols["run"], 0, 100_000);
+        assert_eq!(cpu.hl(), 47, "[{mode}] run(0, 9)");
+    }
+}
+
 #[path = "support/lir_effects.rs"]
 mod lir_effects;

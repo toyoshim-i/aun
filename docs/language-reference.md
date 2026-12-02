@@ -23,7 +23,8 @@ This document specifies the lexical structure, grammar, type system, borrow rule
   ```text
   as       asm      bank     bank_group  bool     break    const
   continue default  di       ei          else     enum     extern
-  false    fn       for      goto        if       in       interrupt_controller
+  false    fn       for      goto        if       impl     in
+  interrupt_controller
   let      loop     machine  match       mod      mut      on
   overlay_slot      pub      requires    return   self     Self
   space    stack    state    struct      switch   target   transitions
@@ -95,6 +96,25 @@ Bitwise operators (`&`, `|`, `^`, `!`, `<<`, `>>`) operate on integers. Shift am
 - **Enums (C-like / fieldless)**: `enum Dir : u8 { Up = 0, Down = 1, Left = 2, Right = 3 }`. Backing integer defaults to `u8`. Each enum is a distinct type: conversions to/from integers or another enum require an explicit `as` cast. The backing representation determines its layout and register ABI; it does not permit implicit conversions.
 - **Fixed-size arrays**: `[T; N]`. Indexing `arr[i]` checks `i < N` in Debug (`PanicCode::Bounds`) and is unchecked in Release.
 - **Static constant slices**: `&const [T]`. Fat pointer `(addr: u16, len: u16)` (or `len: u8` when statically bounded) referencing immutable ROM / constant data. May be stored in `struct` and `state` fields.
+
+### 2.5 Inherent `impl` Blocks and Receiver Methods
+Structs and enums may define inherent methods and associated functions in one or more `impl` blocks:
+
+```rust
+impl MdxntCh {
+    pub fn new(vol: u8 in 0..=15) -> Self {
+        Self { vol: vol, acc: 0u16 }
+    }
+    pub fn peek(&self) -> u16 { self.acc +% (self.vol as u16) }
+    pub fn step(&mut self, d: u16) {
+        self.acc = self.acc +% d;
+    }
+}
+```
+
+- **Receivers**: Methods may take `&self`, `&mut self`, or `self` (by value) as their first parameter. Inside an `impl` block, `Self` refers to the target type in parameter types, return types, struct literals (`Self { ... }`), enum variants (`Self::Variant`), and associated calls (`Self::new(...)`).
+- **Method calls**: `x.method(args...)` automatically borrows `x` (or auto-dereferences a `&T` / `&mut T` receiver) to match `&self` / `&mut self`, enforcing mutability (`&mut self` requires a mutable place). Associated functions without a `self` receiver are called as `Type::func(args...)` (or `Self::func(args...)`).
+- **Visibility and ABI**: `impl` blocks themselves are not marked `pub`; `pub fn` on an individual method controls module visibility, while keeping the lowered function eligible for whole-program optimization and base-register receiver pinning across call subtrees.
 
 ---
 

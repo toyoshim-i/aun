@@ -126,10 +126,15 @@ impl Checker {
                     frac_bits: 6,
                 },
                 "Self" => {
-                    if let Some(mid) = self.current_self_machine {
+                    if let Some((_, ref ty)) = self.current_self_type {
+                        ty.clone()
+                    } else if let Some(mid) = self.current_self_machine {
                         IrType::Machine(mid)
                     } else {
-                        self.error("`Self` is only valid inside a `machine` definition", span);
+                        self.error(
+                            "`Self` is only valid inside a `machine` or `impl` block",
+                            span,
+                        );
                         IrType::Unit
                     }
                 }
@@ -1184,6 +1189,28 @@ impl Checker {
                     }
                     self.current_self_machine = None;
                 }
+                Item::Impl(imp) => {
+                    if let Some((tname, tty)) = self.resolve_impl_target(&imp.target, imp.span) {
+                        self.current_self_type = Some((tname.clone(), tty));
+                        for method in &imp.methods {
+                            let mangled = format!("{tname}::{}", method.name);
+                            if self.fn_sigs.contains_key(&mangled) {
+                                self.error(
+                                    format!(
+                                        "duplicate method `{}` in `impl {tname}`",
+                                        method.name
+                                    ),
+                                    method.span,
+                                );
+                                continue;
+                            }
+                            let fid = self.register_fn_decl(&mangled, method);
+                            // `pub fn` inside `impl` controls module visibility, not C ABI root export.
+                            self.program.functions[fid as usize].is_pub = false;
+                        }
+                        self.current_self_type = None;
+                    }
+                }
                 Item::ExternAsm(block) => {
                     for es in &block.statics {
                         let ty = self.resolve_type(&es.ty, es.span, false);
@@ -1926,6 +1953,32 @@ impl Checker {
                         }
                     }
                     self.current_self_machine = None;
+                }
+                Item::Impl(imp) => {
+                    let target_opt = if let Some(&sid) = self.struct_ids.get(&imp.target) {
+                        Some((imp.target.clone(), IrType::Struct(sid)))
+                    } else if let Some(&(repr, _)) = self.enums.get(&imp.target) {
+                        Some((
+                            imp.target.clone(),
+                            IrType::Enum {
+                                name: imp.target.clone(),
+                                repr,
+                            },
+                        ))
+                    } else {
+                        None
+                    };
+                    if let Some((tname, tty)) = target_opt {
+                        self.current_self_type = Some((tname.clone(), tty));
+                        for method in &imp.methods {
+                            let mangled = format!("{tname}::{}", method.name);
+                            if let Some(sig) = self.fn_sigs.get(&mangled).cloned() {
+                                let mut lowerer = FnLowerer::new(self, sig.id as usize, None);
+                                lowerer.lower_fn(method);
+                            }
+                        }
+                        self.current_self_type = None;
+                    }
                 }
                 _ => {}
             }

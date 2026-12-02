@@ -155,9 +155,10 @@ impl<'a> FnLowerer<'a> {
                         None
                     }
                 } else if let ExprKind::StructLit { name: sname, .. } = &init.kind {
+                    let resolved = self.checker.resolve_self_name(sname);
                     self.checker
                         .struct_ids
-                        .get(sname)
+                        .get(resolved)
                         .map(|&sid| IrType::Struct(sid))
                 } else {
                     None

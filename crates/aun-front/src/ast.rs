@@ -20,6 +20,7 @@ pub enum Item {
     Struct(StructDecl),
     Enum(EnumDecl),
     TypeAlias(TypeAliasDecl),
+    Impl(ImplDecl),
     Machine(MachineDecl),
     Target(TargetDecl),
     Static(StaticDecl),
@@ -46,6 +47,14 @@ pub struct TypeAliasDecl {
 }
 
 #[derive(Debug, Clone)]
+pub struct ImplDecl {
+    pub attrs: Vec<Attr>,
+    pub target: String,
+    pub methods: Vec<FnDecl>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
 pub struct UseDecl {
     pub attrs: Vec<Attr>,
     pub is_pub: bool,
@@ -60,6 +69,7 @@ impl Item {
             Item::Struct(d) => &d.attrs,
             Item::Enum(d) => &d.attrs,
             Item::TypeAlias(d) => &d.attrs,
+            Item::Impl(d) => &d.attrs,
             Item::Machine(d) => &d.attrs,
             Item::Static(d) => &d.attrs,
             Item::Const(d) => &d.attrs,

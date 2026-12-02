@@ -85,6 +85,7 @@ pub struct Checker {
     pub(super) fn_sret: HashMap<u32, (SlotId, IrType)>,
     pub(super) top_fn_ids: Vec<u32>,
     pub(super) current_self_machine: Option<u32>,
+    pub(super) current_self_type: Option<(String, IrType)>,
     pub(super) queue_spsc_accesses: Vec<(usize, u32, bool, Span)>,
     pub(super) type_exit_fns: HashMap<IrType, Option<u32>>,
 }
@@ -113,6 +114,7 @@ impl Checker {
             fn_sret: HashMap::new(),
             top_fn_ids: Vec::new(),
             current_self_machine: None,
+            current_self_type: None,
             queue_spsc_accesses: Vec::new(),
             type_exit_fns: HashMap::new(),
         };
@@ -130,6 +132,36 @@ impl Checker {
 
     pub(super) fn error(&mut self, msg: impl Into<String>, span: Span) {
         self.diagnostics.push(Diagnostic::error(msg, span));
+    }
+
+    pub(super) fn resolve_self_name<'a>(&'a self, name: &'a str) -> &'a str {
+        if name == "Self"
+            && let Some((ref self_name, _)) = self.current_self_type
+        {
+            self_name.as_str()
+        } else {
+            name
+        }
+    }
+
+    pub(super) fn resolve_impl_target(&mut self, target: &str, span: Span) -> Option<(String, IrType)> {
+        if let Some(&sid) = self.struct_ids.get(target) {
+            Some((target.to_string(), IrType::Struct(sid)))
+        } else if let Some(&(repr, _)) = self.enums.get(target) {
+            Some((
+                target.to_string(),
+                IrType::Enum {
+                    name: target.to_string(),
+                    repr,
+                },
+            ))
+        } else {
+            self.error(
+                format!("`impl` target `{target}` must be a struct or enum"),
+                span,
+            );
+            None
+        }
     }
 
 }

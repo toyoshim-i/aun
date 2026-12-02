@@ -382,18 +382,20 @@ impl<'a> FnLowerer<'a> {
                     self.emit(IrInst::ConstInt { dst, ty: ty.clone(), val: 255 });
                     return Some((dst, ty.clone()));
                 }
-                if segs.len() == 2
-                    && let Some((repr, variants)) = self.checker.enums.get(&segs[0])
-                    && let Some(&val) = variants.get(&segs[1])
-                {
-                    let ty = IrType::Enum { name: segs[0].clone(), repr: *repr };
-                    let dst = self.fresh_val();
-                    self.emit(IrInst::ConstInt {
-                        dst,
-                        ty: ty.clone(),
-                        val,
-                    });
-                    return Some((dst, ty));
+                if segs.len() == 2 {
+                    let head = self.checker.resolve_self_name(&segs[0]).to_string();
+                    if let Some((repr, variants)) = self.checker.enums.get(&head)
+                        && let Some(&val) = variants.get(&segs[1])
+                    {
+                        let ty = IrType::Enum { name: head, repr: *repr };
+                        let dst = self.fresh_val();
+                        self.emit(IrInst::ConstInt {
+                            dst,
+                            ty: ty.clone(),
+                            val,
+                        });
+                        return Some((dst, ty));
+                    }
                 }
                 self.checker
                     .error(format!("unresolved path `{}`", segs.join("::")), expr.span);
@@ -918,120 +920,23 @@ impl<'a> FnLowerer<'a> {
                             .error(format!("undefined function `{name}`"), expr.span);
                         return None;
                     };
-                    if args.len() != sig.params.len() {
-                        self.checker.error(
-                            format!(
-                                "function `{name}` expects {} argument(s), found {}",
-                                sig.params.len(),
-                                args.len()
-                            ),
-                            expr.span,
-                        );
-                        return None;
-                    }
-                    let mut arg_vals = Vec::with_capacity(args.len());
-                    for (idx, (arg, expected_ty)) in
-                        args.iter().zip(sig.params.iter()).enumerate()
-                    {
-                        let param_range = sig.param_ranges.get(idx).copied().flatten();
-                        let prev_exp_range = self.expected_range;
-                        self.expected_range = param_range;
-                        let arg_res = self.lower_expr(arg, Some(expected_ty));
-                        self.expected_range = prev_exp_range;
-                        let (aval, aty) = arg_res?;
-                        let final_val = if let Some((cval, _)) =
-                            self.coerce_value(aval, aty.clone(), expected_ty, arg.span)
-                        {
-                            self.check_range_assign(cval, expected_ty, param_range, arg.span);
-                            cval
-                        } else {
-                            self.checker.error(
-                                format!(
-                                    "argument type mismatch in call to `{name}`: expected `{expected_ty:?}`, found `{aty:?}`"
-                                ),
-                                arg.span,
-                            );
-                            aval
-                        };
-                        arg_vals.push(final_val);
-                    }
-                    if sig.is_extern {
-                        let ef = self.checker.program.externs[sig.id as usize].clone();
-                        for req_bank in &ef.requires_banks {
-                            self.check_bank_mapped(
-                                req_bank,
-                                &format!("calling `{name}`"),
-                                expr.span,
-                            );
-                        }
-                        if ef.requires_di && !self.irq_disabled {
-                            self.checker.error(
-                                format!(
-                                    "interrupt safety violation: calling `{name}` requires `di` (use `with bank(...)` or an ISR)"
-                                ),
-                                expr.span,
-                            );
-                        }
-                        let dst = if sig.ret_ty == IrType::Unit {
-                            None
-                        } else {
-                            Some(self.fresh_val())
-                        };
-                        self.emit(IrInst::ExternCall {
-                            dst,
-                            extern_fn: sig.id,
-                            args: arg_vals,
-                        });
-                        return Some((dst.unwrap_or(0), sig.ret_ty));
-                    } else {
-                        if self.checker.program.functions[sig.id as usize].requires_di
-                            && !self.irq_disabled
-                        {
-                            self.checker.error(
-                                format!(
-                                    "interrupt safety violation: calling `{name}` requires `di` (use `critical {{ ... }}`, `with bank(...)`, or an ISR)"
-                                ),
-                                expr.span,
-                            );
-                        }
-                        if sig.ret_ty.is_aggregate() {
-                            let ret_slot = self.alloc_local_slot(
-                                "__sret_tmp".into(),
-                                sig.ret_ty.clone(),
-                                true,
-                            );
-                            let ret_addr = self.fresh_val();
-                            self.emit(IrInst::AddrLocal {
-                                dst: ret_addr,
-                                slot: ret_slot,
-                            });
-                            arg_vals.push(ret_addr);
-                            self.emit(IrInst::Call {
-                                dst: None,
-                                func: sig.id,
-                                args: arg_vals,
-                            });
-                            return Some((ret_addr, sig.ret_ty));
-                        }
-                        let dst = if sig.ret_ty == IrType::Unit {
-                            None
-                        } else {
-                            Some(self.fresh_val())
-                        };
-                        self.emit(IrInst::Call {
-                            dst,
-                            func: sig.id,
-                            args: arg_vals,
-                        });
-                        if let (Some(d), Some(rr)) = (dst, sig.ret_range) {
-                            self.val_ranges.insert(d, rr);
-                        }
-                        return Some((dst.unwrap_or(0), sig.ret_ty));
-                    }
+                    return self.lower_fn_sig_call(name, sig, Vec::new(), args, 0, expr.span);
                 }
 
-                // Fixed-point constructor path: q8_8::from_raw(x) / Machine::new()
+                // Fixed-point constructor path: q8_8::from_raw(x) / Machine::new() / Type::assoc_fn(...)
                 if let ExprKind::Path(segs) = &callee.kind && segs.len() == 2 {
+                    let head = self.checker.resolve_self_name(&segs[0]).to_string();
+                    let mangled = format!("{head}::{}", segs[1]);
+                    if let Some(sig) = self.checker.fn_sigs.get(&mangled).cloned() {
+                        return self.lower_fn_sig_call(
+                            &mangled,
+                            sig,
+                            Vec::new(),
+                            args,
+                            0,
+                            expr.span,
+                        );
+                    }
                     if segs[1] == "from_raw" {
                         let target_ty =
                             self.checker
@@ -1159,7 +1064,12 @@ impl<'a> FnLowerer<'a> {
                         (addr, IrType::Ref { mutable, inner })
                             if matches!(
                                 *inner,
-                                IrType::Machine(_) | IrType::Pool { .. } | IrType::Queue { .. } | IrType::Bcd { .. }
+                                IrType::Machine(_)
+                                    | IrType::Pool { .. }
+                                    | IrType::Queue { .. }
+                                    | IrType::Bcd { .. }
+                                    | IrType::Struct(_)
+                                    | IrType::Enum { .. }
                             ) =>
                         {
                             Some((addr, *inner, mutable, false))
@@ -1621,6 +1531,44 @@ impl<'a> FnLowerer<'a> {
                                 _ => {}
                             }
                         }
+                        IrType::Struct(sid) => {
+                            let tname = self.checker.program.structs[sid as usize].name.clone();
+                            let mangled = format!("{tname}::{method}");
+                            if let Some(sig) = self.checker.fn_sigs.get(&mangled).cloned() {
+                                return self.lower_impl_method_call(
+                                    &tname,
+                                    method,
+                                    &mangled,
+                                    sig,
+                                    &IrType::Struct(sid),
+                                    Some((raddr, rmut, rvol)),
+                                    None,
+                                    args,
+                                    expr.span,
+                                );
+                            }
+                        }
+                        IrType::Enum { ref name, repr } => {
+                            let tname = name.clone();
+                            let mangled = format!("{tname}::{method}");
+                            if let Some(sig) = self.checker.fn_sigs.get(&mangled).cloned() {
+                                let ety = IrType::Enum {
+                                    name: tname.clone(),
+                                    repr,
+                                };
+                                return self.lower_impl_method_call(
+                                    &tname,
+                                    method,
+                                    &mangled,
+                                    sig,
+                                    &ety,
+                                    Some((raddr, rmut, rvol)),
+                                    None,
+                                    args,
+                                    expr.span,
+                                );
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -1629,6 +1577,43 @@ impl<'a> FnLowerer<'a> {
                     Some(value) => value,
                     None => self.lower_expr(receiver, None)?,
                 };
+                match &rty {
+                    IrType::Struct(sid) => {
+                        let tname = self.checker.program.structs[*sid as usize].name.clone();
+                        let mangled = format!("{tname}::{method}");
+                        if let Some(sig) = self.checker.fn_sigs.get(&mangled).cloned() {
+                            return self.lower_impl_method_call(
+                                &tname,
+                                method,
+                                &mangled,
+                                sig,
+                                &rty,
+                                None,
+                                Some(rval),
+                                args,
+                                expr.span,
+                            );
+                        }
+                    }
+                    IrType::Enum { name, .. } => {
+                        let tname = name.clone();
+                        let mangled = format!("{tname}::{method}");
+                        if let Some(sig) = self.checker.fn_sigs.get(&mangled).cloned() {
+                            return self.lower_impl_method_call(
+                                &tname,
+                                method,
+                                &mangled,
+                                sig,
+                                &rty,
+                                None,
+                                Some(rval),
+                                args,
+                                expr.span,
+                            );
+                        }
+                    }
+                    _ => {}
+                }
                 if method == "len" && args.is_empty() {
                     match &rty {
                         IrType::Array { len, .. } => {
@@ -1684,7 +1669,8 @@ impl<'a> FnLowerer<'a> {
                 None
             }
             ExprKind::StructLit { name, .. } => {
-                let Some(&sid) = self.checker.struct_ids.get(name) else {
+                let resolved = self.checker.resolve_self_name(name).to_string();
+                let Some(&sid) = self.checker.struct_ids.get(&resolved) else {
                     self.checker
                         .error(format!("unknown struct `{name}`"), expr.span);
                     return None;
@@ -2400,7 +2386,8 @@ impl<'a> FnLowerer<'a> {
             }
             (ExprKind::StructLit { name, fields }, IrType::Struct(sid)) => {
                 let sdef = self.checker.program.structs[*sid as usize].clone();
-                if &sdef.name != name {
+                let resolved = self.checker.resolve_self_name(name);
+                if sdef.name != resolved {
                     self.checker.error(
                         format!(
                             "struct type mismatch: expected `{}`, found `{name}`",
@@ -2980,5 +2967,223 @@ impl<'a> FnLowerer<'a> {
         };
         self.val_ranges.insert(result, tr);
         Some((result, to_ty))
+    }
+
+    pub(super) fn lower_fn_sig_call(
+        &mut self,
+        name: &str,
+        sig: FnSig,
+        mut arg_vals: Vec<ValueId>,
+        args: &[Expr],
+        param_offset: usize,
+        span: Span,
+    ) -> Option<(ValueId, IrType)> {
+        let expected_arg_count = sig.params.len().saturating_sub(param_offset);
+        if args.len() != expected_arg_count {
+            self.checker.error(
+                format!(
+                    "function `{name}` expects {expected_arg_count} argument(s), found {}",
+                    args.len()
+                ),
+                span,
+            );
+            return None;
+        }
+        arg_vals.reserve(args.len());
+        for (i, (arg, expected_ty)) in args
+            .iter()
+            .zip(sig.params[param_offset..].iter())
+            .enumerate()
+        {
+            let idx = param_offset + i;
+            let param_range = sig.param_ranges.get(idx).copied().flatten();
+            let prev_exp_range = self.expected_range;
+            self.expected_range = param_range;
+            let arg_res = self.lower_expr(arg, Some(expected_ty));
+            self.expected_range = prev_exp_range;
+            let (aval, aty) = arg_res?;
+            let final_val = if let Some((cval, _)) =
+                self.coerce_value(aval, aty.clone(), expected_ty, arg.span)
+            {
+                self.check_range_assign(cval, expected_ty, param_range, arg.span);
+                cval
+            } else {
+                self.checker.error(
+                    format!(
+                        "argument type mismatch in call to `{name}`: expected `{expected_ty:?}`, found `{aty:?}`"
+                    ),
+                    arg.span,
+                );
+                aval
+            };
+            arg_vals.push(final_val);
+        }
+        if sig.is_extern {
+            let ef = self.checker.program.externs[sig.id as usize].clone();
+            for req_bank in &ef.requires_banks {
+                self.check_bank_mapped(req_bank, &format!("calling `{name}`"), span);
+            }
+            if ef.requires_di && !self.irq_disabled {
+                self.checker.error(
+                    format!(
+                        "interrupt safety violation: calling `{name}` requires `di` (use `with bank(...)` or an ISR)"
+                    ),
+                    span,
+                );
+            }
+            let dst = if sig.ret_ty == IrType::Unit {
+                None
+            } else {
+                Some(self.fresh_val())
+            };
+            self.emit(IrInst::ExternCall {
+                dst,
+                extern_fn: sig.id,
+                args: arg_vals,
+            });
+            return Some((dst.unwrap_or(0), sig.ret_ty));
+        }
+        if self.checker.program.functions[sig.id as usize].requires_di && !self.irq_disabled {
+            self.checker.error(
+                format!(
+                    "interrupt safety violation: calling `{name}` requires `di` (use `critical {{ ... }}`, `with bank(...)`, or an ISR)"
+                ),
+                span,
+            );
+        }
+        if sig.ret_ty.is_aggregate() {
+            let ret_slot =
+                self.alloc_local_slot("__sret_tmp".into(), sig.ret_ty.clone(), true);
+            let ret_addr = self.fresh_val();
+            self.emit(IrInst::AddrLocal {
+                dst: ret_addr,
+                slot: ret_slot,
+            });
+            arg_vals.push(ret_addr);
+            self.emit(IrInst::Call {
+                dst: None,
+                func: sig.id,
+                args: arg_vals,
+            });
+            return Some((ret_addr, sig.ret_ty));
+        }
+        let dst = if sig.ret_ty == IrType::Unit {
+            None
+        } else {
+            Some(self.fresh_val())
+        };
+        self.emit(IrInst::Call {
+            dst,
+            func: sig.id,
+            args: arg_vals,
+        });
+        if let (Some(d), Some(rr)) = (dst, sig.ret_range) {
+            self.val_ranges.insert(d, rr);
+        }
+        Some((dst.unwrap_or(0), sig.ret_ty))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lower_impl_method_call(
+        &mut self,
+        type_name: &str,
+        method: &str,
+        mangled: &str,
+        sig: FnSig,
+        self_ty: &IrType,
+        place: Option<(ValueId, bool, bool)>,
+        rval: Option<ValueId>,
+        args: &[Expr],
+        span: Span,
+    ) -> Option<(ValueId, IrType)> {
+        let Some(first_param) = sig.params.first() else {
+            self.checker.error(
+                format!(
+                    "`{type_name}::{method}` has no `self` receiver; call it as `{type_name}::{method}(...)`"
+                ),
+                span,
+            );
+            return None;
+        };
+        let recv_arg = match first_param {
+            IrType::Ref { mutable, inner } if inner.as_ref() == self_ty => {
+                if let Some((addr, rmut, rvol)) = place {
+                    if rvol {
+                        self.checker.error(
+                            format!("cannot call method `{method}` on `volatile` place"),
+                            span,
+                        );
+                        return None;
+                    }
+                    if *mutable && !rmut {
+                        self.checker.error(
+                            format!("cannot call mutable method `{method}` on immutable receiver"),
+                            span,
+                        );
+                        return None;
+                    }
+                    addr
+                } else if let Some(val) = rval {
+                    if *mutable {
+                        self.checker.error(
+                            format!("cannot call mutable method `{method}` on temporary value"),
+                            span,
+                        );
+                        return None;
+                    }
+                    if self_ty.is_aggregate() {
+                        val
+                    } else {
+                        let tmp = self.alloc_local_slot(
+                            "__recv_tmp".into(),
+                            self_ty.clone(),
+                            false,
+                        );
+                        let addr = self.fresh_val();
+                        self.emit(IrInst::AddrLocal {
+                            dst: addr,
+                            slot: tmp,
+                        });
+                        self.emit(IrInst::StorePtr {
+                            addr,
+                            val,
+                            ty: self_ty.clone(),
+                            volatile: false,
+                        });
+                        addr
+                    }
+                } else {
+                    unreachable!()
+                }
+            }
+            p if p == self_ty => {
+                if let Some((addr, _, rvol)) = place {
+                    if self_ty.is_aggregate() {
+                        addr
+                    } else {
+                        let loaded = self.fresh_val();
+                        self.emit(IrInst::LoadPtr {
+                            dst: loaded,
+                            addr,
+                            ty: self_ty.clone(),
+                            volatile: rvol,
+                        });
+                        loaded
+                    }
+                } else {
+                    rval.unwrap()
+                }
+            }
+            _ => {
+                self.checker.error(
+                    format!(
+                        "`{type_name}::{method}` has no `self` receiver; call it as `{type_name}::{method}(...)`"
+                    ),
+                    span,
+                );
+                return None;
+            }
+        };
+        self.lower_fn_sig_call(mangled, sig, vec![recv_arg], args, 1, span)
     }
 }

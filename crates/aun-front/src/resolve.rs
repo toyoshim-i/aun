@@ -211,7 +211,11 @@ impl Resolver {
                     self.insert_def(mod_id, ef.name.clone(), DefKind::ExternFn, true);
                 }
             }
-            Item::Target(_) | Item::Include { .. } | Item::Mod { .. } | Item::Use(_) => {}
+            Item::Target(_)
+            | Item::Include { .. }
+            | Item::Mod { .. }
+            | Item::Use(_)
+            | Item::Impl(_) => {}
         }
     }
 
@@ -546,6 +550,9 @@ impl Resolver {
                 }
             }
             ExprKind::Path(segs) => {
+                if segs.first().is_some_and(|s| s == "Self") {
+                    return;
+                }
                 if segs.len() == 2 && segs[1] == "from_raw" {
                     if !matches!(segs[0].as_str(), "q8_8" | "q10_6")
                         && let Some(entry) = self.lookup_single_def(mod_id, &segs[0])
@@ -559,7 +566,8 @@ impl Resolver {
                         expr.kind = ExprKind::Ident(entry.mangled);
                     }
                     PathLookup::StoppedAtDef { entry, remaining } => {
-                        if (matches!(entry.def_kind, DefKind::Enum) && remaining.len() == 1)
+                        if (matches!(entry.def_kind, DefKind::Enum | DefKind::Struct)
+                            && remaining.len() == 1)
                             || (matches!(entry.def_kind, DefKind::Machine) && !remaining.is_empty())
                         {
                             *segs = std::iter::once(entry.mangled).chain(remaining).collect();
@@ -818,6 +826,16 @@ impl Resolver {
                     t.name = self.mangle(mod_id, &t.name, false, false);
                     let tspan = t.span;
                     self.rewrite_type(mod_id, &mut t.ty, tspan);
+                }
+                Item::Impl(imp) => {
+                    let mut target_ty = TypeExpr::Named(imp.target.clone());
+                    self.rewrite_type(mod_id, &mut target_ty, imp.span);
+                    if let TypeExpr::Named(resolved) = target_ty {
+                        imp.target = resolved;
+                    }
+                    for method in &mut imp.methods {
+                        self.rewrite_fn_body_only(mod_id, method, true);
+                    }
                 }
                 Item::Machine(m) => {
                     m.name = self.mangle(mod_id, &m.name, false, false);

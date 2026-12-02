@@ -220,6 +220,15 @@ impl Parser {
             TokenKind::Struct => self.parse_struct(attrs, is_pub).map(Item::Struct),
             TokenKind::Enum => self.parse_enum(attrs, is_pub).map(Item::Enum),
             TokenKind::Type => self.parse_type_alias(attrs, is_pub).map(Item::TypeAlias),
+            TokenKind::Impl => {
+                if is_pub {
+                    self.diagnostics.push(Diagnostic::error(
+                        "`impl` blocks cannot be marked `pub` (mark individual methods `pub` instead)",
+                        self.peek().span,
+                    ));
+                }
+                self.parse_impl(attrs).map(Item::Impl)
+            }
             TokenKind::Machine => self.parse_machine(attrs, is_pub).map(Item::Machine),
             TokenKind::Target => self.parse_target().map(Item::Target),
             TokenKind::Static => self.parse_static(attrs, is_pub, pre_volatile).map(Item::Static),
@@ -263,6 +272,19 @@ impl Parser {
                     },
                     span: pspan,
                 });
+            } else if params.is_empty()
+                && (self.check(&TokenKind::SelfLower)
+                    || (self.check(&TokenKind::Mut)
+                        && matches!(self.peek_at(1), TokenKind::SelfLower)))
+            {
+                let pspan = self.peek().span;
+                let _ = self.eat(&TokenKind::Mut);
+                self.bump(); // self
+                params.push(Param {
+                    name: "self".into(),
+                    ty: TypeExpr::Named("Self".into()),
+                    span: pspan,
+                });
             } else {
                 let (pname, pspan) = self.expect_ident("expected parameter name")?;
                 self.expect(&TokenKind::Colon, "expected `:` after parameter name")?;
@@ -293,6 +315,44 @@ impl Parser {
             ret_ty,
             body,
             span,
+        })
+    }
+
+    fn parse_impl(&mut self, attrs: Vec<Attr>) -> Option<ImplDecl> {
+        let start = self.bump().span; // impl
+        let (first, _) = self.expect_path_seg("expected type name after `impl`")?;
+        let mut segs = vec![first];
+        while self.eat(&TokenKind::ColonColon) {
+            let (seg, _) = self.expect_path_seg("expected type path segment")?;
+            segs.push(seg);
+        }
+        let target = segs.join("::");
+        self.expect(&TokenKind::LBrace, "expected `{` after `impl` target type")?;
+        let mut methods = Vec::new();
+        while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
+            let m_attrs = self.parse_attrs();
+            let m_pub = self.eat(&TokenKind::Pub);
+            if self.check(&TokenKind::Fn) {
+                if let Some(m) = self.parse_fn(m_attrs, m_pub) {
+                    methods.push(m);
+                } else {
+                    return None;
+                }
+            } else {
+                let span = self.peek().span;
+                self.diagnostics.push(Diagnostic::error(
+                    format!("expected `fn` inside `impl` block, found `{:?}`", self.peek_kind()),
+                    span,
+                ));
+                self.bump();
+            }
+        }
+        let end = self.expect(&TokenKind::RBrace, "expected `}` after `impl` block")?.span;
+        Some(ImplDecl {
+            attrs,
+            target,
+            methods,
+            span: Span::new(start.file_id, start.start, end.end),
         })
     }
 
@@ -1606,6 +1666,10 @@ impl Parser {
                     Some(TypeExpr::Named(name))
                 }
             }
+            TokenKind::SelfUpper => {
+                self.bump();
+                Some(TypeExpr::Named("Self".into()))
+            }
             TokenKind::SelfLower => {
                 let tok = self.bump();
                 if self.check(&TokenKind::ColonColon) {
@@ -2146,6 +2210,32 @@ impl Parser {
                 Some(Expr {
                     kind: ExprKind::Goto { state_name, fields },
                     span: Span::new(tok.span.file_id, tok.span.start, end),
+                })
+            }
+            TokenKind::SelfUpper => {
+                self.bump();
+                if self.check(&TokenKind::ColonColon) {
+                    let mut segs = vec!["Self".to_string()];
+                    let mut end = tok.span.end;
+                    while self.eat(&TokenKind::ColonColon) {
+                        let (seg, sspan) = self.expect_path_seg("expected path segment")?;
+                        end = sspan.end;
+                        segs.push(seg);
+                    }
+                    if self.can_start_struct_lit(allow_struct_lit) {
+                        return self.parse_struct_lit(segs.join("::"), tok.span);
+                    }
+                    return Some(Expr {
+                        kind: ExprKind::Path(segs),
+                        span: Span::new(tok.span.file_id, tok.span.start, end),
+                    });
+                }
+                if self.can_start_struct_lit(allow_struct_lit) {
+                    return self.parse_struct_lit("Self".into(), tok.span);
+                }
+                Some(Expr {
+                    kind: ExprKind::Ident("Self".into()),
+                    span: tok.span,
                 })
             }
             TokenKind::SelfLower => {
