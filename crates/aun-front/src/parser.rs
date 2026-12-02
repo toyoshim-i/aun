@@ -365,7 +365,12 @@ impl Parser {
             let (fname, fspan) = self.expect_ident("expected field name")?;
             self.expect(&TokenKind::Colon, "expected `:` after field name")?;
             let fty = self.parse_type()?;
-            fields.push((fname, fty, fspan));
+            let default = if self.eat(&TokenKind::Eq) {
+                Some(self.parse_expr(0)?)
+            } else {
+                None
+            };
+            fields.push((fname, fty, default, fspan));
             if !self.eat(&TokenKind::Comma) {
                 break;
             }
@@ -2066,7 +2071,7 @@ impl Parser {
     fn can_start_struct_lit(&self, allow_struct_lit: bool) -> bool {
         allow_struct_lit
             && self.check(&TokenKind::LBrace)
-            && (matches!(self.peek_at(1), TokenKind::RBrace)
+            && (matches!(self.peek_at(1), TokenKind::RBrace | TokenKind::DotDot)
                 || (matches!(self.peek_at(1), TokenKind::Ident(_))
                     && matches!(self.peek_at(2), TokenKind::Colon)))
     }
@@ -2074,7 +2079,18 @@ impl Parser {
     fn parse_struct_lit(&mut self, name: String, start_span: Span) -> Option<Expr> {
         self.bump(); // {
         let mut fields = Vec::new();
+        let mut rest = StructLitRest::None;
         while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
+            if self.eat(&TokenKind::DotDot) {
+                if self.check(&TokenKind::RBrace) {
+                    rest = StructLitRest::Default;
+                } else {
+                    let base = self.parse_expr(0)?;
+                    rest = StructLitRest::Base(Box::new(base));
+                    let _ = self.eat(&TokenKind::Comma);
+                }
+                break;
+            }
             let (fname, _) = self.expect_ident("expected field name")?;
             self.expect(&TokenKind::Colon, "expected `:`")?;
             let val = self.parse_expr(0)?;
@@ -2085,7 +2101,7 @@ impl Parser {
         }
         let end = self.expect(&TokenKind::RBrace, "expected `}`")?.span;
         Some(Expr {
-            kind: ExprKind::StructLit { name, fields },
+            kind: ExprKind::StructLit { name, fields, rest },
             span: Span::new(start_span.file_id, start_span.start, end.end),
         })
     }

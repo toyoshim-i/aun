@@ -2504,6 +2504,37 @@ pub(super) fn emit_zero_state_buffers(
                 emit_inst!(asm, Ldir).unwrap();
             }
         }
+        // Apply any non-zero declared struct field defaults after zero-filling (#131).
+        if g.init.len() == entry.size as usize && g.init.iter().any(|&b| b != 0) {
+            let is_u = g.fixed_addr.is_none() && g.space.is_none();
+            let fmt_mem = |off: u16| {
+                let a = entry.addr.wrapping_add(off);
+                if is_u {
+                    super::fmt_uchiguri_mem(layout.ram_base, a)
+                } else {
+                    b::mem(b::imm(a))
+                }
+            };
+            let mut i = 0usize;
+            while i < g.init.len() {
+                if g.init[i] == 0 {
+                    i += 1;
+                    continue;
+                }
+                if i + 1 < g.init.len() && g.init[i + 1] != 0 {
+                    let w = u16::from_le_bytes([g.init[i], g.init[i + 1]]);
+                    let m = fmt_mem(i as u16);
+                    emit_inst!(asm, Ld, b::r16(Reg16::HL), b::arg(&w)).unwrap();
+                    emit_inst!(asm, Ld, b::arg(&m), b::r16(Reg16::HL)).unwrap();
+                    i += 2;
+                } else {
+                    let m = fmt_mem(i as u16);
+                    emit_inst!(asm, Ld, b::r8(Reg8::A), b::arg(&g.init[i])).unwrap();
+                    emit_inst!(asm, Ld, b::arg(&m), b::r8(Reg8::A)).unwrap();
+                    i += 1;
+                }
+            }
+        }
         emitted = true;
     }
     emitted

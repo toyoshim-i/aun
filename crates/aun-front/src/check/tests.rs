@@ -2273,3 +2273,63 @@ fn phase3_bits_packed_structs_and_rejections() {
         );
     }
 }
+
+#[test]
+fn phase3_struct_defaults_update_syntax_and_rejections() {
+    let ok_src = r#"
+        enum Mode: u8 { Normal = 2, Hard = 5 }
+
+        #[bits]
+        struct Flags {
+            active: bool = true,
+            lvl: u8 in 1..=7 = 3u8,
+            mode: Mode,
+        }
+
+        struct Config {
+            mode: Mode,
+            hp: u8 = 10u8,
+            flags: Flags,
+            pad: [u8; 8],
+        }
+
+        const DEFAULT_CFG: Config = Config { .. };
+        const HARD_CFG: Config = Config { mode: Mode::Hard, ..DEFAULT_CFG };
+        static mut CUR: Config;
+
+        pub fn reset(h: u8) -> u8 {
+            CUR = Config { hp: h, .. };
+            let next = Config { hp: CUR.hp +% 1u8, ..CUR };
+            next.hp
+        }
+    "#;
+    let prog = crate::compile_str(0, ok_src).expect("struct defaults and update syntax should compile");
+    aun_ir::verify::verify_program(&prog).expect("IR must verify");
+
+    // Verify DEFAULT_CFG and HARD_CFG evaluated bytes: mode=2, hp=10, flags=(1 | (3<<1) | (2<<4))=0x27
+    let def_g = prog.globals.iter().find(|g| g.name == "DEFAULT_CFG").unwrap();
+    assert_eq!(def_g.init[0], 2);
+    assert_eq!(def_g.init[1], 10);
+    assert_eq!(def_g.init[2], 1 | (3 << 1) | (2 << 4));
+    let hard_g = prog.globals.iter().find(|g| g.name == "HARD_CFG").unwrap();
+    assert_eq!(hard_g.init[0], 5);
+    assert_eq!(hard_g.init[1], 10);
+    // Uninitialized `static mut CUR: Config;` also receives non-zero defaults
+    let cur_g = prog.globals.iter().find(|g| g.name == "CUR").unwrap();
+    assert_eq!(cur_g.init[0], 2);
+    assert_eq!(cur_g.init[1], 10);
+
+    for bad in [
+        // Out-of-range field default
+        "struct S { x: u8 in 1..=5 = 9u8 }",
+        // Non-constant field default
+        "fn g() -> u8 { 1u8 } struct S { x: u8 = g() }",
+        // Duplicate field in struct literal
+        "struct S { a: u8, b: u8 } fn f() -> S { S { a: 1u8, a: 2u8, .. } }",
+    ] {
+        assert!(
+            crate::compile_str(0, bad).is_err(),
+            "expected error for: {bad}"
+        );
+    }
+}

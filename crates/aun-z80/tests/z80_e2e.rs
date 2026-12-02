@@ -18428,5 +18428,119 @@ fn z80_e2e_issue154_size_goal_uses_cmp_s16_helper_in_loop_hot_fn() {
     assert_eq!(cpu.a, 9);
 }
 
+#[test]
+fn z80_e2e_phase3_struct_defaults_update_and_compact_reset() {
+    // Phase 3-4 / #131:
+    // 1. Resetting a large mostly-zero struct (`STATE = BigState { hp: 10u8, .. };`)
+    //    lowers to a single compact `ldir` zero-fill + non-zero patch stores.
+    // 2. Struct update syntax (`p = Pair { a: p.b, b: p.a, ..p }`) evaluates scalar
+    //    overrides before overwriting `p`.
+    // 3. `#[zero_on_enter]` state buffers apply non-zero declared struct field defaults.
+    let src = r#"
+        enum Mode: u8 { Normal = 3, Hard = 7 }
+
+        struct BigState {
+            mode: Mode,
+            hp: u8 = 5u8,
+            buf: [u8; 40],
+        }
+
+        struct Pair { a: u8 = 10u8, b: u8 = 20u8, c: u8 = 30u8 }
+
+        static mut STATE: BigState;
+        static mut PAIR: Pair;
+
+        #[inline(never)]
+        pub fn reset_state() {
+            STATE = BigState { hp: 12u8, .. };
+        }
+
+        #[inline(never)]
+        pub fn swap_pair() -> u8 {
+            PAIR = Pair { a: PAIR.b, b: PAIR.a, ..PAIR };
+            PAIR.a +% PAIR.c
+        }
+
+        machine M {
+            state A {};
+            state B {
+                #[zero_on_enter]
+                static mut S: BigState;
+            };
+            initial A;
+            transitions { A -> B; B -> A; }
+            on A { fn enter_b(&mut self) { goto B; } }
+            on B {
+                fn read_and_dirty(&mut self) -> u8 {
+                    let sum: u8 = (S.mode as u8) +% S.hp +% S.buf[39u8];
+                    S.hp = 99u8;
+                    S.buf[39u8] = 77u8;
+                    sum
+                }
+                fn leave_b(&mut self) { goto A; }
+            }
+        }
+
+        static mut G_M: M;
+
+        pub fn run_machine() -> u8 {
+            G_M = M::new();
+            G_M.enter_b();
+            let r1: u8 = G_M.read_and_dirty();
+            G_M.leave_b();
+            G_M.enter_b();
+            let r2: u8 = G_M.read_and_dirty();
+            r1 +% r2
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front");
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("compile_z80");
+
+    let reset_body = out
+        .asm_listing
+        .split("reset_state:\n")
+        .nth(1)
+        .expect("reset_state")
+        .split("\n\n")
+        .next()
+        .unwrap();
+    assert!(
+        reset_body.contains("ldir"),
+        "reset_state should lower mostly-zero BigState reset to compact `ldir`:\n{reset_body}"
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    if let Some(&init) = out.symbols.get("__aun_startup_init") {
+        cpu.call(&mut hal, init, 0, 50_000);
+    }
+
+    // Dirty STATE, then reset_state()
+    let st_addr = out.symbols["STATE"] as usize;
+    for i in 0..42 {
+        cpu.ram[st_addr + i] = 0xAA;
+    }
+    cpu.call(&mut hal, out.symbols["reset_state"], 0, 50_000);
+    assert_eq!(cpu.ram[st_addr], 3); // Mode::Normal default
+    assert_eq!(cpu.ram[st_addr + 1], 12); // explicit hp override
+    assert_eq!(cpu.ram[st_addr + 2], 0);
+    assert_eq!(cpu.ram[st_addr + 41], 0);
+
+    // swap_pair: initial PAIR = {10, 20, 30} -> after swap {20, 10, 30}, returns 20 + 30 = 50
+    cpu.call(&mut hal, out.symbols["swap_pair"], 0, 50_000);
+    assert_eq!(cpu.a, 50);
+    let pair_addr = out.symbols["PAIR"] as usize;
+    assert_eq!(cpu.ram[pair_addr], 20);
+    assert_eq!(cpu.ram[pair_addr + 1], 10);
+    assert_eq!(cpu.ram[pair_addr + 2], 30);
+
+    // run_machine: enter B twice -> both times S.mode(3) + S.hp(5) + S.buf[39](0) = 8 -> 16
+    cpu.call(&mut hal, out.symbols["run_machine"], 0, 100_000);
+    assert_eq!(cpu.a, 16);
+}
+
 #[path = "support/lir_effects.rs"]
 mod lir_effects;

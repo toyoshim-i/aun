@@ -39,7 +39,7 @@ impl FnLowerer<'_> {
         let (state_name, fields) = match &args[0].kind {
             ExprKind::Ident(n) => (n.clone(), vec![]),
             ExprKind::Path(p) => (p.join("::"), vec![]),
-            ExprKind::StructLit { name, fields } => (name.clone(), fields.clone()),
+            ExprKind::StructLit { name, fields, .. } => (name.clone(), fields.clone()),
             _ => {
                 self.checker
                     .error("expected state initializer in `.goto(...)`", span);

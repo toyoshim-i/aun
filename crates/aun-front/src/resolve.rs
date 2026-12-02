@@ -615,7 +615,7 @@ impl Resolver {
                 self.rewrite_expr(mod_id, base, locals);
                 self.rewrite_expr(mod_id, index, locals);
             }
-            ExprKind::StructLit { name, fields } => {
+            ExprKind::StructLit { name, fields, rest } => {
                 if name.contains("::") {
                     let segs: Vec<String> = name.split("::").map(|s| s.to_string()).collect();
                     match self.resolve_path(mod_id, &segs) {
@@ -632,6 +632,9 @@ impl Resolver {
                 }
                 for (_, val) in fields {
                     self.rewrite_expr(mod_id, val, locals);
+                }
+                if let StructLitRest::Base(base) = rest {
+                    self.rewrite_expr(mod_id, base, locals);
                 }
             }
             ExprKind::ArrayLit(elems) => {
@@ -815,8 +818,11 @@ impl Resolver {
                 }
                 Item::Struct(s) => {
                     s.name = self.mangle(mod_id, &s.name, false, false);
-                    for (_, fty, fspan) in &mut s.fields {
+                    for (_, fty, default, fspan) in &mut s.fields {
                         self.rewrite_type(mod_id, fty, *fspan);
+                        if let Some(dexpr) = default {
+                            self.rewrite_expr(mod_id, dexpr, &[]);
+                        }
                     }
                 }
                 Item::Enum(e) => {

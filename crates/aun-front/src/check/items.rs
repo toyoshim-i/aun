@@ -550,8 +550,18 @@ impl Checker {
                         let mut bit_fields = Vec::with_capacity(s.fields.len());
                         let mut cur_byte = 0u16;
                         let mut cur_bit = 0u8;
-                        for (fname, fty, fspan) in &s.fields {
+                        for (fname, fty, fdefault, fspan) in &s.fields {
                             let (ir_ty, frange) = self.resolve_type_with_range(fty, *fspan, false);
+                            if let Some(dexpr) = fdefault {
+                                self.struct_field_defaults.push((
+                                    id,
+                                    fname.clone(),
+                                    ir_ty.clone(),
+                                    frange,
+                                    dexpr.clone(),
+                                    *fspan,
+                                ));
+                            }
                             let (bit_width, value_range) = match &ir_ty {
                                 IrType::Bool => (1u8, Some(IntRange::new(0, 1))),
                                 IrType::Int(IntType::U8) => {
@@ -659,8 +669,18 @@ impl Checker {
                     } else {
                         let mut offset = 0u16;
                         let mut fields = Vec::new();
-                        for (fname, fty, fspan) in &s.fields {
+                        for (fname, fty, fdefault, fspan) in &s.fields {
                             let (ir_ty, frange) = self.resolve_type_with_range(fty, *fspan, false);
+                            if let Some(dexpr) = fdefault {
+                                self.struct_field_defaults.push((
+                                    id,
+                                    fname.clone(),
+                                    ir_ty.clone(),
+                                    frange,
+                                    dexpr.clone(),
+                                    *fspan,
+                                ));
+                            }
                             if let Some(r) = frange {
                                 self.struct_field_ranges.insert((id, fname.clone()), r);
                             }
@@ -1025,6 +1045,44 @@ impl Checker {
             self.error("const initializer must be a compile-time constant", c.span);
         }
 
+        // Pass 3a.5: evaluate declared struct field default initializers (`struct S { a: u8 = 1u8 }`)
+        // to a fixed point so nested structs with defaults resolve in any declaration order.
+        let mut pending_field_defaults = std::mem::take(&mut self.struct_field_defaults);
+        loop {
+            let mut next_pending = Vec::new();
+            let mut progressed = false;
+            for (sid, fname, fty, frange, dexpr, fspan) in pending_field_defaults {
+                if let Some(bytes) = self.eval_const_bytes(&dexpr, &fty) {
+                    if let Some(r) = frange
+                        && let Some(iv) = self.eval_const_expr(&dexpr, &fty)
+                        && (iv < r.min || iv > r.max)
+                    {
+                        self.error(
+                            format!(
+                                "default value {iv} for field `{fname}` is outside declared range `{}..={}`",
+                                r.min, r.max
+                            ),
+                            dexpr.span,
+                        );
+                    }
+                    self.struct_field_default_bytes.insert((sid, fname), bytes);
+                    progressed = true;
+                } else {
+                    next_pending.push((sid, fname, fty, frange, dexpr, fspan));
+                }
+            }
+            pending_field_defaults = next_pending;
+            if !progressed {
+                break;
+            }
+        }
+        for (_, fname, _, _, dexpr, _) in pending_field_defaults {
+            self.error(
+                format!("default initializer for field `{fname}` must be a compile-time constant matching the field type"),
+                dexpr.span,
+            );
+        }
+
         // Pass 3b: aggregate consts, statics, extern "asm", and function signatures
         for item in &file.items {
             match item {
@@ -1117,6 +1175,18 @@ impl Checker {
                             true
                         }
                     });
+                    if st.init.is_none()
+                        && st.is_mut
+                        && !in_rom
+                        && !is_banked_space
+                        && st.fixed_addr.is_none()
+                        && let Some(bytes) = self.default_bytes_for_type(&ty, None)
+                        && bytes.iter().any(|&b| b != 0)
+                    {
+                        for (dst, src) in init.iter_mut().zip(bytes.iter()) {
+                            *dst = *src;
+                        }
+                    }
                     if st.is_mut && !in_rom && is_banked_space && init.iter().any(|&b| b != 0) {
                         let sname = effective_space.as_deref().unwrap_or("bank");
                         self.error(
@@ -1211,6 +1281,15 @@ impl Checker {
                             let export_name = self.parse_export_name(&st.attrs, "static");
                             let zero_on_enter =
                                 self.parse_zero_on_enter(&st.attrs, st.is_mut, true);
+                            if st.init.is_none()
+                                && zero_on_enter
+                                && let Some(bytes) = self.default_bytes_for_type(&ty, None)
+                                && bytes.iter().any(|&b| b != 0)
+                            {
+                                for (dst, src) in init.iter_mut().zip(bytes.iter()) {
+                                    *dst = *src;
+                                }
+                            }
                             let export_asm_layout = self.parse_export_asm_layout(&st.attrs);
                             let gid = self.program.globals.len() as u32;
                             let mangled = format!(
@@ -1985,27 +2064,123 @@ impl Checker {
                 }
             }
             IrType::Struct(sid) => {
-                let ExprKind::StructLit { fields, .. } = &expr.kind else {
+                let ExprKind::StructLit { fields, rest, .. } = &expr.kind else {
                     return None;
                 };
                 if let Some(bfields) = self.bit_structs.get(sid).cloned() {
-                    let mut out = vec![0u8; total_size];
+                    let mut out = match rest {
+                        StructLitRest::None => vec![0u8; total_size],
+                        StructLitRest::Default => self.default_bytes_for_type(expected_ty, None)?,
+                        StructLitRest::Base(base) => self.eval_const_bytes(base, expected_ty)?,
+                    };
                     for (fname, fexpr) in fields {
                         let bf = bfields.iter().find(|f| &f.name == fname)?;
                         let fb = self.eval_const_bytes(fexpr, &bf.ty)?;
                         let mask = ((1u16 << bf.bit_width) - 1) as u8;
+                        let clear = !(mask << bf.bit_offset);
                         let val = (fb[0] & mask) << bf.bit_offset;
-                        out[bf.byte_offset as usize] |= val;
+                        out[bf.byte_offset as usize] = (out[bf.byte_offset as usize] & clear) | val;
                     }
                     return Some(out);
                 }
                 let sdef = self.program.structs[*sid as usize].clone();
-                let mut out = vec![0u8; total_size];
+                let mut out = match rest {
+                    StructLitRest::None => vec![0u8; total_size],
+                    StructLitRest::Default => self.default_bytes_for_type(expected_ty, None)?,
+                    StructLitRest::Base(base) => self.eval_const_bytes(base, expected_ty)?,
+                };
                 for (fname, fexpr) in fields {
                     let fdef = sdef.fields.iter().find(|f| &f.0 == fname)?;
                     let fb = self.eval_const_bytes(fexpr, &fdef.1)?;
                     let off = fdef.2 as usize;
                     let fsz = self.program.type_size(&fdef.1) as usize;
+                    out[off..off + fsz].copy_from_slice(&fb[..fsz]);
+                }
+                Some(out)
+            }
+            _ => None,
+        }
+    }
+
+    /// Computes the universal compile-time default byte representation for `ty` (#131):
+    /// - integers / fixed-point: `0` (or `range.min` if a declared range excludes `0`)
+    /// - `bool`: `false` (`0`)
+    /// - `bcd<N>`: all-zero packed bytes (`0`)
+    /// - `enum`: first declared variant's discriminant value
+    /// - `[T; N]`: element-wise default repeated `N` times
+    /// - `struct` / `#[bits]`: declared field default if present, else field type's default
+    /// - `Pool` / `Queue`: empty (all-zero) representation
+    pub(super) fn default_bytes_for_type(
+        &self,
+        ty: &IrType,
+        range: Option<IntRange>,
+    ) -> Option<Vec<u8>> {
+        let total_size = self.program.type_size(ty) as usize;
+        match ty {
+            IrType::Unit => Some(Vec::new()),
+            IrType::Bool => Some(vec![0u8]),
+            IrType::Int(it) | IrType::Fixed { base: it, .. } => {
+                let v = match range {
+                    Some(r) if 0 < r.min || 0 > r.max => r.min,
+                    _ => 0,
+                };
+                Some(encode_int_le(v, *it))
+            }
+            IrType::Bcd { .. } | IrType::Pool { .. } | IrType::Queue { .. } => {
+                Some(vec![0u8; total_size])
+            }
+            IrType::Enum { name, repr } => {
+                let first_val = self
+                    .program
+                    .enums
+                    .iter()
+                    .find(|e| &e.name == name)
+                    .and_then(|e| e.variants.first())
+                    .map(|&(_, v)| v)
+                    .unwrap_or(0);
+                Some(encode_int_le(first_val, *repr))
+            }
+            IrType::Array { elem, len } => {
+                let eb = self.default_bytes_for_type(elem, None)?;
+                let mut out = Vec::with_capacity(eb.len() * (*len as usize));
+                for _ in 0..*len {
+                    out.extend_from_slice(&eb);
+                }
+                Some(out)
+            }
+            IrType::Struct(sid) => {
+                if let Some(bfields) = self.bit_structs.get(sid) {
+                    let mut out = vec![0u8; total_size];
+                    for bf in bfields {
+                        let fb = if let Some(decl) =
+                            self.struct_field_default_bytes.get(&(*sid, bf.name.clone()))
+                        {
+                            decl.clone()
+                        } else {
+                            self.default_bytes_for_type(&bf.ty, bf.declared_range)?
+                        };
+                        let mask = ((1u16 << bf.bit_width) - 1) as u8;
+                        let val = (fb.first().copied().unwrap_or(0) & mask) << bf.bit_offset;
+                        out[bf.byte_offset as usize] |= val;
+                    }
+                    return Some(out);
+                }
+                let sdef = &self.program.structs[*sid as usize];
+                let mut out = vec![0u8; total_size];
+                for (fname, fty, offset) in &sdef.fields {
+                    let fb = if let Some(decl) =
+                        self.struct_field_default_bytes.get(&(*sid, fname.clone()))
+                    {
+                        decl.clone()
+                    } else {
+                        let frange = self
+                            .struct_field_ranges
+                            .get(&(*sid, fname.clone()))
+                            .copied();
+                        self.default_bytes_for_type(fty, frange)?
+                    };
+                    let off = *offset as usize;
+                    let fsz = self.program.type_size(fty) as usize;
                     out[off..off + fsz].copy_from_slice(&fb[..fsz]);
                 }
                 Some(out)
@@ -2431,5 +2606,14 @@ impl Checker {
                 );
             }
         }
+    }
+}
+
+fn encode_int_le(val: i64, it: IntType) -> Vec<u8> {
+    match it.byte_size() {
+        1 => vec![(val & 0xFF) as u8],
+        2 => (val as u16).to_le_bytes().to_vec(),
+        4 => (val as u32).to_le_bytes().to_vec(),
+        _ => Vec::new(),
     }
 }

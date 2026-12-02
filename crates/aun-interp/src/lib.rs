@@ -563,7 +563,7 @@ impl Interpreter {
                             .filter(|&a| lca.is_none_or(|l| a != l && mdef.is_ancestor(l, a)))
                             .collect();
                         for sid in enter_chain {
-                            let enter_gid_addrs: Vec<(u32, usize)> = program
+                            let enter_gid_addrs: Vec<(u32, usize, usize)> = program
                                 .globals
                                 .iter()
                                 .enumerate()
@@ -575,17 +575,22 @@ impl Interpreter {
                                     {
                                         global_addrs
                                             .get(gid)
-                                            .map(|&a| (a, program.type_size(&g.ty) as usize))
+                                            .map(|&a| (a, program.type_size(&g.ty) as usize, gid))
                                     } else {
                                         None
                                     }
                                 })
                                 .collect();
-                            for (gaddr, gsize) in enter_gid_addrs {
+                            for (gaddr, gsize, gid) in enter_gid_addrs {
                                 let start = gaddr as usize;
                                 let end = start.saturating_add(gsize).min(mem.len());
                                 if start < end {
                                     mem[start..end].fill(0);
+                                    let init = &program.globals[gid].init;
+                                    if init.len() == gsize && init.iter().any(|&b| b != 0) {
+                                        let len = (end - start).min(init.len());
+                                        mem[start..start + len].copy_from_slice(&init[..len]);
+                                    }
                                 }
                             }
                             if let Some(enter_fn) = mdef.states.get(sid as usize).and_then(|s| s.on_enter) {
@@ -3173,6 +3178,79 @@ mod bcd_fast_boundary_tests {
                 LOG = 0u16;
                 let _m = M::new();
                 assert!(LOG == 78u16);
+            }
+        "#;
+        let prog = aun_front::compile_str(0, src).expect("front compile");
+        let results = Interpreter::new().run_tests(&prog);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].1, TestOutcome::Passed, "{:?}", results);
+    }
+
+    #[test]
+    fn phase3_struct_defaults_update_and_zero_on_enter_interp() {
+        let src = r#"
+            enum Mode: u8 { Normal = 2, Hard = 5 }
+
+            #[bits]
+            struct Flags {
+                active: bool = true,
+                vol: u8 in 0..=7 = 4u8,
+            }
+
+            struct Pair { a: u8 = 1u8, b: u8 = 2u8, c: u8 = 3u8 }
+
+            struct StageState {
+                mode: Mode,
+                hp: u8 = 7u8,
+                flags: Flags,
+                buf: [u8; 16],
+            }
+
+            machine Game {
+                state A {};
+                state B {
+                    #[zero_on_enter]
+                    static mut S: StageState;
+                };
+                initial A;
+                transitions { A -> B; B -> A; }
+                on A { fn go(&mut self) { goto B; } }
+                on B {
+                    fn check(&mut self) -> u8 {
+                        let ok: u8 = if S.mode == Mode::Normal && S.hp == 7u8 && S.flags.active && S.flags.vol == 4u8 && S.buf[15u8] == 0u8 { 1u8 } else { 0u8 };
+                        S.hp = 99u8;
+                        S.buf[15u8] = 88u8;
+                        ok
+                    }
+                    fn back(&mut self) { goto A; }
+                }
+            }
+
+            #[test]
+            fn test_defaults_update_and_reset() {
+                let mut p: Pair = Pair { .. };
+                assert!(p.a == 1u8 && p.b == 2u8 && p.c == 3u8);
+                // Self-update swapping fields must evaluate overrides before writing `p`
+                p = Pair { a: p.b, b: p.a, ..p };
+                assert!(p.a == 2u8 && p.b == 1u8 && p.c == 3u8);
+
+                let f0 = Flags { .. };
+                let f1 = Flags { active: false, ..f0 };
+                assert!(!f1.active && f1.vol == 4u8);
+
+                let mut st = StageState { hp: 20u8, .. };
+                assert!(st.mode == Mode::Normal && st.hp == 20u8 && st.flags.active && st.flags.vol == 4u8 && st.buf[0u8] == 0u8);
+                st.buf[5u8] = 42u8;
+                st = StageState { .. };
+                assert!(st.hp == 7u8 && st.buf[5u8] == 0u8);
+
+                let mut g = Game::new();
+                g.go();
+                assert!(g.check() == 1u8);
+                g.back();
+                g.go();
+                // Re-entering B re-applies zero_on_enter + non-zero defaults
+                assert!(g.check() == 1u8);
             }
         "#;
         let prog = aun_front::compile_str(0, src).expect("front compile");

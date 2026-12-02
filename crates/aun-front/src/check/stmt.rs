@@ -350,7 +350,12 @@ impl<'a> FnLowerer<'a> {
                     && *op == AssignOp::Assign
                     && (matches!(target_ty, IrType::Bcd { .. })
                         || (matches!(value.kind, ExprKind::ArrayRepeat { .. })
-                            && matches!(&target_ty, IrType::Array { elem, .. } if elem.is_scalar())))
+                            && matches!(&target_ty, IrType::Array { elem, .. } if elem.is_scalar()))
+                        || (matches!(
+                            &value.kind,
+                            ExprKind::StructLit { fields, .. }
+                                if fields.iter().all(|(_, e)| !matches!(e.kind, ExprKind::StructLit { .. } | ExprKind::ArrayLit(_) | ExprKind::ArrayRepeat { .. }))
+                        ) && matches!(target_ty, IrType::Struct(_))))
                 {
                     self.lower_expr_into(value, addr, &target_ty);
                     return;

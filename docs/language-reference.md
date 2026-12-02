@@ -134,6 +134,40 @@ struct ChFlags {
 - **Operations**: Fields are read, written (including compound assignments), initialized in struct literals, `const`/`static` items, and accessed inside `impl` methods just like ordinary struct fields. Taking `&s.field` or `&mut s.field` on a bitfield is a compile-time error.
 - **Range guarantees**: Reading a bitfield automatically yields its packed range to frontend range inference and SSA VRP; writing a range-annotated bitfield enforces the same narrowing rules as regular range-annotated fields.
 
+### 2.7 Default Values, Struct Field Defaults, and Struct Update Syntax
+Every value type has a well-defined default value, and `struct` (including `#[bits]`) field declarations may specify a compile-time constant default initializer:
+
+```rust
+enum Mode: u8 { Normal = 1, Hard = 2 }
+
+struct StageState {
+    mode: Mode,                 // defaults to first variant (Mode::Normal = 1)
+    hp: u8 = 3u8,               // declared constant field default
+    score: u16,                 // type default (0)
+    buf: [u8; 32],              // element-wise default ([0; 32])
+}
+
+static mut STATE: StageState;   // initialized using declared + type defaults
+
+fn reset_stage() {
+    STATE = StageState { hp: 5u8, .. };     // explicit override + defaults
+    let next = StageState { score: 10u16, ..STATE }; // copy remaining fields from STATE
+}
+```
+
+- **Universal type defaults**:
+  - Integer and fixed-point types: `0` (or the range lower bound `a` for a range-annotated field `T in a..=b` when `0` is outside `a..=b`).
+  - `bool`: `false`.
+  - `bcd<N>`: `0` (all-zero packed bytes).
+  - `enum`: the first declared variant.
+  - `[T; N]`: element-wise default repeated `N` times.
+  - `struct` / `#[bits]`: each field uses its declared `= const_expr` initializer if present, otherwise its field type's default.
+  - `Pool<T, N>` / `Queue<T, N>`: empty (all-zero) storage.
+- **Struct literal rest forms**:
+  - `S { f1: v1, .. }` / `S { .. }`: initializes all omitted fields using declared field defaults or type defaults. For mostly-zero structs assigned directly to a place (such as `STATE = StageState { hp: 5u8, .. };`), the compiler emits a single bulk zero-fill followed by stores only for non-zero fields.
+  - `S { f1: v1, ..base }`: copies all omitted fields from `base` (of type `S`). Scalar override expressions are evaluated before writing the destination, so self-updates such as `s = Pair { a: s.b, b: s.a, ..s };` are safe.
+- **State buffers (`#[zero_on_enter]`)**: State-scoped `#[zero_on_enter]` buffers zero-fill their storage on state entry and then apply any non-zero declared struct field defaults consistently.
+
 ---
 
 ## 3. Second-Class References & Borrow Rules (AD-3)

@@ -1158,7 +1158,7 @@ impl<'a> FnLowerer<'a> {
                                 let (tname, tfields) = match &args[0].kind {
                                     ExprKind::Ident(n) => (n.clone(), &[][..]),
                                     ExprKind::Path(segs) => (segs.join("::"), &[][..]),
-                                    ExprKind::StructLit { name, fields } => (name.clone(), fields.as_slice()),
+                                    ExprKind::StructLit { name, fields, .. } => (name.clone(), fields.as_slice()),
                                     _ => {
                                         self.checker.error("expected state initializer in `.goto(...)`", args[0].span);
                                         return None;
@@ -2419,7 +2419,7 @@ impl<'a> FnLowerer<'a> {
                 )?;
                 Some(())
             }
-            (ExprKind::StructLit { name, fields }, IrType::Struct(sid)) => {
+            (ExprKind::StructLit { name, fields, rest }, IrType::Struct(sid)) => {
                 let sdef = self.checker.program.structs[*sid as usize].clone();
                 let resolved = self.checker.resolve_self_name(name);
                 if sdef.name != resolved {
@@ -2432,9 +2432,35 @@ impl<'a> FnLowerer<'a> {
                     );
                     return None;
                 }
+                // Reject duplicate explicit field names.
+                {
+                    let mut seen = std::collections::HashSet::new();
+                    for (fname, fexpr) in fields {
+                        if !seen.insert(fname.as_str()) {
+                            self.checker.error(
+                                format!("duplicate field `{fname}` in struct literal `{name}`"),
+                                fexpr.span,
+                            );
+                        }
+                    }
+                }
                 if let Some(bfields) = self.checker.bit_structs.get(sid).cloned() {
                     let num_bytes = sdef.size as usize;
-                    let mut byte_const: Vec<u8> = vec![0u8; num_bytes];
+                    let mut byte_const: Vec<u8> = match rest {
+                        StructLitRest::None => vec![0u8; num_bytes],
+                        StructLitRest::Default => self
+                            .checker
+                            .default_bytes_for_type(&IrType::Struct(*sid), None)
+                            .unwrap_or_else(|| {
+                                self.checker.error(
+                                    format!("struct `{name}` has a field without a default value"),
+                                    expr.span,
+                                );
+                                vec![0u8; num_bytes]
+                            }),
+                        StructLitRest::Base(_) => vec![0u8; num_bytes],
+                    };
+                    let mut override_mask: Vec<u8> = vec![0u8; num_bytes];
                     let mut byte_dyn: Vec<Option<ValueId>> = vec![None; num_bytes];
                     let site_id = self.checker.program.intern_site(expr.span);
                     for (fname, fexpr) in fields {
@@ -2469,6 +2495,9 @@ impl<'a> FnLowerer<'a> {
                         };
                         let bidx = bf.byte_offset as usize;
                         let mask = ((1u16 << bf.bit_width) - 1) as u8;
+                        let shifted_mask = mask << bf.bit_offset;
+                        override_mask[bidx] |= shifted_mask;
+                        byte_const[bidx] &= !shifted_mask;
                         if let Some(cval) = self.eval_const_bitfield_val(fexpr, &bf.ty) {
                             byte_const[bidx] |= (cval & mask) << bf.bit_offset;
                         } else {
@@ -2491,6 +2520,9 @@ impl<'a> FnLowerer<'a> {
                             });
                         }
                     }
+                    if let StructLitRest::Base(base_expr) = rest {
+                        self.lower_expr_into(base_expr, dst_addr, &IrType::Struct(*sid))?;
+                    }
                     for bidx in 0..num_bytes {
                         let baddr = if bidx == 0 {
                             dst_addr
@@ -2503,6 +2535,86 @@ impl<'a> FnLowerer<'a> {
                             });
                             a
                         };
+                        if matches!(rest, StructLitRest::Base(_)) {
+                            let om = override_mask[bidx];
+                            if om == 0 {
+                                continue;
+                            }
+                            let mut new_val = match (byte_const[bidx], byte_dyn[bidx]) {
+                                (c, None) => {
+                                    let cv = self.fresh_val();
+                                    self.emit(IrInst::ConstInt {
+                                        dst: cv,
+                                        ty: IrType::Int(IntType::U8),
+                                        val: i64::from(c),
+                                    });
+                                    cv
+                                }
+                                (0, Some(d)) => d,
+                                (c, Some(d)) => {
+                                    let cv = self.fresh_val();
+                                    self.emit(IrInst::ConstInt {
+                                        dst: cv,
+                                        ty: IrType::Int(IntType::U8),
+                                        val: i64::from(c),
+                                    });
+                                    let comb = self.fresh_val();
+                                    self.emit(IrInst::BinOp {
+                                        dst: comb,
+                                        op: IrBinOp::BitOr,
+                                        mode: ArithMode::Wrapping,
+                                        ty: IrType::Int(IntType::U8),
+                                        lhs: d,
+                                        rhs: cv,
+                                        site_id,
+                                    });
+                                    comb
+                                }
+                            };
+                            if om != 0xFF {
+                                let cur = self.fresh_val();
+                                self.emit(IrInst::LoadPtr {
+                                    dst: cur,
+                                    addr: baddr,
+                                    ty: IrType::Int(IntType::U8),
+                                    volatile: false,
+                                });
+                                let keep_c = self.fresh_val();
+                                self.emit(IrInst::ConstInt {
+                                    dst: keep_c,
+                                    ty: IrType::Int(IntType::U8),
+                                    val: i64::from(!om),
+                                });
+                                let kept = self.fresh_val();
+                                self.emit(IrInst::BinOp {
+                                    dst: kept,
+                                    op: IrBinOp::BitAnd,
+                                    mode: ArithMode::Wrapping,
+                                    ty: IrType::Int(IntType::U8),
+                                    lhs: cur,
+                                    rhs: keep_c,
+                                    site_id,
+                                });
+                                let merged = self.fresh_val();
+                                self.emit(IrInst::BinOp {
+                                    dst: merged,
+                                    op: IrBinOp::BitOr,
+                                    mode: ArithMode::Wrapping,
+                                    ty: IrType::Int(IntType::U8),
+                                    lhs: kept,
+                                    rhs: new_val,
+                                    site_id,
+                                });
+                                new_val = merged;
+                            }
+                            self.emit(IrInst::StorePtr {
+                                addr: baddr,
+                                val: new_val,
+                                ty: IrType::Int(IntType::U8),
+                                volatile: false,
+                            });
+                            continue;
+                        }
                         let bval = match (byte_const[bidx], byte_dyn[bidx]) {
                             (c, None) => {
                                 let cv = self.fresh_val();
@@ -2543,6 +2655,31 @@ impl<'a> FnLowerer<'a> {
                     }
                     return Some(());
                 }
+
+                // Regular (non-#[bits]) struct literal.
+                let explicit_names: std::collections::HashSet<&str> =
+                    fields.iter().map(|(n, _)| n.as_str()).collect();
+                let default_bytes_opt = if matches!(rest, StructLitRest::Default) {
+                    let db = self
+                        .checker
+                        .default_bytes_for_type(&IrType::Struct(*sid), None);
+                    if db.is_none() {
+                        self.checker.error(
+                            format!("struct `{name}` contains a field without a default value"),
+                            expr.span,
+                        );
+                        return None;
+                    }
+                    db
+                } else {
+                    None
+                };
+
+                // Pre-evaluate scalar explicit fields before mutating `dst_addr` so self-updates
+                // like `s = S { a: s.b, b: s.a, ..s }` or `s = S { a: s.b, .. }` stay sound.
+                let mut pre_scalars: Vec<Option<(IrType, u16, ValueId, bool)>> =
+                    Vec::with_capacity(fields.len());
+                let mut zero_bytes = 0usize;
                 for (fname, fexpr) in fields {
                     let Some((_, fty, offset)) =
                         sdef.fields.iter().find(|(n, _, _)| n == fname).cloned()
@@ -2551,27 +2688,25 @@ impl<'a> FnLowerer<'a> {
                             format!("struct `{name}` has no field `{fname}`"),
                             fexpr.span,
                         );
+                        pre_scalars.push(None);
                         continue;
                     };
-                    let faddr = if offset == 0 {
-                        dst_addr
-                    } else {
-                        let a = self.fresh_val();
-                        self.emit(IrInst::FieldAddr {
-                            dst: a,
-                            base: dst_addr,
-                            byte_offset: offset,
-                        });
-                        a
-                    };
-                    let field_range = self
+                    let fsz = self.checker.program.type_size(&fty) as usize;
+                    let is_const_zero = self
                         .checker
-                        .struct_field_ranges
-                        .get(&(*sid, fname.clone()))
-                        .copied();
-                    let prev_exp_range = self.expected_range;
-                    self.expected_range = field_range;
-                    if fty.is_scalar() && field_range.is_some() {
+                        .eval_const_bytes(fexpr, &fty)
+                        .is_some_and(|b| b.iter().all(|&x| x == 0));
+                    if is_const_zero {
+                        zero_bytes += fsz;
+                    }
+                    if fty.is_scalar() {
+                        let field_range = self
+                            .checker
+                            .struct_field_ranges
+                            .get(&(*sid, fname.clone()))
+                            .copied();
+                        let prev_exp_range = self.expected_range;
+                        self.expected_range = field_range;
                         let res = self.lower_expr(fexpr, Some(&fty));
                         self.expected_range = prev_exp_range;
                         let (raw_v, ft) = res?;
@@ -2584,10 +2719,135 @@ impl<'a> FnLowerer<'a> {
                             cv
                         } else {
                             self.checker.error(
-                                format!("field `{fname}` type mismatch: expected `{fty:?}`, found `{ft:?}`"),
+                                format!(
+                                    "field `{fname}` type mismatch: expected `{fty:?}`, found `{ft:?}`"
+                                ),
                                 fexpr.span,
                             );
                             raw_v
+                        };
+                        pre_scalars.push(Some((fty, offset, v, is_const_zero)));
+                    } else {
+                        pre_scalars.push(None);
+                    }
+                }
+
+                if let Some(ref db) = default_bytes_opt {
+                    for (fname, fty, offset) in &sdef.fields {
+                        if !explicit_names.contains(fname.as_str()) {
+                            let off = *offset as usize;
+                            let fsz = self.checker.program.type_size(fty) as usize;
+                            if db[off..off + fsz].iter().all(|&x| x == 0) {
+                                zero_bytes += fsz;
+                            }
+                        }
+                    }
+                }
+
+                // Compact zero-fill (`MemSet(0)` -> Z80 `ldir`) + non-zero patch stores (#131).
+                let use_compact_zero = match rest {
+                    StructLitRest::Default => sdef.size >= 6 && zero_bytes >= 4,
+                    StructLitRest::None => {
+                        sdef.size >= 8 && zero_bytes >= 6 && zero_bytes * 2 >= sdef.size as usize
+                    }
+                    StructLitRest::Base(_) => false,
+                };
+                if use_compact_zero {
+                    let zero_v = self.fresh_val();
+                    self.emit(IrInst::ConstInt {
+                        dst: zero_v,
+                        ty: IrType::Int(IntType::U8),
+                        val: 0,
+                    });
+                    self.emit(IrInst::MemSet {
+                        dst_addr,
+                        val: zero_v,
+                        len: sdef.size,
+                    });
+                } else if let StructLitRest::Base(base_expr) = rest {
+                    self.lower_expr_into(base_expr, dst_addr, &IrType::Struct(*sid))?;
+                }
+
+                // Emit omitted fields for `StructLitRest::Default`.
+                if let Some(ref db) = default_bytes_opt {
+                    for (fname, fty, offset) in &sdef.fields {
+                        if explicit_names.contains(fname.as_str()) {
+                            continue;
+                        }
+                        let off = *offset as usize;
+                        let fsz = self.checker.program.type_size(fty) as usize;
+                        let slice = &db[off..off + fsz];
+                        if use_compact_zero && slice.iter().all(|&x| x == 0) {
+                            continue;
+                        }
+                        let mut i = 0usize;
+                        while i < fsz {
+                            if use_compact_zero && slice[i] == 0 {
+                                i += 1;
+                                continue;
+                            }
+                            let cur_off = *offset + i as u16;
+                            let faddr = if cur_off == 0 {
+                                dst_addr
+                            } else {
+                                let a = self.fresh_val();
+                                self.emit(IrInst::FieldAddr {
+                                    dst: a,
+                                    base: dst_addr,
+                                    byte_offset: cur_off,
+                                });
+                                a
+                            };
+                            if i + 1 < fsz && (!use_compact_zero || slice[i + 1] != 0) {
+                                let w = u16::from_le_bytes([slice[i], slice[i + 1]]);
+                                let cv = self.fresh_val();
+                                self.emit(IrInst::ConstInt {
+                                    dst: cv,
+                                    ty: IrType::Int(IntType::U16),
+                                    val: i64::from(w),
+                                });
+                                self.emit(IrInst::StorePtr {
+                                    addr: faddr,
+                                    val: cv,
+                                    ty: IrType::Int(IntType::U16),
+                                    volatile: false,
+                                });
+                                i += 2;
+                            } else {
+                                let cv = self.fresh_val();
+                                self.emit(IrInst::ConstInt {
+                                    dst: cv,
+                                    ty: IrType::Int(IntType::U8),
+                                    val: i64::from(slice[i]),
+                                });
+                                self.emit(IrInst::StorePtr {
+                                    addr: faddr,
+                                    val: cv,
+                                    ty: IrType::Int(IntType::U8),
+                                    volatile: false,
+                                });
+                                i += 1;
+                            }
+                        }
+                    }
+                }
+
+                // Store explicit fields (skipping constant-zero fields already covered by `MemSet`).
+                for ((fname, fexpr), pre) in fields.iter().zip(pre_scalars.into_iter()) {
+                    if let Some((fty, offset, v, is_const_zero)) = pre {
+                        if use_compact_zero && is_const_zero {
+                            continue;
+                        }
+                        let faddr = if offset == 0 {
+                            dst_addr
+                        } else {
+                            let a = self.fresh_val();
+                            self.emit(IrInst::FieldAddr {
+                                dst: a,
+                                base: dst_addr,
+                                byte_offset: offset,
+                            });
+                            a
                         };
                         self.emit(IrInst::StorePtr {
                             addr: faddr,
@@ -2595,10 +2855,29 @@ impl<'a> FnLowerer<'a> {
                             ty: fty,
                             volatile: false,
                         });
-                    } else {
-                        let res = self.lower_expr_into(fexpr, faddr, &fty);
-                        self.expected_range = prev_exp_range;
-                        res?;
+                    } else if let Some((_, fty, offset)) =
+                        sdef.fields.iter().find(|(n, _, _)| n == fname).cloned()
+                    {
+                        if use_compact_zero
+                            && self
+                                .checker
+                                .eval_const_bytes(fexpr, &fty)
+                                .is_some_and(|b| b.iter().all(|&x| x == 0))
+                        {
+                            continue;
+                        }
+                        let faddr = if offset == 0 {
+                            dst_addr
+                        } else {
+                            let a = self.fresh_val();
+                            self.emit(IrInst::FieldAddr {
+                                dst: a,
+                                base: dst_addr,
+                                byte_offset: offset,
+                            });
+                            a
+                        };
+                        self.lower_expr_into(fexpr, faddr, &fty)?;
                     }
                 }
                 Some(())

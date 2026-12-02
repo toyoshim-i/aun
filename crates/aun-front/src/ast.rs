@@ -195,7 +195,7 @@ pub struct StructDecl {
     pub attrs: Vec<Attr>,
     pub is_pub: bool,
     pub name: String,
-    pub fields: Vec<(String, TypeExpr, Span)>,
+    pub fields: Vec<(String, TypeExpr, Option<Expr>, Span)>,
     pub span: Span,
 }
 
@@ -391,6 +391,15 @@ pub enum CastMode {
 }
 
 #[derive(Debug, Clone)]
+pub enum StructLitRest {
+    None,
+    /// `Struct { f: v, .. }` / `Struct { .. }` — fill omitted fields with declared defaults or type defaults.
+    Default,
+    /// `Struct { f: v, ..base }` — copy omitted fields from `base`.
+    Base(Box<Expr>),
+}
+
+#[derive(Debug, Clone)]
 pub enum ExprKind {
     IntLit { value: u64, suffix: Option<String> },
     FixedLit { text: String, suffix: Option<String> },
@@ -412,7 +421,11 @@ pub enum ExprKind {
     MethodCall { receiver: Box<Expr>, method: String, args: Vec<Expr> },
     Field { base: Box<Expr>, field: String },
     Index { base: Box<Expr>, index: Box<Expr> },
-    StructLit { name: String, fields: Vec<(String, Expr)> },
+    StructLit {
+        name: String,
+        fields: Vec<(String, Expr)>,
+        rest: StructLitRest,
+    },
     ArrayLit(Vec<Expr>),
     ArrayRepeat { val: Box<Expr>, len: u16 },
     Ref { mutable: bool, expr: Box<Expr> },
