@@ -15770,6 +15770,116 @@ fn z80_e2e_bcd_issue139_to_ascii_and_digits_lsd() {
     }
 }
 
+#[test]
+fn z80_e2e_phase3_range_annotations_casts_and_vrp() {
+    let src = r#"
+        type Vol = u8 in 0..=15;
+        pub fn clamp_vol(x: u16) -> u8 {
+            let v: Vol = x as| _;
+            v
+        }
+        pub fn wrap_pow2(x: u8) -> u8 {
+            let v: Vol = x as% _;
+            v
+        }
+        pub fn wrap_ten(x: u8) -> u8 {
+            let v: u8 in 0..=9 = x as% _;
+            v
+        }
+        pub fn wrap_signed(x: i8) -> i8 {
+            let v: i8 in -3..=3 = x as% _;
+            v
+        }
+        pub fn checked_vol(x: u8) -> u8 {
+            let v: Vol = x as! _;
+            v & 15u8
+        }
+        pub fn ranged_param_vrp(v: Vol) -> u8 {
+            v & 15u8
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front compile");
+    let out_rel = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("z80 release compile");
+    // In release, ranged_param_vrp receives a callee-entry assert that VRP uses to fold `v & 15u8`!
+    let rpv = out_rel
+        .asm_listing
+        .split("\nranged_param_vrp:\n")
+        .nth(1)
+        .unwrap()
+        .split("\n\n")
+        .next()
+        .unwrap();
+    assert!(
+        !rpv.contains("and 0x0F") && !rpv.contains("and 15"),
+        "ranged_param_vrp should fold redundant `v & 15u8` via VRP in release:\n{rpv}"
+    );
+    // Power-of-two `as% Vol` should lower to `and 0x0F` without division/remainder!
+    let wp2 = out_rel
+        .asm_listing
+        .split("\nwrap_pow2:\n")
+        .nth(1)
+        .unwrap()
+        .split("\n\n")
+        .next()
+        .unwrap();
+    assert!(
+        !wp2.contains("__aun_udiv"),
+        "wrap_pow2 must use bitwise mask, not division:\n{wp2}"
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out_rel.code_origin as usize..out_rel.code_origin as usize + out_rel.resident_bin.len()]
+        .copy_from_slice(&out_rel.resident_bin);
+    for &(x, exp) in &[(0u16, 0u8), (7, 7), (15, 15), (16, 15), (300, 15), (65535, 15)] {
+        cpu.call(&mut hal, out_rel.symbols["clamp_vol"], x, 100_000);
+        assert_eq!(cpu.a, exp, "clamp_vol({x})");
+    }
+    for x in [0u8, 1, 15, 16, 31, 255] {
+        cpu.a = x;
+        cpu.call(&mut hal, out_rel.symbols["wrap_pow2"], u16::from(x), 100_000);
+        assert_eq!(cpu.a, x & 15, "wrap_pow2({x})");
+        cpu.a = x;
+        cpu.call(&mut hal, out_rel.symbols["wrap_ten"], u16::from(x), 100_000);
+        assert_eq!(cpu.a, x % 10, "wrap_ten({x})");
+    }
+    for x in [-10i8, -4, -3, -1, 0, 1, 3, 4, 10] {
+        cpu.a = x as u8;
+        cpu.call(&mut hal, out_rel.symbols["wrap_signed"], u16::from(x as u8), 100_000);
+        let expected = ((i16::from(x) + 3).rem_euclid(7) - 3) as i8;
+        assert_eq!(cpu.a as i8, expected, "wrap_signed({x})");
+    }
+    for x in 0u8..=15 {
+        cpu.a = x;
+        cpu.call(&mut hal, out_rel.symbols["checked_vol"], u16::from(x), 100_000);
+        assert_eq!(cpu.a, x, "checked_vol({x})");
+        cpu.a = x;
+        cpu.call(&mut hal, out_rel.symbols["ranged_param_vrp"], u16::from(x), 100_000);
+        assert_eq!(cpu.a, x, "ranged_param_vrp({x})");
+    }
+
+    // In debug mode, out-of-range inputs to `checked_vol` and `ranged_param_vrp` must trap!
+    let out_dbg = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::debug())
+        .expect("z80 debug compile");
+    for name in ["checked_vol", "ranged_param_vrp"] {
+        let mut cpu = Z80::new();
+        cpu.ram
+            [out_dbg.code_origin as usize..out_dbg.code_origin as usize + out_dbg.resident_bin.len()]
+            .copy_from_slice(&out_dbg.resident_bin);
+        cpu.sp = 0xF000;
+        cpu.push16(0xFFFF);
+        cpu.a = 16;
+        cpu.pc = out_dbg.symbols[name];
+        while !cpu.halted && cpu.pc != out_dbg.symbols["__aun_panic"] {
+            assert!(cpu.steps < 100_000);
+            cpu.step(&mut hal);
+        }
+        assert!(!cpu.halted, "debug {name}(16) must trap");
+        assert_eq!(cpu.a, aun_ir::PanicCode::AssertionFailed as u8);
+    }
+}
+
 /// Compiles `src` and returns its sdasz80 text and the `u16` that `pub fn run(seed: u8)` yields
 /// for each seed.
 fn run_seeds(tag: &str, src: &str, opts: CompileOptions, seeds: &[u8]) -> (String, Vec<u16>) {

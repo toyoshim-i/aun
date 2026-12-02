@@ -2081,3 +2081,56 @@ fn issue104_child_machine_exit_hooks_synthesize_and_verify() {
         "expected SPSC/Queue error across parent->child on_exit, got: {err:?}"
     );
 }
+
+#[test]
+fn phase3_range_annotations_type_alias_inference_and_rejections() {
+    let ok_src = r#"
+        extern "asm" {
+            fn ext_reg(x: u8 in A) -> u8 in A clobbers(A, F);
+        }
+        type Vol = u8 in 0..=15;
+        struct Ch {
+            env_phase: u8 in 0..=4,
+            vol: Vol,
+        }
+        fn ssg_scaled_vol(vol: u8 in 0..=15, env_lvl: u8 in 0..16) -> Vol {
+            (vol *% env_lvl) / 15u8
+        }
+        pub fn use_ranges(raw: u8, wide: u16, s: i8) -> u8 {
+            let masked: Vol = raw & 15u8;
+            let shifted: Vol = raw >> 4u8;
+            let modded: u8 in 0..=4 = raw % 5u8;
+            let clamped: Vol = wide as| _;
+            let wrapped: Vol = raw as% Vol;
+            let checked: Vol = raw as! _;
+            let signed_wrap: i8 in -3..=3 = s as% _;
+            let mut ch: Ch = Ch { env_phase: modded, vol: masked };
+            if raw <= 4u8 {
+                ch.env_phase = raw;
+            }
+            let r: Vol = ssg_scaled_vol(shifted, clamped);
+            ext_reg(r +% wrapped +% checked +% (signed_wrap as u8) +% ch.env_phase)
+        }
+    "#;
+    let prog = crate::compile_str(0, ok_src).expect("ranged program should compile");
+    aun_ir::verify::verify_program(&prog).expect("ranged IR must verify");
+
+    // Unproven narrowing must be rejected with hint to use as|, as%, or as!
+    let bad_narrow = r#"
+        type Vol = u8 in 0..=15;
+        pub fn bad(x: u8) -> Vol { x }
+    "#;
+    let err = crate::compile_str(0, bad_narrow).unwrap_err();
+    assert!(
+        err.iter().any(|d| d.message.contains("not proven within required range") && d.message.contains("as|")),
+        "expected range narrowing error, got: {err:?}"
+    );
+
+    // Out-of-bounds range annotation must be rejected
+    let bad_bounds = "pub fn bad(x: u8 in 0..=300) -> u8 { x }";
+    let err2 = crate::compile_str(0, bad_bounds).unwrap_err();
+    assert!(
+        err2.iter().any(|d| d.message.contains("does not fit")),
+        "expected out-of-bounds range error, got: {err2:?}"
+    );
+}

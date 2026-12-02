@@ -219,6 +219,7 @@ impl Parser {
             TokenKind::Fn => self.parse_fn(attrs, is_pub).map(Item::Fn),
             TokenKind::Struct => self.parse_struct(attrs, is_pub).map(Item::Struct),
             TokenKind::Enum => self.parse_enum(attrs, is_pub).map(Item::Enum),
+            TokenKind::Type => self.parse_type_alias(attrs, is_pub).map(Item::TypeAlias),
             TokenKind::Machine => self.parse_machine(attrs, is_pub).map(Item::Machine),
             TokenKind::Target => self.parse_target().map(Item::Target),
             TokenKind::Static => self.parse_static(attrs, is_pub, pre_volatile).map(Item::Static),
@@ -1351,7 +1352,90 @@ impl Parser {
         }
     }
 
+    fn parse_type_alias(&mut self, attrs: Vec<Attr>, is_pub: bool) -> Option<TypeAliasDecl> {
+        let start = self.expect(&TokenKind::Type, "expected `type`")?.span;
+        let (name, _) = self.expect_ident("expected type alias name")?;
+        self.expect(&TokenKind::Eq, "expected `=` after type alias name")?;
+        let ty = self.parse_type()?;
+        let semi = self.expect(&TokenKind::Semi, "expected `;` after type alias")?;
+        Some(TypeAliasDecl {
+            attrs,
+            is_pub,
+            name,
+            ty,
+            span: Span::new(start.file_id, start.start, semi.span.end),
+        })
+    }
+
+    fn parse_signed_int_lit(&mut self, msg: &str) -> Option<i64> {
+        let neg = self.eat(&TokenKind::Minus);
+        let tok = self.bump();
+        let TokenKind::IntLit { value, .. } = tok.kind else {
+            self.diagnostics.push(Diagnostic::error(
+                format!("{msg}, found `{:?}`", tok.kind),
+                tok.span,
+            ));
+            return None;
+        };
+        if neg {
+            (value as i64).checked_neg().or_else(|| {
+                if value == (i64::MIN as u64) {
+                    Some(i64::MIN)
+                } else {
+                    self.diagnostics
+                        .push(Diagnostic::error("range bound out of i64 range", tok.span));
+                    None
+                }
+            })
+        } else if value <= i64::MAX as u64 {
+            Some(value as i64)
+        } else {
+            self.diagnostics
+                .push(Diagnostic::error("range bound out of i64 range", tok.span));
+            None
+        }
+    }
+
     fn parse_type(&mut self) -> Option<TypeExpr> {
+        let base = self.parse_base_type()?;
+        // Parse optional range annotation: `T in a..=b` or `T in a..b`
+        // (Only when `in` is followed by an integer literal or `-`, so `extern "asm"` `u8 in A` is untouched.)
+        if self.check(&TokenKind::In)
+            && matches!(
+                self.peek_at(1),
+                TokenKind::IntLit { .. } | TokenKind::Minus
+            )
+        {
+            self.bump(); // `in`
+            let min = self.parse_signed_int_lit("expected range lower bound")?;
+            let inclusive = if self.eat(&TokenKind::DotDotEq) {
+                true
+            } else if self.eat(&TokenKind::DotDot) {
+                false
+            } else {
+                let span = self.peek().span;
+                self.diagnostics.push(Diagnostic::error(
+                    "expected `..=` or `..` in range type annotation",
+                    span,
+                ));
+                return None;
+            };
+            let raw_max = self.parse_signed_int_lit("expected range upper bound")?;
+            let max = if inclusive {
+                raw_max
+            } else {
+                raw_max.saturating_sub(1)
+            };
+            return Some(TypeExpr::Ranged {
+                base: Box::new(base),
+                min,
+                max,
+            });
+        }
+        Some(base)
+    }
+
+    fn parse_base_type(&mut self) -> Option<TypeExpr> {
         match self.peek_kind().clone() {
             TokenKind::LParen => {
                 self.bump();
@@ -1426,6 +1510,9 @@ impl Parser {
             }
             TokenKind::Ident(name) => {
                 self.bump();
+                if name == "_" {
+                    return Some(TypeExpr::Infer);
+                }
                 if name == "bcd" && self.eat(&TokenKind::Lt) {
                     let token = self.bump();
                     let TokenKind::IntLit { value, .. } = token.kind else {
@@ -1799,9 +1886,28 @@ impl Parser {
         let mut lhs = self.parse_prefix(allow_struct_lit)?;
 
         loop {
-            // Postfix cast: `expr as Type`
+            // Postfix cast: `expr as T`, `expr as| T`, `expr as% T`, `expr as! T`
             if self.check(&TokenKind::As) && 11 >= min_bp {
-                self.bump();
+                let as_tok = self.bump();
+                let mode = if self.peek().span.start == as_tok.span.end {
+                    match self.peek_kind() {
+                        TokenKind::Pipe => {
+                            self.bump();
+                            CastMode::Saturating
+                        }
+                        TokenKind::Percent => {
+                            self.bump();
+                            CastMode::Wrapping
+                        }
+                        TokenKind::Bang => {
+                            self.bump();
+                            CastMode::Checked
+                        }
+                        _ => CastMode::Plain,
+                    }
+                } else {
+                    CastMode::Plain
+                };
                 let ty = self.parse_type()?;
                 let end = self.tokens[self.pos.saturating_sub(1)].span.end;
                 let span = Span::new(lhs.span.file_id, lhs.span.start, end);
@@ -1809,6 +1915,7 @@ impl Parser {
                     kind: ExprKind::Cast {
                         expr: Box::new(lhs),
                         ty,
+                        mode,
                     },
                     span,
                 };

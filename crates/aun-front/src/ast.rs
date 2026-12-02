@@ -19,6 +19,7 @@ pub enum Item {
     Fn(FnDecl),
     Struct(StructDecl),
     Enum(EnumDecl),
+    TypeAlias(TypeAliasDecl),
     Machine(MachineDecl),
     Target(TargetDecl),
     Static(StaticDecl),
@@ -36,6 +37,15 @@ pub enum Item {
 }
 
 #[derive(Debug, Clone)]
+pub struct TypeAliasDecl {
+    pub attrs: Vec<Attr>,
+    pub is_pub: bool,
+    pub name: String,
+    pub ty: TypeExpr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
 pub struct UseDecl {
     pub attrs: Vec<Attr>,
     pub is_pub: bool,
@@ -49,6 +59,7 @@ impl Item {
             Item::Fn(d) => &d.attrs,
             Item::Struct(d) => &d.attrs,
             Item::Enum(d) => &d.attrs,
+            Item::TypeAlias(d) => &d.attrs,
             Item::Machine(d) => &d.attrs,
             Item::Static(d) => &d.attrs,
             Item::Const(d) => &d.attrs,
@@ -266,6 +277,12 @@ pub enum TypeExpr {
     Pool { elem: Box<TypeExpr>, capacity: u16 },
     Queue { elem: Box<TypeExpr>, capacity: u16 },
     Handle(Box<TypeExpr>),
+    Infer,
+    Ranged {
+        base: Box<TypeExpr>,
+        min: i64,
+        max: i64,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -355,6 +372,14 @@ pub struct Expr {
     pub span: Span,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CastMode {
+    Plain,
+    Saturating,
+    Wrapping,
+    Checked,
+}
+
 #[derive(Debug, Clone)]
 pub enum ExprKind {
     IntLit { value: u64, suffix: Option<String> },
@@ -368,7 +393,11 @@ pub enum ExprKind {
     BcdFrom { digits: u8, bytes: Box<Expr> },
     Unary { op: UnaryOp, expr: Box<Expr> },
     Binary { op: BinOp, mode: ArithMode, lhs: Box<Expr>, rhs: Box<Expr> },
-    Cast { expr: Box<Expr>, ty: TypeExpr },
+    Cast {
+        expr: Box<Expr>,
+        ty: TypeExpr,
+        mode: CastMode,
+    },
     Call { callee: Box<Expr>, args: Vec<Expr> },
     MethodCall { receiver: Box<Expr>, method: String, args: Vec<Expr> },
     Field { base: Box<Expr>, field: String },

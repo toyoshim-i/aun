@@ -38,7 +38,7 @@ fn mask_top(body: &mut String, digits: u8) {
 
 impl Checker {
     pub(super) fn bcd_constant(&mut self, expr: &Expr, digits: u8) -> Option<Vec<u8>> {
-        let inner = if let ExprKind::Cast { expr: inner, ty } = &expr.kind {
+        let inner = if let ExprKind::Cast { expr: inner, ty, .. } = &expr.kind {
             if self.resolve_type(ty, expr.span, false) != (IrType::Bcd { digits }) {
                 return None;
             }
@@ -77,7 +77,7 @@ impl Checker {
                     let bytes = c.eval_const_bytes(e, &ty)?;
                     Some(i128::from(aun_ir::bcd::unpack(&bytes, digits)?))
                 }
-                ExprKind::Cast { expr, ty } => {
+                ExprKind::Cast { expr, ty, .. } => {
                     let target = c.resolve_type(ty, e.span, false);
                     if let IrType::Bcd { digits } = target {
                         return integer(c, expr)

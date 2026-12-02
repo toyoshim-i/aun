@@ -22,7 +22,90 @@ impl Checker {
     }
 
     pub(super) fn resolve_type(&mut self, ty: &TypeExpr, span: Span, allow_ref: bool) -> IrType {
+        self.resolve_type_with_range(ty, span, allow_ref).0
+    }
+
+    pub(super) fn resolve_type_with_range(
+        &mut self,
+        ty: &TypeExpr,
+        span: Span,
+        allow_ref: bool,
+    ) -> (IrType, Option<IntRange>) {
         match ty {
+            TypeExpr::Infer => {
+                self.error(
+                    "`_` type inference is only valid in `as| _`, `as% _`, or `as! _` conversions",
+                    span,
+                );
+                (IrType::Unit, None)
+            }
+            TypeExpr::Ranged { base, min, max } => {
+                let (base_ty, base_range) = self.resolve_type_with_range(base, span, allow_ref);
+                let IrType::Int(it) = base_ty else {
+                    self.error(
+                        "range annotation `in a..=b` is only valid on integer types",
+                        span,
+                    );
+                    return (base_ty, None);
+                };
+                if *min > *max {
+                    self.error(
+                        format!("empty integer range `{min}..={max}` (lower bound exceeds upper bound)"),
+                        span,
+                    );
+                    return (base_ty, None);
+                }
+                let full = IntRange::full(it);
+                let req = IntRange::new(*min, *max);
+                if !full.contains(req) {
+                    self.error(
+                        format!(
+                            "range `{min}..={max}` does not fit in `{it}` ({}..={})",
+                            full.min, full.max
+                        ),
+                        span,
+                    );
+                    return (base_ty, None);
+                }
+                let eff = match base_range {
+                    Some(br) => match br.intersect(req) {
+                        Some(inter) => inter,
+                        None => {
+                            self.error(
+                                format!(
+                                    "range `{min}..={max}` does not overlap base range `{}..={}`",
+                                    br.min, br.max
+                                ),
+                                span,
+                            );
+                            req
+                        }
+                    },
+                    None => req,
+                };
+                (base_ty, Some(eff))
+            }
+            TypeExpr::Named(name) => {
+                if let Some((alias_ty, alias_range)) = self.type_aliases.get(name).cloned() {
+                    if !allow_ref && matches!(alias_ty, IrType::Ref { .. }) {
+                        self.error(
+                            format!("reference type alias `{name}` is not allowed in this position"),
+                            span,
+                        );
+                    }
+                    return (alias_ty, alias_range);
+                }
+                (self.resolve_type_inner(ty, span, allow_ref), None)
+            }
+            _ => (self.resolve_type_inner(ty, span, allow_ref), None),
+        }
+    }
+
+    fn resolve_type_inner(&mut self, ty: &TypeExpr, span: Span, allow_ref: bool) -> IrType {
+        match ty {
+            TypeExpr::Infer | TypeExpr::Ranged { .. } => {
+                self.resolve_type_with_range(ty, span, allow_ref).0
+            }
             TypeExpr::Bcd { digits } => IrType::Bcd { digits: *digits },
             TypeExpr::Unit => IrType::Unit,
             TypeExpr::Never => IrType::Never,
@@ -439,6 +522,16 @@ impl Checker {
             }
         }
 
+        // Pass 1.5: resolve type aliases (`type Vol = u8 in 0..=15;`).
+        for item in &file.items {
+            if let Item::TypeAlias(ta) = item {
+                let (ir_ty, range) = self.resolve_type_with_range(&ta.ty, ta.span, true);
+                if self.type_aliases.insert(ta.name.clone(), (ir_ty, range)).is_some() {
+                    self.error(format!("duplicate type alias `{}`", ta.name), ta.span);
+                }
+            }
+        }
+
         // Pass 2: resolve struct and machine field layouts (forbid references in fields!)
         for item in &file.items {
             match item {
@@ -447,7 +540,10 @@ impl Checker {
                     let mut offset = 0u16;
                     let mut fields = Vec::new();
                     for (fname, fty, fspan) in &s.fields {
-                        let ir_ty = self.resolve_type(fty, *fspan, false);
+                        let (ir_ty, frange) = self.resolve_type_with_range(fty, *fspan, false);
+                        if let Some(r) = frange {
+                            self.struct_field_ranges.insert((id, fname.clone()), r);
+                        }
                         let fsize = self.program.type_size(&ir_ty);
                         fields.push((fname.clone(), ir_ty, offset));
                         offset += fsize;
@@ -1256,8 +1352,10 @@ impl Checker {
                             FnSig {
                                 id,
                                 is_extern: true,
+                                param_ranges: vec![None; sig_params.len()],
                                 params: sig_params,
                                 ret_ty,
+                                ret_range: None,
                             },
                         );
                         self.program.externs.push(IrExternFn {
@@ -1330,14 +1428,23 @@ impl Checker {
         if sig_name.starts_with("__aun_bcd_") && f.span.file_id != u16::MAX {self.error("function name uses the reserved BCD helper prefix",f.span);}
 
         let mut sig_params = Vec::new();
+        let mut param_ranges = Vec::new();
         for p in &f.params {
-            sig_params.push(self.resolve_type(&p.ty, p.span, true));
+            let (pty, prange) = self.resolve_type_with_range(&p.ty, p.span, true);
+            sig_params.push(pty);
+            param_ranges.push(prange);
         }
-        let ret_ty = match &f.ret_ty {
-            Some(t) => self.resolve_type(t, f.span, false),
-            None => IrType::Unit,
+        let (ret_ty, ret_range) = match &f.ret_ty {
+            Some(t) => self.resolve_type_with_range(t, f.span, false),
+            None => (IrType::Unit, None),
         };
         let id = self.program.functions.len() as u32;
+        if param_ranges.iter().any(|r| r.is_some()) {
+            self.fn_param_ranges.insert(id, param_ranges.clone());
+        }
+        if let Some(rr) = ret_range {
+            self.fn_ret_ranges.insert(id, rr);
+        }
         if !self.fn_sigs.get(sig_name).is_some_and(|s| s.is_extern) {
             self.fn_sigs.insert(
                 sig_name.to_string(),
@@ -1345,7 +1452,9 @@ impl Checker {
                     id,
                     is_extern: false,
                     params: sig_params.clone(),
+                    param_ranges,
                     ret_ty: ret_ty.clone(),
+                    ret_range,
                 },
             );
         }
@@ -1621,7 +1730,7 @@ impl Checker {
             }
             ExprKind::Path(path) if path.len() == 2 => self.enums.get(&path[0])
                 .and_then(|(_, variants)| variants.get(&path[1])).copied(),
-            ExprKind::Cast { expr: inner, ty } => {
+            ExprKind::Cast { expr: inner, ty, .. } => {
                 let target = self.resolve_type(ty, expr.span, false);
                 let source = self.const_scalar_type(inner, &target)?;
                 if (matches!(source, IrType::Enum { .. }) || matches!(target, IrType::Enum { .. }))

@@ -15,6 +15,7 @@ impl<'a> FnLowerer<'a> {
     }
 
     pub(super) fn lower_fn(&mut self, f: &FnDecl) {
+        self.emit_param_range_asserts(f.span);
         // BCD values use the aggregate ABI but parameters retain value semantics.
         for p in &f.params {
             let ty = self.checker.resolve_type(&p.ty, p.span, true);
@@ -73,7 +74,14 @@ impl<'a> FnLowerer<'a> {
             return;
         }
         let ret_ty = self.logical_ret_ty();
+        let fid = self.func().id;
+        let ret_range = self.checker.fn_ret_ranges.get(&fid).copied();
+        let prev_exp_range = self.expected_range.replace(ret_range.unwrap_or(IntRange::new(0, 0)));
+        if ret_range.is_none() {
+            self.expected_range = None;
+        }
         let tail = self.lower_block(&f.body, Some(&ret_ty));
+        self.expected_range = prev_exp_range;
         if !self.is_terminated() {
             match tail {
                 Some((val, ty)) => {
@@ -82,6 +90,8 @@ impl<'a> FnLowerer<'a> {
                             format!("function `{}` returns `{ty:?}`, expected `{ret_ty:?}`", f.name),
                             f.span,
                         );
+                    } else if ty != IrType::Never {
+                        self.check_range_assign(val, &ret_ty, ret_range, f.span);
                     }
                     if ret_ty == IrType::Unit {
                         self.set_term(Terminator::Return(None));
@@ -131,9 +141,13 @@ impl<'a> FnLowerer<'a> {
                 init,
                 span,
             } => {
-                let declared = ty
-                    .as_ref()
-                    .map(|t| self.checker.resolve_type(t, *span, true));
+                let (declared, declared_range) = match ty.as_ref() {
+                    Some(t) => {
+                        let (dt, dr) = self.checker.resolve_type_with_range(t, *span, true);
+                        (Some(dt), dr)
+                    }
+                    None => (None, None),
+                };
                 let direct_agg_ty = if let Some(ref exp) = declared {
                     if !exp.is_scalar() {
                         Some(exp.clone())
@@ -162,7 +176,11 @@ impl<'a> FnLowerer<'a> {
                     self.bind_local(name.clone(), slot, agg_ty, *mutable);
                     return;
                 }
-                let Some((raw_val, init_ty)) = self.lower_expr(init, declared.as_ref()) else {
+                let prev_exp_range = self.expected_range;
+                self.expected_range = declared_range;
+                let init_res = self.lower_expr(init, declared.as_ref());
+                self.expected_range = prev_exp_range;
+                let Some((raw_val, init_ty)) = init_res else {
                     return;
                 };
                 let (val, final_ty) = if let Some(exp) = declared {
@@ -171,6 +189,7 @@ impl<'a> FnLowerer<'a> {
                     } else if let Some((cval, cty)) =
                         self.coerce_value(raw_val, init_ty.clone(), &exp, *span)
                     {
+                        self.check_range_assign(cval, &cty, declared_range, *span);
                         (cval, cty)
                     } else {
                         self.checker.error(
@@ -183,6 +202,13 @@ impl<'a> FnLowerer<'a> {
                     (raw_val, init_ty)
                 };
                 let slot = self.alloc_local(name.clone(), final_ty.clone(), *mutable);
+                if let Some(r) = declared_range {
+                    self.local_ranges.insert(slot, r);
+                } else if !*mutable
+                    && let Some(&r) = self.val_ranges.get(&val)
+                {
+                    self.local_ranges.insert(slot, r);
+                }
                 if final_ty.is_scalar() {
                     self.emit(IrInst::StoreLocal {
                         slot,
@@ -208,7 +234,16 @@ impl<'a> FnLowerer<'a> {
                         self.checker.error("cannot assign to immutable place", *span);
                         return;
                     }
-                    let Some((rhs_val, rhs_ty)) = self.lower_expr(value, Some(&v.ty)) else {
+                    let target_range = self.local_ranges.get(&v.slot).copied();
+                    let prev_exp_range = self.expected_range;
+                    self.expected_range = if *op == AssignOp::Assign {
+                        target_range
+                    } else {
+                        None
+                    };
+                    let rhs_res = self.lower_expr(value, Some(&v.ty));
+                    self.expected_range = prev_exp_range;
+                    let Some((rhs_val, rhs_ty)) = rhs_res else {
                         return;
                     };
                     if rhs_ty != v.ty && rhs_ty != IrType::Never {
@@ -252,6 +287,8 @@ impl<'a> FnLowerer<'a> {
                         });
                         dst
                     };
+                    self.check_range_assign(final_val, &v.ty, target_range, *span);
+                    self.narrowed_locals.remove(&v.slot);
                     self.emit(IrInst::StoreLocal {
                         slot: v.slot,
                         val: final_val,
@@ -299,7 +336,16 @@ impl<'a> FnLowerer<'a> {
                     }
                     return;
                 }
-                let Some((raw_rhs, rhs_ty)) = self.lower_expr(value, Some(&target_ty)) else {
+                let field_range = self.struct_field_range_of_expr(target);
+                let prev_exp_range = self.expected_range;
+                self.expected_range = if *op == AssignOp::Assign {
+                    field_range
+                } else {
+                    None
+                };
+                let rhs_res = self.lower_expr(value, Some(&target_ty));
+                self.expected_range = prev_exp_range;
+                let Some((raw_rhs, rhs_ty)) = rhs_res else {
                     return;
                 };
                 let rhs_val = if rhs_ty == IrType::Never {
@@ -307,6 +353,9 @@ impl<'a> FnLowerer<'a> {
                 } else if let Some((cval, _)) =
                     self.coerce_value(raw_rhs, rhs_ty.clone(), &target_ty, *span)
                 {
+                    if *op == AssignOp::Assign {
+                        self.check_range_assign(cval, &target_ty, field_range, *span);
+                    }
                     cval
                 } else {
                     self.checker.error(
@@ -388,14 +437,21 @@ impl<'a> FnLowerer<'a> {
                     return;
                 }
                 let ret_ty = self.func().ret_ty.clone();
+                let fid = self.func().id;
+                let ret_range = self.checker.fn_ret_ranges.get(&fid).copied();
                 match expr {
                     Some(e) => {
-                        if let Some((raw_val, ty)) = self.lower_expr(e, Some(&ret_ty)) {
+                        let prev_exp_range = self.expected_range;
+                        self.expected_range = ret_range;
+                        let expr_res = self.lower_expr(e, Some(&ret_ty));
+                        self.expected_range = prev_exp_range;
+                        if let Some((raw_val, ty)) = expr_res {
                             let val = if ty == IrType::Never {
                                 raw_val
                             } else if let Some((cval, _)) =
                                 self.coerce_value(raw_val, ty.clone(), &ret_ty, *span)
                             {
+                                self.check_range_assign(cval, &ret_ty, ret_range, *span);
                                 cval
                             } else {
                                 self.checker.error(

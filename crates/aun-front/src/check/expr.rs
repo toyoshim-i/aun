@@ -1,6 +1,72 @@
 use super::*;
 
 impl<'a> FnLowerer<'a> {
+    /// If `expr` is a struct field access `base.field` whose struct has a declared
+    /// range on `field`, returns that `IntRange`.
+    pub(super) fn struct_field_range_of_expr(&self, expr: &Expr) -> Option<IntRange> {
+        let ExprKind::Field { base, field } = &expr.kind else {
+            return None;
+        };
+        let sid = self.infer_struct_id(base)?;
+        self.checker
+            .struct_field_ranges
+            .get(&(sid, field.clone()))
+            .copied()
+    }
+
+    fn infer_struct_id(&self, expr: &Expr) -> Option<u32> {
+        let peel = |ty: &IrType| -> Option<u32> {
+            match ty {
+                IrType::Struct(sid) => Some(*sid),
+                IrType::Ref { inner, .. } => match inner.as_ref() {
+                    IrType::Struct(sid) => Some(*sid),
+                    _ => None,
+                },
+                _ => None,
+            }
+        };
+        match &expr.kind {
+            ExprKind::Ident(name) => {
+                if let Some(v) = self.lookup_var(name) {
+                    return peel(&v.ty);
+                }
+                if let Some((_, gty, _)) = self.checker.global_ids.get(name) {
+                    return peel(gty);
+                }
+                None
+            }
+            ExprKind::Field { base, field } => {
+                let psid = self.infer_struct_id(base)?;
+                let sdef = self.checker.program.structs.get(psid as usize)?;
+                let (_, fty, _) = sdef.fields.iter().find(|(n, _, _)| n == field)?;
+                peel(fty)
+            }
+            ExprKind::Index { base, .. } => {
+                let elem_ty = match &base.kind {
+                    ExprKind::Ident(name) => {
+                        let ty = self
+                            .lookup_var(name)
+                            .map(|v| v.ty)
+                            .or_else(|| self.checker.global_ids.get(name).map(|(_, t, _)| t.clone()))?;
+                        match ty {
+                            IrType::Array { elem, .. }
+                            | IrType::Slice { elem, .. }
+                            | IrType::ConstSlice(elem) => *elem,
+                            IrType::Ref { inner, .. } => match *inner {
+                                IrType::Array { elem, .. } => *elem,
+                                _ => return None,
+                            },
+                            _ => return None,
+                        }
+                    }
+                    _ => return None,
+                };
+                peel(&elem_ty)
+            }
+            _ => None,
+        }
+    }
+
     pub(super) fn pack_fat_slice(
         &mut self,
         ptr_val: ValueId,
@@ -192,6 +258,9 @@ impl<'a> FnLowerer<'a> {
                     ty: ty.clone(),
                     val: *value as i64,
                 });
+                if matches!(ty, IrType::Int(_)) {
+                    self.val_ranges.insert(dst, IntRange::singleton(*value as i64));
+                }
                 Some((dst, ty))
             }
             ExprKind::FixedLit { text, suffix } => {
@@ -235,6 +304,7 @@ impl<'a> FnLowerer<'a> {
                     ty: IrType::Int(IntType::U8),
                     val: *b as i64,
                 });
+                self.val_ranges.insert(dst, IntRange::singleton(*b as i64));
                 Some((dst, IrType::Int(IntType::U8)))
             }
             ExprKind::StrLit(s) => self.lower_rom_bytes_expr(s.as_bytes(), expected, expr.span),
@@ -247,6 +317,9 @@ impl<'a> FnLowerer<'a> {
                         ty: cty.clone(),
                         val: cval,
                     });
+                    if matches!(cty, IrType::Int(_)) {
+                        self.val_ranges.insert(dst, IntRange::singleton(cval));
+                    }
                     return Some((dst, cty));
                 }
                 if let Some(v) = self.lookup_var(name) {
@@ -257,6 +330,9 @@ impl<'a> FnLowerer<'a> {
                             slot: v.slot,
                             ty: v.ty.clone(),
                         });
+                        if let Some(r) = self.slot_range(v.slot, &v.ty) {
+                            self.val_ranges.insert(dst, r);
+                        }
                         return Some((dst, v.ty));
                     } else {
                         let addr = self.fresh_val();
@@ -383,6 +459,7 @@ impl<'a> FnLowerer<'a> {
                 }
             }
             ExprKind::Field { .. } | ExprKind::Index { .. } => {
+                let field_range = self.struct_field_range_of_expr(expr);
                 let (addr, ty, _, is_vol) = self.lower_lvalue_ext(expr)?;
                 if ty.is_scalar() {
                     let dst = self.fresh_val();
@@ -392,6 +469,9 @@ impl<'a> FnLowerer<'a> {
                         ty: ty.clone(),
                         volatile: is_vol,
                     });
+                    if let Some(r) = field_range {
+                        self.val_ranges.insert(dst, r);
+                    }
                     Some((dst, ty))
                 } else {
                     Some((addr, ty))
@@ -529,6 +609,15 @@ impl<'a> FnLowerer<'a> {
                 let res_ty = if is_cmp { IrType::Bool } else { lty.clone() };
                 let dst = self.fresh_val();
                 let site_id = self.checker.program.intern_site(expr.span);
+                let out_range = if !is_cmp
+                    && let IrType::Int(it) = lty
+                    && let (Some(lr), Some(rr)) =
+                        (self.val_range(lval, &lty), self.val_range(rval, &rty))
+                {
+                    Some(IntRange::eval_binop(*op, *mode, it, lr, rr))
+                } else {
+                    None
+                };
                 self.emit(IrInst::BinOp {
                     dst,
                     op: ir_op,
@@ -538,10 +627,38 @@ impl<'a> FnLowerer<'a> {
                     rhs: rval,
                     site_id,
                 });
+                if let Some(r) = out_range {
+                    self.val_ranges.insert(dst, r);
+                }
                 Some((dst, res_ty))
             }
-            ExprKind::Cast { expr: inner, ty } => {
-                let to_ty = self.checker.resolve_type(ty, expr.span, false);
+            ExprKind::Cast {
+                expr: inner,
+                ty,
+                mode,
+            } => {
+                let (to_ty, to_range) = if matches!(ty, TypeExpr::Infer) {
+                    if *mode == CastMode::Plain {
+                        self.checker.error(
+                            "`_` target type requires `as|`, `as%`, or `as!`",
+                            expr.span,
+                        );
+                        return None;
+                    }
+                    let Some(exp) = expected.cloned() else {
+                        self.checker.error(
+                            "cannot infer target type for `as|`/`as%`/`as! _` without type context",
+                            expr.span,
+                        );
+                        return None;
+                    };
+                    (exp, self.expected_range)
+                } else {
+                    self.checker.resolve_type_with_range(ty, expr.span, false)
+                };
+                if *mode != CastMode::Plain {
+                    return self.lower_ranged_cast(inner, to_ty, to_range, *mode, expr.span);
+                }
                 if let IrType::Bcd { digits } = to_ty
                     && let Some(bytes) = self.checker.bcd_constant(expr, digits)
                 {
@@ -558,6 +675,7 @@ impl<'a> FnLowerer<'a> {
                     self.checker.error("enum casts require integer or enum types", expr.span);
                     return None;
                 }
+                let in_range = self.val_range(val, &from_ty);
                 let dst = self.fresh_val();
                 self.emit(IrInst::Cast {
                     dst,
@@ -565,6 +683,16 @@ impl<'a> FnLowerer<'a> {
                     from_ty,
                     to_ty: to_ty.clone(),
                 });
+                if let (IrType::Int(to_it), Some(ir)) = (&to_ty, in_range) {
+                    let full = IntRange::full(*to_it);
+                    if full.contains(ir) {
+                        self.val_ranges.insert(dst, ir);
+                    }
+                }
+                if let Some(tr) = to_range {
+                    self.check_range_assign(dst, &to_ty, Some(tr), expr.span);
+                    self.val_ranges.insert(dst, tr);
+                }
                 Some((dst, to_ty))
             }
             ExprKind::Call { callee, args } => {
@@ -802,11 +930,19 @@ impl<'a> FnLowerer<'a> {
                         return None;
                     }
                     let mut arg_vals = Vec::with_capacity(args.len());
-                    for (arg, expected_ty) in args.iter().zip(sig.params.iter()) {
-                        let (aval, aty) = self.lower_expr(arg, Some(expected_ty))?;
+                    for (idx, (arg, expected_ty)) in
+                        args.iter().zip(sig.params.iter()).enumerate()
+                    {
+                        let param_range = sig.param_ranges.get(idx).copied().flatten();
+                        let prev_exp_range = self.expected_range;
+                        self.expected_range = param_range;
+                        let arg_res = self.lower_expr(arg, Some(expected_ty));
+                        self.expected_range = prev_exp_range;
+                        let (aval, aty) = arg_res?;
                         let final_val = if let Some((cval, _)) =
                             self.coerce_value(aval, aty.clone(), expected_ty, arg.span)
                         {
+                            self.check_range_assign(cval, expected_ty, param_range, arg.span);
                             cval
                         } else {
                             self.checker.error(
@@ -887,6 +1023,9 @@ impl<'a> FnLowerer<'a> {
                             func: sig.id,
                             args: arg_vals,
                         });
+                        if let (Some(d), Some(rr)) = (dst, sig.ret_range) {
+                            self.val_ranges.insert(d, rr);
+                        }
                         return Some((dst.unwrap_or(0), sig.ret_ty));
                     }
                 }
@@ -1638,15 +1777,26 @@ impl<'a> FnLowerer<'a> {
                 then_block,
                 else_branch,
             } => {
+                let narrow_cmp = self.extract_const_cmp_narrowing(cond);
                 let then_bb = self.new_block();
                 let else_bb = self.new_block();
                 let join_bb = self.new_block();
                 self.lower_cond(cond, then_bb, else_bb, "`if` condition must be `bool`", cond.span);
 
+                let saved_narrow = self.narrowed_locals.clone();
+                if let Some((slot, op, c, cur)) = narrow_cmp
+                    && let Some(refined) = IntRange::refine_cmp(cur, op, c, true)
+                {
+                    self.narrowed_locals.insert(slot, refined);
+                }
                 self.cur_bb = then_bb;
                 let then_val = self.lower_block(then_block, expected);
                 let then_end_bb = self.cur_bb;
                 let then_falls_through = !self.is_terminated();
+                let then_range = then_val
+                    .as_ref()
+                    .and_then(|(v, t)| self.val_range(*v, t));
+                self.narrowed_locals = saved_narrow.clone();
 
                 let res_ty = then_val
                     .as_ref()
@@ -1674,10 +1824,19 @@ impl<'a> FnLowerer<'a> {
                     self.set_term(Terminator::Goto(join_bb));
                 }
 
+                if let Some((slot, op, c, cur)) = narrow_cmp
+                    && let Some(refined) = IntRange::refine_cmp(cur, op, c, false)
+                {
+                    self.narrowed_locals.insert(slot, refined);
+                }
                 self.cur_bb = else_bb;
                 let else_val = else_branch
                     .as_ref()
                     .and_then(|eb| self.lower_expr(eb, Some(&res_ty)));
+                let else_range = else_val
+                    .as_ref()
+                    .and_then(|(v, t)| self.val_range(*v, t));
+                self.narrowed_locals = saved_narrow;
                 if let Some((_, ty)) = &else_val
                     && then_falls_through && *ty != res_ty && *ty != IrType::Never
                 {
@@ -1707,6 +1866,15 @@ impl<'a> FnLowerer<'a> {
                             slot,
                             ty: res_ty.clone(),
                         });
+                        match (then_range, else_range) {
+                            (Some(tr), Some(er)) => {
+                                self.val_ranges.insert(dst, tr.union(er));
+                            }
+                            (Some(r), None) | (None, Some(r)) => {
+                                self.val_ranges.insert(dst, r);
+                            }
+                            (None, None) => {}
+                        }
                     } else {
                         self.emit(IrInst::AddrLocal { dst, slot });
                     }
@@ -2171,7 +2339,7 @@ impl<'a> FnLowerer<'a> {
         expected_ty: &IrType,
     ) -> Option<()> {
         match (&expr.kind, expected_ty) {
-            (ExprKind::Cast{expr:inner,ty},IrType::Bcd{digits})=>{
+            (ExprKind::Cast{expr:inner,ty,..},IrType::Bcd{digits})=>{
                 let target=self.checker.resolve_type(ty,expr.span,false);if target!=*expected_ty{self.checker.error("BCD initializer cast must match the destination width",expr.span);return None;}
                 if let Some(bytes)=self.checker.bcd_constant(expr,*digits){let (value,_)=self.bcd_literal(bytes,*digits);self.emit_aggregate_copy_to_addr(dst_addr,value,expected_ty);return Some(());}
                 let (value,source)=self.lower_expr(inner,None)?;
@@ -2263,7 +2431,42 @@ impl<'a> FnLowerer<'a> {
                         });
                         a
                     };
-                    self.lower_expr_into(fexpr, faddr, &fty)?;
+                    let field_range = self
+                        .checker
+                        .struct_field_ranges
+                        .get(&(*sid, fname.clone()))
+                        .copied();
+                    let prev_exp_range = self.expected_range;
+                    self.expected_range = field_range;
+                    if fty.is_scalar() && field_range.is_some() {
+                        let res = self.lower_expr(fexpr, Some(&fty));
+                        self.expected_range = prev_exp_range;
+                        let (raw_v, ft) = res?;
+                        let v = if ft == IrType::Never {
+                            raw_v
+                        } else if let Some((cv, _)) =
+                            self.coerce_value(raw_v, ft.clone(), &fty, fexpr.span)
+                        {
+                            self.check_range_assign(cv, &fty, field_range, fexpr.span);
+                            cv
+                        } else {
+                            self.checker.error(
+                                format!("field `{fname}` type mismatch: expected `{fty:?}`, found `{ft:?}`"),
+                                fexpr.span,
+                            );
+                            raw_v
+                        };
+                        self.emit(IrInst::StorePtr {
+                            addr: faddr,
+                            val: v,
+                            ty: fty,
+                            volatile: false,
+                        });
+                    } else {
+                        let res = self.lower_expr_into(fexpr, faddr, &fty);
+                        self.expected_range = prev_exp_range;
+                        res?;
+                    }
                 }
                 Some(())
             }
@@ -2402,5 +2605,380 @@ impl<'a> FnLowerer<'a> {
         let handle = self.fresh_val();
         self.emit(IrInst::LoadLocal { dst: handle, slot: handle_slot, ty: handle_ty });
         (pool_addr, handle)
+    }
+
+    fn eval_simple_int_const(&self, expr: &Expr) -> Option<i64> {
+        match &expr.kind {
+            ExprKind::IntLit { value, .. } => i64::try_from(*value).ok(),
+            ExprKind::ByteLit(b) => Some(*b as i64),
+            ExprKind::Ident(name) => self
+                .checker
+                .consts
+                .get(name)
+                .filter(|(ty, _)| matches!(ty, IrType::Int(_)))
+                .map(|(_, v)| *v),
+            ExprKind::Unary {
+                op: UnaryOp::Neg,
+                expr: inner,
+            } => self.eval_simple_int_const(inner)?.checked_neg(),
+            _ => None,
+        }
+    }
+
+    /// Extracts `(slot, op, const_val, current_range)` from a simple comparison
+    /// `local <op> const` or `const <op> local` for `if` branch range narrowing.
+    fn extract_const_cmp_narrowing(&self, cond: &Expr) -> Option<(SlotId, BinOp, i64, IntRange)> {
+        let ExprKind::Binary { op, lhs, rhs, .. } = &cond.kind else {
+            return None;
+        };
+        if !matches!(
+            op,
+            BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Eq | BinOp::Ne
+        ) {
+            return None;
+        }
+        if let ExprKind::Ident(name) = &lhs.kind
+            && let Some(v) = self.lookup_var(name)
+            && let Some(cur) = self.slot_range(v.slot, &v.ty)
+            && let Some(c) = self.eval_simple_int_const(rhs)
+        {
+            return Some((v.slot, *op, c, cur));
+        }
+        if let ExprKind::Ident(name) = &rhs.kind
+            && let Some(v) = self.lookup_var(name)
+            && let Some(cur) = self.slot_range(v.slot, &v.ty)
+            && let Some(c) = self.eval_simple_int_const(lhs)
+        {
+            let flipped = match op {
+                BinOp::Lt => BinOp::Gt,
+                BinOp::Le => BinOp::Ge,
+                BinOp::Gt => BinOp::Lt,
+                BinOp::Ge => BinOp::Le,
+                BinOp::Eq => BinOp::Eq,
+                BinOp::Ne => BinOp::Ne,
+                _ => return None,
+            };
+            return Some((v.slot, flipped, c, cur));
+        }
+        None
+    }
+
+    fn emit_cast_if_needed(&mut self, val: ValueId, from: IntType, to: IntType) -> ValueId {
+        if from == to {
+            return val;
+        }
+        let dst = self.fresh_val();
+        self.emit(IrInst::Cast {
+            dst,
+            val,
+            from_ty: IrType::Int(from),
+            to_ty: IrType::Int(to),
+        });
+        dst
+    }
+
+    fn emit_clamp_bound(
+        &mut self,
+        val: ValueId,
+        it: IntType,
+        op: IrBinOp,
+        bound: i64,
+        span: Span,
+    ) -> ValueId {
+        let ty = IrType::Int(it);
+        let site_id = self.checker.program.intern_site(span);
+        let c = self.fresh_val();
+        self.emit(IrInst::ConstInt {
+            dst: c,
+            ty: ty.clone(),
+            val: bound,
+        });
+        let cond = self.fresh_val();
+        self.emit(IrInst::BinOp {
+            dst: cond,
+            op,
+            mode: ArithMode::Wrapping,
+            ty: ty.clone(),
+            lhs: val,
+            rhs: c,
+            site_id,
+        });
+        let slot = self.alloc_local("__clamp_tmp".into(), ty.clone(), true);
+        let then_bb = self.new_block();
+        let else_bb = self.new_block();
+        let join_bb = self.new_block();
+        self.set_term(Terminator::Branch {
+            cond,
+            then_bb,
+            else_bb,
+        });
+        self.cur_bb = then_bb;
+        self.emit(IrInst::StoreLocal {
+            slot,
+            val: c,
+            ty: ty.clone(),
+        });
+        self.set_term(Terminator::Goto(join_bb));
+        self.cur_bb = else_bb;
+        self.emit(IrInst::StoreLocal {
+            slot,
+            val,
+            ty: ty.clone(),
+        });
+        self.set_term(Terminator::Goto(join_bb));
+        self.cur_bb = join_bb;
+        let out = self.fresh_val();
+        self.emit(IrInst::LoadLocal {
+            dst: out,
+            slot,
+            ty,
+        });
+        out
+    }
+
+    fn lower_ranged_cast(
+        &mut self,
+        inner: &Expr,
+        to_ty: IrType,
+        to_range: Option<IntRange>,
+        mode: CastMode,
+        span: Span,
+    ) -> Option<(ValueId, IrType)> {
+        let IrType::Int(to_it) = to_ty else {
+            self.checker.error(
+                "`as|`, `as%`, and `as!` conversions require an integer target type",
+                span,
+            );
+            return None;
+        };
+        let (val, from_ty) = self.lower_expr(inner, None)?;
+        let IrType::Int(from_it) = from_ty else {
+            self.checker.error(
+                "`as|`, `as%`, and `as!` conversions require an integer source expression",
+                span,
+            );
+            return None;
+        };
+        let from_range = self
+            .val_range(val, &from_ty)
+            .unwrap_or_else(|| IntRange::full(from_it));
+        let tr = to_range.unwrap_or_else(|| IntRange::full(to_it));
+        let site_id = self.checker.program.intern_site(span);
+
+        // Pick a comparison width that holds both `from_range` and `tr`.
+        let cmp_it = if IntRange::full(from_it).contains(tr) {
+            from_it
+        } else if IntRange::full(to_it).contains(from_range) {
+            to_it
+        } else {
+            IntType::I32
+        };
+
+        let result = match mode {
+            CastMode::Plain => unreachable!(),
+            CastMode::Saturating => {
+                let mut v = self.emit_cast_if_needed(val, from_it, cmp_it);
+                if from_range.min < tr.min {
+                    v = self.emit_clamp_bound(v, cmp_it, IrBinOp::Lt, tr.min, span);
+                }
+                if from_range.max > tr.max {
+                    v = self.emit_clamp_bound(v, cmp_it, IrBinOp::Gt, tr.max, span);
+                }
+                self.emit_cast_if_needed(v, cmp_it, to_it)
+            }
+            CastMode::Checked => {
+                let v = self.emit_cast_if_needed(val, from_it, cmp_it);
+                self.emit_range_assert(v, cmp_it, tr, Some(from_range), span);
+                self.emit_cast_if_needed(v, cmp_it, to_it)
+            }
+            CastMode::Wrapping => {
+                let width = tr.width();
+                if width == 1 {
+                    let c = self.fresh_val();
+                    self.emit(IrInst::ConstInt {
+                        dst: c,
+                        ty: IrType::Int(to_it),
+                        val: tr.min,
+                    });
+                    c
+                } else if tr.min == 0 && width.is_power_of_two() {
+                    let mask = (width - 1) as i64;
+                    let v = self.emit_cast_if_needed(val, from_it, to_it);
+                    if width == IntRange::full(to_it).width() {
+                        v
+                    } else {
+                        let m = self.fresh_val();
+                        self.emit(IrInst::ConstInt {
+                            dst: m,
+                            ty: IrType::Int(to_it),
+                            val: mask,
+                        });
+                        let dst = self.fresh_val();
+                        self.emit(IrInst::BinOp {
+                            dst,
+                            op: IrBinOp::BitAnd,
+                            mode: ArithMode::Wrapping,
+                            ty: IrType::Int(to_it),
+                            lhs: v,
+                            rhs: m,
+                            site_id,
+                        });
+                        dst
+                    }
+                } else {
+                    // General Euclidean wrap into `[tr.min, tr.max]` of arbitrary width.
+                    let work_it = if !from_it.is_signed()
+                        && tr.min >= 0
+                        && from_it.byte_size() == 1
+                        && to_it.byte_size() == 1
+                        && width <= 255
+                    {
+                        IntType::U8
+                    } else if !from_it.is_signed()
+                        && tr.min >= 0
+                        && from_it.byte_size() <= 2
+                        && to_it.byte_size() <= 2
+                        && width <= 65535
+                    {
+                        IntType::U16
+                    } else if from_it.is_signed()
+                        && from_it.byte_size() == 1
+                        && to_it.byte_size() == 1
+                        && width <= 127
+                    {
+                        IntType::I8
+                    } else if from_it.byte_size() <= 2
+                        && to_it.byte_size() <= 2
+                        && width <= 32767
+                    {
+                        IntType::I16
+                    } else if !from_it.is_signed() && tr.min >= 0 && width <= u32::MAX as u128 {
+                        IntType::U32
+                    } else {
+                        IntType::I32
+                    };
+                    let wty = IrType::Int(work_it);
+                    let mut v = self.emit_cast_if_needed(val, from_it, work_it);
+                    if tr.min != 0 {
+                        let lo = self.fresh_val();
+                        self.emit(IrInst::ConstInt {
+                            dst: lo,
+                            ty: wty.clone(),
+                            val: tr.min,
+                        });
+                        let sub = self.fresh_val();
+                        self.emit(IrInst::BinOp {
+                            dst: sub,
+                            op: IrBinOp::Sub,
+                            mode: ArithMode::Wrapping,
+                            ty: wty.clone(),
+                            lhs: v,
+                            rhs: lo,
+                            site_id,
+                        });
+                        v = sub;
+                    }
+                    let w_const = self.fresh_val();
+                    self.emit(IrInst::ConstInt {
+                        dst: w_const,
+                        ty: wty.clone(),
+                        val: width as i64,
+                    });
+                    let rem = self.fresh_val();
+                    self.emit(IrInst::BinOp {
+                        dst: rem,
+                        op: IrBinOp::Rem,
+                        mode: ArithMode::Wrapping,
+                        ty: wty.clone(),
+                        lhs: v,
+                        rhs: w_const,
+                        site_id,
+                    });
+                    v = rem;
+                    if work_it.is_signed() {
+                        // Adjust negative remainder `r < 0` -> `r +% width` for Euclidean wrap.
+                        let zero = self.fresh_val();
+                        self.emit(IrInst::ConstInt {
+                            dst: zero,
+                            ty: wty.clone(),
+                            val: 0,
+                        });
+                        let is_neg = self.fresh_val();
+                        self.emit(IrInst::BinOp {
+                            dst: is_neg,
+                            op: IrBinOp::Lt,
+                            mode: ArithMode::Wrapping,
+                            ty: wty.clone(),
+                            lhs: v,
+                            rhs: zero,
+                            site_id,
+                        });
+                        let slot = self.alloc_local("__wrap_tmp".into(), wty.clone(), true);
+                        let then_bb = self.new_block();
+                        let else_bb = self.new_block();
+                        let join_bb = self.new_block();
+                        self.set_term(Terminator::Branch {
+                            cond: is_neg,
+                            then_bb,
+                            else_bb,
+                        });
+                        self.cur_bb = then_bb;
+                        let fixed = self.fresh_val();
+                        self.emit(IrInst::BinOp {
+                            dst: fixed,
+                            op: IrBinOp::Add,
+                            mode: ArithMode::Wrapping,
+                            ty: wty.clone(),
+                            lhs: v,
+                            rhs: w_const,
+                            site_id,
+                        });
+                        self.emit(IrInst::StoreLocal {
+                            slot,
+                            val: fixed,
+                            ty: wty.clone(),
+                        });
+                        self.set_term(Terminator::Goto(join_bb));
+                        self.cur_bb = else_bb;
+                        self.emit(IrInst::StoreLocal {
+                            slot,
+                            val: v,
+                            ty: wty.clone(),
+                        });
+                        self.set_term(Terminator::Goto(join_bb));
+                        self.cur_bb = join_bb;
+                        let loaded = self.fresh_val();
+                        self.emit(IrInst::LoadLocal {
+                            dst: loaded,
+                            slot,
+                            ty: wty.clone(),
+                        });
+                        v = loaded;
+                    }
+                    if tr.min != 0 {
+                        let lo = self.fresh_val();
+                        self.emit(IrInst::ConstInt {
+                            dst: lo,
+                            ty: wty.clone(),
+                            val: tr.min,
+                        });
+                        let added = self.fresh_val();
+                        self.emit(IrInst::BinOp {
+                            dst: added,
+                            op: IrBinOp::Add,
+                            mode: ArithMode::Wrapping,
+                            ty: wty,
+                            lhs: v,
+                            rhs: lo,
+                            site_id,
+                        });
+                        v = added;
+                    }
+                    self.emit_cast_if_needed(v, work_it, to_it)
+                }
+            }
+        };
+        self.val_ranges.insert(result, tr);
+        Some((result, to_ty))
     }
 }

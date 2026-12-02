@@ -11,16 +11,21 @@ mod exit_hooks;
 mod expr;
 mod items;
 mod matching;
+mod range;
 mod stmt;
 #[cfg(test)]
 mod tests;
+
+pub(super) use range::IntRange;
 
 #[derive(Debug, Clone)]
 pub(super) struct FnSig {
     pub(super) id: u32,
     pub(super) is_extern: bool,
     pub(super) params: Vec<IrType>,
+    pub(super) param_ranges: Vec<Option<IntRange>>,
     pub(super) ret_ty: IrType,
+    pub(super) ret_range: Option<IntRange>,
 }
 
 #[derive(Debug, Clone)]
@@ -58,6 +63,10 @@ pub struct Checker {
     pub(super) program: IrProgram,
     pub(super) diagnostics: Vec<Diagnostic>,
     pub(super) struct_ids: HashMap<String, u32>,
+    pub(super) struct_field_ranges: HashMap<(u32, String), IntRange>,
+    pub(super) type_aliases: HashMap<String, (IrType, Option<IntRange>)>,
+    pub(super) fn_param_ranges: HashMap<u32, Vec<Option<IntRange>>>,
+    pub(super) fn_ret_ranges: HashMap<u32, IntRange>,
     pub(super) machine_ids: HashMap<String, u32>,
     pub(super) enums: HashMap<String, (IntType, HashMap<String, i64>)>,
     pub(super) consts: HashMap<String, (IrType, i64)>,
@@ -86,6 +95,10 @@ impl Checker {
             program: IrProgram::default(),
             diagnostics: Vec::new(),
             struct_ids: HashMap::new(),
+            struct_field_ranges: HashMap::new(),
+            type_aliases: HashMap::new(),
+            fn_param_ranges: HashMap::new(),
+            fn_ret_ranges: HashMap::new(),
             machine_ids: HashMap::new(),
             enums: HashMap::new(),
             consts: HashMap::new(),
@@ -157,6 +170,14 @@ struct FnLowerer<'a> {
     pub(super) sret: Option<(SlotId, IrType)>,
     pub(super) match_views: HashMap<SlotId, (u32, u8)>,
     pub(super) match_ctx: Option<(u32, u8, SlotId, bool)>,
+    /// Declared integer range per local/parameter slot (`T in a..=b`).
+    pub(super) local_ranges: HashMap<SlotId, IntRange>,
+    /// Statically inferred integer range per SSA `ValueId`.
+    pub(super) val_ranges: HashMap<ValueId, IntRange>,
+    /// Branch-narrowed integer ranges for local slots inside `if` branches.
+    pub(super) narrowed_locals: HashMap<SlotId, IntRange>,
+    /// Expected target range from enclosing `let`/assign/`return`/call for `as| _`, `as% _`, `as! _`.
+    pub(super) expected_range: Option<IntRange>,
 }
 
 impl<'a> FnLowerer<'a> {
@@ -181,6 +202,16 @@ impl<'a> FnLowerer<'a> {
                 },
             );
         }
+        let mut local_ranges = HashMap::new();
+        if let Some(pranges) = checker.fn_param_ranges.get(&fid).cloned() {
+            for (i, r_opt) in pranges.into_iter().enumerate() {
+                if let Some(r) = r_opt
+                    && let Some(slot) = checker.program.functions[fn_idx].locals.get(i)
+                {
+                    local_ranges.insert(slot.id, r);
+                }
+            }
+        }
         let mut active_banks = HashMap::new();
         if let Some(target) = &checker.program.target {
             for bg in &target.bank_groups {
@@ -204,6 +235,142 @@ impl<'a> FnLowerer<'a> {
             irq_disabled,
             current_isr_source,
             sret,
+            local_ranges,
+            val_ranges: HashMap::new(),
+            narrowed_locals: HashMap::new(),
+            expected_range: None,
+        }
+    }
+
+    pub(super) fn slot_range(&self, slot: SlotId, ty: &IrType) -> Option<IntRange> {
+        let IrType::Int(it) = *ty else {
+            return None;
+        };
+        let base = self
+            .local_ranges
+            .get(&slot)
+            .copied()
+            .unwrap_or_else(|| IntRange::full(it));
+        if let Some(&narrow) = self.narrowed_locals.get(&slot) {
+            base.intersect(narrow).or(Some(base))
+        } else {
+            Some(base)
+        }
+    }
+
+    pub(super) fn val_range(&self, v: ValueId, ty: &IrType) -> Option<IntRange> {
+        let IrType::Int(it) = *ty else {
+            return None;
+        };
+        Some(
+            self.val_ranges
+                .get(&v)
+                .copied()
+                .unwrap_or_else(|| IntRange::full(it)),
+        )
+    }
+
+    pub(super) fn check_range_assign(
+        &mut self,
+        val: ValueId,
+        target_ty: &IrType,
+        target_range: Option<IntRange>,
+        span: Span,
+    ) {
+        let Some(req) = target_range else {
+            return;
+        };
+        let Some(actual) = self.val_range(val, target_ty) else {
+            return;
+        };
+        if !req.contains(actual) {
+            self.checker.error(
+                format!(
+                    "value range {}..={} is not proven within required range {}..={} (use `as|`, `as%`, or `as!` for explicit conversion)",
+                    actual.min, actual.max, req.min, req.max
+                ),
+                span,
+            );
+        }
+    }
+
+    /// Emits `IrInst::Assert` checks for `val in range.min..=range.max` (skipped when already
+    /// implied by `it`'s full range or `known_range`). Traps in debug/test; VRP assumption in release.
+    pub(super) fn emit_range_assert(
+        &mut self,
+        val: ValueId,
+        it: IntType,
+        range: IntRange,
+        known: Option<IntRange>,
+        span: Span,
+    ) {
+        let full = IntRange::full(it);
+        let cur = known.unwrap_or(full);
+        let ty = IrType::Int(it);
+        let site_id = self.checker.program.intern_site(span);
+        if cur.min < range.min {
+            let c = self.fresh_val();
+            self.emit(IrInst::ConstInt {
+                dst: c,
+                ty: ty.clone(),
+                val: range.min,
+            });
+            let cond = self.fresh_val();
+            self.emit(IrInst::BinOp {
+                dst: cond,
+                op: IrBinOp::Ge,
+                mode: ArithMode::Wrapping,
+                ty: ty.clone(),
+                lhs: val,
+                rhs: c,
+                site_id,
+            });
+            self.emit(IrInst::Assert { cond, site_id });
+        }
+        if cur.max > range.max {
+            let c = self.fresh_val();
+            self.emit(IrInst::ConstInt {
+                dst: c,
+                ty: ty.clone(),
+                val: range.max,
+            });
+            let cond = self.fresh_val();
+            self.emit(IrInst::BinOp {
+                dst: cond,
+                op: IrBinOp::Le,
+                mode: ArithMode::Wrapping,
+                ty,
+                lhs: val,
+                rhs: c,
+                site_id,
+            });
+            self.emit(IrInst::Assert { cond, site_id });
+        }
+    }
+
+    /// Emits callee-entry range assertions for all ranged integer parameters.
+    pub(super) fn emit_param_range_asserts(&mut self, span: Span) {
+        let params: Vec<(SlotId, IntType, IntRange)> = self
+            .func()
+            .locals
+            .iter()
+            .take(self.func().param_count)
+            .filter_map(|loc| {
+                let IrType::Int(it) = loc.ty else {
+                    return None;
+                };
+                let &r = self.local_ranges.get(&loc.id)?;
+                Some((loc.id, it, r))
+            })
+            .collect();
+        for (slot, it, range) in params {
+            let v = self.fresh_val();
+            self.emit(IrInst::LoadLocal {
+                dst: v,
+                slot,
+                ty: IrType::Int(it),
+            });
+            self.emit_range_assert(v, it, range, None, span);
         }
     }
 

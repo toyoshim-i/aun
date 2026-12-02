@@ -197,6 +197,9 @@ impl Resolver {
             Item::Fn(f) => self.insert_def(mod_id, f.name.clone(), DefKind::Fn, f.is_pub),
             Item::Struct(s) => self.insert_def(mod_id, s.name.clone(), DefKind::Struct, s.is_pub),
             Item::Enum(e) => self.insert_def(mod_id, e.name.clone(), DefKind::Enum, e.is_pub),
+            Item::TypeAlias(t) => {
+                self.insert_def(mod_id, t.name.clone(), DefKind::Struct, t.is_pub)
+            }
             Item::Machine(m) => self.insert_def(mod_id, m.name.clone(), DefKind::Machine, m.is_pub),
             Item::Static(s) => self.insert_def(mod_id, s.name.clone(), DefKind::Static, s.is_pub),
             Item::Const(c) => self.insert_def(mod_id, c.name.clone(), DefKind::Const, c.is_pub),
@@ -511,7 +514,10 @@ impl Resolver {
                     *name = entry.mangled;
                 }
             }
-            TypeExpr::Fixed { base, .. } => self.rewrite_type(mod_id, base, span),
+            TypeExpr::Fixed { base, .. } | TypeExpr::Ranged { base, .. } => {
+                self.rewrite_type(mod_id, base, span)
+            }
+            TypeExpr::Infer => {}
             TypeExpr::Ref { inner, .. }
             | TypeExpr::ConstSlice(inner)
             | TypeExpr::Slice { inner, .. }
@@ -578,7 +584,7 @@ impl Resolver {
                 self.rewrite_expr(mod_id, rhs, locals);
             }
             ExprKind::BcdFrom { bytes, .. } => self.rewrite_expr(mod_id,bytes,locals),
-            ExprKind::Cast { expr: inner, ty } => {
+            ExprKind::Cast { expr: inner, ty, .. } => {
                 self.rewrite_expr(mod_id, inner, locals);
                 self.rewrite_type(mod_id, ty, span);
             }
@@ -807,6 +813,11 @@ impl Resolver {
                 }
                 Item::Enum(e) => {
                     e.name = self.mangle(mod_id, &e.name, false, false);
+                }
+                Item::TypeAlias(t) => {
+                    t.name = self.mangle(mod_id, &t.name, false, false);
+                    let tspan = t.span;
+                    self.rewrite_type(mod_id, &mut t.ty, tspan);
                 }
                 Item::Machine(m) => {
                     m.name = self.mangle(mod_id, &m.name, false, false);
