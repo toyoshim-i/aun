@@ -1125,6 +1125,7 @@ c_ff:
             no_callback: false,
             owner_state: None,
             wcet_tstates: None,
+            stack_bytes: None,
             max_iters: None,
             loop_bounds: HashMap::new(),
         });

@@ -36,7 +36,13 @@ pub fn emit_sdasz80_with_options(
     symbol_prefix: Option<&str>,
 ) -> (String, crate::stack_depth::StackAnalysis, u16) {
     let items = prepare_sdasz80_lir(zilog_asm, program);
-    let stack = analyze_stack(&items, program, layout, symbol_prefix);
+    let stack = analyze_stack(
+        &items,
+        program,
+        layout,
+        symbol_prefix,
+        &crate::stack_depth::StackContract::default(),
+    );
     let (asm, used_ram_bytes) =
         emit_sdasz80_lir_with_size(module_name, &items, program, layout, symbol_prefix);
     (asm, stack, used_ram_bytes)
@@ -75,15 +81,20 @@ fn prepare_items(mut items: Vec<LirItem>, mut annots: Vec<crate::superopt::Annot
 }
 
 /// Analyze exactly the C entry wrappers and lowered instructions emitted below.
-pub(crate) fn analyze_stack(items:&[LirItem],program:&IrProgram,layout:&RamLayout,prefix:Option<&str>)
-    ->crate::stack_depth::StackAnalysis {
+pub(crate) fn analyze_stack(
+    items: &[LirItem],
+    program: &IrProgram,
+    layout: &RamLayout,
+    prefix: Option<&str>,
+    contract: &crate::stack_depth::StackContract,
+) -> crate::stack_depth::StackAnalysis {
     let mut final_items=Vec::new();let mut entries=Vec::new();
     for (name,_,code) in pub_trampolines(program,layout,prefix) {
         final_items.push(LirItem::Label(name.clone()));
         final_items.extend(code.into_iter().map(LirItem::Inst));entries.push(name);
     }
     final_items.extend_from_slice(items);
-    crate::stack_depth::analyze_program(&final_items,program,&entries)
+    crate::stack_depth::analyze_program_with_contract(&final_items, program, &entries, contract)
 }
 
 /// Emits relocatable SDASZ80 `.s` assembly directly from relaxed typed `LirItem`s:

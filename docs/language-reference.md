@@ -408,7 +408,9 @@ asm!("ld a, (hl)", clobbers(A));
 | `#[owned_by(Source)]` | `static mut` | Grants direct access to the named `#[interrupt(Source)]` ISR; requires `critical { ... }` (or `di`) elsewhere |
 | `#[requires(di)]` | `fn` | Requires interrupts disabled at every call site (`critical { ... }`, `with bank(... requires di)`, or ISR) |
 | `#[budget(cyclesT)]` / `#[budget(name = cyclesT)]` | `fn` | Enforces static path-sensitive WCET cycle budget (checked by `aun-z80`) |
-| `#[max_iters(N)]` | `while` / `loop` / `for` | Provides a compile-time iteration upper bound for WCET analysis |
+| `#[wcet(cyclesT)]` | `extern "asm" fn` | Declares worst-case T-state cost of an external assembly routine for WCET analysis |
+| `#[stack(N)]` | `extern "asm" fn` | Declares worst-case stack usage in bytes (excluding caller's 2-byte `CALL` return address) for an out-of-image or stubbed external assembly routine (recorded as a user assumption in stack analysis) |
+| `#[max_iters(N)]` | `while` / `loop` / `for` / `extern "asm" fn` | Provides a compile-time iteration upper bound for WCET analysis |
 | `#[checks(off)]` / `#[checks(overflow = off)]` | `mod` / `fn` | Overrides dynamic check generation locally |
 | `#[panic_handler]` | `fn` | Reserved; attribute registration is not implemented. On Z80, use the `__aun_panic` assembly hook described below. |
 | `#[interrupt(SourceName)]` | `fn` | Marks an ISR bound to an `interrupt_controller` source |

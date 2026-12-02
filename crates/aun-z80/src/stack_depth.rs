@@ -29,6 +29,50 @@ struct DepthOutcome {
     unknown: Option<String>,
 }
 
+/// User-declared stack contracts (from `#[stack(N)]` on `extern "asm"` or
+/// `[stack.externs]` / `[stack.indirect]` in `aun.toml`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StackContract {
+    /// Declared max stack bytes (excluding caller's 2-byte CALL return address)
+    /// for out-of-image symbols, normalized absolute addresses (e.g. `"0xC000"`),
+    /// or external startup modules (e.g. `"<startup:crt0.s>"` or `"crt0.s"`).
+    pub extern_bytes: std::collections::BTreeMap<String, u16>,
+    /// Declared max stack bytes for indirect dispatch inside a given function symbol.
+    pub indirect_max_bytes: std::collections::BTreeMap<String, u16>,
+    /// Declared complete target set for indirect dispatch inside a given function symbol.
+    pub indirect_targets: std::collections::BTreeMap<String, Vec<String>>,
+}
+
+/// Normalizes a numeric Z80 target expression (`0xC000`, `$C000`, `0C000h`, `#0xC000`,
+/// or decimal) to canonical uppercase `"0xNNNN"` form; leaves symbolic names unchanged.
+pub fn normalize_stack_target(raw: &str) -> String {
+    let s = raw.trim().trim_start_matches('#').trim();
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X"))
+        && let Ok(v) = u16::from_str_radix(hex, 16)
+    {
+        return format!("0x{v:04X}");
+    }
+    if let Some(hex) = s.strip_prefix('$')
+        && let Ok(v) = u16::from_str_radix(hex, 16)
+    {
+        return format!("0x{v:04X}");
+    }
+    if let Some(hex) = s.strip_suffix('h').or_else(|| s.strip_suffix('H'))
+        && !hex.is_empty()
+        && hex.bytes().next().is_some_and(|b| b.is_ascii_digit())
+        && let Ok(v) = u16::from_str_radix(hex, 16)
+    {
+        return format!("0x{v:04X}");
+    }
+    if !s.is_empty()
+        && s.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(v) = s.parse::<u16>()
+    {
+        return format!("0x{v:04X}");
+    }
+    s.to_string()
+}
+
 /// Depth of one code label: the most bytes below `SP` at entry that its execution uses,
 /// excluding the return address its caller pushed.
 pub struct StackDepths<'a> {
@@ -40,6 +84,14 @@ pub struct StackDepths<'a> {
     in_progress: HashSet<String>,
     /// External routine -> bytes of stacked arguments it removes before returning.
     externs: HashMap<String, u16>,
+    /// User-declared external stack contracts: normalized target -> (max_bytes, assumption detail).
+    extern_contracts: HashMap<String, (u16, String)>,
+    /// User-declared indirect dispatch max bytes per entry symbol.
+    indirect_site_max_bytes: HashMap<String, (u16, String)>,
+    /// User-declared indirect dispatch target sets per entry symbol.
+    indirect_site_targets: HashMap<String, (Vec<String>, String)>,
+    /// Assumptions actually relied on during analysis (symbol -> detail).
+    used_assumptions: std::collections::BTreeMap<String, String>,
     /// A caller-supplied complete target set; address-taking alone is not a proof.
     indirect_targets: Option<Vec<String>>,
     /// Instructions whose `jp`/`call` operand is rewritten at run time.
@@ -106,6 +158,10 @@ impl<'a> StackDepths<'a> {
             memo: HashMap::new(),
             in_progress: HashSet::new(),
             externs: HashMap::new(),
+            extern_contracts: HashMap::new(),
+            indirect_site_max_bytes: HashMap::new(),
+            indirect_site_targets: HashMap::new(),
+            used_assumptions: std::collections::BTreeMap::new(),
             indirect_targets: None,
             patched,
         }
@@ -119,6 +175,40 @@ impl<'a> StackDepths<'a> {
         self
     }
 
+    pub fn with_extern_contracts(mut self, contracts: HashMap<String, (u16, String)>) -> Self {
+        self.extern_contracts = contracts;
+        self.memo.clear();
+        self
+    }
+
+    pub fn with_indirect_site_contracts(
+        mut self,
+        max_bytes: HashMap<String, (u16, String)>,
+        targets: HashMap<String, (Vec<String>, String)>,
+    ) -> Self {
+        self.indirect_site_max_bytes = max_bytes;
+        self.indirect_site_targets = targets;
+        self.memo.clear();
+        self
+    }
+
+    fn lookup_extern_contract(&self, target: &str) -> Option<(String, u16, String)> {
+        let norm = normalize_stack_target(target);
+        if let Some((b, detail)) = self.extern_contracts.get(&norm) {
+            return Some((norm, *b, detail.clone()));
+        }
+        if let Some(stripped) = norm.strip_prefix('_')
+            && let Some((b, detail)) = self.extern_contracts.get(stripped)
+        {
+            return Some((norm, *b, detail.clone()));
+        }
+        let prefixed = format!("_{norm}");
+        if let Some((b, detail)) = self.extern_contracts.get(&prefixed) {
+            return Some((prefixed, *b, detail.clone()));
+        }
+        None
+    }
+
     fn is_extern(&self, target: &str) -> bool {
         !self.labels.contains_key(target)
             && self.externs.contains_key(target)
@@ -130,12 +220,43 @@ impl<'a> StackDepths<'a> {
         self.indirect_targets=Some(targets);self.memo.clear();self
     }
 
-    fn any_target_depth(&mut self) -> DepthOutcome {
-        let Some(targets) = self
-            .indirect_targets
-            .clone()
-            .filter(|targets| !targets.is_empty())
-        else {
+    fn any_target_depth(&mut self, entry: &str) -> DepthOutcome {
+        fn lookup_key<V>(map: &HashMap<String, V>, entry: &str) -> Option<String> {
+            if map.contains_key(entry) {
+                return Some(entry.to_string());
+            }
+            if let Some(s) = entry.strip_prefix('_')
+                && map.contains_key(s)
+            {
+                return Some(s.to_string());
+            }
+            let pref = format!("_{entry}");
+            if map.contains_key(&pref) {
+                return Some(pref);
+            }
+            if map.contains_key("*") {
+                return Some("*".to_string());
+            }
+            None
+        }
+        if let Some(k) = lookup_key(&self.indirect_site_max_bytes, entry) {
+            let (bytes, detail) = self.indirect_site_max_bytes[&k].clone();
+            self.used_assumptions.insert(entry.to_string(), detail);
+            return DepthOutcome {
+                bytes,
+                unknown: None,
+            };
+        }
+        let targets = if let Some(k) = lookup_key(&self.indirect_site_targets, entry) {
+            let (ts, detail) = self.indirect_site_targets[&k].clone();
+            if !ts.is_empty() {
+                self.used_assumptions.insert(entry.to_string(), detail);
+            }
+            Some(ts)
+        } else {
+            self.indirect_targets.clone()
+        };
+        let Some(targets) = targets.filter(|targets| !targets.is_empty()) else {
             return DepthOutcome {
                 bytes: 0,
                 unknown: Some("indirect target set has no proven contract".to_string()),
@@ -163,6 +284,15 @@ impl<'a> StackDepths<'a> {
     fn depth_outcome(&mut self, label: &str) -> DepthOutcome {
         if let Some(r) = self.memo.get(label) {
             return r.clone();
+        }
+        if let Some((key, bytes, detail)) = self.lookup_extern_contract(label) {
+            self.used_assumptions.insert(key, detail);
+            let out = DepthOutcome {
+                bytes,
+                unknown: None,
+            };
+            self.memo.insert(label.to_string(), out.clone());
+            return out;
         }
         if !self.in_progress.insert(label.to_string()) {
             return DepthOutcome {
@@ -295,7 +425,7 @@ impl<'a> StackDepths<'a> {
                 }
                 match effects.flow {
                     ControlFlow::Call { .. } if self.patched.contains(&i) => {
-                        let callee = self.any_target_depth();
+                        let callee = self.any_target_depth(entry);
                         if let Some(reason) = callee.unknown {
                             note_unknown(reason);
                         }
@@ -305,7 +435,7 @@ impl<'a> StackDepths<'a> {
                     ControlFlow::Branch {
                         conditional: false, ..
                     } if self.patched.contains(&i) && matches!(inst, LirInst::Jp { .. }) => {
-                        let target = self.any_target_depth();
+                        let target = self.any_target_depth(entry);
                         if let Some(reason) = target.unknown {
                             note_unknown(reason);
                         }
@@ -337,6 +467,17 @@ impl<'a> StackDepths<'a> {
                         conditional,
                         target,
                     } => {
+                        if let Some((key, bytes, detail)) = self.lookup_extern_contract(target)
+                            && !matches!(inst, LirInst::Djnz(_))
+                        {
+                            self.used_assumptions.insert(key, detail);
+                            max_depth = max_depth.max(d + i32::from(bytes));
+                            if !conditional {
+                                break;
+                            }
+                            i += 1;
+                            continue;
+                        }
                         let Some(&t) = self.labels.get(target) else {
                             self.memo.entry(target.to_string()).or_insert_with(|| DepthOutcome {
                                 bytes: 0,
@@ -368,7 +509,7 @@ impl<'a> StackDepths<'a> {
                             note_unknown(format!("{entry} jumps indirectly with live stack data"));
                             break;
                         }
-                        let target = self.any_target_depth();
+                        let target = self.any_target_depth(entry);
                         if let Some(reason) = target.unknown {
                             note_unknown(reason);
                         }
@@ -387,7 +528,7 @@ impl<'a> StackDepths<'a> {
                             i += 1;
                             continue;
                         }
-                        let target = self.any_target_depth();
+                        let target = self.any_target_depth(entry);
                         if let Some(reason) = target.unknown {
                             note_unknown(reason);
                         }
@@ -442,8 +583,15 @@ pub struct StackUnknown {
     pub reason: String,
 }
 
-/// Known function bounds and unresolved dependencies. The known contribution is
-/// never a whole-program upper bound when unresolved symbols remain.
+/// A user-declared stack assumption relied on to prove a bound.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StackAssumption {
+    pub symbol: String,
+    pub detail: String,
+}
+
+/// Known function bounds, user assumptions, and unresolved dependencies. The known
+/// contribution is never a whole-program upper bound when unresolved symbols remain.
 #[derive(Debug, Clone, Default)]
 pub struct StackAnalysis {
     /// A proven whole-program upper bound, absent if any entry is unresolved.
@@ -453,6 +601,7 @@ pub struct StackAnalysis {
     /// Includes the entry return address except for the hardware startup root.
     pub function_bounds: std::collections::BTreeMap<String, u16>,
     pub unknowns: Vec<StackUnknown>,
+    pub assumptions: Vec<StackAssumption>,
 }
 impl StackAnalysis {
     pub fn note_unknown(&mut self, symbol: String, reason: String) {
@@ -462,6 +611,19 @@ impl StackAnalysis {
         }
         self.max_stack_bytes = None;
     }
+
+    pub fn note_assumption(&mut self, symbol: String, detail: String, extra_main_bytes: Option<u16>) {
+        if !self.assumptions.iter().any(|a| a.symbol == symbol) {
+            self.assumptions.push(StackAssumption { symbol, detail });
+            self.assumptions.sort_by(|a, b| a.symbol.cmp(&b.symbol));
+        }
+        if let Some(bytes) = extra_main_bytes {
+            self.known_stack_bytes = self.known_stack_bytes.max(bytes);
+            if let Some(m) = self.max_stack_bytes.as_mut() {
+                *m = (*m).max(bytes);
+            }
+        }
+    }
 }
 pub fn format_bound(bound: Option<u16>) -> String {
     bound.map_or_else(|| "unknown".into(), |n| n.to_string())
@@ -469,7 +631,8 @@ pub fn format_bound(bound: Option<u16>) -> String {
 impl std::fmt::Display for StackAnalysis {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.max_stack_bytes {
-            Some(n) => write!(f, "{n}"),
+            Some(n) if self.assumptions.is_empty() => write!(f, "{n}"),
+            Some(n) => write!(f, "{n} (with {} assumption(s))", self.assumptions.len()),
             None => write!(f, "unknown ({} + unmanaged)", self.known_stack_bytes),
         }
     }
@@ -480,8 +643,61 @@ pub fn analyze_program(
     program: &IrProgram,
     extra_roots: &[String],
 ) -> StackAnalysis {
-    // External bodies and numeric targets have no implicit zero-stack contract.
-    let mut sd = StackDepths::new(items);
+    analyze_program_with_contract(items, program, extra_roots, &StackContract::default())
+}
+
+pub fn analyze_program_with_contract(
+    items: &[LirItem],
+    program: &IrProgram,
+    extra_roots: &[String],
+    contract: &StackContract,
+) -> StackAnalysis {
+    // External bodies and numeric targets have no implicit zero-stack contract;
+    // explicit user contracts from `#[stack(N)]` or `aun.toml [stack]` are tracked
+    // as user assumptions.
+    let mut extern_contracts: HashMap<String, (u16, String)> = HashMap::new();
+    for ef in &program.externs {
+        if let Some(bytes) = ef.stack_bytes {
+            let detail = format!("declared #[stack({bytes})] on extern \"asm\" `{}`", ef.name);
+            extern_contracts.insert(ef.name.clone(), (bytes, detail.clone()));
+            extern_contracts.insert(z80_sym(&ef.name), (bytes, detail.clone()));
+            if let Some(addr) = ef.fixed_addr {
+                extern_contracts.insert(format!("0x{addr:04X}"), (bytes, detail));
+            }
+        }
+    }
+    for (k, &bytes) in &contract.extern_bytes {
+        let norm = normalize_stack_target(k);
+        let detail = format!("declared stack({bytes}) in aun.toml [stack.externs]");
+        extern_contracts.insert(norm, (bytes, detail));
+    }
+    let mut indirect_site_max_bytes: HashMap<String, (u16, String)> = HashMap::new();
+    for (k, &bytes) in &contract.indirect_max_bytes {
+        indirect_site_max_bytes.insert(
+            k.clone(),
+            (
+                bytes,
+                format!("declared indirect max stack({bytes}) in aun.toml [stack.indirect]"),
+            ),
+        );
+    }
+    let mut indirect_site_targets: HashMap<String, (Vec<String>, String)> = HashMap::new();
+    for (k, targets) in &contract.indirect_targets {
+        indirect_site_targets.insert(
+            k.clone(),
+            (
+                targets.clone(),
+                format!(
+                    "declared indirect targets [{}] in aun.toml [stack.indirect]",
+                    targets.join(", ")
+                ),
+            ),
+        );
+    }
+
+    let mut sd = StackDepths::new(items)
+        .with_extern_contracts(extern_contracts)
+        .with_indirect_site_contracts(indirect_site_max_bytes, indirect_site_targets);
     let mut main = 0u16;
     let mut groups = std::collections::BTreeMap::<u8, u16>::new();
     let mut function_bounds = std::collections::BTreeMap::new();
@@ -527,15 +743,24 @@ pub fn analyze_program(
             }
         }
     }
+    // Check unresolved direct targets in items, skipping functions overridden by a user contract.
+    let mut current_label: Option<&str> = None;
     for (index, item) in items.iter().enumerate() {
+        if let LirItem::Label(l) = item {
+            current_label = Some(l.as_str());
+            continue;
+        }
         if sd.patched.contains(&index) {
+            continue;
+        }
+        if current_label.is_some_and(|l| sd.lookup_extern_contract(l).is_some()) {
             continue;
         }
         if let LirItem::Inst(inst) = item {
             if let ControlFlow::Call { target, .. } | ControlFlow::Branch { target, .. } =
                 inst.effects().flow
             {
-                if !sd.labels.contains_key(target) {
+                if !sd.labels.contains_key(target) && sd.lookup_extern_contract(target).is_none() {
                     failures
                         .entry(target.to_string())
                         .or_insert_with(|| "target is outside the analyzed code".into());
@@ -559,11 +784,366 @@ pub fn analyze_program(
         .into_iter()
         .map(|(symbol, reason)| StackUnknown { symbol, reason })
         .collect::<Vec<_>>();
+    let assumptions = sd
+        .used_assumptions
+        .into_iter()
+        .map(|(symbol, detail)| StackAssumption { symbol, detail })
+        .collect::<Vec<_>>();
     StackAnalysis {
         max_stack_bytes: if unknowns.is_empty() { total } else { None },
         known_stack_bytes: total.unwrap_or(u16::MAX),
         function_bounds,
         unknowns,
+        assumptions,
+    }
+}
+
+/// Parses a linked external `.s` assembly module into `LirItem`s for stack analysis,
+/// scoping file-local and `$` block-local labels to `ext_idx` so they never collide
+/// with Aun symbols or other external modules.
+pub fn parse_external_asm_for_stack(ext_idx: usize, source: &str) -> Vec<LirItem> {
+    let mut globals: HashSet<String> = HashSet::new();
+    let mut file_locals: HashSet<String> = HashSet::new();
+
+    // Pass 1: collect global vs file-local label definitions.
+    for raw_line in source.lines() {
+        let code = raw_line.split(';').next().unwrap_or("").trim();
+        if code.is_empty() {
+            continue;
+        }
+        let lower = code.to_ascii_lowercase();
+        if let Some(rest) = lower
+            .strip_prefix(".globl")
+            .or_else(|| lower.strip_prefix(".global"))
+            && rest.starts_with(char::is_whitespace)
+        {
+            let orig_rest = &code[code.len() - rest.len()..];
+            for sym in orig_rest.split(',') {
+                let s = sym.trim();
+                if !s.is_empty() {
+                    globals.insert(s.to_string());
+                }
+            }
+            continue;
+        }
+        if let Some((lbl, is_global, _)) = split_leading_asm_label(code) {
+            if !lbl.ends_with('$') {
+                if is_global {
+                    globals.insert(lbl.to_string());
+                } else {
+                    file_locals.insert(lbl.to_string());
+                }
+            }
+        }
+    }
+
+    let mut items = Vec::new();
+    let mut in_data_area = false;
+    let mut cond_stack: Vec<bool> = Vec::new();
+    let mut cur_scope = "__root".to_string();
+
+    for raw_line in source.lines() {
+        let code = raw_line.split(';').next().unwrap_or("").trim();
+        if code.is_empty() {
+            continue;
+        }
+        let lower = code.to_ascii_lowercase();
+        if lower.starts_with(".ifdef") || lower.starts_with(".ifndef") {
+            let is_ifndef = lower.starts_with(".ifndef");
+            let active = cond_stack.iter().all(|&b| b) && is_ifndef;
+            cond_stack.push(active);
+            continue;
+        }
+        if lower == ".else" {
+            if !cond_stack.is_empty() {
+                let parent_active = cond_stack[..cond_stack.len() - 1].iter().all(|&b| b);
+                if let Some(last) = cond_stack.last_mut() {
+                    *last = parent_active && !*last;
+                }
+            }
+            continue;
+        }
+        if lower == ".endif" {
+            cond_stack.pop();
+            continue;
+        }
+        if !cond_stack.iter().all(|&b| b) {
+            continue;
+        }
+
+        let mut rest = code;
+        while let Some((lbl, is_global, after)) = split_leading_asm_label(rest) {
+            if !in_data_area {
+                let scoped = if lbl.ends_with('$') {
+                    format!("__aun_ext{ext_idx}::{cur_scope}::{lbl}")
+                } else {
+                    cur_scope = lbl.to_string();
+                    if is_global || globals.contains(lbl) {
+                        lbl.to_string()
+                    } else {
+                        format!("__aun_ext{ext_idx}::{lbl}")
+                    }
+                };
+                items.push(LirItem::Label(scoped));
+            }
+            rest = after.trim();
+            if rest.is_empty() {
+                break;
+            }
+        }
+        if rest.is_empty() {
+            continue;
+        }
+
+        let rest_lower = rest.to_ascii_lowercase();
+        let head = rest_lower.split_whitespace().next().unwrap_or("");
+        if head == ".area" {
+            let area_name = rest_lower[head.len()..].trim();
+            in_data_area = area_name.contains("data")
+                || area_name.contains("bss")
+                || area_name.contains("dseg")
+                || area_name.contains("bseg")
+                || area_name.contains("xseg");
+            continue;
+        }
+        if in_data_area {
+            continue;
+        }
+        if matches!(
+            head,
+            ".globl"
+                | ".global"
+                | ".module"
+                | ".optsdcc"
+                | ".bndry"
+                | ".align"
+                | ".org"
+                | ".equ"
+                | ".include"
+                | ".list"
+                | ".nlist"
+                | ".radix"
+        ) || rest.contains(" = ")
+        {
+            continue;
+        }
+        if matches!(
+            head,
+            ".db" | ".dw" | ".ds" | ".blkb" | ".ascii" | ".asciz" | ".str" | ".strz" | ".byte"
+                | ".word" | "db" | "dw" | "ds" | "defb" | "defw" | "defs"
+        ) {
+            items.push(LirItem::DataBytes(vec![0]));
+            continue;
+        }
+
+        let inst = parse_ext_z80_inst(rest, ext_idx, &cur_scope, &globals, &file_locals);
+        items.push(LirItem::Inst(inst));
+    }
+    items
+}
+
+fn split_leading_asm_label(code: &str) -> Option<(&str, bool, &str)> {
+    let bytes = code.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b':' {
+            if i == 0 {
+                return None;
+            }
+            let lbl = &code[..i];
+            if lbl.contains(char::is_whitespace) {
+                return None;
+            }
+            if i + 1 < bytes.len() && bytes[i + 1] == b':' {
+                return Some((lbl, true, &code[i + 2..]));
+            }
+            return Some((lbl, false, &code[i + 1..]));
+        }
+        if b.is_ascii_whitespace() || b == b',' || b == b'(' {
+            return None;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn scope_ext_target(
+    raw: &str,
+    ext_idx: usize,
+    cur_scope: &str,
+    globals: &HashSet<String>,
+    file_locals: &HashSet<String>,
+) -> String {
+    let t = raw.trim();
+    if t.ends_with('$') {
+        return format!("__aun_ext{ext_idx}::{cur_scope}::{t}");
+    }
+    if !globals.contains(t) && file_locals.contains(t) {
+        return format!("__aun_ext{ext_idx}::{t}");
+    }
+    normalize_stack_target(t)
+}
+
+fn normalize_sdas_operand(op: &str) -> String {
+    let s = op.trim().trim_start_matches('#').trim();
+    // Convert SDASZ80 `off(ix)` / `off(iy)` to Zilog `(ix+off)` / `(iy+off)`.
+    let lower = s.to_ascii_lowercase();
+    for reg in ["(ix)", "(iy)"] {
+        if lower.ends_with(reg) && s.len() > 4 {
+            let prefix = s[..s.len() - 4].trim();
+            if !prefix.is_empty() && !prefix.starts_with('(') {
+                let r = &reg[1..3];
+                if prefix.starts_with('-') {
+                    return format!("({r}{prefix})");
+                }
+                return format!("({r}+{prefix})");
+            }
+        }
+    }
+    s.to_string()
+}
+
+fn operand_mentions_sp(ops: &[String]) -> bool {
+    ops.iter().any(|op| {
+        let lower = op.to_ascii_lowercase();
+        let trimmed = lower.trim().trim_matches(|c| c == '(' || c == ')').trim();
+        trimmed == "sp"
+    })
+}
+
+fn parse_ext_z80_inst(
+    code: &str,
+    ext_idx: usize,
+    cur_scope: &str,
+    globals: &HashSet<String>,
+    file_locals: &HashSet<String>,
+) -> LirInst {
+    let mut parts = code.splitn(2, |c: char| c.is_whitespace());
+    let mnem = parts.next().unwrap_or("").to_ascii_lowercase();
+    let tail = parts.next().unwrap_or("").trim();
+    let raw_ops: Vec<&str> = if tail.is_empty() {
+        Vec::new()
+    } else {
+        tail.split(',').map(str::trim).collect()
+    };
+    let ops: Vec<String> = raw_ops.iter().map(|o| normalize_sdas_operand(o)).collect();
+
+    // Handle control-flow instructions with scoped targets first.
+    match (mnem.as_str(), ops.as_slice()) {
+        ("reti" | "retn", []) => return LirInst::Ret(None),
+        ("rst", [vec_expr]) => {
+            let target = normalize_stack_target(vec_expr);
+            return LirInst::Call { cond: None, target };
+        }
+        ("call", [target]) => {
+            let scoped = scope_ext_target(target, ext_idx, cur_scope, globals, file_locals);
+            return LirInst::Call {
+                cond: None,
+                target: scoped,
+            };
+        }
+        ("call", [cond_s, target]) => {
+            if let Some(cond) = parse_ext_cond(cond_s) {
+                let scoped = scope_ext_target(target, ext_idx, cur_scope, globals, file_locals);
+                return LirInst::Call {
+                    cond: Some(cond),
+                    target: scoped,
+                };
+            }
+        }
+        ("jp", [target]) => {
+            let tl = target.to_ascii_lowercase();
+            if tl == "(hl)" {
+                return LirInst::JpInd(crate::lir::Reg16::HL);
+            }
+            if tl == "(ix)" {
+                return LirInst::JpInd(crate::lir::Reg16::IX);
+            }
+            if tl == "(iy)" {
+                return LirInst::JpInd(crate::lir::Reg16::IY);
+            }
+            let scoped = scope_ext_target(target, ext_idx, cur_scope, globals, file_locals);
+            return LirInst::Jp {
+                cond: None,
+                target: scoped,
+            };
+        }
+        ("jp", [cond_s, target]) => {
+            if let Some(cond) = parse_ext_cond(cond_s) {
+                let scoped = scope_ext_target(target, ext_idx, cur_scope, globals, file_locals);
+                return LirInst::Jp {
+                    cond: Some(cond),
+                    target: scoped,
+                };
+            }
+        }
+        ("jr", [target]) => {
+            let scoped = scope_ext_target(target, ext_idx, cur_scope, globals, file_locals);
+            return LirInst::Jr {
+                cond: None,
+                target: scoped,
+            };
+        }
+        ("jr", [cond_s, target]) => {
+            if let Some(cond) = parse_ext_cond(cond_s) {
+                let scoped = scope_ext_target(target, ext_idx, cur_scope, globals, file_locals);
+                return LirInst::Jr {
+                    cond: Some(cond),
+                    target: scoped,
+                };
+            }
+        }
+        ("djnz", [target]) => {
+            let scoped = scope_ext_target(target, ext_idx, cur_scope, globals, file_locals);
+            return LirInst::Djnz(scoped);
+        }
+        _ => {}
+    }
+
+    // Try the standard Zilog LIR parser with normalized operands.
+    let norm_line = if ops.is_empty() {
+        mnem.clone()
+    } else {
+        format!("{mnem} {}", ops.join(", "))
+    };
+    if let LirItem::Inst(inst) = crate::lir::parse_line(&norm_line)
+        && !matches!(inst, LirInst::Raw(_))
+    {
+        return inst;
+    }
+
+    // Stack- and control-flow-neutral Z80 instructions (never touching SP or PC).
+    let sp_touched = operand_mentions_sp(&ops);
+    let is_neutral = match mnem.as_str() {
+        "in" | "out" | "ini" | "ind" | "inir" | "indr" | "outi" | "outd" | "otir" | "otdr"
+        | "ldi" | "ldd" | "ldir" | "lddr" | "cpi" | "cpd" | "cpir" | "cpdr" | "exx" | "im"
+        | "bit" | "set" | "res" | "rl" | "rr" | "rlc" | "rrc" | "sla" | "sra" | "srl" | "sll"
+        | "nop" | "di" | "ei" | "daa" | "cpl" | "ccf" | "scf" | "neg" | "rld" | "rrd" | "rla"
+        | "rra" | "rlca" | "rrca" => true,
+        "ld" | "ex" | "add" | "adc" | "sub" | "sbc" | "and" | "or" | "xor" | "cp" | "inc"
+        | "dec" => !sp_touched,
+        _ => false,
+    };
+    if is_neutral {
+        LirInst::Nop
+    } else {
+        LirInst::Raw(code.to_string())
+    }
+}
+
+fn parse_ext_cond(s: &str) -> Option<crate::lir::Cond> {
+    use crate::lir::Cond;
+    match s.to_ascii_lowercase().as_str() {
+        "nz" => Some(Cond::NZ),
+        "z" => Some(Cond::Z),
+        "nc" => Some(Cond::NC),
+        "c" => Some(Cond::C),
+        "po" => Some(Cond::PO),
+        "pe" => Some(Cond::PE),
+        "p" => Some(Cond::P),
+        "m" => Some(Cond::M),
+        _ => None,
     }
 }
 
@@ -785,5 +1365,72 @@ mod report_tests {
         assert!(report.unknowns.iter().any(|u| u.symbol == "ext"));
         assert!(!report.function_bounds.contains_key("outer"));
         assert!(!report.function_bounds.contains_key("inner"));
+    }
+
+    #[test]
+    fn issue133_analyzes_linked_external_asm_and_tracks_user_assumptions() {
+        // 1. Linked external `.s` body is analyzed automatically without assumptions.
+        let src = r#"
+            extern "asm" {
+                fn _hal_put(v: u8 in a) clobbers(af, bc);
+            }
+            pub fn main() {
+                _hal_put(1u8);
+            }
+        "#;
+        let program = aun_front::compile_str(0, src).unwrap();
+        let ext_s = "\
+            .area _DATA\n\
+            _buf: .ds 4\n\
+            .area _CODE\n\
+            .globl _hal_put\n\
+            _hal_put::\n\
+                push bc\n\
+                ld a, #0x42\n\
+                out (0x40), a\n\
+                call local_helper\n\
+                pop bc\n\
+                ret\n\
+            local_helper:\n\
+                push de\n\
+            00001$:\n\
+                djnz 00001$\n\
+                pop de\n\
+                ret\n\
+        ";
+        let mut items = parse_zilog_to_lir("main:\n call _hal_put\n ret\n");
+        items.extend(parse_external_asm_for_stack(0, ext_s));
+        let report = analyze_program(&items, &program, &[]);
+        // main(2) + call _hal_put(2) + push bc(2) + call local_helper(2) + push de(2) = 10 B
+        assert_eq!(report.max_stack_bytes, Some(10), "unknowns: {:?}", report.unknowns);
+        assert!(report.unknowns.is_empty());
+        assert!(report.assumptions.is_empty());
+
+        // 2. Out-of-image fixed target (`#[stack(24)]`) + indirect dispatch contract (`[stack.indirect]`).
+        let src2 = r#"
+            extern "asm" {
+                #[stack(24)]
+                fn _ct_call(v: u8 in a) @ 0xC000 clobbers(af);
+            }
+            pub fn main() {
+                _ct_call(1u8);
+            }
+            pub fn dispatch() {}
+            pub fn h1() {}
+        "#;
+        let program2 = aun_front::compile_str(0, src2).unwrap();
+        let items2 = parse_zilog_to_lir(
+            "main:\n call 0xC000\n ret\ndispatch:\n jp (iy)\nh1:\n push ix\n pop ix\n ret\n",
+        );
+        let mut contract = StackContract::default();
+        contract
+            .indirect_targets
+            .insert("dispatch".into(), vec!["h1".into()]);
+        let report2 = analyze_program_with_contract(&items2, &program2, &[], &contract);
+        // main: entry(2) + call 0xC000(2) + stack(24) = 28 B; dispatch: entry(2) + h1(2) = 4 B
+        assert_eq!(report2.max_stack_bytes, Some(28), "unknowns: {:?}", report2.unknowns);
+        assert!(report2.unknowns.is_empty());
+        assert_eq!(report2.assumptions.len(), 2);
+        assert!(report2.to_string().contains("28 (with 2 assumption(s))"));
     }
 }

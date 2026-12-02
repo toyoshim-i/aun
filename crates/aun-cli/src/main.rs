@@ -199,6 +199,8 @@ enum TomlSection {
     OverlayAsm,
     Test,
     Opt,
+    StackExterns,
+    StackIndirect,
     Other,
 }
 
@@ -317,6 +319,7 @@ fn parse_aun_toml(
     overlay_load_align: &mut Option<u16>,
     symbol_prefix: &mut Option<String>,
     opt_cfg: &mut OptTomlConfig,
+    stack_contract: &mut aun_z80::stack_depth::StackContract,
 ) -> Result<(), String> {
     let text = fs::read_to_string(manifest_path)
         .map_err(|e| format!("failed to read `{}`: {e}", manifest_path.display()))?;
@@ -361,6 +364,8 @@ fn parse_aun_toml(
                 "[overlay_asm]" => TomlSection::OverlayAsm,
                 "[test]" => TomlSection::Test,
                 "[opt]" => TomlSection::Opt,
+                "[stack.externs]" => TomlSection::StackExterns,
+                "[stack.indirect]" => TomlSection::StackIndirect,
                 _ => TomlSection::Other,
             };
             continue;
@@ -411,6 +416,39 @@ fn parse_aun_toml(
                     ));
                 }
             },
+            TomlSection::StackExterns => {
+                let bytes = parse_u16_addr(val).ok_or_else(|| {
+                    format!(
+                        "invalid `[stack.externs]` byte bound `{val}` for `{key}` in `{}`",
+                        manifest_path.display()
+                    )
+                })?;
+                stack_contract.extern_bytes.insert(key.to_string(), bytes);
+            }
+            TomlSection::StackIndirect => {
+                if val.starts_with('[') {
+                    let targets = extract_toml_string_list(val);
+                    if targets.is_empty() {
+                        return Err(format!(
+                            "empty `[stack.indirect]` target list for `{key}` in `{}`",
+                            manifest_path.display()
+                        ));
+                    }
+                    stack_contract
+                        .indirect_targets
+                        .insert(key.to_string(), targets);
+                } else {
+                    let bytes = parse_u16_addr(val).ok_or_else(|| {
+                        format!(
+                            "invalid `[stack.indirect]` bound `{val}` for `{key}` in `{}` (expected integer bytes or string array)",
+                            manifest_path.display()
+                        )
+                    })?;
+                    stack_contract
+                        .indirect_max_bytes
+                        .insert(key.to_string(), bytes);
+                }
+            }
             TomlSection::Other => {}
             TomlSection::Root => match key {
                 "entry" => {
@@ -710,6 +748,21 @@ fn format_manifest_json(path: &str, src: &str, program: &IrProgram, out: &LinkOu
         let _=writeln!(buf,"    {{ \"symbol\": \"{}\", \"reason\": \"{}\" }}{comma}",json_escape(&unknown.symbol),json_escape(&unknown.reason));
     }
     let _=writeln!(buf,"  ],");
+    let _ = writeln!(buf, "  \"stack_assumptions\": [");
+    for (i, assumption) in out.stack_analysis.assumptions.iter().enumerate() {
+        let comma = if i + 1 == out.stack_analysis.assumptions.len() {
+            ""
+        } else {
+            ","
+        };
+        let _ = writeln!(
+            buf,
+            "    {{ \"symbol\": \"{}\", \"detail\": \"{}\" }}{comma}",
+            json_escape(&assumption.symbol),
+            json_escape(&assumption.detail)
+        );
+    }
+    let _ = writeln!(buf, "  ],");
 
     // Uchiguri RAM section
     let _ = writeln!(buf, "  \"uchiguri_ram\": {{");
@@ -938,6 +991,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
     let mut toml_symbol_prefix: Option<String> = None;
     let mut cli_opt_goal: Option<aun_ir::OptGoal> = None;
     let mut toml_opt_cfg = OptTomlConfig::default();
+    let mut toml_stack_contract = aun_z80::stack_depth::StackContract::default();
     let mut release = false;
     let mut explicit_checks: Option<String> = None;
     let mut sdasz80_format = false;
@@ -1191,6 +1245,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
                             &mut overlay_align_override,
                             &mut toml_symbol_prefix,
                             &mut toml_opt_cfg,
+                            &mut toml_stack_contract,
                         ) {
                             eprintln!("error: {e}");
                             return ExitCode::FAILURE;
@@ -1227,6 +1282,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
     opts.symbol_prefix = cli_symbol_prefix
         .or(toml_symbol_prefix)
         .filter(|s| !s.is_empty());
+    opts.stack_contract = toml_stack_contract;
     if let Some(list) = explicit_checks {
         opts.check_bounds = false;
         opts.check_transitions = false;
@@ -1697,6 +1753,11 @@ fn cmd_inspect(args: &[String]) -> ExitCode {
             println!("  unresolved {}: {}",unknown.symbol,unknown.reason);
         }
     }
+    if !out.stack_analysis.assumptions.is_empty() {
+        for a in &out.stack_analysis.assumptions {
+            println!("  assumption {}: {}", a.symbol, a.detail);
+        }
+    }
     println!("Total T:     {} T-states", out.total_tstates);
 
     println!(
@@ -1841,6 +1902,7 @@ fn cmd_test(args: &[String]) -> ExitCode {
                     let mut ignored_ovl_align = None;
                     let mut ignored_prefix = None;
                     let mut ignored_opt = OptTomlConfig::default();
+                    let mut ignored_stack = aun_z80::stack_depth::StackContract::default();
                     if let Err(e) = parse_aun_toml(
                         p,
                         &mut source_paths,
@@ -1852,6 +1914,7 @@ fn cmd_test(args: &[String]) -> ExitCode {
                         &mut ignored_ovl_align,
                         &mut ignored_prefix,
                         &mut ignored_opt,
+                        &mut ignored_stack,
                     ) {
                         eprintln!("error: {e}");
                         return ExitCode::FAILURE;
@@ -2918,6 +2981,113 @@ pub fn main() -> u8 {
         .map(String::from)
         .collect();
         assert_eq!(cmd_build(&build_args), ExitCode::SUCCESS);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cli_issue133_stack_contracts_external_asm_and_manifest_assumptions() {
+        let tmp = std::env::temp_dir().join(format!(
+            "aun_cli_issue133_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        let main_aun = tmp.join("main.aun");
+        let crt0_s = tmp.join("crt0.s");
+        let hal_s = tmp.join("hal.s");
+        let toml_path = tmp.join("aun.toml");
+
+        fs::write(
+            &crt0_s,
+            "\
+            .area _HEADER (ABS)\n\
+            .org 0x0100\n\
+            __start::\n\
+                ld sp, #0xF000\n\
+                call main\n\
+                halt\n\
+            ",
+        )
+        .unwrap();
+        fs::write(
+            &hal_s,
+            "\
+            .area _CODE\n\
+            .globl _hal_put\n\
+            _hal_put::\n\
+                push bc\n\
+                out (0x40), a\n\
+                pop bc\n\
+                ret\n\
+            .globl _ct_trampoline\n\
+            _ct_trampoline::\n\
+                jp 0xC000\n\
+            ",
+        )
+        .unwrap();
+        fs::write(
+            &main_aun,
+            r#"
+            target Demo : z80 {
+                space MainRam @ 0x0100..0x7FFF;
+                stack MainStack @ 0xEF80..0xEFFF;
+            }
+            extern "asm" {
+                fn _hal_put(v: u8 in a) clobbers(af, bc);
+                fn _ct_trampoline(v: u8 in a) clobbers(af);
+            }
+            pub fn main() {
+                _hal_put(1u8);
+                _ct_trampoline(2u8);
+            }
+            "#,
+        )
+        .unwrap();
+        fs::write(
+            &toml_path,
+            "\
+            entry = \"main.aun\"\n\
+            startup_asm = \"crt0.s\"\n\
+            asm_sources = [\"hal.s\"]\n\
+            code_origin = 0x0100\n\
+            ram_base = 0x8000\n\
+            [stack.externs]\n\
+            \"<startup:crt0.s>\" = 0\n\
+            \"0xC000\" = 24\n\
+            ",
+        )
+        .unwrap();
+
+        let out_dir = tmp.join("out");
+        let build_args: Vec<String> = [
+            "--release",
+            "--memory-report",
+            toml_path.to_str().unwrap(),
+            "-o",
+            out_dir.to_str().unwrap(),
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert_eq!(cmd_build(&build_args), ExitCode::SUCCESS);
+
+        let manifest = fs::read_to_string(out_dir.join("main.manifest.json")).unwrap();
+        assert!(
+            manifest.contains("\"stack_unknowns\": [\n  ],"),
+            "expected zero stack_unknowns:\n{manifest}"
+        );
+        assert!(
+            manifest.contains("\"0xC000\"") && manifest.contains("\"<startup:crt0.s>\""),
+            "expected stack_assumptions in manifest:\n{manifest}"
+        );
+        assert!(
+            !manifest.contains("\"max_stack_bytes\": null"),
+            "expected proven max_stack_bytes:\n{manifest}"
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

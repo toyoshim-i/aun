@@ -124,6 +124,10 @@ impl Parser {
                     self.bump();
                     "space".to_string()
                 }
+                TokenKind::Stack => {
+                    self.bump();
+                    "stack".to_string()
+                }
                 other => {
                     let span = self.peek().span;
                     self.diagnostics.push(Diagnostic::error(

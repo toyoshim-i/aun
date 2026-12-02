@@ -1413,9 +1413,11 @@ pub fn f() -> u8 { X }
         let ok_src = r#"
             extern "asm" {
                 #[wcet(1200T)]
+                #[stack(24)]
                 fn _s2_volt_pick_target(a: u8 in a) -> u8 in a;
 
                 #[max_iters(16)]
+                #[stack(16B)]
                 fn _fast_loop(n: u8 in b);
 
                 #[max_iters(_psp_loop = 8)]
@@ -1432,12 +1434,16 @@ pub fn f() -> u8 { X }
         let file = Parser::parse_str(0, ok_src).expect("should parse");
         let prog = Checker::check_and_lower(&file).expect("should lower extern WCET contracts");
         assert_eq!(prog.externs[0].wcet_tstates, Some(1200));
+        assert_eq!(prog.externs[0].stack_bytes, Some(24));
         assert_eq!(prog.externs[1].max_iters, Some(16));
+        assert_eq!(prog.externs[1].stack_bytes, Some(16));
         assert_eq!(prog.externs[2].loop_bounds.get("_psp_loop"), Some(&8));
         assert_eq!(prog.externs[2].loop_bounds.get("_psp_inner"), Some(&4));
 
         for bad_src in [
             r#"extern "asm" { #[wcet(nope)] fn _bad(); } fn main() {}"#,
+            r#"extern "asm" { #[stack(nope)] fn _bad(); } fn main() {}"#,
+            r#"extern "asm" { #[stack(4)] #[stack(8)] fn _bad(); } fn main() {}"#,
             r#"extern "asm" { #[max_iters(abc)] fn _bad(); } fn main() {}"#,
             r#"extern "asm" { #[max_iters(= 4)] fn _bad(); } fn main() {}"#,
         ] {

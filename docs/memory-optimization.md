@@ -25,7 +25,19 @@ Unlike manually grepping `.asm` or `.sym`, `--memory-report` uses compiler-inter
 - **Top symbols per region**: largest functions, `const` tables, and external `.s` modules (use `--memory-report=full` or `manifest.json` `resident_symbol_sizes` / `symbol_sizes` for every symbol).
 - **Optimization-goal candidates**: per-source-file sizes and speed-relevance indicators (`isr`, `budget`, `loop`, `cold`) for choosing `[opt] size` exceptions with the user (see [Speed/Size Optimization Goals](optimization-guide.md)).
 - **LCA promotion callers**: *why* a function or `const` landed in `Resident` or a parent overlay (for example, a single call from `Title` pulling a 1 KB gameplay helper out of `InGame` into `Resident`).
-- **RAM & stack breakdown**: largest globals, state buffers, and Uchiguri frame peaks.
+- **RAM & stack breakdown**: largest globals, state buffers, Uchiguri frame peaks, and static stack bounds (including any unresolved symbols or user-declared stack assumptions).
+  - Linked external `.s` modules (`asm_sources` / `[overlay_asm]` / `--asm`) are analyzed automatically for stack depth alongside Aun's own generated code.
+  - For out-of-image targets (such as fixed-address ROM/overlay binaries or custom startup files like `crt0.s`) and indirect dispatch sites (`jp (iy)` / `jp (hl)`), declare stack contracts via `#[stack(N)]` on `extern "asm"` or `[stack.externs]` / `[stack.indirect]` in `aun.toml`:
+    ```toml
+    [stack.externs]
+    "0xC000" = 24
+    "<startup:crt0.s>" = 0
+
+    [stack.indirect]
+    _dispatch_fn = 16
+    _table_call = ["_handler_a", "_handler_b"]
+    ```
+    All declared contracts are listed explicitly under `Stack assumptions:` in `--memory-report` and `stack_assumptions` in `manifest.json`.
 
 ## Step 2: Remove Dead Code and Demo/Unused Data
 

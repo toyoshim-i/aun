@@ -632,6 +632,12 @@ pub fn format_memory_report_full(report: &MemoryReport, full: bool) -> String {
             let _=writeln!(out,"  Unresolved stack {}: {}",unknown.symbol,unknown.reason);
         }
     }
+    if !report.stack_analysis.assumptions.is_empty() {
+        let _ = writeln!(out, "  Stack assumptions:");
+        for a in &report.stack_analysis.assumptions {
+            let _ = writeln!(out, "    {}: {}", a.symbol, a.detail);
+        }
+    }
     if !report.ram_top.is_empty() {
         let _ = writeln!(out, "  Top RAM globals/buffers:");
         for e in &report.ram_top {

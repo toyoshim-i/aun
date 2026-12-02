@@ -96,6 +96,9 @@ pub struct CompileOptions {
     /// When `true`, records code/overlay/RAM/stack budget overflows into
     /// `LinkOutput::memory_report.budget_errors` instead of aborting early.
     pub allow_budget_overflow: bool,
+    /// Explicit stack-depth contracts for out-of-image targets, startups, and
+    /// indirect dispatch sites (e.g. from `aun.toml [stack.*]`).
+    pub stack_contract: stack_depth::StackContract,
 }
 
 impl Default for CompileOptions {
@@ -119,6 +122,7 @@ impl CompileOptions {
             relocatable_ram: false,
             symbol_prefix: None,
             allow_budget_overflow: false,
+            stack_contract: stack_depth::StackContract::default(),
         }
     }
 
@@ -136,6 +140,7 @@ impl CompileOptions {
             relocatable_ram: false,
             symbol_prefix: None,
             allow_budget_overflow: false,
+            stack_contract: stack_depth::StackContract::default(),
         }
     }
 }
@@ -464,7 +469,13 @@ pub fn compile_z80_sdasz80(
     let no_bc_fns = analysis.no_bc_fns(program);
     let opt_asm = peephole::optimize_lir_full(raw_asm, &fn_private_ranges, &fn_sb_ranges, &no_bc_fns);
     let items = sdasz80::prepare_sdasz80_emission(opt_asm, program);
-    let stack_analysis=sdasz80::analyze_stack(&items,program,&layout,opts.symbol_prefix.as_deref());
+    let stack_analysis = sdasz80::analyze_stack(
+        &items,
+        program,
+        &layout,
+        opts.symbol_prefix.as_deref(),
+        &opts.stack_contract,
+    );
     if let Some(stack)=program.target.as_ref().and_then(|t|t.stacks.first()) {
         let budget=stack.end.saturating_sub(stack.start).saturating_add(1);
         if stack_analysis.known_stack_bytes>budget {
@@ -1881,12 +1892,40 @@ pub fn compile_z80_with_external_asms(
     for bi in blob_ids {
         final_items.extend(blob_lir.remove(&bi).unwrap_or_default());
     }
-    let mut stack_analysis=stack_depth::analyze_program(&final_items,program,&[]);
-    for (ei,ext) in external_asms.iter().enumerate() {
-        if plan.ext_asm_owner.get(ei)==Some(&overlay::OverlayOwner::Resident)
-            && (ext.is_startup || overlay::contains_header_area(&ext.source)) {
-            stack_analysis.note_unknown(format!("<startup:{}>",ext.name),
-                "external startup is outside the analyzed typed code".into());
+    for (ei, ext) in external_asms.iter().enumerate() {
+        let is_startup = ext.is_startup || overlay::contains_header_area(&ext.source);
+        if !is_startup {
+            final_items.extend(stack_depth::parse_external_asm_for_stack(ei, &ext.source));
+        }
+    }
+    let mut stack_analysis = stack_depth::analyze_program_with_contract(
+        &final_items,
+        program,
+        &[],
+        &opts.stack_contract,
+    );
+    for (ei, ext) in external_asms.iter().enumerate() {
+        if plan.ext_asm_owner.get(ei) == Some(&overlay::OverlayOwner::Resident)
+            && (ext.is_startup || overlay::contains_header_area(&ext.source))
+        {
+            let key = format!("<startup:{}>", ext.name);
+            if let Some(&bytes) = opts
+                .stack_contract
+                .extern_bytes
+                .get(&key)
+                .or_else(|| opts.stack_contract.extern_bytes.get(&ext.name))
+            {
+                stack_analysis.note_assumption(
+                    key,
+                    format!("declared stack({bytes}) in aun.toml [stack.externs]"),
+                    Some(bytes),
+                );
+            } else {
+                stack_analysis.note_unknown(
+                    key,
+                    "external startup is outside the analyzed typed code".into(),
+                );
+            }
         }
     }
     let max_stack_bytes=stack_analysis.max_stack_bytes;
@@ -2143,6 +2182,7 @@ mod tests {
             no_callback: false,
             owner_state: None,
             wcet_tstates: None,
+            stack_bytes: None,
             max_iters: None,
             loop_bounds: HashMap::new(),
         });
@@ -2202,9 +2242,9 @@ mod tests {
         assert!(out.total_tstates > 0);
         // Peephole should optimize `call hal_out_fe; ret` -> `jp hal_out_fe`
         assert!(out.asm_listing.contains("jp hal_out_fe"));
-        // A linked external body has no implicit zero-stack contract.
-        assert!(out.max_stack_bytes.is_none());
-        assert!(out.stack_analysis.unknowns.iter().any(|u|u.symbol=="hal_out_fe"));
+        // Linked external `.s` body (`out (0xFE), a; ret`) is analyzed for stack (#133).
+        assert_eq!(out.max_stack_bytes, Some(2));
+        assert!(out.stack_analysis.unknowns.is_empty());
     }
 
     #[test]

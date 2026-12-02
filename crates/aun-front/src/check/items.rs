@@ -1455,6 +1455,7 @@ impl Checker {
                             .and_then(|arg| self.resolve_overlay_owner_state(arg, ef.span))
                             .or(block_owner_state);
                         let mut wcet_tstates: Option<u32> = None;
+                        let mut stack_bytes: Option<u16> = None;
                         let mut max_iters: Option<u32> = None;
                         let mut loop_bounds: HashMap<String, u32> = HashMap::new();
                         for attr in &ef.attrs {
@@ -1485,6 +1486,37 @@ impl Checker {
                                         Err(_) => {
                                             self.error(
                                                 format!("invalid T-state bound `{raw}` in `#[wcet(...)]`"),
+                                                attr.span,
+                                            );
+                                        }
+                                    }
+                                }
+                                "stack" => {
+                                    if attr.args.len() != 1 {
+                                        self.error(
+                                            "`#[stack(...)]` expects a single byte limit such as `#[stack(24)]`",
+                                            attr.span,
+                                        );
+                                        continue;
+                                    }
+                                    let raw = attr.args[0].trim();
+                                    let digits = raw
+                                        .strip_suffix('B')
+                                        .or_else(|| raw.strip_suffix('b'))
+                                        .unwrap_or(raw);
+                                    match digits.parse::<u16>() {
+                                        Ok(bytes) => {
+                                            if stack_bytes.is_some() {
+                                                self.error(
+                                                    format!("duplicate `#[stack(...)]` attribute on `{}`", ef.name),
+                                                    attr.span,
+                                                );
+                                            }
+                                            stack_bytes = Some(bytes);
+                                        }
+                                        Err(_) => {
+                                            self.error(
+                                                format!("invalid stack byte bound `{raw}` in `#[stack(...)]`"),
                                                 attr.span,
                                             );
                                         }
@@ -1592,6 +1624,7 @@ impl Checker {
                             no_callback,
                             owner_state: ef_owner_state,
                             wcet_tstates,
+                            stack_bytes,
                             max_iters,
                             loop_bounds,
                         });

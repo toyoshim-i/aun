@@ -624,6 +624,7 @@ pub struct IrExternFn {
     pub no_callback: bool,
     pub owner_state: Option<(u32, u8)>,
     pub wcet_tstates: Option<u32>,
+    pub stack_bytes: Option<u16>,
     pub max_iters: Option<u32>,
     pub loop_bounds: HashMap<String, u32>,
 }

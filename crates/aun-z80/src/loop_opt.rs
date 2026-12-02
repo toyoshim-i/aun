@@ -12941,6 +12941,7 @@ pub fn find_u16_return(n: u16, want: u16) -> u16 {
             no_callback: true,
             owner_state: None,
             wcet_tstates: None,
+            stack_bytes: None,
             max_iters: None,
             loop_bounds: HashMap::new(),
         }];

@@ -3469,8 +3469,9 @@ _emit_row::
         "expected outline_lir to emit __aun_out_* helpers in --format bin:\n{}",
         out.asm_listing
     );
-    assert!(out.max_stack_bytes.is_none());
-    assert!(out.stack_analysis.unknowns.iter().any(|unknown|unknown.symbol=="_emit_row"));
+    // Linked external `.s` body (`_emit_row: out (0xF0), a; ret`) is analyzed for stack (#133).
+    assert!(out.max_stack_bytes.is_some());
+    assert!(out.stack_analysis.unknowns.is_empty());
 
     let mut cpu = Z80::new();
     let mut hal = MockHal::default();
