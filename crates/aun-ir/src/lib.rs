@@ -11,6 +11,7 @@ pub mod osr;
 pub mod outline;
 pub mod sccp;
 pub mod slice_params;
+pub mod specialize;
 pub mod ssa;
 pub mod verify;
 pub mod vrp;

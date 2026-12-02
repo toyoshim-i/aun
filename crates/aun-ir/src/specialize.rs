@@ -1,0 +1,469 @@
+//! Call-context function specialization (B3 / #98, `OptGoal::Speed` only).
+//!
+//! Clones functions called with constant scalar arguments that control branches
+//! or expensive arithmetic (mul/div/rem/shifts/indexing), substitutes those
+//! constants into the clone, optimizes the clone via SCCP/VRP/CFG simplification,
+//! and rewrites matching call sites to drop the constant argument.
+
+use crate::opt::{OptConfig, optimize_function_with_config};
+use crate::{IrBinOp, IrInst, IrProgram, IrType, OptGoal, SlotId, Terminator, ValueId};
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+const MAX_SPEC_INSTS: usize = 80;
+const MAX_CLONES_PER_CALLEE: usize = 4;
+const MAX_TOTAL_CLONES: usize = 16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum ConstArg {
+    Int(i64),
+    Bool(bool),
+}
+
+fn is_specializable_ty(ty: &IrType) -> bool {
+    matches!(ty, IrType::Bool | IrType::Int(_))
+}
+
+fn fn_inst_count(program: &IrProgram, fid: usize) -> usize {
+    program.functions[fid]
+        .blocks
+        .iter()
+        .map(|bb| bb.insts.len())
+        .sum()
+}
+
+/// Returns the set of parameter slot indices in `callee` that are read-only
+/// scalar parameters used in a branch, comparison, mul/div/rem/shift, or index.
+fn sensitive_params(program: &IrProgram, callee_id: usize) -> HashSet<usize> {
+    let func = &program.functions[callee_id];
+    let mut written_or_addr: HashSet<usize> = HashSet::new();
+    let mut param_vals: HashMap<ValueId, usize> = HashMap::new();
+
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            match inst {
+                IrInst::StoreLocal { slot, .. } | IrInst::AddrLocal { slot, .. } => {
+                    if (*slot as usize) < func.param_count {
+                        written_or_addr.insert(*slot as usize);
+                    }
+                }
+                IrInst::LoadLocal { dst, slot, .. } => {
+                    if (*slot as usize) < func.param_count {
+                        param_vals.insert(*dst, *slot as usize);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Propagate through single-step Cast so `(p as u16)` is still recognized.
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            if let IrInst::Cast { dst, val, .. } = inst
+                && let Some(&p) = param_vals.get(val)
+            {
+                param_vals.insert(*dst, p);
+            }
+        }
+    }
+
+    let mut sensitive = HashSet::new();
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            match inst {
+                IrInst::BinOp {
+                    op:
+                        IrBinOp::Eq
+                        | IrBinOp::Ne
+                        | IrBinOp::Lt
+                        | IrBinOp::Le
+                        | IrBinOp::Gt
+                        | IrBinOp::Ge
+                        | IrBinOp::Mul
+                        | IrBinOp::Div
+                        | IrBinOp::Rem
+                        | IrBinOp::Shl
+                        | IrBinOp::Shr,
+                    lhs,
+                    rhs,
+                    ..
+                } => {
+                    if let Some(&p) = param_vals.get(lhs) {
+                        sensitive.insert(p);
+                    }
+                    if let Some(&p) = param_vals.get(rhs) {
+                        sensitive.insert(p);
+                    }
+                }
+                IrInst::IndexAddr { index, .. } => {
+                    if let Some(&p) = param_vals.get(index) {
+                        sensitive.insert(p);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Terminator::Branch { cond, .. } = bb.term
+            && let Some(&p) = param_vals.get(&cond)
+        {
+            sensitive.insert(p);
+        }
+    }
+
+    sensitive.retain(|&p| {
+        p < func.param_count
+            && !written_or_addr.contains(&p)
+            && func
+                .locals
+                .get(p)
+                .is_some_and(|l| is_specializable_ty(&l.ty))
+    });
+    sensitive
+}
+
+fn is_direct_recursive(program: &IrProgram, fid: usize) -> bool {
+    let target = fid as u32;
+    program.functions[fid].blocks.iter().any(|bb| {
+        bb.insts
+            .iter()
+            .any(|i| matches!(i, IrInst::Call { func, .. } if *func == target))
+    })
+}
+
+/// Specializes `OptGoal::Speed` functions for recurring constant call contexts.
+/// Returns the number of specialized clones created.
+pub fn specialize_call_contexts(program: &mut IrProgram, cfg: &OptConfig) -> usize {
+    let orig_fn_count = program.functions.len();
+    let mut sensitive_by_fn: Vec<HashSet<usize>> = vec![HashSet::new(); orig_fn_count];
+
+    for fid in 0..orig_fn_count {
+        let f = &program.functions[fid];
+        if f.blocks.is_empty()
+            || f.is_test
+            || f.mock_target.is_some()
+            || f.interrupt_source.is_some()
+            || program.is_isr_root(f)
+            || f.owner_state.is_some()
+            || f.overlay_state.is_some()
+            || f.param_count == 0
+            || program.fn_opt_goal(f.id) != OptGoal::Speed
+            || fn_inst_count(program, fid) > MAX_SPEC_INSTS
+            || is_direct_recursive(program, fid)
+        {
+            continue;
+        }
+        sensitive_by_fn[fid] = sensitive_params(program, fid);
+    }
+
+    // Collect candidate (callee_id, spec_args) -> Vec<(caller_fid, bb_idx, inst_idx)>
+    type SpecKey = (usize, Vec<(usize, ConstArg)>);
+    let mut sites: BTreeMap<SpecKey, Vec<(usize, usize, usize)>> = BTreeMap::new();
+
+    for caller_fid in 0..orig_fn_count {
+        let caller = &program.functions[caller_fid];
+        if caller.blocks.is_empty()
+            || caller.is_test
+            || program.fn_opt_goal(caller.id) != OptGoal::Speed
+        {
+            continue;
+        }
+        let mut consts: HashMap<ValueId, ConstArg> = HashMap::new();
+        for bb in &caller.blocks {
+            for inst in &bb.insts {
+                match inst {
+                    IrInst::ConstInt { dst, val, .. } => {
+                        consts.insert(*dst, ConstArg::Int(*val));
+                    }
+                    IrInst::ConstBool { dst, val } => {
+                        consts.insert(*dst, ConstArg::Bool(*val));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for (bi, bb) in caller.blocks.iter().enumerate() {
+            for (ii, inst) in bb.insts.iter().enumerate() {
+                let IrInst::Call { func: cid, args, .. } = inst else {
+                    continue;
+                };
+                let callee_id = *cid as usize;
+                if callee_id >= orig_fn_count || sensitive_by_fn[callee_id].is_empty() {
+                    continue;
+                }
+                let mut spec: Vec<(usize, ConstArg)> = Vec::new();
+                for (pi, &arg) in args.iter().enumerate() {
+                    if sensitive_by_fn[callee_id].contains(&pi)
+                        && let Some(&cv) = consts.get(&arg)
+                    {
+                        spec.push((pi, cv));
+                    }
+                }
+                if !spec.is_empty() {
+                    sites
+                        .entry((callee_id, spec))
+                        .or_default()
+                        .push((caller_fid, bi, ii));
+                }
+            }
+        }
+    }
+
+    let mut clones_created = 0usize;
+    let mut clones_per_callee: HashMap<usize, usize> = HashMap::new();
+
+    // Order candidates by descending call-site count, then deterministic key order.
+    let mut ordered: Vec<(SpecKey, Vec<(usize, usize, usize)>)> = sites.into_iter().collect();
+    ordered.sort_by(|(ka, sa), (kb, sb)| sb.len().cmp(&sa.len()).then_with(|| ka.cmp(kb)));
+
+    for ((callee_id, spec), call_sites) in ordered {
+        if clones_created >= MAX_TOTAL_CLONES {
+            break;
+        }
+        let cnt = clones_per_callee.entry(callee_id).or_insert(0);
+        if *cnt >= MAX_CLONES_PER_CALLEE {
+            continue;
+        }
+
+        let orig_insts = fn_inst_count(program, callee_id);
+        let orig_blocks = program.functions[callee_id].blocks.len();
+        let spec_map: HashMap<usize, ConstArg> = spec.iter().copied().collect();
+
+        // Build specialized clone with specialized parameters removed from `locals[0..param_count]`.
+        let mut clone = program.functions[callee_id].clone();
+        let new_id = program.functions.len() as u32;
+        clone.id = new_id;
+        clone.name = format!("{}__spec_{}", clone.name, *cnt);
+        clone.is_pub = false;
+        clone.export_name = None;
+
+        // Compact locals and compute old_slot -> new_slot remap.
+        let mut slot_remap: HashMap<SlotId, SlotId> = HashMap::new();
+        let mut new_locals = Vec::with_capacity(clone.locals.len());
+        let mut new_param_count = 0usize;
+        for (old_idx, mut loc) in clone.locals.into_iter().enumerate() {
+            if old_idx < clone.param_count && spec_map.contains_key(&old_idx) {
+                continue;
+            }
+            let new_slot = new_locals.len() as SlotId;
+            slot_remap.insert(loc.id, new_slot);
+            loc.id = new_slot;
+            if old_idx < clone.param_count {
+                new_param_count += 1;
+            }
+            new_locals.push(loc);
+        }
+        clone.locals = new_locals;
+        clone.param_count = new_param_count;
+
+        for bb in &mut clone.blocks {
+            for inst in &mut bb.insts {
+                match inst {
+                    IrInst::LoadLocal { dst, slot, ty } => {
+                        if let Some(&cv) = spec_map.get(&(*slot as usize)) {
+                            let d = *dst;
+                            let t = ty.clone();
+                            *inst = match cv {
+                                ConstArg::Int(val) => IrInst::ConstInt { dst: d, ty: t, val },
+                                ConstArg::Bool(val) => IrInst::ConstBool { dst: d, val },
+                            };
+                        } else if let Some(&ns) = slot_remap.get(slot) {
+                            *slot = ns;
+                        }
+                    }
+                    IrInst::StoreLocal { slot, .. } | IrInst::AddrLocal { slot, .. } => {
+                        if let Some(&ns) = slot_remap.get(slot) {
+                            *slot = ns;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        optimize_function_with_config(&mut clone, cfg);
+
+        let new_insts: usize = clone.blocks.iter().map(|bb| bb.insts.len()).sum();
+        let new_blocks = clone.blocks.len();
+        // Accept the clone only when specialization measurably simplifies it (fewer blocks or >=20% fewer insts).
+        let simplified = new_blocks < orig_blocks || new_insts * 5 <= orig_insts * 4;
+        if !simplified {
+            continue;
+        }
+
+        let orig_fn_id = program.functions[callee_id].id;
+        if let Some(&sf) = program.fn_source_files.get(&orig_fn_id) {
+            program.fn_source_files.insert(new_id, sf);
+        }
+        program.fn_opt_goals.insert(new_id, OptGoal::Speed);
+        program.functions.push(clone);
+
+        for (caller_fid, bi, ii) in call_sites {
+            if let IrInst::Call { func, args, .. } = &mut program.functions[caller_fid].blocks[bi].insts[ii] {
+                *func = new_id;
+                let mut kept = Vec::with_capacity(args.len());
+                for (pi, &a) in args.iter().enumerate() {
+                    if !spec_map.contains_key(&pi) {
+                        kept.push(a);
+                    }
+                }
+                *args = kept;
+            }
+        }
+
+        *cnt += 1;
+        clones_created += 1;
+    }
+
+    clones_created
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::verify::verify_program;
+    use crate::{ArithMode, BasicBlock, InlineHint, IntType, IrFunction, LocalSlot};
+
+    fn make_branching_callee() -> IrFunction {
+        let u8t = IrType::Int(IntType::U8);
+        IrFunction {
+            id: 0,
+            name: "apply_mode".into(),
+            is_pub: false,
+            inline_hint: InlineHint::Auto,
+            param_count: 2,
+            locals: vec![
+                LocalSlot { id: 0, name: "mode".into(), ty: u8t.clone(), mutable: false },
+                LocalSlot { id: 1, name: "x".into(), ty: u8t.clone(), mutable: false },
+            ],
+            ret_ty: u8t.clone(),
+            is_test: false,
+            expected_panic: None,
+            is_reentrant: false,
+            interrupt_source: None,
+            isr_using: None,
+            requires_banks: Vec::new(),
+            requires_di: false,
+            overlay_state: None,
+            owner_state: None,
+            mock_target: None,
+            export_name: None,
+            cycle_budget: None,
+            loop_bounds: HashMap::new(),
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    insts: vec![
+                        IrInst::LoadLocal { dst: 0, slot: 0, ty: u8t.clone() },
+                        IrInst::ConstInt { dst: 1, ty: u8t.clone(), val: 0 },
+                        IrInst::BinOp {
+                            dst: 2,
+                            op: IrBinOp::Eq,
+                            mode: ArithMode::Wrapping,
+                            ty: u8t.clone(),
+                            lhs: 0,
+                            rhs: 1,
+                            site_id: 1,
+                        },
+                    ],
+                    term: Terminator::Branch { cond: 2, then_bb: 1, else_bb: 2 },
+                },
+                BasicBlock {
+                    id: 1,
+                    insts: vec![
+                        IrInst::LoadLocal { dst: 3, slot: 1, ty: u8t.clone() },
+                        IrInst::ConstInt { dst: 4, ty: u8t.clone(), val: 10 },
+                        IrInst::BinOp {
+                            dst: 5,
+                            op: IrBinOp::Add,
+                            mode: ArithMode::Wrapping,
+                            ty: u8t.clone(),
+                            lhs: 3,
+                            rhs: 4,
+                            site_id: 2,
+                        },
+                    ],
+                    term: Terminator::Return(Some(5)),
+                },
+                BasicBlock {
+                    id: 2,
+                    insts: vec![
+                        IrInst::LoadLocal { dst: 6, slot: 1, ty: u8t.clone() },
+                        IrInst::ConstInt { dst: 7, ty: u8t.clone(), val: 3 },
+                        IrInst::BinOp {
+                            dst: 8,
+                            op: IrBinOp::Sub,
+                            mode: ArithMode::Wrapping,
+                            ty: u8t.clone(),
+                            lhs: 6,
+                            rhs: 7,
+                            site_id: 3,
+                        },
+                    ],
+                    term: Terminator::Return(Some(8)),
+                },
+            ],
+            next_val: 9,
+        }
+    }
+
+    fn make_caller() -> IrFunction {
+        let u8t = IrType::Int(IntType::U8);
+        IrFunction {
+            id: 1,
+            name: "main".into(),
+            is_pub: true,
+            inline_hint: InlineHint::Auto,
+            param_count: 1,
+            locals: vec![LocalSlot { id: 0, name: "x".into(), ty: u8t.clone(), mutable: false }],
+            ret_ty: u8t.clone(),
+            is_test: false,
+            expected_panic: None,
+            is_reentrant: false,
+            interrupt_source: None,
+            isr_using: None,
+            requires_banks: Vec::new(),
+            requires_di: false,
+            overlay_state: None,
+            owner_state: None,
+            mock_target: None,
+            export_name: None,
+            cycle_budget: None,
+            loop_bounds: HashMap::new(),
+            blocks: vec![BasicBlock {
+                id: 0,
+                insts: vec![
+                    IrInst::LoadLocal { dst: 0, slot: 0, ty: u8t.clone() },
+                    IrInst::ConstInt { dst: 1, ty: u8t.clone(), val: 0 },
+                    IrInst::Call { dst: Some(2), func: 0, args: vec![1, 0] },
+                    IrInst::ConstInt { dst: 3, ty: u8t.clone(), val: 1 },
+                    IrInst::Call { dst: Some(4), func: 0, args: vec![3, 2] },
+                ],
+                term: Terminator::Return(Some(4)),
+            }],
+            next_val: 5,
+        }
+    }
+
+    #[test]
+    fn specializes_constant_branch_callee_in_speed_mode_and_skips_size_mode() {
+        let mut speed_prog = IrProgram {
+            functions: vec![make_branching_callee(), make_caller()],
+            opt_goal: OptGoal::Speed,
+            ..Default::default()
+        };
+        let created = specialize_call_contexts(&mut speed_prog, &OptConfig::default());
+        assert_eq!(created, 2, "expected 2 specialized clones in speed mode");
+        assert_eq!(speed_prog.functions[2].blocks.len(), 1);
+        assert_eq!(speed_prog.functions[3].blocks.len(), 1);
+        assert_eq!(speed_prog.functions[2].param_count, 1);
+        verify_program(&speed_prog).expect("specialized program must verify");
+
+        let mut size_prog = IrProgram {
+            functions: vec![make_branching_callee(), make_caller()],
+            opt_goal: OptGoal::Size,
+            ..Default::default()
+        };
+        let created_size = specialize_call_contexts(&mut size_prog, &OptConfig::default());
+        assert_eq!(created_size, 0, "size mode must suppress specialization clones");
+    }
+}
