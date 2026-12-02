@@ -16,6 +16,8 @@ pub struct AsmOutput {
     pub total_tstates: u32,
     /// `(pc, tstates)` for every assembled instruction in address order.
     pub inst_tstates: Vec<(u16, u8)>,
+    /// `(start_pc, pad_bytes)` for every non-zero `.align`/`.bndry` padding emitted in code.
+    pub alignment_pads: Vec<(u16, u16)>,
     pub ram_end: u16,
 }
 
@@ -788,6 +790,7 @@ fn assemble_parsed(mut lines: Vec<ParsedLine>, default_origin:u16, initial_ram_p
     let mut bytes = Vec::new();
     let mut total_tstates = 0u32;
     let mut inst_tstates = Vec::new();
+    let mut alignment_pads = Vec::new();
     let mut pc = origin;
     let mut ram_pc = initial_ram_pc;
     let mut in_data_area = false;
@@ -864,6 +867,9 @@ fn assemble_parsed(mut lines: Vec<ParsedLine>, default_origin:u16, initial_ram_p
                 if in_data_area {
                     ram_pc = ram_pc.wrapping_add(pad);
                 } else {
+                    if pad > 0 {
+                        alignment_pads.push((pc, pad));
+                    }
                     bytes.resize(bytes.len() + pad as usize, 0);
                     pc = pc.wrapping_add(pad);
                 }
@@ -915,6 +921,7 @@ fn assemble_parsed(mut lines: Vec<ParsedLine>, default_origin:u16, initial_ram_p
         symbols,
         total_tstates,
         inst_tstates,
+        alignment_pads,
         ram_end: ram_pc,
     })
 }

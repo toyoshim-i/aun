@@ -1219,6 +1219,7 @@ pub fn compile_z80_with_external_asms(
                         &p_syms,
                         &fn_sym_names,
                         &rom_sym_names,
+                        &[],
                     );
                     #[derive(Clone, Copy)]
                     enum SpillItem {
@@ -1611,6 +1612,7 @@ pub fn compile_z80_with_external_asms(
                     &ovl_assembled.symbols,
                     &fn_sym_names,
                     &rom_sym_names,
+                    &ovl_assembled.alignment_pads,
                     usize::MAX,
                 );
                 let ovl_top_syms: Vec<SymbolSizeEntry> =
@@ -1680,6 +1682,7 @@ pub fn compile_z80_with_external_asms(
                             &assembled.symbols,
                             &fn_sym_names,
                             &rom_sym_names,
+                            &assembled.alignment_pads,
                             5,
                         );
                         let res_sizes = mem_report::compute_symbol_size_map(
@@ -1688,6 +1691,7 @@ pub fn compile_z80_with_external_asms(
                             &assembled.symbols,
                             &fn_sym_names,
                             &rom_sym_names,
+                            &assembled.alignment_pads,
                         );
                         let lca_promoted = mem_report::build_lca_promoted_resident(
                             program,
@@ -2062,6 +2066,7 @@ pub fn compile_z80_with_external_asms(
         &assembled.symbols,
         &fn_sym_names,
         &rom_sym_names,
+        &assembled.alignment_pads,
         usize::MAX,
     );
     let resident_top: Vec<SymbolSizeEntry> = resident_all.iter().take(10).cloned().collect();

@@ -138,12 +138,15 @@ fn is_internal_code_label(sym: &str) -> bool {
 
 /// Computes exact per-symbol spans inside `[origin, origin + region_bytes)` from
 /// assembled symbols, returning the top `limit` largest symbols sorted descending.
+/// Non-zero `.align`/`.bndry` padding spans are subtracted from preceding symbols
+/// and emitted as dedicated `<pad ...>` rows (`kind == "pad"`).
 pub fn compute_region_top_symbols(
     origin: u16,
     region_bytes: usize,
     syms: &HashMap<String, u16>,
     fn_names: &HashSet<String>,
     rom_names: &HashSet<String>,
+    alignment_pads: &[(u16, u16)],
     limit: usize,
 ) -> Vec<SymbolSizeEntry> {
     if region_bytes == 0 {
@@ -191,11 +194,30 @@ pub fn compute_region_top_symbols(
         .into_iter()
         .map(|(a, (n, k))| (a, n, k))
         .collect();
-    let mut entries = Vec::with_capacity(ordered.len());
+    let region_pads: Vec<(usize, usize)> = alignment_pads
+        .iter()
+        .filter_map(|&(pad_addr, pad_len)| {
+            if pad_len == 0 {
+                return None;
+            }
+            let ps = (pad_addr as usize).max(start);
+            let pe = (pad_addr as usize + pad_len as usize).min(end);
+            (pe > ps).then_some((ps, pe))
+        })
+        .collect();
+
+    let mut entries = Vec::with_capacity(ordered.len() + region_pads.len());
     for i in 0..ordered.len() {
         let (addr, ref name, kind) = ordered[i];
         let next_addr = ordered.get(i + 1).map_or(end, |x| x.0);
-        let bytes = next_addr.saturating_sub(addr);
+        let mut bytes = next_addr.saturating_sub(addr);
+        for &(ps, pe) in &region_pads {
+            let ov_start = addr.max(ps);
+            let ov_end = next_addr.min(pe);
+            if ov_end > ov_start {
+                bytes = bytes.saturating_sub(ov_end - ov_start);
+            }
+        }
         if bytes > 0 {
             entries.push(SymbolSizeEntry {
                 name: name.clone(),
@@ -204,6 +226,22 @@ pub fn compute_region_top_symbols(
                 reason: None,
             });
         }
+    }
+    let mut pad_by_label: BTreeMap<String, usize> = BTreeMap::new();
+    for &(ps, pe) in &region_pads {
+        let label = match ordered.iter().find(|(a, _, _)| *a >= pe) {
+            Some((_, next_name, _)) => format!("<pad before {next_name}>"),
+            None => "<pad>".to_string(),
+        };
+        *pad_by_label.entry(label).or_default() += pe - ps;
+    }
+    for (label, bytes) in pad_by_label {
+        entries.push(SymbolSizeEntry {
+            name: label,
+            kind: "pad",
+            bytes,
+            reason: None,
+        });
     }
     entries.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.name.cmp(&b.name)));
     entries.truncate(limit);
@@ -217,11 +255,20 @@ pub fn compute_symbol_size_map(
     syms: &HashMap<String, u16>,
     fn_names: &HashSet<String>,
     rom_names: &HashSet<String>,
+    alignment_pads: &[(u16, u16)],
 ) -> HashMap<String, usize> {
-    compute_region_top_symbols(origin, region_bytes, syms, fn_names, rom_names, usize::MAX)
-        .into_iter()
-        .map(|e| (e.name, e.bytes))
-        .collect()
+    compute_region_top_symbols(
+        origin,
+        region_bytes,
+        syms,
+        fn_names,
+        rom_names,
+        alignment_pads,
+        usize::MAX,
+    )
+    .into_iter()
+    .map(|e| (e.name, e.bytes))
+    .collect()
 }
 
 /// Lists Resident functions that landed in Resident via multi-state LCA promotion
@@ -683,5 +730,36 @@ mod tests {
             "expected LCA-promoted section in:\n{txt}"
         );
         assert!(txt.contains("STAGE1_BIG"), "expected STAGE1_BIG in:\n{txt}");
+    }
+
+    #[test]
+    fn issue128_bndry_padding_reported_as_dedicated_pad_row() {
+        let asm = "\
+            .area _CODE\n\
+            .org 0x0100\n\
+            _before::\n\
+                .ds 10\n\
+            .bndry 256\n\
+            _QSQ_LO0::\n\
+                .ds 16\n\
+        ";
+        let out = crate::asm::assemble_z80(asm, 0x0100).expect("assemble");
+        assert_eq!(out.alignment_pads, vec![(0x010A, 246)]);
+        let rows = compute_region_top_symbols(
+            out.origin,
+            out.bytes.len(),
+            &out.symbols,
+            &HashSet::new(),
+            &HashSet::new(),
+            &out.alignment_pads,
+            usize::MAX,
+        );
+        let by_name: HashMap<&str, (&str, usize)> = rows
+            .iter()
+            .map(|r| (r.name.as_str(), (r.kind, r.bytes)))
+            .collect();
+        assert_eq!(by_name.get("_before"), Some(&("asm", 10)));
+        assert_eq!(by_name.get("<pad before _QSQ_LO0>"), Some(&("pad", 246)));
+        assert_eq!(by_name.get("_QSQ_LO0"), Some(&("asm", 16)));
     }
 }
