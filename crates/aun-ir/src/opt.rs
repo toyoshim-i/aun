@@ -2829,7 +2829,7 @@ pub fn dce(func: &mut IrFunction) -> bool {
     changed
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum BcdBase {
     Local(SlotId),
     Global(u32),
@@ -2867,6 +2867,7 @@ pub fn elide_bcd_operand_snapshots(program: &mut IrProgram) -> bool {
             let mut slot_addr_cnt: HashMap<SlotId, usize> = HashMap::new();
             let mut slot_scalar_access: HashSet<SlotId> = HashSet::new();
             let mut val_addr: HashMap<ValueId, BcdAddr> = HashMap::new();
+            let mut val_base: HashMap<ValueId, BcdBase> = HashMap::new();
 
             for bb in &func.blocks {
                 for inst in &bb.insts {
@@ -2881,6 +2882,7 @@ pub fn elide_bcd_operand_snapshots(program: &mut IrProgram) -> bool {
                                     off: 0,
                                 },
                             );
+                            val_base.insert(*dst, BcdBase::Local(*slot));
                         }
                         IrInst::AddrGlobal { dst, global } => {
                             val_addr.insert(
@@ -2890,6 +2892,7 @@ pub fn elide_bcd_operand_snapshots(program: &mut IrProgram) -> bool {
                                     off: 0,
                                 },
                             );
+                            val_base.insert(*dst, BcdBase::Global(*global));
                         }
                         IrInst::FieldAddr {
                             dst,
@@ -2905,10 +2908,21 @@ pub fn elide_bcd_operand_snapshots(program: &mut IrProgram) -> bool {
                                     },
                                 );
                             }
+                            if let Some(&b) = val_base.get(base) {
+                                val_base.insert(*dst, b);
+                            }
+                        }
+                        IrInst::IndexAddr { dst, base, .. } => {
+                            if let Some(&b) = val_base.get(base) {
+                                val_base.insert(*dst, b);
+                            }
                         }
                         IrInst::Cast { dst, val, .. } => {
                             if let Some(&ba) = val_addr.get(val) {
                                 val_addr.insert(*dst, ba);
+                            }
+                            if let Some(&b) = val_base.get(val) {
+                                val_base.insert(*dst, b);
                             }
                         }
                         IrInst::LoadLocal { slot, .. } | IrInst::StoreLocal { slot, .. } => {
@@ -2922,6 +2936,59 @@ pub fn elide_bcd_operand_snapshots(program: &mut IrProgram) -> bool {
                         *val_uses.entry(v).or_insert(0) += 1;
                     }
                     _ => {}
+                }
+            }
+
+            // Precompute whether any instruction in `func` might write to a given BcdBase
+            // (used to elide read-only multi-use BCD snapshots such as `digits_lsd()`).
+            let mut has_unknown_write = false;
+            let mut written_bases: HashSet<BcdBase> = HashSet::new();
+            for bb in &func.blocks {
+                for inst in &bb.insts {
+                    match inst {
+                        IrInst::StoreLocal { slot, .. } => {
+                            written_bases.insert(BcdBase::Local(*slot));
+                        }
+                        IrInst::StorePtr { addr, .. }
+                        | IrInst::MemSet { dst_addr: addr, .. }
+                        | IrInst::MemFill { dst_addr: addr, .. }
+                        | IrInst::BcdFromInt { out: addr, .. }
+                        | IrInst::BcdRight { out: addr, .. }
+                        | IrInst::BcdChain { out: addr, .. } => {
+                            if let Some(&b) = val_base.get(addr) {
+                                written_bases.insert(b);
+                            } else {
+                                has_unknown_write = true;
+                            }
+                        }
+                        IrInst::MemCopy { dst_addr, .. } => {
+                            if let Some(&b) = val_base.get(dst_addr) {
+                                written_bases.insert(b);
+                            } else {
+                                has_unknown_write = true;
+                            }
+                        }
+                        IrInst::Call { func: cid, .. } => {
+                            let cname = fn_names
+                                .get(*cid as usize)
+                                .map(String::as_str)
+                                .unwrap_or("");
+                            let read_only_bcd = cname.starts_with("__aun_bcd_digit_")
+                                || (cname.starts_with("__aun_bcd_to_")
+                                    && !cname.starts_with("__aun_bcd_to_ascii_"));
+                            if !read_only_bcd {
+                                has_unknown_write = true;
+                            }
+                        }
+                        IrInst::ExternCall { .. }
+                        | IrInst::CallIndirect { .. }
+                        | IrInst::StateDispatch { .. }
+                        | IrInst::StateTransition { .. }
+                        | IrInst::InlineAsm { .. } => {
+                            has_unknown_write = true;
+                        }
+                        _ => {}
+                    }
                 }
             }
 
@@ -2971,6 +3038,21 @@ pub fn elide_bcd_operand_snapshots(program: &mut IrProgram) -> bool {
                     let Some(use_idx) = direct_use else {
                         continue;
                     };
+                    // Multi-use read-only snapshot (e.g. `digits_lsd()` / `digits_msd()`):
+                    // if `src_ba.base` is never written anywhere in `func`, read it in place.
+                    if let IrInst::Cast {
+                        dst: ptr_v,
+                        val,
+                        ..
+                    } = bb.insts[use_idx]
+                        && val == dst_addr
+                        && val_uses.get(&ptr_v).copied().unwrap_or(0) > 1
+                        && !has_unknown_write
+                        && !written_bases.contains(&src_ba.base)
+                    {
+                        rewrite = Some((i, use_idx, dst_addr, src_addr));
+                        break;
+                    }
                     let (rewrite_idx, consumer_idx, consumer_v) =
                         if let IrInst::Cast {
                             dst: ptr_v,
@@ -3087,8 +3169,19 @@ pub fn elide_bcd_operand_snapshots(program: &mut IrProgram) -> bool {
                                 .unwrap_or("");
                             let is_bcd_add_sub = cname.starts_with("__aun_bcd_add_")
                                 || cname.starts_with("__aun_bcd_sub_");
-                            let is_bcd_to_int = cname.starts_with("__aun_bcd_to_");
-                            (is_bcd_to_int && !args.is_empty() && args[0] == consumer_v)
+                            let is_bcd_to_int = cname.starts_with("__aun_bcd_to_")
+                                && !cname.starts_with("__aun_bcd_to_ascii_");
+                            let is_bcd_to_ascii = cname.starts_with("__aun_bcd_to_ascii_");
+                            let is_bcd_read_only = is_bcd_to_int
+                                || cname.starts_with("__aun_bcd_digit_");
+                            (is_bcd_read_only && !args.is_empty() && args[0] == consumer_v)
+                                || (is_bcd_to_ascii
+                                    && args.len() >= 2
+                                    && args[0] == consumer_v
+                                    && args[1] != consumer_v
+                                    && val_addr.get(&args[1]).is_some_and(|&out_ba| {
+                                        bcd_addrs_disjoint(out_ba, len.saturating_mul(2), src_ba, len)
+                                    }))
                                 || (is_bcd_add_sub
                                     && args.len() >= 3
                                     && args[0] != consumer_v

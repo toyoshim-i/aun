@@ -15710,6 +15710,59 @@ fn z80_e2e_bcd_fast_comparison_all_relations(){
     }
 }
 
+#[test]
+fn z80_e2e_bcd_issue139_to_ascii_and_digits_lsd() {
+    let src = r#"
+        static mut BSCORE10: bcd<10> = 0;
+        static mut DIG: [u8; 10] = [0u8; 10];
+        static mut LINE: [u8; 16] @ 0x9000;
+        pub fn d10_native_lsd() {
+            let mut k: u8 = 9u8;
+            for d in BSCORE10.digits_lsd() {
+                LINE[k as u16] = b'0' +% d;
+                k = k -% 1u8;
+            }
+            while k != 0xFFu8 {
+                LINE[k as u16] = b' ';
+                k = k -% 1u8;
+            }
+        }
+        pub fn d10_to_ascii() {
+            BSCORE10.to_ascii(&mut DIG);
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front compile");
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("z80 release compile");
+    assert!(
+        !out.asm_listing.contains("ldir"),
+        "neither d10_to_ascii nor d10_native_lsd should emit ldir operand snapshots:\n{}",
+        out.asm_listing
+    );
+    let addr = |name: &str| out.globals.iter().find(|g| g.name == name).unwrap().addr;
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    for &val in &[0u64, 123456, 98765432, 9_999_999_999] {
+        for (i, b) in aun_ir::bcd::pack(val as i64, 10).iter().enumerate() {
+            cpu.write8(addr("BSCORE10") + i as u16, *b);
+        }
+        let t_ascii = cpu.call(&mut hal, out.symbols["d10_to_ascii"], 0, 100_000);
+        let got_ascii: Vec<u8> = (0..10).map(|i| cpu.read8(addr("DIG") + i)).collect();
+        assert_eq!(got_ascii, format!("{val:010}").as_bytes());
+        assert!(
+            t_ascii <= 620,
+            "bcd<10> to_ascii should be ~570 T (was 1,137 T), got {t_ascii} T"
+        );
+
+        let t_lsd = cpu.call(&mut hal, out.symbols["d10_native_lsd"], 0, 100_000);
+        let got_line: Vec<u8> = (0..10).map(|i| cpu.read8(0x9000 + i)).collect();
+        assert_eq!(got_line, format!("{val:>10}").as_bytes());
+        eprintln!("issue139 val={val}: to_ascii={t_ascii} T, digits_lsd={t_lsd} T");
+    }
+}
+
 /// Compiles `src` and returns its sdasz80 text and the `u16` that `pub fn run(seed: u8)` yields
 /// for each seed.
 fn run_seeds(tag: &str, src: &str, opts: CompileOptions, seeds: &[u8]) -> (String, Vec<u16>) {

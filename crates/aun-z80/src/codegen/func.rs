@@ -45,6 +45,33 @@ pub(super) fn emit_function(
     }
 
     let fa = &analysis.fns[func.id as usize];
+    if env.opts.release && !env.opts.check_overflow && !func.is_pub && func.interrupt_source.is_none()
+    {
+        if let Some(d_str) = func.name.strip_prefix("__aun_bcd_to_ascii_")
+            && let Ok(digits) = d_str.parse::<u8>()
+            && (1..=16).contains(&digits)
+            && func.param_count == 3
+            && fa.ix_param_slot.is_none()
+        {
+            let load_de_from = if fa.uses_reg_param1 {
+                None
+            } else {
+                let p1_addr = layout.slot_addrs[&(func.id, func.locals[1].id)];
+                Some(fmt_uchiguri_mem(layout.ram_base, p1_addr))
+            };
+            super::bcd::emit_bcd_to_ascii_fast(asm, &fname, digits, load_de_from);
+            return Ok(());
+        }
+        if let Some(d_str) = func.name.strip_prefix("__aun_bcd_digit_count_")
+            && let Ok(digits) = d_str.parse::<u8>()
+            && (1..=16).contains(&digits)
+            && func.param_count == 1
+            && fa.ix_param_slot.is_none()
+        {
+            super::bcd::emit_bcd_digit_count_fast(asm, &fname, digits);
+            return Ok(());
+        }
+    }
     let ix_param_slot = fa.ix_param_slot;
     let save_ix = fa.save_ix;
     let hoisted_static_ix = fa

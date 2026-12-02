@@ -315,6 +315,109 @@ impl EmitCtx<'_> {
     }
 }
 
+/// Fast register-only Z80 implementation of `__aun_bcd_to_ascii_<digits>` (release mode).
+/// Entry: `HL` = packed BCD LSB pointer, `DE` = ASCII output buffer (MSD first).
+/// Clobbers: `AF`, `BC`, `DE`, `HL`. Preserves: `IX`, `IY`.
+pub(super) fn emit_bcd_to_ascii_fast(
+    asm: &mut LirEmission,
+    fname: &str,
+    digits: u8,
+    load_de_from: Option<b::Arg>,
+) {
+    if let Some(m1) = load_de_from {
+        emit_inst!(asm, Ld, b::r16(Reg16::DE), b::arg(&m1)).unwrap();
+    }
+    let bytes = digits.div_ceil(2);
+    if bytes > 1 {
+        let off = u16::from(bytes - 1);
+        if off <= 3 {
+            for _ in 0..off {
+                emit_inst!(asm, Inc, b::r16(Reg16::HL)).unwrap();
+            }
+        } else {
+            emit_inst!(asm, Ld, b::r16(Reg16::BC), b::imm(off)).unwrap();
+            emit_inst!(asm, Add, b::r16(Reg16::HL), b::r16(Reg16::BC)).unwrap();
+        }
+    }
+    if digits % 2 == 1 {
+        emit_inst!(asm, Ld, b::r8(Reg8::A), b::mem(b::r16(Reg16::HL))).unwrap();
+        emit_inst!(asm, And, b::imm(0x0F)).unwrap();
+        emit_inst!(asm, Or, b::imm(0x30)).unwrap();
+        emit_inst!(asm, Ld, b::mem(b::r16(Reg16::DE)), b::r8(Reg8::A)).unwrap();
+        if digits > 1 {
+            emit_inst!(asm, Inc, b::r16(Reg16::DE)).unwrap();
+            emit_inst!(asm, Dec, b::r16(Reg16::HL)).unwrap();
+        }
+    }
+    let full_bytes = digits / 2;
+    if full_bytes > 0 {
+        let lp = format!("{fname}_lp");
+        if full_bytes > 1 {
+            emit_inst!(asm, Ld, b::r8(Reg8::B), b::imm(u16::from(full_bytes))).unwrap();
+            asm.emit_item(crate::lir::LirItem::Label(lp.clone())).unwrap();
+        }
+        emit_inst!(asm, Ld, b::r8(Reg8::A), b::mem(b::r16(Reg16::HL))).unwrap();
+        emit_inst!(asm, Ld, b::r8(Reg8::C), b::r8(Reg8::A)).unwrap();
+        for _ in 0..4 {
+            emit_inst!(asm, Rrca).unwrap();
+        }
+        emit_inst!(asm, And, b::imm(0x0F)).unwrap();
+        emit_inst!(asm, Or, b::imm(0x30)).unwrap();
+        emit_inst!(asm, Ld, b::mem(b::r16(Reg16::DE)), b::r8(Reg8::A)).unwrap();
+        emit_inst!(asm, Inc, b::r16(Reg16::DE)).unwrap();
+        emit_inst!(asm, Ld, b::r8(Reg8::A), b::r8(Reg8::C)).unwrap();
+        emit_inst!(asm, And, b::imm(0x0F)).unwrap();
+        emit_inst!(asm, Or, b::imm(0x30)).unwrap();
+        emit_inst!(asm, Ld, b::mem(b::r16(Reg16::DE)), b::r8(Reg8::A)).unwrap();
+        if full_bytes > 1 {
+            emit_inst!(asm, Inc, b::r16(Reg16::DE)).unwrap();
+            emit_inst!(asm, Dec, b::r16(Reg16::HL)).unwrap();
+            emit_inst!(asm, Djnz, b::arg(&lp)).unwrap();
+        }
+    }
+    emit_inst!(asm, Ret).unwrap();
+}
+
+/// Fast register-only Z80 implementation of `__aun_bcd_digit_count_<digits>` (release mode).
+/// Entry: `HL` = packed BCD LSB pointer. Returns significant digit count `1..=digits` in `A`.
+/// Clobbers: `AF`, `BC`, `HL`. Preserves: `DE`, `IX`, `IY`.
+pub(super) fn emit_bcd_digit_count_fast(asm: &mut LirEmission, fname: &str, digits: u8) {
+    let bytes = digits.div_ceil(2);
+    if bytes > 1 {
+        let off = u16::from(bytes - 1);
+        if off <= 3 {
+            for _ in 0..off {
+                emit_inst!(asm, Inc, b::r16(Reg16::HL)).unwrap();
+            }
+        } else {
+            emit_inst!(asm, Ld, b::r16(Reg16::BC), b::imm(off)).unwrap();
+            emit_inst!(asm, Add, b::r16(Reg16::HL), b::r16(Reg16::BC)).unwrap();
+        }
+    }
+    let lp = format!("{fname}_lp");
+    let found = format!("{fname}_fd");
+    emit_inst!(asm, Ld, b::r8(Reg8::B), b::imm(u16::from(bytes))).unwrap();
+    asm.emit_item(crate::lir::LirItem::Label(lp.clone())).unwrap();
+    emit_inst!(asm, Ld, b::r8(Reg8::A), b::mem(b::r16(Reg16::HL))).unwrap();
+    emit_inst!(asm, Or, b::r8(Reg8::A)).unwrap();
+    emit_inst!(asm, Jr, b::symbol("nz".to_string()), b::arg(&found)).unwrap();
+    emit_inst!(asm, Dec, b::r16(Reg16::HL)).unwrap();
+    emit_inst!(asm, Djnz, b::arg(&lp)).unwrap();
+    emit_inst!(asm, Ld, b::r8(Reg8::A), b::imm(1)).unwrap();
+    emit_inst!(asm, Ret).unwrap();
+    asm.emit_item(crate::lir::LirItem::Label(found)).unwrap();
+    emit_inst!(asm, Ld, b::r8(Reg8::C), b::r8(Reg8::A)).unwrap();
+    emit_inst!(asm, Ld, b::r8(Reg8::A), b::r8(Reg8::B)).unwrap();
+    emit_inst!(asm, Add, b::r8(Reg8::A), b::r8(Reg8::A)).unwrap();
+    emit_inst!(asm, Ld, b::r8(Reg8::B), b::r8(Reg8::A)).unwrap();
+    emit_inst!(asm, Ld, b::r8(Reg8::A), b::r8(Reg8::C)).unwrap();
+    emit_inst!(asm, Cp, b::imm(0x10)).unwrap();
+    emit_inst!(asm, Ld, b::r8(Reg8::A), b::r8(Reg8::B)).unwrap();
+    emit_inst!(asm, Ret, b::symbol("nc".to_string())).unwrap();
+    emit_inst!(asm, Dec, b::r8(Reg8::A)).unwrap();
+    emit_inst!(asm, Ret).unwrap();
+}
+
 impl EmitCtx<'_> {
     pub(super) fn emit_bcd_compare(
         &mut self,

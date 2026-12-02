@@ -1444,6 +1444,11 @@ pub fn compute_fn_clobbers(program: &IrProgram, fns: &[FnAnalysis]) -> Vec<RegMa
                 RegMask::BC.union(RegMask::DE)
             });
         }
+        if !func.is_pub && func.name.starts_with("__aun_bcd_to_ascii_") {
+            mask = mask.union(RegMask::BC).union(RegMask::DE);
+        } else if !func.is_pub && func.name.starts_with("__aun_bcd_digit_count_") {
+            mask = mask.union(RegMask::BC);
+        }
         clobbers[i] = mask;
 
         for bb in &func.blocks {
