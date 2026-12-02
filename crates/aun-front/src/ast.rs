@@ -219,7 +219,7 @@ pub struct StaticDecl {
     pub name: String,
     pub ty: TypeExpr,
     pub space: Option<String>,
-    pub fixed_addr: Option<u16>,
+    pub fixed_addr: Option<Expr>,
     pub init: Option<Expr>,
     pub span: Span,
 }
@@ -262,7 +262,7 @@ pub struct ExternFnDecl {
     pub requires_banks: Vec<String>,
     pub requires_di: bool,
     pub clobbers: Option<Vec<String>>,
-    pub fixed_addr: Option<u16>,
+    pub fixed_addr: Option<Expr>,
     pub span: Span,
 }
 

@@ -891,6 +891,9 @@ impl Resolver {
                 Item::Static(s) => {
                     s.name = self.mangle(mod_id, &s.name, false, false);
                     self.rewrite_type(mod_id, &mut s.ty, s.span);
+                    if let Some(fa) = &mut s.fixed_addr {
+                        self.rewrite_expr(mod_id, fa, &[]);
+                    }
                     if let Some(init) = &mut s.init {
                         self.rewrite_expr(mod_id, init, &[]);
                     }
@@ -905,6 +908,9 @@ impl Resolver {
                         self.rewrite_type(mod_id, &mut es.ty, es.span);
                     }
                     for ef in &mut block.fns {
+                        if let Some(fa) = &mut ef.fixed_addr {
+                            self.rewrite_expr(mod_id, fa, &[]);
+                        }
                         for p in &mut ef.params {
                             self.rewrite_type(mod_id, &mut p.ty, p.span);
                         }

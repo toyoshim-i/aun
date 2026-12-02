@@ -1041,25 +1041,7 @@ impl Parser {
             if self.eat(&TokenKind::In) {
                 space = Some(self.expect_ident("expected memory space or bank name")?.0);
             } else if self.eat(&TokenKind::At) {
-                let tok = self.bump();
-                match tok.kind {
-                    TokenKind::IntLit { value, .. } => {
-                        if let Ok(addr) = u16::try_from(value) {
-                            fixed_addr = Some(addr);
-                        } else {
-                            self.diagnostics.push(Diagnostic::error(
-                                format!("fixed static address `{value}` out of 16-bit range (0..=0xFFFF)"),
-                                tok.span,
-                            ));
-                        }
-                    }
-                    other => {
-                        self.diagnostics.push(Diagnostic::error(
-                            format!("expected integer address after `@`, found `{other:?}`"),
-                            tok.span,
-                        ));
-                    }
-                }
+                fixed_addr = Some(self.parse_expr(0)?);
             } else {
                 break;
             }
@@ -1267,25 +1249,7 @@ impl Parser {
                     }
                     self.expect(&TokenKind::RParen, "expected `)`")?;
                 } else if self.eat(&TokenKind::At) {
-                    let tok = self.bump();
-                    match tok.kind {
-                        TokenKind::IntLit { value, .. } => {
-                            if let Ok(addr) = u16::try_from(value) {
-                                fixed_addr = Some(addr);
-                            } else {
-                                self.diagnostics.push(Diagnostic::error(
-                                    format!("fixed extern fn address `{value}` out of 16-bit range (0..=0xFFFF)"),
-                                    tok.span,
-                                ));
-                            }
-                        }
-                        other => {
-                            self.diagnostics.push(Diagnostic::error(
-                                format!("expected integer address after `@`, found `{other:?}`"),
-                                tok.span,
-                            ));
-                        }
-                    }
+                    fixed_addr = Some(self.parse_expr(0)?);
                 } else {
                     break;
                 }

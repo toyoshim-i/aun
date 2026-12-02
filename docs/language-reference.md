@@ -193,7 +193,7 @@ pub fn update_vram(addr: u16, cb: u16) -> u8 {
 - **Operations that remain safe**:
   - `addr_of(lvalue)` (computing a 16-bit address does not dereference memory).
   - Calling `extern "asm"` functions (register bindings, `clobbers(...)`, and `requires bank(...), di` are checked at the declaration boundary).
-- **Prefer safe primitives**: Use typed references (`&T` / `&mut T`), `&const [T]` slices, fixed-address typed statics (`static mut X: T @ 0x...`), `#[zero_on_enter]` state buffers, and compact default resets (`STATE = StageState { .. };`) instead of raw memory loops; confine remaining hardware/ABI accesses to small `unsafe fn` helpers or minimal `unsafe { ... }` blocks.
+- **Prefer safe primitives**: Use typed references (`&T` / `&mut T`), `&const [T]` slices, fixed-address typed statics (`static mut X: T @ CONST_ADDR`, accepting any compile-time integer constant expression in `0..=0xFFFF`), `#[zero_on_enter]` state buffers, and compact default resets (`STATE = StageState { .. };`) instead of raw memory loops; confine remaining hardware/ABI accesses to small `unsafe fn` helpers or minimal `unsafe { ... }` blocks.
 
 ---
 

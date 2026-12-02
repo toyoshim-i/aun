@@ -2511,3 +2511,39 @@ fn issue115_subslice_syntax_bounds_and_mutability() {
         );
     }
 }
+
+#[test]
+fn issue167_fixed_addr_accepts_const_expressions() {
+    let ok_src = r#"
+        pub const DISK_TOC_BUF_ADDR: u16 = 0xC000u16;
+        const OFFSET: u16 = 0x0100u16;
+
+        pub static mut DISK_TOC: [u8; 4] @ DISK_TOC_BUF_ADDR;
+        pub static mut NEXT_BUF: [u8; 4] @ (DISK_TOC_BUF_ADDR + OFFSET);
+        static mut INLINE_ADD: u8 @ DISK_TOC_BUF_ADDR + 0x200u16;
+
+        extern "asm" {
+            fn _scene_entry() @ DISK_TOC_BUF_ADDR;
+        }
+
+        pub fn touch() -> u8 {
+            DISK_TOC[0] +% NEXT_BUF[0] +% INLINE_ADD
+        }
+    "#;
+    let prog = crate::compile_str(0, ok_src).expect("const fixed_addr should compile");
+    assert_eq!(prog.globals[0].fixed_addr, Some(0xC000));
+    assert_eq!(prog.globals[1].fixed_addr, Some(0xC100));
+    assert_eq!(prog.globals[2].fixed_addr, Some(0xC200));
+    assert_eq!(prog.externs[0].fixed_addr, Some(0xC000));
+
+    for bad in [
+        "static mut X: u8 @ 0x10000;",
+        "const BIG: u32 = 0x10000u32; static mut X: u8 @ BIG;",
+        "static mut Y: u16 = 0xC000u16; static mut X: u8 @ Y;",
+    ] {
+        assert!(
+            crate::compile_str(0, bad).is_err(),
+            "expected fixed_addr error for: {bad}"
+        );
+    }
+}

@@ -1198,6 +1198,10 @@ impl Checker {
                             st.span,
                         );
                     }
+                    let fixed_addr = st
+                        .fixed_addr
+                        .as_ref()
+                        .and_then(|e| self.eval_fixed_addr(e, "static"));
                     let owned_by_irq = self.parse_owned_by_irq(&st.attrs, st.is_mut, st.span);
                     let export_name = self.parse_export_name(&st.attrs, "static");
                     let _ = self.parse_zero_on_enter(&st.attrs, st.is_mut, false);
@@ -1212,7 +1216,7 @@ impl Checker {
                         mutable: st.is_mut,
                         in_rom,
                         volatile: st.is_volatile,
-                        fixed_addr: st.fixed_addr,
+                        fixed_addr,
                         is_extern: false,
                         align,
                         soa: false,
@@ -1302,6 +1306,10 @@ impl Checker {
                                     .replace("::", "_"),
                                 st.name
                             );
+                            let fixed_addr = st
+                                .fixed_addr
+                                .as_ref()
+                                .and_then(|e| self.eval_fixed_addr(e, "static"));
                             self.state_globals
                                 .insert((mid, sid, st.name.clone()), (gid, ty.clone(), st.is_mut));
                             self.program.globals.push(IrGlobal {
@@ -1311,7 +1319,7 @@ impl Checker {
                                 mutable: st.is_mut,
                                 in_rom: false,
                                 volatile: st.is_volatile,
-                                fixed_addr: st.fixed_addr,
+                                fixed_addr,
                                 is_extern: false,
                                 align,
                                 soa: false,
@@ -1617,6 +1625,10 @@ impl Checker {
                                 ret_range: None,
                             },
                         );
+                        let fixed_addr = ef
+                            .fixed_addr
+                            .as_ref()
+                            .and_then(|e| self.eval_fixed_addr(e, "extern fn"));
                         self.program.externs.push(IrExternFn {
                             name: ef.name.clone(),
                             params,
@@ -1624,7 +1636,7 @@ impl Checker {
                             clobbers: ef.clobbers.clone(),
                             requires_di: ef.requires_di,
                             requires_banks: ef.requires_banks.clone(),
-                            fixed_addr: ef.fixed_addr,
+                            fixed_addr,
                             no_callback,
                             owner_state: ef_owner_state,
                             wcet_tstates,
@@ -2072,7 +2084,44 @@ impl Checker {
                 op: UnaryOp::Neg,
                 expr: inner,
             } => self.eval_const_expr(inner, expected_ty).map(|v| -v),
+            ExprKind::Binary { op, lhs, rhs, .. } => {
+                let l = self.eval_const_expr(lhs, expected_ty)?;
+                let r = self.eval_const_expr(rhs, expected_ty)?;
+                match op {
+                    BinOp::Add => l.checked_add(r),
+                    BinOp::Sub => l.checked_sub(r),
+                    BinOp::Mul => l.checked_mul(r),
+                    BinOp::Div => (r != 0).then(|| l / r),
+                    BinOp::Rem => (r != 0).then(|| l % r),
+                    BinOp::BitAnd => Some(l & r),
+                    BinOp::BitOr => Some(l | r),
+                    BinOp::BitXor => Some(l ^ r),
+                    BinOp::Shl => u32::try_from(r).ok().and_then(|s| l.checked_shl(s)),
+                    BinOp::Shr => u32::try_from(r).ok().and_then(|s| l.checked_shr(s)),
+                    _ => None,
+                }
+            }
             _ => None,
+        }
+    }
+
+    fn eval_fixed_addr(&mut self, expr: &Expr, what: &str) -> Option<u16> {
+        let u16t = IrType::Int(IntType::U16);
+        let Some(v) = self.eval_const_expr(expr, &u16t) else {
+            self.error(
+                format!("expected compile-time constant integer address after `@` for {what}"),
+                expr.span,
+            );
+            return None;
+        };
+        if let Ok(addr) = u16::try_from(v) {
+            Some(addr)
+        } else {
+            self.error(
+                format!("fixed {what} address `{v}` out of 16-bit range (0..=0xFFFF)"),
+                expr.span,
+            );
+            None
         }
     }
 
