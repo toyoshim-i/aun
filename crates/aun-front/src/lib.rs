@@ -8,7 +8,7 @@ pub mod parser;
 pub mod resolve;
 
 pub use check::Checker;
-pub use diag::{Diagnostic, Severity};
+pub use diag::{CompileError, Diagnostic, Severity, SourceFile, SourceLocation, SourceMap};
 pub use parser::Parser;
 
 /// Convenience helper: lex, parse, resolve modules, type/borrow-check, and lower a source string to `IrProgram`.
@@ -37,30 +37,38 @@ fn compile_str_with_options(
 /// resolve modules, type/borrow-check, and lower a source file to `(root_source, IrProgram)`.
 /// `#[cfg(test)]` items are stripped.
 pub fn compile_file(path: &std::path::Path) -> Result<(String, aun_ir::IrProgram), Vec<Diagnostic>> {
-    compile_file_with_options(path, false)
+    compile_file_with_options_map(path, false).map_err(|e| e.diagnostics)
+}
+
+/// Variant of [`compile_file`] returning a [`CompileError`] with the [`SourceMap`] on failure.
+pub fn compile_file_with_map(
+    path: &std::path::Path,
+) -> Result<(String, aun_ir::IrProgram), CompileError> {
+    compile_file_with_options_map(path, false)
 }
 
 /// Test-mode variant of [`compile_file`] that retains `#[cfg(test)]` items.
 pub fn compile_file_for_test(
     path: &std::path::Path,
 ) -> Result<(String, aun_ir::IrProgram), Vec<Diagnostic>> {
-    compile_file_with_options(path, true)
+    compile_file_with_options_map(path, true).map_err(|e| e.diagnostics)
 }
 
-fn compile_file_with_options(
+fn compile_file_with_options_map(
     path: &std::path::Path,
     include_cfg_test: bool,
-) -> Result<(String, aun_ir::IrProgram), Vec<Diagnostic>> {
-    let root_src = std::fs::read_to_string(path).map_err(|e| {
-        vec![Diagnostic::error(
+) -> Result<(String, aun_ir::IrProgram), CompileError> {
+    let mut source_map = SourceMap::default();
+    let root_src = std::fs::read_to_string(path).map_err(|e| CompileError {
+        diagnostics: vec![Diagnostic::error(
             format!("failed to read `{}`: {e}", path.display()),
             aun_ir::Span::default(),
-        )]
+        )],
+        source_map: source_map.clone(),
     })?;
     let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let mut stack = vec![canonical];
     let mut next_file_id = 1u16;
-    let mut source_files = Vec::new();
     let file = load_and_expand_file(
         0,
         &root_src,
@@ -69,11 +77,21 @@ fn compile_file_with_options(
         include_cfg_test,
         &mut stack,
         &mut next_file_id,
-        &mut source_files,
-    )?;
-    let resolved = resolve::resolve_file(file)?;
-    let mut program = Checker::check_and_lower(&resolved)?;
-    program.source_files = source_files;
+        &mut source_map,
+    )
+    .map_err(|diagnostics| CompileError {
+        diagnostics,
+        source_map: source_map.clone(),
+    })?;
+    let resolved = resolve::resolve_file(file).map_err(|diagnostics| CompileError {
+        diagnostics,
+        source_map: source_map.clone(),
+    })?;
+    let mut program = Checker::check_and_lower(&resolved).map_err(|diagnostics| CompileError {
+        diagnostics,
+        source_map: source_map.clone(),
+    })?;
+    program.source_files = source_map.paths();
     Ok((root_src, program))
 }
 
@@ -83,39 +101,57 @@ fn compile_file_with_options(
 pub fn compile_files(
     paths: &[&std::path::Path],
 ) -> Result<(String, aun_ir::IrProgram), Vec<Diagnostic>> {
-    compile_files_with_options(paths, false)
+    compile_files_with_options_map(paths, false).map_err(|e| e.diagnostics)
+}
+
+/// Variant of [`compile_files`] returning a [`CompileError`] with the [`SourceMap`] on failure.
+pub fn compile_files_with_map(
+    paths: &[&std::path::Path],
+) -> Result<(String, aun_ir::IrProgram), CompileError> {
+    compile_files_with_options_map(paths, false)
 }
 
 /// Test-mode variant of [`compile_files`] that retains `#[cfg(test)]` items.
 pub fn compile_files_for_test(
     paths: &[&std::path::Path],
 ) -> Result<(String, aun_ir::IrProgram), Vec<Diagnostic>> {
-    compile_files_with_options(paths, true)
+    compile_files_with_options_map(paths, true).map_err(|e| e.diagnostics)
 }
 
-fn compile_files_with_options(
+/// Test-mode variant of [`compile_files_with_map`] that retains `#[cfg(test)]` items.
+pub fn compile_files_for_test_with_map(
+    paths: &[&std::path::Path],
+) -> Result<(String, aun_ir::IrProgram), CompileError> {
+    compile_files_with_options_map(paths, true)
+}
+
+fn compile_files_with_options_map(
     paths: &[&std::path::Path],
     include_cfg_test: bool,
-) -> Result<(String, aun_ir::IrProgram), Vec<Diagnostic>> {
+) -> Result<(String, aun_ir::IrProgram), CompileError> {
     if paths.is_empty() {
-        return Err(vec![Diagnostic::error(
-            "no input `.aun` files provided",
-            aun_ir::Span::default(),
-        )]);
+        return Err(CompileError {
+            diagnostics: vec![Diagnostic::error(
+                "no input `.aun` files provided",
+                aun_ir::Span::default(),
+            )],
+            source_map: SourceMap::default(),
+        });
     }
     if paths.len() == 1 {
-        return compile_file_with_options(paths[0], include_cfg_test);
+        return compile_file_with_options_map(paths[0], include_cfg_test);
     }
     let mut first_src = String::new();
     let mut next_file_id = 1u16;
-    let mut source_files = Vec::new();
+    let mut source_map = SourceMap::default();
     let mut units = Vec::with_capacity(paths.len());
     for (idx, &path) in paths.iter().enumerate() {
-        let src = std::fs::read_to_string(path).map_err(|e| {
-            vec![Diagnostic::error(
+        let src = std::fs::read_to_string(path).map_err(|e| CompileError {
+            diagnostics: vec![Diagnostic::error(
                 format!("failed to read `{}`: {e}", path.display()),
                 aun_ir::Span::default(),
-            )]
+            )],
+            source_map: source_map.clone(),
         })?;
         let file_id = if idx == 0 {
             first_src = src.clone();
@@ -135,8 +171,12 @@ fn compile_files_with_options(
             include_cfg_test,
             &mut stack,
             &mut next_file_id,
-            &mut source_files,
-        )?;
+            &mut source_map,
+        )
+        .map_err(|diagnostics| CompileError {
+            diagnostics,
+            source_map: source_map.clone(),
+        })?;
         let stem = path
             .file_stem()
             .and_then(|s| s.to_str())
@@ -144,9 +184,15 @@ fn compile_files_with_options(
             .to_string();
         units.push((stem, file));
     }
-    let resolved = resolve::resolve_units(units)?;
-    let mut program = Checker::check_and_lower(&resolved)?;
-    program.source_files = source_files;
+    let resolved = resolve::resolve_units(units).map_err(|diagnostics| CompileError {
+        diagnostics,
+        source_map: source_map.clone(),
+    })?;
+    let mut program = Checker::check_and_lower(&resolved).map_err(|diagnostics| CompileError {
+        diagnostics,
+        source_map: source_map.clone(),
+    })?;
+    program.source_files = source_map.paths();
     Ok((first_src, program))
 }
 
@@ -197,13 +243,9 @@ fn load_and_expand_file(
     include_cfg_test: bool,
     stack: &mut Vec<std::path::PathBuf>,
     next_file_id: &mut u16,
-    source_files: &mut Vec<String>,
+    source_map: &mut SourceMap,
 ) -> Result<ast::File, Vec<Diagnostic>> {
-    let idx = file_id as usize;
-    if source_files.len() <= idx {
-        source_files.resize(idx + 1, String::new());
-    }
-    source_files[idx] = cur_path.to_string_lossy().into_owned();
+    source_map.set(file_id, cur_path.to_string_lossy().into_owned(), src);
     let parsed = Parser::parse_str(file_id, src)?;
     let filtered = filter_cfg_test(parsed.items, include_cfg_test);
     let expanded_items = expand_items(
@@ -213,7 +255,7 @@ fn load_and_expand_file(
         include_cfg_test,
         stack,
         next_file_id,
-        source_files,
+        source_map,
     )?;
     Ok(ast::File {
         items: expanded_items,
@@ -245,7 +287,7 @@ fn expand_items(
     include_cfg_test: bool,
     stack: &mut Vec<std::path::PathBuf>,
     next_file_id: &mut u16,
-    source_files: &mut Vec<String>,
+    source_map: &mut SourceMap,
 ) -> Result<Vec<ast::Item>, Vec<Diagnostic>> {
     let base_dir = cur_path
         .parent()
@@ -280,7 +322,7 @@ fn expand_items(
                     include_cfg_test,
                     stack,
                     next_file_id,
-                    source_files,
+                    source_map,
                 )?;
                 stack.pop();
                 expanded_items.extend(child_file.items);
@@ -324,7 +366,7 @@ fn expand_items(
                     include_cfg_test,
                     stack,
                     next_file_id,
-                    source_files,
+                    source_map,
                 )?;
                 stack.pop();
                 expanded_items.push(ast::Item::Mod {
@@ -349,7 +391,7 @@ fn expand_items(
                     include_cfg_test,
                     stack,
                     next_file_id,
-                    source_files,
+                    source_map,
                 )?;
                 expanded_items.push(ast::Item::Mod {
                     attrs,

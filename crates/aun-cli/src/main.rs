@@ -3,7 +3,7 @@
 mod docs;
 
 use agent_man::RenderMode;
-use aun_front::Diagnostic;
+use aun_front::CompileError;
 use aun_interp::{Interpreter, TestOutcome};
 use aun_ir::IrProgram;
 use aun_z80::LinkOutput;
@@ -17,9 +17,9 @@ fn print_usage() {
     eprintln!(
         "aun {} — Aun language compiler and Z80 toolchain\n\n\
          Usage:\n  \
-           aun build [-o <dir>] [--release] [--checks=<list>] [--format bin|sdasz80] [--asm <file.s|dir>] [--startup-asm <file.s>] [-I <dir>] [--code-origin <addr>] [--ram-base <addr|auto>] [--overlay-load-align <bytes>] [--symbol-prefix <prefix>] <file.aun|file.s|aun.toml> ...\n  \
-           aun test [--strict-externs] [--trace] <file.aun|aun.toml> ...\n  \
-           aun inspect [--release] [--tstates <fn>] <file.aun>\n  \
+           aun build [-o <dir>] [--release] [--checks=<list>] [--format bin|sdasz80] [--message-format human|short|json] [--asm <file.s|dir>] [--startup-asm <file.s>] [-I <dir>] [--code-origin <addr>] [--ram-base <addr|auto>] [--overlay-load-align <bytes>] [--symbol-prefix <prefix>] <file.aun|file.s|aun.toml> ...\n  \
+           aun test [--strict-externs] [--trace] [--message-format human|short|json] <file.aun|aun.toml> ...\n  \
+           aun inspect [--release] [--tstates <fn>] [--message-format human|short|json] <file.aun>\n  \
            aun guide [topic] [--agent|--terminal|--json]\n  \
            aun explain <code> [--agent|--terminal|--json]\n  \
            aun mcp\n  \
@@ -589,43 +589,94 @@ fn load_external_asm(path: &Path, include_dirs: &[PathBuf]) -> Result<String, St
     load_external_asm_recursive(path, include_dirs, &mut stack)
 }
 
-fn print_diagnostics(diags: Vec<Diagnostic>) {
-    let engine = docs::create_doc_engine();
-    for d in diags {
-        eprintln!("{d}");
-        if let Some(hint) = docs::diagnostic_hint(&engine, &d.message, RenderMode::Agent) {
-            eprintln!("  {hint}");
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum MessageFormat {
+    #[default]
+    Human,
+    Short,
+    Json,
+}
+
+fn parse_message_format(raw: &str) -> Result<MessageFormat, String> {
+    match raw.trim() {
+        "human" => Ok(MessageFormat::Human),
+        "short" => Ok(MessageFormat::Short),
+        "json" => Ok(MessageFormat::Json),
+        other => Err(format!(
+            "invalid `--message-format` value `{other}` (expected `human`, `short`, or `json`)"
+        )),
+    }
+}
+
+fn print_diagnostics(err: CompileError, fmt: MessageFormat) {
+    let engine = if fmt == MessageFormat::Human {
+        Some(docs::create_doc_engine())
+    } else {
+        None
+    };
+    for d in err.diagnostics {
+        match fmt {
+            MessageFormat::Human => {
+                eprintln!("{}", d.render_pretty(&err.source_map));
+                if let Some(ref eng) = engine
+                    && let Some(hint) = docs::diagnostic_hint(eng, &d.message, RenderMode::Agent)
+                {
+                    eprintln!("  {hint}");
+                }
+            }
+            MessageFormat::Short => {
+                eprintln!("{}", d.render_short(&err.source_map));
+            }
+            MessageFormat::Json => {
+                eprintln!("{}", d.render_json(&err.source_map));
+            }
         }
     }
 }
 
+#[cfg(test)]
 fn compile_file(path: &str) -> Result<(String, IrProgram), ExitCode> {
-    match aun_front::compile_file(Path::new(path)) {
+    compile_file_with_fmt(path, MessageFormat::Human)
+}
+
+fn compile_file_with_fmt(path: &str, fmt: MessageFormat) -> Result<(String, IrProgram), ExitCode> {
+    match aun_front::compile_file_with_map(Path::new(path)) {
         Ok(res) => Ok(res),
-        Err(diags) => {
-            print_diagnostics(diags);
+        Err(err) => {
+            print_diagnostics(err, fmt);
             Err(ExitCode::FAILURE)
         }
     }
 }
 
+#[cfg(test)]
 fn compile_files(paths: &[String]) -> Result<(String, IrProgram), ExitCode> {
+    compile_files_with_fmt(paths, MessageFormat::Human)
+}
+
+fn compile_files_with_fmt(
+    paths: &[String],
+    fmt: MessageFormat,
+) -> Result<(String, IrProgram), ExitCode> {
     let path_refs: Vec<&Path> = paths.iter().map(Path::new).collect();
-    match aun_front::compile_files(&path_refs) {
+    match aun_front::compile_files_with_map(&path_refs) {
         Ok(res) => Ok(res),
-        Err(diags) => {
-            print_diagnostics(diags);
+        Err(err) => {
+            print_diagnostics(err, fmt);
             Err(ExitCode::FAILURE)
         }
     }
 }
 
-fn compile_files_for_test(paths: &[String]) -> Result<(String, IrProgram), ExitCode> {
+fn compile_files_for_test_with_fmt(
+    paths: &[String],
+    fmt: MessageFormat,
+) -> Result<(String, IrProgram), ExitCode> {
     let path_refs: Vec<&Path> = paths.iter().map(Path::new).collect();
-    match aun_front::compile_files_for_test(&path_refs) {
+    match aun_front::compile_files_for_test_with_map(&path_refs) {
         Ok(res) => Ok(res),
-        Err(diags) => {
-            print_diagnostics(diags);
+        Err(err) => {
+            print_diagnostics(err, fmt);
             Err(ExitCode::FAILURE)
         }
     }
@@ -990,6 +1041,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
     let mut cli_symbol_prefix: Option<String> = None;
     let mut toml_symbol_prefix: Option<String> = None;
     let mut cli_opt_goal: Option<aun_ir::OptGoal> = None;
+    let mut msg_format = MessageFormat::Human;
     let mut toml_opt_cfg = OptTomlConfig::default();
     let mut toml_stack_contract = aun_z80::stack_depth::StackContract::default();
     let mut release = false;
@@ -1001,6 +1053,30 @@ fn cmd_build(args: &[String]) -> ExitCode {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--message-format" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("error: `--message-format` requires `human`, `short`, or `json`");
+                    return ExitCode::FAILURE;
+                };
+                match parse_message_format(v) {
+                    Ok(f) => msg_format = f,
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+                i += 2;
+            }
+            a if a.starts_with("--message-format=") => {
+                match parse_message_format(&a["--message-format=".len()..]) {
+                    Ok(f) => msg_format = f,
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+                i += 1;
+            }
             "-o" | "--out-dir" => {
                 let Some(dir) = args.get(i + 1) else {
                     eprintln!("error: `{}` requires a directory argument", args[i]);
@@ -1314,7 +1390,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
     }
 
     let path = source_paths[0].clone();
-    let Ok((src, mut program)) = compile_files(&source_paths) else {
+    let Ok((src, mut program)) = compile_files_with_fmt(&source_paths, msg_format) else {
         return ExitCode::FAILURE;
     };
     match apply_opt_config(&mut program, &toml_opt_cfg, cli_opt_goal) {
@@ -1589,6 +1665,7 @@ fn cmd_inspect(args: &[String]) -> ExitCode {
     let mut source_path: Option<String> = None;
     let mut opts = aun_z80::CompileOptions::debug();
     let mut cli_opt_goal: Option<aun_ir::OptGoal> = None;
+    let mut msg_format = MessageFormat::Human;
 
     let mut i = 0;
     while i < args.len() {
@@ -1633,6 +1710,30 @@ fn cmd_inspect(args: &[String]) -> ExitCode {
                 }
                 i += 1;
             }
+            "--message-format" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("error: `--message-format` requires `human`, `short`, or `json`");
+                    return ExitCode::FAILURE;
+                };
+                match parse_message_format(v) {
+                    Ok(f) => msg_format = f,
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+                i += 2;
+            }
+            a if a.starts_with("--message-format=") => {
+                match parse_message_format(&a["--message-format=".len()..]) {
+                    Ok(f) => msg_format = f,
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+                i += 1;
+            }
             a if a.starts_with('-') => {
                 eprintln!("error: unknown option `{a}` for `aun inspect`");
                 return ExitCode::FAILURE;
@@ -1649,7 +1750,7 @@ fn cmd_inspect(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     };
 
-    let Ok((_, mut program)) = compile_file(&path) else {
+    let Ok((_, mut program)) = compile_file_with_fmt(&path, msg_format) else {
         return ExitCode::FAILURE;
     };
     if let Some(g) = cli_opt_goal {
@@ -1880,11 +1981,42 @@ fn cmd_test(args: &[String]) -> ExitCode {
     let mut source_paths: Vec<String> = Vec::new();
     let mut test_sources: Vec<String> = Vec::new();
     let mut strict_externs = false;
+    let mut msg_format = MessageFormat::Human;
 
-    for arg in args {
-        match arg.as_str() {
-            "--strict-externs" => strict_externs = true,
-            "--trace" => {}
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--strict-externs" => {
+                strict_externs = true;
+                i += 1;
+            }
+            "--trace" => {
+                i += 1;
+            }
+            "--message-format" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("error: `--message-format` requires `human`, `short`, or `json`");
+                    return ExitCode::FAILURE;
+                };
+                match parse_message_format(v) {
+                    Ok(f) => msg_format = f,
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+                i += 2;
+            }
+            a if a.starts_with("--message-format=") => {
+                match parse_message_format(&a["--message-format=".len()..]) {
+                    Ok(f) => msg_format = f,
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+                i += 1;
+            }
             a if a.starts_with('-') => {
                 eprintln!("error: unknown option `{a}` for `aun test`");
                 return ExitCode::FAILURE;
@@ -1922,6 +2054,7 @@ fn cmd_test(args: &[String]) -> ExitCode {
                 } else {
                     source_paths.push(file.to_string());
                 }
+                i += 1;
             }
         }
     }
@@ -1937,7 +2070,7 @@ fn cmd_test(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let Ok((_, program)) = compile_files_for_test(&source_paths) else {
+    let Ok((_, program)) = compile_files_for_test_with_fmt(&source_paths, msg_format) else {
         return ExitCode::FAILURE;
     };
     let mut interp = Interpreter::new();
