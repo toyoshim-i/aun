@@ -84,5 +84,8 @@ These patterns let the optimizer produce code close to hand-written assembly. Ta
 - **Initialize structs with bulk zeroing + non-zero overrides** rather than interleaved unrelated logic, so consecutive zero/constant stores coalesce into block fills.
 - **Guard narrow ranges with `if x < N` or `& mask` before downstream math**: SSA Value Range Propagation (VRP) and bool algebraic simplification automatically fold redundant comparisons, low-bit masks, remainders, and overflow/saturation checks inside the guarded branch, and narrow 16-bit operations to 8-bit when proven in range.
 - **Declare exact `clobbers(...)` on `extern "asm"` functions**: interprocedural register allocation (IPRA) tracks preserved registers across calls, allowing hot loop locals to stay in registers across external calls with zero spill/reload cost.
+- **Pass compile-time constants to reusable helpers (`speed` mode)**: call-context specialization clones and simplifies functions when constant arguments fold `*`/`/`/`%` or shrink the body by ≥25%, while `size` mode keeps a single shared body.
+- **Write pure finite-domain helpers directly (`speed` mode)**: small pure `bool`/`u8` → scalar functions are automatically tabulated into ROM lookup tables in `speed` mode when profitable (compact ≤32-entry domains, or larger domains containing loops or `*`/`/`/`%`), while `size` mode preserves the code.
+- **Rely on `speed` vs `size` for hot-loop inlining and branch threading**: `speed` mode inlines small helpers called inside loops and jump-threads correlated branches across small join blocks; `size` mode suppresses both to save ROM.
 
 See also: [Compiler Internals](internals.md), [Z80 Backend](z80-backend.md), [E006: Code & Overlay Budget Overflow](rules/E006.md).
