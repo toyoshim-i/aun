@@ -4333,4 +4333,47 @@ mod tests {
             .expect("bin compile with injected enum/struct equates");
         assert!(out.symbols.contains_key("read_equates"));
     }
+
+    #[test]
+    fn issue141_cross_bb_hl_ptr_does_not_drop_sb_spill_store() {
+        let src = r#"
+            struct S { a: u8, pad: [u8; 30], blush: u8, b: u8 }
+            static mut G: S;
+            static mut PREV: u8 = 0u8;
+            static mut X: u8 = 0u8;
+            #[no_callback]
+            extern "asm" {
+                fn ext(x: u8 in A) clobbers(A, B, C, D, E, H, L, F);
+            }
+            pub fn upd() {
+                let s: &S = &G;
+                if s.blush != PREV {
+                    ext(if s.blush >= 100u8 { 1u8 } else { 0u8 });
+                    ext(s.blush);
+                    ext(2u8);
+                    PREV = s.blush;
+                }
+                if s.b != X { ext(s.b); X = s.b; }
+            }
+            fn main() { upd(); }
+        "#;
+        let prog = aun_front::compile_str(0, src).expect("front compile");
+        let (sdas, _, _) = compile_z80_sdasz80("repro141", &prog, CompileOptions::release())
+            .expect("sdasz80 release compile");
+        // Every 16-bit load `ld hl, (__aun_ram + N)` from an Uchiguri scratch/local slot
+        // must have a corresponding store `ld (__aun_ram + N), hl` (or be promoted to push/pop).
+        for line in sdas.lines() {
+            let t = line.trim();
+            if let Some(rest) = t.strip_prefix("ld hl, (")
+                && let Some(slot) = rest.strip_suffix(')')
+                && slot.starts_with("__aun_ram")
+            {
+                let store = format!("ld ({slot}), hl");
+                assert!(
+                    sdas.contains(&store),
+                    "loaded `{slot}` into HL without any matching store `{store}`:\n{sdas}"
+                );
+            }
+        }
+    }
 }

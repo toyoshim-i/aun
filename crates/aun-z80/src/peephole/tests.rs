@@ -12,7 +12,7 @@
                 );
                 let lines: Vec<LirLine> = asm.lines().map(LirLine::from).collect();
                 let private = HashMap::from([("foo".to_string(), vec![(0xC000, 0xC002)])]);
-                let (out, changed) = super::reg_cache::eliminate_redundant_reg_reloads(&lines, &private);
+                let (out, changed) = super::reg_cache::eliminate_redundant_reg_reloads(&lines, &private, &HashMap::new());
                 assert!(changed);
                 assert!(!out.join("\n").contains(&format!("ld ({mem}), {reg}")));
             }
@@ -33,7 +33,7 @@
             let asm = format!("foo:\n {body}\n ret");
             let lines: Vec<LirLine> = asm.lines().map(LirLine::from).collect();
             let ranges = HashMap::from([("foo".to_string(), private)]);
-            let (out, _) = super::reg_cache::eliminate_redundant_reg_reloads(&lines, &ranges);
+            let (out, _) = super::reg_cache::eliminate_redundant_reg_reloads(&lines, &ranges, &HashMap::new());
             assert!(out.join("\n").contains("ld (0xC000), hl"), "{asm}");
         }
     }
@@ -1653,7 +1653,7 @@ step_ball_substep:
         ranges.insert("step_ball_substep".to_string(), vec![(0xC000u16, 0xC200u16)]);
         let mut with_base = vec![LirLine::from("__aun_ram = 0xC000")];
         with_base.extend(lines);
-        let (out, changed) = super::reg_cache::eliminate_redundant_reg_reloads(&with_base, &ranges);
+        let (out, changed) = super::reg_cache::eliminate_redundant_reg_reloads(&with_base, &ranges, &HashMap::new());
         assert!(changed);
         let got = out.join("\n");
         assert!(
@@ -1683,7 +1683,7 @@ keep_de:
 ";
         let lines_live: Vec<LirLine> = live_de.lines().map(LirLine::from).collect();
         let (out_live, _) =
-            super::reg_cache::eliminate_redundant_reg_reloads(&lines_live, &HashMap::new());
+            super::reg_cache::eliminate_redundant_reg_reloads(&lines_live, &HashMap::new(), &HashMap::new());
         let got_live = out_live.join("\n");
         assert!(
             !got_live.contains("ld d, h"),
@@ -1833,7 +1833,7 @@ foo:
         for (barrier,expected_save) in [("ld a, 0",true),("ex (sp), ix",false)] {
             let source=format!("f:\n ld (ix + 0), l\n ld (ix + 1), h\n ld hl, 0\n {barrier}\n ld l, (ix + 0)\n ld h, (ix + 1)\n ld de, 0\n ret ; @live=h,l\n");
             let lines:Vec<LirLine>=source.lines().map(LirLine::from).collect();
-            let (out,_)=super::reg_cache::eliminate_redundant_reg_reloads(&lines,&HashMap::new());
+            let (out,_)=super::reg_cache::eliminate_redundant_reg_reloads(&lines,&HashMap::new(),&HashMap::new());
             let saved=out.iter().any(|line|line.item==LirItem::Inst(LirInst::Ld8{dst:crate::lir::Reg8::D,src:crate::lir::Op8::Reg(crate::lir::Reg8::H)}));
             assert_eq!(saved,expected_save,"{barrier}: {}",out.join("\n"));
         }

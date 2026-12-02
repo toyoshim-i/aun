@@ -133,6 +133,32 @@ impl RegCache {
             self.hl_base_off = None;
         }
     }
+
+    /// Drops cached memory-address facts for single-block scratch slots when
+    /// crossing a `_bb` boundary so later `eliminate_dead_bb_scratch_stores`
+    /// never sees a cross-BB dependency on a store it assumes is block-local.
+    fn invalidate_range(&mut self, uchiguri_base: Option<u16>, lo: u16, hi: u16) {
+        let in_sb = |x: MemAddr, w: u16| -> bool {
+            let Some(a) = (match (x, uchiguri_base) {
+                (MemAddr::Uchiguri(off), Some(base)) => base.checked_add(off),
+                (MemAddr::Fixed(a), None) => Some(a),
+                _ => None,
+            }) else {
+                return false;
+            };
+            let a_end = u32::from(a) + u32::from(w);
+            u32::from(a) < u32::from(hi) && a_end > u32::from(lo)
+        };
+        self.hl_addrs.retain(|&x| !in_sb(x, 2));
+        self.de_addrs.retain(|&x| !in_sb(x, 2));
+        self.a_addrs.retain(|&x| !in_sb(x, 1));
+        self.ix_disp_in_mem.retain(|_, &mut x| !in_sb(x, 2));
+        if let Some((base, _)) = self.hl_base_off
+            && in_sb(base, 2)
+        {
+            self.hl_base_off = None;
+        }
+    }
 }
 
 fn format_mem_addr(addr: MemAddr) -> b::Arg { b::mem(addr.format_imm()) }
@@ -269,6 +295,7 @@ fn next_plain_inst(lines: &[LirLine], kinds: &[RuleKind], start: usize) -> Optio
 pub(super) fn eliminate_redundant_reg_reloads(
     lines: &[LirLine],
     fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
+    fn_sb_ranges: &HashMap<String, (u16, u16)>,
 ) -> (LineBuffer, bool) {
     let uchiguri_base = detect_uchiguri_base(lines);
     let kinds: Vec<RuleKind> = lines.iter().map(|l| rule_view(l)).collect();
@@ -363,6 +390,7 @@ pub(super) fn eliminate_redundant_reg_reloads(
     let mut changed = false;
     let mut cache = RegCache::default();
     let mut cur_private: Option<&Vec<(u16, u16)>> = None;
+    let mut cur_sb: Option<(u16, u16)> = None;
     let mut cur_fn_prefix: Option<String> = None;
     let mut reachable = true;
     let mut in_volatile = false;
@@ -385,6 +413,7 @@ pub(super) fn eliminate_redundant_reg_reloads(
             RuleKind::Directive => {
                 cache.clear();
                 cur_private = None;
+                cur_sb = None;
                 cur_fn_prefix = None;
                 reachable = true;
                 out.push(lines[i].clone());
@@ -393,6 +422,7 @@ pub(super) fn eliminate_redundant_reg_reloads(
             RuleKind::Label(lbl) => {
                 if let Some(ranges) = fn_private_ranges.get(lbl) {
                     cur_private = Some(ranges);
+                    cur_sb = fn_sb_ranges.get(lbl).copied();
                     cur_fn_prefix = Some(format!("{lbl}_"));
                 } else if !cur_fn_prefix
                     .as_deref()
@@ -401,6 +431,7 @@ pub(super) fn eliminate_redundant_reg_reloads(
                     && !lbl.starts_with("__scan_reenter_")
                 {
                     cur_private = None;
+                    cur_sb = None;
                     cur_fn_prefix = None;
                 }
                 if is_bb_label(lbl) && !has_back_edge.contains(lbl) {
@@ -408,6 +439,9 @@ pub(super) fn eliminate_redundant_reg_reloads(
                         record_edge(lbl, &cache, &mut incoming);
                     }
                     cache = incoming.remove(lbl).flatten().unwrap_or_default();
+                    if let Some((lo, hi)) = cur_sb {
+                        cache.invalidate_range(uchiguri_base, lo, hi);
+                    }
                 } else {
                     cache.clear();
                 }

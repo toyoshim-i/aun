@@ -83,7 +83,8 @@ fn optimize_lines(
     let mut lines: LineBuffer = lines.into();
     for _ in 0..10 {
         let (next, changed1) = run_pass(&lines);
-        let (next1b, changed1b) = eliminate_redundant_reg_reloads(&next, fn_private_ranges);
+        let (next1b, changed1b) =
+            eliminate_redundant_reg_reloads(&next, fn_private_ranges, fn_sb_ranges);
         let (next1c, changed1c) = if fn_sb_ranges.is_empty() {
             (next1b, false)
         } else {
