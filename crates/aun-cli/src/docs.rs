@@ -128,7 +128,7 @@ mod tests {
         assert!(broken.is_empty(), "broken doc links: {broken:?}");
 
         let guides = engine.list_topics(Some("guide"));
-        assert_eq!(guides.len(), 10, "expected 10 guide pages: {guides:?}");
+        assert_eq!(guides.len(), 11, "expected 11 guide pages: {guides:?}");
         let rules = engine.list_topics(Some("rule"));
         assert_eq!(rules.len(), 9, "expected 9 rule pages: {rules:?}");
 

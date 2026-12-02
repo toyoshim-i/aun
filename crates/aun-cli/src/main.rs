@@ -198,7 +198,111 @@ enum TomlSection {
     Root,
     OverlayAsm,
     Test,
+    Opt,
     Other,
+}
+
+#[derive(Default, Debug, Clone)]
+struct OptTomlConfig {
+    goal: Option<aun_ir::OptGoal>,
+    size: Option<Vec<PathBuf>>,
+    speed: Option<Vec<PathBuf>>,
+}
+
+fn parse_opt_goal_str(raw: &str) -> Result<aun_ir::OptGoal, String> {
+    match raw.trim() {
+        "speed" => Ok(aun_ir::OptGoal::Speed),
+        "size" => Ok(aun_ir::OptGoal::Size),
+        other => Err(format!(
+            "invalid optimization goal `{other}` (expected `speed` or `size`)"
+        )),
+    }
+}
+
+fn apply_opt_config(
+    program: &mut IrProgram,
+    toml_opt: &OptTomlConfig,
+    cli_opt: Option<aun_ir::OptGoal>,
+) -> Result<Option<String>, String> {
+    let default_goal = toml_opt.goal.unwrap_or(aun_ir::OptGoal::Speed);
+    if toml_opt.size.is_some() && toml_opt.speed.is_some() {
+        return Err(
+            "`[opt] size` and `[opt] speed` are mutually exclusive in `aun.toml`".to_string(),
+        );
+    }
+    if default_goal == aun_ir::OptGoal::Speed && toml_opt.speed.is_some() {
+        return Err(
+            "`[opt] speed = [...]` is redundant when `[opt] goal` is `speed` (the default); list `size = [...]` exceptions instead".to_string(),
+        );
+    }
+    if default_goal == aun_ir::OptGoal::Size && toml_opt.size.is_some() {
+        return Err(
+            "`[opt] size = [...]` is redundant when `[opt] goal` is `size`; list `speed = [...]` exceptions instead".to_string(),
+        );
+    }
+
+    if let Some(forced) = cli_opt {
+        program.opt_goal = forced;
+        program.fn_opt_goals.clear();
+        let warning = if toml_opt.size.is_some() || toml_opt.speed.is_some() {
+            Some(format!(
+                "warning: `--opt={}` forces the whole build and ignores per-file `[opt]` lists in `aun.toml`",
+                match forced {
+                    aun_ir::OptGoal::Speed => "speed",
+                    aun_ir::OptGoal::Size => "size",
+                }
+            ))
+        } else {
+            None
+        };
+        return Ok(warning);
+    }
+
+    program.opt_goal = default_goal;
+    program.fn_opt_goals.clear();
+
+    let (override_goal, list) = match (&toml_opt.size, &toml_opt.speed) {
+        (Some(paths), None) => (aun_ir::OptGoal::Size, paths),
+        (None, Some(paths)) => (aun_ir::OptGoal::Speed, paths),
+        _ => return Ok(None),
+    };
+
+    let built_canon: Vec<PathBuf> = program
+        .source_files
+        .iter()
+        .map(|p| fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p)))
+        .collect();
+
+    let mut override_file_ids: std::collections::HashSet<u16> = std::collections::HashSet::new();
+    for entry in list {
+        if !entry.is_file() {
+            return Err(format!(
+                "`[opt]` lists `{}` which does not exist",
+                entry.display()
+            ));
+        }
+        let canon = fs::canonicalize(entry).unwrap_or_else(|_| entry.clone());
+        let mut matched = false;
+        for (fid, built) in built_canon.iter().enumerate() {
+            if *built == canon {
+                override_file_ids.insert(fid as u16);
+                matched = true;
+            }
+        }
+        if !matched {
+            return Err(format!(
+                "`[opt]` lists `{}` which is not part of this build",
+                entry.display()
+            ));
+        }
+    }
+
+    for (&fn_id, &file_id) in &program.fn_source_files {
+        if override_file_ids.contains(&file_id) {
+            program.fn_opt_goals.insert(fn_id, override_goal);
+        }
+    }
+    Ok(None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -212,6 +316,7 @@ fn parse_aun_toml(
     ram_base: &mut Option<RamBaseConfig>,
     overlay_load_align: &mut Option<u16>,
     symbol_prefix: &mut Option<String>,
+    opt_cfg: &mut OptTomlConfig,
 ) -> Result<(), String> {
     let text = fs::read_to_string(manifest_path)
         .map_err(|e| format!("failed to read `{}`: {e}", manifest_path.display()))?;
@@ -255,6 +360,7 @@ fn parse_aun_toml(
             section = match trimmed {
                 "[overlay_asm]" => TomlSection::OverlayAsm,
                 "[test]" => TomlSection::Test,
+                "[opt]" => TomlSection::Opt,
                 _ => TomlSection::Other,
             };
             continue;
@@ -279,6 +385,32 @@ fn parse_aun_toml(
                     }
                 }
             }
+            TomlSection::Opt => match key {
+                "goal" => {
+                    let s = extract_toml_string(val).ok_or_else(|| {
+                        format!("invalid `[opt] goal` value `{val}` in `{}`", manifest_path.display())
+                    })?;
+                    opt_cfg.goal = Some(parse_opt_goal_str(&s)?);
+                }
+                "size" => {
+                    let list = opt_cfg.size.get_or_insert_with(Vec::new);
+                    for rel in extract_toml_string_list(val) {
+                        list.push(base_dir.join(rel));
+                    }
+                }
+                "speed" => {
+                    let list = opt_cfg.speed.get_or_insert_with(Vec::new);
+                    for rel in extract_toml_string_list(val) {
+                        list.push(base_dir.join(rel));
+                    }
+                }
+                other => {
+                    return Err(format!(
+                        "unknown key `{other}` in `[opt]` section of `{}`",
+                        manifest_path.display()
+                    ));
+                }
+            },
             TomlSection::Other => {}
             TomlSection::Root => match key {
                 "entry" => {
@@ -772,6 +904,8 @@ fn cmd_build(args: &[String]) -> ExitCode {
     let mut overlay_align_override: Option<u16> = None;
     let mut cli_symbol_prefix: Option<String> = None;
     let mut toml_symbol_prefix: Option<String> = None;
+    let mut cli_opt_goal: Option<aun_ir::OptGoal> = None;
+    let mut toml_opt_cfg = OptTomlConfig::default();
     let mut release = false;
     let mut explicit_checks: Option<String> = None;
     let mut sdasz80_format = false;
@@ -937,6 +1071,30 @@ fn cmd_build(args: &[String]) -> ExitCode {
                 release = true;
                 i += 1;
             }
+            "--opt" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("error: `--opt` requires `speed` or `size`");
+                    return ExitCode::FAILURE;
+                };
+                match parse_opt_goal_str(v) {
+                    Ok(g) => cli_opt_goal = Some(g),
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+                i += 2;
+            }
+            a if a.starts_with("--opt=") => {
+                match parse_opt_goal_str(&a["--opt=".len()..]) {
+                    Ok(g) => cli_opt_goal = Some(g),
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+                i += 1;
+            }
             "--format" => {
                 let Some(fmt) = args.get(i + 1) else {
                     eprintln!("error: `--format` requires a format name (`bin` or `sdasz80`)");
@@ -994,6 +1152,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
                             &mut ram_base_override,
                             &mut overlay_align_override,
                             &mut toml_symbol_prefix,
+                            &mut toml_opt_cfg,
                         ) {
                             eprintln!("error: {e}");
                             return ExitCode::FAILURE;
@@ -1064,6 +1223,14 @@ fn cmd_build(args: &[String]) -> ExitCode {
     let Ok((src, mut program)) = compile_files(&source_paths) else {
         return ExitCode::FAILURE;
     };
+    match apply_opt_config(&mut program, &toml_opt_cfg, cli_opt_goal) {
+        Ok(Some(warn)) => eprintln!("{warn}"),
+        Ok(None) => {}
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    }
 
     let stem = Path::new(&path)
         .file_stem()
@@ -1324,6 +1491,7 @@ fn cmd_inspect(args: &[String]) -> ExitCode {
     let mut tstates_fn: Option<String> = None;
     let mut source_path: Option<String> = None;
     let mut opts = aun_z80::CompileOptions::debug();
+    let mut cli_opt_goal: Option<aun_ir::OptGoal> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -1344,6 +1512,30 @@ fn cmd_inspect(args: &[String]) -> ExitCode {
                 opts = aun_z80::CompileOptions::release();
                 i += 1;
             }
+            "--opt" => {
+                let Some(v) = args.get(i + 1) else {
+                    eprintln!("error: `--opt` requires `speed` or `size`");
+                    return ExitCode::FAILURE;
+                };
+                match parse_opt_goal_str(v) {
+                    Ok(g) => cli_opt_goal = Some(g),
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+                i += 2;
+            }
+            a if a.starts_with("--opt=") => {
+                match parse_opt_goal_str(&a["--opt=".len()..]) {
+                    Ok(g) => cli_opt_goal = Some(g),
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+                i += 1;
+            }
             a if a.starts_with('-') => {
                 eprintln!("error: unknown option `{a}` for `aun inspect`");
                 return ExitCode::FAILURE;
@@ -1360,9 +1552,12 @@ fn cmd_inspect(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     };
 
-    let Ok((_, program)) = compile_file(&path) else {
+    let Ok((_, mut program)) = compile_file(&path) else {
         return ExitCode::FAILURE;
     };
+    if let Some(g) = cli_opt_goal {
+        program.opt_goal = g;
+    }
 
     if program
         .target
@@ -1604,6 +1799,7 @@ fn cmd_test(args: &[String]) -> ExitCode {
                     let mut ignored_ram = None;
                     let mut ignored_ovl_align = None;
                     let mut ignored_prefix = None;
+                    let mut ignored_opt = OptTomlConfig::default();
                     if let Err(e) = parse_aun_toml(
                         p,
                         &mut source_paths,
@@ -1614,6 +1810,7 @@ fn cmd_test(args: &[String]) -> ExitCode {
                         &mut ignored_ram,
                         &mut ignored_ovl_align,
                         &mut ignored_prefix,
+                        &mut ignored_opt,
                     ) {
                         eprintln!("error: {e}");
                         return ExitCode::FAILURE;
@@ -2556,6 +2753,130 @@ pub fn main() -> u8 {
         assert!(sdas_s.contains("STAGE2STATE_OFF_TIMER = 0x0001"), "{sdas_s}");
         assert!(inc_sdas.contains("S2_STATE = 0xED00"), "{inc_sdas}");
         assert!(inc_sdas.contains("STAGE2STATE_OFF_FLAGS = 0x0003"), "{inc_sdas}");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cli_opt_goal_toml_validation_and_propagation() {
+        let tmp = std::env::temp_dir().join(format!("aun_opt_goal_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let main_aun = tmp.join("main.aun");
+        let cold_aun = tmp.join("cold.aun");
+        let extra_aun = tmp.join("extra.aun");
+        fs::write(&main_aun, "mod cold;\npub fn main() -> u8 { cold::menu() }\n").unwrap();
+        fs::write(&cold_aun, "pub fn menu() -> u8 { 7u8 }\n").unwrap();
+        fs::write(&extra_aun, "pub fn unused() -> u8 { 1u8 }\n").unwrap();
+
+        let (_, base_prog) = compile_files(&[main_aun.to_string_lossy().into_owned()]).unwrap();
+        let main_id = base_prog.functions.iter().find(|f| f.name == "main").unwrap().id;
+        let menu_id = base_prog
+            .functions
+            .iter()
+            .find(|f| f.name.ends_with("menu"))
+            .unwrap()
+            .id;
+
+        // 1. Default goal = speed, per-file size = ["cold.aun"]
+        let mut p1 = base_prog.clone();
+        let cfg1 = OptTomlConfig {
+            goal: None,
+            size: Some(vec![cold_aun.clone()]),
+            speed: None,
+        };
+        assert_eq!(apply_opt_config(&mut p1, &cfg1, None).unwrap(), None);
+        assert_eq!(p1.fn_opt_goal(main_id), aun_ir::OptGoal::Speed);
+        assert_eq!(p1.fn_opt_goal(menu_id), aun_ir::OptGoal::Size);
+
+        // 2. CLI --opt=size forces whole build and returns a warning when per-file list exists
+        let mut p2 = base_prog.clone();
+        let warn = apply_opt_config(&mut p2, &cfg1, Some(aun_ir::OptGoal::Size)).unwrap();
+        assert!(warn.is_some(), "expected warning when --opt ignores per-file list");
+        assert_eq!(p2.fn_opt_goal(main_id), aun_ir::OptGoal::Size);
+        assert_eq!(p2.fn_opt_goal(menu_id), aun_ir::OptGoal::Size);
+
+        // 3. Mutually exclusive size + speed -> error
+        let mut p3 = base_prog.clone();
+        let cfg_both = OptTomlConfig {
+            goal: Some(aun_ir::OptGoal::Speed),
+            size: Some(vec![cold_aun.clone()]),
+            speed: Some(vec![main_aun.clone()]),
+        };
+        assert!(apply_opt_config(&mut p3, &cfg_both, None).is_err());
+
+        // 4. Redundant speed under goal = speed -> error; redundant size under goal = size -> error
+        let mut p4 = base_prog.clone();
+        assert!(
+            apply_opt_config(
+                &mut p4,
+                &OptTomlConfig {
+                    goal: Some(aun_ir::OptGoal::Speed),
+                    size: None,
+                    speed: Some(vec![main_aun.clone()]),
+                },
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            apply_opt_config(
+                &mut p4,
+                &OptTomlConfig {
+                    goal: Some(aun_ir::OptGoal::Size),
+                    size: Some(vec![cold_aun.clone()]),
+                    speed: None,
+                },
+                None
+            )
+            .is_err()
+        );
+
+        // 5. Missing file or file not part of build -> error
+        assert!(
+            apply_opt_config(
+                &mut p4,
+                &OptTomlConfig {
+                    goal: None,
+                    size: Some(vec![tmp.join("nonexistent.aun")]),
+                    speed: None,
+                },
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            apply_opt_config(
+                &mut p4,
+                &OptTomlConfig {
+                    goal: None,
+                    size: Some(vec![extra_aun.clone()]),
+                    speed: None,
+                },
+                None
+            )
+            .is_err()
+        );
+
+        // 6. Full aun.toml [opt] + cmd_build end-to-end
+        let toml_path = tmp.join("aun.toml");
+        fs::write(
+            &toml_path,
+            "entry = \"main.aun\"\n[opt]\ngoal = \"speed\"\nsize = [\"cold.aun\"]\n",
+        )
+        .unwrap();
+        let out_dir = tmp.join("out");
+        let build_args: Vec<String> = [
+            "--release",
+            toml_path.to_str().unwrap(),
+            "-o",
+            out_dir.to_str().unwrap(),
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert_eq!(cmd_build(&build_args), ExitCode::SUCCESS);
 
         let _ = fs::remove_dir_all(&tmp);
     }

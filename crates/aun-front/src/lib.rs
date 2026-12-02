@@ -60,6 +60,7 @@ fn compile_file_with_options(
     let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let mut stack = vec![canonical];
     let mut next_file_id = 1u16;
+    let mut source_files = Vec::new();
     let file = load_and_expand_file(
         0,
         &root_src,
@@ -68,9 +69,11 @@ fn compile_file_with_options(
         include_cfg_test,
         &mut stack,
         &mut next_file_id,
+        &mut source_files,
     )?;
     let resolved = resolve::resolve_file(file)?;
-    let program = Checker::check_and_lower(&resolved)?;
+    let mut program = Checker::check_and_lower(&resolved)?;
+    program.source_files = source_files;
     Ok((root_src, program))
 }
 
@@ -105,6 +108,7 @@ fn compile_files_with_options(
     }
     let mut first_src = String::new();
     let mut next_file_id = 1u16;
+    let mut source_files = Vec::new();
     let mut units = Vec::with_capacity(paths.len());
     for (idx, &path) in paths.iter().enumerate() {
         let src = std::fs::read_to_string(path).map_err(|e| {
@@ -131,6 +135,7 @@ fn compile_files_with_options(
             include_cfg_test,
             &mut stack,
             &mut next_file_id,
+            &mut source_files,
         )?;
         let stem = path
             .file_stem()
@@ -140,7 +145,8 @@ fn compile_files_with_options(
         units.push((stem, file));
     }
     let resolved = resolve::resolve_units(units)?;
-    let program = Checker::check_and_lower(&resolved)?;
+    let mut program = Checker::check_and_lower(&resolved)?;
+    program.source_files = source_files;
     Ok((first_src, program))
 }
 
@@ -191,7 +197,13 @@ fn load_and_expand_file(
     include_cfg_test: bool,
     stack: &mut Vec<std::path::PathBuf>,
     next_file_id: &mut u16,
+    source_files: &mut Vec<String>,
 ) -> Result<ast::File, Vec<Diagnostic>> {
+    let idx = file_id as usize;
+    if source_files.len() <= idx {
+        source_files.resize(idx + 1, String::new());
+    }
+    source_files[idx] = cur_path.to_string_lossy().into_owned();
     let parsed = Parser::parse_str(file_id, src)?;
     let filtered = filter_cfg_test(parsed.items, include_cfg_test);
     let expanded_items = expand_items(
@@ -201,6 +213,7 @@ fn load_and_expand_file(
         include_cfg_test,
         stack,
         next_file_id,
+        source_files,
     )?;
     Ok(ast::File {
         items: expanded_items,
@@ -232,6 +245,7 @@ fn expand_items(
     include_cfg_test: bool,
     stack: &mut Vec<std::path::PathBuf>,
     next_file_id: &mut u16,
+    source_files: &mut Vec<String>,
 ) -> Result<Vec<ast::Item>, Vec<Diagnostic>> {
     let base_dir = cur_path
         .parent()
@@ -266,6 +280,7 @@ fn expand_items(
                     include_cfg_test,
                     stack,
                     next_file_id,
+                    source_files,
                 )?;
                 stack.pop();
                 expanded_items.extend(child_file.items);
@@ -309,6 +324,7 @@ fn expand_items(
                     include_cfg_test,
                     stack,
                     next_file_id,
+                    source_files,
                 )?;
                 stack.pop();
                 expanded_items.push(ast::Item::Mod {
@@ -333,6 +349,7 @@ fn expand_items(
                     include_cfg_test,
                     stack,
                     next_file_id,
+                    source_files,
                 )?;
                 expanded_items.push(ast::Item::Mod {
                     attrs,

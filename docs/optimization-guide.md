@@ -1,0 +1,88 @@
+---
+id: optimization-guide
+title: Speed/Size Optimization Goals & Optimizer-Friendly Aun
+summary: Speed-first default, per-file size-priority workflow when code overflows, and writing patterns that let the Aun optimizer approach hand-written assembly.
+category: guide
+---
+# Speed/Size Optimization Goals & Optimizer-Friendly Aun
+
+This guide is for anyone (human or agent) who writes or maintains Aun code and needs to trade code size against speed. It explains:
+
+1. The **optimization goal model** (speed-first by default, size-priority on request, chosen per file).
+2. The **workflow when code no longer fits** (`E006`), including how to ask the user which files can be switched to size priority.
+3. **Writing patterns** that help the optimizer, kept up to date as optimizer and language features land.
+
+Every item has a **Status** label. `available` means the current compiler accepts it. `planned` means it is designed but **not yet accepted**: do not write it in source or pass it on the command line yet.
+
+---
+
+## 1. Optimization Goal Model
+
+**Status:** `available`.
+
+| Goal | Selected by | Behavior |
+|---|---|---|
+| `speed` (default) | nothing (default) | Runs every optimization, including speed-oriented passes that may trade code size for speed as they land. |
+| `size` | `--opt=size` (whole build) or per file in `aun.toml` | Runs every optimization that is size-neutral or size-reducing, suppressing size-sacrificing transformations and favoring outlining and shared helpers. |
+
+Selection syntax:
+
+```sh
+aun build --release --opt=size game.aun        # whole build in size priority
+```
+
+```toml
+# aun.toml: speed is the default; list the files that use size priority
+[opt]
+goal = "speed"
+size = ["src/title.aun", "src/options_menu.aun"]
+```
+
+```toml
+# aun.toml: size is the default; list the files that use speed priority
+[opt]
+goal = "size"
+speed = ["src/sound.aun", "src/physics.aun"]
+```
+
+Validation rules:
+- `size` and `speed` are mutually exclusive, and the list must name the goal opposite to `goal`.
+- Every path listed in `size` or `speed` must exist and be part of the build.
+- `--opt=speed|size` on the command line forces one goal for the whole build and ignores per-file `[opt]` lists (with a warning).
+- The goal is applied **per source file**. Each function inherits the goal of the file that defines it. If a function is inlined into a caller, the caller's goal applies to the inlined copy.
+- Optimizations that never increase size (register allocation, addressing-mode selection, dead store elimination, struct-initialization lowering, etc.) run under both goals.
+- ISRs and functions with `#[budget(...)]` keep their WCET checks under both goals. If switching a file to `size` breaks a budget, the build reports `E008`.
+
+---
+
+## 2. Workflow: Code Does Not Fit (`E006`)
+
+Follow these steps **in order**.
+
+1. **Structural fixes first.** Work through [Memory & Overlay Budget Optimization Playbook](memory-optimization.md) Steps 1–4 (`--memory-report`, dead code, LCA demotion, `#[swap_boundary]` splitting). These cost no speed.
+2. **Collect size-priority candidates.** *(planned)* Run `aun build --memory-report`. Its "Optimization-goal candidates" section will list, per source file, estimated bytes under `speed` vs `size` and speed-relevance indicators (ISR-reachable, `#[budget]`, hot loops).
+3. **Ask the user. Do not choose yourself.** Show the candidate list and let the user pick which files switch to `size`, starting from files where speed does not matter (title screens, menus, initialization, error paths). An agent must **not** add files to `[opt] size` without the user's confirmation, because only the user knows which code is timing-critical.
+4. **Apply and rebuild.** Add the chosen files to `[opt] size` and rebuild. If it still overflows, repeat from step 2 with the remaining files.
+5. **Last resort.** Only if every acceptable file is already in `size` and the build still overflows, consider moving a measured hotspot to `extern "asm"` (Playbook Step 5).
+
+> **Anti-pattern:** switching the whole build to `--opt=size` to silence an overflow. That gives up speed in timing-critical code (ISRs, sound drivers, per-frame physics) that the user wanted fast.
+
+---
+
+## 3. Writing Patterns That Help the Optimizer
+
+These patterns let the optimizer produce code close to hand-written assembly. Target-specific details (registers, instructions) are deliberately left out: the backend maps these patterns to the best instructions on each target.
+
+### 3.1 Patterns that work today (`available`)
+
+- **Pass the context struct by reference as the first or second parameter.**
+  A `&T` / `&mut T` in parameter position 0 or 1 is eligible for promotion to the backend's base-pointer register, turning field accesses into cheap displacement addressing. Pass the **same** reference unchanged down the call tree; do not re-derive it (`&mut S_CH[i]` again) inside callees.
+- **Use the narrowest integer width that holds the value.** `u8` arithmetic is far cheaper than `u16`/`u32` on 8-bit targets. Avoid widening to `u16` just to compare or clamp when the operands' known ranges already fit in 8 bits.
+- **Prefer `+|` / `-|` saturating operators over manual clamps** when the bounds are the type's limits.
+- **Keep hot struct arrays compact** and put the most frequently accessed fields first.
+- **Access nearby fields or offsets of a secondary pointer in the same block or across consecutive branches**: base+displacement reassociation, secondary base-pointer promotion, and cross-block pointer walking turn them into direct displacement addressing or short pointer increments.
+- **Initialize structs with bulk zeroing + non-zero overrides** rather than interleaved unrelated logic, so consecutive zero/constant stores coalesce into block fills.
+- **Guard narrow ranges with `if x < N` or `& mask` before downstream math**: SSA Value Range Propagation (VRP) and bool algebraic simplification automatically fold redundant comparisons, low-bit masks, remainders, and overflow/saturation checks inside the guarded branch, and narrow 16-bit operations to 8-bit when proven in range.
+- **Declare exact `clobbers(...)` on `extern "asm"` functions**: interprocedural register allocation (IPRA) tracks preserved registers across calls, allowing hot loop locals to stay in registers across external calls with zero spill/reload cost.
+
+See also: [Compiler Internals](internals.md), [Z80 Backend](z80-backend.md), [E006: Code & Overlay Budget Overflow](rules/E006.md).

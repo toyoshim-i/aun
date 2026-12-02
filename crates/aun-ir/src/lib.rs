@@ -517,6 +517,14 @@ impl TargetDef {
 }
 
 /// Top-level compiled IR program.
+/// Optimization priority goal (per-program default and per-function override).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OptGoal {
+    #[default]
+    Speed,
+    Size,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct IrProgram {
     pub target: Option<TargetDef>,
@@ -531,9 +539,28 @@ pub struct IrProgram {
     pub isr_entries: HashMap<u32, u8>,
     /// Explicit interrupt priority overrides for `#[interrupt(Src, prio = N)]`.
     pub isr_priorities: HashMap<u32, u8>,
+    /// Compiled source file paths indexed by `Span::file_id`.
+    pub source_files: Vec<String>,
+    /// Function ID -> defining `file_id` (index into `source_files`).
+    pub fn_source_files: HashMap<u32, u16>,
+    /// Default optimization goal (`Speed` unless overridden by `aun.toml` or `--opt`).
+    pub opt_goal: OptGoal,
+    /// Per-function optimization goal overrides (functions absent inherit `opt_goal`).
+    pub fn_opt_goals: HashMap<u32, OptGoal>,
 }
 
 impl IrProgram {
+    pub fn fn_opt_goal(&self, fn_id: u32) -> OptGoal {
+        self.fn_opt_goals
+            .get(&fn_id)
+            .copied()
+            .unwrap_or(self.opt_goal)
+    }
+
+    pub fn fn_source_file(&self, fn_id: u32) -> Option<&str> {
+        let fid = *self.fn_source_files.get(&fn_id)?;
+        self.source_files.get(fid as usize).map(String::as_str)
+    }
     pub fn intern_site(&mut self, span: Span) -> u16 {
         let id = self.sites.len() as u16;
         self.sites.push(span);

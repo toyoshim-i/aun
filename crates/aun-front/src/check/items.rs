@@ -1569,6 +1569,9 @@ impl Checker {
             blocks: vec![BasicBlock::default()],
             next_val: 0,
         });
+        if f.span.file_id != u16::MAX {
+            self.program.fn_source_files.insert(id, f.span.file_id);
+        }
         id
     }
 
