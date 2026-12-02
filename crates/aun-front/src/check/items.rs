@@ -334,6 +334,7 @@ impl Checker {
                     ("size".into(), u16t, 4),
                 ],
                 size: 6,
+                export_asm_layout: None,
             });
         }
 
@@ -342,11 +343,13 @@ impl Checker {
             match item {
                 Item::Struct(s) => {
                     let id = self.program.structs.len() as u32;
+                    let export_asm_layout = self.parse_export_asm_layout(&s.attrs);
                     self.struct_ids.insert(s.name.clone(), id);
                     self.program.structs.push(StructDef {
                         name: s.name.clone(),
                         fields: Vec::new(),
                         size: 0,
+                        export_asm_layout,
                     });
                 }
                 Item::Machine(m) => {
@@ -380,6 +383,7 @@ impl Checker {
                     });
                 }
                 Item::Enum(e) => {
+                    let export_asm_layout = self.parse_export_asm_layout(&e.attrs);
                     let repr = match &e.repr {
                         Some(t) => match self.resolve_type(t, e.span, false) {
                             IrType::Int(it) => it,
@@ -391,17 +395,36 @@ impl Checker {
                         None => IntType::U8,
                     };
                     let mut map = HashMap::new();
+                    let mut ordered = Vec::with_capacity(e.variants.len());
                     let mut next_val = 0i64;
-                    for (vname, explicit, _) in &e.variants {
+                    for (vname, explicit, vspan) in &e.variants {
                         let v = explicit.map(|x| x as i64).unwrap_or(next_val);
                         if v < repr.min_i64() || v > repr.max_i64() {
-                            self.error(format!("enum variant `{vname}` is out of range for `{repr}`"), e.span);
+                            self.error(format!("enum variant `{vname}` is out of range for `{repr}`"), *vspan);
+                        }
+                        if export_asm_layout.is_some()
+                            && (v < i64::from(i16::MIN) || v > i64::from(u16::MAX))
+                        {
+                            self.error(
+                                format!(
+                                    "enum variant `{vname}` value {v} does not fit in a 16-bit `#[export_asm_layout]` equate"
+                                ),
+                                *vspan,
+                            );
                         }
                         if map.insert(vname.clone(), v).is_some() {
-                            self.error(format!("duplicate enum variant `{vname}`"), e.span);
+                            self.error(format!("duplicate enum variant `{vname}`"), *vspan);
+                        } else {
+                            ordered.push((vname.clone(), v));
                         }
                         next_val = v.saturating_add(1);
                     }
+                    self.program.enums.push(aun_ir::EnumDef {
+                        name: e.name.clone(),
+                        repr,
+                        variants: ordered,
+                        export_asm_layout,
+                    });
                     self.enums.insert(e.name.clone(), (repr, map));
                 }
                 _ => {}

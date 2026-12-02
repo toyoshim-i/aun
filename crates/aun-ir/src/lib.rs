@@ -232,6 +232,16 @@ pub struct StructDef {
     pub name: String,
     pub fields: Vec<(String, IrType, u16)>,
     pub size: u16,
+    pub export_asm_layout: Option<String>,
+}
+
+/// Nominal integer-backed enum definition (retained for asm layout equates).
+#[derive(Debug, Clone)]
+pub struct EnumDef {
+    pub name: String,
+    pub repr: IntType,
+    pub variants: Vec<(String, i64)>,
+    pub export_asm_layout: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -511,6 +521,7 @@ impl TargetDef {
 pub struct IrProgram {
     pub target: Option<TargetDef>,
     pub structs: Vec<StructDef>,
+    pub enums: Vec<EnumDef>,
     pub machines: Vec<MachineDef>,
     pub globals: Vec<IrGlobal>,
     pub externs: Vec<IrExternFn>,

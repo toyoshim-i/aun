@@ -264,6 +264,66 @@ pub fn collect_asm_layout_equates(
             }
         }
     }
+
+    for sdef in &program.structs {
+        let Some(ref custom_pfx) = sdef.export_asm_layout else {
+            continue;
+        };
+        let short_name = sdef.name.rsplit("__").next().unwrap_or(&sdef.name);
+        let type_pfx = if !custom_pfx.is_empty() {
+            custom_pfx.to_ascii_uppercase()
+        } else {
+            to_upper_snake_case(short_name)
+        };
+        push_unique(format!("{type_pfx}_SIZE"), sdef.size);
+        for (fname, _fty, foff) in &sdef.fields {
+            push_unique(
+                format!("{type_pfx}_OFF_{}", fname.to_ascii_uppercase()),
+                *foff,
+            );
+        }
+    }
+
+    for edef in &program.enums {
+        let Some(ref custom_pfx) = edef.export_asm_layout else {
+            continue;
+        };
+        let short_name = edef.name.rsplit("__").next().unwrap_or(&edef.name);
+        let enum_pfx = if !custom_pfx.is_empty() {
+            custom_pfx.to_ascii_uppercase()
+        } else {
+            to_upper_snake_case(short_name)
+        };
+        for (vname, val) in &edef.variants {
+            push_unique(
+                format!("{enum_pfx}_{}", to_upper_snake_case(vname)),
+                *val as u16,
+            );
+        }
+    }
+    out
+}
+
+fn to_upper_snake_case(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = String::with_capacity(s.len() + 4);
+    for (i, &c) in chars.iter().enumerate() {
+        if c == '_' {
+            if !out.ends_with('_') {
+                out.push('_');
+            }
+            continue;
+        }
+        let is_upper = c.is_ascii_uppercase();
+        if is_upper && i > 0 {
+            let prev = chars[i - 1];
+            let next_is_lower = chars.get(i + 1).is_some_and(|n| n.is_ascii_lowercase());
+            if prev != '_' && (prev.is_ascii_lowercase() || prev.is_ascii_digit() || next_is_lower) {
+                out.push('_');
+            }
+        }
+        out.push(c.to_ascii_uppercase());
+    }
     out
 }
 
@@ -4205,5 +4265,64 @@ mod tests {
             sdas.contains("rrd"),
             "shr1 should emit in-place rrd:\n{sdas}"
         );
+    }
+
+    #[test]
+    fn issue135_export_asm_layout_on_enums_and_struct_types() {
+        let src = r#"
+            #[export_asm_layout("SFX")]
+            pub enum Sfx : u8 {
+                Flip = 1u8,
+                Sling = 3u8,
+                Launch = 14u8,
+            }
+
+            #[export_asm_layout]
+            pub enum StageEvt : u8 {
+                StageClear = 10u8,
+                BallLost,
+            }
+
+            #[export_asm_layout("B")]
+            pub struct Ball {
+                active: u8,
+                x: i16,
+                y: i16,
+            }
+
+            extern "asm" {
+                fn read_equates() -> u16 in HL clobbers(A, F, HL);
+            }
+
+            pub fn main() -> u16 {
+                read_equates()
+            }
+        "#;
+        let prog = aun_front::compile_str(0, src).expect("front compile");
+
+        // 1. sdasz80 layout equates (used for .layout.inc)
+        let eqs = collect_sdasz80_layout_equates(&prog, &CompileOptions::release())
+            .expect("sdasz80 layout equates");
+        let eq_map: HashMap<String, u16> = eqs.into_iter().collect();
+        assert_eq!(eq_map.get("SFX_FLIP"), Some(&1));
+        assert_eq!(eq_map.get("SFX_SLING"), Some(&3));
+        assert_eq!(eq_map.get("SFX_LAUNCH"), Some(&14));
+        assert_eq!(eq_map.get("STAGE_EVT_STAGE_CLEAR"), Some(&10));
+        assert_eq!(eq_map.get("STAGE_EVT_BALL_LOST"), Some(&11));
+        assert_eq!(eq_map.get("B_SIZE"), Some(&5));
+        assert_eq!(eq_map.get("B_OFF_ACTIVE"), Some(&0));
+        assert_eq!(eq_map.get("B_OFF_X"), Some(&1));
+        assert_eq!(eq_map.get("B_OFF_Y"), Some(&3));
+
+        // 2. --format bin external .s assembly receives the same injected equates
+        let ext_s = r#"
+            .area _CODE
+        read_equates:
+            ld hl, #(SFX_LAUNCH + STAGE_EVT_STAGE_CLEAR + B_OFF_Y + B_SIZE)
+            ret
+        "#;
+        let out = compile_z80_with_options(&prog, &[ext_s], CompileOptions::release())
+            .expect("bin compile with injected enum/struct equates");
+        assert!(out.symbols.contains_key("read_equates"));
     }
 }

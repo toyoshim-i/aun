@@ -12268,6 +12268,7 @@ pub fn find_u16_return(n: u16, want: u16) -> u16 {
                 ("flag".into(), IrType::Int(IntType::U8), 12),
             ],
             size: 13,
+            export_asm_layout: None,
         }
     }
 
