@@ -2464,3 +2464,50 @@ fn issue168_array_value_equality_and_non_scalar_rejection() {
         );
     }
 }
+
+#[test]
+fn issue115_subslice_syntax_bounds_and_mutability() {
+    let ok_src = r#"
+        const MSG: [u8; 8] = [72u8, 69u8, 76u8, 76u8, 79u8, 33u8, 33u8, 0u8];
+        static mut BUF: [u8; 6];
+
+        fn sum(s: &const [u8]) -> u16 {
+            let mut acc: u16 = 0u16;
+            let n: u16 = s.len();
+            for i in 0u16..n { acc = acc +% (s[i] as u16); }
+            acc
+        }
+
+        fn fill(s: &mut [u8], v: u8) {
+            let n: u16 = s.len();
+            for i in 0u16..n { s[i] = v; }
+        }
+
+        pub fn run(a: u8, b: u8) -> u16 {
+            let s0: &const [u8] = &MSG[2..5];
+            let s1: &const [u8] = &MSG[2u16..=4u16];
+            let s2: &const [u8] = &MSG[2..];
+            let s3: &const [u8] = &MSG[..5];
+            let s4: &const [u8] = &MSG[..];
+            let s5: &const [u8] = &s0[1..3];
+            let s6: &const [u8] = &MSG[a..b];
+            fill(&mut BUF[1..4], 7u8);
+            sum(s0) +% sum(s1) +% sum(s2) +% sum(s3) +% sum(s4) +% sum(s5) +% sum(s6)
+        }
+    "#;
+    let prog = crate::compile_str(0, ok_src).expect("valid sub-slices should compile");
+    aun_ir::verify::verify_program(&prog).expect("IR must verify");
+
+    for bad in [
+        "const M: [u8; 4] = [1u8, 2u8, 3u8, 4u8]; pub fn f() -> &const [u8] { &M[3..2] }",
+        "const M: [u8; 4] = [1u8, 2u8, 3u8, 4u8]; pub fn f() -> &const [u8] { &M[0..5] }",
+        "const M: [u8; 4] = [1u8, 2u8, 3u8, 4u8]; pub fn f() -> &const [u8] { &M[0..=4] }",
+        "const M: [u8; 4] = [1u8, 2u8, 3u8, 4u8]; pub fn f() { let _x = &mut M[0..2]; }",
+        "const M: [u8; 4] = [1u8, 2u8, 3u8, 4u8]; pub fn f() { let _x = M[0..2]; }",
+    ] {
+        assert!(
+            crate::compile_str(0, bad).is_err(),
+            "expected sub-slice error for: {bad}"
+        );
+    }
+}

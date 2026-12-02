@@ -1177,6 +1177,11 @@ fn expr_has_control_flow(expr: &Expr) -> bool {
         ExprKind::Index { base, index } => {
             expr_has_control_flow(base) || expr_has_control_flow(index)
         }
+        ExprKind::SliceIndex { base, start, end, .. } => {
+            expr_has_control_flow(base)
+                || start.as_deref().is_some_and(expr_has_control_flow)
+                || end.as_deref().is_some_and(expr_has_control_flow)
+        }
         ExprKind::Call { callee, args } => {
             expr_has_control_flow(callee) || args.iter().any(expr_has_control_flow)
         }

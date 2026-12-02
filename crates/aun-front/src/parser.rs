@@ -2577,16 +2577,64 @@ impl Parser {
                 }
                 TokenKind::LBracket => {
                     self.bump();
-                    let index = self.parse_expr(0)?;
-                    let end = self.expect(&TokenKind::RBracket, "expected `]`")?.span;
-                    let span = Span::new(expr.span.file_id, expr.span.start, end.end);
-                    expr = Expr {
-                        kind: ExprKind::Index {
+                    let kind = if self.eat(&TokenKind::DotDotEq) {
+                        let end = self.parse_expr(0)?;
+                        ExprKind::SliceIndex {
                             base: Box::new(expr),
-                            index: Box::new(index),
-                        },
-                        span,
+                            start: None,
+                            end: Some(Box::new(end)),
+                            inclusive: true,
+                        }
+                    } else if self.eat(&TokenKind::DotDot) {
+                        let end = if self.check(&TokenKind::RBracket) {
+                            None
+                        } else {
+                            Some(Box::new(self.parse_expr(0)?))
+                        };
+                        ExprKind::SliceIndex {
+                            base: Box::new(expr),
+                            start: None,
+                            end,
+                            inclusive: false,
+                        }
+                    } else {
+                        let first = self.parse_expr(0)?;
+                        if self.eat(&TokenKind::DotDotEq) {
+                            let end = self.parse_expr(0)?;
+                            ExprKind::SliceIndex {
+                                base: Box::new(expr),
+                                start: Some(Box::new(first)),
+                                end: Some(Box::new(end)),
+                                inclusive: true,
+                            }
+                        } else if self.eat(&TokenKind::DotDot) {
+                            let end = if self.check(&TokenKind::RBracket) {
+                                None
+                            } else {
+                                Some(Box::new(self.parse_expr(0)?))
+                            };
+                            ExprKind::SliceIndex {
+                                base: Box::new(expr),
+                                start: Some(Box::new(first)),
+                                end,
+                                inclusive: false,
+                            }
+                        } else {
+                            ExprKind::Index {
+                                base: Box::new(expr),
+                                index: Box::new(first),
+                            }
+                        }
                     };
+                    let end = self.expect(&TokenKind::RBracket, "expected `]`")?.span;
+                    let base_span = match &kind {
+                        ExprKind::Index { base, .. } | ExprKind::SliceIndex { base, .. } => {
+                            base.span
+                        }
+                        _ => unreachable!(),
+                    };
+                    let span = Span::new(base_span.file_id, base_span.start, end.end);
+                    expr = Expr { kind, span };
                 }
                 _ => break,
             }

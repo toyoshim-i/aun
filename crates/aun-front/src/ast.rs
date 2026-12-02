@@ -422,6 +422,12 @@ pub enum ExprKind {
     MethodCall { receiver: Box<Expr>, method: String, args: Vec<Expr> },
     Field { base: Box<Expr>, field: String },
     Index { base: Box<Expr>, index: Box<Expr> },
+    SliceIndex {
+        base: Box<Expr>,
+        start: Option<Box<Expr>>,
+        end: Option<Box<Expr>>,
+        inclusive: bool,
+    },
     StructLit {
         name: String,
         fields: Vec<(String, Expr)>,

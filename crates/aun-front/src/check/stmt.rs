@@ -1213,7 +1213,9 @@ impl<'a> FnLowerer<'a> {
                 p.fields.push(field.clone());
                 Some(p)
             }
-            ExprKind::Deref(inner) => Self::extract_place_path(inner),
+            ExprKind::Deref(inner) | ExprKind::SliceIndex { base: inner, .. } => {
+                Self::extract_place_path(inner)
+            }
             _ => None,
         }
     }

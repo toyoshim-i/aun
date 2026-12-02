@@ -615,6 +615,15 @@ impl Resolver {
                 self.rewrite_expr(mod_id, base, locals);
                 self.rewrite_expr(mod_id, index, locals);
             }
+            ExprKind::SliceIndex { base, start, end, .. } => {
+                self.rewrite_expr(mod_id, base, locals);
+                if let Some(s) = start {
+                    self.rewrite_expr(mod_id, s, locals);
+                }
+                if let Some(e) = end {
+                    self.rewrite_expr(mod_id, e, locals);
+                }
+            }
             ExprKind::StructLit { name, fields, rest } => {
                 if name.contains("::") {
                     let segs: Vec<String> = name.split("::").map(|s| s.to_string()).collect();

@@ -402,6 +402,23 @@ impl<'a> FnLowerer<'a> {
                 None
             }
             ExprKind::Ref { mutable, expr: inner } => {
+                if let ExprKind::SliceIndex {
+                    base,
+                    start,
+                    end,
+                    inclusive,
+                } = &inner.kind
+                {
+                    return self.lower_subslice(
+                        *mutable,
+                        base,
+                        start.as_deref(),
+                        end.as_deref(),
+                        *inclusive,
+                        expected,
+                        expr.span,
+                    );
+                }
                 let (addr, ty, place_mut, place_vol) = self.lower_lvalue_ext(inner)?;
                 if place_vol {
                     self.checker.error(
@@ -513,6 +530,13 @@ impl<'a> FnLowerer<'a> {
                 } else {
                     Some((addr, ty))
                 }
+            }
+            ExprKind::SliceIndex { .. } => {
+                self.checker.error(
+                    "sub-slice expression must be borrowed with `&` or `&mut` (e.g. `&arr[a..b]`)",
+                    expr.span,
+                );
+                None
             }
             ExprKind::Unary { op, expr: inner } => {
                 let (val, ty) = self.lower_expr(inner, expected)?;
@@ -2366,6 +2390,17 @@ impl<'a> FnLowerer<'a> {
             ExprKind::Binary { lhs, rhs, .. } | ExprKind::Index { base: lhs, index: rhs } => {
                 Self::expr_mentions_any_ident(lhs, names)
                     || Self::expr_mentions_any_ident(rhs, names)
+            }
+            ExprKind::SliceIndex {
+                base, start, end, ..
+            } => {
+                Self::expr_mentions_any_ident(base, names)
+                    || start
+                        .as_deref()
+                        .is_some_and(|s| Self::expr_mentions_any_ident(s, names))
+                    || end
+                        .as_deref()
+                        .is_some_and(|e| Self::expr_mentions_any_ident(e, names))
             }
             ExprKind::Call { args, .. } => args
                 .iter()
@@ -4355,5 +4390,496 @@ impl<'a> FnLowerer<'a> {
             ty: IrType::Bool,
         });
         Some((dst, IrType::Bool))
+    }
+
+    fn try_eval_const_subslice_index(&self, expr: &Expr) -> Option<i64> {
+        match &expr.kind {
+            ExprKind::IntLit { value, .. } => i64::try_from(*value).ok(),
+            ExprKind::Ident(name) if self.lookup_var(name).is_none() => {
+                self.checker.consts.get(name).map(|(_, v)| *v)
+            }
+            ExprKind::Unary {
+                op: UnaryOp::Neg,
+                expr: inner,
+            } => self.try_eval_const_subslice_index(inner)?.checked_neg(),
+            ExprKind::Binary { op, lhs, rhs, .. } => {
+                let l = self.try_eval_const_subslice_index(lhs)?;
+                let r = self.try_eval_const_subslice_index(rhs)?;
+                match op {
+                    BinOp::Add => l.checked_add(r),
+                    BinOp::Sub => l.checked_sub(r),
+                    BinOp::Mul => l.checked_mul(r),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn lower_subslice_index_u16(&mut self, expr: &Expr) -> Option<ValueId> {
+        let u16t = IrType::Int(IntType::U16);
+        let (val, ty) = self.lower_expr(expr, Some(&u16t))?;
+        match ty {
+            IrType::Int(IntType::U16) => Some(val),
+            IrType::Int(IntType::U8) => {
+                let wide = self.fresh_val();
+                self.emit(IrInst::Cast {
+                    dst: wide,
+                    val,
+                    from_ty: IrType::Int(IntType::U8),
+                    to_ty: u16t,
+                });
+                Some(wide)
+            }
+            other => {
+                self.checker.error(
+                    format!("sub-slice bound must be `u8` or `u16`, found `{other:?}`"),
+                    expr.span,
+                );
+                None
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lower_subslice(
+        &mut self,
+        req_mut: bool,
+        base: &Expr,
+        start: Option<&Expr>,
+        end: Option<&Expr>,
+        inclusive: bool,
+        expected: Option<&IrType>,
+        span: Span,
+    ) -> Option<(ValueId, IrType)> {
+        let mut root = base;
+        while let ExprKind::Field { base: inner, .. } | ExprKind::Index { base: inner, .. } =
+            &root.kind
+        {
+            root = inner.as_ref();
+        }
+        let mut is_rom_global = false;
+        if let ExprKind::Ident(gname) = &root.kind
+            && self.lookup_var(gname).is_none()
+            && let Some(&(gid, _, _)) = self.checker.global_ids.get(gname)
+        {
+            let g = &self.checker.program.globals[gid as usize];
+            is_rom_global = g.in_rom;
+            if let Some(sname) = &g.space
+                && matches!(
+                    self.checker.resolve_addr_space(sname),
+                    Some(IrAddrSpace::Sfr | IrAddrSpace::Bit)
+                )
+            {
+                self.checker.error(
+                    format!("cannot take sub-slice of `{sname}` address-space static `{gname}`"),
+                    span,
+                );
+            }
+        }
+
+        let (base_ptr, elem_ty, base_const_len, base_len_val, base_mut, is_const_src) =
+            if let Some((baddr, bty, bmut, bvol)) = self.lower_lvalue_if_place_ext(base) {
+                if bvol {
+                    self.checker.error(
+                        "cannot take sub-slice `&` / `&mut` of `volatile` place",
+                        span,
+                    );
+                }
+                match bty {
+                    IrType::Array { elem, len } => {
+                        (baddr, *elem, Some(len), None, bmut, !bmut && is_rom_global)
+                    }
+                    IrType::Ref { mutable, inner } => match *inner {
+                        IrType::Array { elem, len } => {
+                            let loaded = self.fresh_val();
+                            self.emit(IrInst::LoadPtr {
+                                dst: loaded,
+                                addr: baddr,
+                                ty: IrType::Ref {
+                                    mutable,
+                                    inner: Box::new(IrType::Array {
+                                        elem: elem.clone(),
+                                        len,
+                                    }),
+                                },
+                                volatile: bvol,
+                            });
+                            (loaded, *elem, Some(len), None, mutable, false)
+                        }
+                        other => {
+                            self.checker.error(
+                                format!(
+                                    "cannot sub-slice reference to non-array type `{other:?}`"
+                                ),
+                                span,
+                            );
+                            return None;
+                        }
+                    },
+                    ref sty @ (IrType::Slice {
+                        mutable: _,
+                        ref elem,
+                    }
+                    | IrType::ConstSlice(ref elem)) => {
+                        let slice_mut = matches!(sty, IrType::Slice { mutable: true, .. });
+                        let is_cs = matches!(sty, IrType::ConstSlice(_));
+                        let elem = elem.clone();
+                        let fat = self.fresh_val();
+                        self.emit(IrInst::LoadPtr {
+                            dst: fat,
+                            addr: baddr,
+                            ty: sty.clone(),
+                            volatile: bvol,
+                        });
+                        let ptr = self.fresh_val();
+                        self.emit(IrInst::SlicePtr {
+                            dst: ptr,
+                            slice: fat,
+                            ty: IrType::Ref {
+                                mutable: slice_mut,
+                                inner: Box::new(IrType::Array {
+                                    elem: elem.clone(),
+                                    len: 0,
+                                }),
+                            },
+                        });
+                        let slen = self.fresh_val();
+                        self.emit(IrInst::SliceLen {
+                            dst: slen,
+                            slice: fat,
+                        });
+                        (ptr, *elem, None, Some(slen), slice_mut, is_cs)
+                    }
+                    other => {
+                        self.checker.error(
+                            format!("cannot sub-slice non-array/slice type `{other:?}`"),
+                            span,
+                        );
+                        return None;
+                    }
+                }
+            } else {
+                let (val, ty) = self.lower_expr(base, None)?;
+                match ty {
+                    IrType::Array { elem, len } => (val, *elem, Some(len), None, false, false),
+                    IrType::Ref { mutable, inner } => match *inner {
+                        IrType::Array { elem, len } => {
+                            (val, *elem, Some(len), None, mutable, false)
+                        }
+                        other => {
+                            self.checker.error(
+                                format!(
+                                    "cannot sub-slice reference to non-array type `{other:?}`"
+                                ),
+                                span,
+                            );
+                            return None;
+                        }
+                    },
+                    ref sty @ (IrType::Slice {
+                        mutable: _,
+                        ref elem,
+                    }
+                    | IrType::ConstSlice(ref elem)) => {
+                        let slice_mut = matches!(sty, IrType::Slice { mutable: true, .. });
+                        let is_cs = matches!(sty, IrType::ConstSlice(_));
+                        let elem = elem.clone();
+                        let ptr = self.fresh_val();
+                        self.emit(IrInst::SlicePtr {
+                            dst: ptr,
+                            slice: val,
+                            ty: IrType::Ref {
+                                mutable: slice_mut,
+                                inner: Box::new(IrType::Array {
+                                    elem: elem.clone(),
+                                    len: 0,
+                                }),
+                            },
+                        });
+                        let slen = self.fresh_val();
+                        self.emit(IrInst::SliceLen {
+                            dst: slen,
+                            slice: val,
+                        });
+                        (ptr, *elem, None, Some(slen), slice_mut, is_cs)
+                    }
+                    other => {
+                        self.checker.error(
+                            format!("cannot sub-slice non-array/slice type `{other:?}`"),
+                            span,
+                        );
+                        return None;
+                    }
+                }
+            };
+
+        if req_mut && !base_mut {
+            self.checker.error(
+                "cannot take mutable sub-slice `&mut` of immutable array or slice",
+                span,
+            );
+            return None;
+        }
+
+        let result_ty = if req_mut {
+            IrType::Slice {
+                mutable: true,
+                elem: Box::new(elem_ty.clone()),
+            }
+        } else if is_const_src || matches!(expected, Some(IrType::ConstSlice(_))) {
+            IrType::ConstSlice(Box::new(elem_ty.clone()))
+        } else {
+            IrType::Slice {
+                mutable: false,
+                elem: Box::new(elem_ty.clone()),
+            }
+        };
+
+        let u16t = IrType::Int(IntType::U16);
+        let site_id = self.checker.program.intern_site(span);
+
+        // Evaluate `start`
+        let (const_start, start_val_opt): (Option<u16>, Option<ValueId>) = match start {
+            None => (Some(0), None),
+            Some(se) => {
+                if let Some(c) = self.try_eval_const_subslice_index(se) {
+                    if c < 0 || c > u16::MAX as i64 {
+                        self.checker
+                            .error(format!("sub-slice start index {c} out of range"), se.span);
+                        return None;
+                    }
+                    (Some(c as u16), None)
+                } else {
+                    let sv = self.lower_subslice_index_u16(se)?;
+                    (None, Some(sv))
+                }
+            }
+        };
+
+        // Helper to obtain a `ValueId` for `base_len` when needed at runtime.
+        let mut materialized_base_len = base_len_val;
+        let get_base_len_val = |this: &mut Self, slot: &mut Option<ValueId>| -> ValueId {
+            if let Some(v) = *slot {
+                v
+            } else {
+                let v = this.fresh_val();
+                this.emit(IrInst::ConstInt {
+                    dst: v,
+                    ty: IrType::Int(IntType::U16),
+                    val: base_const_len.unwrap() as i64,
+                });
+                *slot = Some(v);
+                v
+            }
+        };
+
+        // Evaluate `end`
+        let mut end_bounds_checked = false;
+        let (const_end, end_val_opt): (Option<u16>, Option<ValueId>) = match end {
+            None => {
+                end_bounds_checked = true;
+                (base_const_len, base_len_val)
+            }
+            Some(ee) => {
+                if let Some(c) = self.try_eval_const_subslice_index(ee) {
+                    let excl = if inclusive { c.checked_add(1) } else { Some(c) };
+                    match excl {
+                        Some(e) if c >= 0 && e <= u16::MAX as i64 => (Some(e as u16), None),
+                        _ => {
+                            self.checker
+                                .error(format!("sub-slice end index {c} out of range"), ee.span);
+                            return None;
+                        }
+                    }
+                } else {
+                    let raw_end = self.lower_subslice_index_u16(ee)?;
+                    if inclusive {
+                        let blen_v = get_base_len_val(self, &mut materialized_base_len);
+                        let lt_ok = self.fresh_val();
+                        self.emit(IrInst::BinOp {
+                            dst: lt_ok,
+                            op: IrBinOp::Lt,
+                            mode: ArithMode::Wrapping,
+                            ty: u16t.clone(),
+                            lhs: raw_end,
+                            rhs: blen_v,
+                            site_id,
+                        });
+                        self.emit(IrInst::Assert {
+                            cond: lt_ok,
+                            site_id,
+                        });
+                        let one = self.fresh_val();
+                        self.emit(IrInst::ConstInt {
+                            dst: one,
+                            ty: u16t.clone(),
+                            val: 1,
+                        });
+                        let excl_v = self.fresh_val();
+                        self.emit(IrInst::BinOp {
+                            dst: excl_v,
+                            op: IrBinOp::Add,
+                            mode: ArithMode::Wrapping,
+                            ty: u16t.clone(),
+                            lhs: raw_end,
+                            rhs: one,
+                            site_id,
+                        });
+                        end_bounds_checked = true;
+                        (None, Some(excl_v))
+                    } else {
+                        (None, Some(raw_end))
+                    }
+                }
+            }
+        };
+
+        // Compile-time bounds checks
+        if let (Some(s), Some(e)) = (const_start, const_end)
+            && s > e
+        {
+            self.checker.error(
+                format!("sub-slice start ({s}) exceeds end ({e})"),
+                span,
+            );
+            return None;
+        }
+        if let Some(blen) = base_const_len {
+            if let Some(s) = const_start
+                && s > blen
+            {
+                self.checker.error(
+                    format!("sub-slice start ({s}) exceeds array length ({blen})"),
+                    span,
+                );
+                return None;
+            }
+            if let Some(e) = const_end
+                && e > blen
+            {
+                self.checker.error(
+                    format!("sub-slice end ({e}) exceeds array length ({blen})"),
+                    span,
+                );
+                return None;
+            }
+        }
+
+        // Materialize runtime `start_val` / `end_val` only when needed.
+        let materialize_opt_u16 = |this: &mut Self, c: Option<u16>, v: Option<ValueId>| -> ValueId {
+            if let Some(val) = v {
+                val
+            } else {
+                let d = this.fresh_val();
+                this.emit(IrInst::ConstInt {
+                    dst: d,
+                    ty: IrType::Int(IntType::U16),
+                    val: c.unwrap() as i64,
+                });
+                d
+            }
+        };
+
+        // Runtime bounds checks (omitted when statically proven in bounds)
+        if !(const_start.is_some() && const_end.is_some()) && const_start != Some(0) {
+            let sv = materialize_opt_u16(self, const_start, start_val_opt);
+            let ev = materialize_opt_u16(self, const_end, end_val_opt);
+            let ok = self.fresh_val();
+            self.emit(IrInst::BinOp {
+                dst: ok,
+                op: IrBinOp::Le,
+                mode: ArithMode::Wrapping,
+                ty: u16t.clone(),
+                lhs: sv,
+                rhs: ev,
+                site_id,
+            });
+            self.emit(IrInst::Assert { cond: ok, site_id });
+        }
+        if !end_bounds_checked && !(const_end.is_some() && base_const_len.is_some()) {
+            let ev = materialize_opt_u16(self, const_end, end_val_opt);
+            let blen_v = get_base_len_val(self, &mut materialized_base_len);
+            let ok = self.fresh_val();
+            self.emit(IrInst::BinOp {
+                dst: ok,
+                op: IrBinOp::Le,
+                mode: ArithMode::Wrapping,
+                ty: u16t.clone(),
+                lhs: ev,
+                rhs: blen_v,
+                site_id,
+            });
+            self.emit(IrInst::Assert { cond: ok, site_id });
+        }
+
+        // Compute sub-slice pointer and length
+        let elem_size = self.checker.program.type_size(&elem_ty);
+        let sub_ptr = match const_start {
+            Some(0) => base_ptr,
+            Some(s) => {
+                let Some(byte_off) = s.checked_mul(elem_size) else {
+                    self.checker.error("sub-slice byte offset overflows u16", span);
+                    return None;
+                };
+                let dst = self.fresh_val();
+                self.emit(IrInst::FieldAddr {
+                    dst,
+                    base: base_ptr,
+                    byte_offset: byte_off,
+                });
+                dst
+            }
+            None => {
+                let sv = start_val_opt.unwrap();
+                let dst = self.fresh_val();
+                self.emit(IrInst::IndexAddr {
+                    dst,
+                    base: base_ptr,
+                    index: sv,
+                    elem_size,
+                    len: 0,
+                    site_id,
+                });
+                dst
+            }
+        };
+
+        let sub_len = match (const_start, const_end) {
+            (Some(s), Some(e)) => {
+                let d = self.fresh_val();
+                self.emit(IrInst::ConstInt {
+                    dst: d,
+                    ty: u16t,
+                    val: (e - s) as i64,
+                });
+                d
+            }
+            (Some(0), None) => end_val_opt.unwrap(),
+            _ => {
+                let sv = materialize_opt_u16(self, const_start, start_val_opt);
+                let ev = materialize_opt_u16(self, const_end, end_val_opt);
+                let d = self.fresh_val();
+                self.emit(IrInst::BinOp {
+                    dst: d,
+                    op: IrBinOp::Sub,
+                    mode: ArithMode::Wrapping,
+                    ty: u16t,
+                    lhs: ev,
+                    rhs: sv,
+                    site_id,
+                });
+                d
+            }
+        };
+
+        let fat = self.fresh_val();
+        self.emit(IrInst::MakeSlice {
+            dst: fat,
+            ptr: sub_ptr,
+            len: sub_len,
+            ty: result_ty.clone(),
+        });
+        Some((fat, result_ty))
     }
 }

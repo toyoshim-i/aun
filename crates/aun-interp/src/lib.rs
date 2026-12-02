@@ -3506,4 +3506,41 @@ mod bcd_fast_boundary_tests {
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].1, TestOutcome::Passed, "{:?}", results);
     }
+
+    #[test]
+    fn issue115_subslice_interp() {
+        let src = r#"
+            const MSG: [u8; 8] = [10u8, 20u8, 30u8, 40u8, 50u8, 60u8, 70u8, 80u8];
+            static mut BUF: [u8; 6];
+
+            fn sum(s: &const [u8]) -> u16 {
+                let mut acc: u16 = 0u16;
+                for i in 0u16..s.len() { acc = acc +% (s[i] as u16); }
+                acc
+            }
+
+            fn inc_slice(s: &mut [u8]) {
+                for i in 0u16..s.len() { s[i] = s[i] +% 1u8; }
+            }
+
+            #[test]
+            fn test_subslice() {
+                assert!(sum(&MSG[2..5]) == 120u16);
+                assert!(sum(&MSG[2..=4]) == 120u16);
+                assert!(sum(&MSG[..3]) == 60u16);
+                assert!(sum(&MSG[6..]) == 150u16);
+                let sub: &const [u8] = &MSG[1..6];
+                assert!(sum(&sub[1..4]) == 120u16);
+                let a: u8 = 2u8;
+                let b: u8 = 5u8;
+                assert!(sum(&MSG[a..b]) == 120u16);
+                inc_slice(&mut BUF[1..4]);
+                assert!(BUF[0] == 0u8 && BUF[1] == 1u8 && BUF[3] == 1u8 && BUF[4] == 0u8);
+            }
+        "#;
+        let prog = aun_front::compile_str(0, src).expect("front compile");
+        let results = Interpreter::new().run_tests(&prog);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].1, TestOutcome::Passed, "{:?}", results);
+    }
 }

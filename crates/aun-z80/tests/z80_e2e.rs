@@ -19298,5 +19298,80 @@ fn z80_e2e_issue166_inlined_bool_and_chain_threads_to_short_circuit_branches() {
     );
 }
 
+#[test]
+fn z80_e2e_issue115_subslice_const_fold_and_runtime() {
+    let src = r#"
+        const MSG: [u8; 8] = [72u8, 69u8, 76u8, 76u8, 79u8, 33u8, 33u8, 0u8];
+        static mut BUF: [u8; 6];
+
+        #[inline(never)]
+        fn sum(s: &const [u8]) -> u16 {
+            let mut acc: u16 = 0u16;
+            let n: u8 = s.len() as u8;
+            for i in 0u8..n {
+                acc = acc +% (s[i as u16] as u16);
+            }
+            acc
+        }
+
+        #[inline(never)]
+        fn fill(s: &mut [u8], v: u8) {
+            let n: u8 = s.len() as u8;
+            for i in 0u8..n {
+                s[i as u16] = v;
+            }
+        }
+
+        pub fn main() -> u16 {
+            let a: u16 = sum(&MSG[2..5]);      // 76 + 76 + 79 = 231
+            let b: u16 = sum(&MSG[..2]);       // 72 + 69 = 141
+            let c: u16 = sum(&MSG[5..]);       // 33 + 33 + 0 = 66
+            let sub: &const [u8] = &MSG[1..6];
+            let d: u16 = sum(&sub[1..4]);      // 76 + 76 + 79 = 231
+            fill(&mut BUF[1..4], 5u8);
+            let e: u16 = (BUF[0] as u16) +% (BUF[1] as u16) +% (BUF[3] as u16) +% (BUF[4] as u16); // 10
+            a +% b +% c +% d +% e              // 231 + 141 + 66 + 231 + 10 = 679
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front");
+    for (label, base_opts) in [
+        ("debug", CompileOptions::debug()),
+        ("release", CompileOptions::release()),
+    ] {
+        let out = aun_z80::compile_z80_with_options(
+            &prog,
+            &[],
+            CompileOptions {
+                code_origin: 0x0100,
+                ram_base: 0x9000,
+                ..base_opts
+            },
+        )
+        .expect("compile_z80");
+        if label == "release" {
+            // Constant sub-slice `&MSG[2..5]` folds to `MSG + 2`.
+            assert!(
+                out.asm_listing.contains("MSG + 2"),
+                "expected constant sub-slice `&MSG[2..5]` to fold to `MSG + 2`:\n{}",
+                out.asm_listing
+            );
+        }
+        let mut cpu = Z80::new();
+        let mut hal = MockHal::default();
+        cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+            .copy_from_slice(&out.resident_bin);
+        cpu.sp = 0xBFFF;
+        cpu.write8(0xFFFF, 0x76);
+        cpu.push16(0xFFFF);
+        cpu.pc = out.code_origin;
+        cpu.halted = false;
+        while !cpu.halted {
+            assert!(cpu.steps < 50_000, "Z80 timeout on #115 ({label})");
+            cpu.step(&mut hal);
+        }
+        assert_eq!(cpu.hl(), 679, "Z80 mismatch on #115 ({label}):\n{}", out.asm_listing);
+    }
+}
+
 #[path = "support/lir_effects.rs"]
 mod lir_effects;
