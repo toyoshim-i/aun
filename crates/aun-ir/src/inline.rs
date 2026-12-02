@@ -112,8 +112,7 @@ fn has_uninlineable_inst(f: &IrFunction) -> bool {
     })
 }
 
-fn is_leaf_fn(f: &IrFunction) -> bool {
-    let consts = collect_fn_const_vals(f);
+fn is_call_free_fn(f: &IrFunction) -> bool {
     !f.blocks.iter().any(|bb| {
         bb.insts.iter().any(|inst| {
             matches!(
@@ -123,9 +122,19 @@ fn is_leaf_fn(f: &IrFunction) -> bool {
                     | IrInst::ExternCall { .. }
                     | IrInst::StateDispatch { .. }
                     | IrInst::StateTransition { .. }
-            ) || is_runtime_call_inst(inst, &consts)
+            )
         })
     })
+}
+
+fn is_leaf_fn(f: &IrFunction) -> bool {
+    let consts = collect_fn_const_vals(f);
+    is_call_free_fn(f)
+        && !f.blocks.iter().any(|bb| {
+            bb.insts
+                .iter()
+                .any(|inst| is_runtime_call_inst(inst, &consts))
+        })
 }
 
 fn collect_addr_taken_and_machine_fns(program: &IrProgram) -> (HashSet<u32>, HashSet<u32>) {
@@ -783,12 +792,17 @@ fn should_inline_site(
     } else {
         callee_cost
     };
-    let hot_helper_limit = if callee_is_leaf {
+    // Under OptGoal::Speed, a call-free helper (only runtime arithmetic helpers like
+    // `__aun_mul32`) called at <= 2 hot sites (`hot_dup_sites <= 1`) keeps the leaf
+    // hot-helper budget so its loop IV folds cleanly (#156), while multi-site arithmetic
+    // helpers (#140) remain out-of-line.
+    let hot_leaf_like = callee_is_leaf || (hot_dup_sites <= 1 && is_call_free_fn(callee));
+    let hot_helper_limit = if hot_leaf_like {
         MAX_HOT_LEAF_HELPER_INSTS
     } else {
         MAX_HOT_NONLEAF_HELPER_INSTS
     };
-    let total_dup_limit = if callee_is_leaf {
+    let total_dup_limit = if hot_leaf_like {
         MAX_HOT_LEAF_TOTAL_DUP_INSTS
     } else {
         MAX_HOT_NONLEAF_TOTAL_DUP_INSTS
@@ -3972,5 +3986,188 @@ mod tests {
                 "caller_{ci} must keep call to multi-site fixed-mul helper push_and_reflect"
             );
         }
+    }
+
+    #[test]
+    fn issue156_two_site_hot_mul32_helper_inlines_in_speed_mode() {
+        // #156: A call-free helper containing a 32-bit mul (runtime helper) that has ~42
+        // IR insts and is called at 2 sites inside a hot loop should still inline under
+        // OptGoal::Speed (hot_dup_sites == 1), unlike 4+-site helpers (#140).
+        let i32t = IrType::Int(IntType::I32);
+        let u8t = IrType::Int(IntType::U8);
+
+        let mut helper_insts = vec![
+            IrInst::LoadLocal { dst: 0, slot: 0, ty: i32t.clone() },
+            IrInst::LoadLocal { dst: 1, slot: 1, ty: i32t.clone() },
+            IrInst::BinOp {
+                dst: 2,
+                op: IrBinOp::Mul,
+                mode: ArithMode::Wrapping,
+                ty: i32t.clone(),
+                lhs: 0,
+                rhs: 1,
+                site_id: 0,
+            },
+        ];
+        let mut prev = 2u32;
+        let mut nv = 3u32;
+        for _ in 0..38 {
+            let d = nv;
+            nv += 1;
+            helper_insts.push(IrInst::BinOp {
+                dst: d,
+                op: IrBinOp::Add,
+                mode: ArithMode::Wrapping,
+                ty: i32t.clone(),
+                lhs: prev,
+                rhs: 0,
+                site_id: 0,
+            });
+            prev = d;
+        }
+        let helper = IrFunction {
+            id: 0,
+            name: "seg_proj_tq8".into(),
+            is_pub: false,
+            inline_hint: InlineHint::Auto,
+            param_count: 2,
+            locals: vec![
+                LocalSlot { id: 0, name: "a".into(), ty: i32t.clone(), mutable: false },
+                LocalSlot { id: 1, name: "b".into(), ty: i32t.clone(), mutable: false },
+            ],
+            ret_ty: i32t.clone(),
+            is_test: false,
+            expected_panic: None,
+            is_reentrant: false,
+            interrupt_source: None,
+            isr_using: None,
+            requires_banks: Vec::new(),
+            requires_di: false,
+            overlay_state: None,
+            owner_state: None,
+            mock_target: None,
+            export_name: None,
+            cycle_budget: None,
+            loop_bounds: HashMap::new(),
+            blocks: vec![BasicBlock {
+                id: 0,
+                insts: helper_insts,
+                term: Terminator::Return(Some(prev)),
+            }],
+            next_val: nv,
+        };
+        assert!(!is_leaf_fn(&helper));
+        assert!(is_call_free_fn(&helper));
+
+        let caller = IrFunction {
+            id: 1,
+            name: "collide_walls".into(),
+            is_pub: true,
+            inline_hint: InlineHint::Auto,
+            param_count: 2,
+            locals: vec![
+                LocalSlot { id: 0, name: "a".into(), ty: i32t.clone(), mutable: false },
+                LocalSlot { id: 1, name: "b".into(), ty: i32t.clone(), mutable: false },
+                LocalSlot { id: 2, name: "i".into(), ty: u8t.clone(), mutable: true },
+                LocalSlot { id: 3, name: "acc".into(), ty: i32t.clone(), mutable: true },
+            ],
+            ret_ty: i32t.clone(),
+            is_test: false,
+            expected_panic: None,
+            is_reentrant: false,
+            interrupt_source: None,
+            isr_using: None,
+            requires_banks: Vec::new(),
+            requires_di: false,
+            overlay_state: None,
+            owner_state: None,
+            mock_target: None,
+            export_name: None,
+            cycle_budget: None,
+            loop_bounds: HashMap::new(),
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    insts: vec![
+                        IrInst::ConstInt { dst: 0, ty: u8t.clone(), val: 0 },
+                        IrInst::StoreLocal { slot: 2, val: 0, ty: u8t.clone() },
+                        IrInst::ConstInt { dst: 1, ty: i32t.clone(), val: 0 },
+                        IrInst::StoreLocal { slot: 3, val: 1, ty: i32t.clone() },
+                    ],
+                    term: Terminator::Goto(1),
+                },
+                BasicBlock {
+                    id: 1,
+                    insts: vec![
+                        IrInst::LoadLocal { dst: 2, slot: 2, ty: u8t.clone() },
+                        IrInst::ConstInt { dst: 3, ty: u8t.clone(), val: 4 },
+                        IrInst::BinOp {
+                            dst: 4,
+                            op: IrBinOp::Lt,
+                            mode: ArithMode::Checked,
+                            ty: u8t.clone(),
+                            lhs: 2,
+                            rhs: 3,
+                            site_id: 0,
+                        },
+                    ],
+                    term: Terminator::Branch { cond: 4, then_bb: 2, else_bb: 3 },
+                },
+                BasicBlock {
+                    id: 2,
+                    insts: vec![
+                        IrInst::LoadLocal { dst: 5, slot: 0, ty: i32t.clone() },
+                        IrInst::LoadLocal { dst: 6, slot: 1, ty: i32t.clone() },
+                        IrInst::Call { dst: Some(7), func: 0, args: vec![5, 6] },
+                        IrInst::Call { dst: Some(8), func: 0, args: vec![6, 5] },
+                        IrInst::BinOp {
+                            dst: 9,
+                            op: IrBinOp::Add,
+                            mode: ArithMode::Wrapping,
+                            ty: i32t.clone(),
+                            lhs: 7,
+                            rhs: 8,
+                            site_id: 0,
+                        },
+                        IrInst::StoreLocal { slot: 3, val: 9, ty: i32t.clone() },
+                        IrInst::LoadLocal { dst: 10, slot: 2, ty: u8t.clone() },
+                        IrInst::ConstInt { dst: 11, ty: u8t.clone(), val: 1 },
+                        IrInst::BinOp {
+                            dst: 12,
+                            op: IrBinOp::Add,
+                            mode: ArithMode::Wrapping,
+                            ty: u8t.clone(),
+                            lhs: 10,
+                            rhs: 11,
+                            site_id: 0,
+                        },
+                        IrInst::StoreLocal { slot: 2, val: 12, ty: u8t.clone() },
+                    ],
+                    term: Terminator::Goto(1),
+                },
+                BasicBlock {
+                    id: 3,
+                    insts: vec![IrInst::LoadLocal { dst: 13, slot: 3, ty: i32t.clone() }],
+                    term: Terminator::Return(Some(13)),
+                },
+            ],
+            next_val: 14,
+        };
+
+        let mut prog = IrProgram {
+            functions: vec![helper, caller],
+            opt_goal: OptGoal::Speed,
+            ..Default::default()
+        };
+        inline_functions(&mut prog, &OptConfig::default());
+        let still_calls = prog.functions[1]
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .any(|i| matches!(i, IrInst::Call { func: 0, .. }));
+        assert!(
+            !still_calls,
+            "collide_walls must inline 2-site hot call-free mul32 helper under OptGoal::Speed"
+        );
     }
 }
