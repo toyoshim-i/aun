@@ -671,11 +671,96 @@ impl FnLowerer<'_> {
         args: &[Expr],
         span: Span,
     ) -> Option<(ValueId, IrType)> {
-        let addr = self.bcd_snapshot(addr, digits);
         if args.len() != 1 {
             self.checker.error("BCD method expects one argument", span);
             return None;
         }
+        // #147: `m.digit(k)` with a compile-time constant `k` reads the nibble in place
+        // (no snapshot, no `__aun_bcd_digit_N` call, and VRP knows the result is in 0..=9).
+        let const_digit_k = if method == "digit" {
+            match &args[0].kind {
+                ExprKind::IntLit { value, .. } => Some(*value as i64),
+                ExprKind::Ident(name) => self
+                    .checker
+                    .consts
+                    .get(name)
+                    .filter(|(ty, _)| *ty == IrType::Int(IntType::U8))
+                    .map(|(_, v)| *v),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(k) = const_digit_k {
+            let u8_ty = IrType::Int(IntType::U8);
+            if k < 0 || k >= i64::from(digits) {
+                let z = self.fresh_val();
+                self.emit(IrInst::ConstInt {
+                    dst: z,
+                    ty: u8_ty.clone(),
+                    val: 0,
+                });
+                self.val_ranges.insert(z, IntRange::new(0, 0));
+                return Some((z, u8_ty));
+            }
+            let site_id = self.checker.program.intern_site(span);
+            let byte_off = (k as u16) / 2;
+            let baddr = if byte_off == 0 {
+                addr
+            } else {
+                let a = self.fresh_val();
+                self.emit(IrInst::FieldAddr {
+                    dst: a,
+                    base: addr,
+                    byte_offset: byte_off,
+                });
+                a
+            };
+            let raw = self.fresh_val();
+            self.emit(IrInst::LoadPtr {
+                dst: raw,
+                addr: baddr,
+                ty: u8_ty.clone(),
+                volatile: false,
+            });
+            let dst = self.fresh_val();
+            if k % 2 == 0 {
+                let mask = self.fresh_val();
+                self.emit(IrInst::ConstInt {
+                    dst: mask,
+                    ty: u8_ty.clone(),
+                    val: 0x0F,
+                });
+                self.emit(IrInst::BinOp {
+                    dst,
+                    op: IrBinOp::BitAnd,
+                    mode: ArithMode::Wrapping,
+                    ty: u8_ty.clone(),
+                    lhs: raw,
+                    rhs: mask,
+                    site_id,
+                });
+            } else {
+                let sh = self.fresh_val();
+                self.emit(IrInst::ConstInt {
+                    dst: sh,
+                    ty: u8_ty.clone(),
+                    val: 4,
+                });
+                self.emit(IrInst::BinOp {
+                    dst,
+                    op: IrBinOp::Shr,
+                    mode: ArithMode::Wrapping,
+                    ty: u8_ty.clone(),
+                    lhs: raw,
+                    rhs: sh,
+                    site_id,
+                });
+            }
+            self.val_ranges.insert(dst, IntRange::new(0, 9));
+            return Some((dst, u8_ty));
+        }
+        let addr = self.bcd_snapshot(addr, digits);
         let mut body = String::new();
         read_bytes(&mut body, "l", "lhs", digits);
         let (arg, params, ret) = match method {

@@ -481,22 +481,34 @@ impl EmitCtx<'_> {
         }
         let diff = self.fresh_label("bcd_cmp_diff");
         let done = self.fresh_label("bcd_cmp_done");
-        for i in 0..n {
+        if n >= 3 {
+            let lp = self.fresh_label("bcd_cmp_lp");
+            emit_inst!(self.asm, Ld, b::r8(Reg8::B), b::arg(&n)).unwrap();
+            self.asm
+                .emit_item(crate::lir::LirItem::Label(format!("{}", lp)))
+                .unwrap();
             emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::mem(b::r16(Reg16::DE))).unwrap();
             emit_inst!(self.asm, Cp, b::mem(b::r16(Reg16::HL))).unwrap();
             emit_inst!(self.asm, Jr, b::symbol("nz".to_string()), b::arg(&diff)).unwrap();
-            if i + 1 < n {
-                emit_inst!(self.asm, Dec, b::r16(Reg16::HL)).unwrap();
-                emit_inst!(self.asm, Dec, b::r16(Reg16::DE)).unwrap();
+            emit_inst!(self.asm, Dec, b::r16(Reg16::HL)).unwrap();
+            emit_inst!(self.asm, Dec, b::r16(Reg16::DE)).unwrap();
+            emit_inst!(self.asm, Djnz, b::arg(&lp)).unwrap();
+        } else {
+            for i in 0..n {
+                emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::mem(b::r16(Reg16::DE))).unwrap();
+                emit_inst!(self.asm, Cp, b::mem(b::r16(Reg16::HL))).unwrap();
+                emit_inst!(self.asm, Jr, b::symbol("nz".to_string()), b::arg(&diff)).unwrap();
+                if i + 1 < n {
+                    emit_inst!(self.asm, Dec, b::r16(Reg16::HL)).unwrap();
+                    emit_inst!(self.asm, Dec, b::r16(Reg16::DE)).unwrap();
+                }
             }
         }
-        emit_inst!(
-            self.asm,
-            Ld,
-            b::r8(Reg8::A),
-            b::arg(&(u8::from(matches!(op, IrBinOp::Eq | IrBinOp::Le | IrBinOp::Ge))))
-        )
-        .unwrap();
+        if matches!(op, IrBinOp::Eq | IrBinOp::Le | IrBinOp::Ge) {
+            emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::imm(1)).unwrap();
+        } else {
+            emit_inst!(self.asm, Xor, b::r8(Reg8::A)).unwrap();
+        }
         emit_inst!(self.asm, Jr, b::arg(&done)).unwrap();
         self.asm
             .emit_item(crate::lir::LirItem::Label(format!("{}", diff)))

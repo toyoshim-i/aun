@@ -3143,8 +3143,20 @@ pub fn elide_bcd_operand_snapshots(program: &mut IrProgram) -> bool {
                         continue;
                     }
 
-                    // Verify the consuming BCD operation can safely read `src_ba` in place.
+                    // Verify the consuming operation can safely read `src_ba` in place.
                     let safe_consumer = match &bb.insts[consumer_idx] {
+                        IrInst::MemCopy {
+                            dst_addr: c_dst,
+                            src_addr: c_src,
+                            len: c_len,
+                        } => {
+                            *c_src == consumer_v
+                                && *c_dst != consumer_v
+                                && *c_len == len
+                                && val_addr.get(c_dst).is_some_and(|&out_ba| {
+                                    bcd_addrs_disjoint(out_ba, *c_len, src_ba, len)
+                                })
+                        }
                         IrInst::BcdCompare { lhs, rhs, .. } => {
                             *lhs == consumer_v || *rhs == consumer_v
                         }

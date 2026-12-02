@@ -17892,5 +17892,85 @@ fn z80_e2e_issue144_repeat_literal_inline_always_and_const_field_index() {
     assert_eq!(cpu.ram[0xD000 + 2 * 120 + 80], 36);
 }
 
+#[test]
+fn z80_e2e_issue147_bcd_const_digit_loop_cmp_and_single_ldir_copy() {
+    // #147:
+    // 1. `m.digit(const k)` reads the nibble in place (no snapshot, no `__aun_bcd_digit_*` helper).
+    // 2. BCD `!=` on multi-byte BCD uses a compact `djnz` loop instead of unrolling 5x.
+    // 3. `PREV = SC` between non-overlapping statics emits a single `ldir` (no temp snapshot).
+    let src = r#"
+        static mut SC: bcd<10> = 1234567890u32 as bcd<10>;
+        static mut PREV: bcd<10> = 0u32 as bcd<10>;
+        static mut LINE: [u8; 4] = [0u8; 4];
+
+        pub fn show_mult(raw: u16) -> u16 {
+            let m: bcd<4> = raw as bcd<4>;
+            LINE[0u8] = b'0' +% m.digit(3u8);
+            LINE[1u8] = b'0' +% m.digit(2u8);
+            LINE[2u8] = b'0' +% m.digit(1u8);
+            LINE[3u8] = b'0' +% m.digit(0u8);
+            ((LINE[0u8] as u16) << 8u16) | (LINE[3u8] as u16)
+        }
+
+        pub fn score_changed() -> u8 {
+            if SC != PREV {
+                PREV = SC;
+                return 1u8;
+            }
+            0u8
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front");
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("compile_z80");
+
+    let mult_body = out
+        .asm_listing
+        .split("show_mult:\n")
+        .nth(1)
+        .expect("show_mult")
+        .split("\n\n")
+        .next()
+        .unwrap();
+    assert!(
+        !mult_body.contains("__aun_bcd_digit_"),
+        "constant m.digit(k) must not call __aun_bcd_digit_*:\n{mult_body}"
+    );
+
+    let sc_body = out
+        .asm_listing
+        .split("score_changed:\n")
+        .nth(1)
+        .expect("score_changed")
+        .split("\n\n")
+        .next()
+        .unwrap();
+    assert!(
+        sc_body.contains("djnz"),
+        "bcd<10> != should use compact djnz loop:\n{sc_body}"
+    );
+    assert_eq!(
+        sc_body.matches("ldir").count(),
+        1,
+        "PREV = SC between disjoint statics should use a single ldir:\n{sc_body}"
+    );
+
+    // Runtime verification
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    if let Some(&init) = out.symbols.get("__aun_startup_init") {
+        cpu.call(&mut hal, init, 0, 50_000);
+    }
+    cpu.call(&mut hal, out.symbols["show_mult"], 4729, 100_000);
+    assert_eq!(cpu.hl(), ((b'4' as u16) << 8) | (b'9' as u16));
+
+    cpu.call(&mut hal, out.symbols["score_changed"], 0, 100_000);
+    assert_eq!(cpu.a, 1);
+    cpu.call(&mut hal, out.symbols["score_changed"], 0, 100_000);
+    assert_eq!(cpu.a, 0);
+}
+
 #[path = "support/lir_effects.rs"]
 mod lir_effects;
