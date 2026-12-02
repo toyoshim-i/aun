@@ -83,9 +83,9 @@ pub fn optimize_program_with_config(program: &mut IrProgram, cfg: &OptConfig) {
         optimize_function_with_config(func, cfg);
     }
     elide_bcd_operand_snapshots(program);
+    crate::inline::inline_functions(program, cfg);
     crate::specialize::specialize_call_contexts(program, cfg);
     crate::tabulate::tabulate_pure_functions(program);
-    crate::inline::inline_functions(program, cfg);
     if elide_bcd_operand_snapshots(program) {
         for func in &mut program.functions {
             run_cleanup_loop(func, cfg);
@@ -2912,6 +2912,11 @@ pub fn elide_bcd_operand_snapshots(program: &mut IrProgram) -> bool {
 pub fn thread_correlated_branches(func: &mut IrFunction) -> bool {
     let mut any_changed = false;
     for _ in 0..8 {
+        let loop_blocks: HashSet<BlockId> = crate::cfg::Cfg::build(func)
+            .natural_loops()
+            .iter()
+            .flat_map(|lp| lp.body.iter().copied())
+            .collect();
         let mut const_vals: HashMap<ValueId, i64> = HashMap::new();
         let mut bb_idx_map: HashMap<BlockId, usize> = HashMap::new();
         let mut def_block: HashMap<ValueId, BlockId> = HashMap::new();
@@ -2962,7 +2967,11 @@ pub fn thread_correlated_branches(func: &mut IrFunction) -> bool {
             else {
                 continue;
             };
-            if then_bb == else_bb || jbb.insts.len() < 2 || jbb.insts.len() > 7 {
+            if then_bb == else_bb
+                || jbb.insts.len() < 2
+                || jbb.insts.len() > 7
+                || loop_blocks.contains(&jbb.id)
+            {
                 continue;
             }
             // Require exactly 1 leading Phi and 1..=6 non-Phi instructions.

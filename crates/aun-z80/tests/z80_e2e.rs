@@ -4945,7 +4945,9 @@ fn z80_e2e_wcet_path_sensitive_loops_budgets_and_machine_dispatch() {
             acc
         }
     "#;
-    let while_prog = aun_front::compile_str(0, while_src).expect("while_src front");
+    let mut while_prog = aun_front::compile_str(0, while_src).expect("while_src front");
+    // Keep the pure loops intact to test #[max_iters] WCET scaling (speed mode tabulates pure u8->u8 loops).
+    while_prog.opt_goal = aun_ir::OptGoal::Size;
     let while_out = aun_z80::compile_z80_with_options(&while_prog, &[], CompileOptions::release())
         .expect("while_src under 4000T budget");
     let wait_wcet = *while_out.fn_wcet_tstates.get("wait_loop").unwrap();

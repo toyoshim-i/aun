@@ -81,9 +81,7 @@ fn sensitive_params(program: &IrProgram, callee_id: usize) -> HashSet<usize> {
                         | IrBinOp::Ge
                         | IrBinOp::Mul
                         | IrBinOp::Div
-                        | IrBinOp::Rem
-                        | IrBinOp::Shl
-                        | IrBinOp::Shr,
+                        | IrBinOp::Rem,
                     lhs,
                     rhs,
                     ..
@@ -91,6 +89,16 @@ fn sensitive_params(program: &IrProgram, callee_id: usize) -> HashSet<usize> {
                     if let Some(&p) = param_vals.get(lhs) {
                         sensitive.insert(p);
                     }
+                    if let Some(&p) = param_vals.get(rhs) {
+                        sensitive.insert(p);
+                    }
+                }
+                IrInst::BinOp {
+                    op: IrBinOp::Shl | IrBinOp::Shr,
+                    rhs,
+                    ..
+                } => {
+                    // Only a variable shift count (rhs) is cost-sensitive on 8-bit targets.
                     if let Some(&p) = param_vals.get(rhs) {
                         sensitive.insert(p);
                     }
@@ -140,6 +148,8 @@ pub fn specialize_call_contexts(program: &mut IrProgram, cfg: &OptConfig) -> usi
         let f = &program.functions[fid];
         if f.blocks.is_empty()
             || f.is_test
+            || f.is_reentrant
+            || f.inline_hint == crate::InlineHint::Never
             || f.mock_target.is_some()
             || f.interrupt_source.is_some()
             || program.is_isr_root(f)
@@ -225,7 +235,6 @@ pub fn specialize_call_contexts(program: &mut IrProgram, cfg: &OptConfig) -> usi
         }
 
         let orig_insts = fn_inst_count(program, callee_id);
-        let orig_blocks = program.functions[callee_id].blocks.len();
         let spec_map: HashMap<usize, ConstArg> = spec.iter().copied().collect();
 
         // Build specialized clone with specialized parameters removed from `locals[0..param_count]`.
@@ -282,10 +291,28 @@ pub fn specialize_call_contexts(program: &mut IrProgram, cfg: &OptConfig) -> usi
 
         optimize_function_with_config(&mut clone, cfg);
 
+        let count_expensive = |f: &crate::IrFunction| -> usize {
+            f.blocks
+                .iter()
+                .flat_map(|bb| bb.insts.iter())
+                .filter(|i| {
+                    matches!(
+                        i,
+                        IrInst::BinOp {
+                            op: IrBinOp::Mul | IrBinOp::Div | IrBinOp::Rem,
+                            ..
+                        }
+                    )
+                })
+                .count()
+        };
+        let orig_expensive = count_expensive(&program.functions[callee_id]);
+        let new_expensive = count_expensive(&clone);
         let new_insts: usize = clone.blocks.iter().map(|bb| bb.insts.len()).sum();
-        let new_blocks = clone.blocks.len();
-        // Accept the clone only when specialization measurably simplifies it (fewer blocks or >=20% fewer insts).
-        let simplified = new_blocks < orig_blocks || new_insts * 5 <= orig_insts * 4;
+        // Accept the clone only when specialization substantially simplifies it:
+        // folds an expensive mul/div/rem, or shrinks instruction count by >=25%.
+        let simplified =
+            new_expensive < orig_expensive || new_insts * 4 <= orig_insts * 3;
         if !simplified {
             continue;
         }

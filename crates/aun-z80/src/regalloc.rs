@@ -2079,6 +2079,8 @@ pub fn loop_add(n: u8) -> u8 {
 }
 ";
         let mut prog = aun_front::compile_str(0, src).expect("should compile");
+        // Keep the loop intact in this regalloc unit test (speed mode tabulates pure u8->u8 loops).
+        prog.opt_goal = aun_ir::OptGoal::Size;
         aun_ir::opt::optimize_program(&mut prog);
         let f = &prog.functions[0];
         assert!(

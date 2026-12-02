@@ -25,7 +25,7 @@ fn ret_elem_size(ty: &IrType) -> Option<u16> {
     }
 }
 
-fn is_pure_and_profitable(func: &IrFunction) -> bool {
+fn is_pure_and_profitable(func: &IrFunction, compact_domain: bool) -> bool {
     let mut inst_count = 0usize;
     let mut has_expensive = false;
     for bb in &func.blocks {
@@ -52,7 +52,7 @@ fn is_pure_and_profitable(func: &IrFunction) -> bool {
         }
     }
     let has_loop = !Cfg::build(func).natural_loops().is_empty();
-    has_loop || has_expensive || inst_count >= 10 || func.blocks.len() >= 3
+    has_loop || has_expensive || (compact_domain && (inst_count >= 10 || func.blocks.len() >= 3))
 }
 
 /// If every use of parameter slot 0 is immediately masked by `param & mask`
@@ -347,6 +347,8 @@ pub fn tabulate_pure_functions(program: &mut IrProgram) -> usize {
         let f = &program.functions[fid];
         if f.blocks.is_empty()
             || f.is_test
+            || f.is_reentrant
+            || f.inline_hint == crate::InlineHint::Never
             || f.mock_target.is_some()
             || f.interrupt_source.is_some()
             || program.is_isr_root(f)
@@ -363,12 +365,11 @@ pub fn tabulate_pure_functions(program: &mut IrProgram) -> usize {
         let Some(elem_size) = ret_elem_size(&f.ret_ty) else {
             continue;
         };
-        if !is_pure_and_profitable(f) {
-            continue;
-        }
-
         let masked_len = detect_masked_domain(f);
         let domain_len: u16 = masked_len.unwrap_or(256);
+        if !is_pure_and_profitable(f, domain_len <= 32) {
+            continue;
+        }
         let table_bytes = (domain_len as usize) * (elem_size as usize);
         if table_bytes > MAX_TABLE_BYTES || total_lut_bytes + table_bytes > MAX_TOTAL_LUT_BYTES {
             continue;
@@ -391,6 +392,11 @@ pub fn tabulate_pure_functions(program: &mut IrProgram) -> usize {
             }
         }
         if !all_ok {
+            continue;
+        }
+        // Skip degenerate constant-valued tables where every entry is identical.
+        let elem_w = elem_size as usize;
+        if init.len() >= elem_w * 2 && init.chunks_exact(elem_w).all(|c| c == &init[..elem_w]) {
             continue;
         }
 
