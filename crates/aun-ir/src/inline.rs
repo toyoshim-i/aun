@@ -5,8 +5,8 @@
 //! dead non-public callees so backends reserve zero RAM/ROM for them.
 
 use crate::{
-    BlockId, InlineHint, IrFnTarget, IrFunction, IrInst, IrProgram, IrType, LocalSlot, OptGoal,
-    SlotId, Terminator, ValueId,
+    BlockId, InlineHint, IntType, IrBinOp, IrFnTarget, IrFunction, IrInst, IrProgram, IrType,
+    LocalSlot, OptGoal, SlotId, Terminator, ValueId,
     cfg::Cfg,
     opt::{self, OptConfig},
 };
@@ -25,8 +25,69 @@ const MAX_CALLER_INSTS_AFTER_INLINE: usize = 600;
 const MAX_HOT_CALLER_INSTS_AFTER_INLINE: usize = 800;
 const MAX_INLINE_ROUNDS: usize = 4;
 
+fn collect_fn_const_vals(f: &IrFunction) -> HashSet<ValueId> {
+    let mut consts = HashSet::new();
+    for bb in &f.blocks {
+        for inst in &bb.insts {
+            if let IrInst::ConstInt { dst, .. } | IrInst::FixedInt { dst, .. } = inst {
+                consts.insert(*dst);
+            }
+        }
+    }
+    consts
+}
+
+/// Returns `true` when `inst` lowers to a runtime helper call on 8-bit targets
+/// (clobbering caller-saved registers and emitting arg setup + `call`), so the
+/// inliner treats the containing function as non-leaf and accounts for call size.
+fn is_runtime_call_inst(inst: &IrInst, consts: &HashSet<ValueId>) -> bool {
+    match inst {
+        IrInst::BinOp {
+            op: IrBinOp::Mul,
+            ty,
+            lhs,
+            rhs,
+            ..
+        } => {
+            let wide_or_fixed = matches!(
+                ty,
+                IrType::Fixed { .. }
+                    | IrType::Int(IntType::U16 | IntType::I16 | IntType::U32 | IntType::I32)
+            );
+            wide_or_fixed && !consts.contains(lhs) && !consts.contains(rhs)
+        }
+        IrInst::BinOp {
+            op: IrBinOp::Div | IrBinOp::Rem,
+            ty,
+            rhs,
+            ..
+        } => {
+            let wide_or_fixed = matches!(
+                ty,
+                IrType::Fixed { .. }
+                    | IrType::Int(IntType::U16 | IntType::I16 | IntType::U32 | IntType::I32)
+            );
+            wide_or_fixed && !consts.contains(rhs)
+        }
+        IrInst::BcdFromInt { .. } | IrInst::BcdChain { .. } => true,
+        _ => false,
+    }
+}
+
 fn fn_inst_cost(f: &IrFunction) -> usize {
-    f.blocks.iter().map(|b| b.insts.len() + 1).sum()
+    let consts = collect_fn_const_vals(f);
+    f.blocks
+        .iter()
+        .map(|b| {
+            let extra: usize = b
+                .insts
+                .iter()
+                .filter(|i| is_runtime_call_inst(i, &consts))
+                .count()
+                * 3;
+            b.insts.len() + 1 + extra
+        })
+        .sum()
 }
 
 fn has_uninlineable_inst(f: &IrFunction) -> bool {
@@ -52,6 +113,7 @@ fn has_uninlineable_inst(f: &IrFunction) -> bool {
 }
 
 fn is_leaf_fn(f: &IrFunction) -> bool {
+    let consts = collect_fn_const_vals(f);
     !f.blocks.iter().any(|bb| {
         bb.insts.iter().any(|inst| {
             matches!(
@@ -61,7 +123,7 @@ fn is_leaf_fn(f: &IrFunction) -> bool {
                     | IrInst::ExternCall { .. }
                     | IrInst::StateDispatch { .. }
                     | IrInst::StateTransition { .. }
-            )
+            ) || is_runtime_call_inst(inst, &consts)
         })
     })
 }
@@ -3730,5 +3792,184 @@ mod tests {
         // #[inline(never)] (3) and #[cold] (4) must NOT inline into Resident main (8)
         assert_eq!(calls_to(8, 3), 1, "#[inline(never)] must stay out-of-line");
         assert_eq!(calls_to(8, 4), 1, "#[cold] must stay out-of-line");
+    }
+
+    #[test]
+    fn issue140_multi_site_fixed_mul_helper_stays_out_of_line() {
+        let q88 = IrType::Fixed {
+            base: IntType::I16,
+            frac_bits: 8,
+        };
+        let u8t = IrType::Int(IntType::U8);
+
+        // Build a 7-multiply fixed-point helper (~17 IR insts + 7*3 runtime-call weight = 39 > 36)
+        // that must NOT be treated as a leaf or duplicated into 4 hot callers.
+        let mut h_insts = vec![
+            IrInst::LoadLocal { dst: 0, slot: 0, ty: q88.clone() },
+            IrInst::LoadLocal { dst: 1, slot: 1, ty: q88.clone() },
+        ];
+        let mut cur = 0u32;
+        let mut next_v = 2u32;
+        for _ in 0..7 {
+            let m = next_v;
+            next_v += 1;
+            h_insts.push(IrInst::BinOp {
+                dst: m,
+                op: IrBinOp::Mul,
+                mode: ArithMode::Wrapping,
+                ty: q88.clone(),
+                lhs: cur,
+                rhs: 1,
+                site_id: 0,
+            });
+            let a = next_v;
+            next_v += 1;
+            h_insts.push(IrInst::BinOp {
+                dst: a,
+                op: IrBinOp::Add,
+                mode: ArithMode::Wrapping,
+                ty: q88.clone(),
+                lhs: m,
+                rhs: 1,
+                site_id: 0,
+            });
+            cur = a;
+        }
+        let helper = IrFunction {
+            id: 0,
+            name: "push_and_reflect".into(),
+            is_pub: false,
+            inline_hint: InlineHint::Auto,
+            param_count: 2,
+            locals: vec![
+                LocalSlot { id: 0, name: "a".into(), ty: q88.clone(), mutable: false },
+                LocalSlot { id: 1, name: "b".into(), ty: q88.clone(), mutable: false },
+            ],
+            ret_ty: q88.clone(),
+            is_test: false,
+            expected_panic: None,
+            is_reentrant: false,
+            interrupt_source: None,
+            isr_using: None,
+            requires_banks: Vec::new(),
+            requires_di: false,
+            overlay_state: None,
+            owner_state: None,
+            mock_target: None,
+            export_name: None,
+            cycle_budget: None,
+            loop_bounds: HashMap::new(),
+            blocks: vec![BasicBlock {
+                id: 0,
+                insts: h_insts,
+                term: Terminator::Return(Some(cur)),
+            }],
+            next_val: next_v,
+        };
+        assert!(!is_leaf_fn(&helper), "fixed-point multiply helper must not be classified as leaf");
+
+        let mut functions = vec![helper];
+        for ci in 1u32..=4u32 {
+            // Each caller calls push_and_reflect inside a bounded loop.
+            functions.push(IrFunction {
+                id: ci,
+                name: format!("caller_{ci}"),
+                is_pub: true,
+                inline_hint: InlineHint::Auto,
+                param_count: 2,
+                locals: vec![
+                    LocalSlot { id: 0, name: "x".into(), ty: q88.clone(), mutable: true },
+                    LocalSlot { id: 1, name: "y".into(), ty: q88.clone(), mutable: false },
+                    LocalSlot { id: 2, name: "i".into(), ty: u8t.clone(), mutable: true },
+                ],
+                ret_ty: q88.clone(),
+                is_test: false,
+                expected_panic: None,
+                is_reentrant: false,
+                interrupt_source: None,
+                isr_using: None,
+                requires_banks: Vec::new(),
+                requires_di: false,
+                overlay_state: None,
+                owner_state: None,
+                mock_target: None,
+                export_name: None,
+                cycle_budget: None,
+                loop_bounds: HashMap::new(),
+                blocks: vec![
+                    BasicBlock {
+                        id: 0,
+                        insts: vec![
+                            IrInst::ConstInt { dst: 0, ty: u8t.clone(), val: 0 },
+                            IrInst::StoreLocal { slot: 2, val: 0, ty: u8t.clone() },
+                        ],
+                        term: Terminator::Goto(1),
+                    },
+                    BasicBlock {
+                        id: 1,
+                        insts: vec![
+                            IrInst::LoadLocal { dst: 1, slot: 2, ty: u8t.clone() },
+                            IrInst::ConstInt { dst: 2, ty: u8t.clone(), val: 4 },
+                            IrInst::BinOp {
+                                dst: 3,
+                                op: IrBinOp::Lt,
+                                mode: ArithMode::Wrapping,
+                                ty: u8t.clone(),
+                                lhs: 1,
+                                rhs: 2,
+                                site_id: 0,
+                            },
+                        ],
+                        term: Terminator::Branch { cond: 3, then_bb: 2, else_bb: 3 },
+                    },
+                    BasicBlock {
+                        id: 2,
+                        insts: vec![
+                            IrInst::LoadLocal { dst: 4, slot: 0, ty: q88.clone() },
+                            IrInst::LoadLocal { dst: 5, slot: 1, ty: q88.clone() },
+                            IrInst::Call { dst: Some(6), func: 0, args: vec![4, 5] },
+                            IrInst::StoreLocal { slot: 0, val: 6, ty: q88.clone() },
+                            IrInst::LoadLocal { dst: 7, slot: 2, ty: u8t.clone() },
+                            IrInst::ConstInt { dst: 8, ty: u8t.clone(), val: 1 },
+                            IrInst::BinOp {
+                                dst: 9,
+                                op: IrBinOp::Add,
+                                mode: ArithMode::Wrapping,
+                                ty: u8t.clone(),
+                                lhs: 7,
+                                rhs: 8,
+                                site_id: 0,
+                            },
+                            IrInst::StoreLocal { slot: 2, val: 9, ty: u8t.clone() },
+                        ],
+                        term: Terminator::Goto(1),
+                    },
+                    BasicBlock {
+                        id: 3,
+                        insts: vec![IrInst::LoadLocal { dst: 10, slot: 0, ty: q88.clone() }],
+                        term: Terminator::Return(Some(10)),
+                    },
+                ],
+                next_val: 11,
+            });
+        }
+
+        let mut prog = IrProgram {
+            functions,
+            opt_goal: OptGoal::Speed,
+            ..Default::default()
+        };
+        inline_functions(&mut prog, &OptConfig::default());
+        for ci in 1..=4 {
+            let still_calls = prog.functions[ci]
+                .blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .any(|i| matches!(i, IrInst::Call { func: 0, .. }));
+            assert!(
+                still_calls,
+                "caller_{ci} must keep call to multi-site fixed-mul helper push_and_reflect"
+            );
+        }
     }
 }
