@@ -18084,5 +18084,91 @@ fn z80_e2e_issue149_4th_arg_enum_match_and_select() {
     assert_eq!(cpu.a, 17);
 }
 
+#[test]
+fn z80_e2e_issue148_fixed_static_locals_rematerialize_across_calls() {
+    // #148: Locals loaded from a fixed-address static that is not written by intervening
+    // calls must be rematerialized directly from the static instead of spilled to Uchiguri RAM.
+    let src = r#"
+        struct St { a: u8, b: u8, c: u8, d: u8 }
+        static mut G: St @ 0xD200u16;
+        static mut LINE: [u8; 8] = [0u8; 8];
+
+        #[inline(never)]
+        fn put(pos: u8, v: u8) {
+            LINE[pos] = v;
+        }
+
+        #[inline(never)]
+        fn clobber_g(v: u8) {
+            G.c = v;
+        }
+
+        pub fn draw() -> u8 {
+            let a: u8 = G.a;
+            let b: u8 = G.b;
+            let c: u8 = G.c;
+            put(0u8, a);
+            put(1u8, b);
+            put(2u8, c);
+            put(3u8, a +% b +% c);
+            LINE[3u8]
+        }
+
+        pub fn draw_clobbered() -> u8 {
+            let a: u8 = G.a;
+            let b: u8 = G.b;
+            let c: u8 = G.c;
+            clobber_g(99u8);
+            put(0u8, a);
+            put(1u8, b);
+            put(2u8, c);
+            put(3u8, a +% b +% c);
+            LINE[3u8]
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front");
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("compile_z80");
+
+    let draw_body = out
+        .asm_listing
+        .split("draw:\n")
+        .nth(1)
+        .expect("draw")
+        .split("\n\n")
+        .next()
+        .unwrap();
+    // No spill stores to __aun_ram inside `draw` (a, b, c reload directly from 0xD200..0xD202).
+    assert!(
+        !draw_body.contains("ld (__aun_ram"),
+        "draw should rematerialize G.a/b/c from 0xD200..0xD202 instead of spilling to __aun_ram:\n{draw_body}"
+    );
+    assert!(
+        draw_body.contains("ld a, (0xD202)"),
+        "draw should reload G.c directly from 0xD202:\n{draw_body}"
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    if let Some(&init) = out.symbols.get("__aun_startup_init") {
+        cpu.call(&mut hal, init, 0, 50_000);
+    }
+    cpu.ram[0xD200] = 10;
+    cpu.ram[0xD201] = 20;
+    cpu.ram[0xD202] = 30;
+    cpu.call(&mut hal, out.symbols["draw"], 0, 100_000);
+    assert_eq!(cpu.a, 60);
+
+    // Soundness: when a callee mutates G.c, `c` must keep its snapshot (30, not 99).
+    cpu.ram[0xD200] = 10;
+    cpu.ram[0xD201] = 20;
+    cpu.ram[0xD202] = 30;
+    cpu.call(&mut hal, out.symbols["draw_clobbered"], 0, 100_000);
+    assert_eq!(cpu.a, 60);
+    assert_eq!(cpu.ram[0xD202], 99);
+}
+
 #[path = "support/lir_effects.rs"]
 mod lir_effects;

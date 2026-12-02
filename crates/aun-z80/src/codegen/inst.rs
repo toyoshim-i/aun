@@ -373,6 +373,8 @@ impl<'a> EmitCtx<'a> {
                         IndexKey::Reg(rk) => !rk.mask().intersects(reg.mask()),
                         IndexKey::Mem(..) | IndexKey::Const(_) => true,
                     });
+                } else if self.fa.remat_global_slots.contains_key(slot) {
+                    // Rematerialized global slot: StoreLocal is elided, no RAM slot written.
                 } else {
                     let sa = self.layout.slot_addrs[&(self.func.id, *slot)];
                     let ssz = self.program.type_size(ty).clamp(1, 4);
@@ -740,6 +742,12 @@ impl<'a> EmitCtx<'a> {
                     } else if let Some(RegLoc::DE) = self.fa.reg_alloc.slot_reg(*slot) {
                         emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::r8(Reg8::D)).unwrap();
                         emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::E)).unwrap();
+                    } else if let Some(&(gid, off)) = self.fa.remat_global_slots.get(slot) {
+                        let g = &self.program.globals[gid as usize];
+                        let ga = self.layout.global_addrs[&gid].wrapping_add(off);
+                        let is_u = g.fixed_addr.is_none() && g.space.is_none();
+                        let sa_mem = self.fmt_addr_mem(ga, is_u);
+                        emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::arg(&sa_mem)).unwrap();
                     } else {
                         let sa_mem =
                             self.fmt_ram_mem(self.layout.slot_addrs[&(self.func.id, *slot)]);
@@ -791,6 +799,56 @@ impl<'a> EmitCtx<'a> {
                     }
                     return Ok(());
                 }
+                if let Some(&(gid, off)) = self.fa.remat_global_slots.get(slot) {
+                    let g = &self.program.globals[gid as usize];
+                    let ga = self.layout.global_addrs[&gid].wrapping_add(off);
+                    let is_u = g.fixed_addr.is_none() && g.space.is_none();
+                    let src = ConstAddrSrc::Global(gid);
+                    if !self.fa.direct_reg_dsts.contains_key(dst)
+                        && can_alias_const_addr_load(
+                            self.program,
+                            self.func,
+                            bb_idx,
+                            inst_idx,
+                            *dst,
+                            src,
+                        )
+                    {
+                        self.const_addr_loads.insert(*dst, (ga, is_u));
+                        self.const_addr_srcs.insert(*dst, src);
+                        return Ok(());
+                    }
+                    let da = self.val_addr(*dst);
+                    let sa_mem = self.fmt_addr_mem(ga, is_u);
+                    let da_mem = self.fmt_dst_mem(*dst);
+                    match self.program.type_size(ty) {
+                        1 => {
+                            self.invalidate_hl_ram(da, 1);
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::arg(&sa_mem)).unwrap();
+                            emit_inst!(self.asm, Ld, b::arg(&da_mem), b::r8(Reg8::A)).unwrap();
+                        }
+                        2 => {
+                            self.clear_hl_tracking();
+                            emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::arg(&sa_mem)).unwrap();
+                            emit_inst!(self.asm, Ld, b::arg(&da_mem), b::r16(Reg16::HL)).unwrap();
+                        }
+                        4 => {
+                            self.clear_hl_tracking();
+                            if matches!(ty, IrType::Slice { .. } | IrType::ConstSlice(_))
+                                && slice_val_only_uses_ptr(self.func, *dst)
+                            {
+                                emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::arg(&sa_mem))
+                                    .unwrap();
+                                emit_inst!(self.asm, Ld, b::arg(&da_mem), b::r16(Reg16::HL))
+                                    .unwrap();
+                            } else {
+                                self.emit_copy32(ga, is_u, da, true);
+                            }
+                        }
+                        _ => {}
+                    }
+                    return Ok(());
+                }
                 let sa = self.layout.slot_addrs[&(self.func.id, *slot)];
                 if can_alias_local_load(self.func, bb_idx, inst_idx, *dst, *slot) {
                     self.val_aliases.insert(*dst, sa);
@@ -828,6 +886,7 @@ impl<'a> EmitCtx<'a> {
             IrInst::StoreLocal { slot, val, ty } => {
                 if self.fa.is_ix_alias_slot(*slot)
                     || self.fa.iy_local_slot.is_some_and(|(s, _)| s == *slot)
+                    || self.fa.remat_global_slots.contains_key(slot)
                 {
                     return Ok(());
                 }
@@ -1197,7 +1256,8 @@ impl<'a> EmitCtx<'a> {
                     let ga = self.layout.global_addrs[global];
                     let is_u = g.fixed_addr.is_none() && g.space.is_none();
                     self.const_addrs.insert(*dst, (ga, is_u));
-                    self.const_addr_srcs.insert(*dst, ConstAddrSrc::Global);
+                    self.const_addr_srcs
+                        .insert(*dst, ConstAddrSrc::Global(*global));
                     if is_const_addr_always_folded(
                         self.program,
                         self.func,
@@ -1851,6 +1911,9 @@ impl<'a> EmitCtx<'a> {
                 ty,
                 volatile,
             } => {
+                if self.fa.remat_dead_loads.contains(dst) {
+                    return Ok(());
+                }
                 // If reading an IX-promoted param/alias pointer itself, `dst` IS `IX + disp`!
                 if !*volatile && let Some(&disp) = self.ix_param_addr_vals.get(addr) {
                     self.record_ix_addr(bb_idx, inst_idx, *dst, disp);

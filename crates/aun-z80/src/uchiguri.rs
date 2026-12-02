@@ -1291,8 +1291,9 @@ fn color_fn_locals(
             || fa.iy_stepped_slot == Some(s as SlotId)
             || fa.is_ix_alias_slot(s as SlotId)
             || fa.reg_alloc.slot_reg(s as SlotId).is_some()
+            || fa.remat_global_slots.contains_key(&(s as SlotId))
         {
-            // Kept in register (`IX`/`B`/`C`/`BC`) across its live range; never stored in RAM.
+            // Kept in register (`IX`/`B`/`C`/`BC`) or rematerialized from a global; never stored in RAM.
             continue;
         }
         let is_reg_param =
@@ -1503,7 +1504,8 @@ fn color_fn_scratch(
                         const_addr_vals.insert(d);
                         let g = &program.globals[*global as usize];
                         if !g.in_rom && !g.is_extern {
-                            const_addr_srcs.insert(d, crate::analysis::ConstAddrSrc::Global);
+                            const_addr_srcs
+                                .insert(d, crate::analysis::ConstAddrSrc::Global(*global));
                         }
                         crate::analysis::is_const_addr_always_folded(
                             program,
@@ -1550,6 +1552,16 @@ fn color_fn_scratch(
                                     d,
                                     reg,
                                 )
+                            } else if let Some(&(gid, _)) = fa.remat_global_slots.get(slot) {
+                                let src = crate::analysis::ConstAddrSrc::Global(gid);
+                                let aliased = !fa.direct_reg_dsts.contains_key(&d)
+                                    && crate::analysis::can_alias_const_addr_load(
+                                        program, func, bi, ii, d, src,
+                                    );
+                                if aliased {
+                                    const_addr_load_srcs.insert(d, src);
+                                }
+                                aliased
                             } else {
                                 let aliased =
                                     crate::analysis::can_alias_local_load(func, bi, ii, d, *slot);
@@ -1578,6 +1590,16 @@ fn color_fn_scratch(
                                 d,
                                 reg,
                             )
+                        } else if let Some(&(gid, _)) = fa.remat_global_slots.get(slot) {
+                            let src = crate::analysis::ConstAddrSrc::Global(gid);
+                            let aliased = !fa.direct_reg_dsts.contains_key(&d)
+                                && crate::analysis::can_alias_const_addr_load(
+                                    program, func, bi, ii, d, src,
+                                );
+                            if aliased {
+                                const_addr_load_srcs.insert(d, src);
+                            }
+                            aliased
                         } else {
                             let aliased = crate::analysis::can_alias_local_load(func, bi, ii, d, *slot);
                             if aliased {
@@ -1693,7 +1715,9 @@ fn color_fn_scratch(
                     } => {
                         let sz = program.type_size(ty);
                         let cur_ix = if in_inner { &inner_ix_vals } else { &ix_vals };
-                        if !*volatile && let Some(&disp) = ix_param_addr_vals.get(addr) {
+                        if fa.remat_dead_loads.contains(&d) {
+                            true
+                        } else if !*volatile && let Some(&disp) = ix_param_addr_vals.get(addr) {
                             if in_inner {
                                 inner_ix_vals.insert(d, disp);
                             } else {

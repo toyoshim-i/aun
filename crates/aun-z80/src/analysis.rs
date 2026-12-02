@@ -85,7 +85,7 @@ pub struct IxLoopLockstep {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum ConstAddrSrc {
-    Global,
+    Global(u32),
     Local(SlotId),
 }
 
@@ -152,6 +152,11 @@ pub struct FnAnalysis {
     pub fused_cmp_dsts: BTreeSet<ValueId>,
     /// Single-use 1B/2B values written directly into a register-allocated `StoreLocal` target.
     pub direct_reg_dsts: HashMap<ValueId, RegLoc>,
+    /// Spilled single-def scalar local slots rematerialized directly from a non-volatile
+    /// constant-offset global `(global_id, byte_offset)` instead of spilled to Uchiguri RAM (#148).
+    pub remat_global_slots: HashMap<SlotId, (u32, u16)>,
+    /// `LoadPtr` destination values whose sole consumer was a rematerialized `StoreLocal` (#148).
+    pub remat_dead_loads: HashSet<ValueId>,
     pub byte_copy_loops: Vec<ByteCopyLoop>,
 }
 
@@ -540,6 +545,8 @@ impl ProgramAnalysis {
                 val_sizes,
                 fused_cmp_dsts,
                 direct_reg_dsts: HashMap::new(),
+                remat_global_slots: HashMap::new(),
+                remat_dead_loads: HashSet::new(),
                 byte_copy_loops,
             });
         }
@@ -1069,6 +1076,10 @@ impl ProgramAnalysis {
         }
         for (i, func) in program.functions.iter().enumerate() {
             fns[i].direct_reg_dsts = collect_direct_reg_dsts(program, func, &fns[i].reg_alloc);
+            let (remat_slots, remat_dead_loads) =
+                collect_remat_global_slots(program, func, &fns[i]);
+            fns[i].remat_global_slots = remat_slots;
+            fns[i].remat_dead_loads = remat_dead_loads;
         }
         Self { fns, fn_clobbers }
     }
@@ -1686,6 +1697,19 @@ pub(crate) fn can_alias_const_addr_load(
     } else {
         return true;
     };
+    let fn_bases = collect_global_bases(func);
+    let fn_local_addrs = collect_local_addrs(func);
+    // If any ISR exists and may write the target global, do not rematerialize across calls/stores.
+    let target_gid_opt = match src {
+        ConstAddrSrc::Global(gid) => Some(gid),
+        ConstAddrSrc::Local(_) => None,
+    };
+    let isr_may_write_target = target_gid_opt.is_some_and(|gid| {
+        program
+            .functions
+            .iter()
+            .any(|f| program.is_isr_root(f) && callee_may_write_global(program, f.id, gid))
+    });
     for inst in &bb.insts[inst_idx + 1..end_idx] {
         match inst {
             IrInst::StoreLocal { slot, .. } => {
@@ -1693,11 +1717,30 @@ pub(crate) fn can_alias_const_addr_load(
                     return false;
                 }
             }
+            IrInst::StorePtr { addr, .. }
+            | IrInst::MemSet { dst_addr: addr, .. }
+            | IrInst::MemCopy { dst_addr: addr, .. }
+            | IrInst::MemFill { dst_addr: addr, .. } => {
+                let safe = target_gid_opt.is_some_and(|gid| {
+                    !isr_may_write_target
+                        && (fn_local_addrs.contains(addr)
+                            || fn_bases
+                                .get(addr)
+                                .is_some_and(|&wg| globals_disjoint(program, wg, gid)))
+                });
+                if !safe {
+                    return false;
+                }
+            }
+            IrInst::Call { func: cid, .. } => {
+                let safe = target_gid_opt.is_some_and(|gid| {
+                    !isr_may_write_target && !callee_may_write_global(program, *cid, gid)
+                });
+                if !safe {
+                    return false;
+                }
+            }
             IrInst::LoadPtr { volatile: true, .. }
-            | IrInst::StorePtr { .. }
-            | IrInst::MemSet { .. }
-            | IrInst::MemCopy { .. }
-            | IrInst::MemFill { .. }
             | IrInst::PoolAlloc { .. }
             | IrInst::PoolFree { .. }
             | IrInst::QueuePush { .. }
@@ -1706,7 +1749,6 @@ pub(crate) fn can_alias_const_addr_load(
             | IrInst::BankExit { .. }
             | IrInst::CriticalEnter
             | IrInst::CriticalExit
-            | IrInst::Call { .. }
             | IrInst::CallIndirect { .. }
             | IrInst::ExternCall { .. }
             | IrInst::StateDispatch { .. }
@@ -1716,6 +1758,378 @@ pub(crate) fn can_alias_const_addr_load(
         }
     }
     true
+}
+
+fn globals_disjoint(program: &IrProgram, g1: u32, g2: u32) -> bool {
+    if g1 == g2 {
+        return false;
+    }
+    let d1 = &program.globals[g1 as usize];
+    let d2 = &program.globals[g2 as usize];
+    if let (Some(a1), Some(a2)) = (d1.fixed_addr, d2.fixed_addr) {
+        let s1 = program.type_size(&d1.ty);
+        let s2 = program.type_size(&d2.ty);
+        let e1 = u32::from(a1) + u32::from(s1);
+        let e2 = u32::from(a2) + u32::from(s2);
+        return e1 <= u32::from(a2) || e2 <= u32::from(a1);
+    }
+    // Two non-overlapping globals (at least one Uchiguri-allocated) are disjoint.
+    true
+}
+
+fn collect_global_bases(f: &IrFunction) -> HashMap<ValueId, u32> {
+    let mut bases: HashMap<ValueId, u32> = HashMap::new();
+    for b in &f.blocks {
+        for inst in &b.insts {
+            if let IrInst::AddrGlobal { dst, global } = inst {
+                bases.insert(*dst, *global);
+            }
+        }
+    }
+    loop {
+        let mut ch = false;
+        for b in &f.blocks {
+            for inst in &b.insts {
+                match inst {
+                    IrInst::FieldAddr { dst, base, .. }
+                    | IrInst::IndexAddr { dst, base, .. } => {
+                        if !bases.contains_key(dst)
+                            && let Some(&g) = bases.get(base)
+                        {
+                            bases.insert(*dst, g);
+                            ch = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !ch {
+            break;
+        }
+    }
+    bases
+}
+
+fn collect_local_addrs(f: &IrFunction) -> HashSet<ValueId> {
+    let mut locals: HashSet<ValueId> = HashSet::new();
+    for b in &f.blocks {
+        for inst in &b.insts {
+            if let IrInst::AddrLocal { dst, .. } = inst {
+                locals.insert(*dst);
+            }
+        }
+    }
+    loop {
+        let mut ch = false;
+        for b in &f.blocks {
+            for inst in &b.insts {
+                match inst {
+                    IrInst::FieldAddr { dst, base, .. }
+                    | IrInst::IndexAddr { dst, base, .. } => {
+                        if !locals.contains(dst) && locals.contains(base) {
+                            locals.insert(*dst);
+                            ch = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !ch {
+            break;
+        }
+    }
+    locals
+}
+
+fn callee_may_write_global(program: &IrProgram, start_cid: u32, target_gid: u32) -> bool {
+    let gdef = &program.globals[target_gid as usize];
+    if gdef.volatile || gdef.owned_by_irq.is_some() {
+        return true;
+    }
+    let mut visited: HashSet<u32> = HashSet::new();
+    let mut stack: Vec<u32> = vec![start_cid];
+    while let Some(cid) = stack.pop() {
+        if !visited.insert(cid) {
+            continue;
+        }
+        let Some(cf) = program.functions.get(cid as usize) else {
+            return true;
+        };
+        let cbases = collect_global_bases(cf);
+        let clocals = collect_local_addrs(cf);
+        for cbb in &cf.blocks {
+            for cinst in &cbb.insts {
+                match cinst {
+                    IrInst::Call { func: next_cid, .. } => {
+                        stack.push(*next_cid);
+                    }
+                    IrInst::StorePtr { addr, .. }
+                    | IrInst::MemSet { dst_addr: addr, .. }
+                    | IrInst::MemCopy { dst_addr: addr, .. }
+                    | IrInst::MemFill { dst_addr: addr, .. }
+                    | IrInst::BcdFromInt { out: addr, .. }
+                    | IrInst::BcdRight { out: addr, .. }
+                    | IrInst::BcdChain { out: addr, .. }
+                    | IrInst::PoolAlloc {
+                        pool_addr: addr, ..
+                    }
+                    | IrInst::PoolFree {
+                        pool_addr: addr, ..
+                    }
+                    | IrInst::QueuePush {
+                        queue_addr: addr, ..
+                    }
+                    | IrInst::QueuePop {
+                        queue_addr: addr, ..
+                    } => {
+                        if !clocals.contains(addr)
+                            && !cbases
+                                .get(addr)
+                                .is_some_and(|&wg| globals_disjoint(program, wg, target_gid))
+                        {
+                            return true;
+                        }
+                    }
+                    IrInst::ExternCall { .. }
+                    | IrInst::CallIndirect { .. }
+                    | IrInst::StateDispatch { .. }
+                    | IrInst::StateTransition { .. }
+                    | IrInst::InlineAsm { .. } => return true,
+                    _ => {}
+                }
+            }
+        }
+    }
+    false
+}
+
+fn inst_may_write_global(
+    program: &IrProgram,
+    inst: &IrInst,
+    fn_bases: &HashMap<ValueId, u32>,
+    fn_local_addrs: &HashSet<ValueId>,
+    gid: u32,
+) -> bool {
+    match inst {
+        IrInst::StorePtr { addr, .. }
+        | IrInst::MemSet { dst_addr: addr, .. }
+        | IrInst::MemCopy { dst_addr: addr, .. }
+        | IrInst::MemFill { dst_addr: addr, .. }
+        | IrInst::BcdFromInt { out: addr, .. }
+        | IrInst::BcdRight { out: addr, .. }
+        | IrInst::BcdChain { out: addr, .. }
+        | IrInst::PoolAlloc {
+            pool_addr: addr, ..
+        }
+        | IrInst::PoolFree {
+            pool_addr: addr, ..
+        }
+        | IrInst::QueuePush {
+            queue_addr: addr, ..
+        }
+        | IrInst::QueuePop {
+            queue_addr: addr, ..
+        } => {
+            !fn_local_addrs.contains(addr)
+                && !fn_bases
+                    .get(addr)
+                    .is_some_and(|&wg| globals_disjoint(program, wg, gid))
+        }
+        IrInst::Call { func: cid, .. } => callee_may_write_global(program, *cid, gid),
+        IrInst::ExternCall { .. }
+        | IrInst::CallIndirect { .. }
+        | IrInst::StateDispatch { .. }
+        | IrInst::StateTransition { .. }
+        | IrInst::InlineAsm { .. }
+        | IrInst::BankEnter { .. }
+        | IrInst::BankExit { .. } => true,
+        _ => false,
+    }
+}
+
+/// Identifies spilled single-def local slots whose sole `StoreLocal` copies a non-volatile
+/// constant-offset resident global that cannot be written while the slot is live (#148).
+fn collect_remat_global_slots(
+    program: &IrProgram,
+    func: &IrFunction,
+    fa: &FnAnalysis,
+) -> (HashMap<SlotId, (u32, u16)>, HashSet<ValueId>) {
+    let mut remat_slots = HashMap::new();
+    let mut dead_loads = HashSet::new();
+    let n_slots = func.locals.len();
+    if n_slots <= func.param_count || func.blocks.is_empty() {
+        return (remat_slots, dead_loads);
+    }
+
+    let mut const_ints: HashMap<ValueId, i64> = HashMap::new();
+    let mut const_global_addrs: HashMap<ValueId, (u32, u16)> = HashMap::new();
+    let mut store_sites: Vec<Vec<(usize, usize, ValueId)>> = vec![Vec::new(); n_slots];
+    let mut load_sites: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n_slots];
+    let mut addr_taken = vec![false; n_slots];
+
+    for (bi, bb) in func.blocks.iter().enumerate() {
+        for (ii, inst) in bb.insts.iter().enumerate() {
+            match inst {
+                IrInst::ConstInt { dst, val, .. } => {
+                    const_ints.insert(*dst, *val);
+                }
+                IrInst::AddrGlobal { dst, global } => {
+                    let g = &program.globals[*global as usize];
+                    if !g.in_rom && !g.is_extern && !g.volatile && g.owned_by_irq.is_none() {
+                        const_global_addrs.insert(*dst, (*global, 0));
+                    }
+                }
+                IrInst::FieldAddr {
+                    dst,
+                    base,
+                    byte_offset,
+                } => {
+                    if let Some(&(gid, off)) = const_global_addrs.get(base) {
+                        const_global_addrs.insert(*dst, (gid, off.wrapping_add(*byte_offset)));
+                    }
+                }
+                IrInst::IndexAddr {
+                    dst,
+                    base,
+                    index,
+                    elem_size,
+                    ..
+                } => {
+                    if let Some(&(gid, off)) = const_global_addrs.get(base)
+                        && let Some(&c_idx) = const_ints.get(index)
+                    {
+                        const_global_addrs.insert(
+                            *dst,
+                            (gid, off.wrapping_add((c_idx as u16).wrapping_mul(*elem_size))),
+                        );
+                    }
+                }
+                IrInst::Cast {
+                    dst,
+                    from_ty,
+                    to_ty,
+                    val,
+                } => {
+                    if program.type_size(from_ty) == 2
+                        && program.type_size(to_ty) == 2
+                        && let Some(&ga) = const_global_addrs.get(val)
+                    {
+                        const_global_addrs.insert(*dst, ga);
+                    }
+                }
+                IrInst::StoreLocal { slot, val, .. } => {
+                    let s = *slot as usize;
+                    if s < n_slots {
+                        store_sites[s].push((bi, ii, *val));
+                    }
+                }
+                IrInst::LoadLocal { slot, .. } => {
+                    let s = *slot as usize;
+                    if s < n_slots {
+                        load_sites[s].push((bi, ii));
+                    }
+                }
+                IrInst::AddrLocal { slot, .. } => {
+                    let s = *slot as usize;
+                    if s < n_slots {
+                        addr_taken[s] = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let fn_bases = collect_global_bases(func);
+    let fn_local_addrs = collect_local_addrs(func);
+
+    for s in func.param_count..n_slots {
+        let slot = s as SlotId;
+        if addr_taken[s]
+            || fa.escaped_locals.get(s).copied().unwrap_or(true)
+            || fa.ix_slot() == Some(slot)
+            || fa.iy_local_slot.is_some_and(|(is, _)| is == slot)
+            || fa.iy_stepped_slot == Some(slot)
+            || fa.is_ix_alias_slot(slot)
+            || fa.reg_alloc.slot_reg(slot).is_some()
+            || fa.byte_copy_loops.iter().any(|bcl| {
+                bcl.src_slot == slot || bcl.dst_slot == slot || bcl.cnt_slot == slot
+            })
+        {
+            continue;
+        }
+        let slot_sz = program.type_size(&func.locals[s].ty);
+        if !matches!(slot_sz, 1 | 2 | 4) {
+            continue;
+        }
+        if store_sites[s].len() != 1 || load_sites[s].is_empty() {
+            continue;
+        }
+        let (def_bi, def_ii, val) = store_sites[s][0];
+        if fa.direct_reg_dsts.contains_key(&val)
+            || fa.iy_bb_ptrs.values().any(|&v| v == val)
+            || fa.iy_fn_ptr == Some(val)
+        {
+            continue;
+        }
+        let Some((load_ii, gid, byte_off)) =
+            func.blocks[def_bi].insts[..def_ii]
+                .iter()
+                .enumerate()
+                .rev()
+                .find_map(|(ii, inst)| match inst {
+                    IrInst::LoadPtr {
+                        dst,
+                        addr,
+                        ty,
+                        volatile: false,
+                    } if *dst == val && program.type_size(ty) == slot_sz => {
+                        const_global_addrs.get(addr).map(|&(g, o)| (ii, g, o))
+                    }
+                    _ => None,
+                })
+        else {
+            continue;
+        };
+
+        // Any ISR that may write `gid` forbids rematerializing across live range.
+        if program
+            .functions
+            .iter()
+            .any(|f| program.is_isr_root(f) && callee_may_write_global(program, f.id, gid))
+        {
+            continue;
+        }
+
+        // Check whether any write to `gid` can occur between `load_ii` and any `LoadLocal(slot)`.
+        let all_in_def_bb_after = load_sites[s]
+            .iter()
+            .all(|&(lbi, lii)| lbi == def_bi && lii > def_ii);
+        let may_write = if all_in_def_bb_after {
+            let max_load_ii = load_sites[s].iter().map(|&(_, lii)| lii).max().unwrap();
+            func.blocks[def_bi].insts[load_ii + 1..max_load_ii]
+                .iter()
+                .any(|inst| inst_may_write_global(program, inst, &fn_bases, &fn_local_addrs, gid))
+        } else {
+            func.blocks.iter().any(|bb| {
+                bb.insts.iter().any(|inst| {
+                    inst_may_write_global(program, inst, &fn_bases, &fn_local_addrs, gid)
+                })
+            })
+        };
+        if may_write {
+            continue;
+        }
+
+        remat_slots.insert(slot, (gid, byte_off));
+        if count_val_uses(func, val) == 1 {
+            dead_loads.insert(val);
+        }
+    }
+
+    (remat_slots, dead_loads)
 }
 
 pub(crate) fn is_const_always_folded(
