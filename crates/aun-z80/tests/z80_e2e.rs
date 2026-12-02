@@ -18855,5 +18855,50 @@ fn z80_e2e_issue161_size_goal_shares_resident_memzero_across_overlays() {
     assert_eq!(cpu.a, 15);
 }
 
+#[test]
+fn z80_e2e_issue164_unaliased_struct_lit_stores_fields_directly() {
+    let src = r#"
+        struct Span { trk: u8, sec: u8, nsec: u8 }
+        struct Op { trk: u8, sec: u8, nsec: u8, dst: u16 }
+
+        const SPANS: [Span; 2] = [
+            Span { trk: 1u8, sec: 2u8, nsec: 3u8 },
+            Span { trk: 4u8, sec: 5u8, nsec: 6u8 },
+        ];
+
+        extern "asm" {
+            fn _load(op: u16 in HL) clobbers(A, B, C, D, E, H, L, F);
+        }
+
+        #[inline(never)]
+        fn load(sp: &Span, dst: u16) {
+            let op: Op = Op { trk: sp.trk, sec: sp.sec, nsec: sp.nsec, dst: dst };
+            _load(addr_of(op));
+        }
+
+        pub fn main() {
+            load(&SPANS[0], 0xC000u16);
+            load(&SPANS[1], 0xD000u16);
+        }
+    "#;
+    let mut prog = aun_front::compile_str(0, src).expect("front");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let (sdas, ram_bytes, _) =
+        aun_z80::compile_z80_sdasz80("issue164", &prog, CompileOptions::release())
+            .expect("sdasz80");
+    // Unaliased fresh local `op` (5 B) must not allocate extra RAM staging temporaries.
+    assert!(
+        ram_bytes <= 7,
+        "expected RAM <= 7 B without staging temporaries, got {ram_bytes} B:\n{sdas}"
+    );
+    // Count loads from `__aun_ram` inside `load:`: there should be none (only stores into `op`).
+    let load_body = sdas.split("load:\n").nth(1).unwrap_or("");
+    let load_fn = load_body.split("\n\n").next().unwrap_or(load_body);
+    assert!(
+        !load_fn.contains("ld a, (__aun_ram"),
+        "fresh struct literal should not reload staged temporaries from __aun_ram:\n{load_fn}"
+    );
+}
+
 #[path = "support/lir_effects.rs"]
 mod lir_effects;

@@ -2381,6 +2381,139 @@ impl<'a> FnLowerer<'a> {
         }
     }
 
+    fn expr_mentions_any_ident(expr: &Expr, names: &std::collections::HashSet<&str>) -> bool {
+        if names.is_empty() {
+            return false;
+        }
+        match &expr.kind {
+            ExprKind::IntLit { .. }
+            | ExprKind::BoolLit(_)
+            | ExprKind::StrLit(_)
+            | ExprKind::ByteStrLit(_) => false,
+            ExprKind::Ident(s) => names.contains(s.as_str()),
+            ExprKind::Path(segs) => segs.first().is_some_and(|s| names.contains(s.as_str())),
+            ExprKind::Unary { expr: inner, .. }
+            | ExprKind::Cast { expr: inner, .. }
+            | ExprKind::Ref { expr: inner, .. }
+            | ExprKind::Deref(inner)
+            | ExprKind::Field { base: inner, .. }
+            | ExprKind::IsState { expr: inner, .. }
+            | ExprKind::BcdFrom { bytes: inner, .. } => {
+                Self::expr_mentions_any_ident(inner, names)
+            }
+            ExprKind::Binary { lhs, rhs, .. } | ExprKind::Index { base: lhs, index: rhs } => {
+                Self::expr_mentions_any_ident(lhs, names)
+                    || Self::expr_mentions_any_ident(rhs, names)
+            }
+            ExprKind::Call { args, .. } => args
+                .iter()
+                .any(|a| Self::expr_mentions_any_ident(a, names)),
+            ExprKind::MethodCall { receiver, args, .. } => {
+                Self::expr_mentions_any_ident(receiver, names)
+                    || args
+                        .iter()
+                        .any(|a| Self::expr_mentions_any_ident(a, names))
+            }
+            ExprKind::ArrayLit(elems) => elems
+                .iter()
+                .any(|e| Self::expr_mentions_any_ident(e, names)),
+            ExprKind::ArrayRepeat { val, .. } => Self::expr_mentions_any_ident(val, names),
+            ExprKind::StructLit { fields, rest, .. } => {
+                fields
+                    .iter()
+                    .any(|(_, e)| Self::expr_mentions_any_ident(e, names))
+                    || matches!(rest, StructLitRest::Base(b) if Self::expr_mentions_any_ident(b, names))
+            }
+            // Conservatively assume complex block/control-flow expressions may mention `names`.
+            _ => true,
+        }
+    }
+
+    fn struct_dst_needs_pre_eval(
+        &self,
+        dst_addr: ValueId,
+        fields: &[(String, Expr)],
+        rest: &StructLitRest,
+    ) -> bool {
+        if fields.len() <= 1 && matches!(rest, StructLitRest::None) {
+            return false;
+        }
+        // Check whether `dst_addr` is the sole `AddrLocal` of an unescaped local slot.
+        let blocks = &self.checker.program.functions[self.fn_idx].blocks;
+        let mut target_slot: Option<SlotId> = None;
+        let mut addr_local_count = 0usize;
+        for b in blocks {
+            for inst in &b.insts {
+                if let IrInst::AddrLocal { dst, slot } = inst {
+                    if *dst == dst_addr {
+                        target_slot = Some(*slot);
+                    }
+                }
+            }
+        }
+        if let Some(slot) = target_slot {
+            for b in blocks {
+                for inst in &b.insts {
+                    if let IrInst::AddrLocal { slot: s, .. } = inst
+                        && *s == slot
+                    {
+                        addr_local_count += 1;
+                    }
+                }
+            }
+            if addr_local_count == 1 {
+                let mut names: std::collections::HashSet<&str> = std::collections::HashSet::new();
+                for scope in &self.scopes {
+                    for (k, v) in scope {
+                        if v.slot == slot {
+                            names.insert(k.as_str());
+                        }
+                    }
+                }
+                let mentioned = fields
+                    .iter()
+                    .any(|(_, e)| Self::expr_mentions_any_ident(e, &names))
+                    || matches!(rest, StructLitRest::Base(b) if Self::expr_mentions_any_ident(b, &names));
+                if !mentioned {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn lower_struct_scalar_field(
+        &mut self,
+        sid: u32,
+        fname: &str,
+        fexpr: &Expr,
+        fty: &IrType,
+    ) -> Option<ValueId> {
+        let field_range = self
+            .checker
+            .struct_field_ranges
+            .get(&(sid, fname.to_string()))
+            .copied();
+        let prev_exp_range = self.expected_range;
+        self.expected_range = field_range;
+        let res = self.lower_expr(fexpr, Some(fty));
+        self.expected_range = prev_exp_range;
+        let (raw_v, ft) = res?;
+        let v = if ft == IrType::Never {
+            raw_v
+        } else if let Some((cv, _)) = self.coerce_value(raw_v, ft.clone(), fty, fexpr.span) {
+            self.check_range_assign(cv, fty, field_range, fexpr.span);
+            cv
+        } else {
+            self.checker.error(
+                format!("field `{fname}` type mismatch: expected `{fty:?}`, found `{ft:?}`"),
+                fexpr.span,
+            );
+            raw_v
+        };
+        Some(v)
+    }
+
     pub(super) fn lower_expr_into(
         &mut self,
         expr: &Expr,
@@ -2703,8 +2836,12 @@ impl<'a> FnLowerer<'a> {
                     None
                 };
 
-                // Pre-evaluate scalar explicit fields before mutating `dst_addr` so self-updates
-                // like `s = S { a: s.b, b: s.a, ..s }` or `s = S { a: s.b, .. }` stay sound.
+                // Only pre-evaluate scalar explicit fields before mutating `dst_addr` when a
+                // field expression could observe `dst_addr` (e.g. `s = S { a: s.b, b: s.a, ..s }`
+                // or writes through a possibly-aliased destination). Unescaped/fresh locals
+                // cannot alias any reference or other variable, so direct field-by-field stores
+                // avoid spilling intermediate fields to RAM temporaries (#164).
+                let need_pre_eval = self.struct_dst_needs_pre_eval(dst_addr, fields, rest);
                 let mut pre_scalars: Vec<Option<(IrType, u16, ValueId, bool)>> =
                     Vec::with_capacity(fields.len());
                 let mut zero_bytes = 0usize;
@@ -2727,33 +2864,8 @@ impl<'a> FnLowerer<'a> {
                     if is_const_zero {
                         zero_bytes += fsz;
                     }
-                    if fty.is_scalar() {
-                        let field_range = self
-                            .checker
-                            .struct_field_ranges
-                            .get(&(*sid, fname.clone()))
-                            .copied();
-                        let prev_exp_range = self.expected_range;
-                        self.expected_range = field_range;
-                        let res = self.lower_expr(fexpr, Some(&fty));
-                        self.expected_range = prev_exp_range;
-                        let (raw_v, ft) = res?;
-                        let v = if ft == IrType::Never {
-                            raw_v
-                        } else if let Some((cv, _)) =
-                            self.coerce_value(raw_v, ft.clone(), &fty, fexpr.span)
-                        {
-                            self.check_range_assign(cv, &fty, field_range, fexpr.span);
-                            cv
-                        } else {
-                            self.checker.error(
-                                format!(
-                                    "field `{fname}` type mismatch: expected `{fty:?}`, found `{ft:?}`"
-                                ),
-                                fexpr.span,
-                            );
-                            raw_v
-                        };
+                    if need_pre_eval && fty.is_scalar() {
+                        let v = self.lower_struct_scalar_field(*sid, fname, fexpr, &fty)?;
                         pre_scalars.push(Some((fty, offset, v, is_const_zero)));
                     } else {
                         pre_scalars.push(None);
@@ -2905,7 +3017,17 @@ impl<'a> FnLowerer<'a> {
                             });
                             a
                         };
-                        self.lower_expr_into(fexpr, faddr, &fty)?;
+                        if fty.is_scalar() {
+                            let v = self.lower_struct_scalar_field(*sid, fname, fexpr, &fty)?;
+                            self.emit(IrInst::StorePtr {
+                                addr: faddr,
+                                val: v,
+                                ty: fty,
+                                volatile: false,
+                            });
+                        } else {
+                            self.lower_expr_into(fexpr, faddr, &fty)?;
+                        }
                     }
                 }
                 Some(())
