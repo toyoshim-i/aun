@@ -17,6 +17,21 @@ pub struct Trap {
     pub message: String,
 }
 
+fn alloc_low(cursor: &mut usize, fixed_ranges: &[(usize, usize)], size: usize, align: usize) -> usize {
+    let align = align.max(1);
+    let sz = size.max(1);
+    let mut cand = (*cursor).div_ceil(align) * align;
+    loop {
+        let end = cand + sz;
+        if let Some(&(_, fend)) = fixed_ranges.iter().find(|&&(fs, fe)| cand < fe && end > fs) {
+            cand = fend.div_ceil(align) * align;
+        } else {
+            *cursor = end;
+            return cand;
+        }
+    }
+}
+
 /// Host execution engine for `aun-ir`.
 #[derive(Debug, Default)]
 pub struct Interpreter {
@@ -27,6 +42,8 @@ pub struct Interpreter {
     pub check_bounds: bool,
     pub check_transitions: bool,
     pub strict_externs: bool,
+    frame_cursor: usize,
+    fixed_ranges: Vec<(usize, usize)>,
 }
 
 impl Interpreter {
@@ -39,6 +56,8 @@ impl Interpreter {
             check_bounds: true,
             check_transitions: true,
             strict_externs: false,
+            frame_cursor: 0,
+            fixed_ranges: Vec::new(),
         }
     }
 
@@ -77,8 +96,12 @@ impl Interpreter {
         args: &[i64],
     ) -> Result<Option<i64>, Trap> {
         let mut mem = Vec::new();
-        let mut global_addrs = Vec::with_capacity(program.globals.len());
-        for g in &program.globals {
+        let mut global_addrs = vec![0u32; program.globals.len()];
+        let mut fixed_ranges: Vec<(usize, usize)> = Vec::new();
+
+        // 1. Place fixed_addr globals first and record their occupied ranges so low-RAM
+        //    allocations skip over them instead of being pushed past 0xFFFF (#157).
+        for (gid, g) in program.globals.iter().enumerate() {
             let sz = program.type_size(&g.ty) as usize;
             if let Some(fa) = g.fixed_addr {
                 let start = fa as usize;
@@ -89,17 +112,117 @@ impl Interpreter {
                 if g.init.len() == sz {
                     mem[start..start + sz].copy_from_slice(&g.init);
                 }
-                global_addrs.push(fa as u32);
-            } else {
-                let addr = mem.len() as u32;
-                global_addrs.push(addr);
-                if g.init.len() == sz {
-                    mem.extend_from_slice(&g.init);
-                } else {
-                    mem.resize(mem.len() + sz, 0);
+                global_addrs[gid] = fa as u32;
+                fixed_ranges.push((start, end));
+            }
+        }
+
+        // Low allocation cursor (start at 0x0010 to avoid null-like 0x0000).
+        let mut alloc_cursor: usize = 0x0010;
+
+        // 2. Overlay mutually exclusive sibling state_buffers per machine so multi-stage
+        //    state buffers don't exhaust the 64 KB address space (#157).
+        for (mid, mdef) in program.machines.iter().enumerate() {
+            let mut by_state: HashMap<u8, Vec<usize>> = HashMap::new();
+            let mut max_align = 1usize;
+            for (gid, g) in program.globals.iter().enumerate() {
+                if g.fixed_addr.is_none()
+                    && g.owner_state == Some((mid as u32, g.owner_state.map_or(0, |x| x.1)))
+                {
+                    let (_, sid) = g.owner_state.unwrap();
+                    by_state.entry(sid).or_default().push(gid);
+                    max_align = max_align.max(g.align.max(1) as usize);
+                }
+            }
+            if by_state.is_empty() {
+                continue;
+            }
+            let mut rel_offs: HashMap<usize, usize> = HashMap::new();
+            fn layout_state_tree(
+                program: &IrProgram,
+                mdef: &MachineDef,
+                sid: u8,
+                base_off: usize,
+                by_state: &HashMap<u8, Vec<usize>>,
+                rel_offs: &mut HashMap<usize, usize>,
+            ) -> usize {
+                let mut cur = base_off;
+                if let Some(gids) = by_state.get(&sid) {
+                    for &gid in gids {
+                        let g = &program.globals[gid];
+                        let align = g.align.max(1) as usize;
+                        cur = cur.div_ceil(align) * align;
+                        rel_offs.insert(gid, cur);
+                        cur += (program.type_size(&g.ty) as usize).max(1);
+                    }
+                }
+                let mut max_end = cur;
+                for st in &mdef.states {
+                    if st.parent == Some(sid) {
+                        let child_end =
+                            layout_state_tree(program, mdef, st.id, cur, by_state, rel_offs);
+                        max_end = max_end.max(child_end);
+                    }
+                }
+                max_end
+            }
+            let mut total_size = 0usize;
+            for st in &mdef.states {
+                if st.parent.is_none() {
+                    let branch_end =
+                        layout_state_tree(program, mdef, st.id, 0, &by_state, &mut rel_offs);
+                    total_size = total_size.max(branch_end);
+                }
+            }
+            if total_size > 0 {
+                let base = alloc_low(&mut alloc_cursor, &fixed_ranges, total_size, max_align);
+                let end = base + total_size;
+                if end > 0x1_0000 {
+                    return Err(Trap {
+                        code: PanicCode::Bounds,
+                        site_id: 0,
+                        message: format!(
+                            "interpreter address space exhausted placing state buffers at 0x{base:X}..0x{end:X}"
+                        ),
+                    });
+                }
+                if mem.len() < end {
+                    mem.resize(end, 0);
+                }
+                for (gid, rel) in rel_offs {
+                    global_addrs[gid] = (base + rel) as u32;
                 }
             }
         }
+
+        // 3. Place remaining non-fixed globals in low RAM skipping fixed_addr ranges.
+        for (gid, g) in program.globals.iter().enumerate() {
+            if g.fixed_addr.is_some() || g.owner_state.is_some() {
+                continue;
+            }
+            let sz = program.type_size(&g.ty) as usize;
+            let align = g.align.max(1) as usize;
+            let addr = alloc_low(&mut alloc_cursor, &fixed_ranges, sz.max(1), align);
+            let end = addr + sz.max(1);
+            if end > 0x1_0000 {
+                return Err(Trap {
+                    code: PanicCode::Bounds,
+                    site_id: 0,
+                    message: format!(
+                        "interpreter address space exhausted placing global `{}` at 0x{addr:X}..0x{end:X}",
+                        g.name
+                    ),
+                });
+            }
+            if mem.len() < end {
+                mem.resize(end, 0);
+            }
+            if g.init.len() == sz {
+                mem[addr..addr + sz].copy_from_slice(&g.init);
+            }
+            global_addrs[gid] = addr as u32;
+        }
+
         for (g_idx, g) in program.globals.iter().enumerate() {
             if g.is_extern
                 && let Some(def_idx) = resolve_extern_global(program, g)
@@ -112,6 +235,8 @@ impl Interpreter {
             .iter()
             .map(|ef| resolve_extern_fn(program, ef))
             .collect();
+        self.frame_cursor = alloc_cursor;
+        self.fixed_ranges = fixed_ranges;
         self.exec_frame(program, &mut mem, &global_addrs, &extern_targets, func_id, args)
     }
 
@@ -124,14 +249,43 @@ impl Interpreter {
         func_id: u32,
         args: &[i64],
     ) -> Result<Option<i64>, Trap> {
+        let saved_cursor = self.frame_cursor;
+        let res = self.exec_frame_inner(program, mem, global_addrs, extern_targets, func_id, args);
+        self.frame_cursor = saved_cursor;
+        res
+    }
+
+    fn exec_frame_inner(
+        &mut self,
+        program: &IrProgram,
+        mem: &mut Vec<u8>,
+        global_addrs: &[u32],
+        extern_targets: &[Option<u32>],
+        func_id: u32,
+        args: &[i64],
+    ) -> Result<Option<i64>, Trap> {
         let func = &program.functions[func_id as usize];
-        let frame_base = mem.len();
         let mut slot_addrs = Vec::with_capacity(func.locals.len());
         for slot in &func.locals {
-            let addr = mem.len() as u32;
-            slot_addrs.push(addr);
-            let sz = program.type_size(&slot.ty) as usize;
-            mem.resize(mem.len() + sz.max(1), 0);
+            let sz = (program.type_size(&slot.ty) as usize).max(1);
+            let addr = alloc_low(&mut self.frame_cursor, &self.fixed_ranges, sz, 1);
+            let end = addr + sz;
+            if end > 0x1_0000 {
+                return Err(Trap {
+                    code: PanicCode::Bounds,
+                    site_id: 0,
+                    message: format!(
+                        "interpreter address space exhausted placing local `{}` in `{}` at 0x{addr:X}..0x{end:X}",
+                        slot.name, func.name
+                    ),
+                });
+            }
+            if mem.len() < end {
+                mem.resize(end, 0);
+            } else {
+                mem[addr..end].fill(0);
+            }
+            slot_addrs.push(addr as u32);
         }
 
         // Write arguments into parameter slots
@@ -965,7 +1119,6 @@ impl Interpreter {
             }
         };
 
-        mem.truncate(frame_base);
         result
     }
 
@@ -3251,6 +3404,75 @@ mod bcd_fast_boundary_tests {
                 g.go();
                 // Re-entering B re-applies zero_on_enter + non-zero defaults
                 assert!(g.check() == 1u8);
+            }
+        "#;
+        let prog = aun_front::compile_str(0, src).expect("front compile");
+        let results = Interpreter::new().run_tests(&prog);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].1, TestOutcome::Passed, "{:?}", results);
+    }
+
+    #[test]
+    fn issue157_high_fixed_addr_does_not_truncate_refs_or_overflow_state_buffers() {
+        let src = r#"
+            static mut HI: [u8; 16] @ 0xF380u16;
+            static mut BUF: [u8; 4096];
+            static mut G: M;
+
+            machine M {
+                state Boot {};
+                state Play {
+                    state System {
+                        #[zero_on_enter]
+                        static mut S1_PACK: [u8; 20000];
+                    };
+                    state Stage2 {
+                        #[zero_on_enter]
+                        static mut S2_PACK: [u8; 20000];
+                    };
+                    state Stage3 {
+                        #[zero_on_enter]
+                        static mut S3_PACK: [u8; 20000];
+                    };
+                    initial System;
+                };
+                initial Boot;
+                transitions {
+                    Boot -> Play::System;
+                    Play::System -> Play::Stage2;
+                    Play::Stage2 -> Play::Stage3;
+                }
+                on Boot { fn enter_play(&mut self) { goto Play::System; } }
+                on Play::System {
+                    fn touch(&mut self) { S1_PACK[19999u16] = 11u8; goto Play::Stage2; }
+                }
+                on Play::Stage2 {
+                    fn touch2(&mut self) -> u8 {
+                        let z: u8 = S2_PACK[19999u16];
+                        S2_PACK[19999u16] = 22u8;
+                        goto Play::Stage3;
+                        z
+                    }
+                }
+            }
+
+            fn go() {
+                match G {
+                    Boot(s) => s.goto(Play::System {}),
+                    Play::System(_) => {},
+                    Play::Stage2(_) => {},
+                    Play::Stage3(_) => {},
+                }
+            }
+
+            #[test]
+            fn repro_ref_truncation() {
+                HI[0u8] = 7u8;
+                BUF[0u8] = 9u8;
+                G = M::new();
+                go();
+                assert!(is_state!(G, M::Play::System));
+                assert!(HI[0u8] == 7u8 && BUF[0u8] == 9u8);
             }
         "#;
         let prog = aun_front::compile_str(0, src).expect("front compile");
