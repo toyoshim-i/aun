@@ -309,6 +309,7 @@ asm!("ld a, (hl)", clobbers(A));
 | `#[isr_entry]` | `fn` | Marks an external-C-invoked ISR root in `--format sdasz80` builds for *Uchiguri* RAM isolation |
 | `#[space(Name)]` | `static` / `static mut` | Places a static global in the declared target `space` / `bank` |
 | `#[export_name = "..."]` / `#[export_name("...")]` | `fn` / `static` | Overrides the exported linker/C ABI symbol name in binary and `sdasz80` builds |
+| `#[export_asm_layout]` / `#[export_asm_layout("PREFIX")]` | `static` / `struct` / `enum` | Exports assembly equates into linked `.s` files (`--format bin`) and `<stem>.layout.inc` (`--format sdasz80`): addresses & `{PFX}_SIZE` / `{PFX}_OFF_{FIELD}` for statics/structs, and `{PFX}_{UPPER_SNAKE_VARIANT}` (16-bit range) for enums |
 | `#[owned_by(Source)]` | `static mut` | Grants direct access to the named `#[interrupt(Source)]` ISR; requires `critical { ... }` (or `di`) elsewhere |
 | `#[requires(di)]` | `fn` | Requires interrupts disabled at every call site (`critical { ... }`, `with bank(... requires di)`, or ISR) |
 | `#[budget(cyclesT)]` / `#[budget(name = cyclesT)]` | `fn` | Enforces static path-sensitive WCET cycle budget (checked by `aun-z80`) |

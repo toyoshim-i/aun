@@ -26,6 +26,18 @@ target pc88sr : z80 {
 - `stack <Name> @ <start>..<end>` reserves hardware stack space. The linker initializes `SP = end + 1` (or `end` per target convention) and statically verifies that worst-case stack depth fits within `end - start + 1`.
 - Variables and functions default to the primary resident RAM/code space unless annotated with `in <SpaceOrBank>` (e.g., `static mut SCORE: u32 in HighMainRam;`).
 
+### 1.1b Register Reservations and Opt-In Registers (`reserved_regs` / `allow_regs`)
+```aun
+target msx : z80 {
+    space MainRam   @ 0x4000..0xBFFF;
+    stack MainStack @ 0xF380..0xF3FF;
+    reserved_regs(IY);                   // forbid compiler use of IY (e.g., BIOS/OS reserved)
+    allow_regs(AF', BC', DE', HL');      // opt in to normally disabled registers individually
+}
+```
+- `reserved_regs(REG, ...);` forbids the backend from allocating or promoting the listed registers (for example, `reserved_regs(IY);` disables `IY` pointer promotion on Z80 targets whose firmware reserves `IY`).
+- `allow_regs(REG, ...);` opts in to registers that are disabled by default for the target ISA (such as Z80 alternate/shadow registers `AF'`, `BC'`, `DE'`, `HL'` or undocumented half-registers). Listing the same register in both `reserved_regs` and `allow_regs` is a compile-time error.
+
 ### 1.2 Bank Groups (`bank_group`)
 ```aun
 bank_group HighWindow @ 0xC000..0xFFFF {

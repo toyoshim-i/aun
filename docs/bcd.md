@@ -162,12 +162,17 @@ instructions, instead of converting it to an integer after every byte.
 Odd-width final stores mask the unused nibble and return decimal overflow,
 so visible output bytes remain canonical throughout the operation.
 
-Wrapping and saturating addition/subtraction can write directly into an
-assignment, initializer or aggregate return destination. Both inputs are
-snapshotted before writing, including self-assignment and a right operand
-that changes the original. Checked syntax retains result staging so a failed
-overflow check leaves the destination unchanged; this staging is currently
-retained even when a release build disables the check.
+Wrapping and saturating addition/subtraction and right shifts (`>>`) can write
+directly into an assignment, initializer or aggregate return destination. The
+frontend emits operand snapshots by default for aliasing safety, and MIR
+snapshot elision (`elide_bcd_operand_snapshots`) removes redundant `ldir`
+operand copies whenever no intervening write can modify the source and the
+destination is proven either disjoint from or identical to the source (such as
+`a = a +| b`, `a > b`, or `a = a >> 1u8`). On Z80, an in-place 1-digit right
+shift (`>> 1u8`) skips copying entirely and emits direct `rrd` instructions.
+Checked syntax retains result staging so a failed overflow check leaves the
+destination unchanged; this staging is currently retained even when a release
+build disables the check.
 
 An isolated Z80 release fixture `R = A +% B`, with `A` all nines and `B = 1`,
 has the following before/after costs. These include validation, snapshots and

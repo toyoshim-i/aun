@@ -201,7 +201,10 @@ The manifest field `max_stack_bytes` is a number only when a whole-program upper
 bound is available; otherwise it is `null`. `known_stack_bytes` and
 `stack_function_bounds` retain the known contributions, and `stack_unknowns`
 lists unresolved symbols with reasons. Function RAM records also use `null` for
-an unknown `stack_depth`.
+an unknown `stack_depth`. When a call graph reaches unmanaged code (such as
+external assembly without a stack contract), human-readable reports still
+accumulate the proven Aun-managed stack depth along all reachable paths and
+display `unknown (<N> + unmanaged)` so Aun-side stack growth remains visible.
 
 External assembly has no implicit zero-stack contract. Recursion, an unknown
 target, return-address manipulation (including return-based dispatch), opaque
@@ -209,3 +212,34 @@ assembly or an untracked SP assignment can leave a bound unknown.
 Such a build reports that its stack budget is unverified; a known contribution
 already above the budget still fails. `--memory-report` and `inspect` show the
 details. Runtime recursion budgets and profiling are separate follow-up work.
+
+### Assembly Layout Equates (`#[export_asm_layout]`)
+
+Annotating a `static` / state buffer, `struct` type, or `enum` type with
+`#[export_asm_layout]` or `#[export_asm_layout("PREFIX")]` emits matching
+assembly equates into linked `.s` inputs (`--format bin`) and `<stem>.layout.inc`
+(`--format sdasz80`):
+
+- **`static` / state buffer**: exports the symbol address (when fixed/spaced or
+  in `--format bin`), `<NAME>_SIZE`, and—if its type or array element is a
+  `struct`—`<PFX>_SIZE` and `<PFX>_OFF_<FIELD>`.
+- **`struct` type**: exports `<PFX>_SIZE` and `<PFX>_OFF_<FIELD>` for each field
+  (using `PREFIX` uppercased when provided, or the `UPPER_SNAKE_CASE` struct
+  name otherwise).
+- **`enum` type**: exports `<PFX>_<UPPER_SNAKE_VARIANT>` for every variant whose
+  discriminant fits in 16 bits (e.g., `#[export_asm_layout("SFX")] enum Sfx : u8 { StageClear = 10u8 }` emits `SFX_STAGE_CLEAR = 10`).
+
+### Recent Z80 Codegen Optimizations
+
+- **16-bit `DE` register allocation**: `regalloc` allocates `RegLoc::DE`
+  alongside `BC` under IPRA clobber tracking, preferring `DE` for 16-bit second
+  parameters (zero entry copy) while guarding against starving 8-bit `D`/`E`
+  loop locals.
+- **Cross-BB `HL` pointer walking**: known `(HlBase, disp)` pointer state is
+  propagated across basic-block boundaries whenever all predecessors agree on
+  the exit pointer, and `FieldAddr` walks `HL` with `inc hl`/`dec hl` up to
+  `|delta| <= 4` when strictly smaller than reloading `base + offset`.
+- **Semantic MIR outlining & fallthrough layout**: recurring cold SSA slices
+  are factored into private helpers under a Z80-aware byte-cost model, and
+  function units are ordered so single-tail-jump chains fall through with zero
+  jump overhead.
