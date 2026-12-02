@@ -348,7 +348,7 @@ pub fn collect_sdasz80_layout_equates(
         checks::lower_arithmetic_checks(&mut opt_prog);
     }
     let mut opt_config = aun_ir::opt::OptConfig::for_target(opt_prog.target.as_ref());
-    opt_config.assertions_enabled = !opts.release;
+    opt_config.assertions_enabled = true;
     aun_ir::opt::optimize_program_with_config(&mut opt_prog, &opt_config);
     aun_ir::slice_params::split_slice_params(&mut opt_prog, &opt_config);
     let is_release = !opts.check_bounds && !opts.check_transitions && !opts.check_overflow;
@@ -444,7 +444,7 @@ pub fn compile_z80_sdasz80(
         checks::lower_arithmetic_checks(&mut opt_prog);
     }
     let mut opt_config = aun_ir::opt::OptConfig::for_target(opt_prog.target.as_ref());
-    opt_config.assertions_enabled = !opts.release;
+    opt_config.assertions_enabled = true;
     aun_ir::opt::optimize_program_with_config(&mut opt_prog, &opt_config);
     aun_ir::slice_params::split_slice_params(&mut opt_prog, &opt_config);
     let is_release = !opts.check_bounds && !opts.check_transitions && !opts.check_overflow;
@@ -616,7 +616,7 @@ pub fn compile_z80_with_external_asms(
             }
         }
     }
-    opt_config.assertions_enabled = !opts.release;
+    opt_config.assertions_enabled = true;
     aun_ir::opt::optimize_program_with_config(&mut opt_prog, &opt_config);
     aun_ir::slice_params::split_slice_params(&mut opt_prog, &opt_config);
     let is_release = !opts.check_bounds && !opts.check_transitions && !opts.check_overflow;
