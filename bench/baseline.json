@@ -1,14 +1,15 @@
 {
   "schema": 1,
-  "utc": "2026-12-01T14:50:18.923585+00:00",
-  "revision": "57eb696bd6e0303be51643100532be9c62d58fce",
+  "utc": "2026-12-02T03:51:56.526387+00:00",
+  "revision": "e9a5da872c6a59dc15210b61de6d2df155c80b0e",
   "dirty": true,
-  "compiler_sha256": "e24d76159b90449bc56e9278964b159e4239f81521319d369cd8bd4b08285f34",
+  "compiler_sha256": "78c90380b94caad4dc82ddeacc2b32fb346caf971f45c6aa442b8fe82c9f88a6",
   "rustc": "rustc 1.93.1 (01f6ddf75 2026-02-11)",
   "sdasz80": "sdas Assembler V02.00 + NoICE + SDCC mods  (Zilog Z80 / Hitachi HD64180 / ZX-Next / eZ80 / R800)",
   "sdldz80": "sdld Linker V03.00/V05.40 + sdld",
-  "configuration": "CompileOptions::release; origin=0x0100; RAM=0xC000; Z80 emulator; no wait states",
-  "workload_sha256": "541484cdb4f68ca4f31d006e7dc3dca1666a0ca96b6d8d4e27ae83f724c9a9e3",
+  "opt_goal": "speed",
+  "configuration": "CompileOptions::release (speed); origin=0x0100; RAM=0xC000; Z80 emulator; no wait states",
+  "workload_sha256": "ffe137742e210ad3931116b0f064b35016c4e741dcae726f09ee91158a319839",
   "rows": [
     {
       "case": "crc16",
@@ -18,7 +19,8 @@
       "ram_bytes": 267,
       "stack_bytes": 2,
       "tstates": 278684,
-      "result": 32341
+      "result": 32341,
+      "wcet_tstates": null
     },
     {
       "case": "crc16",
@@ -28,7 +30,8 @@
       "ram_bytes": 267,
       "stack_bytes": 2,
       "tstates": 279045,
-      "result": 21297
+      "result": 21297,
+      "wcet_tstates": null
     },
     {
       "case": "crc16",
@@ -38,7 +41,8 @@
       "ram_bytes": 267,
       "stack_bytes": 2,
       "tstates": 279615,
-      "result": 48233
+      "result": 48233,
+      "wcet_tstates": null
     },
     {
       "case": "crc16",
@@ -48,7 +52,8 @@
       "ram_bytes": 268,
       "stack_bytes": 6,
       "tstates": 274963,
-      "result": 32341
+      "result": 32341,
+      "wcet_tstates": null
     },
     {
       "case": "crc16",
@@ -58,7 +63,8 @@
       "ram_bytes": 268,
       "stack_bytes": 6,
       "tstates": 275324,
-      "result": 21297
+      "result": 21297,
+      "wcet_tstates": null
     },
     {
       "case": "crc16",
@@ -68,67 +74,74 @@
       "ram_bytes": 268,
       "stack_bytes": 6,
       "tstates": 275894,
-      "result": 48233
+      "result": 48233,
+      "wcet_tstates": null
     },
     {
       "case": "sort",
       "variant": "plain",
       "input": "0",
-      "code_bytes": 317,
-      "ram_bytes": 144,
+      "code_bytes": 321,
+      "ram_bytes": 142,
       "stack_bytes": 6,
       "tstates": 42497,
-      "result": 49184
+      "result": 49184,
+      "wcet_tstates": null
     },
     {
       "case": "sort",
       "variant": "plain",
       "input": "1",
-      "code_bytes": 317,
-      "ram_bytes": 144,
+      "code_bytes": 321,
+      "ram_bytes": 142,
       "stack_bytes": 6,
       "tstates": 653975,
-      "result": 49184
+      "result": 49184,
+      "wcet_tstates": null
     },
     {
       "case": "sort",
       "variant": "plain",
       "input": "7",
-      "code_bytes": 317,
-      "ram_bytes": 144,
+      "code_bytes": 321,
+      "ram_bytes": 142,
       "stack_bytes": 6,
       "tstates": 213437,
-      "result": 45142
+      "result": 45142,
+      "wcet_tstates": null
     },
     {
       "case": "sort",
       "variant": "aun",
       "input": "0",
-      "code_bytes": 325,
+      "code_bytes": 329,
       "ram_bytes": 144,
       "stack_bytes": 6,
       "tstates": 42781,
-      "result": 49184
+      "result": 49184,
+      "wcet_tstates": null
     },
     {
       "case": "sort",
       "variant": "aun",
       "input": "1",
-      "code_bytes": 325,
+      "code_bytes": 329,
       "ram_bytes": 144,
       "stack_bytes": 6,
       "tstates": 707053,
-      "result": 49184
+      "result": 49184,
+      "wcet_tstates": null
     },
     {
       "case": "sort",
       "variant": "aun",
       "input": "7",
-      "code_bytes": 325,
+      "code_bytes": 329,
       "ram_bytes": 144,
       "stack_bytes": 6,
       "tstates": 228151,
-      "result": 45142
+      "result": 45142,
+      "wcet_tstates": null
     },
     {
       "case": "matrix",
@@ -138,7 +151,8 @@
       "ram_bytes": 403,
       "stack_bytes": 4,
       "tstates": 738201,
-      "result": 34432
+      "result": 34432,
+      "wcet_tstates": null
     },
     {
       "case": "matrix",
@@ -148,7 +162,8 @@
       "ram_bytes": 403,
       "stack_bytes": 4,
       "tstates": 738201,
-      "result": 43136
+      "result": 43136,
+      "wcet_tstates": null
     },
     {
       "case": "matrix",
@@ -158,7 +173,8 @@
       "ram_bytes": 403,
       "stack_bytes": 4,
       "tstates": 738201,
-      "result": 18560
+      "result": 18560,
+      "wcet_tstates": null
     },
     {
       "case": "matrix",
@@ -168,7 +184,8 @@
       "ram_bytes": 413,
       "stack_bytes": 10,
       "tstates": 751771,
-      "result": 34432
+      "result": 34432,
+      "wcet_tstates": null
     },
     {
       "case": "matrix",
@@ -178,7 +195,8 @@
       "ram_bytes": 413,
       "stack_bytes": 10,
       "tstates": 751771,
-      "result": 43136
+      "result": 43136,
+      "wcet_tstates": null
     },
     {
       "case": "matrix",
@@ -188,7 +206,8 @@
       "ram_bytes": 413,
       "stack_bytes": 10,
       "tstates": 751771,
-      "result": 18560
+      "result": 18560,
+      "wcet_tstates": null
     },
     {
       "case": "huffman",
@@ -198,7 +217,8 @@
       "ram_bytes": 143,
       "stack_bytes": 4,
       "tstates": 379060,
-      "result": 22829
+      "result": 22829,
+      "wcet_tstates": null
     },
     {
       "case": "huffman",
@@ -208,7 +228,8 @@
       "ram_bytes": 143,
       "stack_bytes": 4,
       "tstates": 379049,
-      "result": 59364
+      "result": 59364,
+      "wcet_tstates": null
     },
     {
       "case": "huffman",
@@ -218,7 +239,8 @@
       "ram_bytes": 143,
       "stack_bytes": 4,
       "tstates": 379628,
-      "result": 55518
+      "result": 55518,
+      "wcet_tstates": null
     },
     {
       "case": "huffman",
@@ -228,7 +250,8 @@
       "ram_bytes": 143,
       "stack_bytes": 4,
       "tstates": 379060,
-      "result": 22829
+      "result": 22829,
+      "wcet_tstates": null
     },
     {
       "case": "huffman",
@@ -238,7 +261,8 @@
       "ram_bytes": 143,
       "stack_bytes": 4,
       "tstates": 379049,
-      "result": 59364
+      "result": 59364,
+      "wcet_tstates": null
     },
     {
       "case": "huffman",
@@ -248,37 +272,41 @@
       "ram_bytes": 143,
       "stack_bytes": 4,
       "tstates": 379628,
-      "result": 55518
+      "result": 55518,
+      "wcet_tstates": null
     },
     {
       "case": "parse",
       "variant": "plain",
       "input": "0",
-      "code_bytes": 212,
-      "ram_bytes": 64,
+      "code_bytes": 211,
+      "ram_bytes": 60,
       "stack_bytes": 6,
-      "tstates": 12576,
-      "result": 13730
+      "tstates": 13044,
+      "result": 13730,
+      "wcet_tstates": null
     },
     {
       "case": "parse",
       "variant": "plain",
       "input": "1",
-      "code_bytes": 212,
-      "ram_bytes": 64,
+      "code_bytes": 211,
+      "ram_bytes": 60,
       "stack_bytes": 6,
-      "tstates": 12576,
-      "result": 13740
+      "tstates": 13044,
+      "result": 13740,
+      "wcet_tstates": null
     },
     {
       "case": "parse",
       "variant": "plain",
       "input": "7",
-      "code_bytes": 212,
-      "ram_bytes": 64,
+      "code_bytes": 211,
+      "ram_bytes": 60,
       "stack_bytes": 6,
-      "tstates": 12576,
-      "result": 13800
+      "tstates": 13044,
+      "result": 13800,
+      "wcet_tstates": null
     },
     {
       "case": "parse",
@@ -288,7 +316,8 @@
       "ram_bytes": 85,
       "stack_bytes": null,
       "tstates": 26349,
-      "result": 13730
+      "result": 13730,
+      "wcet_tstates": null
     },
     {
       "case": "parse",
@@ -298,7 +327,8 @@
       "ram_bytes": 85,
       "stack_bytes": null,
       "tstates": 26349,
-      "result": 13740
+      "result": 13740,
+      "wcet_tstates": null
     },
     {
       "case": "parse",
@@ -308,67 +338,74 @@
       "ram_bytes": 85,
       "stack_bytes": null,
       "tstates": 26349,
-      "result": 13800
+      "result": 13800,
+      "wcet_tstates": null
     },
     {
       "case": "physics",
       "variant": "plain",
       "input": "0",
-      "code_bytes": 560,
+      "code_bytes": 558,
       "ram_bytes": 62,
       "stack_bytes": 8,
       "tstates": 8171,
-      "result": 710
+      "result": 710,
+      "wcet_tstates": null
     },
     {
       "case": "physics",
       "variant": "plain",
       "input": "1",
-      "code_bytes": 560,
+      "code_bytes": 558,
       "ram_bytes": 62,
       "stack_bytes": 8,
       "tstates": 8171,
-      "result": 710
+      "result": 710,
+      "wcet_tstates": null
     },
     {
       "case": "physics",
       "variant": "plain",
       "input": "7",
-      "code_bytes": 560,
+      "code_bytes": 558,
       "ram_bytes": 62,
       "stack_bytes": 8,
       "tstates": 8171,
-      "result": 710
+      "result": 710,
+      "wcet_tstates": null
     },
     {
       "case": "physics",
       "variant": "aun",
       "input": "0",
-      "code_bytes": 669,
+      "code_bytes": 648,
       "ram_bytes": 65,
       "stack_bytes": 10,
-      "tstates": 9558,
-      "result": 710
+      "tstates": 9426,
+      "result": 710,
+      "wcet_tstates": null
     },
     {
       "case": "physics",
       "variant": "aun",
       "input": "1",
-      "code_bytes": 669,
+      "code_bytes": 648,
       "ram_bytes": 65,
       "stack_bytes": 10,
-      "tstates": 9558,
-      "result": 710
+      "tstates": 9426,
+      "result": 710,
+      "wcet_tstates": null
     },
     {
       "case": "physics",
       "variant": "aun",
       "input": "7",
-      "code_bytes": 669,
+      "code_bytes": 648,
       "ram_bytes": 65,
       "stack_bytes": 10,
-      "tstates": 9558,
-      "result": 710
+      "tstates": 9426,
+      "result": 710,
+      "wcet_tstates": null
     },
     {
       "case": "score",
@@ -378,7 +415,8 @@
       "ram_bytes": 59,
       "stack_bytes": 20,
       "tstates": 30663,
-      "result": 45904
+      "result": 45904,
+      "wcet_tstates": null
     },
     {
       "case": "score",
@@ -388,7 +426,8 @@
       "ram_bytes": 59,
       "stack_bytes": 20,
       "tstates": 30923,
-      "result": 45905
+      "result": 45905,
+      "wcet_tstates": null
     },
     {
       "case": "score",
@@ -398,37 +437,41 @@
       "ram_bytes": 59,
       "stack_bytes": 20,
       "tstates": 30109,
-      "result": 45932
+      "result": 45932,
+      "wcet_tstates": null
     },
     {
       "case": "score",
       "variant": "aun",
       "input": "0",
-      "code_bytes": 1199,
-      "ram_bytes": 78,
+      "code_bytes": 1182,
+      "ram_bytes": 68,
       "stack_bytes": 20,
-      "tstates": 28137,
-      "result": 45904
+      "tstates": 27912,
+      "result": 45904,
+      "wcet_tstates": null
     },
     {
       "case": "score",
       "variant": "aun",
       "input": "1",
-      "code_bytes": 1199,
-      "ram_bytes": 78,
+      "code_bytes": 1182,
+      "ram_bytes": 68,
       "stack_bytes": 20,
-      "tstates": 28137,
-      "result": 45905
+      "tstates": 27912,
+      "result": 45905,
+      "wcet_tstates": null
     },
     {
       "case": "score",
       "variant": "aun",
       "input": "7",
-      "code_bytes": 1199,
-      "ram_bytes": 78,
+      "code_bytes": 1182,
+      "ram_bytes": 68,
       "stack_bytes": 20,
-      "tstates": 28137,
-      "result": 45932
+      "tstates": 27912,
+      "result": 45932,
+      "wcet_tstates": null
     },
     {
       "case": "entity",
@@ -438,7 +481,8 @@
       "ram_bytes": 119,
       "stack_bytes": 6,
       "tstates": 28760,
-      "result": 10978
+      "result": 10978,
+      "wcet_tstates": 45800
     },
     {
       "case": "entity",
@@ -448,7 +492,8 @@
       "ram_bytes": 119,
       "stack_bytes": 6,
       "tstates": 28760,
-      "result": 36826
+      "result": 36826,
+      "wcet_tstates": 45800
     },
     {
       "case": "entity",
@@ -458,7 +503,8 @@
       "ram_bytes": 119,
       "stack_bytes": 6,
       "tstates": 28760,
-      "result": 60842
+      "result": 60842,
+      "wcet_tstates": 45800
     },
     {
       "case": "entity",
@@ -468,7 +514,8 @@
       "ram_bytes": 142,
       "stack_bytes": null,
       "tstates": 68994,
-      "result": 10978
+      "result": 10978,
+      "wcet_tstates": null
     },
     {
       "case": "entity",
@@ -478,7 +525,8 @@
       "ram_bytes": 142,
       "stack_bytes": null,
       "tstates": 68994,
-      "result": 36826
+      "result": 36826,
+      "wcet_tstates": null
     },
     {
       "case": "entity",
@@ -488,7 +536,8 @@
       "ram_bytes": 142,
       "stack_bytes": null,
       "tstates": 68994,
-      "result": 60842
+      "result": 60842,
+      "wcet_tstates": null
     },
     {
       "case": "lifecycle",
@@ -498,7 +547,8 @@
       "ram_bytes": 45,
       "stack_bytes": 6,
       "tstates": 7592,
-      "result": 56710
+      "result": 56710,
+      "wcet_tstates": null
     },
     {
       "case": "lifecycle",
@@ -508,7 +558,8 @@
       "ram_bytes": 45,
       "stack_bytes": 6,
       "tstates": 7592,
-      "result": 60358
+      "result": 60358,
+      "wcet_tstates": null
     },
     {
       "case": "lifecycle",
@@ -518,277 +569,305 @@
       "ram_bytes": 45,
       "stack_bytes": 6,
       "tstates": 7592,
-      "result": 16710
+      "result": 16710,
+      "wcet_tstates": null
     },
     {
       "case": "lifecycle",
       "variant": "aun",
       "input": "0",
-      "code_bytes": 737,
+      "code_bytes": 734,
       "ram_bytes": 134,
       "stack_bytes": null,
-      "tstates": 20486,
-      "result": 56710
+      "tstates": 20446,
+      "result": 56710,
+      "wcet_tstates": null
     },
     {
       "case": "lifecycle",
       "variant": "aun",
       "input": "1",
-      "code_bytes": 737,
+      "code_bytes": 734,
       "ram_bytes": 134,
       "stack_bytes": null,
-      "tstates": 20486,
-      "result": 60358
+      "tstates": 20446,
+      "result": 60358,
+      "wcet_tstates": null
     },
     {
       "case": "lifecycle",
       "variant": "aun",
       "input": "7",
-      "code_bytes": 737,
+      "code_bytes": 734,
       "ram_bytes": 134,
       "stack_bytes": null,
-      "tstates": 20486,
-      "result": 16710
+      "tstates": 20446,
+      "result": 16710,
+      "wcet_tstates": null
     },
     {
       "case": "scan",
       "variant": "plain",
       "input": "0",
-      "code_bytes": 569,
-      "ram_bytes": 76,
+      "code_bytes": 566,
+      "ram_bytes": 74,
       "stack_bytes": 14,
-      "tstates": 4837,
-      "result": 34938
+      "tstates": 4797,
+      "result": 34938,
+      "wcet_tstates": null
     },
     {
       "case": "scan",
       "variant": "plain",
       "input": "1",
-      "code_bytes": 569,
-      "ram_bytes": 76,
+      "code_bytes": 566,
+      "ram_bytes": 74,
       "stack_bytes": 14,
-      "tstates": 5003,
-      "result": 1768
+      "tstates": 4915,
+      "result": 1768,
+      "wcet_tstates": null
     },
     {
       "case": "scan",
       "variant": "plain",
       "input": "7",
-      "code_bytes": 569,
-      "ram_bytes": 76,
+      "code_bytes": 566,
+      "ram_bytes": 74,
       "stack_bytes": 14,
-      "tstates": 5028,
-      "result": 44541
+      "tstates": 4844,
+      "result": 44541,
+      "wcet_tstates": null
     },
     {
       "case": "scan",
       "variant": "aun",
       "input": "0",
-      "code_bytes": 559,
-      "ram_bytes": 75,
+      "code_bytes": 562,
+      "ram_bytes": 74,
       "stack_bytes": 14,
-      "tstates": 4722,
-      "result": 34938
+      "tstates": 4753,
+      "result": 34938,
+      "wcet_tstates": null
     },
     {
       "case": "scan",
       "variant": "aun",
       "input": "1",
-      "code_bytes": 559,
-      "ram_bytes": 75,
+      "code_bytes": 562,
+      "ram_bytes": 74,
       "stack_bytes": 14,
-      "tstates": 4806,
-      "result": 1768
+      "tstates": 4843,
+      "result": 1768,
+      "wcet_tstates": null
     },
     {
       "case": "scan",
       "variant": "aun",
       "input": "7",
-      "code_bytes": 559,
-      "ram_bytes": 75,
+      "code_bytes": 562,
+      "ram_bytes": 74,
       "stack_bytes": 14,
-      "tstates": 4682,
-      "result": 44541
+      "tstates": 4715,
+      "result": 44541,
+      "wcet_tstates": null
     },
     {
       "case": "cooldown",
       "variant": "plain",
-      "input": "0",
-      "code_bytes": 266,
-      "ram_bytes": 31,
-      "stack_bytes": 10,
-      "tstates": 6019,
-      "result": 40768
-    },
-    {
-      "case": "cooldown",
-      "variant": "plain",
-      "input": "1",
-      "code_bytes": 266,
-      "ram_bytes": 31,
-      "stack_bytes": 10,
-      "tstates": 6075,
-      "result": 40768
-    },
-    {
-      "case": "cooldown",
-      "variant": "plain",
-      "input": "7",
-      "code_bytes": 266,
-      "ram_bytes": 31,
-      "stack_bytes": 10,
-      "tstates": 6075,
-      "result": 40768
-    },
-    {
-      "case": "cooldown",
-      "variant": "aun",
       "input": "0",
       "code_bytes": 273,
+      "ram_bytes": 30,
+      "stack_bytes": 10,
+      "tstates": 6183,
+      "result": 40768,
+      "wcet_tstates": null
+    },
+    {
+      "case": "cooldown",
+      "variant": "plain",
+      "input": "1",
+      "code_bytes": 273,
+      "ram_bytes": 30,
+      "stack_bytes": 10,
+      "tstates": 6239,
+      "result": 40768,
+      "wcet_tstates": null
+    },
+    {
+      "case": "cooldown",
+      "variant": "plain",
+      "input": "7",
+      "code_bytes": 273,
+      "ram_bytes": 30,
+      "stack_bytes": 10,
+      "tstates": 6239,
+      "result": 40768,
+      "wcet_tstates": null
+    },
+    {
+      "case": "cooldown",
+      "variant": "aun",
+      "input": "0",
+      "code_bytes": 265,
       "ram_bytes": 32,
       "stack_bytes": 8,
-      "tstates": 6999,
-      "result": 40768
+      "tstates": 6327,
+      "result": 40768,
+      "wcet_tstates": null
     },
     {
       "case": "cooldown",
       "variant": "aun",
       "input": "1",
-      "code_bytes": 273,
+      "code_bytes": 265,
       "ram_bytes": 32,
       "stack_bytes": 8,
-      "tstates": 6999,
-      "result": 40768
+      "tstates": 6327,
+      "result": 40768,
+      "wcet_tstates": null
     },
     {
       "case": "cooldown",
       "variant": "aun",
       "input": "7",
-      "code_bytes": 273,
+      "code_bytes": 265,
       "ram_bytes": 32,
       "stack_bytes": 8,
-      "tstates": 6999,
-      "result": 40768
+      "tstates": 6327,
+      "result": 40768,
+      "wcet_tstates": null
     },
     {
       "case": "walls",
       "variant": "plain",
       "input": "0",
-      "code_bytes": 1036,
+      "code_bytes": 1026,
       "ram_bytes": 84,
       "stack_bytes": 14,
-      "tstates": 68926,
-      "result": 12926
+      "tstates": 68638,
+      "result": 12926,
+      "wcet_tstates": null
     },
     {
       "case": "walls",
       "variant": "plain",
       "input": "1",
-      "code_bytes": 1036,
+      "code_bytes": 1026,
       "ram_bytes": 84,
       "stack_bytes": 14,
-      "tstates": 68926,
-      "result": 22586
+      "tstates": 68638,
+      "result": 22586,
+      "wcet_tstates": null
     },
     {
       "case": "walls",
       "variant": "plain",
       "input": "7",
-      "code_bytes": 1036,
+      "code_bytes": 1026,
       "ram_bytes": 84,
       "stack_bytes": 14,
-      "tstates": 68926,
-      "result": 15010
+      "tstates": 68638,
+      "result": 15010,
+      "wcet_tstates": null
     },
     {
       "case": "walls",
       "variant": "aun",
       "input": "0",
-      "code_bytes": 993,
+      "code_bytes": 995,
       "ram_bytes": 84,
       "stack_bytes": 14,
-      "tstates": 63633,
-      "result": 12926
+      "tstates": 63729,
+      "result": 12926,
+      "wcet_tstates": null
     },
     {
       "case": "walls",
       "variant": "aun",
       "input": "1",
-      "code_bytes": 993,
+      "code_bytes": 995,
       "ram_bytes": 84,
       "stack_bytes": 14,
-      "tstates": 63633,
-      "result": 22586
+      "tstates": 63729,
+      "result": 22586,
+      "wcet_tstates": null
     },
     {
       "case": "walls",
       "variant": "aun",
       "input": "7",
-      "code_bytes": 993,
+      "code_bytes": 995,
       "ram_bytes": 84,
       "stack_bytes": 14,
-      "tstates": 63633,
-      "result": 15010
+      "tstates": 63729,
+      "result": 15010,
+      "wcet_tstates": null
     },
     {
       "case": "range",
       "variant": "plain",
       "input": "0",
-      "code_bytes": 485,
+      "code_bytes": 479,
       "ram_bytes": 279,
       "stack_bytes": 10,
-      "tstates": 11172,
-      "result": 21862
+      "tstates": 11152,
+      "result": 21862,
+      "wcet_tstates": null
     },
     {
       "case": "range",
       "variant": "plain",
       "input": "1",
-      "code_bytes": 485,
+      "code_bytes": 479,
       "ram_bytes": 279,
       "stack_bytes": 10,
-      "tstates": 12659,
-      "result": 27938
+      "tstates": 12639,
+      "result": 27938,
+      "wcet_tstates": null
     },
     {
       "case": "range",
       "variant": "plain",
       "input": "7",
-      "code_bytes": 485,
+      "code_bytes": 479,
       "ram_bytes": 279,
       "stack_bytes": 10,
-      "tstates": 17098,
-      "result": 60956
+      "tstates": 17078,
+      "result": 60956,
+      "wcet_tstates": null
     },
     {
       "case": "range",
       "variant": "aun",
       "input": "0",
-      "code_bytes": 485,
+      "code_bytes": 479,
       "ram_bytes": 279,
       "stack_bytes": 10,
-      "tstates": 11172,
-      "result": 21862
+      "tstates": 11152,
+      "result": 21862,
+      "wcet_tstates": null
     },
     {
       "case": "range",
       "variant": "aun",
       "input": "1",
-      "code_bytes": 485,
+      "code_bytes": 479,
       "ram_bytes": 279,
       "stack_bytes": 10,
-      "tstates": 12659,
-      "result": 27938
+      "tstates": 12639,
+      "result": 27938,
+      "wcet_tstates": null
     },
     {
       "case": "range",
       "variant": "aun",
       "input": "7",
-      "code_bytes": 485,
+      "code_bytes": 479,
       "ram_bytes": 279,
       "stack_bytes": 10,
-      "tstates": 17098,
-      "result": 60956
+      "tstates": 17078,
+      "result": 60956,
+      "wcet_tstates": null
     },
     {
       "case": "palette",
@@ -798,7 +877,8 @@
       "ram_bytes": 51,
       "stack_bytes": 14,
       "tstates": 418938,
-      "result": 37408
+      "result": 37408,
+      "wcet_tstates": null
     },
     {
       "case": "palette",
@@ -808,7 +888,8 @@
       "ram_bytes": 51,
       "stack_bytes": 14,
       "tstates": 418908,
-      "result": 28958
+      "result": 28958,
+      "wcet_tstates": null
     },
     {
       "case": "palette",
@@ -818,37 +899,41 @@
       "ram_bytes": 51,
       "stack_bytes": 14,
       "tstates": 418751,
-      "result": 51959
+      "result": 51959,
+      "wcet_tstates": null
     },
     {
       "case": "palette",
       "variant": "aun",
       "input": "0",
-      "code_bytes": 663,
-      "ram_bytes": 50,
+      "code_bytes": 629,
+      "ram_bytes": 49,
       "stack_bytes": 14,
-      "tstates": 435056,
-      "result": 37408
+      "tstates": 413942,
+      "result": 37408,
+      "wcet_tstates": null
     },
     {
       "case": "palette",
       "variant": "aun",
       "input": "1",
-      "code_bytes": 663,
-      "ram_bytes": 50,
+      "code_bytes": 629,
+      "ram_bytes": 49,
       "stack_bytes": 14,
-      "tstates": 435026,
-      "result": 28958
+      "tstates": 413912,
+      "result": 28958,
+      "wcet_tstates": null
     },
     {
       "case": "palette",
       "variant": "aun",
       "input": "7",
-      "code_bytes": 663,
-      "ram_bytes": 50,
+      "code_bytes": 629,
+      "ram_bytes": 49,
       "stack_bytes": 14,
-      "tstates": 434869,
-      "result": 51959
+      "tstates": 413755,
+      "result": 51959,
+      "wcet_tstates": null
     },
     {
       "case": "sfx_dispatch",
@@ -858,7 +943,8 @@
       "ram_bytes": 1,
       "stack_bytes": null,
       "tstates": null,
-      "result": null
+      "result": null,
+      "wcet_tstates": null
     },
     {
       "case": "game_tally",
@@ -868,7 +954,8 @@
       "ram_bytes": 19,
       "stack_bytes": 6,
       "tstates": null,
-      "result": null
+      "result": null,
+      "wcet_tstates": null
     },
     {
       "case": "entity_pool",
@@ -878,17 +965,19 @@
       "ram_bytes": 130,
       "stack_bytes": null,
       "tstates": null,
-      "result": null
+      "result": null,
+      "wcet_tstates": null
     },
     {
       "case": "mdxnt",
       "variant": "aun",
       "input": "fm_ssg",
-      "code_bytes": 5305,
-      "ram_bytes": 481,
+      "code_bytes": 5278,
+      "ram_bytes": 479,
       "stack_bytes": null,
-      "tstates": 89530,
-      "result": 8272128253492109308
+      "tstates": 89012,
+      "result": 8272128253492109308,
+      "wcet_tstates": null
     },
     {
       "case": "mdxnt",
@@ -898,7 +987,989 @@
       "ram_bytes": 439,
       "stack_bytes": null,
       "tstates": 91899,
-      "result": 8272128253492109308
+      "result": 8272128253492109308,
+      "wcet_tstates": null
+    }
+  ],
+  "size_rows": [
+    {
+      "case": "crc16",
+      "variant": "plain",
+      "input": "0",
+      "code_bytes": 126,
+      "ram_bytes": 267,
+      "stack_bytes": 2,
+      "tstates": 278684,
+      "result": 32341,
+      "wcet_tstates": null
+    },
+    {
+      "case": "crc16",
+      "variant": "plain",
+      "input": "1",
+      "code_bytes": 126,
+      "ram_bytes": 267,
+      "stack_bytes": 2,
+      "tstates": 279045,
+      "result": 21297,
+      "wcet_tstates": null
+    },
+    {
+      "case": "crc16",
+      "variant": "plain",
+      "input": "7",
+      "code_bytes": 126,
+      "ram_bytes": 267,
+      "stack_bytes": 2,
+      "tstates": 279615,
+      "result": 48233,
+      "wcet_tstates": null
+    },
+    {
+      "case": "crc16",
+      "variant": "aun",
+      "input": "0",
+      "code_bytes": 145,
+      "ram_bytes": 268,
+      "stack_bytes": 6,
+      "tstates": 274963,
+      "result": 32341,
+      "wcet_tstates": null
+    },
+    {
+      "case": "crc16",
+      "variant": "aun",
+      "input": "1",
+      "code_bytes": 145,
+      "ram_bytes": 268,
+      "stack_bytes": 6,
+      "tstates": 275324,
+      "result": 21297,
+      "wcet_tstates": null
+    },
+    {
+      "case": "crc16",
+      "variant": "aun",
+      "input": "7",
+      "code_bytes": 145,
+      "ram_bytes": 268,
+      "stack_bytes": 6,
+      "tstates": 275894,
+      "result": 48233,
+      "wcet_tstates": null
+    },
+    {
+      "case": "sort",
+      "variant": "plain",
+      "input": "0",
+      "code_bytes": 321,
+      "ram_bytes": 142,
+      "stack_bytes": 6,
+      "tstates": 42497,
+      "result": 49184,
+      "wcet_tstates": null
+    },
+    {
+      "case": "sort",
+      "variant": "plain",
+      "input": "1",
+      "code_bytes": 321,
+      "ram_bytes": 142,
+      "stack_bytes": 6,
+      "tstates": 653975,
+      "result": 49184,
+      "wcet_tstates": null
+    },
+    {
+      "case": "sort",
+      "variant": "plain",
+      "input": "7",
+      "code_bytes": 321,
+      "ram_bytes": 142,
+      "stack_bytes": 6,
+      "tstates": 213437,
+      "result": 45142,
+      "wcet_tstates": null
+    },
+    {
+      "case": "sort",
+      "variant": "aun",
+      "input": "0",
+      "code_bytes": 329,
+      "ram_bytes": 144,
+      "stack_bytes": 6,
+      "tstates": 42781,
+      "result": 49184,
+      "wcet_tstates": null
+    },
+    {
+      "case": "sort",
+      "variant": "aun",
+      "input": "1",
+      "code_bytes": 329,
+      "ram_bytes": 144,
+      "stack_bytes": 6,
+      "tstates": 707053,
+      "result": 49184,
+      "wcet_tstates": null
+    },
+    {
+      "case": "sort",
+      "variant": "aun",
+      "input": "7",
+      "code_bytes": 329,
+      "ram_bytes": 144,
+      "stack_bytes": 6,
+      "tstates": 228151,
+      "result": 45142,
+      "wcet_tstates": null
+    },
+    {
+      "case": "matrix",
+      "variant": "plain",
+      "input": "0",
+      "code_bytes": 347,
+      "ram_bytes": 403,
+      "stack_bytes": 4,
+      "tstates": 738201,
+      "result": 34432,
+      "wcet_tstates": null
+    },
+    {
+      "case": "matrix",
+      "variant": "plain",
+      "input": "1",
+      "code_bytes": 347,
+      "ram_bytes": 403,
+      "stack_bytes": 4,
+      "tstates": 738201,
+      "result": 43136,
+      "wcet_tstates": null
+    },
+    {
+      "case": "matrix",
+      "variant": "plain",
+      "input": "7",
+      "code_bytes": 347,
+      "ram_bytes": 403,
+      "stack_bytes": 4,
+      "tstates": 738201,
+      "result": 18560,
+      "wcet_tstates": null
+    },
+    {
+      "case": "matrix",
+      "variant": "aun",
+      "input": "0",
+      "code_bytes": 375,
+      "ram_bytes": 413,
+      "stack_bytes": 10,
+      "tstates": 751771,
+      "result": 34432,
+      "wcet_tstates": null
+    },
+    {
+      "case": "matrix",
+      "variant": "aun",
+      "input": "1",
+      "code_bytes": 375,
+      "ram_bytes": 413,
+      "stack_bytes": 10,
+      "tstates": 751771,
+      "result": 43136,
+      "wcet_tstates": null
+    },
+    {
+      "case": "matrix",
+      "variant": "aun",
+      "input": "7",
+      "code_bytes": 375,
+      "ram_bytes": 413,
+      "stack_bytes": 10,
+      "tstates": 751771,
+      "result": 18560,
+      "wcet_tstates": null
+    },
+    {
+      "case": "huffman",
+      "variant": "plain",
+      "input": "0",
+      "code_bytes": 239,
+      "ram_bytes": 143,
+      "stack_bytes": 4,
+      "tstates": 379060,
+      "result": 22829,
+      "wcet_tstates": null
+    },
+    {
+      "case": "huffman",
+      "variant": "plain",
+      "input": "1",
+      "code_bytes": 239,
+      "ram_bytes": 143,
+      "stack_bytes": 4,
+      "tstates": 379049,
+      "result": 59364,
+      "wcet_tstates": null
+    },
+    {
+      "case": "huffman",
+      "variant": "plain",
+      "input": "7",
+      "code_bytes": 239,
+      "ram_bytes": 143,
+      "stack_bytes": 4,
+      "tstates": 379628,
+      "result": 55518,
+      "wcet_tstates": null
+    },
+    {
+      "case": "huffman",
+      "variant": "aun",
+      "input": "0",
+      "code_bytes": 239,
+      "ram_bytes": 143,
+      "stack_bytes": 4,
+      "tstates": 379060,
+      "result": 22829,
+      "wcet_tstates": null
+    },
+    {
+      "case": "huffman",
+      "variant": "aun",
+      "input": "1",
+      "code_bytes": 239,
+      "ram_bytes": 143,
+      "stack_bytes": 4,
+      "tstates": 379049,
+      "result": 59364,
+      "wcet_tstates": null
+    },
+    {
+      "case": "huffman",
+      "variant": "aun",
+      "input": "7",
+      "code_bytes": 239,
+      "ram_bytes": 143,
+      "stack_bytes": 4,
+      "tstates": 379628,
+      "result": 55518,
+      "wcet_tstates": null
+    },
+    {
+      "case": "parse",
+      "variant": "plain",
+      "input": "0",
+      "code_bytes": 211,
+      "ram_bytes": 60,
+      "stack_bytes": 6,
+      "tstates": 13044,
+      "result": 13730,
+      "wcet_tstates": null
+    },
+    {
+      "case": "parse",
+      "variant": "plain",
+      "input": "1",
+      "code_bytes": 211,
+      "ram_bytes": 60,
+      "stack_bytes": 6,
+      "tstates": 13044,
+      "result": 13740,
+      "wcet_tstates": null
+    },
+    {
+      "case": "parse",
+      "variant": "plain",
+      "input": "7",
+      "code_bytes": 211,
+      "ram_bytes": 60,
+      "stack_bytes": 6,
+      "tstates": 13044,
+      "result": 13800,
+      "wcet_tstates": null
+    },
+    {
+      "case": "parse",
+      "variant": "aun",
+      "input": "0",
+      "code_bytes": 349,
+      "ram_bytes": 85,
+      "stack_bytes": null,
+      "tstates": 26349,
+      "result": 13730,
+      "wcet_tstates": null
+    },
+    {
+      "case": "parse",
+      "variant": "aun",
+      "input": "1",
+      "code_bytes": 349,
+      "ram_bytes": 85,
+      "stack_bytes": null,
+      "tstates": 26349,
+      "result": 13740,
+      "wcet_tstates": null
+    },
+    {
+      "case": "parse",
+      "variant": "aun",
+      "input": "7",
+      "code_bytes": 349,
+      "ram_bytes": 85,
+      "stack_bytes": null,
+      "tstates": 26349,
+      "result": 13800,
+      "wcet_tstates": null
+    },
+    {
+      "case": "physics",
+      "variant": "plain",
+      "input": "0",
+      "code_bytes": 558,
+      "ram_bytes": 62,
+      "stack_bytes": 8,
+      "tstates": 8171,
+      "result": 710,
+      "wcet_tstates": null
+    },
+    {
+      "case": "physics",
+      "variant": "plain",
+      "input": "1",
+      "code_bytes": 558,
+      "ram_bytes": 62,
+      "stack_bytes": 8,
+      "tstates": 8171,
+      "result": 710,
+      "wcet_tstates": null
+    },
+    {
+      "case": "physics",
+      "variant": "plain",
+      "input": "7",
+      "code_bytes": 558,
+      "ram_bytes": 62,
+      "stack_bytes": 8,
+      "tstates": 8171,
+      "result": 710,
+      "wcet_tstates": null
+    },
+    {
+      "case": "physics",
+      "variant": "aun",
+      "input": "0",
+      "code_bytes": 648,
+      "ram_bytes": 65,
+      "stack_bytes": 10,
+      "tstates": 9426,
+      "result": 710,
+      "wcet_tstates": null
+    },
+    {
+      "case": "physics",
+      "variant": "aun",
+      "input": "1",
+      "code_bytes": 648,
+      "ram_bytes": 65,
+      "stack_bytes": 10,
+      "tstates": 9426,
+      "result": 710,
+      "wcet_tstates": null
+    },
+    {
+      "case": "physics",
+      "variant": "aun",
+      "input": "7",
+      "code_bytes": 648,
+      "ram_bytes": 65,
+      "stack_bytes": 10,
+      "tstates": 9426,
+      "result": 710,
+      "wcet_tstates": null
+    },
+    {
+      "case": "score",
+      "variant": "plain",
+      "input": "0",
+      "code_bytes": 714,
+      "ram_bytes": 59,
+      "stack_bytes": 20,
+      "tstates": 30663,
+      "result": 45904,
+      "wcet_tstates": null
+    },
+    {
+      "case": "score",
+      "variant": "plain",
+      "input": "1",
+      "code_bytes": 714,
+      "ram_bytes": 59,
+      "stack_bytes": 20,
+      "tstates": 30923,
+      "result": 45905,
+      "wcet_tstates": null
+    },
+    {
+      "case": "score",
+      "variant": "plain",
+      "input": "7",
+      "code_bytes": 714,
+      "ram_bytes": 59,
+      "stack_bytes": 20,
+      "tstates": 30109,
+      "result": 45932,
+      "wcet_tstates": null
+    },
+    {
+      "case": "score",
+      "variant": "aun",
+      "input": "0",
+      "code_bytes": 1182,
+      "ram_bytes": 68,
+      "stack_bytes": 20,
+      "tstates": 27912,
+      "result": 45904,
+      "wcet_tstates": null
+    },
+    {
+      "case": "score",
+      "variant": "aun",
+      "input": "1",
+      "code_bytes": 1182,
+      "ram_bytes": 68,
+      "stack_bytes": 20,
+      "tstates": 27912,
+      "result": 45905,
+      "wcet_tstates": null
+    },
+    {
+      "case": "score",
+      "variant": "aun",
+      "input": "7",
+      "code_bytes": 1182,
+      "ram_bytes": 68,
+      "stack_bytes": 20,
+      "tstates": 27912,
+      "result": 45932,
+      "wcet_tstates": null
+    },
+    {
+      "case": "entity",
+      "variant": "plain",
+      "input": "0",
+      "code_bytes": 298,
+      "ram_bytes": 119,
+      "stack_bytes": 6,
+      "tstates": 28760,
+      "result": 10978,
+      "wcet_tstates": 45800
+    },
+    {
+      "case": "entity",
+      "variant": "plain",
+      "input": "1",
+      "code_bytes": 298,
+      "ram_bytes": 119,
+      "stack_bytes": 6,
+      "tstates": 28760,
+      "result": 36826,
+      "wcet_tstates": 45800
+    },
+    {
+      "case": "entity",
+      "variant": "plain",
+      "input": "7",
+      "code_bytes": 298,
+      "ram_bytes": 119,
+      "stack_bytes": 6,
+      "tstates": 28760,
+      "result": 60842,
+      "wcet_tstates": 45800
+    },
+    {
+      "case": "entity",
+      "variant": "aun",
+      "input": "0",
+      "code_bytes": 810,
+      "ram_bytes": 142,
+      "stack_bytes": null,
+      "tstates": 68994,
+      "result": 10978,
+      "wcet_tstates": null
+    },
+    {
+      "case": "entity",
+      "variant": "aun",
+      "input": "1",
+      "code_bytes": 810,
+      "ram_bytes": 142,
+      "stack_bytes": null,
+      "tstates": 68994,
+      "result": 36826,
+      "wcet_tstates": null
+    },
+    {
+      "case": "entity",
+      "variant": "aun",
+      "input": "7",
+      "code_bytes": 810,
+      "ram_bytes": 142,
+      "stack_bytes": null,
+      "tstates": 68994,
+      "result": 60842,
+      "wcet_tstates": null
+    },
+    {
+      "case": "lifecycle",
+      "variant": "plain",
+      "input": "0",
+      "code_bytes": 427,
+      "ram_bytes": 45,
+      "stack_bytes": 6,
+      "tstates": 7592,
+      "result": 56710,
+      "wcet_tstates": null
+    },
+    {
+      "case": "lifecycle",
+      "variant": "plain",
+      "input": "1",
+      "code_bytes": 427,
+      "ram_bytes": 45,
+      "stack_bytes": 6,
+      "tstates": 7592,
+      "result": 60358,
+      "wcet_tstates": null
+    },
+    {
+      "case": "lifecycle",
+      "variant": "plain",
+      "input": "7",
+      "code_bytes": 427,
+      "ram_bytes": 45,
+      "stack_bytes": 6,
+      "tstates": 7592,
+      "result": 16710,
+      "wcet_tstates": null
+    },
+    {
+      "case": "lifecycle",
+      "variant": "aun",
+      "input": "0",
+      "code_bytes": 734,
+      "ram_bytes": 134,
+      "stack_bytes": null,
+      "tstates": 20446,
+      "result": 56710,
+      "wcet_tstates": null
+    },
+    {
+      "case": "lifecycle",
+      "variant": "aun",
+      "input": "1",
+      "code_bytes": 734,
+      "ram_bytes": 134,
+      "stack_bytes": null,
+      "tstates": 20446,
+      "result": 60358,
+      "wcet_tstates": null
+    },
+    {
+      "case": "lifecycle",
+      "variant": "aun",
+      "input": "7",
+      "code_bytes": 734,
+      "ram_bytes": 134,
+      "stack_bytes": null,
+      "tstates": 20446,
+      "result": 16710,
+      "wcet_tstates": null
+    },
+    {
+      "case": "scan",
+      "variant": "plain",
+      "input": "0",
+      "code_bytes": 566,
+      "ram_bytes": 74,
+      "stack_bytes": 14,
+      "tstates": 4797,
+      "result": 34938,
+      "wcet_tstates": null
+    },
+    {
+      "case": "scan",
+      "variant": "plain",
+      "input": "1",
+      "code_bytes": 566,
+      "ram_bytes": 74,
+      "stack_bytes": 14,
+      "tstates": 4915,
+      "result": 1768,
+      "wcet_tstates": null
+    },
+    {
+      "case": "scan",
+      "variant": "plain",
+      "input": "7",
+      "code_bytes": 566,
+      "ram_bytes": 74,
+      "stack_bytes": 14,
+      "tstates": 4844,
+      "result": 44541,
+      "wcet_tstates": null
+    },
+    {
+      "case": "scan",
+      "variant": "aun",
+      "input": "0",
+      "code_bytes": 562,
+      "ram_bytes": 74,
+      "stack_bytes": 14,
+      "tstates": 4753,
+      "result": 34938,
+      "wcet_tstates": null
+    },
+    {
+      "case": "scan",
+      "variant": "aun",
+      "input": "1",
+      "code_bytes": 562,
+      "ram_bytes": 74,
+      "stack_bytes": 14,
+      "tstates": 4843,
+      "result": 1768,
+      "wcet_tstates": null
+    },
+    {
+      "case": "scan",
+      "variant": "aun",
+      "input": "7",
+      "code_bytes": 562,
+      "ram_bytes": 74,
+      "stack_bytes": 14,
+      "tstates": 4715,
+      "result": 44541,
+      "wcet_tstates": null
+    },
+    {
+      "case": "cooldown",
+      "variant": "plain",
+      "input": "0",
+      "code_bytes": 273,
+      "ram_bytes": 30,
+      "stack_bytes": 10,
+      "tstates": 6183,
+      "result": 40768,
+      "wcet_tstates": null
+    },
+    {
+      "case": "cooldown",
+      "variant": "plain",
+      "input": "1",
+      "code_bytes": 273,
+      "ram_bytes": 30,
+      "stack_bytes": 10,
+      "tstates": 6239,
+      "result": 40768,
+      "wcet_tstates": null
+    },
+    {
+      "case": "cooldown",
+      "variant": "plain",
+      "input": "7",
+      "code_bytes": 273,
+      "ram_bytes": 30,
+      "stack_bytes": 10,
+      "tstates": 6239,
+      "result": 40768,
+      "wcet_tstates": null
+    },
+    {
+      "case": "cooldown",
+      "variant": "aun",
+      "input": "0",
+      "code_bytes": 265,
+      "ram_bytes": 32,
+      "stack_bytes": 8,
+      "tstates": 6327,
+      "result": 40768,
+      "wcet_tstates": null
+    },
+    {
+      "case": "cooldown",
+      "variant": "aun",
+      "input": "1",
+      "code_bytes": 265,
+      "ram_bytes": 32,
+      "stack_bytes": 8,
+      "tstates": 6327,
+      "result": 40768,
+      "wcet_tstates": null
+    },
+    {
+      "case": "cooldown",
+      "variant": "aun",
+      "input": "7",
+      "code_bytes": 265,
+      "ram_bytes": 32,
+      "stack_bytes": 8,
+      "tstates": 6327,
+      "result": 40768,
+      "wcet_tstates": null
+    },
+    {
+      "case": "walls",
+      "variant": "plain",
+      "input": "0",
+      "code_bytes": 1026,
+      "ram_bytes": 84,
+      "stack_bytes": 14,
+      "tstates": 68638,
+      "result": 12926,
+      "wcet_tstates": null
+    },
+    {
+      "case": "walls",
+      "variant": "plain",
+      "input": "1",
+      "code_bytes": 1026,
+      "ram_bytes": 84,
+      "stack_bytes": 14,
+      "tstates": 68638,
+      "result": 22586,
+      "wcet_tstates": null
+    },
+    {
+      "case": "walls",
+      "variant": "plain",
+      "input": "7",
+      "code_bytes": 1026,
+      "ram_bytes": 84,
+      "stack_bytes": 14,
+      "tstates": 68638,
+      "result": 15010,
+      "wcet_tstates": null
+    },
+    {
+      "case": "walls",
+      "variant": "aun",
+      "input": "0",
+      "code_bytes": 995,
+      "ram_bytes": 84,
+      "stack_bytes": 14,
+      "tstates": 63729,
+      "result": 12926,
+      "wcet_tstates": null
+    },
+    {
+      "case": "walls",
+      "variant": "aun",
+      "input": "1",
+      "code_bytes": 995,
+      "ram_bytes": 84,
+      "stack_bytes": 14,
+      "tstates": 63729,
+      "result": 22586,
+      "wcet_tstates": null
+    },
+    {
+      "case": "walls",
+      "variant": "aun",
+      "input": "7",
+      "code_bytes": 995,
+      "ram_bytes": 84,
+      "stack_bytes": 14,
+      "tstates": 63729,
+      "result": 15010,
+      "wcet_tstates": null
+    },
+    {
+      "case": "range",
+      "variant": "plain",
+      "input": "0",
+      "code_bytes": 479,
+      "ram_bytes": 279,
+      "stack_bytes": 10,
+      "tstates": 11152,
+      "result": 21862,
+      "wcet_tstates": null
+    },
+    {
+      "case": "range",
+      "variant": "plain",
+      "input": "1",
+      "code_bytes": 479,
+      "ram_bytes": 279,
+      "stack_bytes": 10,
+      "tstates": 12639,
+      "result": 27938,
+      "wcet_tstates": null
+    },
+    {
+      "case": "range",
+      "variant": "plain",
+      "input": "7",
+      "code_bytes": 479,
+      "ram_bytes": 279,
+      "stack_bytes": 10,
+      "tstates": 17078,
+      "result": 60956,
+      "wcet_tstates": null
+    },
+    {
+      "case": "range",
+      "variant": "aun",
+      "input": "0",
+      "code_bytes": 479,
+      "ram_bytes": 279,
+      "stack_bytes": 10,
+      "tstates": 11152,
+      "result": 21862,
+      "wcet_tstates": null
+    },
+    {
+      "case": "range",
+      "variant": "aun",
+      "input": "1",
+      "code_bytes": 479,
+      "ram_bytes": 279,
+      "stack_bytes": 10,
+      "tstates": 12639,
+      "result": 27938,
+      "wcet_tstates": null
+    },
+    {
+      "case": "range",
+      "variant": "aun",
+      "input": "7",
+      "code_bytes": 479,
+      "ram_bytes": 279,
+      "stack_bytes": 10,
+      "tstates": 17078,
+      "result": 60956,
+      "wcet_tstates": null
+    },
+    {
+      "case": "palette",
+      "variant": "plain",
+      "input": "0",
+      "code_bytes": 610,
+      "ram_bytes": 51,
+      "stack_bytes": 14,
+      "tstates": 418938,
+      "result": 37408,
+      "wcet_tstates": null
+    },
+    {
+      "case": "palette",
+      "variant": "plain",
+      "input": "1",
+      "code_bytes": 610,
+      "ram_bytes": 51,
+      "stack_bytes": 14,
+      "tstates": 418908,
+      "result": 28958,
+      "wcet_tstates": null
+    },
+    {
+      "case": "palette",
+      "variant": "plain",
+      "input": "7",
+      "code_bytes": 610,
+      "ram_bytes": 51,
+      "stack_bytes": 14,
+      "tstates": 418751,
+      "result": 51959,
+      "wcet_tstates": null
+    },
+    {
+      "case": "palette",
+      "variant": "aun",
+      "input": "0",
+      "code_bytes": 629,
+      "ram_bytes": 49,
+      "stack_bytes": 14,
+      "tstates": 413942,
+      "result": 37408,
+      "wcet_tstates": null
+    },
+    {
+      "case": "palette",
+      "variant": "aun",
+      "input": "1",
+      "code_bytes": 629,
+      "ram_bytes": 49,
+      "stack_bytes": 14,
+      "tstates": 413912,
+      "result": 28958,
+      "wcet_tstates": null
+    },
+    {
+      "case": "palette",
+      "variant": "aun",
+      "input": "7",
+      "code_bytes": 629,
+      "ram_bytes": 49,
+      "stack_bytes": 14,
+      "tstates": 413755,
+      "result": 51959,
+      "wcet_tstates": null
+    },
+    {
+      "case": "sfx_dispatch",
+      "variant": "aun",
+      "input": "code_only",
+      "code_bytes": 124,
+      "ram_bytes": 1,
+      "stack_bytes": null,
+      "tstates": null,
+      "result": null,
+      "wcet_tstates": null
+    },
+    {
+      "case": "game_tally",
+      "variant": "aun",
+      "input": "code_only",
+      "code_bytes": 334,
+      "ram_bytes": 19,
+      "stack_bytes": 6,
+      "tstates": null,
+      "result": null,
+      "wcet_tstates": null
+    },
+    {
+      "case": "entity_pool",
+      "variant": "aun",
+      "input": "code_only",
+      "code_bytes": 781,
+      "ram_bytes": 130,
+      "stack_bytes": null,
+      "tstates": null,
+      "result": null,
+      "wcet_tstates": null
+    },
+    {
+      "case": "mdxnt",
+      "variant": "aun",
+      "input": "fm_ssg",
+      "code_bytes": 5278,
+      "ram_bytes": 479,
+      "stack_bytes": null,
+      "tstates": 89012,
+      "result": 8272128253492109308,
+      "wcet_tstates": null
+    },
+    {
+      "case": "mdxnt",
+      "variant": "asm_reference",
+      "input": "fm_ssg",
+      "code_bytes": 4028,
+      "ram_bytes": 439,
+      "stack_bytes": null,
+      "tstates": 91899,
+      "result": 8272128253492109308,
+      "wcet_tstates": null
     }
   ]
 }

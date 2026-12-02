@@ -7,10 +7,14 @@ use std::io::Write;
 fn track_workloads() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let output = std::env::var("AUN_BENCH_CSV").expect("set AUN_BENCH_CSV via bench/run_bench.sh");
+    let opt_goal = match std::env::var("AUN_BENCH_OPT").as_deref() {
+        Ok("size") => aun_ir::OptGoal::Size,
+        _ => aun_ir::OptGoal::Speed,
+    };
     let mut csv = fs::File::create(output).unwrap();
     writeln!(
         csv,
-        "case,variant,input,code_bytes,ram_bytes,stack_bytes,tstates,result"
+        "case,variant,input,code_bytes,ram_bytes,stack_bytes,tstates,result,wcet_tstates"
     )
     .unwrap();
     let vectors = fs::read_to_string(root.join("bench/kernels/vectors.tsv")).unwrap();
@@ -21,11 +25,18 @@ fn track_workloads() {
         for variant in ["plain", "aun"] {
             let path = root.join(format!("bench/kernels/{name}_{variant}.aun"));
             let source = fs::read_to_string(&path).unwrap();
-            let prog = aun_front::compile_str(0, &source)
+            let mut prog = aun_front::compile_str(0, &source)
                 .unwrap_or_else(|e| panic!("{}: {e:?}", path.display()));
+            prog.opt_goal = opt_goal;
             // Only setup and bench are exported. Private unused alternatives are removed.
             let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
                 .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            let wcet = aun_z80::wcet::compute_wcet(&prog, &out.asm_listing, &out.symbols, &out.overlays);
+            let wcet_csv = wcet
+                .fn_wcet_tstates
+                .get("bench")
+                .map(|t| t.to_string())
+                .unwrap_or_default();
             let bound=out.max_stack_bytes;
             let unresolved_dispatch=match(name,variant) {
                 ("parse","aun")=>Some("Scanner_disp_feed"),
@@ -60,7 +71,7 @@ fn track_workloads() {
                 assert_eq!(cpu.hl(), expected, "{name}/{variant} seed={seed}");
                 writeln!(
                     csv,
-                    "{name},{variant},{seed},{},{},{},{cycles},{}",
+                    "{name},{variant},{seed},{},{},{},{cycles},{},{wcet_csv}",
                     out.resident_bin.len(),
                     out.ram_bytes,
                     stack_csv,
@@ -74,7 +85,8 @@ fn track_workloads() {
     // Preserve size tracking for the original exported-API samples as well.
     for name in ["sfx_dispatch", "game_tally", "entity_pool"] {
         let source = fs::read_to_string(root.join(format!("bench/suite/{name}.aun"))).unwrap();
-        let prog = aun_front::compile_str(0, &source).unwrap();
+        let mut prog = aun_front::compile_str(0, &source).unwrap();
+        prog.opt_goal = opt_goal;
         let (asm, ram, stack) =
             compile_z80_sdasz80(name, &prog, CompileOptions::release()).unwrap();
         let tmp = TempDirGuard::new(name);
@@ -84,9 +96,9 @@ fn track_workloads() {
         assemble_sdasz80(&source_path, &rel);
         let code = code_area_size(&rel);
         let stack = stack.max_stack_bytes.map(|n|n.to_string()).unwrap_or_default();
-        writeln!(csv, "{name},aun,code_only,{code},{ram},{stack},,").unwrap();
+        writeln!(csv, "{name},aun,code_only,{code},{ram},{stack},,,").unwrap();
     }
-    track_mdxnt(&root, &mut csv);
+    track_mdxnt(&root, opt_goal, &mut csv);
 }
 
 /// The compiler's static stack bound is a guarantee, so the depth actually reached from the
@@ -115,9 +127,10 @@ fn snapshot_hash(snapshot: &ScenarioSnapshot) -> u64 {
     })
 }
 
-fn track_mdxnt(root: &Path, csv: &mut fs::File) {
+fn track_mdxnt(root: &Path, opt_goal: aun_ir::OptGoal, csv: &mut fs::File) {
     let source = fs::read_to_string(root.join("bench/suite/mdxnt_drv.aun")).unwrap();
-    let prog = aun_front::compile_str(0, &source).unwrap();
+    let mut prog = aun_front::compile_str(0, &source).unwrap();
+    prog.opt_goal = opt_goal;
     let (sdas, ram, stack) =
         compile_z80_sdasz80("mdxnt_tracking", &prog, CompileOptions::release()).unwrap();
     let tmp = TempDirGuard::new("tracking");
@@ -144,11 +157,11 @@ fn track_mdxnt(root: &Path, csv: &mut fs::File) {
     let stack = stack.max_stack_bytes.map(|n|n.to_string()).unwrap_or_default();
     writeln!(
         csv,
-        "mdxnt,aun,fm_ssg,{code},{ram},{stack},{},{hash}",
+        "mdxnt,aun,fm_ssg,{code},{ram},{stack},{},{hash},",
         snapshot.total_cycles
     )
     .unwrap();
-    writeln!(csv, "{}", reference.lines().nth(1).unwrap()).unwrap();
+    writeln!(csv, "{},", reference.lines().nth(1).unwrap()).unwrap();
 }
 
 fn code_area_size(rel: &Path) -> usize {
