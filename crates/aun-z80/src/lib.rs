@@ -4440,4 +4440,49 @@ mod tests {
             "set_attr must fold r.attr[0u8] to displacement/walk without zero-index add:\n{set_attr_asm}"
         );
     }
+
+    #[test]
+    fn issue143_bcd_from_int_shared_helper_and_snapshot_elision() {
+        let src = r#"
+            static mut SC: bcd<10> = 0;
+            static mut PK: bcd<10> = 0;
+            static mut PTS: u32 = 0u32;
+            static mut D: u32 = 0u32;
+            static mut Z: bool = false;
+            pub fn add() { SC = SC + (PTS as bcd<10>); if SC > PK { PK = SC; } }
+            pub fn drain() { D = 500u32 +% ((SC as u32) >> 12u32); SC = SC -| (D as bcd<10>); Z = SC == 0; }
+        "#;
+        let prog = aun_front::compile_str(0, src).expect("front compile");
+        let (sdas, _, _) = compile_z80_sdasz80("repro143", &prog, CompileOptions::release())
+            .expect("sdasz80 release compile");
+        assert_eq!(
+            sdas.matches("call __aun_bcd_from_10_u32").count(),
+            2,
+            "both add and drain must call the shared __aun_bcd_from_10_u32 helper:\n{sdas}"
+        );
+        assert!(
+            sdas.contains("__aun_bcd_from_10_u32:"),
+            "shared __aun_bcd_from_10_u32 helper must be emitted once:\n{sdas}"
+        );
+        // Neither add() before __aun_bcd_from_10_u32 nor drain() before __aun_bcd_to_10_u32
+        // should emit an ldir snapshot of SC.
+        let add_pos = sdas.find("\nadd:\n").expect("add label");
+        let add_call = sdas[add_pos..]
+            .find("call __aun_bcd_from_10_u32")
+            .expect("add call");
+        assert!(
+            !sdas[add_pos..add_pos + add_call].contains("ldir"),
+            "add() must not snapshot SC with ldir before int->BCD conversion:\n{}",
+            &sdas[add_pos..add_pos + add_call]
+        );
+        let drain_pos = sdas.find("\ndrain:\n").expect("drain label");
+        let drain_to = sdas[drain_pos..]
+            .find("call __aun_bcd_to_10_u32")
+            .expect("drain bcd_to call");
+        assert!(
+            !sdas[drain_pos..drain_pos + drain_to].contains("ldir"),
+            "drain() must not snapshot SC with ldir before BCD->u32 conversion:\n{}",
+            &sdas[drain_pos..drain_pos + drain_to]
+        );
+    }
 }

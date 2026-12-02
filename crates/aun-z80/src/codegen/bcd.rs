@@ -2,20 +2,285 @@
 use super::*;
 use crate::lir::builder as b;
 
-impl EmitCtx<'_> {
-    fn bcd_write_byte(&mut self, reg: b::Arg, index: u8, bytes: u8, digits: u8) {
-        if digits % 2 == 1 && index + 1 == bytes {
-            emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::arg(&reg)).unwrap();
-            emit_inst!(self.asm, And, b::imm(0x0F)).unwrap();
-            emit_inst!(self.asm, Ld, b::mem(b::r16(Reg16::HL)), b::r8(Reg8::A)).unwrap();
-        } else {
-            emit_inst!(self.asm, Ld, b::mem(b::r16(Reg16::HL)), b::arg(&reg)).unwrap();
+pub(super) fn bcd_from_int_helper_name(int: IntType, digits: u8) -> String {
+    let ty = match int {
+        IntType::U8 => "u8",
+        IntType::I8 => "i8",
+        IntType::U16 => "u16",
+        IntType::I16 => "i16",
+        IntType::U32 => "u32",
+        IntType::I32 => "i32",
+    };
+    format!("__aun_bcd_from_{digits}_{ty}")
+}
+
+fn bcd_write_byte_to(asm: &mut LirEmission, reg: b::Arg, index: u8, bytes: u8, digits: u8) {
+    if digits % 2 == 1 && index + 1 == bytes {
+        emit_inst!(asm, Ld, b::r8(Reg8::A), b::arg(&reg)).unwrap();
+        emit_inst!(asm, And, b::imm(0x0F)).unwrap();
+        emit_inst!(asm, Ld, b::mem(b::r16(Reg16::HL)), b::r8(Reg8::A)).unwrap();
+    } else {
+        emit_inst!(asm, Ld, b::mem(b::r16(Reg16::HL)), b::arg(&reg)).unwrap();
+    }
+    if index + 1 < bytes {
+        emit_inst!(asm, Inc, b::r16(Reg16::HL)).unwrap();
+    }
+}
+
+/// Emits a shared `__aun_bcd_from_<digits>_<ty>` runtime helper.
+///
+/// Calling convention:
+/// - 32-bit (`u32`/`i32`): caller pushes `out` pointer, passes `HL` = hi16, `DE` = lo16,
+///   calls helper, then pops `out`.
+/// - 8/16-bit (`u8`/`i8`/`u16`/`i16`): caller passes `DE` = `out` pointer, `HL` = value
+///   (zero-extended for 8-bit), calls helper.
+/// Preserves `IX` and `IY`; clobbers `AF`, `BC`, `DE`, `HL`.
+pub(super) fn emit_bcd_from_int_helper(asm: &mut LirEmission, int: IntType, digits: u8) {
+    let name = bcd_from_int_helper_name(int, digits);
+    let bytes = digits.div_ceil(2);
+    let active = bytes.min(match int.byte_size() {
+        1 => 2,
+        2 => 3,
+        _ => 5,
+    });
+    asm.emit_item(crate::lir::LirItem::Label(name.clone())).unwrap();
+    if int.byte_size() == 4 {
+        emit_inst!(asm, Ld, b::r8(Reg8::A), b::imm(0)).unwrap();
+        if int.is_signed() {
+            let pos = format!("{name}_pos");
+            emit_inst!(asm, Bit, b::imm(7), b::r8(Reg8::H)).unwrap();
+            emit_inst!(asm, Jr, b::symbol("z".to_string()), b::arg(&pos)).unwrap();
+            emit_inst!(asm, Xor, b::r8(Reg8::A)).unwrap();
+            emit_inst!(asm, Sub, b::r8(Reg8::E)).unwrap();
+            emit_inst!(asm, Ld, b::r8(Reg8::E), b::r8(Reg8::A)).unwrap();
+            emit_inst!(asm, Ld, b::r8(Reg8::A), b::imm(0)).unwrap();
+            emit_inst!(asm, Sbc, b::r8(Reg8::A), b::r8(Reg8::D)).unwrap();
+            emit_inst!(asm, Ld, b::r8(Reg8::D), b::r8(Reg8::A)).unwrap();
+            emit_inst!(asm, Ld, b::r8(Reg8::A), b::imm(0)).unwrap();
+            emit_inst!(asm, Sbc, b::r8(Reg8::A), b::r8(Reg8::L)).unwrap();
+            emit_inst!(asm, Ld, b::r8(Reg8::L), b::r8(Reg8::A)).unwrap();
+            emit_inst!(asm, Ld, b::r8(Reg8::A), b::imm(0)).unwrap();
+            emit_inst!(asm, Sbc, b::r8(Reg8::A), b::r8(Reg8::H)).unwrap();
+            emit_inst!(asm, Ld, b::r8(Reg8::H), b::r8(Reg8::A)).unwrap();
+            emit_inst!(asm, Ld, b::r8(Reg8::A), b::imm(1)).unwrap();
+            asm.emit_item(crate::lir::LirItem::Label(pos)).unwrap();
         }
-        if index + 1 < bytes {
-            emit_inst!(self.asm, Inc, b::r16(Reg16::HL)).unwrap();
+        // Stack frame: [ix+0..1] saved IX, [ix+2..3] sign AF, [ix+4..5] lo16,
+        // [ix+6..7] hi16, [ix+8..9] return addr, [ix+10..11] out pointer.
+        emit_inst!(asm, Push, b::r16(Reg16::HL)).unwrap();
+        emit_inst!(asm, Push, b::r16(Reg16::DE)).unwrap();
+        emit_inst!(asm, Push, b::r16(Reg16::AF)).unwrap();
+        emit_inst!(asm, Push, b::r16(Reg16::IX)).unwrap();
+        emit_inst!(asm, Ld, b::r16(Reg16::IX), b::imm(0)).unwrap();
+        emit_inst!(asm, Add, b::r16(Reg16::IX), b::r16(Reg16::SP)).unwrap();
+        emit_inst!(asm, Ld, b::r16(Reg16::HL), b::imm(0)).unwrap();
+        emit_inst!(asm, Ld, b::r16(Reg16::DE), b::imm(0)).unwrap();
+        emit_inst!(asm, Ld, b::r8(Reg8::C), b::imm(0)).unwrap();
+
+        // Skip leading zero bytes while the decimal accumulator is still 0.
+        let done_loops = format!("{name}_dn");
+        for offset in [7u8, 6, 5, 4] {
+            let lbl = format!("{name}_b{offset}");
+            emit_inst!(
+                asm,
+                Ld,
+                b::r8(Reg8::A),
+                b::index_arg(crate::lir::IndexReg::IX, b::imm(u16::from(offset)), false)
+            )
+            .unwrap();
+            emit_inst!(asm, Or, b::r8(Reg8::A)).unwrap();
+            if offset > 4 {
+                emit_inst!(asm, Jr, b::symbol("nz".to_string()), b::arg(&lbl)).unwrap();
+            } else {
+                emit_inst!(asm, Jr, b::symbol("z".to_string()), b::arg(&done_loops)).unwrap();
+                emit_inst!(asm, Jr, b::arg(&lbl)).unwrap();
+            }
+        }
+        for offset in [7u8, 6, 5, 4] {
+            let entry = format!("{name}_b{offset}");
+            let lp = format!("{name}_lp{offset}");
+            asm.emit_item(crate::lir::LirItem::Label(entry)).unwrap();
+            emit_inst!(asm, Ld, b::r8(Reg8::B), b::imm(8)).unwrap();
+            asm.emit_item(crate::lir::LirItem::Label(lp.clone())).unwrap();
+            emit_inst!(
+                asm,
+                Sla,
+                b::index_arg(crate::lir::IndexReg::IX, b::imm(u16::from(offset)), false)
+            )
+            .unwrap();
+            for reg in ["l", "h", "e", "d", "c"].iter().take(usize::from(active)) {
+                emit_inst!(asm, Ld, b::r8(Reg8::A), b::arg(&reg)).unwrap();
+                emit_inst!(asm, Adc, b::r8(Reg8::A), b::r8(Reg8::A)).unwrap();
+                emit_inst!(asm, Daa).unwrap();
+                emit_inst!(asm, Ld, b::arg(&reg), b::r8(Reg8::A)).unwrap();
+            }
+            emit_inst!(asm, Djnz, b::arg(&lp)).unwrap();
+        }
+        asm.emit_item(crate::lir::LirItem::Label(done_loops)).unwrap();
+        emit_inst!(asm, Push, b::r16(Reg16::BC)).unwrap();
+        emit_inst!(asm, Push, b::r16(Reg16::DE)).unwrap();
+        emit_inst!(asm, Push, b::r16(Reg16::HL)).unwrap();
+        emit_inst!(
+            asm,
+            Ld,
+            b::r8(Reg8::L),
+            b::index_arg(crate::lir::IndexReg::IX, b::imm(10), false)
+        )
+        .unwrap();
+        emit_inst!(
+            asm,
+            Ld,
+            b::r8(Reg8::H),
+            b::index_arg(crate::lir::IndexReg::IX, b::imm(11), false)
+        )
+        .unwrap();
+        let mut index = 0;
+        for (pair, regs) in [
+            ("de", &["e", "d"][..]),
+            ("de", &["e", "d"][..]),
+            ("bc", &["c"][..]),
+        ] {
+            emit_inst!(asm, Pop, b::arg(&pair)).unwrap();
+            for reg in regs {
+                if index < bytes {
+                    bcd_write_byte_to(asm, b::arg(reg), index, bytes, digits);
+                }
+                index += 1;
+            }
+        }
+        while index < bytes {
+            bcd_write_byte_to(asm, b::imm(0), index, bytes, digits);
+            index += 1;
+        }
+        if int.is_signed() {
+            emit_inst!(
+                asm,
+                Ld,
+                b::r8(Reg8::B),
+                b::index_arg(crate::lir::IndexReg::IX, b::imm(3), false)
+            )
+            .unwrap();
+            emit_inst!(
+                asm,
+                Ld,
+                b::r8(Reg8::L),
+                b::index_arg(crate::lir::IndexReg::IX, b::imm(10), false)
+            )
+            .unwrap();
+            emit_inst!(
+                asm,
+                Ld,
+                b::r8(Reg8::H),
+                b::index_arg(crate::lir::IndexReg::IX, b::imm(11), false)
+            )
+            .unwrap();
+        }
+        emit_inst!(asm, Pop, b::r16(Reg16::IX)).unwrap();
+        emit_inst!(asm, Pop, b::r16(Reg16::AF)).unwrap();
+        emit_inst!(asm, Pop, b::r16(Reg16::AF)).unwrap();
+        emit_inst!(asm, Pop, b::r16(Reg16::AF)).unwrap();
+    } else {
+        emit_inst!(asm, Push, b::r16(Reg16::DE)).unwrap();
+        if int.is_signed() {
+            emit_inst!(asm, Push, b::r16(Reg16::DE)).unwrap();
+            let pos = format!("{name}_pos");
+            emit_inst!(asm, Ld, b::r8(Reg8::A), b::imm(0)).unwrap();
+            emit_inst!(
+                asm,
+                Bit,
+                b::imm(7),
+                b::arg(&(if int.byte_size() == 1 { "l" } else { "h" }))
+            )
+            .unwrap();
+            emit_inst!(asm, Jr, b::symbol("z".to_string()), b::arg(&pos)).unwrap();
+            if int.byte_size() == 1 {
+                emit_inst!(asm, Ld, b::r8(Reg8::A), b::r8(Reg8::L)).unwrap();
+                emit_inst!(asm, Neg).unwrap();
+                emit_inst!(asm, Ld, b::r8(Reg8::L), b::r8(Reg8::A)).unwrap();
+            } else {
+                emit_inst!(asm, Xor, b::r8(Reg8::A)).unwrap();
+                emit_inst!(asm, Sub, b::r8(Reg8::L)).unwrap();
+                emit_inst!(asm, Ld, b::r8(Reg8::L), b::r8(Reg8::A)).unwrap();
+                emit_inst!(asm, Ld, b::r8(Reg8::A), b::imm(0)).unwrap();
+                emit_inst!(asm, Sbc, b::r8(Reg8::A), b::r8(Reg8::H)).unwrap();
+                emit_inst!(asm, Ld, b::r8(Reg8::H), b::r8(Reg8::A)).unwrap();
+            }
+            emit_inst!(asm, Ld, b::r8(Reg8::A), b::imm(1)).unwrap();
+            asm.emit_item(crate::lir::LirItem::Label(pos)).unwrap();
+            emit_inst!(asm, Push, b::r16(Reg16::AF)).unwrap();
+        }
+        emit_inst!(asm, Ld, b::r16(Reg16::DE), b::imm(0)).unwrap();
+        let lp = format!("{name}_lp");
+        if int.byte_size() == 1 {
+            emit_inst!(asm, Ld, b::r8(Reg8::H), b::r8(Reg8::L)).unwrap();
+            emit_inst!(asm, Ld, b::r8(Reg8::L), b::imm(0)).unwrap();
+            emit_inst!(asm, Ld, b::r16(Reg16::BC), b::imm(8 * 256)).unwrap();
+        } else {
+            let full16 = format!("{name}_16");
+            emit_inst!(asm, Ld, b::r8(Reg8::A), b::r8(Reg8::H)).unwrap();
+            emit_inst!(asm, Or, b::r8(Reg8::A)).unwrap();
+            emit_inst!(asm, Jr, b::symbol("nz".to_string()), b::arg(&full16)).unwrap();
+            emit_inst!(asm, Ld, b::r8(Reg8::H), b::r8(Reg8::L)).unwrap();
+            emit_inst!(asm, Ld, b::r8(Reg8::L), b::imm(0)).unwrap();
+            emit_inst!(asm, Ld, b::r16(Reg16::BC), b::imm(8 * 256)).unwrap();
+            emit_inst!(asm, Jr, b::arg(&lp)).unwrap();
+            asm.emit_item(crate::lir::LirItem::Label(full16)).unwrap();
+            emit_inst!(asm, Ld, b::r16(Reg16::BC), b::imm(16 * 256)).unwrap();
+        }
+        asm.emit_item(crate::lir::LirItem::Label(lp.clone())).unwrap();
+        emit_inst!(asm, Add, b::r16(Reg16::HL), b::r16(Reg16::HL)).unwrap();
+        for reg in ["e", "d", "c"].iter().take(usize::from(active)) {
+            emit_inst!(asm, Ld, b::r8(Reg8::A), b::arg(&reg)).unwrap();
+            emit_inst!(asm, Adc, b::r8(Reg8::A), b::r8(Reg8::A)).unwrap();
+            emit_inst!(asm, Daa).unwrap();
+            emit_inst!(asm, Ld, b::arg(&reg), b::r8(Reg8::A)).unwrap();
+        }
+        emit_inst!(asm, Djnz, b::arg(&lp)).unwrap();
+        if int.is_signed() {
+            emit_inst!(asm, Pop, b::r16(Reg16::AF)).unwrap();
+            emit_inst!(asm, Ld, b::r8(Reg8::B), b::r8(Reg8::A)).unwrap();
+        }
+        emit_inst!(asm, Pop, b::r16(Reg16::HL)).unwrap();
+        for index in 0..bytes {
+            bcd_write_byte_to(
+                asm,
+                if index < active {
+                    b::arg(["e", "d", "c"][usize::from(index)])
+                } else {
+                    b::imm(0)
+                },
+                index,
+                bytes,
+                digits,
+            );
+        }
+        if int.is_signed() {
+            emit_inst!(asm, Pop, b::r16(Reg16::HL)).unwrap();
         }
     }
+    if int.is_signed() {
+        let done = format!("{name}_done");
+        emit_inst!(asm, Ld, b::r8(Reg8::A), b::r8(Reg8::B)).unwrap();
+        emit_inst!(asm, Or, b::r8(Reg8::A)).unwrap();
+        emit_inst!(asm, Jr, b::symbol("z".to_string()), b::arg(&done)).unwrap();
+        for index in 0..bytes {
+            emit_inst!(asm, Ld, b::r8(Reg8::A), b::imm(0)).unwrap();
+            emit_inst!(asm, Sbc, b::r8(Reg8::A), b::mem(b::r16(Reg16::HL))).unwrap();
+            emit_inst!(asm, Daa).unwrap();
+            if digits % 2 == 1 && index + 1 == bytes {
+                emit_inst!(asm, And, b::imm(0x0F)).unwrap();
+            }
+            emit_inst!(asm, Ld, b::mem(b::r16(Reg16::HL)), b::r8(Reg8::A)).unwrap();
+            if index + 1 < bytes {
+                emit_inst!(asm, Inc, b::r16(Reg16::HL)).unwrap();
+            }
+        }
+        asm.emit_item(crate::lir::LirItem::Label(done)).unwrap();
+    }
+    emit_inst!(asm, Ret).unwrap();
+}
 
+impl EmitCtx<'_> {
     pub(super) fn emit_bcd_from_int(
         &mut self,
         out: ValueId,
@@ -23,123 +288,17 @@ impl EmitCtx<'_> {
         int: IntType,
         digits: u8,
     ) {
-        let bytes = digits.div_ceil(2);
-        let active = bytes.min(match int.byte_size() {
-            1 => 2,
-            2 => 3,
-            _ => 5,
-        });
+        self.runtime_needs.bcd_from_int.insert((int, digits));
+        let helper = bcd_from_int_helper_name(int, digits);
         self.emit_load_hl_from(out);
         emit_inst!(self.asm, Push, b::r16(Reg16::HL)).unwrap();
         self.clear_hl_tracking();
         if int.byte_size() == 4 {
             self.emit_load_word32(val, true, "hl", false);
             self.emit_load_word32(val, false, "de", false);
-            emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::imm(0)).unwrap();
-            if int.is_signed() {
-                let pos = self.fresh_label("bcd_from_positive");
-                emit_inst!(self.asm, Bit, b::imm(7), b::r8(Reg8::H)).unwrap();
-                emit_inst!(self.asm, Jr, b::symbol("z".to_string()), b::arg(&pos)).unwrap();
-                emit_inst!(self.asm, Xor, b::r8(Reg8::A)).unwrap();
-                emit_inst!(self.asm, Sub, b::r8(Reg8::E)).unwrap();
-                emit_inst!(self.asm, Ld, b::r8(Reg8::E), b::r8(Reg8::A)).unwrap();
-                emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::imm(0)).unwrap();
-                emit_inst!(self.asm, Sbc, b::r8(Reg8::A), b::r8(Reg8::D)).unwrap();
-                emit_inst!(self.asm, Ld, b::r8(Reg8::D), b::r8(Reg8::A)).unwrap();
-                emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::imm(0)).unwrap();
-                emit_inst!(self.asm, Sbc, b::r8(Reg8::A), b::r8(Reg8::L)).unwrap();
-                emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::A)).unwrap();
-                emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::imm(0)).unwrap();
-                emit_inst!(self.asm, Sbc, b::r8(Reg8::A), b::r8(Reg8::H)).unwrap();
-                emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::r8(Reg8::A)).unwrap();
-                emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::imm(1)).unwrap();
-                self.asm
-                    .emit_item(crate::lir::LirItem::Label(format!("{}", pos)))
-                    .unwrap();
-            }
-            // Stack frame: saved IX, sign AF, low input word, high input word, out.
-            // Only the currently consumed input byte is shifted, eight times.
-            emit_inst!(self.asm, Push, b::r16(Reg16::HL)).unwrap();
-            emit_inst!(self.asm, Push, b::r16(Reg16::DE)).unwrap();
-            emit_inst!(self.asm, Push, b::r16(Reg16::AF)).unwrap();
-            emit_inst!(self.asm, Push, b::r16(Reg16::IX)).unwrap();
-            emit_inst!(self.asm, Ld, b::r16(Reg16::IX), b::imm(0)).unwrap();
-            emit_inst!(self.asm, Add, b::r16(Reg16::IX), b::r16(Reg16::SP)).unwrap();
-            emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::imm(0)).unwrap();
-            emit_inst!(self.asm, Ld, b::r16(Reg16::DE), b::imm(0)).unwrap();
-            emit_inst!(self.asm, Ld, b::r8(Reg8::C), b::imm(0)).unwrap();
-            for offset in [7, 6, 5, 4] {
-                let lp = self.fresh_label("bcd_from_bits");
-                emit_inst!(self.asm, Ld, b::r8(Reg8::B), b::imm(8)).unwrap();
-                self.asm
-                    .emit_item(crate::lir::LirItem::Label(format!("{}", lp)))
-                    .unwrap();
-                emit_inst!(
-                    self.asm,
-                    Sla,
-                    b::index_arg(crate::lir::IndexReg::IX, b::arg(&offset), false,)
-                )
-                .unwrap();
-                for reg in ["l", "h", "e", "d", "c"].iter().take(usize::from(active)) {
-                    emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::arg(&reg)).unwrap();
-                    emit_inst!(self.asm, Adc, b::r8(Reg8::A), b::r8(Reg8::A)).unwrap();
-                    emit_inst!(self.asm, Daa).unwrap();
-                    emit_inst!(self.asm, Ld, b::arg(&reg), b::r8(Reg8::A)).unwrap();
-                }
-                emit_inst!(self.asm, Djnz, b::arg(&lp)).unwrap();
-            }
-            // Spill the accumulator once to recover an ordinary output pointer.
-            emit_inst!(self.asm, Push, b::r16(Reg16::BC)).unwrap();
-            emit_inst!(self.asm, Push, b::r16(Reg16::DE)).unwrap();
-            emit_inst!(self.asm, Push, b::r16(Reg16::HL)).unwrap();
-            emit_inst!(
-                self.asm,
-                Ld,
-                b::r8(Reg8::L),
-                b::index_arg(crate::lir::IndexReg::IX, b::imm(8), false)
-            )
-            .unwrap();
-            emit_inst!(
-                self.asm,
-                Ld,
-                b::r8(Reg8::H),
-                b::index_arg(crate::lir::IndexReg::IX, b::imm(9), false)
-            )
-            .unwrap();
-            let mut index = 0;
-            for (pair, regs) in [
-                ("de", &["e", "d"][..]),
-                ("de", &["e", "d"][..]),
-                ("bc", &["c"][..]),
-            ] {
-                emit_inst!(self.asm, Pop, b::arg(&pair)).unwrap();
-                for reg in regs {
-                    if index < bytes {
-                        self.bcd_write_byte(b::arg(reg), index, bytes, digits);
-                    }
-                    index += 1;
-                }
-            }
-            while index < bytes {
-                self.bcd_write_byte(b::imm(0), index, bytes, digits);
-                index += 1;
-            }
-            emit_inst!(
-                self.asm,
-                Ld,
-                b::r8(Reg8::B),
-                b::index_arg(crate::lir::IndexReg::IX, b::imm(3), false)
-            )
-            .unwrap();
-            emit_inst!(self.asm, Pop, b::r16(Reg16::IX)).unwrap();
-            emit_inst!(self.asm, Pop, b::r16(Reg16::AF)).unwrap();
-            emit_inst!(self.asm, Pop, b::r16(Reg16::AF)).unwrap();
-            emit_inst!(self.asm, Pop, b::r16(Reg16::AF)).unwrap();
+            emit_inst!(self.asm, Call, b::symbol(helper)).unwrap();
             emit_inst!(self.asm, Pop, b::r16(Reg16::HL)).unwrap();
         } else {
-            if int.is_signed() {
-                emit_inst!(self.asm, Push, b::r16(Reg16::HL)).unwrap();
-            }
             if int.byte_size() == 1 {
                 self.emit_load_a_from(val);
                 emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::A)).unwrap();
@@ -147,100 +306,8 @@ impl EmitCtx<'_> {
             } else {
                 self.emit_load_hl_from(val);
             }
-            if int.is_signed() {
-                let pos = self.fresh_label("bcd_from_positive");
-                emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::imm(0)).unwrap();
-                emit_inst!(
-                    self.asm,
-                    Bit,
-                    b::imm(7),
-                    b::arg(&(if int.byte_size() == 1 { "l" } else { "h" }))
-                )
-                .unwrap();
-                emit_inst!(self.asm, Jr, b::symbol("z".to_string()), b::arg(&pos)).unwrap();
-                if int.byte_size() == 1 {
-                    emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::L)).unwrap();
-                    emit_inst!(self.asm, Neg).unwrap();
-                    emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::A)).unwrap();
-                } else {
-                    emit_inst!(self.asm, Xor, b::r8(Reg8::A)).unwrap();
-                    emit_inst!(self.asm, Sub, b::r8(Reg8::L)).unwrap();
-                    emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::A)).unwrap();
-                    emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::imm(0)).unwrap();
-                    emit_inst!(self.asm, Sbc, b::r8(Reg8::A), b::r8(Reg8::H)).unwrap();
-                    emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::r8(Reg8::A)).unwrap();
-                }
-                emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::imm(1)).unwrap();
-                self.asm
-                    .emit_item(crate::lir::LirItem::Label(format!("{}", pos)))
-                    .unwrap();
-                emit_inst!(self.asm, Push, b::r16(Reg16::AF)).unwrap();
-            }
-            if int.byte_size() == 1 {
-                emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::r8(Reg8::L)).unwrap();
-                emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::imm(0)).unwrap();
-            }
-            let lp = self.fresh_label("bcd_from_bits");
-            emit_inst!(self.asm, Ld, b::r16(Reg16::DE), b::imm(0)).unwrap();
-            emit_inst!(
-                self.asm,
-                Ld,
-                b::r16(Reg16::BC),
-                b::arg(&(int.bit_width() as u16 * 256))
-            )
-            .unwrap();
-            self.asm
-                .emit_item(crate::lir::LirItem::Label(format!("{}", lp)))
-                .unwrap();
-            emit_inst!(self.asm, Add, b::r16(Reg16::HL), b::r16(Reg16::HL)).unwrap();
-            for reg in ["e", "d", "c"].iter().take(usize::from(active)) {
-                emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::arg(&reg)).unwrap();
-                emit_inst!(self.asm, Adc, b::r8(Reg8::A), b::r8(Reg8::A)).unwrap();
-                emit_inst!(self.asm, Daa).unwrap();
-                emit_inst!(self.asm, Ld, b::arg(&reg), b::r8(Reg8::A)).unwrap();
-            }
-            emit_inst!(self.asm, Djnz, b::arg(&lp)).unwrap();
-            if int.is_signed() {
-                emit_inst!(self.asm, Pop, b::r16(Reg16::AF)).unwrap();
-                emit_inst!(self.asm, Ld, b::r8(Reg8::B), b::r8(Reg8::A)).unwrap();
-            }
-            emit_inst!(self.asm, Pop, b::r16(Reg16::HL)).unwrap();
-            for index in 0..bytes {
-                self.bcd_write_byte(
-                    if index < active {
-                        b::arg(["e", "d", "c"][usize::from(index)])
-                    } else {
-                        b::imm(0)
-                    },
-                    index,
-                    bytes,
-                    digits,
-                );
-            }
-            if int.is_signed() {
-                emit_inst!(self.asm, Pop, b::r16(Reg16::HL)).unwrap();
-            }
-        }
-        if int.is_signed() {
-            let done = self.fresh_label("bcd_from_done");
-            emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::B)).unwrap();
-            emit_inst!(self.asm, Or, b::r8(Reg8::A)).unwrap();
-            emit_inst!(self.asm, Jr, b::symbol("z".to_string()), b::arg(&done)).unwrap();
-            for index in 0..bytes {
-                emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::imm(0)).unwrap();
-                emit_inst!(self.asm, Sbc, b::r8(Reg8::A), b::mem(b::r16(Reg16::HL))).unwrap();
-                emit_inst!(self.asm, Daa).unwrap();
-                if digits % 2 == 1 && index + 1 == bytes {
-                    emit_inst!(self.asm, And, b::imm(0x0F)).unwrap();
-                }
-                emit_inst!(self.asm, Ld, b::mem(b::r16(Reg16::HL)), b::r8(Reg8::A)).unwrap();
-                if index + 1 < bytes {
-                    emit_inst!(self.asm, Inc, b::r16(Reg16::HL)).unwrap();
-                }
-            }
-            self.asm
-                .emit_item(crate::lir::LirItem::Label(format!("{}", done)))
-                .unwrap();
+            emit_inst!(self.asm, Pop, b::r16(Reg16::DE)).unwrap();
+            emit_inst!(self.asm, Call, b::symbol(helper)).unwrap();
         }
         self.clear_hl_tracking();
         self.val_in_reg

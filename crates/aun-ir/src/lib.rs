@@ -90,7 +90,7 @@ pub enum ArithMode {
 }
 
 /// Base integer width and signedness.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum IntType {
     U8,
     I8,

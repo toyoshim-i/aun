@@ -442,24 +442,70 @@ pub(crate) fn run_cleanup_loop(func: &mut IrFunction, cfg: &OptConfig) {
     }
 }
 
-/// Converts `AddrLocal(slot)` + `LoadPtr`/`StorePtr` pairs on non-escaping scalar
-/// or reference locals (e.g. `let ids: &[u8; 4] = &G.hand_id; ids[0]`) into direct
-/// `LoadLocal`/`StoreLocal` instructions so `mem2reg` and local forwarding can
-/// eliminate the local slot and fold static addresses directly.
+/// Converts `AddrLocal(slot)` + `LoadPtr`/`StorePtr` pairs on non-escaping local
+/// references bound exclusively to static addresses (e.g. `let ids: &[u8; 4] = &G.hand_id;`)
+/// into direct `LoadLocal`/`StoreLocal` instructions so `mem2reg` and local forwarding
+/// fold every use to a compile-time fixed address without disturbing runtime IX alias slots.
 fn lower_non_escaping_scalar_addr_locals(func: &mut IrFunction) -> bool {
+    // First collect ValueIds known to be compile-time static addresses.
+    let mut const_ints: HashMap<ValueId, i64> = HashMap::new();
+    let mut static_addrs: HashSet<ValueId> = HashSet::new();
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            if let IrInst::ConstInt { dst, val, .. } = inst {
+                const_ints.insert(*dst, *val);
+            }
+        }
+    }
+    loop {
+        let before = static_addrs.len();
+        for bb in &func.blocks {
+            for inst in &bb.insts {
+                match inst {
+                    IrInst::AddrGlobal { dst, .. } | IrInst::AddrLocal { dst, .. } => {
+                        static_addrs.insert(*dst);
+                    }
+                    IrInst::FieldAddr { dst, base, .. } if static_addrs.contains(base) => {
+                        static_addrs.insert(*dst);
+                    }
+                    IrInst::IndexAddr {
+                        dst, base, index, ..
+                    } if static_addrs.contains(base) && const_ints.contains_key(index) => {
+                        static_addrs.insert(*dst);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if static_addrs.len() == before {
+            break;
+        }
+    }
+
+    // Track which non-param Ref local slots only ever receive static addresses.
+    let mut has_static_store: HashSet<SlotId> = HashSet::new();
+    let mut non_static_slot: HashSet<SlotId> = HashSet::new();
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            if let IrInst::StoreLocal { slot, val, .. } = inst {
+                if static_addrs.contains(val) {
+                    has_static_store.insert(*slot);
+                } else {
+                    non_static_slot.insert(*slot);
+                }
+            }
+        }
+    }
+
     let mut addr_defs: HashMap<ValueId, (SlotId, IrType)> = HashMap::new();
     for bb in &func.blocks {
         for inst in &bb.insts {
             if let IrInst::AddrLocal { dst, slot } = inst
+                && (*slot as usize) >= func.param_count
+                && has_static_store.contains(slot)
+                && !non_static_slot.contains(slot)
                 && let Some(local) = func.locals.get(*slot as usize)
-                && matches!(
-                    local.ty,
-                    IrType::Bool
-                        | IrType::Int(_)
-                        | IrType::Fixed { .. }
-                        | IrType::Handle(_)
-                        | IrType::Ref { .. }
-                )
+                && matches!(local.ty, IrType::Ref { .. })
             {
                 addr_defs.insert(*dst, (*slot, local.ty.clone()));
             }
@@ -470,7 +516,7 @@ fn lower_non_escaping_scalar_addr_locals(func: &mut IrFunction) -> bool {
     }
 
     // Disqualify any AddrLocal value that is used as anything other than a non-volatile
-    // LoadPtr/StorePtr address matching the local's exact type.
+    // LoadPtr (or static-address StorePtr) matching the local's exact type.
     for bb in &func.blocks {
         for inst in &bb.insts {
             match inst {
@@ -494,7 +540,7 @@ fn lower_non_escaping_scalar_addr_locals(func: &mut IrFunction) -> bool {
                 } => {
                     addr_defs.remove(val);
                     if let Some((_, lty)) = addr_defs.get(addr)
-                        && ty != lty
+                        && (ty != lty || !static_addrs.contains(val))
                     {
                         addr_defs.remove(addr);
                     }
@@ -2993,6 +3039,18 @@ pub fn elide_bcd_operand_snapshots(program: &mut IrProgram) -> bool {
                                     break;
                                 }
                             }
+                            IrInst::BcdFromInt { out, digits, .. }
+                            | IrInst::BcdRight { out, digits, .. }
+                            | IrInst::BcdChain { out, digits, .. } => {
+                                let dlen = u16::from(digits.div_ceil(2));
+                                if !val_addr
+                                    .get(out)
+                                    .is_some_and(|&d2_ba| bcd_addrs_disjoint(d2_ba, dlen, src_ba, len))
+                                {
+                                    clobbered = true;
+                                    break;
+                                }
+                            }
                             _ => {
                                 clobbered = true;
                                 break;
@@ -3029,13 +3087,15 @@ pub fn elide_bcd_operand_snapshots(program: &mut IrProgram) -> bool {
                                 .unwrap_or("");
                             let is_bcd_add_sub = cname.starts_with("__aun_bcd_add_")
                                 || cname.starts_with("__aun_bcd_sub_");
-                            is_bcd_add_sub
-                                && args.len() >= 3
-                                && args[0] != consumer_v
-                                && args[1..].contains(&consumer_v)
-                                && val_addr.get(&args[0]).is_some_and(|&out_ba| {
-                                    bcd_addrs_disjoint_or_identical(out_ba, src_ba, len)
-                                })
+                            let is_bcd_to_int = cname.starts_with("__aun_bcd_to_");
+                            (is_bcd_to_int && !args.is_empty() && args[0] == consumer_v)
+                                || (is_bcd_add_sub
+                                    && args.len() >= 3
+                                    && args[0] != consumer_v
+                                    && args[1..].contains(&consumer_v)
+                                    && val_addr.get(&args[0]).is_some_and(|&out_ba| {
+                                        bcd_addrs_disjoint_or_identical(out_ba, src_ba, len)
+                                    }))
                         }
                         _ => false,
                     };

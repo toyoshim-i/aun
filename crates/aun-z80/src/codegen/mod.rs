@@ -130,6 +130,7 @@ pub(super) struct RuntimeNeeds {
     pub sdiv16: bool,
     pub udiv8: bool,
     pub sdiv8: bool,
+    pub bcd_from_int: BTreeSet<(aun_ir::IntType, u8)>,
     pub trampolines: BTreeSet<TrampolineKey>,
 }
 
@@ -1137,6 +1138,9 @@ pub fn emit_z80_lir_with_overlays(
     if runtime_needs.mulfix16 {
         runtime::emit_mulfix16_helper(&mut asm);
     }
+    for &(int, digits) in &runtime_needs.bcd_from_int {
+        bcd::emit_bcd_from_int_helper(&mut asm, int, digits);
+    }
     if runtime_needs.umulsat {
         runtime::emit_umulsat_helper(&mut asm);
     }
@@ -1556,6 +1560,12 @@ pub fn emit_overlay_blob_z80_lir(
     if runtime_needs.mulfix16 && !visible_syms.contains_key("__aun_mulfix_s16") {
         runtime::emit_mulfix16_helper(&mut asm);
     }
+    for &(int, digits) in &runtime_needs.bcd_from_int {
+        let name = bcd::bcd_from_int_helper_name(int, digits);
+        if !visible_syms.contains_key(&name) {
+            bcd::emit_bcd_from_int_helper(&mut asm, int, digits);
+        }
+    }
     if runtime_needs.umulsat && !visible_syms.contains_key("__aun_umulsat16") {
         runtime::emit_umulsat_helper(&mut asm);
     }
@@ -1773,6 +1783,12 @@ pub fn emit_overlay_z80_lir(
     if runtime_needs.mulfix16 && !resident_symbols.contains_key("__aun_mulfix_s16") {
         runtime::emit_mulfix16_helper(&mut asm);
     }
+    for &(int, digits) in &runtime_needs.bcd_from_int {
+        let name = bcd::bcd_from_int_helper_name(int, digits);
+        if !resident_symbols.contains_key(&name) {
+            bcd::emit_bcd_from_int_helper(&mut asm, int, digits);
+        }
+    }
     if runtime_needs.umulsat && !resident_symbols.contains_key("__aun_umulsat16") {
         runtime::emit_umulsat_helper(&mut asm);
     }
@@ -1871,8 +1887,8 @@ mod tests {
             );
             let f125 = out.asm_listing.split("bump125:").nth(1).unwrap().split("\n\n").next().unwrap();
             assert!(
-                f125.contains("push ix") && f125.contains("0x007D") && !f125.contains("(ix + 125)"),
-                "bump125 should promote s to IX and fall back to HL + 0x007D:\n{f125}"
+                f125.contains("0x007D") && !f125.contains("(ix + 125)"),
+                "bump125 should fall back to HL + 0x007D without (ix + 125):\n{f125}"
             );
             let f124 = out.asm_listing.split("bump124:").nth(1).unwrap().split("\n\n").next().unwrap();
             assert!(
