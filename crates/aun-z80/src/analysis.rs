@@ -6331,7 +6331,7 @@ mod tests {
             target no_iy : z80 {
                 space MainRam @ 0x0100..0x7FFF;
                 reserved_regs(IY);
-                allow_alt_regs;
+                allow_regs(AF', BC', DE', HL');
             }
             struct Pair { a: u8, b: u8, c: u8, d: u8 }
             pub fn sum_two(p: &Pair, q: &Pair) -> u8 {
@@ -6341,12 +6341,25 @@ mod tests {
             }
         "#;
         let mut prog = aun_front::compile_str(0, src).unwrap();
-        assert!(prog.target.as_ref().unwrap().allow_alt_regs);
+        assert_eq!(
+            prog.target.as_ref().unwrap().allow_regs,
+            vec!["AF'", "BC'", "DE'", "HL'"]
+        );
         assert_eq!(prog.target.as_ref().unwrap().reserved_regs, vec!["IY"]);
         aun_ir::opt::optimize_program(&mut prog);
         let an = ProgramAnalysis::analyze(&prog);
         let idx = prog.functions.iter().position(|f| f.name == "sum_two").unwrap();
         assert!(an.fns[idx].iy_bb_ptrs.is_empty());
         assert!(an.fns[idx].iy_stepped_slot.is_none());
+
+        let conflict = r#"
+            target bad : z80 {
+                space MainRam @ 0x0100..0x7FFF;
+                reserved_regs(IY);
+                allow_regs(iy);
+            }
+            pub fn main() {}
+        "#;
+        assert!(aun_front::compile_str(0, conflict).is_err());
     }
 }

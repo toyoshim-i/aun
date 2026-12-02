@@ -3738,7 +3738,7 @@ mod tests {
                 overlay_slots: Vec::new(),
                 on_swap_fn: None,
                 reserved_regs: Vec::new(),
-                allow_alt_regs: false,
+                allow_regs: Vec::new(),
             }),
             ..IrProgram::default()
         };

@@ -303,8 +303,16 @@ impl Checker {
                         .collect(),
                     on_swap_fn: t.on_swap_fn.clone(),
                     reserved_regs: t.reserved_regs.clone(),
-                    allow_alt_regs: t.allow_alt_regs,
+                    allow_regs: t.allow_regs.clone(),
                 });
+                for reg in &t.allow_regs {
+                    if t.reserved_regs.iter().any(|r| r.eq_ignore_ascii_case(reg)) {
+                        self.error(
+                            format!("register `{reg}` cannot appear in both `reserved_regs` and `allow_regs`"),
+                            t.span,
+                        );
+                    }
+                }
                 if let Some(ref td) = self.program.target {
                     let u8t = IrType::Int(IntType::U8);
                     for (idx, (sp_name, _, _, _)) in td.all_space_names().into_iter().enumerate() {

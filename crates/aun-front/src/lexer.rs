@@ -117,6 +117,7 @@ pub enum TokenKind {
     FatArrow,      // =>
     Hash,          // #
     At,            // @
+    Prime,         // '
 
     Eof,
 }
@@ -652,6 +653,7 @@ impl<'a> Lexer<'a> {
             }
             b'#' => TokenKind::Hash,
             b'@' => TokenKind::At,
+            b'\'' => TokenKind::Prime,
             other => {
                 self.diagnostics.push(Diagnostic::error(
                     format!("unexpected character `{}`", other as char),
