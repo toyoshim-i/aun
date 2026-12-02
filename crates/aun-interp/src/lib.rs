@@ -3480,4 +3480,30 @@ mod bcd_fast_boundary_tests {
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].1, TestOutcome::Passed, "{:?}", results);
     }
+
+    #[test]
+    fn issue168_array_equality_in_aun_test() {
+        let src = r#"
+            static mut M: [u8; 4] = [0x42u8, 0x38u8, 0x38u8, 0x54u8];
+            static mut BIG_A: [u8; 12] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8];
+            static mut BIG_B: [u8; 12] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8];
+
+            #[test]
+            fn test_array_eq() {
+                assert!(M == [0x42u8, 0x38u8, 0x38u8, 0x54u8]);
+                assert!(M != [0x42u8, 0x38u8, 0x38u8, 0x00u8]);
+                assert!(BIG_A == BIG_B);
+                M[1] = 0xFFu8;
+                assert!(M != [0x42u8, 0x38u8, 0x38u8, 0x54u8]);
+                let eq: bool = M == [0x42u8, 0xFFu8, 0x38u8, 0x54u8];
+                assert!(eq);
+                BIG_B[11] = 99u8;
+                assert!(BIG_A != BIG_B);
+            }
+        "#;
+        let prog = aun_front::compile_str(0, src).expect("front compile");
+        let results = Interpreter::new().run_tests(&prog);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].1, TestOutcome::Passed, "{:?}", results);
+    }
 }

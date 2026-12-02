@@ -2432,3 +2432,35 @@ fn issue159_plain_extern_static_and_pub_static_lowering() {
         "expected diagnostic requiring `extern \"asm\"`, got: {errs:?}"
     );
 }
+
+#[test]
+fn issue168_array_value_equality_and_non_scalar_rejection() {
+    let ok_src = r#"
+        static mut M: [u8; 4] = [0x42u8, 0x38u8, 0x38u8, 0x54u8];
+        static mut BIG_A: [u8; 16];
+        static mut BIG_B: [u8; 16];
+        pub fn check_lit() -> bool {
+            M == [0x42u8, 0x38u8, 0x38u8, 0x54u8]
+        }
+        pub fn check_cond() -> u8 {
+            if M != [0x42u8, 0x38u8, 0x38u8, 0x54u8] { 0u8 } else { 1u8 }
+        }
+        pub fn check_big() -> bool {
+            BIG_A == BIG_B
+        }
+    "#;
+    let prog = crate::compile_str(0, ok_src).expect("array equality should compile");
+    aun_ir::verify::verify_program(&prog).expect("IR must verify");
+
+    for bad in [
+        "struct S { a: u8 } static mut A: S; static mut B: S; pub fn f() -> bool { A == B }",
+        "static mut A: [u8; 4]; static mut B: [u8; 4]; pub fn f() -> bool { A < B }",
+        "struct S { a: u8 } static mut A: [S; 2]; static mut B: [S; 2]; pub fn f() -> bool { A == B }",
+        "pub fn f(a: &const [u8], b: &const [u8]) -> bool { a == b }",
+    ] {
+        assert!(
+            crate::compile_str(0, bad).is_err(),
+            "expected binary-op rejection for: {bad}"
+        );
+    }
+}

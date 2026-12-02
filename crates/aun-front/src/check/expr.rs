@@ -595,79 +595,36 @@ impl<'a> FnLowerer<'a> {
                     BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
                 );
                 let operand_expected = if is_cmp { None } else { expected };
-                let ((lval, lty), (rval, rty)) = if is_cmp
+                if is_cmp
                     && matches!(&lhs.kind, ExprKind::Path(p) if p.as_slice() == ["Handle", "NONE"])
                 {
                     let right = self.lower_expr(rhs, None)?;
-                    (self.lower_expr(lhs, Some(&right.1))?, right)
-                } else {
-                    let left = self.lower_expr(lhs, operand_expected)?;
-                    let shift_ty = IrType::Int(IntType::U8);
-                    let rhs_expected = if matches!(left.1, IrType::Bcd { .. })
-                        && matches!(op, BinOp::Shl | BinOp::Shr) { &shift_ty } else { &left.1 };
-                    let right = self.lower_expr(rhs, Some(rhs_expected))?;
-                    (left, right)
-                };
-                if let IrType::Bcd { digits } = lty {
-                    return self.bcd_binary(lval, digits, rval, rty, *op, *mode, expr.span);
+                    let left = self.lower_expr(lhs, Some(&right.1))?;
+                    return self.finish_binary_expr(left, right, *op, *mode, expr.span);
                 }
-                if lty != rty {
-                    self.checker.error(
-                        format!(
-                            "strict type mismatch in binary op: `{lty:?}` vs `{rty:?}` (use explicit `as` cast)"
-                        ),
+                let left = self.lower_expr(lhs, operand_expected)?;
+                if matches!(op, BinOp::Eq | BinOp::Ne)
+                    && let IrType::Array { elem, len } = left.1.clone()
+                {
+                    return self.lower_array_eq_value_from_lhs(
+                        left.0,
+                        &elem,
+                        len,
+                        rhs,
+                        *op == BinOp::Ne,
                         expr.span,
                     );
-                    return None;
                 }
-                if matches!(lty, IrType::Enum { .. }) && !is_cmp {
-                    self.checker.error("enum arithmetic requires an explicit integer cast", expr.span);
-                    return None;
-                }
-                let ir_op = match op {
-                    BinOp::Add => IrBinOp::Add,
-                    BinOp::Sub => IrBinOp::Sub,
-                    BinOp::Mul => IrBinOp::Mul,
-                    BinOp::Div => IrBinOp::Div,
-                    BinOp::Rem => IrBinOp::Rem,
-                    BinOp::BitAnd => IrBinOp::BitAnd,
-                    BinOp::BitOr => IrBinOp::BitOr,
-                    BinOp::BitXor => IrBinOp::BitXor,
-                    BinOp::Shl => IrBinOp::Shl,
-                    BinOp::Shr => IrBinOp::Shr,
-                    BinOp::Eq => IrBinOp::Eq,
-                    BinOp::Ne => IrBinOp::Ne,
-                    BinOp::Lt => IrBinOp::Lt,
-                    BinOp::Le => IrBinOp::Le,
-                    BinOp::Gt => IrBinOp::Gt,
-                    BinOp::Ge => IrBinOp::Ge,
-                    BinOp::And | BinOp::Or => unreachable!(),
-                };
-                let res_ty = if is_cmp { IrType::Bool } else { lty.clone() };
-                let dst = self.fresh_val();
-                let site_id = self.checker.program.intern_site(expr.span);
-                let out_range = if !is_cmp
-                    && let IrType::Int(it) = lty
-                    && let (Some(lr), Some(rr)) =
-                        (self.val_range(lval, &lty), self.val_range(rval, &rty))
+                let shift_ty = IrType::Int(IntType::U8);
+                let rhs_expected = if matches!(left.1, IrType::Bcd { .. })
+                    && matches!(op, BinOp::Shl | BinOp::Shr)
                 {
-                    Some(IntRange::eval_binop(*op, *mode, it, lr, rr))
+                    &shift_ty
                 } else {
-                    None
+                    &left.1
                 };
-                self.emit(IrInst::BinOp {
-                    dst,
-                    op: ir_op,
-                    mode: *mode,
-                    ty: lty,
-                    lhs: lval,
-                    rhs: rval,
-                    site_id,
-                });
-                if let Some(r) = out_range {
-                    self.val_ranges.insert(dst, r);
-                }
-                Some((dst, res_ty))
+                let right = self.lower_expr(rhs, Some(rhs_expected))?;
+                self.finish_binary_expr(left, right, *op, *mode, expr.span)
             }
             ExprKind::Cast {
                 expr: inner,
@@ -3872,5 +3829,526 @@ impl<'a> FnLowerer<'a> {
             }
         };
         self.lower_fn_sig_call(mangled, sig, vec![recv_arg], args, 1, span)
+    }
+
+    fn is_eq_scalar(ty: &IrType) -> bool {
+        matches!(
+            ty,
+            IrType::Bool
+                | IrType::Int(_)
+                | IrType::Enum { .. }
+                | IrType::Fixed { .. }
+                | IrType::Handle(_)
+        )
+    }
+
+    fn is_array_eq_comparable(ty: &IrType) -> bool {
+        Self::is_eq_scalar(ty)
+            || matches!(ty, IrType::Array { elem, .. } if Self::is_array_eq_comparable(elem))
+    }
+
+    fn array_leaf_count(ty: &IrType) -> usize {
+        match ty {
+            IrType::Array { elem, len } => {
+                (*len as usize).saturating_mul(Self::array_leaf_count(elem))
+            }
+            _ => 1,
+        }
+    }
+
+    fn is_pure_const_elem_expr(expr: &Expr) -> bool {
+        matches!(
+            expr.kind,
+            ExprKind::IntLit { .. }
+                | ExprKind::BoolLit(_)
+                | ExprKind::ByteLit(_)
+                | ExprKind::FixedLit { .. }
+                | ExprKind::Path(_)
+        )
+    }
+
+    pub(super) fn finish_binary_expr(
+        &mut self,
+        (lval, lty): (ValueId, IrType),
+        (rval, rty): (ValueId, IrType),
+        op: BinOp,
+        mode: ArithMode,
+        span: Span,
+    ) -> Option<(ValueId, IrType)> {
+        let is_cmp = matches!(
+            op,
+            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+        );
+        if let IrType::Bcd { digits } = lty {
+            return self.bcd_binary(lval, digits, rval, rty, op, mode, span);
+        }
+        if lty != rty {
+            self.checker.error(
+                format!(
+                    "strict type mismatch in binary op: `{lty:?}` vs `{rty:?}` (use explicit `as` cast)"
+                ),
+                span,
+            );
+            return None;
+        }
+        if !lty.is_scalar() || matches!(lty, IrType::Slice { .. } | IrType::ConstSlice(_)) {
+            self.checker.error(
+                format!("binary operator `{op:?}` is not supported on type `{lty:?}`"),
+                span,
+            );
+            return None;
+        }
+        if matches!(lty, IrType::Enum { .. }) && !is_cmp {
+            self.checker
+                .error("enum arithmetic requires an explicit integer cast", span);
+            return None;
+        }
+        let ir_op = match op {
+            BinOp::Add => IrBinOp::Add,
+            BinOp::Sub => IrBinOp::Sub,
+            BinOp::Mul => IrBinOp::Mul,
+            BinOp::Div => IrBinOp::Div,
+            BinOp::Rem => IrBinOp::Rem,
+            BinOp::BitAnd => IrBinOp::BitAnd,
+            BinOp::BitOr => IrBinOp::BitOr,
+            BinOp::BitXor => IrBinOp::BitXor,
+            BinOp::Shl => IrBinOp::Shl,
+            BinOp::Shr => IrBinOp::Shr,
+            BinOp::Eq => IrBinOp::Eq,
+            BinOp::Ne => IrBinOp::Ne,
+            BinOp::Lt => IrBinOp::Lt,
+            BinOp::Le => IrBinOp::Le,
+            BinOp::Gt => IrBinOp::Gt,
+            BinOp::Ge => IrBinOp::Ge,
+            BinOp::And | BinOp::Or => unreachable!(),
+        };
+        let res_ty = if is_cmp { IrType::Bool } else { lty.clone() };
+        let dst = self.fresh_val();
+        let site_id = self.checker.program.intern_site(span);
+        let out_range = if !is_cmp
+            && let IrType::Int(it) = lty
+            && let (Some(lr), Some(rr)) =
+                (self.val_range(lval, &lty), self.val_range(rval, &rty))
+        {
+            Some(IntRange::eval_binop(op, mode, it, lr, rr))
+        } else {
+            None
+        };
+        self.emit(IrInst::BinOp {
+            dst,
+            op: ir_op,
+            mode,
+            ty: lty,
+            lhs: lval,
+            rhs: rval,
+            site_id,
+        });
+        if let Some(r) = out_range {
+            self.val_ranges.insert(dst, r);
+        }
+        Some((dst, res_ty))
+    }
+
+    pub(super) fn lower_array_eq_cond_from_lhs(
+        &mut self,
+        laddr: ValueId,
+        elem: &IrType,
+        len: u16,
+        rhs: &Expr,
+        is_ne: bool,
+        then_bb: BlockId,
+        else_bb: BlockId,
+        span: Span,
+    ) {
+        let arr_ty = IrType::Array {
+            elem: Box::new(elem.clone()),
+            len,
+        };
+        if !Self::is_array_eq_comparable(elem) {
+            self.checker.error(
+                format!(
+                    "cannot compare array of non-comparable element type `{elem:?}` with `==` / `!=`"
+                ),
+                span,
+            );
+            return;
+        }
+        // Fast path: comparing against a small pure array literal avoids materializing
+        // a temporary array in RAM (`M == [0x42u8, 0x38u8, 0x38u8, 0x54u8]`).
+        if let ExprKind::ArrayLit(elems) = &rhs.kind
+            && Self::is_eq_scalar(elem)
+            && len <= 8
+            && elems.len() == len as usize
+            && elems.iter().all(Self::is_pure_const_elem_expr)
+        {
+            let eq_bb = if is_ne { else_bb } else { then_bb };
+            let ne_bb = if is_ne { then_bb } else { else_bb };
+            if len == 0 {
+                self.set_term(Terminator::Goto(eq_bb));
+                return;
+            }
+            let elem_size = self.checker.program.type_size(elem);
+            let site_id = self.checker.program.intern_site(span);
+            for (i, e) in elems.iter().enumerate() {
+                let la = if i == 0 {
+                    laddr
+                } else {
+                    let a = self.fresh_val();
+                    self.emit(IrInst::FieldAddr {
+                        dst: a,
+                        base: laddr,
+                        byte_offset: (i as u16).wrapping_mul(elem_size),
+                    });
+                    a
+                };
+                let lv = self.fresh_val();
+                self.emit(IrInst::LoadPtr {
+                    dst: lv,
+                    addr: la,
+                    ty: elem.clone(),
+                    volatile: false,
+                });
+                let Some((rv, rty)) = self.lower_expr(e, Some(elem)) else {
+                    return;
+                };
+                if rty != *elem {
+                    self.checker.error(
+                        format!(
+                            "strict type mismatch in array comparison element: `{elem:?}` vs `{rty:?}`"
+                        ),
+                        e.span,
+                    );
+                    return;
+                }
+                let cmp = self.fresh_val();
+                self.emit(IrInst::BinOp {
+                    dst: cmp,
+                    op: IrBinOp::Eq,
+                    mode: ArithMode::Wrapping,
+                    ty: elem.clone(),
+                    lhs: lv,
+                    rhs: rv,
+                    site_id,
+                });
+                let next_eq_bb = if i + 1 < len as usize {
+                    self.new_block()
+                } else {
+                    eq_bb
+                };
+                self.set_term(Terminator::Branch {
+                    cond: cmp,
+                    then_bb: next_eq_bb,
+                    else_bb: ne_bb,
+                });
+                if i + 1 < len as usize {
+                    self.cur_bb = next_eq_bb;
+                }
+            }
+            return;
+        }
+        let Some((raddr, rty)) = self.lower_expr(rhs, Some(&arr_ty)) else {
+            return;
+        };
+        if rty != arr_ty {
+            self.checker.error(
+                format!(
+                    "strict type mismatch in binary op: `{arr_ty:?}` vs `{rty:?}` (use explicit `as` cast)"
+                ),
+                span,
+            );
+            return;
+        }
+        self.emit_array_eq_cond(laddr, raddr, elem, len, is_ne, then_bb, else_bb, span);
+    }
+
+    fn emit_array_eq_cond(
+        &mut self,
+        laddr: ValueId,
+        raddr: ValueId,
+        elem: &IrType,
+        len: u16,
+        is_ne: bool,
+        then_bb: BlockId,
+        else_bb: BlockId,
+        span: Span,
+    ) {
+        let eq_bb = if is_ne { else_bb } else { then_bb };
+        let ne_bb = if is_ne { then_bb } else { else_bb };
+        if len == 0 {
+            self.set_term(Terminator::Goto(eq_bb));
+            return;
+        }
+        let elem_size = self.checker.program.type_size(elem);
+        let site_id = self.checker.program.intern_site(span);
+        if len <= 8 && Self::array_leaf_count(elem).saturating_mul(len as usize) <= 8 {
+            for i in 0..len {
+                let la = if i == 0 {
+                    laddr
+                } else {
+                    let a = self.fresh_val();
+                    self.emit(IrInst::FieldAddr {
+                        dst: a,
+                        base: laddr,
+                        byte_offset: i.wrapping_mul(elem_size),
+                    });
+                    a
+                };
+                let ra = if i == 0 {
+                    raddr
+                } else {
+                    let a = self.fresh_val();
+                    self.emit(IrInst::FieldAddr {
+                        dst: a,
+                        base: raddr,
+                        byte_offset: i.wrapping_mul(elem_size),
+                    });
+                    a
+                };
+                let next_eq_bb = if i + 1 < len {
+                    self.new_block()
+                } else {
+                    eq_bb
+                };
+                if let IrType::Array {
+                    elem: inner,
+                    len: inner_len,
+                } = elem
+                {
+                    self.emit_array_eq_cond(
+                        la, ra, inner, *inner_len, false, next_eq_bb, ne_bb, span,
+                    );
+                } else {
+                    let lv = self.fresh_val();
+                    self.emit(IrInst::LoadPtr {
+                        dst: lv,
+                        addr: la,
+                        ty: elem.clone(),
+                        volatile: false,
+                    });
+                    let rv = self.fresh_val();
+                    self.emit(IrInst::LoadPtr {
+                        dst: rv,
+                        addr: ra,
+                        ty: elem.clone(),
+                        volatile: false,
+                    });
+                    let cmp = self.fresh_val();
+                    self.emit(IrInst::BinOp {
+                        dst: cmp,
+                        op: IrBinOp::Eq,
+                        mode: ArithMode::Wrapping,
+                        ty: elem.clone(),
+                        lhs: lv,
+                        rhs: rv,
+                        site_id,
+                    });
+                    self.set_term(Terminator::Branch {
+                        cond: cmp,
+                        then_bb: next_eq_bb,
+                        else_bb: ne_bb,
+                    });
+                }
+                if i + 1 < len {
+                    self.cur_bb = next_eq_bb;
+                }
+            }
+            return;
+        }
+        // Compact loop for larger arrays (`len > 8`).
+        let idx_int = if len <= 255 {
+            IntType::U8
+        } else {
+            IntType::U16
+        };
+        let idx_ty = IrType::Int(idx_int);
+        let idx_slot = self.alloc_local("__arr_eq_i".into(), idx_ty.clone(), true);
+        let zero = self.fresh_val();
+        self.emit(IrInst::ConstInt {
+            dst: zero,
+            ty: idx_ty.clone(),
+            val: 0,
+        });
+        self.emit(IrInst::StoreLocal {
+            slot: idx_slot,
+            val: zero,
+            ty: idx_ty.clone(),
+        });
+        let hdr_bb = self.new_block();
+        let body_bb = self.new_block();
+        let latch_bb = self.new_block();
+        self.set_term(Terminator::Goto(hdr_bb));
+
+        self.cur_bb = hdr_bb;
+        let cur_i = self.fresh_val();
+        self.emit(IrInst::LoadLocal {
+            dst: cur_i,
+            slot: idx_slot,
+            ty: idx_ty.clone(),
+        });
+        let bound = self.fresh_val();
+        self.emit(IrInst::ConstInt {
+            dst: bound,
+            ty: idx_ty.clone(),
+            val: len as i64,
+        });
+        let in_bounds = self.fresh_val();
+        self.emit(IrInst::BinOp {
+            dst: in_bounds,
+            op: IrBinOp::Lt,
+            mode: ArithMode::Wrapping,
+            ty: idx_ty.clone(),
+            lhs: cur_i,
+            rhs: bound,
+            site_id,
+        });
+        self.set_term(Terminator::Branch {
+            cond: in_bounds,
+            then_bb: body_bb,
+            else_bb: eq_bb,
+        });
+
+        self.cur_bb = body_bb;
+        let bi = self.fresh_val();
+        self.emit(IrInst::LoadLocal {
+            dst: bi,
+            slot: idx_slot,
+            ty: idx_ty.clone(),
+        });
+        let la = self.fresh_val();
+        self.emit(IrInst::IndexAddr {
+            dst: la,
+            base: laddr,
+            index: bi,
+            elem_size,
+            len,
+            site_id,
+        });
+        let ra = self.fresh_val();
+        self.emit(IrInst::IndexAddr {
+            dst: ra,
+            base: raddr,
+            index: bi,
+            elem_size,
+            len,
+            site_id,
+        });
+        if let IrType::Array {
+            elem: inner,
+            len: inner_len,
+        } = elem
+        {
+            self.emit_array_eq_cond(la, ra, inner, *inner_len, false, latch_bb, ne_bb, span);
+        } else {
+            let lv = self.fresh_val();
+            self.emit(IrInst::LoadPtr {
+                dst: lv,
+                addr: la,
+                ty: elem.clone(),
+                volatile: false,
+            });
+            let rv = self.fresh_val();
+            self.emit(IrInst::LoadPtr {
+                dst: rv,
+                addr: ra,
+                ty: elem.clone(),
+                volatile: false,
+            });
+            let cmp = self.fresh_val();
+            self.emit(IrInst::BinOp {
+                dst: cmp,
+                op: IrBinOp::Eq,
+                mode: ArithMode::Wrapping,
+                ty: elem.clone(),
+                lhs: lv,
+                rhs: rv,
+                site_id,
+            });
+            self.set_term(Terminator::Branch {
+                cond: cmp,
+                then_bb: latch_bb,
+                else_bb: ne_bb,
+            });
+        }
+
+        self.cur_bb = latch_bb;
+        let li = self.fresh_val();
+        self.emit(IrInst::LoadLocal {
+            dst: li,
+            slot: idx_slot,
+            ty: idx_ty.clone(),
+        });
+        let one = self.fresh_val();
+        self.emit(IrInst::ConstInt {
+            dst: one,
+            ty: idx_ty.clone(),
+            val: 1,
+        });
+        let next_i = self.fresh_val();
+        self.emit(IrInst::BinOp {
+            dst: next_i,
+            op: IrBinOp::Add,
+            mode: ArithMode::Wrapping,
+            ty: idx_ty.clone(),
+            lhs: li,
+            rhs: one,
+            site_id,
+        });
+        self.emit(IrInst::StoreLocal {
+            slot: idx_slot,
+            val: next_i,
+            ty: idx_ty,
+        });
+        self.set_term(Terminator::Goto(hdr_bb));
+    }
+
+    fn lower_array_eq_value_from_lhs(
+        &mut self,
+        laddr: ValueId,
+        elem: &IrType,
+        len: u16,
+        rhs: &Expr,
+        is_ne: bool,
+        span: Span,
+    ) -> Option<(ValueId, IrType)> {
+        let res_slot = self.alloc_local("__arr_eq_res".into(), IrType::Bool, true);
+        let then_bb = self.new_block();
+        let else_bb = self.new_block();
+        let join_bb = self.new_block();
+        self.lower_array_eq_cond_from_lhs(laddr, elem, len, rhs, is_ne, then_bb, else_bb, span);
+
+        self.cur_bb = then_bb;
+        let tval = self.fresh_val();
+        self.emit(IrInst::ConstBool {
+            dst: tval,
+            val: true,
+        });
+        self.emit(IrInst::StoreLocal {
+            slot: res_slot,
+            val: tval,
+            ty: IrType::Bool,
+        });
+        self.set_term(Terminator::Goto(join_bb));
+
+        self.cur_bb = else_bb;
+        let fval = self.fresh_val();
+        self.emit(IrInst::ConstBool {
+            dst: fval,
+            val: false,
+        });
+        self.emit(IrInst::StoreLocal {
+            slot: res_slot,
+            val: fval,
+            ty: IrType::Bool,
+        });
+        self.set_term(Terminator::Goto(join_bb));
+
+        self.cur_bb = join_bb;
+        let dst = self.fresh_val();
+        self.emit(IrInst::LoadLocal {
+            dst,
+            slot: res_slot,
+            ty: IrType::Bool,
+        });
+        Some((dst, IrType::Bool))
     }
 }

@@ -1257,6 +1257,39 @@ impl<'a> FnLowerer<'a> {
             } => {
                 self.lower_cond(inner, else_bb, then_bb, err_msg, err_span);
             }
+            ExprKind::Binary {
+                op: op @ (BinOp::Eq | BinOp::Ne),
+                mode,
+                lhs,
+                rhs,
+            } if !matches!(&lhs.kind, ExprKind::Path(p) if p.as_slice() == ["Handle", "NONE"]) => {
+                if let Some(left) = self.lower_expr(lhs, None) {
+                    if let IrType::Array { elem, len } = left.1.clone() {
+                        self.lower_array_eq_cond_from_lhs(
+                            left.0,
+                            &elem,
+                            len,
+                            rhs,
+                            *op == BinOp::Ne,
+                            then_bb,
+                            else_bb,
+                            expr.span,
+                        );
+                    } else if let Some(right) = self.lower_expr(rhs, Some(&left.1))
+                        && let Some((cval, cty)) =
+                            self.finish_binary_expr(left, right, *op, *mode, expr.span)
+                    {
+                        if cty != IrType::Bool {
+                            self.checker.error(err_msg, err_span);
+                        }
+                        self.set_term(Terminator::Branch {
+                            cond: cval,
+                            then_bb,
+                            else_bb,
+                        });
+                    }
+                }
+            }
             _ => {
                 if let Some((cval, cty)) = self.lower_expr(expr, Some(&IrType::Bool)) {
                     if cty != IrType::Bool {

@@ -94,7 +94,7 @@ Bitwise operators (`&`, `|`, `^`, `!`, `<<`, `>>`) operate on integers. Shift am
 ### 2.4 Compound Types
 - **Structs**: `struct Vec2 { x: q8_8, y: q8_8 }`. Layout is packed in declaration order by default (no hidden padding on Z80 unless `#[align(N)]` is specified).
 - **Enums (C-like / fieldless)**: `enum Dir : u8 { Up = 0, Down = 1, Left = 2, Right = 3 }`. Backing integer defaults to `u8`. Each enum is a distinct type: conversions to/from integers or another enum require an explicit `as` cast. The backing representation determines its layout and register ABI; it does not permit implicit conversions.
-- **Fixed-size arrays**: `[T; N]`. Indexing `arr[i]` checks `i < N` in Debug (`PanicCode::Bounds`) and is unchecked in Release.
+- **Fixed-size arrays**: `[T; N]`. Indexing `arr[i]` checks `i < N` in Debug (`PanicCode::Bounds`) and is unchecked in Release. Two arrays of the same type `[T; N]` support value equality (`==` / `!=`) whenever `T` is a comparable scalar (`bool`, integer, `enum`, fixed-point, `Handle<T>`) or recursively a comparable fixed-size array; comparison is short-circuiting element-by-element (small arrays unroll directly without materializing pure literal arrays in RAM; larger arrays lower to a loop). Ordering (`<`, `<=`, `>`, `>=`) and arithmetic operators are not supported on arrays, and binary operators (including `==` / `!=`) are rejected on structs, slices, and other non-scalar compound types.
 - **Static constant slices**: `&const [T]`. Fat pointer `(addr: u16, len: u16)` (or `len: u8` when statically bounded) referencing immutable ROM / constant data. May be stored in `struct` and `state` fields.
 
 ### 2.5 Inherent `impl` Blocks and Receiver Methods

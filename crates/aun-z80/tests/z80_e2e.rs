@@ -19059,5 +19059,75 @@ fn z80_e2e_issue170_mut_array_param_loop_cursor_initialized() {
     }
 }
 
+#[test]
+fn z80_e2e_issue168_array_equality_compares_contents_in_interp_and_z80() {
+    let src = r#"
+        static mut M: [u8; 4] = [0x42u8, 0x38u8, 0x38u8, 0x54u8];
+        static mut BIG_A: [u8; 12] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8];
+        static mut BIG_B: [u8; 12] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8];
+
+        #[inline(never)]
+        fn check_lit() -> u8 {
+            if M == [0x42u8, 0x38u8, 0x38u8, 0x54u8] { 1u8 } else { 0u8 }
+        }
+
+        #[inline(never)]
+        fn check_ne() -> u8 {
+            if M != [0x42u8, 0x38u8, 0x38u8, 0x00u8] { 1u8 } else { 0u8 }
+        }
+
+        #[inline(never)]
+        fn check_big() -> u8 {
+            if BIG_A == BIG_B { 1u8 } else { 0u8 }
+        }
+
+        pub fn main() -> u16 {
+            let mut r: u8 = 0u8;
+            if check_lit() == 1u8 { r = r | 1u8; }
+            if check_ne() == 1u8 { r = r | 2u8; }
+            if check_big() == 1u8 { r = r | 4u8; }
+            M[2] = 0x99u8;
+            if check_lit() == 0u8 { r = r | 8u8; }
+            BIG_B[11] = 99u8;
+            if check_big() == 0u8 { r = r | 16u8; }
+            let eq_val: bool = M == [0x42u8, 0x38u8, 0x99u8, 0x54u8];
+            if eq_val { r = r | 32u8; }
+            r as u16
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front");
+
+    // Verify Z80 execution in debug and release.
+    for (label, base_opts) in [
+        ("debug", CompileOptions::debug()),
+        ("release", CompileOptions::release()),
+    ] {
+        let out = aun_z80::compile_z80_with_options(
+            &prog,
+            &[],
+            CompileOptions {
+                code_origin: 0x0100,
+                ram_base: 0x9000,
+                ..base_opts
+            },
+        )
+        .expect("compile_z80");
+        let mut cpu = Z80::new();
+        let mut hal = MockHal::default();
+        cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+            .copy_from_slice(&out.resident_bin);
+        cpu.sp = 0xBFFF;
+        cpu.write8(0xFFFF, 0x76);
+        cpu.push16(0xFFFF);
+        cpu.pc = out.code_origin;
+        cpu.halted = false;
+        while !cpu.halted {
+            assert!(cpu.steps < 50_000, "Z80 timeout on #168 ({label})");
+            cpu.step(&mut hal);
+        }
+        assert_eq!(cpu.hl(), 63, "Z80 mismatch on #168 ({label}):\n{}", out.asm_listing);
+    }
+}
+
 #[path = "support/lir_effects.rs"]
 mod lir_effects;
