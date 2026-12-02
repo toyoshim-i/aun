@@ -19463,5 +19463,84 @@ fn z80_e2e_issue172_iy_loop_ptr_passed_as_ix_arg() {
     }
 }
 
+#[test]
+fn z80_e2e_issue173_struct_lit_keeps_self_field_and_zeroes_only_tail() {
+    let src = r#"
+        struct Relics {
+            counts: [u8; 10],
+            hits: u8,
+            cd: u8,
+            warp: u8,
+            icd: u16,
+            bx: u8,
+            by: u16,
+            chakra: [u8; 3],
+            parry: [u8; 2],
+            draft: u8,
+            last: u8,
+            active: u8,
+            deck: u8,
+            pend: u8,
+        }
+        static mut R: Relics;
+
+        #[inline(never)]
+        fn reset_keep_counts() {
+            R = Relics { counts: R.counts, .. };
+            R.active = 0xFFu8;
+        }
+
+        pub fn main() -> u16 {
+            R.counts = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8];
+            R.hits = 5u8;
+            R.last = 9u8;
+            R.pend = 4u8;
+            reset_keep_counts();
+            if R.counts[0] != 1u8 || R.counts[5] != 6u8 || R.counts[9] != 10u8 {
+                return 0xFF01u16;
+            }
+            if R.hits != 0u8 || R.last != 0u8 || R.pend != 0u8 || R.active != 0xFFu8 {
+                return 0xFF02u16;
+            }
+            0x0073u16
+        }
+    "#;
+    let mut prog = aun_front::compile_str(0, src).expect("front");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0x9000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("compile_z80");
+
+    // `reset_keep_counts` must zero only the 18-byte tail (R + 10..R + 28, bc = 17), not all 28 bytes (bc = 27).
+    let fn_body = out.asm_listing.split("reset_keep_counts:\n").nth(1).unwrap_or("");
+    let fn_body = fn_body.split("\n\n").next().unwrap_or(fn_body);
+    assert!(
+        !fn_body.contains("0x001B") && !fn_body.contains("27"),
+        "reset_keep_counts must not zero all 28 bytes:\n{fn_body}"
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.sp = 0xBFFF;
+    cpu.write8(0xFFFF, 0x76);
+    cpu.push16(0xFFFF);
+    cpu.pc = out.code_origin;
+    cpu.halted = false;
+    while !cpu.halted {
+        assert!(cpu.steps < 50_000, "Z80 timeout on #173");
+        cpu.step(&mut hal);
+    }
+    assert_eq!(cpu.hl(), 0x0073, "Z80 mismatch on #173:\n{}", out.asm_listing);
+}
+
 #[path = "support/lir_effects.rs"]
 mod lir_effects;

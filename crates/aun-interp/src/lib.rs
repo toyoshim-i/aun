@@ -3543,4 +3543,55 @@ mod bcd_fast_boundary_tests {
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].1, TestOutcome::Passed, "{:?}", results);
     }
+
+    #[test]
+    fn issue173_struct_lit_keeps_self_field_and_update_in_place() {
+        let src = r#"
+            struct Relics {
+                counts: [u8; 10],
+                hits: u8,
+                cd: u8,
+                warp: u8,
+                icd: u16,
+                bx: u8,
+                by: u16,
+                chakra: [u8; 3],
+                parry: [u8; 2],
+                draft: u8,
+                last: u8,
+                active: u8,
+                deck: u8,
+                pend: u8,
+            }
+            static mut R: Relics;
+
+            #[inline(never)]
+            fn reset_keep_counts() {
+                R = Relics { counts: R.counts, .. };
+                R.active = 0xFFu8;
+            }
+
+            #[inline(never)]
+            fn update_self_base() {
+                R = Relics { hits: 7u8, last: 3u8, ..R };
+            }
+
+            #[test]
+            fn test_keep_counts() {
+                R.counts = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8];
+                R.hits = 5u8;
+                R.last = 9u8;
+                reset_keep_counts();
+                assert!(R.counts[0] == 1u8 && R.counts[9] == 10u8);
+                assert!(R.hits == 0u8 && R.last == 0u8 && R.active == 0xFFu8);
+                update_self_base();
+                assert!(R.counts[0] == 1u8 && R.counts[9] == 10u8);
+                assert!(R.hits == 7u8 && R.last == 3u8 && R.active == 0xFFu8);
+            }
+        "#;
+        let prog = aun_front::compile_str(0, src).expect("front compile");
+        let results = Interpreter::new().run_tests(&prog);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].1, TestOutcome::Passed, "{:?}", results);
+    }
 }

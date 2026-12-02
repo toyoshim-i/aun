@@ -356,9 +356,10 @@ impl<'a> FnLowerer<'a> {
                             &value.kind,
                             ExprKind::StructLit { fields, .. }
                                 if fields.iter().all(|(_, e)| !matches!(e.kind, ExprKind::StructLit { .. } | ExprKind::ArrayLit(_) | ExprKind::ArrayRepeat { .. }))
-                        ) && matches!(target_ty, IrType::Struct(_))))
+                        ) && matches!(target_ty, IrType::Struct(_))
+                            && self.can_lower_struct_lit_in_place(target, value, &target_ty)))
                 {
-                    self.lower_expr_into(value, addr, &target_ty);
+                    self.lower_expr_into_place(value, addr, &target_ty, Some(target));
                     return;
                 }
                 if let IrType::Bcd { digits } = target_ty

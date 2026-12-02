@@ -2511,11 +2511,135 @@ impl<'a> FnLowerer<'a> {
         Some(v)
     }
 
+    pub(super) fn same_pure_place(a: &Expr, b: &Expr) -> bool {
+        match (&a.kind, &b.kind) {
+            (ExprKind::Ident(x), ExprKind::Ident(y)) => x == y,
+            (
+                ExprKind::Field {
+                    base: ba,
+                    field: fa,
+                },
+                ExprKind::Field {
+                    base: bb,
+                    field: fb,
+                },
+            ) => fa == fb && Self::same_pure_place(ba, bb),
+            (ExprKind::Deref(ia), ExprKind::Deref(ib)) => Self::same_pure_place(ia, ib),
+            (
+                ExprKind::Index {
+                    base: ba,
+                    index: ia,
+                },
+                ExprKind::Index {
+                    base: bb,
+                    index: ib,
+                },
+            ) => {
+                Self::same_pure_place(ba, bb)
+                    && match (&ia.kind, &ib.kind) {
+                        (
+                            ExprKind::IntLit { value: va, .. },
+                            ExprKind::IntLit { value: vb, .. },
+                        ) => va == vb,
+                        (ExprKind::Ident(xa), ExprKind::Ident(xb)) => xa == xb,
+                        _ => false,
+                    }
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn is_self_field_copy(fname: &str, fexpr: &Expr, target: &Expr) -> bool {
+        matches!(
+            &fexpr.kind,
+            ExprKind::Field { base, field }
+                if field == fname && Self::same_pure_place(base, target)
+        )
+    }
+
+    pub(super) fn can_lower_struct_lit_in_place(
+        &self,
+        target: &Expr,
+        value: &Expr,
+        target_ty: &IrType,
+    ) -> bool {
+        let (ExprKind::StructLit { fields, .. }, IrType::Struct(sid)) = (&value.kind, target_ty)
+        else {
+            return false;
+        };
+        let Some(sdef) = self.checker.program.structs.get(*sid as usize) else {
+            return false;
+        };
+        let mut target_root = target;
+        let mut target_has_deref = false;
+        loop {
+            match &target_root.kind {
+                ExprKind::Field { base, .. } | ExprKind::Index { base, .. } => {
+                    target_root = base.as_ref();
+                }
+                ExprKind::Deref(inner) => {
+                    target_has_deref = true;
+                    target_root = inner.as_ref();
+                }
+                _ => break,
+            }
+        }
+        let target_ident = match &target_root.kind {
+            ExprKind::Ident(name) => {
+                if self
+                    .lookup_var(name)
+                    .is_some_and(|v| matches!(v.ty, IrType::Ref { .. }))
+                {
+                    target_has_deref = true;
+                }
+                Some(name.as_str())
+            }
+            _ => {
+                target_has_deref = true;
+                None
+            }
+        };
+        for (fname, fexpr) in fields {
+            let Some((_, fty, _)) = sdef.fields.iter().find(|(n, _, _)| n == fname) else {
+                continue;
+            };
+            if fty.is_scalar() {
+                continue;
+            }
+            if Self::is_self_field_copy(fname, fexpr, target) {
+                continue;
+            }
+            if target_has_deref {
+                return false;
+            }
+            if let Some(tname) = target_ident {
+                let mut names = std::collections::HashSet::new();
+                names.insert(tname);
+                if Self::expr_mentions_any_ident(fexpr, &names)
+                    || super::bcd::expr_has_control_flow(fexpr)
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     pub(super) fn lower_expr_into(
         &mut self,
         expr: &Expr,
         dst_addr: ValueId,
         expected_ty: &IrType,
+    ) -> Option<()> {
+        self.lower_expr_into_place(expr, dst_addr, expected_ty, None)
+    }
+
+    pub(super) fn lower_expr_into_place(
+        &mut self,
+        expr: &Expr,
+        dst_addr: ValueId,
+        expected_ty: &IrType,
+        in_place_target: Option<&Expr>,
     ) -> Option<()> {
         match (&expr.kind, expected_ty) {
             (ExprKind::Cast{expr:inner,ty,..},IrType::Bcd{digits})=>{
@@ -2817,6 +2941,19 @@ impl<'a> FnLowerer<'a> {
                 // Regular (non-#[bits]) struct literal.
                 let explicit_names: std::collections::HashSet<&str> =
                     fields.iter().map(|(n, _)| n.as_str()).collect();
+                let kept_self_fields: std::collections::HashSet<&str> = fields
+                    .iter()
+                    .filter(|(fname, fexpr)| {
+                        in_place_target
+                            .is_some_and(|t| Self::is_self_field_copy(fname, fexpr, t))
+                    })
+                    .map(|(fname, _)| fname.as_str())
+                    .collect();
+                let is_self_base = matches!(
+                    rest,
+                    StructLitRest::Base(b)
+                        if in_place_target.is_some_and(|t| Self::same_pure_place(b, t))
+                );
                 let default_bytes_opt = if matches!(rest, StructLitRest::Default) {
                     let db = self
                         .checker
@@ -2841,7 +2978,9 @@ impl<'a> FnLowerer<'a> {
                 let need_pre_eval = self.struct_dst_needs_pre_eval(dst_addr, fields, rest);
                 let mut pre_scalars: Vec<Option<(IrType, u16, ValueId, bool)>> =
                     Vec::with_capacity(fields.len());
-                let mut zero_bytes = 0usize;
+                let total_sz = sdef.size as usize;
+                let mut kept_mask = vec![false; total_sz];
+                let mut zero_mask = vec![false; total_sz];
                 for (fname, fexpr) in fields {
                     let Some((_, fty, offset)) =
                         sdef.fields.iter().find(|(n, _, _)| n == fname).cloned()
@@ -2853,13 +2992,23 @@ impl<'a> FnLowerer<'a> {
                         pre_scalars.push(None);
                         continue;
                     };
+                    let off = offset as usize;
                     let fsz = self.checker.program.type_size(&fty) as usize;
+                    if kept_self_fields.contains(fname.as_str()) {
+                        for b in &mut kept_mask[off..off + fsz] {
+                            *b = true;
+                        }
+                        pre_scalars.push(None);
+                        continue;
+                    }
                     let is_const_zero = self
                         .checker
                         .eval_const_bytes(fexpr, &fty)
                         .is_some_and(|b| b.iter().all(|&x| x == 0));
                     if is_const_zero {
-                        zero_bytes += fsz;
+                        for b in &mut zero_mask[off..off + fsz] {
+                            *b = true;
+                        }
                     }
                     if need_pre_eval && fty.is_scalar() {
                         let v = self.lower_struct_scalar_field(*sid, fname, fexpr, &fty)?;
@@ -2875,33 +3024,77 @@ impl<'a> FnLowerer<'a> {
                             let off = *offset as usize;
                             let fsz = self.checker.program.type_size(fty) as usize;
                             if db[off..off + fsz].iter().all(|&x| x == 0) {
-                                zero_bytes += fsz;
+                                for b in &mut zero_mask[off..off + fsz] {
+                                    *b = true;
+                                }
                             }
                         }
                     }
                 }
 
-                // Compact zero-fill (`MemSet(0)` -> Z80 `ldir`) + non-zero patch stores (#131).
-                let use_compact_zero = match rest {
-                    StructLitRest::Default => sdef.size >= 6 && zero_bytes >= 4,
-                    StructLitRest::None => {
-                        sdef.size >= 8 && zero_bytes >= 6 && zero_bytes * 2 >= sdef.size as usize
+                // Compact zero-fill (`MemSet(0)` -> Z80 `ldir`) over maximal contiguous
+                // non-kept byte ranges so self-copied fields (`counts: R.counts`) are
+                // never clobbered (#131, #173).
+                let mut covered_by_memset = vec![false; total_sz];
+                if !matches!(rest, StructLitRest::Base(_)) {
+                    let mut pos = 0usize;
+                    let mut zero_v_opt: Option<ValueId> = None;
+                    while pos < total_sz {
+                        if kept_mask[pos] {
+                            pos += 1;
+                            continue;
+                        }
+                        let run_start = pos;
+                        while pos < total_sz && !kept_mask[pos] {
+                            pos += 1;
+                        }
+                        let run_len = pos - run_start;
+                        let run_zeros = zero_mask[run_start..pos].iter().filter(|&&z| z).count();
+                        let use_compact_zero = match rest {
+                            StructLitRest::Default => run_len >= 6 && run_zeros >= 4,
+                            StructLitRest::None => {
+                                run_len >= 8 && run_zeros >= 6 && run_zeros * 2 >= run_len
+                            }
+                            StructLitRest::Base(_) => false,
+                        };
+                        if use_compact_zero {
+                            let zero_v = match zero_v_opt {
+                                Some(v) => v,
+                                None => {
+                                    let v = self.fresh_val();
+                                    self.emit(IrInst::ConstInt {
+                                        dst: v,
+                                        ty: IrType::Int(IntType::U8),
+                                        val: 0,
+                                    });
+                                    zero_v_opt = Some(v);
+                                    v
+                                }
+                            };
+                            let run_addr = if run_start == 0 {
+                                dst_addr
+                            } else {
+                                let a = self.fresh_val();
+                                self.emit(IrInst::FieldAddr {
+                                    dst: a,
+                                    base: dst_addr,
+                                    byte_offset: run_start as u16,
+                                });
+                                a
+                            };
+                            self.emit(IrInst::MemSet {
+                                dst_addr: run_addr,
+                                val: zero_v,
+                                len: run_len as u16,
+                            });
+                            for b in &mut covered_by_memset[run_start..pos] {
+                                *b = true;
+                            }
+                        }
                     }
-                    StructLitRest::Base(_) => false,
-                };
-                if use_compact_zero {
-                    let zero_v = self.fresh_val();
-                    self.emit(IrInst::ConstInt {
-                        dst: zero_v,
-                        ty: IrType::Int(IntType::U8),
-                        val: 0,
-                    });
-                    self.emit(IrInst::MemSet {
-                        dst_addr,
-                        val: zero_v,
-                        len: sdef.size,
-                    });
-                } else if let StructLitRest::Base(base_expr) = rest {
+                } else if let StructLitRest::Base(base_expr) = rest
+                    && !is_self_base
+                {
                     self.lower_expr_into(base_expr, dst_addr, &IrType::Struct(*sid))?;
                 }
 
@@ -2914,12 +3107,16 @@ impl<'a> FnLowerer<'a> {
                         let off = *offset as usize;
                         let fsz = self.checker.program.type_size(fty) as usize;
                         let slice = &db[off..off + fsz];
-                        if use_compact_zero && slice.iter().all(|&x| x == 0) {
+                        if slice
+                            .iter()
+                            .enumerate()
+                            .all(|(k, &x)| x == 0 && covered_by_memset[off + k])
+                        {
                             continue;
                         }
                         let mut i = 0usize;
                         while i < fsz {
-                            if use_compact_zero && slice[i] == 0 {
+                            if covered_by_memset[off + i] && slice[i] == 0 {
                                 i += 1;
                                 continue;
                             }
@@ -2935,7 +3132,9 @@ impl<'a> FnLowerer<'a> {
                                 });
                                 a
                             };
-                            if i + 1 < fsz && (!use_compact_zero || slice[i + 1] != 0) {
+                            if i + 1 < fsz
+                                && (!covered_by_memset[off + i + 1] || slice[i + 1] != 0)
+                            {
                                 let w = u16::from_le_bytes([slice[i], slice[i + 1]]);
                                 let cv = self.fresh_val();
                                 self.emit(IrInst::ConstInt {
@@ -2969,10 +3168,16 @@ impl<'a> FnLowerer<'a> {
                     }
                 }
 
-                // Store explicit fields (skipping constant-zero fields already covered by `MemSet`).
+                // Store explicit fields (skipping self-copied fields and constant-zero fields
+                // already covered by `MemSet`).
                 for ((fname, fexpr), pre) in fields.iter().zip(pre_scalars.into_iter()) {
+                    if kept_self_fields.contains(fname.as_str()) {
+                        continue;
+                    }
                     if let Some((fty, offset, v, is_const_zero)) = pre {
-                        if use_compact_zero && is_const_zero {
+                        let off = offset as usize;
+                        let fsz = self.checker.program.type_size(&fty) as usize;
+                        if is_const_zero && covered_by_memset[off..off + fsz].iter().all(|&c| c) {
                             continue;
                         }
                         let faddr = if offset == 0 {
@@ -2995,7 +3200,9 @@ impl<'a> FnLowerer<'a> {
                     } else if let Some((_, fty, offset)) =
                         sdef.fields.iter().find(|(n, _, _)| n == fname).cloned()
                     {
-                        if use_compact_zero
+                        let off = offset as usize;
+                        let fsz = self.checker.program.type_size(&fty) as usize;
+                        if covered_by_memset[off..off + fsz].iter().all(|&c| c)
                             && self
                                 .checker
                                 .eval_const_bytes(fexpr, &fty)

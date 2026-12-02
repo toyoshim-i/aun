@@ -1163,7 +1163,7 @@ impl FnLowerer<'_> {
     }
 }
 
-fn expr_has_control_flow(expr: &Expr) -> bool {
+pub(super) fn expr_has_control_flow(expr: &Expr) -> bool {
     match &expr.kind {
         ExprKind::If { .. } | ExprKind::Match { .. } | ExprKind::Block(_) => true,
         ExprKind::Binary { lhs, rhs, .. } => {
