@@ -74,6 +74,133 @@ fn is_runtime_call_inst(inst: &IrInst, consts: &HashSet<ValueId>) -> bool {
     }
 }
 
+/// Conservative Z80 machine-code byte estimate for a small leaf callee body
+/// (excluding its trailing `ret`). Used by `OptGoal::Size` to avoid inlining
+/// 2-3 site helpers whose IR instruction count is small but whose Z80 encoding
+/// is large (such as 16-bit shifts or signed 16-bit comparisons, #158).
+fn estimate_callee_z80_bytes(callee: &IrFunction) -> usize {
+    let mut const_ints: HashMap<ValueId, i64> = HashMap::new();
+    for b in &callee.blocks {
+        for inst in &b.insts {
+            if let IrInst::ConstInt { dst, val, .. } = inst {
+                const_ints.insert(*dst, *val);
+            }
+        }
+    }
+    let ty_bytes = |ty: &IrType| -> usize {
+        match ty {
+            IrType::Int(it) => it.byte_size() as usize,
+            IrType::Fixed { base, .. } => base.byte_size() as usize,
+            IrType::Bool | IrType::Enum { .. } => 1,
+            IrType::Ref { .. } | IrType::Handle(_) => 2,
+            _ => 4,
+        }
+    };
+    let mut bytes = 0usize;
+    for b in &callee.blocks {
+        for inst in &b.insts {
+            bytes += match inst {
+                IrInst::ConstInt { .. } | IrInst::ConstBool { .. } | IrInst::Phi { .. } => 0,
+                IrInst::LoadLocal { slot, .. } if (*slot as usize) < callee.param_count => 0,
+                IrInst::LoadLocal { ty, .. } | IrInst::StoreLocal { ty, .. } => {
+                    if ty_bytes(ty) <= 1 { 2 } else { 3 }
+                }
+                IrInst::BinOp {
+                    op,
+                    mode,
+                    ty,
+                    rhs,
+                    ..
+                } => {
+                    let w = ty_bytes(ty);
+                    let is_signed = matches!(
+                        ty,
+                        IrType::Int(IntType::I8 | IntType::I16 | IntType::I32)
+                            | IrType::Fixed {
+                                base: IntType::I8 | IntType::I16 | IntType::I32,
+                                ..
+                            }
+                    );
+                    let sat_extra = if matches!(mode, crate::ArithMode::Saturating) {
+                        if w <= 1 { 4 } else { 8 }
+                    } else {
+                        0
+                    };
+                    match op {
+                        IrBinOp::Shl | IrBinOp::Shr => {
+                            let shift_amt = const_ints
+                                .get(rhs)
+                                .copied()
+                                .filter(|&v| (0..=16).contains(&v))
+                                .map(|v| v as usize);
+                            if w <= 1 {
+                                shift_amt.map_or(8, |k| k * 2)
+                            } else if w == 2 {
+                                shift_amt.map_or(12, |k| k * 4)
+                            } else {
+                                16
+                            }
+                        }
+                        IrBinOp::Eq
+                        | IrBinOp::Ne
+                        | IrBinOp::Lt
+                        | IrBinOp::Le
+                        | IrBinOp::Gt
+                        | IrBinOp::Ge => {
+                            if w <= 1 {
+                                if is_signed { 6 } else { 3 }
+                            } else if w == 2 {
+                                if is_signed { 10 } else { 6 }
+                            } else {
+                                14
+                            }
+                        }
+                        IrBinOp::Mul | IrBinOp::Div | IrBinOp::Rem => 10,
+                        IrBinOp::Add
+                        | IrBinOp::Sub
+                        | IrBinOp::BitAnd
+                        | IrBinOp::BitOr
+                        | IrBinOp::BitXor => {
+                            let base = if w <= 1 {
+                                2
+                            } else if w == 2 {
+                                if matches!(op, IrBinOp::Sub) { 5 } else { 4 }
+                            } else {
+                                10
+                            };
+                            base + sat_extra
+                        }
+                    }
+                }
+                IrInst::UnOp { ty, .. } => {
+                    let w = ty_bytes(ty);
+                    if w <= 1 { 2 } else if w == 2 { 5 } else { 10 }
+                }
+                IrInst::Cast { to_ty, .. } => {
+                    if ty_bytes(to_ty) <= 1 { 2 } else { 4 }
+                }
+                IrInst::LoadPtr { ty, .. } | IrInst::StorePtr { ty, .. } => {
+                    let w = ty_bytes(ty);
+                    if w <= 1 { 3 } else if w == 2 { 6 } else { 12 }
+                }
+                IrInst::AddrGlobal { .. }
+                | IrInst::AddrLocal { .. }
+                | IrInst::AddrFn { .. }
+                | IrInst::FieldAddr { .. }
+                | IrInst::IndexAddr { .. } => 4,
+                IrInst::MemCopy { .. } | IrInst::MemSet { .. } => 13,
+                _ => 10,
+            };
+        }
+        bytes += match b.term {
+            Terminator::Branch { .. } => 5,
+            Terminator::Goto(_) => 2,
+            Terminator::Return(_) | Terminator::Unreachable => 0,
+        };
+    }
+    bytes
+}
+
 fn fn_inst_cost(f: &IrFunction) -> usize {
     let consts = collect_fn_const_vals(f);
     f.blocks
@@ -822,13 +949,15 @@ fn should_inline_site(
         && dup_budget_ok
         && remaining_dup_budget >= net_dup_cost;
     // Small private leaf callee where inlining all call sites eliminates the out-of-line
-    // body, `ret`, and call/arg overhead for a net size win under OptGoal::Size too (#146).
+    // body, `ret`, and call/arg overhead for a net size win under OptGoal::Size too (#146, #158).
+    // Gate on conservative Z80 byte estimate so 16-bit shifts / signed compares stay out-of-line.
     let is_size_neutral_small = caller_goal == OptGoal::Size
         && !callee.is_pub
         && callee_is_leaf
         && !callee_has_inlineable
         && callee_placement == caller_placement
-        && ((call_count == 2 && callee_cost <= 12) || (call_count == 3 && callee_cost <= 8));
+        && ((call_count == 2 && callee_cost <= 12 && estimate_callee_z80_bytes(callee) <= 10)
+            || (call_count == 3 && callee_cost <= 8 && estimate_callee_z80_bytes(callee) <= 7));
     if !is_explicit_always
         && !is_single_caller
         && !is_tiny_leaf

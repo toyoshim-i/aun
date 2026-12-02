@@ -18677,5 +18677,49 @@ fn z80_e2e_issue136_proven_enum_params_drop_invalid_enum_trap() {
     );
 }
 
+#[test]
+fn z80_e2e_issue158_size_goal_keeps_16bit_shift_and_cmp_helpers_out_of_line() {
+    let src = r#"
+        struct Spring { dx: i16, dy: i16, vx: i16, vy: i16 }
+        static mut S: Spring = Spring { dx: 0i16, dy: 0i16, vx: 0i16, vy: 0i16 };
+
+        fn step_v(d: i16, v: i16) -> i16 {
+            let nv: i16 = v -% (d >> 2i16);
+            nv -% (nv >> 3i16)
+        }
+
+        fn clamp_d(d: i16) -> i16 {
+            if d > 1024i16 { 1024i16 } else if d < -1024i16 { -1024i16 } else { d }
+        }
+
+        fn step(sp: &mut Spring) {
+            let nvx: i16 = step_v(sp.dx, sp.vx);
+            let ndx: i16 = clamp_d(sp.dx +% nvx);
+            let nvy: i16 = step_v(sp.dy, sp.vy);
+            let ndy: i16 = clamp_d(sp.dy +% nvy);
+            sp.dx = ndx; sp.dy = ndy; sp.vx = nvx; sp.vy = nvy;
+        }
+
+        pub fn main() {
+            step(&mut S);
+        }
+    "#;
+    let mut prog = aun_front::compile_str(0, src).expect("front");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("compile_z80");
+    assert!(
+        out.symbols.contains_key("step_v") && out.symbols.contains_key("clamp_d"),
+        "step_v and clamp_d should remain out-of-line under OptGoal::Size:\n{}",
+        out.asm_listing
+    );
+    assert!(
+        out.resident_bin.len() <= 145,
+        "expected compact size <= 145 B, got {} B:\n{}",
+        out.resident_bin.len(),
+        out.asm_listing
+    );
+}
+
 #[path = "support/lir_effects.rs"]
 mod lir_effects;
