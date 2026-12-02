@@ -409,6 +409,7 @@ pub fn tabulate_pure_functions(program: &mut IrProgram) -> usize {
                 elem: Box::new(ret_ty.clone()),
                 len: domain_len,
             },
+            is_pub: false,
             mutable: false,
             in_rom: true,
             volatile: false,

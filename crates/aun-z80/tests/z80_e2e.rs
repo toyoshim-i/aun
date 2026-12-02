@@ -18900,5 +18900,86 @@ fn z80_e2e_issue164_unaliased_struct_lit_stores_fields_directly() {
     );
 }
 
+#[test]
+fn z80_e2e_issue159_cross_unit_extern_static_exports_global_in_sdasz80() {
+    let owner_src = r#"
+        target Demo : z80 {
+            space MainRam @ 0xC000..0xFFFF;
+            space HighMainRam @ 0xC600..0xCFFF;
+        }
+        #[export_asm_layout]
+        static mut STAGE_TEXT_BUF: [u8; 16] in HighMainRam;
+        pub static mut PUB_RAM: u8 = 0u8;
+        pub const PUB_LUT: [u8; 4] = [10u8, 20u8, 30u8, 40u8];
+
+        pub fn owner_init() {
+            STAGE_TEXT_BUF[0] = 1u8;
+        }
+    "#;
+    let owner_prog = aun_front::compile_str(0, owner_src).expect("owner front");
+    let (owner_sdas, owner_ram, _) =
+        aun_z80::compile_z80_sdasz80("owner", &owner_prog, CompileOptions::release())
+            .expect("owner sdasz80");
+
+    assert!(
+        owner_sdas.contains(".globl  STAGE_TEXT_BUF"),
+        "owner must export .globl STAGE_TEXT_BUF:\n{owner_sdas}"
+    );
+    assert!(
+        owner_sdas.contains("STAGE_TEXT_BUF == 0xC600"),
+        "owner must emit global equate STAGE_TEXT_BUF == 0xC600:\n{owner_sdas}"
+    );
+    assert!(
+        !owner_sdas.contains("STAGE_TEXT_BUF = 0xC600"),
+        "owner must not emit conflicting local equate STAGE_TEXT_BUF = 0xC600:\n{owner_sdas}"
+    );
+    assert!(
+        owner_sdas.contains(".globl  PUB_RAM") && owner_sdas.contains("PUB_RAM == __aun_ram + 0x0000"),
+        "owner must export relocatable pub static PUB_RAM:\n{owner_sdas}"
+    );
+    assert!(
+        owner_ram >= 1,
+        "unreferenced pub static in _DATA must stay live (owner_ram={owner_ram})"
+    );
+    assert!(
+        owner_sdas.contains(".globl  PUB_LUT") && owner_sdas.contains("\nPUB_LUT::\n"),
+        "owner must export pub const ROM table PUB_LUT:\n{owner_sdas}"
+    );
+
+    let consumer_src = r#"
+        target Demo : z80 {
+            space MainRam @ 0xC000..0xFFFF;
+            space HighMainRam @ 0xC600..0xCFFF;
+        }
+        extern {
+            static mut STAGE_TEXT_BUF: [u8; 16] in HighMainRam;
+            static mut PUB_RAM: u8;
+            const PUB_LUT: [u8; 4];
+        }
+
+        pub fn consumer_step(i: u8) -> u8 {
+            if i < 16u8 {
+                STAGE_TEXT_BUF[i as u16] = PUB_RAM;
+            }
+            PUB_LUT[(i & 3u8) as u16]
+        }
+    "#;
+    let consumer_prog = aun_front::compile_str(0, consumer_src).expect("consumer front");
+    let (consumer_sdas, _, _) =
+        aun_z80::compile_z80_sdasz80("consumer", &consumer_prog, CompileOptions::release())
+            .expect("consumer sdasz80");
+
+    for sym in ["STAGE_TEXT_BUF", "PUB_RAM", "PUB_LUT"] {
+        assert!(
+            consumer_sdas.contains(&format!(".globl  {sym}")),
+            "consumer must import .globl {sym}:\n{consumer_sdas}"
+        );
+    }
+    assert!(
+        consumer_sdas.contains("STAGE_TEXT_BUF"),
+        "consumer must reference STAGE_TEXT_BUF:\n{consumer_sdas}"
+    );
+}
+
 #[path = "support/lir_effects.rs"]
 mod lir_effects;

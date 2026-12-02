@@ -595,6 +595,7 @@ impl IrProgram {
 pub struct IrGlobal {
     pub name: String,
     pub ty: IrType,
+    pub is_pub: bool,
     pub mutable: bool,
     pub in_rom: bool,
     pub volatile: bool,

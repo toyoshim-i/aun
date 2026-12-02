@@ -4057,6 +4057,7 @@ mod tests {
         prog.globals.push(IrGlobal {
             name: "G".into(),
             ty: u8t.clone(),
+            is_pub: false,
             mutable: true,
             in_rom: false,
             volatile: false,
@@ -4969,6 +4970,7 @@ mod tests {
                         elem: Box::new(u8t.clone()),
                         len: 64,
                     },
+                    is_pub: false,
                     mutable: false,
                     in_rom: true,
                     volatile: false,
@@ -4987,6 +4989,7 @@ mod tests {
                 IrGlobal {
                     name: "LIVE_VAL".to_string(),
                     ty: IrType::Int(IntType::U8),
+                    is_pub: false,
                     mutable: true,
                     in_rom: false,
                     volatile: false,

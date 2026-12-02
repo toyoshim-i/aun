@@ -220,11 +220,14 @@ Annotating a `static` / state buffer, `struct` type, or `enum` type with
 **assembly equates** (`NAME = 0x....`) into linked `.s` inputs (`--format bin`)
 and `<stem>.layout.inc` (`--format sdasz80`):
 
-- **`static` / state buffer**: emits an equate for the symbol address (when
-  fixed/spaced or in `--format bin`; in `--format sdasz80` this is a
-  module-local equate in `.s` and `<stem>.layout.inc`, **not** a linker-visible
-  `.globl` symbol), plus `<NAME>_SIZE`, and—if its type or array element is a
-  `struct`—`<PFX>_SIZE` and `<PFX>_OFF_<FIELD>`.
+- **`static` / state buffer**: emits an equate for the symbol address (into
+  linked `.s` files in `--format bin` and `<stem>.layout.inc` in
+  `--format sdasz80`), plus `<NAME>_SIZE`, and—if its type or array element is
+  a `struct`—`<PFX>_SIZE` and `<PFX>_OFF_<FIELD>`. In `--format sdasz80`,
+  `#[export_asm_layout]`, `pub static` / `pub const`, and `#[export_name]`
+  globals also emit a linker-visible `.globl` symbol (`NAME == ...` for RAM /
+  fixed / spaced statics, or `NAME::` for ROM tables) so external assembly and
+  other Aun translation units can bind to them at link time.
 - **`struct` type**: emits `<PFX>_SIZE` and `<PFX>_OFF_<FIELD>` for each field
   (using `PREFIX` uppercased when provided, or the `UPPER_SNAKE_CASE` struct
   name otherwise).
@@ -249,10 +252,20 @@ Supported patterns for sharing globals across modules/units:
 2. **Fixed-address shared RAM**: for globals shared between separately linked
    binaries or standalone units, declare an explicit fixed address
    (`static mut SHARED: T @ 0xC600;`) in each unit.
-3. **Assembly-owned global**: define and export the storage in an external `.s`
-   file (`.globl _SHARED`) and bind it in Aun with
-   `extern "asm" { static mut SHARED: T; }` (binding `extern "asm"` statics
-   directly to Aun-placed statics across separate units is tracked in #159).
+3. **Cross-unit `extern` static (Aun-owned or assembly-owned)**:
+   - **Aun-owned**: mark the owning declaration in one unit with `pub static` /
+     `pub const`, `#[export_asm_layout]`, or `#[export_name]`. In
+     `--format sdasz80`, the owner emits `.globl NAME` and a linker-visible
+     global definition (`NAME == 0x....` for fixed/spaced statics,
+     `NAME == __aun_init + 0x....` / `NAME == __aun_ram + 0x....` for
+     relocatable RAM statics, or `NAME::` for ROM tables) and keeps the
+     storage live even if only external units reference it. Consuming units
+     bind it with `extern { static mut NAME: T [in Space]; }` (or inside
+     `extern "asm" { ... }`), which emits `.globl NAME` and resolves at link
+     time.
+   - **Assembly-owned**: define and export the storage in an external `.s`
+     file (`.globl NAME`) and bind it in Aun with
+     `extern "asm" { static mut NAME: T; }` (or `extern { static mut NAME: T; }`).
 
 ### Recent Z80 Codegen Optimizations
 

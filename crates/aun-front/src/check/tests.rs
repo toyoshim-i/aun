@@ -2379,3 +2379,56 @@ fn issue131_unsafe_boundary_blocks_and_fn() {
         );
     }
 }
+
+#[test]
+fn issue159_plain_extern_static_and_pub_static_lowering() {
+    let src = r#"
+        target Demo : z80 {
+            space MainRam @ 0xC000..0xFFFF;
+            space HighMainRam @ 0xC600..0xCFFF;
+        }
+        extern {
+            static mut STAGE_TEXT_BUF: [u8; 16] in HighMainRam;
+            const SHARED_LUT: [u8; 4];
+        }
+        pub static mut PUB_COUNTER: u8 = 0u8;
+        static mut PRIV_COUNTER: u8 = 0u8;
+        pub const PUB_LUT: [u8; 2] = [1u8, 2u8];
+
+        pub fn touch(i: u8) -> u8 {
+            if i < 16u8 {
+                STAGE_TEXT_BUF[i as u16] = PUB_COUNTER +% PRIV_COUNTER;
+            }
+            SHARED_LUT[(i & 3u8) as u16] +% PUB_LUT[(i & 1u8) as u16]
+        }
+    "#;
+    let prog = crate::compile_str(0, src).expect("plain extern static should compile");
+    aun_ir::verify::verify_program(&prog).expect("IR must verify");
+
+    let ext_buf = prog.globals.iter().find(|g| g.name == "STAGE_TEXT_BUF").unwrap();
+    assert!(ext_buf.is_extern);
+    assert_eq!(ext_buf.space.as_deref(), Some("HighMainRam"));
+
+    let ext_lut = prog.globals.iter().find(|g| g.name == "SHARED_LUT").unwrap();
+    assert!(ext_lut.is_extern);
+    assert!(ext_lut.in_rom);
+
+    let pub_ctr = prog.globals.iter().find(|g| g.name == "PUB_COUNTER").unwrap();
+    assert!(pub_ctr.is_pub);
+    let priv_ctr = prog.globals.iter().find(|g| g.name == "PRIV_COUNTER").unwrap();
+    assert!(!priv_ctr.is_pub);
+    let pub_lut = prog.globals.iter().find(|g| g.name == "PUB_LUT").unwrap();
+    assert!(pub_lut.is_pub);
+
+    // Register-bound `fn` still requires `extern "asm" { ... }`.
+    let bad_fn = r#"
+        extern {
+            fn foo(a: u8 in A);
+        }
+    "#;
+    let errs = crate::compile_str(0, bad_fn).unwrap_err();
+    assert!(
+        errs.iter().any(|d| d.message.contains("extern \"asm\"")),
+        "expected diagnostic requiring `extern \"asm\"`, got: {errs:?}"
+    );
+}

@@ -140,6 +140,7 @@ fn global_values(p: &IrProgram, excluded: &[u32]) -> HashMap<(u32, u16), Set> {
     let mut field_tys: HashMap<(u32, u16), IntType> = HashMap::new();
     for (g, global) in p.globals.iter().enumerate() {
         if excluded.contains(&(g as u32))
+            || global.is_pub
             || global.volatile
             || global.fixed_addr.is_some()
             || global.is_extern

@@ -381,7 +381,7 @@ extern "asm" {
 ```
 - Valid Z80 register bindings: `A`, `B`, `C`, `D`, `E`, `H`, `L` (8-bit); `BC`, `DE`, `HL`, `IX`, `IY` (16-bit); `DEHL` (32-bit); `F` / `AF` in `clobbers`.
 - `requires bank(...), di` attaches compile-time hardware preconditions checked at every call site.
-- **`extern "asm"` statics (`static` / `static mut`)**: declare typed globals whose storage and linker symbol are defined by linked external assembly (optionally annotated with `in Space` / `#[space(Space)]` for bank checking). Binding an `extern "asm"` static to a `static` placed by another separately compiled Aun unit is not yet supported (TODO(#159); see [Z80 Backend](z80-backend.md) for supported cross-unit sharing patterns).
+- **`extern` / `extern "asm"` statics (`static` / `static mut` / `const`)**: declare typed globals whose storage and linker symbol are defined by another translation unit — either external assembly or another separately compiled Aun unit that exports the symbol via `pub static` / `pub const`, `#[export_asm_layout]`, or `#[export_name]` (optionally annotated with `in Space` for bank checking). Plain `extern { ... }` accepts `static` and `const` declarations; register-bound `fn` declarations require `extern "asm" { ... }`. During host `aun test` runs, an unresolved `extern` static is backed by a zero-initialized host buffer of `sizeof(T)` (or aliases a matching non-`extern` definition if present in the test sources). See [Z80 Backend](z80-backend.md) for cross-unit linking details.
 
 ### 8.2 Hardware Port I/O Intrinsics
 - `io_out(port: u8, val: u8)` — compiles to Z80 `OUT (n), A` (when `port` is constant) or `OUT (C), r`.

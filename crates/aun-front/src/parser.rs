@@ -1104,17 +1104,20 @@ impl Parser {
 
     fn parse_extern_asm(&mut self, attrs: Vec<Attr>) -> Option<ExternAsmBlock> {
         let start = self.bump().span; // extern
-        match self.bump().kind {
-            TokenKind::StrLit(ref s) if s == "asm" => {}
-            other => {
-                self.diagnostics.push(Diagnostic::error(
-                    format!("expected `\"asm\"` after `extern`, found `{other:?}`"),
-                    start,
-                ));
-                return None;
+        let is_plain_extern = self.check(&TokenKind::LBrace);
+        if !is_plain_extern {
+            match self.bump().kind {
+                TokenKind::StrLit(ref s) if s == "asm" => {}
+                other => {
+                    self.diagnostics.push(Diagnostic::error(
+                        format!("expected `\"asm\"` or `{{` after `extern`, found `{other:?}`"),
+                        start,
+                    ));
+                    return None;
+                }
             }
         }
-        self.expect(&TokenKind::LBrace, "expected `{` after `extern \"asm\"`")?;
+        self.expect(&TokenKind::LBrace, "expected `{` after `extern`")?;
         let mut fns = Vec::new();
         let mut statics = Vec::new();
         while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
@@ -1184,6 +1187,14 @@ impl Parser {
                     span: Span::new(cstart.file_id, cstart.start, cend.end),
                 });
                 continue;
+            }
+            if is_plain_extern && self.check(&TokenKind::Fn) {
+                let fspan = self.peek().span;
+                self.diagnostics.push(Diagnostic::error(
+                    "`fn` declarations require `extern \"asm\" { ... }`; plain `extern { ... }` is only for `static` and `const` declarations",
+                    fspan,
+                ));
+                return None;
             }
             let fstart = self
                 .expect(&TokenKind::Fn, "expected `fn`, `static`, or `const` in `extern \"asm\"`")?

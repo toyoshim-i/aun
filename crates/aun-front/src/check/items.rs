@@ -1096,6 +1096,7 @@ impl Checker {
                             self.program.globals.push(IrGlobal {
                                 name: c.name.clone(),
                                 ty,
+                                is_pub: c.is_pub,
                                 mutable: false,
                                 in_rom: true,
                                 volatile: false,
@@ -1207,6 +1208,7 @@ impl Checker {
                     self.program.globals.push(IrGlobal {
                         name: st.name.clone(),
                         ty,
+                        is_pub: st.is_pub,
                         mutable: st.is_mut,
                         in_rom,
                         volatile: st.is_volatile,
@@ -1305,6 +1307,7 @@ impl Checker {
                             self.program.globals.push(IrGlobal {
                                 name: mangled,
                                 ty,
+                                is_pub: st.is_pub,
                                 mutable: st.is_mut,
                                 in_rom: false,
                                 volatile: st.is_volatile,
@@ -1421,6 +1424,7 @@ impl Checker {
                         self.program.globals.push(IrGlobal {
                             name: es.name.clone(),
                             ty,
+                            is_pub: false,
                             mutable: es.is_mut,
                             in_rom,
                             volatile: es.is_volatile,
@@ -2335,6 +2339,7 @@ impl Checker {
                 elem: Box::new(IrType::Int(IntType::U8)),
                 len,
             },
+            is_pub: false,
             mutable: false,
             in_rom: true,
             volatile: false,

@@ -2258,6 +2258,7 @@ mod tests {
                 elem: Box::new(IrType::Int(IntType::U16)),
                 len: 8,
             },
+            is_pub: false,
             mutable: true,
             in_rom: false,
             volatile: false,

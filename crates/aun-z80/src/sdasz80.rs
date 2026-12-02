@@ -176,6 +176,20 @@ fn compute_used_ram_bytes(
     }
 
     let mut used = 0u16;
+    // Keep exported relocatable `_DATA` globals live even if only external units reference them (#159).
+    for ge in &layout.global_entries {
+        if let Some(g) = program.globals.get(ge.global_id as usize)
+            && !g.is_extern
+            && !g.in_rom
+            && g.fixed_addr.is_none()
+            && g.space.is_none()
+            && (g.is_pub || g.export_asm_layout.is_some() || g.export_name.is_some())
+            && ge.addr >= data_base
+            && ge.addr < ram_end
+        {
+            used = used.max((ge.addr - data_base).saturating_add(ge.size));
+        }
+    }
     let record_ptr_addr = |addr: u16, used: &mut u16| {
         if addr < data_base || addr >= ram_end {
             return;
@@ -442,6 +456,64 @@ pub(crate) fn emit_sdasz80_lir_with_size(
         }
     }
 
+    // Exported Aun-placed statics & ROM tables (pub static / pub const / #[export_asm_layout] / #[export_name]) (#159)
+    let mut exported_global_defs: Vec<(String, String)> = Vec::new();
+    let mut exported_global_syms: HashSet<String> = HashSet::new();
+    let mut pub_rom_globals: HashMap<String, Option<String>> = HashMap::new();
+    for g in &program.globals {
+        if g.is_extern
+            || !g.in_rom
+            || !(g.is_pub || g.export_asm_layout.is_some() || g.export_name.is_some())
+        {
+            continue;
+        }
+        if emitted_globl.insert(g.name.clone()) {
+            writeln!(out, "        .globl  {}", g.name).unwrap();
+        }
+        let alias = crate::global_export_alias(g, symbol_prefix);
+        if let Some(ref a) = alias {
+            if emitted_globl.insert(a.clone()) {
+                writeln!(out, "        .globl  {a}").unwrap();
+            }
+        }
+        pub_rom_globals.insert(g.name.clone(), alias);
+    }
+    for entry in &layout.global_entries {
+        let Some(g) = program.globals.get(entry.global_id as usize) else {
+            continue;
+        };
+        if g.is_extern
+            || g.in_rom
+            || !(g.is_pub || g.export_asm_layout.is_some() || g.export_name.is_some())
+        {
+            continue;
+        }
+        let rhs = if g.fixed_addr.is_some() || g.space.is_some() {
+            format!("0x{:04X}", entry.addr)
+        } else if entry.addr < layout.init_ram_end {
+            format!("__aun_init + 0x{:04X}", entry.addr.saturating_sub(layout.ram_base))
+        } else {
+            format!(
+                "__aun_ram + 0x{:04X}",
+                entry.addr.saturating_sub(layout.init_ram_end)
+            )
+        };
+        if emitted_globl.insert(g.name.clone()) {
+            writeln!(out, "        .globl  {}", g.name).unwrap();
+        }
+        if exported_global_syms.insert(g.name.clone()) {
+            exported_global_defs.push((g.name.clone(), rhs.clone()));
+        }
+        if let Some(alias) = crate::global_export_alias(g, symbol_prefix) {
+            if emitted_globl.insert(alias.clone()) {
+                writeln!(out, "        .globl  {alias}").unwrap();
+            }
+            if exported_global_syms.insert(alias.clone()) {
+                exported_global_defs.push((alias, rhs));
+            }
+        }
+    }
+
     // Non-zero initialized `static mut` globals in `_INITIALIZED` / `_INITIALIZER`
     if init_len > 0 {
         writeln!(out, "\n        .area _INITIALIZED").unwrap();
@@ -463,10 +535,21 @@ pub(crate) fn emit_sdasz80_lir_with_size(
         writeln!(out, "        .ds {used_data_bytes}").unwrap();
     }
 
+    if !exported_global_defs.is_empty() {
+        writeln!(out, "\n; Exported global statics").unwrap();
+        for (name, rhs) in &exported_global_defs {
+            writeln!(out, "{name} == {rhs}").unwrap();
+        }
+    }
+
     let layout_equates = crate::collect_asm_layout_equates(program, layout, symbol_prefix, false);
-    if !layout_equates.is_empty() {
+    let filtered_equates: Vec<&(String, u16)> = layout_equates
+        .iter()
+        .filter(|(name, _)| !exported_global_syms.contains(name))
+        .collect();
+    if !filtered_equates.is_empty() {
         writeln!(out, "\n; Exported ASM layout equates").unwrap();
-        for (name, val) in &layout_equates {
+        for (name, val) in filtered_equates {
             writeln!(out, "{name} = 0x{val:04X}").unwrap();
         }
     }
@@ -505,7 +588,16 @@ pub(crate) fn emit_sdasz80_lir_with_size(
                 {
                     writeln!(out, "{c_sym}::").unwrap();
                 }
-                writeln!(out, "{lbl}:").unwrap();
+                if let Some(opt_alias) = pub_rom_globals.get(lbl) {
+                    if let Some(alias) = opt_alias
+                        && alias != lbl
+                    {
+                        writeln!(out, "{alias}::").unwrap();
+                    }
+                    writeln!(out, "{lbl}::").unwrap();
+                } else {
+                    writeln!(out, "{lbl}:").unwrap();
+                }
             }
             LirItem::Inst(inst) => {
                 writeln!(out, "        {}", inst.format_sdasz80(ram_base, ram_end)).unwrap();
