@@ -4592,13 +4592,20 @@ impl<'a> EmitCtx<'a> {
                 } else {
                     None
                 };
-                let save_iy = direct_target.is_none();
-                if save_iy {
+                let arg0_uses_hl = args
+                    .first()
+                    .is_some_and(|(_, t0)| self.program.type_size(t0) >= 2);
+                let use_jp_hl = direct_target.is_none() && args.len() <= 1 && !arg0_uses_hl;
+                let use_jp_iy = direct_target.is_none() && !use_jp_hl;
+                let save_iy = use_jp_iy
+                    && (self.func.is_pub || self.analysis.fns.iter().any(|f| f.uses_iy()));
+                if use_jp_hl {
+                    self.runtime_needs.jp_hl = true;
+                } else if use_jp_iy {
                     self.runtime_needs.jp_iy = true;
-                    // `CallIndirect` uses `IY` to jump via `__aun_jp_iy`; preserve the caller's
-                    // callee-saved `IY` across the indirect call. (`can_use_iy_in_fn` already
-                    // excludes functions containing `CallIndirect`, so `args` never read `(iy+d)`.)
-                    emit_inst!(self.asm, Push, b::r16(Reg16::IY)).unwrap();
+                    if save_iy {
+                        emit_inst!(self.asm, Push, b::r16(Reg16::IY)).unwrap();
+                    }
                     self.emit_load_hl_from(*addr);
                     emit_inst!(self.asm, Push, b::r16(Reg16::HL)).unwrap();
                     emit_inst!(self.asm, Pop, b::r16(Reg16::IY)).unwrap();
@@ -4656,6 +4663,10 @@ impl<'a> EmitCtx<'a> {
                         }
                     }
                 }
+                if use_jp_hl {
+                    // Load target into HL before loading the 1-byte arg into A (emit_load_a_from preserves HL).
+                    self.emit_load_hl_from(*addr);
+                }
                 if let Some((a0, t0)) = args.first() {
                     let sz = self.program.type_size(t0);
                     if self.ix_addrs.get(a0) == Some(&0) {
@@ -4675,6 +4686,8 @@ impl<'a> EmitCtx<'a> {
                 }
                 if let Some(target) = direct_target {
                     emit_inst!(self.asm, Call, b::arg(&target)).unwrap();
+                } else if use_jp_hl {
+                    emit_inst!(self.asm, Call, b::symbol("__aun_jp_hl".to_string())).unwrap();
                 } else {
                     emit_inst!(self.asm, Call, b::symbol("__aun_jp_iy".to_string())).unwrap();
                 }

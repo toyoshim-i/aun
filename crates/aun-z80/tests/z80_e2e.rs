@@ -18542,5 +18542,58 @@ fn z80_e2e_phase3_struct_defaults_update_and_compact_reset() {
     assert_eq!(cpu.a, 16);
 }
 
+#[test]
+fn z80_e2e_issue155_call_u16_uses_jp_hl_without_iy_save() {
+    // #155: `call_u16(fp, u8_arg)` (0 args or 1-byte arg in A) has HL free and should
+    // dispatch through `__aun_jp_hl` (`jp (hl)`) with zero `push iy` / `pop iy` overhead.
+    let src = r#"
+        static mut FP: u16 = 0u16;
+        static mut V: u8 = 0u8;
+        static mut ACC: u8 = 0u8;
+
+        #[inline(never)]
+        pub fn callee(x: u8) {
+            ACC = ACC +% x;
+        }
+
+        pub fn run() -> u8 {
+            call_u16(FP, V);
+            call_u16(FP, V +% 1u8);
+            ACC
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front");
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("compile_z80");
+
+    assert!(
+        out.asm_listing.contains("__aun_jp_hl"),
+        "expected __aun_jp_hl trampoline:\n{}",
+        out.asm_listing
+    );
+    assert!(
+        !out.asm_listing.contains("push iy"),
+        "call_u16(fp, u8) should not emit push iy:\n{}",
+        out.asm_listing
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    if let Some(&init) = out.symbols.get("__aun_startup_init") {
+        cpu.call(&mut hal, init, 0, 50_000);
+    }
+    let fp_addr = out.symbols["FP"] as usize;
+    let callee_addr = out.symbols["callee"];
+    let [lo, hi] = callee_addr.to_le_bytes();
+    cpu.ram[fp_addr] = lo;
+    cpu.ram[fp_addr + 1] = hi;
+    cpu.ram[out.symbols["V"] as usize] = 10;
+    cpu.call(&mut hal, out.symbols["run"], 0, 50_000);
+    // callee(10) + callee(11) = 21
+    assert_eq!(cpu.a, 21);
+}
+
 #[path = "support/lir_effects.rs"]
 mod lir_effects;

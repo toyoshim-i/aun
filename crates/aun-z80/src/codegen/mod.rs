@@ -113,6 +113,7 @@ pub(super) enum BitPackAction {
 pub(super) struct RuntimeNeeds {
     pub panic_stub: bool,
     pub jp_iy: bool,
+    pub jp_hl: bool,
     pub cmp_s16: bool,
     pub mul8: bool,
     pub mul32: bool,
@@ -1133,6 +1134,12 @@ pub fn emit_z80_lir_with_overlays(
             .unwrap();
         emit_inst!(asm, Jp, b::mem(b::r16(Reg16::IY))).unwrap();
     }
+    if runtime_needs.jp_hl {
+        asm.emit_item(crate::lir::LirItem::Blank).unwrap();
+        asm.emit_item(crate::lir::LirItem::Label("__aun_jp_hl".to_string()))
+            .unwrap();
+        emit_inst!(asm, Jp, b::mem(b::r16(Reg16::HL))).unwrap();
+    }
     if runtime_needs.cmp_s16 || (use_cmp_s16_helper && !plan.blobs.is_empty()) {
         runtime::emit_cmp_s16_helper(&mut asm);
     }
@@ -1553,6 +1560,12 @@ pub fn emit_overlay_blob_z80_lir(
             .unwrap();
         emit_inst!(asm, Jp, b::mem(b::r16(Reg16::IY))).unwrap();
     }
+    if runtime_needs.jp_hl && !visible_syms.contains_key("__aun_jp_hl") {
+        asm.emit_item(crate::lir::LirItem::Blank).unwrap();
+        asm.emit_item(crate::lir::LirItem::Label("__aun_jp_hl".to_string()))
+            .unwrap();
+        emit_inst!(asm, Jp, b::mem(b::r16(Reg16::HL))).unwrap();
+    }
     if runtime_needs.cmp_s16 && !visible_syms.contains_key("__aun_cmp_s16") {
         runtime::emit_cmp_s16_helper(&mut asm);
     }
@@ -1775,6 +1788,12 @@ pub fn emit_overlay_z80_lir(
         asm.emit_item(crate::lir::LirItem::Label("__aun_jp_iy".to_string()))
             .unwrap();
         emit_inst!(asm, Jp, b::mem(b::r16(Reg16::IY))).unwrap();
+    }
+    if runtime_needs.jp_hl && !resident_symbols.contains_key("__aun_jp_hl") {
+        asm.emit_item(crate::lir::LirItem::Blank).unwrap();
+        asm.emit_item(crate::lir::LirItem::Label("__aun_jp_hl".to_string()))
+            .unwrap();
+        emit_inst!(asm, Jp, b::mem(b::r16(Reg16::HL))).unwrap();
     }
     if runtime_needs.cmp_s16 && !resident_symbols.contains_key("__aun_cmp_s16") {
         runtime::emit_cmp_s16_helper(&mut asm);
