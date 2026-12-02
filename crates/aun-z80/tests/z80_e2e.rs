@@ -18721,5 +18721,66 @@ fn z80_e2e_issue158_size_goal_keeps_16bit_shift_and_cmp_helpers_out_of_line() {
     );
 }
 
+#[test]
+fn z80_e2e_issue160_saturating_clamp_single_branch_and_both_bounds() {
+    let as_sat_src = r#"
+        static mut S_LEN: u8 = 0u8;
+        pub fn clamp_u8() -> u8 {
+            let n: u8 = S_LEN as| u8 in 0..=8;
+            n
+        }
+        pub fn clamp_i16(x: i16) -> i16 {
+            x as| i16 in -100..=100
+        }
+    "#;
+    let manual_if_src = r#"
+        static mut S_LEN: u8 = 0u8;
+        pub fn clamp_u8() -> u8 {
+            let n: u8 = if S_LEN < 8u8 { S_LEN } else { 8u8 };
+            n
+        }
+        pub fn clamp_i16(x: i16) -> i16 {
+            if x < -100i16 { -100i16 } else if x > 100i16 { 100i16 } else { x }
+        }
+    "#;
+    let mut p_sat = aun_front::compile_str(0, as_sat_src).expect("front sat");
+    p_sat.opt_goal = aun_ir::OptGoal::Size;
+    let out_sat = aun_z80::compile_z80_with_options(&p_sat, &[], CompileOptions::release())
+        .expect("z80 sat");
+
+    let mut p_if = aun_front::compile_str(0, manual_if_src).expect("front if");
+    p_if.opt_goal = aun_ir::OptGoal::Size;
+    let out_if = aun_z80::compile_z80_with_options(&p_if, &[], CompileOptions::release())
+        .expect("z80 if");
+
+    assert!(
+        out_sat.resident_bin.len() <= out_if.resident_bin.len(),
+        "as| clamp ({} B) should be <= manual if clamp ({} B)\n--- as| ---\n{}\n--- if ---\n{}",
+        out_sat.resident_bin.len(),
+        out_if.resident_bin.len(),
+        out_sat.asm_listing,
+        out_if.asm_listing
+    );
+
+    // Execute boundary inputs on Z80 emulator to verify exact semantics.
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out_sat.code_origin as usize..out_sat.code_origin as usize + out_sat.resident_bin.len()]
+        .copy_from_slice(&out_sat.resident_bin);
+    let len_addr = out_sat.symbols["S_LEN"] as usize;
+    let fn_u8 = out_sat.symbols["clamp_u8"];
+    let fn_i16 = out_sat.symbols["clamp_i16"];
+
+    for (inp, exp) in [(0u8, 0u8), (5, 5), (8, 8), (9, 8), (255, 8)] {
+        cpu.ram[len_addr] = inp;
+        cpu.call(&mut hal, fn_u8, 0, 10_000);
+        assert_eq!(cpu.a, exp, "clamp_u8({inp})");
+    }
+    for (inp, exp) in [(-500i16, -100i16), (-100, -100), (0, 0), (100, 100), (500, 100)] {
+        cpu.call(&mut hal, fn_i16, inp as u16, 10_000);
+        assert_eq!(cpu.hl() as i16, exp, "clamp_i16({inp})");
+    }
+}
+
 #[path = "support/lir_effects.rs"]
 mod lir_effects;

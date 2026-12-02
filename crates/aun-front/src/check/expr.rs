@@ -3133,10 +3133,18 @@ impl<'a> FnLowerer<'a> {
             ty: ty.clone(),
             val: bound,
         });
+        let (cmp_op, then_val, else_val) = if op == IrBinOp::Gt {
+            // `val > bound ? bound : val` is identical to `val < bound ? val : bound`
+            // (at `val == bound` both yield `bound`), avoiding `bound + 1` and matching
+            // idiomatic `if x < K { x } else { K }` codegen (#160).
+            (IrBinOp::Lt, val, c)
+        } else {
+            (op, c, val)
+        };
         let cond = self.fresh_val();
         self.emit(IrInst::BinOp {
             dst: cond,
-            op,
+            op: cmp_op,
             mode: ArithMode::Wrapping,
             ty: ty.clone(),
             lhs: val,
@@ -3155,10 +3163,102 @@ impl<'a> FnLowerer<'a> {
         self.cur_bb = then_bb;
         self.emit(IrInst::StoreLocal {
             slot,
-            val: c,
+            val: then_val,
             ty: ty.clone(),
         });
         self.set_term(Terminator::Goto(join_bb));
+        self.cur_bb = else_bb;
+        self.emit(IrInst::StoreLocal {
+            slot,
+            val: else_val,
+            ty: ty.clone(),
+        });
+        self.set_term(Terminator::Goto(join_bb));
+        self.cur_bb = join_bb;
+        let out = self.fresh_val();
+        self.emit(IrInst::LoadLocal {
+            dst: out,
+            slot,
+            ty,
+        });
+        out
+    }
+
+    fn emit_clamp_both(
+        &mut self,
+        val: ValueId,
+        it: IntType,
+        lo: i64,
+        hi: i64,
+        span: Span,
+    ) -> ValueId {
+        let ty = IrType::Int(it);
+        let site_id = self.checker.program.intern_site(span);
+        let c_lo = self.fresh_val();
+        self.emit(IrInst::ConstInt {
+            dst: c_lo,
+            ty: ty.clone(),
+            val: lo,
+        });
+        let cond_lo = self.fresh_val();
+        self.emit(IrInst::BinOp {
+            dst: cond_lo,
+            op: IrBinOp::Lt,
+            mode: ArithMode::Wrapping,
+            ty: ty.clone(),
+            lhs: val,
+            rhs: c_lo,
+            site_id,
+        });
+        let slot = self.alloc_local("__clamp_tmp".into(), ty.clone(), true);
+        let lo_bb = self.new_block();
+        let check_hi_bb = self.new_block();
+        let hi_bb = self.new_block();
+        let else_bb = self.new_block();
+        let join_bb = self.new_block();
+        self.set_term(Terminator::Branch {
+            cond: cond_lo,
+            then_bb: lo_bb,
+            else_bb: check_hi_bb,
+        });
+        self.cur_bb = lo_bb;
+        self.emit(IrInst::StoreLocal {
+            slot,
+            val: c_lo,
+            ty: ty.clone(),
+        });
+        self.set_term(Terminator::Goto(join_bb));
+
+        self.cur_bb = check_hi_bb;
+        let c_hi = self.fresh_val();
+        self.emit(IrInst::ConstInt {
+            dst: c_hi,
+            ty: ty.clone(),
+            val: hi,
+        });
+        let cond_hi = self.fresh_val();
+        self.emit(IrInst::BinOp {
+            dst: cond_hi,
+            op: IrBinOp::Gt,
+            mode: ArithMode::Wrapping,
+            ty: ty.clone(),
+            lhs: val,
+            rhs: c_hi,
+            site_id,
+        });
+        self.set_term(Terminator::Branch {
+            cond: cond_hi,
+            then_bb: hi_bb,
+            else_bb,
+        });
+        self.cur_bb = hi_bb;
+        self.emit(IrInst::StoreLocal {
+            slot,
+            val: c_hi,
+            ty: ty.clone(),
+        });
+        self.set_term(Terminator::Goto(join_bb));
+
         self.cur_bb = else_bb;
         self.emit(IrInst::StoreLocal {
             slot,
@@ -3166,6 +3266,7 @@ impl<'a> FnLowerer<'a> {
             ty: ty.clone(),
         });
         self.set_term(Terminator::Goto(join_bb));
+
         self.cur_bb = join_bb;
         let out = self.fresh_val();
         self.emit(IrInst::LoadLocal {
@@ -3218,10 +3319,13 @@ impl<'a> FnLowerer<'a> {
             CastMode::Plain => unreachable!(),
             CastMode::Saturating => {
                 let mut v = self.emit_cast_if_needed(val, from_it, cmp_it);
-                if from_range.min < tr.min {
+                let need_lo = from_range.min < tr.min;
+                let need_hi = from_range.max > tr.max;
+                if need_lo && need_hi {
+                    v = self.emit_clamp_both(v, cmp_it, tr.min, tr.max, span);
+                } else if need_lo {
                     v = self.emit_clamp_bound(v, cmp_it, IrBinOp::Lt, tr.min, span);
-                }
-                if from_range.max > tr.max {
+                } else if need_hi {
                     v = self.emit_clamp_bound(v, cmp_it, IrBinOp::Gt, tr.max, span);
                 }
                 self.emit_cast_if_needed(v, cmp_it, to_it)

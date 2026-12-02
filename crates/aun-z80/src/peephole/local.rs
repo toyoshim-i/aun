@@ -871,9 +871,12 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                     }
                 }
 
-                // Rule 3h (#149): constant select diamond
-                // `jr/jp <cc>, L1; ld r, k1; jr/jp L2; L1: ld r, k2; L2:` ->
-                // `ld r, k2; jr <cc>, L2; ld r, k1; L2:` (-2 B, flags preserved by `ld r, imm`).
+                // Rule 3h (#149, #160): select/clamp diamond into single conditional branch
+                // `jr/jp <cc>, L1; ld r, s1; jr/jp L2; L1: ld r, s2; L2:` ->
+                // `ld r, s2; jr/jp <cc>, L2; ld r, s1; L2:` (-2 B; `ld` preserves flags).
+                // Applies when `r` is an 8-bit reg and `s1`/`s2` are immediates or 8-bit regs
+                // distinct from `r`, or when `r` is a 16-bit pair (`bc`/`de`/`hl`) and `s1`/`s2`
+                // are immediates.
                 if (mnemonic == "jr" || mnemonic == "jp")
                     && ops.len() == 2
                     && let Some(n1) = next_non_comment(&kinds, i + 1)
@@ -884,11 +887,6 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                     } = &kinds[n1]
                     && m1 == "ld"
                     && ops1.len() == 2
-                    && matches!(
-                        ops1[0].to_ascii_lowercase().as_str(),
-                        "a" | "b" | "c" | "d" | "e" | "h" | "l"
-                    )
-                    && ops1[1].immediate().is_some()
                     && let Some(n2) = next_non_comment(&kinds, n1 + 1)
                     && let RuleKind::Inst {
                         mnemonic: m2,
@@ -910,25 +908,95 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                     && m4 == "ld"
                     && ops4.len() == 2
                     && ops4[0].eq_ignore_ascii_case(&ops1[0])
-                    && ops4[1].immediate().is_some()
                     && let Some(n5) = next_non_comment(&kinds, n4 + 1)
                     && let RuleKind::Label(lbl2) = &kinds[n5]
                     && lbl2 == ops2[0].trim()
                 {
-                    let br_op = if mnemonic == "jr" {
-                        b::Opcode::Jr
-                    } else {
-                        b::Opcode::Jp
-                    };
-                    out.push(lines[n4].clone());
-                    out.push(LirLine::from(b::build(
-                        br_op,
-                        vec![b::arg(&ops[0]), b::symbol(lbl2.clone())],
-                    )));
-                    out.push(lines[n1].clone());
-                    changed = true;
-                    i = n5;
-                    continue;
+                    let dst_lo = ops1[0].to_ascii_lowercase();
+                    let is_r8 = |s: &str| matches!(s, "a" | "b" | "c" | "d" | "e" | "h" | "l");
+                    let ok_r8 = is_r8(dst_lo.as_str())
+                        && (ops1[1].immediate().is_some()
+                            || (is_r8(&ops1[1].to_ascii_lowercase())
+                                && !ops1[1].eq_ignore_ascii_case(&dst_lo)))
+                        && (ops4[1].immediate().is_some()
+                            || (is_r8(&ops4[1].to_ascii_lowercase())
+                                && !ops4[1].eq_ignore_ascii_case(&dst_lo)));
+                    let ok_r16 = matches!(dst_lo.as_str(), "bc" | "de" | "hl")
+                        && ops1[1].immediate().is_some()
+                        && ops4[1].immediate().is_some();
+                    if ok_r8 || ok_r16 {
+                        let br_op = if mnemonic == "jr" {
+                            b::Opcode::Jr
+                        } else {
+                            b::Opcode::Jp
+                        };
+                        out.push(lines[n4].clone());
+                        out.push(LirLine::from(b::build(
+                            br_op,
+                            vec![b::arg(&ops[0]), b::symbol(lbl2.clone())],
+                        )));
+                        out.push(lines[n1].clone());
+                        changed = true;
+                        i = n5;
+                        continue;
+                    }
+                }
+
+                // Rule 1e (#160): dead scratch `ld b/c, r/imm` before an unconditional `ret`
+                // or full overwrite in the same straight-line run (`B`/`C` are never return
+                // registers in Z80/sdcccall(1) ABI, and `ld r, r/imm` has no side effects).
+                if let RuleKind::Inst {
+                    inst:
+                        crate::lir::LirInst::Ld8 {
+                            dst: r @ (crate::lir::Reg8::B | crate::lir::Reg8::C),
+                            src: crate::lir::Op8::Reg(_) | crate::lir::Op8::Imm(_),
+                        },
+                    ..
+                } = &kinds[i]
+                {
+                    let r_bit = crate::lir::RegSet::r8(*r);
+                    let mut dead = false;
+                    let mut j = i + 1;
+                    let mut scanned = 0usize;
+                    while let Some(nj) = next_non_comment(&kinds, j) {
+                        if scanned >= 8 {
+                            break;
+                        }
+                        match &kinds[nj] {
+                            RuleKind::Inst { inst: next_inst, .. } => {
+                                scanned += 1;
+                                let eff = next_inst.effects();
+                                if eff.unknown || (eff.reads.bits() & r_bit.bits()) != 0 {
+                                    break;
+                                }
+                                match eff.flow {
+                                    crate::lir::ControlFlow::Return { conditional: false } => {
+                                        dead = true;
+                                        break;
+                                    }
+                                    crate::lir::ControlFlow::Return { conditional: true } => {
+                                        j = nj + 1;
+                                        continue;
+                                    }
+                                    crate::lir::ControlFlow::Next => {
+                                        if (eff.writes.bits() & r_bit.bits()) != 0 {
+                                            dead = true;
+                                            break;
+                                        }
+                                        j = nj + 1;
+                                        continue;
+                                    }
+                                    _ => break,
+                                }
+                            }
+                            _ => break,
+                        }
+                    }
+                    if dead {
+                        changed = true;
+                        i += 1;
+                        continue;
+                    }
                 }
 
                 // Look ahead to the next non-comment line for 2-instruction patterns
