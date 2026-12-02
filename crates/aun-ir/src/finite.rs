@@ -18,6 +18,7 @@ fn eval(
     env: &Env,
     globals: &HashMap<(u32, u16), Set>,
     addrs: &HashMap<ValueId, (u32, u16)>,
+    machines: &[MachineDef],
     next: u32,
 ) -> Option<Set> {
     match i {
@@ -27,6 +28,16 @@ fn eval(
             ..
         } => Some(singleton(ConstVal::Int(*it, *val))),
         IrInst::ConstBool { val, .. } => Some(singleton(ConstVal::Bool(*val))),
+        IrInst::StateTag { machine_id, .. } => {
+            let mdef = machines.get(*machine_id as usize)?;
+            let set: Set = mdef
+                .states
+                .iter()
+                .filter(|st| st.is_leaf)
+                .map(|st| ConstVal::Int(IntType::U8, i64::from(st.id)))
+                .collect();
+            (!set.is_empty() && set.len() <= LIMIT).then_some(set)
+        }
         IrInst::LoadLocal { slot, .. } => env.get(&(next + slot)).cloned(),
         IrInst::Phi { dst, .. } => env.get(dst).cloned(),
         IrInst::LoadPtr {
@@ -239,7 +250,8 @@ fn global_values(p: &IrProgram, excluded: &[u32]) -> HashMap<(u32, u16), Set> {
                     }
                 });
                 if let Some(dst) = i.dst() {
-                    if let Some(s) = eval(i, &env, &HashMap::new(), &addrs, f.next_val) {
+                    if let Some(s) = eval(i, &env, &HashMap::new(), &addrs, &p.machines, f.next_val)
+                    {
                         env.insert(dst, s);
                     }
                 }
@@ -338,6 +350,7 @@ fn analyze_function(
     f: &IrFunction,
     globals: &HashMap<(u32, u16), Set>,
     entry_params: &HashMap<u32, Set>,
+    machines: &[MachineDef],
 ) -> Option<(HashMap<BlockId, Env>, HashMap<BlockId, Env>)> {
     if f.blocks.is_empty() {
         return Some((HashMap::new(), HashMap::new()));
@@ -381,7 +394,7 @@ fn analyze_function(
                 }
             }
             if let Some(dst) = i.dst() {
-                if let Some(s) = eval(i, &env, globals, &addrs, f.next_val) {
+                if let Some(s) = eval(i, &env, globals, &addrs, machines, f.next_val) {
                     env.insert(dst, s);
                 } else {
                     env.remove(&dst);
@@ -517,7 +530,8 @@ fn param_values(
         let mut observed: HashMap<(u32, usize), Option<Set>> = HashMap::new();
         for caller in &ssa_fns {
             let caller_params = current.get(&caller.id).unwrap_or(&empty_params);
-            let Some((inputs, _)) = analyze_function(caller, globals, caller_params) else {
+            let Some((inputs, _)) = analyze_function(caller, globals, caller_params, &p.machines)
+            else {
                 // Unconverged caller: conservatively mark all its callees' params unknown.
                 for b in &caller.blocks {
                     for i in &b.insts {
@@ -573,7 +587,8 @@ fn param_values(
                         }
                     }
                     if let Some(dst) = i.dst() {
-                        if let Some(s) = eval(i, &env, globals, &addrs, caller.next_val) {
+                        if let Some(s) = eval(i, &env, globals, &addrs, &p.machines, caller.next_val)
+                        {
                             env.insert(dst, s);
                         } else {
                             env.remove(&dst);
@@ -602,18 +617,18 @@ fn param_values(
 }
 
 pub fn fold_proven_branches(p: &mut IrProgram, config: &crate::opt::OptConfig) -> bool {
-    let has_invalid_enum = p.functions.iter().any(|f| {
+    let has_target = |f: &IrFunction| {
         f.blocks.iter().flat_map(|b| &b.insts).any(|i| {
             matches!(
                 i,
                 IrInst::Panic {
                     code: PanicCode::InvalidEnum,
                     ..
-                }
+                } | IrInst::StateTag { .. }
             )
         })
-    });
-    if !has_invalid_enum {
+    };
+    if !p.functions.iter().any(has_target) {
         return false;
     }
     let globals = if config.prove_private_globals {
@@ -625,15 +640,7 @@ pub fn fold_proven_branches(p: &mut IrProgram, config: &crate::opt::OptConfig) -
     let empty_params: HashMap<u32, Set> = HashMap::new();
     let mut changed = false;
     for original in &mut p.functions {
-        if !original.blocks.iter().flat_map(|b| &b.insts).any(|i| {
-            matches!(
-                i,
-                IrInst::Panic {
-                    code: PanicCode::InvalidEnum,
-                    ..
-                }
-            )
-        }) {
+        if !has_target(original) {
             continue;
         }
         // SSA keeps refinements on a match scrutinee attached to all its uses,
@@ -646,7 +653,7 @@ pub fn fold_proven_branches(p: &mut IrProgram, config: &crate::opt::OptConfig) -
         }
         let entry_params = params.get(&f.id).unwrap_or(&empty_params);
         // Only use proofs after convergence. A partial loop analysis is not sound.
-        let Some((_, outputs)) = analyze_function(f, &globals, entry_params) else {
+        let Some((_, outputs)) = analyze_function(f, &globals, entry_params, &p.machines) else {
             continue;
         };
         let mut function_changed = false;

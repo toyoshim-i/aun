@@ -19542,5 +19542,78 @@ fn z80_e2e_issue173_struct_lit_keeps_self_field_and_zeroes_only_tail() {
     assert_eq!(cpu.hl(), 0x0073, "Z80 mismatch on #173:\n{}", out.asm_listing);
 }
 
+#[test]
+fn z80_e2e_issue165_exhaustive_machine_match_elides_invalid_enum_panic() {
+    let src = r#"
+        machine Game {
+            state Boot {
+                x: u8,
+            }
+            state Play {
+                state System {}
+                state Stage1 { s: u8 }
+                state Stage2 { s: u8 }
+                initial System;
+            }
+            initial Boot;
+            transitions {
+                Boot -> Play::System;
+                Play::Stage1 -> Play::System;
+                Play::Stage2 -> Play::System;
+            }
+        }
+        static mut G: Game;
+
+        #[inline(never)]
+        fn go_system() {
+            match G {
+                Boot(s) => s.goto(Play::System {}),
+                Play::System(_) => {}
+                Play::Stage1(s) => s.goto(Play::System {}),
+                Play::Stage2(s) => s.goto(Play::System {}),
+            }
+        }
+
+        pub fn main() -> u16 {
+            G = Game::new();
+            go_system();
+            if is_state!(G, Game::Play::System) { 0x0065u16 } else { 0u16 }
+        }
+    "#;
+    let mut prog = aun_front::compile_str(0, src).expect("front");
+    prog.opt_goal = aun_ir::OptGoal::Size;
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0x9000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("compile_z80");
+
+    assert!(
+        !out.asm_listing.contains("__aun_panic"),
+        "exhaustive machine match in release build must not emit __aun_panic:\n{}",
+        out.asm_listing
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.sp = 0xBFFF;
+    cpu.write8(0xFFFF, 0x76);
+    cpu.push16(0xFFFF);
+    cpu.pc = out.code_origin;
+    cpu.halted = false;
+    while !cpu.halted {
+        assert!(cpu.steps < 50_000, "Z80 timeout on #165");
+        cpu.step(&mut hal);
+    }
+    assert_eq!(cpu.hl(), 0x0065, "Z80 mismatch on #165:\n{}", out.asm_listing);
+}
+
 #[path = "support/lir_effects.rs"]
 mod lir_effects;
