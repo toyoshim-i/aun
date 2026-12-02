@@ -13,6 +13,7 @@ pub mod sccp;
 pub mod slice_params;
 pub mod specialize;
 pub mod ssa;
+pub mod tabulate;
 pub mod verify;
 pub mod vrp;
 

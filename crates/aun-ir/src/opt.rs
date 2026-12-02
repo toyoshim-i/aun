@@ -84,6 +84,7 @@ pub fn optimize_program_with_config(program: &mut IrProgram, cfg: &OptConfig) {
     }
     elide_bcd_operand_snapshots(program);
     crate::specialize::specialize_call_contexts(program, cfg);
+    crate::tabulate::tabulate_pure_functions(program);
     crate::inline::inline_functions(program, cfg);
     if elide_bcd_operand_snapshots(program) {
         for func in &mut program.functions {
