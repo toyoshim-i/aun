@@ -60,7 +60,7 @@ Validation rules:
 Follow these steps **in order**.
 
 1. **Structural fixes first.** Work through [Memory & Overlay Budget Optimization Playbook](memory-optimization.md) Steps 1–4 (`--memory-report`, dead code, LCA demotion, `#[swap_boundary]` splitting). These cost no speed.
-2. **Collect size-priority candidates.** *(planned)* Run `aun build --memory-report`. Its "Optimization-goal candidates" section will list, per source file, estimated bytes under `speed` vs `size` and speed-relevance indicators (ISR-reachable, `#[budget]`, hot loops).
+2. **Collect size-priority candidates.** (`available`) Run `aun build --memory-report` (or `--memory-report=full` for every symbol per region). Its **Optimization-goal candidates** section lists, per source file, bytes under the current goal, estimated bytes under `size`, and speed-relevance indicators (`isr`, `budget`, `loop`, or `cold`), ordered from **least** to **most** speed-relevant.
 3. **Ask the user. Do not choose yourself.** Show the candidate list and let the user pick which files switch to `size`, starting from files where speed does not matter (title screens, menus, initialization, error paths). An agent must **not** add files to `[opt] size` without the user's confirmation, because only the user knows which code is timing-critical.
 4. **Apply and rebuild.** Add the chosen files to `[opt] size` and rebuild. If it still overflows, repeat from step 2 with the remaining files.
 5. **Last resort.** Only if every acceptable file is already in `size` and the build still overflows, consider moving a measured hotspot to `extern "asm"` (Playbook Step 5).

@@ -22,7 +22,8 @@ aun build --memory-report ...
 Unlike manually grepping `.asm` or `.sym`, `--memory-report` uses compiler-internal call-graph and overlay ownership data to show:
 
 - **Per-space budget breakdown**: how much of `MainRam` (or another `space`) is consumed by `Resident`, each ancestor `#[swap_boundary]`, and each leaf overlay.
-- **Top symbols per region**: largest functions, `const` tables, and external `.s` modules.
+- **Top symbols per region**: largest functions, `const` tables, and external `.s` modules (use `--memory-report=full` or `manifest.json` `resident_symbol_sizes` / `symbol_sizes` for every symbol).
+- **Optimization-goal candidates**: per-source-file sizes and speed-relevance indicators (`isr`, `budget`, `loop`, `cold`) for choosing `[opt] size` exceptions with the user (see [Speed/Size Optimization Goals](optimization-guide.md)).
 - **LCA promotion callers**: *why* a function or `const` landed in `Resident` or a parent overlay (for example, a single call from `Title` pulling a 1 KB gameplay helper out of `InGame` into `Resident`).
 - **RAM & stack breakdown**: largest globals, state buffers, and Uchiguri frame peaks.
 

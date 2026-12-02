@@ -16,6 +16,19 @@ pub struct SymbolSizeEntry {
     pub reason: Option<String>,
 }
 
+/// Per-source-file optimization-goal candidate entry for `--memory-report`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OptGoalCandidate {
+    pub file: String,
+    pub current_goal: aun_ir::OptGoal,
+    pub speed_bytes: usize,
+    pub est_size_bytes: usize,
+    pub isr_reachable: bool,
+    pub has_budget: bool,
+    pub has_hot_loop: bool,
+    pub fn_count: usize,
+}
+
 /// Budget & top-symbol summary for one overlay blob.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OverlayBudgetEntry {
@@ -29,6 +42,7 @@ pub struct OverlayBudgetEntry {
     pub limit: u16,
     pub overflow: bool,
     pub top_symbols: Vec<SymbolSizeEntry>,
+    pub all_symbols: Vec<SymbolSizeEntry>,
 }
 
 /// Full compiler-level memory layout report (available via `--memory-report`,
@@ -38,8 +52,10 @@ pub struct MemoryReport {
     pub code_origin: u16,
     pub resident_bytes: usize,
     pub resident_top: Vec<SymbolSizeEntry>,
+    pub resident_all: Vec<SymbolSizeEntry>,
     pub lca_promoted_resident: Vec<SymbolSizeEntry>,
     pub overlays: Vec<OverlayBudgetEntry>,
+    pub opt_goal_candidates: Vec<OptGoalCandidate>,
     pub ram_base: u16,
     pub ram_bytes: usize,
     pub ram_top: Vec<SymbolSizeEntry>,
@@ -52,7 +68,12 @@ pub struct MemoryReport {
 }
 
 fn is_internal_code_label(sym: &str) -> bool {
-    if sym.starts_with("s__") || sym.starts_with("l__") || sym == "__aun_ram" {
+    if sym.starts_with("s__")
+        || sym.starts_with("l__")
+        || sym == "__aun_ram"
+        || sym.starts_with("__scan_cold_save_")
+        || sym.starts_with("__scan_reenter_")
+    {
         return true;
     }
     if crate::lir::is_bb_label(sym) || crate::lir::is_tail_label(sym) {
@@ -93,9 +114,20 @@ fn is_internal_code_label(sym: &str) -> bool {
         "_ex_done",
         "_sw_done",
         "_m16x8_",
+        "_mul16_",
+        "_sh32_",
+        "_sh_dn_",
+        "_fshl32_",
         "_fshr32_",
         "_shr_",
         "_shl_",
+        "_memset_",
+        "_bcd_",
+        "_cast_bool_",
+        "_idx_ok_",
+        "_bcl_exit_",
+        "_ixpop_",
+        "_ixpush_",
     ] {
         if sym.contains(pat) {
             return true;
@@ -247,6 +279,93 @@ pub fn build_ram_top(globals: &[GlobalRamEntry], limit: usize) -> Vec<SymbolSize
     entries
 }
 
+/// Builds per-source-file optimization-goal candidates ordered from least to most
+/// speed-relevant (ISR-reachable, `#[budget]`, and hot-loop presence).
+pub fn build_opt_goal_candidates(
+    program: &IrProgram,
+    resident_all: &[SymbolSizeEntry],
+    overlays: &[OverlayBudgetEntry],
+) -> Vec<OptGoalCandidate> {
+    if program.source_files.is_empty() {
+        return Vec::new();
+    }
+
+    let mut sym_bytes: HashMap<&str, usize> = HashMap::new();
+    for e in resident_all {
+        *sym_bytes.entry(e.name.as_str()).or_insert(0) += e.bytes;
+    }
+    for ovl in overlays {
+        for e in &ovl.all_symbols {
+            *sym_bytes.entry(e.name.as_str()).or_insert(0) += e.bytes;
+        }
+    }
+
+    // Propagate ISR reachability across the direct call graph.
+    let n = program.functions.len();
+    let mut isr_reachable = vec![false; n];
+    let mut work = std::collections::VecDeque::new();
+    for (fid, f) in program.functions.iter().enumerate() {
+        if !f.blocks.is_empty() && program.is_isr_root(f) {
+            isr_reachable[fid] = true;
+            work.push_back(fid);
+        }
+    }
+    while let Some(fid) = work.pop_front() {
+        for bb in &program.functions[fid].blocks {
+            for inst in &bb.insts {
+                if let aun_ir::IrInst::Call { func: cid, .. } = inst {
+                    let cid = *cid as usize;
+                    if cid < n && !isr_reachable[cid] {
+                        isr_reachable[cid] = true;
+                        work.push_back(cid);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut by_file: BTreeMap<String, OptGoalCandidate> = BTreeMap::new();
+    for (fid, f) in program.functions.iter().enumerate() {
+        if f.is_test || f.blocks.is_empty() {
+            continue;
+        }
+        let Some(file) = program.fn_source_file(f.id) else {
+            continue;
+        };
+        let sym = z80_sym(&f.name);
+        let bytes = sym_bytes.get(sym.as_str()).copied().unwrap_or(0);
+        let has_loop = !aun_ir::cfg::Cfg::build(f).natural_loops().is_empty();
+        let entry = by_file
+            .entry(file.to_string())
+            .or_insert_with(|| OptGoalCandidate {
+                file: file.to_string(),
+                current_goal: program.fn_opt_goal(f.id),
+                speed_bytes: 0,
+                est_size_bytes: 0,
+                isr_reachable: false,
+                has_budget: false,
+                has_hot_loop: false,
+                fn_count: 0,
+            });
+        entry.speed_bytes += bytes;
+        entry.est_size_bytes += bytes;
+        entry.isr_reachable |= isr_reachable[fid];
+        entry.has_budget |= f.cycle_budget.is_some();
+        entry.has_hot_loop |= has_loop;
+        entry.fn_count += 1;
+    }
+
+    let mut out: Vec<OptGoalCandidate> = by_file.into_values().collect();
+    // Order from least to most speed-relevant, largest bytes first within each tier.
+    out.sort_by(|a, b| {
+        (a.isr_reachable, a.has_budget, a.has_hot_loop)
+            .cmp(&(b.isr_reachable, b.has_budget, b.has_hot_loop))
+            .then_with(|| b.speed_bytes.cmp(&a.speed_bytes))
+            .then_with(|| a.file.cmp(&b.file))
+    });
+    out
+}
+
 fn fmt_top_inline(entries: &[SymbolSizeEntry], max_items: usize) -> String {
     entries
         .iter()
@@ -338,8 +457,13 @@ pub fn format_ram_overflow_summary(
     out.trim_end().to_string()
 }
 
-/// Formats the full `--memory-report` output for CLI display.
+/// Formats the `--memory-report` output for CLI display (top symbols per region).
 pub fn format_memory_report(report: &MemoryReport) -> String {
+    format_memory_report_full(report, false)
+}
+
+/// Formats the `--memory-report` output, optionally listing every symbol per region (`--memory-report=full`).
+pub fn format_memory_report_full(report: &MemoryReport, full: bool) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "=== Aun Memory Report ===");
     let _ = writeln!(
@@ -347,9 +471,19 @@ pub fn format_memory_report(report: &MemoryReport) -> String {
         "Resident CODE/RODATA: {} B (origin 0x{:04X})",
         report.resident_bytes, report.code_origin
     );
-    if !report.resident_top.is_empty() {
-        let _ = writeln!(out, "  Top Resident symbols:");
-        for e in &report.resident_top {
+    let res_list = if full && !report.resident_all.is_empty() {
+        &report.resident_all
+    } else {
+        &report.resident_top
+    };
+    if !res_list.is_empty() {
+        let heading = if full {
+            "  All Resident symbols:"
+        } else {
+            "  Top Resident symbols:"
+        };
+        let _ = writeln!(out, "{heading}");
+        for e in res_list {
             let _ = writeln!(out, "    {:>6} B  [{:<5}] {}", e.bytes, e.kind, e.name);
         }
     }
@@ -391,9 +525,46 @@ pub fn format_memory_report(report: &MemoryReport) -> String {
                 ovl.budget,
                 status
             );
-            for e in ovl.top_symbols.iter().take(5) {
+            let ovl_list: &[SymbolSizeEntry] = if full && !ovl.all_symbols.is_empty() {
+                &ovl.all_symbols
+            } else {
+                &ovl.top_symbols[..ovl.top_symbols.len().min(5)]
+            };
+            for e in ovl_list {
                 let _ = writeln!(out, "    {:>6} B  [{:<5}] {}", e.bytes, e.kind, e.name);
             }
+        }
+    }
+    if !report.opt_goal_candidates.is_empty() {
+        let _ = writeln!(
+            out,
+            "Optimization-goal candidates (least to most speed-relevant):"
+        );
+        for c in &report.opt_goal_candidates {
+            let goal_s = match c.current_goal {
+                aun_ir::OptGoal::Speed => "speed",
+                aun_ir::OptGoal::Size => "size",
+            };
+            let mut flags = Vec::new();
+            if c.isr_reachable {
+                flags.push("isr");
+            }
+            if c.has_budget {
+                flags.push("budget");
+            }
+            if c.has_hot_loop {
+                flags.push("loop");
+            }
+            let flags_s = if flags.is_empty() {
+                "cold".to_string()
+            } else {
+                flags.join(",")
+            };
+            let _ = writeln!(
+                out,
+                "    {:>6} B (est size: {:>6} B)  [{:<5}] [{}] {}",
+                c.speed_bytes, c.est_size_bytes, goal_s, flags_s, c.file
+            );
         }
     }
     let stack_note = match &report.stack_budget {

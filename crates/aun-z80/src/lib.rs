@@ -21,7 +21,10 @@ pub mod uchiguri;
 pub mod wcet;
 
 use aun_ir::IrProgram;
-pub use mem_report::{MemoryReport, OverlayBudgetEntry, SymbolSizeEntry, format_memory_report};
+pub use mem_report::{
+    MemoryReport, OptGoalCandidate, OverlayBudgetEntry, SymbolSizeEntry, format_memory_report,
+    format_memory_report_full,
+};
 pub use overlay::ExternalAsm;
 use std::collections::{HashMap, HashSet};
 use uchiguri::{FnRamFrame, GlobalRamEntry};
@@ -1570,14 +1573,16 @@ pub fn compile_z80_with_external_asms(
                 let aligned_size = align_up_usize(size, ovl_align);
                 let max_ovl_size = budget_end.saturating_sub(origin) as usize + 1;
                 let is_overflow = origin > budget_end || aligned_size > max_ovl_size;
-                let ovl_top_syms = mem_report::compute_region_top_symbols(
+                let ovl_all_syms = mem_report::compute_region_top_symbols(
                     origin,
                     size,
                     &ovl_assembled.symbols,
                     &fn_sym_names,
                     &rom_sym_names,
-                    5,
+                    usize::MAX,
                 );
+                let ovl_top_syms: Vec<SymbolSizeEntry> =
+                    ovl_all_syms.iter().take(5).cloned().collect();
                 if is_overflow {
                     // If this is the primary blob of a multi-space state, Resident growth (or a
                     // probe-vs-final size delta) may have shrunk the primary window since the last
@@ -1695,6 +1700,7 @@ pub fn compile_z80_with_external_asms(
                     limit: budget_end,
                     overflow: is_overflow,
                     top_symbols: ovl_top_syms,
+                    all_symbols: ovl_all_syms,
                 };
                 if bi < overlay_report_entries.len() {
                     overlay_report_entries[bi] = ovl_budget_entry;
@@ -2018,29 +2024,31 @@ pub fn compile_z80_with_external_asms(
         }
     }
 
-    let resident_top = mem_report::compute_region_top_symbols(
+    let resident_all = mem_report::compute_region_top_symbols(
         assembled.origin,
         assembled.bytes.len(),
         &assembled.symbols,
         &fn_sym_names,
         &rom_sym_names,
-        10,
+        usize::MAX,
     );
-    let res_sizes = mem_report::compute_symbol_size_map(
-        assembled.origin,
-        assembled.bytes.len(),
-        &assembled.symbols,
-        &fn_sym_names,
-        &rom_sym_names,
-    );
+    let resident_top: Vec<SymbolSizeEntry> = resident_all.iter().take(10).cloned().collect();
+    let res_sizes: HashMap<String, usize> = resident_all
+        .iter()
+        .map(|e| (e.name.clone(), e.bytes))
+        .collect();
     let lca_promoted_resident =
         mem_report::build_lca_promoted_resident(program, &plan, &res_sizes, 10);
+    let opt_goal_candidates =
+        mem_report::build_opt_goal_candidates(program, &resident_all, &overlay_report_entries);
     let memory_report = MemoryReport {
         code_origin: assembled.origin,
         resident_bytes: assembled.bytes.len(),
         resident_top,
+        resident_all,
         lca_promoted_resident,
         overlays: overlay_report_entries,
+        opt_goal_candidates,
         ram_base: layout.ram_base,
         ram_bytes: ram_bytes as usize,
         ram_top,

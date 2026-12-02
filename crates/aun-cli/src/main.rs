@@ -683,6 +683,20 @@ fn format_manifest_json(path: &str, src: &str, program: &IrProgram, out: &LinkOu
     let _ = writeln!(buf, "  \"max_stack_bytes\": {},", stack_json(out.max_stack_bytes));
     let _ = writeln!(buf, "  \"total_tstates\": {},", out.total_tstates);
 
+    let mut res_sym_sizes: Vec<(&str, usize)> = out
+        .memory_report
+        .resident_all
+        .iter()
+        .map(|e| (e.name.as_str(), e.bytes))
+        .collect();
+    res_sym_sizes.sort_by_key(|&(n, _)| n);
+    let _ = writeln!(buf, "  \"resident_symbol_sizes\": {{");
+    for (i, (name, bytes)) in res_sym_sizes.iter().enumerate() {
+        let comma = if i + 1 == res_sym_sizes.len() { "" } else { "," };
+        let _ = writeln!(buf, "    \"{}\": {bytes}{comma}", json_escape(name));
+    }
+    let _ = writeln!(buf, "  }},");
+
     let _=writeln!(buf,"  \"known_stack_bytes\": {},",out.stack_analysis.known_stack_bytes);
     let _=writeln!(buf,"  \"stack_function_bounds\": {{");
     for (i,(symbol,bytes)) in out.stack_analysis.function_bounds.iter().enumerate() {
@@ -798,8 +812,25 @@ fn format_manifest_json(path: &str, src: &str, program: &IrProgram, out: &LinkOu
             .map(|f| format!("\"{}\"", json_escape(f)))
             .collect();
         let aligned_end: u32 = (ovl.origin as u32) + (ovl.aligned_size as u32);
+        let mut sym_pairs: Vec<(&str, usize)> = out
+            .memory_report
+            .overlays
+            .get(ovl.id as usize)
+            .map(|entry| {
+                entry
+                    .all_symbols
+                    .iter()
+                    .map(|e| (e.name.as_str(), e.bytes))
+                    .collect()
+            })
+            .unwrap_or_default();
+        sym_pairs.sort_by_key(|&(n, _)| n);
+        let sym_sizes_json: Vec<String> = sym_pairs
+            .iter()
+            .map(|(n, b)| format!("\"{}\": {b}", json_escape(n)))
+            .collect();
         blob_items.push(format!(
-            "    {{ \"id\": {}, \"state\": \"{}\", \"parent_state\": {parent_json}, \"slot\": \"{}\", \"space\": \"{}\", \"space_id\": {}, \"origin\": \"0x{:04X}\", \"size\": {}, \"aligned_size\": {}, \"aligned_end\": \"0x{:04X}\", \"budget_end\": \"0x{:04X}\", \"file\": \"{}\", \"asm_files\": [{}] }}",
+            "    {{ \"id\": {}, \"state\": \"{}\", \"parent_state\": {parent_json}, \"slot\": \"{}\", \"space\": \"{}\", \"space_id\": {}, \"origin\": \"0x{:04X}\", \"size\": {}, \"aligned_size\": {}, \"aligned_end\": \"0x{:04X}\", \"budget_end\": \"0x{:04X}\", \"file\": \"{}\", \"asm_files\": [{}], \"symbol_sizes\": {{ {} }} }}",
             ovl.id,
             json_escape(&ovl.state_name),
             json_escape(&ovl.slot_name),
@@ -811,7 +842,8 @@ fn format_manifest_json(path: &str, src: &str, program: &IrProgram, out: &LinkOu
             aligned_end,
             ovl.budget_end,
             json_escape(&file),
-            asm_list.join(", ")
+            asm_list.join(", "),
+            sym_sizes_json.join(", ")
         ));
     }
     let _ = writeln!(buf, "  \"blobs\": [");
@@ -910,6 +942,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
     let mut explicit_checks: Option<String> = None;
     let mut sdasz80_format = false;
     let mut memory_report = false;
+    let mut memory_report_full = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -1123,6 +1156,11 @@ fn cmd_build(args: &[String]) -> ExitCode {
             }
             "--memory-report" => {
                 memory_report = true;
+                i += 1;
+            }
+            "--memory-report=full" => {
+                memory_report = true;
+                memory_report_full = true;
                 i += 1;
             }
             a if a.starts_with("--checks=") => {
@@ -1409,7 +1447,10 @@ fn cmd_build(args: &[String]) -> ExitCode {
         eprintln!("warning: {warning}");
     }
     if memory_report {
-        print!("{}", aun_z80::format_memory_report(&out.memory_report));
+        print!(
+            "{}",
+            aun_z80::format_memory_report_full(&out.memory_report, memory_report_full)
+        );
         if !out.memory_report.budget_errors.is_empty() {
             for err in &out.memory_report.budget_errors {
                 docs::print_backend_error(err);

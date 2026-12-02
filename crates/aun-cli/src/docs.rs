@@ -99,10 +99,10 @@ pub fn print_backend_error(msg: &str) {
                     "  note: full per-state symbol sizes, Resident/LCA promotion callers, and space budgets are available directly from Aun:"
                 );
                 eprintln!(
-                    "    -> re-run with `--memory-report` (prints full layout even when over budget)"
+                    "    -> re-run with `--memory-report` (or `--memory-report=full` for every symbol, even when over budget)"
                 );
                 eprintln!(
-                    "    -> run `aun explain {code}` or `aun guide memory-optimization` before inspecting .asm or rewriting to assembly"
+                    "    -> run `aun explain {code}`, `aun guide memory-optimization`, or `aun guide optimization-guide` before inspecting .asm or rewriting to assembly"
                 );
             }
             _ => {
