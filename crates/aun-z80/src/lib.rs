@@ -4345,6 +4345,15 @@ mod tests {
             extern "asm" {
                 fn ext(x: u8 in A) clobbers(A, B, C, D, E, H, L, F);
             }
+            pub fn upd_ptr(s: &S) {
+                if s.blush != PREV {
+                    ext(if s.blush >= 100u8 { 1u8 } else { 0u8 });
+                    ext(s.blush);
+                    ext(2u8);
+                    PREV = s.blush;
+                }
+                if s.b != X { ext(s.b); X = s.b; }
+            }
             pub fn upd() {
                 let s: &S = &G;
                 if s.blush != PREV {
@@ -4355,7 +4364,7 @@ mod tests {
                 }
                 if s.b != X { ext(s.b); X = s.b; }
             }
-            fn main() { upd(); }
+            fn main() { upd(); upd_ptr(&G); }
         "#;
         let prog = aun_front::compile_str(0, src).expect("front compile");
         let (sdas, _, _) = compile_z80_sdasz80("repro141", &prog, CompileOptions::release())
@@ -4375,5 +4384,60 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn issue142_local_static_ref_and_const_index_fold_directly() {
+        let src = r#"
+            struct C { score: u32, hand_id: [u8; 4], hand_tier: [u8; 4] }
+            static mut G: C;
+            static mut R: u16 = 0u16;
+            pub fn via_ref() {
+                let ids: &[u8; 4] = &G.hand_id;
+                let t: &[u8; 4] = &G.hand_tier;
+                R = (ids[0u8] as u16)
+                    | ((t[0u8] as u16) << 3u16)
+                    | ((ids[1u8] as u16) << 5u16)
+                    | ((t[1u8] as u16) << 8u16);
+            }
+
+            struct Row { text: [u8; 8], attr: [u8; 4] }
+            static mut TVRAM: [Row; 4];
+            pub fn set_attr(row: u8, v0: u8, v1: u8) {
+                let r: &mut Row = &mut TVRAM[row];
+                r.attr[0u8] = v0;
+                r.attr[1u8] = v1;
+            }
+        "#;
+        let prog = aun_front::compile_str(0, src).expect("front compile");
+        let (sdas, _, _) = compile_z80_sdasz80("repro142", &prog, CompileOptions::release())
+            .expect("sdasz80 release compile");
+        let fn_slice = |label: &str| -> &str {
+            let needle = format!("\n{label}\n");
+            let start = sdas
+                .find(&needle)
+                .unwrap_or_else(|| panic!("missing {label}:\n{sdas}"))
+                + 1;
+            let rest = &sdas[start + label.len()..];
+            let end = rest
+                .find("\n\n")
+                .map(|p| start + label.len() + p)
+                .unwrap_or(sdas.len());
+            &sdas[start..end]
+        };
+        let via_ref_asm = fn_slice("via_ref:");
+        assert!(
+            !via_ref_asm.contains("add hl, de"),
+            "via_ref must fold static ref & const indexes without runtime add hl, de:\n{via_ref_asm}"
+        );
+        assert!(
+            via_ref_asm.contains("(__aun_ram + 4)") && via_ref_asm.contains("(__aun_ram + 8)"),
+            "via_ref should load static elements directly:\n{via_ref_asm}"
+        );
+        let set_attr_asm = fn_slice("set_attr:");
+        assert!(
+            !set_attr_asm.contains("xor a\n        ld l, a"),
+            "set_attr must fold r.attr[0u8] to displacement/walk without zero-index add:\n{set_attr_asm}"
+        );
     }
 }

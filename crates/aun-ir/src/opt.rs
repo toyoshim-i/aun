@@ -427,6 +427,7 @@ pub fn optimize_function_with_config(func: &mut IrFunction, cfg: &OptConfig) {
 pub(crate) fn run_cleanup_loop(func: &mut IrFunction, cfg: &OptConfig) {
     for _ in 0..8 {
         let mut changed = false;
+        changed |= lower_non_escaping_scalar_addr_locals(func);
         changed |= fold_constants(func, cfg);
         changed |= simplify_insts_and_branches(func);
         changed |= narrow_truncating_binops(func);
@@ -439,6 +440,131 @@ pub(crate) fn run_cleanup_loop(func: &mut IrFunction, cfg: &OptConfig) {
             break;
         }
     }
+}
+
+/// Converts `AddrLocal(slot)` + `LoadPtr`/`StorePtr` pairs on non-escaping scalar
+/// or reference locals (e.g. `let ids: &[u8; 4] = &G.hand_id; ids[0]`) into direct
+/// `LoadLocal`/`StoreLocal` instructions so `mem2reg` and local forwarding can
+/// eliminate the local slot and fold static addresses directly.
+fn lower_non_escaping_scalar_addr_locals(func: &mut IrFunction) -> bool {
+    let mut addr_defs: HashMap<ValueId, (SlotId, IrType)> = HashMap::new();
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            if let IrInst::AddrLocal { dst, slot } = inst
+                && let Some(local) = func.locals.get(*slot as usize)
+                && matches!(
+                    local.ty,
+                    IrType::Bool
+                        | IrType::Int(_)
+                        | IrType::Fixed { .. }
+                        | IrType::Handle(_)
+                        | IrType::Ref { .. }
+                )
+            {
+                addr_defs.insert(*dst, (*slot, local.ty.clone()));
+            }
+        }
+    }
+    if addr_defs.is_empty() {
+        return false;
+    }
+
+    // Disqualify any AddrLocal value that is used as anything other than a non-volatile
+    // LoadPtr/StorePtr address matching the local's exact type.
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            match inst {
+                IrInst::LoadPtr {
+                    addr,
+                    ty,
+                    volatile: false,
+                    ..
+                } => {
+                    if let Some((_, lty)) = addr_defs.get(addr)
+                        && ty != lty
+                    {
+                        addr_defs.remove(addr);
+                    }
+                }
+                IrInst::StorePtr {
+                    addr,
+                    val,
+                    ty,
+                    volatile: false,
+                } => {
+                    addr_defs.remove(val);
+                    if let Some((_, lty)) = addr_defs.get(addr)
+                        && ty != lty
+                    {
+                        addr_defs.remove(addr);
+                    }
+                }
+                _ => {
+                    inst.for_each_use(|v| {
+                        addr_defs.remove(&v);
+                    });
+                }
+            }
+        }
+        match bb.term {
+            Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
+                addr_defs.remove(&v);
+            }
+            _ => {}
+        }
+    }
+    if addr_defs.is_empty() {
+        return false;
+    }
+
+    let mut changed = false;
+    for bb in &mut func.blocks {
+        let mut drop = vec![false; bb.insts.len()];
+        for (ii, inst) in bb.insts.iter_mut().enumerate() {
+            match inst {
+                IrInst::AddrLocal { dst, .. } if addr_defs.contains_key(dst) => {
+                    drop[ii] = true;
+                    changed = true;
+                }
+                IrInst::LoadPtr {
+                    dst,
+                    addr,
+                    volatile: false,
+                    ..
+                } => {
+                    if let Some((slot, ty)) = addr_defs.get(addr) {
+                        *inst = IrInst::LoadLocal {
+                            dst: *dst,
+                            slot: *slot,
+                            ty: ty.clone(),
+                        };
+                        changed = true;
+                    }
+                }
+                IrInst::StorePtr {
+                    addr,
+                    val,
+                    volatile: false,
+                    ..
+                } => {
+                    if let Some((slot, ty)) = addr_defs.get(addr) {
+                        *inst = IrInst::StoreLocal {
+                            slot: *slot,
+                            val: *val,
+                            ty: ty.clone(),
+                        };
+                        changed = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if drop.iter().any(|&d| d) {
+            let mut keep = drop.into_iter();
+            bb.insts.retain(|_| !keep.next().unwrap_or(false));
+        }
+    }
+    changed
 }
 
 /// Retypes a `u16` local to `u8` when every value stored to it is a zero-extended byte and
@@ -1519,12 +1645,16 @@ fn simplify_insts_and_branches(func: &mut IrFunction) -> bool {
     let mut cmp_defs: HashMap<ValueId, (IrBinOp, ArithMode, IrType, ValueId, ValueId, u16)> =
         HashMap::new();
     let mut const_bools: HashMap<ValueId, bool> = HashMap::new();
+    let mut const_ints: HashMap<ValueId, i64> = HashMap::new();
 
     for &bi in cfg.rpo_indices() {
         for inst in &func.blocks[bi].insts {
             match inst {
                 IrInst::ConstBool { dst, val } => {
                     const_bools.insert(*dst, *val);
+                }
+                IrInst::ConstInt { dst, val, .. } => {
+                    const_ints.insert(*dst, *val);
                 }
                 IrInst::MakeSlice { dst, ptr, len, .. } => {
                     slices.insert(*dst, (*ptr, *len));
@@ -1590,6 +1720,36 @@ fn simplify_insts_and_branches(func: &mut IrFunction) -> bool {
                     {
                         *base = root;
                         *byte_offset = total;
+                        changed = true;
+                    }
+                }
+                IrInst::IndexAddr {
+                    dst,
+                    base,
+                    index,
+                    elem_size,
+                    len,
+                    ..
+                } => {
+                    if let Some(&c_idx) = const_ints.get(index)
+                        && c_idx >= 0
+                        && (*len == 0 || (c_idx as u64) < (*len as u64))
+                        && let Some(off) = (c_idx as u64)
+                            .checked_mul(*elem_size as u64)
+                            .and_then(|o| u16::try_from(o).ok())
+                    {
+                        let (new_base, new_off) = if let Some(&(root, off1)) = field_addrs.get(base)
+                            && let Some(sum) = off1.checked_add(off)
+                        {
+                            (root, sum)
+                        } else {
+                            (*base, off)
+                        };
+                        *inst = IrInst::FieldAddr {
+                            dst: *dst,
+                            base: new_base,
+                            byte_offset: new_off,
+                        };
                         changed = true;
                     }
                 }
