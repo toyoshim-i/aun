@@ -17725,5 +17725,64 @@ fn z80_e2e_issue152_secondary_overlay_origin_excludes_sibling_state_buffers() {
     );
 }
 
+#[test]
+fn z80_e2e_issue151_u16_div_rem_fuses_to_single_udivmod16() {
+    // #151: `x / k` and `x % k` on the same u16 operands (even across an intervening call)
+    // must fuse into a single `__aun_udivmod16` call instead of calling `__aun_udiv16` + `__aun_urem16`.
+    let src = r#"
+        static mut T: u16 = 0u16;
+        static mut LINE: [u8; 4] = [0u8; 4];
+
+        #[inline(never)]
+        fn put(pos: u8, v: u8) {
+            LINE[pos] = v;
+        }
+
+        pub fn show(secs: u16) -> u16 {
+            T = secs;
+            let s: u16 = T;
+            put(0u8, (s / 60u16) as u8);
+            put(1u8, (s % 60u16) as u8);
+            ((LINE[0u8] as u16) << 8u16) | (LINE[1u8] as u16)
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front");
+    for (mode, opts) in [
+        ("debug", CompileOptions::debug()),
+        ("release", CompileOptions::release()),
+    ] {
+        let out = aun_z80::compile_z80_with_options(&prog, &[], opts)
+            .unwrap_or_else(|e| panic!("[{mode}]: {e}"));
+        if mode == "release" {
+            let body = out
+                .asm_listing
+                .split("show:\n")
+                .nth(1)
+                .expect("show")
+                .split("\n\n")
+                .next()
+                .unwrap();
+            assert!(
+                body.contains("call __aun_udivmod16")
+                    && !body.contains("call __aun_udiv16")
+                    && !body.contains("call __aun_urem16"),
+                "expected single __aun_udivmod16 call in show:\n{body}"
+            );
+        }
+        let mut cpu = Z80::new();
+        let mut hal = MockHal::default();
+        cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+            .copy_from_slice(&out.resident_bin);
+        if let Some(&init) = out.symbols.get("__aun_startup_init") {
+            cpu.call(&mut hal, init, 0, 50_000);
+        }
+        for secs in [0u16, 59, 60, 125, 3599, 5999] {
+            cpu.call(&mut hal, out.symbols["show"], secs, 100_000);
+            let want = (((secs / 60) as u8 as u16) << 8) | ((secs % 60) as u8 as u16);
+            assert_eq!(cpu.hl(), want, "[{mode}] show({secs})");
+        }
+    }
+}
+
 #[path = "support/lir_effects.rs"]
 mod lir_effects;

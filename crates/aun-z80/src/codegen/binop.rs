@@ -3714,6 +3714,45 @@ impl<'a> EmitCtx<'a> {
                         emit_inst!(self.asm, Xor, b::r8(Reg8::D)).unwrap();
                         emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::r8(Reg8::A)).unwrap();
                     }
+                    (op @ (IrBinOp::Div | IrBinOp::Rem), _)
+                        if !signed && self.fused_divrem_partner.contains_key(&dst) =>
+                    {
+                        let (_, partner_dst) = self.fused_divrem_partner[&dst];
+                        let (quot_dst, rem_dst) = if op == IrBinOp::Div {
+                            (dst, partner_dst)
+                        } else {
+                            (partner_dst, dst)
+                        };
+                        self.runtime_needs.udiv16 = true;
+                        emit_inst!(
+                            self.asm,
+                            Call,
+                            b::symbol("__aun_udivmod16".to_string())
+                        )
+                        .unwrap();
+                        self.val_in_reg.retain(|_, &mut vr| {
+                            !crate::regalloc::RegMask::BC.intersects(vr.mask())
+                        });
+                        // `__aun_udivmod16` returns `BC` = quotient, `HL` = remainder.
+                        let rem_uses_bc = matches!(
+                            self.fa.direct_reg_dsts.get(&rem_dst),
+                            Some(RegLoc::BC | RegLoc::B | RegLoc::C)
+                        );
+                        if rem_uses_bc {
+                            emit_inst!(self.asm, Push, b::r16(Reg16::HL)).unwrap();
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::r8(Reg8::B)).unwrap();
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::C)).unwrap();
+                            self.emit_store_dst_hl(quot_dst);
+                            emit_inst!(self.asm, Pop, b::r16(Reg16::HL)).unwrap();
+                            self.emit_store_dst_hl(rem_dst);
+                        } else {
+                            self.emit_store_dst_hl(rem_dst);
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::r8(Reg8::B)).unwrap();
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::C)).unwrap();
+                            self.emit_store_dst_hl(quot_dst);
+                        }
+                        return;
+                    }
                     (IrBinOp::Div, _) => {
                         let helper = if signed {
                             self.runtime_needs.sdiv16 = true;
