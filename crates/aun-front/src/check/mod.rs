@@ -19,6 +19,17 @@ mod tests;
 pub(super) use range::IntRange;
 
 #[derive(Debug, Clone)]
+pub(super) struct BitFieldInfo {
+    pub name: String,
+    pub ty: IrType,
+    pub declared_range: Option<IntRange>,
+    pub value_range: Option<IntRange>,
+    pub byte_offset: u16,
+    pub bit_offset: u8,
+    pub bit_width: u8,
+}
+
+#[derive(Debug, Clone)]
 pub(super) struct FnSig {
     pub(super) id: u32,
     pub(super) is_extern: bool,
@@ -64,6 +75,7 @@ pub struct Checker {
     pub(super) diagnostics: Vec<Diagnostic>,
     pub(super) struct_ids: HashMap<String, u32>,
     pub(super) struct_field_ranges: HashMap<(u32, String), IntRange>,
+    pub(super) bit_structs: HashMap<u32, Vec<BitFieldInfo>>,
     pub(super) type_aliases: HashMap<String, (IrType, Option<IntRange>)>,
     pub(super) fn_param_ranges: HashMap<u32, Vec<Option<IntRange>>>,
     pub(super) fn_ret_ranges: HashMap<u32, IntRange>,
@@ -97,6 +109,7 @@ impl Checker {
             diagnostics: Vec::new(),
             struct_ids: HashMap::new(),
             struct_field_ranges: HashMap::new(),
+            bit_structs: HashMap::new(),
             type_aliases: HashMap::new(),
             fn_param_ranges: HashMap::new(),
             fn_ret_ranges: HashMap::new(),

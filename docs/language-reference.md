@@ -116,6 +116,24 @@ impl MdxntCh {
 - **Method calls**: `x.method(args...)` automatically borrows `x` (or auto-dereferences a `&T` / `&mut T` receiver) to match `&self` / `&mut self`, enforcing mutability (`&mut self` requires a mutable place). Associated functions without a `self` receiver are called as `Type::func(args...)` (or `Self::func(args...)`).
 - **Visibility and ABI**: `impl` blocks themselves are not marked `pub`; `pub fn` on an individual method controls module visibility, while keeping the lowered function eligible for whole-program optimization and base-register receiver pinning across call subtrees.
 
+### 2.6 Bit-Packed Structs (`#[bits]`)
+Annotating a `struct` with `#[bits]` packs its fields sequentially (LSB-first, without splitting any field across a byte boundary) into compact backing bytes:
+
+```rust
+#[bits]
+struct ChFlags {
+    active: bool,          // bit 0 (1 bit)
+    key_on: bool,          // bit 1 (1 bit)
+    muted: bool,           // bit 2 (1 bit)
+    phase: EnvPhase,       // bits 3..4 (2 bits)
+    vol: u8 in 0..=7,      // bits 5..7 (3 bits) — total: 1 byte
+}
+```
+
+- **Supported field types**: `bool` (1 bit), `u8` (8 bits, or `ceil(log2(max + 1))` bits when range-annotated `u8 in 0..=max`), `u16 in 0..=max` (with `max <= 255`), and `enum` types whose variants are all in `0..=255`.
+- **Operations**: Fields are read, written (including compound assignments), initialized in struct literals, `const`/`static` items, and accessed inside `impl` methods just like ordinary struct fields. Taking `&s.field` or `&mut s.field` on a bitfield is a compile-time error.
+- **Range guarantees**: Reading a bitfield automatically yields its packed range to frontend range inference and SSA VRP; writing a range-annotated bitfield enforces the same narrowing rules as regular range-annotated fields.
+
 ---
 
 ## 3. Second-Class References & Borrow Rules (AD-3)

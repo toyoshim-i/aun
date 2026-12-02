@@ -542,20 +542,136 @@ impl Checker {
             match item {
                 Item::Struct(s) => {
                     let id = self.struct_ids[&s.name];
-                    let mut offset = 0u16;
-                    let mut fields = Vec::new();
-                    for (fname, fty, fspan) in &s.fields {
-                        let (ir_ty, frange) = self.resolve_type_with_range(fty, *fspan, false);
-                        if let Some(r) = frange {
-                            self.struct_field_ranges.insert((id, fname.clone()), r);
+                    let bits_attr = s.attrs.iter().find(|a| a.name == "bits");
+                    if let Some(ba) = bits_attr {
+                        if !ba.args.is_empty() {
+                            self.error("`#[bits]` does not take arguments", ba.span);
                         }
-                        let fsize = self.program.type_size(&ir_ty);
-                        fields.push((fname.clone(), ir_ty, offset));
-                        offset += fsize;
+                        let mut bit_fields = Vec::with_capacity(s.fields.len());
+                        let mut cur_byte = 0u16;
+                        let mut cur_bit = 0u8;
+                        for (fname, fty, fspan) in &s.fields {
+                            let (ir_ty, frange) = self.resolve_type_with_range(fty, *fspan, false);
+                            let (bit_width, value_range) = match &ir_ty {
+                                IrType::Bool => (1u8, Some(IntRange::new(0, 1))),
+                                IrType::Int(IntType::U8) => {
+                                    if let Some(r) = frange {
+                                        if r.min < 0 || r.max > 255 {
+                                            self.error(
+                                                format!(
+                                                    "`#[bits]` field `{fname}` range must be within `0..=255`"
+                                                ),
+                                                *fspan,
+                                            );
+                                            (8u8, Some(IntRange::new(0, 255)))
+                                        } else {
+                                            let hi = r.max as u32;
+                                            let bw = if hi == 0 {
+                                                1
+                                            } else {
+                                                (32 - hi.leading_zeros()) as u8
+                                            };
+                                            (bw, Some(r))
+                                        }
+                                    } else {
+                                        (8u8, Some(IntRange::new(0, 255)))
+                                    }
+                                }
+                                IrType::Int(IntType::U16)
+                                    if frange.is_some_and(|r| r.min >= 0 && r.max <= 255) =>
+                                {
+                                    let r = frange.unwrap();
+                                    let hi = r.max as u32;
+                                    let bw = if hi == 0 {
+                                        1
+                                    } else {
+                                        (32 - hi.leading_zeros()) as u8
+                                    };
+                                    (bw, Some(r))
+                                }
+                                IrType::Enum { name, .. } => {
+                                    if let Some((_, variants)) = self.enums.get(name) {
+                                        let min_v = variants.values().copied().min().unwrap_or(0);
+                                        let max_v = variants.values().copied().max().unwrap_or(0);
+                                        if min_v < 0 || max_v > 255 {
+                                            self.error(
+                                                format!(
+                                                    "`#[bits]` enum field `{fname}` variants must be in `0..=255`"
+                                                ),
+                                                *fspan,
+                                            );
+                                            (8u8, Some(IntRange::new(0, 255)))
+                                        } else {
+                                            let hi = max_v as u32;
+                                            let bw = if hi == 0 {
+                                                1
+                                            } else {
+                                                (32 - hi.leading_zeros()) as u8
+                                            };
+                                            (bw, Some(IntRange::new(min_v, max_v)))
+                                        }
+                                    } else {
+                                        (8u8, None)
+                                    }
+                                }
+                                _ => {
+                                    self.error(
+                                        format!(
+                                            "unsupported field type for `{fname}` in `#[bits]` struct `{}`: expected `bool`, `u8` (optionally ranged), `u16 in 0..=255`, or `u8`-range `enum`",
+                                            s.name
+                                        ),
+                                        *fspan,
+                                    );
+                                    (8u8, None)
+                                }
+                            };
+                            if cur_bit + bit_width > 8 {
+                                cur_byte += 1;
+                                cur_bit = 0;
+                            }
+                            bit_fields.push(BitFieldInfo {
+                                name: fname.clone(),
+                                ty: ir_ty,
+                                declared_range: frange,
+                                value_range,
+                                byte_offset: cur_byte,
+                                bit_offset: cur_bit,
+                                bit_width,
+                            });
+                            cur_bit += bit_width;
+                            if cur_bit == 8 {
+                                cur_byte += 1;
+                                cur_bit = 0;
+                            }
+                        }
+                        let num_bytes = if cur_bit > 0 {
+                            cur_byte + 1
+                        } else {
+                            cur_byte.max(1)
+                        };
+                        let fields = (0..num_bytes)
+                            .map(|b| (format!("__bits_{b}"), IrType::Int(IntType::U8), b))
+                            .collect();
+                        let def = &mut self.program.structs[id as usize];
+                        def.fields = fields;
+                        def.size = num_bytes;
+                        self.bit_structs.insert(id, bit_fields);
+                    } else {
+                        let mut offset = 0u16;
+                        let mut fields = Vec::new();
+                        for (fname, fty, fspan) in &s.fields {
+                            let (ir_ty, frange) = self.resolve_type_with_range(fty, *fspan, false);
+                            if let Some(r) = frange {
+                                self.struct_field_ranges.insert((id, fname.clone()), r);
+                            }
+                            let fsize = self.program.type_size(&ir_ty);
+                            fields.push((fname.clone(), ir_ty, offset));
+                            offset += fsize;
+                        }
+                        let def = &mut self.program.structs[id as usize];
+                        def.fields = fields;
+                        def.size = offset;
                     }
-                    let def = &mut self.program.structs[id as usize];
-                    def.fields = fields;
-                    def.size = offset;
                 }
                 Item::Machine(m) => {
                     let id = self.machine_ids[&m.name];
@@ -1872,6 +1988,17 @@ impl Checker {
                 let ExprKind::StructLit { fields, .. } = &expr.kind else {
                     return None;
                 };
+                if let Some(bfields) = self.bit_structs.get(sid).cloned() {
+                    let mut out = vec![0u8; total_size];
+                    for (fname, fexpr) in fields {
+                        let bf = bfields.iter().find(|f| &f.name == fname)?;
+                        let fb = self.eval_const_bytes(fexpr, &bf.ty)?;
+                        let mask = ((1u16 << bf.bit_width) - 1) as u8;
+                        let val = (fb[0] & mask) << bf.bit_offset;
+                        out[bf.byte_offset as usize] |= val;
+                    }
+                    return Some(out);
+                }
                 let sdef = self.program.structs[*sid as usize].clone();
                 let mut out = vec![0u8; total_size];
                 for (fname, fexpr) in fields {

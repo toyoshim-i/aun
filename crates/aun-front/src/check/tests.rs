@@ -2207,3 +2207,69 @@ fn phase3_impl_receiver_methods_and_rejections() {
         );
     }
 }
+
+#[test]
+fn phase3_bits_packed_structs_and_rejections() {
+    let ok_src = r#"
+        enum EnvPhase: u8 { Off = 0u8, Attack = 1u8, Decay = 2u8, Hold = 3u8 }
+
+        #[bits]
+        struct ChFlags {
+            active: bool,          // bit 0 (1b)
+            key_on: bool,          // bit 1 (1b)
+            muted: bool,           // bit 2 (1b)
+            phase: EnvPhase,       // bits 3..4 (2b)
+            vol: u8 in 0..=7,      // bits 5..7 (3b) -> total 8 bits = 1 byte!
+        }
+
+        const INIT_FLAGS: ChFlags = ChFlags {
+            active: true,
+            key_on: false,
+            muted: true,
+            phase: EnvPhase::Decay,
+            vol: 5u8,
+        };
+
+        struct Ch {
+            flags: ChFlags,
+            note: u8,
+        }
+
+        impl ChFlags {
+            fn is_audible(&self) -> bool {
+                self.active && !self.muted
+            }
+        }
+
+        pub fn use_bits(v: u8 in 0..=7) -> u8 {
+            let mut ch = Ch { flags: INIT_FLAGS, note: 60u8 };
+            ch.flags.muted = false;
+            ch.flags.vol = v;
+            if ch.flags.is_audible() && ch.flags.phase == EnvPhase::Decay {
+                let out: u8 in 0..=7 = ch.flags.vol;
+                out
+            } else {
+                0u8
+            }
+        }
+    "#;
+    let prog = crate::compile_str(0, ok_src).expect("#[bits] struct should compile");
+    aun_ir::verify::verify_program(&prog).expect("#[bits] IR must verify");
+    let flags_def = prog.structs.iter().find(|s| s.name == "ChFlags").unwrap();
+    assert_eq!(flags_def.size, 1, "ChFlags should pack into 1 byte");
+    let ch_def = prog.structs.iter().find(|s| s.name == "Ch").unwrap();
+    assert_eq!(ch_def.size, 2, "Ch should be 2 bytes");
+
+    for bad in [
+        "#[bits] struct B { a: bool } fn f(b: &B) -> &bool { &b.a }",
+        "#[bits] struct B { a: bool } fn f(b: &mut B) { let p = &mut b.a; }",
+        "#[bits] struct B { x: i8 in -2..=2 }",
+        "#[bits] struct B { x: u16 }",
+        "#[bits(8)] struct B { a: bool }",
+    ] {
+        assert!(
+            crate::compile_str(0, bad).is_err(),
+            "expected error for: {bad}"
+        );
+    }
+}

@@ -171,6 +171,7 @@ pub(crate) enum Opcode {
     Srl,
     Bit,
     Set,
+    Res,
     Ex,
     Push,
     Pop,
@@ -304,7 +305,7 @@ pub(crate) fn build(op: Opcode, mut args: Vec<Arg>) -> LirInst {
             },
             target: byte(first()),
         },
-        Bit | Set => {
+        Bit | Set | Res => {
             let bit = match first() {
                 Arg::Imm(SymExpr::Addr(n)) => u8::try_from(n).expect("bit number"),
                 _ => panic!("bit number"),
@@ -314,6 +315,7 @@ pub(crate) fn build(op: Opcode, mut args: Vec<Arg>) -> LirInst {
             match op {
                 Bit => LirInst::Bit { bit, target },
                 Set => LirInst::Set { bit, target },
+                Res => LirInst::Res { bit, target },
                 _ => unreachable!(),
             }
         }

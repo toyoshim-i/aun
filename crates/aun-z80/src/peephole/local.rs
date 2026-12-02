@@ -692,6 +692,109 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                     }
                 }
 
+                // Rule 3f: single-bit RMW (`ld a, mem; or/and imm; ld mem, a` -> `set/res k, mem`)
+                // and single-bit branch test (`ld a, mem; and 1<<k; jp/jr z|nz, L` -> `bit k, mem; jp/jr z|nz, L`)
+                // where `mem` is `(hl)`, `(ix + d)`, or `(iy + d)`.
+                if mnemonic == "ld"
+                    && ops.len() == 2
+                    && ops[0].eq_ignore_ascii_case("a")
+                    && (ops[1].trim().eq_ignore_ascii_case("(hl)")
+                        || ix_displacement(&ops[1]).is_some()
+                        || iy_displacement(&ops[1]).is_some())
+                    && let Some(ni) = next_non_comment(&kinds, i + 1)
+                    && let RuleKind::Inst {
+                        mnemonic: m2,
+                        ops: ops2,
+                        ..
+                    } = &kinds[ni]
+                    && (m2 == "or" || m2 == "and")
+                    && ops2.len() == 1
+                    && let Some(imm) = ops2[0].immediate().and_then(|v| u8::try_from(v).ok())
+                    && let Some(n2) = next_non_comment(&kinds, ni + 1)
+                    && let RuleKind::Inst {
+                        mnemonic: m3,
+                        ops: ops3,
+                        ..
+                    } = &kinds[n2]
+                {
+                    let mem_op = &ops[1];
+                    let flags_dead_or_ret = |start: usize| -> bool {
+                        if flags_dead_after(&kinds, start) {
+                            return true;
+                        }
+                        let mut k = start;
+                        while k < kinds.len() {
+                            match &kinds[k] {
+                                RuleKind::EmptyOrComment => k += 1,
+                                RuleKind::Inst { mnemonic, ops, .. }
+                                    if mnemonic == "ret" && ops.is_empty() =>
+                                {
+                                    return true;
+                                }
+                                RuleKind::Inst { mnemonic, .. }
+                                    if matches!(
+                                        mnemonic.as_str(),
+                                        "ld" | "push" | "pop" | "ex" | "nop"
+                                    ) =>
+                                {
+                                    k += 1;
+                                }
+                                _ => return false,
+                            }
+                        }
+                        false
+                    };
+                    // 3f-a: `ld a, mem; or (1<<k); ld mem, a` -> `set k, mem`
+                    //       `ld a, mem; and !(1<<k); ld mem, a` -> `res k, mem`
+                    if m3 == "ld"
+                        && ops3.len() == 2
+                        && ops3[1].eq_ignore_ascii_case("a")
+                        && ops3[0].trim().eq_ignore_ascii_case(mem_op.trim())
+                        && reg_a_dead_after(&kinds, &label_pos, n2 + 1)
+                        && flags_dead_or_ret(n2 + 1)
+                    {
+                        let bit_op = if m2 == "or" && imm.count_ones() == 1 {
+                            Some((b::Opcode::Set, imm.trailing_zeros() as u16))
+                        } else if m2 == "and" && (!imm).count_ones() == 1 {
+                            Some((b::Opcode::Res, (!imm).trailing_zeros() as u16))
+                        } else {
+                            None
+                        };
+                        if let Some((opcode, bit)) = bit_op {
+                            out.push(LirLine::from(b::build(
+                                opcode,
+                                vec![b::imm(bit), b::arg(mem_op)],
+                            )));
+                            changed = true;
+                            i = n2 + 1;
+                            continue;
+                        }
+                    }
+                    // 3f-b: `ld a, mem; and (1<<k); jp/jr z|nz, L` -> `bit k, mem; jp/jr z|nz, L`
+                    if m2 == "and"
+                        && imm.count_ones() == 1
+                        && (m3 == "jp" || m3 == "jr")
+                        && ops3.len() == 2
+                        && (ops3[0].eq_ignore_ascii_case("z")
+                            || ops3[0].eq_ignore_ascii_case("nz"))
+                        && reg_a_dead_after(&kinds, &label_pos, n2)
+                        && flags_dead_after(&kinds, n2 + 1)
+                        && label_pos
+                            .get(ops3[1].trim())
+                            .is_some_and(|&tidx| flags_dead_after(&kinds, tidx + 1))
+                    {
+                        let bit = imm.trailing_zeros() as u16;
+                        out.push(LirLine::from(b::build(
+                            b::Opcode::Bit,
+                            vec![b::imm(bit), b::arg(mem_op)],
+                        )));
+                        out.push(lines[n2].clone());
+                        changed = true;
+                        i = n2 + 1;
+                        continue;
+                    }
+                }
+
                 // Look ahead to the next non-comment line for 2-instruction patterns
                 if let Some(ni) = next_non_comment(&kinds, i + 1) {
                     // Rule 1d: dead consecutive `ld dst1, src1; ld dst2, src2` where `dst2`

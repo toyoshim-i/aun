@@ -460,7 +460,42 @@ impl<'a> FnLowerer<'a> {
                     Some((ptr_val, *elem_ty))
                 }
             }
-            ExprKind::Field { .. } | ExprKind::Index { .. } => {
+            ExprKind::Field { base, field } => {
+                let field_range = self.struct_field_range_of_expr(expr);
+                let (base_addr, base_ty, is_mut, is_vol) = self.lower_field_base(base)?;
+                if let IrType::Struct(sid) = base_ty
+                    && let Some(bfields) = self.checker.bit_structs.get(&sid).cloned()
+                {
+                    let Some(bf) = bfields.iter().find(|f| &f.name == field).cloned() else {
+                        let sname = self.checker.program.structs[sid as usize].name.clone();
+                        self.checker.error(
+                            format!("struct `{sname}` has no field `{field}`"),
+                            expr.span,
+                        );
+                        return None;
+                    };
+                    return Some(self.emit_bitfield_read(base_addr, &bf, is_vol, expr.span));
+                }
+                let (addr, ty, _, is_vol) = self.resolve_field_lvalue(
+                    base, base_addr, base_ty, is_mut, is_vol, field, expr.span,
+                )?;
+                if ty.is_scalar() {
+                    let dst = self.fresh_val();
+                    self.emit(IrInst::LoadPtr {
+                        dst,
+                        addr,
+                        ty: ty.clone(),
+                        volatile: is_vol,
+                    });
+                    if let Some(r) = field_range {
+                        self.val_ranges.insert(dst, r);
+                    }
+                    Some((dst, ty))
+                } else {
+                    Some((addr, ty))
+                }
+            }
+            ExprKind::Index { .. } => {
                 let field_range = self.struct_field_range_of_expr(expr);
                 let (addr, ty, _, is_vol) = self.lower_lvalue_ext(expr)?;
                 if ty.is_scalar() {
@@ -2396,6 +2431,117 @@ impl<'a> FnLowerer<'a> {
                         expr.span,
                     );
                     return None;
+                }
+                if let Some(bfields) = self.checker.bit_structs.get(sid).cloned() {
+                    let num_bytes = sdef.size as usize;
+                    let mut byte_const: Vec<u8> = vec![0u8; num_bytes];
+                    let mut byte_dyn: Vec<Option<ValueId>> = vec![None; num_bytes];
+                    let site_id = self.checker.program.intern_site(expr.span);
+                    for (fname, fexpr) in fields {
+                        let Some(bf) = bfields.iter().find(|f| &f.name == fname).cloned() else {
+                            self.checker.error(
+                                format!("struct `{name}` has no field `{fname}`"),
+                                fexpr.span,
+                            );
+                            continue;
+                        };
+                        let prev_exp_range = self.expected_range;
+                        self.expected_range = bf.declared_range;
+                        let res = self.lower_expr(fexpr, Some(&bf.ty));
+                        self.expected_range = prev_exp_range;
+                        let (raw_v, ft) = res?;
+                        let v = if ft == IrType::Never {
+                            raw_v
+                        } else if let Some((cv, _)) =
+                            self.coerce_value(raw_v, ft.clone(), &bf.ty, fexpr.span)
+                        {
+                            self.check_range_assign(cv, &bf.ty, bf.declared_range, fexpr.span);
+                            cv
+                        } else {
+                            self.checker.error(
+                                format!(
+                                    "field `{fname}` type mismatch: expected `{:?}`, found `{ft:?}`",
+                                    bf.ty
+                                ),
+                                fexpr.span,
+                            );
+                            raw_v
+                        };
+                        let bidx = bf.byte_offset as usize;
+                        let mask = ((1u16 << bf.bit_width) - 1) as u8;
+                        if let Some(cval) = self.eval_const_bitfield_val(fexpr, &bf.ty) {
+                            byte_const[bidx] |= (cval & mask) << bf.bit_offset;
+                        } else {
+                            let shifted = self.pack_bitfield_value(v, &bf, site_id);
+                            byte_dyn[bidx] = Some(match byte_dyn[bidx] {
+                                None => shifted,
+                                Some(prev) => {
+                                    let comb = self.fresh_val();
+                                    self.emit(IrInst::BinOp {
+                                        dst: comb,
+                                        op: IrBinOp::BitOr,
+                                        mode: ArithMode::Wrapping,
+                                        ty: IrType::Int(IntType::U8),
+                                        lhs: prev,
+                                        rhs: shifted,
+                                        site_id,
+                                    });
+                                    comb
+                                }
+                            });
+                        }
+                    }
+                    for bidx in 0..num_bytes {
+                        let baddr = if bidx == 0 {
+                            dst_addr
+                        } else {
+                            let a = self.fresh_val();
+                            self.emit(IrInst::FieldAddr {
+                                dst: a,
+                                base: dst_addr,
+                                byte_offset: bidx as u16,
+                            });
+                            a
+                        };
+                        let bval = match (byte_const[bidx], byte_dyn[bidx]) {
+                            (c, None) => {
+                                let cv = self.fresh_val();
+                                self.emit(IrInst::ConstInt {
+                                    dst: cv,
+                                    ty: IrType::Int(IntType::U8),
+                                    val: i64::from(c),
+                                });
+                                cv
+                            }
+                            (0, Some(d)) => d,
+                            (c, Some(d)) => {
+                                let cv = self.fresh_val();
+                                self.emit(IrInst::ConstInt {
+                                    dst: cv,
+                                    ty: IrType::Int(IntType::U8),
+                                    val: i64::from(c),
+                                });
+                                let comb = self.fresh_val();
+                                self.emit(IrInst::BinOp {
+                                    dst: comb,
+                                    op: IrBinOp::BitOr,
+                                    mode: ArithMode::Wrapping,
+                                    ty: IrType::Int(IntType::U8),
+                                    lhs: d,
+                                    rhs: cv,
+                                    site_id,
+                                });
+                                comb
+                            }
+                        };
+                        self.emit(IrInst::StorePtr {
+                            addr: baddr,
+                            val: bval,
+                            ty: IrType::Int(IntType::U8),
+                            volatile: false,
+                        });
+                    }
+                    return Some(());
                 }
                 for (fname, fexpr) in fields {
                     let Some((_, fty, offset)) =

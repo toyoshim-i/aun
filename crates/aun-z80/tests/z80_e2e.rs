@@ -17516,5 +17516,144 @@ fn z80_e2e_phase3_impl_receiver_methods_pin_ix_across_subtree() {
     }
 }
 
+#[test]
+fn z80_e2e_phase3_bits_packed_structs_emit_bit_set_res() {
+    let src = r#"
+        enum EnvPhase: u8 { Off = 0u8, Attack = 1u8, Decay = 2u8, Hold = 3u8 }
+
+        #[bits]
+        struct ChFlags {
+            active: bool,     // bit 0
+            key_on: bool,     // bit 1
+            muted: bool,      // bit 2
+            phase: EnvPhase,  // bits 3..4 (2b)
+            vol: u8 in 0..=7, // bits 5..7 (3b) -> 1 byte total
+        }
+
+        struct Ch {
+            flags: ChFlags,
+            acc: u8,
+        }
+
+        static mut CHS: [Ch; 2] = [
+            Ch {
+                flags: ChFlags {
+                    active: true,
+                    key_on: false,
+                    muted: true,
+                    phase: EnvPhase::Attack,
+                    vol: 5u8,
+                },
+                acc: 10u8,
+            },
+            Ch {
+                flags: ChFlags {
+                    active: false,
+                    key_on: false,
+                    muted: false,
+                    phase: EnvPhase::Off,
+                    vol: 0u8,
+                },
+                acc: 0u8,
+            },
+        ];
+
+        #[inline(never)]
+        fn set_key_on(ch: &mut Ch) -> u8 {
+            ch.flags.key_on = true;
+            ch.acc
+        }
+
+        #[inline(never)]
+        fn clear_muted(ch: &mut Ch) -> u8 {
+            ch.flags.muted = false;
+            ch.acc
+        }
+
+        #[inline(never)]
+        fn update_ch(ch: &mut Ch, new_vol: u8 in 0..=7) -> u8 {
+            if ch.flags.active {
+                ch.flags.vol = new_vol;
+                ch.flags.phase = EnvPhase::Hold;
+                let _ = set_key_on(ch);
+                let _ = clear_muted(ch);
+            }
+            let mut res: u8 = ch.acc;
+            if ch.flags.key_on && !ch.flags.muted {
+                res = res +% ch.flags.vol;
+            }
+            if ch.flags.phase == EnvPhase::Hold {
+                res = res +% 100u8;
+            }
+            res
+        }
+
+        pub fn run(idx: u8, v: u8) -> u8 {
+            let rv: u8 in 0..=7 = v & 7u8;
+            update_ch(&mut CHS[idx], rv)
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front");
+    for (mode, opts) in [
+        ("debug", CompileOptions::debug()),
+        ("release", CompileOptions::release()),
+    ] {
+        let out = aun_z80::compile_z80_with_options(&prog, &[], opts)
+            .unwrap_or_else(|e| panic!("[{mode}]: {e}"));
+        if mode == "release" {
+            let body = out
+                .asm_listing
+                .split("update_ch:\n")
+                .nth(1)
+                .expect("update_ch")
+                .split("\n\n")
+                .next()
+                .unwrap();
+            let set_body = out
+                .asm_listing
+                .split("set_key_on:\n")
+                .nth(1)
+                .expect("set_key_on")
+                .split("\n\n")
+                .next()
+                .unwrap();
+            let res_body = out
+                .asm_listing
+                .split("clear_muted:\n")
+                .nth(1)
+                .expect("clear_muted")
+                .split("\n\n")
+                .next()
+                .unwrap();
+            assert!(
+                body.contains("bit 0, (ix + 0)")
+                    && body.contains("bit 1, (ix + 0)")
+                    && (set_body.contains("set 1, (ix + 0)") || set_body.contains("set 1, (hl)"))
+                    && (res_body.contains("res 2, (ix + 0)") || res_body.contains("res 2, (hl)")),
+                "expected bit/set/res on packed #[bits] struct:\n{body}\n---\n{set_body}\n---\n{res_body}"
+            );
+        }
+        let mut cpu = Z80::new();
+        let mut hal = MockHal::default();
+        cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+            .copy_from_slice(&out.resident_bin);
+        if let Some(&init) = out.symbols.get("__aun_startup_init") {
+            cpu.call(&mut hal, init, 0, 50_000);
+        }
+        // CHS[0]: active=true -> key_on=true, muted=false, vol=6, phase=Hold
+        // res = 10 + 6 + 100 = 116
+        cpu.a = 0;
+        cpu.e = 6;
+        cpu.call(&mut hal, out.symbols["run"], 0, 100_000);
+        assert_eq!(cpu.a, 116, "[{mode}] run(0, 6)");
+
+        // CHS[1]: active=false -> unchanged (key_on=false, phase=Off, acc=0) -> 0
+        cpu.a = 1;
+        cpu.e = 7;
+        cpu.call(&mut hal, out.symbols["run"], 0, 100_000);
+        assert_eq!(cpu.a, 0, "[{mode}] run(1, 7)");
+    }
+}
+
 #[path = "support/lir_effects.rs"]
 mod lir_effects;
