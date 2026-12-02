@@ -17655,5 +17655,75 @@ fn z80_e2e_phase3_bits_packed_structs_emit_bit_set_res() {
     }
 }
 
+#[test]
+fn z80_e2e_issue152_secondary_overlay_origin_excludes_sibling_state_buffers() {
+    // #152: Mutually exclusive sibling states with differently sized state_buffers in a
+    // shared secondary space must compute each state's secondary overlay origin from only
+    // the globals simultaneously live with that state (not the global max across siblings).
+    let src = r#"
+        target pc88_i152 : z80 {
+            space MainRam : flat @ 0x0100..0x03FF;
+            space HighMainRam : flat @ 0xC000..0xEFFF;
+            stack MainStack @ 0xBF00..0xBFFF;
+            on_swap(ops: &const [LoadOp]) => noop_swap(ops);
+        }
+
+        fn noop_swap(ops: &const [LoadOp]) {
+            let _ = ops.len();
+        }
+
+        const BIG_LUT: [u8; 768] = [42u8; 768];
+
+        machine Game {
+            state Play {
+                #[swap_boundary]
+                state Stage1 {
+                    static mut ANIM_PACK: [u8; 6656] in HighMainRam;
+                }
+                #[swap_boundary(MainRam, HighMainRam)]
+                state Stage5A {
+                    static mut ANIM_PACK: [u8; 2560] in HighMainRam;
+                }
+                initial Stage1;
+            }
+            initial Play;
+
+            on Play::Stage1 {
+                fn tick(&mut self) -> u8 {
+                    ANIM_PACK[0u16] = 1u8;
+                    ANIM_PACK[0u16]
+                }
+            }
+
+            on Play::Stage5A {
+                fn tick(&mut self) -> u8 {
+                    ANIM_PACK[0u16] = BIG_LUT[0u16];
+                    ANIM_PACK[0u16]
+                }
+            }
+        }
+
+        static mut G: Game;
+
+        pub fn main_entry() -> u8 {
+            G.goto(Play::Stage5A);
+            G.tick()
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front");
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("compile_z80");
+    let sec_blob = out
+        .overlays
+        .iter()
+        .find(|b| b.state_name.contains("Stage5A") && b.space_name == "HighMainRam")
+        .expect("Stage5A should spill into HighMainRam");
+    assert_eq!(
+        sec_blob.origin, 0xCA00,
+        "Stage5A secondary overlay should start right after Stage5A::ANIM_PACK (0xC000 + 2560 = 0xCA00), not after sibling Stage1::ANIM_PACK (0xDA00); got 0x{:04X}",
+        sec_blob.origin
+    );
+}
+
 #[path = "support/lir_effects.rs"]
 mod lir_effects;

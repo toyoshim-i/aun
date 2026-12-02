@@ -949,16 +949,33 @@ pub fn compile_z80_with_external_asms(
             .as_ref()
             .and_then(|t| t.spaces.first().map(|s| s.name.clone()))
             .unwrap_or_else(|| "MainRam".to_string());
-        let mut space_global_hwm: HashMap<String, u16> = HashMap::new();
-        for g in &layout.global_entries {
-            if let Some(ref sp) = g.space {
+        // High-water mark of globals in `space_name` that may be simultaneously live with
+        // state `(mid, sid)`: excludes mutually exclusive sibling/cousin states of the same
+        // machine, while keeping top-level globals, other (orthogonal) machines' state buffers,
+        // and ancestor/self/descendant state buffers of `(mid, sid)` (#152).
+        let space_global_hwm_for_state = |space_name: &str, mid: u32, sid: u8| -> Option<u16> {
+            let mdef = &program.machines[mid as usize];
+            let sid_ancestors = mdef.ancestors(sid);
+            let mut hwm: Option<u16> = None;
+            for g in &layout.global_entries {
+                if g.space.as_deref() != Some(space_name) {
+                    continue;
+                }
+                let live_together = match program.globals[g.global_id as usize].owner_state {
+                    None => true,
+                    Some((gm, _)) if gm != mid => true,
+                    Some((_, gs)) => {
+                        sid_ancestors.contains(&gs) || mdef.ancestors(gs).contains(&sid)
+                    }
+                };
+                if !live_together {
+                    continue;
+                }
                 let end = g.addr.wrapping_add(g.size);
-                space_global_hwm
-                    .entry(sp.clone())
-                    .and_modify(|cur| *cur = (*cur).max(end))
-                    .or_insert(end);
+                hwm = Some(hwm.map_or(end, |cur| cur.max(end)));
             }
-        }
+            hwm
+        };
 
         let space_bounds = |space_name: &str| -> (u16, u16) {
             if let Some(target) = &program.target {
@@ -1001,6 +1018,8 @@ pub fn compile_z80_with_external_asms(
         };
 
         let calc_space_window = |space_name: &str,
+                                 mid: u32,
+                                 sid: u8,
                                  origin_hint: Option<(u16, u16)>,
                                  anc_end: Option<u16>,
                                  cur_res_end: u16|
@@ -1015,10 +1034,7 @@ pub fn compile_z80_with_external_asms(
                 cur_res_end
             } else {
                 sp_start.max(
-                    space_global_hwm
-                        .get(space_name)
-                        .copied()
-                        .unwrap_or(sp_start),
+                    space_global_hwm_for_state(space_name, mid, sid).unwrap_or(sp_start),
                 )
             };
             let mut budget_end = sp_end;
@@ -1163,6 +1179,8 @@ pub fn compile_z80_with_external_asms(
                 };
                 let (p_orig, p_end) = calc_space_window(
                     &cur_plan.blobs[primary_bi].space_name,
+                    mid,
+                    sid,
                     cur_plan.blobs[primary_bi].origin_hint,
                     anc_end_for(&cur_plan.blobs[primary_bi].space_name),
                     cur_res_end,
@@ -1226,6 +1244,8 @@ pub fn compile_z80_with_external_asms(
                     for &sbi in &state_blobs[1..] {
                         let (so, se) = calc_space_window(
                             &cur_plan.blobs[sbi].space_name,
+                            mid,
+                            sid,
                             cur_plan.blobs[sbi].origin_hint,
                             anc_end_for(&cur_plan.blobs[sbi].space_name),
                             cur_res_end,
@@ -1411,10 +1431,12 @@ pub fn compile_z80_with_external_asms(
                         res_end
                     } else {
                         sp_start.max(
-                            space_global_hwm
-                                .get(&blob.space_name)
-                                .copied()
-                                .unwrap_or(sp_start),
+                            space_global_hwm_for_state(
+                                &blob.space_name,
+                                blob.machine_id,
+                                blob.state_id,
+                            )
+                            .unwrap_or(sp_start),
                         )
                     };
 
