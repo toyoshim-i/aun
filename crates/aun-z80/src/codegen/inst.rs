@@ -4274,6 +4274,27 @@ impl<'a> EmitCtx<'a> {
                             emit_inst!(self.asm, Ld, b::r8(Reg8::C), b::r8(Reg8::L)).unwrap();
                             emit_inst!(self.asm, Pop, b::r16(Reg16::DE)).unwrap();
                             emit_inst!(self.asm, Pop, b::r16(Reg16::HL)).unwrap();
+                        } else if self.iy_addrs.get(&a2) == Some(&0) {
+                            emit_inst!(self.asm, Push, b::r16(Reg16::IY)).unwrap();
+                            emit_inst!(self.asm, Pop, b::r16(Reg16::BC)).unwrap();
+                        } else if let Some(&disp) = self.iy_addrs.get(&a2) {
+                            emit_inst!(self.asm, Push, b::r16(Reg16::HL)).unwrap();
+                            emit_inst!(self.asm, Push, b::r16(Reg16::DE)).unwrap();
+                            emit_inst!(self.asm, Push, b::r16(Reg16::IY)).unwrap();
+                            emit_inst!(self.asm, Pop, b::r16(Reg16::HL)).unwrap();
+                            emit_inst!(
+                                self.asm,
+                                Ld,
+                                b::r16(Reg16::DE),
+                                b::arg(&(disp as i16 as u16))
+                            )
+                            .unwrap();
+                            emit_inst!(self.asm, Add, b::r16(Reg16::HL), b::r16(Reg16::DE))
+                                .unwrap();
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::B), b::r8(Reg8::H)).unwrap();
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::C), b::r8(Reg8::L)).unwrap();
+                            emit_inst!(self.asm, Pop, b::r16(Reg16::DE)).unwrap();
+                            emit_inst!(self.asm, Pop, b::r16(Reg16::HL)).unwrap();
                         } else if self.in_inner_ix_region
                             && let Some(&disp) = self.outer_ix_addrs.get(&a2)
                             && let Some(sa) = self.outer_ix_spill_addr
@@ -4446,6 +4467,26 @@ impl<'a> EmitCtx<'a> {
                             .unwrap();
                             emit_inst!(self.asm, Add, b::r16(Reg16::HL), b::r16(Reg16::DE))
                                 .unwrap();
+                            emit_inst!(self.asm, Ex, b::r16(Reg16::DE), b::r16(Reg16::HL)).unwrap();
+                            emit_inst!(self.asm, Pop, b::r16(Reg16::HL)).unwrap();
+                            emit_inst!(self.asm, Push, b::r16(Reg16::DE)).unwrap();
+                            emit_inst!(self.asm, Pop, b::r16(Reg16::IX)).unwrap();
+                        }
+                    } else if let Some(&disp) = self.iy_addrs.get(&ix_arg) {
+                        if disp == 0 {
+                            emit_inst!(self.asm, Push, b::r16(Reg16::IY)).unwrap();
+                            emit_inst!(self.asm, Pop, b::r16(Reg16::IX)).unwrap();
+                        } else if p == 0 {
+                            emit_inst!(self.asm, Push, b::r16(Reg16::IY)).unwrap();
+                            emit_inst!(self.asm, Pop, b::r16(Reg16::HL)).unwrap();
+                            super::emit_add_hl_disp_preserve_de(self.asm, disp);
+                            emit_inst!(self.asm, Push, b::r16(Reg16::HL)).unwrap();
+                            emit_inst!(self.asm, Pop, b::r16(Reg16::IX)).unwrap();
+                        } else {
+                            emit_inst!(self.asm, Push, b::r16(Reg16::HL)).unwrap();
+                            emit_inst!(self.asm, Push, b::r16(Reg16::IY)).unwrap();
+                            emit_inst!(self.asm, Pop, b::r16(Reg16::HL)).unwrap();
+                            super::emit_add_hl_disp_clobber_de(self.asm, disp);
                             emit_inst!(self.asm, Ex, b::r16(Reg16::DE), b::r16(Reg16::HL)).unwrap();
                             emit_inst!(self.asm, Pop, b::r16(Reg16::HL)).unwrap();
                             emit_inst!(self.asm, Push, b::r16(Reg16::DE)).unwrap();
@@ -4993,6 +5034,33 @@ impl<'a> EmitCtx<'a> {
                                         .unwrap();
                                     emit_inst!(self.asm, Ld, b::r8(Reg8::C), b::r8(Reg8::L))
                                         .unwrap();
+                                    emit_inst!(self.asm, Pop, b::r16(Reg16::DE)).unwrap();
+                                    emit_inst!(self.asm, Pop, b::r16(Reg16::HL)).unwrap();
+                                }
+                            } else if let Some(&disp) = self.iy_addrs.get(arg_val) {
+                                if disp == 0 {
+                                    emit_inst!(self.asm, Push, b::r16(Reg16::IY)).unwrap();
+                                    emit_inst!(self.asm, Pop, b::arg(&r)).unwrap();
+                                } else if r == "hl" {
+                                    self.emit_load_hl_from(*arg_val);
+                                } else if r == "de" {
+                                    self.emit_load_de_from(*arg_val);
+                                } else {
+                                    emit_inst!(self.asm, Push, b::r16(Reg16::HL)).unwrap();
+                                    emit_inst!(self.asm, Push, b::r16(Reg16::DE)).unwrap();
+                                    emit_inst!(self.asm, Push, b::r16(Reg16::IY)).unwrap();
+                                    emit_inst!(self.asm, Pop, b::r16(Reg16::HL)).unwrap();
+                                    emit_inst!(
+                                        self.asm,
+                                        Ld,
+                                        b::r16(Reg16::DE),
+                                        b::arg(&(disp as i16 as u16))
+                                    )
+                                    .unwrap();
+                                    emit_inst!(self.asm, Add, b::r16(Reg16::HL), b::r16(Reg16::DE))
+                                        .unwrap();
+                                    emit_inst!(self.asm, Push, b::r16(Reg16::HL)).unwrap();
+                                    emit_inst!(self.asm, Pop, b::arg(&r)).unwrap();
                                     emit_inst!(self.asm, Pop, b::r16(Reg16::DE)).unwrap();
                                     emit_inst!(self.asm, Pop, b::r16(Reg16::HL)).unwrap();
                                 }

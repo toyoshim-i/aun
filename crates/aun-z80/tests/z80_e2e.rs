@@ -19373,5 +19373,95 @@ fn z80_e2e_issue115_subslice_const_fold_and_runtime() {
     }
 }
 
+#[test]
+fn z80_e2e_issue172_iy_loop_ptr_passed_as_ix_arg() {
+    let src = r#"
+        struct InputState { flip_l: u8, flip_r: u8, plunger: u8, nudge_dir: i8 }
+        struct Ball { active: u8, x: i16, y: i16, vx: i16, vy: i16, flags: u8 }
+
+        static mut INP: InputState;
+        static mut BALLS: [Ball; 4];
+
+        #[inline(never)]
+        fn step_ball_substep(b: &mut Ball, boost: u8, ndg: i8) {
+            b.vx = b.vx +% (ndg as i16);
+            b.x = b.x +% b.vx +% (boost as i16);
+            b.y = b.y +% b.vy;
+            b.flags = b.flags | 1u8;
+        }
+
+        #[inline(never)]
+        pub fn physics_step_frame(_gs: u16, inp: &InputState) {
+            let fl: u8 = inp.flip_l;
+            let fr: u8 = inp.flip_r;
+            let pl: u8 = inp.plunger;
+            let ndg: i8 = inp.nudge_dir;
+            let boost: u8 = fl +% fr +% pl;
+            for i in 0u8..4u8 {
+                let b = &mut BALLS[i as u16];
+                if b.active != 0u8 {
+                    b.vy = b.vy +% 1i16;
+                    step_ball_substep(b, boost, ndg);
+                }
+            }
+        }
+
+        pub fn main() -> u16 {
+            INP = InputState { flip_l: 2u8, flip_r: 3u8, plunger: 1u8, nudge_dir: 4i8 };
+            BALLS[0] = Ball { active: 1u8, x: 100i16, y: 200i16, vx: 5i16, vy: 10i16, flags: 0u8 };
+            BALLS[2] = Ball { active: 1u8, x: 300i16, y: 400i16, vx: 1i16, vy: 2i16, flags: 0u8 };
+            physics_step_frame(0u16, &INP);
+            // BALLS[0]: vx = 9, vy = 11, x = 100 + 9 + 6 = 115, y = 211, flags = 1
+            // BALLS[2]: vx = 5, vy = 3, x = 300 + 5 + 6 = 311, y = 403, flags = 1
+            if BALLS[0].x != 115i16 || BALLS[0].y != 211i16 || BALLS[0].flags != 1u8 {
+                return 0xFF01u16;
+            }
+            if BALLS[2].x != 311i16 || BALLS[2].y != 403i16 || BALLS[2].flags != 1u8 {
+                return 0xFF02u16;
+            }
+            if BALLS[1].active != 0u8 || BALLS[3].active != 0u8 {
+                return 0xFF03u16;
+            }
+            0x0072u16
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front");
+    for (label, base_opts) in [
+        ("debug", CompileOptions::debug()),
+        ("release", CompileOptions::release()),
+    ] {
+        let out = aun_z80::compile_z80_with_options(
+            &prog,
+            &[],
+            CompileOptions {
+                code_origin: 0x0100,
+                ram_base: 0x9000,
+                ..base_opts
+            },
+        )
+        .expect("compile_z80");
+
+        let mut cpu = Z80::new();
+        let mut hal = MockHal::default();
+        cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+            .copy_from_slice(&out.resident_bin);
+        cpu.sp = 0xBFFF;
+        cpu.write8(0xFFFF, 0x76);
+        cpu.push16(0xFFFF);
+        cpu.pc = out.code_origin;
+        cpu.halted = false;
+        while !cpu.halted {
+            assert!(cpu.steps < 50_000, "Z80 timeout on #172 ({label})");
+            cpu.step(&mut hal);
+        }
+        assert_eq!(
+            cpu.hl(),
+            0x0072,
+            "Z80 mismatch on #172 ({label}):\n{}",
+            out.asm_listing
+        );
+    }
+}
+
 #[path = "support/lir_effects.rs"]
 mod lir_effects;
