@@ -213,6 +213,20 @@ Such a build reports that its stack budget is unverified; a known contribution
 already above the budget still fails. `--memory-report` and `inspect` show the
 details. Runtime recursion budgets and profiling are separate follow-up work.
 
+### Binary Image Entry Point (`--format bin`)
+
+In `--format bin` builds, code is laid out starting at `code_origin` as follows:
+
+1. If `startup_asm` / `crt0` `.s` files are provided, they are placed first at `code_origin`.
+2. Otherwise, the first emitted resident Aun function lands directly at `code_origin`.
+   By default, resident functions are emitted in source declaration order—so adding
+   a helper above an unpinned entry function will move that helper to `code_origin`.
+3. To **pin** a specific resident function at `code_origin` regardless of declaration
+   order (with zero trampoline overhead), mark it with `#[entry]` on `pub fn`, or
+   set `entry_fn = "<name>"` in `aun.toml` (or pass `--entry-fn <name>` to `aun build`).
+   The pinned function is kept live as a root, must remain resident (not in an overlay),
+   and the build fails if it cannot be placed at `code_origin`.
+
 ### Assembly Layout Equates (`#[export_asm_layout]`)
 
 Annotating a `static` / state buffer, `struct` type, or `enum` type with

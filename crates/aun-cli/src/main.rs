@@ -318,6 +318,7 @@ fn parse_aun_toml(
     ram_base: &mut Option<RamBaseConfig>,
     overlay_load_align: &mut Option<u16>,
     symbol_prefix: &mut Option<String>,
+    entry_fn: &mut Option<String>,
     opt_cfg: &mut OptTomlConfig,
     stack_contract: &mut aun_z80::stack_depth::StackContract,
 ) -> Result<(), String> {
@@ -518,6 +519,15 @@ fn parse_aun_toml(
                         )
                     })?;
                     *symbol_prefix = Some(parsed);
+                }
+                "entry_fn" => {
+                    let parsed = extract_toml_string(val).ok_or_else(|| {
+                        format!(
+                            "invalid `entry_fn` in `{}`: `{val}`",
+                            manifest_path.display()
+                        )
+                    })?;
+                    *entry_fn = Some(parsed);
                 }
                 _ => {}
             },
@@ -1040,6 +1050,8 @@ fn cmd_build(args: &[String]) -> ExitCode {
     let mut overlay_align_override: Option<u16> = None;
     let mut cli_symbol_prefix: Option<String> = None;
     let mut toml_symbol_prefix: Option<String> = None;
+    let mut cli_entry_fn: Option<String> = None;
+    let mut toml_entry_fn: Option<String> = None;
     let mut cli_opt_goal: Option<aun_ir::OptGoal> = None;
     let mut msg_format = MessageFormat::Human;
     let mut toml_opt_cfg = OptTomlConfig::default();
@@ -1230,6 +1242,18 @@ fn cmd_build(args: &[String]) -> ExitCode {
                 cli_symbol_prefix = Some(a["--symbol-prefix=".len()..].to_string());
                 i += 1;
             }
+            "--entry-fn" => {
+                let Some(name) = args.get(i + 1) else {
+                    eprintln!("error: `--entry-fn` requires a function name");
+                    return ExitCode::FAILURE;
+                };
+                cli_entry_fn = Some(name.clone());
+                i += 2;
+            }
+            a if a.starts_with("--entry-fn=") => {
+                cli_entry_fn = Some(a["--entry-fn=".len()..].to_string());
+                i += 1;
+            }
             "--release" => {
                 release = true;
                 i += 1;
@@ -1320,6 +1344,7 @@ fn cmd_build(args: &[String]) -> ExitCode {
                             &mut ram_base_override,
                             &mut overlay_align_override,
                             &mut toml_symbol_prefix,
+                            &mut toml_entry_fn,
                             &mut toml_opt_cfg,
                             &mut toml_stack_contract,
                         ) {
@@ -1400,6 +1425,29 @@ fn cmd_build(args: &[String]) -> ExitCode {
             eprintln!("error: {e}");
             return ExitCode::FAILURE;
         }
+    }
+    if let Some(entry_name) = cli_entry_fn.or(toml_entry_fn).filter(|s| !s.is_empty()) {
+        let Some(target_fn) = program.functions.iter().find(|f| {
+            !f.is_test
+                && (f.name == entry_name || f.export_name.as_deref() == Some(entry_name.as_str()))
+        }) else {
+            eprintln!("error: entry_fn `{entry_name}` not found in program");
+            return ExitCode::FAILURE;
+        };
+        if let Some(prev_id) = program.entry_fn
+            && prev_id != target_fn.id
+        {
+            let prev_name = program
+                .functions
+                .get(prev_id as usize)
+                .map(|f| f.name.as_str())
+                .unwrap_or("<unknown>");
+            eprintln!(
+                "error: conflicting entry point: `#[entry]` on `{prev_name}` vs `entry_fn = \"{entry_name}\"`"
+            );
+            return ExitCode::FAILURE;
+        }
+        program.entry_fn = Some(target_fn.id);
     }
 
     let stem = Path::new(&path)
@@ -2046,6 +2094,7 @@ fn cmd_test(args: &[String]) -> ExitCode {
                     let mut ignored_ram = None;
                     let mut ignored_ovl_align = None;
                     let mut ignored_prefix = None;
+                    let mut ignored_entry_fn = None;
                     let mut ignored_opt = OptTomlConfig::default();
                     let mut ignored_stack = aun_z80::stack_depth::StackContract::default();
                     if let Err(e) = parse_aun_toml(
@@ -2058,6 +2107,7 @@ fn cmd_test(args: &[String]) -> ExitCode {
                         &mut ignored_ram,
                         &mut ignored_ovl_align,
                         &mut ignored_prefix,
+                        &mut ignored_entry_fn,
                         &mut ignored_opt,
                         &mut ignored_stack,
                     ) {
@@ -3234,6 +3284,70 @@ pub fn main() -> u8 {
             !manifest.contains("\"max_stack_bytes\": null"),
             "expected proven max_stack_bytes:\n{manifest}"
         );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cli_issue171_entry_fn_in_toml_pins_code_origin_and_rejects_missing() {
+        let tmp = std::env::temp_dir().join(format!(
+            "aun_cli_issue171_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        fs::write(
+            tmp.join("scene.aun"),
+            r#"
+            #[inline(never)]
+            fn helper_a(x: u8) -> u8 { x +% 1u8 }
+            #[inline(never)]
+            fn helper_b(x: u8) -> u8 { helper_a(x) +% 2u8 }
+            pub fn clear_tally_run(x: u8) -> u8 { helper_b(x) }
+            "#,
+        )
+        .unwrap();
+        let toml_path = tmp.join("aun.toml");
+        fs::write(
+            &toml_path,
+            "entry = \"scene.aun\"\nentry_fn = \"clear_tally_run\"\ncode_origin = 0xC000\nram_base = 0xD000\n",
+        )
+        .unwrap();
+        let out_dir = tmp.join("out");
+        let args: Vec<String> = [
+            "--release",
+            toml_path.to_str().unwrap(),
+            "-o",
+            out_dir.to_str().unwrap(),
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert_eq!(cmd_build(&args), ExitCode::SUCCESS);
+        let sym_txt = fs::read_to_string(out_dir.join("scene.sym")).unwrap();
+        assert!(
+            sym_txt.lines().any(|l| l.trim() == "0xC000 clear_tally_run"),
+            "expected clear_tally_run pinned at 0xC000 in scene.sym:\n{sym_txt}"
+        );
+
+        // Missing entry_fn must fail the build.
+        let bad_toml = tmp.join("bad.toml");
+        fs::write(
+            &bad_toml,
+            "entry = \"scene.aun\"\nentry_fn = \"does_not_exist\"\ncode_origin = 0xC000\n",
+        )
+        .unwrap();
+        let bad_args: Vec<String> = [
+            "--release",
+            bad_toml.to_str().unwrap(),
+            "-o",
+            out_dir.to_str().unwrap(),
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert_eq!(cmd_build(&bad_args), ExitCode::FAILURE);
 
         let _ = fs::remove_dir_all(&tmp);
     }

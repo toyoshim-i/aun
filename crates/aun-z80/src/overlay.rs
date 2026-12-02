@@ -429,6 +429,7 @@ pub fn partition_program(
             continue;
         }
         let is_root = f.name == "main"
+            || program.entry_fn == Some(f.id)
             || f.is_pub
             || f.export_name.is_some()
             || f.interrupt_source.is_some()
@@ -751,6 +752,7 @@ pub fn partition_program(
                 || f.blocks.is_empty()
                 || fn_owner[i] != OverlayOwner::Resident
                 || f.name == "main"
+                || program.entry_fn == Some(f.id)
                 || f.export_name.is_some()
                 || f.interrupt_source.is_some()
                 || program.isr_entries.contains_key(&f.id)

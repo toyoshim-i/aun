@@ -143,6 +143,7 @@ pub fn eliminate_unreachable_functions_with_options(
         if f.is_pub
             || f.export_name.is_some()
             || f.name == "main"
+            || program.entry_fn == Some(f.id)
             || (keep_test_roots && (f.is_test || f.mock_target.is_some()))
             || f.interrupt_source.is_some()
             || program.is_isr_root(f)
@@ -270,6 +271,7 @@ pub fn eliminate_dead_whole_program_bin(
             continue;
         }
         if f.name == "main"
+            || program.entry_fn == Some(f.id)
             || f.export_name.is_some()
             || f.interrupt_source.is_some()
             || program.is_isr_root(f)

@@ -1743,6 +1743,45 @@ impl Checker {
             let prio = parse_prio(&isr_attr.args).unwrap_or(0);
             self.program.isr_entries.insert(id, prio);
         }
+        if let Some(entry_attr) = f.attrs.iter().find(|a| a.name == "entry") {
+            if !entry_attr.args.is_empty() {
+                self.error("`#[entry]` does not take arguments", entry_attr.span);
+            }
+            if !f.is_pub {
+                self.error(
+                    format!("`#[entry]` function `{sig_name}` must be declared `pub fn`"),
+                    entry_attr.span,
+                );
+            }
+            if is_test {
+                self.error(
+                    format!("`#[entry]` cannot be combined with `#[test]` on `{sig_name}`"),
+                    entry_attr.span,
+                );
+            }
+            if f.attrs.iter().any(|a| a.name == "overlay") {
+                self.error(
+                    format!("`#[entry]` function `{sig_name}` cannot be placed in an overlay"),
+                    entry_attr.span,
+                );
+            }
+            if let Some(prev_id) = self.program.entry_fn {
+                let prev_name = self
+                    .program
+                    .functions
+                    .get(prev_id as usize)
+                    .map(|pf| pf.name.as_str())
+                    .unwrap_or("<unknown>");
+                self.error(
+                    format!(
+                        "multiple `#[entry]` functions declared: `{prev_name}` and `{sig_name}`"
+                    ),
+                    entry_attr.span,
+                );
+            } else {
+                self.program.entry_fn = Some(id);
+            }
+        }
         let isr_using = interrupt_attr.and_then(|a| {
             a.args.iter().skip(1).find_map(|arg| {
                 arg.strip_prefix("using(")

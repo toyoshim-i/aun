@@ -19129,5 +19129,58 @@ fn z80_e2e_issue168_array_equality_compares_contents_in_interp_and_z80() {
     }
 }
 
+#[test]
+fn z80_e2e_issue171_entry_attr_pins_function_at_code_origin() {
+    let src = r#"
+        #[inline(never)]
+        fn helper_above(x: u8) -> u8 {
+            x +% 10u8
+        }
+
+        #[entry]
+        pub fn scene_entry(x: u8) -> u8 {
+            helper_above(x) +% 2u8
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front");
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0xC000,
+            ram_base: 0xD000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("compile_z80");
+    assert_eq!(
+        out.symbols.get("scene_entry").copied(),
+        Some(0xC000),
+        "#[entry] must pin scene_entry at code_origin 0xC000:\n{}",
+        out.asm_listing
+    );
+    assert_ne!(
+        out.symbols.get("helper_above").copied(),
+        Some(0xC000),
+        "helper_above must not displace scene_entry at 0xC000"
+    );
+
+    // Execute starting directly at 0xC000 with A = 5 -> expects A = 17.
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[0xC000..0xC000 + out.resident_bin.len()].copy_from_slice(&out.resident_bin);
+    cpu.sp = 0xEFFF;
+    cpu.write8(0xFFFF, 0x76);
+    cpu.push16(0xFFFF);
+    cpu.a = 5;
+    cpu.pc = 0xC000;
+    cpu.halted = false;
+    while !cpu.halted {
+        assert!(cpu.steps < 10_000);
+        cpu.step(&mut hal);
+    }
+    assert_eq!(cpu.a, 17);
+}
+
 #[path = "support/lir_effects.rs"]
 mod lir_effects;

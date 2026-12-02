@@ -549,6 +549,8 @@ pub struct IrProgram {
     pub opt_goal: OptGoal,
     /// Per-function optimization goal overrides (functions absent inherit `opt_goal`).
     pub fn_opt_goals: HashMap<u32, OptGoal>,
+    /// Optional binary-image entry function pinned at `code_origin` (`#[entry]` or `aun.toml` `entry_fn`).
+    pub entry_fn: Option<u32>,
 }
 
 impl IrProgram {

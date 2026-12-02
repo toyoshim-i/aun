@@ -1184,8 +1184,31 @@ pub fn emit_z80_lir_with_overlays(
         pass1_placeholders,
     };
 
+    if let Some(entry_fid) = program.entry_fn {
+        let Some(entry_func) = program.functions.iter().find(|f| f.id == entry_fid) else {
+            return Err(format!("pinned entry function id {entry_fid} not found"));
+        };
+        if entry_func.is_test || entry_func.blocks.is_empty() {
+            return Err(format!(
+                "pinned entry function `{}` cannot be placed at code_origin (empty or test function)",
+                entry_func.name
+            ));
+        }
+        if plan.is_fn_in_overlay(entry_func.id as usize) {
+            return Err(format!(
+                "pinned entry function `{}` is placed in an overlay and cannot be pinned at code_origin",
+                entry_func.name
+            ));
+        }
+        func::emit_function(&env, entry_func, &mut runtime_needs, &mut asm)?;
+    }
+
     for func in &program.functions {
-        if func.is_test || plan.is_fn_in_overlay(func.id as usize) || func.blocks.is_empty() {
+        if func.is_test
+            || plan.is_fn_in_overlay(func.id as usize)
+            || func.blocks.is_empty()
+            || program.entry_fn == Some(func.id)
+        {
             continue;
         }
         func::emit_function(&env, func, &mut runtime_needs, &mut asm)?;
