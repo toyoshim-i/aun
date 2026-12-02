@@ -600,10 +600,20 @@ pub fn compile_z80_with_external_asms(
         for ext in external_asms {
             ext_idents.extend(aun_ir::finite::asm_identifiers(&ext.source));
         }
+        let pfx = opts.symbol_prefix.as_deref();
+        for f in &opt_prog.functions {
+            let z80_name = analysis::z80_sym(&f.name);
+            let alias = fn_export_alias(f, pfx);
+            if ext_idents.contains(f.name.as_str())
+                || ext_idents.contains(z80_name.as_str())
+                || alias.as_deref().is_some_and(|a| ext_idents.contains(a))
+            {
+                opt_config.excluded_private_fns.push(f.id);
+            }
+        }
         if ext_idents.contains("__aun_ram") {
             opt_config.prove_private_globals = false;
         } else {
-            let pfx = opts.symbol_prefix.as_deref();
             for (gid, g) in opt_prog.globals.iter().enumerate() {
                 let z80_name = analysis::z80_sym(&g.name);
                 let alias = global_export_alias(g, pfx);

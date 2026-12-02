@@ -26,6 +26,9 @@ pub struct OptConfig {
     /// Specific global IDs referenced by linked external assembly that must not
     /// be treated as private-only during finite-value proofs.
     pub excluded_private_globals: Vec<u32>,
+    /// Specific function IDs referenced by linked external assembly that must not
+    /// have their parameters proven solely from IR call sites.
+    pub excluded_private_fns: Vec<u32>,
     /// Use `assert!` conditions as VRP optimization assumptions (trapping in debug/test).
     pub assertions_enabled: bool,
 }
@@ -40,6 +43,7 @@ impl OptConfig {
             keep_test_roots: false,
             prove_private_globals: true,
             excluded_private_globals: Vec::new(),
+            excluded_private_fns: Vec::new(),
             assertions_enabled: true,
         }
     }
@@ -53,6 +57,7 @@ impl OptConfig {
             keep_test_roots: false,
             prove_private_globals: true,
             excluded_private_globals: Vec::new(),
+            excluded_private_fns: Vec::new(),
             assertions_enabled: true,
         }
     }

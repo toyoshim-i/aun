@@ -325,12 +325,303 @@ fn edge(mut env: Env, cond: ValueId, taken: bool, defs: &HashMap<ValueId, IrInst
     Some(env)
 }
 
+fn param_has_addr_taken(f: &IrFunction, slot: u32) -> bool {
+    f.blocks.iter().any(|b| {
+        b.insts
+            .iter()
+            .any(|i| matches!(i, IrInst::AddrLocal { slot: s, .. } if *s == slot))
+    })
+}
+
+fn analyze_function(
+    f: &IrFunction,
+    globals: &HashMap<(u32, u16), Set>,
+    entry_params: &HashMap<u32, Set>,
+) -> Option<(HashMap<BlockId, Env>, HashMap<BlockId, Env>)> {
+    if f.blocks.is_empty() {
+        return Some((HashMap::new(), HashMap::new()));
+    }
+    let addrs = addresses(f);
+    let defs: HashMap<_, _> = f
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .filter_map(|i| i.dst().map(|v| (v, i.clone())))
+        .collect();
+    let positions: HashMap<_, _> = f
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(n, b)| (b.id, n))
+        .collect();
+    let mut entry_env = Env::new();
+    for (&slot, set) in entry_params {
+        if (slot as usize) < f.param_count && !param_has_addr_taken(f, slot) {
+            entry_env.insert(f.next_val + slot, set.clone());
+        }
+    }
+    let mut inputs = HashMap::from([(f.blocks[0].id, entry_env)]);
+    let mut queue = VecDeque::from([f.blocks[0].id]);
+    let mut outputs = HashMap::new();
+    let mut steps = 0;
+    while let Some(id) = queue.pop_front() {
+        steps += 1;
+        if steps > f.blocks.len() * 128 {
+            return None;
+        }
+        let b = &f.blocks[positions[&id]];
+        let mut env = inputs[&id].clone();
+        for i in &b.insts {
+            if let IrInst::StoreLocal { slot, val, .. } = i {
+                if let Some(s) = env.get(val).cloned() {
+                    env.insert(f.next_val + slot, s);
+                } else {
+                    env.remove(&(f.next_val + slot));
+                }
+            }
+            if let Some(dst) = i.dst() {
+                if let Some(s) = eval(i, &env, globals, &addrs, f.next_val) {
+                    env.insert(dst, s);
+                } else {
+                    env.remove(&dst);
+                }
+            }
+        }
+        outputs.insert(id, env.clone());
+        let edges = match b.term {
+            Terminator::Goto(to) => vec![(to, Some(env))],
+            Terminator::Branch {
+                cond,
+                then_bb,
+                else_bb,
+            } => vec![
+                (then_bb, edge(env.clone(), cond, true, &defs)),
+                (else_bb, edge(env, cond, false, &defs)),
+            ],
+            _ => vec![],
+        };
+        for (to, e) in edges {
+            let Some(mut e) = e else {
+                continue;
+            };
+            let phi_values: Vec<_> = f.blocks[positions[&to]]
+                .insts
+                .iter()
+                .filter_map(|i| {
+                    if let IrInst::Phi { dst, incoming, .. } = i {
+                        let value = incoming
+                            .iter()
+                            .find(|(pred, _)| *pred == id)
+                            .and_then(|(_, value)| e.get(value))
+                            .cloned();
+                        Some((*dst, value))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            for (dst, value) in phi_values {
+                if let Some(value) = value {
+                    e.insert(dst, value);
+                } else {
+                    e.remove(&dst);
+                }
+            }
+            if let Some(old) = inputs.get_mut(&to) {
+                if merge(old, &e) {
+                    queue.push_back(to);
+                }
+            } else {
+                inputs.insert(to, e);
+                queue.push_back(to);
+            }
+        }
+    }
+    Some((inputs, outputs))
+}
+
+fn param_values(
+    p: &IrProgram,
+    globals: &HashMap<(u32, u16), Set>,
+    excluded_fns: &[u32],
+) -> HashMap<u32, HashMap<u32, Set>> {
+    let mut addr_taken_fns: HashSet<u32> = HashSet::new();
+    let mut asm_idents: HashSet<String> = HashSet::new();
+    for f in &p.functions {
+        for b in &f.blocks {
+            for i in &b.insts {
+                match i {
+                    IrInst::AddrFn {
+                        target: IrFnTarget::Fn(func),
+                        ..
+                    } => {
+                        addr_taken_fns.insert(*func);
+                    }
+                    IrInst::InlineAsm { template, .. } => {
+                        for id in asm_identifiers(template) {
+                            asm_idents.insert(id.to_string());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let mut eligible: HashSet<u32> = HashSet::new();
+    let mut fn_param_tys: HashMap<u32, Vec<IrType>> = HashMap::new();
+    for f in &p.functions {
+        if f.param_count == 0
+            || f.is_pub
+            || f.export_name.is_some()
+            || f.is_test
+            || f.interrupt_source.is_some()
+            || p.is_isr_root(f)
+            || f.owner_state.is_some()
+            || f.mock_target.is_some()
+            || f.name == "main"
+            || excluded_fns.contains(&f.id)
+            || addr_taken_fns.contains(&f.id)
+            || asm_idents.contains(f.name.as_str())
+            || asm_idents.contains(&format!("_{}", f.name))
+        {
+            continue;
+        }
+        eligible.insert(f.id);
+        let tys = (0..f.param_count)
+            .map(|idx| f.locals.get(idx).map_or(IrType::Unit, |l| l.ty.clone()))
+            .collect();
+        fn_param_tys.insert(f.id, tys);
+    }
+    if eligible.is_empty() {
+        return HashMap::new();
+    }
+
+    let ssa_fns: Vec<IrFunction> = p
+        .functions
+        .iter()
+        .map(|f| {
+            let mut c = f.clone();
+            crate::ssa::mem2reg(&mut c);
+            c
+        })
+        .collect();
+
+    let empty_params: HashMap<u32, Set> = HashMap::new();
+    let mut current: HashMap<u32, HashMap<u32, Set>> = HashMap::new();
+    let max_iters = ssa_fns.len().clamp(1, 8);
+
+    for _ in 0..max_iters {
+        // Map (callee_id, param_idx) -> Some(union) or None (proven unknown).
+        let mut observed: HashMap<(u32, usize), Option<Set>> = HashMap::new();
+        for caller in &ssa_fns {
+            let caller_params = current.get(&caller.id).unwrap_or(&empty_params);
+            let Some((inputs, _)) = analyze_function(caller, globals, caller_params) else {
+                // Unconverged caller: conservatively mark all its callees' params unknown.
+                for b in &caller.blocks {
+                    for i in &b.insts {
+                        if let IrInst::Call { func, args, .. } = i
+                            && eligible.contains(func)
+                        {
+                            for idx in 0..args.len() {
+                                observed.insert((*func, idx), None);
+                            }
+                        }
+                    }
+                }
+                continue;
+            };
+            let addrs = addresses(caller);
+            for b in &caller.blocks {
+                let Some(mut env) = inputs.get(&b.id).cloned() else {
+                    continue;
+                };
+                for i in &b.insts {
+                    if let IrInst::Call { func, args, .. } = i
+                        && eligible.contains(func)
+                    {
+                        let tys = &fn_param_tys[func];
+                        for (idx, arg) in args.iter().enumerate() {
+                            let arg_set = env.get(arg).filter(|s| {
+                                tys.get(idx)
+                                    .is_some_and(|ty| s.iter().all(|v| v.matches_type(ty)))
+                            });
+                            match observed.get_mut(&(*func, idx)) {
+                                Some(None) => {}
+                                Some(Some(existing)) => {
+                                    if let Some(vs) = arg_set {
+                                        existing.extend(vs.iter().copied());
+                                        if existing.len() > LIMIT {
+                                            observed.insert((*func, idx), None);
+                                        }
+                                    } else {
+                                        observed.insert((*func, idx), None);
+                                    }
+                                }
+                                None => {
+                                    observed.insert((*func, idx), arg_set.cloned());
+                                }
+                            }
+                        }
+                    }
+                    if let IrInst::StoreLocal { slot, val, .. } = i {
+                        if let Some(s) = env.get(val).cloned() {
+                            env.insert(caller.next_val + slot, s);
+                        } else {
+                            env.remove(&(caller.next_val + slot));
+                        }
+                    }
+                    if let Some(dst) = i.dst() {
+                        if let Some(s) = eval(i, &env, globals, &addrs, caller.next_val) {
+                            env.insert(dst, s);
+                        } else {
+                            env.remove(&dst);
+                        }
+                    }
+                }
+            }
+        }
+        let mut next_params: HashMap<u32, HashMap<u32, Set>> = HashMap::new();
+        for ((fid, idx), set_opt) in observed {
+            if let Some(set) = set_opt
+                && !set.is_empty()
+            {
+                next_params
+                    .entry(fid)
+                    .or_default()
+                    .insert(idx as u32, set);
+            }
+        }
+        if next_params == current {
+            break;
+        }
+        current = next_params;
+    }
+    current
+}
+
 pub fn fold_proven_branches(p: &mut IrProgram, config: &crate::opt::OptConfig) -> bool {
+    let has_invalid_enum = p.functions.iter().any(|f| {
+        f.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+            matches!(
+                i,
+                IrInst::Panic {
+                    code: PanicCode::InvalidEnum,
+                    ..
+                }
+            )
+        })
+    });
+    if !has_invalid_enum {
+        return false;
+    }
     let globals = if config.prove_private_globals {
         global_values(p, &config.excluded_private_globals)
     } else {
         HashMap::new()
     };
+    let params = param_values(p, &globals, &config.excluded_private_fns);
+    let empty_params: HashMap<u32, Set> = HashMap::new();
     let mut changed = false;
     for original in &mut p.functions {
         if !original.blocks.iter().flat_map(|b| &b.insts).any(|i| {
@@ -349,104 +640,14 @@ pub fn fold_proven_branches(p: &mut IrProgram, config: &crate::opt::OptConfig) -
         let mut candidate = original.clone();
         crate::ssa::mem2reg(&mut candidate);
         let f = &mut candidate;
-        let addrs = addresses(f);
-        let defs: HashMap<_, _> = f
-            .blocks
-            .iter()
-            .flat_map(|b| &b.insts)
-            .filter_map(|i| i.dst().map(|v| (v, i.clone())))
-            .collect();
-        let positions: HashMap<_, _> = f
-            .blocks
-            .iter()
-            .enumerate()
-            .map(|(n, b)| (b.id, n))
-            .collect();
         if f.blocks.is_empty() {
             continue;
         }
-        let mut inputs = HashMap::from([(f.blocks[0].id, Env::new())]);
-        let mut queue = VecDeque::from([f.blocks[0].id]);
-        let mut outputs = HashMap::new();
-        let mut steps = 0;
-        while let Some(id) = queue.pop_front() {
-            steps += 1;
-            if steps > f.blocks.len() * 128 {
-                queue.push_back(id);
-                break;
-            }
-            let b = &f.blocks[positions[&id]];
-            let mut env = inputs[&id].clone();
-            for i in &b.insts {
-                if let IrInst::StoreLocal { slot, val, .. } = i {
-                    if let Some(s) = env.get(val).cloned() {
-                        env.insert(f.next_val + slot, s);
-                    } else {
-                        env.remove(&(f.next_val + slot));
-                    }
-                }
-                if let Some(dst) = i.dst() {
-                    if let Some(s) = eval(i, &env, &globals, &addrs, f.next_val) {
-                        env.insert(dst, s);
-                    } else {
-                        env.remove(&dst);
-                    }
-                }
-            }
-            outputs.insert(id, env.clone());
-            let edges = match b.term {
-                Terminator::Goto(to) => vec![(to, Some(env))],
-                Terminator::Branch {
-                    cond,
-                    then_bb,
-                    else_bb,
-                } => vec![
-                    (then_bb, edge(env.clone(), cond, true, &defs)),
-                    (else_bb, edge(env, cond, false, &defs)),
-                ],
-                _ => vec![],
-            };
-            for (to, e) in edges {
-                let Some(mut e) = e else {
-                    continue;
-                };
-                let phi_values: Vec<_> = f.blocks[positions[&to]]
-                    .insts
-                    .iter()
-                    .filter_map(|i| {
-                        if let IrInst::Phi { dst, incoming, .. } = i {
-                            let value = incoming
-                                .iter()
-                                .find(|(pred, _)| *pred == id)
-                                .and_then(|(_, value)| e.get(value))
-                                .cloned();
-                            Some((*dst, value))
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-                for (dst, value) in phi_values {
-                    if let Some(value) = value {
-                        e.insert(dst, value);
-                    } else {
-                        e.remove(&dst);
-                    }
-                }
-                if let Some(old) = inputs.get_mut(&to) {
-                    if merge(old, &e) {
-                        queue.push_back(to);
-                    }
-                } else {
-                    inputs.insert(to, e);
-                    queue.push_back(to);
-                }
-            }
-        }
+        let entry_params = params.get(&f.id).unwrap_or(&empty_params);
         // Only use proofs after convergence. A partial loop analysis is not sound.
-        if !queue.is_empty() {
+        let Some((_, outputs)) = analyze_function(f, &globals, entry_params) else {
             continue;
-        }
+        };
         let mut function_changed = false;
         for b in &mut f.blocks {
             if let Terminator::Branch {

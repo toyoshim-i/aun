@@ -18595,5 +18595,86 @@ fn z80_e2e_issue155_call_u16_uses_jp_hl_without_iy_save() {
     assert_eq!(cpu.a, 21);
 }
 
+#[test]
+fn z80_e2e_issue136_proven_enum_params_drop_invalid_enum_trap() {
+    let proven_src = r#"
+        pub enum Tier : u8 { Minor = 0, Major = 1, Rare = 2 }
+        static mut OUT: u8 = 0u8;
+
+        #[inline(never)]
+        fn reward(tier: Tier, v: u8) {
+            let k: u8 = match tier {
+                Tier::Rare => 7u8,
+                Tier::Major => v & 1u8,
+                Tier::Minor => 0u8,
+            };
+            OUT = OUT +% k;
+        }
+
+        #[inline(never)]
+        fn mid(tier: Tier, v: u8) {
+            reward(tier, v);
+        }
+
+        pub fn a(v: u8) { reward(Tier::Minor, v); }
+        pub fn b(v: u8) { mid(Tier::Major, v); }
+        pub fn c(v: u8) { mid(Tier::Rare, v); }
+        pub fn main() -> u8 {
+            OUT = 0u8;
+            a(1u8);
+            b(3u8);
+            c(2u8);
+            OUT
+        }
+    "#;
+    let prog = aun_front::compile_str(0, proven_src).expect("front");
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("compile_z80");
+    assert!(
+        !out.asm_listing.contains("__aun_panic"),
+        "private enum param proven across all callers should drop InvalidEnum trap:\n{}",
+        out.asm_listing
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    if let Some(&init) = out.symbols.get("__aun_startup_init") {
+        cpu.call(&mut hal, init, 0, 50_000);
+    }
+    cpu.call(&mut hal, out.symbols["main"], 0, 50_000);
+    // 0 + (3 & 1) + 7 = 8
+    assert_eq!(cpu.a, 8);
+
+    // A public callee (or a private callee passed an unproven value) must keep the trap.
+    let unproven_src = r#"
+        pub enum Tier : u8 { Minor = 0, Major = 1, Rare = 2 }
+        static mut OUT: u8 = 0u8;
+
+        #[inline(never)]
+        pub fn reward_pub(tier: Tier, v: u8) {
+            let k: u8 = match tier {
+                Tier::Rare => 7u8,
+                Tier::Major => v & 1u8,
+                Tier::Minor => 0u8,
+            };
+            OUT = OUT +% k;
+        }
+
+        pub fn main() {
+            reward_pub(Tier::Minor, 1u8);
+        }
+    "#;
+    let prog2 = aun_front::compile_str(0, unproven_src).expect("front2");
+    let out2 = aun_z80::compile_z80_with_options(&prog2, &[], CompileOptions::release())
+        .expect("compile_z80 2");
+    assert!(
+        out2.asm_listing.contains("__aun_panic"),
+        "public enum param must retain InvalidEnum trap:\n{}",
+        out2.asm_listing
+    );
+}
+
 #[path = "support/lir_effects.rs"]
 mod lir_effects;
