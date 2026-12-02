@@ -821,7 +821,20 @@ fn should_inline_site(
         && !callee_has_inlineable
         && dup_budget_ok
         && remaining_dup_budget >= net_dup_cost;
-    if !is_explicit_always && !is_single_caller && !is_tiny_leaf && !is_hot_small {
+    // Small private leaf callee where inlining all call sites eliminates the out-of-line
+    // body, `ret`, and call/arg overhead for a net size win under OptGoal::Size too (#146).
+    let is_size_neutral_small = caller_goal == OptGoal::Size
+        && !callee.is_pub
+        && callee_is_leaf
+        && !callee_has_inlineable
+        && callee_placement == caller_placement
+        && ((call_count == 2 && callee_cost <= 12) || (call_count == 3 && callee_cost <= 8));
+    if !is_explicit_always
+        && !is_single_caller
+        && !is_tiny_leaf
+        && !is_size_neutral_small
+        && !is_hot_small
+    {
         return false;
     }
     let caller_limit = if is_hot_site || is_explicit_always {
@@ -4168,6 +4181,109 @@ mod tests {
         assert!(
             !still_calls,
             "collide_walls must inline 2-site hot call-free mul32 helper under OptGoal::Speed"
+        );
+    }
+
+    #[test]
+    fn issue146_size_goal_inlines_small_two_site_leaf_helper() {
+        // #146: Under OptGoal::Size, a small private leaf helper called from 2 sites
+        // (e.g. `s5b_atk_reset`, ~14 IR insts) should still inline so the out-of-line
+        // body + call/ret overhead are eliminated.
+        let u8t = IrType::Int(IntType::U8);
+        let mut h_insts = vec![IrInst::LoadLocal { dst: 0, slot: 0, ty: u8t.clone() }];
+        let mut prev = 0u32;
+        let mut nv = 1u32;
+        for k in 1..=4 {
+            let c = nv;
+            nv += 1;
+            let d = nv;
+            nv += 1;
+            h_insts.push(IrInst::ConstInt { dst: c, ty: u8t.clone(), val: k });
+            h_insts.push(IrInst::BinOp {
+                dst: d,
+                op: IrBinOp::Add,
+                mode: ArithMode::Wrapping,
+                ty: u8t.clone(),
+                lhs: prev,
+                rhs: c,
+                site_id: 0,
+            });
+            prev = d;
+        }
+        let helper = IrFunction {
+            id: 0,
+            name: "s5b_atk_reset".into(),
+            is_pub: false,
+            inline_hint: InlineHint::Auto,
+            param_count: 1,
+            locals: vec![LocalSlot { id: 0, name: "x".into(), ty: u8t.clone(), mutable: false }],
+            ret_ty: u8t.clone(),
+            is_test: false,
+            expected_panic: None,
+            is_reentrant: false,
+            interrupt_source: None,
+            isr_using: None,
+            requires_banks: Vec::new(),
+            requires_di: false,
+            overlay_state: None,
+            owner_state: None,
+            mock_target: None,
+            export_name: None,
+            cycle_budget: None,
+            loop_bounds: HashMap::new(),
+            blocks: vec![BasicBlock {
+                id: 0,
+                insts: h_insts,
+                term: Terminator::Return(Some(prev)),
+            }],
+            next_val: nv,
+        };
+        let caller = IrFunction {
+            id: 1,
+            name: "stage5b_handler".into(),
+            is_pub: true,
+            inline_hint: InlineHint::Auto,
+            param_count: 1,
+            locals: vec![LocalSlot { id: 0, name: "x".into(), ty: u8t.clone(), mutable: false }],
+            ret_ty: u8t.clone(),
+            is_test: false,
+            expected_panic: None,
+            is_reentrant: false,
+            interrupt_source: None,
+            isr_using: None,
+            requires_banks: Vec::new(),
+            requires_di: false,
+            overlay_state: None,
+            owner_state: None,
+            mock_target: None,
+            export_name: None,
+            cycle_budget: None,
+            loop_bounds: HashMap::new(),
+            blocks: vec![BasicBlock {
+                id: 0,
+                insts: vec![
+                    IrInst::LoadLocal { dst: 0, slot: 0, ty: u8t.clone() },
+                    IrInst::Call { dst: Some(1), func: 0, args: vec![0] },
+                    IrInst::Call { dst: Some(2), func: 0, args: vec![1] },
+                ],
+                term: Terminator::Return(Some(2)),
+            }],
+            next_val: 3,
+        };
+        let mut prog = IrProgram {
+            functions: vec![helper, caller],
+            opt_goal: OptGoal::Size,
+            ..Default::default()
+        };
+        inline_functions(&mut prog, &OptConfig::default());
+        let still_calls = prog.functions[1]
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .any(|i| matches!(i, IrInst::Call { func: 0, .. }));
+        assert!(
+            !still_calls,
+            "OptGoal::Size must inline small 2-site private leaf helper"
         );
     }
 }
