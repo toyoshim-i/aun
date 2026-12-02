@@ -17784,5 +17784,113 @@ fn z80_e2e_issue151_u16_div_rem_fuses_to_single_udivmod16() {
     }
 }
 
+#[test]
+fn z80_e2e_issue144_repeat_literal_inline_always_and_const_field_index() {
+    // #144:
+    // 1. `V.line = [b' '; 44]` fills `V.line` in place (single ldir, no 44-byte temp).
+    // 2. `#[inline(always)]` is honored even inside a large caller.
+    // 3. `TVRAM[row].attr[0u8] = 36u8` folds the constant index into the `+0x50` field offset.
+    let mut big_body = String::new();
+    for k in 0..45u16 {
+        big_body.push_str(&format!(
+            "acc = acc +% (if outside(v +% {k}u16, &WIN) {{ 1u16 }} else {{ 2u16 }});\n"
+        ));
+    }
+    let src = format!(
+        r#"
+        struct View {{ line: [u8; 44], x: u8 }}
+        static mut V: View;
+
+        struct TimerWin {{ lo: u16, hi: u16 }}
+        const WIN: TimerWin = TimerWin {{ lo: 10u16, hi: 20u16 }};
+
+        struct TvRow {{ left: [u8; 36], hud: [u8; 44], attr: [u8; 40] }}
+        static mut TVRAM: [TvRow; 4] @ 0xD000u16;
+
+        pub fn blank_rep() -> u8 {{
+            V.line = [b' '; 44];
+            V.line[0u8] +% V.line[43u8]
+        }}
+
+        #[inline(always)]
+        fn outside(v: u16, w: &TimerWin) -> bool {{
+            v < w.lo || v > w.hi
+        }}
+
+        pub fn big_caller(v: u16) -> u16 {{
+            let mut acc: u16 = 0u16;
+            {big_body}
+            acc
+        }}
+
+        pub fn flush_attr(row: u8) -> u8 {{
+            TVRAM[row].attr[0u8] = 36u8;
+            TVRAM[row].attr[0u8]
+        }}
+    "#
+    );
+    let prog = aun_front::compile_str(0, &src).expect("front");
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("compile_z80");
+
+    // 1. blank_rep: only 1 ldir (in-place fill), no 44-byte temp copy
+    let blank_body = out
+        .asm_listing
+        .split("blank_rep:\n")
+        .nth(1)
+        .expect("blank_rep")
+        .split("\n\n")
+        .next()
+        .unwrap();
+    assert_eq!(
+        blank_body.matches("ldir").count(),
+        1,
+        "blank_rep should fill V.line in place with 1 ldir:\n{blank_body}"
+    );
+
+    // 2. big_caller: `outside` is inlined everywhere (no `call outside`)
+    let big_body_asm = out
+        .asm_listing
+        .split("big_caller:\n")
+        .nth(1)
+        .expect("big_caller")
+        .split("\n\n")
+        .next()
+        .unwrap();
+    assert!(
+        !big_body_asm.contains("call outside"),
+        "#[inline(always)] must be honored in large callers:\n{big_body_asm}"
+    );
+
+    // 3. flush_attr: constant attr[0] folds into +0x50 with no runtime zero-index add
+    let flush_body = out
+        .asm_listing
+        .split("flush_attr:\n")
+        .nth(1)
+        .expect("flush_attr")
+        .split("\n\n")
+        .next()
+        .unwrap();
+    assert!(
+        !flush_body.contains("ld h, 0x00\n    add hl, de"),
+        "TVRAM[row].attr[0] should fold constant index into field offset:\n{flush_body}"
+    );
+
+    // Runtime verification
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    if let Some(&init) = out.symbols.get("__aun_startup_init") {
+        cpu.call(&mut hal, init, 0, 50_000);
+    }
+    cpu.call(&mut hal, out.symbols["blank_rep"], 0, 50_000);
+    assert_eq!(cpu.a, b' '.wrapping_add(b' '));
+    cpu.a = 2;
+    cpu.call(&mut hal, out.symbols["flush_attr"], 0, 50_000);
+    assert_eq!(cpu.a, 36);
+    assert_eq!(cpu.ram[0xD000 + 2 * 120 + 80], 36);
+}
+
 #[path = "support/lir_effects.rs"]
 mod lir_effects;

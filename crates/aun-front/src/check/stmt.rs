@@ -346,8 +346,13 @@ impl<'a> FnLowerer<'a> {
                     self.checker.error("cannot assign to immutable place", *span);
                     return;
                 }
-                if matches!(target_ty,IrType::Bcd{..}) && *op==AssignOp::Assign && !is_volatile {
-                    self.lower_expr_into(value,addr,&target_ty);
+                if !is_volatile
+                    && *op == AssignOp::Assign
+                    && (matches!(target_ty, IrType::Bcd { .. })
+                        || (matches!(value.kind, ExprKind::ArrayRepeat { .. })
+                            && matches!(&target_ty, IrType::Array { elem, .. } if elem.is_scalar())))
+                {
+                    self.lower_expr_into(value, addr, &target_ty);
                     return;
                 }
                 if let IrType::Bcd { digits } = target_ty

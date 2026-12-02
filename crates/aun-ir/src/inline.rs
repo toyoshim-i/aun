@@ -815,7 +815,8 @@ fn should_inline_site(
     } else {
         MAX_CALLER_INSTS_AFTER_INLINE
     };
-    if (!is_single_caller || callee_cost > MAX_SINGLE_CALLER_INSTS)
+    if !is_explicit_always
+        && (!is_single_caller || callee_cost > MAX_SINGLE_CALLER_INSTS)
         && caller_cost + callee_cost > caller_limit
     {
         return false;
