@@ -1911,13 +1911,13 @@ mod tests {
             fn test_mmio_and_fixed_static() {
                 G_STATE.x = 42u8;
                 G_STATE.y = 0x1234u16;
-                assert!(mem_read_u8(0xEC00) == 42u8);
-                assert!(mem_read_u16(0xEC01) == 0x1234u16);
+                assert!(unsafe { mem_read_u8(0xEC00) } == 42u8);
+                assert!(unsafe { mem_read_u16(0xEC01) } == 0x1234u16);
 
-                mem_write_u8(0xF3C8, 0x5Au8);
-                mem_write_u16(0xF3CA, 0xBEEFu16);
-                assert!(mem_read_u8(0xF3C8) == 0x5Au8);
-                assert!(mem_read_u16(0xF3CA) == 0xBEEFu16);
+                unsafe { mem_write_u8(0xF3C8, 0x5Au8) };
+                unsafe { mem_write_u16(0xF3CA, 0xBEEFu16) };
+                assert!(unsafe { mem_read_u8(0xF3C8) } == 0x5Au8);
+                assert!(unsafe { mem_read_u16(0xF3CA) } == 0xBEEFu16);
             }
         "#;
         let program = aun_front::compile_str(0, src).expect("compile should succeed");
@@ -3301,7 +3301,7 @@ mod bcd_fast_boundary_tests {
     #[test]
     fn numeric_conversion_portable_signed_boundaries_all_precisions(){
         for n in 1..=16u8 {
-            let mut src=String::new();for ty in ["i8","u8","i16","u16","i32","u32"]{src.push_str(&format!("pub fn cv_{ty}(x:{ty})->u32{{let value:bcd<{n}>=x as bcd<{n}>;{}value as u32}}",if n%2==1{format!("assert!(mem_read_u8(addr_of(value)+%{}u16)<=9u8);",n/2)}else{String::new()}));}
+            let mut src=String::new();for ty in ["i8","u8","i16","u16","i32","u32"]{src.push_str(&format!("pub fn cv_{ty}(x:{ty})->u32{{let value:bcd<{n}>=x as bcd<{n}>;{}value as u32}}",if n%2==1{format!("assert!(unsafe {{ mem_read_u8(addr_of(value)+%{}u16) }}<=9u8);",n/2)}else{String::new()}));}
             let raw=aun_front::compile_str(0,&src).unwrap();
             for portable in [false,true]{let mut p=raw.clone();if portable{aun_ir::bcd::lower_portable(&mut p);}aun_ir::opt::optimize_program(&mut p);aun_ir::verify::verify_program(&p).unwrap();
                 for ty in ["i8","u8","i16","u16","i32","u32"]{let fid=p.functions.iter().find(|f|f.name==format!("cv_{ty}")).unwrap().id;

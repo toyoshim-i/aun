@@ -148,8 +148,8 @@
                 G_STATE.lives = v;
                 G_STATE.score = 1234u16;
                 _EXT_COUNT = _EXT_COUNT +% 1u16;
-                mem_write_u8(0xF3C8, _EXT_FLAGS +% v);
-                mem_write_u16(0xF3CA, G_STATE.score);
+                unsafe { mem_write_u8(0xF3C8, _EXT_FLAGS +% v) };
+                unsafe { mem_write_u16(0xF3CA, G_STATE.score) };
             }
         "#;
         let prog = crate::compile_str(0, src).expect("should compile");
@@ -307,11 +307,11 @@
                 let p1: u16 = addr_of(_ext_cb);
                 let p2: u16 = addr_of(_bios_chput);
                 _bios_chput(0x41u8);
-                call_u16(p0);
-                call_u16(p1, 7u8);
+                unsafe { call_u16(p0) };
+                unsafe { call_u16(p1, 7u8) };
                 let v1 = _g_vrtc_ticks +% LOCAL_TICK;
-                let v2 = mem_read_u8_volatile(0x0099u16);
-                mem_write_u16_volatile(0xF000u16, p2);
+                let v2 = unsafe { mem_read_u8_volatile(0x0099u16) };
+                unsafe { mem_write_u16_volatile(0xF000u16, p2) };
                 _c_stack_fn(1u8, f, v1 +% v2, 0x1234u16)
             }
         "#;
@@ -1826,7 +1826,7 @@ fn issue109_enum_fallback_requires_a_value_proof() {
         ),
         (
             "static mut SC: E = E::A;",
-            "pub fn raw_write(raw:u8) { mem_write_u8(0x9000u16, raw); }",
+            "pub fn raw_write(raw:u8) { unsafe { mem_write_u8(0x9000u16, raw) }; }",
             false,
         ),
         (
@@ -1885,7 +1885,7 @@ fn issue112_unrelated_writers_and_isr_preserve_private_byte_enum_proof() {
     "#;
     for (label, extra) in [
         ("extern_asm", r#"extern "asm" { fn _ext(); } pub fn g() { _ext(); }"#),
-        ("raw_write", "pub fn g() { mem_write_u8(0xE000u16, 1u8); }"),
+        ("raw_write", "pub fn g() { unsafe { mem_write_u8(0xE000u16, 1u8) }; }"),
         ("fixed_static", "static mut HW: u8 @ 0xE000; pub fn g() { HW = 1u8; }"),
         ("mem_fill", "static mut BUF: [u8; 16] = [0u8; 16]; pub fn g() { BUF = [0u8; 16]; }"),
         (
@@ -1939,7 +1939,7 @@ fn issue109_wide_raw_read_does_not_inherit_a_byte_global_value() {
         enum Wide:u16 { A=0, B=2 }
         static mut BYTE:u8=0u8;
         pub fn dispatch()->u8 {
-            match (mem_read_u16(addr_of(BYTE)) as Wide) { Wide::A=>1u8, Wide::B=>2u8 }
+            match (unsafe { mem_read_u16(addr_of(BYTE)) } as Wide) { Wide::A=>1u8, Wide::B=>2u8 }
         }
     "#;
     let mut p = crate::compile_str(0, src).unwrap();
@@ -2330,6 +2330,46 @@ fn phase3_struct_defaults_update_syntax_and_rejections() {
         assert!(
             crate::compile_str(0, bad).is_err(),
             "expected error for: {bad}"
+        );
+    }
+}
+
+#[test]
+fn issue131_unsafe_boundary_blocks_and_fn() {
+    let ok_src = r#"
+        struct Helper { base: u16 }
+        impl Helper {
+            unsafe fn read(&self) -> u8 {
+                mem_read_u8(self.base)
+            }
+        }
+        unsafe fn raw_poke(addr: u16, val: u8) {
+            mem_write_u8(addr, val);
+        }
+        pub fn run(addr: u16, fp: u16) -> u8 {
+            let h = Helper { base: addr };
+            unsafe {
+                raw_poke(addr, 7u8);
+                call_u16(fp, 1u8);
+                h.read() +% mem_read_u8(addr +% 1u16)
+            }
+        }
+    "#;
+    let prog = crate::compile_str(0, ok_src).expect("valid unsafe usage should compile");
+    aun_ir::verify::verify_program(&prog).expect("IR must verify");
+
+    for bad in [
+        "pub fn f(a: u16) -> u8 { mem_read_u8(a) }",
+        "pub fn f(a: u16) -> u16 { mem_read_u16(a) }",
+        "pub fn f(a: u16) { mem_write_u8(a, 1u8); }",
+        "pub fn f(a: u16) { mem_write_u16(a, 1u16); }",
+        "pub fn f(fp: u16) { call_u16(fp); }",
+        "unsafe fn g() {} pub fn f() { g(); }",
+        "struct S { x: u8 } impl S { unsafe fn g(&self) {} } pub fn f(s: &S) { s.g(); }",
+    ] {
+        assert!(
+            crate::compile_str(0, bad).is_err(),
+            "expected unsafe boundary error for: {bad}"
         );
     }
 }

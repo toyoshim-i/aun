@@ -168,6 +168,29 @@ fn reset_stage() {
   - `S { f1: v1, ..base }`: copies all omitted fields from `base` (of type `S`). Scalar override expressions are evaluated before writing the destination, so self-updates such as `s = Pair { a: s.b, b: s.a, ..s };` are safe.
 - **State buffers (`#[zero_on_enter]`)**: State-scoped `#[zero_on_enter]` buffers zero-fill their storage on state entry and then apply any non-zero declared struct field defaults consistently.
 
+### 2.8 `unsafe` Blocks and `unsafe fn`
+Operations that bypass static type or bounds safety must be enclosed in an `unsafe { ... }` block or an `unsafe fn` (including `unsafe` methods in `impl` / `machine` blocks):
+
+```rust
+unsafe fn poke(addr: u16, val: u8) {
+    mem_write_u8(addr, val);
+}
+
+pub fn update_vram(addr: u16, cb: u16) -> u8 {
+    unsafe {
+        poke(addr, 0x20u8);
+        call_u16(cb);
+        mem_read_u8(addr)
+    }
+}
+```
+
+- **Operations requiring `unsafe`**:
+  - Raw untyped memory reads/writes: `mem_read_u8`, `mem_read_u8_volatile`, `mem_read_u16`, `mem_read_u16_volatile`, `mem_write_u8`, `mem_write_u8_volatile`, `mem_write_u16`, `mem_write_u16_volatile`.
+  - Raw untyped indirect calls: `call_u16`.
+  - Calling any user-defined `unsafe fn` or `unsafe` method.
+- **Prefer safe primitives**: Use typed references (`&T` / `&mut T`), fixed-address typed statics (`static mut X: T @ 0x...`), `#[zero_on_enter]` state buffers, and compact default resets (`STATE = StageState { .. };`) instead of raw memory loops.
+
 ---
 
 ## 3. Second-Class References & Borrow Rules (AD-3)

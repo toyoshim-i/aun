@@ -122,7 +122,7 @@ impl Checker {
         if let Some(sig) = self.fn_sigs.get(&name) {
             return Some(sig.id);
         }
-        let text = format!("#[inline(never)] fn {name}({params})->{ret}{{ {body} }}");
+        let text = format!("#[inline(never)] fn {name}({params})->{ret}{{ unsafe {{ {body} }} }}");
         let file = match Parser::parse_str(u16::MAX, &text) {
             Ok(f) => f,
             Err(e) => {

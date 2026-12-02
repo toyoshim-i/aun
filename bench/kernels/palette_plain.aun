@@ -44,8 +44,8 @@ fn fade_palette(pal_idx: u8, dir: u8) {
     for step in 0u8..8u8 {
         let lv: u8 = if dir != 0u8 { step } else { 7u8 -% step };
         for i in 0u8..8u8 {
-            let prb: u8 = mem_read_u8(base +% (i as u16));
-            let pg: u8 = mem_read_u8(base +% 8u16 +% (i as u16));
+            let prb: u8 = unsafe { mem_read_u8(base +% (i as u16)) };
+            let pg: u8 = unsafe { mem_read_u8(base +% 8u16 +% (i as u16)) };
             let r: u8 = (((prb >> 3u8) & 7u8) *% lv) / 7u8;
             let b: u8 = ((prb & 7u8) *% lv) / 7u8;
             let gv: u8 = ((pg & 7u8) *% lv) / 7u8;
@@ -61,8 +61,8 @@ fn flash_to_palette(pal_idx: u8) {
     let base: u16 = addr_of(PALS) +% ((pal_idx as u16) << 4u16);
     for step in 0u8..8u8 {
         for i in 0u8..8u8 {
-            let prb: u8 = mem_read_u8(base +% (i as u16));
-            let pg: u8 = mem_read_u8(base +% 8u16 +% (i as u16));
+            let prb: u8 = unsafe { mem_read_u8(base +% (i as u16)) };
+            let pg: u8 = unsafe { mem_read_u8(base +% 8u16 +% (i as u16)) };
             let r0: u8 = (prb >> 3u8) & 7u8;
             let b0: u8 = prb & 7u8;
             let g0: u8 = pg & 7u8;

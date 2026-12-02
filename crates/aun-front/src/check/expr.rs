@@ -815,6 +815,14 @@ impl<'a> FnLowerer<'a> {
                             | "mem_read_u16"
                             | "mem_read_u16_volatile"
                     ) {
+                        if self.unsafe_depth == 0 {
+                            self.checker.error(
+                                format!(
+                                    "`{name}` is unsafe and requires an `unsafe {{ ... }}` block or `unsafe fn`"
+                                ),
+                                expr.span,
+                            );
+                        }
                         let volatile = name.ends_with("_volatile");
                         let read_ty = if name.starts_with("mem_read_u16") {
                             IrType::Int(IntType::U16)
@@ -845,6 +853,14 @@ impl<'a> FnLowerer<'a> {
                             | "mem_write_u16"
                             | "mem_write_u16_volatile"
                     ) {
+                        if self.unsafe_depth == 0 {
+                            self.checker.error(
+                                format!(
+                                    "`{name}` is unsafe and requires an `unsafe {{ ... }}` block or `unsafe fn`"
+                                ),
+                                expr.span,
+                            );
+                        }
                         let volatile = name.ends_with("_volatile");
                         let val_ty = if name.starts_with("mem_write_u16") {
                             IrType::Int(IntType::U16)
@@ -907,6 +923,12 @@ impl<'a> FnLowerer<'a> {
                         return Some((addr, IrType::Int(IntType::U16)));
                     }
                     if name == "call_u16" {
+                        if self.unsafe_depth == 0 {
+                            self.checker.error(
+                                "`call_u16` is unsafe and requires an `unsafe { ... }` block or `unsafe fn`",
+                                expr.span,
+                            );
+                        }
                         if !(1..=3).contains(&args.len()) {
                             self.checker.error(
                                 "`call_u16` expects 1 to 3 arguments (addr: u16, [arg0], [arg1])",
@@ -2031,6 +2053,12 @@ impl<'a> FnLowerer<'a> {
                         self.emit(IrInst::CriticalExit);
                     }
                 }
+                res.or(Some((0, IrType::Unit)))
+            }
+            ExprKind::Unsafe { body } => {
+                self.unsafe_depth += 1;
+                let res = self.lower_block(body, expected);
+                self.unsafe_depth -= 1;
                 res.or(Some((0, IrType::Unit)))
             }
             ExprKind::Goto { state_name, fields } => {
@@ -3403,6 +3431,14 @@ impl<'a> FnLowerer<'a> {
         param_offset: usize,
         span: Span,
     ) -> Option<(ValueId, IrType)> {
+        if sig.is_unsafe && self.unsafe_depth == 0 {
+            self.checker.error(
+                format!(
+                    "call to unsafe function `{name}` requires an `unsafe {{ ... }}` block or `unsafe fn`"
+                ),
+                span,
+            );
+        }
         let expected_arg_count = sig.params.len().saturating_sub(param_offset);
         if args.len() != expected_arg_count {
             self.checker.error(

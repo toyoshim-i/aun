@@ -2646,8 +2646,8 @@ mod tests {
                 G_STATE.lives = v;
                 G_STATE.score = w;
                 _EXT_VAL = _EXT_VAL +% 1u16;
-                mem_write_u8(0xF3C8, v);
-                mem_write_u16(0xF3CA, w);
+                unsafe { mem_write_u8(0xF3C8, v) };
+                unsafe { mem_write_u16(0xF3CA, w) };
             }
         "#;
         let prog = aun_front::compile_str(0, src).expect("compile should succeed");
@@ -2765,7 +2765,7 @@ mod tests {
                 let c: Cmd = Cmd { addr: 0xC000u16, val: v };
                 ACC = ACC +% (c.val as u16);
                 send_cmd(c.addr, c.val);
-                mem_write_u8(0xC002u16, v);
+                unsafe { mem_write_u8(0xC002u16, v) };
                 ACC
             }
         "#;
@@ -3523,9 +3523,9 @@ mod tests {
     fn issue52_u16_bitpack_8bit_de_accumulators_and_soundness() {
         let src = r#"
             pub fn pack_bbb88(b: u8, c: u8, d: u8) -> u16 {
-                (mem_read_u8(0xF01Eu16) as u16)
-                    | (((mem_read_u8(0xF022u16) & 0x03u8) as u16) << 3)
-                    | (((mem_read_u8(0xF01Fu16) & 0x07u8) as u16) << 5)
+                (unsafe { mem_read_u8(0xF01Eu16) } as u16)
+                    | (((unsafe { mem_read_u8(0xF022u16) } & 0x03u8) as u16) << 3)
+                    | (((unsafe { mem_read_u8(0xF01Fu16) } & 0x07u8) as u16) << 5)
                     | ((b as u16) << 8)
                     | ((c as u16) << 10)
                     | ((d as u16) << 13)

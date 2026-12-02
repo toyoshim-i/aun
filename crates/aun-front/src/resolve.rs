@@ -675,7 +675,8 @@ impl Resolver {
             }
             ExprKind::Block(blk)
             | ExprKind::WithBank { body: blk, .. }
-            | ExprKind::Critical { body: blk } => {
+            | ExprKind::Critical { body: blk }
+            | ExprKind::Unsafe { body: blk } => {
                 let mut sub = locals.to_vec();
                 self.rewrite_block(mod_id, blk, &mut sub);
             }

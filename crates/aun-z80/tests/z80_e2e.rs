@@ -2137,16 +2137,16 @@ _EXT_STRUCT::
 
         pub fn run_io_and_shared(tag: u8, tvram_word: u16) -> u16 {
             G_STATE.x = tag;
-            G_STATE.y = mem_read_u8(0xEC10) +% 3u8;
-            G_STATE.score = mem_read_u16(0xEC12) +% tvram_word;
+            G_STATE.y = unsafe { mem_read_u8(0xEC10) } +% 3u8;
+            G_STATE.score = unsafe { mem_read_u16(0xEC12) } +% tvram_word;
 
             _EXT_U16 = _EXT_U16 +% 0x0102u16;
             _EXT_STRUCT.lo = G_STATE.x;
             _EXT_STRUCT.hi = G_STATE.y;
             _EXT_STRUCT.w = _EXT_U16;
 
-            mem_write_u8(0xF3C8, G_STATE.y);
-            mem_write_u16(0xF3CA, G_STATE.score);
+            unsafe { mem_write_u8(0xF3C8, G_STATE.y) };
+            unsafe { mem_write_u16(0xF3CA, G_STATE.score) };
 
             G_STATE.score
         }
@@ -2653,23 +2653,23 @@ _ext_cb::
         }
 
         fn helper_u16(v: u16) {
-            mem_write_u16_volatile(0xF202u16, v +% (_VDP_TICK as u16));
+            unsafe { mem_write_u16_volatile(0xF202u16, v +% (_VDP_TICK as u16)) };
         }
 
         pub fn check_issue10(flag: u8) -> u16 {
             _bios_poke(0x42u8);
             let poke_addr: u16 = addr_of(_bios_poke);
-            call_u16(poke_addr, 0x77u8);
+            unsafe { call_u16(poke_addr, 0x77u8) };
 
             let cb_addr: u16 = addr_of(_ext_cb);
-            call_u16(cb_addr, 5u8);
+            unsafe { call_u16(cb_addr, 5u8) };
 
             let h_addr: u16 = addr_of(helper_u16);
-            call_u16(h_addr, 0x1200u16);
+            unsafe { call_u16(h_addr, 0x1200u16) };
 
             let mut p = Pair { a: 10u16, b: 20u16 };
             let bp_addr: u16 = addr_of(bump_pair);
-            call_u16(bp_addr, &mut p);
+            unsafe { call_u16(bp_addr, &mut p) };
 
             let mut acc: u16 = 0u16;
             let mut i: u8 = 0u8;
@@ -2677,8 +2677,8 @@ _ext_cb::
                 acc = acc +% _ext_stack_calc(1u8, i, flag, 0x0100u16);
                 i = i +% 1u8;
             }
-            let r1 = mem_read_u8_volatile(0xF210u16);
-            let r2 = mem_read_u8_volatile(0xF210u16);
+            let r1 = unsafe { mem_read_u8_volatile(0xF210u16) };
+            let r2 = unsafe { mem_read_u8_volatile(0xF210u16) };
             acc +% p.a +% p.b +% (r1 as u16) +% (r2 as u16)
         }
 "#;
@@ -6490,7 +6490,7 @@ fn z80_e2e_hud_mem_write_ldir_slice_osr_and_aligned256_store() {
         pub fn tvram_flush(dst: u16) {
             let col0: u16 = 2u16;
             for i in 0u8..44u8 {
-                mem_write_u8(dst +% col0 +% (i as u16), G_HUD.line[i as u16]);
+                unsafe { mem_write_u8(dst +% col0 +% (i as u16), G_HUD.line[i as u16]) };
             }
         }
 
@@ -6514,13 +6514,13 @@ fn z80_e2e_hud_mem_write_ldir_slice_osr_and_aligned256_store() {
 
         pub fn read_vram_loop(src: u16) {
             for i in 0u8..44u8 {
-                G_HUD.line[i as u16] = mem_read_u8(src +% (i as u16));
+                G_HUD.line[i as u16] = unsafe { mem_read_u8(src +% (i as u16)) };
             }
         }
 
         pub fn fill_vram_loop(dst: u16) {
             for i in 0u8..20u8 {
-                mem_write_u8(dst +% (i as u16), 0x20u8);
+                unsafe { mem_write_u8(dst +% (i as u16), 0x20u8) };
             }
         }
 
@@ -7279,7 +7279,7 @@ fn z80_e2e_issue41_slice_copy_loop_no_dead_len_and_reg_osr() {
                 if ch == 0u8 {
                     return c;
                 }
-                mem_write_u8(0xF100u16 +% (c as u16), ch);
+                unsafe { mem_write_u8(0xF100u16 +% (c as u16), ch) };
                 c = c +% 1u8;
                 i = i +% 1u16;
             }
@@ -8997,9 +8997,9 @@ fn z80_e2e_issue51_load_sinking_reordering_and_hl_walk() {
 fn z80_e2e_issue52_u16_bitpack_8bit_de_accumulators_and_spillover_soundness() {
     let src = r#"
         pub fn pack_bbb88(b: u8, c: u8, d: u8) -> u16 {
-            (mem_read_u8(0xF01Eu16) as u16)
-                | (((mem_read_u8(0xF022u16) & 0x03u8) as u16) << 3)
-                | (((mem_read_u8(0xF01Fu16) & 0x07u8) as u16) << 5)
+            (unsafe { mem_read_u8(0xF01Eu16) } as u16)
+                | (((unsafe { mem_read_u8(0xF022u16) } & 0x03u8) as u16) << 3)
+                | (((unsafe { mem_read_u8(0xF01Fu16) } & 0x07u8) as u16) << 5)
                 | ((b as u16) << 8)
                 | ((c as u16) << 10)
                 | ((d as u16) << 13)
@@ -9058,9 +9058,9 @@ fn z80_e2e_issue52_u16_bitpack_8bit_de_accumulators_and_spillover_soundness() {
         }
 
         pub fn main() -> u16 {
-            mem_write_u8(0xF01Eu16, 0x05u8);
-            mem_write_u8(0xF022u16, 0xFEu8); // & 0x03 = 2 -> << 3 = 0x0010
-            mem_write_u8(0xF01Fu16, 0xABu8); // & 0x07 = 3 -> << 5 = 0x0060
+            unsafe { mem_write_u8(0xF01Eu16, 0x05u8) };
+            unsafe { mem_write_u8(0xF022u16, 0xFEu8) }; // & 0x03 = 2 -> << 3 = 0x0010
+            unsafe { mem_write_u8(0xF01Fu16, 0xABu8) }; // & 0x07 = 3 -> << 5 = 0x0060
             // low = 0x05 | 0x10 | 0x60 = 0x75
             // high: b=0x03 -> 0x0300, c=0x05 -> 0x1400, d=0x06 -> 0xC000 => 0xD700
             let r1 = pack_bbb88(0x03u8, 0x05u8, 0x06u8);
@@ -15020,8 +15020,8 @@ fn z80_e2e_issue116_two_level_indexing_hoist_and_osr() {
         pub fn fade_a(pal_idx: u8, lv: u8) -> u16 {
             let base: u16 = addr_of(PALS) +% ((pal_idx as u16) << 4u16);
             for i in 0u8..8u8 {
-                let prb: u8 = mem_read_u8(base +% (i as u16));
-                let pg: u8 = mem_read_u8(base +% 8u16 +% (i as u16));
+                let prb: u8 = unsafe { mem_read_u8(base +% (i as u16)) };
+                let pg: u8 = unsafe { mem_read_u8(base +% 8u16 +% (i as u16)) };
                 RB[i as u16] = ((((prb >> 3u8) & 7u8) *% lv / 7u8) << 3u8) | ((prb & 7u8) *% lv / 7u8);
                 G[i as u16] = 0x40u8 | ((pg & 7u8) *% lv / 7u8);
             }
@@ -18557,8 +18557,8 @@ fn z80_e2e_issue155_call_u16_uses_jp_hl_without_iy_save() {
         }
 
         pub fn run() -> u8 {
-            call_u16(FP, V);
-            call_u16(FP, V +% 1u8);
+            unsafe { call_u16(FP, V) };
+            unsafe { call_u16(FP, V +% 1u8) };
             ACC
         }
     "#;

@@ -48,11 +48,11 @@ pub fn tally_step(clears: u8, mult: u8) {
 
 pub fn tally_draw_score() {
     let mut s: u32 = G_STATE.score;
-    let row: u8 = mem_read_u8(0xEC10u16);
+    let row: u8 = unsafe { mem_read_u8(0xEC10u16) };
     let dst: u16 = 0xF3C8u16 +% (row as u16) *% 80u16 +% 8u16;
     for i in 0u8..8u8 {
         let d: u8 = (s % 10u32) as u8;
-        mem_write_u8(dst -% (i as u16), 48u8 +% d);
+        unsafe { mem_write_u8(dst -% (i as u16), 48u8 +% d) };
         s = s / 10u32;
     }
 }

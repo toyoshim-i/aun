@@ -15,6 +15,7 @@ impl<'a> FnLowerer<'a> {
     }
 
     pub(super) fn lower_fn(&mut self, f: &FnDecl) {
+        self.unsafe_depth = usize::from(f.is_unsafe);
         self.emit_param_range_asserts(f.span);
         // BCD values use the aggregate ABI but parameters retain value semantics.
         for p in &f.params {

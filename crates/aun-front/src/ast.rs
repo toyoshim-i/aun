@@ -176,6 +176,7 @@ pub struct OnStateBlock {
 pub struct FnDecl {
     pub attrs: Vec<Attr>,
     pub is_pub: bool,
+    pub is_unsafe: bool,
     pub name: String,
     pub params: Vec<Param>,
     pub ret_ty: Option<TypeExpr>,
@@ -442,6 +443,9 @@ pub enum ExprKind {
         body: Block,
     },
     Critical {
+        body: Block,
+    },
+    Unsafe {
         body: Block,
     },
     Goto {

@@ -1574,6 +1574,7 @@ impl Checker {
                             FnSig {
                                 id,
                                 is_extern: true,
+                                is_unsafe: false,
                                 param_ranges: vec![None; sig_params.len()],
                                 params: sig_params,
                                 ret_ty,
@@ -1673,6 +1674,7 @@ impl Checker {
                 FnSig {
                     id,
                     is_extern: false,
+                    is_unsafe: f.is_unsafe,
                     params: sig_params.clone(),
                     param_ranges,
                     ret_ty: ret_ty.clone(),

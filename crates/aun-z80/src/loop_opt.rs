@@ -11762,25 +11762,25 @@ static mut G_HUD: Hud = Hud { line: [0u8; 44] };
 pub fn tvram_flush(dst: u16) {
     let col0: u16 = 2u16;
     for i in 0u8..44u8 {
-        mem_write_u8(dst +% col0 +% (i as u16), G_HUD.line[i as u16]);
+        unsafe { mem_write_u8(dst +% col0 +% (i as u16), G_HUD.line[i as u16]) };
     }
 }
 
 pub fn read_vram_loop(src: u16) {
     for i in 0u8..44u8 {
-        G_HUD.line[i as u16] = mem_read_u8(src +% (i as u16));
+        G_HUD.line[i as u16] = unsafe { mem_read_u8(src +% (i as u16)) };
     }
 }
 
 pub fn fill_vram_loop(dst: u16) {
     for i in 0u8..32u8 {
-        mem_write_u8(dst +% (i as u16), 0x20u8);
+        unsafe { mem_write_u8(dst +% (i as u16), 0x20u8) };
     }
 }
 
 pub fn fixed_overlap_copy() {
     for i in 0u8..16u8 {
-        mem_write_u8(0xD001u16 +% (i as u16), mem_read_u8(0xD000u16 +% (i as u16)));
+        unsafe { mem_write_u8(0xD001u16 +% (i as u16), mem_read_u8(0xD000u16 +% (i as u16))) };
     }
 }
 "#;
@@ -11923,7 +11923,7 @@ pub fn put_str(col: u8, s: &const [u8]) -> u8 {
         if ch == 0u8 {
             return c;
         }
-        mem_write_u8(0xF100u16 +% (c as u16), ch);
+        unsafe { mem_write_u8(0xF100u16 +% (c as u16), ch) };
         c = c +% 1u8;
         i = i +% 1u16;
     }
@@ -13074,9 +13074,9 @@ pub fn sum_cols(base: u16) -> u8 {
     let mut i: u8 = 0u8;
     while i < 4u8 {
         let i16: u16 = i as u16;
-        acc = acc +% mem_read_u8(base +% i16);
-        acc = acc +% mem_read_u8(p4 +% i16);
-        acc = acc +% mem_read_u8(p8 +% i16);
+        acc = acc +% unsafe { mem_read_u8(base +% i16) };
+        acc = acc +% unsafe { mem_read_u8(p4 +% i16) };
+        acc = acc +% unsafe { mem_read_u8(p8 +% i16) };
         i = i +% 1u8;
     }
     acc

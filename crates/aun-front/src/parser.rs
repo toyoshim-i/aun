@@ -216,7 +216,19 @@ impl Parser {
             self.bump();
         }
         match self.peek_kind() {
-            TokenKind::Fn => self.parse_fn(attrs, is_pub).map(Item::Fn),
+            TokenKind::Fn => self.parse_fn(attrs, is_pub, false).map(Item::Fn),
+            TokenKind::Unsafe => {
+                self.bump();
+                if !self.check(&TokenKind::Fn) {
+                    let span = self.peek().span;
+                    self.diagnostics.push(Diagnostic::error(
+                        format!("expected `fn` after `unsafe`, found `{:?}`", self.peek_kind()),
+                        span,
+                    ));
+                    return None;
+                }
+                self.parse_fn(attrs, is_pub, true).map(Item::Fn)
+            }
             TokenKind::Struct => self.parse_struct(attrs, is_pub).map(Item::Struct),
             TokenKind::Enum => self.parse_enum(attrs, is_pub).map(Item::Enum),
             TokenKind::Type => self.parse_type_alias(attrs, is_pub).map(Item::TypeAlias),
@@ -250,7 +262,7 @@ impl Parser {
         }
     }
 
-    fn parse_fn(&mut self, attrs: Vec<Attr>, is_pub: bool) -> Option<FnDecl> {
+    fn parse_fn(&mut self, attrs: Vec<Attr>, is_pub: bool, is_unsafe: bool) -> Option<FnDecl> {
         let start = self.bump().span; // fn
         let (name, _) = self.expect_ident("expected function name")?;
         self.expect(&TokenKind::LParen, "expected `(`")?;
@@ -310,6 +322,7 @@ impl Parser {
         Some(FnDecl {
             attrs,
             is_pub,
+            is_unsafe,
             name,
             params,
             ret_ty,
@@ -332,8 +345,9 @@ impl Parser {
         while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
             let m_attrs = self.parse_attrs();
             let m_pub = self.eat(&TokenKind::Pub);
+            let m_unsafe = self.eat(&TokenKind::Unsafe);
             if self.check(&TokenKind::Fn) {
-                if let Some(m) = self.parse_fn(m_attrs, m_pub) {
+                if let Some(m) = self.parse_fn(m_attrs, m_pub, m_unsafe) {
                     methods.push(m);
                 } else {
                     return None;
@@ -895,7 +909,8 @@ impl Parser {
                     while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
                         let mattrs = self.parse_attrs();
                         let mpub = self.eat(&TokenKind::Pub);
-                        if let Some(m) = self.parse_fn(mattrs, mpub) {
+                        let munsafe = self.eat(&TokenKind::Unsafe);
+                        if let Some(m) = self.parse_fn(mattrs, mpub, munsafe) {
                             smethods.push(m);
                         } else {
                             self.bump();
@@ -908,9 +923,10 @@ impl Parser {
                         span: start,
                     });
                 }
-                TokenKind::Fn | TokenKind::Pub => {
+                TokenKind::Fn | TokenKind::Pub | TokenKind::Unsafe => {
                     let mpub = self.eat(&TokenKind::Pub);
-                    if let Some(m) = self.parse_fn(item_attrs, mpub) {
+                    let munsafe = self.eat(&TokenKind::Unsafe);
+                    if let Some(m) = self.parse_fn(item_attrs, mpub, munsafe) {
                         methods.push(m);
                     }
                 }
@@ -1885,6 +1901,7 @@ impl Parser {
                             | ExprKind::Block(_)
                             | ExprKind::WithBank { .. }
                             | ExprKind::Critical { .. }
+                            | ExprKind::Unsafe { .. }
                     ) {
                         stmts.push(Stmt::Expr(expr));
                     } else {
@@ -2109,6 +2126,15 @@ impl Parser {
     fn parse_primary(&mut self, allow_struct_lit: bool) -> Option<Expr> {
         let tok = self.peek().clone();
         match tok.kind {
+            TokenKind::Unsafe => {
+                self.bump();
+                let body = self.parse_block()?;
+                let end = body.span.end;
+                Some(Expr {
+                    kind: ExprKind::Unsafe { body },
+                    span: Span::new(tok.span.file_id, tok.span.start, end),
+                })
+            }
             TokenKind::IntLit { value, suffix } => {
                 self.bump();
                 Some(Expr {

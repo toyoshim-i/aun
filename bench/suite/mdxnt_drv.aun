@@ -206,15 +206,15 @@ fn fm_load_voice(fm_ch: u8, c: &mut MdxntCh, vnum: u8) {
     while op < 4u8 {
         let off: u8 = (op << 2u8) +% fm_ch;
         let op16: u16 = op as u16;
-        _mdxnt_opn_write(0x30u8 +% off, mem_read_u8(vp +% op16));
-        c.fm_tl[op] = mem_read_u8(vp +% 4u16 +% op16);
-        _mdxnt_opn_write(0x50u8 +% off, mem_read_u8(vp +% 8u16 +% op16));
-        _mdxnt_opn_write(0x60u8 +% off, mem_read_u8(vp +% 12u16 +% op16));
-        _mdxnt_opn_write(0x70u8 +% off, mem_read_u8(vp +% 16u16 +% op16));
-        _mdxnt_opn_write(0x80u8 +% off, mem_read_u8(vp +% 20u16 +% op16));
+        _mdxnt_opn_write(0x30u8 +% off, unsafe { mem_read_u8(vp +% op16) });
+        c.fm_tl[op] = unsafe { mem_read_u8(vp +% 4u16 +% op16) };
+        _mdxnt_opn_write(0x50u8 +% off, unsafe { mem_read_u8(vp +% 8u16 +% op16) });
+        _mdxnt_opn_write(0x60u8 +% off, unsafe { mem_read_u8(vp +% 12u16 +% op16) });
+        _mdxnt_opn_write(0x70u8 +% off, unsafe { mem_read_u8(vp +% 16u16 +% op16) });
+        _mdxnt_opn_write(0x80u8 +% off, unsafe { mem_read_u8(vp +% 20u16 +% op16) });
         op = op +% 1u8;
     }
-    let fb_con: u8 = mem_read_u8(vp +% 24u16);
+    let fb_con: u8 = unsafe { mem_read_u8(vp +% 24u16) };
     c.fm_con = fb_con & 7u8;
     _mdxnt_opn_write(0xB0u8 +% fm_ch, fb_con);
     fm_apply_tl(fm_ch, c);
@@ -317,7 +317,7 @@ fn next_is_tie(p_in: u16) -> u8 {
     let mut guard: u8 = 16u8;
     while guard > 0u8 {
         guard = guard -% 1u8;
-        let b: u8 = mem_read_u8(p);
+        let b: u8 = unsafe { mem_read_u8(p) };
         if b == 0xF7u8 {
             return 1u8;
         }
@@ -568,7 +568,7 @@ fn step_channel(c: &mut MdxntCh, slot: u8) {
     // 2. Fetch next MDX-compatible command(s) until a note/rest or end
     while cmd_guard > 0u8 {
         cmd_guard = cmd_guard -% 1u8;
-        let cmd: u8 = mem_read_u8(c.ptr);
+        let cmd: u8 = unsafe { mem_read_u8(c.ptr) };
         c.ptr = c.ptr +% 1u16;
 
         if cmd < 0x80u8 {
@@ -594,7 +594,7 @@ fn step_channel(c: &mut MdxntCh, slot: u8) {
         if cmd < 0xE0u8 {
             // Note
             let note: u8 = cmd -% 0x80u8;
-            let ticks: u16 = (mem_read_u8(c.ptr) as u16) +% 1u16;
+            let ticks: u16 = (unsafe { mem_read_u8(c.ptr) } as u16) +% 1u16;
             c.ptr = c.ptr +% 1u16;
             let mut oct: u8 = 0u8;
             let mut semi: u8 = note;
@@ -711,13 +711,13 @@ fn step_channel(c: &mut MdxntCh, slot: u8) {
 
         // Extended MDX commands 0xE0..0xFF
         if cmd == 0xFFu8 {
-            let tb: u8 = mem_read_u8(c.ptr);
+            let tb: u8 = unsafe { mem_read_u8(c.ptr) };
             c.ptr = c.ptr +% 1u16;
             if is_se == 0u8 || bgm_any_active() == 0u8 {
                 _mdxnt_opn_write(0x26u8, tb);
             }
         } else if cmd == 0xFDu8 {
-            let v: u8 = mem_read_u8(c.ptr);
+            let v: u8 = unsafe { mem_read_u8(c.ptr) };
             c.ptr = c.ptr +% 1u16;
             c.voice = v;
             if is_fm != 0u8 {
@@ -728,7 +728,7 @@ fn step_channel(c: &mut MdxntCh, slot: u8) {
                 fm_load_voice(hw_ch, c, v);
             }
         } else if cmd == 0xFBu8 {
-            let v: u8 = mem_read_u8(c.ptr) & 15u8;
+            let v: u8 = unsafe { mem_read_u8(c.ptr) } & 15u8;
             c.ptr = c.ptr +% 1u16;
             c.vol = v;
             if is_fm != 0u8 {
@@ -755,12 +755,12 @@ fn step_channel(c: &mut MdxntCh, slot: u8) {
                 ssg_sync_vol(c, hw_ch, can_out);
             }
         } else if cmd == 0xF8u8 {
-            c.q = mem_read_u8(c.ptr);
+            c.q = unsafe { mem_read_u8(c.ptr) };
             c.ptr = c.ptr +% 1u16;
         } else if cmd == 0xF7u8 {
             c.tie = 1u8;
         } else if cmd == 0xF6u8 {
-            let cnt: u8 = mem_read_u8(c.ptr);
+            let cnt: u8 = unsafe { mem_read_u8(c.ptr) };
             c.ptr = c.ptr +% 2u16;
             if c.rep_sp < MDXNT_REP_DEPTH {
                 let sp: u8 = c.rep_sp;
@@ -768,7 +768,7 @@ fn step_channel(c: &mut MdxntCh, slot: u8) {
                 c.rep_sp = sp +% 1u8;
             }
         } else if cmd == 0xF5u8 {
-            let rel: u16 = mem_read_u16(c.ptr);
+            let rel: u16 = unsafe { mem_read_u16(c.ptr) };
             c.ptr = c.ptr +% 2u16;
             if c.rep_sp > 0u8 {
                 let top: u8 = c.rep_sp -% 1u8;
@@ -780,7 +780,7 @@ fn step_channel(c: &mut MdxntCh, slot: u8) {
                 }
             }
         } else if cmd == 0xF4u8 {
-            let rel: u16 = mem_read_u16(c.ptr);
+            let rel: u16 = unsafe { mem_read_u16(c.ptr) };
             c.ptr = c.ptr +% 2u16;
             if c.rep_sp > 0u8 {
                 let top: u8 = c.rep_sp -% 1u8;
@@ -790,16 +790,16 @@ fn step_channel(c: &mut MdxntCh, slot: u8) {
                 }
             }
         } else if cmd == 0xF3u8 {
-            c.detune = mem_read_u16(c.ptr) as i16;
+            c.detune = unsafe { mem_read_u16(c.ptr) } as i16;
             c.ptr = c.ptr +% 2u16;
         } else if cmd == 0xF2u8 {
-            c.sweep = mem_read_u16(c.ptr) as i16;
+            c.sweep = unsafe { mem_read_u16(c.ptr) } as i16;
             c.ptr = c.ptr +% 2u16;
         } else if cmd == 0xEEu8 {
-            c.lfo_delay = mem_read_u8(c.ptr);
-            c.lfo_speed = mem_read_u8(c.ptr +% 1u16);
-            c.lfo_depth = mem_read_u16(c.ptr +% 2u16) as i16;
-            let mut lcnt: u8 = mem_read_u8(c.ptr +% 4u16);
+            c.lfo_delay = unsafe { mem_read_u8(c.ptr) };
+            c.lfo_speed = unsafe { mem_read_u8(c.ptr +% 1u16) };
+            c.lfo_depth = unsafe { mem_read_u16(c.ptr +% 2u16) } as i16;
+            let mut lcnt: u8 = unsafe { mem_read_u8(c.ptr +% 4u16) };
             c.ptr = c.ptr +% 5u16;
             if lcnt < 2u8 {
                 lcnt = 2u8;
@@ -828,11 +828,11 @@ fn step_channel(c: &mut MdxntCh, slot: u8) {
             c.lfo_dir = 1i8;
             c.lfo_cur = 0i16;
         } else if cmd == 0xEDu8 {
-            c.ssg_mode = mem_read_u8(c.ptr);
-            c.ssg_nfreq = mem_read_u8(c.ptr +% 1u16);
+            c.ssg_mode = unsafe { mem_read_u8(c.ptr) };
+            c.ssg_nfreq = unsafe { mem_read_u8(c.ptr +% 1u16) };
             c.ptr = c.ptr +% 2u16;
         } else if cmd == 0xF1u8 {
-            let loop_off: u16 = mem_read_u16(c.ptr);
+            let loop_off: u16 = unsafe { mem_read_u16(c.ptr) };
             c.ptr = c.ptr +% 2u16;
             if loop_off != 0u16 {
                 c.rep_sp = 0u8;
@@ -963,10 +963,10 @@ pub fn mdxnt_shutdown() {
 
 pub fn mdxnt_play_bgm(mdxt_data: u16) {
     if mdxt_data == 0u16
-        || mem_read_u8(mdxt_data) != 0x4Du8
-        || mem_read_u8(mdxt_data +% 1u16) != 0x44u8
-        || mem_read_u8(mdxt_data +% 2u16) != 0x58u8
-        || mem_read_u8(mdxt_data +% 3u16) != 0x54u8
+        || unsafe { mem_read_u8(mdxt_data) } != 0x4Du8
+        || unsafe { mem_read_u8(mdxt_data +% 1u16) } != 0x44u8
+        || unsafe { mem_read_u8(mdxt_data +% 2u16) } != 0x58u8
+        || unsafe { mem_read_u8(mdxt_data +% 3u16) } != 0x54u8
     {
         return;
     }
@@ -983,12 +983,12 @@ pub fn mdxnt_play_bgm(mdxt_data: u16) {
         }
         i = i +% 1u8;
     }
-    let vtbl_off: u16 = mem_read_u16(mdxt_data +% 6u16);
+    let vtbl_off: u16 = unsafe { mem_read_u16(mdxt_data +% 6u16) };
     let vtbl: u16 = if vtbl_off != 0u16 { mdxt_data +% vtbl_off } else { 0u16 };
-    _mdxnt_opn_write(0x26u8, mem_read_u8(mdxt_data +% 5u16));
+    _mdxnt_opn_write(0x26u8, unsafe { mem_read_u8(mdxt_data +% 5u16) });
     i = 0u8;
     while i < MDXNT_NUM_BGM_CH {
-        let coff: u16 = mem_read_u16(mdxt_data +% 8u16 +% ((i << 1u8) as u16));
+        let coff: u16 = unsafe { mem_read_u16(mdxt_data +% 8u16 +% ((i << 1u8) as u16)) };
         ch_reset(&mut S_CH[i], mdxt_data, vtbl, coff);
         i = i +% 1u8;
     }
@@ -1023,18 +1023,18 @@ pub fn mdxnt_bgm_active() -> u8 {
 
 pub fn mdxnt_play_se(mdxt_data: u16) {
     if mdxt_data == 0u16
-        || mem_read_u8(mdxt_data) != 0x4Du8
-        || mem_read_u8(mdxt_data +% 1u16) != 0x44u8
-        || mem_read_u8(mdxt_data +% 2u16) != 0x58u8
-        || mem_read_u8(mdxt_data +% 3u16) != 0x54u8
+        || unsafe { mem_read_u8(mdxt_data) } != 0x4Du8
+        || unsafe { mem_read_u8(mdxt_data +% 1u16) } != 0x44u8
+        || unsafe { mem_read_u8(mdxt_data +% 2u16) } != 0x58u8
+        || unsafe { mem_read_u8(mdxt_data +% 3u16) } != 0x54u8
     {
         return;
     }
     _mdxnt_enter_crit();
-    let off_d: u16 = mem_read_u16(mdxt_data +% 16u16);
-    let off_e: u16 = mem_read_u16(mdxt_data +% 18u16);
+    let off_d: u16 = unsafe { mem_read_u16(mdxt_data +% 16u16) };
+    let off_e: u16 = unsafe { mem_read_u16(mdxt_data +% 18u16) };
     if bgm_any_active() == 0u8 {
-        _mdxnt_opn_write(0x26u8, mem_read_u8(mdxt_data +% 5u16));
+        _mdxnt_opn_write(0x26u8, unsafe { mem_read_u8(mdxt_data +% 5u16) });
     }
     ch_reset(&mut S_CH[6], mdxt_data, 0u16, off_d);
     ch_reset(&mut S_CH[7], mdxt_data, 0u16, off_e);

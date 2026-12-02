@@ -33,6 +33,7 @@ pub(super) struct BitFieldInfo {
 pub(super) struct FnSig {
     pub(super) id: u32,
     pub(super) is_extern: bool,
+    pub(super) is_unsafe: bool,
     pub(super) params: Vec<IrType>,
     pub(super) param_ranges: Vec<Option<IntRange>>,
     pub(super) ret_ty: IrType,
@@ -229,6 +230,8 @@ struct FnLowerer<'a> {
     pub(super) narrowed_locals: HashMap<SlotId, IntRange>,
     /// Expected target range from enclosing `let`/assign/`return`/call for `as| _`, `as% _`, `as! _`.
     pub(super) expected_range: Option<IntRange>,
+    /// Nesting depth of `unsafe { ... }` blocks (or `1` inside an `unsafe fn`).
+    pub(super) unsafe_depth: usize,
 }
 
 impl<'a> FnLowerer<'a> {
@@ -290,6 +293,7 @@ impl<'a> FnLowerer<'a> {
             val_ranges: HashMap::new(),
             narrowed_locals: HashMap::new(),
             expected_range: None,
+            unsafe_depth: 0,
         }
     }
 
