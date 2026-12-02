@@ -18981,5 +18981,83 @@ fn z80_e2e_issue159_cross_unit_extern_static_exports_global_in_sdasz80() {
     );
 }
 
+#[test]
+fn z80_e2e_issue170_mut_array_param_loop_cursor_initialized() {
+    let src = r#"
+        struct St { pad: u8, ramp_cd: [u8; 3], fuma_cd: [u8; 3], tail: u8 }
+        static mut S: St;
+
+        #[inline(never)]
+        fn dec3(cd: &mut [u8; 3]) {
+            for i in 0u8..3u8 {
+                if cd[i] > 0u8 {
+                    cd[i] = cd[i] -% 1u8;
+                }
+            }
+        }
+
+        pub fn main() -> u16 {
+            S.pad = 0xAAu8;
+            S.ramp_cd = [3u8, 0u8, 1u8];
+            S.fuma_cd = [2u8, 2u8, 0u8];
+            S.tail = 0x55u8;
+            dec3(&mut S.ramp_cd);
+            dec3(&mut S.fuma_cd);
+            if S.pad != 0xAAu8 || S.tail != 0x55u8 {
+                return 0xFF00u16;
+            }
+            if S.ramp_cd[0] != 2u8 || S.ramp_cd[1] != 0u8 || S.ramp_cd[2] != 0u8 {
+                return 0xFF01u16;
+            }
+            if S.fuma_cd[0] != 1u8 || S.fuma_cd[1] != 1u8 || S.fuma_cd[2] != 0u8 {
+                return 0xFF02u16;
+            }
+            0x0042u16
+        }
+    "#;
+    for (label, base_opts, opt_goal) in [
+        ("debug/speed", CompileOptions::debug(), aun_ir::OptGoal::Speed),
+        ("release/speed", CompileOptions::release(), aun_ir::OptGoal::Speed),
+        ("release/size", CompileOptions::release(), aun_ir::OptGoal::Size),
+    ] {
+        let mut prog = aun_front::compile_str(0, src).expect("front");
+        prog.opt_goal = opt_goal;
+        let out = aun_z80::compile_z80_with_options(
+            &prog,
+            &[],
+            CompileOptions {
+                code_origin: 0x0100,
+                ram_base: 0x9000,
+                ..base_opts
+            },
+        )
+        .expect("compile_z80");
+
+        let mut cpu = Z80::new();
+        let mut hal = MockHal::default();
+        cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+            .copy_from_slice(&out.resident_bin);
+        cpu.sp = 0xBFFF;
+        cpu.write8(0xFFFF, 0x76);
+        cpu.push16(0xFFFF);
+        // Poison DE with a stray RAM address before calling main so any uninitialized DE cursor fails loudly.
+        cpu.d = 0x90;
+        cpu.e = 0x00;
+        cpu.pc = out.code_origin;
+        cpu.halted = false;
+        while !cpu.halted {
+            assert!(cpu.steps < 50_000, "Z80 timeout on #170 ({label})");
+            cpu.step(&mut hal);
+        }
+        assert_eq!(cpu.sp, 0xBFFF, "SP mismatch ({label})");
+        assert_eq!(
+            cpu.hl(),
+            0x0042,
+            "wrong result on #170 ({label}):\n{}",
+            out.asm_listing
+        );
+    }
+}
+
 #[path = "support/lir_effects.rs"]
 mod lir_effects;

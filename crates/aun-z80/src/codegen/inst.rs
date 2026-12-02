@@ -1929,6 +1929,29 @@ impl<'a> EmitCtx<'a> {
                 }
                 // If reading an IX-promoted param/alias pointer itself, `dst` IS `IX + disp`!
                 if !*volatile && let Some(&disp) = self.ix_param_addr_vals.get(addr) {
+                    if let Some(&reg) = self.fa.direct_reg_dsts.get(dst) {
+                        if disp == 0 && matches!(reg, RegLoc::BC | RegLoc::DE) {
+                            let r16 = if reg == RegLoc::BC { Reg16::BC } else { Reg16::DE };
+                            emit_inst!(self.asm, Push, b::r16(Reg16::IX)).unwrap();
+                            emit_inst!(self.asm, Pop, b::r16(r16)).unwrap();
+                            if matches!(self.hl_ptr, Some((HlBase::BcReg, _))) && reg == RegLoc::BC {
+                                self.hl_ptr = None;
+                            }
+                            self.val_in_reg
+                                .retain(|_, &mut vr| !reg.mask().intersects(vr.mask()));
+                            self.index_cse.retain(|(_, ik, _), _| match *ik {
+                                IndexKey::Reg(rk) => !rk.mask().intersects(reg.mask()),
+                                IndexKey::Mem(..) | IndexKey::Const(_) => true,
+                            });
+                        } else {
+                            self.clear_hl_tracking();
+                            emit_inst!(self.asm, Push, b::r16(Reg16::IX)).unwrap();
+                            emit_inst!(self.asm, Pop, b::r16(Reg16::HL)).unwrap();
+                            super::emit_add_hl_disp_preserve_de(self.asm, disp);
+                            self.emit_store_dst_hl(*dst);
+                        }
+                        return Ok(());
+                    }
                     self.record_ix_addr(bb_idx, inst_idx, *dst, disp);
                     return Ok(());
                 }
@@ -1936,6 +1959,16 @@ impl<'a> EmitCtx<'a> {
                     && self.in_inner_ix_region
                     && let Some(&disp) = self.outer_ix_param_addr_vals.get(addr)
                 {
+                    if self.fa.direct_reg_dsts.contains_key(dst)
+                        && let Some(sa) = self.outer_ix_spill_addr
+                    {
+                        self.clear_hl_tracking();
+                        let sa_mem = self.fmt_ram_mem(sa);
+                        emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::arg(&sa_mem)).unwrap();
+                        super::emit_add_hl_disp_preserve_de(self.asm, disp);
+                        self.emit_store_dst_hl(*dst);
+                        return Ok(());
+                    }
                     self.record_outer_ix_addr(*dst, disp);
                     return Ok(());
                 }

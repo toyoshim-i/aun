@@ -5707,6 +5707,13 @@ pub fn reduce_loop_index_addrs_with_globals(
                 Some(IrInst::LoadLocal { slot, .. }) => {
                     Some((OsrBaseKey::LocalPtr(*slot), true))
                 }
+                Some(IrInst::LoadPtr {
+                    addr,
+                    volatile: false,
+                    ..
+                }) if addr_local_of.contains_key(addr) => {
+                    Some((OsrBaseKey::LocalPtr(addr_local_of[addr]), true))
+                }
                 _ => Some((OsrBaseKey::BodyExpr(root_v), true)),
             }
         };
