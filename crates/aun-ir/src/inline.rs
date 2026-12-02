@@ -5,8 +5,8 @@
 //! dead non-public callees so backends reserve zero RAM/ROM for them.
 
 use crate::{
-    BlockId, InlineHint, IrFnTarget, IrFunction, IrInst, IrProgram, IrType, LocalSlot, SlotId,
-    Terminator, ValueId,
+    BlockId, InlineHint, IrFnTarget, IrFunction, IrInst, IrProgram, IrType, LocalSlot, OptGoal,
+    SlotId, Terminator, ValueId,
     cfg::Cfg,
     opt::{self, OptConfig},
 };
@@ -693,6 +693,7 @@ fn should_inline_site(
         return false;
     }
 
+    let caller_goal = program.fn_opt_goal(caller.id);
     let caller_cost = fn_inst_cost(caller);
     let is_explicit_always = callee.inline_hint == InlineHint::Always && callee_cost <= 256;
     let is_tiny_leaf = call_count >= 1 && callee_is_leaf && callee_cost <= MAX_TINY_LEAF_INSTS;
@@ -737,6 +738,7 @@ fn should_inline_site(
     };
     let is_hot_small = !is_single_caller
         && is_hot_site
+        && caller_goal == OptGoal::Speed
         && !caller_in_overlay
         && hot_call_count >= 1
         && callee_cost <= hot_helper_limit

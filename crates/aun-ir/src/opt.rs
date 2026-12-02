@@ -96,6 +96,16 @@ pub fn optimize_program_with_config(program: &mut IrProgram, cfg: &OptConfig) {
             run_cleanup_loop(func, cfg);
         }
     }
+    let fn_goals: Vec<crate::OptGoal> = program
+        .functions
+        .iter()
+        .map(|f| program.fn_opt_goal(f.id))
+        .collect();
+    for (func, goal) in program.functions.iter_mut().zip(fn_goals) {
+        if goal == crate::OptGoal::Speed && thread_correlated_branches(func) {
+            run_cleanup_loop(func, cfg);
+        }
+    }
     crate::outline::outline_semantic_mir(program);
     eliminate_unreachable_functions_with_options(program, cfg.keep_test_roots);
 }
@@ -2889,6 +2899,249 @@ pub fn elide_bcd_operand_snapshots(program: &mut IrProgram) -> bool {
                 break;
             }
         }
+    }
+    any_changed
+}
+
+/// B2a (#97, `OptGoal::Speed` only): correlated-branch jump threading via path
+/// duplication. When a small join block `J` (1..=6 non-Phi pure/scalar insts)
+/// has a single leading `Phi` whose incoming value from predecessor `P` is a
+/// constant that statically determines `J`'s terminating `Branch`, duplicate
+/// `J`'s body into a dedicated block `J_dup` ending in `Goto(known_target)` and
+/// redirect `P -> J_dup`.
+pub fn thread_correlated_branches(func: &mut IrFunction) -> bool {
+    let mut any_changed = false;
+    for _ in 0..8 {
+        let mut const_vals: HashMap<ValueId, i64> = HashMap::new();
+        let mut bb_idx_map: HashMap<BlockId, usize> = HashMap::new();
+        let mut def_block: HashMap<ValueId, BlockId> = HashMap::new();
+        let mut external_use: HashSet<ValueId> = HashSet::new();
+
+        for (bi, bb) in func.blocks.iter().enumerate() {
+            bb_idx_map.insert(bb.id, bi);
+            for inst in &bb.insts {
+                if let Some(d) = inst.dst() {
+                    def_block.insert(d, bb.id);
+                }
+                match inst {
+                    IrInst::ConstInt { dst, val, .. } => {
+                        const_vals.insert(*dst, *val);
+                    }
+                    IrInst::ConstBool { dst, val } => {
+                        const_vals.insert(*dst, i64::from(*val));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for bb in &func.blocks {
+            for inst in &bb.insts {
+                inst.for_each_use(|v| {
+                    if def_block.get(&v).copied() != Some(bb.id) {
+                        external_use.insert(v);
+                    }
+                });
+            }
+            match bb.term {
+                Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
+                    if def_block.get(&v).copied() != Some(bb.id) {
+                        external_use.insert(v);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut plan: Option<(usize, BlockId, ValueId, IrType, i64, BlockId)> = None;
+        for (ji, jbb) in func.blocks.iter().enumerate() {
+            let Terminator::Branch {
+                cond,
+                then_bb,
+                else_bb,
+            } = jbb.term
+            else {
+                continue;
+            };
+            if then_bb == else_bb || jbb.insts.len() < 2 || jbb.insts.len() > 7 {
+                continue;
+            }
+            // Require exactly 1 leading Phi and 1..=6 non-Phi instructions.
+            let IrInst::Phi {
+                dst: phi_dst,
+                ty: phi_ty,
+                incoming,
+            } = &jbb.insts[0]
+            else {
+                continue;
+            };
+            if incoming.len() < 2 {
+                continue;
+            }
+            let body = &jbb.insts[1..];
+            if body.iter().any(|i| {
+                matches!(
+                    i,
+                    IrInst::Phi { .. }
+                        | IrInst::Call { .. }
+                        | IrInst::CallIndirect { .. }
+                        | IrInst::ExternCall { .. }
+                        | IrInst::InlineAsm { .. }
+                        | IrInst::StateTransition { .. }
+                        | IrInst::StateDispatch { .. }
+                        | IrInst::MemCopy { .. }
+                        | IrInst::MemSet { .. }
+                        | IrInst::BcdCompare { .. }
+                        | IrInst::BcdRight { .. }
+                        | IrInst::BcdChain { .. }
+                        | IrInst::BcdFromInt { .. }
+                )
+            }) {
+                continue;
+            }
+            // No value defined inside `J` may escape `J`.
+            if jbb
+                .insts
+                .iter()
+                .filter_map(IrInst::dst)
+                .any(|d| external_use.contains(&d))
+            {
+                continue;
+            }
+
+            // Check if `cond` is directly `phi_dst` or a comparison of `phi_dst` against a constant.
+            let eval_cond = |pv: i64| -> Option<bool> {
+                if cond == *phi_dst {
+                    return Some(pv != 0);
+                }
+                let cmp_inst = body.iter().find(|i| i.dst() == Some(cond))?;
+                let IrInst::BinOp {
+                    op, lhs, rhs, ..
+                } = cmp_inst
+                else {
+                    return None;
+                };
+                let (l, r) = if *lhs == *phi_dst {
+                    (pv, *const_vals.get(rhs)?)
+                } else if *rhs == *phi_dst {
+                    (*const_vals.get(lhs)?, pv)
+                } else {
+                    return None;
+                };
+                match op {
+                    IrBinOp::Eq => Some(l == r),
+                    IrBinOp::Ne => Some(l != r),
+                    IrBinOp::Lt => Some(l < r),
+                    IrBinOp::Le => Some(l <= r),
+                    IrBinOp::Gt => Some(l > r),
+                    IrBinOp::Ge => Some(l >= r),
+                    _ => None,
+                }
+            };
+
+            for &(pred_id, inc_v) in incoming {
+                if pred_id == jbb.id {
+                    continue;
+                }
+                if let Some(&cv) = const_vals.get(&inc_v)
+                    && let Some(branch_taken) = eval_cond(cv)
+                {
+                    let target = if branch_taken { then_bb } else { else_bb };
+                    // Ensure `target` has no Phi referencing `jbb.id` whose incoming value
+                    // wouldn't trivially duplicate, or handle updating it cleanly.
+                    plan = Some((ji, pred_id, *phi_dst, phi_ty.clone(), cv, target));
+                    break;
+                }
+            }
+            if plan.is_some() {
+                break;
+            }
+        }
+
+        let Some((ji, pred_id, phi_dst, phi_ty, const_val, target_bb)) = plan else {
+            break;
+        };
+        let Some(&pi) = bb_idx_map.get(&pred_id) else {
+            break;
+        };
+        let j_id = func.blocks[ji].id;
+        let dup_id = func.blocks.iter().map(|b| b.id).max().unwrap_or(0) + 1;
+
+        // Build `J_dup` with fresh ValueIds and `phi_dst` replaced by `const_val`.
+        let mut vmap: HashMap<ValueId, ValueId> = HashMap::new();
+        let const_v = func.next_val;
+        func.next_val += 1;
+        vmap.insert(phi_dst, const_v);
+
+        let mut dup_insts = Vec::with_capacity(func.blocks[ji].insts.len());
+        dup_insts.push(if phi_ty == IrType::Bool {
+            IrInst::ConstBool {
+                dst: const_v,
+                val: const_val != 0,
+            }
+        } else {
+            IrInst::ConstInt {
+                dst: const_v,
+                ty: phi_ty,
+                val: const_val,
+            }
+        });
+        let orig_body = func.blocks[ji].insts[1..].to_vec();
+        for mut inst in orig_body {
+            inst.for_each_use_mut(|v| {
+                if let Some(&nv) = vmap.get(v) {
+                    *v = nv;
+                }
+            });
+            if let Some(d_ref) = inst.dst_mut() {
+                let old_d = *d_ref;
+                let new_d = func.next_val;
+                func.next_val += 1;
+                vmap.insert(old_d, new_d);
+                *d_ref = new_d;
+            }
+            dup_insts.push(inst);
+        }
+
+        // Redirect `pred_id`'s edge `j_id -> dup_id`.
+        match &mut func.blocks[pi].term {
+            Terminator::Goto(t) if *t == j_id => *t = dup_id,
+            Terminator::Branch {
+                then_bb, else_bb, ..
+            } => {
+                if *then_bb == j_id {
+                    *then_bb = dup_id;
+                }
+                if *else_bb == j_id {
+                    *else_bb = dup_id;
+                }
+            }
+            _ => break,
+        }
+
+        // Remove `pred_id` from `J`'s Phi incoming list.
+        if let IrInst::Phi { incoming, .. } = &mut func.blocks[ji].insts[0] {
+            incoming.retain(|&(bid, _)| bid != pred_id);
+        }
+
+        // If `target_bb` has any Phi referencing `j_id`, add `(dup_id, same_val)` (all values are defined outside `J`).
+        if let Some(&ti) = bb_idx_map.get(&target_bb) {
+            for inst in &mut func.blocks[ti].insts {
+                if let IrInst::Phi { incoming, .. } = inst {
+                    if let Some(&(_, v)) = incoming.iter().find(|&&(bid, _)| bid == j_id) {
+                        incoming.push((dup_id, v));
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+
+        func.blocks.push(BasicBlock {
+            id: dup_id,
+            insts: dup_insts,
+            term: Terminator::Goto(target_bb),
+        });
+        any_changed = true;
     }
     any_changed
 }
