@@ -1292,8 +1292,10 @@ fn color_fn_locals(
             || fa.is_ix_alias_slot(s as SlotId)
             || fa.reg_alloc.slot_reg(s as SlotId).is_some()
             || fa.remat_global_slots.contains_key(&(s as SlotId))
+            || fa.entry_direct_params.contains_key(&(s as SlotId))
         {
-            // Kept in register (`IX`/`B`/`C`/`BC`) or rematerialized from a global; never stored in RAM.
+            // Kept in register (`IX`/`B`/`C`/`BC`), rematerialized from a global, or consumed
+            // directly from its entry register in `bb0`; never stored in RAM.
             continue;
         }
         let is_reg_param =
@@ -1552,6 +1554,8 @@ fn color_fn_scratch(
                                     d,
                                     reg,
                                 )
+                            } else if bi == 0 && fa.entry_direct_params.contains_key(slot) {
+                                true
                             } else if let Some(&(gid, _)) = fa.remat_global_slots.get(slot) {
                                 let src = crate::analysis::ConstAddrSrc::Global(gid);
                                 let aliased = !fa.direct_reg_dsts.contains_key(&d)
@@ -1590,6 +1594,8 @@ fn color_fn_scratch(
                                 d,
                                 reg,
                             )
+                        } else if bi == 0 && fa.entry_direct_params.contains_key(slot) {
+                            true
                         } else if let Some(&(gid, _)) = fa.remat_global_slots.get(slot) {
                             let src = crate::analysis::ConstAddrSrc::Global(gid);
                             let aliased = !fa.direct_reg_dsts.contains_key(&d)

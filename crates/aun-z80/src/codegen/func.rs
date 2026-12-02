@@ -534,15 +534,19 @@ pub(super) fn emit_function(
     let rest_of_prologue_keeps_a = (!fa.uses_reg_param1
         || ix_param_slot == Some(1)
         || fa.reg_alloc.slot_reg(1).is_some()
+        || fa.entry_direct_params.contains_key(&1)
         || program.type_size(&func.locals[1].ty) != 1)
-        && fa
-            .extra_reg_params
-            .iter()
-            .all(|&(p, reg)| fa.reg_alloc.slot_reg(p as SlotId) == Some(reg));
+        && fa.extra_reg_params.iter().all(|&(p, reg)| {
+            fa.reg_alloc.slot_reg(p as SlotId) == Some(reg)
+                || fa.entry_direct_params.contains_key(&(p as SlotId))
+        });
 
     // Entry: 1st param passed in A/HL (or IX); 2nd in E/DE (or IX); 3rd in C/BC (when `uses_reg_param2`);
     // remaining params live in Uchiguri parameter slots. Unpack p2 first when needed so p0/p1 don't clobber `C`/`BC`.
-    if fa.uses_reg_param2 && fast_skip_slot != Some(2) {
+    if fa.uses_reg_param2
+        && fast_skip_slot != Some(2)
+        && !fa.entry_direct_params.contains_key(&2)
+    {
         let p2 = &func.locals[2];
         let p2_sz = program.type_size(&p2.ty);
         match fa.reg_alloc.slot_reg(2) {
@@ -613,7 +617,11 @@ pub(super) fn emit_function(
             }
         }
     }
-    if func.param_count > 0 && fast_skip_slot != Some(0) && !p0_unpacked {
+    if func.param_count > 0
+        && fast_skip_slot != Some(0)
+        && !p0_unpacked
+        && !fa.entry_direct_params.contains_key(&0)
+    {
         let p0 = &func.locals[0];
         let p0_addr = layout.slot_addrs[&(func.id, p0.id)];
         if ix_param_slot == Some(0) {
@@ -665,7 +673,10 @@ pub(super) fn emit_function(
             }
         }
     }
-    if fa.uses_reg_param1 && fast_skip_slot != Some(1) {
+    if fa.uses_reg_param1
+        && fast_skip_slot != Some(1)
+        && !fa.entry_direct_params.contains_key(&1)
+    {
         let p1 = &func.locals[1];
         let p1_addr = layout.slot_addrs[&(func.id, p1.id)];
         if ix_param_slot == Some(1) {
@@ -711,7 +722,9 @@ pub(super) fn emit_function(
     // Extra params arrive in `B` / `D`. Those not allocated there go to their slots now that
     // `A` has been consumed.
     for &(p, reg) in &fa.extra_reg_params {
-        if fa.reg_alloc.slot_reg(p as SlotId) != Some(reg) {
+        if fa.reg_alloc.slot_reg(p as SlotId) != Some(reg)
+            && !fa.entry_direct_params.contains_key(&(p as SlotId))
+        {
             let local = &func.locals[p];
             let mem = fmt_uchiguri_mem(layout.ram_base, layout.slot_addrs[&(func.id, local.id)]);
             emit_inst!(asm, Ld, b::r8(Reg8::A), b::arg(&reg.reg8_name())).unwrap();
@@ -1685,6 +1698,7 @@ pub(super) fn emit_function(
         const_addrs: HashMap::new(),
         const_addr_srcs: HashMap::new(),
         const_addr_loads: HashMap::new(),
+        entry_a_val: None,
         rom_addrs: HashMap::new(),
         val_aliases: HashMap::new(),
         val_from_local: HashMap::new(),

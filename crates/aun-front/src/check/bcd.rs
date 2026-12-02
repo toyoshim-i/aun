@@ -872,6 +872,66 @@ impl FnLowerer<'_> {
                 .error("digit traversal requires a BCD value or reference", span);
             return;
         };
+        if padded && should_unroll_for_bcd(digits, body) {
+            let site_id = self.checker.program.intern_site(span);
+            let u8ty = IrType::Int(IntType::U8);
+            let n_bytes = usize::from(digits.div_ceil(2));
+            let mut loaded_bytes = Vec::with_capacity(n_bytes);
+            for byte_idx in 0..n_bytes {
+                let byte_addr = if byte_idx == 0 {
+                    addr
+                } else {
+                    let fa = self.fresh_val();
+                    self.emit(IrInst::FieldAddr {
+                        dst: fa,
+                        base: addr,
+                        byte_offset: byte_idx as u16,
+                    });
+                    fa
+                };
+                let b = self.fresh_val();
+                self.emit(IrInst::LoadPtr {
+                    dst: b,
+                    addr: byte_addr,
+                    ty: u8ty.clone(),
+                    volatile: false,
+                });
+                loaded_bytes.push(b);
+            }
+            self.scopes.push(HashMap::new());
+            let digit = self.alloc_local(var.to_string(), u8ty.clone(), false);
+            let exit_bb = self.new_block();
+            let order: Vec<u8> = if msd {
+                (0..digits).rev().collect()
+            } else {
+                (0..digits).collect()
+            };
+            for (step_idx, d_idx) in order.into_iter().enumerate() {
+                let b = loaded_bytes[usize::from(d_idx / 2)];
+                let d_val = if d_idx % 2 == 1 {
+                    let four = self.emit_u8_const(4);
+                    self.emit_u8_op(IrBinOp::Shr, b, four, site_id)
+                } else {
+                    let mask = self.emit_u8_const(15);
+                    self.emit_u8_op(IrBinOp::BitAnd, b, mask, site_id)
+                };
+                self.bcd_store(digit, d_val, u8ty.clone());
+                let next_bb = if step_idx + 1 == usize::from(digits) {
+                    exit_bb
+                } else {
+                    self.new_block()
+                };
+                self.loop_stack.push((next_bb, exit_bb));
+                self.lower_block(body, None);
+                self.loop_stack.pop();
+                if !self.is_terminated() {
+                    self.set_term(Terminator::Goto(next_bb));
+                }
+                self.cur_bb = next_bb;
+            }
+            self.scopes.pop();
+            return;
+        }
         let ptr = self.bcd_pointer(addr, ty);
         let length = if padded {
             self.emit_u8_const(i64::from(digits))
@@ -1100,5 +1160,86 @@ impl FnLowerer<'_> {
         let out = self.bcd_out(digits);
         self.emit_aggregate_copy_to_addr(out, snapshot, &raw_ty);
         Some((out, IrType::Bcd { digits }))
+    }
+}
+
+fn expr_has_control_flow(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::If { .. } | ExprKind::Match { .. } | ExprKind::Block(_) => true,
+        ExprKind::Binary { lhs, rhs, .. } => {
+            expr_has_control_flow(lhs) || expr_has_control_flow(rhs)
+        }
+        ExprKind::Unary { expr: e, .. }
+        | ExprKind::Cast { expr: e, .. }
+        | ExprKind::Field { base: e, .. }
+        | ExprKind::Deref(e)
+        | ExprKind::Ref { expr: e, .. } => expr_has_control_flow(e),
+        ExprKind::Index { base, index } => {
+            expr_has_control_flow(base) || expr_has_control_flow(index)
+        }
+        ExprKind::Call { callee, args } => {
+            expr_has_control_flow(callee) || args.iter().any(expr_has_control_flow)
+        }
+        ExprKind::MethodCall { receiver, args, .. } => {
+            expr_has_control_flow(receiver) || args.iter().any(expr_has_control_flow)
+        }
+        _ => false,
+    }
+}
+
+fn should_unroll_for_bcd(digits: u8, body: &Block) -> bool {
+    if digits == 1 {
+        return true;
+    }
+    if digits > 4 {
+        return false;
+    }
+    let mut cost = 0usize;
+    for stmt in &body.stmts {
+        match stmt {
+            Stmt::Let { init, .. } => {
+                if expr_has_control_flow(init) {
+                    return false;
+                }
+                cost += 1;
+            }
+            Stmt::Assign { target, value, .. } => {
+                if expr_has_control_flow(target) || expr_has_control_flow(value) {
+                    return false;
+                }
+                cost += 1;
+            }
+            Stmt::Expr(e) => {
+                if expr_has_control_flow(e) {
+                    return false;
+                }
+                cost += 1;
+            }
+            Stmt::Break(_) | Stmt::Continue(_) | Stmt::Return(None, _) => {
+                cost += 1;
+            }
+            Stmt::Return(Some(e), _) => {
+                if expr_has_control_flow(e) {
+                    return false;
+                }
+                cost += 1;
+            }
+            Stmt::While { .. }
+            | Stmt::Loop { .. }
+            | Stmt::For { .. }
+            | Stmt::ForBcd { .. }
+            | Stmt::ForPool { .. } => return false,
+        }
+    }
+    if let Some(tail) = &body.tail {
+        if expr_has_control_flow(tail) {
+            return false;
+        }
+        cost += 1;
+    }
+    if digits == 2 {
+        cost <= 4
+    } else {
+        cost <= 2
     }
 }

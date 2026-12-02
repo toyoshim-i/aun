@@ -18170,5 +18170,117 @@ fn z80_e2e_issue148_fixed_static_locals_rematerialize_across_calls() {
     assert_eq!(cpu.ram[0xD202], 99);
 }
 
+#[test]
+fn z80_e2e_issue150_leaf_helpers_entry_params_osr_and_bcd_unroll() {
+    // #150:
+    // 1. Entry register args move directly via register moves (`ld b, c` / `ld c, a`)
+    //    and store straight into struct literal fields without Uchiguri round-trips.
+    // 2. `LINE[p] = s[i]; p = p +% 1u8;` strength-reduces `LINE[p]` to a running pointer.
+    // 3. `(val as bcd<2>).digits_msd_padded()` unrolls to straight-line nibble extracts.
+    let src = r#"
+        struct FillOp { col: u8, y: u8, w: u8, h: u8, color: u8 }
+        static mut LINE: [u8; 44] = [0u8; 44];
+        static mut LAST_SUM: u8 = 0u8;
+
+        #[inline(never)]
+        fn sink_op(op: &FillOp) {
+            LAST_SUM = op.col +% op.y +% op.w +% op.h +% op.color;
+        }
+
+        #[inline(never)]
+        fn put_str(pos: u8, s: &const [u8]) {
+            let mut p: u8 = pos;
+            for i in 0u16..s.len() {
+                LINE[p] = s[i];
+                p = p +% 1u8;
+            }
+        }
+
+        #[inline(never)]
+        fn put_2d(pos: u8, val: u8) {
+            let mut p: u8 = pos;
+            for d in (val as bcd<2>).digits_msd_padded() {
+                LINE[p] = b'0' +% d;
+                p = p +% 1u8;
+            }
+        }
+
+        #[inline(never)]
+        fn fill_box(col: u8, y: u8, w: u8, h: u8, color: u8) {
+            let op: FillOp = FillOp { col: col, y: y, w: w, h: h, color: color };
+            sink_op(&op);
+        }
+
+        pub fn run() -> u8 {
+            put_str(0u8, b"HI");
+            put_2d(4u8, 42u8);
+            fill_box(1u8, 2u8, 3u8, 4u8, 5u8);
+            fill_box(1u8, 2u8, 3u8, 4u8, 5u8);
+            fill_box(1u8, 2u8, 3u8, 4u8, 5u8);
+            LAST_SUM
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front");
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("compile_z80");
+
+    let fn_body = |name: &str| -> &str {
+        out.asm_listing
+            .split(&format!("{name}:\n"))
+            .nth(1)
+            .unwrap_or_else(|| panic!("missing {name}"))
+            .split("\n\n")
+            .next()
+            .unwrap()
+    };
+
+    // 1. put_str: direct `ld b, c` + `ld c, a` (no param spill), and running pointer in loop
+    let put_str_body = fn_body("put_str");
+    assert!(
+        put_str_body.contains("ld b, c"),
+        "put_str should move len directly with `ld b, c`:\n{put_str_body}"
+    );
+    assert!(
+        !put_str_body.contains("ld (__aun_ram"),
+        "put_str should not spill entry reg params to __aun_ram:\n{put_str_body}"
+    );
+    let put_str_loop = put_str_body.split("put_str_bb2:\n").nth(1).unwrap_or("");
+    assert!(
+        !put_str_loop.contains("add hl, de"),
+        "put_str loop should use a running pointer instead of recomputing &LINE[p]:\n{put_str_body}"
+    );
+
+    // 2. put_2d: unrolled bcd<2> digits_msd_padded() with zero branches
+    let put_2d_body = fn_body("put_2d");
+    assert!(
+        !put_2d_body.contains("jr ") && !put_2d_body.contains("jp "),
+        "put_2d should unroll bcd<2>.digits_msd_padded() without loop branches:\n{put_2d_body}"
+    );
+
+    // 3. fill_box: all 5 register params stored straight into FillOp (exact 5 stores, no param spills)
+    let fill_box_body = fn_body("fill_box");
+    let store_count = fill_box_body.matches("ld (__aun_ram").count();
+    assert_eq!(
+        store_count, 5,
+        "fill_box should store 5 reg params straight into FillOp (got {store_count} stores):\n{fill_box_body}"
+    );
+
+    // Runtime verification
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    if let Some(&init) = out.symbols.get("__aun_startup_init") {
+        cpu.call(&mut hal, init, 0, 50_000);
+    }
+    cpu.call(&mut hal, out.symbols["run"], 0, 100_000);
+    assert_eq!(cpu.a, 15);
+    let line_addr = out.symbols["LINE"] as usize;
+    assert_eq!(cpu.ram[line_addr], b'H');
+    assert_eq!(cpu.ram[line_addr + 1], b'I');
+    assert_eq!(cpu.ram[line_addr + 4], b'4');
+    assert_eq!(cpu.ram[line_addr + 5], b'2');
+}
+
 #[path = "support/lir_effects.rs"]
 mod lir_effects;

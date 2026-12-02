@@ -304,7 +304,7 @@ pub fn optimize_z80_program(program: &mut IrProgram, is_release: bool) {
         osr_byte_copy_loops(func, globals, is_release);
         reassociate_base_disp(func);
         hoist_invariant_static_index_addrs(func, is_release);
-        reduce_loop_index_addrs(func, is_release);
+        reduce_loop_index_addrs_with_globals(func, globals, is_release);
         reduce_loop_bitmask_shifts(func);
         coalesce_zero_field_stores(func);
         sink_cold_guard_spills_with_context(func, structs, machines, globals);
@@ -5335,6 +5335,14 @@ fn remove_dead_pure_insts(func: &mut IrFunction) {
 /// Strength-reduces loop `IndexAddr` instructions indexed by a constant-step induction
 /// variable (`base + iv * elem_size`) into an incrementally stepped 16-bit pointer local.
 pub fn reduce_loop_index_addrs(func: &mut IrFunction, is_release: bool) -> bool {
+    reduce_loop_index_addrs_with_globals(func, &[], is_release)
+}
+
+pub fn reduce_loop_index_addrs_with_globals(
+    func: &mut IrFunction,
+    globals: &[IrGlobal],
+    is_release: bool,
+) -> bool {
     if func.blocks.is_empty() {
         return false;
     }
@@ -5788,9 +5796,11 @@ pub fn reduce_loop_index_addrs(func: &mut IrFunction, is_release: bool) -> bool 
                                 l.id == iv_slot
                                     && matches!(l.ty, IrType::Int(IntType::U8 | IntType::U16))
                             });
+                            let bounded_fixed_arr = is_release && *len > 0 && *len <= 255;
                             if step != 1
                                 || !unsigned_iv
-                                || !loop_header_guards_iv_below(func, header, &body, iv_slot)
+                                || (!loop_header_guards_iv_below(func, header, &body, iv_slot)
+                                    && !bounded_fixed_arr)
                             {
                                 continue;
                             }
@@ -5846,12 +5856,39 @@ pub fn reduce_loop_index_addrs(func: &mut IrFunction, is_release: bool) -> bool 
             if has_inner_loop || has_call {
                 return false;
             }
-            let is_u16_iv = func
+            let iv_ty = func
                 .locals
                 .iter()
-                .any(|l| l.id == iv_slot && l.ty == IrType::Int(IntType::U16));
-            if !is_u16_iv {
+                .find(|l| l.id == iv_slot)
+                .map(|l| &l.ty);
+            let is_u8_iv = matches!(iv_ty, Some(IrType::Int(IntType::U8)));
+            let is_u16_iv = matches!(iv_ty, Some(IrType::Int(IntType::U16)));
+            if !is_u16_iv && !is_u8_iv {
                 return false;
+            }
+            if is_u8_iv {
+                // Secondary `u8` cursor (e.g. `LINE[p] = ...; p = p +% 1u8;`): only dead after
+                // OSR if not read in the loop header or after the loop.
+                if let Some(&hdr_bi) = bb_idx_map.get(&header)
+                    && func.blocks[hdr_bi]
+                        .insts
+                        .iter()
+                        .any(|i| matches!(i, IrInst::LoadLocal { slot, .. } if *slot == iv_slot))
+                {
+                    return false;
+                }
+                for bb in &func.blocks {
+                    if !body.contains(&bb.id)
+                        && bb.id != preheader_id
+                        && !cfg.dominates(bb.id, preheader_id)
+                        && bb
+                            .insts
+                            .iter()
+                            .any(|i| matches!(i, IrInst::LoadLocal { slot, .. } if *slot == iv_slot))
+                    {
+                        return false;
+                    }
+                }
             }
             let (latch_store_ii, _) = iv_candidates[&iv_slot];
             let latch_add_val = match &func.blocks[bb_idx_map[&latch]].insts[latch_store_ii] {
@@ -5902,11 +5939,51 @@ pub fn reduce_loop_index_addrs(func: &mut IrFunction, is_release: bool) -> bool 
             }
             true
         };
+        let is_aligned256_u8_global = |g: &OsrGroup| -> bool {
+            if g.elem_size != 1 {
+                return false;
+            }
+            let is_u8 = func
+                .locals
+                .iter()
+                .any(|l| l.id == g.iv_slot && l.ty == IrType::Int(IntType::U8));
+            if !is_u8 {
+                return false;
+            }
+            let gid = match g.base_key {
+                OsrBaseKey::Global(gid) | OsrBaseKey::GlobalField(gid, _) => Some(gid),
+                OsrBaseKey::Val(v) | OsrBaseKey::BodyExpr(v) => {
+                    // Check `FieldAddr(AddrGlobal(gid), off)` chains (e.g. `G_HUD.line[c]`).
+                    let mut cur = v;
+                    loop {
+                        if let Some(&gid) = addr_global_of.get(&cur) {
+                            break Some(gid);
+                        } else if let Some(&(inner, _)) = field_addr_of.get(&cur) {
+                            cur = inner;
+                        } else {
+                            break None;
+                        }
+                    }
+                }
+                _ => None,
+            };
+            gid.is_some_and(|id| globals.get(id as usize).is_some_and(|gd| gd.align >= 256))
+        };
+        let mut dead_u8_ivs: HashSet<SlotId> = HashSet::new();
         groups.retain(|g| {
-            g.elem_size >= 2
-                || g.sites.len() >= 2
-                || g.is_runtime_ptr
-                || iv_dead_after_osr(g.iv_slot)
+            if is_aligned256_u8_global(g) {
+                return false;
+            }
+            let dead = iv_dead_after_osr(g.iv_slot);
+            if dead
+                && func
+                    .locals
+                    .iter()
+                    .any(|l| l.id == g.iv_slot && l.ty == IrType::Int(IntType::U8))
+            {
+                dead_u8_ivs.insert(g.iv_slot);
+            }
+            g.elem_size >= 2 || g.sites.len() >= 2 || g.is_runtime_ptr || dead
         });
         if groups.is_empty() {
             continue;
@@ -6101,14 +6178,21 @@ pub fn reduce_loop_index_addrs(func: &mut IrFunction, is_release: bool) -> bool 
         }
 
         if let Some(&latch_idx) = bb_idx_map.get(&latch) {
-            let mut insertions: Vec<(usize, Vec<IrInst>)> = latch_appends
+            let mut insertions: Vec<(usize, SlotId, Vec<IrInst>)> = latch_appends
                 .into_iter()
-                .map(|(iv_s, insts)| (iv_candidates[&iv_s].0, insts))
+                .map(|(iv_s, insts)| (iv_candidates[&iv_s].0, iv_s, insts))
                 .collect();
-            insertions.sort_by_key(|(idx, _)| std::cmp::Reverse(*idx));
-            for (store_idx, insts) in insertions {
-                let pos = store_idx + 1;
-                func.blocks[latch_idx].insts.splice(pos..pos, insts);
+            insertions.sort_by_key(|(idx, _, _)| std::cmp::Reverse(*idx));
+            for (store_idx, iv_s, insts) in insertions {
+                if dead_u8_ivs.contains(&iv_s) {
+                    // `iv_s` is completely dead after OSR: replace its latch update instead of keeping it.
+                    func.blocks[latch_idx]
+                        .insts
+                        .splice(store_idx..store_idx + 1, insts);
+                } else {
+                    let pos = store_idx + 1;
+                    func.blocks[latch_idx].insts.splice(pos..pos, insts);
+                }
             }
         }
 

@@ -89,6 +89,13 @@ pub(crate) enum ConstAddrSrc {
     Local(SlotId),
 }
 
+/// Incoming register for a 1-byte parameter consumed directly in `bb0` without spilling (#150).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum EntryParamReg {
+    A,
+    Reg(RegLoc),
+}
+
 /// Canonical walking-pointer byte-copy loop (`HL = src`, `DE = dst`, `B/BC = cnt`, `A = ch`)
 /// lowered directly to `ld a, (hl); [or a; jr z]; ld (de), a; inc hl; inc e/de; djnz`.
 #[derive(Debug, Clone)]
@@ -157,6 +164,9 @@ pub struct FnAnalysis {
     pub remat_global_slots: HashMap<SlotId, (u32, u16)>,
     /// `LoadPtr` destination values whose sole consumer was a rematerialized `StoreLocal` (#148).
     pub remat_dead_loads: HashSet<ValueId>,
+    /// 1-byte register params consumed directly from their entry register in `bb0` without
+    /// spilling to an Uchiguri parameter slot (#150).
+    pub entry_direct_params: HashMap<SlotId, EntryParamReg>,
     pub byte_copy_loops: Vec<ByteCopyLoop>,
 }
 
@@ -547,6 +557,7 @@ impl ProgramAnalysis {
                 direct_reg_dsts: HashMap::new(),
                 remat_global_slots: HashMap::new(),
                 remat_dead_loads: HashSet::new(),
+                entry_direct_params: HashMap::new(),
                 byte_copy_loops,
             });
         }
@@ -1080,6 +1091,7 @@ impl ProgramAnalysis {
                 collect_remat_global_slots(program, func, &fns[i]);
             fns[i].remat_global_slots = remat_slots;
             fns[i].remat_dead_loads = remat_dead_loads;
+            fns[i].entry_direct_params = collect_entry_direct_params(program, func, &fns[i]);
         }
         Self { fns, fn_clobbers }
     }
@@ -2130,6 +2142,297 @@ fn collect_remat_global_slots(
     }
 
     (remat_slots, dead_loads)
+}
+
+/// Identifies 1-byte register parameters (`A`, `E`, `C`, `B`, `D`) whose sole use in the
+/// entire function is in `bb0` before any instruction clobbers their entry register (#150).
+/// Skipping the prologue spill lets `put_str` emit `ld b, c; ld c, a` and `fill_box` store
+/// incoming registers straight into a struct literal without an Uchiguri round-trip.
+fn collect_entry_direct_params(
+    program: &IrProgram,
+    func: &IrFunction,
+    fa: &FnAnalysis,
+) -> HashMap<SlotId, EntryParamReg> {
+    let mut out = HashMap::new();
+    if func.is_test
+        || func.interrupt_source.is_some()
+        || func.blocks.is_empty()
+        || func.param_count == 0
+        || fa.ix_static_elem.is_some()
+    {
+        return out;
+    }
+
+    let size = |s: usize| program.type_size(&func.locals[s].ty);
+    let mut raw_cands: Vec<(SlotId, EntryParamReg)> = Vec::new();
+    if func.param_count > 0 && size(0) == 1 && fa.ix_param_slot != Some(0) {
+        raw_cands.push((0, EntryParamReg::A));
+    }
+    if fa.uses_reg_param1 && func.param_count > 1 && size(1) == 1 && fa.ix_param_slot != Some(1) {
+        raw_cands.push((1, EntryParamReg::Reg(RegLoc::E)));
+    }
+    if fa.uses_reg_param2 && func.param_count > 2 && size(2) == 1 {
+        raw_cands.push((2, EntryParamReg::Reg(RegLoc::C)));
+    }
+    for &(p, reg) in &fa.extra_reg_params {
+        if p < func.locals.len() && size(p) == 1 {
+            raw_cands.push((p as SlotId, EntryParamReg::Reg(reg)));
+        }
+    }
+    if raw_cands.is_empty() {
+        return out;
+    }
+
+    // Track constant addresses and constant ints in bb0.
+    let bb0 = &func.blocks[0];
+    let mut const_ints: HashSet<ValueId> = HashSet::new();
+    let mut const_addrs: HashSet<ValueId> = HashSet::new();
+    for inst in &bb0.insts {
+        match inst {
+            IrInst::ConstInt { dst, .. } => {
+                const_ints.insert(*dst);
+            }
+            IrInst::AddrLocal { dst, .. } => {
+                const_addrs.insert(*dst);
+            }
+            IrInst::AddrGlobal { dst, global } => {
+                let g = &program.globals[*global as usize];
+                if !g.in_rom && !g.is_extern {
+                    const_addrs.insert(*dst);
+                }
+            }
+            IrInst::FieldAddr { dst, base, .. } if const_addrs.contains(base) => {
+                const_addrs.insert(*dst);
+            }
+            IrInst::IndexAddr {
+                dst, base, index, ..
+            } if const_addrs.contains(base) && const_ints.contains(index) => {
+                const_addrs.insert(*dst);
+            }
+            _ => {}
+        }
+    }
+
+    // Count slot accesses across the whole function.
+    let n_slots = func.locals.len();
+    let mut load_sites: Vec<Vec<(usize, usize, ValueId)>> = vec![Vec::new(); n_slots];
+    let mut store_count = vec![0usize; n_slots];
+    let mut addr_count = vec![0usize; n_slots];
+    for (bi, bb) in func.blocks.iter().enumerate() {
+        for (ii, inst) in bb.insts.iter().enumerate() {
+            match inst {
+                IrInst::LoadLocal { dst, slot, .. } if (*slot as usize) < n_slots => {
+                    load_sites[*slot as usize].push((bi, ii, *dst));
+                }
+                IrInst::StoreLocal { slot, .. } if (*slot as usize) < n_slots => {
+                    store_count[*slot as usize] += 1;
+                }
+                IrInst::AddrLocal { slot, .. } if (*slot as usize) < n_slots => {
+                    addr_count[*slot as usize] += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Filter to eligible single-use-in-bb0 candidates: slot -> (reg, load_ii, load_dst, use_ii).
+    let mut eligible: HashMap<SlotId, (EntryParamReg, usize, ValueId, usize)> = HashMap::new();
+    for (slot, ep_reg) in raw_cands {
+        let s = slot as usize;
+        if fa.reg_alloc.slot_reg(slot).is_some()
+            || fa.ix_slot() == Some(slot)
+            || fa.iy_local_slot.is_some_and(|(is, _)| is == slot)
+            || fa.iy_stepped_slot == Some(slot)
+            || fa.is_ix_alias_slot(slot)
+            || fa.escaped_locals.get(s).copied().unwrap_or(true)
+            || fa.byte_copy_loops.iter().any(|bcl| {
+                bcl.src_slot == slot || bcl.dst_slot == slot || bcl.cnt_slot == slot
+            })
+            || store_count[s] != 0
+            || addr_count[s] != 0
+            || load_sites[s].len() != 1
+        {
+            continue;
+        }
+        let (lbi, load_ii, load_dst) = load_sites[s][0];
+        if lbi != 0
+            || fa.direct_reg_dsts.contains_key(&load_dst)
+            || fa.iy_bb_ptrs.values().any(|&v| v == load_dst)
+            || fa.iy_fn_ptr == Some(load_dst)
+        {
+            continue;
+        }
+        if count_val_uses(func, load_dst) != 1 {
+            continue;
+        }
+        // Check prologue register conflicts for Reg(r): no other param may be moved into `r`.
+        if let EntryParamReg::Reg(r) = ep_reg {
+            let prologue_clobbers_r = (0..func.param_count).any(|q| {
+                q as SlotId != slot
+                    && fa
+                        .reg_alloc
+                        .slot_reg(q as SlotId)
+                        .is_some_and(|qr| qr.mask().intersects(r.mask()))
+            });
+            if prologue_clobbers_r {
+                continue;
+            }
+        }
+        // Find the unique consumer in bb0 after load_ii.
+        let Some(use_ii) = bb0
+            .insts
+            .iter()
+            .enumerate()
+            .skip(load_ii + 1)
+            .find_map(|(ii, inst)| inst.uses_val(load_dst).then_some(ii))
+        else {
+            continue;
+        };
+        let consumer_ok = match &bb0.insts[use_ii] {
+            IrInst::StoreLocal { val, ty, .. } => *val == load_dst && program.type_size(ty) == 1,
+            IrInst::StorePtr {
+                addr,
+                val,
+                ty,
+                volatile: false,
+            } => *val == load_dst && program.type_size(ty) == 1 && const_addrs.contains(addr),
+            IrInst::Cast {
+                val,
+                from_ty: IrType::Int(IntType::U8),
+                to_ty: IrType::Int(IntType::U16),
+                ..
+            } => matches!(ep_reg, EntryParamReg::A) && *val == load_dst,
+            _ => false,
+        };
+        if !consumer_ok {
+            continue;
+        }
+        eligible.insert(slot, (ep_reg, load_ii, load_dst, use_ii));
+    }
+
+    if eligible.is_empty() {
+        return out;
+    }
+
+    // Track LoadLocal values that are known to live in a register (no A clobber on reg->reg move).
+    let mut reg_load_vals: HashSet<ValueId> = HashSet::new();
+    for (ii, inst) in bb0.insts.iter().enumerate() {
+        if let IrInst::LoadLocal { dst, slot, .. } = inst {
+            if fa.reg_alloc.slot_reg(*slot).is_some()
+                || eligible.contains_key(slot)
+            {
+                reg_load_vals.insert(*dst);
+            }
+        }
+        let _ = ii;
+    }
+    let p0_load_dst = eligible.get(&0).map(|&(_, _, d, _)| d);
+
+    // Pass 1: resolve all non-A candidates (E, C, B, D) by walking bb0 prefix.
+    let all_regs = RegMask(0xFF);
+    let mut clobbered_regs = RegMask::NONE;
+    let mut accepted_non_a: HashSet<SlotId> = HashSet::new();
+    let max_use_ii = eligible.values().map(|&(_, _, _, u)| u).max().unwrap_or(0);
+    for (ii, inst) in bb0.insts.iter().enumerate().take(max_use_ii + 1) {
+        // Accept any non-A candidate whose consumer is at `ii` and whose reg is still intact.
+        for (&slot, &(ep_reg, _, _, use_ii)) in &eligible {
+            if use_ii == ii
+                && let EntryParamReg::Reg(r) = ep_reg
+                && !clobbered_regs.intersects(r.mask())
+            {
+                accepted_non_a.insert(slot);
+                out.insert(slot, ep_reg);
+            }
+        }
+        // Update clobbered_regs for `inst`.
+        match inst {
+            IrInst::AddrLocal { .. }
+            | IrInst::AddrGlobal { .. }
+            | IrInst::FieldAddr { .. }
+            | IrInst::ConstInt { .. }
+            | IrInst::ConstBool { .. } => {}
+            IrInst::LoadLocal { dst, slot, .. } => {
+                if fa.reg_alloc.slot_reg(*slot).is_none()
+                    && !eligible.contains_key(slot)
+                    && !can_alias_local_load(func, 0, ii, *dst, *slot)
+                {
+                    clobbered_regs = all_regs;
+                }
+            }
+            IrInst::StorePtr {
+                addr,
+                ty,
+                volatile: false,
+                ..
+            } if program.type_size(ty) == 1 && const_addrs.contains(addr) => {
+                // `ld (const), a` / `ld a, r; ld (const), a`: does not clobber B/C/D/E.
+            }
+            IrInst::StoreLocal { slot, ty, .. } if program.type_size(ty) == 1 => {
+                if let Some(r_dst) = fa.reg_alloc.slot_reg(*slot) {
+                    clobbered_regs = clobbered_regs.union(r_dst.mask());
+                }
+            }
+            _ => {
+                clobbered_regs = all_regs;
+            }
+        }
+    }
+
+    // Pass 2: resolve p0 (`A`) if prologue preserves `A` and no instruction in bb0[0..use_ii] clobbers `A`.
+    if let Some(&(_, _, _, p0_use_ii)) = eligible.get(&0) {
+        let prologue_keeps_a = (!fa.uses_reg_param1
+            || fa.ix_param_slot == Some(1)
+            || fa.reg_alloc.slot_reg(1).is_some()
+            || accepted_non_a.contains(&1)
+            || size(1) != 1)
+            && fa.extra_reg_params.iter().all(|&(p, reg)| {
+                fa.reg_alloc.slot_reg(p as SlotId) == Some(reg)
+                    || accepted_non_a.contains(&(p as SlotId))
+            });
+        if prologue_keeps_a {
+            let mut a_ok = true;
+            for (ii, inst) in bb0.insts.iter().enumerate().take(p0_use_ii) {
+                match inst {
+                    IrInst::AddrLocal { .. }
+                    | IrInst::AddrGlobal { .. }
+                    | IrInst::FieldAddr { .. }
+                    | IrInst::ConstInt { .. }
+                    | IrInst::ConstBool { .. } => {}
+                    IrInst::LoadLocal { dst, slot, .. } => {
+                        if fa.reg_alloc.slot_reg(*slot).is_none()
+                            && !accepted_non_a.contains(slot)
+                            && *slot != 0
+                            && !can_alias_local_load(func, 0, ii, *dst, *slot)
+                        {
+                            a_ok = false;
+                            break;
+                        }
+                    }
+                    IrInst::StoreLocal { slot, val, ty } if program.type_size(ty) == 1 => {
+                        if fa.reg_alloc.slot_reg(*slot).is_some()
+                            && (const_ints.contains(val)
+                                || reg_load_vals.contains(val)
+                                || Some(*val) == p0_load_dst)
+                        {
+                            // `ld r, k` or `ld r, r2`: preserves `A`!
+                        } else {
+                            a_ok = false;
+                            break;
+                        }
+                    }
+                    _ => {
+                        a_ok = false;
+                        break;
+                    }
+                }
+            }
+            if a_ok {
+                out.insert(0, EntryParamReg::A);
+            }
+        }
+    }
+
+    out
 }
 
 pub(crate) fn is_const_always_folded(

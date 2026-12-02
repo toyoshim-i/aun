@@ -799,6 +799,19 @@ impl<'a> EmitCtx<'a> {
                     }
                     return Ok(());
                 }
+                if bb_idx == 0
+                    && let Some(&ep_reg) = self.fa.entry_direct_params.get(slot)
+                {
+                    match ep_reg {
+                        crate::analysis::EntryParamReg::A => {
+                            self.entry_a_val = Some(*dst);
+                        }
+                        crate::analysis::EntryParamReg::Reg(reg) => {
+                            self.val_in_reg.insert(*dst, reg);
+                        }
+                    }
+                    return Ok(());
+                }
                 if let Some(&(gid, off)) = self.fa.remat_global_slots.get(slot) {
                     let g = &self.program.globals[gid as usize];
                     let ga = self.layout.global_addrs[&gid].wrapping_add(off);
