@@ -355,9 +355,13 @@ pub(super) fn emit_function(
         } else {
             0
         };
+        let extra_uses_d = fa.extra_reg_params.iter().any(|&(_, r)| r == RegLoc::D);
+        let extra_uses_b = fa.extra_reg_params.iter().any(|&(_, r)| r == RegLoc::B);
         let preserve_p0 = func.param_count > 0 && (idx_slot != 0 || !ise.hoist_param_dead_in_body);
-        let preserve_p1 = fa.uses_reg_param1 && (idx_slot != 1 || !ise.hoist_param_dead_in_body);
-        let preserve_p2 = fa.uses_reg_param2 && (idx_slot != 2 || !ise.hoist_param_dead_in_body);
+        let preserve_p1 =
+            (fa.uses_reg_param1 && (idx_slot != 1 || !ise.hoist_param_dead_in_body)) || extra_uses_d;
+        let preserve_p2 =
+            (fa.uses_reg_param2 && (idx_slot != 2 || !ise.hoist_param_dead_in_body)) || extra_uses_b;
         if preserve_p0 {
             match p0_sz {
                 1 => {

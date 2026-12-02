@@ -16,8 +16,8 @@ fn singleton(v: ConstVal) -> Set {
 fn eval(
     i: &IrInst,
     env: &Env,
-    globals: &HashMap<u32, Set>,
-    addrs: &HashMap<ValueId, u32>,
+    globals: &HashMap<(u32, u16), Set>,
+    addrs: &HashMap<ValueId, (u32, u16)>,
     next: u32,
 ) -> Option<Set> {
     match i {
@@ -70,15 +70,38 @@ fn eval(
         _ => None,
     }
 }
-fn addresses(f: &IrFunction) -> HashMap<ValueId, u32> {
-    f.blocks
-        .iter()
-        .flat_map(|b| &b.insts)
-        .filter_map(|i| match i {
-            IrInst::AddrGlobal { dst, global } => Some((*dst, *global)),
-            _ => None,
-        })
-        .collect()
+fn addresses(f: &IrFunction) -> HashMap<ValueId, (u32, u16)> {
+    let mut map: HashMap<ValueId, (u32, u16)> = HashMap::new();
+    for b in &f.blocks {
+        for i in &b.insts {
+            if let IrInst::AddrGlobal { dst, global } = i {
+                map.insert(*dst, (*global, 0));
+            }
+        }
+    }
+    loop {
+        let mut changed = false;
+        for b in &f.blocks {
+            for i in &b.insts {
+                if let IrInst::FieldAddr {
+                    dst,
+                    base,
+                    byte_offset,
+                } = i
+                    && !map.contains_key(dst)
+                    && let Some(&(g, off)) = map.get(base)
+                    && let Some(new_off) = off.checked_add(*byte_offset)
+                {
+                    map.insert(*dst, (g, new_off));
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    map
 }
 
 /// Extracts identifier-like tokens from assembly text, ignoring `;` comments.
@@ -111,19 +134,11 @@ pub fn asm_identifiers(text: &str) -> HashSet<&str> {
 // global: opaque writes (extern calls, indirect/raw stores, MemFill, fixed
 // statics) do not affect unescaped, non-exported private globals unless inline
 // assembly names them or references `__aun_ram`.
-fn global_values(p: &IrProgram, excluded: &[u32]) -> HashMap<u32, Set> {
+fn global_values(p: &IrProgram, excluded: &[u32]) -> HashMap<(u32, u16), Set> {
     let has_isr = p.functions.iter().any(|f| p.is_isr_root(f));
-    let mut sets = HashMap::new();
+    let mut sets: HashMap<(u32, u16), Set> = HashMap::new();
+    let mut field_tys: HashMap<(u32, u16), IntType> = HashMap::new();
     for (g, global) in p.globals.iter().enumerate() {
-        let IrType::Int(it) = global.ty else {
-            continue;
-        };
-        // Multi-byte accesses may tear across an interrupt; single-byte
-        // accesses are atomic on our 8-bit targets and ISR stores are included
-        // in the function scan below.
-        if has_isr && it.byte_size() > 1 {
-            continue;
-        }
         if excluded.contains(&(g as u32))
             || global.volatile
             || global.fixed_addr.is_some()
@@ -137,14 +152,39 @@ fn global_values(p: &IrProgram, excluded: &[u32]) -> HashMap<u32, Set> {
         {
             continue;
         }
-        let mut raw = 0i64;
-        for (n, byte) in global.init.iter().take(it.byte_size() as usize).enumerate() {
-            raw |= i64::from(*byte) << (n * 8);
+        let mut add_scalar = |off: u16, it: IntType| {
+            // Multi-byte accesses may tear across an interrupt; single-byte
+            // accesses are atomic on our 8-bit targets and ISR stores are included
+            // in the function scan below.
+            if has_isr && it.byte_size() > 1 {
+                return;
+            }
+            let sz = it.byte_size() as usize;
+            let start = off as usize;
+            let mut raw = 0i64;
+            for n in 0..sz {
+                let byte = global.init.get(start + n).copied().unwrap_or(0);
+                raw |= i64::from(byte) << (n * 8);
+            }
+            sets.insert(
+                (g as u32, off),
+                singleton(ConstVal::Int(it, crate::opt::truncate_int(raw, it))),
+            );
+            field_tys.insert((g as u32, off), it);
+        };
+        match &global.ty {
+            IrType::Int(it) => add_scalar(0, *it),
+            IrType::Struct(sid) => {
+                if let Some(sdef) = p.structs.get(*sid as usize) {
+                    for (_, fty, off) in &sdef.fields {
+                        if let IrType::Int(it) = fty {
+                            add_scalar(*off, *it);
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
-        sets.insert(
-            g as u32,
-            singleton(ConstVal::Int(it, crate::opt::truncate_int(raw, it))),
-        );
     }
     for f in &p.functions {
         let addrs = addresses(f);
@@ -158,7 +198,7 @@ fn global_values(p: &IrProgram, excluded: &[u32]) -> HashMap<u32, Set> {
                     if idents.contains("__aun_ram") {
                         return HashMap::new();
                     }
-                    sets.retain(|&g, _| {
+                    sets.retain(|&(g, _), _| {
                         let name = &p.globals[g as usize].name;
                         !idents.contains(name.as_str())
                             && !idents.contains(format!("_{name}").as_str())
@@ -171,26 +211,29 @@ fn global_values(p: &IrProgram, excluded: &[u32]) -> HashMap<u32, Set> {
                     volatile,
                 } = i
                 {
-                    if let Some(g) = addrs.get(addr) {
-                        if *volatile || p.globals[*g as usize].ty != *ty {
-                            sets.remove(g);
+                    if let Some(&key) = addrs.get(addr) {
+                        let expected_ty = field_tys.get(&key).map(|it| IrType::Int(*it));
+                        if *volatile || expected_ty.as_ref() != Some(ty) {
+                            sets.retain(|&(gg, _), _| gg != key.0);
                         } else if let Some(vs) = env.get(val) {
-                            if let Some(s) = sets.get_mut(g) {
+                            if let Some(s) = sets.get_mut(&key) {
                                 s.extend(vs.iter().copied());
                                 if s.len() > LIMIT {
-                                    sets.remove(g);
+                                    sets.remove(&key);
                                 }
                             }
                         } else {
-                            sets.remove(g);
+                            sets.remove(&key);
                         }
                     }
                 }
                 i.for_each_use(|v| {
-                    if let Some(g) = addrs.get(&v) {
+                    if let Some(&(g, _)) = addrs.get(&v) {
                         if !matches!(i, IrInst::LoadPtr { addr, volatile: false, .. } if *addr == v)
-                            && !matches!(i, IrInst::StorePtr { addr, val, volatile: false, .. } if *addr == v && *val != v) {
-                            sets.remove(g);
+                            && !matches!(i, IrInst::StorePtr { addr, val, volatile: false, .. } if *addr == v && *val != v)
+                            && !matches!(i, IrInst::FieldAddr { base, .. } if *base == v)
+                        {
+                            sets.retain(|&(gg, _), _| gg != g);
                         }
                     }
                 });
@@ -201,8 +244,8 @@ fn global_values(p: &IrProgram, excluded: &[u32]) -> HashMap<u32, Set> {
                 }
             }
             if let Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } = b.term {
-                if let Some(g) = addrs.get(&v) {
-                    sets.remove(g);
+                if let Some(&(g, _)) = addrs.get(&v) {
+                    sets.retain(|&(gg, _), _| gg != g);
                 }
             }
         }

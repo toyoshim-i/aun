@@ -17972,5 +17972,117 @@ fn z80_e2e_issue147_bcd_const_digit_loop_cmp_and_single_ldir_copy() {
     assert_eq!(cpu.a, 0);
 }
 
+#[test]
+fn z80_e2e_issue149_4th_arg_enum_match_and_select() {
+    // #149:
+    // 1. 4th u8 arg of a function with `ix_static_elem` is passed in `B` instead of RAM at every call site.
+    // 2. Exhaustive match on a private struct-field enum proves domain and drops `__aun_panic`.
+    // 3. Redundant `or a; jr z` after `or a; ret z; ld c, a` is eliminated.
+    // 4. Constant select diamond folds to `ld r, k2; jr <cc>, L2; ld r, k1`.
+    let src = r#"
+        struct Row { hud: [u8; 8], attr: [u8; 6] }
+        static mut ROWS: [Row; 4] @ 0xD100u16;
+        static mut LINE: [u8; 8] = [1u8; 8];
+
+        #[inline(never)]
+        fn flush(row: u8, a_main: u8, split: u8, a_split: u8) {
+            let r: &mut Row = &mut ROWS[row];
+            r.hud = LINE;
+            r.attr[1u8] = a_main;
+            r.attr[2u8] = split;
+            r.attr[3u8] = a_split;
+        }
+
+        pub fn draw() -> u8 {
+            flush(0u8, 0xE8u8, 40u8, 0xC8u8);
+            flush(1u8, 0xA8u8, 41u8, 0x68u8);
+            flush(2u8, 0x48u8, 42u8, 0xE8u8);
+            ROWS[0u8].attr[3u8] +% ROWS[1u8].attr[3u8] +% ROWS[2u8].attr[3u8]
+        }
+
+        enum Step : u8 { Idle, Clear, Line1, Line2 }
+        struct Hud { pad: u8, step: Step, evt: u8, acc: u8 }
+        static mut H: Hud = Hud { pad: 0u8, step: Step::Idle, evt: 0u8, acc: 0u8 };
+
+        #[inline(never)]
+        fn draw_line(col: u8, y: u8) {
+            H.acc = H.acc +% col +% y;
+        }
+
+        fn step() {
+            let idx: u8 = H.evt;
+            match H.step {
+                Step::Idle => {}
+                Step::Clear => { H.acc = H.acc +% 1u8; H.step = Step::Line1; }
+                Step::Line1 => {
+                    let c: u8 = if idx == 3u8 { 2u8 } else { 7u8 };
+                    draw_line(c, idx);
+                    H.step = Step::Line2;
+                }
+                Step::Line2 => { draw_line(7u8, idx); H.step = Step::Idle; }
+            }
+        }
+
+        pub fn tick(e: u8) -> u8 {
+            H.acc = 0u8;
+            H.evt = e;
+            H.step = Step::Clear;
+            while H.step != Step::Idle { step(); }
+            H.acc
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front");
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("compile_z80");
+
+    // 1. draw passes 4th arg in B (`ld b, 0xC8` / `ld b, 0x68` / `ld b, 0xE8`)
+    let draw_body = out
+        .asm_listing
+        .split("draw:\n")
+        .nth(1)
+        .expect("draw")
+        .split("\n\n")
+        .next()
+        .unwrap();
+    assert!(
+        draw_body.contains("ld b, 0xC8") && draw_body.contains("ld b, 0x68"),
+        "expected 4th arg passed in B in draw:\n{draw_body}"
+    );
+
+    // 2. tick drops __aun_panic on exhaustive private struct-field enum match
+    let tick_body = out
+        .asm_listing
+        .split("tick:\n")
+        .nth(1)
+        .expect("tick")
+        .split("\n\n")
+        .next()
+        .unwrap();
+    assert!(
+        !tick_body.contains("__aun_panic"),
+        "exhaustive match on private struct-field enum must not keep __aun_panic:\n{tick_body}"
+    );
+
+    // Runtime verification
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    if let Some(&init) = out.symbols.get("__aun_startup_init") {
+        cpu.call(&mut hal, init, 0, 50_000);
+    }
+    cpu.call(&mut hal, out.symbols["draw"], 0, 100_000);
+    assert_eq!(cpu.a, 0xC8u8.wrapping_add(0x68).wrapping_add(0xE8));
+
+    // tick(3): Clear(+1) -> Line1(c=2, +2+3) -> Line2(+7+3) = 16
+    cpu.a = 3;
+    cpu.call(&mut hal, out.symbols["tick"], 0, 100_000);
+    assert_eq!(cpu.a, 16);
+    // tick(1): Clear(+1) -> Line1(c=7, +7+1) -> Line2(+7+1) = 17
+    cpu.a = 1;
+    cpu.call(&mut hal, out.symbols["tick"], 0, 100_000);
+    assert_eq!(cpu.a, 17);
+}
+
 #[path = "support/lir_effects.rs"]
 mod lir_effects;

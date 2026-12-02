@@ -22,6 +22,15 @@ fn update_sp_state(kind: &RuleKind, sp_depth: &mut isize, sp_unknown: &mut bool)
 pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
     let kinds: Vec<RuleKind> = lines.iter().map(|l| rule_view(l)).collect();
     let label_pos = build_label_positions(&kinds);
+    let mut label_refs: HashMap<String, usize> = HashMap::new();
+    for kind in &kinds {
+        if let RuleKind::Inst { mnemonic, ops, .. } = kind
+            && matches!(mnemonic.as_str(), "jp" | "jr" | "djnz" | "call")
+            && let Some(target) = ops.last()
+        {
+            *label_refs.entry(target.trim().to_string()).or_insert(0) += 1;
+        }
+    }
     let mut out: LineBuffer = LineBuffer::with_capacity(lines.len());
     let mut changed = false;
     let mut i = 0usize;
@@ -793,6 +802,133 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                         i = n2 + 1;
                         continue;
                     }
+                }
+
+                // Rule 3g (#149): `or a; ret z; [ld r, a]; or a; [jr/jp z, L]` ->
+                // `or a; ret z; [ld r, a]` (after `ret z`, Z=0 is already guaranteed and
+                // `ld r, a` preserves flags).
+                if (mnemonic == "or" || mnemonic == "and")
+                    && ops.len() == 1
+                    && ops[0].eq_ignore_ascii_case("a")
+                    && let Some(n1) = next_non_comment(&kinds, i + 1)
+                    && let RuleKind::Inst {
+                        mnemonic: m1,
+                        ops: ops1,
+                        ..
+                    } = &kinds[n1]
+                    && m1 == "ret"
+                    && ops1.len() == 1
+                    && ops1[0].eq_ignore_ascii_case("z")
+                    && let Some(n2) = next_non_comment(&kinds, n1 + 1)
+                {
+                    let (mid_ld, or_idx) = if let RuleKind::Inst {
+                        mnemonic: m2,
+                        ops: ops2,
+                        ..
+                    } = &kinds[n2]
+                        && m2 == "ld"
+                        && ops2.len() == 2
+                        && ops2[1].eq_ignore_ascii_case("a")
+                        && matches!(
+                            ops2[0].to_ascii_lowercase().as_str(),
+                            "b" | "c" | "d" | "e" | "h" | "l"
+                        ) {
+                        (Some(n2), next_non_comment(&kinds, n2 + 1))
+                    } else {
+                        (None, Some(n2))
+                    };
+                    if let Some(oi) = or_idx
+                        && let RuleKind::Inst {
+                            mnemonic: mo,
+                            ops: opso,
+                            ..
+                        } = &kinds[oi]
+                        && (mo == "or" || mo == "and")
+                        && opso.len() == 1
+                        && opso[0].eq_ignore_ascii_case("a")
+                    {
+                        let mut skip_to = oi + 1;
+                        if let Some(bi) = next_non_comment(&kinds, oi + 1)
+                            && let RuleKind::Inst {
+                                mnemonic: mb,
+                                ops: opsb,
+                                ..
+                            } = &kinds[bi]
+                            && (mb == "jr" || mb == "jp")
+                            && opsb.len() == 2
+                            && opsb[0].eq_ignore_ascii_case("z")
+                        {
+                            skip_to = bi + 1;
+                        }
+                        out.push(lines[i].clone());
+                        out.push(lines[n1].clone());
+                        if let Some(mi) = mid_ld {
+                            out.push(lines[mi].clone());
+                        }
+                        changed = true;
+                        i = skip_to;
+                        continue;
+                    }
+                }
+
+                // Rule 3h (#149): constant select diamond
+                // `jr/jp <cc>, L1; ld r, k1; jr/jp L2; L1: ld r, k2; L2:` ->
+                // `ld r, k2; jr <cc>, L2; ld r, k1; L2:` (-2 B, flags preserved by `ld r, imm`).
+                if (mnemonic == "jr" || mnemonic == "jp")
+                    && ops.len() == 2
+                    && let Some(n1) = next_non_comment(&kinds, i + 1)
+                    && let RuleKind::Inst {
+                        mnemonic: m1,
+                        ops: ops1,
+                        ..
+                    } = &kinds[n1]
+                    && m1 == "ld"
+                    && ops1.len() == 2
+                    && matches!(
+                        ops1[0].to_ascii_lowercase().as_str(),
+                        "a" | "b" | "c" | "d" | "e" | "h" | "l"
+                    )
+                    && ops1[1].immediate().is_some()
+                    && let Some(n2) = next_non_comment(&kinds, n1 + 1)
+                    && let RuleKind::Inst {
+                        mnemonic: m2,
+                        ops: ops2,
+                        ..
+                    } = &kinds[n2]
+                    && (m2 == "jr" || m2 == "jp")
+                    && ops2.len() == 1
+                    && let Some(n3) = next_non_comment(&kinds, n2 + 1)
+                    && let RuleKind::Label(lbl1) = &kinds[n3]
+                    && lbl1 == ops[1].trim()
+                    && label_refs.get(lbl1).copied().unwrap_or(0) == 1
+                    && let Some(n4) = next_non_comment(&kinds, n3 + 1)
+                    && let RuleKind::Inst {
+                        mnemonic: m4,
+                        ops: ops4,
+                        ..
+                    } = &kinds[n4]
+                    && m4 == "ld"
+                    && ops4.len() == 2
+                    && ops4[0].eq_ignore_ascii_case(&ops1[0])
+                    && ops4[1].immediate().is_some()
+                    && let Some(n5) = next_non_comment(&kinds, n4 + 1)
+                    && let RuleKind::Label(lbl2) = &kinds[n5]
+                    && lbl2 == ops2[0].trim()
+                {
+                    let br_op = if mnemonic == "jr" {
+                        b::Opcode::Jr
+                    } else {
+                        b::Opcode::Jp
+                    };
+                    out.push(lines[n4].clone());
+                    out.push(LirLine::from(b::build(
+                        br_op,
+                        vec![b::arg(&ops[0]), b::symbol(lbl2.clone())],
+                    )));
+                    out.push(lines[n1].clone());
+                    changed = true;
+                    i = n5;
+                    continue;
                 }
 
                 // Look ahead to the next non-comment line for 2-instruction patterns
