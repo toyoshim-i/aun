@@ -18782,5 +18782,78 @@ fn z80_e2e_issue160_saturating_clamp_single_branch_and_both_bounds() {
     }
 }
 
+#[test]
+fn z80_e2e_issue161_size_goal_shares_resident_memzero_across_overlays() {
+    let src = r#"
+        struct BigState {
+            flag: u8 = 0u8,
+            buf: [u8; 24],
+            tail: u8 = 0u8,
+        }
+        static mut A_STATE: BigState;
+        static mut B_STATE: BigState;
+        static mut C_STATE: BigState;
+
+        pub fn reset_a(v: u8) {
+            A_STATE = BigState { flag: v, .. };
+        }
+        pub fn reset_b(v: u8) {
+            B_STATE = BigState { flag: v, .. };
+        }
+        pub fn reset_c(v: u8) {
+            C_STATE = BigState { flag: v, .. };
+        }
+        pub fn check() -> u8 {
+            A_STATE.flag +% A_STATE.buf[12] +% B_STATE.flag +% B_STATE.buf[23] +% C_STATE.flag +% C_STATE.tail
+        }
+    "#;
+    let mut prog_size = aun_front::compile_str(0, src).expect("front");
+    prog_size.opt_goal = aun_ir::OptGoal::Size;
+    let out_size = aun_z80::compile_z80_with_options(&prog_size, &[], CompileOptions::release())
+        .expect("z80 size");
+
+    let mut prog_speed = aun_front::compile_str(0, src).expect("front speed");
+    prog_speed.opt_goal = aun_ir::OptGoal::Speed;
+    let out_speed = aun_z80::compile_z80_with_options(&prog_speed, &[], CompileOptions::release())
+        .expect("z80 speed");
+
+    assert!(
+        out_size.asm_listing.contains("__aun_memzero8"),
+        "OptGoal::Size with 3 reset sites should emit shared __aun_memzero8:\n{}",
+        out_size.asm_listing
+    );
+    assert!(
+        !out_speed.asm_listing.contains("__aun_memzero8"),
+        "OptGoal::Speed should keep inline ldir:\n{}",
+        out_speed.asm_listing
+    );
+    assert!(
+        out_size.resident_bin.len() <= out_speed.resident_bin.len(),
+        "size mode ({} B) should be <= speed mode ({} B)",
+        out_size.resident_bin.len(),
+        out_speed.resident_bin.len()
+    );
+
+    // Execute on Z80 emulator: pre-fill RAM with 0xFF and verify all 3 resets zero the padding.
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out_size.code_origin as usize..out_size.code_origin as usize + out_size.resident_bin.len()]
+        .copy_from_slice(&out_size.resident_bin);
+    for sym in ["A_STATE", "B_STATE", "C_STATE"] {
+        let addr = out_size.symbols[sym] as usize;
+        for b in &mut cpu.ram[addr..addr + 26] {
+            *b = 0xFF;
+        }
+    }
+    cpu.a = 3;
+    cpu.call(&mut hal, out_size.symbols["reset_a"], 0, 20_000);
+    cpu.a = 5;
+    cpu.call(&mut hal, out_size.symbols["reset_b"], 0, 20_000);
+    cpu.a = 7;
+    cpu.call(&mut hal, out_size.symbols["reset_c"], 0, 20_000);
+    cpu.call(&mut hal, out_size.symbols["check"], 0, 20_000);
+    assert_eq!(cpu.a, 15);
+}
+
 #[path = "support/lir_effects.rs"]
 mod lir_effects;

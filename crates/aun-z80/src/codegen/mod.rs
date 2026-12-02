@@ -115,6 +115,8 @@ pub(super) struct RuntimeNeeds {
     pub jp_iy: bool,
     pub jp_hl: bool,
     pub cmp_s16: bool,
+    pub memzero: bool,
+    pub memzero8: bool,
     pub mul8: bool,
     pub mul32: bool,
     pub mulu16_32: bool,
@@ -143,9 +145,66 @@ pub(super) struct EmitGlobalEnv<'a> {
     pub opts: CompileOptions,
     pub shared_muls: &'a BTreeSet<u16>,
     pub use_cmp_s16_helper: bool,
+    pub use_memzero_helper: bool,
     pub plan: &'a OverlayPlan,
     pub resolved_overlay_syms: &'a HashMap<String, u16>,
     pub pass1_placeholders: bool,
+}
+
+fn count_size_memzero_sites(program: &IrProgram, layout: &RamLayout) -> (usize, usize) {
+    let mut sites_8 = 0usize;
+    let mut sites_16 = 0usize;
+    for f in &program.functions {
+        if f.is_test
+            || f.blocks.is_empty()
+            || program.fn_opt_goal(f.id) != aun_ir::OptGoal::Size
+            || f.cycle_budget.is_some()
+        {
+            continue;
+        }
+        let mut zero_vals: HashSet<ValueId> = HashSet::new();
+        for b in &f.blocks {
+            for inst in &b.insts {
+                if let IrInst::ConstInt { dst, val: 0, .. } = inst {
+                    zero_vals.insert(*dst);
+                }
+            }
+        }
+        for b in &f.blocks {
+            for inst in &b.insts {
+                if let IrInst::MemSet { val, len, .. } = inst
+                    && *len >= 12
+                    && zero_vals.contains(val)
+                {
+                    if *len <= 256 {
+                        sites_8 += 1;
+                    } else {
+                        sites_16 += 1;
+                    }
+                }
+            }
+        }
+    }
+    if program.opt_goal == aun_ir::OptGoal::Size {
+        for entry in &layout.global_entries {
+            if entry.size < 5 {
+                continue;
+            }
+            if let Some(g) = program.globals.get(entry.global_id as usize)
+                && g.zero_on_enter
+                && !g.in_rom
+                && !g.is_extern
+                && g.owner_state.is_some()
+            {
+                if entry.size <= 256 {
+                    sites_8 += 1;
+                } else {
+                    sites_16 += 1;
+                }
+            }
+        }
+    }
+    (sites_8, sites_16)
 }
 
 fn count_cold_signed_i16_cmps(program: &IrProgram, analysis: &ProgramAnalysis) -> usize {
@@ -357,6 +416,7 @@ pub(super) struct EmitCtx<'a> {
     pub cur_bb_in_loop: bool,
     pub cur_bb_inst_len: usize,
     pub use_cmp_s16_helper: bool,
+    pub use_memzero_helper: bool,
     pub tail_jumped_trampoline: bool,
     pub tail_cold_stubs: LirEmission,
     pub runtime_needs: &'a mut RuntimeNeeds,
@@ -1109,6 +1169,8 @@ pub fn emit_z80_lir_with_overlays(
         .collect();
 
     let use_cmp_s16_helper = count_cold_signed_i16_cmps(program, analysis) >= 3;
+    let (memzero8_sites, memzero16_sites) = count_size_memzero_sites(program, layout);
+    let use_memzero_helper = memzero8_sites + memzero16_sites >= 2;
     let env = EmitGlobalEnv {
         program,
         analysis,
@@ -1116,6 +1178,7 @@ pub fn emit_z80_lir_with_overlays(
         opts: opts.clone(),
         shared_muls: &shared_muls,
         use_cmp_s16_helper,
+        use_memzero_helper,
         plan,
         resolved_overlay_syms,
         pass1_placeholders,
@@ -1142,6 +1205,15 @@ pub fn emit_z80_lir_with_overlays(
     }
     if runtime_needs.cmp_s16 || (use_cmp_s16_helper && !plan.blobs.is_empty()) {
         runtime::emit_cmp_s16_helper(&mut asm);
+    }
+    let need_memzero8 =
+        runtime_needs.memzero8 || (use_memzero_helper && memzero8_sites > 0 && !plan.blobs.is_empty());
+    let need_memzero =
+        runtime_needs.memzero || (use_memzero_helper && memzero16_sites > 0 && !plan.blobs.is_empty());
+    if need_memzero8 {
+        runtime::emit_memzero_helper(&mut asm, true);
+    } else if need_memzero {
+        runtime::emit_memzero_helper(&mut asm, false);
     }
     if runtime_needs.mul8 {
         runtime::emit_mul8_helper(&mut asm);
@@ -1492,6 +1564,8 @@ pub fn emit_overlay_blob_z80_lir(
     let empty_muls = BTreeSet::new();
     let empty_resolved: HashMap<String, u16> = HashMap::new();
     let use_cmp_s16_helper = count_cold_signed_i16_cmps(program, analysis) >= 3;
+    let (memzero8_sites, memzero16_sites) = count_size_memzero_sites(program, layout);
+    let use_memzero_helper = memzero8_sites + memzero16_sites >= 2;
     let env = EmitGlobalEnv {
         program,
         analysis,
@@ -1499,6 +1573,7 @@ pub fn emit_overlay_blob_z80_lir(
         opts: opts.clone(),
         shared_muls: &empty_muls,
         use_cmp_s16_helper,
+        use_memzero_helper,
         plan,
         resolved_overlay_syms: &empty_resolved,
         pass1_placeholders: false,
@@ -1568,6 +1643,11 @@ pub fn emit_overlay_blob_z80_lir(
     }
     if runtime_needs.cmp_s16 && !visible_syms.contains_key("__aun_cmp_s16") {
         runtime::emit_cmp_s16_helper(&mut asm);
+    }
+    if runtime_needs.memzero8 && !visible_syms.contains_key("__aun_memzero8") {
+        runtime::emit_memzero_helper(&mut asm, true);
+    } else if runtime_needs.memzero && !visible_syms.contains_key("__aun_memzero") {
+        runtime::emit_memzero_helper(&mut asm, false);
     }
     if runtime_needs.mul8 && !visible_syms.contains_key("__aun_mul8") {
         runtime::emit_mul8_helper(&mut asm);
@@ -1769,6 +1849,8 @@ pub fn emit_overlay_z80_lir(
     let plan = crate::overlay::partition_program(program, &[])?;
     let empty_resolved: HashMap<String, u16> = HashMap::new();
     let use_cmp_s16_helper = count_cold_signed_i16_cmps(program, analysis) >= 3;
+    let (memzero8_sites, memzero16_sites) = count_size_memzero_sites(program, layout);
+    let use_memzero_helper = memzero8_sites + memzero16_sites >= 2;
     let env = EmitGlobalEnv {
         program,
         analysis,
@@ -1776,6 +1858,7 @@ pub fn emit_overlay_z80_lir(
         opts: opts.clone(),
         shared_muls: &empty_muls,
         use_cmp_s16_helper,
+        use_memzero_helper,
         plan: &plan,
         resolved_overlay_syms: &empty_resolved,
         pass1_placeholders: false,
@@ -1797,6 +1880,11 @@ pub fn emit_overlay_z80_lir(
     }
     if runtime_needs.cmp_s16 && !resident_symbols.contains_key("__aun_cmp_s16") {
         runtime::emit_cmp_s16_helper(&mut asm);
+    }
+    if runtime_needs.memzero8 && !resident_symbols.contains_key("__aun_memzero8") {
+        runtime::emit_memzero_helper(&mut asm, true);
+    } else if runtime_needs.memzero && !resident_symbols.contains_key("__aun_memzero") {
+        runtime::emit_memzero_helper(&mut asm, false);
     }
     if runtime_needs.mul8 && !resident_symbols.contains_key("__aun_mul8") {
         runtime::emit_mul8_helper(&mut asm);

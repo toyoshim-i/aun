@@ -2930,6 +2930,29 @@ impl<'a> EmitCtx<'a> {
                     emit_inst!(self.asm, Djnz, b::arg(&lp)).unwrap();
                     self.val_in_reg
                         .retain(|_, &mut vr| !RegMask::B.intersects(vr.mask()));
+                } else if self.use_memzero_helper && self.const_vals.get(val) == Some(&0) {
+                    // OptGoal::Size with multiple zero-fill sites (#161): call shared resident
+                    // `__aun_memzero8` (8 B/site for len 12..=256) or `__aun_memzero` (9 B/site).
+                    if let Some(&(addr, is_u)) = self.const_addrs.get(dst_addr) {
+                        let dst_imm = self.fmt_addr_imm(addr, is_u);
+                        emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::arg(&dst_imm)).unwrap();
+                    } else {
+                        load_dst_hl(self);
+                    }
+                    if *len <= 256 {
+                        self.runtime_needs.memzero8 = true;
+                        let cnt = ((*len - 1) & 0xFF) as u8;
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::arg(&cnt)).unwrap();
+                        emit_inst!(self.asm, Call, b::symbol("__aun_memzero8".to_string()))
+                            .unwrap();
+                    } else {
+                        self.runtime_needs.memzero = true;
+                        emit_inst!(self.asm, Ld, b::r16(Reg16::BC), b::arg(&(*len - 1))).unwrap();
+                        emit_inst!(self.asm, Call, b::symbol("__aun_memzero".to_string()))
+                            .unwrap();
+                    }
+                    self.val_in_reg
+                        .retain(|_, &mut vr| !RegMask::BC.intersects(vr.mask()));
                 } else {
                     if let Some(&(addr, is_u)) = self.const_addrs.get(dst_addr) {
                         let dst_imm = self.fmt_addr_imm(addr, is_u);
@@ -5883,6 +5906,8 @@ impl<'a> EmitCtx<'a> {
                         self.layout,
                         *machine_id,
                         &enter_states,
+                        self.use_memzero_helper,
+                        Some(self.runtime_needs),
                     ) {
                         self.clear_hl_tracking();
                         self.val_in_reg.clear();
@@ -5927,6 +5952,8 @@ impl<'a> EmitCtx<'a> {
                             self.layout,
                             *machine_id,
                             &enter_states,
+                            self.use_memzero_helper,
+                            Some(self.runtime_needs),
                         ) {
                             self.clear_hl_tracking();
                             self.val_in_reg.clear();
@@ -5951,6 +5978,8 @@ impl<'a> EmitCtx<'a> {
                         self.layout,
                         *machine_id,
                         &ancs,
+                        self.use_memzero_helper,
+                        Some(self.runtime_needs),
                     ) {
                         self.clear_hl_tracking();
                         self.val_in_reg.clear();
@@ -5972,6 +6001,8 @@ impl<'a> EmitCtx<'a> {
                         self.layout,
                         *machine_id,
                         &[*to_state],
+                        self.use_memzero_helper,
+                        Some(self.runtime_needs),
                     ) {
                         self.clear_hl_tracking();
                         self.val_in_reg.clear();

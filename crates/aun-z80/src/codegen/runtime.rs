@@ -337,6 +337,28 @@ pub(super) fn emit_cmp_s16_helper(asm: &mut LirEmission) {
     emit_inst!(asm, Ret).unwrap();
 }
 
+/// Shared resident zero-fill helper for `OptGoal::Size` (#161):
+/// - `__aun_memzero8`: `HL = dst`, `A = len - 1` (`len` in `2..=256`), 3 B prefix + shared tail.
+/// - `__aun_memzero`: `HL = dst`, `BC = len - 1` (`len >= 2`), 8 B tail (`ldir; ret`).
+/// Preserves `IX` and `IY`; clobbers `AF`, `BC`, `DE`, `HL`.
+pub(super) fn emit_memzero_helper(asm: &mut LirEmission, include_8bit: bool) {
+    asm.emit_item(crate::lir::LirItem::Blank).unwrap();
+    if include_8bit {
+        asm.emit_item(crate::lir::LirItem::Label("__aun_memzero8".to_string()))
+            .unwrap();
+        emit_inst!(asm, Ld, b::r8(Reg8::C), b::r8(Reg8::A)).unwrap();
+        emit_inst!(asm, Ld, b::r8(Reg8::B), b::imm(0)).unwrap();
+    }
+    asm.emit_item(crate::lir::LirItem::Label("__aun_memzero".to_string()))
+        .unwrap();
+    emit_inst!(asm, Ld, b::mem(b::r16(Reg16::HL)), b::imm(0)).unwrap();
+    emit_inst!(asm, Ld, b::r8(Reg8::D), b::r8(Reg8::H)).unwrap();
+    emit_inst!(asm, Ld, b::r8(Reg8::E), b::r8(Reg8::L)).unwrap();
+    emit_inst!(asm, Inc, b::r16(Reg16::DE)).unwrap();
+    emit_inst!(asm, Ldir).unwrap();
+    emit_inst!(asm, Ret).unwrap();
+}
+
 pub(super) fn ranges_overlap(a_start: u16, a_len: u16, b_start: u16, b_len: u16) -> bool {
     let a0 = a_start as u32;
     let a1 = a0 + a_len as u32;
@@ -2461,8 +2483,11 @@ pub(super) fn emit_zero_state_buffers(
     layout: &crate::uchiguri::RamLayout,
     machine_id: u32,
     enter_states: &[u8],
+    use_memzero_helper: bool,
+    runtime_needs: Option<&mut super::RuntimeNeeds>,
 ) -> bool {
     let mut emitted = false;
+    let mut needs = runtime_needs;
     for entry in &layout.global_entries {
         if entry.size == 0 {
             continue;
@@ -2495,6 +2520,23 @@ pub(super) fn emit_zero_state_buffers(
             2 => {
                 emit_inst!(asm, Ld, b::r16(Reg16::HL), b::imm(0)).unwrap();
                 emit_inst!(asm, Ld, b::mem(b::arg(&addr_expr)), b::r16(Reg16::HL)).unwrap();
+            }
+            n if use_memzero_helper && n >= 5 => {
+                emit_inst!(asm, Ld, b::r16(Reg16::HL), b::arg(&addr_expr)).unwrap();
+                if n <= 256 {
+                    if let Some(rn) = needs.as_deref_mut() {
+                        rn.memzero8 = true;
+                    }
+                    let cnt = ((n - 1) & 0xFF) as u8;
+                    emit_inst!(asm, Ld, b::r8(Reg8::A), b::arg(&cnt)).unwrap();
+                    emit_inst!(asm, Call, b::symbol("__aun_memzero8".to_string())).unwrap();
+                } else {
+                    if let Some(rn) = needs.as_deref_mut() {
+                        rn.memzero = true;
+                    }
+                    emit_inst!(asm, Ld, b::r16(Reg16::BC), b::arg(&(n - 1))).unwrap();
+                    emit_inst!(asm, Call, b::symbol("__aun_memzero".to_string())).unwrap();
+                }
             }
             n => {
                 emit_inst!(asm, Ld, b::r16(Reg16::HL), b::arg(&addr_expr)).unwrap();
@@ -2790,7 +2832,7 @@ pub(super) fn emit_swap_tables_and_trampolines(
                 .into_iter()
                 .filter(|&a| lca.is_none_or(|l| a != l && mdef.is_ancestor(l, a)))
                 .collect();
-            emit_zero_state_buffers(asm, program, layout, key.machine_id, &enter_states);
+            emit_zero_state_buffers(asm, program, layout, key.machine_id, &enter_states, false, None);
             emit_inst!(asm, Pop, b::r16(Reg16::HL)).unwrap();
 
             let enter_fns: Vec<u32> = enter_states
@@ -3011,7 +3053,7 @@ pub(super) fn emit_swap_tables_and_trampolines(
                 if !enter_fns.is_empty() {
                     emit_inst!(asm, Push, b::r16(Reg16::HL)).unwrap();
                 }
-                emit_zero_state_buffers(asm, program, layout, key.machine_id, &ancs);
+                emit_zero_state_buffers(asm, program, layout, key.machine_id, &ancs, false, None);
                 if !enter_fns.is_empty() {
                     emit_inst!(asm, Pop, b::r16(Reg16::HL)).unwrap();
                 }
@@ -3057,7 +3099,7 @@ pub(super) fn emit_swap_tables_and_trampolines(
                     if !enter_fns.is_empty() {
                         emit_inst!(asm, Push, b::r16(Reg16::HL)).unwrap();
                     }
-                    emit_zero_state_buffers(asm, program, layout, key.machine_id, &enter_states);
+                    emit_zero_state_buffers(asm, program, layout, key.machine_id, &enter_states, false, None);
                     if !enter_fns.is_empty() {
                         emit_inst!(asm, Pop, b::r16(Reg16::HL)).unwrap();
                     }
@@ -3074,7 +3116,7 @@ pub(super) fn emit_swap_tables_and_trampolines(
                 if !enter_fns.is_empty() {
                     emit_inst!(asm, Push, b::r16(Reg16::HL)).unwrap();
                 }
-                emit_zero_state_buffers(asm, program, layout, key.machine_id, &ancs);
+                emit_zero_state_buffers(asm, program, layout, key.machine_id, &ancs, false, None);
                 if !enter_fns.is_empty() {
                     emit_inst!(asm, Pop, b::r16(Reg16::HL)).unwrap();
                 }

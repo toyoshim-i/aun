@@ -31,6 +31,8 @@ const KNOWN_RUNTIME_SYMS: &[&str] = &[
     "__aun_jtbl_dispatch",
     "__aun_jp_iy",
     "__aun_jp_hl",
+    "__aun_memzero8",
+    "__aun_memzero",
     "__aun_noop_ret",
     "__aun_mul8",
     "__aun_mul32",
