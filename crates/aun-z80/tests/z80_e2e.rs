@@ -18282,5 +18282,63 @@ fn z80_e2e_issue150_leaf_helpers_entry_params_osr_and_bcd_unroll() {
     assert_eq!(cpu.ram[line_addr + 5], b'2');
 }
 
+#[test]
+fn z80_e2e_issue153_two_consecutive_clamps_on_extern_return() {
+    // #153: VRP must not drop the second of two consecutive clamps on an extern "asm"
+    // return value (whose SSA value has TOP/unknown interval before the Phi).
+    let src = r#"
+        static mut OUT_I: i16 = 0i16;
+        static mut OUT_U: u16 = 0u16;
+        #[no_callback]
+        extern "asm" {
+            fn ext_i(a: i16 in HL) -> i16 in DE clobbers(A, B, C, D, E, H, L, F);
+            fn ext_u(a: u16 in HL) -> u16 in DE clobbers(A, B, C, D, E, H, L, F);
+        }
+        pub fn run_i(a: i16) {
+            let mut x: i16 = ext_i(a);
+            if x > 100i16 { x = 100i16; }
+            if x < -100i16 { x = -100i16; }
+            OUT_I = x;
+        }
+        pub fn run_u(a: u16) {
+            let mut x: u16 = ext_u(a);
+            if x < 10u16 { x = 10u16; }
+            if x > 200u16 { x = 200u16; }
+            OUT_U = x;
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front");
+    let ext_asm = "ext_i:\n    ex de, hl\n    ret\next_u:\n    ex de, hl\n    ret\n";
+    let out = aun_z80::compile_z80_with_options(&prog, &[ext_asm], CompileOptions::release())
+        .expect("compile_z80");
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    if let Some(&init) = out.symbols.get("__aun_startup_init") {
+        cpu.call(&mut hal, init, 0, 50_000);
+    }
+
+    let out_i_addr = out.symbols["OUT_I"] as usize;
+    for &(input, expected) in &[
+        (250i16, 100i16),
+        (42i16, 42i16),
+        (-42i16, -42i16),
+        (-250i16, -100i16),
+    ] {
+        cpu.call(&mut hal, out.symbols["run_i"], input as u16, 50_000);
+        let got = i16::from_le_bytes([cpu.ram[out_i_addr], cpu.ram[out_i_addr + 1]]);
+        assert_eq!(got, expected, "run_i({input})\n{}", out.asm_listing);
+    }
+
+    let out_u_addr = out.symbols["OUT_U"] as usize;
+    for &(input, expected) in &[(0u16, 10u16), (50u16, 50u16), (500u16, 200u16)] {
+        cpu.call(&mut hal, out.symbols["run_u"], input, 50_000);
+        let got = u16::from_le_bytes([cpu.ram[out_u_addr], cpu.ram[out_u_addr + 1]]);
+        assert_eq!(got, expected, "run_u({input})\n{}", out.asm_listing);
+    }
+}
+
 #[path = "support/lir_effects.rs"]
 mod lir_effects;

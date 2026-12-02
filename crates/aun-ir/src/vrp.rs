@@ -534,23 +534,32 @@ pub fn vrp_with_assertions(func: &mut IrFunction, assertions_enabled: bool) -> b
                 };
                 let tb = type_bounds(ty);
                 let mut acc: Option<Interval> = None;
-                let mut missing = false;
+                let mut saw_unknown = false;
+                let mut saw_unvisited_pred = false;
                 for &(pred_id, v) in incoming {
                     if !cfg.is_reachable(pred_id) {
                         continue;
                     }
-                    if let Some(p_env) = pred_edges.get(&pred_id)
-                        && let Some(&iv) = p_env.get(&v)
-                    {
-                        acc = Some(match acc {
-                            Some(a) => a.join(iv),
-                            None => iv,
-                        });
+                    if let Some(p_env) = pred_edges.get(&pred_id) {
+                        if let Some(&iv) = p_env.get(&v) {
+                            acc = Some(match acc {
+                                Some(a) => a.join(iv),
+                                None => iv,
+                            });
+                        } else {
+                            // Visited predecessor carries no interval for `v` (TOP, e.g. Call/ExternCall).
+                            // Do not ignore it or the Phi would inherit only the other arms' intervals (#153).
+                            saw_unknown = true;
+                        }
                     } else {
-                        missing = true;
+                        saw_unvisited_pred = true;
                     }
                 }
-                let next_iv = if iter >= 4 && missing { tb } else { acc.or(tb) };
+                let next_iv = if saw_unknown || (iter >= 4 && saw_unvisited_pred) {
+                    tb
+                } else {
+                    acc.or(tb)
+                };
                 if let Some(iv) = next_iv {
                     let widened = if iter >= 4
                         && let Some(&prev) = block_in_env[bi].get(dst)
