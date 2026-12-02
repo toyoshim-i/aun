@@ -52,6 +52,10 @@ pub fn classify_error_code(msg: &str) -> Option<&'static str> {
         Some("E002")
     } else if lower.contains("clobber") || lower.contains("extern") || lower.contains("sdcccall") {
         Some("E003")
+    } else if lower.contains("is unsafe and requires an `unsafe")
+        || lower.contains("requires an `unsafe { ... }` block")
+    {
+        Some("E009")
     } else if lower.contains("exceeds cycle budget") {
         Some("E008")
     } else if lower.contains("static stack depth")
@@ -130,7 +134,7 @@ mod tests {
         let guides = engine.list_topics(Some("guide"));
         assert_eq!(guides.len(), 11, "expected 11 guide pages: {guides:?}");
         let rules = engine.list_topics(Some("rule"));
-        assert_eq!(rules.len(), 9, "expected 9 rule pages: {rules:?}");
+        assert_eq!(rules.len(), 10, "expected 10 rule pages: {rules:?}");
 
         let overview = engine
             .guide(None, RenderMode::Agent)
@@ -152,6 +156,7 @@ mod tests {
         assert!(e006.contains("--memory-report"));
         assert!(engine.explain("E007", RenderMode::Agent).is_ok());
         assert!(engine.explain("E008", RenderMode::Agent).is_ok());
+        assert!(engine.explain("E009", RenderMode::Agent).is_ok());
         assert!(engine.explain("W001", RenderMode::Agent).is_ok());
 
         let lang = engine
@@ -222,6 +227,13 @@ mod tests {
             RenderMode::Agent,
         );
         assert_eq!(h8.as_deref(), Some("Help: run 'aun explain E008'"));
+
+        let h9 = diagnostic_hint(
+            &engine,
+            "`mem_write_u8` is unsafe and requires an `unsafe { ... }` block or `unsafe fn`",
+            RenderMode::Agent,
+        );
+        assert_eq!(h9.as_deref(), Some("Help: run 'aun explain E009'"));
     }
 
     #[test]

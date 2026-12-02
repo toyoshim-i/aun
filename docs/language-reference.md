@@ -185,11 +185,14 @@ pub fn update_vram(addr: u16, cb: u16) -> u8 {
 }
 ```
 
-- **Operations requiring `unsafe`**:
+- **Operations requiring `unsafe`** (see [E009](rules/E009.md) / `aun explain E009`):
   - Raw untyped memory reads/writes: `mem_read_u8`, `mem_read_u8_volatile`, `mem_read_u16`, `mem_read_u16_volatile`, `mem_write_u8`, `mem_write_u8_volatile`, `mem_write_u16`, `mem_write_u16_volatile`.
   - Raw untyped indirect calls: `call_u16`.
   - Calling any user-defined `unsafe fn` or `unsafe` method.
-- **Prefer safe primitives**: Use typed references (`&T` / `&mut T`), fixed-address typed statics (`static mut X: T @ 0x...`), `#[zero_on_enter]` state buffers, and compact default resets (`STATE = StageState { .. };`) instead of raw memory loops.
+- **Operations that remain safe**:
+  - `addr_of(lvalue)` (computing a 16-bit address does not dereference memory).
+  - Calling `extern "asm"` functions (register bindings, `clobbers(...)`, and `requires bank(...), di` are checked at the declaration boundary).
+- **Prefer safe primitives**: Use typed references (`&T` / `&mut T`), `&const [T]` slices, fixed-address typed statics (`static mut X: T @ 0x...`), `#[zero_on_enter]` state buffers, and compact default resets (`STATE = StageState { .. };`) instead of raw memory loops; confine remaining hardware/ABI accesses to small `unsafe fn` helpers or minimal `unsafe { ... }` blocks.
 
 ---
 
@@ -370,10 +373,15 @@ extern "asm" {
     fn gfx_fill_rect_alu(col: u8 in A, y: u8 in L, w: u8 in B, h: u8 in C)
         requires bank(VramAlu), di
         clobbers(AF, BC, DE, HL);
+
+    static HAL_TABLE: [u8; 16];
+    static mut HAL_FRAME_COUNT: u8;
+    static mut VRAM_BUF: [u8; 256] in VramAlu;
 }
 ```
 - Valid Z80 register bindings: `A`, `B`, `C`, `D`, `E`, `H`, `L` (8-bit); `BC`, `DE`, `HL`, `IX`, `IY` (16-bit); `DEHL` (32-bit); `F` / `AF` in `clobbers`.
 - `requires bank(...), di` attaches compile-time hardware preconditions checked at every call site.
+- **`extern "asm"` statics (`static` / `static mut`)**: declare typed globals whose storage and linker symbol are defined by linked external assembly (optionally annotated with `in Space` / `#[space(Space)]` for bank checking). Binding an `extern "asm"` static to a `static` placed by another separately compiled Aun unit is not yet supported (TODO(#159); see [Z80 Backend](z80-backend.md) for supported cross-unit sharing patterns).
 
 ### 8.2 Hardware Port I/O Intrinsics
 - `io_out(port: u8, val: u8)` — compiles to Z80 `OUT (n), A` (when `port` is constant) or `OUT (C), r`.
@@ -446,10 +454,20 @@ The following features are implemented in `aun-front` / `aun-z80` for real-world
 - **Critical Sections & SPSC `Queue<T, N>`**: `critical { ... }` evaluates a block with interrupts disabled via the target `interrupt_controller` (eliding inner `di`/`ei` when nested or already in an ISR); `Queue<T, N>` provides a lock-free single-producer / single-consumer ring buffer (`.push(val)`, `.pop(&mut out) -> bool`, `.is_empty() -> bool`, `.len() -> u8`) with compile-time SPSC ownership checks.
 - **Multi-File `aun test` & Extern Mocking**: Additional test harnesses can be listed in `aun.toml` `test_sources = [...]` or passed on the CLI; `#[cfg(test)]` items, `pub fn` implementations, and `#[mock("sym")]` overrides resolve `extern "asm"` symbols during host execution (`--strict-externs` rejects any unmocked call).
 - **Call-Site `&mut T -> &T` Coercion**: Passing `&mut T` to a parameter expecting `&T` coerces implicitly at call sites.
-- **Raw Memory & Address Intrinsics**:
-  - `mem_read_u8(addr: u16) -> u8` — reads a byte from absolute memory address `addr`.
-  - `mem_read_u16(addr: u16) -> u16` — reads a little-endian 16-bit word from `addr`.
-  - `addr_of(lvalue) -> u16` — takes the 16-bit address of a local/global/field/element.
+- **Built-in Intrinsics Summary**:
+
+  | Intrinsic | Signature | `unsafe`? | `aun test` behavior |
+  | :--- | :--- | :---: | :--- |
+  | `addr_of` | `addr_of(lvalue) -> u16` | No | Returns virtual address of local/global/field/element |
+  | `mem_read_u8` / `mem_read_u8_volatile` | `(addr: u16) -> u8` | **Yes** | Reads byte from interpreter virtual memory (not mockable) |
+  | `mem_read_u16` / `mem_read_u16_volatile` | `(addr: u16) -> u16` | **Yes** | Reads little-endian `u16` from interpreter virtual memory (not mockable) |
+  | `mem_write_u8` / `mem_write_u8_volatile` | `(addr: u16, val: u8)` | **Yes** | Writes byte to interpreter virtual memory (not mockable) |
+  | `mem_write_u16` / `mem_write_u16_volatile` | `(addr: u16, val: u16)` | **Yes** | Writes little-endian `u16` to interpreter virtual memory (not mockable) |
+  | `call_u16` | `call_u16(addr: u16, args...)` | **Yes** | Dispatches through function address table in interpreter (not mockable) |
+  | `io_in` | `io_in(port: u8) -> u8` | No | Interceptable via interpreter port I/O handler / mock |
+  | `io_out` | `io_out(port: u8, val: u8)` | No | Interceptable via interpreter port I/O handler / mock |
+  | `assert!` | `assert!(cond: bool)` | No | Traps test on `false` (also feeds VRP) |
+  | `is_state!` | `is_state!(expr, Machine::State) -> bool` | No | Evaluates current FSM state tag |
 - **State Inspection & Assertions**: `is_state!(expr, Machine::State)` and `assert!(cond)`. `assert!(cond)` traps on violation in debug builds and `aun test`, and the optimizer uses the asserted condition to refine subsequent value ranges (including across control-flow edges) in **both** debug and release builds. It does not apply facts before the assertion or to changed/reloaded values. Violating an `assert!` in a release build (where runtime traps are stripped) is undefined behavior.
 - **Range Annotations (`T in a..=b` / `T in a..b`) & Type Aliases (`type Name = ...;`)**: Any integer type position (parameters, return types, locals, struct fields, and `type` aliases such as `type Vol = u8 in 0..=15;`) accepts a closed (`a..=b`) or half-open (`a..b`) range annotation. Range annotations are refinement constraints on the underlying integer type (operators still compute in the base integer width). Widening assignments are implicit; narrowing assignments require the frontend's fixed range inference (constants, ranged values, `& mask`, `>> n`, `% k`, interval arithmetic, and constant-comparison `if` narrowing) to prove containment, or an explicit conversion:
   - `x as| T` — saturating clamp to the target range (supports `_` to infer from context).

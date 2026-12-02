@@ -217,17 +217,42 @@ details. Runtime recursion budgets and profiling are separate follow-up work.
 
 Annotating a `static` / state buffer, `struct` type, or `enum` type with
 `#[export_asm_layout]` or `#[export_asm_layout("PREFIX")]` emits matching
-assembly equates into linked `.s` inputs (`--format bin`) and `<stem>.layout.inc`
-(`--format sdasz80`):
+**assembly equates** (`NAME = 0x....`) into linked `.s` inputs (`--format bin`)
+and `<stem>.layout.inc` (`--format sdasz80`):
 
-- **`static` / state buffer**: exports the symbol address (when fixed/spaced or
-  in `--format bin`), `<NAME>_SIZE`, and—if its type or array element is a
+- **`static` / state buffer**: emits an equate for the symbol address (when
+  fixed/spaced or in `--format bin`; in `--format sdasz80` this is a
+  module-local equate in `.s` and `<stem>.layout.inc`, **not** a linker-visible
+  `.globl` symbol), plus `<NAME>_SIZE`, and—if its type or array element is a
   `struct`—`<PFX>_SIZE` and `<PFX>_OFF_<FIELD>`.
-- **`struct` type**: exports `<PFX>_SIZE` and `<PFX>_OFF_<FIELD>` for each field
+- **`struct` type**: emits `<PFX>_SIZE` and `<PFX>_OFF_<FIELD>` for each field
   (using `PREFIX` uppercased when provided, or the `UPPER_SNAKE_CASE` struct
   name otherwise).
-- **`enum` type**: exports `<PFX>_<UPPER_SNAKE_VARIANT>` for every variant whose
+- **`enum` type**: emits `<PFX>_<UPPER_SNAKE_VARIANT>` for every variant whose
   discriminant fits in 16 bits (e.g., `#[export_asm_layout("SFX")] enum Sfx : u8 { StageClear = 10u8 }` emits `SFX_STAGE_CLEAR = 10`).
+
+External assembly modules using `--format sdasz80` should `.include` the
+generated `<stem>.layout.inc` file to read these equates.
+
+### Sharing Globals Across Translation Units
+
+Each independent `aun build --format sdasz80` invocation lays out its own
+`__aun_ram` area independently. Do **not** rely on duplicating `static mut`
+declarations across separately compiled units and hoping declaration order
+assigns the same RAM address.
+
+Supported patterns for sharing globals across modules/units:
+
+1. **Whole-program build (preferred)**: pass all `.aun` units together in a
+   single `aun build` / `aun.toml` invocation so Aun allocates one unified
+   Uchiguri RAM layout across all modules.
+2. **Fixed-address shared RAM**: for globals shared between separately linked
+   binaries or standalone units, declare an explicit fixed address
+   (`static mut SHARED: T @ 0xC600;`) in each unit.
+3. **Assembly-owned global**: define and export the storage in an external `.s`
+   file (`.globl _SHARED`) and bind it in Aun with
+   `extern "asm" { static mut SHARED: T; }` (binding `extern "asm"` statics
+   directly to Aun-placed statics across separate units is tracked in #159).
 
 ### Recent Z80 Codegen Optimizations
 

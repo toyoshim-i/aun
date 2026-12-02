@@ -86,6 +86,11 @@ These patterns let the optimizer produce code close to hand-written assembly. Ta
 - **Declare exact `clobbers(...)` on `extern "asm"` functions**: interprocedural register allocation (IPRA) tracks preserved registers across calls, allowing hot loop locals to stay in registers across external calls with zero spill/reload cost.
 - **Pass compile-time constants to reusable helpers (`speed` mode)**: call-context specialization clones and simplifies functions when constant arguments fold `*`/`/`/`%` or shrink the body by ≥25%, while `size` mode keeps a single shared body.
 - **Write pure finite-domain helpers directly (`speed` mode)**: small pure `bool`/`u8` → scalar functions are automatically tabulated into ROM lookup tables in `speed` mode when profitable (compact ≤32-entry domains, or larger domains containing loops or `*`/`/`/`%`), while `size` mode preserves the code.
-- **Rely on `speed` vs `size` for hot-loop inlining and branch threading**: `speed` mode inlines small helpers called inside loops and jump-threads correlated branches across small join blocks; `size` mode suppresses both to save ROM.
+- **Understand `speed` vs `size` inlining and branch threading**:
+  - `speed` mode enables size-trading optimizations: hot-loop inlining of small helpers, call-context specialization, automatic LUT tabulation, and correlated branch jump-threading.
+  - `size` mode suppresses those size-trading passes while still allowing inlining that is intended to be size-neutral or size-reducing (single-caller private functions, tiny leaves, and small 2–3 site private leaves where call overhead outweighs the body).
+- **Understand code-sharing scope in overlay programs**:
+  - **Runtime helpers (`__aun_*`)** live in `Resident` and are shared across every overlay blob.
+  - **The MIR/LIR outliner (`__aun_out_N`)** operates **per blob** (`Resident` alone, or one overlay blob alone) so no overlay ever depends on another sibling overlay. An idiom repeated multiple times inside the same blob can be outlined, whereas an inline expansion that appears once per overlay is paid in each blob independently unless factored into a shared `Resident` or parent `#[swap_boundary]` helper.
 
 See also: [Compiler Internals](internals.md), [Z80 Backend](z80-backend.md), [E006: Code & Overlay Budget Overflow](rules/E006.md).

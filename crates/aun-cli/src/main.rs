@@ -20,8 +20,8 @@ fn print_usage() {
            aun build [-o <dir>] [--release] [--checks=<list>] [--format bin|sdasz80] [--message-format human|short|json] [--asm <file.s|dir>] [--startup-asm <file.s>] [-I <dir>] [--code-origin <addr>] [--ram-base <addr|auto>] [--overlay-load-align <bytes>] [--symbol-prefix <prefix>] <file.aun|file.s|aun.toml> ...\n  \
            aun test [--strict-externs] [--trace] [--message-format human|short|json] <file.aun|aun.toml> ...\n  \
            aun inspect [--release] [--tstates <fn>] [--message-format human|short|json] <file.aun>\n  \
-           aun guide [topic] [--agent|--terminal|--json]\n  \
-           aun explain <code> [--agent|--terminal|--json]\n  \
+           aun guide [topic] [--agent|--terminal|--json]       (list or read built-in guides)\n  \
+           aun explain [code] [--agent|--terminal|--json]      (list or explain diagnostic rules, e.g. E001..E009)\n  \
            aun mcp\n  \
            aun --version",
         env!("CARGO_PKG_VERSION")
@@ -1960,11 +1960,24 @@ fn cmd_explain(args: &[String]) -> ExitCode {
             code = Some(arg.as_str());
         }
     }
-    let Some(query) = code else {
-        eprintln!("error: `aun explain` requires a diagnostic code or topic (e.g. `aun explain E001`)");
-        return ExitCode::FAILURE;
-    };
     let engine = docs::create_doc_engine();
+    let Some(query) = code else {
+        match engine.guide(None, mode) {
+            Ok(text) => {
+                print!("{text}");
+                if mode != RenderMode::Json {
+                    println!(
+                        "\nRun `aun explain <code>` (e.g. `aun explain E009`) or `aun guide <topic>` for details."
+                    );
+                }
+                return ExitCode::SUCCESS;
+            }
+            Err(err) => {
+                eprintln!("error: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    };
     match engine.explain(query, mode) {
         Ok(text) => {
             print!("{text}");
