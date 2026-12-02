@@ -3152,4 +3152,32 @@ mod bcd_fast_boundary_tests {
             }
         }
     }
+
+    #[test]
+    fn issue105_machine_new_runs_parent_on_enter_top_down() {
+        let src = r#"
+            static mut LOG: u16;
+            machine M {
+                state Busy {
+                    y: u8,
+                    state Working { z: u8 };
+                    initial Working;
+                };
+                initial Busy;
+                transitions {}
+                on Busy { fn on_enter(&mut self) { LOG = LOG *% 10u16 +% 7u16; } }
+                on Busy::Working { fn on_enter(&mut self) { LOG = LOG *% 10u16 +% 8u16; } }
+            }
+            #[test]
+            fn new_runs_parents_first() {
+                LOG = 0u16;
+                let _m = M::new();
+                assert!(LOG == 78u16);
+            }
+        "#;
+        let prog = aun_front::compile_str(0, src).expect("front compile");
+        let results = Interpreter::new().run_tests(&prog);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].1, TestOutcome::Passed, "{:?}", results);
+    }
 }

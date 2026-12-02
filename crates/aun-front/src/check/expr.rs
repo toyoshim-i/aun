@@ -976,18 +976,19 @@ impl<'a> FnLowerer<'a> {
                                 volatile: false,
                             });
                         }
-                        // Call initial state's on_enter if present
-                        // TODO(#105): also run the parent states' on_enter, top-down.
-                        if let Some(enter_fn) = mdef
-                            .states
-                            .get(mdef.initial_state as usize)
-                            .and_then(|s| s.on_enter)
-                        {
-                            self.emit(IrInst::Call {
-                                dst: None,
-                                func: enter_fn,
-                                args: vec![base_addr],
-                            });
+                        // Call initial state's ancestor chain `on_enter` hooks top-down.
+                        for anc_id in mdef.ancestors(mdef.initial_state) {
+                            if let Some(enter_fn) = mdef
+                                .states
+                                .get(anc_id as usize)
+                                .and_then(|s| s.on_enter)
+                            {
+                                self.emit(IrInst::Call {
+                                    dst: None,
+                                    func: enter_fn,
+                                    args: vec![base_addr],
+                                });
+                            }
                         }
                         return Some((base_addr, IrType::Machine(mid)));
                     }
