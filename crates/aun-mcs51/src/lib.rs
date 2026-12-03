@@ -12,6 +12,8 @@ pub struct CompileOptions {
     pub check_transitions: bool,
     pub check_overflow: bool,
     pub check_bank: bool,
+    pub check_asserts: bool,
+    pub check_range: bool,
     pub code_origin: u16,
 }
 
@@ -29,6 +31,8 @@ impl CompileOptions {
             check_transitions: true,
             check_overflow: true,
             check_bank: true,
+            check_asserts: true,
+            check_range: true,
             code_origin: 0x0000,
         }
     }
@@ -40,6 +44,8 @@ impl CompileOptions {
             check_transitions: false,
             check_overflow: false,
             check_bank: false,
+            check_asserts: false,
+            check_range: false,
             code_origin: 0x0000,
         }
     }

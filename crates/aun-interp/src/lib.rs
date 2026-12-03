@@ -1045,7 +1045,7 @@ impl Interpreter {
                         let p = (vals[*port as usize] & 0xFF) as u8;
                         vals[*dst as usize] = *self.port_in_values.get(&p).unwrap_or(&0) as i64;
                     }
-                    IrInst::Assert { cond, site_id } => {
+                    IrInst::Assert { cond, site_id, .. } => {
                         if vals[*cond as usize] == 0 {
                             return Err(Trap {
                                 code: PanicCode::AssertionFailed,

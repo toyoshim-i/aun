@@ -765,6 +765,17 @@ pub enum IrUnOp {
     Not,
 }
 
+/// Category of an [`IrInst::Assert`] instruction for selective `--checks=<list>` retention.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AssertKind {
+    /// User-written `assert!(cond)`.
+    User,
+    /// Compiler-inserted range-annotation check (parameter, return, assignment, `as!`).
+    Range,
+    /// Compiler-inserted sub-slice runtime bounds check.
+    Bounds,
+}
+
 #[derive(Debug, Clone)]
 pub enum IrInst {
     /// Lexicographic comparison of equally wide canonical packed values.
@@ -990,6 +1001,7 @@ pub enum IrInst {
     Assert {
         cond: ValueId,
         site_id: u16,
+        kind: AssertKind,
     },
     InlineAsm {
         template: String,

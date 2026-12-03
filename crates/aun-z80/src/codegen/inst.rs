@@ -5676,8 +5676,17 @@ impl<'a> EmitCtx<'a> {
                     }
                 }
             }
-            IrInst::Assert { cond, site_id } => {
-                if !self.opts.release {
+            IrInst::Assert {
+                cond,
+                site_id,
+                kind,
+            } => {
+                let keep = match kind {
+                    aun_ir::AssertKind::User => self.opts.check_asserts,
+                    aun_ir::AssertKind::Range => self.opts.check_range,
+                    aun_ir::AssertKind::Bounds => self.opts.check_bounds,
+                };
+                if keep {
                     self.clear_hl_tracking();
                     self.runtime_needs.panic_stub = true;
                     let ca_mem = self.fmt_val_mem(*cond);

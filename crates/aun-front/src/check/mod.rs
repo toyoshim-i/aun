@@ -414,7 +414,11 @@ impl<'a> FnLowerer<'a> {
                 rhs: c,
                 site_id,
             });
-            self.emit(IrInst::Assert { cond, site_id });
+            self.emit(IrInst::Assert {
+                cond,
+                site_id,
+                kind: AssertKind::Range,
+            });
         }
         if cur.max > range.max {
             let c = self.fresh_val();
@@ -433,7 +437,11 @@ impl<'a> FnLowerer<'a> {
                 rhs: c,
                 site_id,
             });
-            self.emit(IrInst::Assert { cond, site_id });
+            self.emit(IrInst::Assert {
+                cond,
+                site_id,
+                kind: AssertKind::Range,
+            });
         }
     }
 

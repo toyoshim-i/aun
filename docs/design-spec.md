@@ -255,8 +255,11 @@ extern "asm" {
 | `transition` | Disallowed state transition from a statically unknown state | Eliminated (0 bytes) |
 | `overflow` | Integer and fixed-point overflow/underflow | Eliminated (0 bytes) |
 | `bank` | Bank state mismatch at dynamic boundaries that cannot be statically resolved | Eliminated (0 bytes) |
+| `assert` | User-written `assert!(cond)` failures | Eliminated after VRP (0 bytes) |
+| `range` | Value-range annotation violations (`T in lo..=hi` on params, returns, assignments, `as!`) | Eliminated after VRP (0 bytes) |
 
-* **Granular control**: In addition to CLI flags (`aun build --release` / `--checks=bounds,transition`), checks can be configured per module or function with `#[checks(off)]` or `#[checks(overflow = off)]`.
+* **Granular control**: In addition to CLI flags (`aun build --release` / `--checks=bounds,transition,assert,range`, plus `all` and `none`), checks can be configured per module or function with `#[checks(off)]` or `#[checks(overflow = off)]`.
+* **Testing with release builds**: If your project does not run tests on a full debug build (for example, when debug checks exceed tight ROM/RAM or frame-cycle budgets), it is recommended to enable `--checks=assert,range` on top of `--release` (e.g. `aun build --release --checks=assert,range`) during testing so that release optimizations remain active while `assert!` and `T in a..=b` invariants are still verified at runtime.
 * **Panic handler**:
   ```aun
   #[panic_handler]

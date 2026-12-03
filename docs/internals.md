@@ -108,7 +108,7 @@ Because the Z80 has no cheap stack-frame addressing (`(ix+d)` is 3 bytes / 19 T-
   - ROM `AddrGlobal` / `FieldAddr` / constant-index `IndexAddr` folding (`ld de, #(SYM + off)`).
   - Same-BB `IndexAddr` CSE (`IndexKey::RegC | IndexKey::Mem(addr, size)`) and 16-bit constant shift CSE.
   - Shared `__aun_mul_a_<K>` / `__aun_mul_hl_<K>` outlined helpers for repeated non-power-of-two struct strides (`k >= 5`, count >= 2).
-  - `CompileOptions` (`--release` / `--checks=...`) strips bounds, handle, overflow, and transition checks plus `_tmask` tables and `__aun_panic`.
+  - `CompileOptions` (`--release` / `--checks=bounds,transition,overflow,bank,assert,range`) strips disabled bounds, handle, overflow, transition, user `assert!`, and range checks (after VRP) plus `_tmask` tables and `__aun_panic`.
 
 ---
 

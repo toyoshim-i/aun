@@ -116,16 +116,22 @@ pub fn optimize_program_with_config(program: &mut IrProgram, cfg: &OptConfig) {
     eliminate_unreachable_functions_with_options(program, cfg.keep_test_roots);
 }
 
-/// Strips `IrInst::Assert` instructions for `--release` builds after VRP has already
-/// harvested their range facts, then runs cleanup/DCE so the dead comparison expressions
-/// and any parameter loads used only by those checks are eliminated before codegen.
-pub fn strip_release_asserts(program: &mut IrProgram, cfg: &OptConfig) {
+/// Strips `IrInst::Assert` instructions whose [`crate::AssertKind`] is not retained by
+/// `keep` after VRP has already harvested their range facts, then runs cleanup/DCE so the
+/// dead comparison expressions and any parameter loads used only by those checks are
+/// eliminated before codegen.
+pub fn strip_disabled_asserts<F>(program: &mut IrProgram, cfg: &OptConfig, keep: F)
+where
+    F: Fn(crate::AssertKind) -> bool,
+{
     for func in &mut program.functions {
         let mut stripped = false;
         for bb in &mut func.blocks {
             let before = bb.insts.len();
-            bb.insts
-                .retain(|inst| !matches!(inst, IrInst::Assert { .. }));
+            bb.insts.retain(|inst| match inst {
+                IrInst::Assert { kind, .. } => keep(*kind),
+                _ => true,
+            });
             if bb.insts.len() != before {
                 stripped = true;
             }

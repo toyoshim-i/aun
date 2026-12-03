@@ -1766,8 +1766,13 @@ impl<'a> Codegen<'a> {
                 self.emit_load_region_byte_a(cloc,0);
                 writeln!(self.asm,"    jnz {ok}\n    sjmp $\n{ok}:").unwrap();
             }
-            IrInst::Assert { cond, .. } => {
-                if self.opts.check_bounds {
+            IrInst::Assert { cond, kind, .. } => {
+                let keep = match kind {
+                    aun_ir::AssertKind::User => self.opts.check_asserts,
+                    aun_ir::AssertKind::Range => self.opts.check_range,
+                    aun_ir::AssertKind::Bounds => self.opts.check_bounds,
+                };
+                if keep {
                     let cloc = self.val_loc(fid, *cond);
                     let ok = self.fresh_lbl("assert_ok");
                     self.emit_load_region_byte_a(cloc, 0);
@@ -2976,9 +2981,11 @@ pub fn compile(program: &IrProgram, opts: CompileOptions) -> Result<Mcs51Output,
     let mut opt_config = OptConfig::mcs51();
     opt_config.assertions_enabled = true;
     aun_ir::opt::optimize_program_with_config(&mut prog, &opt_config);
-    if opts.release {
-        aun_ir::opt::strip_release_asserts(&mut prog, &opt_config);
-    }
+    aun_ir::opt::strip_disabled_asserts(&mut prog, &opt_config, |k| match k {
+        aun_ir::AssertKind::User => opts.check_asserts,
+        aun_ir::AssertKind::Range => opts.check_range,
+        aun_ir::AssertKind::Bounds => opts.check_bounds,
+    });
     let layout = compute_layout(&prog, opts.code_origin)?;
     let mut cg = Codegen::new(&prog, &layout, &opts);
     cg.emit_program()?;

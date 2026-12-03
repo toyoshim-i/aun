@@ -87,6 +87,8 @@ pub struct CompileOptions {
     pub check_transitions: bool,
     pub check_overflow: bool,
     pub check_bank: bool,
+    pub check_asserts: bool,
+    pub check_range: bool,
     pub code_origin: u16,
     pub ram_base: u16,
     pub auto_ram_base: bool,
@@ -115,6 +117,8 @@ impl CompileOptions {
             check_transitions: true,
             check_overflow: true,
             check_bank: true,
+            check_asserts: true,
+            check_range: true,
             code_origin: 0x0100,
             ram_base: 0xC000,
             auto_ram_base: false,
@@ -133,6 +137,8 @@ impl CompileOptions {
             check_transitions: false,
             check_overflow: false,
             check_bank: false,
+            check_asserts: false,
+            check_range: false,
             code_origin: 0x0100,
             ram_base: 0xC000,
             auto_ram_base: false,
@@ -355,9 +361,11 @@ pub fn collect_sdasz80_layout_equates(
     let mut opt_config = aun_ir::opt::OptConfig::for_target(opt_prog.target.as_ref());
     opt_config.assertions_enabled = true;
     aun_ir::opt::optimize_program_with_config(&mut opt_prog, &opt_config);
-    if opts.release {
-        aun_ir::opt::strip_release_asserts(&mut opt_prog, &opt_config);
-    }
+    aun_ir::opt::strip_disabled_asserts(&mut opt_prog, &opt_config, |k| match k {
+        aun_ir::AssertKind::User => opts.check_asserts,
+        aun_ir::AssertKind::Range => opts.check_range,
+        aun_ir::AssertKind::Bounds => opts.check_bounds,
+    });
     aun_ir::slice_params::split_slice_params(&mut opt_prog, &opt_config);
     let is_release = !opts.check_bounds && !opts.check_transitions && !opts.check_overflow;
     loop_opt::optimize_z80_program(&mut opt_prog, is_release);
@@ -454,9 +462,11 @@ pub fn compile_z80_sdasz80(
     let mut opt_config = aun_ir::opt::OptConfig::for_target(opt_prog.target.as_ref());
     opt_config.assertions_enabled = true;
     aun_ir::opt::optimize_program_with_config(&mut opt_prog, &opt_config);
-    if opts.release {
-        aun_ir::opt::strip_release_asserts(&mut opt_prog, &opt_config);
-    }
+    aun_ir::opt::strip_disabled_asserts(&mut opt_prog, &opt_config, |k| match k {
+        aun_ir::AssertKind::User => opts.check_asserts,
+        aun_ir::AssertKind::Range => opts.check_range,
+        aun_ir::AssertKind::Bounds => opts.check_bounds,
+    });
     aun_ir::slice_params::split_slice_params(&mut opt_prog, &opt_config);
     let is_release = !opts.check_bounds && !opts.check_transitions && !opts.check_overflow;
     loop_opt::optimize_z80_program(&mut opt_prog, is_release);
@@ -648,9 +658,11 @@ pub fn compile_z80_with_external_asms(
     }
     opt_config.assertions_enabled = true;
     aun_ir::opt::optimize_program_with_config(&mut opt_prog, &opt_config);
-    if opts.release {
-        aun_ir::opt::strip_release_asserts(&mut opt_prog, &opt_config);
-    }
+    aun_ir::opt::strip_disabled_asserts(&mut opt_prog, &opt_config, |k| match k {
+        aun_ir::AssertKind::User => opts.check_asserts,
+        aun_ir::AssertKind::Range => opts.check_range,
+        aun_ir::AssertKind::Bounds => opts.check_bounds,
+    });
     aun_ir::slice_params::split_slice_params(&mut opt_prog, &opt_config);
     let is_release = !opts.check_bounds && !opts.check_transitions && !opts.check_overflow;
     loop_opt::optimize_z80_program(&mut opt_prog, is_release);
@@ -2514,6 +2526,7 @@ mod tests {
                     IrInst::Assert {
                         cond: 6,
                         site_id: 1,
+                        kind: aun_ir::AssertKind::User,
                     },
                     IrInst::AddrGlobal { dst: 7, global: 0 },
                     IrInst::ConstInt {

@@ -21207,5 +21207,90 @@ fn z80_e2e_issue178_saturating_cast_matches_if_chain_size() {
     assert_eq!(cpu.a, 0, "issue #178 runtime check failed at step {}", cpu.a);
 }
 
+#[test]
+fn z80_e2e_granular_assert_and_range_checks_in_release() {
+    let src = r#"
+        pub fn check_user(x: u8) -> u8 {
+            assert!(x < 10u8);
+            x
+        }
+        pub fn check_ranged(x: u8 in 0..=2) -> u8 {
+            x
+        }
+        pub fn main() -> u8 {
+            check_user(1u8) + check_ranged(2u8)
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front compile granular checks");
+
+    let extract_fn = |asm: &str, name: &str| -> String {
+        let mut body = Vec::new();
+        let mut in_fn = false;
+        for line in asm.lines() {
+            if line == format!("{name}:") {
+                in_fn = true;
+                continue;
+            }
+            if in_fn {
+                if !line.is_empty()
+                    && !line.starts_with(' ')
+                    && !line.starts_with(&format!("{name}_"))
+                    && line.ends_with(':')
+                {
+                    break;
+                }
+                body.push(line);
+            }
+        }
+        body.join("\n")
+    };
+
+    // 1. --release default: both stripped.
+    let out_none = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("release default");
+    assert!(!extract_fn(&out_none.asm_listing, "check_user").contains("__aun_panic"));
+    assert!(!extract_fn(&out_none.asm_listing, "check_ranged").contains("__aun_panic"));
+
+    // 2. --release + check_asserts only: user assert kept, range check stripped.
+    let out_assert = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            check_asserts: true,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("release + check_asserts");
+    assert!(extract_fn(&out_assert.asm_listing, "check_user").contains("__aun_panic"));
+    assert!(!extract_fn(&out_assert.asm_listing, "check_ranged").contains("__aun_panic"));
+
+    // 3. --release + check_range only: range check kept, user assert stripped.
+    let out_range = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            check_range: true,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("release + check_range");
+    assert!(!extract_fn(&out_range.asm_listing, "check_user").contains("__aun_panic"));
+    assert!(extract_fn(&out_range.asm_listing, "check_ranged").contains("__aun_panic"));
+
+    // 4. --release + both: both kept.
+    let out_both = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            check_asserts: true,
+            check_range: true,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("release + check_asserts + check_range");
+    assert!(extract_fn(&out_both.asm_listing, "check_user").contains("__aun_panic"));
+    assert!(extract_fn(&out_both.asm_listing, "check_ranged").contains("__aun_panic"));
+}
+
 #[path = "support/lir_effects.rs"]
 mod lir_effects;

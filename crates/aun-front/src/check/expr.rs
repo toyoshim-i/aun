@@ -2747,6 +2747,7 @@ impl<'a> FnLowerer<'a> {
                 self.emit(IrInst::Assert {
                     cond: cval,
                     site_id,
+                    kind: AssertKind::User,
                 });
                 Some((0, IrType::Unit))
             }
@@ -5915,6 +5916,7 @@ impl<'a> FnLowerer<'a> {
                         self.emit(IrInst::Assert {
                             cond: lt_ok,
                             site_id,
+                            kind: AssertKind::Bounds,
                         });
                         let one = self.fresh_val();
                         self.emit(IrInst::ConstInt {
@@ -6001,7 +6003,11 @@ impl<'a> FnLowerer<'a> {
                 rhs: ev,
                 site_id,
             });
-            self.emit(IrInst::Assert { cond: ok, site_id });
+            self.emit(IrInst::Assert {
+                cond: ok,
+                site_id,
+                kind: AssertKind::Bounds,
+            });
         }
         if !end_bounds_checked && !(const_end.is_some() && base_const_len.is_some()) {
             let ev = materialize_opt_u16(self, const_end, end_val_opt);
@@ -6016,7 +6022,11 @@ impl<'a> FnLowerer<'a> {
                 rhs: blen_v,
                 site_id,
             });
-            self.emit(IrInst::Assert { cond: ok, site_id });
+            self.emit(IrInst::Assert {
+                cond: ok,
+                site_id,
+                kind: AssertKind::Bounds,
+            });
         }
 
         // Compute sub-slice pointer and length

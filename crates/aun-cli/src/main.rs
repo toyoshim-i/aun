@@ -1412,12 +1412,24 @@ fn cmd_build(args: &[String]) -> ExitCode {
         opts.check_transitions = false;
         opts.check_overflow = false;
         opts.check_bank = false;
+        opts.check_asserts = false;
+        opts.check_range = false;
         for item in list.split(',') {
             match item.trim() {
                 "bounds" => opts.check_bounds = true,
                 "transition" => opts.check_transitions = true,
                 "overflow" => opts.check_overflow = true,
                 "bank" => opts.check_bank = true,
+                "assert" => opts.check_asserts = true,
+                "range" => opts.check_range = true,
+                "all" => {
+                    opts.check_bounds = true;
+                    opts.check_transitions = true;
+                    opts.check_overflow = true;
+                    opts.check_bank = true;
+                    opts.check_asserts = true;
+                    opts.check_range = true;
+                }
                 "none" | "" => {}
                 other => {
                     eprintln!("error: unknown check category `{other}`");
@@ -1488,6 +1500,12 @@ fn cmd_build(args: &[String]) -> ExitCode {
         } else {
             aun_mcs51::CompileOptions::debug()
         };
+        mcs_opts.check_bounds = opts.check_bounds;
+        mcs_opts.check_transitions = opts.check_transitions;
+        mcs_opts.check_overflow = opts.check_overflow;
+        mcs_opts.check_bank = opts.check_bank;
+        mcs_opts.check_asserts = opts.check_asserts;
+        mcs_opts.check_range = opts.check_range;
         if let Some(addr) = code_origin_override {
             mcs_opts.code_origin = addr;
         }
