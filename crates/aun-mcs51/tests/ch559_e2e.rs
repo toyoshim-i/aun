@@ -594,3 +594,138 @@ fn ch559_e2e_issue104_child_machine_on_exit_and_pool_free() {
         );
     }
 }
+
+#[test]
+fn ch559_e2e_issue83_saturating_arithmetic() {
+    let src = r#"
+        target ch559 : mcs51 {
+            space Data  : data  @ 0x08..0x7F;
+            space IData : idata @ 0x80..0xFF;
+            space XData : xdata @ 0x0000..0x17FF;
+            space Sfr   : sfr   @ 0x80..0xFF;
+            space Bit   : bit   @ 0x80..0xFF;
+            stack IStack @ 0x80..0xFF;
+        }
+        static mut IN_X: [u8; 16] in XData @ 0x0200;
+        static mut OUT_X: [u8; 32] in XData @ 0x0100;
+
+        pub fn main() {
+            // Runtime inputs loaded from XData so constant folding cannot hide bugs.
+            let a: u8 = IN_X[0]; // 200
+            let b: u8 = IN_X[1]; // 100
+            let c: u8 = IN_X[2]; // 10
+            let d: u8 = IN_X[3]; // 20
+
+            // u8 +|, -|, *|
+            OUT_X[0] = a +| b;       // 255
+            OUT_X[1] = c -| d;       // 0
+            OUT_X[2] = d *| d;       // 255
+            OUT_X[3] = c *| d;       // 200 (in-range)
+
+            // i8 +|, -|, *|
+            let sa: i8 = b as i8;        // 100
+            let sb: i8 = 50i8;
+            let sc: i8 = (-100i8) +% (IN_X[4] as i8); // -100
+            let sd: i8 = d as i8;        // 20
+            let smin: i8 = (-127i8 -% 1i8) +% (IN_X[4] as i8); // -128
+            let m1: i8 = (-1i8) +% (IN_X[4] as i8);     // -1
+            OUT_X[4] = (sa +| sb) as u8;     // 127
+            OUT_X[5] = (sc +| (-sb)) as u8;  // -128 (0x80)
+            OUT_X[6] = (sa -| (-sb)) as u8;  // 127
+            OUT_X[7] = (sc -| sb) as u8;     // -128 (0x80)
+            OUT_X[8] = (sd *| sd) as u8;     // 127
+            OUT_X[9] = ((-sd) *| sd) as u8;  // -128 (0x80)
+            OUT_X[10] = (smin *| m1) as u8;  // 127
+            OUT_X[11] = (5i8 *| (-(IN_X[5] as i8))) as u8; // 5 * -6 = -30 (0xE2)
+
+            // u16 +|, -|, *|
+            let w: u16 = (a as u16) *% 300u16; // 60000
+            let u16_add: u16 = w +| ((b as u16) *% 100u16); // 65535
+            let u16_sub: u16 = (c as u16) -| (d as u16);    // 0
+            let u16_mul: u16 = ((a as u16) +% 100u16) *| 300u16; // 90000 -> 65535
+            let u16_ok: u16 = (a as u16) *| (a as u16);     // 40000 (0x9C40)
+            OUT_X[12] = if u16_add == 65535u16 { 1u8 } else { 0u8 };
+            OUT_X[13] = if u16_sub == 0u16 { 1u8 } else { 0u8 };
+            OUT_X[14] = if u16_mul == 65535u16 { 1u8 } else { 0u8 };
+            OUT_X[15] = if u16_ok == 40000u16 { 1u8 } else { 0u8 };
+
+            // i16 +|, -|, *|
+            let i16_p: i16 = (a as i16) *% 150i16; // 30000
+            let i16_n: i16 = -i16_p;               // -30000
+            let i16_add: i16 = i16_p +| 10000i16;  // 32767
+            let i16_sub: i16 = i16_n -| 10000i16;  // -32768
+            let i16_mp: i16 = ((a as i16) +% 100i16) *| 300i16;  // 32767
+            let i16_mn: i16 = (-((a as i16) +% 100i16)) *| 300i16; // -32768
+            let i16_ok: i16 = (-(b as i16)) *| (a as i16); // -20000
+            let i16_min: i16 = -32767i16 -% 1i16;
+            OUT_X[16] = if i16_add == 32767i16 { 1u8 } else { 0u8 };
+            OUT_X[17] = if i16_sub == i16_min { 1u8 } else { 0u8 };
+            OUT_X[18] = if i16_mp == 32767i16 { 1u8 } else { 0u8 };
+            OUT_X[19] = if i16_mn == i16_min { 1u8 } else { 0u8 };
+            OUT_X[20] = if i16_ok == -20000i16 { 1u8 } else { 0u8 };
+
+            // u32 / i32 +|, -|
+            let u32_hi: u32 = 0xFFFF_FFF0u32 +% (IN_X[4] as u32);
+            let i32_hi: i32 = 0x7FFF_FFF0i32 +% (IN_X[4] as i32);
+            let i32_lo: i32 = -0x7FFF_FFF0i32 +% (IN_X[4] as i32);
+            OUT_X[21] = if (u32_hi +| 0x20u32) == 0xFFFF_FFFFu32 { 1u8 } else { 0u8 };
+            OUT_X[22] = if ((c as u32) -| (d as u32)) == 0u32 { 1u8 } else { 0u8 };
+            OUT_X[23] = if (i32_hi +| 0x20i32) == 0x7FFF_FFFFi32 { 1u8 } else { 0u8 };
+            OUT_X[24] = if (i32_lo -| 0x20i32) == -0x7FFF_FFFFi32 -% 1i32 { 1u8 } else { 0u8 };
+
+            // Fixed-point q8_8 *|
+            let fx: q8_8 = q8_8::from_raw((d as i16) << 8i16); // 20.0
+            let fmul: q8_8 = fx *| fx; // 400.0 -> saturates to max (0x7FFF)
+            let fnmul: q8_8 = (-fx) *| fx; // -400.0 -> saturates to min (-32768)
+            OUT_X[25] = if fmul.raw() == 32767i16 { 1u8 } else { 0u8 };
+            OUT_X[26] = if fnmul.raw() == i16_min { 1u8 } else { 0u8 };
+        }
+    "#;
+
+    for release in [false, true] {
+        let prog = aun_front::compile_str(0, src).expect("front compile #83");
+        let opts = if release {
+            aun_mcs51::CompileOptions::release()
+        } else {
+            aun_mcs51::CompileOptions::debug()
+        };
+        let out = aun_mcs51::compile_mcs51(&prog, opts).expect("mcs51 compile #83");
+        let mut sim = Simulator::new();
+        sim.load_intel_hex(&out.intel_hex, true)
+            .expect("load intel hex into sim559");
+        sim.memory.xram[0x0200] = 200;
+        sim.memory.xram[0x0201] = 100;
+        sim.memory.xram[0x0202] = 10;
+        sim.memory.xram[0x0203] = 20;
+        sim.memory.xram[0x0204] = 0;
+        sim.memory.xram[0x0205] = 6;
+        let outcome = sim.run(RunConfig {
+            max_cycles: Some(500_000),
+            stop_on_halt: true,
+            ..Default::default()
+        });
+        assert!(
+            matches!(outcome.stop_reason, StopReason::HaltLoop { .. }),
+            "expected HaltLoop on sim559, got {:?}\nasm:\n{}",
+            outcome.stop_reason,
+            out.asm_listing
+        );
+
+        let x = &sim.memory.xram[0x0100..0x011B];
+        assert_eq!(x[0], 255, "u8 200 +| 100 (release={release})");
+        assert_eq!(x[1], 0, "u8 10 -| 20 (release={release})");
+        assert_eq!(x[2], 255, "u8 20 *| 20 (release={release})");
+        assert_eq!(x[3], 200, "u8 10 *| 20 (release={release})");
+        assert_eq!(x[4], 127, "i8 100 +| 50 (release={release})");
+        assert_eq!(x[5], 0x80, "i8 -100 +| -50 (release={release})");
+        assert_eq!(x[6], 127, "i8 100 -| -50 (release={release})");
+        assert_eq!(x[7], 0x80, "i8 -100 -| 50 (release={release})");
+        assert_eq!(x[8], 127, "i8 20 *| 20 (release={release})");
+        assert_eq!(x[9], 0x80, "i8 -20 *| 20 (release={release})");
+        assert_eq!(x[10], 127, "i8 -128 *| -1 (release={release})");
+        assert_eq!(x[11], (-30i8) as u8, "i8 5 *| -6 (release={release})");
+        for idx in 12..=26 {
+            assert_eq!(x[idx], 1, "check OUT_X[{idx}] failed (release={release})");
+        }
+    }
+}

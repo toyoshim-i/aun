@@ -1155,14 +1155,13 @@ impl<'a> Codegen<'a> {
             IrInst::BinOp {
                 dst,
                 op,
-                // TODO(#83): saturating `+|` / `-|` / `*|` are emitted as wrapping arithmetic.
-                mode: _,
+                mode,
                 ty,
                 lhs,
                 rhs,
                 ..
             } => {
-                self.emit_binop(fid, *dst, *op, ty, *lhs, *rhs)?;
+                self.emit_binop(fid, *dst, *op, *mode, ty, *lhs, *rhs)?;
             }
             IrInst::CriticalEnter => {
                 let dis = self
@@ -1984,11 +1983,110 @@ impl<'a> Codegen<'a> {
         self.emit_write_a_to_ptr(sp, tl);
     }
 
+    /// Clamps the 32-bit value in `R2:R3:R4:R5` to `sz` bytes (`sz` in 1..=2),
+    /// signed or unsigned, leaving the clamped `sz`-byte result in `R2..`.
+    fn emit_clamp_r2r5(&mut self, sz: u16, signed: bool) {
+        let l_ok = self.fresh_lbl("sat_ok");
+        if !signed {
+            if sz == 1 {
+                writeln!(self.asm, "    mov a, r3").unwrap();
+                writeln!(self.asm, "    orl a, r4").unwrap();
+                writeln!(self.asm, "    orl a, r5").unwrap();
+                writeln!(self.asm, "    jz {l_ok}").unwrap();
+                writeln!(self.asm, "    mov r2, #0xFF").unwrap();
+            } else {
+                writeln!(self.asm, "    mov a, r4").unwrap();
+                writeln!(self.asm, "    orl a, r5").unwrap();
+                writeln!(self.asm, "    jz {l_ok}").unwrap();
+                writeln!(self.asm, "    mov r2, #0xFF").unwrap();
+                writeln!(self.asm, "    mov r3, #0xFF").unwrap();
+            }
+            writeln!(self.asm, "{l_ok}:").unwrap();
+            return;
+        }
+        let l_pos = self.fresh_lbl("sat_sx");
+        let l_neg = self.fresh_lbl("sat_neg");
+        let msb_reg = if sz == 1 { "r2" } else { "r3" };
+        writeln!(self.asm, "    mov a, {msb_reg}").unwrap();
+        writeln!(self.asm, "    rlc a").unwrap();
+        writeln!(self.asm, "    clr a").unwrap();
+        writeln!(self.asm, "    jnc {l_pos}").unwrap();
+        writeln!(self.asm, "    mov a, #0xFF").unwrap();
+        writeln!(self.asm, "{l_pos}:").unwrap();
+        writeln!(self.asm, "    mov r6, a").unwrap();
+        if sz == 1 {
+            writeln!(self.asm, "    mov a, r3").unwrap();
+            writeln!(self.asm, "    xrl a, r6").unwrap();
+            writeln!(self.asm, "    mov r7, a").unwrap();
+            writeln!(self.asm, "    mov a, r4").unwrap();
+            writeln!(self.asm, "    xrl a, r6").unwrap();
+            writeln!(self.asm, "    orl a, r7").unwrap();
+            writeln!(self.asm, "    mov r7, a").unwrap();
+            writeln!(self.asm, "    mov a, r5").unwrap();
+            writeln!(self.asm, "    xrl a, r6").unwrap();
+            writeln!(self.asm, "    orl a, r7").unwrap();
+            writeln!(self.asm, "    jz {l_ok}").unwrap();
+            writeln!(self.asm, "    mov a, r5").unwrap();
+            writeln!(self.asm, "    jb ACC.7, {l_neg}").unwrap();
+            writeln!(self.asm, "    mov r2, #0x7F").unwrap();
+            writeln!(self.asm, "    sjmp {l_ok}").unwrap();
+            writeln!(self.asm, "{l_neg}:").unwrap();
+            writeln!(self.asm, "    mov r2, #0x80").unwrap();
+        } else {
+            writeln!(self.asm, "    mov a, r4").unwrap();
+            writeln!(self.asm, "    xrl a, r6").unwrap();
+            writeln!(self.asm, "    mov r7, a").unwrap();
+            writeln!(self.asm, "    mov a, r5").unwrap();
+            writeln!(self.asm, "    xrl a, r6").unwrap();
+            writeln!(self.asm, "    orl a, r7").unwrap();
+            writeln!(self.asm, "    jz {l_ok}").unwrap();
+            writeln!(self.asm, "    mov a, r5").unwrap();
+            writeln!(self.asm, "    jb ACC.7, {l_neg}").unwrap();
+            writeln!(self.asm, "    mov r2, #0xFF").unwrap();
+            writeln!(self.asm, "    mov r3, #0x7F").unwrap();
+            writeln!(self.asm, "    sjmp {l_ok}").unwrap();
+            writeln!(self.asm, "{l_neg}:").unwrap();
+            writeln!(self.asm, "    mov r2, #0x00").unwrap();
+            writeln!(self.asm, "    mov r3, #0x80").unwrap();
+        }
+        writeln!(self.asm, "{l_ok}:").unwrap();
+    }
+
+    /// Emits signed overflow saturation for `dloc` (`sz` bytes) right after an `addc` or `subb`
+    /// loop, where `OV` reflects MSB signed overflow and `A` holds the wrapped MSB byte.
+    fn emit_sat_signed_addsub(&mut self, dloc: SlotRegion, sz: u16) {
+        let l_ok = self.fresh_lbl("sat_ok");
+        let l_max = self.fresh_lbl("sat_max");
+        writeln!(self.asm, "    jnb OV, {l_ok}").unwrap();
+        writeln!(self.asm, "    jb ACC.7, {l_max}").unwrap();
+        if sz > 1 {
+            writeln!(self.asm, "    clr a").unwrap();
+            for i in 0..(sz - 1) {
+                self.emit_store_region_byte_a(dloc, i);
+            }
+        }
+        writeln!(self.asm, "    mov a, #0x80").unwrap();
+        self.emit_store_region_byte_a(dloc, sz - 1);
+        writeln!(self.asm, "    sjmp {l_ok}").unwrap();
+        writeln!(self.asm, "{l_max}:").unwrap();
+        if sz > 1 {
+            writeln!(self.asm, "    mov a, #0xFF").unwrap();
+            for i in 0..(sz - 1) {
+                self.emit_store_region_byte_a(dloc, i);
+            }
+        }
+        writeln!(self.asm, "    mov a, #0x7F").unwrap();
+        self.emit_store_region_byte_a(dloc, sz - 1);
+        writeln!(self.asm, "{l_ok}:").unwrap();
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn emit_binop(
         &mut self,
         fid: u32,
         dst: ValueId,
         op: IrBinOp,
+        mode: aun_ir::ArithMode,
         ty: &IrType,
         lhs: ValueId,
         rhs: ValueId,
@@ -2074,6 +2172,19 @@ impl<'a> Codegen<'a> {
                     writeln!(self.asm, "    addc a, r2").unwrap();
                     self.emit_store_region_byte_a(dloc, i);
                 }
+                if mode == aun_ir::ArithMode::Saturating {
+                    if signed {
+                        self.emit_sat_signed_addsub(dloc, sz);
+                    } else {
+                        let l_ok = self.fresh_lbl("sat_ok");
+                        writeln!(self.asm, "    jnc {l_ok}").unwrap();
+                        writeln!(self.asm, "    mov a, #0xFF").unwrap();
+                        for i in 0..sz {
+                            self.emit_store_region_byte_a(dloc, i);
+                        }
+                        writeln!(self.asm, "{l_ok}:").unwrap();
+                    }
+                }
             }
             IrBinOp::Sub => {
                 writeln!(self.asm, "    clr c").unwrap();
@@ -2082,6 +2193,19 @@ impl<'a> Codegen<'a> {
                     self.emit_load_region_byte_a(lloc, i);
                     writeln!(self.asm, "    subb a, r2").unwrap();
                     self.emit_store_region_byte_a(dloc, i);
+                }
+                if mode == aun_ir::ArithMode::Saturating {
+                    if signed {
+                        self.emit_sat_signed_addsub(dloc, sz);
+                    } else {
+                        let l_ok = self.fresh_lbl("sat_ok");
+                        writeln!(self.asm, "    jnc {l_ok}").unwrap();
+                        writeln!(self.asm, "    clr a").unwrap();
+                        for i in 0..sz {
+                            self.emit_store_region_byte_a(dloc, i);
+                        }
+                        writeln!(self.asm, "{l_ok}:").unwrap();
+                    }
                 }
             }
             IrBinOp::BitAnd | IrBinOp::BitOr | IrBinOp::BitXor => {
@@ -2160,6 +2284,9 @@ impl<'a> Codegen<'a> {
                 writeln!(self.asm, "    rrc a").unwrap();
                 writeln!(self.asm, "    mov r2, a").unwrap();
                 writeln!(self.asm, "    djnz r6, {lp}").unwrap();
+                if mode == aun_ir::ArithMode::Saturating {
+                    self.emit_clamp_r2r5(sz, signed);
+                }
                 self.emit_store_region_n_from_regs(dloc, sz, R2);
             }
             IrBinOp::Div if frac_bits > 0 && (sz == 1 || sz == 2) => {
@@ -2255,18 +2382,67 @@ impl<'a> Codegen<'a> {
             }
             IrBinOp::Mul | IrBinOp::MulFixedTrunc => match sz {
                 1 => {
-                    self.emit_load_region_byte_rn(rloc, 0, R2);
-                    self.emit_load_region_byte_a(lloc, 0);
-                    writeln!(self.asm, "    mov b, r2").unwrap();
-                    writeln!(self.asm, "    mul ab").unwrap();
-                    self.emit_store_region_byte_a(dloc, 0);
+                    if mode == aun_ir::ArithMode::Saturating && signed {
+                        self.emit_load_region_byte_rn(lloc, 0, R2);
+                        let p1 = self.fresh_lbl("sm_sx1");
+                        writeln!(self.asm, "    mov a, r2").unwrap();
+                        writeln!(self.asm, "    rlc a").unwrap();
+                        writeln!(self.asm, "    clr a").unwrap();
+                        writeln!(self.asm, "    jnc {p1}").unwrap();
+                        writeln!(self.asm, "    mov a, #0xFF").unwrap();
+                        writeln!(self.asm, "{p1}:").unwrap();
+                        writeln!(self.asm, "    mov r3, a").unwrap();
+                        self.emit_load_region_byte_rn(rloc, 0, R4);
+                        let p2 = self.fresh_lbl("sm_sx2");
+                        writeln!(self.asm, "    mov a, r4").unwrap();
+                        writeln!(self.asm, "    rlc a").unwrap();
+                        writeln!(self.asm, "    clr a").unwrap();
+                        writeln!(self.asm, "    jnc {p2}").unwrap();
+                        writeln!(self.asm, "    mov a, #0xFF").unwrap();
+                        writeln!(self.asm, "{p2}:").unwrap();
+                        writeln!(self.asm, "    mov r5, a").unwrap();
+                        self.used_helpers.insert("__aun_muls16_32");
+                        self.used_helpers.insert("__aun_mulu16_32");
+                        writeln!(self.asm, "    lcall __aun_muls16_32").unwrap();
+                        self.emit_clamp_r2r5(1, true);
+                        self.emit_store_region_byte_rn(dloc, 0, R2);
+                    } else {
+                        self.emit_load_region_byte_rn(rloc, 0, R2);
+                        self.emit_load_region_byte_a(lloc, 0);
+                        writeln!(self.asm, "    mov b, r2").unwrap();
+                        writeln!(self.asm, "    mul ab").unwrap();
+                        if mode == aun_ir::ArithMode::Saturating {
+                            let l_ok = self.fresh_lbl("sat_ok");
+                            writeln!(self.asm, "    mov r2, a").unwrap();
+                            writeln!(self.asm, "    mov a, b").unwrap();
+                            writeln!(self.asm, "    jz {l_ok}").unwrap();
+                            writeln!(self.asm, "    mov r2, #0xFF").unwrap();
+                            writeln!(self.asm, "{l_ok}:").unwrap();
+                            self.emit_store_region_byte_rn(dloc, 0, R2);
+                        } else {
+                            self.emit_store_region_byte_a(dloc, 0);
+                        }
+                    }
                 }
                 2 => {
                     self.emit_load_region_u16(lloc, R2, R3);
                     self.emit_load_region_u16(rloc, R4, R5);
-                    self.used_helpers.insert("__aun_mul16");
-                    writeln!(self.asm, "    lcall __aun_mul16").unwrap();
-                    self.emit_store_region_u16(dloc, R2, R3);
+                    if mode == aun_ir::ArithMode::Saturating {
+                        if signed {
+                            self.used_helpers.insert("__aun_muls16_32");
+                            self.used_helpers.insert("__aun_mulu16_32");
+                            writeln!(self.asm, "    lcall __aun_muls16_32").unwrap();
+                        } else {
+                            self.used_helpers.insert("__aun_mulu16_32");
+                            writeln!(self.asm, "    lcall __aun_mulu16_32").unwrap();
+                        }
+                        self.emit_clamp_r2r5(2, signed);
+                        self.emit_store_region_u16(dloc, R2, R3);
+                    } else {
+                        self.used_helpers.insert("__aun_mul16");
+                        writeln!(self.asm, "    lcall __aun_mul16").unwrap();
+                        self.emit_store_region_u16(dloc, R2, R3);
+                    }
                 }
                 4 => {
                     self.emit_load_region_n_to_regs(lloc, 4, R2);
