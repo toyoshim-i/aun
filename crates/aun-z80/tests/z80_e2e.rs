@@ -22112,5 +22112,110 @@ fn z80_e2e_issue195_single_static_array_loop_uses_ptr_iv_and_djnz() {
     assert_eq!(cpu.a, 0, "issue #195 runtime failed at step {}", cpu.a);
 }
 
+#[test]
+fn z80_e2e_issue196_non_loop_mixed_size_sibling_arrays_share_ix() {
+    let src = r#"
+        pub struct Shuriken {
+            act: [u8; 4],
+            x: [i16; 4],
+            y: [i16; 4],
+            vx: [i16; 4],
+            vy: [i16; 4],
+        }
+        static mut SH: Shuriken = Shuriken {
+            act: [1u8, 0u8, 1u8, 0u8],
+            x: [100i16, 0i16, 200i16, 0i16],
+            y: [16000i16, 0i16, 17200i16, 0i16],
+            vx: [28i16, 0i16, -64i16, 0i16],
+            vy: [64i16, 0i16, 128i16, 0i16],
+        };
+        static mut HIT_CNT: u8 = 0u8;
+
+        #[inline(never)]
+        fn shr6(v: i16) -> i16 { v >> 6i16 }
+        #[inline(never)]
+        fn hit(_px: u8, _py: u16) -> u8 {
+            HIT_CNT = HIT_CNT +% 1u8;
+            1u8
+        }
+
+        #[inline(never)]
+        pub fn step_one(si: u8) {
+            let act: u8 = SH.act[si];
+            if (act & 1u8) == 0u8 { return; }
+            let sx: i16 = SH.x[si] + SH.vx[si];
+            let sy: i16 = SH.y[si] + SH.vy[si];
+            SH.x[si] = sx;
+            SH.y[si] = sy;
+            let px: u8 = if sx < 0i16 { 0u8 } else { shr6(sx) as u8 };
+            let py: u16 = if sy < 0i16 { 0u16 } else { shr6(sy) as u16 };
+            if py > 267u16 && hit(px, py) != 0u8 { SH.act[si] = 0u8; }
+        }
+
+        pub fn main() -> u8 {
+            step_one(1u8); // inactive
+            step_one(0u8); // x=128, y=16064 -> py=251 (<=267, no hit)
+            step_one(2u8); // x=136, y=17328 -> py=270 (>267, hit -> act[2]=0)
+            if SH.x[0] != 128i16 { return 1u8; }
+            if SH.y[0] != 16064i16 { return 2u8; }
+            if SH.act[0] != 1u8 { return 3u8; }
+            if SH.x[2] != 136i16 { return 4u8; }
+            if SH.y[2] != 17328i16 { return 5u8; }
+            if SH.act[2] != 0u8 { return 6u8; }
+            if HIT_CNT != 1u8 { return 7u8; }
+            0u8
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #196");
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("z80 release compile #196");
+
+    let mut body = Vec::new();
+    let mut in_fn = false;
+    for line in out.asm_listing.lines() {
+        if line == "step_one:" {
+            in_fn = true;
+            continue;
+        }
+        if in_fn {
+            if !line.is_empty()
+                && !line.starts_with(' ')
+                && !line.starts_with("step_one_")
+                && line.ends_with(':')
+            {
+                break;
+            }
+            body.push(line);
+        }
+    }
+    let fn_asm = body.join("\n");
+    assert!(
+        fn_asm.contains("(ix + 0)")
+            && fn_asm.contains("(ix + 8)")
+            && fn_asm.contains("(ix + 16)")
+            && fn_asm.contains("(ix + 24)"),
+        "issue #196: step_one must coalesce sibling i16 arrays onto one IX base with displacements 0/8/16/24:\n{fn_asm}"
+    );
+    assert!(
+        fn_asm.matches("add hl, hl").count() <= 1,
+        "issue #196: step_one must compute si*2 at most once:\n{fn_asm}"
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.pc = out.code_origin;
+    cpu.sp = 0xBFFF;
+    cpu.write8(0xFFFF, 0x76);
+    cpu.push16(0xFFFF);
+    cpu.halted = false;
+    while !cpu.halted {
+        assert!(cpu.steps < 50_000, "Z80 timeout on #196");
+        cpu.step(&mut hal);
+    }
+    assert_eq!(cpu.a, 0, "issue #196 runtime failed at step {}", cpu.a);
+}
+
 #[path = "support/lir_effects.rs"]
 mod lir_effects;
