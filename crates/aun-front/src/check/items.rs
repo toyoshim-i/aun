@@ -21,6 +21,15 @@ impl Checker {
             .or_else(|| IrAddrSpace::parse_name(name))
     }
 
+    pub(super) fn intern_fn_ptr_sig(&mut self, sig: IrFnPtrSig) -> u32 {
+        if let Some(pos) = self.program.fn_ptr_sigs.iter().position(|s| s == &sig) {
+            return pos as u32;
+        }
+        let id = self.program.fn_ptr_sigs.len() as u32;
+        self.program.fn_ptr_sigs.push(sig);
+        id
+    }
+
     pub(super) fn resolve_type(&mut self, ty: &TypeExpr, span: Span, allow_ref: bool) -> IrType {
         self.resolve_type_with_range(ty, span, allow_ref).0
     }
@@ -187,6 +196,53 @@ impl Checker {
                     mutable: *mutable,
                     inner: Box::new(inner_ty),
                 }
+            }
+            TypeExpr::VolatileRef { mutable, inner } => {
+                let inner_ty = self.resolve_type(inner, span, false);
+                if !matches!(
+                    inner_ty,
+                    IrType::Bool
+                        | IrType::Int(_)
+                        | IrType::Enum { .. }
+                        | IrType::Fixed { .. }
+                        | IrType::Handle(_)
+                ) {
+                    self.error(
+                        format!(
+                            "`&volatile` target must be a scalar type (bool, int, enum, fixed, or Handle), found `{inner_ty:?}`"
+                        ),
+                        span,
+                    );
+                }
+                IrType::VolatileRef {
+                    mutable: *mutable,
+                    inner: Box::new(inner_ty),
+                }
+            }
+            TypeExpr::FnPtr {
+                params,
+                ret,
+                requires_di,
+                requires_banks,
+                clobbers,
+            } => {
+                let resolved_params: Vec<(IrType, String)> = params
+                    .iter()
+                    .map(|(pty, reg)| (self.resolve_type(pty, span, true), reg.clone()))
+                    .collect();
+                let resolved_ret = ret
+                    .as_ref()
+                    .map(|(rty, reg)| (self.resolve_type(rty, span, false), reg.clone()));
+                let sig = IrFnPtrSig {
+                    params: resolved_params,
+                    ret: resolved_ret,
+                    clobbers: clobbers.clone(),
+                    requires_di: *requires_di,
+                    requires_banks: requires_banks.clone(),
+                    wcet_tstates: None,
+                    stack_bytes: None,
+                };
+                IrType::FnPtr(self.intern_fn_ptr_sig(sig))
             }
             TypeExpr::ConstSlice(inner) => {
                 let inner_ty = self.resolve_type(inner, span, false);
@@ -530,7 +586,64 @@ impl Checker {
         // Pass 1.5: resolve type aliases (`type Vol = u8 in 0..=15;`).
         for item in &file.items {
             if let Item::TypeAlias(ta) = item {
-                let (ir_ty, range) = self.resolve_type_with_range(&ta.ty, ta.span, true);
+                let (mut ir_ty, range) = self.resolve_type_with_range(&ta.ty, ta.span, true);
+                if let IrType::FnPtr(sig_id) = ir_ty {
+                    let mut wcet = None;
+                    let mut stack = None;
+                    for attr in &ta.attrs {
+                        match attr.name.as_str() {
+                            "wcet" => {
+                                if attr.args.len() != 1 {
+                                    self.error(
+                                        "`#[wcet(...)]` expects a single T-state limit such as `#[wcet(1200T)]`",
+                                        attr.span,
+                                    );
+                                    continue;
+                                }
+                                let raw = attr.args[0].trim();
+                                let digits = raw
+                                    .strip_suffix('T')
+                                    .or_else(|| raw.strip_suffix('t'))
+                                    .unwrap_or(raw);
+                                match digits.parse::<u32>() {
+                                    Ok(ts) => wcet = Some(ts),
+                                    Err(_) => self.error(
+                                        format!("invalid T-state bound `{raw}` in `#[wcet(...)]`"),
+                                        attr.span,
+                                    ),
+                                }
+                            }
+                            "stack" => {
+                                if attr.args.len() != 1 {
+                                    self.error(
+                                        "`#[stack(...)]` expects a single byte limit such as `#[stack(24)]`",
+                                        attr.span,
+                                    );
+                                    continue;
+                                }
+                                let raw = attr.args[0].trim();
+                                let digits = raw
+                                    .strip_suffix('B')
+                                    .or_else(|| raw.strip_suffix('b'))
+                                    .unwrap_or(raw);
+                                match digits.parse::<u16>() {
+                                    Ok(bytes) => stack = Some(bytes),
+                                    Err(_) => self.error(
+                                        format!("invalid stack byte bound `{raw}` in `#[stack(...)]`"),
+                                        attr.span,
+                                    ),
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if wcet.is_some() || stack.is_some() {
+                        let mut sig = self.program.fn_ptr_sigs[sig_id as usize].clone();
+                        sig.wcet_tstates = wcet;
+                        sig.stack_bytes = stack;
+                        ir_ty = IrType::FnPtr(self.intern_fn_ptr_sig(sig));
+                    }
+                }
                 if self.type_aliases.insert(ta.name.clone(), (ir_ty, range)).is_some() {
                     self.error(format!("duplicate type alias `{}`", ta.name), ta.span);
                 }

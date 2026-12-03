@@ -1567,6 +1567,13 @@ impl Parser {
                     return Some(TypeExpr::ConstSlice(Box::new(inner)));
                 }
                 let mutable = self.eat(&TokenKind::Mut);
+                if self.eat_volatile() {
+                    let inner = self.parse_type()?;
+                    return Some(TypeExpr::VolatileRef {
+                        mutable,
+                        inner: Box::new(inner),
+                    });
+                }
                 if self.eat(&TokenKind::LBracket) {
                     let inner = self.parse_type()?;
                     if self.eat(&TokenKind::Semi) {
@@ -1593,6 +1600,94 @@ impl Parser {
                         inner: Box::new(inner),
                     })
                 }
+            }
+            TokenKind::Extern => {
+                let start = self.bump().span; // extern
+                match self.bump().kind {
+                    TokenKind::StrLit(ref s) if s == "asm" => {}
+                    other => {
+                        self.diagnostics.push(Diagnostic::error(
+                            format!("expected `\"asm\"` after `extern` in function pointer type, found `{other:?}`"),
+                            start,
+                        ));
+                        return None;
+                    }
+                }
+                self.expect(&TokenKind::Fn, "expected `fn` after `extern \"asm\"`")?;
+                self.expect(&TokenKind::LParen, "expected `(` in function pointer type")?;
+                let mut params = Vec::new();
+                while !self.check(&TokenKind::RParen) && !self.check(&TokenKind::Eof) {
+                    if matches!(self.peek_kind(), TokenKind::Ident(_))
+                        && matches!(self.peek_at(1), TokenKind::Colon)
+                    {
+                        self.bump(); // param name
+                        self.bump(); // :
+                    }
+                    let ty = self.parse_type()?;
+                    self.expect(&TokenKind::In, "expected `in <REG>` for extern fn ptr parameter")?;
+                    let reg = if self.eat(&TokenKind::Stack) {
+                        "stack".to_string()
+                    } else {
+                        self.expect_ident("expected register name")?.0
+                    };
+                    params.push((ty, reg));
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                self.expect(&TokenKind::RParen, "expected `)` in function pointer type")?;
+                let ret = if self.eat(&TokenKind::Arrow) {
+                    let rty = self.parse_type()?;
+                    self.expect(&TokenKind::In, "expected `in <REG>` for extern fn ptr return")?;
+                    let (rreg, _) = self.expect_ident("expected return register")?;
+                    Some((Box::new(rty), rreg))
+                } else {
+                    None
+                };
+                let mut requires_di = false;
+                let mut requires_banks = Vec::new();
+                let mut clobbers = Vec::new();
+                let mut has_clobbers = false;
+                loop {
+                    if self.eat(&TokenKind::Requires) {
+                        loop {
+                            if self.eat(&TokenKind::Di) {
+                                requires_di = true;
+                            } else if self.eat(&TokenKind::Bank) {
+                                self.expect(&TokenKind::LParen, "expected `(` after `bank`")?;
+                                let (bname, _) = self.expect_ident("expected bank name")?;
+                                self.expect(&TokenKind::RParen, "expected `)`")?;
+                                requires_banks.push(bname);
+                            } else {
+                                break;
+                            }
+                            if !self.eat(&TokenKind::Comma) {
+                                break;
+                            }
+                        }
+                    } else if matches!(self.peek_kind(), TokenKind::Ident(s) if s == "clobbers") {
+                        self.bump();
+                        has_clobbers = true;
+                        self.expect(&TokenKind::LParen, "expected `(` after `clobbers`")?;
+                        while !self.check(&TokenKind::RParen) && !self.check(&TokenKind::Eof) {
+                            let (r, _) = self.expect_ident("expected register name in clobbers")?;
+                            clobbers.push(r);
+                            if !self.eat(&TokenKind::Comma) {
+                                break;
+                            }
+                        }
+                        self.expect(&TokenKind::RParen, "expected `)`")?;
+                    } else {
+                        break;
+                    }
+                }
+                Some(TypeExpr::FnPtr {
+                    params,
+                    ret,
+                    requires_di,
+                    requires_banks,
+                    clobbers: has_clobbers.then_some(clobbers),
+                })
             }
             TokenKind::LBracket => {
                 self.bump();

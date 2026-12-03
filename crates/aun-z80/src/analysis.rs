@@ -1338,7 +1338,17 @@ pub(crate) fn can_alias_reg_load(
                     return false;
                 }
             }
-            IrInst::CallIndirect { .. }
+            IrInst::CallIndirect {
+                sig: Some(sig_id), ..
+            } => {
+                let fm = regalloc::fn_ptr_clobber_mask(&program.fn_ptr_sigs[*sig_id as usize]);
+                if fm.intersects(reg.mask())
+                    && !reg_alloc.call_live_mask(bb_idx, j).intersects(reg.mask())
+                {
+                    return false;
+                }
+            }
+            IrInst::CallIndirect { sig: None, .. }
             | IrInst::StateDispatch { .. }
             | IrInst::StateTransition { .. } => {
                 return false;
@@ -2574,7 +2584,7 @@ pub(crate) fn is_const_addr_always_folded(
                 IrInst::Call { args, .. } | IrInst::ExternCall { args, .. } => {
                     args.contains(&val)
                 }
-                IrInst::CallIndirect { addr, args } => {
+                IrInst::CallIndirect { addr, args, .. } => {
                     *addr == val || args.iter().any(|(a, _)| *a == val)
                 }
                 IrInst::BinOp {
@@ -2617,6 +2627,22 @@ fn can_use_ix_in_fn(program: &IrProgram, func: &IrFunction) -> bool {
                             .clobbers
                             .as_deref()
                             .is_some_and(|cs| cs.iter().any(|c| c.eq_ignore_ascii_case("ix")))
+                    {
+                        return false;
+                    }
+                }
+                IrInst::CallIndirect {
+                    sig: Some(sig_id), ..
+                } => {
+                    if let Some(fsig) = program.fn_ptr_sigs.get(*sig_id as usize)
+                        && (fsig
+                            .clobbers
+                            .as_deref()
+                            .is_some_and(|cs| cs.iter().any(|c| c.eq_ignore_ascii_case("ix")))
+                            || fsig
+                                .params
+                                .iter()
+                                .any(|(_, r)| r.eq_ignore_ascii_case("ix")))
                     {
                         return false;
                     }
@@ -6475,6 +6501,19 @@ fn collect_val_sizes(program: &IrProgram, func: &IrFunction) -> HashMap<ValueId,
                         .externs
                         .get(*extern_fn as usize)
                         .and_then(|e| e.ret.as_ref())
+                        .map(|(ty, _)| program.type_size(ty))
+                        .unwrap_or(2);
+                    sizes.insert(*d, sz);
+                }
+                IrInst::CallIndirect {
+                    dst: Some(d),
+                    sig: Some(sig_id),
+                    ..
+                } => {
+                    let sz = program
+                        .fn_ptr_sigs
+                        .get(*sig_id as usize)
+                        .and_then(|s| s.ret.as_ref())
                         .map(|(ty, _)| program.type_size(ty))
                         .unwrap_or(2);
                     sizes.insert(*d, sz);

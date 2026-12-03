@@ -523,9 +523,18 @@ impl Resolver {
             }
             TypeExpr::Infer => {}
             TypeExpr::Ref { inner, .. }
+            | TypeExpr::VolatileRef { inner, .. }
             | TypeExpr::ConstSlice(inner)
             | TypeExpr::Slice { inner, .. }
             | TypeExpr::Handle(inner) => self.rewrite_type(mod_id, inner, span),
+            TypeExpr::FnPtr { params, ret, .. } => {
+                for (pty, _) in params {
+                    self.rewrite_type(mod_id, pty, span);
+                }
+                if let Some((rty, _)) = ret {
+                    self.rewrite_type(mod_id, rty, span);
+                }
+            }
             TypeExpr::Array { elem, .. }
             | TypeExpr::Pool { elem, .. }
             | TypeExpr::Queue { elem, .. } => {

@@ -189,11 +189,13 @@ pub fn update_vram(addr: u16, cb: u16) -> u8 {
 - **Operations requiring `unsafe`** (see [E009](rules/E009.md) / `aun explain E009`):
   - Raw untyped memory reads/writes: `mem_read_u8`, `mem_read_u8_volatile`, `mem_read_u16`, `mem_read_u16_volatile`, `mem_write_u8`, `mem_write_u8_volatile`, `mem_write_u16`, `mem_write_u16_volatile`.
   - Raw untyped indirect calls: `call_u16`.
+  - Constructing a typed function pointer (`extern "asm" fn(...)`) or storable volatile pointer (`&volatile T` / `&mut volatile T`) from a raw `u16` address via `Alias::from_raw(addr)`.
   - Calling any user-defined `unsafe fn` or `unsafe` method.
 - **Operations that remain safe**:
   - `addr_of(lvalue)` (computing a 16-bit address does not dereference memory).
-  - Calling `extern "asm"` functions (register bindings, `clobbers(...)`, and `requires bank(...), di` are checked at the declaration boundary).
-- **Prefer safe primitives**: Use typed references (`&T` / `&mut T`), `&const [T]` slices, fixed-address typed statics (`static mut X: T @ CONST_ADDR`, accepting any compile-time integer constant expression in `0..=0xFFFF`), `#[zero_on_enter]` state buffers, and compact default resets (`STATE = StageState { .. };`) instead of raw memory loops; confine remaining hardware/ABI accesses to small `unsafe fn` helpers or minimal `unsafe { ... }` blocks.
+  - Calling `extern "asm"` functions and typed `extern "asm" fn(...)` function pointers (register bindings, `clobbers(...)`, and `requires bank(...), di` are checked at the declaration / type boundary).
+  - Reading/writing through `&volatile T` / `&mut volatile T` via `.read()` / `.write(val)` (validated at pointer construction).
+- **Prefer safe primitives**: Use typed references (`&T` / `&mut T`), `&const [T]` slices, typed `extern "asm" fn(...)` function pointers, storable `&volatile T` / `&mut volatile T` pointers, fixed-address typed statics (`static mut X: T @ CONST_ADDR`, accepting any compile-time integer constant expression in `0..=0xFFFF`), `#[zero_on_enter]` state buffers, and compact default resets (`STATE = StageState { .. };`) instead of raw memory loops; confine remaining hardware/ABI accesses to small `unsafe fn` helpers or minimal `unsafe { ... }` blocks.
 
 ---
 
@@ -386,6 +388,27 @@ extern "asm" {
 - Valid Z80 register bindings: `A`, `B`, `C`, `D`, `E`, `H`, `L` (8-bit); `BC`, `DE`, `HL`, `IX`, `IY` (16-bit); `DEHL` (32-bit); `F` / `AF` in `clobbers`.
 - `requires bank(...), di` attaches compile-time hardware preconditions checked at every call site.
 - **`extern` / `extern "asm"` statics (`static` / `static mut` / `const`)**: declare typed globals whose storage and linker symbol are defined by another translation unit — either external assembly or another separately compiled Aun unit that exports the symbol via `pub static` / `pub const`, `#[export_asm_layout]`, or `#[export_name]` (optionally annotated with `in Space` for bank checking). Plain `extern { ... }` accepts `static` and `const` declarations; register-bound `fn` declarations require `extern "asm" { ... }`. During host `aun test` runs, an unresolved `extern` static is backed by a zero-initialized host buffer of `sizeof(T)` (or aliases a matching non-`extern` definition if present in the test sources). See [Z80 Backend](z80-backend.md) for cross-unit linking details.
+- **Typed `extern "asm"` Function Pointers** (2-byte scalar, storable in `struct` / `state` / arrays / `static`):
+  ```aun
+  #[stack(16)]
+  #[wcet(200T)]
+  type SfxPlayFn = extern "asm" fn(id: u8 in A) clobbers(AF, BC, DE, HL);
+  type ReadByteFn = extern "asm" fn(p: &u8 in HL) -> u8 in A clobbers(AF, BC, DE, HL);
+
+  struct ApiTable {
+      sfx_play: SfxPlayFn,
+      read_byte: ReadByteFn,
+      vblank_flag: &volatile u8,
+      ctrl_reg: &mut volatile u8,
+  }
+  ```
+  - Calls (`fp(args...)` or struct-field calls `api.sfx_play(args...)`) are **safe** (no `unsafe`), load arguments into their declared registers, check `requires bank(...), di`, honor `clobbers(...)` in IPRA/regalloc, and capture any declared return register.
+  - Matching `extern "asm" fn` items and standard-ABI Aun functions (up to 2 register params `A`/`HL` [, `E`/`DE`], register return `A`/`HL`/`DEHL`, covering `AF, BC, DE, HL` clobbers) coerce safely to the function pointer type (bare or via `addr_of(fn)`).
+  - `unsafe { Alias::from_raw(addr_u16) }` constructs a function pointer from a raw address; `.addr() -> u16` extracts the underlying 16-bit address.
+  - Optional `#[stack(N)]` and `#[wcet(cyclesT)]` attributes on a function-pointer `type` alias attach static stack/WCET contracts to indirect calls through that type.
+- **Storable Volatile Pointers (`&volatile T` / `&mut volatile T`)** (2-byte scalar, storable in `struct` / `state` / arrays / `static` for scalar `T` — `bool`, integers, enums, fixed-point, `Handle`):
+  - Created safely via `&X` / `&mut X` on a `static volatile` global (with `&mut volatile T` coercing to `&volatile T`), or via `unsafe { Alias::from_raw(addr_u16) }`.
+  - Accessed safely via `.read() -> T`, `.write(val: T)` (`&mut volatile T` only), and `.addr() -> u16` (emitting volatile loads/stores that are never cached or elided).
 
 ### 8.2 Hardware Port I/O Intrinsics
 - `io_out(port: u8, val: u8)` — compiles to Z80 `OUT (n), A` (when `port` is constant) or `OUT (C), r`.
@@ -421,8 +444,8 @@ asm!("ld a, (hl)", clobbers(A));
 | `#[owned_by(Source)]` | `static mut` | Grants direct access to the named `#[interrupt(Source)]` ISR; requires `critical { ... }` (or `di`) elsewhere |
 | `#[requires(di)]` | `fn` | Requires interrupts disabled at every call site (`critical { ... }`, `with bank(... requires di)`, or ISR) |
 | `#[budget(cyclesT)]` / `#[budget(name = cyclesT)]` | `fn` | Enforces static path-sensitive WCET cycle budget (checked by `aun-z80`) |
-| `#[wcet(cyclesT)]` | `extern "asm" fn` | Declares worst-case T-state cost of an external assembly routine for WCET analysis |
-| `#[stack(N)]` | `extern "asm" fn` | Declares worst-case stack usage in bytes (excluding caller's 2-byte `CALL` return address) for an out-of-image or stubbed external assembly routine (recorded as a user assumption in stack analysis) |
+| `#[wcet(cyclesT)]` | `extern "asm" fn` / `FnPtr` `type` alias | Declares worst-case T-state cost of an external assembly routine or typed function pointer for WCET analysis |
+| `#[stack(N)]` | `extern "asm" fn` / `FnPtr` `type` alias | Declares worst-case stack usage in bytes (excluding caller's 2-byte `CALL` return address) for an external assembly routine or typed function pointer (recorded as a user assumption in stack analysis) |
 | `#[max_iters(N)]` | `while` / `loop` / `for` / `extern "asm" fn` | Provides a compile-time iteration upper bound for WCET analysis |
 | `#[checks(off)]` / `#[checks(overflow = off)]` | `mod` / `fn` | Overrides dynamic check generation locally |
 | `#[panic_handler]` | `fn` | Reserved; attribute registration is not implemented. On Z80, use the `__aun_panic` assembly hook described below. |

@@ -171,6 +171,10 @@ pub enum IrType {
     Queue { elem: Box<IrType>, capacity: u16 },
     Handle(Box<IrType>),
     Ref { mutable: bool, inner: Box<IrType> },
+    /// Storable 2-byte pointer to a volatile scalar (`&volatile T` / `&mut volatile T`).
+    VolatileRef { mutable: bool, inner: Box<IrType> },
+    /// Storable 2-byte typed `extern "asm"` function pointer (index into `IrProgram::fn_ptr_sigs`).
+    FnPtr(u32),
     Slice { mutable: bool, elem: Box<IrType> },
     ConstSlice(Box<IrType>),
 }
@@ -201,7 +205,7 @@ impl IrType {
                 elem_bytes + 2
             }
             IrType::Handle(_) => 1, // Always 1-byte u8 (AD-12)
-            IrType::Ref { .. } => 2,
+            IrType::Ref { .. } | IrType::VolatileRef { .. } | IrType::FnPtr(_) => 2,
             IrType::Slice { .. } | IrType::ConstSlice(_) => 4,
         }
     }
@@ -219,6 +223,8 @@ impl IrType {
                 | IrType::Fixed { .. }
                 | IrType::Handle(_)
                 | IrType::Ref { .. }
+                | IrType::VolatileRef { .. }
+                | IrType::FnPtr(_)
                 | IrType::Slice { .. }
                 | IrType::ConstSlice(_)
         )
@@ -527,6 +533,18 @@ pub enum OptGoal {
     Size,
 }
 
+/// Signature of a typed `extern "asm"` function pointer (`IrType::FnPtr(sig_id)`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IrFnPtrSig {
+    pub params: Vec<(IrType, String)>,
+    pub ret: Option<(IrType, String)>,
+    pub clobbers: Option<Vec<String>>,
+    pub requires_di: bool,
+    pub requires_banks: Vec<String>,
+    pub wcet_tstates: Option<u32>,
+    pub stack_bytes: Option<u16>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct IrProgram {
     pub target: Option<TargetDef>,
@@ -535,6 +553,7 @@ pub struct IrProgram {
     pub machines: Vec<MachineDef>,
     pub globals: Vec<IrGlobal>,
     pub externs: Vec<IrExternFn>,
+    pub fn_ptr_sigs: Vec<IrFnPtrSig>,
     pub functions: Vec<IrFunction>,
     pub sites: Vec<Span>,
     /// Functions marked `#[isr_entry]` / `#[isr_entry(prio = N)]` (C-called ISR roots) -> priority.
@@ -860,8 +879,12 @@ pub enum IrInst {
         target: IrFnTarget,
     },
     CallIndirect {
+        dst: Option<ValueId>,
         addr: ValueId,
         args: Vec<(ValueId, IrType)>,
+        /// `Some(sig_id)` for a typed `extern "asm"` function pointer call (`IrProgram::fn_ptr_sigs`),
+        /// `None` for legacy unsafe `call_u16`.
+        sig: Option<u32>,
     },
     /// First-class state machine transition.
     /// `from_state: Some(s)` = statically verified; `None` = dynamically checked in Debug.
@@ -1067,6 +1090,7 @@ impl IrInst {
             | IrInst::PortIn { dst, .. }
             | IrInst::Phi { dst, .. } => Some(*dst),
             IrInst::Call { dst, .. }
+            | IrInst::CallIndirect { dst, .. }
             | IrInst::ExternCall { dst, .. }
             | IrInst::StateDispatch { dst, .. } => *dst,
             _ => None,
@@ -1106,6 +1130,7 @@ impl IrInst {
             | IrInst::PortIn { dst, .. }
             | IrInst::Phi { dst, .. } => Some(dst),
             IrInst::Call { dst, .. }
+            | IrInst::CallIndirect { dst, .. }
             | IrInst::ExternCall { dst, .. }
             | IrInst::StateDispatch { dst, .. } => dst.as_mut(),
             _ => None,
@@ -1169,7 +1194,7 @@ impl IrInst {
                     f(a);
                 }
             }
-            IrInst::CallIndirect { addr, args } => {
+            IrInst::CallIndirect { addr, args, .. } => {
                 f(*addr);
                 for &(a, _) in args {
                     f(a);
@@ -1293,7 +1318,7 @@ impl IrInst {
                     f(a);
                 }
             }
-            IrInst::CallIndirect { addr, args } => {
+            IrInst::CallIndirect { addr, args, .. } => {
                 f(addr);
                 for (a, _) in args {
                     f(a);

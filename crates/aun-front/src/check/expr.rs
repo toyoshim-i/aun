@@ -112,6 +112,16 @@ impl<'a> FnLowerer<'a> {
                 },
             ) if f_in == *e_in => Some((val, expected.clone())),
             (
+                IrType::VolatileRef {
+                    mutable: true,
+                    inner: f_in,
+                },
+                IrType::VolatileRef {
+                    mutable: false,
+                    inner: e_in,
+                },
+            ) if f_in == *e_in => Some((val, expected.clone())),
+            (
                 IrType::Ref {
                     mutable: f_mut,
                     inner,
@@ -368,6 +378,11 @@ impl<'a> FnLowerer<'a> {
                         return Some((addr, gty));
                     }
                 }
+                if let Some(&IrType::FnPtr(sig_id)) = expected
+                    && let Some(fn_sig) = self.checker.fn_sigs.get(name).cloned()
+                {
+                    return self.lower_fn_as_fn_ptr(name, &fn_sig, sig_id, expr.span);
+                }
                 self.checker
                     .error(format!("undefined identifier `{name}`"), expr.span);
                 None
@@ -420,12 +435,6 @@ impl<'a> FnLowerer<'a> {
                     );
                 }
                 let (addr, ty, place_mut, place_vol) = self.lower_lvalue_ext(inner)?;
-                if place_vol {
-                    self.checker.error(
-                        "cannot take reference `&` / `&mut` to `volatile` place (access volatile statics directly or via `addr_of`)",
-                        expr.span,
-                    );
-                }
                 let mut cur = inner.as_ref();
                 while let ExprKind::Field { base, .. } | ExprKind::Index { base, .. } = &cur.kind {
                     cur = base.as_ref();
@@ -440,6 +449,34 @@ impl<'a> FnLowerer<'a> {
                 {
                     self.checker.error(
                         format!("cannot take reference to `{sname}` address-space static `{gname}`"),
+                        expr.span,
+                    );
+                }
+                if place_vol {
+                    if matches!(
+                        ty,
+                        IrType::Bool
+                            | IrType::Int(_)
+                            | IrType::Enum { .. }
+                            | IrType::Fixed { .. }
+                            | IrType::Handle(_)
+                    ) {
+                        if *mutable && !place_mut {
+                            self.checker.error(
+                                "cannot take mutable volatile reference `&mut` of immutable place",
+                                expr.span,
+                            );
+                        }
+                        return Some((
+                            addr,
+                            IrType::VolatileRef {
+                                mutable: *mutable,
+                                inner: Box::new(ty),
+                            },
+                        ));
+                    }
+                    self.checker.error(
+                        "cannot take reference `&` / `&mut` to non-scalar `volatile` place (access volatile statics directly or via `addr_of`)",
                         expr.span,
                     );
                 }
@@ -881,6 +918,9 @@ impl<'a> FnLowerer<'a> {
                             && !self.checker.global_ids.contains_key(fname)
                             && let Some(sig) = self.checker.fn_sigs.get(fname).cloned()
                         {
+                            if let Some(&IrType::FnPtr(sig_id)) = expected {
+                                return self.lower_fn_as_fn_ptr(fname, &sig, sig_id, expr.span);
+                            }
                             let dst = self.fresh_val();
                             if sig.is_extern {
                                 if let Some(fixed) =
@@ -952,10 +992,25 @@ impl<'a> FnLowerer<'a> {
                             call_args.push((av, at));
                         }
                         self.emit(IrInst::CallIndirect {
+                            dst: None,
                             addr,
                             args: call_args,
+                            sig: None,
                         });
                         return Some((0, IrType::Unit));
+                    }
+
+                    if self.lookup_var(name).is_some_and(|v| matches!(v.ty, IrType::FnPtr(_)))
+                        || self
+                            .checker
+                            .global_ids
+                            .get(name)
+                            .is_some_and(|(_, ty, _)| matches!(ty, IrType::FnPtr(_)))
+                    {
+                        let (fp_val, fp_ty) = self.lower_expr(callee, None)?;
+                        if let IrType::FnPtr(sig_id) = fp_ty {
+                            return self.lower_fn_ptr_call(fp_val, sig_id, args, expr.span);
+                        }
                     }
 
                     let Some(sig) = self.checker.fn_sigs.get(name).cloned() else {
@@ -966,8 +1021,42 @@ impl<'a> FnLowerer<'a> {
                     return self.lower_fn_sig_call(name, sig, Vec::new(), args, 0, expr.span);
                 }
 
-                // Fixed-point constructor path: q8_8::from_raw(x) / Machine::new() / Type::assoc_fn(...)
+                // Fixed-point / FnPtr / VolatileRef constructor path: q8_8::from_raw(x) / SfxFn::from_raw(x) / Machine::new()
                 if let ExprKind::Path(segs) = &callee.kind && segs.len() == 2 {
+                    if segs[1] == "from_raw"
+                        && let Some((alias_ty, _)) = self.checker.type_aliases.get(&segs[0]).cloned()
+                        && matches!(alias_ty, IrType::FnPtr(_) | IrType::VolatileRef { .. })
+                    {
+                        if self.unsafe_depth == 0 {
+                            self.checker.error(
+                                format!(
+                                    "`{}::from_raw` is unsafe and requires an `unsafe {{ ... }}` block or `unsafe fn`",
+                                    segs[0]
+                                ),
+                                expr.span,
+                            );
+                        }
+                        if args.len() != 1 {
+                            self.checker.error(
+                                format!("`{}::from_raw` expects 1 `u16` address argument", segs[0]),
+                                expr.span,
+                            );
+                            return None;
+                        }
+                        let u16t = IrType::Int(IntType::U16);
+                        let (av, at) = self.lower_expr(&args[0], Some(&u16t))?;
+                        if at != u16t {
+                            self.checker.error(
+                                format!(
+                                    "`{}::from_raw` expects `u16`, found `{at:?}`",
+                                    segs[0]
+                                ),
+                                args[0].span,
+                            );
+                            return None;
+                        }
+                        return Some((av, alias_ty));
+                    }
                     let head = self.checker.resolve_self_name(&segs[0]).to_string();
                     let mangled = format!("{head}::{}", segs[1]);
                     if let Some(sig) = self.checker.fn_sigs.get(&mangled).cloned() {
@@ -1079,6 +1168,10 @@ impl<'a> FnLowerer<'a> {
                         }
                         return Some((base_addr, IrType::Machine(mid)));
                     }
+                }
+
+                if let Some((fp_val, IrType::FnPtr(sig_id))) = self.lower_expr(callee, None) {
+                    return self.lower_fn_ptr_call(fp_val, sig_id, args, expr.span);
                 }
 
                 self.checker
@@ -1575,17 +1668,45 @@ impl<'a> FnLowerer<'a> {
                             }
                         }
                         IrType::Struct(sid) => {
-                            let tname = self.checker.program.structs[sid as usize].name.clone();
-                            let mangled = format!("{tname}::{method}");
+                            let sdef = self.checker.program.structs[sid as usize].clone();
+                            let mangled = format!("{}::{method}", sdef.name);
                             if let Some(sig) = self.checker.fn_sigs.get(&mangled).cloned() {
                                 return self.lower_impl_method_call(
-                                    &tname,
+                                    &sdef.name,
                                     method,
                                     &mangled,
                                     sig,
                                     &IrType::Struct(sid),
                                     Some((raddr, rmut, rvol)),
                                     None,
+                                    args,
+                                    expr.span,
+                                );
+                            }
+                            if let Some((_, IrType::FnPtr(sig_id), offset)) =
+                                sdef.fields.iter().find(|(n, _, _)| n == method)
+                            {
+                                let faddr = if *offset == 0 {
+                                    raddr
+                                } else {
+                                    let a = self.fresh_val();
+                                    self.emit(IrInst::FieldAddr {
+                                        dst: a,
+                                        base: raddr,
+                                        byte_offset: *offset,
+                                    });
+                                    a
+                                };
+                                let fp_val = self.fresh_val();
+                                self.emit(IrInst::LoadPtr {
+                                    dst: fp_val,
+                                    addr: faddr,
+                                    ty: IrType::FnPtr(*sig_id),
+                                    volatile: rvol,
+                                });
+                                return self.lower_fn_ptr_call(
+                                    fp_val,
+                                    *sig_id,
                                     args,
                                     expr.span,
                                 );
@@ -1622,11 +1743,11 @@ impl<'a> FnLowerer<'a> {
                 };
                 match &rty {
                     IrType::Struct(sid) => {
-                        let tname = self.checker.program.structs[*sid as usize].name.clone();
-                        let mangled = format!("{tname}::{method}");
+                        let sdef = self.checker.program.structs[*sid as usize].clone();
+                        let mangled = format!("{}::{method}", sdef.name);
                         if let Some(sig) = self.checker.fn_sigs.get(&mangled).cloned() {
                             return self.lower_impl_method_call(
-                                &tname,
+                                &sdef.name,
                                 method,
                                 &mangled,
                                 sig,
@@ -1636,6 +1757,29 @@ impl<'a> FnLowerer<'a> {
                                 args,
                                 expr.span,
                             );
+                        }
+                        if let Some((_, IrType::FnPtr(sig_id), offset)) =
+                            sdef.fields.iter().find(|(n, _, _)| n == method)
+                        {
+                            let faddr = if *offset == 0 {
+                                rval
+                            } else {
+                                let a = self.fresh_val();
+                                self.emit(IrInst::FieldAddr {
+                                    dst: a,
+                                    base: rval,
+                                    byte_offset: *offset,
+                                });
+                                a
+                            };
+                            let fp_val = self.fresh_val();
+                            self.emit(IrInst::LoadPtr {
+                                dst: fp_val,
+                                addr: faddr,
+                                ty: IrType::FnPtr(*sig_id),
+                                volatile: false,
+                            });
+                            return self.lower_fn_ptr_call(fp_val, *sig_id, args, expr.span);
                         }
                     }
                     IrType::Enum { name, .. } => {
@@ -1704,6 +1848,63 @@ impl<'a> FnLowerer<'a> {
                     if method == "raw" && args.is_empty() {
                         return Some((rval, IrType::Int(base)));
                     }
+                }
+                if let IrType::VolatileRef { mutable, ref inner } = rty {
+                    if method == "read" && args.is_empty() {
+                        let dst = self.fresh_val();
+                        let inner_ty = (**inner).clone();
+                        self.emit(IrInst::LoadPtr {
+                            dst,
+                            addr: rval,
+                            ty: inner_ty.clone(),
+                            volatile: true,
+                        });
+                        return Some((dst, inner_ty));
+                    }
+                    if method == "write" {
+                        if !mutable {
+                            self.checker.error(
+                                "cannot call `.write()` on immutable `&volatile` pointer",
+                                expr.span,
+                            );
+                            return None;
+                        }
+                        if args.len() != 1 {
+                            self.checker.error(
+                                format!("`.write()` expects 1 argument, found {}", args.len()),
+                                expr.span,
+                            );
+                            return None;
+                        }
+                        let inner_ty = (**inner).clone();
+                        let (v, vt) = self.lower_expr(&args[0], Some(&inner_ty))?;
+                        let final_v = if let Some((cv, _)) =
+                            self.coerce_value(v, vt.clone(), &inner_ty, args[0].span)
+                        {
+                            cv
+                        } else {
+                            self.checker.error(
+                                format!(
+                                    "`.write()` argument type mismatch: expected `{inner_ty:?}`, found `{vt:?}`"
+                                ),
+                                args[0].span,
+                            );
+                            v
+                        };
+                        self.emit(IrInst::StorePtr {
+                            addr: rval,
+                            val: final_v,
+                            ty: inner_ty,
+                            volatile: true,
+                        });
+                        return Some((0, IrType::Unit));
+                    }
+                    if method == "addr" && args.is_empty() {
+                        return Some((rval, IrType::Int(IntType::U16)));
+                    }
+                }
+                if matches!(rty, IrType::FnPtr(_)) && method == "addr" && args.is_empty() {
+                    return Some((rval, IrType::Int(IntType::U16)));
                 }
                 self.checker.error(
                     format!("unknown method `{method}` on type `{rty:?}`"),
@@ -3972,6 +4173,366 @@ impl<'a> FnLowerer<'a> {
             self.val_ranges.insert(d, rr);
         }
         Some((dst.unwrap_or(0), sig.ret_ty))
+    }
+
+    fn reg_clobber_bits(regs: &[String]) -> u16 {
+        let mut mask = 0u16;
+        for r in regs {
+            match r.to_ascii_lowercase().as_str() {
+                "a" => mask |= 1 << 0,
+                "f" => mask |= 1 << 1,
+                "af" => mask |= (1 << 0) | (1 << 1),
+                "b" => mask |= 1 << 2,
+                "c" => mask |= 1 << 3,
+                "bc" => mask |= (1 << 2) | (1 << 3),
+                "d" => mask |= 1 << 4,
+                "e" => mask |= 1 << 5,
+                "de" => mask |= (1 << 4) | (1 << 5),
+                "h" => mask |= 1 << 6,
+                "l" => mask |= 1 << 7,
+                "hl" => mask |= (1 << 6) | (1 << 7),
+                "dehl" => mask |= (1 << 4) | (1 << 5) | (1 << 6) | (1 << 7),
+                "ix" => mask |= 1 << 8,
+                "iy" => mask |= 1 << 9,
+                "all" => mask |= 0x03FF,
+                _ => {}
+            }
+        }
+        mask
+    }
+
+    pub(super) fn lower_fn_as_fn_ptr(
+        &mut self,
+        name: &str,
+        fn_sig: &FnSig,
+        sig_id: u32,
+        span: Span,
+    ) -> Option<(ValueId, IrType)> {
+        let target = self.checker.program.fn_ptr_sigs[sig_id as usize].clone();
+        if fn_sig.is_extern {
+            let ef = self.checker.program.externs[fn_sig.id as usize].clone();
+            if ef.params.len() != target.params.len() {
+                self.checker.error(
+                    format!(
+                        "function `{name}` has {} parameter(s), but function pointer type expects {}",
+                        ef.params.len(),
+                        target.params.len()
+                    ),
+                    span,
+                );
+                return None;
+            }
+            for (i, ((_, ety, ereg), (tty, treg))) in
+                ef.params.iter().zip(target.params.iter()).enumerate()
+            {
+                if ety != tty || !ereg.eq_ignore_ascii_case(treg) {
+                    self.checker.error(
+                        format!(
+                            "parameter {i} of `{name}` (`{ety:?} in {ereg}`) does not match function pointer type (`{tty:?} in {treg}`)"
+                        ),
+                        span,
+                    );
+                    return None;
+                }
+            }
+            let ret_ok = match (&ef.ret, &target.ret) {
+                (None, None) => true,
+                (Some((et, er)), Some((tt, tr))) => et == tt && er.eq_ignore_ascii_case(tr),
+                _ => false,
+            };
+            if !ret_ok {
+                self.checker.error(
+                    format!(
+                        "return type/register of `{name}` (`{:?}`) does not match function pointer type (`{:?}`)",
+                        ef.ret, target.ret
+                    ),
+                    span,
+                );
+                return None;
+            }
+            if ef.requires_di && !target.requires_di {
+                self.checker.error(
+                    format!(
+                        "cannot coerce `requires di` function `{name}` to function pointer type without `requires di`"
+                    ),
+                    span,
+                );
+                return None;
+            }
+            for b in &ef.requires_banks {
+                if !target.requires_banks.iter().any(|tb| tb == b) {
+                    self.checker.error(
+                        format!(
+                            "function `{name}` requires bank `{b}`, which is not declared in function pointer type"
+                        ),
+                        span,
+                    );
+                    return None;
+                }
+            }
+            if let Some(target_cs) = &target.clobbers {
+                match &ef.clobbers {
+                    None => {
+                        self.checker.error(
+                            format!(
+                                "function `{name}` has conservative clobbers and cannot be coerced to a function pointer with explicit `clobbers(...)`"
+                            ),
+                            span,
+                        );
+                        return None;
+                    }
+                    Some(ef_cs) => {
+                        let tbits = Self::reg_clobber_bits(target_cs);
+                        let ebits = Self::reg_clobber_bits(ef_cs);
+                        if (ebits & !tbits) != 0 {
+                            self.checker.error(
+                                format!(
+                                    "function `{name}` clobbers registers outside function pointer type's `clobbers(...)`"
+                                ),
+                                span,
+                            );
+                            return None;
+                        }
+                    }
+                }
+            }
+            let dst = self.fresh_val();
+            if let Some(fixed) = ef.fixed_addr {
+                self.emit(IrInst::ConstInt {
+                    dst,
+                    ty: IrType::Int(IntType::U16),
+                    val: i64::from(fixed),
+                });
+            } else {
+                self.emit(IrInst::AddrFn {
+                    dst,
+                    target: IrFnTarget::Extern(fn_sig.id),
+                });
+            }
+            return Some((dst, IrType::FnPtr(sig_id)));
+        }
+
+        // Regular Aun `fn`: verify it matches the standard Z80 register ABI for the target `FnPtr`.
+        let ir_fn = self.checker.program.functions[fn_sig.id as usize].clone();
+        if fn_sig.params.len() != target.params.len() {
+            self.checker.error(
+                format!(
+                    "function `{name}` has {} parameter(s), but function pointer type expects {}",
+                    fn_sig.params.len(),
+                    target.params.len()
+                ),
+                span,
+            );
+            return None;
+        }
+        if fn_sig.params.len() > 2 {
+            self.checker.error(
+                format!(
+                    "Aun function `{name}` with {} parameters cannot be coerced to `extern \"asm\" fn` pointer (max 2 register parameters)",
+                    fn_sig.params.len()
+                ),
+                span,
+            );
+            return None;
+        }
+        let expected_regs: Vec<&str> = match fn_sig.params.len() {
+            0 => vec![],
+            1 => {
+                let s0 = self.checker.program.type_size(&fn_sig.params[0]);
+                match s0 {
+                    1 => vec!["A"],
+                    2 => vec!["HL"],
+                    _ => {
+                        self.checker.error(
+                            format!("Aun function `{name}` parameter 0 size {s0}B is not register-passed"),
+                            span,
+                        );
+                        return None;
+                    }
+                }
+            }
+            2 => {
+                let s0 = self.checker.program.type_size(&fn_sig.params[0]);
+                let s1 = self.checker.program.type_size(&fn_sig.params[1]);
+                if ir_fn.is_pub && s0 == 2 && s1 == 1 {
+                    self.checker.error(
+                        format!(
+                            "`pub fn {name}` with (2B, 1B) parameters uses SDCC stack passing for param 1 and cannot be coerced to register-passed `extern \"asm\" fn` pointer"
+                        ),
+                        span,
+                    );
+                    return None;
+                }
+                let r0 = match s0 {
+                    1 => "A",
+                    2 => "HL",
+                    _ => {
+                        self.checker.error(
+                            format!("Aun function `{name}` parameter 0 size {s0}B is not register-passed"),
+                            span,
+                        );
+                        return None;
+                    }
+                };
+                let r1 = match s1 {
+                    1 => "E",
+                    2 => "DE",
+                    _ => {
+                        self.checker.error(
+                            format!("Aun function `{name}` parameter 1 size {s1}B is not register-passed"),
+                            span,
+                        );
+                        return None;
+                    }
+                };
+                vec![r0, r1]
+            }
+            _ => unreachable!(),
+        };
+        for (i, ((fty, exp_reg), (tty, treg))) in fn_sig
+            .params
+            .iter()
+            .zip(expected_regs.iter())
+            .zip(target.params.iter())
+            .enumerate()
+        {
+            if fty != tty || !exp_reg.eq_ignore_ascii_case(treg) {
+                self.checker.error(
+                    format!(
+                        "parameter {i} of `{name}` (`{fty:?} in {exp_reg}`) does not match function pointer type (`{tty:?} in {treg}`)"
+                    ),
+                    span,
+                );
+                return None;
+            }
+        }
+        let expected_ret: Option<(IrType, &str)> = if fn_sig.ret_ty == IrType::Unit {
+            None
+        } else {
+            let rsz = self.checker.program.type_size(&fn_sig.ret_ty);
+            let rreg = match rsz {
+                1 => "A",
+                2 => "HL",
+                4 => "DEHL",
+                _ => {
+                    self.checker.error(
+                        format!("Aun function `{name}` return type `{:?}` is not register-returned", fn_sig.ret_ty),
+                        span,
+                    );
+                    return None;
+                }
+            };
+            Some((fn_sig.ret_ty.clone(), rreg))
+        };
+        let ret_ok = match (&expected_ret, &target.ret) {
+            (None, None) => true,
+            (Some((et, er)), Some((tt, tr))) => et == tt && er.eq_ignore_ascii_case(tr),
+            _ => false,
+        };
+        if !ret_ok {
+            self.checker.error(
+                format!(
+                    "return type/register of `{name}` (`{expected_ret:?}`) does not match function pointer type (`{:?}`)",
+                    target.ret
+                ),
+                span,
+            );
+            return None;
+        }
+        if ir_fn.requires_di && !target.requires_di {
+            self.checker.error(
+                format!(
+                    "cannot coerce `requires di` function `{name}` to function pointer type without `requires di`"
+                ),
+                span,
+            );
+            return None;
+        }
+        if let Some(target_cs) = &target.clobbers {
+            // Aun functions may clobber caller-saved registers AF, BC, DE, HL (IX is preserved
+            // for address-taken functions).
+            let needed = Self::reg_clobber_bits(&[
+                "AF".into(),
+                "BC".into(),
+                "DE".into(),
+                "HL".into(),
+            ]);
+            let tbits = Self::reg_clobber_bits(target_cs);
+            if (needed & !tbits) != 0 {
+                self.checker.error(
+                    format!(
+                        "Aun function `{name}` may clobber `AF, BC, DE, HL`, which must be covered by the function pointer type's `clobbers(...)`"
+                    ),
+                    span,
+                );
+                return None;
+            }
+        }
+        let dst = self.fresh_val();
+        self.emit(IrInst::AddrFn {
+            dst,
+            target: IrFnTarget::Fn(fn_sig.id),
+        });
+        Some((dst, IrType::FnPtr(sig_id)))
+    }
+
+    pub(super) fn lower_fn_ptr_call(
+        &mut self,
+        fp_val: ValueId,
+        sig_id: u32,
+        args: &[Expr],
+        span: Span,
+    ) -> Option<(ValueId, IrType)> {
+        let sig = self.checker.program.fn_ptr_sigs[sig_id as usize].clone();
+        if args.len() != sig.params.len() {
+            self.checker.error(
+                format!(
+                    "function pointer expects {} argument(s), found {}",
+                    sig.params.len(),
+                    args.len()
+                ),
+                span,
+            );
+            return None;
+        }
+        for req_bank in &sig.requires_banks {
+            self.check_bank_mapped(req_bank, "calling function pointer", span);
+        }
+        if sig.requires_di && !self.irq_disabled {
+            self.checker.error(
+                "interrupt safety violation: calling `requires di` function pointer requires `di` (use `critical { ... }`, `with bank(...)`, or an ISR)",
+                span,
+            );
+        }
+        let mut arg_vals = Vec::with_capacity(args.len());
+        for (arg, (expected_ty, _reg)) in args.iter().zip(sig.params.iter()) {
+            let (aval, aty) = self.lower_expr(arg, Some(expected_ty))?;
+            let final_val = if let Some((cval, _)) =
+                self.coerce_value(aval, aty.clone(), expected_ty, arg.span)
+            {
+                cval
+            } else {
+                self.checker.error(
+                    format!(
+                        "argument type mismatch in function pointer call: expected `{expected_ty:?}`, found `{aty:?}`"
+                    ),
+                    arg.span,
+                );
+                aval
+            };
+            arg_vals.push((final_val, expected_ty.clone()));
+        }
+        let (dst, ret_ty) = match &sig.ret {
+            Some((rty, _)) => (Some(self.fresh_val()), rty.clone()),
+            None => (None, IrType::Unit),
+        };
+        self.emit(IrInst::CallIndirect {
+            dst,
+            addr: fp_val,
+            args: arg_vals,
+            sig: Some(sig_id),
+        });
+        Some((dst.unwrap_or(0), ret_ty))
     }
 
     #[allow(clippy::too_many_arguments)]

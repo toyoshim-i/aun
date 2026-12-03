@@ -19650,5 +19650,91 @@ fn z80_e2e_issue174_pub_crate_fn_and_static_not_exported_in_sdasz80() {
     );
 }
 
+#[test]
+fn z80_e2e_issue169_typed_fn_ptr_api_table_and_volatile_ref() {
+    let src = r#"
+        #[stack(16)]
+        type SfxPlayFn = extern "asm" fn(id: u8 in A) clobbers(AF, BC, DE, HL);
+        #[stack(16)]
+        type ReadPtrFn = extern "asm" fn(p: &u8 in HL) -> u8 in A clobbers(AF, BC, DE, HL);
+
+        struct ClearTallyApi {
+            sfx_play: SfxPlayFn,
+            read_ptr: ReadPtrFn,
+            vblank: &volatile u8,
+            ctrl: &mut volatile u8,
+        }
+
+        static mut SFX_ACC: u8 = 0u8;
+        static volatile mut VBLANK_FLAG: u8 = 0u8;
+        static volatile mut CTRL_REG: u8 = 0u8;
+        static SAMPLE: u8 = 40u8;
+
+        #[inline(never)]
+        fn sfx_impl(id: u8) {
+            SFX_ACC = SFX_ACC +% id;
+        }
+
+        #[inline(never)]
+        fn read_ptr_impl(p: &u8) -> u8 {
+            *p +% 2u8
+        }
+
+        #[inline(never)]
+        fn run_tally(api: &ClearTallyApi, s: &u8) -> u8 {
+            api.sfx_play(10u8);
+            api.sfx_play(5u8);
+            api.ctrl.write(0x22u8);
+            let a: u8 = api.read_ptr(s);
+            let b: u8 = api.vblank.read();
+            a +% b +% SFX_ACC
+        }
+
+        pub fn main() -> u16 {
+            SFX_ACC = 0u8;
+            VBLANK_FLAG = 7u8;
+            CTRL_REG = 0u8;
+            let api: ClearTallyApi = ClearTallyApi {
+                sfx_play: sfx_impl,
+                read_ptr: read_ptr_impl,
+                vblank: &VBLANK_FLAG,
+                ctrl: &mut CTRL_REG,
+            };
+            let res: u8 = run_tally(&api, &SAMPLE);
+            // res = (40 + 2) + 7 + 15 = 64 = 0x40; CTRL_REG = 0x22 -> 0x2240
+            ((CTRL_REG as u16) << 8u16) | (res as u16)
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front");
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0x9000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("z80");
+    assert!(
+        out.max_stack_bytes.is_some(),
+        "#[stack(16)] on FnPtr type alias should keep static stack depth bounded"
+    );
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.sp = 0xBFFF;
+    cpu.write8(0xFFFF, 0x76);
+    cpu.push16(0xFFFF);
+    cpu.pc = out.code_origin;
+    cpu.halted = false;
+    while !cpu.halted {
+        assert!(cpu.steps < 50_000, "Z80 timeout on #169:\n{}", out.asm_listing);
+        cpu.step(&mut hal);
+    }
+    assert_eq!(cpu.hl(), 0x2240, "Z80 mismatch on #169:\n{}", out.asm_listing);
+}
+
 #[path = "support/lir_effects.rs"]
 mod lir_effects;

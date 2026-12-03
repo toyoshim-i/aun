@@ -92,7 +92,7 @@ fn estimate_callee_z80_bytes(callee: &IrFunction) -> usize {
             IrType::Int(it) => it.byte_size() as usize,
             IrType::Fixed { base, .. } => base.byte_size() as usize,
             IrType::Bool | IrType::Enum { .. } => 1,
-            IrType::Ref { .. } | IrType::Handle(_) => 2,
+            IrType::Ref { .. } | IrType::VolatileRef { .. } | IrType::FnPtr(_) | IrType::Handle(_) => 2,
             _ => 4,
         }
     };

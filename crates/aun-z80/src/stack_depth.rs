@@ -672,6 +672,33 @@ pub fn analyze_program_with_contract(
         extern_contracts.insert(norm, (bytes, detail));
     }
     let mut indirect_site_max_bytes: HashMap<String, (u16, String)> = HashMap::new();
+    let mut saw_any_indirect = false;
+    let mut all_indirect_bounded = true;
+    let mut max_fn_ptr_stack = 0u16;
+    for f in &program.functions {
+        for bb in &f.blocks {
+            for inst in &bb.insts {
+                if let aun_ir::IrInst::CallIndirect { sig, .. } = inst {
+                    saw_any_indirect = true;
+                    if let Some(sig_id) = sig
+                        && let Some(b) = program
+                            .fn_ptr_sigs
+                            .get(*sig_id as usize)
+                            .and_then(|s| s.stack_bytes)
+                    {
+                        max_fn_ptr_stack = max_fn_ptr_stack.max(b);
+                    } else {
+                        all_indirect_bounded = false;
+                    }
+                }
+            }
+        }
+    }
+    if saw_any_indirect && all_indirect_bounded {
+        let detail = format!("declared #[stack({max_fn_ptr_stack})] on typed function pointer(s)");
+        indirect_site_max_bytes.insert("__aun_jp_hl".to_string(), (max_fn_ptr_stack, detail.clone()));
+        indirect_site_max_bytes.insert("__aun_jp_iy".to_string(), (max_fn_ptr_stack, detail));
+    }
     for (k, &bytes) in &contract.indirect_max_bytes {
         indirect_site_max_bytes.insert(
             k.clone(),

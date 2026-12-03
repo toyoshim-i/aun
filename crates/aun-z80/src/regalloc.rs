@@ -159,6 +159,28 @@ pub fn extern_clobber_mask(ef: &IrExternFn) -> RegMask {
     mask
 }
 
+/// Returns the mask of tracked registers read as args, clobbered, or returned by a typed `FnPtr` signature.
+pub fn fn_ptr_clobber_mask(sig: &aun_ir::IrFnPtrSig) -> RegMask {
+    let mut mask = RegMask::NONE;
+    for (_, r) in &sig.params {
+        mask = mask.union(parse_reg_mask(r));
+    }
+    match &sig.clobbers {
+        Some(cs) => {
+            for r in cs {
+                mask = mask.union(parse_reg_mask(r));
+            }
+        }
+        None => {
+            mask = mask.union(RegMask::BC).union(RegMask::DE);
+        }
+    }
+    if let Some((_, r)) = &sig.ret {
+        mask = mask.union(parse_reg_mask(r));
+    }
+    mask
+}
+
 /// Conservative whitelist of instructions guaranteed not to clobber `D`/`E`/`DE`.
 /// Any instruction not proven `DE`-clean returns `RegMask::DE`.
 /// Excludes `Call`/`CallIndirect`/`ExternCall` (handled via `fn_clobbers`/`extern_clobber_mask`).
@@ -519,8 +541,35 @@ fn analyze_internal_reg_constraints(
                     can_use_e = false;
                     can_use_d = false;
                 }
-                IrInst::CallIndirect { .. } => {
-                    clob = clob.union(RegMask::BC).union(RegMask::DE);
+                IrInst::CallIndirect { sig, .. } => {
+                    if let Some(sig_id) = sig {
+                        let fsig = &program.fn_ptr_sigs[*sig_id as usize];
+                        let fm = fn_ptr_clobber_mask(fsig);
+                        clob = clob.union(fm);
+                        if fsig.params.iter().any(|(_, r)| {
+                            matches!(r.to_ascii_lowercase().as_str(), "c" | "bc")
+                        }) || fsig.ret.as_ref().is_some_and(|(_, r)| {
+                            matches!(r.to_ascii_lowercase().as_str(), "b" | "c" | "bc")
+                        }) {
+                            can_use_c = false;
+                            can_use_b = false;
+                        }
+                        if fsig.params.iter().any(|(_, r)| {
+                            matches!(r.to_ascii_lowercase().as_str(), "b" | "bc")
+                        }) {
+                            can_use_b = false;
+                        }
+                        if fsig.params.iter().any(|(_, r)| {
+                            matches!(r.to_ascii_lowercase().as_str(), "d" | "e" | "de")
+                        }) || fsig.ret.as_ref().is_some_and(|(_, r)| {
+                            matches!(r.to_ascii_lowercase().as_str(), "d" | "e" | "de")
+                        }) {
+                            can_use_d = false;
+                            can_use_e = false;
+                        }
+                    } else {
+                        clob = clob.union(RegMask::BC).union(RegMask::DE);
+                    }
                 }
                 IrInst::ExternCall { extern_fn, .. } => {
                     let ef = &program.externs[*extern_fn as usize];
@@ -906,8 +955,13 @@ pub fn allocate_fn_regs_full(
                         call_live_slots.push(((bi, ii), live.clone()));
                     }
                 }
-                IrInst::CallIndirect { addr, args, .. } => {
-                    if args.len() >= 2 {
+                IrInst::CallIndirect {
+                    addr,
+                    args,
+                    sig,
+                    ..
+                } => {
+                    if sig.is_none() && args.len() >= 2 {
                         if let Some(&s) = val_slot.get(addr)
                             && s < n_slots
                         {
@@ -924,19 +978,35 @@ pub fn allocate_fn_regs_full(
                             }
                         }
                     }
+                    let cm = match sig {
+                        Some(sig_id) => fn_ptr_clobber_mask(&program.fn_ptr_sigs[*sig_id as usize]),
+                        None => RegMask::BC.union(RegMask::DE),
+                    };
                     for &s in &live {
-                        live_c[s] += 1;
-                        live_b[s] += 1;
-                        live_bc[s] += 1;
-                        live_d[s] += 1;
-                        live_e[s] += 1;
-                        live_de[s] += 1;
-                        w_live_c[s] += bw;
-                        w_live_b[s] += bw;
-                        w_live_bc[s] += bw;
-                        w_live_d[s] += bw;
-                        w_live_e[s] += bw;
-                        w_live_de[s] += bw;
+                        if cm.intersects(RegMask::C) {
+                            live_c[s] += 1;
+                            w_live_c[s] += bw;
+                        }
+                        if cm.intersects(RegMask::B) {
+                            live_b[s] += 1;
+                            w_live_b[s] += bw;
+                        }
+                        if cm.intersects(RegMask::BC) {
+                            live_bc[s] += 1;
+                            w_live_bc[s] += bw;
+                        }
+                        if cm.intersects(RegMask::D) {
+                            live_d[s] += 1;
+                            w_live_d[s] += bw;
+                        }
+                        if cm.intersects(RegMask::E) {
+                            live_e[s] += 1;
+                            w_live_e[s] += bw;
+                        }
+                        if cm.intersects(RegMask::DE) {
+                            live_de[s] += 1;
+                            w_live_de[s] += bw;
+                        }
                     }
                     if !live.is_empty() {
                         call_live_slots.push(((bi, ii), live.clone()));

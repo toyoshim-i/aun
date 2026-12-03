@@ -10,6 +10,7 @@ fn erase(ty: &mut IrType) {
         | IrType::Handle(elem)
         | IrType::ConstSlice(elem)
         | IrType::Ref { inner: elem, .. }
+        | IrType::VolatileRef { inner: elem, .. }
         | IrType::Slice { elem, .. } => erase(elem),
         _ => {}
     }
@@ -39,6 +40,14 @@ pub(super) fn erase_enums(p: &mut IrProgram) {
             erase(ty);
         }
         if let Some((ty, _)) = &mut e.ret {
+            erase(ty);
+        }
+    }
+    for sig in &mut p.fn_ptr_sigs {
+        for (ty, _) in &mut sig.params {
+            erase(ty);
+        }
+        if let Some((ty, _)) = &mut sig.ret {
             erase(ty);
         }
     }

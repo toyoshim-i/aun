@@ -908,7 +908,12 @@ impl Interpreter {
                             vals[*d as usize] = rv;
                         }
                     }
-                    IrInst::CallIndirect { addr, args } => {
+                    IrInst::CallIndirect {
+                        dst,
+                        addr,
+                        args,
+                        sig: _,
+                    } => {
                         let target_u16 = (vals[*addr as usize] & 0xFFFF) as u16;
                         let resolved_fid = (0..program.functions.len())
                             .find(|&f| {
@@ -926,7 +931,7 @@ impl Interpreter {
                         if let Some(fid) = resolved_fid {
                             let arg_vals: Vec<i64> =
                                 args.iter().map(|&(v, _)| vals[v as usize]).collect();
-                            let _ = self.exec_frame(
+                            let ret = self.exec_frame(
                                 program,
                                 mem,
                                 global_addrs,
@@ -934,6 +939,9 @@ impl Interpreter {
                                 fid,
                                 &arg_vals,
                             )?;
+                            if let (Some(d), Some(rv)) = (dst, ret) {
+                                vals[*d as usize] = rv;
+                            }
                         }
                     }
                     IrInst::ExternCall {
@@ -1361,9 +1369,10 @@ fn read_scalar(mem: &[u8], addr: u32, ty: &IrType) -> i64 {
         IrType::Bool => byte(0) as i64,
         IrType::Int(IntType::U8) | IrType::Handle(_) => byte(0) as i64,
         IrType::Int(IntType::I8) => (byte(0) as i8) as i64,
-        IrType::Int(IntType::U16) | IrType::Ref { .. } => {
-            u16::from_le_bytes([byte(0), byte(1)]) as i64
-        }
+        IrType::Int(IntType::U16)
+        | IrType::Ref { .. }
+        | IrType::VolatileRef { .. }
+        | IrType::FnPtr(_) => u16::from_le_bytes([byte(0), byte(1)]) as i64,
         IrType::Int(IntType::I16) => i16::from_le_bytes([byte(0), byte(1)]) as i64,
         IrType::Int(IntType::U32) | IrType::Slice { .. } | IrType::ConstSlice(_) => {
             u32::from_le_bytes([byte(0), byte(1), byte(2), byte(3)]) as i64
@@ -1388,7 +1397,10 @@ fn write_scalar(mem: &mut Vec<u8>, addr: u32, ty: &IrType, val: i64) {
             ensure_len(mem, 1);
             mem[a] = (val & 0xFF) as u8;
         }
-        IrType::Int(IntType::U16 | IntType::I16) | IrType::Ref { .. } => {
+        IrType::Int(IntType::U16 | IntType::I16)
+        | IrType::Ref { .. }
+        | IrType::VolatileRef { .. }
+        | IrType::FnPtr(_) => {
             ensure_len(mem, 2);
             let b = (val as u16).to_le_bytes();
             mem[a] = b[0];
@@ -3587,6 +3599,62 @@ mod bcd_fast_boundary_tests {
                 update_self_base();
                 assert!(R.counts[0] == 1u8 && R.counts[9] == 10u8);
                 assert!(R.hits == 7u8 && R.last == 3u8 && R.active == 0xFFu8);
+            }
+        "#;
+        let prog = aun_front::compile_str(0, src).expect("front compile");
+        let results = Interpreter::new().run_tests(&prog);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].1, TestOutcome::Passed, "{:?}", results);
+    }
+
+    #[test]
+    fn issue169_typed_fn_ptr_struct_and_volatile_ref_interp() {
+        let src = r#"
+            type SfxPlayFn = extern "asm" fn(id: u8 in A) clobbers(AF, BC, DE, HL);
+            type AddFn = extern "asm" fn(a: u8 in A, b: u8 in E) -> u8 in A clobbers(AF, BC, DE, HL);
+
+            struct ClearTallyApi {
+                sfx_play: SfxPlayFn,
+                add_fn: AddFn,
+                vblank: &volatile u8,
+                ctrl: &mut volatile u8,
+            }
+
+            static mut SFX_LOG: u8 = 0u8;
+            static volatile mut VBLANK_FLAG: u8 = 0u8;
+            static volatile mut CTRL_REG: u8 = 0u8;
+
+            fn mock_sfx(id: u8) {
+                SFX_LOG = SFX_LOG +% id;
+            }
+
+            fn mock_add(a: u8, b: u8) -> u8 {
+                a +% b
+            }
+
+            fn run_tally(api: &ClearTallyApi) -> u8 {
+                api.sfx_play(10u8);
+                api.sfx_play(5u8);
+                api.ctrl.write(0x33u8);
+                let sum: u8 = api.add_fn(api.vblank.read(), 20u8);
+                sum
+            }
+
+            #[test]
+            fn test_api_table() {
+                SFX_LOG = 0u8;
+                VBLANK_FLAG = 7u8;
+                CTRL_REG = 0u8;
+                let api: ClearTallyApi = ClearTallyApi {
+                    sfx_play: mock_sfx,
+                    add_fn: mock_add,
+                    vblank: &VBLANK_FLAG,
+                    ctrl: &mut CTRL_REG,
+                };
+                let r: u8 = run_tally(&api);
+                assert!(r == 27u8);
+                assert!(SFX_LOG == 15u8);
+                assert!(CTRL_REG == 0x33u8);
             }
         "#;
         let prog = aun_front::compile_str(0, src).expect("front compile");

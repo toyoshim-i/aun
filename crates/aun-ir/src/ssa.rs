@@ -16,12 +16,18 @@ fn is_promotable_scalar(ty: &IrType) -> bool {
             | IrType::Fixed { .. }
             | IrType::Handle(_)
             | IrType::Ref { .. }
+            | IrType::VolatileRef { .. }
+            | IrType::FnPtr(_)
     )
 }
 
 fn is_scalar_1_or_2_byte(ty: &IrType) -> bool {
     match ty {
-        IrType::Bool | IrType::Handle(_) | IrType::Ref { .. } => true,
+        IrType::Bool
+        | IrType::Handle(_)
+        | IrType::Ref { .. }
+        | IrType::VolatileRef { .. }
+        | IrType::FnPtr(_) => true,
         IrType::Int(it) | IrType::Fixed { base: it, .. } => it.byte_size() <= 2,
         _ => false,
     }

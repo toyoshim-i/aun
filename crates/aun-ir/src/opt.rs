@@ -2563,7 +2563,7 @@ fn scalar_mem_size(ty: &IrType) -> u16 {
     match ty {
         IrType::Bool | IrType::Handle(_) => 1,
         IrType::Int(it) | IrType::Fixed { base: it, .. } => it.byte_size(),
-        IrType::Ref { .. } => 2,
+        IrType::Ref { .. } | IrType::VolatileRef { .. } | IrType::FnPtr(_) => 2,
         _ => 0,
     }
 }

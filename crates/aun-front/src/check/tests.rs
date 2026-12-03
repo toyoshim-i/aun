@@ -668,15 +668,15 @@ pub fn f() -> u8 { X }
             "array repeat should use MemFill instead of overlapping MemCopy"
         );
 
-        // Verify guards: &volatile, &Sfr, &Bit, #[smc] on mcs51, io_out on mcs51, unknown space
+        // Verify guards: &volatile -> non-volatile &T, &Sfr, &Bit, #[smc] on mcs51, io_out on mcs51, unknown space
         for (bad_src, expected_err) in [
             (
-                "volatile static mut IO: u8 @ 0xF000; fn f() { let p = &IO; }",
-                "volatile",
+                "volatile static mut IO: u8 @ 0xF000; fn f() { let p: &u8 = &IO; }",
+                "VolatileRef",
             ),
             (
                 "target ch : mcs51 { space Sfr : sfr @ 0x80..0xFF; } volatile static mut P1: u8 in Sfr @ 0x90; fn f() { let p = &P1; }",
-                "volatile",
+                "address-space static",
             ),
             (
                 "target ch : mcs51 { space Sfr : sfr @ 0x80..0xFF; } static mut P1: u8 in Sfr @ 0x90; fn f() { let p = &P1; }",
@@ -2603,4 +2603,105 @@ fn issue174_pub_crate_separates_module_visibility_from_linker_export() {
         !root_ram.is_pub,
         "pub(crate) static at root must not be marked linker-exported"
     );
+}
+
+#[test]
+fn issue169_typed_fn_ptr_and_volatile_ref_typecheck() {
+    let src = r#"
+        #[stack(16)]
+        #[wcet(200T)]
+        type SfxPlayFn = extern "asm" fn(id: u8 in A) clobbers(AF, BC, DE, HL);
+        type ReadByteFn = extern "asm" fn(p: &u8 in HL) -> u8 in A clobbers(AF, BC, DE, HL);
+        type VolatileU8Ptr = &volatile u8;
+        type VolatileMutU8Ptr = &mut volatile u8;
+
+        struct Api {
+            sfx_play: SfxPlayFn,
+            read_byte: ReadByteFn,
+            vblank: VolatileU8Ptr,
+            ctrl: VolatileMutU8Ptr,
+        }
+
+        static volatile mut VBLANK_FLAG: u8 = 0u8;
+        static volatile mut CTRL_REG: u8 = 0u8;
+
+        extern "asm" {
+            fn rom_sfx(id: u8 in A) @ 0x8000 clobbers(AF, HL);
+        }
+
+        fn read_u8_impl(p: &u8) -> u8 {
+            *p
+        }
+
+        pub fn use_api(api: &Api, b: &u8) -> u8 {
+            api.sfx_play(3u8);
+            let f: SfxPlayFn = api.sfx_play;
+            f(4u8);
+            let _a: u16 = f.addr();
+            let _va: u16 = api.vblank.addr();
+            api.ctrl.write(0x55u8);
+            api.read_byte(b) +% api.vblank.read()
+        }
+
+        pub fn build_api() -> Api {
+            let raw_fn: SfxPlayFn = unsafe { SfxPlayFn::from_raw(0x8000u16) };
+            let _ = raw_fn;
+            let raw_vp: VolatileU8Ptr = unsafe { VolatileU8Ptr::from_raw(0xF000u16) };
+            let _ = raw_vp;
+            Api {
+                sfx_play: rom_sfx,
+                read_byte: read_u8_impl,
+                vblank: &VBLANK_FLAG,
+                ctrl: &mut CTRL_REG,
+            }
+        }
+    "#;
+    let prog = crate::compile_str(0, src).expect("typed fn ptr & volatile ref should compile");
+    let api_struct = prog.structs.iter().find(|s| s.name == "Api").unwrap();
+    assert_eq!(api_struct.size, 8, "each FnPtr / VolatileRef field is 2 bytes");
+    assert!(
+        prog.fn_ptr_sigs
+            .iter()
+            .any(|s| s.stack_bytes == Some(16) && s.wcet_tstates == Some(200)),
+        "#[stack] and #[wcet] must attach to FnPtr signature"
+    );
+
+    // Reject from_raw outside unsafe.
+    let err_from_raw = crate::compile_str(
+        0,
+        r#"
+            type F = extern "asm" fn() clobbers(AF, BC, DE, HL);
+            pub fn bad() -> F { F::from_raw(0x1000u16) }
+        "#,
+    )
+    .expect_err("from_raw without unsafe must fail");
+    assert!(err_from_raw.iter().any(|e| e.message.contains("unsafe")));
+
+    // Reject writing through immutable &volatile u8.
+    let err_imm_write = crate::compile_str(
+        0,
+        r#"
+            static volatile mut V: u8 = 0u8;
+            pub fn bad() {
+                let p: &volatile u8 = &V;
+                p.write(1u8);
+            }
+        "#,
+    )
+    .expect_err("immutable &volatile .write() must fail");
+    assert!(err_imm_write.iter().any(|e| e.message.contains("immutable")));
+
+    // Reject clobbers mismatch when coercing extern "asm" fn to narrower FnPtr.
+    let err_clob = crate::compile_str(
+        0,
+        r#"
+            type NarrowFn = extern "asm" fn(x: u8 in A) clobbers(AF);
+            extern "asm" {
+                fn wide_fn(x: u8 in A) @ 0x8000 clobbers(AF, BC, DE, HL);
+            }
+            pub fn bad() -> NarrowFn { wide_fn }
+        "#,
+    )
+    .expect_err("wider clobbers must be rejected");
+    assert!(err_clob.iter().any(|e| e.message.contains("clobbers")));
 }
