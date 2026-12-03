@@ -6178,6 +6178,22 @@ impl<'a> FnLowerer<'a> {
     }
 
     pub(super) fn resolve_asm_template(&mut self, template: &str, span: Span) -> String {
+        let state_ctx = self
+            .machine_ctx
+            .and_then(|(m, s, _)| s.map(|id| (m, id)))
+            .or_else(|| self.func().owner_state);
+        self.checker
+            .resolve_asm_template_with_ctx(template, state_ctx, span)
+    }
+}
+
+impl Checker {
+    pub(super) fn resolve_asm_template_with_ctx(
+        &mut self,
+        template: &str,
+        state_ctx: Option<(u32, u8)>,
+        span: Span,
+    ) -> String {
         if !template.contains('{') && !template.contains('}') {
             return template.to_string();
         }
@@ -6197,17 +6213,16 @@ impl<'a> FnLowerer<'a> {
                     end += 1;
                 }
                 if end >= bytes.len() {
-                    self.checker
-                        .error("unclosed `{` in `asm!` template", span);
+                    self.error("unclosed `{` in `asm!` template", span);
                     out.push('{');
                     i += 1;
                     continue;
                 }
                 let expr_str = template[start..end].trim();
-                match self.resolve_asm_interp_expr(expr_str, span) {
+                match self.resolve_asm_interp_expr(expr_str, state_ctx, span) {
                     Some(rep) => out.push_str(&rep),
                     None => {
-                        self.checker.error(
+                        self.error(
                             format!("unresolved `asm!` interpolation `{{{expr_str}}}`"),
                             span,
                         );
@@ -6228,23 +6243,21 @@ impl<'a> FnLowerer<'a> {
 
     fn resolve_asm_type_size(&mut self, ty_name: &str, span: Span) -> Option<u16> {
         let name = ty_name.trim();
-        let ty = self
-            .checker
-            .resolve_type(&TypeExpr::Named(name.to_string()), span, false);
-        Some(self.checker.program.type_size(&ty))
+        let ty = self.resolve_type(&TypeExpr::Named(name.to_string()), span, false);
+        Some(self.program.type_size(&ty))
     }
 
     fn resolve_asm_field_offset(&self, ty: &IrType, field: &str) -> Option<(IrType, u16)> {
         match ty {
             IrType::Struct(sid) => {
-                let sdef = &self.checker.program.structs[*sid as usize];
+                let sdef = &self.program.structs[*sid as usize];
                 sdef.fields
                     .iter()
                     .find(|(n, _, _)| n == field)
                     .map(|(_, fty, off)| (fty.clone(), *off))
             }
             IrType::Machine(mid) => {
-                let mdef = &self.checker.program.machines[*mid as usize];
+                let mdef = &self.program.machines[*mid as usize];
                 mdef.shared_fields
                     .iter()
                     .find(|(n, _, _)| n == field)
@@ -6254,7 +6267,12 @@ impl<'a> FnLowerer<'a> {
         }
     }
 
-    fn resolve_asm_interp_expr(&mut self, expr_str: &str, span: Span) -> Option<String> {
+    fn resolve_asm_interp_expr(
+        &mut self,
+        expr_str: &str,
+        state_ctx: Option<(u32, u8)>,
+        span: Span,
+    ) -> Option<String> {
         // 1. `sizeof(Type)`
         if let Some(inner) = expr_str
             .strip_prefix("sizeof(")
@@ -6272,9 +6290,9 @@ impl<'a> FnLowerer<'a> {
             let mut parts = inner.splitn(2, ',');
             let ty_name = parts.next()?.trim();
             let field_path = parts.next()?.trim();
-            let mut cur_ty = if let Some(&sid) = self.checker.struct_ids.get(ty_name) {
+            let mut cur_ty = if let Some(&sid) = self.struct_ids.get(ty_name) {
                 IrType::Struct(sid)
-            } else if let Some(&mid) = self.checker.machine_ids.get(ty_name) {
+            } else if let Some(&mid) = self.machine_ids.get(ty_name) {
                 IrType::Machine(mid)
             } else {
                 return None;
@@ -6289,22 +6307,29 @@ impl<'a> FnLowerer<'a> {
         }
         // 3. `Enum::Variant`
         if let Some((ename, vname)) = expr_str.split_once("::")
-            && let Some((_, vs)) = self.checker.enums.get(ename.trim())
+            && let Some((_, vs)) = self.enums.get(ename.trim())
             && let Some(&val) = vs.get(vname.trim())
         {
             return Some(val.to_string());
         }
         // 4. Scalar `const`
-        if let Some((_, cval)) = self.checker.consts.get(expr_str) {
+        if let Some((_, cval)) = self.consts.get(expr_str) {
             return Some(cval.to_string());
         }
         // 5. Global or `Global.field(.subfield)*`
         let mut dot_parts = expr_str.split('.');
         let root = dot_parts.next()?.trim();
         let rest_fields: Vec<&str> = dot_parts.map(str::trim).collect();
-        let found_global = self
-            .lookup_state_global(root)
-            .or_else(|| self.checker.global_ids.get(root).cloned());
+        let found_state_global = state_ctx.and_then(|(mid, sid)| {
+            let mdef = &self.program.machines[mid as usize];
+            for anc in mdef.ancestors(sid).into_iter().rev() {
+                if let Some(found) = self.state_globals.get(&(mid, anc, root.to_string())) {
+                    return Some(found.clone());
+                }
+            }
+            None
+        });
+        let found_global = found_state_global.or_else(|| self.global_ids.get(root).cloned());
         if let Some((gid, mut cur_ty, _)) = found_global {
             let mut total_off = 0u16;
             for fseg in &rest_fields {
@@ -6312,7 +6337,7 @@ impl<'a> FnLowerer<'a> {
                 total_off = total_off.checked_add(off)?;
                 cur_ty = fty;
             }
-            let gname = self.checker.program.globals[gid as usize].name.clone();
+            let gname = self.program.globals[gid as usize].name.clone();
             if total_off == 0 {
                 return Some(format!("@aun_sym({gname})"));
             } else {
@@ -6321,11 +6346,11 @@ impl<'a> FnLowerer<'a> {
         }
         // 6. Function or extern "asm" symbol (no field access)
         if rest_fields.is_empty() {
-            if let Some(sig) = self.checker.fn_sigs.get(root) {
+            if let Some(sig) = self.fn_sigs.get(root) {
                 let sym = if sig.is_extern {
-                    self.checker.program.externs[sig.id as usize].name.clone()
+                    self.program.externs[sig.id as usize].name.clone()
                 } else {
-                    self.checker.program.functions[sig.id as usize].name.clone()
+                    self.program.functions[sig.id as usize].name.clone()
                 };
                 return Some(format!("@aun_sym({sym})"));
             }

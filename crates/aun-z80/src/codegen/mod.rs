@@ -1215,6 +1215,28 @@ pub fn emit_z80_lir_with_overlays(
         func::emit_function(&env, func, &mut runtime_needs, &mut asm)?;
     }
 
+    // Emit resident `#[naked]` asm-bodied functions (#177).
+    let overlay_owner_states: HashSet<(u32, u8)> = plan
+        .blobs
+        .iter()
+        .map(|b| (b.machine_id, b.state_id))
+        .collect();
+    let mut sorted_naked: Vec<(u32, &aun_ir::NakedAsmBody)> = program
+        .naked_bodies
+        .iter()
+        .map(|(&id, b)| (id, b))
+        .collect();
+    sorted_naked.sort_by_key(|(id, _)| *id);
+    for (eid, body) in sorted_naked {
+        let ef = &program.externs[eid as usize];
+        let in_overlay = ef
+            .owner_state
+            .is_some_and(|st| overlay_owner_states.contains(&st));
+        if !in_overlay {
+            emit_naked_asm_body(&mut asm, program, ef, body);
+        }
+    }
+
     if runtime_needs.jp_iy {
         asm.emit_item(crate::lir::LirItem::Blank).unwrap();
         asm.emit_item(crate::lir::LirItem::Label("__aun_jp_iy".to_string()))
@@ -1494,6 +1516,7 @@ pub fn emit_z80_lir_with_overlays(
     Ok(asm)
 }
 
+
 /// Emits Aun-generated Z80 assembly for a single HSM/overlay blob (`LoadOpSpec`) linked
 /// at `origin` against `visible_syms` (`resident_symbols ∪ ancestor_blob_symbols`).
 /// External `.s` blocks owned by the blob should be appended via `append_overlay_external_asms`
@@ -1566,6 +1589,16 @@ pub fn emit_overlay_blob_z80_lir(
     for &fid in &blob.fn_ids {
         blob_local_defs.insert(z80_sym(&program.functions[fid].name));
     }
+    for (&eid, body) in &program.naked_bodies {
+        let ef = &program.externs[eid as usize];
+        if ef.owner_state == Some((blob.machine_id, blob.state_id)) {
+            let sym = body
+                .export_name
+                .clone()
+                .unwrap_or_else(|| z80_sym(&ef.name));
+            blob_local_defs.insert(sym);
+        }
+    }
     for &gid in &blob.rom_global_ids {
         blob_local_defs.insert(program.globals[gid].name.clone());
     }
@@ -1610,6 +1643,18 @@ pub fn emit_overlay_blob_z80_lir(
         if !func.is_test && !func.blocks.is_empty() {
             func::emit_function(&env, func, &mut runtime_needs, &mut asm)?;
         }
+    }
+    let mut blob_naked: Vec<(u32, &aun_ir::NakedAsmBody)> = program
+        .naked_bodies
+        .iter()
+        .filter(|&(&eid, _)| {
+            program.externs[eid as usize].owner_state == Some((blob.machine_id, blob.state_id))
+        })
+        .map(|(&id, b)| (id, b))
+        .collect();
+    blob_naked.sort_by_key(|(id, _)| *id);
+    for (eid, body) in blob_naked {
+        emit_naked_asm_body(&mut asm, program, &program.externs[eid as usize], body);
     }
 
     for &gid in &blob.rom_global_ids {
@@ -1749,6 +1794,7 @@ pub fn emit_overlay_blob_z80_lir(
 
     Ok(asm)
 }
+
 
 /// Appends external `.s` modules owned by `blob` after peephole/LIR passes have finished
 /// optimizing the Aun-generated portion of the overlay assembly.
@@ -1984,6 +2030,45 @@ pub fn emit_overlay_z80_lir(
     }
 
     Ok(asm)
+}
+
+
+fn emit_naked_asm_body(
+    asm: &mut LirEmission,
+    program: &IrProgram,
+    ef: &aun_ir::IrExternFn,
+    body: &aun_ir::NakedAsmBody,
+) {
+    let sym = body
+        .export_name
+        .clone()
+        .unwrap_or_else(|| z80_sym(&ef.name));
+    asm.emit_item(crate::lir::LirItem::Blank).unwrap();
+    asm.emit_item(crate::lir::LirItem::Label(sym.clone()))
+        .unwrap();
+    let expanded = inst::expand_asm_template_for_program(program, &sym, 0, &body.template);
+    asm.emit_region(crate::lir::LirRegion::AsmBegin).unwrap();
+    if expanded.contains('\n') {
+        for line in expanded.lines() {
+            let t = line.trim();
+            if t.is_empty() {
+                continue;
+            }
+            if t.ends_with(':') && !t.starts_with(';') {
+                asm.emit_inline_fmt(format_args!("{t}")).unwrap();
+            } else {
+                asm.emit_inline_fmt(format_args!("    {t}")).unwrap();
+            }
+        }
+    } else {
+        for line in expanded.split(';') {
+            let t = line.trim();
+            if !t.is_empty() {
+                asm.emit_inline_fmt(format_args!("    {t}")).unwrap();
+            }
+        }
+    }
+    asm.emit_region(crate::lir::LirRegion::AsmEnd).unwrap();
 }
 
 #[cfg(test)]

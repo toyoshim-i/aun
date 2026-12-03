@@ -181,6 +181,10 @@ pub struct FnDecl {
     pub name: String,
     pub params: Vec<Param>,
     pub ret_ty: Option<TypeExpr>,
+    /// Optional return register (`-> T in REG`) for `#[naked]` asm-bodied functions (#177).
+    pub ret_reg: Option<String>,
+    /// Optional `clobbers(...)` list for `#[naked]` asm-bodied functions (#177).
+    pub clobbers: Vec<String>,
     pub body: Block,
     pub span: Span,
 }
@@ -189,6 +193,8 @@ pub struct FnDecl {
 pub struct Param {
     pub name: String,
     pub ty: TypeExpr,
+    /// Optional parameter register (`p: T in REG`) for `#[naked]` asm-bodied functions (#177).
+    pub reg: Option<String>,
     pub span: Span,
 }
 

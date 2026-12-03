@@ -20629,5 +20629,84 @@ fn z80_e2e_issue177_phase_a_asm_operands_labels_and_interpolation() {
     assert_eq!(cpu.hl(), 0x0313, "Z80 mismatch on #177 Phase A:\n{}", out.asm_listing);
 }
 
+#[test]
+fn z80_e2e_issue177_phase_b_naked_fn_abi_fn_ptr_and_inline_data() {
+    let src = r#"
+        struct Ball {
+            x: u8,
+            y: u8,
+            vx: u8,
+        }
+
+        #[stack(4)]
+        pub type StepFn = extern "asm" fn(b: &mut Ball in HL, k: u8 in A) -> u8 in A clobbers(A, B, C, H, L, F);
+
+        #[naked]
+        #[stack(4)]
+        #[wcet(120T)]
+        pub fn step_ball(b: &mut Ball in HL, k: u8 in A) -> u8 in A clobbers(A, B, C, H, L, F) {
+            asm!(
+                "ld b, a\n",
+                "push hl\n",
+                "ld c, {offset_of(Ball, vx)}\n",
+                "ld a, l\n",
+                "add a, c\n",
+                "ld l, a\n",
+                "jr nc, 1$\n",
+                "inc h\n",
+                "1$:\n",
+                "ld c, (hl)\n",
+                "pop hl\n",
+                "ld a, (hl)\n",
+                "2$:\n",
+                "add a, c\n",
+                "djnz 2$\n",
+                "ld c, a\n",
+                "ld a, (.Lbonus)\n",
+                "add a, c\n",
+                "ld (hl), a\n",
+                "ret\n",
+                ".Lbonus:\n",
+                ".db 0x05\n",
+            );
+        }
+
+        static mut G_BALL: Ball;
+
+        pub fn main() -> u16 {
+            G_BALL.x = 10u8;
+            G_BALL.y = 20u8;
+            G_BALL.vx = 3u8;
+            // Direct call: x = 10 + 3*2 + 5 = 21 (0x15)
+            let r1: u8 = step_ball(&mut G_BALL, 2u8);
+            // Indirect call via typed fn ptr (#169): x = 21 + 3*3 + 5 = 35 (0x23)
+            let fp: StepFn = step_ball;
+            let r2: u8 = fp(&mut G_BALL, 3u8);
+            ((r1 as u16) << 8u16) | (r2 as u16)
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front compile #177 Phase B");
+    let out = compile_z80(&prog).expect("z80 compile #177 Phase B");
+    assert!(
+        out.stack_analysis.max_stack_bytes.is_some(),
+        "#[naked] with #[stack(4)] must keep stack depth bounded, unknowns={:?}",
+        out.stack_analysis.unknowns
+    );
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.sp = 0xBFFF;
+    cpu.write8(0xFFFF, 0x76);
+    cpu.push16(0xFFFF);
+    cpu.pc = out.code_origin;
+    cpu.halted = false;
+    while !cpu.halted {
+        assert!(cpu.steps < 50_000, "Z80 timeout on #177 Phase B:\n{}", out.asm_listing);
+        cpu.step(&mut hal);
+    }
+    assert_eq!(cpu.hl(), 0x1523, "Z80 mismatch on #177 Phase B:\n{}", out.asm_listing);
+}
+
 #[path = "support/lir_effects.rs"]
 mod lir_effects;

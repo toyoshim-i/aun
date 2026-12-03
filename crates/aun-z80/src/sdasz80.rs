@@ -435,9 +435,21 @@ pub(crate) fn emit_sdasz80_lir_with_size(
     writeln!(out, "        .module {module_name}").unwrap();
     writeln!(out, "        .optsdcc -mz80 sdcccall(1)").unwrap();
 
-    // External symbols
+    // External symbols (and exported `pub #[naked]` functions)
     let mut emitted_globl: HashSet<String> = HashSet::new();
-    for ext in &program.externs {
+    for (eid, ext) in program.externs.iter().enumerate() {
+        if let Some(naked) = program.naked_bodies.get(&(eid as u32)) {
+            if naked.is_pub {
+                let sym = naked
+                    .export_name
+                    .clone()
+                    .unwrap_or_else(|| z80_sym(&ext.name));
+                if emitted_globl.insert(sym.clone()) {
+                    writeln!(out, "        .globl  {sym}").unwrap();
+                }
+            }
+            continue;
+        }
         if ext.fixed_addr.is_none() && emitted_globl.insert(ext.name.clone()) {
             writeln!(out, "        .globl  {}", ext.name).unwrap();
         }

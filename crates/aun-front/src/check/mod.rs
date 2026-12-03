@@ -119,6 +119,9 @@ pub struct Checker {
     /// Hidden recursion-depth counter globals for `#[reentrant(max_depth = N)]` functions:
     /// `fn_id -> (global_id, max_depth)` (#130).
     pub(super) reentrant_depth_globals: HashMap<u32, (u32, u16)>,
+    /// `#[naked]` asm-bodied functions registered as `IrExternFn`:
+    /// `sig_name -> (extern_id, is_exported, export_name)` (#177).
+    pub(super) naked_fn_extern_ids: HashMap<String, (u32, bool, Option<String>)>,
 }
 
 impl Checker {
@@ -154,6 +157,7 @@ impl Checker {
             fixed_mul_hooks: HashMap::new(),
             soa_pools: HashMap::new(),
             reentrant_depth_globals: HashMap::new(),
+            naked_fn_extern_ids: HashMap::new(),
         };
         checker.collect_items(file);
         checker.synthesize_exit_hooks();

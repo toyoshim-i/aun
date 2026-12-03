@@ -545,6 +545,17 @@ pub struct IrFnPtrSig {
     pub stack_bytes: Option<u16>,
 }
 
+/// Assembly body and export metadata for a `#[naked]` function registered in `IrProgram::externs` (#177).
+#[derive(Debug, Clone)]
+pub struct NakedAsmBody {
+    /// Assembly template with `@aun_sym(...)` placeholders and local labels.
+    pub template: String,
+    /// `true` if declared `pub fn` (exported with `.globl` / `::` in `sdasz80`).
+    pub is_pub: bool,
+    /// Optional `#[export_name = "..."]` symbol override.
+    pub export_name: Option<String>,
+}
+
 /// Explicit recursion budget declared via `#[reentrant(max_depth = N)]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReentrantBudget {
@@ -573,6 +584,8 @@ pub struct IrProgram {
     pub isr_priorities: HashMap<u32, u8>,
     /// Explicit recursion depth budgets for `#[reentrant(max_depth = N)]` functions.
     pub reentrant_budgets: HashMap<u32, ReentrantBudget>,
+    /// Assembly bodies for `#[naked]` functions (`extern_id -> NakedAsmBody`) (#177).
+    pub naked_bodies: HashMap<u32, NakedAsmBody>,
     /// Compiled source file paths indexed by `Span::file_id`.
     pub source_files: Vec<String>,
     /// Function ID -> defining `file_id` (index into `source_files`).

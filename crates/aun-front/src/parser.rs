@@ -319,6 +319,7 @@ impl Parser {
                         mutable,
                         inner: Box::new(TypeExpr::Named("Self".into())),
                     },
+                    reg: None,
                     span: pspan,
                 });
             } else if params.is_empty()
@@ -332,15 +333,26 @@ impl Parser {
                 params.push(Param {
                     name: "self".into(),
                     ty: TypeExpr::Named("Self".into()),
+                    reg: None,
                     span: pspan,
                 });
             } else {
                 let (pname, pspan) = self.expect_ident("expected parameter name")?;
                 self.expect(&TokenKind::Colon, "expected `:` after parameter name")?;
                 let ty = self.parse_type()?;
+                let reg = if self.eat(&TokenKind::In) {
+                    if self.eat(&TokenKind::Stack) {
+                        Some("stack".to_string())
+                    } else {
+                        Some(self.expect_ident("expected register name after `in`")?.0)
+                    }
+                } else {
+                    None
+                };
                 params.push(Param {
                     name: pname,
                     ty,
+                    reg,
                     span: pspan,
                 });
             }
@@ -349,11 +361,30 @@ impl Parser {
             }
         }
         self.expect(&TokenKind::RParen, "expected `)`")?;
-        let ret_ty = if self.eat(&TokenKind::Arrow) {
-            Some(self.parse_type()?)
+        let (ret_ty, ret_reg) = if self.eat(&TokenKind::Arrow) {
+            let ty = self.parse_type()?;
+            let rreg = if self.eat(&TokenKind::In) {
+                Some(self.expect_ident("expected return register name after `in`")?.0)
+            } else {
+                None
+            };
+            (Some(ty), rreg)
         } else {
-            None
+            (None, None)
         };
+        let mut clobbers = Vec::new();
+        if matches!(self.peek_kind(), TokenKind::Ident(s) if s == "clobbers") {
+            self.bump();
+            self.expect(&TokenKind::LParen, "expected `(` after `clobbers`")?;
+            while !self.check(&TokenKind::RParen) && !self.check(&TokenKind::Eof) {
+                let (r, _) = self.expect_ident("expected register name in `clobbers(...)`")?;
+                clobbers.push(r);
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            self.expect(&TokenKind::RParen, "expected `)`")?;
+        }
         let body = self.parse_block()?;
         let span = Span::new(start.file_id, start.start, body.span.end);
         Some(FnDecl {
@@ -364,6 +395,8 @@ impl Parser {
             name,
             params,
             ret_ty,
+            ret_reg,
+            clobbers,
             body,
             span,
         })

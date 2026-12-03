@@ -1908,8 +1908,12 @@ impl Checker {
                     }
                 }
                 Item::Fn(f) => {
-                    let id = self.register_fn_decl(&f.name, f);
-                    self.top_fn_ids.push(id);
+                    if f.attrs.iter().any(|a| a.name == "naked") {
+                        self.register_naked_fn_decl(&f.name, f, None);
+                    } else {
+                        let id = self.register_fn_decl(&f.name, f);
+                        self.top_fn_ids.push(id);
+                    }
                 }
                 _ => {}
             }
@@ -1957,7 +1961,233 @@ impl Checker {
         None
     }
 
+    pub(super) fn register_naked_fn_decl(
+        &mut self,
+        sig_name: &str,
+        f: &FnDecl,
+        owner_state: Option<(u32, u8)>,
+    ) -> u32 {
+        let mut params = Vec::new();
+        let mut sig_params = Vec::new();
+        for p in &f.params {
+            let pty = self.resolve_type(&p.ty, p.span, true);
+            let reg = match &p.reg {
+                Some(r) => r.clone(),
+                None => {
+                    self.error(
+                        format!(
+                            "`#[naked]` function `{sig_name}` parameter `{}` must specify a register (`in REG` or `in stack`)",
+                            p.name
+                        ),
+                        p.span,
+                    );
+                    "A".to_string()
+                }
+            };
+            params.push((p.name.clone(), pty.clone(), reg));
+            sig_params.push(pty);
+        }
+        let (ret, ret_ty) = match &f.ret_ty {
+            Some(t) => {
+                let rty = self.resolve_type(t, f.span, false);
+                if rty.is_aggregate() {
+                    self.error(
+                        format!(
+                            "`#[naked]` function `{sig_name}` cannot return aggregate type `{rty:?}` by value"
+                        ),
+                        f.span,
+                    );
+                }
+                let rreg = match &f.ret_reg {
+                    Some(r) => r.clone(),
+                    None => {
+                        self.error(
+                            format!(
+                                "`#[naked]` function `{sig_name}` return type must specify a register (`-> T in REG`)"
+                            ),
+                            f.span,
+                        );
+                        "A".to_string()
+                    }
+                };
+                (Some((rty.clone(), rreg)), rty)
+            }
+            None => (None, IrType::Unit),
+        };
+        let export_name = self.parse_export_name(&f.attrs, "function");
+        let asm_sym = export_name.clone().unwrap_or_else(|| sig_name.to_string());
+        let mut requires_di = false;
+        let mut requires_banks = Vec::new();
+        let mut wcet_tstates = None;
+        let mut stack_bytes = None;
+        let mut ef_owner_state = owner_state;
+        for attr in &f.attrs {
+            match attr.name.as_str() {
+                "requires" => {
+                    for arg in &attr.args {
+                        let a = arg.trim();
+                        if a == "di" {
+                            requires_di = true;
+                        } else if let Some(inner) =
+                            a.strip_prefix("bank(").and_then(|s| s.strip_suffix(')'))
+                        {
+                            for b in inner.split('+') {
+                                let bt = b.trim();
+                                if !bt.is_empty() {
+                                    requires_banks.push(bt.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+                "wcet" => {
+                    if let Some(arg) = attr.args.first() {
+                        let clean = arg.trim().trim_end_matches('T').trim_end_matches('t');
+                        if let Ok(v) = clean.parse::<u32>() {
+                            wcet_tstates = Some(v);
+                        } else {
+                            self.error(
+                                format!("invalid `#[wcet({arg})]` cycle budget on `{sig_name}`"),
+                                attr.span,
+                            );
+                        }
+                    }
+                }
+                "stack" => {
+                    if let Some(arg) = attr.args.first() {
+                        if let Ok(v) = arg.trim().parse::<u16>() {
+                            stack_bytes = Some(v);
+                        } else {
+                            self.error(
+                                format!("invalid `#[stack({arg})]` byte budget on `{sig_name}`"),
+                                attr.span,
+                            );
+                        }
+                    }
+                }
+                "overlay" => {
+                    if let Some(arg) = attr.args.first() {
+                        ef_owner_state = self.resolve_overlay_owner_state(arg.trim(), attr.span);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let clobbers = if f.clobbers.is_empty() {
+            None
+        } else {
+            Some(f.clobbers.clone())
+        };
+        let id = self.program.externs.len() as u32;
+        self.fn_sigs.insert(
+            sig_name.to_string(),
+            FnSig {
+                id,
+                is_extern: true,
+                is_unsafe: f.is_unsafe,
+                param_ranges: vec![None; sig_params.len()],
+                params: sig_params,
+                ret_ty,
+                ret_range: None,
+            },
+        );
+        self.program.externs.push(IrExternFn {
+            name: asm_sym,
+            params,
+            ret,
+            clobbers,
+            requires_di,
+            requires_banks,
+            fixed_addr: None,
+            no_callback: false,
+            owner_state: ef_owner_state,
+            wcet_tstates,
+            stack_bytes,
+            max_iters: None,
+            loop_bounds: HashMap::new(),
+        });
+        self.naked_fn_extern_ids.insert(
+            sig_name.to_string(),
+            (id, f.is_exported, export_name),
+        );
+        id
+    }
+
+    pub(super) fn lower_naked_fn_body(
+        &mut self,
+        sig_name: &str,
+        f: &FnDecl,
+        state_ctx: Option<(u32, u8)>,
+    ) {
+        let Some(&(ext_id, is_exported, ref export_name)) =
+            self.naked_fn_extern_ids.get(sig_name)
+        else {
+            return;
+        };
+        let export_name = export_name.clone();
+        // Extract the single `asm!(...)` expression (optionally wrapped in `unsafe { ... }`).
+        fn extract_single_asm<'a>(blk: &'a Block) -> Option<&'a Expr> {
+            let expr = match (blk.stmts.as_slice(), blk.tail.as_deref()) {
+                ([Stmt::Expr(e)], None) => e,
+                ([], Some(e)) => e,
+                _ => return None,
+            };
+            match &expr.kind {
+                ExprKind::InlineAsm { .. } => Some(expr),
+                ExprKind::Unsafe { body } => extract_single_asm(body),
+                _ => None,
+            }
+        }
+        let Some(asm_expr) = extract_single_asm(&f.body) else {
+            self.error(
+                format!(
+                    "`#[naked]` function `{sig_name}` body must contain a single `asm!(...)` expression"
+                ),
+                f.body.span,
+            );
+            return;
+        };
+        let ExprKind::InlineAsm {
+            template,
+            inputs,
+            outputs,
+            ..
+        } = &asm_expr.kind
+        else {
+            unreachable!()
+        };
+        if !inputs.is_empty() || !outputs.is_empty() {
+            self.error(
+                format!(
+                    "`#[naked]` function `{sig_name}` cannot use `in(...)`/`out(...)` operands inside `asm!`; declare registers in the function signature"
+                ),
+                asm_expr.span,
+            );
+            return;
+        }
+        let resolved = self.resolve_asm_template_with_ctx(template, state_ctx, asm_expr.span);
+        self.program.naked_bodies.insert(
+            ext_id,
+            NakedAsmBody {
+                template: resolved,
+                is_pub: is_exported,
+                export_name,
+            },
+        );
+    }
+
     pub(super) fn register_fn_decl(&mut self, sig_name: &str, f: &FnDecl) -> u32 {
+        if f.params.iter().any(|p| p.reg.is_some())
+            || f.ret_reg.is_some()
+            || !f.clobbers.is_empty()
+        {
+            self.error(
+                format!(
+                    "register ABI (`in REG` / `clobbers(...)`) on `{sig_name}` requires `#[naked]`"
+                ),
+                f.span,
+            );
+        }
         if sig_name.starts_with("__aun_bcd_") && f.span.file_id != u16::MAX {self.error("function name uses the reserved BCD helper prefix",f.span);}
 
         let mut sig_params = Vec::new();
@@ -2657,10 +2887,14 @@ impl Checker {
         for item in &file.items {
             match item {
                 Item::Fn(f) => {
-                    let id = self.top_fn_ids[top_fn_idx] as usize;
-                    top_fn_idx += 1;
-                    let mut lowerer = FnLowerer::new(self, id, None);
-                    lowerer.lower_fn(f);
+                    if f.attrs.iter().any(|a| a.name == "naked") {
+                        self.lower_naked_fn_body(&f.name, f, None);
+                    } else {
+                        let id = self.top_fn_ids[top_fn_idx] as usize;
+                        top_fn_idx += 1;
+                        let mut lowerer = FnLowerer::new(self, id, None);
+                        lowerer.lower_fn(f);
+                    }
                 }
                 Item::Machine(m) => {
                     let mid = self.machine_ids[&m.name];
