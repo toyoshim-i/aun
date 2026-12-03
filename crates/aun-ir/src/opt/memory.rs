@@ -1,0 +1,616 @@
+use super::*;
+use crate::*;
+use std::collections::{HashMap, HashSet, VecDeque};
+
+pub(super) fn forward_and_coalesce_locals(func: &mut IrFunction) -> bool {
+    let n_slots = func.locals.len();
+    if n_slots == 0 {
+        return false;
+    }
+    let mut changed = false;
+
+    let mut addr_taken = vec![false; n_slots];
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            if let IrInst::AddrLocal { slot, .. } = inst
+                && let Some(f) = addr_taken.get_mut(*slot as usize)
+            {
+                *f = true;
+            }
+        }
+    }
+
+    // 1. Intra-BB `StoreLocal(s, v)` -> `LoadLocal(dst, s)` forwarding + same-BB dead overwrite
+    let mut val_remap: HashMap<ValueId, ValueId> = HashMap::new();
+    for bb in &mut func.blocks {
+        let mut defined_in_bb: HashSet<ValueId> = HashSet::new();
+        let mut last_val: HashMap<SlotId, ValueId> = HashMap::new();
+        let mut last_store_idx: HashMap<SlotId, usize> = HashMap::new();
+        let mut drop = vec![false; bb.insts.len()];
+
+        for (ii, inst) in bb.insts.iter().enumerate() {
+            if let Some(d) = inst.dst() {
+                defined_in_bb.insert(d);
+            }
+            match inst {
+                IrInst::StoreLocal { slot, val, .. } => {
+                    let s = *slot as usize;
+                    if s < n_slots && !addr_taken[s] {
+                        if last_val.get(slot) == Some(val) {
+                            drop[ii] = true;
+                            changed = true;
+                            continue;
+                        }
+                        if let Some(prev_si) = last_store_idx.insert(*slot, ii) {
+                            drop[prev_si] = true;
+                            changed = true;
+                        }
+                        if defined_in_bb.contains(val) {
+                            last_val.insert(*slot, *val);
+                        } else {
+                            last_val.remove(slot);
+                        }
+                    }
+                }
+                IrInst::LoadLocal { dst, slot, .. } => {
+                    let s = *slot as usize;
+                    if s < n_slots && !addr_taken[s] {
+                        if let Some(&pv) = last_val.get(slot) {
+                            val_remap.insert(*dst, pv);
+                            drop[ii] = true;
+                            changed = true;
+                        } else {
+                            // `slot` was read before any subsequent overwrite
+                            last_store_idx.remove(slot);
+                            last_val.insert(*slot, *dst);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if drop.iter().any(|&d| d) {
+            let mut keep_idx = 0usize;
+            bb.insts.retain(|_| {
+                let keep = !drop[keep_idx];
+                keep_idx += 1;
+                keep
+            });
+        }
+    }
+    if !val_remap.is_empty() {
+        apply_val_remap(func, &val_remap);
+    }
+
+    // 2. Copy-coalesce single-read non-escaping temporaries (`tmp -> dst`) directly in MIR
+    for _ in 0..n_slots {
+        let mut read_locs: HashMap<SlotId, Vec<(usize, usize)>> = HashMap::new();
+        let mut write_locs: HashMap<SlotId, Vec<(usize, usize)>> = HashMap::new();
+        let mut val_uses: HashMap<ValueId, usize> = HashMap::new();
+        for (bi, bb) in func.blocks.iter().enumerate() {
+            for (ii, inst) in bb.insts.iter().enumerate() {
+                inst.for_each_use(|v| *val_uses.entry(v).or_default() += 1);
+                match inst {
+                    IrInst::LoadLocal { slot, .. } => {
+                        read_locs.entry(*slot).or_default().push((bi, ii));
+                    }
+                    IrInst::StoreLocal { slot, .. } => {
+                        write_locs.entry(*slot).or_default().push((bi, ii));
+                    }
+                    _ => {}
+                }
+            }
+            if let Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } = bb.term {
+                *val_uses.entry(v).or_default() += 1;
+            }
+        }
+
+        let mut coalesce_pair: Option<(SlotId, SlotId, usize, usize)> = None;
+        for s in func.param_count..n_slots {
+            let tmp = s as SlotId;
+            if addr_taken[s] {
+                continue;
+            }
+            let Some(rlocs) = read_locs.get(&tmp) else {
+                continue;
+            };
+            if rlocs.len() != 1 {
+                continue;
+            }
+            let (rb, ri) = rlocs[0];
+            let bb = &func.blocks[rb];
+            let IrInst::LoadLocal { dst: v, .. } = bb.insts[ri] else {
+                continue;
+            };
+            let Some(IrInst::StoreLocal {
+                slot: dst_slot,
+                val: v2,
+                ..
+            }) = bb.insts.get(ri + 1)
+            else {
+                continue;
+            };
+            if *v2 != v
+                || *dst_slot == tmp
+                || (*dst_slot as usize) < func.param_count
+                || addr_taken.get(*dst_slot as usize).copied().unwrap_or(true)
+                || val_uses.get(&v).copied() != Some(1)
+            {
+                continue;
+            }
+            let dst_only_written_here = write_locs
+                .get(dst_slot)
+                .is_some_and(|wl| wl.len() == 1 && wl[0] == (rb, ri + 1));
+            let dst_read_before = read_locs.get(dst_slot).is_some_and(|dlocs| {
+                dlocs
+                    .iter()
+                    .any(|&(db, di)| db < rb || (db == rb && di <= ri))
+            });
+            // Soundness: ensure NO `StoreLocal(tmp, ...)` can execute while `dst_slot` is live!
+            // Compute blocks from which a `LoadLocal(dst_slot)` is reachable without first passing
+            // through `rb` (the unique write of `dst_slot`), and also check `rb` after `ri + 1`.
+            let tmp_clobbers_live_dst = if dst_only_written_here && !dst_read_before {
+                let id_to_idx: HashMap<BlockId, usize> = func
+                    .blocks
+                    .iter()
+                    .enumerate()
+                    .map(|(i, b)| (b.id, i))
+                    .collect();
+                let mut preds: Vec<Vec<usize>> = vec![Vec::new(); func.blocks.len()];
+                for (bi, b) in func.blocks.iter().enumerate() {
+                    match b.term {
+                        Terminator::Goto(t) => {
+                            if let Some(&ti) = id_to_idx.get(&t) {
+                                preds[ti].push(bi);
+                            }
+                        }
+                        Terminator::Branch {
+                            then_bb, else_bb, ..
+                        } => {
+                            if let Some(&ti) = id_to_idx.get(&then_bb) {
+                                preds[ti].push(bi);
+                            }
+                            if let Some(&ei) = id_to_idx.get(&else_bb) {
+                                preds[ei].push(bi);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let mut dst_live_in = vec![false; func.blocks.len()];
+                let mut dst_live_out = vec![false; func.blocks.len()];
+                let mut q: VecDeque<usize> = VecDeque::new();
+                if let Some(dlocs) = read_locs.get(dst_slot) {
+                    for &(db, _) in dlocs {
+                        if db != rb && !dst_live_in[db] {
+                            dst_live_in[db] = true;
+                            q.push_back(db);
+                        }
+                    }
+                }
+                while let Some(b) = q.pop_front() {
+                    for &p in &preds[b] {
+                        dst_live_out[p] = true;
+                        if p != rb && !dst_live_in[p] {
+                            dst_live_in[p] = true;
+                            q.push_back(p);
+                        }
+                    }
+                }
+                write_locs.get(&tmp).is_some_and(|wlocs| {
+                    wlocs.iter().any(|&(wb, wi)| {
+                        if wb == rb {
+                            wi > ri + 1
+                                && (dst_live_out[rb]
+                                    || read_locs
+                                        .get(dst_slot)
+                                        .is_some_and(|dl| dl.iter().any(|&(db, di)| db == rb && di > wi)))
+                        } else {
+                            dst_live_out[wb]
+                                || read_locs
+                                    .get(dst_slot)
+                                    .is_some_and(|dl| dl.iter().any(|&(db, di)| db == wb && di > wi))
+                        }
+                    })
+                })
+            } else {
+                true
+            };
+            if dst_only_written_here && !dst_read_before && !tmp_clobbers_live_dst {
+                coalesce_pair = Some((tmp, *dst_slot, rb, ri));
+                break;
+            }
+        }
+        let Some((tmp, dst_slot, rb, ri)) = coalesce_pair else {
+            break;
+        };
+        for bb in &mut func.blocks {
+            for inst in &mut bb.insts {
+                if let IrInst::StoreLocal { slot, .. } = inst
+                    && *slot == tmp
+                {
+                    *slot = dst_slot;
+                }
+            }
+        }
+        func.blocks[rb].insts.remove(ri + 1);
+        func.blocks[rb].insts.remove(ri);
+        changed = true;
+    }
+
+    // 2b. Tail-return forwarding: if non-entry `bb` is `[v = LoadLocal(tmp); Return(Some(v))]`
+    //     and `tmp` is only read there, forward predecessor `StoreLocal(tmp, val); Goto(bb)`
+    //     directly into `Return(Some(val))`. Unreachable `bb` is later removed by `simplify_cfg`.
+    let mut read_counts = vec![0usize; n_slots];
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            if let IrInst::LoadLocal { slot, .. } = inst
+                && let Some(c) = read_counts.get_mut(*slot as usize)
+            {
+                *c += 1;
+            }
+        }
+    }
+    let mut tail_candidates: Vec<(BlockId, SlotId)> = Vec::new();
+    for bb in func.blocks.iter().skip(1) {
+        if bb.insts.len() != 1 {
+            continue;
+        }
+        let IrInst::LoadLocal { dst: v, slot: tmp, .. } = bb.insts[0] else {
+            continue;
+        };
+        let ts = tmp as usize;
+        if ts >= func.param_count
+            && ts < n_slots
+            && !addr_taken[ts]
+            && read_counts[ts] == 1
+            && matches!(bb.term, Terminator::Return(Some(rv)) if rv == v)
+        {
+            tail_candidates.push((bb.id, tmp));
+        }
+    }
+    for (target_bb, tmp) in tail_candidates {
+        for pbb in &mut func.blocks {
+            if matches!(pbb.term, Terminator::Goto(t) if t == target_bb)
+                && matches!(pbb.insts.last(), Some(IrInst::StoreLocal { slot, .. }) if *slot == tmp)
+                && let Some(IrInst::StoreLocal { val, .. }) = pbb.insts.pop()
+            {
+                pbb.term = Terminator::Return(Some(val));
+                changed = true;
+            }
+        }
+    }
+
+    // 3. Exact CFG Global Local DSE: backward liveness over non-escaping locals across blocks.
+    let cfg = crate::cfg::Cfg::build(func);
+    let mut id_to_idx: HashMap<BlockId, usize> = HashMap::with_capacity(func.blocks.len());
+    for (bi, bb) in func.blocks.iter().enumerate() {
+        id_to_idx.insert(bb.id, bi);
+    }
+    let mut use_sets: Vec<HashSet<usize>> = vec![HashSet::new(); func.blocks.len()];
+    let mut def_sets: Vec<HashSet<usize>> = vec![HashSet::new(); func.blocks.len()];
+    for &bi in cfg.rpo_indices() {
+        for inst in &func.blocks[bi].insts {
+            match inst {
+                IrInst::LoadLocal { slot, .. } => {
+                    let s = *slot as usize;
+                    if s < n_slots && !addr_taken[s] && !def_sets[bi].contains(&s) {
+                        use_sets[bi].insert(s);
+                    }
+                }
+                IrInst::StoreLocal { slot, .. } => {
+                    let s = *slot as usize;
+                    if s < n_slots && !addr_taken[s] {
+                        def_sets[bi].insert(s);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut live_in: Vec<HashSet<usize>> = vec![HashSet::new(); func.blocks.len()];
+    let mut live_out: Vec<HashSet<usize>> = vec![HashSet::new(); func.blocks.len()];
+    loop {
+        let mut df_changed = false;
+        for &bi in cfg.rpo_indices().iter().rev() {
+            let mut out = HashSet::new();
+            for &succ_id in cfg.succs(func.blocks[bi].id) {
+                if let Some(&sbi) = id_to_idx.get(&succ_id) {
+                    out.extend(live_in[sbi].iter().copied());
+                }
+            }
+            let mut in_set = use_sets[bi].clone();
+            for &s in &out {
+                if !def_sets[bi].contains(&s) {
+                    in_set.insert(s);
+                }
+            }
+            if out != live_out[bi] {
+                live_out[bi] = out;
+                df_changed = true;
+            }
+            if in_set != live_in[bi] {
+                live_in[bi] = in_set;
+                df_changed = true;
+            }
+        }
+        if !df_changed {
+            break;
+        }
+    }
+    for &bi in cfg.rpo_indices() {
+        let bb = &mut func.blocks[bi];
+        let mut live = live_out[bi].clone();
+        let mut drop = vec![false; bb.insts.len()];
+        for (ii, inst) in bb.insts.iter().enumerate().rev() {
+            match inst {
+                IrInst::StoreLocal { slot, .. } => {
+                    let s = *slot as usize;
+                    if s < n_slots && !addr_taken[s] {
+                        if !live.contains(&s) {
+                            drop[ii] = true;
+                            changed = true;
+                        } else {
+                            live.remove(&s);
+                        }
+                    }
+                }
+                IrInst::LoadLocal { slot, .. } => {
+                    let s = *slot as usize;
+                    if s < n_slots && !addr_taken[s] {
+                        live.insert(s);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if drop.iter().any(|&d| d) {
+            let mut idx = 0usize;
+            bb.insts.retain(|_| {
+                let keep = !drop[idx];
+                idx += 1;
+                keep
+            });
+        }
+    }
+
+    changed
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum MemBase {
+    Global(u32),
+    Local(u32),
+}
+
+pub(super) fn scalar_mem_size(ty: &IrType) -> u16 {
+    match ty {
+        IrType::Bool | IrType::Handle(_) => 1,
+        IrType::Int(it) | IrType::Fixed { base: it, .. } => it.byte_size(),
+        IrType::Ref { .. } | IrType::VolatileRef { .. } | IrType::FnPtr(_) => 2,
+        _ => 0,
+    }
+}
+
+pub(super) fn mem_ranges_overlap(o0: u16, s0: u16, o1: u16, s1: u16) -> bool {
+    (o0 as u32) < (o1 as u32 + s1 as u32) && (o1 as u32) < (o0 as u32 + s0 as u32)
+}
+
+/// Scalar store-to-load forwarding and redundant load elimination on `AddrGlobal`/`AddrLocal`
+/// derived pointers. Never caches raw `ConstInt` pointers, preserving MMIO semantics.
+pub(super) fn forward_memory_loads(func: &mut IrFunction) -> bool {
+    if func.blocks.is_empty() {
+        return false;
+    }
+    let cfg = crate::cfg::Cfg::build(func);
+    let rpo_indices = cfg.rpo_indices();
+    if rpo_indices.is_empty() {
+        return false;
+    }
+    let escaped_locals = func.escaped_locals();
+
+    let mut const_vals: HashMap<ValueId, i64> = HashMap::new();
+    let mut is_const_val: HashSet<ValueId> = HashSet::new();
+    let mut ptr_map: HashMap<ValueId, (MemBase, u16)> = HashMap::new();
+
+    for &bi in rpo_indices {
+        for inst in &func.blocks[bi].insts {
+            match inst {
+                IrInst::ConstInt { dst, val, .. } => {
+                    const_vals.insert(*dst, *val);
+                    is_const_val.insert(*dst);
+                }
+                IrInst::ConstBool { dst, .. } => {
+                    is_const_val.insert(*dst);
+                }
+                IrInst::AddrGlobal { dst, global } => {
+                    ptr_map.insert(*dst, (MemBase::Global(*global), 0));
+                }
+                IrInst::AddrLocal { dst, slot } => {
+                    ptr_map.insert(*dst, (MemBase::Local(*slot), 0));
+                }
+                IrInst::FieldAddr {
+                    dst,
+                    base,
+                    byte_offset,
+                } => {
+                    if let Some(&(b, off)) = ptr_map.get(base)
+                        && let Some(noff) = off.checked_add(*byte_offset)
+                    {
+                        ptr_map.insert(*dst, (b, noff));
+                    }
+                }
+                IrInst::IndexAddr {
+                    dst,
+                    base,
+                    index,
+                    elem_size,
+                    len,
+                    ..
+                } => {
+                    if let Some(&(b, off)) = ptr_map.get(base)
+                        && let Some(&c_idx) = const_vals.get(index)
+                        && (*len == 0 || (c_idx >= 0 && (c_idx as u16) < *len))
+                        && let Some(ioff) =
+                            u16::try_from(c_idx).ok().and_then(|i| i.checked_mul(*elem_size))
+                        && let Some(noff) = off.checked_add(ioff)
+                    {
+                        ptr_map.insert(*dst, (b, noff));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if ptr_map.is_empty() {
+        return false;
+    }
+
+    type MemState = HashMap<(MemBase, u16), (IrType, ValueId, u16)>;
+    let resolve = |mut v: ValueId, remap: &HashMap<ValueId, ValueId>| -> ValueId {
+        let mut hops = 0;
+        while let Some(&next) = remap.get(&v) {
+            if next == v || hops > 16 {
+                break;
+            }
+            v = next;
+            hops += 1;
+        }
+        v
+    };
+
+    let mut out_states: HashMap<BlockId, MemState> = HashMap::new();
+    let mut remap: HashMap<ValueId, ValueId> = HashMap::new();
+    let mut drop_blocks: HashMap<usize, Vec<bool>> = HashMap::new();
+    let mut changed = false;
+
+    for &bi in rpo_indices {
+        let bb = &func.blocks[bi];
+        let preds = cfg.reachable_preds(bb.id);
+        let mut state: MemState = if preds.len() == 1
+            && let Some(p_state) = out_states.get(&preds[0])
+        {
+            p_state
+                .iter()
+                .filter(|&(_, (_, v, _))| is_const_val.contains(v))
+                .map(|(&k, v)| (k, v.clone()))
+                .collect()
+        } else {
+            HashMap::new()
+        };
+
+        let mut drops = vec![false; bb.insts.len()];
+        for (ii, inst) in bb.insts.iter().enumerate() {
+            match inst {
+                IrInst::LoadPtr {
+                    dst,
+                    addr,
+                    ty,
+                    volatile,
+                } => {
+                    let sz = scalar_mem_size(ty);
+                    if sz > 0
+                        && let Some(&(base, off)) = ptr_map.get(addr)
+                    {
+                        if *volatile {
+                            state.retain(|&(b, o), &mut (_, _, esz)| {
+                                b != base || !mem_ranges_overlap(o, esz, off, sz)
+                            });
+                        } else if let Some((cty, cval, _)) = state.get(&(base, off))
+                            && cty == ty
+                        {
+                            remap.insert(*dst, *cval);
+                            drops[ii] = true;
+                            changed = true;
+                        } else {
+                            state.insert((base, off), (ty.clone(), *dst, sz));
+                        }
+                    }
+                }
+                IrInst::StorePtr {
+                    addr,
+                    val,
+                    ty,
+                    volatile,
+                } => {
+                    let sz = scalar_mem_size(ty);
+                    if sz > 0
+                        && let Some(&(base, off)) = ptr_map.get(addr)
+                    {
+                        state.retain(|&(b, o), &mut (_, _, esz)| {
+                            if b == base {
+                                !mem_ranges_overlap(o, esz, off, sz)
+                            } else {
+                                !matches!((base, b), (MemBase::Global(_), MemBase::Global(_)))
+                            }
+                        });
+                        if !*volatile {
+                            let resolved_val = resolve(*val, &remap);
+                            state.insert((base, off), (ty.clone(), resolved_val, sz));
+                        }
+                    } else {
+                        state.retain(|&(b, _), _| {
+                            matches!(
+                                b,
+                                MemBase::Local(s)
+                                    if !escaped_locals.get(s as usize).copied().unwrap_or(true)
+                            )
+                        });
+                    }
+                }
+                IrInst::BcdRight { .. }
+                | IrInst::BcdFromInt { .. }
+                | IrInst::BcdChain { .. }
+                | IrInst::BcdChainConst { .. }
+                | IrInst::BcdShiftByte { .. }
+                | IrInst::Call { .. }
+                | IrInst::CallIndirect { .. }
+                | IrInst::ExternCall { .. }
+                | IrInst::MemSet { .. }
+                | IrInst::MemCopy { .. }
+                | IrInst::MemFill { .. }
+                | IrInst::StateDispatch { .. }
+                | IrInst::StateTransition { .. }
+                | IrInst::PoolAlloc { .. }
+                | IrInst::PoolFree { .. }
+                | IrInst::QueuePush { .. }
+                | IrInst::QueuePop { .. }
+                | IrInst::BankEnter { .. }
+                | IrInst::BankExit { .. }
+                | IrInst::CriticalEnter
+                | IrInst::CriticalExit => {
+                    state.retain(|&(b, _), _| {
+                        matches!(
+                            b,
+                            MemBase::Local(s)
+                                if !escaped_locals.get(s as usize).copied().unwrap_or(true)
+                        )
+                    });
+                }
+                IrInst::InlineAsm { .. } => {
+                    state.clear();
+                }
+                _ => {}
+            }
+        }
+        drop_blocks.insert(bi, drops);
+        out_states.insert(bb.id, state);
+    }
+
+    if changed {
+        for (bi, drops) in drop_blocks {
+            if drops.iter().any(|&d| d) {
+                let mut idx = 0usize;
+                func.blocks[bi].insts.retain(|_| {
+                    let keep = !drops[idx];
+                    idx += 1;
+                    keep
+                });
+            }
+        }
+        apply_val_remap(func, &remap);
+    }
+
+    changed
+}

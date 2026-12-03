@@ -1,0 +1,1377 @@
+use super::*;
+use crate::*;
+use std::collections::{HashMap, HashSet, VecDeque};
+
+/// B2c (#97): threads `Bool` `Phi` nodes whose sole use is a conditional branch at the end
+/// of the same block directly back into each predecessor's terminator, allowing Z80 codegen
+/// to fuse comparisons into direct conditional branches without materializing 0/1 bytes.
+pub(super) fn thread_phi_branches(func: &mut IrFunction) -> bool {
+    let mut any_changed = false;
+    loop {
+        if !thread_phi_branches_once(func) {
+            break;
+        }
+        any_changed = true;
+    }
+    any_changed
+}
+
+pub(super) fn thread_phi_branches_once(func: &mut IrFunction) -> bool {
+    let mut const_bools: HashMap<ValueId, bool> = HashMap::new();
+    let mut use_counts: HashMap<ValueId, usize> = HashMap::new();
+    let mut bb_idx_map: HashMap<BlockId, usize> = HashMap::new();
+    for (bi, bb) in func.blocks.iter().enumerate() {
+        bb_idx_map.insert(bb.id, bi);
+        for inst in &bb.insts {
+            if let IrInst::ConstBool { dst, val } = inst {
+                const_bools.insert(*dst, *val);
+            }
+            inst.for_each_use(|v| *use_counts.entry(v).or_insert(0) += 1);
+        }
+        match bb.term {
+            Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
+                *use_counts.entry(v).or_insert(0) += 1;
+            }
+            _ => {}
+        }
+    }
+
+    let mut changed = false;
+    let num_blocks = func.blocks.len();
+    for join_idx in 1..num_blocks {
+        let join_id = func.blocks[join_idx].id;
+        let (phi_dst, incoming, then_bb, else_bb) = {
+            let bb = &func.blocks[join_idx];
+            if bb.insts.len() != 1 {
+                continue;
+            }
+            let IrInst::Phi {
+                dst,
+                ty: IrType::Bool,
+                incoming,
+            } = &bb.insts[0]
+            else {
+                continue;
+            };
+            let Terminator::Branch {
+                cond,
+                then_bb,
+                else_bb,
+            } = bb.term
+            else {
+                continue;
+            };
+            if cond != *dst
+                || then_bb == join_id
+                || else_bb == join_id
+                || use_counts.get(dst).copied().unwrap_or(0) != 1
+            {
+                continue;
+            }
+            (*dst, incoming.clone(), then_bb, else_bb)
+        };
+
+        // Do not redirect edges into a target that has `Phi` nodes referencing `join_id`.
+        let target_has_phi_from_join = |tid: BlockId| {
+            bb_idx_map.get(&tid).is_some_and(|&ti| {
+                func.blocks[ti].insts.iter().any(|inst| {
+                    matches!(
+                        inst,
+                        IrInst::Phi { incoming, .. }
+                            if incoming.iter().any(|(pred, _)| *pred == join_id)
+                    )
+                })
+            })
+        };
+        if target_has_phi_from_join(then_bb) || target_has_phi_from_join(else_bb) {
+            continue;
+        }
+
+        let mut remaining: Vec<(BlockId, ValueId)> = Vec::with_capacity(incoming.len());
+        let mut local_changed = false;
+        for (pred_id, val_in) in incoming {
+            let Some(&pred_idx) = bb_idx_map.get(&pred_id) else {
+                remaining.push((pred_id, val_in));
+                continue;
+            };
+            if pred_id == join_id || val_in == phi_dst {
+                remaining.push((pred_id, val_in));
+                continue;
+            }
+            if let Some(&b) = const_bools.get(&val_in) {
+                let target = if b { then_bb } else { else_bb };
+                match &mut func.blocks[pred_idx].term {
+                    Terminator::Goto(t) if *t == join_id => {
+                        *t = target;
+                        local_changed = true;
+                        continue;
+                    }
+                    Terminator::Branch {
+                        then_bb: pt,
+                        else_bb: pe,
+                        ..
+                    } if *pt == join_id || *pe == join_id => {
+                        if *pt == join_id {
+                            *pt = target;
+                        }
+                        if *pe == join_id {
+                            *pe = target;
+                        }
+                        local_changed = true;
+                        continue;
+                    }
+                    _ => {}
+                }
+            } else if matches!(func.blocks[pred_idx].term, Terminator::Goto(t) if t == join_id) {
+                func.blocks[pred_idx].term = Terminator::Branch {
+                    cond: val_in,
+                    then_bb,
+                    else_bb,
+                };
+                local_changed = true;
+                continue;
+            } else if let Terminator::Branch {
+                cond: pcond,
+                then_bb: pt,
+                else_bb: pe,
+            } = &mut func.blocks[pred_idx].term
+                && *pcond == val_in
+                && (*pt == join_id || *pe == join_id)
+            {
+                if *pt == join_id {
+                    *pt = then_bb;
+                }
+                if *pe == join_id {
+                    *pe = else_bb;
+                }
+                local_changed = true;
+                continue;
+            }
+            remaining.push((pred_id, val_in));
+        }
+
+        if local_changed {
+            changed = true;
+            if remaining.is_empty() {
+                func.blocks[join_idx].insts.clear();
+                func.blocks[join_idx].term = Terminator::Unreachable;
+            } else if remaining.len() == 1 {
+                let sole_val = remaining[0].1;
+                func.blocks[join_idx].insts.clear();
+                func.blocks[join_idx].term = Terminator::Branch {
+                    cond: sole_val,
+                    then_bb,
+                    else_bb,
+                };
+            } else if let IrInst::Phi { incoming, .. } = &mut func.blocks[join_idx].insts[0] {
+                *incoming = remaining;
+            }
+        }
+    }
+    changed
+}
+
+pub(crate) fn apply_val_remap(func: &mut IrFunction, remap: &HashMap<ValueId, ValueId>) {
+    if remap.is_empty() {
+        return;
+    }
+    let resolve = |mut v: ValueId| -> ValueId {
+        let mut hops = 0;
+        while let Some(&next) = remap.get(&v) {
+            if next == v || hops > 16 {
+                break;
+            }
+            v = next;
+            hops += 1;
+        }
+        v
+    };
+    for bb in &mut func.blocks {
+        for inst in &mut bb.insts {
+            inst.for_each_use_mut(|v| *v = resolve(*v));
+        }
+        match &mut bb.term {
+            Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
+                *v = resolve(*v);
+            }
+            _ => {}
+        }
+    }
+}
+
+pub(crate) fn truncate_int(val: i64, it: IntType) -> i64 {
+    match it {
+        IntType::U8 => (val as u8) as i64,
+        IntType::I8 => (val as i8) as i64,
+        IntType::U16 => (val as u16) as i64,
+        IntType::I16 => (val as i16) as i64,
+        IntType::U32 => (val as u32) as i64,
+        IntType::I32 => (val as i32) as i64,
+    }
+}
+
+pub(super) fn fold_constants(func: &mut IrFunction, cfg: &OptConfig) -> bool {
+    let mut const_ints: HashMap<ValueId, (IntType, i64)> = HashMap::new();
+    let mut const_fixed: HashMap<ValueId, (IntType, u8, i64)> = HashMap::new();
+    let mut const_bools: HashMap<ValueId, bool> = HashMap::new();
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            match inst {
+                IrInst::ConstInt {
+                    dst,
+                    ty: IrType::Int(it),
+                    val,
+                } => {
+                    const_ints.insert(*dst, (*it, truncate_int(*val, *it)));
+                }
+                IrInst::ConstInt {
+                    dst,
+                    ty: IrType::Fixed { base, frac_bits },
+                    val,
+                } => {
+                    const_fixed.insert(*dst, (*base, *frac_bits, truncate_int(*val, *base)));
+                }
+                IrInst::ConstBool { dst, val } => {
+                    const_bools.insert(*dst, *val);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut changed = false;
+    let mut next_val = func.next_val;
+    for bb in &mut func.blocks {
+        let mut new_insts: Option<Vec<IrInst>> = None;
+        let orig_len = bb.insts.len();
+        for idx in 0..orig_len {
+            let mut pre_insert: Option<IrInst> = None;
+            {
+                let inst = &mut bb.insts[idx];
+                let replacement = match inst {
+                    IrInst::BcdByte {
+                        dst,
+                        lhs,
+                        rhs,
+                        carry,
+                        subtract,
+                    } => {
+                        match (
+                            const_ints.get(lhs),
+                            const_ints.get(rhs),
+                            const_ints.get(carry),
+                        ) {
+                            (Some((_, l)), Some((_, r)), Some((_, c))) => {
+                                crate::bcd::byte_arithmetic(*l as u8, *r as u8, *c as u8, *subtract).map(|v| {
+                                    IrInst::ConstInt {
+                                        dst: *dst,
+                                        ty: IrType::Int(IntType::U16),
+                                        val: i64::from(v),
+                                    }
+                                })
+                            }
+                            _ => None,
+                        }
+                    }
+                    IrInst::UnOp {
+                        dst,
+                        op: IrUnOp::Not,
+                        ty: IrType::Bool,
+                        val,
+                        ..
+                    } => const_bools.get(val).map(|&b| IrInst::ConstBool {
+                        dst: *dst,
+                        val: !b,
+                    }),
+                    IrInst::UnOp {
+                        dst,
+                        op: IrUnOp::Not,
+                        ty: IrType::Int(it),
+                        val,
+                        ..
+                    } => const_ints.get(val).map(|&(_, v)| IrInst::ConstInt {
+                        dst: *dst,
+                        ty: IrType::Int(*it),
+                        val: truncate_int(!v, *it),
+                    }),
+                    IrInst::UnOp {
+                        dst,
+                        op: IrUnOp::Neg,
+                        mode,
+                        ty: IrType::Int(it),
+                        val,
+                        ..
+                    } => const_ints.get(val).and_then(|&(_, v)| {
+                        let raw = -(v as i128);
+                        let min = it.min_i64() as i128;
+                        let max = it.max_i64() as i128;
+                        let folded = match *mode {
+                            ArithMode::Wrapping => Some(truncate_int(raw as i64, *it)),
+                            ArithMode::Saturating => {
+                                Some(truncate_int(raw.clamp(min, max) as i64, *it))
+                            }
+                            ArithMode::Checked => {
+                                (raw >= min && raw <= max).then(|| truncate_int(raw as i64, *it))
+                            }
+                        };
+                        folded.map(|fv| IrInst::ConstInt {
+                            dst: *dst,
+                            ty: IrType::Int(*it),
+                            val: fv,
+                        })
+                    }),
+                    IrInst::UnOp {
+                        dst,
+                        op: IrUnOp::Neg,
+                        mode,
+                        ty: IrType::Fixed { base, frac_bits },
+                        val,
+                        ..
+                    } => const_fixed.get(val).and_then(|&(_, _, v)| {
+                        let raw = -(v as i128);
+                        let min = base.min_i64() as i128;
+                        let max = base.max_i64() as i128;
+                        let folded = match *mode {
+                            ArithMode::Wrapping => Some(truncate_int(raw as i64, *base)),
+                            ArithMode::Saturating => {
+                                Some(truncate_int(raw.clamp(min, max) as i64, *base))
+                            }
+                            ArithMode::Checked => {
+                                (raw >= min && raw <= max).then(|| truncate_int(raw as i64, *base))
+                            }
+                        };
+                        folded.map(|fv| IrInst::ConstInt {
+                            dst: *dst,
+                            ty: IrType::Fixed {
+                                base: *base,
+                                frac_bits: *frac_bits,
+                            },
+                            val: fv,
+                        })
+                    }),
+                    IrInst::Cast {
+                        dst,
+                        from_ty,
+                        to_ty: IrType::Int(to_it),
+                        val,
+                    } if !matches!(from_ty, IrType::Fixed { .. }) => {
+                        if let Some(&(_, v)) = const_ints.get(val) {
+                            Some(IrInst::ConstInt {
+                                dst: *dst,
+                                ty: IrType::Int(*to_it),
+                                val: truncate_int(v, *to_it),
+                            })
+                        } else if *from_ty == IrType::Bool
+                            && let Some(&b) = const_bools.get(val)
+                        {
+                            Some(IrInst::ConstInt {
+                                dst: *dst,
+                                ty: IrType::Int(*to_it),
+                                val: if b { 1 } else { 0 },
+                            })
+                        } else {
+                            None
+                        }
+                    }
+                    IrInst::Cast {
+                        dst,
+                        to_ty: IrType::Bool,
+                        val,
+                        ..
+                    } => {
+                        if let Some(&b) = const_bools.get(val) {
+                            Some(IrInst::ConstBool { dst: *dst, val: b })
+                        } else {
+                            const_ints.get(val).map(|&(_, v)| IrInst::ConstBool {
+                                dst: *dst,
+                                val: v != 0,
+                            })
+                        }
+                    }
+                    IrInst::BinOp {
+                        dst,
+                        op,
+                        mode,
+                        ty,
+                        lhs,
+                        rhs,
+                        ..
+                    } => {
+                        let l_cv = const_ints
+                            .get(lhs)
+                            .map(|&(it, v)| crate::sccp::ConstVal::Int(it, v))
+                            .or_else(|| const_bools.get(lhs).map(|&b| crate::sccp::ConstVal::Bool(b)));
+                        let r_cv = const_ints
+                            .get(rhs)
+                            .map(|&(it, v)| crate::sccp::ConstVal::Int(it, v))
+                            .or_else(|| const_bools.get(rhs).map(|&b| crate::sccp::ConstVal::Bool(b)));
+                        if let (Some(lc), Some(rc)) = (l_cv, r_cv) {
+                            crate::sccp::eval_binop(*op, *mode, ty, lc, rc).map(|cv| match cv {
+                                crate::sccp::ConstVal::Int(it, val) => IrInst::ConstInt {
+                                    dst: *dst,
+                                    ty: IrType::Int(it),
+                                    val,
+                                },
+                                crate::sccp::ConstVal::Bool(val) => {
+                                    IrInst::ConstBool { dst: *dst, val }
+                                }
+                            })
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+
+                if let Some(new_inst) = replacement {
+                    match &new_inst {
+                        IrInst::ConstInt {
+                            dst,
+                            ty: IrType::Int(it),
+                            val,
+                        } => {
+                            const_ints.insert(*dst, (*it, *val));
+                        }
+                        IrInst::ConstBool { dst, val } => {
+                            const_bools.insert(*dst, *val);
+                        }
+                        _ => {}
+                    }
+                    *inst = new_inst;
+                    changed = true;
+                } else if let IrInst::BinOp {
+                    op,
+                    mode,
+                    ty: IrType::Int(it),
+                    lhs,
+                    rhs,
+                    ..
+                } = inst
+                {
+                    if const_ints.contains_key(lhs) && !const_ints.contains_key(rhs) {
+                        match op {
+                            IrBinOp::Add
+                            | IrBinOp::Mul
+                            | IrBinOp::MulFixedTrunc
+                            | IrBinOp::BitAnd
+                            | IrBinOp::BitOr
+                            | IrBinOp::BitXor
+                            | IrBinOp::Eq
+                            | IrBinOp::Ne => {
+                                std::mem::swap(lhs, rhs);
+                                changed = true;
+                            }
+                            IrBinOp::Lt | IrBinOp::Le | IrBinOp::Gt | IrBinOp::Ge => {
+                                std::mem::swap(lhs, rhs);
+                                *op = match *op {
+                                    IrBinOp::Lt => IrBinOp::Gt,
+                                    IrBinOp::Le => IrBinOp::Ge,
+                                    IrBinOp::Gt => IrBinOp::Lt,
+                                    IrBinOp::Ge => IrBinOp::Le,
+                                    _ => unreachable!(),
+                                };
+                                changed = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                    // Unsigned power-of-two strength reduction: x *% 2^k -> x <<% k,
+                    // x / 2^k -> x >> k, x % 2^k -> x & (2^k - 1).
+                    if !it.is_signed()
+                        && let Some(&(_, c)) = const_ints.get(rhs)
+                        && c > 0
+                        && (c as u64).is_power_of_two()
+                    {
+                        let shift = (c as u64).trailing_zeros() as i64;
+                        if shift > 0 && shift < it.bit_width() as i64 {
+                            match *op {
+                                IrBinOp::Mul
+                                    if *mode == ArithMode::Wrapping
+                                        && (cfg.reduce_u8_pow2_mul_div || *it != IntType::U8) =>
+                                {
+                                    let k_val = next_val;
+                                    next_val += 1;
+                                    const_ints.insert(k_val, (*it, shift));
+                                    pre_insert = Some(IrInst::ConstInt {
+                                        dst: k_val,
+                                        ty: IrType::Int(*it),
+                                        val: shift,
+                                    });
+                                    *op = IrBinOp::Shl;
+                                    *rhs = k_val;
+                                    changed = true;
+                                }
+                                IrBinOp::Div
+                                    if cfg.reduce_u8_pow2_mul_div || *it != IntType::U8 =>
+                                {
+                                    let k_val = next_val;
+                                    next_val += 1;
+                                    const_ints.insert(k_val, (*it, shift));
+                                    pre_insert = Some(IrInst::ConstInt {
+                                        dst: k_val,
+                                        ty: IrType::Int(*it),
+                                        val: shift,
+                                    });
+                                    *op = IrBinOp::Shr;
+                                    *mode = ArithMode::Wrapping;
+                                    *rhs = k_val;
+                                    changed = true;
+                                }
+                                IrBinOp::Rem => {
+                                    let mask = c - 1;
+                                    let k_val = next_val;
+                                    next_val += 1;
+                                    const_ints.insert(k_val, (*it, mask));
+                                    pre_insert = Some(IrInst::ConstInt {
+                                        dst: k_val,
+                                        ty: IrType::Int(*it),
+                                        val: mask,
+                                    });
+                                    *op = IrBinOp::BitAnd;
+                                    *mode = ArithMode::Wrapping;
+                                    *rhs = k_val;
+                                    changed = true;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some(pre) = pre_insert {
+                let vec = new_insts.get_or_insert_with(|| bb.insts[..idx].to_vec());
+                vec.push(pre);
+                vec.push(bb.insts[idx].clone());
+            } else if let Some(ref mut vec) = new_insts {
+                vec.push(bb.insts[idx].clone());
+            }
+        }
+        if let Some(vec) = new_insts {
+            bb.insts = vec;
+        }
+    }
+    for bb in &mut func.blocks {
+        let before=bb.insts.len();
+        bb.insts.retain(|i|!matches!(i,IrInst::Check{cond,..} if const_bools.get(cond)==Some(&true)));
+        changed |= before!=bb.insts.len();
+    }
+    func.next_val = next_val;
+    changed
+}
+
+pub(super) fn invert_cmp_op(op: IrBinOp) -> Option<IrBinOp> {
+    match op {
+        IrBinOp::Eq => Some(IrBinOp::Ne),
+        IrBinOp::Ne => Some(IrBinOp::Eq),
+        IrBinOp::Lt => Some(IrBinOp::Ge),
+        IrBinOp::Ge => Some(IrBinOp::Lt),
+        IrBinOp::Le => Some(IrBinOp::Gt),
+        IrBinOp::Gt => Some(IrBinOp::Le),
+        _ => None,
+    }
+}
+
+pub(super) fn simplify_insts_and_branches(func: &mut IrFunction) -> bool {
+    if func.blocks.is_empty() {
+        return false;
+    }
+    let cfg = crate::cfg::Cfg::build(func);
+    let mut field_addrs: HashMap<ValueId, (ValueId, u16)> = HashMap::new();
+    let mut slices: HashMap<ValueId, (ValueId, ValueId)> = HashMap::new();
+    let mut not_vals: HashMap<ValueId, ValueId> = HashMap::new();
+    let mut neg_wrapping_vals: HashMap<ValueId, ValueId> = HashMap::new();
+    let mut cmp_defs: HashMap<ValueId, (IrBinOp, ArithMode, IrType, ValueId, ValueId, u16)> =
+        HashMap::new();
+    let mut const_bools: HashMap<ValueId, bool> = HashMap::new();
+    let mut const_ints: HashMap<ValueId, i64> = HashMap::new();
+    let mut u8_zext_vals: HashMap<ValueId, ValueId> = HashMap::new();
+
+    for &bi in cfg.rpo_indices() {
+        for inst in &func.blocks[bi].insts {
+            match inst {
+                IrInst::Cast {
+                    dst,
+                    val,
+                    from_ty: IrType::Int(IntType::U8),
+                    to_ty: IrType::Int(IntType::U16),
+                } => {
+                    u8_zext_vals.insert(*dst, *val);
+                }
+                IrInst::ConstBool { dst, val } => {
+                    const_bools.insert(*dst, *val);
+                }
+                IrInst::ConstInt { dst, val, .. } => {
+                    const_ints.insert(*dst, *val);
+                }
+                IrInst::MakeSlice { dst, ptr, len, .. } => {
+                    slices.insert(*dst, (*ptr, *len));
+                }
+                IrInst::FieldAddr {
+                    dst,
+                    base,
+                    byte_offset,
+                } => {
+                    if let Some(&(root, off1)) = field_addrs.get(base)
+                        && let Some(sum) = off1.checked_add(*byte_offset)
+                    {
+                        field_addrs.insert(*dst, (root, sum));
+                    } else {
+                        field_addrs.insert(*dst, (*base, *byte_offset));
+                    }
+                }
+                IrInst::UnOp {
+                    dst,
+                    op: IrUnOp::Not,
+                    ty: IrType::Bool,
+                    val,
+                    ..
+                } => {
+                    not_vals.insert(*dst, *val);
+                }
+                IrInst::UnOp {
+                    dst,
+                    op: IrUnOp::Neg,
+                    mode: ArithMode::Wrapping,
+                    val,
+                    ..
+                } => {
+                    neg_wrapping_vals.insert(*dst, *val);
+                }
+                IrInst::BinOp {
+                    dst,
+                    op,
+                    mode,
+                    ty,
+                    lhs,
+                    rhs,
+                    site_id,
+                } if invert_cmp_op(*op).is_some() => {
+                    cmp_defs.insert(*dst, (*op, *mode, ty.clone(), *lhs, *rhs, *site_id));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut changed = false;
+    let mut remap: HashMap<ValueId, ValueId> = HashMap::new();
+    for bb in &mut func.blocks {
+        let mut drop = vec![false; bb.insts.len()];
+        for (ii, inst) in bb.insts.iter_mut().enumerate() {
+            match inst {
+                IrInst::FieldAddr {
+                    base, byte_offset, ..
+                } => {
+                    if let Some(&(root, sum)) = field_addrs.get(base)
+                        && let Some(total) = sum.checked_add(*byte_offset)
+                    {
+                        *base = root;
+                        *byte_offset = total;
+                        changed = true;
+                    }
+                }
+                IrInst::IndexAddr {
+                    dst,
+                    base,
+                    index,
+                    elem_size,
+                    len,
+                    ..
+                } => {
+                    if let Some(&u8_v) = u8_zext_vals.get(index) {
+                        *index = u8_v;
+                        changed = true;
+                    }
+                    if let Some(&c_idx) = const_ints.get(index)
+                        && c_idx >= 0
+                        && (*len == 0 || (c_idx as u64) < (*len as u64))
+                        && let Some(off) = (c_idx as u64)
+                            .checked_mul(*elem_size as u64)
+                            .and_then(|o| u16::try_from(o).ok())
+                    {
+                        let (new_base, new_off) = if let Some(&(root, off1)) = field_addrs.get(base)
+                            && let Some(sum) = off1.checked_add(off)
+                        {
+                            (root, sum)
+                        } else {
+                            (*base, off)
+                        };
+                        *inst = IrInst::FieldAddr {
+                            dst: *dst,
+                            base: new_base,
+                            byte_offset: new_off,
+                        };
+                        changed = true;
+                    }
+                }
+                IrInst::UnOp {
+                    dst,
+                    op: IrUnOp::Not,
+                    ty: IrType::Bool,
+                    val,
+                    ..
+                } => {
+                    if let Some(&orig) = not_vals.get(val) {
+                        remap.insert(*dst, orig);
+                        drop[ii] = true;
+                        changed = true;
+                    } else if let Some(&(cop, cmode, ref cty, clhs, crhs, csite)) =
+                        cmp_defs.get(val)
+                        && let Some(inv_op) = invert_cmp_op(cop)
+                    {
+                        *inst = IrInst::BinOp {
+                            dst: *dst,
+                            op: inv_op,
+                            mode: cmode,
+                            ty: cty.clone(),
+                            lhs: clhs,
+                            rhs: crhs,
+                            site_id: csite,
+                        };
+                        changed = true;
+                    }
+                }
+                IrInst::UnOp {
+                    dst,
+                    op: IrUnOp::Neg,
+                    mode: ArithMode::Wrapping,
+                    val,
+                    ..
+                } => {
+                    if let Some(&orig) = neg_wrapping_vals.get(val) {
+                        remap.insert(*dst, orig);
+                        drop[ii] = true;
+                        changed = true;
+                    }
+                }
+                IrInst::SlicePtr { dst, slice, .. } => {
+                    if let Some(&(ptr, _)) = slices.get(slice) {
+                        remap.insert(*dst, ptr);
+                        drop[ii] = true;
+                        changed = true;
+                    }
+                }
+                IrInst::SliceLen { dst, slice } => {
+                    if let Some(&(_, len)) = slices.get(slice) {
+                        remap.insert(*dst, len);
+                        drop[ii] = true;
+                        changed = true;
+                    }
+                }
+                IrInst::Cast {
+                    dst,
+                    from_ty: IrType::Bool,
+                    to_ty: IrType::Bool,
+                    val,
+                } => {
+                    remap.insert(*dst, *val);
+                    drop[ii] = true;
+                    changed = true;
+                }
+                IrInst::BinOp {
+                    dst,
+                    op,
+                    ty: IrType::Bool,
+                    lhs,
+                    rhs,
+                    ..
+                } => {
+                    let cb_l = const_bools.get(lhs).copied();
+                    let cb_r = const_bools.get(rhs).copied();
+                    let var_const = match (cb_l, cb_r) {
+                        (None, Some(c)) => Some((*lhs, c)),
+                        (Some(c), None) => Some((*rhs, c)),
+                        _ => None,
+                    };
+                    if let Some((v, c)) = var_const {
+                        match (*op, c) {
+                            (IrBinOp::Eq, true)
+                            | (IrBinOp::Ne, false)
+                            | (IrBinOp::BitAnd, true)
+                            | (IrBinOp::BitOr, false)
+                            | (IrBinOp::BitXor, false) => {
+                                remap.insert(*dst, v);
+                                drop[ii] = true;
+                                changed = true;
+                            }
+                            (IrBinOp::Eq, false)
+                            | (IrBinOp::Ne, true)
+                            | (IrBinOp::BitXor, true) => {
+                                *inst = IrInst::UnOp {
+                                    dst: *dst,
+                                    op: IrUnOp::Not,
+                                    mode: ArithMode::Wrapping,
+                                    ty: IrType::Bool,
+                                    val: v,
+                                    site_id: 0,
+                                };
+                                changed = true;
+                            }
+                            (IrBinOp::BitAnd, false) => {
+                                *inst = IrInst::ConstBool {
+                                    dst: *dst,
+                                    val: false,
+                                };
+                                changed = true;
+                            }
+                            (IrBinOp::BitOr, true) => {
+                                *inst = IrInst::ConstBool {
+                                    dst: *dst,
+                                    val: true,
+                                };
+                                changed = true;
+                            }
+                            _ => {}
+                        }
+                    } else if lhs == rhs {
+                        match op {
+                            IrBinOp::Eq => {
+                                *inst = IrInst::ConstBool {
+                                    dst: *dst,
+                                    val: true,
+                                };
+                                changed = true;
+                            }
+                            IrBinOp::Ne | IrBinOp::BitXor => {
+                                *inst = IrInst::ConstBool {
+                                    dst: *dst,
+                                    val: false,
+                                };
+                                changed = true;
+                            }
+                            IrBinOp::BitAnd | IrBinOp::BitOr => {
+                                remap.insert(*dst, *lhs);
+                                drop[ii] = true;
+                                changed = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if drop.iter().any(|&d| d) {
+            let mut idx = 0usize;
+            bb.insts.retain(|_| {
+                let keep = !drop[idx];
+                idx += 1;
+                keep
+            });
+        }
+        if let Terminator::Branch {
+            cond,
+            then_bb,
+            else_bb,
+        } = &mut bb.term
+            && let Some(&inner) = not_vals.get(cond)
+        {
+            *cond = inner;
+            std::mem::swap(then_bb, else_bb);
+            changed = true;
+        }
+    }
+    if !remap.is_empty() {
+        apply_val_remap(func, &remap);
+    }
+    changed
+}
+
+pub(super) fn simplify_cfg(func: &mut IrFunction) -> bool {
+    if func.blocks.is_empty() {
+        return false;
+    }
+    let mut changed = false;
+
+    // 1. Fold constant branches & identical-target branches
+    let mut const_bools: HashMap<ValueId, bool> = HashMap::new();
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            if let IrInst::ConstBool { dst, val } = inst {
+                const_bools.insert(*dst, *val);
+            }
+        }
+    }
+    for bb in &mut func.blocks {
+        if let Terminator::Branch {
+            cond,
+            then_bb,
+            else_bb,
+        } = bb.term
+        {
+            if then_bb == else_bb {
+                bb.term = Terminator::Goto(then_bb);
+                changed = true;
+            } else if let Some(&b) = const_bools.get(&cond) {
+                bb.term = Terminator::Goto(if b { then_bb } else { else_bb });
+                changed = true;
+            }
+        }
+    }
+
+    // 2. Thread empty `Goto` trampoline blocks (never redirect away from entry block 0)
+    let entry_id = func.blocks[0].id;
+    let mut empty_goto: HashMap<BlockId, BlockId> = HashMap::new();
+    for bb in &func.blocks {
+        if bb.id != entry_id
+            && bb.insts.is_empty()
+            && let Terminator::Goto(t) = bb.term
+            && t != bb.id
+        {
+            empty_goto.insert(bb.id, t);
+        }
+    }
+    if !empty_goto.is_empty() {
+        let resolve = |mut b: BlockId| -> BlockId {
+            let mut seen = HashSet::new();
+            while let Some(&next) = empty_goto.get(&b) {
+                if !seen.insert(b) {
+                    break;
+                }
+                b = next;
+            }
+            b
+        };
+        for bb in &mut func.blocks {
+            match &mut bb.term {
+                Terminator::Goto(t) => {
+                    let nt = resolve(*t);
+                    if nt != *t {
+                        *t = nt;
+                        changed = true;
+                    }
+                }
+                Terminator::Branch {
+                    then_bb, else_bb, ..
+                } => {
+                    let nt = resolve(*then_bb);
+                    let ne = resolve(*else_bb);
+                    if nt != *then_bb {
+                        *then_bb = nt;
+                        changed = true;
+                    }
+                    if ne != *else_bb {
+                        *else_bb = ne;
+                        changed = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let updated_bounds: Vec<(BlockId, u32)> = empty_goto
+            .keys()
+            .filter_map(|&b| func.loop_bounds.remove(&b).map(|bound| (resolve(b), bound)))
+            .collect();
+        for (target, bound) in updated_bounds {
+            func.loop_bounds.entry(target).or_insert(bound);
+        }
+    }
+
+    // 3. Remove unreachable blocks (BFS from entry)
+    let id_to_idx: HashMap<BlockId, usize> = func
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.id, i))
+        .collect();
+    let mut reachable: HashSet<BlockId> = HashSet::new();
+    let mut q = VecDeque::new();
+    reachable.insert(entry_id);
+    q.push_back(entry_id);
+    while let Some(bid) = q.pop_front() {
+        let Some(&idx) = id_to_idx.get(&bid) else {
+            continue;
+        };
+        match func.blocks[idx].term {
+            Terminator::Goto(t) => {
+                if reachable.insert(t) {
+                    q.push_back(t);
+                }
+            }
+            Terminator::Branch {
+                then_bb, else_bb, ..
+            } => {
+                if reachable.insert(then_bb) {
+                    q.push_back(then_bb);
+                }
+                if reachable.insert(else_bb) {
+                    q.push_back(else_bb);
+                }
+            }
+            _ => {}
+        }
+    }
+    if reachable.len() < func.blocks.len() {
+        func.blocks.retain(|b| reachable.contains(&b.id));
+        changed = true;
+    }
+
+    // 4. Merge single-predecessor `Goto` chains (`A -> B` where `in_deg(B) == 1 && B != entry`)
+    let mut in_deg: HashMap<BlockId, usize> = HashMap::new();
+    for bb in &func.blocks {
+        match bb.term {
+            Terminator::Goto(t) => *in_deg.entry(t).or_default() += 1,
+            Terminator::Branch {
+                then_bb, else_bb, ..
+            } => {
+                *in_deg.entry(then_bb).or_default() += 1;
+                *in_deg.entry(else_bb).or_default() += 1;
+            }
+            _ => {}
+        }
+    }
+    let mut merged = true;
+    while merged {
+        merged = false;
+        for i in 0..func.blocks.len() {
+            if let Terminator::Goto(target) = func.blocks[i].term
+                && target != entry_id
+                && target != func.blocks[i].id
+                && in_deg.get(&target).copied() == Some(1)
+                && let Some(tidx) = func.blocks.iter().position(|b| b.id == target)
+            {
+                let mut target_bb = func.blocks.remove(tidx);
+                let src_idx = if tidx < i { i - 1 } else { i };
+                let src_id = func.blocks[src_idx].id;
+                func.blocks[src_idx].insts.append(&mut target_bb.insts);
+                func.blocks[src_idx].term = target_bb.term;
+                if let Some(bound) = func.loop_bounds.remove(&target) {
+                    func.loop_bounds.entry(src_id).or_insert(bound);
+                }
+                in_deg.remove(&target);
+                changed = true;
+                merged = true;
+                break;
+            }
+        }
+    }
+
+    changed
+}
+
+pub(super) fn is_pure_inst(inst: &IrInst) -> bool {
+    match inst {
+        IrInst::ConstInt { .. }
+        | IrInst::ConstBool { .. }
+        | IrInst::LoadLocal { .. }
+        | IrInst::AddrLocal { .. }
+        | IrInst::AddrGlobal { .. }
+        | IrInst::AddrFn { .. }
+        | IrInst::FieldAddr { .. }
+        | IrInst::LoadPtr {
+            volatile: false, ..
+        }
+        | IrInst::Cast { .. }
+        | IrInst::FixedInt { .. }
+        | IrInst::MakeSlice { .. }
+        | IrInst::SlicePtr { .. }
+        | IrInst::SliceLen { .. }
+        | IrInst::StateTag { .. }
+        | IrInst::Phi { .. } => true,
+        IrInst::UnOp { op, mode, .. } => *op == IrUnOp::Not || *mode == ArithMode::Wrapping,
+        IrInst::BinOp { op, mode, .. } => {
+            (*mode == ArithMode::Wrapping
+                && matches!(
+                    op,
+                    IrBinOp::Add | IrBinOp::Sub | IrBinOp::Mul | IrBinOp::Shl | IrBinOp::Shr
+                ))
+                || matches!(
+                    op,
+                    IrBinOp::Eq
+                        | IrBinOp::Ne
+                        | IrBinOp::Lt
+                        | IrBinOp::Le
+                        | IrBinOp::Gt
+                        | IrBinOp::Ge
+                        | IrBinOp::BitAnd
+                        | IrBinOp::BitOr
+                        | IrBinOp::BitXor
+                )
+        }
+        _ => false,
+    }
+}
+
+pub fn dce(func: &mut IrFunction) -> bool {
+    let mut uses: HashMap<ValueId, usize> = HashMap::new();
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            inst.for_each_use(|v| *uses.entry(v).or_default() += 1);
+        }
+        if let Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } = bb.term {
+            *uses.entry(v).or_default() += 1;
+        }
+    }
+
+    let mut changed = false;
+    for bb in &mut func.blocks {
+        let before = bb.insts.len();
+        bb.insts.retain(|inst| {
+            if is_pure_inst(inst)
+                && let Some(d) = inst.dst()
+                && uses.get(&d).copied().unwrap_or(0) == 0
+            {
+                return false;
+            }
+            true
+        });
+        if bb.insts.len() < before {
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// B2a (#97, `OptGoal::Speed` only): correlated-branch jump threading via path
+/// duplication. When a small join block `J` (1..=6 non-Phi pure/scalar insts)
+/// has a single leading `Phi` whose incoming value from predecessor `P` is a
+/// constant that statically determines `J`'s terminating `Branch`, duplicate
+/// `J`'s body into a dedicated block `J_dup` ending in `Goto(known_target)` and
+/// redirect `P -> J_dup`.
+pub fn thread_correlated_branches(func: &mut IrFunction) -> bool {
+    let mut any_changed = false;
+    for _ in 0..8 {
+        let loop_blocks: HashSet<BlockId> = crate::cfg::Cfg::build(func)
+            .natural_loops()
+            .iter()
+            .flat_map(|lp| lp.body.iter().copied())
+            .collect();
+        let mut const_vals: HashMap<ValueId, i64> = HashMap::new();
+        let mut bb_idx_map: HashMap<BlockId, usize> = HashMap::new();
+        let mut def_block: HashMap<ValueId, BlockId> = HashMap::new();
+        let mut external_use: HashSet<ValueId> = HashSet::new();
+
+        for (bi, bb) in func.blocks.iter().enumerate() {
+            bb_idx_map.insert(bb.id, bi);
+            for inst in &bb.insts {
+                if let Some(d) = inst.dst() {
+                    def_block.insert(d, bb.id);
+                }
+                match inst {
+                    IrInst::ConstInt { dst, val, .. } => {
+                        const_vals.insert(*dst, *val);
+                    }
+                    IrInst::ConstBool { dst, val } => {
+                        const_vals.insert(*dst, i64::from(*val));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for bb in &func.blocks {
+            for inst in &bb.insts {
+                inst.for_each_use(|v| {
+                    if def_block.get(&v).copied() != Some(bb.id) {
+                        external_use.insert(v);
+                    }
+                });
+            }
+            match bb.term {
+                Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
+                    if def_block.get(&v).copied() != Some(bb.id) {
+                        external_use.insert(v);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut plan: Option<(usize, BlockId, ValueId, IrType, i64, BlockId)> = None;
+        for (ji, jbb) in func.blocks.iter().enumerate() {
+            let Terminator::Branch {
+                cond,
+                then_bb,
+                else_bb,
+            } = jbb.term
+            else {
+                continue;
+            };
+            if then_bb == else_bb
+                || jbb.insts.len() < 2
+                || jbb.insts.len() > 7
+                || loop_blocks.contains(&jbb.id)
+            {
+                continue;
+            }
+            // Require exactly 1 leading Phi and 1..=6 non-Phi instructions.
+            let IrInst::Phi {
+                dst: phi_dst,
+                ty: phi_ty,
+                incoming,
+            } = &jbb.insts[0]
+            else {
+                continue;
+            };
+            if incoming.len() < 2 {
+                continue;
+            }
+            let body = &jbb.insts[1..];
+            if body.iter().any(|i| {
+                matches!(
+                    i,
+                    IrInst::Phi { .. }
+                        | IrInst::Call { .. }
+                        | IrInst::CallIndirect { .. }
+                        | IrInst::ExternCall { .. }
+                        | IrInst::InlineAsm { .. }
+                        | IrInst::StateTransition { .. }
+                        | IrInst::StateDispatch { .. }
+                        | IrInst::MemCopy { .. }
+                        | IrInst::MemSet { .. }
+                        | IrInst::BcdCompare { .. }
+                        | IrInst::BcdRight { .. }
+                        | IrInst::BcdChain { .. }
+                        | IrInst::BcdChainConst { .. }
+                        | IrInst::BcdFromInt { .. }
+                )
+            }) {
+                continue;
+            }
+            // No value defined inside `J` may escape `J`.
+            if jbb
+                .insts
+                .iter()
+                .filter_map(IrInst::dst)
+                .any(|d| external_use.contains(&d))
+            {
+                continue;
+            }
+
+            // Check if `cond` is directly `phi_dst` or a comparison of `phi_dst` against a constant.
+            let eval_cond = |pv: i64| -> Option<bool> {
+                if cond == *phi_dst {
+                    return Some(pv != 0);
+                }
+                let cmp_inst = body.iter().find(|i| i.dst() == Some(cond))?;
+                let IrInst::BinOp {
+                    op, lhs, rhs, ..
+                } = cmp_inst
+                else {
+                    return None;
+                };
+                let (l, r) = if *lhs == *phi_dst {
+                    (pv, *const_vals.get(rhs)?)
+                } else if *rhs == *phi_dst {
+                    (*const_vals.get(lhs)?, pv)
+                } else {
+                    return None;
+                };
+                match op {
+                    IrBinOp::Eq => Some(l == r),
+                    IrBinOp::Ne => Some(l != r),
+                    IrBinOp::Lt => Some(l < r),
+                    IrBinOp::Le => Some(l <= r),
+                    IrBinOp::Gt => Some(l > r),
+                    IrBinOp::Ge => Some(l >= r),
+                    _ => None,
+                }
+            };
+
+            for &(pred_id, inc_v) in incoming {
+                if pred_id == jbb.id {
+                    continue;
+                }
+                if let Some(&cv) = const_vals.get(&inc_v)
+                    && let Some(branch_taken) = eval_cond(cv)
+                {
+                    let target = if branch_taken { then_bb } else { else_bb };
+                    // Ensure `target` has no Phi referencing `jbb.id` whose incoming value
+                    // wouldn't trivially duplicate, or handle updating it cleanly.
+                    plan = Some((ji, pred_id, *phi_dst, phi_ty.clone(), cv, target));
+                    break;
+                }
+            }
+            if plan.is_some() {
+                break;
+            }
+        }
+
+        let Some((ji, pred_id, phi_dst, phi_ty, const_val, target_bb)) = plan else {
+            break;
+        };
+        let Some(&pi) = bb_idx_map.get(&pred_id) else {
+            break;
+        };
+        let j_id = func.blocks[ji].id;
+        let dup_id = func.blocks.iter().map(|b| b.id).max().unwrap_or(0) + 1;
+
+        // Build `J_dup` with fresh ValueIds and `phi_dst` replaced by `const_val`.
+        let mut vmap: HashMap<ValueId, ValueId> = HashMap::new();
+        let const_v = func.next_val;
+        func.next_val += 1;
+        vmap.insert(phi_dst, const_v);
+
+        let mut dup_insts = Vec::with_capacity(func.blocks[ji].insts.len());
+        dup_insts.push(if phi_ty == IrType::Bool {
+            IrInst::ConstBool {
+                dst: const_v,
+                val: const_val != 0,
+            }
+        } else {
+            IrInst::ConstInt {
+                dst: const_v,
+                ty: phi_ty,
+                val: const_val,
+            }
+        });
+        let orig_body = func.blocks[ji].insts[1..].to_vec();
+        for mut inst in orig_body {
+            inst.for_each_use_mut(|v| {
+                if let Some(&nv) = vmap.get(v) {
+                    *v = nv;
+                }
+            });
+            if let Some(d_ref) = inst.dst_mut() {
+                let old_d = *d_ref;
+                let new_d = func.next_val;
+                func.next_val += 1;
+                vmap.insert(old_d, new_d);
+                *d_ref = new_d;
+            }
+            dup_insts.push(inst);
+        }
+
+        // Redirect `pred_id`'s edge `j_id -> dup_id`.
+        match &mut func.blocks[pi].term {
+            Terminator::Goto(t) if *t == j_id => *t = dup_id,
+            Terminator::Branch {
+                then_bb, else_bb, ..
+            } => {
+                if *then_bb == j_id {
+                    *then_bb = dup_id;
+                }
+                if *else_bb == j_id {
+                    *else_bb = dup_id;
+                }
+            }
+            _ => break,
+        }
+
+        // Remove `pred_id` from `J`'s Phi incoming list.
+        if let IrInst::Phi { incoming, .. } = &mut func.blocks[ji].insts[0] {
+            incoming.retain(|&(bid, _)| bid != pred_id);
+        }
+
+        // If `target_bb` has any Phi referencing `j_id`, add `(dup_id, same_val)` (all values are defined outside `J`).
+        if let Some(&ti) = bb_idx_map.get(&target_bb) {
+            for inst in &mut func.blocks[ti].insts {
+                if let IrInst::Phi { incoming, .. } = inst {
+                    if let Some(&(_, v)) = incoming.iter().find(|&&(bid, _)| bid == j_id) {
+                        incoming.push((dup_id, v));
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+
+        func.blocks.push(BasicBlock {
+            id: dup_id,
+            insts: dup_insts,
+            term: Terminator::Goto(target_bb),
+        });
+        any_changed = true;
+    }
+    any_changed
+}

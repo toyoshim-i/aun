@@ -1,0 +1,280 @@
+//! Layer 2: Target-independent MIR optimization passes (`aun-ir::opt`).
+
+mod bcd;
+mod memory;
+mod narrow_pack;
+mod program_dce;
+mod simplify;
+
+#[cfg(test)]
+mod tests;
+
+pub use bcd::*;
+use memory::*;
+pub use narrow_pack::*;
+pub use program_dce::*;
+pub use simplify::*;
+
+use crate::*;
+
+/// Target-configurable profitability thresholds for the MIR function inliner.
+///
+/// Backends supply these thresholds through [`OptConfig::inline_policy`] so
+/// target-sensitive code-size / call-overhead / register-pressure tradeoffs live
+/// in backend policy rather than hardcoded constants inside generic MIR passes (#107).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InlinePolicy {
+    pub max_single_caller_insts: usize,
+    pub max_hot_single_caller_insts: usize,
+    pub max_tiny_leaf_insts: usize,
+    pub max_hot_leaf_helper_insts: usize,
+    pub max_hot_nonleaf_helper_insts: usize,
+    pub max_hot_leaf_total_dup_insts: usize,
+    pub max_hot_nonleaf_total_dup_insts: usize,
+    pub max_small_hot_leaf_partial_insts: usize,
+    pub max_ref_mismatch_insts: usize,
+    pub max_caller_insts_after_inline: usize,
+    pub max_hot_caller_insts_after_inline: usize,
+    pub max_inline_rounds: usize,
+}
+
+impl InlinePolicy {
+    pub const fn default_8bit() -> Self {
+        Self {
+            max_single_caller_insts: 64,
+            max_hot_single_caller_insts: 140,
+            max_tiny_leaf_insts: 6,
+            max_hot_leaf_helper_insts: 72,
+            max_hot_nonleaf_helper_insts: 36,
+            max_hot_leaf_total_dup_insts: 280,
+            max_hot_nonleaf_total_dup_insts: 120,
+            max_small_hot_leaf_partial_insts: 64,
+            max_ref_mismatch_insts: 20,
+            max_caller_insts_after_inline: 600,
+            max_hot_caller_insts_after_inline: 800,
+            max_inline_rounds: 4,
+        }
+    }
+}
+
+impl Default for InlinePolicy {
+    fn default() -> Self {
+        Self::default_8bit()
+    }
+}
+
+/// Target optimization configuration controlling target-biased MIR passes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OptConfig {
+    pub rematerialize_local_loads: bool,
+    pub demote_cross_block_ssa: bool,
+    pub reduce_u8_pow2_mul_div: bool,
+    pub enable_osr_u8: bool,
+    pub inline_policy: InlinePolicy,
+    pub keep_test_roots: bool,
+    /// False when linked assembly may write private RAM outside the IR.
+    pub prove_private_globals: bool,
+    /// Specific global IDs referenced by linked external assembly that must not
+    /// be treated as private-only during finite-value proofs.
+    pub excluded_private_globals: Vec<u32>,
+    /// Specific function IDs referenced by linked external assembly that must not
+    /// have their parameters proven solely from IR call sites.
+    pub excluded_private_fns: Vec<u32>,
+    /// Use `assert!` conditions as VRP optimization assumptions (trapping in debug/test).
+    pub assertions_enabled: bool,
+}
+
+impl OptConfig {
+    pub const fn z80() -> Self {
+        Self {
+            rematerialize_local_loads: true,
+            demote_cross_block_ssa: true,
+            reduce_u8_pow2_mul_div: true,
+            enable_osr_u8: true,
+            inline_policy: InlinePolicy::default_8bit(),
+            keep_test_roots: false,
+            prove_private_globals: true,
+            excluded_private_globals: Vec::new(),
+            excluded_private_fns: Vec::new(),
+            assertions_enabled: true,
+        }
+    }
+
+    pub const fn mcs51() -> Self {
+        Self {
+            rematerialize_local_loads: false,
+            demote_cross_block_ssa: false,
+            reduce_u8_pow2_mul_div: false,
+            enable_osr_u8: false,
+            inline_policy: InlinePolicy::default_8bit(),
+            keep_test_roots: false,
+            prove_private_globals: true,
+            excluded_private_globals: Vec::new(),
+            excluded_private_fns: Vec::new(),
+            assertions_enabled: true,
+        }
+    }
+
+    pub const fn for_arch(arch: TargetArch) -> Self {
+        match arch {
+            TargetArch::Z80 => Self::z80(),
+            TargetArch::Mcs51 => Self::mcs51(),
+        }
+    }
+
+    /// Resolves `OptConfig` from an optional [`TargetDef`], rejecting unknown explicit ISAs.
+    pub fn try_for_target(target: Option<&TargetDef>) -> Result<Self, String> {
+        match target {
+            Some(t) => Ok(Self::for_arch(t.resolved_arch()?)),
+            None => Ok(Self::z80()),
+        }
+    }
+
+    pub fn for_target(target: Option<&TargetDef>) -> Self {
+        match target.and_then(|t| TargetArch::parse(&t.arch)) {
+            Some(arch) => Self::for_arch(arch),
+            None => Self::z80(),
+        }
+    }
+}
+
+impl Default for OptConfig {
+    fn default() -> Self {
+        Self::z80()
+    }
+}
+
+/// Optimizes all functions in `program` in-place until fixed point using target defaults.
+pub fn optimize_program(program: &mut IrProgram) {
+    let cfg = OptConfig::for_target(program.target.as_ref());
+    optimize_program_with_config(program, &cfg);
+}
+
+/// Optimizes all functions in `program` in-place with an explicit `OptConfig`.
+pub fn optimize_program_with_config(program: &mut IrProgram, cfg: &OptConfig) {
+    for func in &mut program.functions {
+        optimize_function_with_config(func, cfg);
+    }
+    elide_bcd_operand_snapshots(program);
+    optimize_bcd_chains(program);
+    crate::inline::inline_functions(program, cfg);
+    crate::specialize::specialize_call_contexts(program, cfg);
+    crate::tabulate::tabulate_pure_functions(program);
+    if elide_bcd_operand_snapshots(program) | optimize_bcd_chains(program) {
+        for func in &mut program.functions {
+            run_cleanup_loop(func, cfg);
+        }
+    }
+    if crate::finite::fold_proven_branches(program, cfg) {
+        for func in &mut program.functions {
+            run_cleanup_loop(func, cfg);
+        }
+    }
+    let fn_goals: Vec<crate::OptGoal> = program
+        .functions
+        .iter()
+        .map(|f| program.fn_opt_goal(f.id))
+        .collect();
+    for (func, goal) in program.functions.iter_mut().zip(fn_goals) {
+        if goal == crate::OptGoal::Speed && thread_correlated_branches(func) {
+            run_cleanup_loop(func, cfg);
+        }
+    }
+    crate::outline::outline_semantic_mir(program);
+    eliminate_unreachable_functions_with_options(program, cfg.keep_test_roots);
+}
+
+/// Strips `IrInst::Assert` instructions whose [`crate::AssertKind`] is not retained by
+/// `keep` after VRP has already harvested their range facts, then runs cleanup/DCE so the
+/// dead comparison expressions and any parameter loads used only by those checks are
+/// eliminated before codegen.
+pub fn strip_disabled_asserts<F>(program: &mut IrProgram, cfg: &OptConfig, keep: F)
+where
+    F: Fn(crate::AssertKind) -> bool,
+{
+    for func in &mut program.functions {
+        let mut stripped = false;
+        for bb in &mut func.blocks {
+            let before = bb.insts.len();
+            bb.insts.retain(|inst| match inst {
+                IrInst::Assert { kind, .. } => keep(*kind),
+                _ => true,
+            });
+            if bb.insts.len() != before {
+                stripped = true;
+            }
+        }
+        if stripped {
+            run_cleanup_loop(func, cfg);
+        }
+    }
+}
+
+/// Optimizes a single `IrFunction` in-place until fixed point with Z80-default config.
+pub fn optimize_function(func: &mut IrFunction) {
+    optimize_function_with_config(func, &OptConfig::default());
+}
+
+/// Optimizes a single `IrFunction` in-place until fixed point with `cfg`.
+pub fn optimize_function_with_config(func: &mut IrFunction, cfg: &OptConfig) {
+    if func.blocks.is_empty() || func.blocks.iter().all(|b| b.insts.is_empty()) {
+        return;
+    }
+    run_cleanup_loop(func, cfg);
+    optimize_function_ssa_with_config(func, cfg);
+    run_cleanup_loop(func, cfg);
+    if pack_bool_locals(func) {
+        run_cleanup_loop(func, cfg);
+    }
+}
+
+pub(crate) fn run_cleanup_loop(func: &mut IrFunction, cfg: &OptConfig) {
+    for _ in 0..8 {
+        let mut changed = false;
+        changed |= lower_non_escaping_scalar_addr_locals(func);
+        changed |= fold_constants(func, cfg);
+        changed |= simplify_insts_and_branches(func);
+        changed |= narrow_truncating_binops(func);
+        changed |= narrow_zero_extended_locals(func);
+        changed |= simplify_cfg(func);
+        changed |= forward_and_coalesce_locals(func);
+        changed |= forward_memory_loads(func);
+        changed |= dce(func);
+        if !changed {
+            break;
+        }
+    }
+}
+
+/// Promotes promotable locals to Pruned SSA, runs SCCP + GVN + LICM + OSR + DCE to
+/// fixed point, and destructs SSA form back to non-`Phi` MIR.
+pub fn optimize_function_ssa(func: &mut IrFunction) {
+    optimize_function_ssa_with_config(func, &OptConfig::default());
+}
+
+/// Target-configurable variant of `optimize_function_ssa`.
+pub fn optimize_function_ssa_with_config(func: &mut IrFunction, cfg: &OptConfig) {
+    if func.blocks.is_empty() || func.blocks.iter().all(|b| b.insts.is_empty()) {
+        return;
+    }
+    crate::ssa::mem2reg(func);
+    for _ in 0..4 {
+        let mut changed = false;
+        changed |= crate::sccp::sccp(func);
+        changed |= crate::vrp::vrp_with_assertions(func, cfg.assertions_enabled);
+        changed |= thread_phi_branches(func);
+        changed |= narrow_index_addr_u8_casts(func);
+        changed |= crate::gvn::gvn(func);
+        changed |= crate::licm::licm(func);
+        changed |= crate::osr::osr_with_config(func, cfg.enable_osr_u8);
+        changed |= dce(func);
+        if !changed {
+            break;
+        }
+    }
+    crate::ssa::destruct_ssa_with_options(
+        func,
+        cfg.rematerialize_local_loads,
+        cfg.demote_cross_block_ssa,
+    );
+}
