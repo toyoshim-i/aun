@@ -1552,6 +1552,9 @@ pub(crate) fn can_alias_ix_load(
                         (1, 1) | (1, 2) | (2, 1) | (2, 2) | (4, 1) | (4, 2) | (4, 4)
                     )
             }
+            IrInst::CallIndirect { addr, args, .. } => {
+                *addr == dst && !args.iter().any(|(a, _)| *a == dst)
+            }
             IrInst::BinOp {
                 dst: bd,
                 op,
@@ -1702,7 +1705,7 @@ pub(crate) fn can_alias_const_addr_load(
             IrInst::UnOp { val, .. } => *val == dst,
             IrInst::PortOut { val, port } => *val == dst && *port != dst,
             IrInst::Assert { cond, .. } => *cond == dst,
-            IrInst::Call { .. } | IrInst::ExternCall { .. } => true,
+            IrInst::Call { .. } | IrInst::ExternCall { .. } | IrInst::CallIndirect { .. } => true,
             IrInst::BinOp {
                 op,
                 ty,

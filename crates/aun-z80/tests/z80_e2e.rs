@@ -19696,7 +19696,9 @@ fn z80_e2e_issue169_typed_fn_ptr_api_table_and_volatile_ref() {
     .expect("z80");
     assert!(
         out.max_stack_bytes.is_some(),
-        "#[stack(16)] on FnPtr type alias should keep static stack depth bounded"
+        "#[stack(16)] on FnPtr type alias should keep static stack depth bounded; unknowns={:?}\n{}",
+        out.stack_analysis.unknowns,
+        out.asm_listing
     );
     let mut cpu = Z80::new();
     let mut hal = MockHal::default();
@@ -20465,6 +20467,100 @@ fn z80_e2e_issue130_enforced_recursion_budget_and_partial_stack_analysis() {
             .contains_key("walk_unbounded"),
         "partial stack analysis must still report local bound for walk_unbounded"
     );
+}
+
+#[test]
+fn z80_e2e_issue176_fn_ptr_stack_arg_no_spill() {
+    let src = r#"
+        pub type BlipFn = extern "asm" fn(
+            ch: u8 in A,
+            tp: u16 in DE,
+            vol_ticks: u16 in stack
+        ) -> u16 in HL clobbers(A, B, C, D, E, H, L, F);
+
+        pub struct Api {
+            pad: u16,
+            blip: BlipFn,
+        }
+
+        extern "asm" {
+            fn _blip(
+                ch: u8 in A,
+                tp: u16 in DE,
+                vol_ticks: u16 in stack
+            ) -> u16 in HL clobbers(A, B, C, D, E, H, L, F);
+        }
+
+        static mut API: Api;
+
+        pub fn call_via_global(pct: u8) -> u16 {
+            let tp: u16 = 340u16 -% ((pct as u16) << 1u16);
+            API.blip(3u8, tp, 0x020Bu16)
+        }
+
+        pub fn main() -> u16 {
+            API.blip = _blip;
+            call_via_global(10u8)
+        }
+    "#;
+    let ext_asm = r#"
+        .globl _blip
+        _blip:
+            pop hl        ; ret_addr
+            pop bc        ; vol_ticks = 0x020B
+            push hl       ; restore ret_addr
+            ; Return (A + DE + BC) in HL: 3 + (340 - 20) + 0x020B = 3 + 320 + 523 = 846 = 0x034E
+            ld l, a
+            ld h, 0
+            add hl, de
+            add hl, bc
+            ret
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front compile #176");
+    let opts = CompileOptions {
+        check_bounds: false,
+        check_overflow: false,
+        ..CompileOptions::default()
+    };
+    let ext = aun_z80::ExternalAsm {
+        name: "blip.s".to_string(),
+        source: ext_asm.to_string(),
+        owner_state: None,
+        is_startup: false,
+    };
+    let out = aun_z80::compile_z80_with_external_asms(&prog, &[ext], opts)
+        .expect("z80 compile #176");
+
+    // Extract `call_via_global` assembly and verify the fn pointer is NOT spilled to RAM.
+    let fn_asm = out
+        .asm_listing
+        .split("call_via_global:")
+        .nth(1)
+        .and_then(|s| s.split("\nmain:").next())
+        .expect("call_via_global in asm_listing");
+    let hl_stores = fn_asm
+        .lines()
+        .filter(|l| l.trim().starts_with("ld (") && l.trim().ends_with(", hl"))
+        .count();
+    assert_eq!(
+        hl_stores, 0,
+        "issue #176: fn pointer must not be spilled to RAM in call_via_global:\n{fn_asm}"
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.sp = 0xBFFF;
+    cpu.write8(0xFFFF, 0x76);
+    cpu.push16(0xFFFF);
+    cpu.pc = out.code_origin;
+    cpu.halted = false;
+    while !cpu.halted {
+        assert!(cpu.steps < 50_000, "Z80 timeout on #176:\n{}", out.asm_listing);
+        cpu.step(&mut hal);
+    }
+    assert_eq!(cpu.hl(), 0x034E, "Z80 mismatch on #176:\n{}", out.asm_listing);
 }
 
 #[path = "support/lir_effects.rs"]

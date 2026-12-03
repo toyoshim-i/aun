@@ -585,6 +585,21 @@ impl<'a> StackDepths<'a> {
                             i += 1;
                             continue;
                         }
+                        if (self.indirect_site_max_bytes.contains_key(target)
+                            || self.indirect_site_targets.contains_key(target))
+                            && !matches!(inst, LirInst::Djnz(_))
+                        {
+                            let out = self.depth_outcome(target);
+                            if let Some(reason) = out.unknown {
+                                note_unknown(reason);
+                            }
+                            max_depth = max_depth.max(d + i32::from(out.bytes));
+                            if !conditional {
+                                break;
+                            }
+                            i += 1;
+                            continue;
+                        }
                         let Some(&t) = self.labels.get(target) else {
                             self.memo.entry(target.to_string()).or_insert_with(|| DepthOutcome {
                                 bytes: 0,
