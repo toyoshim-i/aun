@@ -50,6 +50,7 @@ Choose between **hierarchical nesting (`state Parent { state Child ... }`)** and
 
 - **Use a nested `state` subtree** when child states represent sub-modes of the parent and **share parent context and lifetime** (for example `App::InGame::{Stage1, Stage2, Boss}` all sharing `score`, `lives`, and an `ITEM_BUF`).
   - Moving from `InGame::Stage1` to `InGame::Stage2` keeps `InGame`'s fields and `InGame`'s code/buffers live—only `Stage1`'s `on_exit` and `Stage2`'s `on_enter` run (LCA differential hooks).
+  - **Model cross-transition carry-over and mutually exclusive scratch data with parent/sibling state-scoped `static mut` buffers** rather than manually overlaying structs onto a resident `[u8; N]` scratch array with `unsafe`. Placing a carry-over record in a shared parent state (e.g. `state Stage5 { static mut CARRY: FusionCarry in WorkRam; state Stage5A { ... } state Stage5B { ... } }`) keeps it alive across `Stage5A -> Stage5B` while *Uchiguri* automatically overlays it with sibling states' buffers in the same RAM space with zero `unsafe`.
 - **Use separate `machine` fields** when behaviors run **concurrently and independently** (for example `player_move: MoveMachine` alongside `weapon: WeaponMachine` inside an `InGame` state).
 
 ### Static `goto` vs. Dynamic `.goto()` and `#[strict_transitions]`
