@@ -176,6 +176,7 @@ pub struct OnStateBlock {
 pub struct FnDecl {
     pub attrs: Vec<Attr>,
     pub is_pub: bool,
+    pub is_exported: bool,
     pub is_unsafe: bool,
     pub name: String,
     pub params: Vec<Param>,
@@ -214,6 +215,7 @@ pub struct EnumDecl {
 pub struct StaticDecl {
     pub attrs: Vec<Attr>,
     pub is_pub: bool,
+    pub is_exported: bool,
     pub is_volatile: bool,
     pub is_mut: bool,
     pub name: String,
@@ -228,6 +230,7 @@ pub struct StaticDecl {
 pub struct ConstDecl {
     pub attrs: Vec<Attr>,
     pub is_pub: bool,
+    pub is_exported: bool,
     pub name: String,
     pub ty: TypeExpr,
     pub value: Expr,

@@ -358,7 +358,10 @@ machine Ball {
   - `target = "board/pc88sr.aun"`
   - `asm_sources = ["asm/hal_pc88.s", ...]` (optional SDASZ80-compatible assembly inputs)
 - Rust-style module tree: `mod physics;` loads `src/physics.aun` or `src/physics/mod.aun`.
-- Items are private to their module by default; `pub` exports them to parent/sibling modules.
+- Items are private to their module by default.
+  - `pub` makes an item visible to parent/sibling modules **and**, when declared in a compilation unit's root module (including files pulled in via `include!`), exports a linker-visible symbol under `--format sdasz80` (`_name::` for `pub fn`, `.globl` for `pub static` / `pub const`).
+  - `pub(crate)` (alias `pub(mod)`) makes an item visible across modules within the same compilation unit **without** exporting a linker symbol in `--format sdasz80` (use `pub(crate)` for shared helpers or constants in files that may be both `mod`-imported and `include!`-shared across multiple separately linked units).
+  - `#[export_name = "..."]` always exports the named linker symbol explicitly.
 - `use physics::Ball;` brings symbols into scope.
 
 ---

@@ -797,6 +797,7 @@ impl Resolver {
     fn rewrite_fn(&mut self, mod_id: usize, f: &mut FnDecl, include_self: bool, keep_pub: bool) {
         f.name = self.mangle(mod_id, &f.name, false, f.is_pub);
         f.is_pub = keep_pub && f.is_pub;
+        f.is_exported = keep_pub && f.is_exported;
         self.rewrite_fn_body_only(mod_id, f, include_self);
     }
 

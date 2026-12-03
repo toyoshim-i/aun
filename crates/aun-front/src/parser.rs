@@ -211,16 +211,41 @@ impl Parser {
         attrs
     }
 
+    /// Parses optional `pub` or `pub(crate)` / `pub(mod)` visibility.
+    /// Returns `(is_pub_visible, is_linker_exported)`.
+    fn eat_visibility(&mut self) -> (bool, bool) {
+        if !self.eat(&TokenKind::Pub) {
+            return (false, false);
+        }
+        if self.eat(&TokenKind::LParen) {
+            let tok = self.bump();
+            match tok.kind {
+                TokenKind::Mod => {}
+                TokenKind::Ident(ref s) if s == "crate" || s == "mod" => {}
+                other => {
+                    self.diagnostics.push(Diagnostic::error(
+                        format!("expected `crate` or `mod` inside `pub(...)`, found `{other:?}`"),
+                        tok.span,
+                    ));
+                }
+            }
+            let _ = self.expect(&TokenKind::RParen, "expected `)` after `pub(...)`");
+            (true, false)
+        } else {
+            (true, true)
+        }
+    }
+
     fn parse_item(&mut self) -> Option<Item> {
         let attrs = self.parse_attrs();
-        let is_pub = self.eat(&TokenKind::Pub);
+        let (is_pub, is_exported) = self.eat_visibility();
         let pre_volatile = matches!(self.peek_kind(), TokenKind::Ident(s) if s == "volatile")
             && matches!(self.peek_at(1), TokenKind::Static);
         if pre_volatile {
             self.bump();
         }
         match self.peek_kind() {
-            TokenKind::Fn => self.parse_fn(attrs, is_pub, false).map(Item::Fn),
+            TokenKind::Fn => self.parse_fn(attrs, is_pub, is_exported, false).map(Item::Fn),
             TokenKind::Unsafe => {
                 self.bump();
                 if !self.check(&TokenKind::Fn) {
@@ -231,7 +256,7 @@ impl Parser {
                     ));
                     return None;
                 }
-                self.parse_fn(attrs, is_pub, true).map(Item::Fn)
+                self.parse_fn(attrs, is_pub, is_exported, true).map(Item::Fn)
             }
             TokenKind::Struct => self.parse_struct(attrs, is_pub).map(Item::Struct),
             TokenKind::Enum => self.parse_enum(attrs, is_pub).map(Item::Enum),
@@ -247,8 +272,10 @@ impl Parser {
             }
             TokenKind::Machine => self.parse_machine(attrs, is_pub).map(Item::Machine),
             TokenKind::Target => self.parse_target().map(Item::Target),
-            TokenKind::Static => self.parse_static(attrs, is_pub, pre_volatile).map(Item::Static),
-            TokenKind::Const => self.parse_const(attrs, is_pub).map(Item::Const),
+            TokenKind::Static => self
+                .parse_static(attrs, is_pub, is_exported, pre_volatile)
+                .map(Item::Static),
+            TokenKind::Const => self.parse_const(attrs, is_pub, is_exported).map(Item::Const),
             TokenKind::Extern => self.parse_extern_asm(attrs).map(Item::ExternAsm),
             TokenKind::Mod => self.parse_mod(attrs, is_pub),
             TokenKind::Use => self.parse_use(attrs, is_pub),
@@ -266,7 +293,13 @@ impl Parser {
         }
     }
 
-    fn parse_fn(&mut self, attrs: Vec<Attr>, is_pub: bool, is_unsafe: bool) -> Option<FnDecl> {
+    fn parse_fn(
+        &mut self,
+        attrs: Vec<Attr>,
+        is_pub: bool,
+        is_exported: bool,
+        is_unsafe: bool,
+    ) -> Option<FnDecl> {
         let start = self.bump().span; // fn
         let (name, _) = self.expect_ident("expected function name")?;
         self.expect(&TokenKind::LParen, "expected `(`")?;
@@ -326,6 +359,7 @@ impl Parser {
         Some(FnDecl {
             attrs,
             is_pub,
+            is_exported,
             is_unsafe,
             name,
             params,
@@ -348,10 +382,10 @@ impl Parser {
         let mut methods = Vec::new();
         while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
             let m_attrs = self.parse_attrs();
-            let m_pub = self.eat(&TokenKind::Pub);
+            let (m_pub, m_exp) = self.eat_visibility();
             let m_unsafe = self.eat(&TokenKind::Unsafe);
             if self.check(&TokenKind::Fn) {
-                if let Some(m) = self.parse_fn(m_attrs, m_pub, m_unsafe) {
+                if let Some(m) = self.parse_fn(m_attrs, m_pub, m_exp, m_unsafe) {
                     methods.push(m);
                 } else {
                     return None;
@@ -826,7 +860,7 @@ impl Parser {
                     self.bump();
                 }
                 if self.check(&TokenKind::Static) {
-                    if let Some(st) = self.parse_static(child_attrs, false, pre_volatile) {
+                    if let Some(st) = self.parse_static(child_attrs, false, false, pre_volatile) {
                         statics.push(st);
                     }
                     continue;
@@ -912,9 +946,9 @@ impl Parser {
                     let mut smethods = Vec::new();
                     while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
                         let mattrs = self.parse_attrs();
-                        let mpub = self.eat(&TokenKind::Pub);
+                        let (mpub, mexp) = self.eat_visibility();
                         let munsafe = self.eat(&TokenKind::Unsafe);
-                        if let Some(m) = self.parse_fn(mattrs, mpub, munsafe) {
+                        if let Some(m) = self.parse_fn(mattrs, mpub, mexp, munsafe) {
                             smethods.push(m);
                         } else {
                             self.bump();
@@ -928,9 +962,9 @@ impl Parser {
                     });
                 }
                 TokenKind::Fn | TokenKind::Pub | TokenKind::Unsafe => {
-                    let mpub = self.eat(&TokenKind::Pub);
+                    let (mpub, mexp) = self.eat_visibility();
                     let munsafe = self.eat(&TokenKind::Unsafe);
-                    if let Some(m) = self.parse_fn(item_attrs, mpub, munsafe) {
+                    if let Some(m) = self.parse_fn(item_attrs, mpub, mexp, munsafe) {
                         methods.push(m);
                     }
                 }
@@ -1027,6 +1061,7 @@ impl Parser {
         &mut self,
         attrs: Vec<Attr>,
         is_pub: bool,
+        is_exported: bool,
         pre_volatile: bool,
     ) -> Option<StaticDecl> {
         let start = self.bump().span; // static
@@ -1055,6 +1090,7 @@ impl Parser {
         Some(StaticDecl {
             attrs,
             is_pub,
+            is_exported,
             is_volatile,
             is_mut,
             name,
@@ -1066,7 +1102,7 @@ impl Parser {
         })
     }
 
-    fn parse_const(&mut self, attrs: Vec<Attr>, is_pub: bool) -> Option<ConstDecl> {
+    fn parse_const(&mut self, attrs: Vec<Attr>, is_pub: bool, is_exported: bool) -> Option<ConstDecl> {
         let start = self.bump().span; // const
         let (name, _) = self.expect_ident("expected const name")?;
         self.expect(&TokenKind::Colon, "expected `:`")?;
@@ -1077,6 +1113,7 @@ impl Parser {
         Some(ConstDecl {
             attrs,
             is_pub,
+            is_exported,
             name,
             ty,
             value,

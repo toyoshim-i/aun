@@ -19615,5 +19615,40 @@ fn z80_e2e_issue165_exhaustive_machine_match_elides_invalid_enum_panic() {
     assert_eq!(cpu.hl(), 0x0065, "Z80 mismatch on #165:\n{}", out.asm_listing);
 }
 
+#[test]
+fn z80_e2e_issue174_pub_crate_fn_and_static_not_exported_in_sdasz80() {
+    let src = r#"
+        #[inline]
+        pub(crate) fn disk_toc_valid(x: u8) -> bool {
+            x == 0x42u8
+        }
+        pub(crate) static mut INTERNAL_STATE: u8 = 0u8;
+
+        pub fn unit_entry(x: u8) -> u8 {
+            if disk_toc_valid(x) {
+                INTERNAL_STATE = 1u8;
+                1u8
+            } else {
+                0u8
+            }
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front");
+    let (sdas, _, _) =
+        aun_z80::compile_z80_sdasz80("unit_a", &prog, CompileOptions::release()).expect("sdasz80");
+    assert!(
+        sdas.contains(".globl  _unit_entry"),
+        "pub fn must still be exported:\n{sdas}"
+    );
+    assert!(
+        !sdas.contains("_disk_toc_valid") && !sdas.contains(".globl  disk_toc_valid"),
+        "pub(crate) fn must not export a linker symbol:\n{sdas}"
+    );
+    assert!(
+        !sdas.contains(".globl  INTERNAL_STATE"),
+        "pub(crate) static must not export a linker symbol:\n{sdas}"
+    );
+}
+
 #[path = "support/lir_effects.rs"]
 mod lir_effects;

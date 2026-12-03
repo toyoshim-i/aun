@@ -2547,3 +2547,60 @@ fn issue167_fixed_addr_accepts_const_expressions() {
         );
     }
 }
+
+#[test]
+fn issue174_pub_crate_separates_module_visibility_from_linker_export() {
+    let src = r#"
+        mod shared {
+            #[inline]
+            pub(crate) fn helper(x: u8) -> u8 {
+                x +% 1u8
+            }
+            pub(crate) static mut SHARED_RAM: u8 = 0u8;
+        }
+        use shared::*;
+
+        #[inline]
+        pub(crate) fn root_internal_helper(x: u8) -> u8 {
+            helper(x) +% SHARED_RAM
+        }
+
+        pub(crate) static mut ROOT_INTERNAL_RAM: u8 = 0u8;
+
+        pub fn exported_entry(x: u8) -> u8 {
+            ROOT_INTERNAL_RAM = root_internal_helper(x);
+            ROOT_INTERNAL_RAM
+        }
+    "#;
+    let prog = crate::compile_str(0, src).expect("pub(crate) should compile");
+    let root_helper = prog
+        .functions
+        .iter()
+        .find(|f| f.name == "root_internal_helper")
+        .unwrap();
+    assert!(
+        !root_helper.is_pub,
+        "pub(crate) fn at root must not be marked linker-exported"
+    );
+    let mod_helper = prog
+        .functions
+        .iter()
+        .find(|f| f.name == "shared__helper")
+        .unwrap();
+    assert!(!mod_helper.is_pub);
+    let exported = prog
+        .functions
+        .iter()
+        .find(|f| f.name == "exported_entry")
+        .unwrap();
+    assert!(exported.is_pub);
+    let root_ram = prog
+        .globals
+        .iter()
+        .find(|g| g.name == "ROOT_INTERNAL_RAM")
+        .unwrap();
+    assert!(
+        !root_ram.is_pub,
+        "pub(crate) static at root must not be marked linker-exported"
+    );
+}

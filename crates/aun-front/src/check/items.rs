@@ -1096,7 +1096,7 @@ impl Checker {
                             self.program.globals.push(IrGlobal {
                                 name: c.name.clone(),
                                 ty,
-                                is_pub: c.is_pub,
+                                is_pub: c.is_exported,
                                 mutable: false,
                                 in_rom: true,
                                 volatile: false,
@@ -1212,7 +1212,7 @@ impl Checker {
                     self.program.globals.push(IrGlobal {
                         name: st.name.clone(),
                         ty,
-                        is_pub: st.is_pub,
+                        is_pub: st.is_exported,
                         mutable: st.is_mut,
                         in_rom,
                         volatile: st.is_volatile,
@@ -1315,7 +1315,7 @@ impl Checker {
                             self.program.globals.push(IrGlobal {
                                 name: mangled,
                                 ty,
-                                is_pub: st.is_pub,
+                                is_pub: st.is_exported,
                                 mutable: st.is_mut,
                                 in_rom: false,
                                 volatile: st.is_volatile,
@@ -1969,7 +1969,7 @@ impl Checker {
         self.program.functions.push(IrFunction {
             id,
             name: sig_name.to_string(),
-            is_pub: f.is_pub,
+            is_pub: f.is_exported,
             inline_hint,
             param_count: locals.len(),
             locals,
