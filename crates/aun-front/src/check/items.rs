@@ -1539,6 +1539,24 @@ impl Checker {
                         };
                         for method in &ob.methods {
                             let mangled = format!("{}::{}::{}", m.name, ob.state_name, method.name);
+                            if method.attrs.iter().any(|a| a.name == "naked") {
+                                if !self.program.machines[mid as usize].smc {
+                                    self.error(
+                                        format!(
+                                            "`#[naked]` state method `{}` on `{}` requires `#[smc]` on `machine {}`",
+                                            method.name, m.name, m.name
+                                        ),
+                                        method.span,
+                                    );
+                                }
+                                let eid = self.register_naked_fn_decl(&mangled, method, Some((mid, sid)));
+                                self.program
+                                    .naked_state_methods
+                                    .entry((mid, method.name.clone()))
+                                    .or_default()
+                                    .insert(sid, eid);
+                                continue;
+                            }
                             let fid = self.register_fn_decl(&mangled, method);
                             self.program.functions[fid as usize].owner_state = Some((mid, sid));
                             let bnd_overlay = {
@@ -1576,6 +1594,109 @@ impl Checker {
                             for (mname, fid) in p_methods {
                                 c_methods.entry(mname).or_insert(fid);
                             }
+                        }
+                    }
+                    // Inherit missing `#[naked]` state methods top-down and create synthetic dispatch externs (#177).
+                    let naked_method_names: Vec<String> = self
+                        .program
+                        .naked_state_methods
+                        .keys()
+                        .filter(|(m_id, _)| *m_id == mid)
+                        .map(|(_, mn)| mn.clone())
+                        .collect();
+                    for mname in naked_method_names {
+                        for sid in 0..num_states {
+                            if let Some(pid) =
+                                self.program.machines[mid as usize].states[sid].parent
+                                && let Some(&peid) = self
+                                    .program
+                                    .naked_state_methods
+                                    .get(&(mid, mname.clone()))
+                                    .and_then(|mp| mp.get(&pid))
+                            {
+                                self.program
+                                    .naked_state_methods
+                                    .entry((mid, mname.clone()))
+                                    .or_default()
+                                    .entry(sid as u8)
+                                    .or_insert(peid);
+                            }
+                        }
+                        let state_eids: Vec<u32> = self
+                            .program
+                            .naked_state_methods
+                            .get(&(mid, mname.clone()))
+                            .map(|mp| mp.values().copied().collect())
+                            .unwrap_or_default();
+                        if let Some(&first_eid) = state_eids.first() {
+                            let base = self.program.externs[first_eid as usize].clone();
+                            let mut merged_clobbers: Option<Vec<String>> = base.clobbers.clone();
+                            let mut all_have_stack = base.stack_bytes.is_some();
+                            let mut max_stack = base.stack_bytes.unwrap_or(0);
+                            let mut all_have_wcet = base.wcet_tstates.is_some();
+                            let mut max_wcet = base.wcet_tstates.unwrap_or(0);
+                            let mut req_di = base.requires_di;
+                            for &eid in &state_eids[1..] {
+                                let ef = self.program.externs[eid as usize].clone();
+                                if ef.params.len() != base.params.len()
+                                    || ef
+                                        .params
+                                        .iter()
+                                        .zip(base.params.iter())
+                                        .any(|((_, t1, r1), (_, t2, r2))| {
+                                            t1 != t2 || !r1.eq_ignore_ascii_case(r2)
+                                        })
+                                    || ef.ret != base.ret
+                                {
+                                    self.error(
+                                        format!(
+                                            "`#[naked]` state method `{mname}` on `{}` has mismatched register ABI across states",
+                                            m.name
+                                        ),
+                                        m.span,
+                                    );
+                                }
+                                req_di |= ef.requires_di;
+                                match (&mut merged_clobbers, &ef.clobbers) {
+                                    (Some(mc), Some(ec)) => {
+                                        for c in ec {
+                                            if !mc.iter().any(|x| x.eq_ignore_ascii_case(c)) {
+                                                mc.push(c.clone());
+                                            }
+                                        }
+                                    }
+                                    _ => merged_clobbers = None,
+                                }
+                                if let Some(sb) = ef.stack_bytes {
+                                    max_stack = max_stack.max(sb);
+                                } else {
+                                    all_have_stack = false;
+                                }
+                                if let Some(wt) = ef.wcet_tstates {
+                                    max_wcet = max_wcet.max(wt);
+                                } else {
+                                    all_have_wcet = false;
+                                }
+                            }
+                            let disp_eid = self.program.externs.len() as u32;
+                            self.program.externs.push(IrExternFn {
+                                name: format!("{}_disp_{mname}", m.name),
+                                params: base.params,
+                                ret: base.ret,
+                                clobbers: merged_clobbers,
+                                requires_di: req_di,
+                                requires_banks: base.requires_banks,
+                                fixed_addr: None,
+                                no_callback: false,
+                                owner_state: None,
+                                wcet_tstates: all_have_wcet.then_some(max_wcet),
+                                stack_bytes: all_have_stack.then_some(max_stack),
+                                max_iters: None,
+                                loop_bounds: HashMap::new(),
+                            });
+                            self.program
+                                .naked_dispatch_externs
+                                .insert((mid, mname), disp_eid);
                         }
                     }
                     self.current_self_machine = None;
@@ -2921,6 +3042,10 @@ impl Checker {
                         };
                         for method in &ob.methods {
                             let mangled = format!("{}::{}::{}", m.name, ob.state_name, method.name);
+                            if method.attrs.iter().any(|a| a.name == "naked") {
+                                self.lower_naked_fn_body(&mangled, method, Some((mid, sid)));
+                                continue;
+                            }
                             let is_hook = method.name == "on_enter" || method.name == "on_exit";
                             if let Some(sig) = self.fn_sigs.get(&mangled).cloned() {
                                 let mut lowerer = FnLowerer::new(

@@ -1410,6 +1410,60 @@ impl<'a> FnLowerer<'a> {
                     match rty {
                         IrType::Bcd { digits } => return self.bcd_method(raddr, digits, method, args, expr.span),
                         IrType::Machine(mid) => {
+                            if let Some(disp_eid) = self
+                                .checker
+                                .program
+                                .naked_dispatch_externs
+                                .get(&(mid, method.clone()))
+                                .copied()
+                            {
+                                let ef = self.checker.program.externs[disp_eid as usize].clone();
+                                if ef.requires_di && !self.irq_disabled {
+                                    self.checker.error(
+                                        format!(
+                                            "calling `#[requires(di)]` method `{method}` requires interrupts disabled (`critical {{ ... }}` or `#[requires(di)]`)"
+                                        ),
+                                        expr.span,
+                                    );
+                                }
+                                if args.len() != ef.params.len() {
+                                    self.checker.error(
+                                        format!(
+                                            "`#[naked]` state method `{method}` expects {} argument(s), found {}",
+                                            ef.params.len(),
+                                            args.len()
+                                        ),
+                                        expr.span,
+                                    );
+                                    return None;
+                                }
+                                let mut arg_vals = Vec::with_capacity(args.len());
+                                for (arg, (_, pty, _)) in args.iter().zip(ef.params.iter()) {
+                                    let (av, aty) = self.lower_expr(arg, Some(pty))?;
+                                    if aty != *pty && aty != IrType::Never {
+                                        self.checker.error(
+                                            format!(
+                                                "type mismatch in `{method}` argument: expected `{pty:?}`, found `{aty:?}`"
+                                            ),
+                                            arg.span,
+                                        );
+                                        return None;
+                                    }
+                                    arg_vals.push(av);
+                                }
+                                let ret_ty = ef
+                                    .ret
+                                    .as_ref()
+                                    .map(|(t, _)| t.clone())
+                                    .unwrap_or(IrType::Unit);
+                                let dst = (ret_ty != IrType::Unit).then(|| self.fresh_val());
+                                self.emit(IrInst::ExternCall {
+                                    dst,
+                                    extern_fn: disp_eid,
+                                    args: arg_vals,
+                                });
+                                return Some((dst.unwrap_or(0), ret_ty));
+                            }
                             let mdef = self.checker.program.machines[mid as usize].clone();
                             // Dynamic transition: `ball.goto(StateB { ... })` or `ball.goto(StateB)`
                             if method == "goto" {

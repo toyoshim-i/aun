@@ -586,6 +586,10 @@ pub struct IrProgram {
     pub reentrant_budgets: HashMap<u32, ReentrantBudget>,
     /// Assembly bodies for `#[naked]` functions (`extern_id -> NakedAsmBody`) (#177).
     pub naked_bodies: HashMap<u32, NakedAsmBody>,
+    /// `#[naked]` per-state method implementations: `(machine_id, method_name) -> { state_id -> extern_id }` (#177).
+    pub naked_state_methods: HashMap<(u32, String), HashMap<u8, u32>>,
+    /// Synthetic dispatch-entry `extern_id` for `#[naked]` machine methods: `(machine_id, method_name) -> extern_id` (#177).
+    pub naked_dispatch_externs: HashMap<(u32, String), u32>,
     /// Compiled source file paths indexed by `Span::file_id`.
     pub source_files: Vec<String>,
     /// Function ID -> defining `file_id` (index into `source_files`).

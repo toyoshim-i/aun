@@ -72,6 +72,64 @@ pub(super) fn resolve_fn_target(
     sym
 }
 
+pub(super) fn resolve_extern_target(
+    program: &IrProgram,
+    plan: &OverlayPlan,
+    resolved_overlay_syms: &HashMap<String, u16>,
+    pass1_placeholders: bool,
+    eid: u32,
+) -> String {
+    let ef = &program.externs[eid as usize];
+    let sym = program
+        .naked_bodies
+        .get(&eid)
+        .and_then(|b| b.export_name.clone())
+        .unwrap_or_else(|| z80_sym(&ef.name));
+    let in_overlay = ef.owner_state.is_some_and(|st| {
+        plan.blobs
+            .iter()
+            .any(|b| (b.machine_id, b.state_id) == st)
+    });
+    if !in_overlay {
+        return sym;
+    }
+    if let Some(&addr) = resolved_overlay_syms.get(&sym) {
+        return format!("0x{addr:04X}");
+    }
+    if pass1_placeholders {
+        return format!("0x{:04X}", 0xF801u16.wrapping_add(eid as u16));
+    }
+    sym
+}
+
+pub(super) fn resolve_state_method_target(
+    program: &IrProgram,
+    plan: &OverlayPlan,
+    resolved_overlay_syms: &HashMap<String, u16>,
+    pass1_placeholders: bool,
+    mdef: &MachineDef,
+    st: &StateDef,
+    method: &str,
+) -> String {
+    if let Some(&fid) = st.methods.get(method) {
+        return resolve_fn_target(program, plan, resolved_overlay_syms, pass1_placeholders, fid);
+    }
+    if let Some(&eid) = program
+        .naked_state_methods
+        .get(&(mdef.id, method.to_string()))
+        .and_then(|mp| mp.get(&st.id))
+    {
+        return resolve_extern_target(
+            program,
+            plan,
+            resolved_overlay_syms,
+            pass1_placeholders,
+            eid,
+        );
+    }
+    "__aun_noop_ret".to_string()
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum IndexKey {
     Reg(RegLoc),
@@ -1341,6 +1399,11 @@ pub fn emit_z80_lir_with_overlays(
                 method_names.insert(m.clone());
             }
         }
+        for (mid, mname) in program.naked_state_methods.keys() {
+            if *mid == mdef.id {
+                method_names.insert(mname.clone());
+            }
+        }
         // Transition bitmask table (omitted in Release when transition checks are disabled!)
         if opts.check_transitions {
             asm.emit_item(crate::lir::LirItem::Blank).unwrap();
@@ -1356,14 +1419,22 @@ pub fn emit_z80_lir_with_overlays(
         if has_on_exit {
             needs_noop_ret = true;
             runtime::emit_dispatch_stub(
-                program,
-                plan,
-                resolved_overlay_syms,
-                pass1_placeholders,
                 mdef,
                 "on_exit",
                 false,
-                |st| st.on_exit,
+                |st| {
+                    st.on_exit
+                        .map(|fid| {
+                            resolve_fn_target(
+                                program,
+                                plan,
+                                resolved_overlay_syms,
+                                pass1_placeholders,
+                                fid,
+                            )
+                        })
+                        .unwrap_or_else(|| "__aun_noop_ret".to_string())
+                },
                 &mut asm,
             );
         }
@@ -1385,14 +1456,20 @@ pub fn emit_z80_lir_with_overlays(
         for method in &methods {
             needs_noop_ret = true;
             runtime::emit_dispatch_stub(
-                program,
-                plan,
-                resolved_overlay_syms,
-                pass1_placeholders,
                 mdef,
                 method,
                 mdef.smc,
-                |st| st.methods.get(method).copied(),
+                |st| {
+                    resolve_state_method_target(
+                        program,
+                        plan,
+                        resolved_overlay_syms,
+                        pass1_placeholders,
+                        mdef,
+                        st,
+                        method,
+                    )
+                },
                 &mut asm,
             );
         }
@@ -1404,13 +1481,15 @@ pub fn emit_z80_lir_with_overlays(
                         mdef,
                         to_state,
                         &methods,
-                        |fid| {
-                            resolve_fn_target(
+                        |st, method| {
+                            resolve_state_method_target(
                                 program,
                                 plan,
                                 resolved_overlay_syms,
                                 pass1_placeholders,
-                                fid,
+                                mdef,
+                                st,
+                                method,
                             )
                         },
                         &mut asm,
@@ -1678,7 +1757,7 @@ pub fn emit_overlay_blob_z80_lir(
 
     // Emit overlay-owned #[smc] per-state handler tables into their innermost overlay blob.
     if let Some(mdef) = program.machines.get(blob.machine_id as usize) {
-        let methods = runtime::smc_methods(mdef);
+        let methods = runtime::smc_methods(program, mdef);
         let has_boundaries = plan
             .machine_has_boundaries
             .get(blob.machine_id as usize)
@@ -1693,7 +1772,17 @@ pub fn emit_overlay_blob_z80_lir(
                         mdef,
                         to_state,
                         &methods,
-                        |fid| z80_sym(&program.functions[fid as usize].name),
+                        |st, method| {
+                            resolve_state_method_target(
+                                program,
+                                plan,
+                                &empty_resolved,
+                                false,
+                                mdef,
+                                st,
+                                method,
+                            )
+                        },
                         &mut asm,
                     );
                 }

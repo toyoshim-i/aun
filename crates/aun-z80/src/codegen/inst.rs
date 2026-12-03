@@ -6461,7 +6461,7 @@ impl<'a> EmitCtx<'a> {
 
                 // 5. If #[smc], patch direct JP target in RAM for each dispatched method
                 if mdef.smc {
-                    let methods = super::runtime::smc_methods(mdef);
+                    let methods = super::runtime::smc_methods(self.program, mdef);
                     if super::runtime::smc_uses_table_binder(mdef, methods.len(), false) {
                         emit_inst!(
                             self.asm,
@@ -6479,12 +6479,17 @@ impl<'a> EmitCtx<'a> {
                         self.clear_hl_tracking();
                         self.val_in_reg.clear();
                     } else {
+                        let st = &mdef.states[*to_state as usize];
                         for method in methods {
-                            let target = mdef.states[*to_state as usize]
-                                .methods
-                                .get(&method)
-                                .map(|&fid| z80_sym(&self.program.functions[fid as usize].name))
-                                .unwrap_or_else(|| "__aun_noop_ret".to_string());
+                            let target = super::resolve_state_method_target(
+                                self.program,
+                                self.plan,
+                                self.resolved_overlay_syms,
+                                self.pass1_placeholders,
+                                mdef,
+                                st,
+                                &method,
+                            );
                             emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::arg(&target)).unwrap();
                             emit_inst!(
                                 self.asm,

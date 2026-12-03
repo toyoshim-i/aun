@@ -20708,5 +20708,98 @@ fn z80_e2e_issue177_phase_b_naked_fn_abi_fn_ptr_and_inline_data() {
     assert_eq!(cpu.hl(), 0x1523, "Z80 mismatch on #177 Phase B:\n{}", out.asm_listing);
 }
 
+#[test]
+fn z80_e2e_issue177_phase_c_naked_state_method_direct_dispatch() {
+    let src = r#"
+        struct Ball {
+            x: u8,
+            vx: u8,
+        }
+
+        #[smc]
+        machine Game {
+            state Stage1;
+            state Stage2;
+            transitions {
+                Stage1 -> Stage2;
+            }
+            on Stage1 {
+                #[naked]
+                #[stack(2)]
+                #[wcet(60T)]
+                fn step_ball_fast(b: &mut Ball in HL) -> u8 in A clobbers(A, C, H, L, F) {
+                    asm!(
+                        "ld c, (hl)\n",
+                        "inc hl\n",
+                        "ld a, (hl)\n",
+                        "add a, c\n",
+                        "dec hl\n",
+                        "ld (hl), a\n",
+                        "ret\n",
+                    );
+                }
+            }
+            on Stage2 {
+                #[naked]
+                #[stack(2)]
+                #[wcet(60T)]
+                fn step_ball_fast(b: &mut Ball in HL) -> u8 in A clobbers(A, C, H, L, F) {
+                    asm!(
+                        "ld c, (hl)\n",
+                        "inc hl\n",
+                        "ld a, (hl)\n",
+                        "add a, a\n",
+                        "add a, c\n",
+                        "dec hl\n",
+                        "ld (hl), a\n",
+                        "ret\n",
+                    );
+                }
+            }
+        }
+
+        static mut G_GAME: Game;
+        static mut G_BALL: Ball;
+
+        pub fn main() -> u16 {
+            G_GAME = Game::new();
+            G_BALL.x = 10u8;
+            G_BALL.vx = 4u8;
+            // Stage1: x = 10 + 4 = 14 (0x0E)
+            let r1: u8 = G_GAME.step_ball_fast(&mut G_BALL);
+            G_GAME.goto(Stage2);
+            // Stage2: x = 14 + 2*4 = 22 (0x16)
+            let r2: u8 = G_GAME.step_ball_fast(&mut G_BALL);
+            ((r1 as u16) << 8u16) | (r2 as u16)
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front compile #177 Phase C");
+    let out = compile_z80(&prog).expect("z80 compile #177 Phase C");
+    assert!(
+        out.asm_listing.contains("Game_disp_step_ball_fast:\n    jp Game__Stage1__step_ball_fast"),
+        "SMC dispatch vector must jump directly to #[naked] state impl:\n{}",
+        out.asm_listing
+    );
+    assert!(
+        out.stack_analysis.max_stack_bytes.is_some(),
+        "#[naked] state method with #[stack(2)] must remain stack-bounded, unknowns={:?}",
+        out.stack_analysis.unknowns
+    );
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.sp = 0xBFFF;
+    cpu.write8(0xFFFF, 0x76);
+    cpu.push16(0xFFFF);
+    cpu.pc = out.code_origin;
+    cpu.halted = false;
+    while !cpu.halted {
+        assert!(cpu.steps < 50_000, "Z80 timeout on #177 Phase C:\n{}", out.asm_listing);
+        cpu.step(&mut hal);
+    }
+    assert_eq!(cpu.hl(), 0x0E16, "Z80 mismatch on #177 Phase C:\n{}", out.asm_listing);
+}
+
 #[path = "support/lir_effects.rs"]
 mod lir_effects;

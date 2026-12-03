@@ -4,11 +4,16 @@ use crate::lir::{LirEmission, Reg8, Reg16};
 use aun_ir::*;
 use std::collections::HashMap;
 
-pub(super) fn smc_methods(mdef: &MachineDef) -> Vec<String> {
+pub(super) fn smc_methods(program: &IrProgram, mdef: &MachineDef) -> Vec<String> {
     let mut methods: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for st in &mdef.states {
         for m in st.methods.keys() {
             methods.insert(m.clone());
+        }
+    }
+    for (mid, mname) in program.naked_state_methods.keys() {
+        if *mid == mdef.id {
+            methods.insert(mname.clone());
         }
     }
     methods.into_iter().collect()
@@ -103,10 +108,10 @@ pub(super) fn emit_smc_state_table<F>(
     mdef: &MachineDef,
     state_id: u8,
     methods: &[String],
-    resolve_fn: F,
+    resolve_target: F,
     asm: &mut LirEmission,
 ) where
-    F: Fn(u32) -> String,
+    F: Fn(&StateDef, &str) -> String,
 {
     let tbl_lbl = smc_table_label(mdef, state_id);
     asm.emit_item(crate::lir::LirItem::Blank).unwrap();
@@ -114,11 +119,7 @@ pub(super) fn emit_smc_state_table<F>(
         .unwrap();
     let st = &mdef.states[state_id as usize];
     for method in methods {
-        let target = st
-            .methods
-            .get(method)
-            .map(|&fid| resolve_fn(fid))
-            .unwrap_or_else(|| "__aun_noop_ret".to_string());
+        let target = resolve_target(st, method);
         asm.emit_item(crate::lir::LirItem::DataWords(vec![b::expr(b::arg(
             &(target),
         ))]))
@@ -127,17 +128,13 @@ pub(super) fn emit_smc_state_table<F>(
 }
 
 pub(super) fn emit_dispatch_stub<F>(
-    program: &IrProgram,
-    plan: &crate::overlay::OverlayPlan,
-    resolved_overlay_syms: &HashMap<String, u16>,
-    pass1_placeholders: bool,
     mdef: &MachineDef,
     method: &str,
     use_smc: bool,
-    resolve_fn: F,
+    resolve_target: F,
     asm: &mut LirEmission,
 ) where
-    F: Fn(&StateDef) -> Option<u32>,
+    F: Fn(&StateDef) -> String,
 {
     let vtbl_lbl = format!("{}_vtbl_{method}", mdef.name);
     let disp_lbl = format!("{}_disp_{method}", mdef.name);
@@ -147,17 +144,7 @@ pub(super) fn emit_dispatch_stub<F>(
         asm.emit_item(crate::lir::LirItem::Label(format!("{}", vtbl_lbl)))
             .unwrap();
         for st in &mdef.states {
-            let target = resolve_fn(st)
-                .map(|fid| {
-                    super::resolve_fn_target(
-                        program,
-                        plan,
-                        resolved_overlay_syms,
-                        pass1_placeholders,
-                        fid,
-                    )
-                })
-                .unwrap_or_else(|| "__aun_noop_ret".to_string());
+            let target = resolve_target(st);
             asm.emit_item(crate::lir::LirItem::DataWords(vec![b::expr(b::arg(
                 &(target),
             ))]))
@@ -169,17 +156,7 @@ pub(super) fn emit_dispatch_stub<F>(
         .unwrap();
     if use_smc {
         // Self-modifying direct JP (10T, 3B) — patched in RAM on every transition
-        let init_target = resolve_fn(&mdef.states[mdef.initial_state as usize])
-            .map(|fid| {
-                super::resolve_fn_target(
-                    program,
-                    plan,
-                    resolved_overlay_syms,
-                    pass1_placeholders,
-                    fid,
-                )
-            })
-            .unwrap_or_else(|| "__aun_noop_ret".to_string());
+        let init_target = resolve_target(&mdef.states[mdef.initial_state as usize]);
         emit_inst!(asm, Jp, b::arg(&init_target)).unwrap();
     } else {
         // Table-driven dispatch preserving HL = self
@@ -2796,7 +2773,7 @@ pub(super) fn emit_swap_tables_and_trampolines(
         emit_inst!(asm, Ld, b::mem(b::r16(Reg16::HL)), b::imm(0)).unwrap();
 
         if mdef.smc {
-            let methods = smc_methods(mdef);
+            let methods = smc_methods(program, mdef);
             let has_boundaries = plan.machine_has_boundaries[key.machine_id as usize];
             if smc_uses_table_binder(mdef, methods.len(), has_boundaries) {
                 let tbl_sym = smc_table_label(mdef, key.to_state);
@@ -2816,20 +2793,17 @@ pub(super) fn emit_swap_tables_and_trampolines(
                 emit_inst!(asm, Ld, b::r16(Reg16::HL), b::arg(&tbl_ref)).unwrap();
                 emit_inst!(asm, Call, b::arg(&smc_bind_label(mdef))).unwrap();
             } else {
+                let st = &mdef.states[key.to_state as usize];
                 for method in methods {
-                    let target = mdef.states[key.to_state as usize]
-                        .methods
-                        .get(&method)
-                        .map(|&fid| {
-                            super::resolve_fn_target(
-                                program,
-                                plan,
-                                resolved_overlay_syms,
-                                pass1_placeholders,
-                                fid,
-                            )
-                        })
-                        .unwrap_or_else(|| "__aun_noop_ret".to_string());
+                    let target = super::resolve_state_method_target(
+                        program,
+                        plan,
+                        resolved_overlay_syms,
+                        pass1_placeholders,
+                        mdef,
+                        st,
+                        &method,
+                    );
                     emit_inst!(asm, Ld, b::r16(Reg16::HL), b::arg(&target)).unwrap();
                     emit_inst!(
                         asm,
