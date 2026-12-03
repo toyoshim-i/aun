@@ -5,6 +5,29 @@ use super::*;
 /// Tracks which fixed/relocatable memory addresses currently match `HL`, `DE`, and `A`
 /// (and which `(ix + d)` 16-bit pair currently matches `HL`, `DE`, `BC`, or private RAM),
 /// propagating states into intra-function `_bb<digits>` labels via predecessor intersection.
+fn r8_idx(name: &str) -> Option<usize> {
+    match name {
+        "b" => Some(0),
+        "c" => Some(1),
+        "d" => Some(2),
+        "e" => Some(3),
+        "h" => Some(4),
+        "l" => Some(5),
+        _ => None,
+    }
+}
+
+fn r8_from_idx(idx: usize) -> crate::lir::Reg8 {
+    match idx {
+        0 => crate::lir::Reg8::B,
+        1 => crate::lir::Reg8::C,
+        2 => crate::lir::Reg8::D,
+        3 => crate::lir::Reg8::E,
+        4 => crate::lir::Reg8::H,
+        _ => crate::lir::Reg8::L,
+    }
+}
+
 #[derive(Clone, Default, PartialEq, Eq)]
 struct RegCache {
     hl_addrs: HashSet<MemAddr>,
@@ -14,6 +37,10 @@ struct RegCache {
     de_ix_disp: Option<i8>,
     bc_ix_disp: Option<i8>,
     a_ix_disp: Option<i8>,
+    a_iy_disp: Option<i8>,
+    /// Single-byte `(ix + d)` / `(iy + d)` cache for `[B, C, D, E, H, L]` (#200).
+    r8_ix_disp: [Option<i8>; 6],
+    r8_iy_disp: [Option<i8>; 6],
     /// Private RAM slots currently holding the exact 16-bit value of `(ix + d)`.
     ix_disp_in_mem: HashMap<i8, MemAddr>,
     a_eq_reg: Option<char>,
@@ -32,6 +59,9 @@ impl RegCache {
         self.de_ix_disp = None;
         self.bc_ix_disp = None;
         self.a_ix_disp = None;
+        self.a_iy_disp = None;
+        self.r8_ix_disp = [None; 6];
+        self.r8_iy_disp = [None; 6];
         self.ix_disp_in_mem.clear();
         self.a_eq_reg = None;
         self.a_imm = None;
@@ -45,7 +75,13 @@ impl RegCache {
         self.de_ix_disp = None;
         self.bc_ix_disp = None;
         self.a_ix_disp = None;
+        self.r8_ix_disp = [None; 6];
         self.ix_disp_in_mem.clear();
+    }
+
+    fn clear_iy_caches(&mut self) {
+        self.a_iy_disp = None;
+        self.r8_iy_disp = [None; 6];
     }
 
     fn invalidate_ix_byte(&mut self, wd: i8) {
@@ -67,8 +103,108 @@ impl RegCache {
         if self.a_ix_disp == Some(wd) {
             self.a_ix_disp = None;
         }
+        for slot in &mut self.r8_ix_disp {
+            if *slot == Some(wd) {
+                *slot = None;
+            }
+        }
         self.ix_disp_in_mem
             .retain(|&d, _| wd != d && d.checked_add(1) != Some(wd));
+    }
+
+    fn invalidate_iy_byte(&mut self, wd: i8) {
+        if self.a_iy_disp == Some(wd) {
+            self.a_iy_disp = None;
+        }
+        for slot in &mut self.r8_iy_disp {
+            if *slot == Some(wd) {
+                *slot = None;
+            }
+        }
+    }
+
+    fn invalidate_r8(&mut self, reg: &str) {
+        match reg {
+            "b" => {
+                self.r8_ix_disp[0] = None;
+                self.r8_iy_disp[0] = None;
+            }
+            "c" => {
+                self.r8_ix_disp[1] = None;
+                self.r8_iy_disp[1] = None;
+            }
+            "bc" => {
+                self.r8_ix_disp[0] = None;
+                self.r8_ix_disp[1] = None;
+                self.r8_iy_disp[0] = None;
+                self.r8_iy_disp[1] = None;
+            }
+            "d" => {
+                self.r8_ix_disp[2] = None;
+                self.r8_iy_disp[2] = None;
+            }
+            "e" => {
+                self.r8_ix_disp[3] = None;
+                self.r8_iy_disp[3] = None;
+            }
+            "de" => {
+                self.r8_ix_disp[2] = None;
+                self.r8_ix_disp[3] = None;
+                self.r8_iy_disp[2] = None;
+                self.r8_iy_disp[3] = None;
+            }
+            "h" => {
+                self.r8_ix_disp[4] = None;
+                self.r8_iy_disp[4] = None;
+            }
+            "l" => {
+                self.r8_ix_disp[5] = None;
+                self.r8_iy_disp[5] = None;
+            }
+            "hl" => {
+                self.r8_ix_disp[4] = None;
+                self.r8_ix_disp[5] = None;
+                self.r8_iy_disp[4] = None;
+                self.r8_iy_disp[5] = None;
+            }
+            _ => {}
+        }
+    }
+
+    fn find_r8_for_ix_byte(&self, d: i8) -> Option<crate::lir::Reg8> {
+        for (idx, &slot) in self.r8_ix_disp.iter().enumerate() {
+            if slot == Some(d) {
+                return Some(r8_from_idx(idx));
+            }
+        }
+        if self.hl_ix_disp == Some(d) {
+            return Some(crate::lir::Reg8::L);
+        }
+        if self.hl_ix_disp.and_then(|hd| hd.checked_add(1)) == Some(d) {
+            return Some(crate::lir::Reg8::H);
+        }
+        if self.de_ix_disp == Some(d) {
+            return Some(crate::lir::Reg8::E);
+        }
+        if self.de_ix_disp.and_then(|dd| dd.checked_add(1)) == Some(d) {
+            return Some(crate::lir::Reg8::D);
+        }
+        if self.bc_ix_disp == Some(d) {
+            return Some(crate::lir::Reg8::C);
+        }
+        if self.bc_ix_disp.and_then(|bd| bd.checked_add(1)) == Some(d) {
+            return Some(crate::lir::Reg8::B);
+        }
+        None
+    }
+
+    fn find_r8_for_iy_byte(&self, d: i8) -> Option<crate::lir::Reg8> {
+        for (idx, &slot) in self.r8_iy_disp.iter().enumerate() {
+            if slot == Some(d) {
+                return Some(r8_from_idx(idx));
+            }
+        }
+        None
     }
 
     fn intersect_with(&mut self, other: &RegCache) {
@@ -86,6 +222,17 @@ impl RegCache {
         }
         if self.a_ix_disp != other.a_ix_disp {
             self.a_ix_disp = None;
+        }
+        if self.a_iy_disp != other.a_iy_disp {
+            self.a_iy_disp = None;
+        }
+        for k in 0..6 {
+            if self.r8_ix_disp[k] != other.r8_ix_disp[k] {
+                self.r8_ix_disp[k] = None;
+            }
+            if self.r8_iy_disp[k] != other.r8_iy_disp[k] {
+                self.r8_iy_disp[k] = None;
+            }
         }
         self.ix_disp_in_mem
             .retain(|k, v| other.ix_disp_in_mem.get(k) == Some(v));
@@ -480,6 +627,7 @@ pub(super) fn eliminate_redundant_reg_reloads(
                         i = ni + 1;
                         continue;
                     }
+                    cache.invalidate_r8(if to_hl { "hl" } else { "de" });
                     if to_hl && cache.de_ix_disp == Some(d0) {
                         out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::H), b::Arg::R8(crate::lir::Reg8::D)])));
                         out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::L), b::Arg::R8(crate::lir::Reg8::E)])));
@@ -568,41 +716,19 @@ pub(super) fn eliminate_redundant_reg_reloads(
                             i += 1;
                             continue;
                         }
-                        if cache.hl_ix_disp == Some(d) {
-                            out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::A), b::Arg::R8(crate::lir::Reg8::L)])));
+                        if let Some(reg) = cache.find_r8_for_ix_byte(d) {
+                            out.push(LirLine::from(b::build(
+                                b::Opcode::Ld,
+                                vec![b::Arg::R8(crate::lir::Reg8::A), b::Arg::R8(reg)],
+                            )));
                             cache.a_addrs.clear();
                             cache.a_ix_disp = Some(d);
-                            cache.a_eq_reg = None;
-                            cache.a_imm = None;
-                            changed = true;
-                            i += 1;
-                            continue;
-                        }
-                        if cache.hl_ix_disp.and_then(|hd| hd.checked_add(1)) == Some(d) {
-                            out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::A), b::Arg::R8(crate::lir::Reg8::H)])));
-                            cache.a_addrs.clear();
-                            cache.a_ix_disp = Some(d);
-                            cache.a_eq_reg = None;
-                            cache.a_imm = None;
-                            changed = true;
-                            i += 1;
-                            continue;
-                        }
-                        if cache.de_ix_disp == Some(d) {
-                            out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::A), b::Arg::R8(crate::lir::Reg8::E)])));
-                            cache.a_addrs.clear();
-                            cache.a_ix_disp = Some(d);
-                            cache.a_eq_reg = None;
-                            cache.a_imm = None;
-                            changed = true;
-                            i += 1;
-                            continue;
-                        }
-                        if cache.de_ix_disp.and_then(|dd| dd.checked_add(1)) == Some(d) {
-                            out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::A), b::Arg::R8(crate::lir::Reg8::D)])));
-                            cache.a_addrs.clear();
-                            cache.a_ix_disp = Some(d);
-                            cache.a_eq_reg = None;
+                            cache.a_iy_disp = None;
+                            cache.a_eq_reg = match reg {
+                                crate::lir::Reg8::B => Some('b'),
+                                crate::lir::Reg8::C => Some('c'),
+                                _ => None,
+                            };
                             cache.a_imm = None;
                             changed = true;
                             i += 1;
@@ -610,9 +736,145 @@ pub(super) fn eliminate_redundant_reg_reloads(
                         }
                         cache.a_addrs.clear();
                         cache.a_ix_disp = Some(d);
+                        cache.a_iy_disp = None;
                         cache.a_eq_reg = None;
                         cache.a_imm = None;
                         out.push(lines[i].clone());
+                        i += 1;
+                        continue;
+                    }
+                    if dst_l == "a"
+                        && let Some(d) = iy_displacement(&ops[1])
+                    {
+                        if cache.a_iy_disp == Some(d) {
+                            changed = true;
+                            i += 1;
+                            continue;
+                        }
+                        if let Some(reg) = cache.find_r8_for_iy_byte(d) {
+                            out.push(LirLine::from(b::build(
+                                b::Opcode::Ld,
+                                vec![b::Arg::R8(crate::lir::Reg8::A), b::Arg::R8(reg)],
+                            )));
+                            cache.a_addrs.clear();
+                            cache.a_ix_disp = None;
+                            cache.a_iy_disp = Some(d);
+                            cache.a_eq_reg = match reg {
+                                crate::lir::Reg8::B => Some('b'),
+                                crate::lir::Reg8::C => Some('c'),
+                                _ => None,
+                            };
+                            cache.a_imm = None;
+                            changed = true;
+                            i += 1;
+                            continue;
+                        }
+                        cache.a_addrs.clear();
+                        cache.a_ix_disp = None;
+                        cache.a_iy_disp = Some(d);
+                        cache.a_eq_reg = None;
+                        cache.a_imm = None;
+                        out.push(lines[i].clone());
+                        i += 1;
+                        continue;
+                    }
+                    if let Some(ri) = r8_idx(&dst_l)
+                        && let Some(d) = ix_displacement(&ops[1])
+                    {
+                        let dst_reg = r8_from_idx(ri);
+                        if cache.r8_ix_disp[ri] == Some(d) {
+                            changed = true;
+                            i += 1;
+                            continue;
+                        }
+                        let fwd_reg = if cache.a_ix_disp == Some(d) {
+                            Some(crate::lir::Reg8::A)
+                        } else {
+                            cache.find_r8_for_ix_byte(d)
+                        };
+                        cache.invalidate_r8(&dst_l);
+                        match dst_l.as_str() {
+                            "b" | "c" => {
+                                cache.bc_ix_disp = None;
+                                if cache.a_eq_reg == Some(dst_l.chars().next().unwrap()) {
+                                    cache.a_eq_reg = None;
+                                }
+                            }
+                            "d" | "e" => {
+                                cache.de_addrs.clear();
+                                cache.de_ix_disp = None;
+                                cache.de_imm = None;
+                            }
+                            "h" | "l" => {
+                                cache.hl_addrs.clear();
+                                cache.hl_ix_disp = None;
+                                cache.hl_base_off = None;
+                            }
+                            _ => {}
+                        }
+                        cache.r8_ix_disp[ri] = Some(d);
+                        if let Some(sr) = fwd_reg {
+                            if sr == crate::lir::Reg8::A && matches!(dst_l.as_str(), "b" | "c") {
+                                cache.a_eq_reg = Some(dst_l.chars().next().unwrap());
+                            }
+                            out.push(LirLine::from(b::build(
+                                b::Opcode::Ld,
+                                vec![b::Arg::R8(dst_reg), b::Arg::R8(sr)],
+                            )));
+                            changed = true;
+                        } else {
+                            out.push(lines[i].clone());
+                        }
+                        i += 1;
+                        continue;
+                    }
+                    if let Some(ri) = r8_idx(&dst_l)
+                        && let Some(d) = iy_displacement(&ops[1])
+                    {
+                        let dst_reg = r8_from_idx(ri);
+                        if cache.r8_iy_disp[ri] == Some(d) {
+                            changed = true;
+                            i += 1;
+                            continue;
+                        }
+                        let fwd_reg = if cache.a_iy_disp == Some(d) {
+                            Some(crate::lir::Reg8::A)
+                        } else {
+                            cache.find_r8_for_iy_byte(d)
+                        };
+                        cache.invalidate_r8(&dst_l);
+                        match dst_l.as_str() {
+                            "b" | "c" => {
+                                cache.bc_ix_disp = None;
+                                if cache.a_eq_reg == Some(dst_l.chars().next().unwrap()) {
+                                    cache.a_eq_reg = None;
+                                }
+                            }
+                            "d" | "e" => {
+                                cache.de_addrs.clear();
+                                cache.de_ix_disp = None;
+                                cache.de_imm = None;
+                            }
+                            "h" | "l" => {
+                                cache.hl_addrs.clear();
+                                cache.hl_ix_disp = None;
+                                cache.hl_base_off = None;
+                            }
+                            _ => {}
+                        }
+                        cache.r8_iy_disp[ri] = Some(d);
+                        if let Some(sr) = fwd_reg {
+                            if sr == crate::lir::Reg8::A && matches!(dst_l.as_str(), "b" | "c") {
+                                cache.a_eq_reg = Some(dst_l.chars().next().unwrap());
+                            }
+                            out.push(LirLine::from(b::build(
+                                b::Opcode::Ld,
+                                vec![b::Arg::R8(dst_reg), b::Arg::R8(sr)],
+                            )));
+                            changed = true;
+                        } else {
+                            out.push(lines[i].clone());
+                        }
                         i += 1;
                         continue;
                     }
@@ -818,6 +1080,7 @@ pub(super) fn eliminate_redundant_reg_reloads(
                             }
                         }
                         // Update cache for the loaded register
+                        cache.invalidate_r8(&dst_l);
                         match dst_l.as_str() {
                             "hl" => {
                                 cache.hl_addrs.clear();
@@ -835,6 +1098,7 @@ pub(super) fn eliminate_redundant_reg_reloads(
                                 cache.a_addrs.clear();
                                 cache.a_addrs.insert(addr);
                                 cache.a_ix_disp = None;
+                                cache.a_iy_disp = None;
                                 cache.a_eq_reg = None;
                                 cache.a_imm = None;
                             }
@@ -866,6 +1130,9 @@ pub(super) fn eliminate_redundant_reg_reloads(
                             }
                             "ix" => {
                                 cache.clear_ix_caches();
+                            }
+                            "iy" => {
+                                cache.clear_iy_caches();
                             }
                             _ => {}
                         }
@@ -912,6 +1179,7 @@ pub(super) fn eliminate_redundant_reg_reloads(
                             cur_private.is_some_and(|r| in_private_ranges(addr, uchiguri_base, r));
                         if !is_priv_store {
                             cache.clear_ix_caches();
+                            cache.clear_iy_caches();
                         }
                         match src_l.as_str() {
                             "hl" => {
@@ -962,9 +1230,13 @@ pub(super) fn eliminate_redundant_reg_reloads(
                         }
                         if let Some(wd) = ix_displacement(&ops[0]) {
                             cache.invalidate_ix_byte(wd);
+                            cache.clear_iy_caches();
                             if src_l == "a" {
                                 cache.a_ix_disp = Some(wd);
-                            } else if (src_l == "l" || src_l == "e")
+                            } else if let Some(ri) = r8_idx(&src_l) {
+                                cache.r8_ix_disp[ri] = Some(wd);
+                            }
+                            if (src_l == "l" || src_l == "e")
                                 && let Some(ni) = next_plain_inst(lines, &kinds, i + 1)
                                 && let RuleKind::Inst {
                                     mnemonic: m2,
@@ -1012,8 +1284,17 @@ pub(super) fn eliminate_redundant_reg_reloads(
                                 i = ni + 1;
                                 continue;
                             }
+                        } else if let Some(wd) = iy_displacement(&ops[0]) {
+                            cache.invalidate_iy_byte(wd);
+                            cache.clear_ix_caches();
+                            if src_l == "a" {
+                                cache.a_iy_disp = Some(wd);
+                            } else if let Some(ri) = r8_idx(&src_l) {
+                                cache.r8_iy_disp[ri] = Some(wd);
+                            }
                         } else {
                             cache.clear_ix_caches();
+                            cache.clear_iy_caches();
                         }
                         out.push(lines[i].clone());
                         i += 1;
@@ -1095,6 +1376,7 @@ pub(super) fn eliminate_redundant_reg_reloads(
                     {
                         cache.de_addrs = cache.hl_addrs.clone();
                         cache.de_ix_disp = cache.hl_ix_disp;
+                        cache.invalidate_r8("de");
                         cache.de_imm = None;
                         out.push(lines[i].clone());
                         for line in &lines[i + 1..=ni] {
@@ -1119,6 +1401,7 @@ pub(super) fn eliminate_redundant_reg_reloads(
                     {
                         cache.hl_addrs = cache.de_addrs.clone();
                         cache.hl_ix_disp = cache.de_ix_disp;
+                        cache.invalidate_r8("hl");
                         cache.hl_base_off = None;
                         out.push(lines[i].clone());
                         for line in &lines[i + 1..=ni] {
@@ -1143,6 +1426,7 @@ pub(super) fn eliminate_redundant_reg_reloads(
                                 && ops2[1].eq_ignore_ascii_case("h")))
                     {
                         cache.bc_ix_disp = cache.hl_ix_disp;
+                        cache.invalidate_r8("bc");
                         cache.a_eq_reg = None;
                         out.push(lines[i].clone());
                         for line in &lines[i + 1..=ni] {
@@ -1166,6 +1450,7 @@ pub(super) fn eliminate_redundant_reg_reloads(
                                 && ops2[1].eq_ignore_ascii_case("d")))
                     {
                         cache.bc_ix_disp = cache.de_ix_disp;
+                        cache.invalidate_r8("bc");
                         cache.a_eq_reg = None;
                         out.push(lines[i].clone());
                         for line in &lines[i + 1..=ni] {
@@ -1190,6 +1475,7 @@ pub(super) fn eliminate_redundant_reg_reloads(
                     {
                         cache.hl_addrs.clear();
                         cache.hl_ix_disp = cache.bc_ix_disp;
+                        cache.invalidate_r8("hl");
                         cache.hl_base_off = None;
                         out.push(lines[i].clone());
                         for line in &lines[i + 1..=ni] {
@@ -1200,6 +1486,7 @@ pub(super) fn eliminate_redundant_reg_reloads(
                     }
 
                     // Register-to-register or immediate load invalidates only the modified register
+                    cache.invalidate_r8(&dst_l);
                     match dst_l.as_str() {
                         "hl" | "h" | "l" => {
                             cache.hl_addrs.clear();
@@ -1228,6 +1515,7 @@ pub(super) fn eliminate_redundant_reg_reloads(
                             }
                             cache.a_addrs.clear();
                             cache.a_ix_disp = None;
+                            cache.a_iy_disp = None;
                             cache.a_eq_reg = match src_l.as_str() {
                                 "b" => Some('b'),
                                 "c" => Some('c'),
@@ -1262,6 +1550,9 @@ pub(super) fn eliminate_redundant_reg_reloads(
                         "ix" => {
                             cache.clear_ix_caches();
                         }
+                        "iy" => {
+                            cache.clear_iy_caches();
+                        }
                         _ => {}
                     }
                     out.push(lines[i].clone());
@@ -1277,6 +1568,10 @@ pub(super) fn eliminate_redundant_reg_reloads(
                 {
                     std::mem::swap(&mut cache.hl_addrs, &mut cache.de_addrs);
                     std::mem::swap(&mut cache.hl_ix_disp, &mut cache.de_ix_disp);
+                    cache.r8_ix_disp.swap(2, 4);
+                    cache.r8_ix_disp.swap(3, 5);
+                    cache.r8_iy_disp.swap(2, 4);
+                    cache.r8_iy_disp.swap(3, 5);
                     cache.hl_base_off = None;
                     cache.de_imm = None;
                     out.push(lines[i].clone());
@@ -1287,6 +1582,34 @@ pub(super) fn eliminate_redundant_reg_reloads(
                 // Pure flag-only instructions preserve caches (but overwrite flags!)
                 if matches!(mnemonic.as_str(), "bit" | "cp") {
                     cache.a_zero_flags = false;
+                    if mnemonic == "cp"
+                        && ops.len() == 1
+                        && let Some(reg) = ix_displacement(&ops[0])
+                            .and_then(|d| {
+                                if cache.a_ix_disp == Some(d) {
+                                    Some(crate::lir::Reg8::A)
+                                } else {
+                                    cache.find_r8_for_ix_byte(d)
+                                }
+                            })
+                            .or_else(|| {
+                                iy_displacement(&ops[0]).and_then(|d| {
+                                    if cache.a_iy_disp == Some(d) {
+                                        Some(crate::lir::Reg8::A)
+                                    } else {
+                                        cache.find_r8_for_iy_byte(d)
+                                    }
+                                })
+                            })
+                    {
+                        out.push(LirLine::from(b::build(
+                            b::Opcode::Cp,
+                            vec![b::Arg::R8(reg)],
+                        )));
+                        changed = true;
+                        i += 1;
+                        continue;
+                    }
                     out.push(lines[i].clone());
                     i += 1;
                     continue;
@@ -1296,10 +1619,57 @@ pub(super) fn eliminate_redundant_reg_reloads(
                     "add" | "adc" | "sub" | "sbc" | "and" | "or" | "xor" | "cpl" | "neg"
                         | "rlca" | "rrca" | "rla" | "rra"
                 ) {
+                    let mut emitted_alu_override: Option<LirLine> = None;
+                    if let Some(alu_op) = match mnemonic.as_str() {
+                        "or" if ops.len() == 1 => Some((b::Opcode::Or, 0usize, false)),
+                        "and" if ops.len() == 1 => Some((b::Opcode::And, 0usize, false)),
+                        "xor" if ops.len() == 1 => Some((b::Opcode::Xor, 0usize, false)),
+                        "sub" if ops.len() == 1 => Some((b::Opcode::Sub, 0usize, false)),
+                        "add" if ops.len() == 2 && ops[0].eq_ignore_ascii_case("a") => {
+                            Some((b::Opcode::Add, 1usize, true))
+                        }
+                        "adc" if ops.len() == 2 && ops[0].eq_ignore_ascii_case("a") => {
+                            Some((b::Opcode::Adc, 1usize, true))
+                        }
+                        "sbc" if ops.len() == 2 && ops[0].eq_ignore_ascii_case("a") => {
+                            Some((b::Opcode::Sbc, 1usize, true))
+                        }
+                        _ => None,
+                    } {
+                        let (opcode, rhs_idx, has_a_dst) = alu_op;
+                        let rhs_op = &ops[rhs_idx];
+                        let fwd_reg = ix_displacement(rhs_op)
+                            .and_then(|d| {
+                                if cache.a_ix_disp == Some(d) {
+                                    Some(crate::lir::Reg8::A)
+                                } else {
+                                    cache.find_r8_for_ix_byte(d)
+                                }
+                            })
+                            .or_else(|| {
+                                iy_displacement(rhs_op).and_then(|d| {
+                                    if cache.a_iy_disp == Some(d) {
+                                        Some(crate::lir::Reg8::A)
+                                    } else {
+                                        cache.find_r8_for_iy_byte(d)
+                                    }
+                                })
+                            });
+                        if let Some(reg) = fwd_reg {
+                            let args = if has_a_dst {
+                                vec![b::Arg::R8(crate::lir::Reg8::A), b::Arg::R8(reg)]
+                            } else {
+                                vec![b::Arg::R8(reg)]
+                            };
+                            emitted_alu_override = Some(LirLine::from(b::build(opcode, args)));
+                            changed = true;
+                        }
+                    }
                     if ops.first().is_some_and(|o| o.eq_ignore_ascii_case("hl")) {
                         cache.a_zero_flags = false;
                         cache.hl_addrs.clear();
                         cache.hl_ix_disp = None;
+                        cache.invalidate_r8("hl");
                         if mnemonic == "add"
                             && ops.get(1).is_some_and(|o| o.eq_ignore_ascii_case("de"))
                             && let (Some((b, o)), Some(k)) = (cache.hl_base_off, cache.de_imm)
@@ -1311,6 +1681,9 @@ pub(super) fn eliminate_redundant_reg_reloads(
                     } else if ops.first().is_some_and(|o| o.eq_ignore_ascii_case("ix")) {
                         cache.a_zero_flags = false;
                         cache.clear_ix_caches();
+                    } else if ops.first().is_some_and(|o| o.eq_ignore_ascii_case("iy")) {
+                        cache.a_zero_flags = false;
+                        cache.clear_iy_caches();
                     } else {
                         let is_or_a =
                             mnemonic == "or" && ops.len() == 1 && ops[0].eq_ignore_ascii_case("a");
@@ -1327,12 +1700,14 @@ pub(super) fn eliminate_redundant_reg_reloads(
                             }
                             cache.a_addrs.clear();
                             cache.a_ix_disp = None;
+                            cache.a_iy_disp = None;
                             cache.a_eq_reg = None;
                             cache.a_imm = Some(0);
                             cache.a_zero_flags = true;
                         } else if !is_or_a {
                             cache.a_addrs.clear();
                             cache.a_ix_disp = None;
+                            cache.a_iy_disp = None;
                             cache.a_eq_reg = None;
                             cache.a_imm = None;
                             cache.a_zero_flags = false;
@@ -1340,7 +1715,7 @@ pub(super) fn eliminate_redundant_reg_reloads(
                             cache.a_zero_flags = false;
                         }
                     }
-                    out.push(lines[i].clone());
+                    out.push(emitted_alu_override.unwrap_or_else(|| lines[i].clone()));
                     i += 1;
                     continue;
                 }
@@ -1386,6 +1761,7 @@ pub(super) fn eliminate_redundant_reg_reloads(
                     _ => None,
                 };
                 if let Some(r) = reg_target {
+                    cache.invalidate_r8(&r);
                     if matches!(r.as_str(), "a" | "b" | "c" | "d" | "e" | "h" | "l" | "af") {
                         cache.a_zero_flags = false;
                     }
@@ -1411,8 +1787,12 @@ pub(super) fn eliminate_redundant_reg_reloads(
                         "a" | "af" => {
                             cache.a_addrs.clear();
                             cache.a_ix_disp = None;
+                            cache.a_iy_disp = None;
                             cache.a_eq_reg = None;
                             cache.a_imm = None;
+                        }
+                        "iy" => {
+                            cache.clear_iy_caches();
                         }
                         "b" => {
                             cache.bc_ix_disp = None;

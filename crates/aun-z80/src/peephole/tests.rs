@@ -1838,3 +1838,63 @@ foo:
             assert_eq!(saved,expected_save,"{barrier}: {}",out.join("\n"));
         }
     }
+
+    #[test]
+    fn issue200_forwards_adjacent_u8_indexed_loads_alu_and_iy_fallthrough() {
+        // 1. Adjacent u8 load into C then A forwards through C
+        let src1 = "\
+tick_ref:
+    ld c, (ix + 0)
+    ld a, (ix + 0)
+    or a
+    jr z, tick_ref_bb1
+    dec c
+    ld (ix + 0), c
+tick_ref_bb1:
+    ld a, c
+    ret
+";
+        let got1 = optimize_asm(src1);
+        assert!(
+            got1.contains("ld a, c") && got1.matches("ld a, (ix + 0)").count() == 0,
+            "issue #200(1): adjacent ld c,(ix+0); ld a,(ix+0) must forward via ld a, c:\n{got1}"
+        );
+
+        // 2. ALU op `or (ix + 4)` after `ld (ix + 3), l; ld (ix + 4), h` forwards via `or h`
+        let src2 = "\
+cap_dec:
+    dec hl
+    ld (ix + 3), l
+    ld (ix + 4), h
+    ld a, l
+    or (ix + 4)
+    jr nz, cap_dec_bb1
+    xor a
+cap_dec_bb1:
+    ret
+";
+        let got2 = optimize_asm(src2);
+        assert!(
+            got2.contains("or h") && !got2.contains("or (ix + 4)"),
+            "issue #200(2): or (ix+4) after 16-bit store must forward via or h:\n{got2}"
+        );
+
+        // 3. Redundant `ld a, (iy + 16)` on nonzero fallthrough after `or a; jr z` is eliminated
+        let src3 = "\
+cooldown:
+    ld a, (iy + 16)
+    or a
+    jr z, cooldown_bb1
+    ld a, (iy + 16)
+    dec a
+    ld (iy + 16), a
+cooldown_bb1:
+    ret
+";
+        let got3 = optimize_asm(src3);
+        assert_eq!(
+            got3.matches("ld a, (iy + 16)").count(),
+            1,
+            "issue #200(3): second ld a,(iy+16) on fallthrough must be eliminated:\n{got3}"
+        );
+    }
