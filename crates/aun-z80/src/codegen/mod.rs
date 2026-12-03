@@ -550,6 +550,11 @@ impl<'a> EmitCtx<'a> {
             self.ix_addrs = self.outer_ix_addrs.clone();
         } else if self.fa.ix_local_slot.is_some() && !self.fa.uses_iy_inner_region() {
             self.ix_addrs.clear();
+            if let Some(entries) = self.fa.ix_local_entry_addrs.get(&bb_id) {
+                for &(v, disp) in entries {
+                    self.ix_addrs.insert(v, disp);
+                }
+            }
         }
         self.ix_val_loads.clear();
         if (self.fa.iy_local_slot.is_none() && self.fa.iy_fn_ptr.is_none())

@@ -21195,7 +21195,7 @@ fn z80_e2e_issue178_saturating_cast_matches_if_chain_size() {
     let mut hal = MockHal::default();
     cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
         .copy_from_slice(&out.resident_bin);
-    cpu.pc = *out.symbols.get("main").expect("main symbol");
+    cpu.pc = out.code_origin;
     cpu.sp = 0xBFFF;
     cpu.write8(0xFFFF, 0x76);
     cpu.push16(0xFFFF);
@@ -21463,7 +21463,7 @@ fn z80_e2e_issue187_const_table_reads_load_immediately_without_addr_spill() {
     let mut hal = MockHal::default();
     cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
         .copy_from_slice(&out.resident_bin);
-    cpu.pc = *out.symbols.get("main").expect("main symbol");
+    cpu.pc = out.code_origin;
     cpu.sp = 0xBFFF;
     cpu.write8(0xFFFF, 0x76);
     cpu.push16(0xFFFF);
@@ -21474,6 +21474,100 @@ fn z80_e2e_issue187_const_table_reads_load_immediately_without_addr_spill() {
     }
     // SX[3]=40, SY[3]=41, TX[3]=42 -> aim(40,42,3) = ((42-40)>>5)+3 = 3 -> OUT = 2+40+41+3+3+7 = 96
     assert_eq!(cpu.a, 96, "issue #187 runtime mismatch");
+}
+
+#[test]
+fn z80_e2e_issue186_loop_struct_ref_across_calls_uses_ix() {
+    let src = r#"
+        pub struct Ball {
+            active: bool,
+            x: i16,
+            y: i16,
+            vx: i16,
+            vy: i16,
+            x_px: u8,
+            y_px: u16,
+            in_shooter: bool,
+            magnet_held: u8,
+        }
+        static mut BALLS: [Ball; 3] = [
+            Ball { active: true, x: 0i16, y: 0i16, vx: 1i16, vy: 2i16, x_px: 50u8, y_px: 80u16, in_shooter: false, magnet_held: 0u8 },
+            Ball { active: false, x: 0i16, y: 0i16, vx: 3i16, vy: 4i16, x_px: 50u8, y_px: 80u16, in_shooter: false, magnet_held: 0u8 },
+            Ball { active: true, x: 0i16, y: 0i16, vx: 5i16, vy: 6i16, x_px: 55u8, y_px: 84u16, in_shooter: false, magnet_held: 0u8 },
+        ];
+
+        #[inline(never)]
+        fn dist(a: u8, b: u8) -> u8 {
+            if a > b { a -% b } else { b -% a }
+        }
+
+        pub fn swat(hx: u8, hsy: u8, nvx: i16, nvy: i16) -> bool {
+            let mut hit: bool = false;
+            for bi in 0u8..3u8 {
+                let b: &mut Ball = &mut BALLS[bi];
+                if b.active && !b.in_shooter && b.magnet_held == 0u8 {
+                    if dist(b.x_px, hx) < 12u8 && dist((b.y_px >> 1u16) as u8, hsy) < 10u8 {
+                        b.vx = nvx;
+                        b.vy = nvy;
+                        hit = true;
+                    }
+                }
+            }
+            hit
+        }
+
+        pub fn main() -> u8 {
+            let ok: bool = swat(52u8, 41u8, 123i16, -45i16);
+            if !ok { return 1u8; }
+            if BALLS[0].vx != 123i16 || BALLS[0].vy != -45i16 { return 2u8; }
+            if BALLS[1].vx != 3i16 || BALLS[1].vy != 4i16 { return 3u8; }
+            if BALLS[2].vx != 123i16 || BALLS[2].vy != -45i16 { return 4u8; }
+            0u8
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front compile #186");
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("z80 release compile #186");
+
+    let mut body = Vec::new();
+    let mut in_fn = false;
+    for line in out.asm_listing.lines() {
+        if line == "swat:" {
+            in_fn = true;
+            continue;
+        }
+        if in_fn {
+            if !line.is_empty()
+                && !line.starts_with(' ')
+                && !line.starts_with("swat_")
+                && line.ends_with(':')
+            {
+                break;
+            }
+            body.push(line);
+        }
+    }
+    let fn_asm = body.join("\n");
+    assert!(
+        fn_asm.contains("(ix +") && fn_asm.contains("add ix, de"),
+        "issue #186: swat must promote loop &mut Ball to IX with (ix + d) field accesses and `add ix, de`:\n{fn_asm}"
+    );
+
+    // Runtime verification.
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.pc = out.code_origin;
+    cpu.sp = 0xBFFF;
+    cpu.write8(0xFFFF, 0x76);
+    cpu.push16(0xFFFF);
+    cpu.halted = false;
+    while !cpu.halted {
+        assert!(cpu.steps < 50_000, "Z80 timeout on #186");
+        cpu.step(&mut hal);
+    }
+    assert_eq!(cpu.a, 0, "issue #186 runtime failed at step {}", cpu.a);
 }
 
 #[path = "support/lir_effects.rs"]

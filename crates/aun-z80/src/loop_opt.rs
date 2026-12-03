@@ -305,6 +305,7 @@ pub fn optimize_z80_program(program: &mut IrProgram, is_release: bool) {
         reassociate_base_disp(func);
         hoist_invariant_static_index_addrs(func, is_release);
         reduce_loop_index_addrs_with_globals(func, globals, is_release);
+        collapse_osr_ref_aliases(func);
         reduce_loop_bitmask_shifts(func);
         coalesce_zero_field_stores(func);
         sink_cold_guard_spills_with_context(func, structs, machines, globals);
@@ -639,6 +640,248 @@ pub fn sink_join_copies_into_preds(func: &mut IrFunction) -> bool {
 /// marks the slot as address-taken and keeps it out of `IX` promotion. Real parameters are
 /// left alone (`IX` parameter promotion recognises their form), as are source-level
 /// reference bindings: rewriting those too made bbb88 larger.
+/// Collapses non-escaping `Ref` locals (`let b: &mut T = &mut ARR[i];`) whose sole store
+/// copies an OSR pointer local (`__osr_ptr_*`), rewriting `LoadPtr(AddrLocal(b))` into
+/// direct `LoadLocal(osr_slot)` so `detect_ix_local` promotes the loop pointer to `IX`
+/// across calls and branches (#186).
+fn collapse_osr_ref_aliases(func: &mut IrFunction) -> bool {
+    let ref_locals: HashMap<SlotId, IrType> = func
+        .locals
+        .iter()
+        .filter(|l| l.id as usize >= func.param_count && matches!(l.ty, IrType::Ref { .. }))
+        .map(|l| (l.id, l.ty.clone()))
+        .collect();
+    if ref_locals.is_empty() {
+        return false;
+    }
+    let cfg = aun_ir::cfg::Cfg::build(func);
+    let id_to_idx: HashMap<BlockId, usize> = func
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.id, i))
+        .collect();
+
+    // Map `AddrLocal(slot) -> slot` for candidate Ref locals.
+    let mut addr_of: HashMap<ValueId, SlotId> = HashMap::new();
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            if let IrInst::AddrLocal { dst, slot } = inst
+                && ref_locals.contains_key(slot)
+            {
+                addr_of.insert(*dst, *slot);
+            }
+        }
+    }
+
+    // Reject any Ref local whose address escapes (used by anything other than non-volatile LoadPtr).
+    let mut escapes: HashSet<SlotId> = HashSet::new();
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            let direct_load = match inst {
+                IrInst::LoadPtr {
+                    addr,
+                    ty,
+                    volatile: false,
+                    ..
+                } => addr_of
+                    .get(addr)
+                    .is_some_and(|s| ref_locals.get(s) == Some(ty))
+                    .then_some(*addr),
+                _ => None,
+            };
+            inst.for_each_use(|v| {
+                if Some(v) != direct_load
+                    && let Some(&slot) = addr_of.get(&v)
+                {
+                    escapes.insert(slot);
+                }
+            });
+        }
+        if let Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } = bb.term
+            && let Some(&slot) = addr_of.get(&v)
+        {
+            escapes.insert(slot);
+        }
+    }
+
+    // Collect single-store `StoreLocal(alias_slot, LoadLocal(osr_slot))` candidates.
+    let mut store_counts: HashMap<SlotId, usize> = HashMap::new();
+    let mut single_store: HashMap<SlotId, (usize, usize, SlotId)> = HashMap::new();
+    for (bi, bb) in func.blocks.iter().enumerate() {
+        let mut last_load_local: HashMap<ValueId, (usize, SlotId)> = HashMap::new();
+        for (ii, inst) in bb.insts.iter().enumerate() {
+            match inst {
+                IrInst::LoadLocal { dst, slot, .. } => {
+                    last_load_local.insert(*dst, (ii, *slot));
+                }
+                IrInst::StoreLocal { slot, val, .. } => {
+                    if ref_locals.contains_key(slot) && !escapes.contains(slot) {
+                        let cnt = store_counts.entry(*slot).or_insert(0);
+                        *cnt += 1;
+                        if *cnt == 1
+                            && let Some(&(load_ii, osr_slot)) = last_load_local.get(val)
+                            && osr_slot != *slot
+                            && func
+                                .locals
+                                .get(osr_slot as usize)
+                                .is_some_and(|l| l.name.starts_with("__osr_ptr_"))
+                            && !bb.insts[load_ii + 1..ii]
+                                .iter()
+                                .any(|m| matches!(m, IrInst::StoreLocal { slot: s, .. } if *s == osr_slot))
+                        {
+                            single_store.insert(*slot, (bi, ii, osr_slot));
+                        } else {
+                            single_store.remove(slot);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    single_store.retain(|s, _| store_counts.get(s) == Some(&1));
+    if single_store.is_empty() {
+        return false;
+    }
+
+    // Verify that `osr_slot` is not modified on any path from `StoreLocal(alias_slot)`
+    // to any read of `alias_slot`.
+    let mut valid_aliases: HashMap<SlotId, SlotId> = HashMap::new();
+    for (&alias_slot, &(def_bi, def_ii, osr_slot)) in &single_store {
+        let mut stores_osr = vec![false; func.blocks.len()];
+        for (bi, bb) in func.blocks.iter().enumerate() {
+            stores_osr[bi] = bb
+                .insts
+                .iter()
+                .any(|i| matches!(i, IrInst::StoreLocal { slot, .. } if *slot == osr_slot));
+        }
+        let store_after_def_in_def_bb = func.blocks[def_bi].insts[def_ii + 1..]
+            .iter()
+            .any(|i| matches!(i, IrInst::StoreLocal { slot, .. } if *slot == osr_slot));
+
+        let mut ok = true;
+        for (bi, bb) in func.blocks.iter().enumerate() {
+            let mut osr_stored_before_ii = false;
+            for (ii, inst) in bb.insts.iter().enumerate() {
+                let reads_alias = match inst {
+                    IrInst::LoadPtr {
+                        addr,
+                        volatile: false,
+                        ..
+                    } => addr_of.get(addr) == Some(&alias_slot),
+                    IrInst::LoadLocal { slot, .. } => *slot == alias_slot,
+                    _ => false,
+                };
+                if reads_alias {
+                    if bi == def_bi {
+                        if ii <= def_ii
+                            || bb.insts[def_ii + 1..ii].iter().any(
+                                |m| matches!(m, IrInst::StoreLocal { slot, .. } if *slot == osr_slot),
+                            )
+                        {
+                            ok = false;
+                            break;
+                        }
+                    } else {
+                        let def_id = func.blocks[def_bi].id;
+                        let use_id = bb.id;
+                        if store_after_def_in_def_bb
+                            || osr_stored_before_ii
+                            || !cfg.dominates(def_id, use_id)
+                        {
+                            ok = false;
+                            break;
+                        }
+                        let mut visited = vec![false; func.blocks.len()];
+                        let mut work = std::collections::VecDeque::new();
+                        for &pid in cfg.preds(use_id) {
+                            if let Some(&p) = id_to_idx.get(&pid)
+                                && p != def_bi
+                                && !visited[p]
+                            {
+                                visited[p] = true;
+                                work.push_back(p);
+                            }
+                        }
+                        while let Some(cur) = work.pop_front() {
+                            if stores_osr[cur] {
+                                ok = false;
+                                break;
+                            }
+                            for &pid in cfg.preds(func.blocks[cur].id) {
+                                if let Some(&p) = id_to_idx.get(&pid)
+                                    && p != def_bi
+                                    && !visited[p]
+                                {
+                                    visited[p] = true;
+                                    work.push_back(p);
+                                }
+                            }
+                        }
+                        if !ok {
+                            break;
+                        }
+                    }
+                }
+                if matches!(inst, IrInst::StoreLocal { slot, .. } if *slot == osr_slot) {
+                    osr_stored_before_ii = true;
+                }
+            }
+            if !ok {
+                break;
+            }
+        }
+        if ok {
+            valid_aliases.insert(alias_slot, osr_slot);
+        }
+    }
+
+    if valid_aliases.is_empty() {
+        return false;
+    }
+
+    for bb in &mut func.blocks {
+        let mut new_insts = Vec::with_capacity(bb.insts.len());
+        for inst in bb.insts.drain(..) {
+            match inst {
+                IrInst::AddrLocal { slot, .. } if valid_aliases.contains_key(&slot) => {}
+                IrInst::StoreLocal { slot, .. } if valid_aliases.contains_key(&slot) => {}
+                IrInst::LoadPtr {
+                    dst,
+                    addr,
+                    volatile: false,
+                    ..
+                } if addr_of
+                    .get(&addr)
+                    .is_some_and(|s| valid_aliases.contains_key(s)) =>
+                {
+                    let osr_slot = valid_aliases[&addr_of[&addr]];
+                    let ty = func.locals[osr_slot as usize].ty.clone();
+                    new_insts.push(IrInst::LoadLocal {
+                        dst,
+                        slot: osr_slot,
+                        ty,
+                    });
+                }
+                IrInst::LoadLocal { dst, slot, .. } if valid_aliases.contains_key(&slot) => {
+                    let osr_slot = valid_aliases[&slot];
+                    let ty = func.locals[osr_slot as usize].ty.clone();
+                    new_insts.push(IrInst::LoadLocal {
+                        dst,
+                        slot: osr_slot,
+                        ty,
+                    });
+                }
+                other => new_insts.push(other),
+            }
+        }
+        bb.insts = new_insts;
+    }
+    aun_ir::opt::dce(func);
+    true
+}
+
 pub fn access_ref_locals_directly(func: &mut IrFunction) -> bool {
     let ref_locals: HashMap<SlotId, IrType> = func
         .locals

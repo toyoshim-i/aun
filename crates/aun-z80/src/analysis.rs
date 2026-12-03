@@ -130,6 +130,9 @@ pub struct FnAnalysis {
     /// (e.g. `destruct_ssa` spills of `c` or `FieldAddr(c, disp)`).
     pub ix_param_alias_slots: HashMap<SlotId, i8>,
     pub ix_local_slot: Option<SlotId>,
+    /// `(val, disp)` entries from `ix_local_slot` that remain valid at entry to each block
+    /// (no `StoreLocal(ix_local_slot)` on any path from def to block entry, #186).
+    pub ix_local_entry_addrs: HashMap<BlockId, Vec<(ValueId, i8)>>,
     pub ix_static_elem: Option<IxStaticElem>,
     pub ix_inner_region: Option<IxInnerRegion>,
     pub ix_loop_lockstep: Option<IxLoopLockstep>,
@@ -471,7 +474,8 @@ impl ProgramAnalysis {
             if let Some(pslot) = ix_param_slot {
                 let pstats = ix_param_stats(program, func, pslot, &ix_param_alias_slots);
                 let (local_score, local_in_loop) = cand_ix_local
-                    .map(|(_, sc, il)| (sc, il))
+                    .as_ref()
+                    .map(|(_, sc, il, _)| (*sc, *il))
                     .unwrap_or((0, false));
                 let (ise_score, ise_in_loop) = strict_ise
                     .as_ref()
@@ -502,10 +506,13 @@ impl ProgramAnalysis {
                     ix_param_alias_slots.clear();
                 }
             }
-            let mut ix_local_slot = if ix_param_slot.is_none() {
-                cand_ix_local.map(|(s, _, _)| s)
+            let (mut ix_local_slot, mut ix_local_entry_addrs) = if ix_param_slot.is_none() {
+                match cand_ix_local {
+                    Some((s, _, _, entry_addrs)) => (Some(s), entry_addrs),
+                    None => (None, HashMap::new()),
+                }
             } else {
-                None
+                (None, HashMap::new())
             };
             let mut ix_inner_region = None;
             let ix_static_elem = if ix_param_slot.is_none() {
@@ -517,6 +524,7 @@ impl ProgramAnalysis {
                         && ise.alias_slots.contains_key(&lslot)
                     {
                         ix_local_slot = None;
+                        ix_local_entry_addrs.clear();
                         strict_ise.clone()
                     } else if let Some(ref ise) = strict_ise
                         && ise.hoist_param.is_some()
@@ -583,6 +591,7 @@ impl ProgramAnalysis {
                 ix_param_slot,
                 ix_param_alias_slots,
                 ix_local_slot,
+                ix_local_entry_addrs,
                 ix_static_elem,
                 ix_inner_region,
                 ix_loop_lockstep,
@@ -818,6 +827,7 @@ impl ProgramAnalysis {
                     if let Some(lslot) = fns[cidx].ix_local_slot {
                         if cand.alias_slots.contains_key(&lslot) {
                             fns[cidx].ix_local_slot = None;
+                            fns[cidx].ix_local_entry_addrs.clear();
                             fns[cidx].ix_loop_lockstep = None;
                             fns[cidx].ix_static_elem = Some(cand.clone());
                             changed = true;
@@ -4263,11 +4273,17 @@ fn detect_ix_local(
     byte_copy_loops: &[ByteCopyLoop],
     wanted_ix_keys: &HashSet<(u32, u16, u16)>,
     wanted_fn_keys: &[HashSet<(SlotId, u32, u16, u16)>],
-) -> Option<(SlotId, usize, bool)> {
+) -> Option<(SlotId, usize, bool, HashMap<BlockId, Vec<(ValueId, i8)>>)> {
     if !can_use_ix_in_fn(program, func) {
         return None;
     }
     let cfg = aun_ir::cfg::Cfg::build(func);
+    let id_to_idx: HashMap<BlockId, usize> = func
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.id, i))
+        .collect();
     let mut in_loop: HashSet<BlockId> = HashSet::new();
     for lp in cfg.natural_loops() {
         in_loop.extend(lp.body.iter().copied());
@@ -4283,7 +4299,12 @@ fn detect_ix_local(
         }
     }
 
-    let mut best: Option<((bool, bool, usize), SlotId, bool)> = None;
+    let mut best: Option<(
+        (bool, bool, usize),
+        SlotId,
+        bool,
+        HashMap<BlockId, Vec<(ValueId, i8)>>,
+    )> = None;
     for s in func.param_count..func.locals.len() {
         let local = &func.locals[s];
         let cslot = s as SlotId;
@@ -4299,12 +4320,62 @@ fn detect_ix_local(
         {
             continue;
         }
+        let mut last_epoch = vec![0u32; func.blocks.len()];
+        for (bi, bb) in func.blocks.iter().enumerate() {
+            let mut ep = 0u32;
+            for inst in &bb.insts {
+                if matches!(inst, IrInst::StoreLocal { slot, .. } if *slot == cslot) {
+                    ep += 1;
+                }
+            }
+            last_epoch[bi] = ep;
+        }
+        // True iff `cslot` (held in `IX`) cannot be modified on any path from
+        // `(def_bi, def_ep)` to `(use_bi, use_ep)` (#186).
+        let ix_val_valid_at = |def_bi: usize, def_ep: u32, use_bi: usize, use_ep: u32| -> bool {
+            if use_bi == def_bi {
+                return use_ep == def_ep;
+            }
+            let def_id = func.blocks[def_bi].id;
+            let use_id = func.blocks[use_bi].id;
+            if def_ep != last_epoch[def_bi] || use_ep != 0 || !cfg.dominates(def_id, use_id) {
+                return false;
+            }
+            let mut visited = vec![false; func.blocks.len()];
+            let mut work = VecDeque::new();
+            for &pid in cfg.preds(use_id) {
+                if let Some(&p) = id_to_idx.get(&pid)
+                    && p != def_bi
+                    && !visited[p]
+                {
+                    visited[p] = true;
+                    work.push_back(p);
+                }
+            }
+            while let Some(cur) = work.pop_front() {
+                if last_epoch[cur] > 0 {
+                    return false;
+                }
+                for &pid in cfg.preds(func.blocks[cur].id) {
+                    if let Some(&p) = id_to_idx.get(&pid)
+                        && p != def_bi
+                        && !visited[p]
+                    {
+                        visited[p] = true;
+                        work.push_back(p);
+                    }
+                }
+            }
+            true
+        };
+
         let mut ix_vals: HashMap<ValueId, (i32, usize, u32)> = HashMap::new();
         let mut step_vals: HashMap<ValueId, (usize, u32)> = HashMap::new();
         let mut store_count = 0usize;
         let mut bad = false;
 
-        for (bi, bb) in func.blocks.iter().enumerate() {
+        for &bi in cfg.rpo_indices() {
+            let bb = &func.blocks[bi];
             let mut epoch = 0u32;
             let mut const_ints: HashMap<ValueId, i64> = HashMap::new();
             for inst in &bb.insts {
@@ -4321,7 +4392,7 @@ fn detect_ix_local(
                         byte_offset,
                     } if ix_vals.contains_key(base) => {
                         let (d, b, e) = ix_vals[base];
-                        if b != bi || e != epoch {
+                        if !ix_val_valid_at(b, e, bi, epoch) {
                             bad = true;
                             break;
                         }
@@ -4361,7 +4432,7 @@ fn detect_ix_local(
                             break;
                         }
                         if let Some(&(_, vb, ve)) = ix_vals.get(val)
-                            && (vb != bi || ve != epoch)
+                            && !ix_val_valid_at(vb, ve, bi, epoch)
                         {
                             bad = true;
                             break;
@@ -4386,6 +4457,7 @@ fn detect_ix_local(
         let mut deref_or_field_count = 0usize;
         let mut has_nonzero_field = false;
         let mut used_in_loop = false;
+        let mut entry_addrs: HashMap<BlockId, Vec<(ValueId, i8)>> = HashMap::new();
         for (bi, bb) in func.blocks.iter().enumerate() {
             let bb_in_loop = in_loop.contains(&bb.id);
             let weight = if bb_in_loop { 8 } else { 1 };
@@ -4410,9 +4482,15 @@ fn detect_ix_local(
                 }
                 for (&v, &(disp, def_bi, def_ep)) in &ix_vals {
                     if inst.uses_val(v) {
-                        if bi != def_bi || epoch != def_ep {
+                        if !ix_val_valid_at(def_bi, def_ep, bi, epoch) {
                             bad = true;
                             break;
+                        }
+                        if bi != def_bi {
+                            let list = entry_addrs.entry(bb.id).or_default();
+                            if !list.iter().any(|&(ev, _)| ev == v) {
+                                list.push((v, disp as i8));
+                            }
                         }
                         if disp != 0 {
                             has_nonzero_field = true;
@@ -4556,12 +4634,12 @@ fn detect_ix_local(
                 continue;
             }
             let rank = (feeds_ix_callee, has_nonzero_field, score);
-            if best.is_none_or(|(br, _, _)| rank > br) {
-                best = Some((rank, cslot, used_in_loop));
+            if best.as_ref().is_none_or(|(br, _, _, _)| rank > *br) {
+                best = Some((rank, cslot, used_in_loop, entry_addrs));
             }
         }
     }
-    best.map(|(rank, s, il)| (s, rank.2, il))
+    best.map(|(rank, s, il, entry_addrs)| (s, rank.2, il, entry_addrs))
 }
 
 struct IxParamStats {
