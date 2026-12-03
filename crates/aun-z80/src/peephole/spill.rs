@@ -2491,7 +2491,12 @@ pub(super) fn hoist_zero_reg_b(
             }
         }
 
-        if !any_touches_b && !any_clobber_call && zero_hi_count >= 3 {
+        if any_touches_b {
+            out.extend_from_slice(&lines[start..end]);
+            continue;
+        }
+
+        if !any_clobber_call && zero_hi_count >= 3 {
             out.push(lines[start].clone());
             out.push(ld_b_0());
             for i in start + 1..end {
