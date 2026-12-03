@@ -183,19 +183,28 @@ Using `Handle<T>` inside entities and state payloads keeps lifetimes explicit, p
 
 You do not need to rewrite an entire retro project in Aun at once:
 
-1. **Wrap existing assembly cleanly** with `extern "asm"` declaring exact register parameters/returns (`in A`, `in HL`, `in DE`) and accurate `clobbers(...)` (see [E003](rules/E003.md)).
-2. **Assign assembly files to overlay subtrees** when migrating banked/overlay scenes:
+1. **Wrap existing assembly cleanly** with `extern "asm"` declaring exact register parameters/returns (`in A`, `in HL`, `in DE`) and accurate `clobbers(...)` (see [E003](rules/E003.md)):
+   - **Type pointer parameters as `&T` / `&mut T`** (e.g. `fn _gfx_fill_rect(op: &mut GfxFillOp in HL)` called with `&mut op`) instead of `u16` + `addr_of(op)`. The generated code is identical and the ASM side does not change, while the boundary becomes type-checked (`&mut` when the routine may write the struct, `&` when read-only).
+   - **Omit legacy C ABI parameters the assembly ignores.** If a legacy routine never reads a fixed-address context pointer (such as `GameState *gs`), drop it from the `extern "asm"` declaration so callers do not emit a dead register load at every call site.
+2. **Share struct layouts with assembly only through `#[export_asm_layout]`**:
+   - Mark structs shared between Aun and `.s` with `#[export_asm_layout]` and reference only the generated `*_OFF_*` equates and enum values in `.s` files — never hand-written byte offsets.
+   - Avoid layout-transforming features (`machine`, SoA `Pool`, `#[bits]`) on types whose memory layout is accessed directly by assembly.
+3. **Assign assembly files to overlay subtrees** when migrating banked/overlay scenes:
    - In source: `#[overlay(App::InGame)] extern "asm" { ... }`
    - In `aun.toml`: `[overlay_asm]` mapping `"App::InGame" = ["asm/ingame.s"]`
    - On CLI: `aun build --asm App::InGame=asm/ingame.s ...`
    - Configure `.s` `.include` search roots (`asm_include_dirs` / `-I <dir>`) and optional `startup_asm` / `crt0` startup files in `aun.toml` or on the CLI.
-3. **Export Aun modules to an existing C linker (`--format sdasz80`)**: mark C-facing entry points as `pub fn`, and annotate any C-called interrupt routine `#[isr_entry]` so *Uchiguri* isolates its RAM completely from main-thread frames.
+   - **Call same-overlay Aun handlers directly from `[overlay_asm]`** rather than routing through a resident relay and machine dispatch that lands back in the same overlay. If the handler only needs an index the assembly already holds (e.g. an entity index), pass the index directly instead of passing a pointer and converting it back.
+4. **Pass typed API tables between separately linked images**:
+   - When a resident image hands services to a separately linked scene, define a typed struct using `extern "asm" fn(...) -> ... clobbers(...)` function pointers and `&volatile T` references (e.g. `struct Api { wait_vsync: extern "asm" fn(prev: u8 in A) -> u16 in DE clobbers(..), vrtc_ticks: &volatile u16, .. }`) instead of raw `u16` addresses with `unsafe { call_u16(..) }` and ASM call shims.
+5. **Export Aun modules to an existing C linker (`--format sdasz80`)**: mark C-facing entry points as `pub fn` (keep Aun-only cross-module helpers `pub(crate)`), and annotate any C-called interrupt routine `#[isr_entry]` so *Uchiguri* isolates its RAM completely from main-thread frames.
 
 ### Suggested Development Loop
 
 1. Write `#[test]`, `#[cfg(test)]`, and `#[mock("extern_sym")]` unit tests (with optional multi-file `test_sources = [...]` in `aun.toml`) and run **`aun test`** (or **`aun test --strict-externs`**) on the host interpreter for fast logic, extern-mocking, and state-transition verification (including full LCA `on_enter`/`on_exit` hook traces).
 2. Run **`aun build`** (with `aun.toml` for multi-file and overlay `.s` projects) to produce binary/overlay images and `manifest.json`.
 3. Inspect memory layout, stack worst-case depth, path-sensitive WCET, and symbol maps with **`aun inspect`**, tightening state splits, `#[max_iters(N)]` bounds, or bank buffers whenever budgets grow.
+4. **Synchronize emulator/hardware integration tests to frame boundaries**: optimizer improvements shift per-frame timing, so tests that poke RAM mid-frame can have writes overwritten by the in-flight frame. Wait for a frame/tick boundary before mutating test state, and hold inputs until the game observes them rather than for a fixed number of frames.
 
 For full syntax rules, see [Language Reference](language-reference.md) and [Target Definitions and Uchiguri RAM](target-and-memory.md).
 

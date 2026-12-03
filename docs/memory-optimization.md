@@ -43,7 +43,7 @@ Unlike manually grepping `.asm` or `.sym`, `--memory-report` uses compiler-inter
 
 - Check `warning[W001]` messages: in `--format bin`, Aun automatically eliminates unreferenced functions (including unreferenced `pub fn` not referenced by external `.s`) and unreferenced `const`/`static` globals, reporting the bytes reclaimed.
 - Look for large `const` tables or debug/demo helpers in `--memory-report` that are still reachable only from a single demo/test branch and remove or gate them behind `#[cfg(test)]`.
-- Avoid marking internal helpers `pub` unless external `.s` or cross-module callers require them.
+- Use `pub(crate)` for helpers shared across Aun modules, and reserve `pub` (or `#[export_name]`) strictly for entry points called from `.s` files or separately built units. `pub` exports a linker symbol and pins the external calling convention, whereas `pub(crate)` keeps the helper eligible for internal WPO calling conventions, inlining, and dead-code elimination.
 
 ## Step 3: Fix Resident & Parent FSM Bloat (LCA Demotion)
 
