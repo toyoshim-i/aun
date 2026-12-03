@@ -415,12 +415,32 @@ extern "asm" {
 - Named symmetrically (`io_out` / `io_in`) so `in` remains unambiguous as a keyword for `for x in ...` and `in Space`.
 - Both intrinsics are intercepted cleanly by `aun-interp` during host testing via mock handlers.
 
-### 8.3 Inline Assembly
+### 8.3 Inline Assembly & `#[naked]` Functions
 ```aun
 asm!("di");
-asm!("ld a, (hl)", clobbers(A));
+asm!(
+    "ld b, a\n",
+    "1$: add a, ({G_BALL.vx})\n",
+    "djnz 1$\n",
+    in("a") count,
+    out("a") result,
+    clobbers(B, F),
+);
+
+#[naked]
+#[stack(4)]
+#[wcet(80T)]
+pub fn step_ball_fast(b: &mut Ball in HL) -> u8 in A clobbers(A, B, C, H, L, F) {
+    asm!(
+        "ld a, (hl)\n",
+        "ret\n",
+    );
+}
 ```
-- Inline `asm!` blocks may specify `clobbers(...)` so the register allocator preserves live values around them.
+- `asm!` accepts one or more string literals (joined with newlines), `in("reg") expr`, `out("reg") mut_place`, and `clobbers(...)`.
+- Template interpolations resolve at compile time: `{G_STATE}`, `{G_STATE.field}`, `{offset_of(Type, field)}`, `{sizeof(Type)}`, `{CONST}`, `{Enum::Variant}`, and `{fn_name}`.
+- Numeric (`1$:`) and dot-local (`.Ldone:`) labels are mangled uniquely per expansion site, and `;` comments are preserved in multi-line templates.
+- `#[naked]` functions declare an explicit register ABI (`p: T in REG`, `-> R in REG`, `clobbers(...)`), emit no prologue/epilogue, support inline `.db`/`.dw` data, `#[stack(N)]`, `#[wcet(NT)]`, `#[overlay(...)]`, `#[requires(...)]`, `#[export_name = "..."]`, typed `extern "asm" fn` pointers, and direct `#[smc]` `machine` state method dispatch (without passing `self` in `HL` or spilling arguments to *Uchiguri* RAM).
 
 ---
 
@@ -432,6 +452,7 @@ asm!("ld a, (hl)", clobbers(A));
 | `#[align(N)]` | `static` / `struct` | Forces address alignment to power-of-two `N` |
 | `#[strict_transitions]` | `mod` / `machine` | Forbids dynamic `.goto()`; requires statically narrowed transitions |
 | `#[smc]` | `machine` / `fn` | Permits self-modifying code (`JP xxxx` dispatch) when placed in RAM |
+| `#[naked]` | `fn` / `state` method | Emits a raw assembly body with declared register ABI (`p: T in REG`, `-> R in REG`, `clobbers(...)`), usable as `pub fn`, typed fn pointer target, and direct `#[smc]` state method |
 | `#[reentrant]` / `#[reentrant(max_depth = N)]` | `fn` | Allows recursion / main+ISR sharing; with `max_depth = N` (`1..=255`) and a terminating entry `if !recursion_budget_ok() { return ...; }` guard, enforces a finite recursion depth counter so static stack analysis proves a finite stack bound |
 | `#[swap_boundary]` / `#[swap_boundary(Space, ...)]` | `state` | Marks an automatic tree *Uchiguri* code/const/asm swap boundary (one or more co-resident target spaces/banks) |
 | `#[overlay(SlotOrState)]` | `state` / `fn` / `extern "asm"` | Pins a `state` to a legacy `overlay_slot` or pins a `fn`/`extern "asm"` block to a state's overlay blob |

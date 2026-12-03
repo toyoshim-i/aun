@@ -2823,3 +2823,21 @@ fn issue130_reentrant_max_depth_validation_and_enforcement() {
         assert!(crate::compile_str(0, bad).is_err(), "expected error for: {bad}");
     }
 }
+
+#[test]
+fn issue177_asm_operands_and_naked_fn_validation() {
+    // Reject register ABI without #[naked], missing register on #[naked], mismatched operand width,
+    // immutable out operand, unresolved interpolation, and #[naked] state method on non-#[smc] machine.
+    for bad in [
+        "fn f(x: u8 in A) {}",
+        "#[naked] fn f(x: u8) { asm!(\"ret\"); }",
+        "#[naked] fn f() -> u8 { asm!(\"ret\"); }",
+        "#[naked] fn f(x: u8 in A) { let y: u8 = 1u8; asm!(\"ret\"); }",
+        "fn f() { let x: u16 = 1u16; unsafe { asm!(\"nop\", in(\"a\") x); } }",
+        "fn f() { let x: u8 = 0u8; unsafe { asm!(\"nop\", out(\"a\") x); } }",
+        "fn f() { unsafe { asm!(\"ld a, ({NO_SUCH_SYM})\"); } }",
+        "machine M { state S; on S { #[naked] fn go(x: u8 in A) { asm!(\"ret\"); } } }",
+    ] {
+        assert!(crate::compile_str(0, bad).is_err(), "expected error for: {bad}");
+    }
+}
