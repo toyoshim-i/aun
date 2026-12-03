@@ -21800,5 +21800,119 @@ fn z80_e2e_issue183_smc_singleton_methods_drop_self_and_use_reg_args() {
     assert_eq!(cpu.a, 0, "issue #183 runtime failed at step {}", cpu.a);
 }
 
+#[test]
+fn z80_e2e_issue194_zero_hi_reg_reuse_and_no_spilled_u16_table_iv() {
+    let src = r#"
+        const LUT_A: [u16; 16] = [
+            10u16, 20u16, 30u16, 40u16, 50u16, 60u16, 70u16, 80u16,
+            90u16, 100u16, 110u16, 120u16, 130u16, 140u16, 150u16, 160u16,
+        ];
+        const LUT_B: [u16; 16] = [
+            1u16, 2u16, 3u16, 4u16, 5u16, 6u16, 7u16, 8u16,
+            9u16, 10u16, 11u16, 12u16, 13u16, 14u16, 15u16, 16u16,
+        ];
+        const POS_X: [u8; 6] = [10u8, 20u8, 30u8, 40u8, 50u8, 60u8];
+        const POS_Y: [u16; 6] = [100u16, 200u16, 300u16, 400u16, 500u16, 600u16];
+
+        pub struct Cap { a: u8, b: u8, c: u8, d: u8, e: u8 }
+        static mut CAPS: [Cap; 6] = [
+            Cap { a: 1u8, b: 2u8, c: 3u8, d: 4u8, e: 5u8 },
+            Cap { a: 2u8, b: 3u8, c: 4u8, d: 5u8, e: 6u8 },
+            Cap { a: 3u8, b: 4u8, c: 5u8, d: 6u8, e: 7u8 },
+            Cap { a: 4u8, b: 5u8, c: 6u8, d: 7u8, e: 8u8 },
+            Cap { a: 5u8, b: 6u8, c: 7u8, d: 8u8, e: 9u8 },
+            Cap { a: 6u8, b: 7u8, c: 8u8, d: 9u8, e: 10u8 },
+        ];
+
+        #[inline(never)]
+        pub fn multi_lut(ang: u8) -> u16 {
+            let idx: u16 = (ang & 0x0Fu8) as u16;
+            let mut acc: u16 = LUT_A[idx] +% LUT_B[idx];
+            if ang != 0u8 {
+                acc = acc +% LUT_A[idx] +% LUT_B[idx];
+            }
+            acc
+        }
+
+        #[inline(never)]
+        pub fn capsule_sum(ball: &mut Cap) -> u16 {
+            let mut acc: u16 = ball.a as u16;
+            for i in 0u8..6u8 {
+                let x: u8 = POS_X[i];
+                let y: u16 = POS_Y[i];
+                let c: u8 = CAPS[i].e;
+                acc = acc +% (x as u16) +% y +% (c as u16);
+            }
+            acc
+        }
+
+        pub fn main() -> u8 {
+            let mut s: u16 = 0u16;
+            for k in 0u8..2u8 {
+                s = s +% multi_lut(2u8 +% k);
+            }
+            // multi_lut(2): 2*(30+3)=66; multi_lut(3): 2*(40+4)=88 -> 154
+            if s != 154u16 { return 1u8; }
+            // capsule_sum(&mut CAPS[0]): 1 + (10+20+30+40+50+60=210) + (100+..+600=2100) + (5+6+7+8+9+10=45) = 2356
+            if capsule_sum(&mut CAPS[0]) != 2356u16 { return 2u8; }
+            0u8
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #194");
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("z80 release compile #194");
+
+    let extract_fn = |name: &str| -> String {
+        let mut body = Vec::new();
+        let mut in_fn = false;
+        let label = format!("{name}:");
+        let prefix = format!("{name}_");
+        for line in out.asm_listing.lines() {
+            if line == label {
+                in_fn = true;
+                continue;
+            }
+            if in_fn {
+                if !line.is_empty()
+                    && !line.starts_with(' ')
+                    && !line.starts_with(&prefix)
+                    && line.ends_with(':')
+                {
+                    break;
+                }
+                body.push(line);
+            }
+        }
+        body.join("\n")
+    };
+
+    let lut_asm = extract_fn("multi_lut");
+    assert!(
+        lut_asm.contains("ld h, b"),
+        "issue #194: multi_lut must hoist `ld b, 0` and reuse `ld h, b` for narrowed LUT indices:\n{lut_asm}"
+    );
+
+    let cap_asm = extract_fn("capsule_sum");
+    assert!(
+        !cap_asm.contains("inc hl\n    inc hl"),
+        "issue #194: capsule_sum must not spill POS_Y[i] as a 2-byte stepped pointer IV in RAM:\n{cap_asm}"
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.pc = out.code_origin;
+    cpu.sp = 0xBFFF;
+    cpu.write8(0xFFFF, 0x76);
+    cpu.push16(0xFFFF);
+    cpu.halted = false;
+    while !cpu.halted {
+        assert!(cpu.steps < 50_000, "Z80 timeout on #194");
+        cpu.step(&mut hal);
+    }
+    assert_eq!(cpu.a, 0, "issue #194 runtime failed at step {}", cpu.a);
+}
+
 #[path = "support/lir_effects.rs"]
 mod lir_effects;

@@ -2357,6 +2357,216 @@ pub(super) fn rematerialize_indexed_spills(
 }
 
 
+/// Hoists `ld b, 0x00` and replaces `ld h, 0` / `ld d, 0` with `ld h, b` / `ld d, b` (1 B, 4 T
+/// vs 2 B, 7 T) when `B` is completely untouched and at least 3 zero-high-byte loads appear in a
+/// function (or straight-line span) whose `BC` is already clobbered (`!no_bc_fns`) (#194).
+pub(super) fn hoist_zero_reg_b(
+    lines: &[LirLine],
+    fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
+    no_bc_fns: &HashSet<String>,
+) -> LineBuffer {
+    let kinds: Vec<RuleKind> = lines.iter().map(|l| rule_view(l)).collect();
+    let fn_spans = partition_fn_spans(&kinds, fn_private_ranges);
+    let mut out: LineBuffer = LineBuffer::with_capacity(lines.len() + 16);
+
+    let inst_touches_b = |kind: &RuleKind| -> bool {
+        match kind {
+            RuleKind::Inst { mnemonic, ops, inst } => {
+                if matches!(inst, LirInst::Raw(_)) {
+                    return true;
+                }
+                if matches!(
+                    mnemonic.as_str(),
+                    "djnz"
+                        | "ldir"
+                        | "lddr"
+                        | "ldi"
+                        | "ldd"
+                        | "cpir"
+                        | "cpdr"
+                        | "cpi"
+                        | "cpd"
+                        | "inir"
+                        | "indr"
+                        | "ini"
+                        | "ind"
+                        | "otir"
+                        | "otdr"
+                        | "outi"
+                        | "outd"
+                        | "exx"
+                        | "reti"
+                        | "retn"
+                        | "rst"
+                        | "di"
+                        | "ei"
+                ) {
+                    return true;
+                }
+                if matches!(mnemonic.as_str(), "in" | "out")
+                    && ops.iter().any(|op| op.trim().eq_ignore_ascii_case("(c)"))
+                {
+                    return true;
+                }
+                ops.iter().any(|op| {
+                    let t = op.trim();
+                    t.eq_ignore_ascii_case("b")
+                        || t.eq_ignore_ascii_case("bc")
+                        || t.eq_ignore_ascii_case("(bc)")
+                })
+            }
+            RuleKind::Directive => true,
+            _ => false,
+        }
+    };
+
+    let zero_hi_reg = |kind: &RuleKind| -> Option<crate::lir::Reg8> {
+        if let RuleKind::Inst { mnemonic, ops, .. } = kind
+            && mnemonic == "ld"
+            && ops.len() == 2
+            && is_zero_imm(&ops[1])
+        {
+            match ops[0].trim() {
+                "h" => Some(crate::lir::Reg8::H),
+                "d" => Some(crate::lir::Reg8::D),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    };
+
+    let ld_b_0 = || {
+        LirLine::from(b::build(
+            b::Opcode::Ld,
+            vec![b::r8(crate::lir::Reg8::B), b::imm(0)],
+        ))
+    };
+    let ld_r_b = |r: crate::lir::Reg8| {
+        LirLine::from(b::build(
+            b::Opcode::Ld,
+            vec![b::r8(r), b::r8(crate::lir::Reg8::B)],
+        ))
+    };
+
+    for (start, end, range_opt) in fn_spans {
+        let fn_lbl = match &kinds[start] {
+            RuleKind::Label(l) => Some(l.as_str()),
+            _ => None,
+        };
+        let eligible_fn = fn_lbl.is_some_and(|l| {
+            range_opt.is_some()
+                && !no_bc_fns.contains(l)
+                && !l.starts_with("__aun_")
+                && !l.contains("_disp_")
+                && !l.contains("_vtbl_")
+        });
+        if !eligible_fn {
+            out.extend_from_slice(&lines[start..end]);
+            continue;
+        }
+
+        // Case A: whole-function hoist when B is never touched and every call preserves BC.
+        let mut any_touches_b = false;
+        let mut any_clobber_call = false;
+        let mut zero_hi_count = 0usize;
+        for kind in &kinds[start + 1..end] {
+            if inst_touches_b(kind) {
+                any_touches_b = true;
+            }
+            if let RuleKind::Inst { mnemonic, ops, .. } = kind {
+                if mnemonic == "call" {
+                    let target = ops.last().map(|s| s.trim()).unwrap_or("");
+                    if !no_bc_fns.contains(target) {
+                        any_clobber_call = true;
+                    }
+                } else if mnemonic == "jp"
+                    && ops.first().is_some_and(|o| o.trim().starts_with('('))
+                {
+                    any_clobber_call = true;
+                }
+            }
+            if zero_hi_reg(kind).is_some() {
+                zero_hi_count += 1;
+            }
+        }
+
+        if !any_touches_b && !any_clobber_call && zero_hi_count >= 3 {
+            out.push(lines[start].clone());
+            out.push(ld_b_0());
+            for i in start + 1..end {
+                if let Some(r) = zero_hi_reg(&kinds[i]) {
+                    out.push(ld_r_b(r));
+                } else {
+                    out.push(lines[i].clone());
+                }
+            }
+            continue;
+        }
+
+        // Case B: per-straight-line-span hoist between labels, calls, and branches.
+        let mut i = start;
+        while i < end {
+            if !matches!(kinds[i], RuleKind::Inst { .. }) {
+                out.push(lines[i].clone());
+                i += 1;
+                continue;
+            }
+            let span_start = i;
+            let mut span_touches_b = false;
+            let mut first_zero: Option<usize> = None;
+            let mut span_zeros = 0usize;
+            while i < end {
+                match &kinds[i] {
+                    RuleKind::Inst { mnemonic, .. } => {
+                        let is_cf = matches!(
+                            mnemonic.as_str(),
+                            "call" | "jp" | "jr" | "ret" | "reti" | "retn" | "djnz" | "rst"
+                        );
+                        if is_cf {
+                            break;
+                        }
+                        if inst_touches_b(&kinds[i]) {
+                            span_touches_b = true;
+                        }
+                        if zero_hi_reg(&kinds[i]).is_some() {
+                            if first_zero.is_none() {
+                                first_zero = Some(i);
+                            }
+                            span_zeros += 1;
+                        }
+                        i += 1;
+                    }
+                    RuleKind::EmptyOrComment => {
+                        i += 1;
+                    }
+                    _ => break,
+                }
+            }
+            let span_end = i;
+            if !span_touches_b && span_zeros >= 3 && let Some(fz) = first_zero {
+                for j in span_start..span_end {
+                    if j == fz {
+                        out.push(ld_b_0());
+                    }
+                    if let Some(r) = zero_hi_reg(&kinds[j]) {
+                        out.push(ld_r_b(r));
+                    } else {
+                        out.push(lines[j].clone());
+                    }
+                }
+            } else {
+                out.extend_from_slice(&lines[span_start..span_end]);
+            }
+            if i < end && matches!(kinds[i], RuleKind::Inst { .. }) {
+                out.push(lines[i].clone());
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod memory_effect_tests {
     use super::*;

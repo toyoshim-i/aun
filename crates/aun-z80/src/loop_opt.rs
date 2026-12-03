@@ -6624,6 +6624,12 @@ pub fn reduce_loop_index_addrs_with_globals(
             };
             gid.is_some_and(|id| globals.get(id as usize).is_some_and(|gd| gd.align >= 256))
         };
+        let has_ref_param = func
+            .locals
+            .iter()
+            .take(func.param_count)
+            .any(|l| matches!(l.ty, IrType::Ref { .. }));
+        let multi_osr_groups = groups.len() >= 2;
         let mut dead_u8_ivs: HashSet<SlotId> = HashSet::new();
         groups.retain(|g| {
             if is_aligned256_u8_global(g) {
@@ -6637,6 +6643,17 @@ pub fn reduce_loop_index_addrs_with_globals(
                     .any(|l| l.id == g.iv_slot && l.ty == IrType::Int(IntType::U8))
             {
                 dead_u8_ivs.insert(g.iv_slot);
+            }
+            // A single-site 2-byte static/ROM table lookup when the IV stays live and IX is
+            // contested would spill its pointer IV to RAM (`ld hl,(slot); inc hl; inc hl;
+            // ld (slot),hl`: 17 B / 60 T vs `add hl,hl; ld de,#T; add hl,de`: 6 B / 36 T) (#194).
+            if g.elem_size == 2
+                && g.sites.len() == 1
+                && !g.is_runtime_ptr
+                && !dead
+                && (multi_osr_groups || has_ref_param)
+            {
+                return false;
             }
             g.elem_size >= 2 || g.sites.len() >= 2 || g.is_runtime_ptr || dead
         });

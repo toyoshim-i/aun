@@ -26,7 +26,7 @@ use spill::{
     rematerialize_indexed_spills,
     coalesce_duplicate_private_spills, coalesce_forward_store_copies,
     eliminate_dead_bb_scratch_stores, eliminate_dead_scratch_stores,
-    promote_single_block_spills_to_bc, promote_single_block_spills_to_de,
+    hoist_zero_reg_b, promote_single_block_spills_to_bc, promote_single_block_spills_to_de,
     promote_single_block_spills_to_stack,
 };
 
@@ -141,6 +141,9 @@ fn optimize_lines(
         {
             break;
         }
+    }
+    if !fn_private_ranges.is_empty() {
+        lines = hoist_zero_reg_b(&lines, fn_private_ranges, no_bc_fns);
     }
     lines.into_vec()
 }
