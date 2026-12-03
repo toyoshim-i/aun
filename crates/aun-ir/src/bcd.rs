@@ -305,6 +305,89 @@ fn expand_chains(program: &mut IrProgram) {
                         });
                     }
                     b.copy_to(dst, carry, IntType::U8, IntType::U8);
+                } else if let IrInst::BcdChainConst {
+                    dst,
+                    out,
+                    lhs,
+                    imm0,
+                    digits,
+                    subtract,
+                    ..
+                } = inst
+                {
+                    let mut carry = b.fresh();
+                    b.insts.push(IrInst::ConstInt {
+                        dst: carry,
+                        ty: IrType::Int(IntType::U8),
+                        val: 0,
+                    });
+                    let bytes = digits.div_ceil(2);
+                    for i in 0..bytes {
+                        let out_addr = b.fresh();
+                        b.insts.push(IrInst::FieldAddr {
+                            dst: out_addr,
+                            base: out,
+                            byte_offset: u16::from(i),
+                        });
+                        let lhs_addr = b.fresh();
+                        b.insts.push(IrInst::FieldAddr {
+                            dst: lhs_addr,
+                            base: lhs,
+                            byte_offset: u16::from(i),
+                        });
+                        let l = b.fresh();
+                        b.insts.push(IrInst::LoadPtr {
+                            dst: l,
+                            addr: lhs_addr,
+                            ty: IrType::Int(IntType::U8),
+                            volatile: false,
+                        });
+                        let r = b.fresh();
+                        b.insts.push(IrInst::ConstInt {
+                            dst: r,
+                            ty: IrType::Int(IntType::U8),
+                            val: if i == 0 { i64::from(imm0) } else { 0 },
+                        });
+                        let wide = b.fresh();
+                        b.insts.push(IrInst::BcdByte {
+                            dst: wide,
+                            lhs: l,
+                            rhs: r,
+                            carry,
+                            subtract,
+                        });
+                        let eight = b.constant(8);
+                        let hi = b.bin(IrBinOp::Shr, wide, eight);
+                        let low = if i + 1 == bytes && digits % 2 == 1 {
+                            let topmask = b.constant(240);
+                            let top = b.bin(IrBinOp::BitAnd, wide, topmask);
+                            let flags = b.bin(IrBinOp::BitOr, hi, top);
+                            let zero = b.constant(0);
+                            let lost = b.bin(IrBinOp::Ne, flags, zero);
+                            carry = b.fresh();
+                            b.insts.push(IrInst::Cast {
+                                dst: carry,
+                                val: lost,
+                                from_ty: IrType::Bool,
+                                to_ty: IrType::Int(IntType::U8),
+                            });
+                            let mask = b.constant(15);
+                            let low = b.bin(IrBinOp::BitAnd, wide, mask);
+                            b.cast(low, IntType::U16, IntType::U8)
+                        } else {
+                            carry = b.cast(hi, IntType::U16, IntType::U8);
+                            b.cast(wide, IntType::U16, IntType::U8)
+                        };
+                        b.insts.push(IrInst::StorePtr {
+                            addr: out_addr,
+                            val: low,
+                            ty: IrType::Int(IntType::U8),
+                            volatile: false,
+                        });
+                    }
+                    if let Some(d) = dst {
+                        b.copy_to(d, carry, IntType::U8, IntType::U8);
+                    }
                 } else {
                     b.insts.push(inst);
                 }

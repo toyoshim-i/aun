@@ -19948,5 +19948,151 @@ fn z80_e2e_issue138_disjoint_if_else_bools_not_bitpacked_and_keep_u8_in_reg() {
     assert_eq!(cpu.hl(), 0x001D, "Z80 mismatch on #138:\n{}", out.asm_listing);
 }
 
+#[test]
+fn z80_e2e_issue120_bcd_small_const_updates_and_checked_direct_dest() {
+    // 1. Small constant updates: in-place (+% 1, -% 1, += 1) and out-of-place (R = A +% 1)
+    //    across odd (3) and even (8) digit widths.
+    for n in [3u8, 8u8] {
+        let modulus = aun_ir::bcd::modulus(n);
+        let src = format!(
+            r#"
+            static mut A: bcd<{n}>;
+            static mut R: bcd<{n}>;
+            pub fn inc_in_place() {{ A = A +% 1; }}
+            pub fn dec_in_place() {{ A = A -% 1; }}
+            pub fn inc_out_of_place() {{ R = A +% 1; }}
+            pub fn checked_add_assign_1() {{ A += 1; }}
+            pub fn main() {{ inc_in_place(); }}
+            "#
+        );
+        let prog = aun_front::compile_str(0, &src).expect("front");
+        let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+            .expect("z80");
+        assert!(
+            !out.asm_listing.contains("__aun_bcd_add_"),
+            "n={n} small const updates should lower to BcdChainConst without calling helper:\n{}",
+            out.asm_listing
+        );
+        assert!(
+            !out.asm_listing.contains("ldir"),
+            "n={n} release `A += 1` must eliminate staging MemCopy:\n{}",
+            out.asm_listing
+        );
+        let addr_a = out.globals.iter().find(|g| g.name == "A").unwrap().addr;
+        let addr_r = out.globals.iter().find(|g| g.name == "R").unwrap().addr;
+        let mut cpu = Z80::new();
+        let mut hal = MockHal::default();
+        cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+            .copy_from_slice(&out.resident_bin);
+        let run_fn = |cpu: &mut Z80, hal: &mut MockHal, sym: &str, init_a: u64| -> (u64, u64, u64) {
+            for (i, b) in aun_ir::bcd::pack(init_a as i64, n).iter().enumerate() {
+                cpu.write8(addr_a + i as u16, *b);
+            }
+            for i in 0..u16::from(n.div_ceil(2)) {
+                cpu.write8(addr_r + i, 0);
+            }
+            cpu.sp = 0xF000;
+            cpu.write8(0xFFFF, 0x76);
+            cpu.push16(0xFFFF);
+            cpu.pc = out.symbols[sym];
+            cpu.halted = false;
+            let start = cpu.tstates;
+            while !cpu.halted {
+                assert!(cpu.steps < 50_000);
+                cpu.step(hal);
+                if n % 2 == 1 {
+                    assert!(cpu.read8(addr_a + u16::from(n / 2)) <= 9);
+                    assert!(cpu.read8(addr_r + u16::from(n / 2)) <= 9);
+                }
+            }
+            let cycles = cpu.tstates - start;
+            let a_bytes: Vec<u8> = (0..u16::from(n.div_ceil(2)))
+                .map(|i| cpu.read8(addr_a + i))
+                .collect();
+            let r_bytes: Vec<u8> = (0..u16::from(n.div_ceil(2)))
+                .map(|i| cpu.read8(addr_r + i))
+                .collect();
+            (
+                aun_ir::bcd::unpack(&a_bytes, n).unwrap(),
+                aun_ir::bcd::unpack(&r_bytes, n).unwrap(),
+                cycles,
+            )
+        };
+        // Ordinary case vs all-nine worst case for in-place +1
+        let (a1, _, cyc_ord) = run_fn(&mut cpu, &mut hal, "inc_in_place", 123);
+        assert_eq!(a1, 124);
+        let (a2, _, cyc_nine) = run_fn(&mut cpu, &mut hal, "inc_in_place", modulus - 1);
+        assert_eq!(a2, 0);
+        assert!(
+            cyc_ord < cyc_nine,
+            "n={n}: expected early exit on ordinary +1 ({cyc_ord}T) < all-nine ({cyc_nine}T)\n{}",
+            out.asm_listing
+        );
+        // In-place -1: ordinary and full-borrow (0 -> modulus - 1)
+        let (a3, _, _) = run_fn(&mut cpu, &mut hal, "dec_in_place", 120);
+        assert_eq!(a3, 119);
+        let (a4, _, _) = run_fn(&mut cpu, &mut hal, "dec_in_place", 0);
+        assert_eq!(a4, modulus - 1);
+        // Out-of-place R = A +% 1: upper bytes must be copied accurately!
+        let (a5, r5, _) = run_fn(&mut cpu, &mut hal, "inc_out_of_place", modulus - 10);
+        assert_eq!(a5, modulus - 10);
+        assert_eq!(r5, modulus - 9);
+        // Release `A += 1`: works in-place!
+        let (a6, _, _) = run_fn(&mut cpu, &mut hal, "checked_add_assign_1", 99);
+        assert_eq!(a6, 100);
+    }
+
+    // 2. Checked `R = A + B` and `A += B`:
+    //    - release (`check_overflow = false`) elides staging `MemCopy`
+    //    - debug (`check_overflow = true`) retains staging so overflow trap leaves `A` untouched!
+    let checked_src = r#"
+        static mut A: bcd<4>;
+        static mut B: bcd<4>;
+        static mut R: bcd<4>;
+        pub fn add_checked() { R = A + B; }
+        pub fn add_assign_checked() { A += B; }
+        pub fn main() { add_assign_checked(); }
+    "#;
+    let prog_c = aun_front::compile_str(0, checked_src).expect("front");
+    let out_rel = aun_z80::compile_z80_with_options(&prog_c, &[], CompileOptions::release())
+        .expect("z80 release");
+    assert!(
+        !out_rel.asm_listing.contains("ldir"),
+        "release checked BCD add / += must elide staging ldir:\n{}",
+        out_rel.asm_listing
+    );
+    let out_dbg = aun_z80::compile_z80_with_options(&prog_c, &[], CompileOptions::debug())
+        .expect("z80 debug");
+    let addr_a_dbg = out_dbg.globals.iter().find(|g| g.name == "A").unwrap().addr;
+    let addr_b_dbg = out_dbg.globals.iter().find(|g| g.name == "B").unwrap().addr;
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out_dbg.code_origin as usize..out_dbg.code_origin as usize + out_dbg.resident_bin.len()]
+        .copy_from_slice(&out_dbg.resident_bin);
+    // Set A = 9999, B = 1 -> overflow trap in debug mode MUST leave A == 9999!
+    for (i, b) in aun_ir::bcd::pack(9999, 4).iter().enumerate() {
+        cpu.write8(addr_a_dbg + i as u16, *b);
+    }
+    for (i, b) in aun_ir::bcd::pack(1, 4).iter().enumerate() {
+        cpu.write8(addr_b_dbg + i as u16, *b);
+    }
+    cpu.sp = 0xF000;
+    cpu.write8(0xFFFF, 0x76);
+    cpu.push16(0xFFFF);
+    cpu.pc = out_dbg.symbols["main"];
+    cpu.halted = false;
+    while !cpu.halted {
+        assert!(cpu.steps < 50_000);
+        cpu.step(&mut hal);
+    }
+    assert_ne!(cpu.pc, 0x0000, "debug overflow should trap in __aun_panic");
+    let a_after: Vec<u8> = (0..2).map(|i| cpu.read8(addr_a_dbg + i)).collect();
+    assert_eq!(
+        aun_ir::bcd::unpack(&a_after, 4),
+        Some(9999),
+        "debug overflow trap must preserve original destination A"
+    );
+}
+
 #[path = "support/lir_effects.rs"]
 mod lir_effects;

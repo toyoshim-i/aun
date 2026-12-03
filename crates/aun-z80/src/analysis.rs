@@ -1939,6 +1939,7 @@ fn callee_may_write_global(program: &IrProgram, start_cid: u32, target_gid: u32)
                     | IrInst::BcdFromInt { out: addr, .. }
                     | IrInst::BcdRight { out: addr, .. }
                     | IrInst::BcdChain { out: addr, .. }
+                    | IrInst::BcdChainConst { out: addr, .. }
                     | IrInst::PoolAlloc {
                         pool_addr: addr, ..
                     }
@@ -1987,6 +1988,7 @@ fn inst_may_write_global(
         | IrInst::BcdFromInt { out: addr, .. }
         | IrInst::BcdRight { out: addr, .. }
         | IrInst::BcdChain { out: addr, .. }
+        | IrInst::BcdChainConst { out: addr, .. }
         | IrInst::PoolAlloc {
             pool_addr: addr, ..
         }
@@ -6683,6 +6685,9 @@ fn collect_val_sizes(program: &IrProgram, func: &IrFunction) -> HashMap<ValueId,
                     sizes.insert(*dst, program.type_size(ty));
                 }
                 IrInst::ConstBool { dst, .. } | IrInst::StateTag { dst, .. } | IrInst::BcdShiftByte { dst, .. } | IrInst::BcdChain { dst, .. } | IrInst::BcdCompare { dst, .. } => {
+                    sizes.insert(*dst, 1);
+                }
+                IrInst::BcdChainConst { dst: Some(dst), .. } => {
                     sizes.insert(*dst, 1);
                 }
                 IrInst::BinOp { dst, op, ty, .. } => {

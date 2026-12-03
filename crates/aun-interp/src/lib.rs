@@ -386,6 +386,41 @@ impl Interpreter {
                         }
                         vals[*dst as usize] = i64::from(carry);
                     }
+                    IrInst::BcdChainConst {
+                        dst,
+                        out,
+                        lhs,
+                        imm0,
+                        digits,
+                        subtract,
+                        ..
+                    } => {
+                        let (o, l) = (
+                            vals[*out as usize] as usize,
+                            vals[*lhs as usize] as usize,
+                        );
+                        let mut carry = 0u8;
+                        for i in 0..usize::from(*digits).div_ceil(2) {
+                            let r_byte = if i == 0 { *imm0 } else { 0 };
+                            let value = aun_ir::bcd::byte_arithmetic(mem[l + i], r_byte, carry, *subtract)
+                                .ok_or_else(|| Trap {
+                                    code: PanicCode::InvalidBcd,
+                                    site_id: 0,
+                                    message: "invalid decimal byte in constant chain".into(),
+                                })?;
+                            let byte = value as u8;
+                            carry = (value >> 8) as u8;
+                            if *digits % 2 == 1 && i == usize::from(*digits) / 2 {
+                                carry = u8::from(carry != 0 || byte & 0xf0 != 0);
+                                mem[o + i] = byte & 15;
+                            } else {
+                                mem[o + i] = byte;
+                            }
+                        }
+                        if let Some(d) = dst {
+                            vals[*d as usize] = i64::from(carry);
+                        }
+                    }
                     IrInst::BcdByte {
                         dst,
                         lhs,

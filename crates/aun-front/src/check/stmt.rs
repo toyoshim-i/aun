@@ -920,7 +920,7 @@ impl<'a> FnLowerer<'a> {
         ty: &IrType,
     ) {
         let size = self.checker.program.type_size(ty);
-        if size >= 4 {
+        if size >= 4 || matches!(ty, IrType::Bcd { .. }) {
             self.emit(IrInst::MemCopy {
                 dst_addr: dst_base,
                 src_addr,

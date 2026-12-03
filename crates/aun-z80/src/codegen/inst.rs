@@ -405,6 +405,7 @@ impl<'a> EmitCtx<'a> {
             | IrInst::BcdRight { .. }
             | IrInst::BcdFromInt { .. }
             | IrInst::BcdChain { .. }
+            | IrInst::BcdChainConst { .. }
             | IrInst::MemCopy { .. }
             | IrInst::MemFill { .. }
             | IrInst::Call { .. }
@@ -531,6 +532,121 @@ impl<'a> EmitCtx<'a> {
                 self.val_in_reg
                     .retain(|_, r| !RegMask::BC.union(RegMask::DE).intersects(r.mask()));
                 self.emit_store_dst_a(*dst);
+            }
+            IrInst::BcdChainConst {
+                dst,
+                out,
+                lhs,
+                imm0,
+                digits,
+                subtract,
+                in_place,
+            } => {
+                let bytes = digits.div_ceil(2);
+                let is_odd = digits % 2 == 1;
+                if *in_place {
+                    if let Some(&(oa, ou)) = self.const_addrs.get(out) {
+                        let o_imm = self.fmt_addr_imm(oa, ou);
+                        emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::arg(&o_imm)).unwrap();
+                    } else {
+                        self.emit_load_hl_from(*out);
+                    }
+                    let done_lbl = if bytes > 1 && dst.is_none() {
+                        Some(self.fresh_label("bcd_const_done"))
+                    } else {
+                        None
+                    };
+                    for i in 0..bytes {
+                        if i > 0 {
+                            emit_inst!(self.asm, Inc, b::r16(Reg16::HL)).unwrap();
+                        }
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::mem(b::r16(Reg16::HL)))
+                            .unwrap();
+                        if i == 0 {
+                            if *subtract {
+                                emit_inst!(self.asm, Sub, b::imm(u16::from(*imm0))).unwrap();
+                            } else {
+                                emit_inst!(self.asm, Add, b::r8(Reg8::A), b::imm(u16::from(*imm0)))
+                                    .unwrap();
+                            }
+                        } else if *subtract {
+                            emit_inst!(self.asm, Sbc, b::r8(Reg8::A), b::imm(0)).unwrap();
+                        } else {
+                            emit_inst!(self.asm, Adc, b::r8(Reg8::A), b::imm(0)).unwrap();
+                        }
+                        emit_inst!(self.asm, Daa).unwrap();
+                        if i + 1 == bytes && is_odd {
+                            emit_inst!(self.asm, And, b::imm(0x0F)).unwrap();
+                        }
+                        emit_inst!(self.asm, Ld, b::mem(b::r16(Reg16::HL)), b::r8(Reg8::A))
+                            .unwrap();
+                        if let Some(ref lbl) = done_lbl
+                            && i + 1 < bytes
+                        {
+                            emit_inst!(self.asm, Jr, b::symbol("nc".to_string()), b::arg(lbl))
+                                .unwrap();
+                        }
+                    }
+                    if let Some(lbl) = done_lbl {
+                        self.asm.emit_item(crate::lir::LirItem::Label(lbl)).unwrap();
+                    }
+                    if let Some(d) = dst {
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::imm(0)).unwrap();
+                        emit_inst!(self.asm, Adc, b::r8(Reg8::A), b::imm(0)).unwrap();
+                        self.emit_store_dst_a(*d);
+                    }
+                    self.clear_hl_tracking();
+                } else {
+                    if let (Some(&(la, lu)), Some(&(oa, ou))) =
+                        (self.const_addrs.get(lhs), self.const_addrs.get(out))
+                    {
+                        let l_imm = self.fmt_addr_imm(la, lu);
+                        let o_imm = self.fmt_addr_imm(oa, ou);
+                        emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::arg(&l_imm)).unwrap();
+                        emit_inst!(self.asm, Ld, b::r16(Reg16::DE), b::arg(&o_imm)).unwrap();
+                    } else {
+                        self.emit_load_hl_from(*lhs);
+                        emit_inst!(self.asm, Push, b::r16(Reg16::HL)).unwrap();
+                        self.clear_hl_tracking();
+                        self.emit_load_hl_from(*out);
+                        emit_inst!(self.asm, Ex, b::r16(Reg16::DE), b::r16(Reg16::HL)).unwrap();
+                        emit_inst!(self.asm, Pop, b::r16(Reg16::HL)).unwrap();
+                    }
+                    for i in 0..bytes {
+                        if i > 0 {
+                            emit_inst!(self.asm, Inc, b::r16(Reg16::HL)).unwrap();
+                            emit_inst!(self.asm, Inc, b::r16(Reg16::DE)).unwrap();
+                        }
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::mem(b::r16(Reg16::HL)))
+                            .unwrap();
+                        if i == 0 {
+                            if *subtract {
+                                emit_inst!(self.asm, Sub, b::imm(u16::from(*imm0))).unwrap();
+                            } else {
+                                emit_inst!(self.asm, Add, b::r8(Reg8::A), b::imm(u16::from(*imm0)))
+                                    .unwrap();
+                            }
+                        } else if *subtract {
+                            emit_inst!(self.asm, Sbc, b::r8(Reg8::A), b::imm(0)).unwrap();
+                        } else {
+                            emit_inst!(self.asm, Adc, b::r8(Reg8::A), b::imm(0)).unwrap();
+                        }
+                        emit_inst!(self.asm, Daa).unwrap();
+                        if i + 1 == bytes && is_odd {
+                            emit_inst!(self.asm, And, b::imm(0x0F)).unwrap();
+                        }
+                        emit_inst!(self.asm, Ld, b::mem(b::r16(Reg16::DE)), b::r8(Reg8::A))
+                            .unwrap();
+                    }
+                    if let Some(d) = dst {
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::imm(0)).unwrap();
+                        emit_inst!(self.asm, Adc, b::r8(Reg8::A), b::imm(0)).unwrap();
+                        self.emit_store_dst_a(*d);
+                    }
+                    self.clear_hl_tracking();
+                    self.val_in_reg
+                        .retain(|_, r| !RegMask::DE.intersects(r.mask()));
+                }
             }
             IrInst::BcdByte {
                 dst,

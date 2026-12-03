@@ -88,10 +88,11 @@ pub fn optimize_program_with_config(program: &mut IrProgram, cfg: &OptConfig) {
         optimize_function_with_config(func, cfg);
     }
     elide_bcd_operand_snapshots(program);
+    optimize_bcd_chains(program);
     crate::inline::inline_functions(program, cfg);
     crate::specialize::specialize_call_contexts(program, cfg);
     crate::tabulate::tabulate_pure_functions(program);
-    if elide_bcd_operand_snapshots(program) {
+    if elide_bcd_operand_snapshots(program) | optimize_bcd_chains(program) {
         for func in &mut program.functions {
             run_cleanup_loop(func, cfg);
         }
@@ -2936,6 +2937,7 @@ fn forward_memory_loads(func: &mut IrFunction) -> bool {
                 IrInst::BcdRight { .. }
                 | IrInst::BcdFromInt { .. }
                 | IrInst::BcdChain { .. }
+                | IrInst::BcdChainConst { .. }
                 | IrInst::BcdShiftByte { .. }
                 | IrInst::Call { .. }
                 | IrInst::CallIndirect { .. }
@@ -3186,7 +3188,8 @@ pub fn elide_bcd_operand_snapshots(program: &mut IrProgram) -> bool {
                         | IrInst::MemFill { dst_addr: addr, .. }
                         | IrInst::BcdFromInt { out: addr, .. }
                         | IrInst::BcdRight { out: addr, .. }
-                        | IrInst::BcdChain { out: addr, .. } => {
+                        | IrInst::BcdChain { out: addr, .. }
+                        | IrInst::BcdChainConst { out: addr, .. } => {
                             if let Some(&b) = val_base.get(addr) {
                                 written_bases.insert(b);
                             } else {
@@ -3340,6 +3343,22 @@ pub fn elide_bcd_operand_snapshots(program: &mut IrProgram) -> bool {
                                     break;
                                 }
                             }
+                            IrInst::StorePtr { addr, ty, .. } => {
+                                let wlen = match ty {
+                                    IrType::Bool | IrType::Int(IntType::U8 | IntType::I8) => 1,
+                                    IrType::Int(IntType::U16 | IntType::I16) => 2,
+                                    IrType::Int(IntType::U32 | IntType::I32) => 4,
+                                    _ => u16::MAX,
+                                };
+                                if wlen == u16::MAX
+                                    || !val_addr.get(addr).is_some_and(|&d2_ba| {
+                                        bcd_addrs_disjoint(d2_ba, wlen, src_ba, len)
+                                    })
+                                {
+                                    clobbered = true;
+                                    break;
+                                }
+                            }
                             IrInst::MemCopy {
                                 dst_addr: d2,
                                 len: len2,
@@ -3355,7 +3374,8 @@ pub fn elide_bcd_operand_snapshots(program: &mut IrProgram) -> bool {
                             }
                             IrInst::BcdFromInt { out, digits, .. }
                             | IrInst::BcdRight { out, digits, .. }
-                            | IrInst::BcdChain { out, digits, .. } => {
+                            | IrInst::BcdChain { out, digits, .. }
+                            | IrInst::BcdChainConst { out, digits, .. } => {
                                 let dlen = u16::from(digits.div_ceil(2));
                                 if !val_addr
                                     .get(out)
@@ -3406,6 +3426,13 @@ pub fn elide_bcd_operand_snapshots(program: &mut IrProgram) -> bool {
                                     bcd_addrs_disjoint_or_identical(out_ba, src_ba, len)
                                 })
                         }
+                        IrInst::BcdChainConst { out, lhs, .. } => {
+                            *lhs == consumer_v
+                                && *out != consumer_v
+                                && val_addr.get(out).is_some_and(|&out_ba| {
+                                    bcd_addrs_disjoint_or_identical(out_ba, src_ba, len)
+                                })
+                        }
                         IrInst::Call { func: cid, args, .. } => {
                             let cname = fn_names
                                 .get(*cid as usize)
@@ -3448,6 +3475,468 @@ pub fn elide_bcd_operand_snapshots(program: &mut IrProgram) -> bool {
                         }
                     });
                     bb.insts.remove(mc_idx);
+                    changed_round = true;
+                    any_changed = true;
+                }
+            }
+            if !changed_round {
+                break;
+            }
+        }
+    }
+    any_changed
+}
+
+/// Shared-IR follow-up optimizations for BCD add/sub chains (#120):
+/// 1. Proven direct destinations for checked-syntax `a + b`, `a - b`, `+=`, `-=` once
+///    `retain_checks` has stripped overflow checks (preserving staging whenever a check
+///    remains so trapped writes never clobber the destination).
+/// 2. Proven small constant updates (`1..=99`, especially `+% 1` / `-% 1`) lowered to
+///    `IrInst::BcdChainConst` with proven `in_place` flag, eliminating literal RAM setup.
+pub fn optimize_bcd_chains(program: &mut IrProgram) -> bool {
+    let mut bcd_helpers: HashMap<u32, (bool, u8, bool, bool)> = HashMap::new();
+    for (fid, f) in program.functions.iter().enumerate() {
+        let rest = if let Some(r) = f.name.strip_prefix("__aun_bcd_add_") {
+            (false, r)
+        } else if let Some(r) = f.name.strip_prefix("__aun_bcd_sub_") {
+            (true, r)
+        } else {
+            continue;
+        };
+        let Some((d_str, mode_str)) = rest.1.split_once('_') else {
+            continue;
+        };
+        let Ok(digits) = d_str.parse::<u8>() else {
+            continue;
+        };
+        if !(1..=16).contains(&digits) {
+            continue;
+        }
+        let is_trap_free = !f.blocks.iter().any(|bb| {
+            bb.insts
+                .iter()
+                .any(|i| matches!(i, IrInst::Check { .. } | IrInst::Panic { .. }))
+        });
+        let can_const_chain = mode_str == "wrap" || (mode_str == "checked" && is_trap_free);
+        bcd_helpers.insert(fid as u32, (rest.0, digits, is_trap_free, can_const_chain));
+    }
+    if bcd_helpers.is_empty() {
+        return false;
+    }
+
+    let rom_const_globals: HashMap<u32, Vec<u8>> = program
+        .globals
+        .iter()
+        .enumerate()
+        .filter(|(_, g)| g.in_rom && !g.mutable && !g.init.is_empty())
+        .map(|(gid, g)| (gid as u32, g.init.clone()))
+        .collect();
+
+    let mut any_changed = false;
+
+    for func in &mut program.functions {
+        if func.blocks.is_empty() {
+            continue;
+        }
+
+        // Subpass 1: Elide staging temporary (`__bcd_result`) on trap-free BCD add/sub calls.
+        loop {
+            let mut val_uses: HashMap<ValueId, usize> = HashMap::new();
+            let mut slot_addr_cnt: HashMap<SlotId, usize> = HashMap::new();
+            let mut slot_scalar_access: HashSet<SlotId> = HashSet::new();
+            let mut val_addr: HashMap<ValueId, BcdAddr> = HashMap::new();
+            let mut cast_src: HashMap<ValueId, ValueId> = HashMap::new();
+            let mut def_bb: HashMap<ValueId, (usize, usize)> = HashMap::new();
+
+            for (bi, bb) in func.blocks.iter().enumerate() {
+                for (ii, inst) in bb.insts.iter().enumerate() {
+                    if let Some(d) = inst.dst() {
+                        def_bb.insert(d, (bi, ii));
+                    }
+                    inst.for_each_use(|v| *val_uses.entry(v).or_insert(0) += 1);
+                    match inst {
+                        IrInst::AddrLocal { dst, slot } => {
+                            *slot_addr_cnt.entry(*slot).or_insert(0) += 1;
+                            val_addr.insert(
+                                *dst,
+                                BcdAddr {
+                                    base: BcdBase::Local(*slot),
+                                    off: 0,
+                                },
+                            );
+                        }
+                        IrInst::AddrGlobal { dst, global } => {
+                            val_addr.insert(
+                                *dst,
+                                BcdAddr {
+                                    base: BcdBase::Global(*global),
+                                    off: 0,
+                                },
+                            );
+                        }
+                        IrInst::FieldAddr {
+                            dst,
+                            base,
+                            byte_offset,
+                        } => {
+                            if let Some(&ba) = val_addr.get(base) {
+                                val_addr.insert(
+                                    *dst,
+                                    BcdAddr {
+                                        base: ba.base,
+                                        off: ba.off.wrapping_add(*byte_offset),
+                                    },
+                                );
+                            }
+                        }
+                        IrInst::Cast { dst, val, .. } => {
+                            cast_src.insert(*dst, *val);
+                            if let Some(&ba) = val_addr.get(val) {
+                                val_addr.insert(*dst, ba);
+                            }
+                        }
+                        IrInst::LoadLocal { slot, .. } | IrInst::StoreLocal { slot, .. } => {
+                            slot_scalar_access.insert(*slot);
+                        }
+                        _ => {}
+                    }
+                }
+                match bb.term {
+                    Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
+                        *val_uses.entry(v).or_insert(0) += 1;
+                    }
+                    _ => {}
+                }
+            }
+
+            let mut changed_round = false;
+            for (bi, bb) in func.blocks.iter_mut().enumerate() {
+                let mut plan: Option<(usize, usize, ValueId, u8)> = None;
+                for ci in 0..bb.insts.len() {
+                    let IrInst::Call {
+                        dst: None,
+                        func: cid,
+                        ref args,
+                    } = bb.insts[ci]
+                    else {
+                        continue;
+                    };
+                    let Some(&(_, digits, is_trap_free, _)) = bcd_helpers.get(&cid) else {
+                        continue;
+                    };
+                    if !is_trap_free || args.len() < 3 {
+                        continue;
+                    }
+                    let (out_ptr, lhs_ptr, rhs_ptr) = (args[0], args[1], args[2]);
+                    let bytes = u16::from(digits.div_ceil(2));
+                    if val_uses.get(&out_ptr).copied().unwrap_or(0) != 1 {
+                        continue;
+                    }
+                    let Some(&tmp_addr) = cast_src.get(&out_ptr) else {
+                        continue;
+                    };
+                    let Some(&BcdAddr {
+                        base: BcdBase::Local(tmp_slot),
+                        off: 0,
+                    }) = val_addr.get(&tmp_addr)
+                    else {
+                        continue;
+                    };
+                    if (tmp_slot as usize) < func.param_count
+                        || slot_scalar_access.contains(&tmp_slot)
+                        || slot_addr_cnt.get(&tmp_slot).copied().unwrap_or(0) != 1
+                        || val_uses.get(&tmp_addr).copied().unwrap_or(0) != 2
+                    {
+                        continue;
+                    }
+                    // Find the following MemCopy { dst_addr: final_dst, src_addr: tmp_addr, len: bytes }.
+                    let mut found_mc: Option<(usize, ValueId)> = None;
+                    let mut blocked = false;
+                    for j in (ci + 1)..bb.insts.len() {
+                        match bb.insts[j] {
+                            IrInst::MemCopy {
+                                dst_addr,
+                                src_addr,
+                                len,
+                            } if src_addr == tmp_addr && len == bytes => {
+                                found_mc = Some((j, dst_addr));
+                                break;
+                            }
+                            IrInst::ConstInt { .. }
+                            | IrInst::ConstBool { .. }
+                            | IrInst::AddrLocal { .. }
+                            | IrInst::AddrGlobal { .. }
+                            | IrInst::FieldAddr { .. }
+                            | IrInst::Cast { .. }
+                            | IrInst::LoadLocal { .. } => {}
+                            _ => {
+                                blocked = true;
+                                break;
+                            }
+                        }
+                    }
+                    let Some((mc_idx, final_dst)) = found_mc else {
+                        continue;
+                    };
+                    if blocked || final_dst == tmp_addr {
+                        continue;
+                    }
+                    // Ensure `final_dst` is already available before `ci`.
+                    if let Some(&(dbi, dii)) = def_bb.get(&final_dst)
+                        && dbi == bi
+                        && dii > ci
+                    {
+                        continue;
+                    }
+                    let lhs_raw = cast_src.get(&lhs_ptr).copied().unwrap_or(lhs_ptr);
+                    let rhs_raw = cast_src.get(&rhs_ptr).copied().unwrap_or(rhs_ptr);
+                    let safe_against = |op_raw: ValueId| -> bool {
+                        if final_dst == op_raw {
+                            return true;
+                        }
+                        matches!(
+                            (val_addr.get(&final_dst), val_addr.get(&op_raw)),
+                            (Some(&dba), Some(&oba))
+                                if bcd_addrs_disjoint_or_identical(dba, oba, bytes)
+                        )
+                    };
+                    if safe_against(lhs_raw) && safe_against(rhs_raw) {
+                        plan = Some((ci, mc_idx, final_dst, digits));
+                        break;
+                    }
+                }
+                if let Some((ci, mc_idx, final_dst, digits)) = plan {
+                    let new_out_ptr = func.next_val;
+                    func.next_val += 1;
+                    bb.insts.remove(mc_idx);
+                    if let IrInst::Call { ref mut args, .. } = bb.insts[ci] {
+                        args[0] = new_out_ptr;
+                    }
+                    bb.insts.insert(
+                        ci,
+                        IrInst::Cast {
+                            dst: new_out_ptr,
+                            val: final_dst,
+                            from_ty: IrType::Ref {
+                                mutable: false,
+                                inner: Box::new(IrType::Bcd { digits }),
+                            },
+                            to_ty: IrType::Int(IntType::U16),
+                        },
+                    );
+                    changed_round = true;
+                    any_changed = true;
+                }
+            }
+            if !changed_round {
+                break;
+            }
+        }
+
+        // Subpass 2: Lower small constant updates (`1..=99`) on wrap / trap-free checked
+        // BCD add/sub calls into `IrInst::BcdChainConst` and delete dead literal stores.
+        loop {
+            let mut val_uses: HashMap<ValueId, usize> = HashMap::new();
+            let mut slot_addr_cnt: HashMap<SlotId, usize> = HashMap::new();
+            let mut val_addr: HashMap<ValueId, BcdAddr> = HashMap::new();
+            let mut cast_src: HashMap<ValueId, ValueId> = HashMap::new();
+            let mut const_ints: HashMap<ValueId, i64> = HashMap::new();
+            for bb in &func.blocks {
+                for inst in &bb.insts {
+                    inst.for_each_use(|v| *val_uses.entry(v).or_insert(0) += 1);
+                    match inst {
+                        IrInst::ConstInt { dst, val, .. } => {
+                            const_ints.insert(*dst, *val);
+                        }
+                        IrInst::AddrLocal { dst, slot } => {
+                            *slot_addr_cnt.entry(*slot).or_insert(0) += 1;
+                            val_addr.insert(
+                                *dst,
+                                BcdAddr {
+                                    base: BcdBase::Local(*slot),
+                                    off: 0,
+                                },
+                            );
+                        }
+                        IrInst::AddrGlobal { dst, global } => {
+                            val_addr.insert(
+                                *dst,
+                                BcdAddr {
+                                    base: BcdBase::Global(*global),
+                                    off: 0,
+                                },
+                            );
+                        }
+                        IrInst::FieldAddr {
+                            dst,
+                            base,
+                            byte_offset,
+                        } => {
+                            if let Some(&ba) = val_addr.get(base) {
+                                val_addr.insert(
+                                    *dst,
+                                    BcdAddr {
+                                        base: ba.base,
+                                        off: ba.off.wrapping_add(*byte_offset),
+                                    },
+                                );
+                            }
+                        }
+                        IrInst::Cast { dst, val, .. } => {
+                            cast_src.insert(*dst, *val);
+                            if let Some(&ba) = val_addr.get(val) {
+                                val_addr.insert(*dst, ba);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                match bb.term {
+                    Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
+                        *val_uses.entry(v).or_insert(0) += 1;
+                    }
+                    _ => {}
+                }
+            }
+
+            let mut changed_round = false;
+            for bb in &mut func.blocks {
+                // Track constant byte stores into single-address local literals within this block.
+                let mut local_const_bytes: HashMap<SlotId, HashMap<u16, (u8, usize)>> =
+                    HashMap::new();
+                let mut local_tainted: HashSet<SlotId> = HashSet::new();
+                let mut plan: Option<(usize, IrInst, Vec<usize>)> = None;
+
+                for (ci, inst) in bb.insts.iter().enumerate() {
+                    match inst {
+                        IrInst::StorePtr {
+                            addr,
+                            val,
+                            ty: IrType::Int(IntType::U8),
+                            volatile: false,
+                        } => {
+                            if let Some(&BcdAddr {
+                                base: BcdBase::Local(slot),
+                                off,
+                            }) = val_addr.get(addr)
+                            {
+                                if let Some(&c) = const_ints.get(val) {
+                                    local_const_bytes
+                                        .entry(slot)
+                                        .or_default()
+                                        .insert(off, ((c & 0xFF) as u8, ci));
+                                } else {
+                                    local_tainted.insert(slot);
+                                }
+                            }
+                        }
+                        IrInst::StorePtr { addr, .. }
+                        | IrInst::MemSet { dst_addr: addr, .. }
+                        | IrInst::MemFill { dst_addr: addr, .. }
+                        | IrInst::MemCopy { dst_addr: addr, .. }
+                        | IrInst::BcdFromInt { out: addr, .. }
+                        | IrInst::BcdRight { out: addr, .. }
+                        | IrInst::BcdChain { out: addr, .. }
+                        | IrInst::BcdChainConst { out: addr, .. } => {
+                            if let Some(&BcdAddr {
+                                base: BcdBase::Local(slot),
+                                ..
+                            }) = val_addr.get(addr)
+                            {
+                                local_tainted.insert(slot);
+                            }
+                        }
+                        IrInst::Call {
+                            dst: None,
+                            func: cid,
+                            args,
+                        } => {
+                            let Some(&(is_sub, digits, _, can_const_chain)) =
+                                bcd_helpers.get(cid)
+                            else {
+                                // Unknown call could write through escaped pointers, though
+                                // single-use local literals are not escaped.
+                                continue;
+                            };
+                            if !can_const_chain || args.len() < 3 {
+                                continue;
+                            }
+                            let (out_ptr, lhs_ptr, rhs_ptr) = (args[0], args[1], args[2]);
+                            let bytes = usize::from(digits.div_ceil(2));
+                            let out_raw = cast_src.get(&out_ptr).copied().unwrap_or(out_ptr);
+                            let lhs_raw = cast_src.get(&lhs_ptr).copied().unwrap_or(lhs_ptr);
+                            let rhs_raw = cast_src.get(&rhs_ptr).copied().unwrap_or(rhs_ptr);
+
+                            let mut proven_bytes: Option<(Vec<u8>, Option<SlotId>)> = None;
+                            if let Some(&BcdAddr {
+                                base: BcdBase::Global(gid),
+                                off: 0,
+                            }) = val_addr.get(&rhs_raw)
+                                && let Some(init) = rom_const_globals.get(&gid)
+                                && init.len() == bytes
+                            {
+                                proven_bytes = Some((init.clone(), None));
+                            } else if let Some(&BcdAddr {
+                                base: BcdBase::Local(lslot),
+                                off: 0,
+                            }) = val_addr.get(&rhs_raw)
+                                && (lslot as usize) >= func.param_count
+                                && slot_addr_cnt.get(&lslot).copied().unwrap_or(0) == 1
+                                && !local_tainted.contains(&lslot)
+                                && let Some(bmap) = local_const_bytes.get(&lslot)
+                                && bmap.len() == bytes
+                                && (0..bytes).all(|k| bmap.contains_key(&(k as u16)))
+                            {
+                                let bv: Vec<u8> = (0..bytes).map(|k| bmap[&(k as u16)].0).collect();
+                                proven_bytes = Some((bv, Some(lslot)));
+                            }
+
+                            let Some((rhs_bytes, dead_lit_slot)) = proven_bytes else {
+                                continue;
+                            };
+                            if rhs_bytes[0] == 0 || !rhs_bytes[1..].iter().all(|&b| b == 0) {
+                                continue;
+                            }
+                            let in_place = out_raw == lhs_raw
+                                || (val_addr.get(&out_raw).is_some()
+                                    && val_addr.get(&out_raw) == val_addr.get(&lhs_raw));
+                            let mut dead_stores = Vec::new();
+                            if let Some(lslot) = dead_lit_slot
+                                && val_uses.get(&rhs_ptr).copied().unwrap_or(0) == 1
+                            {
+                                // Only delete literal stores if no other instruction in `func`
+                                // reads `lslot` (i.e. `rhs_raw` is only used by its own
+                                // FieldAddr/StorePtrs and the single Cast `rhs_ptr`).
+                                let bmap = &local_const_bytes[&lslot];
+                                let expected_uses = bytes + 1; // 1 StorePtr at off=0 + (bytes-1) FieldAddrs + 1 Cast
+                                if val_uses.get(&rhs_raw).copied().unwrap_or(0) == expected_uses {
+                                    dead_stores.extend(bmap.values().map(|&(_, si)| si));
+                                    dead_stores.sort_unstable();
+                                }
+                            }
+                            plan = Some((
+                                ci,
+                                IrInst::BcdChainConst {
+                                    dst: None,
+                                    out: out_ptr,
+                                    lhs: lhs_ptr,
+                                    imm0: rhs_bytes[0],
+                                    digits,
+                                    subtract: is_sub,
+                                    in_place,
+                                },
+                                dead_stores,
+                            ));
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some((ci, new_inst, dead_stores)) = plan {
+                    bb.insts[ci] = new_inst;
+                    for si in dead_stores.into_iter().rev() {
+                        bb.insts.remove(si);
+                    }
                     changed_round = true;
                     any_changed = true;
                 }
@@ -3559,6 +4048,7 @@ pub fn thread_correlated_branches(func: &mut IrFunction) -> bool {
                         | IrInst::BcdCompare { .. }
                         | IrInst::BcdRight { .. }
                         | IrInst::BcdChain { .. }
+                        | IrInst::BcdChainConst { .. }
                         | IrInst::BcdFromInt { .. }
                 )
             }) {

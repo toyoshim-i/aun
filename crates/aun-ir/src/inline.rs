@@ -69,7 +69,7 @@ fn is_runtime_call_inst(inst: &IrInst, consts: &HashSet<ValueId>) -> bool {
             );
             wide_or_fixed && !consts.contains(rhs)
         }
-        IrInst::BcdFromInt { .. } | IrInst::BcdChain { .. } => true,
+        IrInst::BcdFromInt { .. } | IrInst::BcdChain { .. } | IrInst::BcdChainConst { .. } => true,
         _ => false,
     }
 }

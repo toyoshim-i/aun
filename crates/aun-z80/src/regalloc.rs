@@ -359,6 +359,7 @@ pub(crate) fn inst_internal_clobber_mask(
     let bc = match inst {
         IrInst::InlineAsm { .. } => RegMask(RegMask::BC.0 | RegMask::IX.0),
         IrInst::BcdCompare { .. } | IrInst::BcdRight { .. } | IrInst::BcdChain { .. } | IrInst::BcdFromInt { .. } => RegMask::BC,
+        IrInst::BcdChainConst { .. } => RegMask::NONE,
         IrInst::PoolAlloc { .. }
         | IrInst::PoolFree { .. }
         | IrInst::PoolElemAddr { .. }

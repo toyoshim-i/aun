@@ -746,6 +746,7 @@ pub enum IrInst {
     /// Frontend value semantics provide snapshotted input ranges. Returns decimal
     /// overflow/borrow; every output byte, including odd padding, is canonical.
     BcdChain { dst: ValueId, out: ValueId, lhs: ValueId, rhs: ValueId, digits: u8, subtract: bool },
+    BcdChainConst { dst: Option<ValueId>, out: ValueId, lhs: ValueId, imm0: u8, digits: u8, subtract: bool, in_place: bool },
     /// Decimal byte addition/subtraction. Inputs are canonical packed bytes and
     /// carry/borrow 0 or 1. Result is `(carry_or_borrow << 8) | packed_byte`.
     BcdByte {
@@ -1092,7 +1093,8 @@ impl IrInst {
             IrInst::Call { dst, .. }
             | IrInst::CallIndirect { dst, .. }
             | IrInst::ExternCall { dst, .. }
-            | IrInst::StateDispatch { dst, .. } => *dst,
+            | IrInst::StateDispatch { dst, .. }
+            | IrInst::BcdChainConst { dst, .. } => *dst,
             _ => None,
         }
     }
@@ -1132,7 +1134,8 @@ impl IrInst {
             IrInst::Call { dst, .. }
             | IrInst::CallIndirect { dst, .. }
             | IrInst::ExternCall { dst, .. }
-            | IrInst::StateDispatch { dst, .. } => dst.as_mut(),
+            | IrInst::StateDispatch { dst, .. }
+            | IrInst::BcdChainConst { dst, .. } => dst.as_mut(),
             _ => None,
         }
     }
@@ -1143,6 +1146,7 @@ impl IrInst {
             IrInst::BcdCompare { lhs, rhs, .. } => { f(*lhs); f(*rhs); }
             IrInst::BcdRight { out, val, .. } | IrInst::BcdFromInt { out, val, .. } => { f(*out); f(*val); }
             IrInst::BcdChain { out, lhs, rhs, .. } => { f(*out); f(*lhs); f(*rhs); }
+            IrInst::BcdChainConst { out, lhs, .. } => { f(*out); f(*lhs); }
             IrInst::BcdByte { lhs, rhs, carry, .. } => { f(*lhs); f(*rhs); f(*carry); }
             IrInst::BcdShiftByte { addr, carry, .. } => { f(*addr); f(*carry); }
             IrInst::Check { cond, site, .. } => { f(*cond); f(*site); }
@@ -1267,6 +1271,7 @@ impl IrInst {
             IrInst::BcdCompare { lhs, rhs, .. } => { f(lhs); f(rhs); }
             IrInst::BcdRight { out, val, .. } | IrInst::BcdFromInt { out, val, .. } => { f(out); f(val); }
             IrInst::BcdChain { out, lhs, rhs, .. } => { f(out); f(lhs); f(rhs); }
+            IrInst::BcdChainConst { out, lhs, .. } => { f(out); f(lhs); }
             IrInst::BcdByte { lhs, rhs, carry, .. } => { f(lhs); f(rhs); f(carry); }
             IrInst::BcdShiftByte { addr, carry, .. } => { f(addr); f(carry); }
             IrInst::Check { cond, site, .. } => { f(cond); f(site); }
