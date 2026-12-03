@@ -1,0 +1,682 @@
+use super::super::*;
+
+impl<'a> FnLowerer<'a> {
+    pub(super) fn lower_control_expr(
+        &mut self,
+        expr: &Expr,
+        expected: Option<&IrType>,
+    ) -> Option<(ValueId, IrType)> {
+        match &expr.kind {
+            ExprKind::StructLit { name, .. } => {
+                let resolved = self.checker.resolve_self_name(name).to_string();
+                let Some(&sid) = self.checker.struct_ids.get(&resolved) else {
+                    self.checker
+                        .error(format!("unknown struct `{name}`"), expr.span);
+                    return None;
+                };
+                let sty = IrType::Struct(sid);
+                let tmp_slot = self.alloc_local_slot(
+                    format!("__struct_tmp_{sid}"),
+                    sty.clone(),
+                    true,
+                );
+                let base_addr = self.fresh_val();
+                self.emit(IrInst::AddrLocal {
+                    dst: base_addr,
+                    slot: tmp_slot,
+                });
+                self.lower_expr_into(expr, base_addr, &sty)?;
+                Some((base_addr, sty))
+            }
+            ExprKind::ArrayLit(elems) => {
+                let expected_elem = match expected {
+                    Some(IrType::Array { elem, .. }) => Some(elem.as_ref().clone()),
+                    _ => None,
+                };
+                let len = elems.len() as u16;
+                let mut lowered = Vec::with_capacity(elems.len());
+                let mut elem_ty = expected_elem.clone().unwrap_or(IrType::Int(IntType::U8));
+                for (i, e) in elems.iter().enumerate() {
+                    let (v, t) = self.lower_expr(e, if i == 0 { expected_elem.as_ref() } else { Some(&elem_ty) })?;
+                    if i == 0 { elem_ty = t; }
+                    else if t != elem_ty {
+                        self.checker.error(format!("array element type mismatch: `{elem_ty:?}` vs `{t:?}`"), e.span);
+                        return None;
+                    }
+                    lowered.push(v);
+                }
+                let arr_ty = IrType::Array {
+                    elem: Box::new(elem_ty.clone()),
+                    len,
+                };
+                let tmp_slot = self.alloc_local_slot("__arr_tmp".into(), arr_ty.clone(), true);
+                let base_addr = self.fresh_val();
+                self.emit(IrInst::AddrLocal {
+                    dst: base_addr,
+                    slot: tmp_slot,
+                });
+                let esize = self.checker.program.type_size(&elem_ty);
+                for (i, v) in lowered.into_iter().enumerate() {
+                    let eaddr = self.fresh_val();
+                    self.emit(IrInst::FieldAddr {
+                        dst: eaddr,
+                        base: base_addr,
+                        byte_offset: (i as u16) * esize,
+                    });
+                    if elem_ty.is_scalar() {
+                        self.emit(IrInst::StorePtr {
+                            addr: eaddr,
+                            val: v,
+                            ty: elem_ty.clone(),
+                            volatile: false,
+                        });
+                    } else {
+                        self.emit_aggregate_copy_to_addr(eaddr, v, &elem_ty);
+                    }
+                }
+                Some((base_addr, arr_ty))
+            }
+            ExprKind::ArrayRepeat { val, len } => {
+                let expected_elem = match expected {
+                    Some(IrType::Array { elem, .. }) => Some(elem.as_ref().clone()),
+                    _ => None,
+                };
+                let (v, elem_ty) = self.lower_expr(val, expected_elem.as_ref())?;
+                let arr_ty = IrType::Array {
+                    elem: Box::new(elem_ty.clone()),
+                    len: *len,
+                };
+                let tmp_slot = self.alloc_local_slot("__arr_rep".into(), arr_ty.clone(), true);
+                let base_addr = self.fresh_val();
+                self.emit(IrInst::AddrLocal {
+                    dst: base_addr,
+                    slot: tmp_slot,
+                });
+                let esize = self.checker.program.type_size(&elem_ty);
+                self.emit_repeat_into(base_addr, v, &elem_ty, esize, *len);
+                Some((base_addr, arr_ty))
+            }
+            ExprKind::Match { scrutinee, arms } => self.lower_match(scrutinee, arms, expected, expr.span),
+            ExprKind::If {
+                cond,
+                then_block,
+                else_branch,
+            } => {
+                let narrow_cmp = self.extract_const_cmp_narrowing(cond);
+                let then_bb = self.new_block();
+                let else_bb = self.new_block();
+                let join_bb = self.new_block();
+                self.lower_cond(cond, then_bb, else_bb, "`if` condition must be `bool`", cond.span);
+
+                let saved_narrow = self.narrowed_locals.clone();
+                if let Some((slot, op, c, cur)) = narrow_cmp
+                    && let Some(refined) = IntRange::refine_cmp(cur, op, c, true)
+                {
+                    self.narrowed_locals.insert(slot, refined);
+                }
+                self.cur_bb = then_bb;
+                let then_val = self.lower_block(then_block, expected);
+                let then_end_bb = self.cur_bb;
+                let then_falls_through = !self.is_terminated();
+                let then_range = then_val
+                    .as_ref()
+                    .and_then(|(v, t)| self.val_range(*v, t));
+                self.narrowed_locals = saved_narrow.clone();
+
+                let res_ty = then_val
+                    .as_ref()
+                    .map(|(_, t)| t.clone())
+                    .unwrap_or(IrType::Unit);
+                let res_slot = if res_ty != IrType::Unit && else_branch.is_some() {
+                    Some(self.alloc_local("__if_tmp".into(), res_ty.clone(), true))
+                } else {
+                    None
+                };
+
+                if then_falls_through {
+                    self.cur_bb = then_end_bb;
+                    if let (Some(slot), Some((v, _))) = (res_slot, then_val) {
+                        if res_ty.is_scalar() {
+                            self.emit(IrInst::StoreLocal {
+                                slot,
+                                val: v,
+                                ty: res_ty.clone(),
+                            });
+                        } else {
+                            self.emit_aggregate_copy_to_local(slot, v, &res_ty);
+                        }
+                    }
+                    self.set_term(Terminator::Goto(join_bb));
+                }
+
+                if let Some((slot, op, c, cur)) = narrow_cmp
+                    && let Some(refined) = IntRange::refine_cmp(cur, op, c, false)
+                {
+                    self.narrowed_locals.insert(slot, refined);
+                }
+                self.cur_bb = else_bb;
+                let else_val = else_branch
+                    .as_ref()
+                    .and_then(|eb| self.lower_expr(eb, Some(&res_ty)));
+                let else_range = else_val
+                    .as_ref()
+                    .and_then(|(v, t)| self.val_range(*v, t));
+                self.narrowed_locals = saved_narrow;
+                if let Some((_, ty)) = &else_val
+                    && then_falls_through && *ty != res_ty && *ty != IrType::Never
+                {
+                    self.checker.error(format!("if branches have incompatible types: `{res_ty:?}` vs `{ty:?}`"), expr.span);
+                }
+                if !self.is_terminated() {
+                    if let (Some(slot), Some((v, _))) = (res_slot, else_val) {
+                        if res_ty.is_scalar() {
+                            self.emit(IrInst::StoreLocal {
+                                slot,
+                                val: v,
+                                ty: res_ty.clone(),
+                            });
+                        } else {
+                            self.emit_aggregate_copy_to_local(slot, v, &res_ty);
+                        }
+                    }
+                    self.set_term(Terminator::Goto(join_bb));
+                }
+
+                self.cur_bb = join_bb;
+                if let Some(slot) = res_slot {
+                    let dst = self.fresh_val();
+                    if res_ty.is_scalar() {
+                        self.emit(IrInst::LoadLocal {
+                            dst,
+                            slot,
+                            ty: res_ty.clone(),
+                        });
+                        match (then_range, else_range) {
+                            (Some(tr), Some(er)) => {
+                                self.val_ranges.insert(dst, tr.union(er));
+                            }
+                            (Some(r), None) | (None, Some(r)) => {
+                                self.val_ranges.insert(dst, r);
+                            }
+                            (None, None) => {}
+                        }
+                    } else {
+                        self.emit(IrInst::AddrLocal { dst, slot });
+                    }
+                    Some((dst, res_ty))
+                } else {
+                    Some((0, IrType::Unit))
+                }
+            }
+            ExprKind::Block(block) => self.lower_block(block, expected),
+            ExprKind::WithBank { banks, body } => {
+                let target = self.checker.program.target.clone();
+                let mut found_group: Option<(String, bool)> = None;
+                if let Some(t) = target {
+                    for bg in &t.bank_groups {
+                        if banks.iter().all(|b| bg.banks.iter().any(|d| &d.name == b)) {
+                            // Check duplicate or overlapping banks in combination (e.g. HighMainRam + VramAlu)
+                            let mut resolved_defs: Vec<&BankDef> = Vec::with_capacity(banks.len());
+                            let mut seen_b = std::collections::HashSet::new();
+                            for b in banks {
+                                if !seen_b.insert(b.as_str()) {
+                                    self.checker.error(
+                                        format!("duplicate bank `{b}` in `with bank(...)`"),
+                                        expr.span,
+                                    );
+                                }
+                                if let Some(def) = bg.banks.iter().find(|d| &d.name == b) {
+                                    resolved_defs.push(def);
+                                }
+                            }
+                            for i in 0..resolved_defs.len() {
+                                for j in (i + 1)..resolved_defs.len() {
+                                    if resolved_defs[i].overlaps(resolved_defs[j]) {
+                                        self.checker.error(
+                                            format!(
+                                                "overlapping banks `{}` and `{}` cannot be mapped simultaneously in `{}`",
+                                                resolved_defs[i].name, resolved_defs[j].name, bg.name
+                                            ),
+                                            expr.span,
+                                        );
+                                    }
+                                }
+                            }
+                            let mut sorted_req = banks.clone();
+                            sorted_req.sort();
+                            let has_switch = bg.switches.iter().any(|(combo, _)| {
+                                let mut s = combo.clone();
+                                s.sort();
+                                s == sorted_req
+                            });
+                            if !has_switch {
+                                self.checker.error(
+                                    format!(
+                                        "bank combination `{}` has no matching `switch` arm in `{}`",
+                                        banks.join(" + "),
+                                        bg.name
+                                    ),
+                                    expr.span,
+                                );
+                            }
+                            let req_di = resolved_defs.iter().any(|d| d.requires_di);
+                            found_group = Some((bg.name.clone(), req_di));
+                            break;
+                        }
+                    }
+                }
+                let Some((group_name, req_di)) = found_group else {
+                    self.checker.error(
+                        format!(
+                            "unknown bank combination `{}` in `with bank(...)`",
+                            banks.join(" + ")
+                        ),
+                        expr.span,
+                    );
+                    return self.lower_block(body, expected);
+                };
+
+                let prev_banks = self
+                    .active_banks
+                    .get(&group_name)
+                    .cloned()
+                    .unwrap_or_default();
+                let prev_di = self.irq_disabled;
+                let needs_di = req_di && !prev_di;
+
+                self.emit(IrInst::BankEnter {
+                    group: group_name.clone(),
+                    banks: banks.clone(),
+                    needs_di,
+                });
+                self.active_banks.insert(group_name.clone(), banks.clone());
+                if req_di {
+                    self.irq_disabled = true;
+                }
+                self.scope_unwind_stack.push(ScopeUnwindEntry {
+                    kind: ScopeUnwindKind::Bank {
+                        group: group_name.clone(),
+                        prev_banks: prev_banks.clone(),
+                        restore_ei: needs_di,
+                    },
+                    loop_depth: self.loop_stack.len(),
+                });
+
+                let res = self.lower_block(body, expected);
+
+                self.scope_unwind_stack.pop();
+                self.active_banks.insert(group_name.clone(), prev_banks.clone());
+                self.irq_disabled = prev_di;
+                if !self.is_terminated() {
+                    self.emit(IrInst::BankExit {
+                        group: group_name,
+                        restore_banks: prev_banks,
+                        restore_ei: needs_di,
+                    });
+                }
+                res.or(Some((0, IrType::Unit)))
+            }
+            ExprKind::Critical { body } => {
+                let prev_di = self.irq_disabled;
+                let needs_di = !prev_di;
+                if needs_di {
+                    self.emit(IrInst::CriticalEnter);
+                    self.irq_disabled = true;
+                    self.scope_unwind_stack.push(ScopeUnwindEntry {
+                        kind: ScopeUnwindKind::Critical,
+                        loop_depth: self.loop_stack.len(),
+                    });
+                }
+                let res = self.lower_block(body, expected);
+                if needs_di {
+                    self.scope_unwind_stack.pop();
+                    self.irq_disabled = prev_di;
+                    if !self.is_terminated() {
+                        self.emit(IrInst::CriticalExit);
+                    }
+                }
+                res.or(Some((0, IrType::Unit)))
+            }
+            ExprKind::Unsafe { body } => {
+                self.unsafe_depth += 1;
+                let res = self.lower_block(body, expected);
+                self.unsafe_depth -= 1;
+                res.or(Some((0, IrType::Unit)))
+            }
+            ExprKind::Goto { state_name, fields } => {
+                let context = self.match_ctx.map(|(mid, sid, _, _)|
+                    (mid, Some(sid), self.machine_ctx.is_some_and(|(_, _, hook)| hook)))
+                    .or(self.machine_ctx);
+                let Some((mid, Some(cur_sid), is_hook)) = context else {
+                    self.checker.error(
+                        "`goto` requires an `on <State>` handler or narrowed machine match arm",
+                        expr.span,
+                    );
+                    return None;
+                };
+                if is_hook {
+                    self.checker.error(
+                        "`goto` is not permitted directly inside `on_enter` or `on_exit`",
+                        expr.span,
+                    );
+                    return None;
+                }
+                let mdef = self.checker.program.machines[mid as usize].clone();
+                let target_name = state_name.strip_prefix(&format!("{}::", mdef.name)).unwrap_or(state_name);
+                let Some(raw_target) = mdef.states.iter().find(|s| s.name == target_name) else {
+                    self.checker.error(
+                        format!("unknown target state `{state_name}` in machine `{}`", mdef.name),
+                        expr.span,
+                    );
+                    return None;
+                };
+                let to_leaf = mdef.resolve_to_leaf(raw_target.id);
+                let cur_st = &mdef.states[cur_sid as usize];
+                // 100% static transition verification (covering all leaves if `on ParentState`)!
+                let mut transition_ok = true;
+                let from_name = cur_st.name.clone();
+                for sid in cur_st.leaf_range.0..=cur_st.leaf_range.1 {
+                    if mdef.states[sid as usize].is_leaf
+                        && mdef.is_ancestor(cur_sid, sid)
+                        && !mdef.is_transition_allowed(sid, to_leaf)
+                    {
+                        transition_ok = false;
+                        break;
+                    }
+                }
+                if !transition_ok {
+                    self.checker.error(
+                        format!(
+                            "forbidden static state transition `{}: {from_name} -> {state_name}`",
+                            mdef.name
+                        ),
+                        expr.span,
+                    );
+                    return None;
+                }
+                let lca = mdef.lca(cur_sid, to_leaf);
+                let entered: Vec<u8> = mdef
+                    .ancestors(to_leaf)
+                    .into_iter()
+                    .filter(|&a| lca.is_none_or(|l| a != l && mdef.is_ancestor(l, a)))
+                    .collect();
+                let field_vals =
+                    self.lower_state_payload(&mdef, &entered, state_name, fields, expr.span)?;
+                if self.match_ctx.is_some() && self.logical_ret_ty() != IrType::Unit {
+                    self.checker.error("static `goto` in match requires a unit-returning function", expr.span);
+                    return None;
+                }
+                let self_var = if let Some((mid, _, slot, mutable)) = self.match_ctx {
+                    VarInfo { slot, ty: IrType::Ref { mutable, inner: Box::new(IrType::Machine(mid)) }, mutable: false }
+                } else { self.lookup_var("self")? };
+                if !matches!(self_var.ty, IrType::Ref { mutable: true, .. }) {
+                    self.checker.error(
+                        "`goto` requires `&mut self` receiver",
+                        expr.span,
+                    );
+                    return None;
+                }
+                let self_ptr = self.fresh_val();
+                self.emit(IrInst::LoadLocal {
+                    dst: self_ptr,
+                    slot: self_var.slot,
+                    ty: self_var.ty,
+                });
+                let site_id = self.checker.program.intern_site(expr.span);
+                self.unwind_bank_scopes(0);
+                // Known source state when `cur_sid` is a leaf; `None` if `goto` lives in an `on ParentState` method.
+                let known_from = mdef.states[cur_sid as usize].is_leaf.then_some(cur_sid);
+                self.emit(IrInst::StateTransition {
+                    machine_addr: self_ptr,
+                    machine_id: mid,
+                    from_state: known_from,
+                    to_state: to_leaf,
+                    field_vals,
+                    site_id,
+                });
+                // AD-11: `goto` is a diverging expression (`!`) — immediately exit handler!
+                self.emit_return(None);
+                Some((0, IrType::Never))
+            }
+            ExprKind::IsState {
+                expr: target_expr,
+                segments,
+            } => {
+                let mut resolved_machine: Option<(u32, String, String)> = None;
+                for split in (1..segments.len()).rev() {
+                    let m_cand = segments[..split].join("::");
+                    if let Some(&mid) = self.checker.machine_ids.get(&m_cand) {
+                        let s_cand = segments[split..].join("::");
+                        resolved_machine = Some((mid, m_cand, s_cand));
+                        break;
+                    }
+                }
+                let Some((mid, machine_name, state_name)) = resolved_machine else {
+                    self.checker.error(
+                        format!("unknown machine `{}` in `is_state!`", segments[0]),
+                        expr.span,
+                    );
+                    return None;
+                };
+                let Some(st) = self.checker.program.machines[mid as usize]
+                    .states
+                    .iter()
+                    .find(|s| s.name == state_name)
+                    .cloned()
+                else {
+                    self.checker.error(
+                        format!("unknown state `{state_name}` in machine `{machine_name}`"),
+                        expr.span,
+                    );
+                    return None;
+                };
+                let (mut maddr, mut mty, _) = self.lower_lvalue(target_expr)?;
+                if let IrType::Ref { mutable, inner } = mty {
+                    let loaded = self.fresh_val();
+                    self.emit(IrInst::LoadPtr {
+                        dst: loaded,
+                        addr: maddr,
+                        ty: IrType::Ref {
+                            mutable,
+                            inner: inner.clone(),
+                        },
+                        volatile: false,
+                    });
+                    maddr = loaded;
+                    mty = *inner;
+                }
+                if mty != IrType::Machine(mid) {
+                    self.checker.error(
+                        format!(
+                            "`is_state!` target has type `{mty:?}`, expected machine `{machine_name}`"
+                        ),
+                        target_expr.span,
+                    );
+                    return None;
+                }
+                let tag = self.fresh_val();
+                self.emit(IrInst::StateTag {
+                    dst: tag,
+                    machine_addr: maddr,
+                    machine_id: mid,
+                });
+                let site_id = self.checker.program.intern_site(expr.span);
+                let dst = if st.leaf_range.0 == st.leaf_range.1 {
+                    let expected_tag = self.fresh_val();
+                    self.emit(IrInst::ConstInt {
+                        dst: expected_tag,
+                        ty: IrType::Int(IntType::U8),
+                        val: st.leaf_range.0 as i64,
+                    });
+                    let d = self.fresh_val();
+                    self.emit(IrInst::BinOp {
+                        dst: d,
+                        op: IrBinOp::Eq,
+                        mode: ArithMode::Checked,
+                        ty: IrType::Int(IntType::U8),
+                        lhs: tag,
+                        rhs: expected_tag,
+                        site_id,
+                    });
+                    d
+                } else {
+                    let lo_v = self.fresh_val();
+                    let hi_v = self.fresh_val();
+                    self.emit(IrInst::ConstInt {
+                        dst: lo_v,
+                        ty: IrType::Int(IntType::U8),
+                        val: st.leaf_range.0 as i64,
+                    });
+                    self.emit(IrInst::ConstInt {
+                        dst: hi_v,
+                        ty: IrType::Int(IntType::U8),
+                        val: st.leaf_range.1 as i64,
+                    });
+                    let ge_lo = self.fresh_val();
+                    let le_hi = self.fresh_val();
+                    let d = self.fresh_val();
+                    self.emit(IrInst::BinOp {
+                        dst: ge_lo,
+                        op: IrBinOp::Ge,
+                        mode: ArithMode::Checked,
+                        ty: IrType::Int(IntType::U8),
+                        lhs: tag,
+                        rhs: lo_v,
+                        site_id,
+                    });
+                    self.emit(IrInst::BinOp {
+                        dst: le_hi,
+                        op: IrBinOp::Le,
+                        mode: ArithMode::Checked,
+                        ty: IrType::Int(IntType::U8),
+                        lhs: tag,
+                        rhs: hi_v,
+                        site_id,
+                    });
+                    self.emit(IrInst::BinOp {
+                        dst: d,
+                        op: IrBinOp::BitAnd,
+                        mode: ArithMode::Checked,
+                        ty: IrType::Bool,
+                        lhs: ge_lo,
+                        rhs: le_hi,
+                        site_id,
+                    });
+                    d
+                };
+                Some((dst, IrType::Bool))
+            }
+            ExprKind::Assert { cond } => {
+                let (cval, cty) = self.lower_expr(cond, Some(&IrType::Bool))?;
+                if cty != IrType::Bool {
+                    self.checker
+                        .error("`assert!` condition must be `bool`", cond.span);
+                }
+                let site_id = self.checker.program.intern_site(expr.span);
+                self.emit(IrInst::Assert {
+                    cond: cval,
+                    site_id,
+                    kind: AssertKind::User,
+                });
+                Some((0, IrType::Unit))
+            }
+            ExprKind::InlineAsm {
+                template,
+                inputs,
+                outputs,
+                clobbers,
+            } => {
+                let resolved_template = self.resolve_asm_template(template, expr.span);
+                let reg_width = |r: &str| -> Option<u16> {
+                    match r.to_ascii_lowercase().as_str() {
+                        "a" | "b" | "c" | "d" | "e" | "h" | "l" => Some(1),
+                        "bc" | "de" | "hl" | "ix" | "iy" => Some(2),
+                        "hlde" | "dehl" => Some(4),
+                        _ => None,
+                    }
+                };
+                let mut seen_in_regs = std::collections::HashSet::new();
+                let mut ir_inputs = Vec::with_capacity(inputs.len());
+                for op in inputs {
+                    let r_low = op.reg.to_ascii_lowercase();
+                    let Some(rw) = reg_width(&r_low) else {
+                        self.checker.error(
+                            format!("unsupported `asm!` input register `{}`", op.reg),
+                            op.span,
+                        );
+                        continue;
+                    };
+                    if !seen_in_regs.insert(r_low.clone()) {
+                        self.checker.error(
+                            format!("duplicate `asm!` input register `{}`", op.reg),
+                            op.span,
+                        );
+                        continue;
+                    }
+                    if let Some((val, ty)) = self.lower_expr(&op.expr, None) {
+                        let tsz = self.checker.program.type_size(&ty);
+                        if tsz != rw {
+                            self.checker.error(
+                                format!(
+                                    "`asm!` input register `{}` is {rw} byte(s), but operand has size {tsz} byte(s)",
+                                    op.reg
+                                ),
+                                op.span,
+                            );
+                        } else {
+                            ir_inputs.push((r_low, val, ty));
+                        }
+                    }
+                }
+                let mut seen_out_regs = std::collections::HashSet::new();
+                let mut ir_outputs = Vec::with_capacity(outputs.len());
+                for op in outputs {
+                    let r_low = op.reg.to_ascii_lowercase();
+                    let Some(rw) = reg_width(&r_low) else {
+                        self.checker.error(
+                            format!("unsupported `asm!` output register `{}`", op.reg),
+                            op.span,
+                        );
+                        continue;
+                    };
+                    if !seen_out_regs.insert(r_low.clone()) {
+                        self.checker.error(
+                            format!("duplicate `asm!` output register `{}`", op.reg),
+                            op.span,
+                        );
+                        continue;
+                    }
+                    if let Some((addr, ty, is_mut, _is_vol)) = self.lower_lvalue_ext(&op.expr) {
+                        if !is_mut {
+                            self.checker.error(
+                                "`asm!` output operand must be a mutable place",
+                                op.span,
+                            );
+                            continue;
+                        }
+                        let tsz = self.checker.program.type_size(&ty);
+                        if tsz != rw {
+                            self.checker.error(
+                                format!(
+                                    "`asm!` output register `{}` is {rw} byte(s), but destination has size {tsz} byte(s)",
+                                    op.reg
+                                ),
+                                op.span,
+                            );
+                        } else {
+                            ir_outputs.push((r_low, addr, ty));
+                        }
+                    }
+                }
+                self.emit(IrInst::InlineAsm {
+                    template: resolved_template,
+                    inputs: ir_inputs,
+                    outputs: ir_outputs,
+                    clobbers: clobbers.clone(),
+                });
+                Some((0, IrType::Unit))
+            }
+            _ => unreachable!("unexpected expr kind in lower_control_expr"),
+        }
+    }
+}
