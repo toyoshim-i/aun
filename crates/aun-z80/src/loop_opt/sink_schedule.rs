@@ -874,32 +874,6 @@ pub fn sink_cold_guard_spills_with_context(
     any_changed
 }
 
-/// Computes the nearest common dominator of a slice of reachable blocks.
-pub(super) fn dom_lca(cfg: &Cfg, blocks: &[BlockId]) -> Option<BlockId> {
-    let mut cur = *blocks.first()?;
-    if !cfg.is_reachable(cur) {
-        return None;
-    }
-    for &b in blocks.iter().skip(1) {
-        if !cfg.is_reachable(b) {
-            return None;
-        }
-        let mut a = cur;
-        let mut c = b;
-        while a != c {
-            let ra = cfg.rpo_pos(a)?;
-            let rc = cfg.rpo_pos(c)?;
-            if ra > rc {
-                a = cfg.idom(a)?;
-            } else {
-                c = cfg.idom(c)?;
-            }
-        }
-        cur = a;
-    }
-    Some(cur)
-}
-
 /// Verifies that no instruction in `insts` conflicts with sinking a non-volatile `LoadPtr(addr, load_sz)`.
 pub(super) fn insts_invariant_for_load(
     insts: &[IrInst],
@@ -1015,7 +989,7 @@ pub fn sink_cold_loads_with_context(
                 if uses.is_empty() || uses.iter().any(|&ub| ub == def_bb_id) {
                     continue;
                 }
-                let Some(lca) = dom_lca(&cfg, uses) else {
+                let Some(lca) = cfg.dom_lca(uses) else {
                     continue;
                 };
                 if lca == def_bb_id || !cfg.strictly_dominates(def_bb_id, lca) {

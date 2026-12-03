@@ -2,7 +2,7 @@
 //! and natural loop detection for `aun-ir`.
 
 use crate::{BlockId, IrFunction, Terminator};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// A natural loop identified by a back-edge `latch -> header` where `header` dominates `latch`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -320,6 +320,48 @@ impl Cfg {
 
     pub fn natural_loops(&self) -> &[NaturalLoop] {
         &self.loops
+    }
+
+    /// Whether `to` is reachable from `from` without passing through `avoid`.
+    pub fn reaches_avoiding(&self, from: BlockId, to: BlockId, avoid: BlockId) -> bool {
+        let mut stack = vec![from];
+        let mut seen: HashSet<BlockId> = HashSet::new();
+        while let Some(b) = stack.pop() {
+            if b == to {
+                return true;
+            }
+            if b == avoid || !seen.insert(b) {
+                continue;
+            }
+            stack.extend(self.succs(b).iter().copied());
+        }
+        false
+    }
+
+    /// Computes the nearest common dominator of a slice of reachable blocks.
+    pub fn dom_lca(&self, blocks: &[BlockId]) -> Option<BlockId> {
+        let mut cur = *blocks.first()?;
+        if !self.is_reachable(cur) {
+            return None;
+        }
+        for &b in blocks.iter().skip(1) {
+            if !self.is_reachable(b) {
+                return None;
+            }
+            let mut a = cur;
+            let mut c = b;
+            while a != c {
+                let ra = self.rpo_pos(a)?;
+                let rc = self.rpo_pos(c)?;
+                if ra > rc {
+                    a = self.idom(a)?;
+                } else {
+                    c = self.idom(c)?;
+                }
+            }
+            cur = a;
+        }
+        Some(cur)
     }
 }
 

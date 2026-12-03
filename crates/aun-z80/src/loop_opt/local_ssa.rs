@@ -278,7 +278,7 @@ pub fn rematerialize_cross_block_local_loads(func: &mut IrFunction) -> bool {
                 continue;
             };
             // Only blocks that can still reach the use matter.
-            if !cfg_reaches_avoiding(&cfg, b, use_id, def_id) {
+            if !cfg.reaches_avoiding(b, use_id, def_id) {
                 continue;
             }
             if block_stores[bi].contains(&slot) {
@@ -328,22 +328,6 @@ pub fn rematerialize_cross_block_local_loads(func: &mut IrFunction) -> bool {
         remove_dead_pure_insts(func);
     }
     changed
-}
-
-/// Whether `to` is reachable from `from` without passing through `avoid`.
-pub(super) fn cfg_reaches_avoiding(cfg: &Cfg, from: BlockId, to: BlockId, avoid: BlockId) -> bool {
-    let mut stack = vec![from];
-    let mut seen: HashSet<BlockId> = HashSet::new();
-    while let Some(b) = stack.pop() {
-        if b == to {
-            return true;
-        }
-        if b == avoid || !seen.insert(b) {
-            continue;
-        }
-        stack.extend(cfg.succs(b).iter().copied());
-    }
-    false
 }
 
 /// Sinks a join-block copy `h = p` into the predecessors that set `p`. Loop-carried values
