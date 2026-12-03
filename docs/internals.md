@@ -54,11 +54,12 @@ flowchart LR
 
 ### IR Representation (`crates/aun-ir/src/lib.rs`)
 - `IrProgram` holds `target`, `structs`, `machines`, `globals` (`in_rom`, `soa`, `align`, `space`, `init`), `externs`, `functions`, and interned source `sites: Vec<Span>`.
+- Target architecture resolution (`TargetArch::parse` / `TargetDef::resolved_arch`) and the 16-bit address-model `DataLayout` (`pointer_bytes = 2`, `slice_bytes = 4`) are centralized in `aun-ir`; unknown explicit target ISAs are rejected.
 - `IrFunction` is a CFG of `BasicBlock`s (`Vec<IrInst>` + `Terminator::{Unreachable, Return, Goto, Branch}`).
-- Safety metadata (`ArithMode::{Checked, Wrapping, Saturating}`, `site_id`, array `len`, pool `capacity`) is embedded directly on instructions so debug/release check elimination is a clean codegen switch.
+- Safety metadata (`ArithMode::{Checked, Wrapping, Saturating}`, `AssertKind::{User, Range, Bounds}`, `site_id`, array `len`, pool `capacity`) is embedded directly on instructions so debug/release check elimination is a clean codegen switch.
 
-### Fixed-Point MIR Optimizer (`crates/aun-ir/src/opt.rs`)
-`optimize_program` runs up to 8 fixed-point iterations per function before *Uchiguri* and Z80 codegen:
+### Fixed-Point MIR Optimizer & Target Policy (`crates/aun-ir/src/opt.rs`, `inline.rs`)
+Backends supply their own `OptConfig` (including `InlinePolicy` thresholds and target-biased pass toggles) via `z80_opt_config()` / `mcs51_opt_config()` and run a unified staged preparation pipeline (`prepare_z80_mir` / `prepare_mcs51_mir`: check retention -> common MIR optimization -> disabled-assert stripping -> target MIR preparation -> MIR verification) shared across all output formats. `optimize_program` runs up to 8 fixed-point iterations per function before *Uchiguri* and backend codegen:
 
 1. **`fold_constants`**: Folds `UnOp::Not` on `ConstBool`, `Cast` on `ConstInt`, and `BinOp` (comparisons, bitwise ops, and wrapping `Add`/`Sub`) on `ConstInt` pairs with exact integer-width truncation.
 2. **`simplify_cfg`**:

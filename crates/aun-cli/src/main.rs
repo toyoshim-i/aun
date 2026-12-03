@@ -1490,11 +1490,15 @@ fn cmd_build(args: &[String]) -> ExitCode {
         .and_then(|s| s.to_str())
         .unwrap_or("out");
 
-    if program
-        .target
-        .as_ref()
-        .is_some_and(|t| matches!(t.arch.as_str(), "mcs51" | "ch559" | "8051"))
-    {
+    let target_arch = match program.target.as_ref().map(|t| t.resolved_arch()) {
+        Some(Ok(arch)) => arch,
+        Some(Err(err)) => {
+            docs::print_backend_error(&err);
+            return ExitCode::FAILURE;
+        }
+        None => aun_ir::TargetArch::Z80,
+    };
+    if target_arch == aun_ir::TargetArch::Mcs51 {
         let mut mcs_opts = if release {
             aun_mcs51::CompileOptions::release()
         } else {
@@ -1846,11 +1850,15 @@ fn cmd_inspect(args: &[String]) -> ExitCode {
         program.opt_goal = g;
     }
 
-    if program
-        .target
-        .as_ref()
-        .is_some_and(|t| matches!(t.arch.as_str(), "mcs51" | "ch559" | "8051"))
-    {
+    let target_arch = match program.target.as_ref().map(|t| t.resolved_arch()) {
+        Some(Ok(arch)) => arch,
+        Some(Err(err)) => {
+            docs::print_backend_error(&err);
+            return ExitCode::FAILURE;
+        }
+        None => aun_ir::TargetArch::Z80,
+    };
+    if target_arch == aun_ir::TargetArch::Mcs51 {
         let mcs_opts = if opts.release {
             aun_mcs51::CompileOptions::release()
         } else {

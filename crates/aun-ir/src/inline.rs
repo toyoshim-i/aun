@@ -8,22 +8,9 @@ use crate::{
     BlockId, InlineHint, IntType, IrBinOp, IrFnTarget, IrFunction, IrInst, IrProgram, IrType,
     LocalSlot, OptGoal, SlotId, Terminator, ValueId,
     cfg::Cfg,
-    opt::{self, OptConfig},
+    opt::{self, InlinePolicy, OptConfig},
 };
 use std::collections::{HashMap, HashSet, VecDeque};
-
-const MAX_SINGLE_CALLER_INSTS: usize = 64;
-const MAX_HOT_SINGLE_CALLER_INSTS: usize = 140;
-const MAX_TINY_LEAF_INSTS: usize = 6;
-const MAX_HOT_LEAF_HELPER_INSTS: usize = 72;
-const MAX_HOT_NONLEAF_HELPER_INSTS: usize = 36;
-const MAX_HOT_LEAF_TOTAL_DUP_INSTS: usize = 280;
-const MAX_HOT_NONLEAF_TOTAL_DUP_INSTS: usize = 120;
-const MAX_SMALL_HOT_LEAF_PARTIAL_INSTS: usize = 64;
-const MAX_REF_MISMATCH_INSTS: usize = 20;
-const MAX_CALLER_INSTS_AFTER_INLINE: usize = 600;
-const MAX_HOT_CALLER_INSTS_AFTER_INLINE: usize = 800;
-const MAX_INLINE_ROUNDS: usize = 4;
 
 fn collect_fn_const_vals(f: &IrFunction) -> HashSet<ValueId> {
     let mut consts = HashSet::new();
@@ -821,6 +808,7 @@ fn callee_has_inlineable_call(
     machine_fns: &HashSet<u32>,
     isr_roots: &HashSet<u32>,
     callees: &[HashSet<usize>],
+    policy: &InlinePolicy,
 ) -> bool {
     callee.blocks.iter().any(|bb| {
         bb.insts.iter().any(|inst| {
@@ -834,9 +822,9 @@ fn callee_has_inlineable_call(
                 let sub_cost = fn_inst_cost(sub);
                 let sub_leaf = is_leaf_fn(sub);
                 let sub_calls = call_counts.get(*func as usize).copied().unwrap_or(0);
-                (sub_calls == 1 && sub_cost <= MAX_HOT_SINGLE_CALLER_INSTS)
-                    || (sub_leaf && sub_cost <= MAX_HOT_LEAF_HELPER_INSTS)
-                    || (!sub_leaf && sub_cost <= MAX_HOT_NONLEAF_HELPER_INSTS)
+                (sub_calls == 1 && sub_cost <= policy.max_hot_single_caller_insts)
+                    || (sub_leaf && sub_cost <= policy.max_hot_leaf_helper_insts)
+                    || (!sub_leaf && sub_cost <= policy.max_hot_nonleaf_helper_insts)
             } else {
                 false
             }
@@ -867,6 +855,7 @@ fn should_inline_site(
     isr_roots: &HashSet<u32>,
     callees: &[HashSet<usize>],
     caller_ref_vals: &HashSet<ValueId>,
+    policy: &InlinePolicy,
 ) -> bool {
     if callee.id == caller.id
         || caller.is_test
@@ -894,7 +883,8 @@ fn should_inline_site(
     let caller_goal = program.fn_opt_goal(caller.id);
     let caller_cost = fn_inst_cost(caller);
     let is_explicit_always = callee.inline_hint == InlineHint::Always && callee_cost <= 256;
-    let is_tiny_leaf = call_count >= 1 && callee_is_leaf && callee_cost <= MAX_TINY_LEAF_INSTS;
+    let is_tiny_leaf =
+        call_count >= 1 && callee_is_leaf && callee_cost <= policy.max_tiny_leaf_insts;
     if caller_in_overlay
         && callee_placement == FnPlacement::Resident
         && !is_tiny_leaf
@@ -904,9 +894,9 @@ fn should_inline_site(
     }
 
     let single_limit = if is_hot_site {
-        MAX_HOT_SINGLE_CALLER_INSTS
+        policy.max_hot_single_caller_insts
     } else {
-        MAX_SINGLE_CALLER_INSTS
+        policy.max_single_caller_insts
     };
     let is_single_caller = call_count == 1 && callee_cost <= single_limit;
     let hot_dup_sites = if hot_call_count == call_count {
@@ -925,20 +915,21 @@ fn should_inline_site(
     // helpers (#140) remain out-of-line.
     let hot_leaf_like = callee_is_leaf || (hot_dup_sites <= 1 && is_call_free_fn(callee));
     let hot_helper_limit = if hot_leaf_like {
-        MAX_HOT_LEAF_HELPER_INSTS
+        policy.max_hot_leaf_helper_insts
     } else {
-        MAX_HOT_NONLEAF_HELPER_INSTS
+        policy.max_hot_nonleaf_helper_insts
     };
     let total_dup_limit = if hot_leaf_like {
-        MAX_HOT_LEAF_TOTAL_DUP_INSTS
+        policy.max_hot_leaf_total_dup_insts
     } else {
-        MAX_HOT_NONLEAF_TOTAL_DUP_INSTS
+        policy.max_hot_nonleaf_total_dup_insts
     };
-    let dup_budget_ok = if callee_is_leaf && callee_cost <= MAX_SMALL_HOT_LEAF_PARTIAL_INSTS {
-        inlined_dup_insts_so_far.saturating_add(net_dup_cost) <= total_dup_limit
-    } else {
-        callee_cost.saturating_mul(hot_dup_sites) <= total_dup_limit
-    };
+    let dup_budget_ok =
+        if callee_is_leaf && callee_cost <= policy.max_small_hot_leaf_partial_insts {
+            inlined_dup_insts_so_far.saturating_add(net_dup_cost) <= total_dup_limit
+        } else {
+            callee_cost.saturating_mul(hot_dup_sites) <= total_dup_limit
+        };
     let is_hot_small = !is_single_caller
         && is_hot_site
         && caller_goal == OptGoal::Speed
@@ -967,12 +958,12 @@ fn should_inline_site(
         return false;
     }
     let caller_limit = if is_hot_site || is_explicit_always {
-        MAX_HOT_CALLER_INSTS_AFTER_INLINE
+        policy.max_hot_caller_insts_after_inline
     } else {
-        MAX_CALLER_INSTS_AFTER_INLINE
+        policy.max_caller_insts_after_inline
     };
     if !is_explicit_always
-        && (!is_single_caller || callee_cost > MAX_SINGLE_CALLER_INSTS)
+        && (!is_single_caller || callee_cost > policy.max_single_caller_insts)
         && caller_cost + callee_cost > caller_limit
     {
         return false;
@@ -983,7 +974,7 @@ fn should_inline_site(
     let caller_has_ref = caller.locals[..caller.param_count]
         .iter()
         .any(|l| matches!(l.ty, IrType::Ref { .. }));
-    if !is_explicit_always && caller_has_ref && callee_cost > MAX_REF_MISMATCH_INSTS {
+    if !is_explicit_always && caller_has_ref && callee_cost > policy.max_ref_mismatch_insts {
         let mut has_diff_ref = false;
         for (p_idx, arg_val) in args.iter().enumerate() {
             if matches!(callee.locals[p_idx].ty, IrType::Ref { .. })
@@ -1257,7 +1248,8 @@ pub fn inline_functions(program: &mut IrProgram, cfg: &OptConfig) -> bool {
     let mut any_changed = false;
     let mut inlined_callees: HashSet<u32> = HashSet::new();
 
-    for _round in 0..MAX_INLINE_ROUNDS {
+    let policy = &cfg.inline_policy;
+    for _round in 0..policy.max_inline_rounds {
         let mut round_changed = false;
         let call_counts = count_direct_calls(program);
         let mut hot_info = compute_loop_hot_info(program);
@@ -1279,6 +1271,7 @@ pub fn inline_functions(program: &mut IrProgram, cfg: &OptConfig) -> bool {
                     &machine_fns,
                     &isr_roots,
                     &hot_info.callees,
+                    policy,
                 )
             })
             .collect();
@@ -1351,6 +1344,7 @@ pub fn inline_functions(program: &mut IrProgram, cfg: &OptConfig) -> bool {
                             &isr_roots,
                             &hot_info.callees,
                             &caller_ref_vals[caller_idx],
+                            policy,
                         ) {
                             continue;
                         }
@@ -1394,7 +1388,7 @@ pub fn inline_functions(program: &mut IrProgram, cfg: &OptConfig) -> bool {
             let count = call_counts[callee_idx];
             remaining_calls[callee_idx] = remaining_calls[callee_idx].saturating_sub(1);
             if count != 1
-                && callee_cost > MAX_TINY_LEAF_INSTS
+                && callee_cost > policy.max_tiny_leaf_insts
                 && callee.inline_hint != InlineHint::Always
                 && remaining_calls[callee_idx] > 0
             {

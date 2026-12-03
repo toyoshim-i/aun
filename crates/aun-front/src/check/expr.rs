@@ -961,7 +961,7 @@ impl<'a> FnLowerer<'a> {
                             .program
                             .target
                             .as_ref()
-                            .is_some_and(|t| t.arch != "z80")
+                            .is_some_and(|t| t.resolved_arch() != Ok(TargetArch::Z80))
                         {
                             self.checker.error(
                                 "`io_out` port instruction is only supported on `z80` targets",
@@ -985,7 +985,7 @@ impl<'a> FnLowerer<'a> {
                             .program
                             .target
                             .as_ref()
-                            .is_some_and(|t| t.arch != "z80")
+                            .is_some_and(|t| t.resolved_arch() != Ok(TargetArch::Z80))
                         {
                             self.checker.error(
                                 "`io_in` port instruction is only supported on `z80` targets",

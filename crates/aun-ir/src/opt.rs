@@ -13,6 +13,52 @@
 use crate::*;
 use std::collections::{HashMap, HashSet, VecDeque};
 
+/// Target-configurable profitability thresholds for the MIR function inliner.
+///
+/// Backends supply these thresholds through [`OptConfig::inline_policy`] so
+/// target-sensitive code-size / call-overhead / register-pressure tradeoffs live
+/// in backend policy rather than hardcoded constants inside generic MIR passes (#107).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InlinePolicy {
+    pub max_single_caller_insts: usize,
+    pub max_hot_single_caller_insts: usize,
+    pub max_tiny_leaf_insts: usize,
+    pub max_hot_leaf_helper_insts: usize,
+    pub max_hot_nonleaf_helper_insts: usize,
+    pub max_hot_leaf_total_dup_insts: usize,
+    pub max_hot_nonleaf_total_dup_insts: usize,
+    pub max_small_hot_leaf_partial_insts: usize,
+    pub max_ref_mismatch_insts: usize,
+    pub max_caller_insts_after_inline: usize,
+    pub max_hot_caller_insts_after_inline: usize,
+    pub max_inline_rounds: usize,
+}
+
+impl InlinePolicy {
+    pub const fn default_8bit() -> Self {
+        Self {
+            max_single_caller_insts: 64,
+            max_hot_single_caller_insts: 140,
+            max_tiny_leaf_insts: 6,
+            max_hot_leaf_helper_insts: 72,
+            max_hot_nonleaf_helper_insts: 36,
+            max_hot_leaf_total_dup_insts: 280,
+            max_hot_nonleaf_total_dup_insts: 120,
+            max_small_hot_leaf_partial_insts: 64,
+            max_ref_mismatch_insts: 20,
+            max_caller_insts_after_inline: 600,
+            max_hot_caller_insts_after_inline: 800,
+            max_inline_rounds: 4,
+        }
+    }
+}
+
+impl Default for InlinePolicy {
+    fn default() -> Self {
+        Self::default_8bit()
+    }
+}
+
 /// Target optimization configuration controlling target-biased MIR passes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OptConfig {
@@ -20,6 +66,7 @@ pub struct OptConfig {
     pub demote_cross_block_ssa: bool,
     pub reduce_u8_pow2_mul_div: bool,
     pub enable_osr_u8: bool,
+    pub inline_policy: InlinePolicy,
     pub keep_test_roots: bool,
     /// False when linked assembly may write private RAM outside the IR.
     pub prove_private_globals: bool,
@@ -40,6 +87,7 @@ impl OptConfig {
             demote_cross_block_ssa: true,
             reduce_u8_pow2_mul_div: true,
             enable_osr_u8: true,
+            inline_policy: InlinePolicy::default_8bit(),
             keep_test_roots: false,
             prove_private_globals: true,
             excluded_private_globals: Vec::new(),
@@ -54,6 +102,7 @@ impl OptConfig {
             demote_cross_block_ssa: false,
             reduce_u8_pow2_mul_div: false,
             enable_osr_u8: false,
+            inline_policy: InlinePolicy::default_8bit(),
             keep_test_roots: false,
             prove_private_globals: true,
             excluded_private_globals: Vec::new(),
@@ -62,10 +111,25 @@ impl OptConfig {
         }
     }
 
+    pub const fn for_arch(arch: TargetArch) -> Self {
+        match arch {
+            TargetArch::Z80 => Self::z80(),
+            TargetArch::Mcs51 => Self::mcs51(),
+        }
+    }
+
+    /// Resolves `OptConfig` from an optional [`TargetDef`], rejecting unknown explicit ISAs.
+    pub fn try_for_target(target: Option<&TargetDef>) -> Result<Self, String> {
+        match target {
+            Some(t) => Ok(Self::for_arch(t.resolved_arch()?)),
+            None => Ok(Self::z80()),
+        }
+    }
+
     pub fn for_target(target: Option<&TargetDef>) -> Self {
-        match target.map(|t| t.arch.as_str()) {
-            Some("mcs51" | "ch559" | "8051") => Self::mcs51(),
-            _ => Self::z80(),
+        match target.and_then(|t| TargetArch::parse(&t.arch)) {
+            Some(arch) => Self::for_arch(arch),
+            None => Self::z80(),
         }
     }
 }
@@ -6102,5 +6166,40 @@ mod tests {
             "disjoint if/else bool locals must not be bit-packed together"
         );
         assert!(!func.locals.iter().any(|l| l.name.starts_with("__aun_bool_pack_")));
+    }
+
+    #[test]
+    fn issue107_target_arch_resolution_and_unknown_isa_rejection() {
+        assert_eq!(TargetArch::parse("z80"), Some(TargetArch::Z80));
+        assert_eq!(TargetArch::parse("mcs51"), Some(TargetArch::Mcs51));
+        assert_eq!(TargetArch::parse("ch559"), Some(TargetArch::Mcs51));
+        assert_eq!(TargetArch::parse("8051"), Some(TargetArch::Mcs51));
+        assert_eq!(TargetArch::parse("riscv"), None);
+
+        assert_eq!(TargetArch::Z80.default_interrupt_asm(), ("di", "ei"));
+        assert_eq!(TargetArch::Mcs51.default_interrupt_asm(), ("clr EA", "setb EA"));
+        assert_eq!(
+            TargetArch::Z80.data_layout(),
+            DataLayout {
+                pointer_bytes: 2,
+                slice_bytes: 4
+            }
+        );
+
+        let unknown = TargetDef {
+            name: "bad".into(),
+            arch: "riscv".into(),
+            spaces: vec![],
+            stacks: vec![],
+            bank_groups: vec![],
+            interrupt_controllers: vec![],
+            overlay_slots: vec![],
+            on_swap_fn: None,
+            reserved_regs: vec![],
+            allow_regs: vec![],
+        };
+        assert!(unknown.resolved_arch().is_err());
+        assert!(OptConfig::try_for_target(Some(&unknown)).is_err());
+        assert_eq!(OptConfig::try_for_target(None).unwrap(), OptConfig::z80());
     }
 }

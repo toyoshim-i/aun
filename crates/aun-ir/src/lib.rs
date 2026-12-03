@@ -484,6 +484,62 @@ pub struct OverlaySlotDef {
     pub load_fn: Option<String>,
 }
 
+/// Supported target instruction-set architectures.
+///
+/// All ISA name/alias resolution goes through [`TargetArch::parse`] so front-end,
+/// IR, CLI, and backend code share one canonical mapping and reject unknown ISAs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TargetArch {
+    Z80,
+    Mcs51,
+}
+
+/// Target address-model and layout constants.
+///
+/// Currently all supported Aun targets use a 16-bit address space (`pointer_bytes = 2`,
+/// `slice_bytes = 4`). Centralizing these here makes the 16-bit limitation explicit
+/// before any wider-address ISA is introduced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DataLayout {
+    pub pointer_bytes: u16,
+    pub slice_bytes: u16,
+}
+
+impl TargetArch {
+    /// Parses a target architecture name or alias (`"z80"`, `"mcs51"`, `"ch559"`, `"8051"`).
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "z80" => Some(Self::Z80),
+            "mcs51" | "ch559" | "8051" => Some(Self::Mcs51),
+            _ => None,
+        }
+    }
+
+    pub const fn canonical_name(self) -> &'static str {
+        match self {
+            Self::Z80 => "z80",
+            Self::Mcs51 => "mcs51",
+        }
+    }
+
+    /// Default `(disable, enable)` inline assembly instructions for critical sections.
+    pub const fn default_interrupt_asm(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Z80 => ("di", "ei"),
+            Self::Mcs51 => ("clr EA", "setb EA"),
+        }
+    }
+
+    pub const fn data_layout(self) -> DataLayout {
+        match self {
+            Self::Z80 | Self::Mcs51 => DataLayout {
+                pointer_bytes: 2,
+                slice_bytes: 4,
+            },
+        }
+    }
+}
+
 /// Complete hardware target specification (`target <name> : <arch> { ... }`).
 #[derive(Debug, Clone)]
 pub struct TargetDef {
@@ -497,6 +553,24 @@ pub struct TargetDef {
     pub on_swap_fn: Option<String>,
     pub reserved_regs: Vec<String>,
     pub allow_regs: Vec<String>,
+}
+
+impl TargetDef {
+    /// Resolves `self.arch` via [`TargetArch::parse`], returning an error for unknown ISAs.
+    pub fn resolved_arch(&self) -> Result<TargetArch, String> {
+        TargetArch::parse(&self.arch).ok_or_else(|| {
+            format!(
+                "unknown target architecture `{}` (supported: z80, mcs51, ch559, 8051)",
+                self.arch
+            )
+        })
+    }
+
+    pub fn data_layout(&self) -> DataLayout {
+        self.resolved_arch()
+            .unwrap_or(TargetArch::Z80)
+            .data_layout()
+    }
 }
 
 impl TargetDef {

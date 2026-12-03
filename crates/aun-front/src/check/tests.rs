@@ -2841,3 +2841,19 @@ fn issue177_asm_operands_and_naked_fn_validation() {
         assert!(crate::compile_str(0, bad).is_err(), "expected error for: {bad}");
     }
 }
+
+#[test]
+fn issue107_unknown_target_arch_is_rejected() {
+    let bad = r#"
+        target custom : riscv {
+            space Ram @ 0x0000..0xFFFF;
+        }
+        pub fn main() {}
+    "#;
+    let errs = crate::compile_str(0, bad).expect_err("unknown explicit ISA must be rejected");
+    assert!(
+        errs.iter()
+            .any(|d| d.message.contains("unknown target architecture")),
+        "unexpected diagnostics: {errs:?}"
+    );
+}

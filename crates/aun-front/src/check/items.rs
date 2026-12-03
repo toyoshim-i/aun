@@ -350,10 +350,20 @@ impl Checker {
                         end: *e,
                     });
                 }
-                let (default_disable, default_enable) = match t.arch.as_str() {
-                    "mcs51" | "ch559" | "8051" => ("clr EA", "setb EA"),
-                    _ => ("di", "ei"),
+                let resolved_arch = match TargetArch::parse(&t.arch) {
+                    Some(arch) => arch,
+                    None => {
+                        self.error(
+                            format!(
+                                "unknown target architecture `{}` (supported: z80, mcs51, ch559, 8051)",
+                                t.arch
+                            ),
+                            t.span,
+                        );
+                        TargetArch::Z80
+                    }
                 };
+                let (default_disable, default_enable) = resolved_arch.default_interrupt_asm();
                 self.program.target = Some(TargetDef {
                     name: t.name.clone(),
                     arch: t.arch.clone(),
@@ -513,7 +523,7 @@ impl Checker {
                             .program
                             .target
                             .as_ref()
-                            .is_some_and(|t| t.arch != "z80")
+                            .is_some_and(|t| t.resolved_arch() != Ok(TargetArch::Z80))
                     {
                         self.error(
                             "`#[smc]` self-modifying dispatch is only supported on `z80` targets",

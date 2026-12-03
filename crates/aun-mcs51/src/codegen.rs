@@ -3145,7 +3145,15 @@ impl<'a> Codegen<'a> {
     }
 }
 
-pub fn compile(program: &IrProgram, opts: CompileOptions) -> Result<Mcs51Output, String> {
+/// Returns the MCS-51 backend's MIR optimization policy supplied to `aun-ir`.
+pub const fn mcs51_opt_config() -> OptConfig {
+    OptConfig::mcs51()
+}
+
+/// Shared MCS-51 MIR preparation pipeline:
+/// check retention -> portable BCD lowering -> common MIR optimization (with MCS-51 policy)
+/// -> disabled assertion stripping -> debug MIR verification.
+fn prepare_mcs51_mir(program: &IrProgram, opts: &CompileOptions) -> IrProgram {
     let mut prog = program.clone();
     aun_ir::bcd::retain_checks(&mut prog, |k| match k {
         CheckKind::Overflow => opts.check_overflow,
@@ -3154,7 +3162,7 @@ pub fn compile(program: &IrProgram, opts: CompileOptions) -> Result<Mcs51Output,
         CheckKind::Bank => opts.check_bank,
     });
     aun_ir::bcd::lower_portable(&mut prog);
-    let mut opt_config = OptConfig::mcs51();
+    let mut opt_config = mcs51_opt_config();
     opt_config.assertions_enabled = true;
     aun_ir::opt::optimize_program_with_config(&mut prog, &opt_config);
     aun_ir::opt::strip_disabled_asserts(&mut prog, &opt_config, |k| match k {
@@ -3162,6 +3170,16 @@ pub fn compile(program: &IrProgram, opts: CompileOptions) -> Result<Mcs51Output,
         aun_ir::AssertKind::Range => opts.check_range,
         aun_ir::AssertKind::Bounds => opts.check_bounds,
     });
+    if cfg!(debug_assertions)
+        && let Err(errs) = aun_ir::verify::verify_program(&prog)
+    {
+        panic!("MIR verification failed:\n{}", errs.join("\n"));
+    }
+    prog
+}
+
+pub fn compile(program: &IrProgram, opts: CompileOptions) -> Result<Mcs51Output, String> {
+    let prog = prepare_mcs51_mir(program, &opts);
     let layout = compute_layout(&prog, opts.code_origin)?;
     let mut cg = Codegen::new(&prog, &layout, &opts);
     cg.emit_program()?;
