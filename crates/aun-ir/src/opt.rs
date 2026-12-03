@@ -1175,18 +1175,184 @@ pub fn pack_bool_locals(func: &mut IrFunction) -> bool {
     let cands: Vec<u32> = (0..n_slots)
         .filter(|&s| eligible[s] && has_load[s] && has_store[s])
         .map(|s| s as u32)
+        .take(64)
         .collect();
     if cands.len() < 2 {
         return false;
     }
 
-    let u8_ty = IrType::Int(IntType::U8);
-    let mut slot_to_pack: HashMap<u32, (u32, u8)> = HashMap::new();
-    let mut new_pack_slots: Vec<u32> = Vec::new();
-    for (gi, group) in cands.chunks(8).enumerate() {
-        if group.len() < 2 {
+    // Compute exact slot-level liveness over candidate bools so we only pack flags whose
+    // live ranges actually overlap. Packing disjoint if/else flags (e.g. `applied` in `if`
+    // and `done` in `else`, #138) saves zero RAM (Uchiguri already overlaps them), extends
+    // live ranges across unrelated calls, and steals a register from hotter values.
+    let mut slot_to_ci: HashMap<u32, usize> = HashMap::with_capacity(cands.len());
+    for (ci, &s) in cands.iter().enumerate() {
+        slot_to_ci.insert(s, ci);
+    }
+    let cfg = crate::cfg::Cfg::build(func);
+    let n_bbs = func.blocks.len();
+    let mut bb_id_to_idx: HashMap<BlockId, usize> = HashMap::with_capacity(n_bbs);
+    for (bi, bb) in func.blocks.iter().enumerate() {
+        bb_id_to_idx.insert(bb.id, bi);
+    }
+    let mut bb_use = vec![0u64; n_bbs];
+    let mut bb_def = vec![0u64; n_bbs];
+    let mut cand_touch_bbs: Vec<Vec<usize>> = vec![Vec::new(); cands.len()];
+    for (bi, bb) in func.blocks.iter().enumerate() {
+        let mut defined = 0u64;
+        let mut used = 0u64;
+        let mut touched = 0u64;
+        for inst in &bb.insts {
+            match inst {
+                IrInst::LoadLocal { slot, .. } => {
+                    if let Some(&ci) = slot_to_ci.get(slot) {
+                        let bit = 1u64 << ci;
+                        if (defined & bit) == 0 {
+                            used |= bit;
+                        }
+                        touched |= bit;
+                    }
+                }
+                IrInst::StoreLocal { slot, .. } => {
+                    if let Some(&ci) = slot_to_ci.get(slot) {
+                        let bit = 1u64 << ci;
+                        defined |= bit;
+                        touched |= bit;
+                    }
+                }
+                _ => {}
+            }
+        }
+        bb_use[bi] = used;
+        bb_def[bi] = defined;
+        for ci in 0..cands.len() {
+            if (touched & (1u64 << ci)) != 0 {
+                cand_touch_bbs[ci].push(bi);
+            }
+        }
+    }
+
+    let mut live_in = vec![0u64; n_bbs];
+    let mut live_out = vec![0u64; n_bbs];
+    loop {
+        let mut changed = false;
+        for bi in (0..n_bbs).rev() {
+            let mut out_mask = 0u64;
+            for &succ_id in cfg.succs(func.blocks[bi].id) {
+                if let Some(&si) = bb_id_to_idx.get(&succ_id) {
+                    out_mask |= live_in[si];
+                }
+            }
+            let in_mask = bb_use[bi] | (out_mask & !bb_def[bi]);
+            if out_mask != live_out[bi] || in_mask != live_in[bi] {
+                live_out[bi] = out_mask;
+                live_in[bi] = in_mask;
+                changed = true;
+            }
+        }
+        if !changed {
             break;
         }
+    }
+
+    // Build interference adjacency matrix over `cands`.
+    let mut adj = vec![0u64; cands.len()];
+    let add_clique = |adj: &mut [u64], mask: u64| {
+        if mask.count_ones() < 2 {
+            return;
+        }
+        let mut m = mask;
+        while m != 0 {
+            let ci = m.trailing_zeros() as usize;
+            adj[ci] |= mask & !(1u64 << ci);
+            m &= m - 1;
+        }
+    };
+    for (bi, bb) in func.blocks.iter().enumerate() {
+        let mut live = live_out[bi];
+        add_clique(&mut adj, live);
+        for inst in bb.insts.iter().rev() {
+            match inst {
+                IrInst::StoreLocal { slot, .. } => {
+                    if let Some(&ci) = slot_to_ci.get(slot) {
+                        let bit = 1u64 << ci;
+                        let others = live & !bit;
+                        if others != 0 {
+                            adj[ci] |= others;
+                            let mut m = others;
+                            while m != 0 {
+                                let o = m.trailing_zeros() as usize;
+                                adj[o] |= bit;
+                                m &= m - 1;
+                            }
+                        }
+                        live &= !bit;
+                    }
+                }
+                IrInst::LoadLocal { slot, .. } => {
+                    if let Some(&ci) = slot_to_ci.get(slot) {
+                        let bit = 1u64 << ci;
+                        let others = live & !bit;
+                        if others != 0 {
+                            adj[ci] |= others;
+                            let mut m = others;
+                            while m != 0 {
+                                let o = m.trailing_zeros() as usize;
+                                adj[o] |= bit;
+                                m &= m - 1;
+                            }
+                        }
+                        live |= bit;
+                    }
+                }
+                _ => {}
+            }
+        }
+        add_clique(&mut adj, live);
+    }
+
+    // Extract connected components of size >= 2 (disjoint bools are left unpacked).
+    let mut visited = vec![false; cands.len()];
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for start in 0..cands.len() {
+        if visited[start] || adj[start] == 0 {
+            continue;
+        }
+        let mut comp = Vec::new();
+        let mut stack = vec![start];
+        visited[start] = true;
+        while let Some(u) = stack.pop() {
+            comp.push(u);
+            let mut nbrs = adj[u];
+            while nbrs != 0 {
+                let v = nbrs.trailing_zeros() as usize;
+                nbrs &= nbrs - 1;
+                if !visited[v] {
+                    visited[v] = true;
+                    stack.push(v);
+                }
+            }
+        }
+        comp.sort_unstable();
+        for chunk in comp.chunks(8) {
+            if chunk.len() >= 2 {
+                groups.push(chunk.to_vec());
+            }
+        }
+    }
+    if groups.is_empty() {
+        return false;
+    }
+
+    let mut in_any_loop: HashSet<BlockId> = HashSet::new();
+    for lp in cfg.natural_loops() {
+        in_any_loop.extend(lp.body.iter().copied());
+    }
+
+    let u8_ty = IrType::Int(IntType::U8);
+    let mut slot_to_pack: HashMap<u32, (u32, u8)> = HashMap::new();
+    let mut pack_inits_by_bb: HashMap<usize, Vec<u32>> = HashMap::new();
+    for (gi, group) in groups.iter().enumerate() {
         let pack_slot = func.locals.len() as u32;
         func.locals.push(LocalSlot {
             id: pack_slot,
@@ -1194,9 +1360,43 @@ pub fn pack_bool_locals(func: &mut IrFunction) -> bool {
             ty: u8_ty.clone(),
             mutable: true,
         });
-        new_pack_slots.push(pack_slot);
-        for (bit, &slot) in group.iter().enumerate() {
-            slot_to_pack.insert(slot, (pack_slot, bit as u8));
+        // Place the packed byte's zero-init at the lowest common dominator of all blocks
+        // touching this group (hoisted out of any natural loop so loop-carried flags aren't reset).
+        let mut common_dom: Option<BlockId> = None;
+        for &ci in group {
+            for &bi in &cand_touch_bbs[ci] {
+                let bid = func.blocks[bi].id;
+                common_dom = Some(match common_dom {
+                    None => bid,
+                    Some(mut cur) => {
+                        while !cfg.dominates(cur, bid) {
+                            let Some(parent) = cfg.idom(cur) else {
+                                break;
+                            };
+                            if parent == cur {
+                                break;
+                            }
+                            cur = parent;
+                        }
+                        cur
+                    }
+                });
+            }
+        }
+        let mut init_bid = common_dom.unwrap_or_else(|| func.blocks[0].id);
+        while in_any_loop.contains(&init_bid) {
+            let Some(parent) = cfg.idom(init_bid) else {
+                break;
+            };
+            if parent == init_bid {
+                break;
+            }
+            init_bid = parent;
+        }
+        let init_bi = bb_id_to_idx.get(&init_bid).copied().unwrap_or(0);
+        pack_inits_by_bb.entry(init_bi).or_default().push(pack_slot);
+        for (bit, &ci) in group.iter().enumerate() {
+            slot_to_pack.insert(cands[ci], (pack_slot, bit as u8));
         }
     }
     if slot_to_pack.is_empty() {
@@ -1204,28 +1404,26 @@ pub fn pack_bool_locals(func: &mut IrFunction) -> bool {
     }
 
     let mut next_val = func.next_val;
-    // Zero-initialize each packed byte at function entry (block 0).
-    let mut entry_init = Vec::with_capacity(new_pack_slots.len() * 2);
-    for &ps in &new_pack_slots {
-        let z = next_val;
-        next_val += 1;
-        entry_init.push(IrInst::ConstInt {
-            dst: z,
-            ty: u8_ty.clone(),
-            val: 0,
-        });
-        entry_init.push(IrInst::StoreLocal {
-            slot: ps,
-            val: z,
-            ty: u8_ty.clone(),
-        });
-    }
-
     for (bi, bb) in func.blocks.iter_mut().enumerate() {
         let old = std::mem::take(&mut bb.insts);
-        let mut out = Vec::with_capacity(old.len() + if bi == 0 { entry_init.len() } else { 0 });
-        if bi == 0 {
-            out.extend(entry_init.iter().cloned());
+        let init_slots = pack_inits_by_bb.get(&bi);
+        let extra = init_slots.map(|v| v.len() * 2).unwrap_or(0);
+        let mut out = Vec::with_capacity(old.len() + extra);
+        if let Some(ps_list) = init_slots {
+            for &ps in ps_list {
+                let z = next_val;
+                next_val += 1;
+                out.push(IrInst::ConstInt {
+                    dst: z,
+                    ty: u8_ty.clone(),
+                    val: 0,
+                });
+                out.push(IrInst::StoreLocal {
+                    slot: ps,
+                    val: z,
+                    ty: u8_ty.clone(),
+                });
+            }
         }
         for inst in old {
             match inst {
@@ -5285,5 +5483,105 @@ mod tests {
             i,
             IrInst::LoadLocal { slot: 0 | 1, .. } | IrInst::StoreLocal { slot: 0 | 1, .. }
         )));
+    }
+
+    #[test]
+    fn does_not_pack_disjoint_if_else_bool_locals_issue138() {
+        let mut func = IrFunction {
+            id: 0,
+            name: "collect_capsule_shape".into(),
+            is_pub: false,
+            inline_hint: Default::default(),
+            param_count: 1,
+            locals: vec![
+                LocalSlot {
+                    id: 0,
+                    name: "cond".into(),
+                    ty: IrType::Bool,
+                    mutable: false,
+                },
+                LocalSlot {
+                    id: 1,
+                    name: "applied".into(),
+                    ty: IrType::Bool,
+                    mutable: true,
+                },
+                LocalSlot {
+                    id: 2,
+                    name: "done".into(),
+                    ty: IrType::Bool,
+                    mutable: true,
+                },
+            ],
+            ret_ty: IrType::Bool,
+            is_test: false,
+            expected_panic: None,
+            is_reentrant: false,
+            interrupt_source: None,
+            isr_using: None,
+            requires_banks: vec![],
+            requires_di: false,
+            overlay_state: None,
+            owner_state: None,
+            mock_target: None,
+            export_name: None,
+            cycle_budget: None,
+            loop_bounds: Default::default(),
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    insts: vec![IrInst::LoadLocal {
+                        dst: 0,
+                        slot: 0,
+                        ty: IrType::Bool,
+                    }],
+                    term: Terminator::Branch {
+                        cond: 0,
+                        then_bb: 1,
+                        else_bb: 2,
+                    },
+                },
+                BasicBlock {
+                    id: 1,
+                    insts: vec![
+                        IrInst::ConstBool { dst: 1, val: true },
+                        IrInst::StoreLocal {
+                            slot: 1,
+                            val: 1,
+                            ty: IrType::Bool,
+                        },
+                        IrInst::LoadLocal {
+                            dst: 2,
+                            slot: 1,
+                            ty: IrType::Bool,
+                        },
+                    ],
+                    term: Terminator::Return(Some(2)),
+                },
+                BasicBlock {
+                    id: 2,
+                    insts: vec![
+                        IrInst::ConstBool { dst: 3, val: false },
+                        IrInst::StoreLocal {
+                            slot: 2,
+                            val: 3,
+                            ty: IrType::Bool,
+                        },
+                        IrInst::LoadLocal {
+                            dst: 4,
+                            slot: 2,
+                            ty: IrType::Bool,
+                        },
+                    ],
+                    term: Terminator::Return(Some(4)),
+                },
+            ],
+            next_val: 5,
+        };
+        assert!(
+            !pack_bool_locals(&mut func),
+            "disjoint if/else bool locals must not be bit-packed together"
+        );
+        assert!(!func.locals.iter().any(|l| l.name.starts_with("__aun_bool_pack_")));
     }
 }

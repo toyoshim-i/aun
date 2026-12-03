@@ -19836,5 +19836,117 @@ fn z80_e2e_issue175_cold_ref_param_yields_ix_to_hot_loop_pointer() {
     assert_eq!(cpu.hl(), 0x032C, "Z80 mismatch on #175:\n{}", out.asm_listing);
 }
 
+#[test]
+fn z80_e2e_issue138_disjoint_if_else_bools_not_bitpacked_and_keep_u8_in_reg() {
+    let src = r#"
+        struct Capsule {
+            active: u8,
+            cat: u8,
+            sub_id: u8,
+        }
+        static mut CAPS: [Capsule; 4];
+        static mut HAND_ID: [u8; 4] = [0xFFu8; 4];
+        static mut HAND_TIER: [u8; 4] = [0u8; 4];
+        static mut SCORE: u16 = 0u16;
+        static mut LOG: u8 = 0u8;
+
+        #[inline(never)]
+        fn fx_a(x: u8) { LOG = LOG +% x; }
+        #[inline(never)]
+        fn fx_b(x: u8) { LOG = LOG ^ x; }
+
+        #[inline(never)]
+        pub fn collect_capsule(slot: u8) {
+            let cat: u8 = CAPS[slot as u16].cat;
+            let sub_id: u8 = CAPS[slot as u16].sub_id;
+            CAPS[slot as u16].active = 0u8;
+            fx_a(1u8);
+            fx_b(2u8);
+            if cat == 0u8 {
+                let mut applied: bool = false;
+                if sub_id == 1u8 {
+                    SCORE = SCORE +% 10u16;
+                    applied = true;
+                } else if sub_id == 2u8 {
+                    SCORE = SCORE +% 20u16;
+                    applied = true;
+                }
+                if !applied {
+                    SCORE = SCORE +% 50u16;
+                }
+            } else {
+                let mut done: bool = false;
+                for k in 0u8..4u8 {
+                    let ki: u16 = k as u16;
+                    if HAND_ID[ki] == sub_id && HAND_TIER[ki] < 3u8 {
+                        HAND_TIER[ki] = HAND_TIER[ki] +% 1u8;
+                        done = true;
+                        break;
+                    }
+                }
+                if !done {
+                    for k in 0u8..4u8 {
+                        let ki: u16 = k as u16;
+                        if HAND_ID[ki] == 0xFFu8 {
+                            HAND_ID[ki] = sub_id;
+                            HAND_TIER[ki] = 1u8;
+                            done = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        pub fn main() -> u16 {
+            CAPS[0] = Capsule { active: 1u8, cat: 0u8, sub_id: 2u8 };
+            CAPS[1] = Capsule { active: 1u8, cat: 1u8, sub_id: 7u8 };
+            CAPS[2] = Capsule { active: 1u8, cat: 1u8, sub_id: 7u8 };
+            collect_capsule(0u8);
+            collect_capsule(1u8);
+            collect_capsule(2u8);
+            // SCORE = 20, HAND_ID[0] = 7, HAND_TIER[0] = 2 -> 20 + 7 + 2 = 29 (0x001D)
+            SCORE +% (HAND_ID[0] as u16) +% (HAND_TIER[0] as u16)
+        }
+    "#;
+    let mut prog = aun_front::compile_str(0, src).expect("front");
+    aun_ir::opt::optimize_program(&mut prog);
+    let cc = prog
+        .functions
+        .iter()
+        .find(|f| f.name == "collect_capsule")
+        .unwrap();
+    assert!(
+        !cc.locals.iter().any(|l| l.name.starts_with("__aun_bool_pack_")),
+        "disjoint `applied` and `done` bools in `collect_capsule` must not be bit-packed"
+    );
+
+    let prog2 = aun_front::compile_str(0, src).expect("front");
+    let out = aun_z80::compile_z80_with_options(
+        &prog2,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0x9000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("z80");
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.sp = 0xBFFF;
+    cpu.write8(0xFFFF, 0x76);
+    cpu.push16(0xFFFF);
+    cpu.pc = out.code_origin;
+    cpu.halted = false;
+    while !cpu.halted {
+        assert!(cpu.steps < 50_000, "Z80 timeout on #138:\n{}", out.asm_listing);
+        cpu.step(&mut hal);
+    }
+    assert_eq!(cpu.hl(), 0x001D, "Z80 mismatch on #138:\n{}", out.asm_listing);
+}
+
 #[path = "support/lir_effects.rs"]
 mod lir_effects;
