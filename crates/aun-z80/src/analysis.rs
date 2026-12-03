@@ -171,6 +171,9 @@ pub struct FnAnalysis {
     /// spilling to an Uchiguri parameter slot (#150).
     pub entry_direct_params: HashMap<SlotId, EntryParamReg>,
     pub byte_copy_loops: Vec<ByteCopyLoop>,
+    /// True when `func` is a pure leaf `fn(v: i16) -> i16 { if v < 0 { 0 -% v } else { v } }`
+    /// emitted directly on `HL` without clobbering `BC`/`DE` (#198).
+    pub is_abs_i16_leaf: bool,
 }
 
 impl FnAnalysis {
@@ -636,6 +639,7 @@ impl ProgramAnalysis {
             } else {
                 Vec::new()
             };
+            let is_abs_i16_leaf = detect_abs_i16_leaf(func);
             fns.push(FnAnalysis {
                 extra_reg_params,
                 is_leaf,
@@ -668,6 +672,7 @@ impl ProgramAnalysis {
                 remat_dead_loads: HashSet::new(),
                 entry_direct_params: HashMap::new(),
                 byte_copy_loops,
+                is_abs_i16_leaf,
             });
         }
 
@@ -1157,6 +1162,9 @@ impl ProgramAnalysis {
         }
 
         for (i, func) in program.functions.iter().enumerate() {
+            if fns[i].is_abs_i16_leaf {
+                continue;
+            }
             fns[i].reg_alloc = regalloc::allocate_fn_regs_full(
                 program,
                 func,
@@ -1176,6 +1184,9 @@ impl ProgramAnalysis {
         // `live_calls` profitability reflects whether callees actually clobber `B` vs `C`.
         for _ in 0..4 {
             for (i, func) in program.functions.iter().enumerate() {
+                if fns[i].is_abs_i16_leaf {
+                    continue;
+                }
                 fns[i].reg_alloc = regalloc::allocate_fn_regs_full(
                     program,
                     func,
@@ -6941,6 +6952,140 @@ fn collect_val_sizes(program: &IrProgram, func: &IrFunction) -> HashMap<ValueId,
         }
     }
     sizes
+}
+
+/// Detects pure leaf `fn(v: i16) -> i16 { if v < 0 { 0 -% v } else { v } }` (or `v >= 0`)
+/// so codegen can emit a 10-byte `HL`-only body without clobbering `BC`/`DE` (#198).
+fn detect_abs_i16_leaf(func: &IrFunction) -> bool {
+    if func.is_test
+        || func.interrupt_source.is_some()
+        || func.param_count != 1
+        || func.locals.is_empty()
+        || func.locals[0].ty != IrType::Int(IntType::I16)
+        || func.ret_ty != IrType::Int(IntType::I16)
+        || !(3..=4).contains(&func.blocks.len())
+    {
+        return false;
+    }
+    let bb_map: HashMap<BlockId, &BasicBlock> = func.blocks.iter().map(|b| (b.id, b)).collect();
+    let entry = &func.blocks[0];
+    let Terminator::Branch {
+        cond,
+        then_bb,
+        else_bb,
+    } = entry.term
+    else {
+        return false;
+    };
+    let mut consts: HashMap<ValueId, i64> = HashMap::new();
+    let mut param0_vals: HashSet<ValueId> = HashSet::new();
+    let mut cmp_op: Option<IrBinOp> = None;
+    for inst in &entry.insts {
+        match inst {
+            IrInst::ConstInt { dst, val, .. } => {
+                consts.insert(*dst, *val);
+            }
+            IrInst::LoadLocal { dst, slot: 0, .. } => {
+                param0_vals.insert(*dst);
+            }
+            IrInst::BinOp {
+                dst,
+                op: op @ (IrBinOp::Lt | IrBinOp::Ge),
+                ty: IrType::Int(IntType::I16),
+                lhs,
+                rhs,
+                ..
+            } if *dst == cond && param0_vals.contains(lhs) && consts.get(rhs) == Some(&0) => {
+                cmp_op = Some(*op);
+            }
+            _ => return false,
+        }
+    }
+    let Some(op) = cmp_op else {
+        return false;
+    };
+    let (neg_id, pos_id) = match op {
+        IrBinOp::Lt => (then_bb, else_bb),
+        IrBinOp::Ge => (else_bb, then_bb),
+        _ => return false,
+    };
+    let (Some(&neg_bb), Some(&pos_bb)) = (bb_map.get(&neg_id), bb_map.get(&pos_id)) else {
+        return false;
+    };
+
+    // Helper: check a block evaluates either `v` (`expect_neg == false`) or `0 -% v` (`expect_neg == true`),
+    // returning `Some(None)` if it returns directly, or `Some(Some((ret_slot, join_id)))` if it stores and jumps.
+    let check_arm = |bb: &BasicBlock, expect_neg: bool| -> Option<Option<(SlotId, BlockId)>> {
+        let mut lconsts = consts.clone();
+        let mut lp0 = param0_vals.clone();
+        let mut neg_vals: HashSet<ValueId> = HashSet::new();
+        let mut stored: Option<(SlotId, ValueId)> = None;
+        for inst in &bb.insts {
+            match inst {
+                IrInst::ConstInt { dst, val, .. } => {
+                    lconsts.insert(*dst, *val);
+                }
+                IrInst::LoadLocal { dst, slot: 0, .. } => {
+                    lp0.insert(*dst);
+                }
+                IrInst::BinOp {
+                    dst,
+                    op: IrBinOp::Sub,
+                    mode: ArithMode::Wrapping,
+                    ty: IrType::Int(IntType::I16),
+                    lhs,
+                    rhs,
+                    ..
+                } if expect_neg && lconsts.get(lhs) == Some(&0) && lp0.contains(rhs) => {
+                    neg_vals.insert(*dst);
+                }
+                IrInst::UnOp {
+                    dst,
+                    op: IrUnOp::Neg,
+                    mode: ArithMode::Wrapping,
+                    ty: IrType::Int(IntType::I16),
+                    val,
+                    ..
+                } if expect_neg && lp0.contains(val) => {
+                    neg_vals.insert(*dst);
+                }
+                IrInst::StoreLocal { slot, val, .. } if *slot != 0 && stored.is_none() => {
+                    stored = Some((*slot, *val));
+                }
+                _ => return None,
+            }
+        }
+        let is_expected = |v: ValueId| {
+            if expect_neg {
+                neg_vals.contains(&v)
+            } else {
+                lp0.contains(&v)
+            }
+        };
+        match (stored, &bb.term) {
+            (None, &Terminator::Return(Some(v))) if is_expected(v) => Some(None),
+            (Some((s, v)), &Terminator::Goto(join)) if is_expected(v) => Some(Some((s, join))),
+            _ => None,
+        }
+    };
+
+    let (Some(neg_res), Some(pos_res)) = (check_arm(neg_bb, true), check_arm(pos_bb, false)) else {
+        return false;
+    };
+    match (neg_res, pos_res) {
+        (None, None) => func.blocks.len() == 3,
+        (Some((s1, j1)), Some((s2, j2))) if s1 == s2 && j1 == j2 && func.blocks.len() == 4 => {
+            let Some(&join_bb) = bb_map.get(&j1) else {
+                return false;
+            };
+            matches!(
+                (join_bb.insts.as_slice(), &join_bb.term),
+                ([IrInst::LoadLocal { dst, slot, .. }], &Terminator::Return(Some(rv)))
+                    if *slot == s1 && *dst == rv
+            )
+        }
+        _ => false,
+    }
 }
 
 fn collect_fused_cmp_dsts(func: &IrFunction) -> BTreeSet<ValueId> {

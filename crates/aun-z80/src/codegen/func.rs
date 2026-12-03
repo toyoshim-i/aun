@@ -45,6 +45,18 @@ pub(super) fn emit_function(
     }
 
     let fa = &analysis.fns[func.id as usize];
+    if fa.is_abs_i16_leaf {
+        emit_inst!(asm, Bit, b::imm(7), b::r8(Reg8::H)).unwrap();
+        emit_inst!(asm, Ret, b::arg("z")).unwrap();
+        emit_inst!(asm, Xor, b::r8(Reg8::A)).unwrap();
+        emit_inst!(asm, Sub, b::r8(Reg8::L)).unwrap();
+        emit_inst!(asm, Ld, b::r8(Reg8::L), b::r8(Reg8::A)).unwrap();
+        emit_inst!(asm, Sbc, b::r8(Reg8::A), b::r8(Reg8::A)).unwrap();
+        emit_inst!(asm, Sub, b::r8(Reg8::H)).unwrap();
+        emit_inst!(asm, Ld, b::r8(Reg8::H), b::r8(Reg8::A)).unwrap();
+        emit_inst!(asm, Ret).unwrap();
+        return Ok(());
+    }
     if env.opts.release && !env.opts.check_overflow && !func.is_pub && func.interrupt_source.is_none()
     {
         if let Some(d_str) = func.name.strip_prefix("__aun_bcd_to_ascii_")

@@ -22217,5 +22217,90 @@ fn z80_e2e_issue196_non_loop_mixed_size_sibling_arrays_share_ix() {
     assert_eq!(cpu.a, 0, "issue #196 runtime failed at step {}", cpu.a);
 }
 
+#[test]
+fn z80_e2e_issue198_abs_i16_leaf_preserves_bc_and_uses_hl_directly() {
+    let src = r#"
+        static mut OUT: [i16; 4] = [0i16, 0i16, 0i16, 0i16];
+
+        #[inline(never)]
+        fn abs_i16(v: i16) -> i16 {
+            if v < 0i16 { 0i16 -% v } else { v }
+        }
+
+        #[inline(never)]
+        pub fn dists(ax: i16, ay: i16, n: u8) {
+            for i in 0u8..n {
+                OUT[i] = abs_i16(ax -% (i as i16)) +% abs_i16(ay);
+            }
+        }
+
+        pub fn main() -> u8 {
+            dists(1i16, -10i16, 4u8);
+            // i=0: |1|+|-10|=11, i=1: |0|+10=10, i=2: |-1|+10=11, i=3: |-2|+10=12
+            if OUT[0] != 11i16 { return 1u8; }
+            if OUT[1] != 10i16 { return 2u8; }
+            if OUT[2] != 11i16 { return 3u8; }
+            if OUT[3] != 12i16 { return 4u8; }
+            0u8
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #198");
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("z80 release compile #198");
+
+    let extract_fn = |name: &str| -> String {
+        let mut body = Vec::new();
+        let mut in_fn = false;
+        let label = format!("{name}:");
+        let prefix = format!("{name}_");
+        for line in out.asm_listing.lines() {
+            if line == label {
+                in_fn = true;
+                continue;
+            }
+            if in_fn {
+                if !line.is_empty()
+                    && !line.starts_with(' ')
+                    && !line.starts_with(&prefix)
+                    && line.ends_with(':')
+                {
+                    break;
+                }
+                body.push(line);
+            }
+        }
+        body.join("\n")
+    };
+
+    let abs_asm = extract_fn("abs_i16");
+    assert!(
+        abs_asm.contains("bit 7, h")
+            && abs_asm.contains("ret z")
+            && !abs_asm.contains("ld b, h")
+            && !abs_asm.contains("ld c, l"),
+        "issue #198: abs_i16 must operate directly on HL without copying through BC:\n{abs_asm}"
+    );
+    let dists_asm = extract_fn("dists");
+    assert!(
+        !dists_asm.contains("push bc"),
+        "issue #198: caller dists must not push/pop BC around abs_i16:\n{dists_asm}"
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.pc = out.code_origin;
+    cpu.sp = 0xBFFF;
+    cpu.write8(0xFFFF, 0x76);
+    cpu.push16(0xFFFF);
+    cpu.halted = false;
+    while !cpu.halted {
+        assert!(cpu.steps < 50_000, "Z80 timeout on #198");
+        cpu.step(&mut hal);
+    }
+    assert_eq!(cpu.a, 0, "issue #198 runtime failed at step {}", cpu.a);
+}
+
 #[path = "support/lir_effects.rs"]
 mod lir_effects;

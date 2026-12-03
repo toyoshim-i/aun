@@ -1524,6 +1524,10 @@ pub fn compute_fn_clobbers(program: &IrProgram, fns: &[FnAnalysis]) -> Vec<RegMa
     let mut callees: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
 
     for (i, func) in program.functions.iter().enumerate() {
+        if fns[i].is_abs_i16_leaf {
+            clobbers[i] = RegMask::NONE;
+            continue;
+        }
         let (mut mask, _, _, _, _) = analyze_internal_reg_constraints(program, func);
         mask = mask.union(fns[i].reg_alloc.used_mask());
         if fns[i].uses_reg_param1 {
