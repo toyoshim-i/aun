@@ -20972,5 +20972,83 @@ fn z80_e2e_issue180_multi_space_spilled_fn_calls_primary_overlay_asm() {
     );
 }
 
+#[test]
+fn z80_e2e_issue182_release_strips_dead_param_range_check() {
+    let src = r#"
+        static mut ARR: [u8; 3] = [0u8, 0u8, 0u8];
+        pub fn hit(tidx: u8, bi: u8 in 0..=2) {
+            if bi < 3u8 {
+                ARR[bi] = tidx;
+            }
+        }
+        pub fn noop(_tidx: u8, _bi: u8 in 0..=2) {}
+        pub fn main() -> u8 {
+            hit(0x42u8, 1u8);
+            noop(0u8, 2u8);
+            ARR[1]
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front compile #182");
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("z80 release compile #182");
+
+    // Extract asm bodies of `hit` and `noop`.
+    let extract_fn = |name: &str| -> String {
+        let mut body = Vec::new();
+        let mut in_fn = false;
+        for line in out.asm_listing.lines() {
+            if line == format!("{name}:") {
+                in_fn = true;
+                continue;
+            }
+            if in_fn {
+                if !line.is_empty()
+                    && !line.starts_with(' ')
+                    && !line.starts_with(&format!("{name}_"))
+                    && line.ends_with(':')
+                {
+                    break;
+                }
+                body.push(line);
+            }
+        }
+        body.join("\n")
+    };
+
+    let hit_asm = extract_fn("hit");
+    assert!(
+        !hit_asm.contains("cp 0x03") && !hit_asm.contains("cp 3"),
+        "issue #182: release build should not emit dead `cp 0x03` range check in `hit`:\n{hit_asm}"
+    );
+    let noop_asm = extract_fn("noop");
+    let noop_insts: Vec<&str> = noop_asm
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    assert_eq!(
+        noop_insts,
+        vec!["ret"],
+        "issue #182: empty fn with ranged param should compile to just `ret` in release:\n{noop_asm}"
+    );
+
+    // Runtime verification.
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    let main_addr = *out.symbols.get("main").expect("main symbol");
+    cpu.pc = main_addr;
+    cpu.sp = 0xBFFF;
+    cpu.write8(0xFFFF, 0x76); // HALT return
+    cpu.push16(0xFFFF);
+    cpu.halted = false;
+    while !cpu.halted {
+        assert!(cpu.steps < 10_000, "Z80 timeout on #182");
+        cpu.step(&mut hal);
+    }
+    assert_eq!(cpu.a, 0x42, "hit(0x42, 1) must write ARR[1]");
+}
+
 #[path = "support/lir_effects.rs"]
 mod lir_effects;

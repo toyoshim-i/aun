@@ -528,16 +528,20 @@ pub(super) fn emit_function(
     } else {
         None
     };
+    let p0_read = slot_is_read(func, 0);
+    let p1_read = slot_is_read(func, 1);
     let save_iy = fa.uses_iy();
     let mut p0_unpacked = false;
     // Whether storing params 1 and 3.. leaves `A` alone.
     let rest_of_prologue_keeps_a = (!fa.uses_reg_param1
+        || !p1_read
         || ix_param_slot == Some(1)
         || fa.reg_alloc.slot_reg(1).is_some()
         || fa.entry_direct_params.contains_key(&1)
         || program.type_size(&func.locals[1].ty) != 1)
         && fa.extra_reg_params.iter().all(|&(p, reg)| {
-            fa.reg_alloc.slot_reg(p as SlotId) == Some(reg)
+            !slot_is_read(func, p as SlotId)
+                || fa.reg_alloc.slot_reg(p as SlotId) == Some(reg)
                 || fa.entry_direct_params.contains_key(&(p as SlotId))
         });
 
@@ -621,6 +625,7 @@ pub(super) fn emit_function(
         && fast_skip_slot != Some(0)
         && !p0_unpacked
         && !fa.entry_direct_params.contains_key(&0)
+        && (p0_read || ix_param_slot == Some(0))
     {
         let p0 = &func.locals[0];
         let p0_addr = layout.slot_addrs[&(func.id, p0.id)];
@@ -676,6 +681,7 @@ pub(super) fn emit_function(
     if fa.uses_reg_param1
         && fast_skip_slot != Some(1)
         && !fa.entry_direct_params.contains_key(&1)
+        && (p1_read || ix_param_slot == Some(1))
     {
         let p1 = &func.locals[1];
         let p1_addr = layout.slot_addrs[&(func.id, p1.id)];
@@ -722,7 +728,8 @@ pub(super) fn emit_function(
     // Extra params arrive in `B` / `D`. Those not allocated there go to their slots now that
     // `A` has been consumed.
     for &(p, reg) in &fa.extra_reg_params {
-        if fa.reg_alloc.slot_reg(p as SlotId) != Some(reg)
+        if slot_is_read(func, p as SlotId)
+            && fa.reg_alloc.slot_reg(p as SlotId) != Some(reg)
             && !fa.entry_direct_params.contains_key(&(p as SlotId))
         {
             let local = &func.locals[p];
@@ -4120,6 +4127,19 @@ fn ret_live_annot(
             .map(|r| crate::lir::Reg8::parse(r).unwrap())
             .collect(),
     )
+}
+
+/// Whether local slot `target` is ever read or address-taken in `func`.
+fn slot_is_read(func: &IrFunction, target: SlotId) -> bool {
+    func.blocks.iter().any(|bb| {
+        bb.insts.iter().any(|i| {
+            matches!(
+                i,
+                IrInst::LoadLocal { slot, .. } | IrInst::AddrLocal { slot, .. }
+                    if *slot == target
+            )
+        })
+    })
 }
 
 /// Whether param 0 is read exactly once, in the entry block, so it is still in `A` there

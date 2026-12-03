@@ -2976,6 +2976,9 @@ pub fn compile(program: &IrProgram, opts: CompileOptions) -> Result<Mcs51Output,
     let mut opt_config = OptConfig::mcs51();
     opt_config.assertions_enabled = true;
     aun_ir::opt::optimize_program_with_config(&mut prog, &opt_config);
+    if opts.release {
+        aun_ir::opt::strip_release_asserts(&mut prog, &opt_config);
+    }
     let layout = compute_layout(&prog, opts.code_origin)?;
     let mut cg = Codegen::new(&prog, &layout, &opts);
     cg.emit_program()?;
