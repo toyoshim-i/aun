@@ -116,6 +116,9 @@ pub struct Checker {
     pub(super) fixed_mul_hooks: HashMap<(IntType, u8), u32>,
     /// Metadata for `#[layout(soa)]` `Pool<Struct, N>` globals (#103).
     pub(super) soa_pools: HashMap<u32, SoaPoolInfo>,
+    /// Hidden recursion-depth counter globals for `#[reentrant(max_depth = N)]` functions:
+    /// `fn_id -> (global_id, max_depth)` (#130).
+    pub(super) reentrant_depth_globals: HashMap<u32, (u32, u16)>,
 }
 
 impl Checker {
@@ -150,6 +153,7 @@ impl Checker {
             type_exit_fns: HashMap::new(),
             fixed_mul_hooks: HashMap::new(),
             soa_pools: HashMap::new(),
+            reentrant_depth_globals: HashMap::new(),
         };
         checker.collect_items(file);
         checker.synthesize_exit_hooks();
@@ -250,6 +254,11 @@ struct FnLowerer<'a> {
     /// Active `for elem in &pool` / `&mut pool` bindings for `#[layout(soa)]` pools:
     /// `var_name -> (pool_gid, handle_slot, is_mut)` (#103).
     pub(super) soa_elem_vars: HashMap<String, (u32, SlotId, bool)>,
+    /// Active recursion depth counter for `#[reentrant(max_depth = N)]` functions:
+    /// `(depth_global_id, max_depth, entered_bool_slot)` (#130).
+    /// `entered_bool_slot == None` means the function passed its entry guard so all
+    /// subsequent returns unconditionally decrement the global depth counter.
+    pub(super) rdepth_active: Option<(u32, u16, Option<SlotId>)>,
 }
 
 impl<'a> FnLowerer<'a> {
@@ -314,6 +323,7 @@ impl<'a> FnLowerer<'a> {
             unsafe_depth: 0,
             fixed_rounding_trunc: false,
             soa_elem_vars: HashMap::new(),
+            rdepth_active: None,
         }
     }
 

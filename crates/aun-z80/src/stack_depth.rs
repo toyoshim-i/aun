@@ -26,7 +26,19 @@ use crate::lir::{ControlFlow, LirInst, LirItem, StackEffect, SymExpr};
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DepthOutcome {
     bytes: u16,
+    local_bytes: u16,
     unknown: Option<String>,
+    rec_backedges: Vec<(String, u16)>,
+}
+
+/// A compiler-enforced recursion bound proven via `#[reentrant(max_depth = N)]`
+/// with a terminating entry `if !recursion_budget_ok() { return ...; }` guard (#130).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnforcedRecursion {
+    pub symbol: String,
+    pub max_depth: u16,
+    pub per_frame_bytes: u16,
+    pub total_bytes: u16,
 }
 
 /// User-declared stack contracts (from `#[stack(N)]` on `extern "asm"` or
@@ -92,6 +104,12 @@ pub struct StackDepths<'a> {
     indirect_site_targets: HashMap<String, (Vec<String>, String)>,
     /// Assumptions actually relied on during analysis (symbol -> detail).
     used_assumptions: std::collections::BTreeMap<String, String>,
+    /// Compiler-enforced recursion budgets (`symbol -> max_depth`).
+    enforced_max_depths: HashMap<String, u16>,
+    /// Declared but unenforced recursion budgets (`symbol -> max_depth`) for diagnostics.
+    unenforced_max_depths: HashMap<String, u16>,
+    /// Enforced recursion bounds proven during analysis.
+    resolved_recursions: std::collections::BTreeMap<String, EnforcedRecursion>,
     /// A caller-supplied complete target set; address-taking alone is not a proof.
     indirect_targets: Option<Vec<String>>,
     /// Instructions whose `jp`/`call` operand is rewritten at run time.
@@ -162,9 +180,23 @@ impl<'a> StackDepths<'a> {
             indirect_site_max_bytes: HashMap::new(),
             indirect_site_targets: HashMap::new(),
             used_assumptions: std::collections::BTreeMap::new(),
+            enforced_max_depths: HashMap::new(),
+            unenforced_max_depths: HashMap::new(),
+            resolved_recursions: std::collections::BTreeMap::new(),
             indirect_targets: None,
             patched,
         }
+    }
+
+    pub fn with_enforced_recursions(
+        mut self,
+        enforced: HashMap<String, u16>,
+        unenforced: HashMap<String, u16>,
+    ) -> Self {
+        self.enforced_max_depths = enforced;
+        self.unenforced_max_depths = unenforced;
+        self.memo.clear();
+        self
     }
 
     /// Treats these symbols (and absolute addresses) as external routines of depth 0 that
@@ -244,7 +276,9 @@ impl<'a> StackDepths<'a> {
             self.used_assumptions.insert(entry.to_string(), detail);
             return DepthOutcome {
                 bytes,
+                local_bytes: 0,
                 unknown: None,
+                rec_backedges: Vec::new(),
             };
         }
         let targets = if let Some(k) = lookup_key(&self.indirect_site_targets, entry) {
@@ -259,21 +293,27 @@ impl<'a> StackDepths<'a> {
         let Some(targets) = targets.filter(|targets| !targets.is_empty()) else {
             return DepthOutcome {
                 bytes: 0,
+                local_bytes: 0,
                 unknown: Some("indirect target set has no proven contract".to_string()),
+                rec_backedges: Vec::new(),
             };
         };
         let mut deepest = 0u16;
         let mut first_unknown: Option<String> = None;
+        let mut rec_backedges = Vec::new();
         for target in targets {
             let out = self.depth_outcome(&target);
             deepest = deepest.max(out.bytes);
             if first_unknown.is_none() {
                 first_unknown = out.unknown;
             }
+            rec_backedges.extend(out.rec_backedges);
         }
         DepthOutcome {
             bytes: deepest,
+            local_bytes: 0,
             unknown: first_unknown,
+            rec_backedges,
         }
     }
 
@@ -289,30 +329,90 @@ impl<'a> StackDepths<'a> {
             self.used_assumptions.insert(key, detail);
             let out = DepthOutcome {
                 bytes,
+                local_bytes: 0,
                 unknown: None,
+                rec_backedges: Vec::new(),
             };
             self.memo.insert(label.to_string(), out.clone());
             return out;
         }
         if !self.in_progress.insert(label.to_string()) {
+            if self.enforced_max_depths.contains_key(label) {
+                return DepthOutcome {
+                    bytes: 0,
+                    local_bytes: 0,
+                    unknown: None,
+                    rec_backedges: vec![(label.to_string(), 0)],
+                };
+            }
+            let reason = if let Some(&n) = self.unenforced_max_depths.get(label) {
+                format!(
+                    "`{label}` is reached recursively (`#[reentrant(max_depth = {n})]` is not enforced by a terminating entry `if !recursion_budget_ok() {{ return ...; }}` guard)"
+                )
+            } else {
+                format!("`{label}` is reached recursively")
+            };
             return DepthOutcome {
                 bytes: 0,
-                unknown: Some(format!("`{label}` is reached recursively")),
+                local_bytes: 0,
+                unknown: Some(reason),
+                rec_backedges: Vec::new(),
             };
         }
-        let r = match self.labels.get(label) {
+        let mut r = match self.labels.get(label) {
             _ if self.duplicates.contains(label) => DepthOutcome {
                 bytes: 0,
+                local_bytes: 0,
                 unknown: Some(format!("`{label}` is defined more than once")),
+                rec_backedges: Vec::new(),
             },
             Some(&i) => self.walk(i + 1, label),
             None => DepthOutcome {
                 bytes: 0,
+                local_bytes: 0,
                 unknown: Some(format!("`{label}` is not in the analyzed code")),
+                rec_backedges: Vec::new(),
             },
         };
         self.in_progress.remove(label);
-        self.memo.insert(label.to_string(), r.clone());
+        let mut self_steps = Vec::new();
+        let mut outer_backedges = Vec::new();
+        for (anc, step) in r.rec_backedges.drain(..) {
+            if anc == label {
+                self_steps.push(step);
+            } else {
+                outer_backedges.push((anc, step));
+            }
+        }
+        r.rec_backedges = outer_backedges;
+        if !self_steps.is_empty()
+            && let Some(&max_depth) = self.enforced_max_depths.get(label)
+        {
+            let per_frame_bytes = self_steps.into_iter().max().unwrap_or(0);
+            let total = (max_depth as u32)
+                .saturating_mul(per_frame_bytes as u32)
+                .saturating_add(r.bytes as u32);
+            if let Ok(total_u16) = u16::try_from(total) {
+                r.bytes = r.bytes.max(total_u16);
+                self.resolved_recursions.insert(
+                    label.to_string(),
+                    EnforcedRecursion {
+                        symbol: label.to_string(),
+                        max_depth,
+                        per_frame_bytes,
+                        total_bytes: r.bytes,
+                    },
+                );
+            } else {
+                r.bytes = u16::MAX;
+                if r.unknown.is_none() {
+                    r.unknown = Some(format!("stack usage from {label} exceeds 65535 bytes"));
+                }
+            }
+        }
+        if r.rec_backedges.is_empty() {
+            self.memo.insert(label.to_string(), r.clone());
+        }
         r
     }
 
@@ -330,6 +430,8 @@ impl<'a> StackDepths<'a> {
         let mut seen: HashMap<usize, i32> = HashMap::new();
         let mut work: Vec<(usize, i32)> = vec![(start, 0)];
         let mut max_depth: i32 = 0;
+        let mut max_local_depth: i32 = 0;
+        let mut rec_backedges: Vec<(String, u16)> = Vec::new();
         let mut first_unknown: Option<String> = None;
         let mut note_unknown = |reason: String| {
             if first_unknown.is_none() {
@@ -354,6 +456,7 @@ impl<'a> StackDepths<'a> {
                     }
                 }
                 max_depth = max_depth.max(d);
+                max_local_depth = max_local_depth.max(d);
                 let inst = match &items[i] {
                     LirItem::Inst(inst) => inst,
                     // Labels, comments and equates fall through to the next item.
@@ -447,12 +550,16 @@ impl<'a> StackDepths<'a> {
                         d -= i32::from(self.externs.get(target).copied().unwrap_or(0));
                     }
                     ControlFlow::Call { target, .. } => {
+                        let call_ret = call_stack_bytes(effects.stack);
                         let callee = self.depth_outcome(target);
                         if let Some(reason) = callee.unknown {
                             note_unknown(reason);
                         }
-                        max_depth = max_depth
-                            .max(d + call_stack_bytes(effects.stack) + i32::from(callee.bytes));
+                        for (anc, step) in callee.rec_backedges {
+                            let step_sum = (d + call_ret + i32::from(step)).clamp(0, i32::from(u16::MAX)) as u16;
+                            rec_backedges.push((anc, step_sum));
+                        }
+                        max_depth = max_depth.max(d + call_ret + i32::from(callee.bytes));
                     }
                     ControlFlow::Branch {
                         conditional,
@@ -481,7 +588,9 @@ impl<'a> StackDepths<'a> {
                         let Some(&t) = self.labels.get(target) else {
                             self.memo.entry(target.to_string()).or_insert_with(|| DepthOutcome {
                                 bytes: 0,
+                                local_bytes: 0,
                                 unknown: Some("target is outside the analyzed code".into()),
+                                rec_backedges: Vec::new(),
                             });
                             note_unknown(format!("`{entry}` jumps to `{target}` outside the code"));
                             if !conditional {
@@ -554,15 +663,20 @@ impl<'a> StackDepths<'a> {
                 i += 1;
             }
         }
+        let local_bytes = u16::try_from(max_local_depth.max(0)).unwrap_or(u16::MAX);
         match u16::try_from(max_depth.max(0)) {
             Ok(bytes) => DepthOutcome {
                 bytes,
+                local_bytes,
                 unknown: first_unknown,
+                rec_backedges,
             },
             Err(_) => DepthOutcome {
                 bytes: u16::MAX,
+                local_bytes,
                 unknown: first_unknown
                     .or_else(|| Some(format!("stack usage from {entry} exceeds 65535 bytes"))),
+                rec_backedges,
             },
         }
     }
@@ -600,6 +714,12 @@ pub struct StackAnalysis {
     pub known_stack_bytes: u16,
     /// Includes the entry return address except for the hardware startup root.
     pub function_bounds: std::collections::BTreeMap<String, u16>,
+    /// Per-function local max stack bytes (frame + transient pushes, excluding callee bodies),
+    /// reported even when a function's callee-inclusive bound is unresolved (#130).
+    pub function_local_bounds: std::collections::BTreeMap<String, u16>,
+    /// Compiler-enforced recursion bounds proven via `#[reentrant(max_depth = N)]` +
+    /// terminating entry `if !recursion_budget_ok() { return ...; }` guard (#130).
+    pub enforced_recursions: Vec<EnforcedRecursion>,
     pub unknowns: Vec<StackUnknown>,
     pub assumptions: Vec<StackAssumption>,
 }
@@ -722,12 +842,27 @@ pub fn analyze_program_with_contract(
         );
     }
 
+    let mut enforced_max_depths: HashMap<String, u16> = HashMap::new();
+    let mut unenforced_max_depths: HashMap<String, u16> = HashMap::new();
+    for f in &program.functions {
+        if let Some(budget) = program.reentrant_budgets.get(&f.id) {
+            let sym = z80_sym(&f.name);
+            if budget.enforced {
+                enforced_max_depths.insert(sym, budget.max_depth);
+            } else {
+                unenforced_max_depths.insert(sym, budget.max_depth);
+            }
+        }
+    }
+
     let mut sd = StackDepths::new(items)
         .with_extern_contracts(extern_contracts)
-        .with_indirect_site_contracts(indirect_site_max_bytes, indirect_site_targets);
+        .with_indirect_site_contracts(indirect_site_max_bytes, indirect_site_targets)
+        .with_enforced_recursions(enforced_max_depths, unenforced_max_depths);
     let mut main = 0u16;
     let mut groups = std::collections::BTreeMap::<u8, u16>::new();
     let mut function_bounds = std::collections::BTreeMap::new();
+    let mut function_local_bounds = std::collections::BTreeMap::new();
     let mut failures = std::collections::BTreeMap::new();
     let mut roots = Vec::new();
     for f in &program.functions {
@@ -746,6 +881,7 @@ pub fn analyze_program_with_contract(
     }
     for (symbol, priority, entry_bytes) in roots {
         let outcome = sd.depth_outcome(&symbol);
+        function_local_bounds.insert(symbol.clone(), outcome.local_bytes);
         let total_bytes = outcome.bytes.checked_add(entry_bytes);
         let bytes = total_bytes.unwrap_or(u16::MAX);
         match priority {
@@ -816,10 +952,13 @@ pub fn analyze_program_with_contract(
         .into_iter()
         .map(|(symbol, detail)| StackAssumption { symbol, detail })
         .collect::<Vec<_>>();
+    let enforced_recursions = sd.resolved_recursions.into_values().collect::<Vec<_>>();
     StackAnalysis {
         max_stack_bytes: if unknowns.is_empty() { total } else { None },
         known_stack_bytes: total.unwrap_or(u16::MAX),
         function_bounds,
+        function_local_bounds,
+        enforced_recursions,
         unknowns,
         assumptions,
     }

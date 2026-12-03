@@ -803,6 +803,29 @@ fn format_manifest_json(path: &str, src: &str, program: &IrProgram, out: &LinkOu
         let _=writeln!(buf,"    \"{}\": {}{comma}",json_escape(symbol),bytes);
     }
     let _=writeln!(buf,"  }},");
+    let _=writeln!(buf,"  \"stack_function_local_bounds\": {{");
+    for (i,(symbol,bytes)) in out.stack_analysis.function_local_bounds.iter().enumerate() {
+        let comma=if i+1==out.stack_analysis.function_local_bounds.len(){""}else{","};
+        let _=writeln!(buf,"    \"{}\": {}{comma}",json_escape(symbol),bytes);
+    }
+    let _=writeln!(buf,"  }},");
+    let _ = writeln!(buf, "  \"stack_enforced_recursions\": [");
+    for (i, r) in out.stack_analysis.enforced_recursions.iter().enumerate() {
+        let comma = if i + 1 == out.stack_analysis.enforced_recursions.len() {
+            ""
+        } else {
+            ","
+        };
+        let _ = writeln!(
+            buf,
+            "    {{ \"symbol\": \"{}\", \"max_depth\": {}, \"per_frame_bytes\": {}, \"total_bytes\": {} }}{comma}",
+            json_escape(&r.symbol),
+            r.max_depth,
+            r.per_frame_bytes,
+            r.total_bytes
+        );
+    }
+    let _ = writeln!(buf, "  ],");
     let _=writeln!(buf,"  \"stack_unknowns\": [");
     for (i,unknown) in out.stack_analysis.unknowns.iter().enumerate() {
         let comma=if i+1==out.stack_analysis.unknowns.len(){""}else{","};
@@ -1899,7 +1922,22 @@ fn cmd_inspect(args: &[String]) -> ExitCode {
     println!("Max Stack:   {} bytes", out.stack_analysis);
     if out.max_stack_bytes.is_none() {
         for unknown in &out.stack_analysis.unknowns {
-            println!("  unresolved {}: {}",unknown.symbol,unknown.reason);
+            if let Some(&local_b) = out.stack_analysis.function_local_bounds.get(&unknown.symbol) {
+                println!(
+                    "  unresolved {} (local max: {} B): {}",
+                    unknown.symbol, local_b, unknown.reason
+                );
+            } else {
+                println!("  unresolved {}: {}", unknown.symbol, unknown.reason);
+            }
+        }
+    }
+    if !out.stack_analysis.enforced_recursions.is_empty() {
+        for r in &out.stack_analysis.enforced_recursions {
+            println!(
+                "  enforced recursion {}: max_depth = {}, {} B/frame -> {} B (proven)",
+                r.symbol, r.max_depth, r.per_frame_bytes, r.total_bytes
+            );
         }
     }
     if !out.stack_analysis.assumptions.is_empty() {
@@ -2155,6 +2193,26 @@ fn cmd_test(args: &[String]) -> ExitCode {
         results.len() - failed,
         failed
     );
+    if !interp.observed_max_recursion_depth.is_empty() {
+        println!("\nobserved recursion depth (test profile only, not a static proof):");
+        for (fname, depth) in &interp.observed_max_recursion_depth {
+            if let Some(f) = program.functions.iter().find(|f| f.name == *fname)
+                && let Some(budget) = program.reentrant_budgets.get(&f.id)
+            {
+                println!(
+                    "  {fname}: max depth {depth} (declared max_depth = {}, {})",
+                    budget.max_depth,
+                    if budget.enforced {
+                        "enforced"
+                    } else {
+                        "unenforced"
+                    }
+                );
+            } else {
+                println!("  {fname}: max depth {depth}");
+            }
+        }
+    }
     if failed == 0 {
         ExitCode::SUCCESS
     } else {

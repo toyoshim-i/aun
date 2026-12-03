@@ -20359,5 +20359,113 @@ fn z80_e2e_issue103_soa_pool_aligned_field_arrays() {
     assert_eq!(cpu.hl(), 0x5A2D, "Z80 mismatch on #103:\n{}", out.asm_listing);
 }
 
+#[test]
+fn z80_e2e_issue130_enforced_recursion_budget_and_partial_stack_analysis() {
+    // 1. Enforced recursion budget: proves a finite stack bound with zero unknowns/assumptions
+    //    and enforces max_depth at runtime on Z80.
+    let bounded_src = r#"
+        static mut ACC: u8 = 0u8;
+
+        #[reentrant(max_depth = 4)]
+        fn step_down(n: u8) -> u8 {
+            if !recursion_budget_ok() {
+                return 0xEEu8;
+            }
+            if n == 0u8 {
+                return ACC;
+            }
+            ACC = ACC +% 1u8;
+            step_down(n -% 1u8)
+        }
+
+        pub fn main() -> u16 {
+            ACC = 0u8;
+            let a: u8 = step_down(3u8);
+            let b: u8 = step_down(6u8);
+            ACC = 10u8;
+            let c: u8 = step_down(2u8);
+            // a == 3 (fits in depth 4), b == 0xEE (rejected at depth 5), c == 12 (counter unwound)
+            if b != 0xEEu8 {
+                return 0xBAD0u16;
+            }
+            return ((a as u16) << 8u16) | (c as u16);
+        }
+    "#;
+    let prog = aun_front::compile_str(0, bounded_src).expect("front compile bounded");
+    let out = compile_z80(&prog).expect("z80 compile bounded");
+    assert!(
+        out.stack_analysis.max_stack_bytes.is_some(),
+        "enforced #[reentrant(max_depth = 4)] must yield a proven stack bound, unknowns: {:?}",
+        out.stack_analysis.unknowns
+    );
+    assert!(
+        out.stack_analysis.assumptions.is_empty(),
+        "enforced recursion budget is compiler-enforced, not an unchecked assumption: {:?}",
+        out.stack_analysis.assumptions
+    );
+    assert!(
+        out.stack_analysis
+            .enforced_recursions
+            .iter()
+            .any(|r| r.symbol == "step_down" && r.max_depth == 4 && r.per_frame_bytes >= 2),
+        "expected enforced recursion record for step_down, got: {:?}",
+        out.stack_analysis.enforced_recursions
+    );
+    assert!(
+        out.stack_analysis
+            .function_local_bounds
+            .contains_key("step_down"),
+        "expected local stack bound for step_down"
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.sp = 0xBFFF;
+    cpu.write8(0xFFFF, 0x76);
+    cpu.push16(0xFFFF);
+    cpu.pc = out.code_origin;
+    cpu.halted = false;
+    while !cpu.halted {
+        assert!(cpu.steps < 50_000, "Z80 timeout on #130:\n{}", out.asm_listing);
+        cpu.step(&mut hal);
+    }
+    assert_eq!(cpu.hl(), 0x030C, "Z80 mismatch on #130:\n{}", out.asm_listing);
+
+    // 2. Unbounded recursion: remains unknown, but partial stack analysis still reports
+    //    per-function local max stack bytes.
+    let unbounded_src = r#"
+        #[reentrant]
+        fn walk_unbounded(n: u8) -> u8 {
+            if n == 0u8 {
+                return 0u8;
+            }
+            walk_unbounded(n -% 1u8) +% 1u8
+        }
+
+        pub fn main() -> u8 {
+            walk_unbounded(3u8)
+        }
+    "#;
+    let uprog = aun_front::compile_str(0, unbounded_src).expect("front compile unbounded");
+    let uout = compile_z80(&uprog).expect("z80 compile unbounded");
+    assert!(uout.stack_analysis.max_stack_bytes.is_none());
+    assert!(
+        uout.stack_analysis
+            .unknowns
+            .iter()
+            .any(|u| u.symbol == "walk_unbounded" && u.reason.contains("recursively")),
+        "expected recursion unknown, got: {:?}",
+        uout.stack_analysis.unknowns
+    );
+    assert!(
+        uout.stack_analysis
+            .function_local_bounds
+            .contains_key("walk_unbounded"),
+        "partial stack analysis must still report local bound for walk_unbounded"
+    );
+}
+
 #[path = "support/lir_effects.rs"]
 mod lir_effects;

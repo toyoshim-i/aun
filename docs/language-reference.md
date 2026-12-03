@@ -432,7 +432,7 @@ asm!("ld a, (hl)", clobbers(A));
 | `#[align(N)]` | `static` / `struct` | Forces address alignment to power-of-two `N` |
 | `#[strict_transitions]` | `mod` / `machine` | Forbids dynamic `.goto()`; requires statically narrowed transitions |
 | `#[smc]` | `machine` / `fn` | Permits self-modifying code (`JP xxxx` dispatch) when placed in RAM |
-| `#[reentrant]` | `fn` | Allows recursion using hardware stack frame instead of static RAM |
+| `#[reentrant]` / `#[reentrant(max_depth = N)]` | `fn` | Allows recursion / main+ISR sharing; with `max_depth = N` (`1..=255`) and a terminating entry `if !recursion_budget_ok() { return ...; }` guard, enforces a finite recursion depth counter so static stack analysis proves a finite stack bound |
 | `#[swap_boundary]` / `#[swap_boundary(Space, ...)]` | `state` | Marks an automatic tree *Uchiguri* code/const/asm swap boundary (one or more co-resident target spaces/banks) |
 | `#[overlay(SlotOrState)]` | `state` / `fn` / `extern "asm"` | Pins a `state` to a legacy `overlay_slot` or pins a `fn`/`extern "asm"` block to a state's overlay blob |
 | `#[isr_entry]` | `fn` | Marks an external-C-invoked ISR root in `--format sdasz80` builds for *Uchiguri* RAM isolation |

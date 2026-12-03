@@ -629,11 +629,34 @@ pub fn format_memory_report_full(report: &MemoryReport, full: bool) -> String {
     );
     if report.max_stack_bytes.is_none() {
         for unknown in &report.stack_analysis.unknowns {
-            let _=writeln!(out,"  Unresolved stack {}: {}",unknown.symbol,unknown.reason);
+            if let Some(&local_b) = report.stack_analysis.function_local_bounds.get(&unknown.symbol)
+            {
+                let _ = writeln!(
+                    out,
+                    "  Unresolved stack {} (local max: {} B): {}",
+                    unknown.symbol, local_b, unknown.reason
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "  Unresolved stack {}: {}",
+                    unknown.symbol, unknown.reason
+                );
+            }
+        }
+    }
+    if !report.stack_analysis.enforced_recursions.is_empty() {
+        let _ = writeln!(out, "  Enforced recursion bounds (proven):");
+        for r in &report.stack_analysis.enforced_recursions {
+            let _ = writeln!(
+                out,
+                "    {}: max_depth = {}, {} B/frame -> {} B",
+                r.symbol, r.max_depth, r.per_frame_bytes, r.total_bytes
+            );
         }
     }
     if !report.stack_analysis.assumptions.is_empty() {
-        let _ = writeln!(out, "  Stack assumptions:");
+        let _ = writeln!(out, "  Stack assumptions (user-declared):");
         for a in &report.stack_analysis.assumptions {
             let _ = writeln!(out, "    {}: {}", a.symbol, a.detail);
         }

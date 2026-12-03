@@ -545,6 +545,17 @@ pub struct IrFnPtrSig {
     pub stack_bytes: Option<u16>,
 }
 
+/// Explicit recursion budget declared via `#[reentrant(max_depth = N)]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReentrantBudget {
+    /// Maximum allowed concurrent active frames (`N >= 1`).
+    pub max_depth: u16,
+    /// `true` only when the function enforces its budget with a terminating entry
+    /// `if !recursion_budget_ok() { return ...; }` guard so static stack analysis
+    /// can prove a finite stack bound.
+    pub enforced: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct IrProgram {
     pub target: Option<TargetDef>,
@@ -560,6 +571,8 @@ pub struct IrProgram {
     pub isr_entries: HashMap<u32, u8>,
     /// Explicit interrupt priority overrides for `#[interrupt(Src, prio = N)]`.
     pub isr_priorities: HashMap<u32, u8>,
+    /// Explicit recursion depth budgets for `#[reentrant(max_depth = N)]` functions.
+    pub reentrant_budgets: HashMap<u32, ReentrantBudget>,
     /// Compiled source file paths indexed by `Span::file_id`.
     pub source_files: Vec<String>,
     /// Function ID -> defining `file_id` (index into `source_files`).

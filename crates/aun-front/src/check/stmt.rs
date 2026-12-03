@@ -1,6 +1,180 @@
 use super::*;
 
+fn is_recursion_budget_ok_call(expr: &Expr) -> bool {
+    matches!(
+        &expr.kind,
+        ExprKind::Call { callee, args }
+            if args.is_empty() && matches!(&callee.kind, ExprKind::Ident(n) if n == "recursion_budget_ok")
+    )
+}
+
+fn expr_has_fn_call(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Call { .. } | ExprKind::MethodCall { .. } => true,
+        ExprKind::Unary { expr: inner, .. }
+        | ExprKind::Cast { expr: inner, .. }
+        | ExprKind::Ref { expr: inner, .. }
+        | ExprKind::Deref(inner)
+        | ExprKind::Field { base: inner, .. }
+        | ExprKind::BcdFrom { bytes: inner, .. }
+        | ExprKind::IsState { expr: inner, .. } => expr_has_fn_call(inner),
+        ExprKind::Binary { lhs, rhs, .. } => expr_has_fn_call(lhs) || expr_has_fn_call(rhs),
+        ExprKind::Index { base, index } => expr_has_fn_call(base) || expr_has_fn_call(index),
+        ExprKind::SliceIndex {
+            base, start, end, ..
+        } => {
+            expr_has_fn_call(base)
+                || start.as_deref().is_some_and(expr_has_fn_call)
+                || end.as_deref().is_some_and(expr_has_fn_call)
+        }
+        ExprKind::StructLit { fields, rest, .. } => {
+            fields.iter().any(|(_, e)| expr_has_fn_call(e))
+                || matches!(rest, StructLitRest::Base(b) if expr_has_fn_call(b))
+        }
+        ExprKind::ArrayLit(es) => es.iter().any(expr_has_fn_call),
+        ExprKind::ArrayRepeat { val, .. } => expr_has_fn_call(val),
+        ExprKind::Match { scrutinee, arms } => {
+            expr_has_fn_call(scrutinee) || arms.iter().any(|(_, b)| expr_has_fn_call(b))
+        }
+        ExprKind::If {
+            cond,
+            then_block,
+            else_branch,
+        } => {
+            expr_has_fn_call(cond)
+                || block_has_fn_call(then_block)
+                || else_branch.as_deref().is_some_and(expr_has_fn_call)
+        }
+        ExprKind::Block(b)
+        | ExprKind::WithBank { body: b, .. }
+        | ExprKind::Critical { body: b }
+        | ExprKind::Unsafe { body: b } => block_has_fn_call(b),
+        ExprKind::Goto { fields, .. } => fields.iter().any(|(_, e)| expr_has_fn_call(e)),
+        _ => false,
+    }
+}
+
+fn block_has_fn_call(block: &Block) -> bool {
+    block.stmts.iter().any(|s| match s {
+        Stmt::Let { init, .. } => expr_has_fn_call(init),
+        Stmt::Assign { target, value, .. } => expr_has_fn_call(target) || expr_has_fn_call(value),
+        Stmt::Return(e, _) => e.as_ref().is_some_and(expr_has_fn_call),
+        Stmt::Expr(e) => expr_has_fn_call(e),
+        Stmt::While { cond, body, .. } => expr_has_fn_call(cond) || block_has_fn_call(body),
+        Stmt::Loop { body, .. } => block_has_fn_call(body),
+        Stmt::For { body, .. } | Stmt::ForBcd { body, .. } | Stmt::ForPool { body, .. } => {
+            block_has_fn_call(body)
+        }
+        Stmt::Break(_) | Stmt::Continue(_) => false,
+    }) || block.tail.as_deref().is_some_and(expr_has_fn_call)
+}
+
+fn block_unconditionally_returns_without_calls(block: &Block) -> bool {
+    if block_has_fn_call(block) {
+        return false;
+    }
+    block.stmts.iter().any(|s| matches!(s, Stmt::Return(..)))
+}
+
+fn extract_enforced_recursion_entry_guard<'a>(body: &'a Block) -> Option<&'a Block> {
+    let first_expr = match body.stmts.first() {
+        Some(Stmt::Expr(e)) => Some(e),
+        _ => None,
+    };
+    let Expr {
+        kind:
+            ExprKind::If {
+                cond,
+                then_block,
+                else_branch,
+            },
+        ..
+    } = first_expr?
+    else {
+        return None;
+    };
+    if let ExprKind::Unary {
+        op: UnaryOp::Not,
+        expr: inner,
+    } = &cond.kind
+        && is_recursion_budget_ok_call(inner)
+        && else_branch.is_none()
+        && block_unconditionally_returns_without_calls(then_block)
+    {
+        return Some(then_block);
+    }
+    None
+}
+
 impl<'a> FnLowerer<'a> {
+    pub(super) fn emit_rdepth_exit(&mut self) {
+        let Some((gid, _, entered_slot_opt)) = self.rdepth_active else {
+            return;
+        };
+        let done_bb = if let Some(entered_slot) = entered_slot_opt {
+            let entered = self.fresh_val();
+            self.emit(IrInst::LoadLocal {
+                dst: entered,
+                slot: entered_slot,
+                ty: IrType::Bool,
+            });
+            let dec_bb = self.new_block();
+            let done_bb = self.new_block();
+            self.set_term(Terminator::Branch {
+                cond: entered,
+                then_bb: dec_bb,
+                else_bb: done_bb,
+            });
+            self.cur_bb = dec_bb;
+            Some(done_bb)
+        } else {
+            None
+        };
+        let gaddr = self.fresh_val();
+        self.emit(IrInst::AddrGlobal {
+            dst: gaddr,
+            global: gid,
+        });
+        let cur = self.fresh_val();
+        self.emit(IrInst::LoadPtr {
+            dst: cur,
+            addr: gaddr,
+            ty: IrType::Int(IntType::U8),
+            volatile: false,
+        });
+        let one = self.fresh_val();
+        self.emit(IrInst::ConstInt {
+            dst: one,
+            ty: IrType::Int(IntType::U8),
+            val: 1,
+        });
+        let next = self.fresh_val();
+        self.emit(IrInst::BinOp {
+            dst: next,
+            op: IrBinOp::Sub,
+            mode: ArithMode::Wrapping,
+            ty: IrType::Int(IntType::U8),
+            lhs: cur,
+            rhs: one,
+            site_id: 0,
+        });
+        self.emit(IrInst::StorePtr {
+            addr: gaddr,
+            val: next,
+            ty: IrType::Int(IntType::U8),
+            volatile: false,
+        });
+        if let Some(done_bb) = done_bb {
+            self.set_term(Terminator::Goto(done_bb));
+            self.cur_bb = done_bb;
+        }
+    }
+
+    pub(super) fn emit_return(&mut self, val: Option<ValueId>) {
+        self.emit_rdepth_exit();
+        self.set_term(Terminator::Return(val));
+    }
+
     fn emit_load_sret_ptr(&mut self, sret_slot: SlotId, agg_ty: &IrType) -> ValueId {
         let ptr = self.fresh_val();
         self.emit(IrInst::LoadLocal {
@@ -30,6 +204,109 @@ impl<'a> FnLowerer<'a> {
             }
         }
         self.emit_param_range_asserts(f.span);
+        let fid_for_rdepth = self.func().id;
+        let mut rdepth_skip_first_stmt = false;
+        if let Some(&(gid, max_depth)) = self.checker.reentrant_depth_globals.get(&fid_for_rdepth) {
+            if let Some(reject_block) = extract_enforced_recursion_entry_guard(&f.body) {
+                if let Some(b) = self.checker.program.reentrant_budgets.get_mut(&fid_for_rdepth) {
+                    b.enforced = true;
+                }
+                let gaddr = self.fresh_val();
+                self.emit(IrInst::AddrGlobal {
+                    dst: gaddr,
+                    global: gid,
+                });
+                let cur = self.fresh_val();
+                self.emit(IrInst::LoadPtr {
+                    dst: cur,
+                    addr: gaddr,
+                    ty: IrType::Int(IntType::U8),
+                    volatile: false,
+                });
+                let lim = self.fresh_val();
+                self.emit(IrInst::ConstInt {
+                    dst: lim,
+                    ty: IrType::Int(IntType::U8),
+                    val: max_depth as i64,
+                });
+                let ok = self.fresh_val();
+                self.emit(IrInst::BinOp {
+                    dst: ok,
+                    op: IrBinOp::Lt,
+                    mode: ArithMode::Wrapping,
+                    ty: IrType::Int(IntType::U8),
+                    lhs: cur,
+                    rhs: lim,
+                    site_id: 0,
+                });
+                let enter_bb = self.new_block();
+                let reject_bb = self.new_block();
+                self.set_term(Terminator::Branch {
+                    cond: ok,
+                    then_bb: enter_bb,
+                    else_bb: reject_bb,
+                });
+                // Rejection branch: depth was NOT incremented, so returns do NOT decrement.
+                self.cur_bb = reject_bb;
+                self.rdepth_active = None;
+                let _ = self.lower_block(reject_block, None);
+                if !self.is_terminated() {
+                    self.set_term(Terminator::Return(None));
+                }
+                // Enter branch: increment depth counter and mark active unconditionally.
+                self.cur_bb = enter_bb;
+                let gaddr2 = self.fresh_val();
+                self.emit(IrInst::AddrGlobal {
+                    dst: gaddr2,
+                    global: gid,
+                });
+                let cur2 = self.fresh_val();
+                self.emit(IrInst::LoadPtr {
+                    dst: cur2,
+                    addr: gaddr2,
+                    ty: IrType::Int(IntType::U8),
+                    volatile: false,
+                });
+                let one = self.fresh_val();
+                self.emit(IrInst::ConstInt {
+                    dst: one,
+                    ty: IrType::Int(IntType::U8),
+                    val: 1,
+                });
+                let next = self.fresh_val();
+                self.emit(IrInst::BinOp {
+                    dst: next,
+                    op: IrBinOp::Add,
+                    mode: ArithMode::Wrapping,
+                    ty: IrType::Int(IntType::U8),
+                    lhs: cur2,
+                    rhs: one,
+                    site_id: 0,
+                });
+                self.emit(IrInst::StorePtr {
+                    addr: gaddr2,
+                    val: next,
+                    ty: IrType::Int(IntType::U8),
+                    volatile: false,
+                });
+                self.rdepth_active = Some((gid, max_depth, None));
+                rdepth_skip_first_stmt = true;
+            } else {
+                let entered_slot =
+                    self.alloc_local_slot("__aun_rdepth_entered".to_string(), IrType::Bool, true);
+                let init_false = self.fresh_val();
+                self.emit(IrInst::ConstBool {
+                    dst: init_false,
+                    val: false,
+                });
+                self.emit(IrInst::StoreLocal {
+                    slot: entered_slot,
+                    val: init_false,
+                    ty: IrType::Bool,
+                });
+                self.rdepth_active = Some((gid, max_depth, Some(entered_slot)));
+            }
+        }
         // BCD values use the aggregate ABI but parameters retain value semantics.
         for p in &f.params {
             let ty = self.checker.resolve_type(&p.ty, p.span, true);
@@ -58,9 +335,14 @@ impl<'a> FnLowerer<'a> {
                 );
             }
         }
+        let body_stmts = if rdepth_skip_first_stmt {
+            &f.body.stmts[1..]
+        } else {
+            &f.body.stmts[..]
+        };
         if let Some((sret_slot, agg_ty)) = self.sret.clone() {
             self.scopes.push(HashMap::new());
-            for stmt in &f.body.stmts {
+            for stmt in body_stmts {
                 if self.is_terminated() {
                     break;
                 }
@@ -72,7 +354,7 @@ impl<'a> FnLowerer<'a> {
                         let sret_ptr = self.emit_load_sret_ptr(sret_slot, &agg_ty);
                         let _ = self.lower_expr_into(tail_expr, sret_ptr, &agg_ty);
                         if !self.is_terminated() {
-                            self.set_term(Terminator::Return(None));
+                            self.emit_return(None);
                         }
                     }
                     None => {
@@ -80,7 +362,7 @@ impl<'a> FnLowerer<'a> {
                             format!("function `{}` must return a value of type `{agg_ty:?}`", f.name),
                             f.span,
                         );
-                        self.set_term(Terminator::Return(None));
+                        self.emit_return(None);
                     }
                 }
             }
@@ -94,7 +376,16 @@ impl<'a> FnLowerer<'a> {
         if ret_range.is_none() {
             self.expected_range = None;
         }
-        let tail = self.lower_block(&f.body, Some(&ret_ty));
+        let tail = if rdepth_skip_first_stmt {
+            let trimmed = Block {
+                stmts: body_stmts.to_vec(),
+                tail: f.body.tail.clone(),
+                span: f.body.span,
+            };
+            self.lower_block(&trimmed, Some(&ret_ty))
+        } else {
+            self.lower_block(&f.body, Some(&ret_ty))
+        };
         self.expected_range = prev_exp_range;
         if !self.is_terminated() {
             match tail {
@@ -108,9 +399,9 @@ impl<'a> FnLowerer<'a> {
                         self.check_range_assign(val, &ret_ty, ret_range, f.span);
                     }
                     if ret_ty == IrType::Unit {
-                        self.set_term(Terminator::Return(None));
+                        self.emit_return(None);
                     } else {
-                        self.set_term(Terminator::Return(Some(val)));
+                        self.emit_return(Some(val));
                     }
                 }
                 None => {
@@ -120,7 +411,7 @@ impl<'a> FnLowerer<'a> {
                             f.span,
                         );
                     }
-                    self.set_term(Terminator::Return(None));
+                    self.emit_return(None);
                 }
             }
         }
@@ -501,7 +792,7 @@ impl<'a> FnLowerer<'a> {
                                 && !self.is_terminated()
                             {
                                 self.unwind_bank_scopes(0);
-                                self.set_term(Terminator::Return(None));
+                                self.emit_return(None);
                             }
                         }
                         None => {
@@ -510,7 +801,7 @@ impl<'a> FnLowerer<'a> {
                                 *span,
                             );
                             self.unwind_bank_scopes(0);
-                            self.set_term(Terminator::Return(None));
+                            self.emit_return(None);
                         }
                     }
                     return;
@@ -540,7 +831,7 @@ impl<'a> FnLowerer<'a> {
                                 raw_val
                             };
                             self.unwind_bank_scopes(0);
-                            self.set_term(Terminator::Return(Some(val)));
+                            self.emit_return(Some(val));
                         }
                     }
                     None => {
@@ -551,7 +842,7 @@ impl<'a> FnLowerer<'a> {
                             );
                         }
                         self.unwind_bank_scopes(0);
-                        self.set_term(Terminator::Return(None));
+                        self.emit_return(None);
                     }
                 }
             }

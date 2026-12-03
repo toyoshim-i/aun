@@ -42,6 +42,10 @@ pub struct Interpreter {
     pub check_bounds: bool,
     pub check_transitions: bool,
     pub strict_externs: bool,
+    /// Observed peak concurrent recursion depth per recursive function across executed tests
+    /// (diagnostic profile only, not a static proof) (#130).
+    pub observed_max_recursion_depth: std::collections::BTreeMap<String, usize>,
+    active_call_depth: HashMap<u32, usize>,
     frame_cursor: usize,
     fixed_ranges: Vec<(usize, usize)>,
 }
@@ -56,6 +60,8 @@ impl Interpreter {
             check_bounds: true,
             check_transitions: true,
             strict_externs: false,
+            observed_max_recursion_depth: std::collections::BTreeMap::new(),
+            active_call_depth: HashMap::new(),
             frame_cursor: 0,
             fixed_ranges: Vec::new(),
         }
@@ -249,9 +255,25 @@ impl Interpreter {
         func_id: u32,
         args: &[i64],
     ) -> Result<Option<i64>, Trap> {
+        let depth_entry = self.active_call_depth.entry(func_id).or_insert(0);
+        *depth_entry += 1;
+        let cur_depth = *depth_entry;
+        if cur_depth >= 2 {
+            let name = &program.functions[func_id as usize].name;
+            let peak = self
+                .observed_max_recursion_depth
+                .entry(name.clone())
+                .or_insert(0);
+            if cur_depth > *peak {
+                *peak = cur_depth;
+            }
+        }
         let saved_cursor = self.frame_cursor;
         let res = self.exec_frame_inner(program, mem, global_addrs, extern_targets, func_id, args);
         self.frame_cursor = saved_cursor;
+        if let Some(d) = self.active_call_depth.get_mut(&func_id) {
+            *d = d.saturating_sub(1);
+        }
         res
     }
 
@@ -3775,5 +3797,45 @@ mod bcd_fast_boundary_tests {
         let results = Interpreter::new().run_tests(&prog);
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].1, TestOutcome::Passed, "{:?}", results);
+    }
+
+    #[test]
+    fn issue130_recursion_budget_enforced_and_profiled_interp() {
+        let src = r#"
+            #[reentrant(max_depth = 4)]
+            fn count_down(n: u8) -> u16 {
+                if !recursion_budget_ok() {
+                    return 0xFFFFu16;
+                }
+                if n == 0u8 {
+                    return 0u16;
+                }
+                let sub: u16 = count_down(n -% 1u8);
+                if sub == 0xFFFFu16 {
+                    return 0xFFFFu16;
+                }
+                sub +% (n as u16)
+            }
+
+            #[test]
+            fn test_budget_ok_and_exhausted() {
+                // Depth 4 fits within max_depth = 4: 3 + 2 + 1 + 0 = 6.
+                assert!(count_down(3u8) == 6u16);
+                // Depth 6 exceeds max_depth = 4 -> returns fallback sentinel cleanly.
+                assert!(count_down(5u8) == 0xFFFFu16);
+                // Counter must have unwound back to 0 so subsequent calls succeed.
+                assert!(count_down(3u8) == 6u16);
+            }
+        "#;
+        let prog = aun_front::compile_str(0, src).expect("front compile");
+        let mut interp = Interpreter::new();
+        let results = interp.run_tests(&prog);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].1, TestOutcome::Passed, "{:?}", results);
+        assert_eq!(
+            interp.observed_max_recursion_depth.get("count_down").copied(),
+            Some(5),
+            "4 active frames + 1 rejected entry frame must be profiled"
+        );
     }
 }

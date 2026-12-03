@@ -1994,7 +1994,63 @@ impl Checker {
         }
 
         let is_test = f.attrs.iter().any(|a| a.name == "test");
-        let is_reentrant = f.attrs.iter().any(|a| a.name == "reentrant");
+        let reentrant_attr = f.attrs.iter().find(|a| a.name == "reentrant");
+        let is_reentrant = reentrant_attr.is_some();
+        if let Some(attr) = reentrant_attr
+            && !attr.args.is_empty()
+        {
+            match attr.args.as_slice() {
+                [arg] => {
+                    let parsed = arg
+                        .strip_prefix("max_depth=")
+                        .and_then(|s| s.parse::<u16>().ok());
+                    match parsed {
+                        Some(n) if (1..=255).contains(&n) => {
+                            let gid = self.program.globals.len() as u32;
+                            self.program.globals.push(IrGlobal {
+                                name: format!("__aun_rdepth_{}", sig_name.replace("::", "__")),
+                                ty: IrType::Int(IntType::U8),
+                                is_pub: false,
+                                mutable: true,
+                                in_rom: false,
+                                volatile: false,
+                                fixed_addr: None,
+                                is_extern: false,
+                                align: 1,
+                                soa: false,
+                                space: None,
+                                owner_state: None,
+                                owned_by_irq: None,
+                                export_name: None,
+                                export_asm_layout: None,
+                                zero_on_enter: false,
+                                init: vec![0u8],
+                            });
+                            self.reentrant_depth_globals.insert(id, (gid, n));
+                            self.program.reentrant_budgets.insert(
+                                id,
+                                ReentrantBudget {
+                                    max_depth: n,
+                                    enforced: false,
+                                },
+                            );
+                        }
+                        _ => {
+                            self.error(
+                                "`#[reentrant(max_depth = N)]` expects an integer `1..=255`",
+                                attr.span,
+                            );
+                        }
+                    }
+                }
+                _ => {
+                    self.error(
+                        "`#[reentrant]` accepts at most one argument: `max_depth = N`",
+                        attr.span,
+                    );
+                }
+            }
+        }
         let parse_prio = |args: &[String]| -> Option<u8> {
             args.iter().find_map(|arg| {
                 arg.strip_prefix("prio=")

@@ -2777,3 +2777,49 @@ fn issue114_fixed_mul_hook_and_rounding_attr_validation() {
     .expect_err("unknown rounding mode must fail");
     assert!(err_mode.iter().any(|e| e.message.contains("fixed_rounding")));
 }
+
+#[test]
+fn issue130_reentrant_max_depth_validation_and_enforcement() {
+    let ok = crate::compile_str(
+        0,
+        r#"
+            #[reentrant(max_depth = 4)]
+            pub fn bounded(n: u8) -> u8 {
+                if !recursion_budget_ok() {
+                    return 0xFFu8;
+                }
+                if n == 0u8 {
+                    return 0u8;
+                }
+                bounded(n -% 1u8)
+            }
+
+            #[reentrant(max_depth = 4)]
+            pub fn unenforced(n: u8) -> u8 {
+                if n == 0u8 {
+                    return 0u8;
+                }
+                unenforced(n -% 1u8)
+            }
+        "#,
+    )
+    .expect("valid #[reentrant(max_depth = N)] should compile");
+    let f_bounded = ok.functions.iter().find(|f| f.name == "bounded").unwrap();
+    let b_bounded = ok.reentrant_budgets[&f_bounded.id];
+    assert_eq!(b_bounded.max_depth, 4);
+    assert!(b_bounded.enforced, "entry guard must mark budget enforced");
+
+    let f_unenforced = ok.functions.iter().find(|f| f.name == "unenforced").unwrap();
+    let b_unenforced = ok.reentrant_budgets[&f_unenforced.id];
+    assert_eq!(b_unenforced.max_depth, 4);
+    assert!(!b_unenforced.enforced, "missing entry guard must stay unenforced");
+
+    for bad in [
+        "#[reentrant(max_depth = 0)] fn f() {}",
+        "#[reentrant(max_depth = 300)] fn f() {}",
+        "fn f() -> bool { recursion_budget_ok() }",
+        "#[reentrant] fn f() -> bool { recursion_budget_ok() }",
+    ] {
+        assert!(crate::compile_str(0, bad).is_err(), "expected error for: {bad}");
+    }
+}

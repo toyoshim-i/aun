@@ -198,20 +198,34 @@ place, while checked syntax retains staging for failure preservation.
 Stack figures are derived from the final typed instructions, including optimizer
 helpers and C entry wrappers. No IR-level estimate is used as a floor or fallback.
 The manifest field `max_stack_bytes` is a number only when a whole-program upper
-bound is available; otherwise it is `null`. `known_stack_bytes` and
-`stack_function_bounds` retain the known contributions, and `stack_unknowns`
-lists unresolved symbols with reasons. Function RAM records also use `null` for
-an unknown `stack_depth`. When a call graph reaches unmanaged code (such as
-external assembly without a stack contract), human-readable reports still
-accumulate the proven Aun-managed stack depth along all reachable paths and
-display `unknown (<N> + unmanaged)` so Aun-side stack growth remains visible.
+bound is available; otherwise it is `null`. `known_stack_bytes`,
+`stack_function_bounds`, and `stack_function_local_bounds` (per-function local
+frame + transient push max, excluding callee bodies) retain the known
+contributions, `stack_enforced_recursions` records compiler-enforced recursion
+bounds, `stack_assumptions` records user-declared stack contracts (`#[stack(N)]`
+/ `aun.toml [stack]`), and `stack_unknowns` lists unresolved symbols with
+reasons. Function RAM records also use `null` for an unknown `stack_depth`. When
+a call graph reaches unmanaged code (such as external assembly without a stack
+contract), human-readable reports still accumulate the proven Aun-managed stack
+depth along all reachable paths and display `unknown (<N> + unmanaged)` so
+Aun-side stack growth remains visible.
 
-External assembly has no implicit zero-stack contract. Recursion, an unknown
-target, return-address manipulation (including return-based dispatch), opaque
-assembly or an untracked SP assignment can leave a bound unknown.
-Such a build reports that its stack budget is unverified; a known contribution
-already above the budget still fails. `--memory-report` and `inspect` show the
-details. Runtime recursion budgets and profiling are separate follow-up work.
+External assembly has no implicit zero-stack contract. Unbounded recursion, an
+unknown target, return-address manipulation (including return-based dispatch),
+opaque assembly or an untracked SP assignment can leave a bound unknown. Such a
+build reports that its stack budget is unverified; a known contribution already
+above the budget still fails. `--memory-report` and `inspect` show the details
+(including per-function local stack for unresolved symbols).
+
+To statically bound a recursive function without a user-declared assumption,
+annotate it with `#[reentrant(max_depth = N)]` (`1..=255`) and place a
+terminating entry guard `if !recursion_budget_ok() { return ...; }` as its first
+statement. The compiler synthesizes a depth counter, rejects calls once active
+depth reaches `N` (returning the ordinary fallback value without entering the
+body), decrements the counter on all exits, and proves a finite stack bound of
+`max_depth * per_frame_bytes + body_bytes` in `stack_depth.rs`. During
+`aun test`, the interpreter also profiles and prints observed peak recursion
+depths (explicitly labeled as a test profile, not a static proof).
 
 ### Binary Image Entry Point (`--format bin`)
 

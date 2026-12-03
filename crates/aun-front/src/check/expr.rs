@@ -806,6 +806,155 @@ impl<'a> FnLowerer<'a> {
                     {
                         return self.bcd_intrinsic(name, args, expr.span);
                     }
+                    if name == "recursion_budget_ok" {
+                        if !args.is_empty() {
+                            self.checker.error(
+                                "`recursion_budget_ok()` takes no arguments",
+                                expr.span,
+                            );
+                            return None;
+                        }
+                        let Some((gid, max_depth, entered_slot_opt)) = self.rdepth_active else {
+                            self.checker.error(
+                                "`recursion_budget_ok()` can only be called inside a `#[reentrant(max_depth = N)]` function",
+                                expr.span,
+                            );
+                            return None;
+                        };
+                        let Some(entered_slot) = entered_slot_opt else {
+                            // Entry guard already passed; budget is already acquired.
+                            let dst = self.fresh_val();
+                            self.emit(IrInst::ConstBool { dst, val: true });
+                            return Some((dst, IrType::Bool));
+                        };
+                        let res_slot = self.alloc_local_slot(
+                            "__aun_rbudget_ok".to_string(),
+                            IrType::Bool,
+                            true,
+                        );
+                        let c_false = self.fresh_val();
+                        self.emit(IrInst::ConstBool {
+                            dst: c_false,
+                            val: false,
+                        });
+                        self.emit(IrInst::StoreLocal {
+                            slot: res_slot,
+                            val: c_false,
+                            ty: IrType::Bool,
+                        });
+                        let entered = self.fresh_val();
+                        self.emit(IrInst::LoadLocal {
+                            dst: entered,
+                            slot: entered_slot,
+                            ty: IrType::Bool,
+                        });
+                        let already_bb = self.new_block();
+                        let check_bb = self.new_block();
+                        let inc_bb = self.new_block();
+                        let join_bb = self.new_block();
+                        self.set_term(Terminator::Branch {
+                            cond: entered,
+                            then_bb: already_bb,
+                            else_bb: check_bb,
+                        });
+                        // Already entered on this invocation -> true without double-incrementing.
+                        self.cur_bb = already_bb;
+                        let c_true0 = self.fresh_val();
+                        self.emit(IrInst::ConstBool {
+                            dst: c_true0,
+                            val: true,
+                        });
+                        self.emit(IrInst::StoreLocal {
+                            slot: res_slot,
+                            val: c_true0,
+                            ty: IrType::Bool,
+                        });
+                        self.set_term(Terminator::Goto(join_bb));
+                        // Check `depth < max_depth`.
+                        self.cur_bb = check_bb;
+                        let gaddr = self.fresh_val();
+                        self.emit(IrInst::AddrGlobal {
+                            dst: gaddr,
+                            global: gid,
+                        });
+                        let cur = self.fresh_val();
+                        self.emit(IrInst::LoadPtr {
+                            dst: cur,
+                            addr: gaddr,
+                            ty: IrType::Int(IntType::U8),
+                            volatile: false,
+                        });
+                        let lim = self.fresh_val();
+                        self.emit(IrInst::ConstInt {
+                            dst: lim,
+                            ty: IrType::Int(IntType::U8),
+                            val: max_depth as i64,
+                        });
+                        let ok = self.fresh_val();
+                        self.emit(IrInst::BinOp {
+                            dst: ok,
+                            op: IrBinOp::Lt,
+                            mode: ArithMode::Wrapping,
+                            ty: IrType::Int(IntType::U8),
+                            lhs: cur,
+                            rhs: lim,
+                            site_id: 0,
+                        });
+                        self.set_term(Terminator::Branch {
+                            cond: ok,
+                            then_bb: inc_bb,
+                            else_bb: join_bb,
+                        });
+                        // Budget available: increment depth and mark entered.
+                        self.cur_bb = inc_bb;
+                        let one = self.fresh_val();
+                        self.emit(IrInst::ConstInt {
+                            dst: one,
+                            ty: IrType::Int(IntType::U8),
+                            val: 1,
+                        });
+                        let next = self.fresh_val();
+                        self.emit(IrInst::BinOp {
+                            dst: next,
+                            op: IrBinOp::Add,
+                            mode: ArithMode::Wrapping,
+                            ty: IrType::Int(IntType::U8),
+                            lhs: cur,
+                            rhs: one,
+                            site_id: 0,
+                        });
+                        self.emit(IrInst::StorePtr {
+                            addr: gaddr,
+                            val: next,
+                            ty: IrType::Int(IntType::U8),
+                            volatile: false,
+                        });
+                        let c_true1 = self.fresh_val();
+                        self.emit(IrInst::ConstBool {
+                            dst: c_true1,
+                            val: true,
+                        });
+                        self.emit(IrInst::StoreLocal {
+                            slot: entered_slot,
+                            val: c_true1,
+                            ty: IrType::Bool,
+                        });
+                        self.emit(IrInst::StoreLocal {
+                            slot: res_slot,
+                            val: c_true1,
+                            ty: IrType::Bool,
+                        });
+                        self.set_term(Terminator::Goto(join_bb));
+                        // Join.
+                        self.cur_bb = join_bb;
+                        let res = self.fresh_val();
+                        self.emit(IrInst::LoadLocal {
+                            dst: res,
+                            slot: res_slot,
+                            ty: IrType::Bool,
+                        });
+                        return Some((res, IrType::Bool));
+                    }
                     if name == "io_out" {
                         if self
                             .checker
@@ -2403,7 +2552,7 @@ impl<'a> FnLowerer<'a> {
                     site_id,
                 });
                 // AD-11: `goto` is a diverging expression (`!`) — immediately exit handler!
-                self.set_term(Terminator::Return(None));
+                self.emit_return(None);
                 Some((0, IrType::Never))
             }
             ExprKind::IsState {
