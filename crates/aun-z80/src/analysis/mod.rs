@@ -1,0 +1,1247 @@
+//! Single-source-of-truth Z80 whole-program and per-function static analyses.
+//!
+//! Computed once per compilation unit after Layer 2 (`aun-ir::opt`) and shared across
+//! *Uchiguri* static RAM allocation, Z80 codegen, and peephole/SDASZ80 emission.
+
+mod byte_copy;
+mod globals;
+mod ix;
+mod iy;
+
+#[cfg(test)]
+mod tests;
+
+pub(crate) use byte_copy::*;
+pub(crate) use globals::*;
+use ix::*;
+use iy::*;
+
+use crate::regalloc::{self, FnRegAlloc, RegLoc, RegMask};
+use aun_ir::*;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+/// Converts an IR function/method name (which may contain `::`) into a valid Z80 label.
+pub fn z80_sym(name: &str) -> String {
+    name.replace("::", "__")
+}
+
+/// Static struct-array element pointer (`&STATIC_GLOBAL[.field*][idx]`) promoted to `IX`.
+#[derive(Debug, Clone)]
+pub struct IxStaticElem {
+    pub global: u32,
+    pub base_offset: u16,
+    pub elem_size: u16,
+    pub len: u16,
+    /// When `Some(param_slot)`, `IX` can be initialized once in the function prologue
+    /// (whenever bounds checks are disabled or `len == 0`).
+    pub hoist_param: Option<SlotId>,
+    /// All `IndexAddr` destination `ValueId`s in `func` promoted to `IX`.
+    pub index_vals: BTreeSet<ValueId>,
+    /// Non-param local slots (e.g. inlined `&mut T` / field ref args) whose only stores copy `IX + disp`.
+    pub alias_slots: BTreeMap<SlotId, i8>,
+    /// All `ValueId`s in `func` mapped to `hoist_param` (loads and casts of `hoist_param`).
+    pub hoist_param_vals: HashSet<ValueId>,
+    /// True iff `hoist_param`'s `LoadLocal` values are consumed exclusively as indices of
+    /// `index_vals` (directly or via dead unsigned `Cast`s), allowing fast calls to elide
+    /// materializing `hoist_param`.
+    pub hoist_param_dead_in_body: bool,
+    /// When `hoist_param` is `None` and the single `IndexAddr` reads a local `iv_slot` in
+    /// `def_bb`, records `(iv_slot, def_bb)` so dominated calls passing that local index can use
+    /// callee fast-`IX` entries without recomputing `idx * elem_size`.
+    pub hoist_local: Option<(SlotId, BlockId)>,
+    /// Instruction index of the `IndexAddr` in `hoist_local.1`.
+    pub hoist_local_inst_idx: Option<usize>,
+    /// All `ValueId`s in `func` loaded/cast from `hoist_local.0`.
+    pub hoist_local_vals: HashSet<ValueId>,
+}
+
+/// Which inner mechanism owns `IX` inside an [`IxInnerRegion`].
+#[derive(Debug, Clone)]
+pub enum IxInnerKind {
+    LocalSlot { init_inst_idx: usize },
+    StaticElem(IxStaticElem),
+}
+
+/// Inner natural-loop region where a local pointer or inner `IndexAddr` temporarily owns `IX`,
+/// bracketed by `push ix` on entry and `pop ix` on exit / inner returns so an outer
+/// `ix_static_elem` stays live across the rest of the function (and optionally spills to scratch
+/// when outer pointers or fast calls are interleaved inside the inner loop).
+#[derive(Debug, Clone)]
+pub struct IxInnerRegion {
+    pub pre_bb_idx: usize,
+    pub header_id: BlockId,
+    pub kind: IxInnerKind,
+    pub inner_bbs: HashSet<BlockId>,
+    pub pure_exit_bbs: HashSet<BlockId>,
+    pub mixed_exit_bbs: HashSet<BlockId>,
+    pub pre_branch_skip_bb: Option<BlockId>,
+    pub spill_outer_ix: bool,
+    /// When true, the inner pointer lives in `IY` so the outer `IX` pointer stays live
+    /// without `push ix` / RAM spills.
+    pub use_iy: bool,
+}
+
+/// Natural loop where `ix_local_slot` (`ptr += elem_size`) walks `&STATIC_GLOBAL + base_offset`
+/// in lockstep with an integer index variable (`iv = 0; iv += 1`), allowing loop-body calls
+/// taking `iv` to invoke callee fast-`IX` entries directly.
+#[derive(Debug, Clone)]
+pub struct IxLoopLockstep {
+    pub global: u32,
+    pub base_offset: u16,
+    pub elem_size: u16,
+    pub iv_slot: SlotId,
+    pub iv_vals: HashSet<ValueId>,
+    pub loop_bbs: HashSet<BlockId>,
+    pub latch_bb: BlockId,
+    pub latch_call_limit_ii: usize,
+}
+
+/// Incoming register for a 1-byte parameter consumed directly in `bb0` without spilling (#150).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum EntryParamReg {
+    A,
+    Reg(RegLoc),
+}
+
+/// Canonical walking-pointer byte-copy loop (`HL = src`, `DE = dst`, `B/BC = cnt`, `A = ch`)
+/// lowered directly to `ld a, (hl); [or a; jr z]; ld (de), a; inc hl; inc e/de; djnz`.
+#[derive(Debug, Clone)]
+pub struct ByteCopyLoop {
+    pub hdr_bb: BlockId,
+    pub step_bb: BlockId,
+    pub src_slot: SlotId,
+    pub dst_slot: SlotId,
+    pub cnt_slot: SlotId,
+    pub is_u8_cnt: bool,
+    pub sentinel: Option<(u8, bool)>,
+    pub exit_sentinel_bb: Option<BlockId>,
+    pub exit_bound_bb: BlockId,
+    pub dst_live_out: bool,
+    pub inc_e_fixed: bool,
+    pub inc_e_ram_global: bool,
+}
+
+/// Per-function static Z80 backend facts derived solely from `IrProgram` + `IrFunction`.
+#[derive(Debug, Clone)]
+pub struct FnAnalysis {
+    pub is_leaf: bool,
+    pub is_loop_hot: bool,
+    pub has_inline_asm: bool,
+    pub uses_reg_param1: bool,
+    pub uses_reg_param2: bool,
+    /// `(slot, B | D)` for 1-byte params past the third that arrive in a register left free
+    /// by params 1 and 2.
+    pub extra_reg_params: Vec<(usize, regalloc::RegLoc)>,
+    pub ix_param_slot: Option<SlotId>,
+    /// Non-escaping local slots that solely alias `IX + disp` for `ix_param_slot`
+    /// (e.g. `destruct_ssa` spills of `c` or `FieldAddr(c, disp)`).
+    pub ix_param_alias_slots: HashMap<SlotId, i8>,
+    pub ix_local_slot: Option<SlotId>,
+    /// `(val, disp)` entries from `ix_local_slot` that remain valid at entry to each block
+    /// (no `StoreLocal(ix_local_slot)` on any path from def to block entry, #186).
+    pub ix_local_entry_addrs: HashMap<BlockId, Vec<(ValueId, i8)>>,
+    pub ix_static_elem: Option<IxStaticElem>,
+    pub ix_inner_region: Option<IxInnerRegion>,
+    pub ix_loop_lockstep: Option<IxLoopLockstep>,
+    /// True when private whole-program callers pass `ix_param_slot` directly in `IX`.
+    pub ix_in_reg: bool,
+    /// True when at least one resident caller passes a matching `ix_static_elem` pointer directly
+    /// in `IX` (either sole entry when `ix_static_only_fast`, or dual `{sym}__ix` entry).
+    pub has_ix_static_fast_entry: bool,
+    /// True when every caller uses the fast `IX` entry and the normal entry can be omitted.
+    pub ix_static_only_fast: bool,
+    /// Call sites `(bb_idx, inst_idx)` in this function that invoke callee's fast `IX` entry.
+    pub ix_static_fast_calls: HashSet<(usize, usize)>,
+    /// True when this function must `push ix` / `pop ix` around its own `IX` modifications.
+    pub save_ix: bool,
+    /// Per-block single-block SSA pointer promoted to `IY` at its definition.
+    pub iy_bb_ptrs: HashMap<usize, ValueId>,
+    /// Function-wide multi-block local pointer slot promoted to `IY` (`(slot, index_val)`).
+    pub iy_local_slot: Option<(SlotId, ValueId)>,
+    /// Multi-store loop-carried 2-byte local pointer (e.g. OSR stride pointer) promoted to `IY`
+    /// across the whole function when `IX` is already occupied (#124).
+    pub iy_stepped_slot: Option<SlotId>,
+    /// Function-wide multi-block SSA `IndexAddr` promoted to `IY` at its dominating definition.
+    pub iy_fn_ptr: Option<ValueId>,
+    pub reg_alloc: FnRegAlloc,
+    pub escaped_locals: Vec<bool>,
+    pub val_sizes: HashMap<ValueId, u16>,
+    pub fused_cmp_dsts: BTreeSet<ValueId>,
+    /// Single-use 1B/2B values written directly into a register-allocated `StoreLocal` target.
+    pub direct_reg_dsts: HashMap<ValueId, RegLoc>,
+    /// Spilled single-def scalar local slots rematerialized directly from a non-volatile
+    /// constant-offset global `(global_id, byte_offset)` instead of spilled to Uchiguri RAM (#148).
+    pub remat_global_slots: HashMap<SlotId, (u32, u16)>,
+    /// `LoadPtr` destination values whose sole consumer was a rematerialized `StoreLocal` (#148).
+    pub remat_dead_loads: HashSet<ValueId>,
+    /// 1-byte register params consumed directly from their entry register in `bb0` without
+    /// spilling to an Uchiguri parameter slot (#150).
+    pub entry_direct_params: HashMap<SlotId, EntryParamReg>,
+    pub byte_copy_loops: Vec<ByteCopyLoop>,
+    /// True when `func` is a pure leaf `fn(v: i16) -> i16 { if v < 0 { 0 -% v } else { v } }`
+    /// emitted directly on `HL` without clobbering `BC`/`DE` (#198).
+    pub is_abs_i16_leaf: bool,
+}
+
+impl FnAnalysis {
+    /// Returns the parameter or local slot promoted to `IX`, if any.
+    pub fn ix_slot(&self) -> Option<SlotId> {
+        self.ix_param_slot.or(self.ix_local_slot)
+    }
+
+    /// Returns `true` when this function uses `IX` (parameter, local, or static element pointer).
+    pub fn uses_ix(&self) -> bool {
+        self.ix_param_slot.is_some()
+            || self.ix_local_slot.is_some()
+            || self.ix_static_elem.is_some()
+    }
+
+    /// Returns the `IX + disp` displacement if `slot` aliases the active `IX` pointer (outer or inner).
+    pub fn ix_alias_slot_disp(&self, slot: SlotId) -> Option<i8> {
+        self.ix_param_alias_slots
+            .get(&slot)
+            .copied()
+            .or_else(|| {
+                self.ix_static_elem
+                    .as_ref()
+                    .and_then(|ise| ise.alias_slots.get(&slot).copied())
+            })
+            .or_else(|| {
+                self.ix_inner_region.as_ref().and_then(|r| match &r.kind {
+                    IxInnerKind::StaticElem(inner) => inner.alias_slots.get(&slot).copied(),
+                    IxInnerKind::LocalSlot { .. } => None,
+                })
+            })
+    }
+
+    /// Returns `true` when `slot` is an alias slot of either outer or inner `IX`.
+    pub fn is_ix_alias_slot(&self, slot: SlotId) -> bool {
+        self.ix_alias_slot_disp(slot).is_some()
+    }
+
+    /// Returns the displacement if `slot` aliases the outer `ix_static_elem` specifically.
+    pub fn outer_ix_alias_slot_disp(&self, slot: SlotId) -> Option<i8> {
+        self.ix_static_elem
+            .as_ref()
+            .and_then(|ise| ise.alias_slots.get(&slot).copied())
+    }
+
+    /// Returns `true` when `dst` is an inner `IxInnerKind::StaticElem` root `IndexAddr`.
+    pub fn is_inner_ix_static_val(&self, dst: ValueId) -> bool {
+        matches!(
+            &self.ix_inner_region,
+            Some(r) if matches!(&r.kind, IxInnerKind::StaticElem(inner) if inner.index_vals.contains(&dst))
+        )
+    }
+
+    /// Returns `true` when `slot` is an internal pointer/counter of a detected `ByteCopyLoop`.
+    pub fn is_byte_copy_slot(&self, slot: SlotId) -> bool {
+        self.byte_copy_loops
+            .iter()
+            .any(|b| b.src_slot == slot || b.dst_slot == slot || b.cnt_slot == slot)
+    }
+
+    /// Returns `true` when `ix_inner_region` is promoted to `IY` instead of borrowing `IX`.
+    pub fn uses_iy_inner_region(&self) -> bool {
+        self.ix_inner_region.as_ref().is_some_and(|r| r.use_iy)
+    }
+
+    /// Returns `true` when this function uses `IY` and must save/restore it.
+    pub fn uses_iy(&self) -> bool {
+        !self.iy_bb_ptrs.is_empty()
+            || self.uses_iy_inner_region()
+            || self.iy_local_slot.is_some()
+            || self.iy_stepped_slot.is_some()
+            || self.iy_fn_ptr.is_some()
+    }
+
+    /// Returns `true` when this function emits a fast static-`IX` entry (`{sym}` or `{sym}__ix`).
+    pub fn uses_ix_static_fast_entry(&self, check_bounds: bool) -> bool {
+        self.has_ix_static_fast_entry
+            && self.ix_static_elem.as_ref().is_some_and(|ise| {
+                ise.hoist_param.is_some() && (!check_bounds || ise.len == 0)
+            })
+    }
+
+    /// Returns `true` when all callers use the fast static-`IX` entry so the wrapper can be omitted.
+    pub fn uses_ix_static_only_fast(&self, check_bounds: bool) -> bool {
+        self.ix_static_only_fast && !check_bounds
+    }
+}
+
+/// Whole-program static Z80 analysis shared by `uchiguri`, `codegen`, and `lib`.
+#[derive(Debug, Clone)]
+pub struct ProgramAnalysis {
+    pub fns: Vec<FnAnalysis>,
+    pub fn_clobbers: Vec<RegMask>,
+    /// `(machine_id, method_name)` pairs on `#[smc]` machines whose unused `self` parameter
+    /// was dropped so `StateDispatch` omits loading `self` and passes args in registers (#183).
+    pub smc_self_dropped: HashSet<(u32, String)>,
+}
+
+impl ProgramAnalysis {
+    /// Analyzes every function in `program` once in a single bottom-up pass.
+    pub fn analyze(program: &IrProgram) -> Self {
+        let n = program.functions.len();
+        let mut addr_taken_fns: HashSet<usize> = HashSet::new();
+        let mut callees: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut dispatch_arity: HashMap<(u32, String), usize> = HashMap::new();
+        for (i, func) in program.functions.iter().enumerate() {
+            for bb in &func.blocks {
+                for inst in &bb.insts {
+                    match inst {
+                        IrInst::AddrFn {
+                            target: IrFnTarget::Fn(fid),
+                            ..
+                        } => {
+                            addr_taken_fns.insert(*fid as usize);
+                        }
+                        IrInst::Call { func: cid, .. } if (*cid as usize) < n => {
+                            callees[i].push(*cid as usize);
+                        }
+                        IrInst::StateDispatch {
+                            machine_id,
+                            method,
+                            args,
+                            ..
+                        } => {
+                            dispatch_arity
+                                .entry((*machine_id, method.clone()))
+                                .or_insert(args.len());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        // Transitive IY safety: a function cannot keep a value in `IY` across calls if it or any
+        // transitive callee executes `InlineAsm`, `CallIndirect`, or an `ExternCall` not known to
+        // preserve `IY` (those callees do not save/restore `IY`).
+        let mut can_use_iy: Vec<bool> = program
+            .functions
+            .iter()
+            .map(|f| can_use_iy_in_fn(program, f))
+            .collect();
+        loop {
+            let mut changed = false;
+            for i in 0..n {
+                if can_use_iy[i] && callees[i].iter().any(|&c| !can_use_iy[c]) {
+                    can_use_iy[i] = false;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let mut machine_method_fns: HashSet<usize> = HashSet::new();
+        for mdef in &program.machines {
+            let prefix = format!("{}::", mdef.name);
+            for (i, func) in program.functions.iter().enumerate() {
+                if func.name.starts_with(&prefix) {
+                    machine_method_fns.insert(i);
+                }
+            }
+            for st in &mdef.states {
+                if let Some(fid) = st.on_enter {
+                    machine_method_fns.insert(fid as usize);
+                }
+                if let Some(fid) = st.on_exit {
+                    machine_method_fns.insert(fid as usize);
+                }
+                for &fid in st.methods.values() {
+                    machine_method_fns.insert(fid as usize);
+                }
+            }
+        }
+        if let Some(target) = &program.target {
+            for (i, func) in program.functions.iter().enumerate() {
+                if target.on_swap_fn.as_deref() == Some(func.name.as_str())
+                    || target
+                        .overlay_slots
+                        .iter()
+                        .any(|s| s.load_fn.as_deref() == Some(func.name.as_str()))
+                {
+                    machine_method_fns.insert(i);
+                }
+            }
+        }
+
+        let mut smc_self_dropped: HashSet<(u32, String)> = HashSet::new();
+        let mut smc_self_dropped_fns: HashSet<usize> = HashSet::new();
+        for mdef in &program.machines {
+            if !mdef.smc {
+                continue;
+            }
+            let mut by_method: HashMap<String, Vec<usize>> = HashMap::new();
+            for st in &mdef.states {
+                for (mname, &fid) in &st.methods {
+                    let list = by_method.entry(mname.clone()).or_default();
+                    if !list.contains(&(fid as usize)) {
+                        list.push(fid as usize);
+                    }
+                }
+            }
+            for (mname, fids) in by_method {
+                if fids.is_empty() {
+                    continue;
+                }
+                let dropped = if let Some(&arity) = dispatch_arity.get(&(mdef.id, mname.clone())) {
+                    fids.iter().all(|&fid| {
+                        program
+                            .functions
+                            .get(fid)
+                            .is_some_and(|f| !f.blocks.is_empty() && f.param_count == arity)
+                    })
+                } else {
+                    fids.iter().all(|&fid| {
+                        program
+                            .functions
+                            .get(fid)
+                            .is_some_and(|f| !f.blocks.is_empty() && f.param_count == 0)
+                    })
+                };
+                if dropped {
+                    smc_self_dropped.insert((mdef.id, mname));
+                    smc_self_dropped_fns.extend(fids);
+                }
+            }
+        }
+
+        let fn_loop_hot = compute_fn_loop_hot(program);
+
+        let n = program.functions.len();
+        let mut strict_and_cands: Vec<(Option<IxStaticElem>, Vec<IxStaticElem>)> =
+            Vec::with_capacity(n);
+        let mut param_idx_vals_all: Vec<HashMap<ValueId, (SlotId, bool)>> = Vec::with_capacity(n);
+        let mut ix_param_slots: Vec<(Option<SlotId>, HashMap<SlotId, i8>)> = Vec::with_capacity(n);
+        let mut wanted_ix_keys: HashSet<(u32, u16, u16)> = HashSet::new();
+
+        for func in &program.functions {
+            let uses_p1 = uses_reg_param1(program, func, &smc_self_dropped_fns);
+            let ix_param = detect_ix_param(program, func, uses_p1);
+            let has_param = ix_param.is_some();
+            ix_param_slots.push(match ix_param {
+                Some((s, aliases)) => (Some(s), aliases),
+                None => (None, HashMap::new()),
+            });
+            let pvals = if can_use_ix_in_fn(program, func) {
+                collect_param_idx_vals(program, func)
+            } else {
+                HashMap::new()
+            };
+            let (strict_ise, cands) = detect_ix_static_elem(program, func);
+            if !has_param {
+                let callee_is_resident = !func.blocks.is_empty()
+                    && func.interrupt_source.is_none()
+                    && func.overlay_state.is_none()
+                    && func.owner_state.is_none();
+                if callee_is_resident {
+                    if let Some(ref ise) = strict_ise
+                        && ise.hoist_param.is_some()
+                    {
+                        wanted_ix_keys.insert((ise.global, ise.base_offset, ise.elem_size));
+                    }
+                    for c in &cands {
+                        wanted_ix_keys.insert((c.global, c.base_offset, c.elem_size));
+                    }
+                }
+            }
+            param_idx_vals_all.push(pvals);
+            strict_and_cands.push((strict_ise, cands));
+        }
+
+        let mut wanted_fn_keys: Vec<HashSet<(SlotId, u32, u16, u16)>> = vec![HashSet::new(); n];
+        for (fi, func) in program.functions.iter().enumerate() {
+            let callee_is_resident = !func.blocks.is_empty()
+                && func.interrupt_source.is_none()
+                && func.overlay_state.is_none()
+                && func.owner_state.is_none();
+            if !callee_is_resident {
+                continue;
+            }
+            let (ref strict_ise, ref cands) = strict_and_cands[fi];
+            for ise in strict_ise.iter().chain(cands.iter()) {
+                if let Some(hp) = ise.hoist_param {
+                    wanted_fn_keys[fi].insert((hp, ise.global, ise.base_offset, ise.elem_size));
+                }
+            }
+        }
+        for _ in 0..3 {
+            let mut wk_changed = false;
+            for (caller_idx, caller) in program.functions.iter().enumerate() {
+                let caller_is_resident = !caller.blocks.is_empty()
+                    && caller.interrupt_source.is_none()
+                    && caller.overlay_state.is_none()
+                    && caller.owner_state.is_none();
+                if !caller_is_resident || param_idx_vals_all[caller_idx].is_empty() {
+                    continue;
+                }
+                for bb in &caller.blocks {
+                    for inst in &bb.insts {
+                        let IrInst::Call { func: cid, args, .. } = inst else {
+                            continue;
+                        };
+                        let cidx = *cid as usize;
+                        if cidx >= n || cidx == caller_idx || wanted_fn_keys[cidx].is_empty() {
+                            continue;
+                        }
+                        let callee_keys: Vec<(SlotId, u32, u16, u16)> =
+                            wanted_fn_keys[cidx].iter().copied().collect();
+                        for (k_hp, g, off, esz) in callee_keys {
+                            if let Some(&arg_v) = args.get(k_hp as usize)
+                                && let Some(&(pslot, narrowed)) =
+                                    param_idx_vals_all[caller_idx].get(&arg_v)
+                                && (!narrowed
+                                    || program.type_size(&caller.locals[pslot as usize].ty) == 1)
+                                && wanted_fn_keys[caller_idx].insert((pslot, g, off, esz))
+                            {
+                                wk_changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if !wk_changed {
+                break;
+            }
+        }
+
+        let mut fns = Vec::with_capacity(n);
+        for (i, func) in program.functions.iter().enumerate() {
+            debug_assert_eq!(
+                func.id as usize, i,
+                "IrFunction.id must match its index in program.functions"
+            );
+            let is_leaf = is_leaf_fn(func);
+            let is_loop_hot = fn_loop_hot[i];
+            let has_inline_asm = fn_has_inline_asm(func);
+            let uses_p1 = uses_reg_param1(program, func, &smc_self_dropped_fns);
+            let uses_p2 =
+                uses_reg_param2(program, func, uses_p1, &addr_taken_fns, &machine_method_fns);
+            let byte_copy_loops = detect_byte_copy_loops(program, func);
+            let (mut ix_param_slot, mut ix_param_alias_slots) = ix_param_slots[i].clone();
+            let cand_ix_local = detect_ix_local(
+                program,
+                func,
+                &byte_copy_loops,
+                &wanted_ix_keys,
+                &wanted_fn_keys,
+            );
+            let strict_ise = strict_and_cands[i].0.clone();
+            let param_can_ix_in_reg = !func.is_pub
+                && !func.is_test
+                && func.interrupt_source.is_none()
+                && func.overlay_state.is_none()
+                && func.owner_state.is_none()
+                && !addr_taken_fns.contains(&i)
+                && !machine_method_fns.contains(&i);
+            if let Some(pslot) = ix_param_slot {
+                let pstats = ix_param_stats(program, func, pslot, &ix_param_alias_slots);
+                let (local_score, local_in_loop) = cand_ix_local
+                    .as_ref()
+                    .map(|(_, sc, il, _)| (*sc, *il))
+                    .unwrap_or((0, false));
+                let (ise_score, ise_in_loop) = strict_ise
+                    .as_ref()
+                    .map(|ise| ix_static_elem_score(func, ise))
+                    .unwrap_or((0, false));
+                let alt_in_loop = local_in_loop || ise_in_loop;
+                let alt_score = if local_in_loop && !ise_in_loop {
+                    local_score
+                } else if ise_in_loop && !local_in_loop {
+                    ise_score
+                } else {
+                    local_score.max(ise_score)
+                };
+                let drop_for_hotter_loop = !param_can_ix_in_reg
+                    && !pstats.in_loop
+                    && !pstats.in_call
+                    && alt_in_loop
+                    && alt_score > pstats.score;
+                let drop_cold_prefix = !param_can_ix_in_reg
+                    && !pstats.in_loop
+                    && !pstats.in_call
+                    && pstats.only_entry_bb
+                    && !pstats.has_store
+                    && pstats.access_count <= 4
+                    && pstats.all_byte_reads;
+                if drop_for_hotter_loop || drop_cold_prefix {
+                    ix_param_slot = None;
+                    ix_param_alias_slots.clear();
+                }
+            }
+            let (mut ix_local_slot, mut ix_local_entry_addrs) = if ix_param_slot.is_none() {
+                match cand_ix_local {
+                    Some((s, _, _, entry_addrs)) => (Some(s), entry_addrs),
+                    None => (None, HashMap::new()),
+                }
+            } else {
+                (None, HashMap::new())
+            };
+            let mut ix_inner_region = None;
+            let ix_static_elem = if ix_param_slot.is_none() {
+                if let Some(lslot) = ix_local_slot {
+                    // An inlined reference can alias a locally indexed element too.
+                    // Keep the element's wider IX lifetime instead of letting its
+                    // local alias displace it around just the inlined accesses.
+                    if let Some(ref ise) = strict_ise
+                        && ise.alias_slots.contains_key(&lslot)
+                    {
+                        ix_local_slot = None;
+                        ix_local_entry_addrs.clear();
+                        strict_ise.clone()
+                    } else if let Some(ref ise) = strict_ise
+                        && ise.hoist_param.is_some()
+                        && let Some(region) = detect_ix_inner_region_local(program, func, lslot, ise)
+                    {
+                        ix_inner_region = Some(region);
+                        strict_ise.clone()
+                    } else {
+                        None
+                    }
+                } else {
+                    strict_ise.clone()
+                }
+            } else {
+                None
+            };
+            let ix_loop_lockstep = if let Some(lslot) = ix_local_slot
+                && ix_inner_region.is_none()
+            {
+                detect_ix_loop_lockstep(program, func, lslot)
+            } else {
+                None
+            };
+            // TODO(#75): callees that take an index, such as bbb88's `step_ball_substep` and
+            // `check_target_hit_bi`, still rebuild the element pointer on every call even when
+            // the caller already holds it in `IX`.
+            let ix_in_reg = ix_param_slot.is_some()
+                && !func.is_pub
+                && !func.is_test
+                && func.interrupt_source.is_none()
+                && func.overlay_state.is_none()
+                && func.owner_state.is_none()
+                && !addr_taken_fns.contains(&i)
+                && !machine_method_fns.contains(&i);
+            let ix_slot = ix_param_slot.or(ix_local_slot);
+            let iy_bb_ptrs = if can_use_iy[i] {
+                detect_iy_bb_ptrs(
+                    program,
+                    func,
+                    ix_slot,
+                    &ix_param_alias_slots,
+                    ix_static_elem.as_ref(),
+                    ix_inner_region.as_ref(),
+                )
+            } else {
+                HashMap::new()
+            };
+            let escaped_locals = func.escaped_locals();
+            let val_sizes = collect_val_sizes(program, func);
+            let fused_cmp_dsts = collect_fused_cmp_dsts(func);
+            // `IX` arguments are placed after the others and would disturb `B` / `D`.
+            let extra_reg_params = if uses_p2 && !ix_in_reg {
+                extra_reg_params(program, func)
+            } else {
+                Vec::new()
+            };
+            let is_abs_i16_leaf = detect_abs_i16_leaf(func);
+            fns.push(FnAnalysis {
+                extra_reg_params,
+                is_leaf,
+                is_loop_hot,
+                has_inline_asm,
+                uses_reg_param1: uses_p1,
+                uses_reg_param2: uses_p2,
+                ix_param_slot,
+                ix_param_alias_slots,
+                ix_local_slot,
+                ix_local_entry_addrs,
+                ix_static_elem,
+                ix_inner_region,
+                ix_loop_lockstep,
+                ix_in_reg,
+                has_ix_static_fast_entry: false,
+                ix_static_only_fast: false,
+                ix_static_fast_calls: HashSet::new(),
+                save_ix: false,
+                iy_bb_ptrs,
+                iy_local_slot: None,
+                iy_stepped_slot: None,
+                iy_fn_ptr: None,
+                reg_alloc: regalloc::FnRegAlloc::default(),
+                escaped_locals,
+                val_sizes,
+                fused_cmp_dsts,
+                direct_reg_dsts: HashMap::new(),
+                remat_global_slots: HashMap::new(),
+                remat_dead_loads: HashSet::new(),
+                entry_direct_params: HashMap::new(),
+                byte_copy_loops,
+                is_abs_i16_leaf,
+            });
+        }
+
+        // Interprocedural fixpoint: synthesize forwarding-only callers (`step_substep`) and promote
+        // low-access / inner-region callees when callers in the same overlay (or calling into
+        // resident code) share matching `IX`.
+        let can_direct_fast_ix_call = |caller: &IrFunction, callee: &IrFunction| -> bool {
+            if caller.blocks.is_empty()
+                || callee.blocks.is_empty()
+                || callee.interrupt_source.is_some()
+            {
+                return false;
+            }
+            let callee_is_resident =
+                callee.overlay_state.is_none() && callee.owner_state.is_none();
+            callee_is_resident
+                || (caller.overlay_state == callee.overlay_state
+                    && caller.owner_state == callee.owner_state)
+        };
+        for _round in 0..4 {
+            let mut changed = false;
+
+            // (a) Forwarding-only caller synthesis.
+            for caller_idx in 0..n {
+                let caller = &program.functions[caller_idx];
+                if caller.blocks.is_empty()
+                    || fns[caller_idx].ix_param_slot.is_some()
+                    || fns[caller_idx].ix_local_slot.is_some()
+                    || fns[caller_idx].ix_static_elem.is_some()
+                    || !can_use_ix_in_fn(program, caller)
+                    || param_idx_vals_all[caller_idx].is_empty()
+                {
+                    continue;
+                }
+                let cfg = aun_ir::cfg::Cfg::build(caller);
+                let mut in_loop: HashSet<BlockId> = HashSet::new();
+                for lp in cfg.natural_loops() {
+                    in_loop.extend(lp.body.iter().copied());
+                }
+                // Key: (caller_pslot, global, base_offset, elem_size) -> (count, any_in_loop, max_len)
+                let mut groups: HashMap<(SlotId, u32, u16, u16), (usize, bool, u16)> =
+                    HashMap::new();
+                for bb in &caller.blocks {
+                    if !cfg.is_reachable(bb.id) {
+                        continue;
+                    }
+                    let blk_in_lp = in_loop.contains(&bb.id);
+                    for inst in &bb.insts {
+                        let IrInst::Call { func: cid, args, .. } = inst else {
+                            continue;
+                        };
+                        let cidx = *cid as usize;
+                        if cidx >= n || cidx == caller_idx {
+                            continue;
+                        }
+                        let callee = &program.functions[cidx];
+                        if !can_direct_fast_ix_call(caller, callee) {
+                            continue;
+                        }
+                        let mut cands_iter: Vec<&IxStaticElem> = Vec::new();
+                        if let Some(ref ise) = fns[cidx].ix_static_elem
+                            && ise.hoist_param.is_some()
+                        {
+                            cands_iter.push(ise);
+                        }
+                        for c in &strict_and_cands[cidx].1 {
+                            cands_iter.push(c);
+                        }
+                        let mut seen_keys = HashSet::new();
+                        for k_ise in cands_iter {
+                            let Some(k_hp) = k_ise.hoist_param else {
+                                continue;
+                            };
+                            if !seen_keys.insert((
+                                k_ise.global,
+                                k_ise.base_offset,
+                                k_ise.elem_size,
+                                k_hp,
+                            )) {
+                                continue;
+                            }
+                            let Some(&arg_v) = args.get(k_hp as usize) else {
+                                continue;
+                            };
+                            let Some(&(pslot, narrowed)) =
+                                param_idx_vals_all[caller_idx].get(&arg_v)
+                            else {
+                                continue;
+                            };
+                            if narrowed
+                                && !(k_ise.len > 0 && k_ise.len <= 256)
+                                && program.type_size(&caller.locals[pslot as usize].ty) != 1
+                            {
+                                continue;
+                            }
+                            let entry = groups
+                                .entry((pslot, k_ise.global, k_ise.base_offset, k_ise.elem_size))
+                                .or_insert((0, false, 0));
+                            entry.0 += 1;
+                            entry.1 |= blk_in_lp;
+                            entry.2 = if entry.2 == u16::MAX || k_ise.len == u16::MAX {
+                                u16::MAX
+                            } else if entry.0 == 1 {
+                                k_ise.len
+                            } else if (entry.2 == 0) != (k_ise.len == 0) {
+                                u16::MAX
+                            } else {
+                                entry.2.max(k_ise.len)
+                            };
+                        }
+                    }
+                }
+                if let Some(((pslot, global, base_offset, elem_size), (_, _, max_len))) = groups
+                    .into_iter()
+                    .filter(|&(_, (cnt, any_lp, _))| any_lp || cnt >= 2)
+                    .max_by_key(|&((pslot, global, base_offset, elem_size), (cnt, any_lp, _))| {
+                        (any_lp, cnt, std::cmp::Reverse((pslot, global, base_offset, elem_size)))
+                    })
+                {
+                    let allow_narrow = (max_len > 0 && max_len <= 256)
+                        || program.type_size(&caller.locals[pslot as usize].ty) == 1;
+                    let hoist_param_vals: HashSet<ValueId> = param_idx_vals_all[caller_idx]
+                        .iter()
+                        .filter_map(|(&v, &(s, narrowed))| {
+                            (s == pslot && (!narrowed || allow_narrow)).then_some(v)
+                        })
+                        .collect();
+                    fns[caller_idx].ix_static_elem = Some(IxStaticElem {
+                        global,
+                        base_offset,
+                        elem_size,
+                        len: max_len,
+                        hoist_param: Some(pslot),
+                        index_vals: BTreeSet::new(),
+                        alias_slots: BTreeMap::new(),
+                        hoist_param_vals,
+                        hoist_param_dead_in_body: false,
+                        hoist_local: None,
+                        hoist_local_inst_idx: None,
+                        hoist_local_vals: HashSet::new(),
+                    });
+                    changed = true;
+                }
+            }
+
+            // (b) Low-count / inner-region callee promotion from `hoist_param_cands`.
+            for cidx in 0..n {
+                let callee = &program.functions[cidx];
+                if fns[cidx].ix_param_slot.is_some()
+                    || callee.blocks.is_empty()
+                    || callee.interrupt_source.is_some()
+                {
+                    continue;
+                }
+                let caller_matches_cand = |cand: &IxStaticElem, k_hp: SlotId| -> bool {
+                    (0..n).any(|caller_idx| {
+                        if caller_idx == cidx {
+                            return false;
+                        }
+                        let caller = &program.functions[caller_idx];
+                        if !can_direct_fast_ix_call(caller, callee) {
+                            return false;
+                        }
+                        let cfg_opt: Option<aun_ir::cfg::Cfg> = if fns[caller_idx]
+                            .ix_static_elem
+                            .as_ref()
+                            .is_some_and(|ise| ise.hoist_local.is_some())
+                        {
+                            Some(aun_ir::cfg::Cfg::build(caller))
+                        } else {
+                            None
+                        };
+                        caller.blocks.iter().enumerate().any(|(bb_idx, bb)| {
+                            bb.insts.iter().enumerate().any(|(inst_idx, inst)| {
+                                let IrInst::Call { func: cid, args, .. } = inst else {
+                                    return false;
+                                };
+                                if *cid as usize != cidx {
+                                    return false;
+                                }
+                                call_site_matches_callee_ix(
+                                    caller,
+                                    &fns[caller_idx],
+                                    cfg_opt.as_ref(),
+                                    bb_idx,
+                                    bb.id,
+                                    inst_idx,
+                                    args,
+                                    cand,
+                                    k_hp,
+                                )
+                            })
+                        })
+                    })
+                };
+
+                for cand in &strict_and_cands[cidx].1 {
+                    let Some(k_hp) = cand.hoist_param else {
+                        continue;
+                    };
+                    if let Some(ref cur) = fns[cidx].ix_static_elem
+                        && cur.global == cand.global
+                        && cur.base_offset == cand.base_offset
+                        && cur.elem_size == cand.elem_size
+                        && cur.hoist_param == cand.hoist_param
+                    {
+                        continue;
+                    }
+                    if !caller_matches_cand(cand, k_hp) {
+                        continue;
+                    }
+                    if let Some(lslot) = fns[cidx].ix_local_slot {
+                        if cand.alias_slots.contains_key(&lslot) {
+                            fns[cidx].ix_local_slot = None;
+                            fns[cidx].ix_local_entry_addrs.clear();
+                            fns[cidx].ix_loop_lockstep = None;
+                            fns[cidx].ix_static_elem = Some(cand.clone());
+                            changed = true;
+                            break;
+                        } else if let Some(region) =
+                            detect_ix_inner_region_local(program, callee, lslot, cand)
+                        {
+                            fns[cidx].ix_inner_region = Some(region);
+                            fns[cidx].ix_loop_lockstep = None;
+                            fns[cidx].ix_static_elem = Some(cand.clone());
+                            changed = true;
+                            break;
+                        }
+                    } else if let Some(cur) = fns[cidx].ix_static_elem.clone() {
+                        if cur.hoist_param.is_none() {
+                            if let Some(region) =
+                                detect_ix_inner_region_static(program, callee, &cur, cand)
+                            {
+                                fns[cidx].ix_inner_region = Some(region);
+                                fns[cidx].ix_static_elem = Some(cand.clone());
+                                changed = true;
+                                break;
+                            } else if cand.elem_size >= cur.elem_size {
+                                fns[cidx].ix_static_elem = Some(cand.clone());
+                                changed = true;
+                                break;
+                            }
+                        } else if let Some(cur_hp) = cur.hoist_param
+                            && !caller_matches_cand(&cur, cur_hp)
+                            && cand.elem_size >= cur.elem_size
+                        {
+                            fns[cidx].ix_static_elem = Some(cand.clone());
+                            changed = true;
+                            break;
+                        }
+                    } else {
+                        fns[cidx].ix_static_elem = Some(cand.clone());
+                        changed = true;
+                        break;
+                    }
+                }
+            }
+
+            if !changed {
+                break;
+            }
+        }
+
+        // Promote inner-loop secondary pointers (`ix_inner_region`) to `IY` when the outer `IX`
+        // pointer is also live inside the inner loop (`spill_outer_ix`), keeping the outer `IX`
+        // pointer live with zero `push ix`/RAM spills. Otherwise, when `IX` is already taken,
+        // try promoting a multi-block secondary pointer (`iy_fn_ptr`) to `IY`, falling back to
+        // single-block `iy_bb_ptrs`.
+        for (i, func) in program.functions.iter().enumerate() {
+            if !can_use_iy[i] {
+                continue;
+            }
+            if let Some(ref mut reg) = fns[i].ix_inner_region
+                && reg.spill_outer_ix
+            {
+                reg.use_iy = true;
+                reg.spill_outer_ix = false;
+                fns[i].iy_bb_ptrs.clear();
+                fns[i].iy_local_slot = None;
+                fns[i].iy_stepped_slot = None;
+                continue;
+            }
+            let ix_slot = fns[i].ix_slot();
+            if fns[i].uses_ix()
+                && let Some(stepped) = detect_iy_stepped_slot(
+                    program,
+                    func,
+                    &fns[i].byte_copy_loops,
+                    ix_slot,
+                    &fns[i].ix_param_alias_slots,
+                    fns[i].ix_static_elem.as_ref(),
+                )
+            {
+                fns[i].iy_stepped_slot = Some(stepped);
+                fns[i].iy_bb_ptrs.clear();
+                fns[i].iy_local_slot = None;
+                continue;
+            }
+            let bb_ptrs = detect_iy_bb_ptrs(
+                program,
+                func,
+                ix_slot,
+                &fns[i].ix_param_alias_slots,
+                fns[i].ix_static_elem.as_ref(),
+                fns[i].ix_inner_region.as_ref(),
+            );
+            if fns[i].uses_ix() && bb_ptrs.is_empty() {
+                if let Some(pair) = detect_iy_local_slot(
+                    program,
+                    func,
+                    ix_slot,
+                    &fns[i].ix_param_alias_slots,
+                    fns[i].ix_static_elem.as_ref(),
+                ) {
+                    fns[i].iy_local_slot = Some(pair);
+                    fns[i].iy_bb_ptrs.clear();
+                } else if let Some(v) = detect_iy_fn_ptr(
+                    program,
+                    func,
+                    fns[i].ix_static_elem.as_ref(),
+                ) {
+                    fns[i].iy_fn_ptr = Some(v);
+                    fns[i].iy_bb_ptrs.clear();
+                } else {
+                    fns[i].iy_bb_ptrs = bb_ptrs;
+                }
+            } else {
+                fns[i].iy_bb_ptrs = bb_ptrs;
+            }
+        }
+
+        // Identify direct call sites (resident->resident, overlay->resident, or same-overlay)
+        // where caller and callee share the same hoisted static-struct-array `IX` base and caller
+        // passes its hoisted index param/local directly, enabling `{sym}__ix` / direct `IX` ABI.
+        let mut fast_call_count = vec![0usize; n];
+        let mut normal_call_count = vec![0usize; n];
+        for (caller_idx, caller) in program.functions.iter().enumerate() {
+            if caller.blocks.is_empty() {
+                continue;
+            }
+            let cfg_opt: Option<aun_ir::cfg::Cfg> = if fns[caller_idx]
+                .ix_static_elem
+                .as_ref()
+                .is_some_and(|ise| ise.hoist_local.is_some())
+            {
+                Some(aun_ir::cfg::Cfg::build(caller))
+            } else {
+                None
+            };
+            let mut caller_fast_calls: HashSet<(usize, usize)> = HashSet::new();
+            let mut needs_inner_spill = false;
+            for (bb_idx, bb) in caller.blocks.iter().enumerate() {
+                for (inst_idx, inst) in bb.insts.iter().enumerate() {
+                    let IrInst::Call { func: cid, args, .. } = inst else {
+                        continue;
+                    };
+                    let cidx = *cid as usize;
+                    if cidx >= n {
+                        continue;
+                    }
+                    let callee = &program.functions[cidx];
+                    let qualified = cidx != caller_idx
+                        && can_direct_fast_ix_call(caller, callee)
+                        && fns[cidx].ix_static_elem.as_ref().is_some_and(|k_ise| {
+                            k_ise.hoist_param.is_some_and(|k_hp| {
+                                call_site_matches_callee_ix(
+                                    caller,
+                                    &fns[caller_idx],
+                                    cfg_opt.as_ref(),
+                                    bb_idx,
+                                    bb.id,
+                                    inst_idx,
+                                    args,
+                                    k_ise,
+                                    k_hp,
+                                )
+                            })
+                        });
+                    if qualified {
+                        caller_fast_calls.insert((bb_idx, inst_idx));
+                        fast_call_count[cidx] += 1;
+                        if fns[caller_idx]
+                            .ix_inner_region
+                            .as_ref()
+                            .is_some_and(|r| !r.use_iy && r.inner_bbs.contains(&bb.id))
+                        {
+                            needs_inner_spill = true;
+                        }
+                    } else {
+                        normal_call_count[cidx] += 1;
+                    }
+                }
+            }
+            if needs_inner_spill && let Some(ref mut reg) = fns[caller_idx].ix_inner_region {
+                reg.spill_outer_ix = true;
+            }
+            fns[caller_idx].ix_static_fast_calls = caller_fast_calls;
+        }
+        for (i, func) in program.functions.iter().enumerate() {
+            if fast_call_count[i] > 0 {
+                fns[i].has_ix_static_fast_entry = true;
+                let is_private_direct = !func.is_pub
+                    && func.export_name.is_none()
+                    && func.name != "main"
+                    && !func.is_test
+                    && func.interrupt_source.is_none()
+                    && !addr_taken_fns.contains(&i)
+                    && !machine_method_fns.contains(&i);
+                if normal_call_count[i] == 0 && is_private_direct {
+                    fns[i].ix_static_only_fast = true;
+                }
+            }
+        }
+        // Propagate `hoist_param_dead_in_body` upward across fast-call chains where a caller only
+        // forwards its hoisted index param to fast callees that themselves never materialize it.
+        for _ in 0..4 {
+            let mut dead_changed = false;
+            for i in 0..n {
+                if !fns[i].has_ix_static_fast_entry {
+                    continue;
+                }
+                let Some((hp, index_vals, caller_len, cur_dead)) =
+                    fns[i].ix_static_elem.as_ref().and_then(|ise| {
+                        ise.hoist_param.map(|hp| {
+                            (
+                                hp,
+                                ise.index_vals.clone(),
+                                ise.len,
+                                ise.hoist_param_dead_in_body,
+                            )
+                        })
+                    })
+                else {
+                    continue;
+                };
+                if cur_dead {
+                    continue;
+                }
+                let next_dead = is_hoist_param_dead_in_body_with_calls(
+                    &program.functions[i],
+                    hp,
+                    &index_vals,
+                    caller_len,
+                    &fns[i].ix_static_fast_calls,
+                    &fns,
+                );
+                if next_dead && let Some(ref mut ise) = fns[i].ix_static_elem {
+                    ise.hoist_param_dead_in_body = true;
+                    dead_changed = true;
+                }
+            }
+            if !dead_changed {
+                break;
+            }
+        }
+
+        // Compute transitive callees of functions where `IX` must remain preserved across calls
+        // (`uses_ix()`, `pub`, `addr_taken`, or `machine_method`), and set `save_ix`
+        // only on functions that actually modify `IX` in their own prologue/calls.
+        let mut must_preserve_ix = vec![false; n];
+        let mut stack: Vec<usize> = Vec::new();
+        for (i, func) in program.functions.iter().enumerate() {
+            if fns[i].uses_ix()
+                || func.is_pub
+                || addr_taken_fns.contains(&i)
+                || machine_method_fns.contains(&i)
+            {
+                must_preserve_ix[i] = true;
+                stack.push(i);
+            }
+        }
+        while let Some(u) = stack.pop() {
+            for &v in &callees[u] {
+                if !must_preserve_ix[v] {
+                    must_preserve_ix[v] = true;
+                    stack.push(v);
+                }
+            }
+        }
+        for (i, func) in program.functions.iter().enumerate() {
+            let calls_ix_in_reg = callees[i].iter().any(|&c| fns[c].ix_in_reg);
+            let pinned_fast_only = fns[i].ix_static_only_fast
+                && fns[i].ix_inner_region.as_ref().is_none_or(|r| r.use_iy);
+            let modifies_ix = (fns[i].uses_ix() && !fns[i].ix_in_reg && !pinned_fast_only)
+                || (!fns[i].uses_ix() && calls_ix_in_reg);
+            fns[i].save_ix = modifies_ix && func.interrupt_source.is_none() && must_preserve_ix[i];
+        }
+
+        for (i, func) in program.functions.iter().enumerate() {
+            if fns[i].is_abs_i16_leaf {
+                continue;
+            }
+            fns[i].reg_alloc = regalloc::allocate_fn_regs_full(
+                program,
+                func,
+                fns[i].uses_reg_param1,
+                fns[i].uses_reg_param2,
+                &fns[i].extra_reg_params,
+                fns[i].ix_slot(),
+                fns[i].iy_stepped_slot,
+                None,
+                &fns[i].byte_copy_loops,
+                &fns[i].iy_bb_ptrs,
+            );
+        }
+
+        let mut fn_clobbers = regalloc::compute_fn_clobbers(program, &fns);
+        // Refine register allocation using converged IPRA callee clobber masks so per-register
+        // `live_calls` profitability reflects whether callees actually clobber `B` vs `C`.
+        for _ in 0..4 {
+            for (i, func) in program.functions.iter().enumerate() {
+                if fns[i].is_abs_i16_leaf {
+                    continue;
+                }
+                fns[i].reg_alloc = regalloc::allocate_fn_regs_full(
+                    program,
+                    func,
+                    fns[i].uses_reg_param1,
+                    fns[i].uses_reg_param2,
+                    &fns[i].extra_reg_params,
+                    fns[i].ix_slot(),
+                    fns[i].iy_stepped_slot,
+                    Some(&fn_clobbers),
+                    &fns[i].byte_copy_loops,
+                    &fns[i].iy_bb_ptrs,
+                );
+            }
+            let next_clobbers = regalloc::compute_fn_clobbers(program, &fns);
+            if next_clobbers == fn_clobbers {
+                break;
+            }
+            fn_clobbers = next_clobbers;
+        }
+        for (i, func) in program.functions.iter().enumerate() {
+            fns[i].direct_reg_dsts = collect_direct_reg_dsts(program, func, &fns[i].reg_alloc);
+            let (remat_slots, remat_dead_loads) =
+                collect_remat_global_slots(program, func, &fns[i]);
+            fns[i].remat_global_slots = remat_slots;
+            fns[i].remat_dead_loads = remat_dead_loads;
+            fns[i].entry_direct_params =
+                collect_entry_direct_params(program, func, &fns[i], &smc_self_dropped);
+        }
+        Self {
+            fns,
+            fn_clobbers,
+            smc_self_dropped,
+        }
+    }
+
+    /// Returns the set of Z80 function symbols that preserve `B`, `C`, or both across calls,
+    /// so `peephole::promote_single_block_spills_to_bc` must NOT introduce new `B`/`C` clobbers.
+    pub fn no_bc_fns(&self, program: &IrProgram) -> HashSet<String> {
+        let mut out = HashSet::new();
+        for (i, func) in program.functions.iter().enumerate() {
+            if !func.is_test && !self.fn_clobbers[i].contains(RegMask::BC) {
+                let sym = z80_sym(&func.name);
+                if self.fns[i].has_ix_static_fast_entry {
+                    out.insert(format!("{sym}__ix"));
+                }
+                out.insert(sym);
+            }
+        }
+        out
+    }
+}

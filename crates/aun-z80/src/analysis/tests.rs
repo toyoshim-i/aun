@@ -1,0 +1,138 @@
+use super::*;
+
+#[test]
+fn locally_indexed_element_keeps_ix_across_inlined_alias() {
+    for index_ty in ["u8", "u16"] {
+        let src = format!(
+            r#"
+            struct Item {{ a: u16, b: u16, c: u16, d: u16 }}
+            static mut ITEMS: [Item; 3];
+            fn read(p: &Item) -> u16 {{ p.a +% p.b +% p.c +% p.d }}
+            pub fn main(input: {index_ty}) -> u16 {{
+                let index: {index_ty} = input +% 1{index_ty};
+                let first: u16 = ITEMS[index].a;
+                let middle: u16 = read(&ITEMS[index]);
+                first +% middle +% ITEMS[index].d
+            }}
+        "#
+        );
+        let mut program = aun_front::compile_str(0, &src).unwrap();
+        aun_ir::opt::optimize_program(&mut program);
+        crate::loop_opt::optimize_z80_program(&mut program, true);
+        let analysis = ProgramAnalysis::analyze(&program);
+        let i = program
+            .functions
+            .iter()
+            .position(|f| f.name == "main")
+            .unwrap();
+        let facts = &analysis.fns[i];
+        let elem = facts
+            .ix_static_elem
+            .as_ref()
+            .expect("keep element IX lifetime");
+        assert!(elem.hoist_param.is_none(), "index is computed locally");
+        assert!(
+            !elem.alias_slots.is_empty(),
+            "inlined reference shares element IX"
+        );
+        assert!(
+            facts.ix_local_slot.is_none(),
+            "alias must not displace its element"
+        );
+    }
+}
+
+#[test]
+fn ix_param_promotes_through_ssa_alias_slots() {
+    let src = std::fs::read_to_string(
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../bench/suite/mdxnt_drv.aun"),
+    )
+    .unwrap();
+    let mut prog = aun_front::compile_str(0, &src).unwrap();
+    aun_ir::opt::optimize_program(&mut prog);
+    crate::loop_opt::optimize_z80_program(&mut prog, true);
+    let an = ProgramAnalysis::analyze(&prog);
+    let idx = prog
+        .functions
+        .iter()
+        .position(|f| f.name == "step_ssg_env")
+        .unwrap();
+    let fa = &an.fns[idx];
+    assert_eq!(fa.ix_param_slot, Some(0));
+    assert!(fa.ix_in_reg);
+    assert!(!fa.save_ix);
+    assert!(!fa.ix_param_alias_slots.is_empty());
+}
+
+#[test]
+fn iy_bb_ptr_promotes_fm_load_voice_and_skips_ix_only_fns() {
+    let src = std::fs::read_to_string(
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../bench/suite/mdxnt_drv.aun"),
+    )
+    .unwrap();
+    let mut prog = aun_front::compile_str(0, &src).unwrap();
+    aun_ir::opt::optimize_program(&mut prog);
+    crate::loop_opt::optimize_z80_program(&mut prog, true);
+    let an = ProgramAnalysis::analyze(&prog);
+    let fm_idx = prog
+        .functions
+        .iter()
+        .position(|f| f.name == "fm_load_voice")
+        .unwrap();
+    assert_eq!(an.fns[fm_idx].ix_param_slot, Some(1));
+    assert!(an.fns[fm_idx].ix_in_reg);
+    assert!(!an.fns[fm_idx].iy_bb_ptrs.is_empty());
+    let act_idx = prog
+        .functions
+        .iter()
+        .position(|f| f.name == "fm_apply_carrier_tl")
+        .unwrap();
+    assert_eq!(an.fns[act_idx].ix_param_slot, Some(1));
+    assert!(an.fns[act_idx].ix_in_reg);
+    let step_idx = prog
+        .functions
+        .iter()
+        .position(|f| f.name == "step_channel")
+        .unwrap();
+    assert!(an.fns[step_idx].iy_bb_ptrs.is_empty());
+}
+
+#[test]
+fn target_reserved_regs_iy_disables_iy_promotion() {
+    let src = r#"
+        target no_iy : z80 {
+            space MainRam @ 0x0100..0x7FFF;
+            reserved_regs(IY);
+            allow_regs(AF', BC', DE', HL');
+        }
+        struct Pair { a: u8, b: u8, c: u8, d: u8 }
+        pub fn sum_two(p: &Pair, q: &Pair) -> u8 {
+            let mut s: u8 = p.a +% p.b +% p.c +% p.d;
+            s = s +% q.a +% q.b +% q.c +% q.d;
+            s
+        }
+    "#;
+    let mut prog = aun_front::compile_str(0, src).unwrap();
+    assert_eq!(
+        prog.target.as_ref().unwrap().allow_regs,
+        vec!["AF'", "BC'", "DE'", "HL'"]
+    );
+    assert_eq!(prog.target.as_ref().unwrap().reserved_regs, vec!["IY"]);
+    aun_ir::opt::optimize_program(&mut prog);
+    let an = ProgramAnalysis::analyze(&prog);
+    let idx = prog.functions.iter().position(|f| f.name == "sum_two").unwrap();
+    assert!(an.fns[idx].iy_bb_ptrs.is_empty());
+    assert!(an.fns[idx].iy_stepped_slot.is_none());
+
+    let conflict = r#"
+        target bad : z80 {
+            space MainRam @ 0x0100..0x7FFF;
+            reserved_regs(IY);
+            allow_regs(iy);
+        }
+        pub fn main() {}
+    "#;
+    assert!(aun_front::compile_str(0, conflict).is_err());
+}
