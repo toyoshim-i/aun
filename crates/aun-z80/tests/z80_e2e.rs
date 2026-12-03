@@ -20875,5 +20875,102 @@ _a_step::
     }
 }
 
+#[test]
+fn z80_e2e_issue180_multi_space_spilled_fn_calls_primary_overlay_asm() {
+    // Primary space `MainRam` is tightly sized so `enter_stage_asm` (which calls
+    // `[overlay_asm]` symbol `_stage5a_phys_enter` residing in primary `MainRam`)
+    // spills into secondary space `HighMainRam`.
+    let src = r#"
+        target t : z80 {
+            space MainRam @ 0x0100..0x0228;
+            space HighMainRam @ 0xD000..0xDFFF;
+            stack MainStack @ 0xBF80..0xBFFF;
+            on_swap(ops: &const [LoadOp]) => swap(ops);
+        }
+        fn swap(ops: &const [LoadOp]) { let _n: u16 = ops.len(); }
+
+        static mut ACC: u8 = 0u8;
+
+        #[no_callback]
+        extern "asm" {
+            #[overlay(Game::Stage5A)]
+            fn _stage5a_phys_enter() clobbers(A, H, L);
+        }
+
+        #[overlay(Game::Stage5A)]
+        #[inline(never)]
+        fn big_stage5a_helper(x: u8) -> u8 {
+            _stage5a_phys_enter();
+            let mut a: u8 = x +% 1u8;
+            a = a +% 2u8;
+            a = a +% 3u8;
+            a = a +% 4u8;
+            a = a +% 5u8;
+            a = a +% 6u8;
+            a = a +% 7u8;
+            a = a +% 8u8;
+            ACC = ACC +% a;
+            a
+        }
+
+        machine Game {
+            #[swap_boundary(MainRam, HighMainRam)]
+            state Stage5A;
+            #[swap_boundary(MainRam, HighMainRam)]
+            state Stage5B;
+            transitions { Stage5A -> Stage5B; Stage5B -> Stage5A; }
+            on Stage5A {
+                fn enter_stage_asm(&mut self) {
+                    _stage5a_phys_enter();
+                    let _r: u8 = big_stage5a_helper(1u8);
+                }
+            }
+            on Stage5B {
+                fn enter_stage_asm(&mut self) {}
+            }
+            initial Stage5A;
+        }
+
+        static mut G_GAME: Game = Game::new();
+
+        pub fn main() {
+            loop { G_GAME.enter_stage_asm(); }
+        }
+    "#;
+    // Pad the `[overlay_asm]` in `MainRam` so `MainRam` cannot hold both the `.s`
+    // and `big_stage5a_helper`, forcing `big_stage5a_helper` (which calls `_stage5a_phys_enter`)
+    // to spill into `HighMainRam`.
+    let mut ext_src = String::from(
+        "        .area _CODE\n        .globl _stage5a_phys_enter\n_stage5a_phys_enter::\n",
+    );
+    for _ in 0..240 {
+        ext_src.push_str("        nop\n");
+    }
+    ext_src.push_str("        ret\n");
+
+    let prog = aun_front::compile_str(0, src).expect("front compile #180");
+    let ext = aun_z80::ExternalAsm {
+        name: "stage5a_phys.s".to_string(),
+        source: ext_src,
+        owner_state: Some("Game::Stage5A".to_string()),
+        is_startup: false,
+    };
+    let out = aun_z80::compile_z80_with_external_asms(
+        &prog,
+        &[ext],
+        CompileOptions {
+            ram_base: 0xC000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("issue #180: multi-space spilled fn calling primary [overlay_asm] must link cleanly");
+    assert!(
+        out.overlays
+            .iter()
+            .any(|ov| ov.space_name == "HighMainRam" && !ov.bin.is_empty()),
+        "expected Stage5A to spill at least one fn into HighMainRam"
+    );
+}
+
 #[path = "support/lir_effects.rs"]
 mod lir_effects;

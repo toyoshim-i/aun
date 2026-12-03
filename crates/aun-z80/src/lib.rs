@@ -1098,6 +1098,44 @@ pub fn compile_z80_with_external_asms(
             (origin, budget_end)
         };
 
+        let collect_ext_asm_syms = |ext_idx: usize| -> Vec<String> {
+            let mut syms = Vec::new();
+            if let Some(ext) = external_asms.get(ext_idx) {
+                for raw in ext.source.lines() {
+                    let code = raw.split(';').next().unwrap_or("").trim();
+                    if code.is_empty() {
+                        continue;
+                    }
+                    let lower = code.to_ascii_lowercase();
+                    if let Some(rest) = lower
+                        .strip_prefix(".globl")
+                        .or_else(|| lower.strip_prefix(".global"))
+                        && rest.starts_with(char::is_whitespace)
+                    {
+                        let orig = &code[code.len() - rest.len()..];
+                        for s in orig.split(',') {
+                            let s = s.trim();
+                            if !s.is_empty() {
+                                syms.push(s.to_string());
+                            }
+                        }
+                        continue;
+                    }
+                    if let Some(colon) = code.find(':') {
+                        let lbl = code[..colon].trim();
+                        if !lbl.is_empty()
+                            && !lbl.ends_with('$')
+                            && lbl.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                            && !lbl.as_bytes()[0].is_ascii_digit()
+                        {
+                            syms.push(lbl.to_string());
+                        }
+                    }
+                }
+            }
+            syms
+        };
+
         let probe_blob = |cur_plan: &overlay::OverlayPlan,
                           bi: usize,
                           origin: u16,
@@ -1129,6 +1167,11 @@ pub fn compile_z80_with_external_asms(
                     }
                     for &gid in &cur_plan.blobs[sbi].rom_global_ids {
                         vis.entry(program.globals[gid].name.clone()).or_insert(0xBEEF);
+                    }
+                    for &ext_idx in &cur_plan.blobs[sbi].ext_asm_indices {
+                        for sym in collect_ext_asm_syms(ext_idx) {
+                            vis.entry(sym).or_insert(0xBEEF);
+                        }
                     }
                 }
             }
@@ -1551,6 +1594,12 @@ pub fn compile_z80_with_external_asms(
                                 let gname = program.globals[gid].name.clone();
                                 visible_syms.insert(gname.clone(), 0xBEEF);
                                 inherited_names.insert(gname);
+                            }
+                            for &ext_idx in &plan.blobs[abi].ext_asm_indices {
+                                for sym in collect_ext_asm_syms(ext_idx) {
+                                    visible_syms.insert(sym.clone(), 0xBEEF);
+                                    inherited_names.insert(sym);
+                                }
                             }
                         }
                     }
