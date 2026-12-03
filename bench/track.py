@@ -35,10 +35,8 @@ def workload_fingerprint():
     workload_files = list((ROOT/'bench/kernels').glob('*.aun')) + [
         ROOT/'bench/kernels/vectors.tsv',*sorted((ROOT/'bench/suite').glob('*.aun')),
         ROOT/'bench/mdxnt_reference.csv',ROOT/'crates/aun-z80/tests/support/tracking_bench.rs',
-        ROOT/'bench/track.py']
-    # Only the emulator/HAL/scenario section affects measurement; unrelated tests do not.
-    emulator_source = (ROOT/'crates/aun-z80/tests/z80_e2e.rs').read_text().split('fn z80_e2e_aun_mdxnt_driver_matches_mock_and_hand_asm')[0]
-    return hashlib.sha256((fingerprint(workload_files)+emulator_source).encode()).hexdigest()
+        ROOT/'crates/aun-z80/tests/support/z80_vm.rs',ROOT/'bench/track.py']
+    return hashlib.sha256(fingerprint(workload_files).encode()).hexdigest()
 
 def run_pass(opt_goal):
     with tempfile.TemporaryDirectory(prefix=f'aun-bench-{opt_goal}-') as tmp:
