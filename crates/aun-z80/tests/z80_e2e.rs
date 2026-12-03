@@ -21690,5 +21690,115 @@ fn z80_e2e_issue185_soa_struct_arrays_share_single_ix_base() {
     assert_eq!(cpu.a, 0, "issue #185 runtime failed at step {}", cpu.a);
 }
 
+#[test]
+fn z80_e2e_issue183_smc_singleton_methods_drop_self_and_use_reg_args() {
+    let src = r#"
+        static mut HITS: u8 = 0u8;
+
+        #[smc]
+        machine M {
+            acc: u8,
+            state A;
+            state B;
+            transitions { A -> B; B -> A; }
+            on A {
+                fn nudge(&mut self, dir: u8) { HITS = HITS +% dir; }
+                fn tick(&mut self) { HITS = HITS +% 1u8; }
+                fn add2(&mut self, x: u8, y: u8) {
+                    self.acc = self.acc +% x +% y;
+                }
+                fn flip(&mut self) { goto B; }
+            }
+            on B {
+                fn nudge(&mut self, dir: u8) { HITS = HITS -% dir; }
+                fn tick(&mut self) {}
+                fn add2(&mut self, x: u8, y: u8) {
+                    self.acc = self.acc -% x +% y;
+                }
+                fn flip(&mut self) { goto A; }
+            }
+            initial A;
+        }
+
+        static mut G_M: M = M::new();
+
+        #[inline(never)]
+        pub fn asm_nudge(dir: u8) { G_M.nudge(dir); }
+        #[inline(never)]
+        pub fn asm_tick() { G_M.tick(); }
+        #[inline(never)]
+        pub fn asm_add2(x: u8, y: u8) { G_M.add2(x, y); }
+
+        pub fn main() -> u8 {
+            asm_tick();           // A: HITS = 1
+            asm_nudge(10u8);      // A: HITS = 11
+            asm_add2(4u8, 7u8);   // A: acc = 11
+            G_M.flip();           // A -> B
+            asm_tick();           // B: HITS = 11
+            asm_nudge(3u8);       // B: HITS = 8
+            asm_add2(2u8, 5u8);   // B: acc = 11 - 2 + 5 = 14
+            if HITS != 8u8 { return 1u8; }
+            if G_M.acc != 14u8 { return 2u8; }
+            0u8
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #183");
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("z80 release compile #183");
+
+    let extract_fn = |name: &str| -> String {
+        let mut body = Vec::new();
+        let mut in_fn = false;
+        let label = format!("{name}:");
+        let prefix = format!("{name}_");
+        for line in out.asm_listing.lines() {
+            if line == label {
+                in_fn = true;
+                continue;
+            }
+            if in_fn {
+                if !line.is_empty()
+                    && !line.starts_with(' ')
+                    && !line.starts_with(&prefix)
+                    && line.ends_with(':')
+                {
+                    break;
+                }
+                if !line.trim().is_empty() {
+                    body.push(line.trim());
+                }
+            }
+        }
+        body.join("\n")
+    };
+
+    let nudge_asm = extract_fn("asm_nudge");
+    let tick_asm = extract_fn("asm_tick");
+    assert_eq!(
+        nudge_asm, "jp M_disp_nudge",
+        "issue #183: asm_nudge must tail-call directly without self load or arg spill:\n{nudge_asm}"
+    );
+    assert_eq!(
+        tick_asm, "jp M_disp_tick",
+        "issue #183: asm_tick must tail-call directly without self load:\n{tick_asm}"
+    );
+
+    // Runtime verification.
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.pc = out.code_origin;
+    cpu.sp = 0xBFFF;
+    cpu.write8(0xFFFF, 0x76);
+    cpu.push16(0xFFFF);
+    cpu.halted = false;
+    while !cpu.halted {
+        assert!(cpu.steps < 50_000, "Z80 timeout on #183");
+        cpu.step(&mut hal);
+    }
+    assert_eq!(cpu.a, 0, "issue #183 runtime failed at step {}", cpu.a);
+}
+
 #[path = "support/lir_effects.rs"]
 mod lir_effects;

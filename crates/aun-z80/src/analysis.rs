@@ -264,6 +264,9 @@ impl FnAnalysis {
 pub struct ProgramAnalysis {
     pub fns: Vec<FnAnalysis>,
     pub fn_clobbers: Vec<RegMask>,
+    /// `(machine_id, method_name)` pairs on `#[smc]` machines whose unused `self` parameter
+    /// was dropped so `StateDispatch` omits loading `self` and passes args in registers (#183).
+    pub smc_self_dropped: HashSet<(u32, String)>,
 }
 
 impl ProgramAnalysis {
@@ -272,6 +275,7 @@ impl ProgramAnalysis {
         let n = program.functions.len();
         let mut addr_taken_fns: HashSet<usize> = HashSet::new();
         let mut callees: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut dispatch_arity: HashMap<(u32, String), usize> = HashMap::new();
         for (i, func) in program.functions.iter().enumerate() {
             for bb in &func.blocks {
                 for inst in &bb.insts {
@@ -284,6 +288,16 @@ impl ProgramAnalysis {
                         }
                         IrInst::Call { func: cid, .. } if (*cid as usize) < n => {
                             callees[i].push(*cid as usize);
+                        }
+                        IrInst::StateDispatch {
+                            machine_id,
+                            method,
+                            args,
+                            ..
+                        } => {
+                            dispatch_arity
+                                .entry((*machine_id, method.clone()))
+                                .or_insert(args.len());
                         }
                         _ => {}
                     }
@@ -343,6 +357,47 @@ impl ProgramAnalysis {
             }
         }
 
+        let mut smc_self_dropped: HashSet<(u32, String)> = HashSet::new();
+        let mut smc_self_dropped_fns: HashSet<usize> = HashSet::new();
+        for mdef in &program.machines {
+            if !mdef.smc {
+                continue;
+            }
+            let mut by_method: HashMap<String, Vec<usize>> = HashMap::new();
+            for st in &mdef.states {
+                for (mname, &fid) in &st.methods {
+                    let list = by_method.entry(mname.clone()).or_default();
+                    if !list.contains(&(fid as usize)) {
+                        list.push(fid as usize);
+                    }
+                }
+            }
+            for (mname, fids) in by_method {
+                if fids.is_empty() {
+                    continue;
+                }
+                let dropped = if let Some(&arity) = dispatch_arity.get(&(mdef.id, mname.clone())) {
+                    fids.iter().all(|&fid| {
+                        program
+                            .functions
+                            .get(fid)
+                            .is_some_and(|f| !f.blocks.is_empty() && f.param_count == arity)
+                    })
+                } else {
+                    fids.iter().all(|&fid| {
+                        program
+                            .functions
+                            .get(fid)
+                            .is_some_and(|f| !f.blocks.is_empty() && f.param_count == 0)
+                    })
+                };
+                if dropped {
+                    smc_self_dropped.insert((mdef.id, mname));
+                    smc_self_dropped_fns.extend(fids);
+                }
+            }
+        }
+
         let fn_loop_hot = compute_fn_loop_hot(program);
 
         let n = program.functions.len();
@@ -353,7 +408,7 @@ impl ProgramAnalysis {
         let mut wanted_ix_keys: HashSet<(u32, u16, u16)> = HashSet::new();
 
         for func in &program.functions {
-            let uses_p1 = uses_reg_param1(program, func);
+            let uses_p1 = uses_reg_param1(program, func, &smc_self_dropped_fns);
             let ix_param = detect_ix_param(program, func, uses_p1);
             let has_param = ix_param.is_some();
             ix_param_slots.push(match ix_param {
@@ -451,7 +506,7 @@ impl ProgramAnalysis {
             let is_leaf = is_leaf_fn(func);
             let is_loop_hot = fn_loop_hot[i];
             let has_inline_asm = fn_has_inline_asm(func);
-            let uses_p1 = uses_reg_param1(program, func);
+            let uses_p1 = uses_reg_param1(program, func, &smc_self_dropped_fns);
             let uses_p2 =
                 uses_reg_param2(program, func, uses_p1, &addr_taken_fns, &machine_method_fns);
             let byte_copy_loops = detect_byte_copy_loops(program, func);
@@ -1146,9 +1201,14 @@ impl ProgramAnalysis {
                 collect_remat_global_slots(program, func, &fns[i]);
             fns[i].remat_global_slots = remat_slots;
             fns[i].remat_dead_loads = remat_dead_loads;
-            fns[i].entry_direct_params = collect_entry_direct_params(program, func, &fns[i]);
+            fns[i].entry_direct_params =
+                collect_entry_direct_params(program, func, &fns[i], &smc_self_dropped);
         }
-        Self { fns, fn_clobbers }
+        Self {
+            fns,
+            fn_clobbers,
+            smc_self_dropped,
+        }
     }
 
     /// Returns the set of Z80 function symbols that preserve `B`, `C`, or both across calls,
@@ -2222,6 +2282,7 @@ fn collect_entry_direct_params(
     program: &IrProgram,
     func: &IrFunction,
     fa: &FnAnalysis,
+    smc_self_dropped: &HashSet<(u32, String)>,
 ) -> HashMap<SlotId, EntryParamReg> {
     let mut out = HashMap::new();
     if func.is_test
@@ -2372,6 +2433,17 @@ fn collect_entry_direct_params(
                 to_ty: IrType::Int(IntType::U16),
                 ..
             } => matches!(ep_reg, EntryParamReg::A) && *val == load_dst,
+            IrInst::StateDispatch {
+                machine_id,
+                method,
+                args,
+                ..
+            } => {
+                matches!(ep_reg, EntryParamReg::A)
+                    && args.len() == 1
+                    && args[0] == load_dst
+                    && smc_self_dropped.contains(&(*machine_id, method.clone()))
+            }
             _ => false,
         };
         if !consumer_ok {
@@ -2644,6 +2716,9 @@ pub(crate) fn is_const_addr_always_folded(
                 IrInst::Call { args, .. } | IrInst::ExternCall { args, .. } => {
                     args.contains(&val)
                 }
+                IrInst::StateDispatch {
+                    machine_addr, args, ..
+                } => *machine_addr == val || args.contains(&val),
                 IrInst::CallIndirect { addr, args, .. } => {
                     *addr == val || args.iter().any(|(a, _)| *a == val)
                 }
@@ -3919,7 +3994,11 @@ fn fn_has_inline_asm(func: &IrFunction) -> bool {
 /// Returns `true` if `func` uses the WPO-ABI 2nd-parameter register convention
 /// (`DE` for 2-byte, `E` for 1-byte) instead of passing param 1 through Uchiguri RAM.
 /// State-machine methods/hooks keep RAM passing because table-driven dispatch uses `DE`.
-fn uses_reg_param1(program: &IrProgram, func: &IrFunction) -> bool {
+fn uses_reg_param1(
+    program: &IrProgram,
+    func: &IrFunction,
+    smc_self_dropped_fns: &HashSet<usize>,
+) -> bool {
     if func.blocks.is_empty()
         || func.param_count < 2
         || func.locals.len() < func.param_count
@@ -3935,6 +4014,9 @@ fn uses_reg_param1(program: &IrProgram, func: &IrFunction) -> bool {
     // SDCC `--sdcccall 1` passes `(u16, u8)` as `(HL, stack 1B)` with callee cleanup, not `(HL, E)`.
     if func.is_pub && p0_sz == 2 && p1_sz == 1 {
         return false;
+    }
+    if smc_self_dropped_fns.contains(&(func.id as usize)) {
+        return true;
     }
     for mdef in &program.machines {
         for st in &mdef.states {

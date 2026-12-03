@@ -5748,81 +5748,210 @@ impl<'a> EmitCtx<'a> {
                 args,
             } => {
                 let mdef = &self.program.machines[*machine_id as usize];
-                // Copy args 1..N into every implementing state's Uchiguri parameter slots
-                // (deduped when sibling states share overlapping Uchiguri slots).
+                let self_dropped = self
+                    .analysis
+                    .smc_self_dropped
+                    .contains(&(*machine_id, method.clone()));
+                let impl_fids: Vec<u32> = mdef
+                    .states
+                    .iter()
+                    .filter_map(|st| st.methods.get(method).copied())
+                    .collect();
+                let reg_p1 = self_dropped
+                    && args.len() >= 2
+                    && !impl_fids.is_empty()
+                    && impl_fids.iter().all(|&fid| {
+                        self.analysis
+                            .fns
+                            .get(fid as usize)
+                            .is_some_and(|fa| fa.uses_reg_param1)
+                    });
+                let ram_start = if self_dropped {
+                    if reg_p1 { 2 } else { 1 }
+                } else {
+                    0
+                };
+                // Copy RAM-passed arguments into every implementing state's Uchiguri parameter
+                // slots (deduped when sibling states share overlapping Uchiguri slots).
                 let mut written_slots: std::collections::HashSet<(u16, ValueId)> =
                     std::collections::HashSet::new();
-                for st in &mdef.states {
-                    if let Some(&fid) = st.methods.get(method) {
-                        let callee = &self.program.functions[fid as usize];
-                        for (idx, &arg_val) in args.iter().enumerate() {
-                            if let Some(param_slot) = callee.locals.get(idx + 1) {
-                                let pa = self.layout.slot_addrs[&(callee.id, param_slot.id)];
-                                if !written_slots.insert((pa, arg_val)) {
-                                    continue;
-                                }
-                                let pa_mem = self.fmt_ram_mem(pa);
-                                if self.ix_addrs.get(&arg_val) == Some(&0) {
-                                    emit_inst!(self.asm, Ld, b::arg(&pa_mem), b::r16(Reg16::IX))
+                for &fid in &impl_fids {
+                    let callee = &self.program.functions[fid as usize];
+                    for (idx, &arg_val) in args.iter().enumerate().skip(ram_start) {
+                        let slot_idx = if self_dropped { idx } else { idx + 1 };
+                        if let Some(param_slot) = callee.locals.get(slot_idx) {
+                            let pa = self.layout.slot_addrs[&(callee.id, param_slot.id)];
+                            if !written_slots.insert((pa, arg_val)) {
+                                continue;
+                            }
+                            let pa_mem = self.fmt_ram_mem(pa);
+                            if self.ix_addrs.get(&arg_val) == Some(&0) {
+                                emit_inst!(self.asm, Ld, b::arg(&pa_mem), b::r16(Reg16::IX))
+                                    .unwrap();
+                                continue;
+                            }
+                            match self.program.type_size(&param_slot.ty) {
+                                1 => {
+                                    self.emit_load_a_from(arg_val);
+                                    emit_inst!(self.asm, Ld, b::arg(&pa_mem), b::r8(Reg8::A))
                                         .unwrap();
-                                    continue;
                                 }
-                                match self.program.type_size(&param_slot.ty) {
-                                    1 => {
-                                        self.emit_load_a_from(arg_val);
-                                        emit_inst!(self.asm, Ld, b::arg(&pa_mem), b::r8(Reg8::A))
-                                            .unwrap();
-                                    }
-                                    2 => {
-                                        self.emit_load_hl_from(arg_val);
+                                2 => {
+                                    self.emit_load_hl_from(arg_val);
+                                    emit_inst!(
+                                        self.asm,
+                                        Ld,
+                                        b::arg(&pa_mem),
+                                        b::r16(Reg16::HL)
+                                    )
+                                    .unwrap();
+                                }
+                                4 => {
+                                    if let Some(&c) = self.const_vals.get(&arg_val) {
+                                        self.emit_const32_to(pa, true, c);
+                                    } else if let Some(&(ptr, len)) =
+                                        self.const_slices.get(&arg_val)
+                                    {
+                                        let pa_lo = self.fmt_ram_mem(pa);
+                                        let pa_hi = self.fmt_ram_mem(pa.wrapping_add(2));
+                                        self.emit_load_hl_from(ptr);
                                         emit_inst!(
                                             self.asm,
                                             Ld,
-                                            b::arg(&pa_mem),
+                                            b::arg(&pa_lo),
                                             b::r16(Reg16::HL)
                                         )
                                         .unwrap();
+                                        self.emit_load_hl_from(len);
+                                        emit_inst!(
+                                            self.asm,
+                                            Ld,
+                                            b::arg(&pa_hi),
+                                            b::r16(Reg16::HL)
+                                        )
+                                        .unwrap();
+                                    } else {
+                                        self.emit_copy32_from_val(arg_val, pa, true);
                                     }
-                                    4 => {
-                                        if let Some(&c) = self.const_vals.get(&arg_val) {
-                                            self.emit_const32_to(pa, true, c);
-                                        } else if let Some(&(ptr, len)) =
-                                            self.const_slices.get(&arg_val)
-                                        {
-                                            let pa_lo = self.fmt_ram_mem(pa);
-                                            let pa_hi = self.fmt_ram_mem(pa.wrapping_add(2));
-                                            self.emit_load_hl_from(ptr);
-                                            emit_inst!(
-                                                self.asm,
-                                                Ld,
-                                                b::arg(&pa_lo),
-                                                b::r16(Reg16::HL)
-                                            )
-                                            .unwrap();
-                                            self.emit_load_hl_from(len);
-                                            emit_inst!(
-                                                self.asm,
-                                                Ld,
-                                                b::arg(&pa_hi),
-                                                b::r16(Reg16::HL)
-                                            )
-                                            .unwrap();
-                                        } else {
-                                            self.emit_copy32_from_val(arg_val, pa, true);
-                                        }
-                                    }
-                                    psz => {
-                                        debug_assert!(
-                                            false,
-                                            "unexpected StateDispatch arg size {psz}"
-                                        );
-                                    }
+                                }
+                                psz => {
+                                    debug_assert!(
+                                        false,
+                                        "unexpected StateDispatch arg size {psz}"
+                                    );
                                 }
                             }
                         }
                     }
                 }
-                if self.ix_addrs.get(machine_addr) == Some(&0) {
+                if self_dropped {
+                    // Self is unused/specialized away on #[smc]: pass remaining args in standard
+                    // Z80 registers (arg 0 in A/HL/DE:HL, arg 1 in E/DE when `reg_p1`) (#183).
+                    let first_callee = impl_fids
+                        .first()
+                        .map(|&fid| &self.program.functions[fid as usize]);
+                    let p0_sz = first_callee
+                        .and_then(|c| c.locals.first())
+                        .map(|p| self.program.type_size(&p.ty));
+                    let p1_sz = first_callee
+                        .and_then(|c| c.locals.get(1))
+                        .map(|p| self.program.type_size(&p.ty));
+                    let a0_in_de = reg_p1
+                        && args.first().is_some_and(|a0| {
+                            matches!(
+                                self.val_in_reg.get(a0),
+                                Some(RegLoc::D | RegLoc::E | RegLoc::DE)
+                            )
+                        });
+                    if a0_in_de
+                        && let Some(&a0) = args.first()
+                        && let Some(sz) = p0_sz
+                    {
+                        match sz {
+                            1 => {
+                                self.emit_load_a_from(a0);
+                                emit_inst!(self.asm, Push, b::r16(Reg16::AF)).unwrap();
+                            }
+                            2 => {
+                                self.emit_load_hl_from(a0);
+                                emit_inst!(self.asm, Push, b::r16(Reg16::HL)).unwrap();
+                            }
+                            _ => {}
+                        }
+                    }
+                    if reg_p1
+                        && let Some(&a1) = args.get(1)
+                        && let Some(sz) = p1_sz
+                    {
+                        if self.ix_addrs.get(&a1) == Some(&0) {
+                            emit_inst!(self.asm, Push, b::r16(Reg16::IX)).unwrap();
+                            emit_inst!(self.asm, Pop, b::r16(Reg16::DE)).unwrap();
+                        } else {
+                            match sz {
+                                1 => {
+                                    if let Some(&c) = self.const_vals.get(&a1) {
+                                        emit_inst!(
+                                            self.asm,
+                                            Ld,
+                                            b::r8(Reg8::E),
+                                            b::arg(&((c & 0xFF) as u8))
+                                        )
+                                        .unwrap();
+                                    } else if let Some(&reg) = self.val_in_reg.get(&a1) {
+                                        emit_inst!(
+                                            self.asm,
+                                            Ld,
+                                            b::r8(Reg8::E),
+                                            b::arg(&reg.reg8_name())
+                                        )
+                                        .unwrap();
+                                    } else if let Some(&(disp, _)) = self.ix_val_loads.get(&a1) {
+                                        emit_inst!(
+                                            self.asm,
+                                            Ld,
+                                            b::r8(Reg8::E),
+                                            b::index_arg(
+                                                crate::lir::IndexReg::IX,
+                                                b::arg(&disp),
+                                                false,
+                                            )
+                                        )
+                                        .unwrap();
+                                    } else {
+                                        let aa_mem = self.fmt_val_mem(a1);
+                                        emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::arg(&aa_mem))
+                                            .unwrap();
+                                        emit_inst!(self.asm, Ld, b::r8(Reg8::E), b::r8(Reg8::A))
+                                            .unwrap();
+                                    }
+                                }
+                                2 => self.emit_load_de_from(a1),
+                                _ => {}
+                            }
+                        }
+                    }
+                    if a0_in_de && let Some(sz) = p0_sz {
+                        match sz {
+                            1 => emit_inst!(self.asm, Pop, b::r16(Reg16::AF)).unwrap(),
+                            2 => emit_inst!(self.asm, Pop, b::r16(Reg16::HL)).unwrap(),
+                            _ => {}
+                        }
+                    } else if let Some(&a0) = args.first()
+                        && let Some(sz) = p0_sz
+                    {
+                        if self.ix_addrs.get(&a0) == Some(&0) {
+                            emit_inst!(self.asm, Push, b::r16(Reg16::IX)).unwrap();
+                            emit_inst!(self.asm, Pop, b::r16(Reg16::HL)).unwrap();
+                        } else {
+                            match sz {
+                                1 => self.emit_load_a_from(a0),
+                                2 => self.emit_load_hl_from(a0),
+                                4 => self.emit_load_hlde_from(a0),
+                                _ => {}
+                            }
+                        }
+                    }
+                } else if self.ix_addrs.get(machine_addr) == Some(&0) {
                     emit_inst!(self.asm, Push, b::r16(Reg16::IX)).unwrap();
                     emit_inst!(self.asm, Pop, b::r16(Reg16::HL)).unwrap();
                 } else {

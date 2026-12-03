@@ -572,7 +572,7 @@ pub fn allocate_uchiguri_with_analysis(
                 }
             }
         }
-        for fids in method_fids.values() {
+        for (mname, fids) in &method_fids {
             if fids.len() < 2 {
                 continue;
             }
@@ -582,10 +582,24 @@ pub fn allocate_uchiguri_with_analysis(
                 .map(|f| f.param_count as usize)
                 .max()
                 .unwrap_or(0);
-            if max_params < 2 {
+            let self_dropped = analysis
+                .smc_self_dropped
+                .contains(&(mdef.id, (*mname).to_string()));
+            let start_pidx = if self_dropped {
+                let all_reg_p1 = fids.iter().all(|&fid| {
+                    analysis
+                        .fns
+                        .get(fid)
+                        .is_some_and(|fa| fa.uses_reg_param1)
+                });
+                if all_reg_p1 { 2 } else { 1 }
+            } else {
+                1
+            };
+            if max_params <= start_pidx {
                 continue;
             }
-            for pidx in 1..max_params {
+            for pidx in start_pidx..max_params {
                 let mut max_sz = 0u16;
                 for &fid in fids {
                     if let Some(f) = program.functions.get(fid)
