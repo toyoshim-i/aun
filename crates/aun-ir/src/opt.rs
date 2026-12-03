@@ -254,6 +254,8 @@ pub fn eliminate_dead_whole_program_bin(
             if ext_referenced_syms.contains(&prefixed) {
                 return true;
             }
+        } else if !zsym.starts_with('_') && ext_referenced_syms.contains(&format!("_{zsym}")) {
+            return true;
         }
         false
     };

@@ -606,8 +606,8 @@ pub fn compile_z80_with_external_asms(
         checks::lower_arithmetic_checks(&mut opt_prog);
     }
     let mut opt_config = aun_ir::opt::OptConfig::for_target(opt_prog.target.as_ref());
+    let mut ext_idents = HashSet::new();
     if !external_asms.is_empty() {
-        let mut ext_idents = HashSet::new();
         for ext in external_asms {
             ext_idents.extend(aun_ir::finite::asm_identifiers(&ext.source));
         }
@@ -615,9 +615,12 @@ pub fn compile_z80_with_external_asms(
         for f in &opt_prog.functions {
             let z80_name = analysis::z80_sym(&f.name);
             let alias = fn_export_alias(f, pfx);
+            let c_alias = (f.is_pub && pfx.is_none() && !z80_name.starts_with('_'))
+                .then(|| format!("_{z80_name}"));
             if ext_idents.contains(f.name.as_str())
                 || ext_idents.contains(z80_name.as_str())
                 || alias.as_deref().is_some_and(|a| ext_idents.contains(a))
+                || c_alias.as_deref().is_some_and(|a| ext_idents.contains(a))
             {
                 opt_config.excluded_private_fns.push(f.id);
             }
@@ -664,12 +667,29 @@ pub fn compile_z80_with_external_asms(
     }
 
     let pfx = opts.symbol_prefix.as_deref();
+    let effective_fn_alias = |f: &aun_ir::IrFunction| -> Option<String> {
+        if let Some(alias) = fn_export_alias(f, pfx) {
+            return Some(alias);
+        }
+        if f.is_pub && pfx.is_none() {
+            let sym = analysis::z80_sym(&f.name);
+            if !sym.starts_with('_') {
+                let c_alias = format!("_{sym}");
+                if ext_idents.contains(c_alias.as_str())
+                    && !implicit_global_externs.contains(&c_alias)
+                {
+                    return Some(c_alias);
+                }
+            }
+        }
+        None
+    };
     let mut fn_aliases: HashMap<String, String> = HashMap::new();
     for f in &program.functions {
         if !f.is_test
             && !f.blocks.is_empty()
             && !plan.is_fn_in_overlay(f.id as usize)
-            && let Some(alias) = fn_export_alias(f, pfx)
+            && let Some(alias) = effective_fn_alias(f)
         {
             fn_aliases.insert(analysis::z80_sym(&f.name), alias);
         }
@@ -1103,7 +1123,7 @@ pub fn compile_z80_with_external_asms(
                             vis.entry(format!("{}__ix", analysis::z80_sym(&f.name)))
                                 .or_insert(0xBEEF);
                         }
-                        if let Some(alias) = fn_export_alias(f, pfx) {
+                        if let Some(alias) = effective_fn_alias(f) {
                             vis.entry(alias).or_insert(0xBEEF);
                         }
                     }
@@ -1522,7 +1542,7 @@ pub fn compile_z80_with_external_asms(
                                 }
                                 visible_syms.insert(sym.clone(), 0xBEEF);
                                 inherited_names.insert(sym);
-                                if let Some(alias) = fn_export_alias(f, pfx) {
+                                if let Some(alias) = effective_fn_alias(f) {
                                     visible_syms.insert(alias.clone(), 0xBEEF);
                                     inherited_names.insert(alias);
                                 }
@@ -1578,7 +1598,7 @@ pub fn compile_z80_with_external_asms(
                     let f = &program.functions[fid];
                     if !f.is_test
                         && !f.blocks.is_empty()
-                        && let Some(alias) = fn_export_alias(f, pfx)
+                        && let Some(alias) = effective_fn_alias(f)
                     {
                         ovl_fn_aliases.insert(analysis::z80_sym(&f.name), alias);
                     }

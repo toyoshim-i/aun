@@ -20801,5 +20801,79 @@ fn z80_e2e_issue177_phase_c_naked_state_method_direct_dispatch() {
     assert_eq!(cpu.hl(), 0x0E16, "Z80 mismatch on #177 Phase C:\n{}", out.asm_listing);
 }
 
+#[test]
+fn z80_e2e_issue179_overlay_pub_fn_called_only_from_linked_asm() {
+    let ext_src = r#"
+        .area _CODE
+        .globl _a_step
+_a_step::
+        ld a, #1
+        jp _a_on_hit
+"#;
+    for extra_attr in ["", "#[export_name(\"_a_on_hit\")]"] {
+        let src = format!(
+            r#"
+            target t : z80 {{
+                space MainRam @ 0x0100..0xBFFF;
+                stack MainStack @ 0xBF80..0xBFFF;
+                on_swap(ops: &const [LoadOp]) => swap(ops);
+            }}
+            fn swap(ops: &const [LoadOp]) {{ let _n: u16 = ops.len(); }}
+            static mut HITS: u8 = 0u8;
+            #[no_callback]
+            extern "asm" {{
+                #[overlay(M::A)]
+                fn _a_step() clobbers(A, B, C, D, E, H, L, F);
+            }}
+            #[overlay(M::A)]
+            fn a_helper() {{ HITS = HITS +% 1u8; }}
+            #[overlay(M::A)]
+            {extra_attr}
+            pub fn a_on_hit(k: u8) {{
+                HITS = HITS +% k;
+                a_helper();
+            }}
+            machine M {{
+                #[swap_boundary]
+                state A;
+                #[swap_boundary]
+                state B;
+                transitions {{ A -> B; B -> A; }}
+                on A {{ fn step(&mut self) {{ _a_step(); }} }}
+                on B {{ fn step(&mut self) {{}} }}
+                initial A;
+            }}
+            static mut G_M: M = M::new();
+            pub fn main() {{
+                loop {{ G_M.step(); }}
+            }}
+        "#
+        );
+        let mut prog = aun_front::compile_str(0, &src).expect("front compile #179");
+        let ext_syms: std::collections::HashSet<String> = ext_src
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .filter(|s| !s.is_empty() && !s.as_bytes()[0].is_ascii_digit())
+            .map(str::to_string)
+            .collect();
+        let elim = aun_ir::opt::eliminate_dead_whole_program_bin(&mut prog, &ext_syms, None);
+        assert!(
+            !elim.iter().any(|e| e.name == "a_on_hit"),
+            "issue #179 ({extra_attr}): a_on_hit must not be eliminated by DCE: {elim:?}"
+        );
+        let ext = aun_z80::ExternalAsm {
+            name: "a.s".to_string(),
+            source: ext_src.to_string(),
+            owner_state: Some("M::A".to_string()),
+            is_startup: false,
+        };
+        let out = aun_z80::compile_z80_with_external_asms(&prog, &[ext], CompileOptions::release())
+            .unwrap_or_else(|e| panic!("issue #179 ({extra_attr}) compile failed: {e}"));
+        assert!(
+            !out.symbols.contains_key("a_on_hit"),
+            "issue #179 ({extra_attr}): #[overlay(M::A)] a_on_hit must be placed in M::A overlay, not Resident"
+        );
+    }
+}
+
 #[path = "support/lir_effects.rs"]
 mod lir_effects;

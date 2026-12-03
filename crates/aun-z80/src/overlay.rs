@@ -428,15 +428,13 @@ pub fn partition_program(
             pinned[i] = true;
             continue;
         }
-        let is_root = f.name == "main"
+        let is_hard_resident_root = f.name == "main"
             || program.entry_fn == Some(f.id)
-            || f.is_pub
-            || f.export_name.is_some()
             || f.interrupt_source.is_some()
             || program.isr_entries.contains_key(&f.id)
             || swap_and_load_fns.contains(f.name.as_str())
             || addr_taken_fns.contains(&i);
-        if is_root {
+        if is_hard_resident_root {
             fn_owner_opt[i] = Some(OverlayOwner::Resident);
             pinned[i] = true;
             continue;
@@ -447,6 +445,7 @@ pub fn partition_program(
             if b != OverlayOwner::Resident {
                 pinned[i] = true;
             }
+            continue;
         } else if let Some((ref slot_name, ref state_name)) = f.overlay_state {
             // Legacy overlay_state fallback
             let mut found = OverlayOwner::Resident;
@@ -464,6 +463,12 @@ pub fn partition_program(
             if found != OverlayOwner::Resident {
                 pinned[i] = true;
             }
+            continue;
+        }
+        if f.is_pub || f.export_name.is_some() {
+            fn_owner_opt[i] = Some(OverlayOwner::Resident);
+            pinned[i] = true;
+            continue;
         }
     }
 
