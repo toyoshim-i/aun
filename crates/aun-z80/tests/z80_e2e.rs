@@ -20094,5 +20094,66 @@ fn z80_e2e_issue120_bcd_small_const_updates_and_checked_direct_dest() {
     );
 }
 
+#[test]
+fn z80_e2e_issue96_u16_small_const_fast_path_split_in_speed_mode() {
+    let src = r#"
+        #[inline(never)]
+        pub fn check_wait(wait: u16) -> u8 {
+            let mut bits: u8 = 0u8;
+            if wait > 1u16 { bits = bits | 1u8; }
+            if wait <= 1u16 { bits = bits | 2u8; }
+            if wait >= 255u16 { bits = bits | 4u8; }
+            if wait < 255u16 { bits = bits | 8u8; }
+            bits
+        }
+
+        pub fn main() -> u16 {
+            let mut acc: u16 = 0u16;
+            // 0: <=1 (2) | <255 (8) = 10
+            acc = acc +% (check_wait(0u16) as u16);
+            // 1: <=1 (2) | <255 (8) = 10
+            acc = acc +% ((check_wait(1u16) as u16) << 4u16);
+            // 2: >1 (1) | <255 (8) = 9
+            acc = acc +% ((check_wait(2u16) as u16) << 8u16);
+            // 255: >1 (1) | >=255 (4) = 5; 256: >1 (1) | >=255 (4) = 5; 0xFFFF: 5
+            let hi_sum: u8 = check_wait(255u16) +% check_wait(256u16) +% check_wait(0xFFFFu16);
+            // hi_sum = 15 (0xF); acc = 0x09AA + 0xF000 = 0xF9AA
+            acc +% ((hi_sum as u16) << 12u16)
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front");
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0x9000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("z80");
+    let start = out.asm_listing.find("check_wait:").unwrap();
+    let end = out.asm_listing[start + 1..].find("\nmain:").unwrap();
+    let body = &out.asm_listing[start..start + 1 + end];
+    assert!(
+        !body.contains("sbc hl, de") && body.contains("cp 0x02") && body.contains("cp 0xFF"),
+        "speed mode should split u16 small-const compares into hi-byte `or a` + low-byte `cp`:\n{body}"
+    );
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.sp = 0xBFFF;
+    cpu.write8(0xFFFF, 0x76);
+    cpu.push16(0xFFFF);
+    cpu.pc = out.code_origin;
+    cpu.halted = false;
+    while !cpu.halted {
+        assert!(cpu.steps < 50_000, "Z80 timeout on #96:\n{}", out.asm_listing);
+        cpu.step(&mut hal);
+    }
+    assert_eq!(cpu.hl(), 0xF9AA, "Z80 mismatch on #96:\n{}", out.asm_listing);
+}
+
 #[path = "support/lir_effects.rs"]
 mod lir_effects;

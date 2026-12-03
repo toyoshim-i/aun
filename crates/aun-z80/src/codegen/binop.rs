@@ -1272,6 +1272,87 @@ impl<'a> EmitCtx<'a> {
                         emit_branch_cc("nz", self.asm);
                         return;
                     }
+                    // #96 Phase 2 (`OptGoal::Speed` only): split 16-bit small-constant unsigned
+                    // comparisons (e.g., `wait > 1`) into a high-byte `or a; jp nz` fast path
+                    // before checking the low byte with `cp thresh`.
+                    (IrBinOp::Gt, 1..=254, false)
+                    | (IrBinOp::Ge, 2..=255, false)
+                    | (IrBinOp::Le, 1..=254, false)
+                    | (IrBinOp::Lt, 2..=255, false)
+                        if self.program.fn_opt_goal(self.func.id) == aun_ir::OptGoal::Speed =>
+                    {
+                        let (thresh, hi_nz_is_true, lo_cc) = match norm_op {
+                            IrBinOp::Gt => ((c_raw + 1) as u8, true, "nc"),
+                            IrBinOp::Ge => (c_raw as u8, true, "nc"),
+                            IrBinOp::Le => ((c_raw + 1) as u8, false, "c"),
+                            IrBinOp::Lt => (c_raw as u8, false, "c"),
+                            _ => unreachable!(),
+                        };
+                        let hi_nz_target = if hi_nz_is_true { then_bb } else { else_bb };
+                        if self.val_in_reg.get(&var_v) == Some(&RegLoc::BC) {
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::B)).unwrap();
+                            emit_inst!(self.asm, Or, b::r8(Reg8::A)).unwrap();
+                            emit_inst!(
+                                self.asm,
+                                Jp,
+                                b::symbol("nz".to_string()),
+                                b::symbol(format!("{}_bb{}", fname, hi_nz_target))
+                            )
+                            .unwrap();
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::C)).unwrap();
+                        } else if self.val_in_reg.get(&var_v) == Some(&RegLoc::DE) {
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::D)).unwrap();
+                            emit_inst!(self.asm, Or, b::r8(Reg8::A)).unwrap();
+                            emit_inst!(
+                                self.asm,
+                                Jp,
+                                b::symbol("nz".to_string()),
+                                b::symbol(format!("{}_bb{}", fname, hi_nz_target))
+                            )
+                            .unwrap();
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::E)).unwrap();
+                        } else if let Some(&(disp, _)) = self.ix_val_loads.get(&var_v)
+                            && let Some(hi_d) = disp.checked_add(1)
+                        {
+                            emit_inst!(
+                                self.asm,
+                                Ld,
+                                b::r8(Reg8::A),
+                                b::index_arg(crate::lir::IndexReg::IX, b::arg(&hi_d), false)
+                            )
+                            .unwrap();
+                            emit_inst!(self.asm, Or, b::r8(Reg8::A)).unwrap();
+                            emit_inst!(
+                                self.asm,
+                                Jp,
+                                b::symbol("nz".to_string()),
+                                b::symbol(format!("{}_bb{}", fname, hi_nz_target))
+                            )
+                            .unwrap();
+                            emit_inst!(
+                                self.asm,
+                                Ld,
+                                b::r8(Reg8::A),
+                                b::index_arg(crate::lir::IndexReg::IX, b::arg(&disp), false)
+                            )
+                            .unwrap();
+                        } else {
+                            self.emit_load_hl_from(var_v);
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::H)).unwrap();
+                            emit_inst!(self.asm, Or, b::r8(Reg8::A)).unwrap();
+                            emit_inst!(
+                                self.asm,
+                                Jp,
+                                b::symbol("nz".to_string()),
+                                b::symbol(format!("{}_bb{}", fname, hi_nz_target))
+                            )
+                            .unwrap();
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::L)).unwrap();
+                        }
+                        emit_inst!(self.asm, Cp, b::imm(u16::from(thresh))).unwrap();
+                        emit_branch_cc(lo_cc, self.asm);
+                        return;
+                    }
                     _ => {}
                 }
             }
