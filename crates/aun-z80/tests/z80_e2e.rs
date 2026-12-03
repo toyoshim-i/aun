@@ -20155,5 +20155,140 @@ fn z80_e2e_issue96_u16_small_const_fast_path_split_in_speed_mode() {
     assert_eq!(cpu.hl(), 0xF9AA, "Z80 mismatch on #96:\n{}", out.asm_listing);
 }
 
+#[test]
+fn z80_e2e_issue114_fixed_mul_hook_and_trunc_rounding() {
+    // 1. Built-in #[fixed_rounding(trunc)] vs default floor on Z80 (both q8_8 and q10_6).
+    let src = r#"
+        #[inline(never)]
+        fn mul_q88_floor(a: q8_8, b: q8_8) -> q8_8 {
+            a *% b
+        }
+
+        #[inline(never)]
+        #[fixed_rounding(trunc)]
+        fn mul_q88_trunc(a: q8_8, b: q8_8) -> q8_8 {
+            a *% b
+        }
+
+        #[inline(never)]
+        fn mul_q106_floor(a: q10_6, b: q10_6) -> q10_6 {
+            a *% b
+        }
+
+        #[inline(never)]
+        #[fixed_rounding(trunc)]
+        fn mul_q106_trunc(a: q10_6, b: q10_6) -> q10_6 {
+            a *% b
+        }
+
+        pub fn main() -> u16 {
+            // q8_8: -0.5 (-128) * 0.004 (1) = -128/256 -> floor = -1, trunc = 0
+            let f8: i16 = mul_q88_floor(-0.5q8_8, 0.004q8_8).raw();
+            let t8: i16 = mul_q88_trunc(-0.5q8_8, 0.004q8_8).raw();
+            // q8_8 exact: -1.5 (-384) * 0.5 (128) = -49152/256 = -192 (exact in both!)
+            let e8: i16 = mul_q88_trunc(-1.5q8_8, 0.5q8_8).raw();
+            // q10_6: -0.5 (-32) * 0.016 (1) = -32/64 -> floor = -1, trunc = 0
+            let f6: i16 = mul_q106_floor(-0.5q10_6, 0.016q10_6).raw();
+            let t6: i16 = mul_q106_trunc(-0.5q10_6, 0.016q10_6).raw();
+            // Check all 5 values and pack result bits: expect 0x001F
+            let mut ok: u16 = 0u16;
+            if f8 == -1i16 { ok = ok | 1u16; }
+            if t8 == 0i16 { ok = ok | 2u16; }
+            if e8 == -192i16 { ok = ok | 4u16; }
+            if f6 == -1i16 { ok = ok | 8u16; }
+            if t6 == 0i16 { ok = ok | 16u16; }
+            ok
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front");
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0x9000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("z80");
+    assert!(
+        out.asm_listing.contains("__aun_mulfix_s16_trunc"),
+        "expected __aun_mulfix_s16_trunc helper:\n{}",
+        out.asm_listing
+    );
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.sp = 0xBFFF;
+    cpu.write8(0xFFFF, 0x76);
+    cpu.push16(0xFFFF);
+    cpu.pc = out.code_origin;
+    cpu.halted = false;
+    while !cpu.halted {
+        assert!(cpu.steps < 50_000, "Z80 timeout on #114");
+        cpu.step(&mut hal);
+    }
+    assert_eq!(cpu.hl(), 0x001F, "Z80 mismatch on #114:\n{}", out.asm_listing);
+
+    // 2. Custom #[fixed_mul(q8_8)] extern "asm" hook linked with external ASM routine.
+    let hook_src = r#"
+        extern "asm" {
+            #[fixed_mul(q8_8)]
+            #[wcet(50T)]
+            fn custom_fmul_q88(a: q8_8 in HL, b: q8_8 in DE) -> q8_8 in HL clobbers(AF, HL);
+        }
+
+        pub fn main() -> u16 {
+            let r: q8_8 = 1.0q8_8 *% 2.0q8_8;
+            r.raw() as u16
+        }
+    "#;
+    let ext_asm = aun_z80::ExternalAsm {
+        name: "custom_fmul.s".to_string(),
+        source: r#"
+.area _CODE
+custom_fmul_q88::
+    add hl, de
+    ret
+"#
+        .to_string(),
+        is_startup: false,
+        owner_state: None,
+    };
+    let prog_h = aun_front::compile_str(0, hook_src).expect("front hook");
+    let out_h = aun_z80::compile_z80_with_external_asms(
+        &prog_h,
+        &[ext_asm],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0x9000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("z80 hook");
+    assert!(
+        out_h.asm_listing.contains("call custom_fmul_q88")
+            || out_h.asm_listing.contains("jp custom_fmul_q88"),
+        "#[fixed_mul(q8_8)] must emit call/tail-jump to bound extern even for constant operands:\n{}",
+        out_h.asm_listing
+    );
+    let mut cpu2 = Z80::new();
+    let mut hal2 = MockHal::default();
+    cpu2.ram[out_h.code_origin as usize..out_h.code_origin as usize + out_h.resident_bin.len()]
+        .copy_from_slice(&out_h.resident_bin);
+    cpu2.sp = 0xBFFF;
+    cpu2.write8(0xFFFF, 0x76);
+    cpu2.push16(0xFFFF);
+    cpu2.pc = out_h.code_origin;
+    cpu2.halted = false;
+    while !cpu2.halted {
+        assert!(cpu2.steps < 50_000, "Z80 timeout on #114 hook");
+        cpu2.step(&mut hal2);
+    }
+    // custom_fmul_q88 returns HL + DE = 0x0100 + 0x0200 = 0x0300 (proving the custom hook ran!)
+    assert_eq!(cpu2.hl(), 0x0300, "Z80 hook mismatch on #114:\n{}", out_h.asm_listing);
+}
+
 #[path = "support/lir_effects.rs"]
 mod lir_effects;

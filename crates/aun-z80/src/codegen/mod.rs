@@ -122,6 +122,7 @@ pub(super) struct RuntimeNeeds {
     pub mulu16_32: bool,
     pub muls16_32: bool,
     pub mulfix16: bool,
+    pub mulfix16_trunc: bool,
     pub umulsat: bool,
     pub smulsat: bool,
     pub umulsat32: bool,
@@ -1253,6 +1254,9 @@ pub fn emit_z80_lir_with_overlays(
     if runtime_needs.mulfix16 {
         runtime::emit_mulfix16_helper(&mut asm);
     }
+    if runtime_needs.mulfix16_trunc {
+        runtime::emit_mulfix16_trunc_helper(&mut asm);
+    }
     for &(int, digits) in &runtime_needs.bcd_from_int {
         bcd::emit_bcd_from_int_helper(&mut asm, int, digits);
     }
@@ -1689,6 +1693,9 @@ pub fn emit_overlay_blob_z80_lir(
     if runtime_needs.mulfix16 && !visible_syms.contains_key("__aun_mulfix_s16") {
         runtime::emit_mulfix16_helper(&mut asm);
     }
+    if runtime_needs.mulfix16_trunc && !visible_syms.contains_key("__aun_mulfix_s16_trunc") {
+        runtime::emit_mulfix16_trunc_helper(&mut asm);
+    }
     for &(int, digits) in &runtime_needs.bcd_from_int {
         let name = bcd::bcd_from_int_helper_name(int, digits);
         if !visible_syms.contains_key(&name) {
@@ -1925,6 +1932,9 @@ pub fn emit_overlay_z80_lir(
     }
     if runtime_needs.mulfix16 && !resident_symbols.contains_key("__aun_mulfix_s16") {
         runtime::emit_mulfix16_helper(&mut asm);
+    }
+    if runtime_needs.mulfix16_trunc && !resident_symbols.contains_key("__aun_mulfix_s16_trunc") {
+        runtime::emit_mulfix16_trunc_helper(&mut asm);
     }
     for &(int, digits) in &runtime_needs.bcd_from_int {
         let name = bcd::bcd_from_int_helper_name(int, digits);

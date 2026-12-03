@@ -1196,6 +1196,14 @@ impl Interpreter {
             IrBinOp::Add => (a as i128) + (b as i128),
             IrBinOp::Sub => (a as i128) - (b as i128),
             IrBinOp::Mul => ((a as i128) * (b as i128)) >> frac_bits,
+            IrBinOp::MulFixedTrunc => {
+                let p = (a as i128) * (b as i128);
+                if p < 0 {
+                    -((-p) >> frac_bits)
+                } else {
+                    p >> frac_bits
+                }
+            }
             IrBinOp::Div => {
                 if b == 0 {
                     return Err(Trap {
@@ -3690,6 +3698,40 @@ mod bcd_fast_boundary_tests {
                 assert!(r == 27u8);
                 assert!(SFX_LOG == 15u8);
                 assert!(CTRL_REG == 0x33u8);
+            }
+        "#;
+        let prog = aun_front::compile_str(0, src).expect("front compile");
+        let results = Interpreter::new().run_tests(&prog);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].1, TestOutcome::Passed, "{:?}", results);
+    }
+
+    #[test]
+    fn issue114_fixed_rounding_trunc_vs_floor_interp() {
+        let src = r#"
+            fn mul_floor(a: q8_8, b: q8_8) -> q8_8 {
+                a *% b
+            }
+
+            #[fixed_rounding(trunc)]
+            fn mul_trunc(a: q8_8, b: q8_8) -> q8_8 {
+                a *% b
+            }
+
+            #[test]
+            fn test_rounding() {
+                // raw(-1) * raw(128) = -128 -> floor: -1 (0xFFFF), trunc: 0
+                let neg_lsb: q8_8 = (-1i16) as q8_8;
+                let half: q8_8 = 0.5q8_8;
+                // Wait: (-1i16) as q8_8 is -1.0 (-256). Use -1.0 * 0.5 = -0.5 (-128) and (-0.5) * (1/256):
+                let neg_half: q8_8 = -0.5q8_8;
+                let tiny: q8_8 = 0.004q8_8; // raw = 1
+                let _ = neg_lsb;
+                let _ = half;
+                let fl: i16 = mul_floor(neg_half, tiny).raw();
+                let tr: i16 = mul_trunc(neg_half, tiny).raw();
+                assert!(fl == -1i16);
+                assert!(tr == 0i16);
             }
         "#;
         let prog = aun_front::compile_str(0, src).expect("front compile");

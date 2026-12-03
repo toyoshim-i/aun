@@ -4711,10 +4711,44 @@ impl<'a> FnLowerer<'a> {
                 .error("enum arithmetic requires an explicit integer cast", span);
             return None;
         }
+        if op == BinOp::Mul
+            && matches!(mode, ArithMode::Checked | ArithMode::Wrapping)
+            && let IrType::Fixed { base, frac_bits } = lty
+            && let Some(&ef_id) = self.checker.fixed_mul_hooks.get(&(base, frac_bits))
+        {
+            let ef = self.checker.program.externs[ef_id as usize].clone();
+            for req_bank in &ef.requires_banks {
+                self.check_bank_mapped(req_bank, &format!("calling `#[fixed_mul]` `{}`", ef.name), span);
+            }
+            if ef.requires_di && !self.irq_disabled {
+                self.checker.error(
+                    format!(
+                        "interrupt safety violation: calling `#[fixed_mul]` `{}` requires `di`",
+                        ef.name
+                    ),
+                    span,
+                );
+            }
+            let dst = self.fresh_val();
+            self.emit(IrInst::ExternCall {
+                dst: Some(dst),
+                extern_fn: ef_id,
+                args: vec![lval, rval],
+            });
+            return Some((dst, lty));
+        }
         let ir_op = match op {
             BinOp::Add => IrBinOp::Add,
             BinOp::Sub => IrBinOp::Sub,
-            BinOp::Mul => IrBinOp::Mul,
+            BinOp::Mul => {
+                if self.fixed_rounding_trunc
+                    && matches!(lty, IrType::Fixed { base, .. } if base.is_signed())
+                {
+                    IrBinOp::MulFixedTrunc
+                } else {
+                    IrBinOp::Mul
+                }
+            }
             BinOp::Div => IrBinOp::Div,
             BinOp::Rem => IrBinOp::Rem,
             BinOp::BitAnd => IrBinOp::BitAnd,

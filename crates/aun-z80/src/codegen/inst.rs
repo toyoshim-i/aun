@@ -103,7 +103,7 @@ pub(super) fn eval_inst_possible_bits(
             {
                 Some(1)
             } else if matches!(ty, IrType::Fixed { .. })
-                && matches!(op, IrBinOp::Mul | IrBinOp::Div)
+                && matches!(op, IrBinOp::Mul | IrBinOp::MulFixedTrunc | IrBinOp::Div)
             {
                 type_possible_mask(program, ty)
             } else if sz == 1 {

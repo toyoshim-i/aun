@@ -2093,7 +2093,7 @@ impl<'a> Codegen<'a> {
                     self.emit_store_region_byte_a(dloc, i);
                 }
             }
-            IrBinOp::Mul if frac_bits > 0 && (sz == 1 || sz == 2) => {
+            IrBinOp::Mul | IrBinOp::MulFixedTrunc if frac_bits > 0 && (sz == 1 || sz == 2) => {
                 if sz == 1 {
                     self.emit_load_region_byte_rn(lloc, 0, R2);
                     if signed {
@@ -2248,7 +2248,7 @@ impl<'a> Codegen<'a> {
                     self.emit_store_region_u16(dloc, R2, R3);
                 }
             }
-            IrBinOp::Mul => match sz {
+            IrBinOp::Mul | IrBinOp::MulFixedTrunc => match sz {
                 1 => {
                     self.emit_load_region_byte_rn(rloc, 0, R2);
                     self.emit_load_region_byte_a(lloc, 0);

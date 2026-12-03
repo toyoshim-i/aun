@@ -43,7 +43,7 @@ fn collect_fn_const_vals(f: &IrFunction) -> HashSet<ValueId> {
 fn is_runtime_call_inst(inst: &IrInst, consts: &HashSet<ValueId>) -> bool {
     match inst {
         IrInst::BinOp {
-            op: IrBinOp::Mul,
+            op: IrBinOp::Mul | IrBinOp::MulFixedTrunc,
             ty,
             lhs,
             rhs,
@@ -155,7 +155,7 @@ fn estimate_callee_z80_bytes(callee: &IrFunction) -> usize {
                                 14
                             }
                         }
-                        IrBinOp::Mul | IrBinOp::Div | IrBinOp::Rem => 10,
+                        IrBinOp::Mul | IrBinOp::MulFixedTrunc | IrBinOp::Div | IrBinOp::Rem => 10,
                         IrBinOp::Add
                         | IrBinOp::Sub
                         | IrBinOp::BitAnd

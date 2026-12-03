@@ -2536,7 +2536,7 @@ pub(crate) fn is_const_always_folded(
                                     && ((*rhs == val && *lhs != val)
                                         || (*op == IrBinOp::Sub && *lhs == val && *rhs != val)))
                         }
-                        IrBinOp::Mul => sz == 4 || sz == 2 || sz == 1,
+                        IrBinOp::Mul | IrBinOp::MulFixedTrunc => sz == 4 || sz == 2 || sz == 1,
                         IrBinOp::Div | IrBinOp::Rem => sz == 4,
                         IrBinOp::Eq
                         | IrBinOp::Ne

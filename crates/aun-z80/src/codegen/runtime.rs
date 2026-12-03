@@ -1110,6 +1110,74 @@ pub(super) fn emit_muls16_32_helper(asm: &mut LirEmission) {
 /// (rounding toward minus infinity). Fast paths handle 8x8 (`|a|, |b| < 1.0`), 8x16,
 /// zero, raw 1, and 1.0 (`0x0100`); the 8-bit fraction loop is unrolled so `B` stays live
 /// without saving `BC`, and the integer loop exits as soon as `srl a` clears `A`.
+pub(super) fn emit_mulfix16_trunc_helper(asm: &mut LirEmission) {
+    asm.emit_item(crate::lir::LirItem::Blank).unwrap();
+    asm.emit_item(crate::lir::LirItem::Label(
+        "__aun_mulfix_s16_trunc".to_string(),
+    ))
+    .unwrap();
+    emit_inst!(asm, Ld, b::r8(Reg8::A), b::r8(Reg8::H)).unwrap();
+    emit_inst!(asm, Or, b::r8(Reg8::D)).unwrap();
+    emit_inst!(
+        asm,
+        Jp,
+        b::symbol("p".to_string()),
+        b::symbol("__aun_mulfix_u16".to_string())
+    )
+    .unwrap();
+    emit_inst!(asm, Ld, b::r8(Reg8::A), b::r8(Reg8::H)).unwrap();
+    emit_inst!(asm, Xor, b::r8(Reg8::D)).unwrap();
+    emit_inst!(asm, Push, b::r16(Reg16::AF)).unwrap();
+    emit_inst!(asm, Bit, b::imm(7), b::r8(Reg8::H)).unwrap();
+    emit_inst!(
+        asm,
+        Jr,
+        b::symbol("z".to_string()),
+        b::symbol("__aun_mulfix_s16t_a".to_string())
+    )
+    .unwrap();
+    emit_inst!(asm, Xor, b::r8(Reg8::A)).unwrap();
+    emit_inst!(asm, Sub, b::r8(Reg8::L)).unwrap();
+    emit_inst!(asm, Ld, b::r8(Reg8::L), b::r8(Reg8::A)).unwrap();
+    emit_inst!(asm, Sbc, b::r8(Reg8::A), b::r8(Reg8::A)).unwrap();
+    emit_inst!(asm, Sub, b::r8(Reg8::H)).unwrap();
+    emit_inst!(asm, Ld, b::r8(Reg8::H), b::r8(Reg8::A)).unwrap();
+    asm.emit_item(crate::lir::LirItem::Label(
+        "__aun_mulfix_s16t_a".to_string(),
+    ))
+    .unwrap();
+    emit_inst!(asm, Bit, b::imm(7), b::r8(Reg8::D)).unwrap();
+    emit_inst!(
+        asm,
+        Jr,
+        b::symbol("z".to_string()),
+        b::symbol("__aun_mulfix_s16t_b".to_string())
+    )
+    .unwrap();
+    emit_inst!(asm, Xor, b::r8(Reg8::A)).unwrap();
+    emit_inst!(asm, Sub, b::r8(Reg8::E)).unwrap();
+    emit_inst!(asm, Ld, b::r8(Reg8::E), b::r8(Reg8::A)).unwrap();
+    emit_inst!(asm, Sbc, b::r8(Reg8::A), b::r8(Reg8::A)).unwrap();
+    emit_inst!(asm, Sub, b::r8(Reg8::D)).unwrap();
+    emit_inst!(asm, Ld, b::r8(Reg8::D), b::r8(Reg8::A)).unwrap();
+    asm.emit_item(crate::lir::LirItem::Label(
+        "__aun_mulfix_s16t_b".to_string(),
+    ))
+    .unwrap();
+    emit_inst!(asm, Call, b::symbol("__aun_mulfix_u16".to_string())).unwrap();
+    emit_inst!(asm, Pop, b::r16(Reg16::AF)).unwrap();
+    emit_inst!(asm, Rla).unwrap();
+    emit_inst!(asm, Ret, b::symbol("nc".to_string())).unwrap();
+    // Negate 16-bit HL only (ignoring discarded fraction byte E) -> truncate magnitude toward zero.
+    emit_inst!(asm, Xor, b::r8(Reg8::A)).unwrap();
+    emit_inst!(asm, Sub, b::r8(Reg8::L)).unwrap();
+    emit_inst!(asm, Ld, b::r8(Reg8::L), b::r8(Reg8::A)).unwrap();
+    emit_inst!(asm, Sbc, b::r8(Reg8::A), b::r8(Reg8::A)).unwrap();
+    emit_inst!(asm, Sub, b::r8(Reg8::H)).unwrap();
+    emit_inst!(asm, Ld, b::r8(Reg8::H), b::r8(Reg8::A)).unwrap();
+    emit_inst!(asm, Ret).unwrap();
+}
+
 pub(super) fn emit_mulfix16_helper(asm: &mut LirEmission) {
     {
         asm.emit_item(crate::lir::LirItem::Blank).unwrap();

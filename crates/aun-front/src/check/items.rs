@@ -1726,6 +1726,82 @@ impl Checker {
                             None => (None, IrType::Unit),
                         };
                         let id = self.program.externs.len() as u32;
+                        for attr in &ef.attrs {
+                            if attr.name == "fixed_mul" {
+                                if attr.args.len() != 1 {
+                                    self.error(
+                                        "`#[fixed_mul(...)]` expects a single fixed-point type such as `#[fixed_mul(q8_8)]`",
+                                        attr.span,
+                                    );
+                                    continue;
+                                }
+                                let raw = attr.args[0].trim();
+                                let fixed_ty = if raw == "q8_8" {
+                                    Some(IrType::Fixed {
+                                        base: IntType::I16,
+                                        frac_bits: 8,
+                                    })
+                                } else if raw == "q10_6" {
+                                    Some(IrType::Fixed {
+                                        base: IntType::I16,
+                                        frac_bits: 6,
+                                    })
+                                } else if let Some((ty, _)) = self.type_aliases.get(raw).cloned() {
+                                    Some(ty)
+                                } else if let Some(inner) =
+                                    raw.strip_prefix("fixed<").and_then(|s| s.strip_suffix('>'))
+                                    && let Some((b_str, f_str)) = inner.split_once(',')
+                                {
+                                    let base = match b_str.trim() {
+                                        "u8" => Some(IntType::U8),
+                                        "i8" => Some(IntType::I8),
+                                        "u16" => Some(IntType::U16),
+                                        "i16" => Some(IntType::I16),
+                                        "u32" => Some(IntType::U32),
+                                        "i32" => Some(IntType::I32),
+                                        _ => None,
+                                    };
+                                    let frac = f_str.trim().parse::<u8>().ok();
+                                    match (base, frac) {
+                                        (Some(b), Some(f)) => Some(IrType::Fixed {
+                                            base: b,
+                                            frac_bits: f,
+                                        }),
+                                        _ => None,
+                                    }
+                                } else {
+                                    None
+                                };
+                                let Some(IrType::Fixed { base, frac_bits }) = fixed_ty else {
+                                    self.error(
+                                        format!("`#[fixed_mul({raw})]` target must be a fixed-point type"),
+                                        attr.span,
+                                    );
+                                    continue;
+                                };
+                                let target_ty = IrType::Fixed { base, frac_bits };
+                                if sig_params.len() != 2
+                                    || sig_params[0] != target_ty
+                                    || sig_params[1] != target_ty
+                                    || ret_ty != target_ty
+                                {
+                                    self.error(
+                                        format!(
+                                            "`#[fixed_mul({raw})]` function `{}` must have signature `({raw}, {raw}) -> {raw}`",
+                                            ef.name
+                                        ),
+                                        attr.span,
+                                    );
+                                    continue;
+                                }
+                                if self.fixed_mul_hooks.insert((base, frac_bits), id).is_some() {
+                                    self.error(
+                                        format!("duplicate `#[fixed_mul({raw})]` binding"),
+                                        attr.span,
+                                    );
+                                }
+                            }
+                        }
                         self.fn_sigs.insert(
                             ef.name.clone(),
                             FnSig {

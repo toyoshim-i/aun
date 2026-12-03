@@ -105,6 +105,8 @@ pub struct Checker {
     pub(super) current_self_type: Option<(String, IrType)>,
     pub(super) queue_spsc_accesses: Vec<(usize, u32, bool, Span)>,
     pub(super) type_exit_fns: HashMap<IrType, Option<u32>>,
+    /// Custom `extern "asm"` multiply hooks bound via `#[fixed_mul(T)]` (#114).
+    pub(super) fixed_mul_hooks: HashMap<(IntType, u8), u32>,
 }
 
 impl Checker {
@@ -137,6 +139,7 @@ impl Checker {
             current_self_type: None,
             queue_spsc_accesses: Vec::new(),
             type_exit_fns: HashMap::new(),
+            fixed_mul_hooks: HashMap::new(),
         };
         checker.collect_items(file);
         checker.synthesize_exit_hooks();
@@ -232,6 +235,8 @@ struct FnLowerer<'a> {
     pub(super) expected_range: Option<IntRange>,
     /// Nesting depth of `unsafe { ... }` blocks (or `1` inside an `unsafe fn`).
     pub(super) unsafe_depth: usize,
+    /// True when `#[fixed_rounding(trunc)]` is active for this function (#114).
+    pub(super) fixed_rounding_trunc: bool,
 }
 
 impl<'a> FnLowerer<'a> {
@@ -294,6 +299,7 @@ impl<'a> FnLowerer<'a> {
             narrowed_locals: HashMap::new(),
             expected_range: None,
             unsafe_depth: 0,
+            fixed_rounding_trunc: false,
         }
     }
 

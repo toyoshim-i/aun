@@ -414,7 +414,7 @@ fn validate_fixed32_arithmetic(program: &IrProgram) -> Result<(), String> {
         if f.is_test { continue; }
         for inst in f.blocks.iter().flat_map(|b| &b.insts) {
             if let aun_ir::IrInst::BinOp {
-                op: op @ (aun_ir::IrBinOp::Mul | aun_ir::IrBinOp::Div),
+                op: op @ (aun_ir::IrBinOp::Mul | aun_ir::IrBinOp::MulFixedTrunc | aun_ir::IrBinOp::Div),
                 ty: aun_ir::IrType::Fixed { base: aun_ir::IntType::I32 | aun_ir::IntType::U32, frac_bits },
                 ..
             } = inst

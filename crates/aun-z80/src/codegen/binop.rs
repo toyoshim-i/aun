@@ -2368,8 +2368,8 @@ impl<'a> EmitCtx<'a> {
                     }
                 }
                 // Fixed-point 8-bit Mul / Div require intermediate widening by `frac_bits`
-                if frac_bits > 0 && matches!(op, IrBinOp::Mul | IrBinOp::Div) {
-                    if op == IrBinOp::Mul {
+                if frac_bits > 0 && matches!(op, IrBinOp::Mul | IrBinOp::MulFixedTrunc | IrBinOp::Div) {
+                    if matches!(op, IrBinOp::Mul | IrBinOp::MulFixedTrunc) {
                         if let (Some(&cl), Some(&cr)) =
                             (self.const_vals.get(&lhs), self.const_vals.get(&rhs))
                         {
@@ -2744,13 +2744,18 @@ impl<'a> EmitCtx<'a> {
                     return;
                 }
                 // Fixed-point 16-bit Mul / Div: widen intermediate by `frac_bits`
-                if frac_bits > 0 && matches!(op, IrBinOp::Mul | IrBinOp::Div) {
-                    if op == IrBinOp::Mul {
+                if frac_bits > 0 && matches!(op, IrBinOp::Mul | IrBinOp::MulFixedTrunc | IrBinOp::Div) {
+                    if matches!(op, IrBinOp::Mul | IrBinOp::MulFixedTrunc) {
                         if let (Some(&cl), Some(&cr)) =
                             (self.const_vals.get(&lhs), self.const_vals.get(&rhs))
                         {
                             let raw = if signed {
-                                ((cl as i16 as i64) * (cr as i16 as i64)) >> frac_bits
+                                let p = (cl as i16 as i64) * (cr as i16 as i64);
+                                if op == IrBinOp::MulFixedTrunc && p < 0 {
+                                    -((-p) >> frac_bits)
+                                } else {
+                                    p >> frac_bits
+                                }
                             } else {
                                 (((cl as u16 as u64) * (cr as u16 as u64)) >> frac_bits) as i64
                             };
@@ -2759,6 +2764,7 @@ impl<'a> EmitCtx<'a> {
                             self.emit_store_dst_hl(dst);
                             return;
                         }
+                        if op == IrBinOp::Mul || !signed {
                         let pow2_side = self
                             .const_vals
                             .get(&rhs)
@@ -3161,6 +3167,7 @@ impl<'a> EmitCtx<'a> {
                                 }
                             }
                         }
+                        }
                         if frac_bits <= 8 {
                             // Dedicated 24-bit fixed-point multiply: `HL` = lhs, `DE` = rhs
                             // (commutative), returns `HL` = bits 8..23 (exact Q8.8 result),
@@ -3174,18 +3181,54 @@ impl<'a> EmitCtx<'a> {
                                 self.emit_load_de_from(rhs);
                             }
                             self.runtime_needs.mulfix16 = true;
-                            let suffix = if signed { "s16" } else { "u16" };
-                            emit_inst!(
-                                self.asm,
-                                Call,
-                                b::symbol(format!("__aun_mulfix_{}", suffix))
-                            )
-                            .unwrap();
-                            if frac_bits < 8 {
-                                for _ in 0..(8 - frac_bits) {
-                                    emit_inst!(self.asm, Sla, b::r8(Reg8::E)).unwrap();
-                                    emit_inst!(self.asm, Rl, b::r8(Reg8::L)).unwrap();
-                                    emit_inst!(self.asm, Rl, b::r8(Reg8::H)).unwrap();
+                            if op == IrBinOp::MulFixedTrunc && signed && frac_bits == 8 {
+                                self.runtime_needs.mulfix16_trunc = true;
+                                emit_inst!(
+                                    self.asm,
+                                    Call,
+                                    b::symbol("__aun_mulfix_s16_trunc".to_string())
+                                )
+                                .unwrap();
+                            } else {
+                                let suffix = if signed { "s16" } else { "u16" };
+                                emit_inst!(
+                                    self.asm,
+                                    Call,
+                                    b::symbol(format!("__aun_mulfix_{}", suffix))
+                                )
+                                .unwrap();
+                                if frac_bits < 8 {
+                                    for _ in 0..(8 - frac_bits) {
+                                        emit_inst!(self.asm, Sla, b::r8(Reg8::E)).unwrap();
+                                        emit_inst!(self.asm, Rl, b::r8(Reg8::L)).unwrap();
+                                        emit_inst!(self.asm, Rl, b::r8(Reg8::H)).unwrap();
+                                    }
+                                    if op == IrBinOp::MulFixedTrunc && signed {
+                                        let done_lbl = self.fresh_label("mulfix_trunc_done");
+                                        emit_inst!(self.asm, Bit, b::imm(7), b::r8(Reg8::H))
+                                            .unwrap();
+                                        emit_inst!(
+                                            self.asm,
+                                            Jr,
+                                            b::symbol("z".to_string()),
+                                            b::arg(&done_lbl)
+                                        )
+                                        .unwrap();
+                                        emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::E))
+                                            .unwrap();
+                                        emit_inst!(self.asm, Or, b::r8(Reg8::A)).unwrap();
+                                        emit_inst!(
+                                            self.asm,
+                                            Jr,
+                                            b::symbol("z".to_string()),
+                                            b::arg(&done_lbl)
+                                        )
+                                        .unwrap();
+                                        emit_inst!(self.asm, Inc, b::r16(Reg16::HL)).unwrap();
+                                        self.asm
+                                            .emit_item(crate::lir::LirItem::Label(done_lbl))
+                                            .unwrap();
+                                    }
                                 }
                             }
                         } else {

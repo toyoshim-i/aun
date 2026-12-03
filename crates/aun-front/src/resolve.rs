@@ -137,19 +137,39 @@ impl Resolver {
         for item in raw_items {
             match item {
                 Item::Mod {
-                    attrs: _,
+                    attrs,
                     is_pub: mod_pub,
                     name: mod_name,
                     items: mod_items,
                     span,
                 } => {
-                    let Some(inner) = mod_items else {
+                    let Some(mut inner) = mod_items else {
                         self.diagnostics.push(Diagnostic::error(
                             format!("unresolved external module `mod {mod_name};` (only supported when loading files)"),
                             span,
                         ));
                         continue;
                     };
+                    // Propagate `#[fixed_rounding(...)]` from enclosing `mod` to inner `fn`/`mod`
+                    // items that do not override it.
+                    if let Some(fr_attr) = attrs.iter().find(|a| a.name == "fixed_rounding").cloned()
+                    {
+                        for it in &mut inner {
+                            match it {
+                                Item::Fn(f)
+                                    if !f.attrs.iter().any(|a| a.name == "fixed_rounding") =>
+                                {
+                                    f.attrs.push(fr_attr.clone());
+                                }
+                                Item::Mod {
+                                    attrs: mattrs, ..
+                                } if !mattrs.iter().any(|a| a.name == "fixed_rounding") => {
+                                    mattrs.push(fr_attr.clone());
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
                     if self.nodes[id].children.contains_key(&mod_name) {
                         self.diagnostics.push(Diagnostic::error(
                             format!("duplicate module `{mod_name}`"),

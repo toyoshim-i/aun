@@ -712,6 +712,8 @@ pub enum IrBinOp {
     Add,
     Sub,
     Mul,
+    /// Fixed-point multiplication rounding toward zero (truncating magnitude instead of flooring).
+    MulFixedTrunc,
     Div,
     Rem,
     BitAnd,

@@ -62,6 +62,7 @@ fn is_commutative(op: IrBinOp) -> bool {
         op,
         IrBinOp::Add
             | IrBinOp::Mul
+            | IrBinOp::MulFixedTrunc
             | IrBinOp::BitAnd
             | IrBinOp::BitOr
             | IrBinOp::BitXor

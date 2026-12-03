@@ -3268,7 +3268,7 @@ fn can_use_direct_djnz(
                 | IrInst::StateTransition { .. }
                 | IrInst::InlineAsm { .. } => return false,
                 IrInst::BinOp {
-                    op: IrBinOp::Mul | IrBinOp::Div | IrBinOp::Rem,
+                    op: IrBinOp::Mul | IrBinOp::MulFixedTrunc | IrBinOp::Div | IrBinOp::Rem,
                     ty,
                     ..
                 } if program.type_size(ty) >= 4 => return false,

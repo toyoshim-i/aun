@@ -40,6 +40,7 @@ const KNOWN_RUNTIME_SYMS: &[&str] = &[
     "__aun_muls16_32",
     "__aun_mulfix_u16",
     "__aun_mulfix_s16",
+    "__aun_mulfix_s16_trunc",
     "__aun_umulsat8",
     "__aun_umulsat16",
     "__aun_umulsat_wide",

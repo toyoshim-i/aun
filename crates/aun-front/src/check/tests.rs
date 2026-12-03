@@ -2705,3 +2705,67 @@ fn issue169_typed_fn_ptr_and_volatile_ref_typecheck() {
     .expect_err("wider clobbers must be rejected");
     assert!(err_clob.iter().any(|e| e.message.contains("clobbers")));
 }
+
+#[test]
+fn issue114_fixed_mul_hook_and_rounding_attr_validation() {
+    let src = r#"
+        extern "asm" {
+            #[fixed_mul(q8_8)]
+            #[wcet(120T)]
+            fn fmul_q88(a: q8_8 in HL, b: q8_8 in DE) -> q8_8 in HL clobbers(AF, BC, DE, HL);
+        }
+
+        pub fn use_hook(a: q8_8, b: q8_8) -> q8_8 {
+            a *% b
+        }
+
+        #[fixed_rounding(trunc)]
+        pub fn use_trunc(a: q10_6, b: q10_6) -> q10_6 {
+            a *% b
+        }
+    "#;
+    let prog = crate::compile_str(0, src).expect("fixed_mul and fixed_rounding should compile");
+    let hook_fn = prog.functions.iter().find(|f| f.name == "use_hook").unwrap();
+    assert!(
+        hook_fn.blocks.iter().any(|b| b
+            .insts
+            .iter()
+            .any(|i| matches!(i, aun_ir::IrInst::ExternCall { extern_fn: 0, .. }))),
+        "q8_8 multiply must lower to ExternCall when #[fixed_mul(q8_8)] is bound"
+    );
+    let trunc_fn = prog.functions.iter().find(|f| f.name == "use_trunc").unwrap();
+    assert!(
+        trunc_fn.blocks.iter().any(|b| b.insts.iter().any(|i| matches!(
+            i,
+            aun_ir::IrInst::BinOp {
+                op: aun_ir::IrBinOp::MulFixedTrunc,
+                ..
+            }
+        ))),
+        "#[fixed_rounding(trunc)] must emit MulFixedTrunc"
+    );
+
+    // Reject mismatched signature on #[fixed_mul(q8_8)].
+    let err_sig = crate::compile_str(
+        0,
+        r#"
+            extern "asm" {
+                #[fixed_mul(q8_8)]
+                fn bad_mul(a: u16 in HL, b: u16 in DE) -> u16 in HL;
+            }
+        "#,
+    )
+    .expect_err("signature mismatch must be rejected");
+    assert!(err_sig.iter().any(|e| e.message.contains("fixed_mul")));
+
+    // Reject invalid rounding mode.
+    let err_mode = crate::compile_str(
+        0,
+        r#"
+            #[fixed_rounding(ceil)]
+            pub fn bad(a: q8_8, b: q8_8) -> q8_8 { a *% b }
+        "#,
+    )
+    .expect_err("unknown rounding mode must fail");
+    assert!(err_mode.iter().any(|e| e.message.contains("fixed_rounding")));
+}

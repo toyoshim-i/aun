@@ -220,6 +220,7 @@ fn eval_binop(op: IrBinOp, mode: ArithMode, ty: &IrType, l: i64, r: i64) -> Opti
         IrBinOp::Le => Some(i64::from(l <= r)),
         IrBinOp::Gt => Some(i64::from(l > r)),
         IrBinOp::Ge => Some(i64::from(l >= r)),
+        IrBinOp::MulFixedTrunc => None,
     }
 }
 

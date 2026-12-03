@@ -16,6 +16,19 @@ impl<'a> FnLowerer<'a> {
 
     pub(super) fn lower_fn(&mut self, f: &FnDecl) {
         self.unsafe_depth = usize::from(f.is_unsafe);
+        self.fixed_rounding_trunc = false;
+        for attr in &f.attrs {
+            if attr.name == "fixed_rounding" {
+                match attr.args.as_slice() {
+                    [arg] if arg.trim() == "trunc" => self.fixed_rounding_trunc = true,
+                    [arg] if arg.trim() == "floor" => self.fixed_rounding_trunc = false,
+                    _ => self.checker.error(
+                        "`#[fixed_rounding(...)]` expects `trunc` or `floor`",
+                        attr.span,
+                    ),
+                }
+            }
+        }
         self.emit_param_range_asserts(f.span);
         // BCD values use the aggregate ABI but parameters retain value semantics.
         for p in &f.params {

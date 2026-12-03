@@ -1793,6 +1793,7 @@ fn fold_constants(func: &mut IrFunction, cfg: &OptConfig) -> bool {
                         match op {
                             IrBinOp::Add
                             | IrBinOp::Mul
+                            | IrBinOp::MulFixedTrunc
                             | IrBinOp::BitAnd
                             | IrBinOp::BitOr
                             | IrBinOp::BitXor

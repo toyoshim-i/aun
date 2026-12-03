@@ -446,6 +446,8 @@ asm!("ld a, (hl)", clobbers(A));
 | `#[budget(cyclesT)]` / `#[budget(name = cyclesT)]` | `fn` | Enforces static path-sensitive WCET cycle budget (checked by `aun-z80`) |
 | `#[wcet(cyclesT)]` | `extern "asm" fn` / `FnPtr` `type` alias | Declares worst-case T-state cost of an external assembly routine or typed function pointer for WCET analysis |
 | `#[stack(N)]` | `extern "asm" fn` / `FnPtr` `type` alias | Declares worst-case stack usage in bytes (excluding caller's 2-byte `CALL` return address) for an external assembly routine or typed function pointer (recorded as a user assumption in stack analysis) |
+| `#[fixed_mul(Type)]` | `extern "asm" fn` | Binds fixed-point `*` / `*%` for `Type` (e.g. `q8_8`, `q10_6`, or `fixed<i16, 8>`) to the declared external assembly routine (preserving its register ABI, `clobbers`, and rounding) |
+| `#[fixed_rounding(trunc\|floor)]` | `mod` / `fn` | Selects signed fixed-point multiplication rounding: `floor` (default, arithmetic shift toward −∞) or `trunc` (truncate magnitude toward zero) |
 | `#[max_iters(N)]` | `while` / `loop` / `for` / `extern "asm" fn` | Provides a compile-time iteration upper bound for WCET analysis |
 | `#[checks(off)]` / `#[checks(overflow = off)]` | `mod` / `fn` | Overrides dynamic check generation locally |
 | `#[panic_handler]` | `fn` | Reserved; attribute registration is not implemented. On Z80, use the `__aun_panic` assembly hook described below. |

@@ -225,7 +225,7 @@ fn est_inst_bytes(
                 }
             }
             match op {
-                IrBinOp::Mul | IrBinOp::Div | IrBinOp::Rem => 6,
+                IrBinOp::Mul | IrBinOp::MulFixedTrunc | IrBinOp::Div | IrBinOp::Rem => 6,
                 IrBinOp::Shl | IrBinOp::Shr => if wide { 4 } else { 3 },
                 _ => if wide { 4 } else { 2 },
             }
