@@ -22302,5 +22302,171 @@ fn z80_e2e_issue198_abs_i16_leaf_preserves_bc_and_uses_hl_directly() {
     assert_eq!(cpu.a, 0, "issue #198 runtime failed at step {}", cpu.a);
 }
 
+#[test]
+fn z80_e2e_issue199_narrowing_extern_clobbers_monotonic_and_no_adj_store_reload() {
+    let make_src = |clobbers: &str| {
+        format!(
+            r#"
+        struct Cap {{
+            fever_active: u8,
+        }}
+        struct S4State {{
+            storm_tmr: u16,
+            anim_tick: u8,
+            mat_sy: [u8; 4],
+            mat_hit: [u8; 4],
+            pet_cd: [u8; 4],
+            pet_vx: [i8; 4],
+            pet_vy: [i8; 4],
+            pet_sx: [u8; 4],
+            pet_sy: [u8; 4],
+        }}
+        static mut G_CAP: Cap = Cap {{ fever_active: 0u8 }};
+        static mut S4_STATE: S4State = S4State {{
+            storm_tmr: 0u16,
+            anim_tick: 0u8,
+            mat_sy: [0u8; 4],
+            mat_hit: [0u8; 4],
+            pet_cd: [0u8; 4],
+            pet_vx: [0i8; 4],
+            pet_vy: [0i8; 4],
+            pet_sx: [0u8; 4],
+            pet_sy: [0u8; 4],
+        }};
+
+        extern "asm" {{
+            fn _physics_rand16() -> u16 in de @ 0x4000 clobbers({clobbers});
+        }}
+
+        pub fn s4_step_ambient() {{
+            let storm: bool = G_CAP.fever_active != 0u8 || S4_STATE.storm_tmr > 0u16;
+            let t_base: u8 = if storm {{ S4_STATE.anim_tick << 1u8 }} else {{ S4_STATE.anim_tick }};
+            for i in 0u8..4u8 {{
+                let st: u8 = t_base +% (i *% 5u8);
+                S4_STATE.mat_sy[i] = (((st >> 3u8) *% 5u8) +% (i *% 3u8)) & 15u8;
+                if S4_STATE.mat_hit[i] > 0u8 {{ S4_STATE.mat_hit[i] = S4_STATE.mat_hit[i] -% 1u8; }}
+                if S4_STATE.pet_cd[i] > 0u8 {{ S4_STATE.pet_cd[i] = S4_STATE.pet_cd[i] -% 1u8; }}
+                let sway: i8 = if ((S4_STATE.anim_tick +% (i << 1u8)) & 8u8) != 0u8 {{ 2i8 }} else {{ -2i8 }};
+                let mut dvx: i8 = S4_STATE.pet_vx[i] + sway;
+                let mut dvy: i8 = S4_STATE.pet_vy[i];
+                if storm {{
+                    dvx = dvx << 1i8;
+                    dvy = dvy << 1i8;
+                }}
+                let mut nx: i16 = (S4_STATE.pet_sx[i] as i16) +% (dvx as i16);
+                let mut ny: i16 = (S4_STATE.pet_sy[i] as i16) +% (dvy as i16);
+                if ny >= 194i16 || nx < 26i16 || nx > 244i16 {{
+                    let r: u16 = _physics_rand16();
+                    nx = 72i16 +% ((r & 0x7Fu16) as i16);
+                    ny = 10i16 +% (((r >> 8u16) & 7u16) as i16);
+                    S4_STATE.pet_vx[i] = 0i8;
+                    S4_STATE.pet_vy[i] = 2i8;
+                }} else {{
+                    if S4_STATE.pet_vx[i] > 1i8 {{ S4_STATE.pet_vx[i] = S4_STATE.pet_vx[i] - 2i8; }}
+                    else if S4_STATE.pet_vx[i] < -1i8 {{ S4_STATE.pet_vx[i] = S4_STATE.pet_vx[i] + 2i8; }}
+                    else {{ S4_STATE.pet_vx[i] = 0i8; }}
+                    if S4_STATE.pet_vy[i] < 2i8 {{ S4_STATE.pet_vy[i] = S4_STATE.pet_vy[i] + 2i8; }}
+                }}
+                S4_STATE.pet_sx[i] = nx as u8;
+                S4_STATE.pet_sy[i] = ny as u8;
+            }}
+        }}
+
+        pub fn main() -> u8 {{
+            G_CAP.fever_active = 1u8;
+            S4_STATE.anim_tick = 4u8;
+            S4_STATE.pet_sx[0] = 100u8;
+            S4_STATE.pet_sy[0] = 50u8;
+            S4_STATE.pet_vx[0] = 3i8;
+            S4_STATE.pet_vy[0] = 1i8;
+            S4_STATE.pet_sx[1] = 250u8;
+            S4_STATE.pet_sy[1] = 50u8;
+            s4_step_ambient();
+            if S4_STATE.pet_sx[0] != 102u8 {{ return 1u8; }}
+            if S4_STATE.pet_sy[0] != 52u8 {{ return 2u8; }}
+            if S4_STATE.pet_vx[0] != 1i8 {{ return 3u8; }}
+            if S4_STATE.pet_vy[0] != 3i8 {{ return 4u8; }}
+            if S4_STATE.pet_sx[1] != 107u8 {{ return 5u8; }}
+            if S4_STATE.pet_sy[1] != 15u8 {{ return 6u8; }}
+            0u8
+        }}
+        "#
+        )
+    };
+
+    let has_adj_store_reload = |asm: &str| -> Option<String> {
+        let mut prev: Option<&str> = None;
+        for line in asm.lines() {
+            let t = line.trim();
+            if t.is_empty() || t.starts_with(';') {
+                continue;
+            }
+            if let Some(p) = prev
+                && let Some(slot) = p.strip_prefix("ld (").and_then(|s| s.strip_suffix("), a"))
+                && t == format!("ld a, ({slot})")
+            {
+                return Some(format!("{p}\n{t}"));
+            }
+            prev = Some(t);
+        }
+        None
+    };
+
+    let broad_src = make_src("A, B, C, D, E, H, L, F");
+    let narrow_src = make_src("A, D, E, H, L, F");
+
+    let broad_prog = aun_front::compile_str(0, &broad_src).expect("broad front");
+    let narrow_prog = aun_front::compile_str(0, &narrow_src).expect("narrow front");
+
+    let opts = CompileOptions::release();
+    let broad_out = aun_z80::compile_z80_with_options(&broad_prog, &[], opts.clone())
+        .expect("broad compile");
+    let narrow_out = aun_z80::compile_z80_with_options(&narrow_prog, &[], opts)
+        .expect("narrow compile");
+
+    assert!(
+        has_adj_store_reload(&broad_out.asm_listing).is_none(),
+        "issue #199: broad asm has adjacent store+reload: {:?}\n{}",
+        has_adj_store_reload(&broad_out.asm_listing),
+        broad_out.asm_listing
+    );
+    assert!(
+        has_adj_store_reload(&narrow_out.asm_listing).is_none(),
+        "issue #199: narrow asm has adjacent store+reload: {:?}\n{}",
+        has_adj_store_reload(&narrow_out.asm_listing),
+        narrow_out.asm_listing
+    );
+    assert!(
+        narrow_out.resident_bin.len() <= broad_out.resident_bin.len(),
+        "issue #199: narrowing _physics_rand16 clobbers grew binary from {} B to {} B\n--- BROAD ---\n{}\n--- NARROW ---\n{}",
+        broad_out.resident_bin.len(),
+        narrow_out.resident_bin.len(),
+        broad_out.asm_listing,
+        narrow_out.asm_listing
+    );
+
+    for (label, out) in [("broad", &broad_out), ("narrow", &narrow_out)] {
+        let mut cpu = Z80::new();
+        let mut hal = MockHal::default();
+        cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+            .copy_from_slice(&out.resident_bin);
+        // Stub _physics_rand16 at 0x4000: ld de, 0x0523; ret (0x11, 0x23, 0x05, 0xC9)
+        cpu.write8(0x4000, 0x11);
+        cpu.write8(0x4001, 0x23);
+        cpu.write8(0x4002, 0x05);
+        cpu.write8(0x4003, 0xC9);
+        cpu.pc = out.code_origin;
+        cpu.sp = 0xBFFF;
+        cpu.write8(0xFFFF, 0x76);
+        cpu.push16(0xFFFF);
+        cpu.halted = false;
+        while !cpu.halted {
+            assert!(cpu.steps < 50_000, "Z80 timeout on #199 ({label})");
+            cpu.step(&mut hal);
+        }
+        assert_eq!(cpu.a, 0, "issue #199 ({label}) runtime failed at step {}", cpu.a);
+    }
+}
+
 #[path = "support/lir_effects.rs"]
 mod lir_effects;

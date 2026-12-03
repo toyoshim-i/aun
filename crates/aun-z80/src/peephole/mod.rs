@@ -81,7 +81,8 @@ fn optimize_lines(
     no_bc_fns: &HashSet<String>,
 ) -> Vec<LirLine> {
     let mut lines: LineBuffer = lines.into();
-    for _ in 0..10 {
+    let mut converged = false;
+    for _ in 0..24 {
         let (next, changed1) = run_pass(&lines);
         let (next1b, changed1b) =
             eliminate_redundant_reg_reloads(&next, fn_private_ranges, fn_sb_ranges);
@@ -139,8 +140,14 @@ fn optimize_lines(
             && !changed3b
             && !changed4
         {
+            converged = true;
             break;
         }
+    }
+    if !converged {
+        let (next, _) = run_pass(&lines);
+        let (next, _) = eliminate_redundant_reg_reloads(&next, fn_private_ranges, fn_sb_ranges);
+        lines = next;
     }
     if !fn_private_ranges.is_empty() {
         lines = hoist_zero_reg_b(&lines, fn_private_ranges, no_bc_fns);

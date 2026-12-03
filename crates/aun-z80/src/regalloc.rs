@@ -1378,8 +1378,66 @@ pub fn allocate_fn_regs_full(
         let used = neighbors_use_mask(s, &slot_regs);
         match c.sz {
             1 => {
-                if let Some(reg) = pick_u8_reg(&c, used) {
-                    slot_regs.insert(c.slot, reg);
+                let mut tried = used;
+                while let Some(reg) = pick_u8_reg(&c, tried) {
+                    // Do not let a single long-lived `u8` local starve 2+ mutually non-interfering
+                    // `u8` neighbors that have no alternative register and whose combined score
+                    // exceeds `c.score` (e.g. an outer OSR IV stealing `B` from inner loop temps
+                    // once an extern's clobbers are narrowed).
+                    let mut starved = false;
+                    if !countdown_slots.contains(&c.slot) {
+                        let mut sim_regs = slot_regs.clone();
+                        let mut starved_score = 0isize;
+                        let mut starved_count = 0usize;
+                        for &nc in &cands[ci + 1..] {
+                            if nc.sz != 1 || !adj[s].contains(&(nc.slot as usize)) {
+                                continue;
+                            }
+                            let ns = nc.slot as usize;
+                            let nused = neighbors_use_mask(ns, &sim_regs);
+                            let can_use_reg = match reg {
+                                RegLoc::B => {
+                                    can_use_b
+                                        && !blocked_b[ns]
+                                        && is_profitable(nc.uses, nc.live_b)
+                                }
+                                RegLoc::C => {
+                                    can_use_c
+                                        && !blocked_c[ns]
+                                        && is_profitable(nc.uses, nc.live_c)
+                                }
+                                RegLoc::D => {
+                                    can_use_d
+                                        && !blocked_d[ns]
+                                        && is_profitable(nc.uses, nc.live_d)
+                                }
+                                RegLoc::E => {
+                                    can_use_e
+                                        && !blocked_e[ns]
+                                        && is_profitable(nc.uses, nc.live_e)
+                                }
+                                _ => false,
+                            };
+                            if !can_use_reg || nused.intersects(reg.mask()) {
+                                continue;
+                            }
+                            // Only count neighbors that would actually be spilled without `reg`.
+                            if pick_u8_reg(&nc, nused.union(reg.mask())).is_some() {
+                                continue;
+                            }
+                            sim_regs.insert(nc.slot, reg);
+                            starved_score += nc.score;
+                            starved_count += 1;
+                        }
+                        if starved_count >= 2 && starved_score > c.score {
+                            starved = true;
+                        }
+                    }
+                    if !starved {
+                        slot_regs.insert(c.slot, reg);
+                        break;
+                    }
+                    tried = tried.union(reg.mask());
                 }
             }
             2 => {
