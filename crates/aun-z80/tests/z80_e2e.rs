@@ -21292,5 +21292,108 @@ fn z80_e2e_granular_assert_and_range_checks_in_release() {
     assert!(extract_fn(&out_both.asm_listing, "check_ranged").contains("__aun_panic"));
 }
 
+#[test]
+fn z80_e2e_issue179_probe_blob_emits_overlay_pub_fn_aliases() {
+    // Regression for reopened #179: when a machine has a multi-space sibling state
+    // (`#[swap_boundary(MainRam, HighMainRam)]`), `probe_blob` assembles overlay blobs
+    // during multi-space spill sizing and must inject `ovl_fn_aliases` (`_name` and
+    // `#[export_name]`) before assembling `[overlay_asm]`.
+    let src = r#"
+        target t : z80 {
+            space MainRam     @ 0x0100..0x0600;
+            space HighMainRam @ 0xD800..0xDFFF;
+            stack MainStack   @ 0xBF80..0xBFFF;
+            on_swap(ops: &const [LoadOp]) => swap(ops);
+        }
+        fn swap(ops: &const [LoadOp]) { let _n: u16 = ops.len(); }
+        static mut HITS: u8 = 0u8;
+
+        #[no_callback]
+        extern "asm" {
+            #[overlay(Game::Play::Stage1)]
+            fn _s1_step() clobbers(A, B, C, D, E, H, L, F);
+        }
+
+        #[overlay(Game::Play::Stage1)]
+        pub fn stage1_asm_on_target_hit(v: u8) {
+            HITS = HITS +% v;
+        }
+
+        #[overlay(Game::Play::Stage1)]
+        #[export_name("_stage1_exp_hit")]
+        pub fn stage1_exp_hit_impl(v: u8) {
+            HITS = HITS +% v;
+        }
+
+        machine Game {
+            state Boot;
+            state Play {
+                #[swap_boundary]
+                state Stage1;
+                #[swap_boundary(MainRam, HighMainRam)]
+                state Stage5A;
+            }
+            transitions {
+                Boot -> Play::Stage1;
+                Boot -> Play::Stage5A;
+                Play::Stage1 -> Play::Stage5A;
+            }
+            on Boot {
+                fn go(&mut self) { goto Play::Stage1; }
+                fn go5a(&mut self) { goto Play::Stage5A; }
+                fn tick(&mut self) {}
+            }
+            on Play::Stage1 {
+                fn go(&mut self) {}
+                fn go5a(&mut self) { goto Play::Stage5A; }
+                fn tick(&mut self) { unsafe { _s1_step(); } }
+            }
+            on Play::Stage5A {
+                fn go(&mut self) {}
+                fn go5a(&mut self) {}
+                fn tick(&mut self) { HITS = HITS +% 1u8; }
+            }
+        }
+
+        static mut G: Game = Game::Boot;
+        pub fn main() -> u8 {
+            G.go();
+            G.tick();
+            G.go5a();
+            G.tick();
+            HITS
+        }
+    "#;
+    let ext = aun_z80::ExternalAsm {
+        name: "stage1_phys.s".to_string(),
+        source: r#"
+            .area _CODE
+            .globl _s1_step
+        _s1_step::
+            ld a, #3
+            call _stage1_asm_on_target_hit
+            ld a, #4
+            jp _stage1_exp_hit
+        "#
+        .to_string(),
+        owner_state: Some("Game::Play::Stage1".to_string()),
+        is_startup: false,
+    };
+    let prog = aun_front::compile_str(0, src).expect("front compile #179 probe_blob");
+    let out = aun_z80::compile_z80_with_external_asms(
+        &prog,
+        &[ext],
+        CompileOptions {
+            ram_base: 0xC000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("reopened #179: probe_blob must emit overlay pub fn and #[export_name] aliases");
+    assert!(
+        out.overlays.iter().any(|ov| ov.state_name == "Play::Stage1"),
+        "expected Play::Stage1 overlay"
+    );
+}
+
 #[path = "support/lir_effects.rs"]
 mod lir_effects;

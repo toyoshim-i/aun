@@ -1205,8 +1205,32 @@ pub fn compile_z80_with_external_asms(
             );
             superopt::optimize_lir(&mut ovl_lir_items, &mut ovl_lir_annots);
             lir::relax_jp_to_jr(&mut ovl_lir_items);
+            let mut ovl_fn_aliases: HashMap<String, String> = HashMap::new();
+            for &fid in &blob.fn_ids {
+                let f = &program.functions[fid];
+                if !f.is_test
+                    && !f.blocks.is_empty()
+                    && let Some(alias) = effective_fn_alias(f)
+                {
+                    ovl_fn_aliases.insert(analysis::z80_sym(&f.name), alias);
+                }
+            }
+            let ovl_aliased_items = if ovl_fn_aliases.is_empty() {
+                ovl_lir_items
+            } else {
+                let mut out = Vec::with_capacity(ovl_lir_items.len() + ovl_fn_aliases.len());
+                for item in ovl_lir_items {
+                    if let lir::LirItem::Label(ref lbl) = item
+                        && let Some(alias) = ovl_fn_aliases.get(lbl)
+                    {
+                        out.push(lir::LirItem::Label(alias.clone()));
+                    }
+                    out.push(item);
+                }
+                out
+            };
             let mut ovl_input = asm::AssemblyInput::new();
-            ovl_input.push_items(&ovl_lir_items);
+            ovl_input.push_items(&ovl_aliased_items);
             let mut external_text = String::new();
             codegen::append_overlay_external_asms(&mut external_text, blob, external_asms);
             ovl_input.push_external_text(&external_text);
