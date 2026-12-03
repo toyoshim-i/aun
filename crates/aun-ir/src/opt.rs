@@ -1034,6 +1034,7 @@ pub fn optimize_function_ssa_with_config(func: &mut IrFunction, cfg: &OptConfig)
         changed |= crate::sccp::sccp(func);
         changed |= crate::vrp::vrp_with_assertions(func, cfg.assertions_enabled);
         changed |= thread_phi_branches(func);
+        changed |= narrow_index_addr_u8_casts(func);
         changed |= crate::gvn::gvn(func);
         changed |= crate::licm::licm(func);
         changed |= crate::osr::osr_with_config(func, cfg.enable_osr_u8);
@@ -2005,6 +2006,42 @@ fn invert_cmp_op(op: IrBinOp) -> Option<IrBinOp> {
     }
 }
 
+/// Narrows `IndexAddr { index: Cast(u8 -> u16) }` directly to the underlying `u8` index.
+/// Running this in SSA before `gvn` ensures that sibling `IndexAddr`s exposed by `mem2reg`
+/// (e.g. `let bi = i as u16; if A[bi].f != 0 { A[bi].g = ... }`) share the same narrowed index
+/// and CSE together instead of diverging and spilling `bi`.
+fn narrow_index_addr_u8_casts(func: &mut IrFunction) -> bool {
+    let mut u8_zext_vals: HashMap<ValueId, ValueId> = HashMap::new();
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            if let IrInst::Cast {
+                dst,
+                val,
+                from_ty: IrType::Int(IntType::U8),
+                to_ty: IrType::Int(IntType::U16),
+            } = inst
+            {
+                u8_zext_vals.insert(*dst, *val);
+            }
+        }
+    }
+    if u8_zext_vals.is_empty() {
+        return false;
+    }
+    let mut changed = false;
+    for bb in &mut func.blocks {
+        for inst in &mut bb.insts {
+            if let IrInst::IndexAddr { index, .. } = inst
+                && let Some(&u8_v) = u8_zext_vals.get(index)
+            {
+                *index = u8_v;
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
 fn simplify_insts_and_branches(func: &mut IrFunction) -> bool {
     if func.blocks.is_empty() {
         return false;
@@ -2018,10 +2055,19 @@ fn simplify_insts_and_branches(func: &mut IrFunction) -> bool {
         HashMap::new();
     let mut const_bools: HashMap<ValueId, bool> = HashMap::new();
     let mut const_ints: HashMap<ValueId, i64> = HashMap::new();
+    let mut u8_zext_vals: HashMap<ValueId, ValueId> = HashMap::new();
 
     for &bi in cfg.rpo_indices() {
         for inst in &func.blocks[bi].insts {
             match inst {
+                IrInst::Cast {
+                    dst,
+                    val,
+                    from_ty: IrType::Int(IntType::U8),
+                    to_ty: IrType::Int(IntType::U16),
+                } => {
+                    u8_zext_vals.insert(*dst, *val);
+                }
                 IrInst::ConstBool { dst, val } => {
                     const_bools.insert(*dst, *val);
                 }
@@ -2103,6 +2149,10 @@ fn simplify_insts_and_branches(func: &mut IrFunction) -> bool {
                     len,
                     ..
                 } => {
+                    if let Some(&u8_v) = u8_zext_vals.get(index) {
+                        *index = u8_v;
+                        changed = true;
+                    }
                     if let Some(&c_idx) = const_ints.get(index)
                         && c_idx >= 0
                         && (*len == 0 || (c_idx as u64) < (*len as u64))

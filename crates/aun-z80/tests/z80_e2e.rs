@@ -21395,5 +21395,86 @@ fn z80_e2e_issue179_probe_blob_emits_overlay_pub_fn_aliases() {
     );
 }
 
+#[test]
+fn z80_e2e_issue187_const_table_reads_load_immediately_without_addr_spill() {
+    let src = r#"
+        const SX: [u8; 9] = [10u8, 20u8, 30u8, 40u8, 50u8, 60u8, 70u8, 80u8, 90u8];
+        const SY: [u8; 9] = [11u8, 21u8, 31u8, 41u8, 51u8, 61u8, 71u8, 81u8, 91u8];
+        const TX: [u8; 9] = [12u8, 22u8, 32u8, 42u8, 52u8, 62u8, 72u8, 82u8, 92u8];
+
+        static mut OUT: u8 = 0u8;
+
+        #[inline(never)]
+        fn aim(sx: u8, tx: u8, lim: i8) -> i8 {
+            (((tx as i16) -% (sx as i16)) >> 5i16) as i8 +% lim
+        }
+        #[inline(never)]
+        fn spawn(kind: u8, sx: u8, sy: u8, vx: i8, vy: i8, tmr: u8) {
+            OUT = kind +% sx +% sy +% (vx as u8) +% (vy as u8) +% tmr;
+        }
+
+        pub fn spawn_sword(p_idx: u8, lock_f: u8) {
+            let pi: u16 = p_idx as u16;
+            let sx: u8 = SX[pi];
+            let sy: u8 = SY[pi];
+            spawn(2u8, sx, sy, aim(sx, TX[pi], 3i8), 3i8, lock_f);
+        }
+
+        pub fn main() -> u8 {
+            spawn_sword(3u8, 7u8);
+            OUT
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front compile #187");
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("z80 release compile #187");
+
+    // Extract spawn_sword body and verify no 16-bit address spill (`ld (__aun_ram + ...), hl`).
+    let mut body = Vec::new();
+    let mut in_fn = false;
+    for line in out.asm_listing.lines() {
+        if line == "spawn_sword:" {
+            in_fn = true;
+            continue;
+        }
+        if in_fn {
+            if !line.is_empty()
+                && !line.starts_with(' ')
+                && !line.starts_with("spawn_sword_")
+                && line.ends_with(':')
+            {
+                break;
+            }
+            body.push(line);
+        }
+    }
+    let fn_asm = body.join("\n");
+    let hl_spills = fn_asm
+        .lines()
+        .filter(|l| l.contains("ld (__aun_ram +") && l.ends_with(", hl"))
+        .count();
+    assert_eq!(
+        hl_spills, 0,
+        "issue #187: spawn_sword should not spill 16-bit index/element addresses to RAM:\n{fn_asm}"
+    );
+
+    // Runtime verification.
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.pc = *out.symbols.get("main").expect("main symbol");
+    cpu.sp = 0xBFFF;
+    cpu.write8(0xFFFF, 0x76);
+    cpu.push16(0xFFFF);
+    cpu.halted = false;
+    while !cpu.halted {
+        assert!(cpu.steps < 50_000, "Z80 timeout on #187");
+        cpu.step(&mut hal);
+    }
+    // SX[3]=40, SY[3]=41, TX[3]=42 -> aim(40,42,3) = ((42-40)>>5)+3 = 3 -> OUT = 2+40+41+3+3+7 = 96
+    assert_eq!(cpu.a, 96, "issue #187 runtime mismatch");
+}
+
 #[path = "support/lir_effects.rs"]
 mod lir_effects;

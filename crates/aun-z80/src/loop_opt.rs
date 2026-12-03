@@ -8575,10 +8575,25 @@ pub fn schedule_loads_near_use_with_context(
                             ty,
                             volatile: false,
                             ..
-                        } => Some(MoveKind::LoadPtr(
-                            *addr,
-                            type_size_opt(ty, structs, machines),
-                        )),
+                        } => {
+                            let load_sz = type_size_opt(ty, structs, machines);
+                            // Do not sink a scalar LoadPtr away from a same-BB IndexAddr that
+                            // produces its address: IndexAddr is not sunk alongside it, so
+                            // separating them keeps a 2-byte pointer live across sibling
+                            // address calculations and forces address/index spills (#187).
+                            let fed_by_same_bb_index = load_sz.is_some_and(|s| s <= 2)
+                                && func.blocks[bi].insts[..ii].iter().any(|prev| {
+                                    matches!(prev, IrInst::IndexAddr { dst: a, .. } if a == addr)
+                                })
+                                && !func.blocks[bi].insts[ii + 1..]
+                                    .iter()
+                                    .any(|later| later.uses_val(*addr));
+                            if fed_by_same_bb_index {
+                                None
+                            } else {
+                                Some(MoveKind::LoadPtr(*addr, load_sz))
+                            }
+                        }
                         _ => None,
                     }
                 };
