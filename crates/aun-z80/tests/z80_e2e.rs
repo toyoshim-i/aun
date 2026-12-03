@@ -22030,5 +22030,87 @@ fn z80_e2e_issue197_bool_and_chain_head_fuses_branch() {
     assert_eq!(cpu.a, 0, "issue #197 runtime failed at step {}", cpu.a);
 }
 
+#[test]
+fn z80_e2e_issue195_single_static_array_loop_uses_ptr_iv_and_djnz() {
+    let src = r#"
+        pub struct St { a: u8, cd: [u8; 3], flash: [u8; 5] }
+        static mut ST: St = St {
+            a: 9u8,
+            cd: [0u8, 1u8, 5u8],
+            flash: [0u8, 3u8, 0u8, 2u8, 1u8],
+        };
+
+        #[inline(never)]
+        pub fn tick() {
+            for bi in 0u8..3u8 {
+                ST.cd[bi] = ST.cd[bi] -| 1u8;
+            }
+            for i in 0u8..5u8 {
+                if ST.flash[i] > 0u8 { ST.flash[i] = ST.flash[i] -% 1u8; }
+            }
+        }
+
+        pub fn main() -> u8 {
+            tick();
+            if ST.cd[0] != 0u8 { return 1u8; }
+            if ST.cd[1] != 0u8 { return 2u8; }
+            if ST.cd[2] != 4u8 { return 3u8; }
+            if ST.flash[0] != 0u8 { return 4u8; }
+            if ST.flash[1] != 2u8 { return 5u8; }
+            if ST.flash[2] != 0u8 { return 6u8; }
+            if ST.flash[3] != 1u8 { return 7u8; }
+            if ST.flash[4] != 0u8 { return 8u8; }
+            0u8
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #195");
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("z80 release compile #195");
+
+    let mut body = Vec::new();
+    let mut in_fn = false;
+    for line in out.asm_listing.lines() {
+        if line == "tick:" {
+            in_fn = true;
+            continue;
+        }
+        if in_fn {
+            if !line.is_empty()
+                && !line.starts_with(' ')
+                && !line.starts_with("tick_")
+                && line.ends_with(':')
+            {
+                break;
+            }
+            body.push(line);
+        }
+    }
+    let fn_asm = body.join("\n");
+    assert_eq!(
+        fn_asm.matches("djnz ").count(),
+        2,
+        "issue #195: both single-array constant-trip loops must use djnz:\n{fn_asm}"
+    );
+    assert!(
+        !fn_asm.contains("add hl, de"),
+        "issue #195: single-array loops must use a pointer IV instead of recomputing &ARR[i] with add hl, de:\n{fn_asm}"
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.pc = out.code_origin;
+    cpu.sp = 0xBFFF;
+    cpu.write8(0xFFFF, 0x76);
+    cpu.push16(0xFFFF);
+    cpu.halted = false;
+    while !cpu.halted {
+        assert!(cpu.steps < 50_000, "Z80 timeout on #195");
+        cpu.step(&mut hal);
+    }
+    assert_eq!(cpu.a, 0, "issue #195 runtime failed at step {}", cpu.a);
+}
+
 #[path = "support/lir_effects.rs"]
 mod lir_effects;

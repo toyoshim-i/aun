@@ -6786,6 +6786,90 @@ pub fn reduce_loop_index_addrs_with_globals(
             };
             gid.is_some_and(|id| globals.get(id as usize).is_some_and(|gd| gd.align >= 256))
         };
+        let u8_countdown_iv_body_dead = |iv_slot: SlotId| -> bool {
+            if has_inner_loop || has_call {
+                return false;
+            }
+            if !func
+                .locals
+                .iter()
+                .any(|l| l.id == iv_slot && l.ty == IrType::Int(IntType::U8))
+            {
+                return false;
+            }
+            if init_cache.get(&iv_slot).copied().flatten() != Some(0)
+                || iv_candidates.get(&iv_slot).map(|&(_, s)| s) != Some(1)
+            {
+                return false;
+            }
+            let Some(ub) = find_loop_iv_upper_bound(func, header, &body, iv_slot, &consts) else {
+                return false;
+            };
+            if !(2..=255).contains(&ub) {
+                return false;
+            }
+            // Must not be read after the loop.
+            for bb in &func.blocks {
+                if !body.contains(&bb.id)
+                    && bb.id != preheader_id
+                    && !cfg.dominates(bb.id, preheader_id)
+                    && bb
+                        .insts
+                        .iter()
+                        .any(|i| matches!(i, IrInst::LoadLocal { slot, .. } if *slot == iv_slot))
+                {
+                    return false;
+                }
+            }
+            let (latch_store_ii, _) = iv_candidates[&iv_slot];
+            let latch_add_val = match &func.blocks[bb_idx_map[&latch]].insts[latch_store_ii] {
+                IrInst::StoreLocal { val, .. } => *val,
+                _ => return false,
+            };
+            let mut iv_loads_in_body: Vec<(BlockId, ValueId)> = Vec::new();
+            for &bid in &body {
+                if bid == header {
+                    continue;
+                }
+                let Some(&bi) = bb_idx_map.get(&bid) else {
+                    continue;
+                };
+                for inst in &func.blocks[bi].insts {
+                    if let IrInst::LoadLocal { dst, slot, .. } = inst
+                        && *slot == iv_slot
+                    {
+                        iv_loads_in_body.push((bid, *dst));
+                    }
+                }
+            }
+            for (lbid, lval) in iv_loads_in_body {
+                for &bid in &body {
+                    let Some(&bi) = bb_idx_map.get(&bid) else {
+                        continue;
+                    };
+                    let bb = &func.blocks[bi];
+                    if matches!(
+                        bb.term,
+                        Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } if v == lval
+                    ) {
+                        return false;
+                    }
+                    for (ii, inst) in bb.insts.iter().enumerate() {
+                        if !inst.uses_val(lval) {
+                            continue;
+                        }
+                        if bid == latch && inst.dst() == Some(latch_add_val) && lbid == latch {
+                            continue;
+                        }
+                        if group_site_set.contains(&(bid, ii)) {
+                            continue;
+                        }
+                        return false;
+                    }
+                }
+            }
+            true
+        };
         let has_ref_param = func
             .locals
             .iter()
@@ -6817,7 +6901,11 @@ pub fn reduce_loop_index_addrs_with_globals(
             {
                 return false;
             }
-            g.elem_size >= 2 || g.sites.len() >= 2 || g.is_runtime_ptr || dead
+            g.elem_size >= 2
+                || g.sites.len() >= 2
+                || g.is_runtime_ptr
+                || dead
+                || u8_countdown_iv_body_dead(g.iv_slot)
         });
         if groups.is_empty() {
             continue;
