@@ -1656,13 +1656,12 @@ fn collapse_tail_calls_lir(
             LirItem::Inst(_) => {}
         }
         if !in_inline_asm
-            && !sp_unknown
-            && sp_depth == 0
             && let LirItem::Inst(LirInst::Call {
                 cond: None,
                 target,
             }) = &items[i]
             && !forbidden_calls.contains(target.as_str())
+            && ((!sp_unknown && sp_depth == 0) || target.starts_with("__aun_out_"))
         {
             let target = target.clone();
             let mut j = i + 1;
@@ -1699,7 +1698,20 @@ fn collapse_tail_calls_lir(
             }
         }
         if let LirItem::Inst(inst) = &items[i] {
-            update_sp_state_lir(inst, &mut sp_depth, &mut sp_unknown);
+            // A callee-cleanup stack-argument extern (`forbidden_calls`) pops its own pushed
+            // stack arguments on return, restoring SP balance for subsequent tail calls (#201).
+            if !in_inline_asm
+                && let LirInst::Call {
+                    cond: None,
+                    target,
+                } = inst
+                && forbidden_calls.contains(target.as_str())
+            {
+                sp_depth = 0;
+                sp_unknown = false;
+            } else {
+                update_sp_state_lir(inst, &mut sp_depth, &mut sp_unknown);
+            }
         }
     }
     if drop.iter().any(|&d| d) {
@@ -2223,16 +2235,21 @@ tail_caller:
         let mut forbidden = HashSet::new();
         forbidden.insert("_stack_callee".to_string());
         outline_lir_with_forbidden_calls(&mut items, &forbidden);
-        let in_helper = items
-            .iter()
-            .skip_while(|it| !matches!(it, LirItem::Label(l) if l.starts_with("__aun_out_")))
-            .any(|it| {
-                matches!(
+        let mut cur_in_helper = false;
+        let mut in_helper = false;
+        for it in &items {
+            if let LirItem::Label(l) = it {
+                cur_in_helper = l.starts_with("__aun_out_");
+            } else if cur_in_helper
+                && matches!(
                     it,
                     LirItem::Inst(LirInst::Call { target, .. } | LirInst::Jp { target, .. })
                         if target == "_stack_callee"
                 )
-            });
+            {
+                in_helper = true;
+            }
+        }
         assert!(
             !in_helper,
             "outlined helpers must not contain call/jp to stack-arg callee:\n{items:?}"
@@ -2957,5 +2974,40 @@ fn_a:
         let pos_a = out.find("fn_a:").unwrap();
         let pos_b = out.find("fn_b:").unwrap();
         assert!(pos_a < pos_b, "fn_a must precede fn_b:\n{out}");
+    }
+
+    #[test]
+    fn issue201_tail_calls_after_stack_arg_extern_and_outlined_helpers() {
+        let asm = "\
+s5b_check_crescendo:
+    ld a, 0x7A
+    push af
+    inc sp
+    call _physics_spawn_particles
+    ld a, 0x08
+    call stage_common_set_event
+    ld a, 0x08
+    call sfx_play
+    ret
+
+stage_common_start_fever:
+    ld a, 0x08
+    call sfx_play
+    call __aun_out_3
+    ret
+";
+        let mut items = parse_zilog_to_lir(asm);
+        let mut forbidden = HashSet::new();
+        forbidden.insert("_physics_spawn_particles".to_string());
+        collapse_tail_calls_lir(&mut items, &forbidden, None);
+        let out = crate::lir::format_zilog_lir(&items);
+        assert!(
+            out.contains("jp sfx_play") && !out.contains("call sfx_play\n    ret"),
+            "issue #201(b): final call after callee-cleanup stack-arg call must become jp:\n{out}"
+        );
+        assert!(
+            out.contains("jp __aun_out_3") && !out.contains("call __aun_out_3"),
+            "issue #201(a): trailing call to outlined helper must become jp:\n{out}"
+        );
     }
 }
