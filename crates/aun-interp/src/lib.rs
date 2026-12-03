@@ -3739,4 +3739,41 @@ mod bcd_fast_boundary_tests {
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].1, TestOutcome::Passed, "{:?}", results);
     }
+
+    #[test]
+    fn issue103_soa_pool_alloc_iter_get_and_free_interp() {
+        let src = r#"
+            struct Bullet {
+                x: u8,
+                y: u8,
+                vx: u8,
+            }
+
+            #[layout(soa, align(256))]
+            static mut BULLETS: Pool<Bullet, 8>;
+
+            #[test]
+            fn test_soa_pool() {
+                let h0: Handle<Bullet> = BULLETS.alloc_or_panic(Bullet { x: 10u8, y: 20u8, vx: 3u8 });
+                let h1: Handle<Bullet> = BULLETS.alloc_or_panic(Bullet { x: 40u8, y: 50u8, vx: 5u8 });
+                for b in BULLETS.iter_mut() {
+                    b.x = b.x +% b.vx;
+                }
+                assert!(BULLETS.get(h0).x == 13u8);
+                assert!(BULLETS.get(h1).x == 45u8);
+                BULLETS.get_mut(h0).y = 99u8;
+                assert!(BULLETS.get(h0).y == 99u8);
+                BULLETS.free(h0);
+                let mut sum: u8 = 0u8;
+                for h in BULLETS.iter_handles() {
+                    sum = sum +% BULLETS.get(h).x;
+                }
+                assert!(sum == 45u8);
+            }
+        "#;
+        let prog = aun_front::compile_str(0, src).expect("front compile");
+        let results = Interpreter::new().run_tests(&prog);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].1, TestOutcome::Passed, "{:?}", results);
+    }
 }

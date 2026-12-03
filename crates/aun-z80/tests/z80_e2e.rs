@@ -20290,5 +20290,74 @@ custom_fmul_q88::
     assert_eq!(cpu2.hl(), 0x0300, "Z80 hook mismatch on #114:\n{}", out_h.asm_listing);
 }
 
+#[test]
+fn z80_e2e_issue103_soa_pool_aligned_field_arrays() {
+    let src = r#"
+        struct Bullet {
+            x: u8,
+            y: u8,
+            vx: u8,
+        }
+
+        #[layout(soa, align(256))]
+        static mut BULLETS: Pool<Bullet, 8>;
+
+        pub fn main() -> u16 {
+            let h0: Handle<Bullet> = BULLETS.alloc_or_panic(Bullet { x: 10u8, y: 20u8, vx: 3u8 });
+            let h1: Handle<Bullet> = BULLETS.alloc_or_panic(Bullet { x: 40u8, y: 50u8, vx: 5u8 });
+            for b in BULLETS.iter_mut() {
+                b.x = b.x +% b.vx;
+            }
+            BULLETS.get_mut(h0).y = 77u8;
+            let a: u8 = BULLETS.get(h0).x +% BULLETS.get(h0).y; // 13 + 77 = 90 (0x5A)
+            BULLETS.free(h0);
+            let mut bsum: u8 = 0u8;
+            for h in BULLETS.iter_handles() {
+                bsum = bsum +% BULLETS.get(h).x; // 45 (0x2D)
+            }
+            ((a as u16) << 8u16) | (bsum as u16)
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front");
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0x9000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("z80");
+    // Verify per-field arrays exist and are 256-byte aligned!
+    for fname in ["__soa_BULLETS_x", "__soa_BULLETS_y", "__soa_BULLETS_vx"] {
+        let g = out
+            .globals
+            .iter()
+            .find(|g| g.name == fname)
+            .unwrap_or_else(|| panic!("missing SoA field global `{fname}`"));
+        assert_eq!(
+            g.addr & 0xFF,
+            0,
+            "SoA field global `{fname}` at 0x{:04X} must be 256-byte aligned",
+            g.addr
+        );
+    }
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.sp = 0xBFFF;
+    cpu.write8(0xFFFF, 0x76);
+    cpu.push16(0xFFFF);
+    cpu.pc = out.code_origin;
+    cpu.halted = false;
+    while !cpu.halted {
+        assert!(cpu.steps < 50_000, "Z80 timeout on #103:\n{}", out.asm_listing);
+        cpu.step(&mut hal);
+    }
+    assert_eq!(cpu.hl(), 0x5A2D, "Z80 mismatch on #103:\n{}", out.asm_listing);
+}
+
 #[path = "support/lir_effects.rs"]
 mod lir_effects;

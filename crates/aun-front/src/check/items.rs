@@ -1245,10 +1245,15 @@ impl Checker {
                         }
                     }
                     let mut align = 1u16;
+                    let mut soa = false;
                     let mut space_attr: Option<String> = None;
                     for attr in &st.attrs {
                         if attr.name == "layout" {
-                            if let Some(n) = self.parse_layout_align(attr) {
+                            let (s, a) = self.parse_layout_attr(attr);
+                            if s {
+                                soa = true;
+                            }
+                            if let Some(n) = a {
                                 align = n;
                             }
                         } else if attr.name == "align"
@@ -1322,9 +1327,28 @@ impl Checker {
                     let id = self.program.globals.len() as u32;
                     self.global_ids
                         .insert(st.name.clone(), (id, ty.clone(), st.is_mut));
+                    let mut storage_ty = ty.clone();
+                    let mut storage_init = init;
+                    if soa {
+                        if let Some((bty, binit)) = self.register_soa_pool_fields(
+                            id,
+                            &st.name,
+                            &ty,
+                            st.is_mut,
+                            align,
+                            effective_space.clone(),
+                            None,
+                            owned_by_irq.clone(),
+                            false,
+                            st.span,
+                        ) {
+                            storage_ty = bty;
+                            storage_init = binit;
+                        }
+                    }
                     self.program.globals.push(IrGlobal {
                         name: st.name.clone(),
-                        ty,
+                        ty: storage_ty,
                         is_pub: st.is_exported,
                         mutable: st.is_mut,
                         in_rom,
@@ -1332,15 +1356,27 @@ impl Checker {
                         fixed_addr,
                         is_extern: false,
                         align,
-                        soa: false,
-                        space: effective_space,
+                        soa,
+                        space: effective_space.clone(),
                         owner_state: None,
-                        owned_by_irq,
+                        owned_by_irq: owned_by_irq.clone(),
                         export_name,
                         zero_on_enter: false,
                         export_asm_layout,
-                        init,
+                        init: storage_init,
                     });
+                    if soa {
+                        self.push_soa_pool_field_globals(
+                            id,
+                            &st.name,
+                            st.is_mut,
+                            align,
+                            effective_space,
+                            None,
+                            owned_by_irq,
+                            false,
+                        );
+                    }
                 }
                 Item::Machine(m) => {
                     let mid = self.machine_ids[&m.name];
@@ -1359,10 +1395,15 @@ impl Checker {
                                 }
                             }
                             let mut align = 1u16;
+                            let mut soa = false;
                             let mut space_attr: Option<String> = None;
                             for attr in &st.attrs {
                                 if attr.name == "layout" {
-                                    if let Some(n) = self.parse_layout_align(attr) {
+                                    let (s, a) = self.parse_layout_attr(attr);
+                                    if s {
+                                        soa = true;
+                                    }
+                                    if let Some(n) = a {
                                         align = n;
                                     }
                                 } else if attr.name == "align"
@@ -1425,9 +1466,28 @@ impl Checker {
                                 .and_then(|e| self.eval_fixed_addr(e, "static"));
                             self.state_globals
                                 .insert((mid, sid, st.name.clone()), (gid, ty.clone(), st.is_mut));
+                            let mut storage_ty = ty.clone();
+                            let mut storage_init = init;
+                            if soa {
+                                if let Some((bty, binit)) = self.register_soa_pool_fields(
+                                    gid,
+                                    &mangled,
+                                    &ty,
+                                    st.is_mut,
+                                    align,
+                                    effective_space.clone(),
+                                    Some((mid, sid)),
+                                    owned_by_irq.clone(),
+                                    zero_on_enter,
+                                    st.span,
+                                ) {
+                                    storage_ty = bty;
+                                    storage_init = binit;
+                                }
+                            }
                             self.program.globals.push(IrGlobal {
-                                name: mangled,
-                                ty,
+                                name: mangled.clone(),
+                                ty: storage_ty,
                                 is_pub: st.is_exported,
                                 mutable: st.is_mut,
                                 in_rom: false,
@@ -1435,15 +1495,27 @@ impl Checker {
                                 fixed_addr,
                                 is_extern: false,
                                 align,
-                                soa: false,
-                                space: effective_space,
+                                soa,
+                                space: effective_space.clone(),
                                 owner_state: Some((mid, sid)),
-                                owned_by_irq,
+                                owned_by_irq: owned_by_irq.clone(),
                                 export_name,
                                 zero_on_enter,
                                 export_asm_layout,
-                                init,
+                                init: storage_init,
                             });
+                            if soa {
+                                self.push_soa_pool_field_globals(
+                                    gid,
+                                    &mangled,
+                                    st.is_mut,
+                                    align,
+                                    effective_space,
+                                    Some((mid, sid)),
+                                    owned_by_irq,
+                                    zero_on_enter,
+                                );
+                            }
                         }
                     }
                     // Register shared methods
@@ -2686,14 +2758,13 @@ impl Checker {
         Some(prefix)
     }
 
-    /// Returns the alignment requested by `#[layout(...)]`, rejecting any other argument
-    /// instead of silently ignoring it.
-    fn parse_layout_align(&mut self, attr: &Attr) -> Option<u16> {
+    /// Returns `(soa, align)` requested by `#[layout(...)]`, rejecting any unknown argument.
+    fn parse_layout_attr(&mut self, attr: &Attr) -> (bool, Option<u16>) {
+        let mut soa = false;
         let mut align = None;
         for arg in &attr.args {
             if arg == "soa" {
-                // TODO(#103): implement the SoA pool layout and accept it again.
-                self.error("`#[layout(soa)]` is not implemented yet; remove `soa`", attr.span);
+                soa = true;
             } else if let Some(n) = arg
                 .strip_prefix("align(")
                 .and_then(|s| s.strip_suffix(')'))
@@ -2704,7 +2775,122 @@ impl Checker {
                 self.error(format!("unknown `#[layout]` argument `{arg}`"), attr.span);
             }
         }
-        align
+        (soa, align)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn register_soa_pool_fields(
+        &mut self,
+        pool_gid: u32,
+        pool_name: &str,
+        ty: &IrType,
+        is_mut: bool,
+        align: u16,
+        space: Option<String>,
+        owner_state: Option<(u32, u8)>,
+        owned_by_irq: Option<String>,
+        zero_on_enter: bool,
+        span: Span,
+    ) -> Option<(IrType, Vec<u8>)> {
+        let IrType::Pool { elem, capacity } = ty else {
+            self.error(
+                "`#[layout(soa)]` requires a `Pool<Struct, N>` with a struct element type",
+                span,
+            );
+            return None;
+        };
+        let IrType::Struct(sid) = elem.as_ref() else {
+            self.error(
+                "`#[layout(soa)]` requires a `Pool<Struct, N>` with a struct element type",
+                span,
+            );
+            return None;
+        };
+        if self.bit_structs.contains_key(sid) {
+            self.error(
+                "`#[layout(soa)]` is not supported on `#[bits]` packed structs",
+                span,
+            );
+            return None;
+        }
+        let sdef = self.program.structs[*sid as usize].clone();
+        if sdef.fields.is_empty() {
+            self.error(
+                "`#[layout(soa)]` requires a struct with at least one field",
+                span,
+            );
+            return None;
+        }
+        // Note: `pool_gid` will be pushed by caller right after this function returns, so
+        // field globals start at `pool_gid + 1`! Wait: we must push field globals AFTER
+        // the caller pushes the pool global so `pool_gid` matches its index in `program.globals`!
+        let mut fields = Vec::with_capacity(sdef.fields.len());
+        let mut next_gid = pool_gid + 1;
+        for (fname, fty, foff) in &sdef.fields {
+            fields.push((fname.clone(), next_gid, fty.clone(), *foff));
+            next_gid += 1;
+        }
+        self.soa_pools.insert(
+            pool_gid,
+            SoaPoolInfo {
+                struct_id: *sid,
+                capacity: *capacity,
+                fields,
+            },
+        );
+        let _ = (pool_name, is_mut, align, space, owner_state, owned_by_irq, zero_on_enter);
+        let bm_bytes = usize::from(capacity.div_ceil(8));
+        Some((
+            IrType::Pool {
+                elem: Box::new(IrType::Unit),
+                capacity: *capacity,
+            },
+            vec![0u8; bm_bytes],
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_soa_pool_field_globals(
+        &mut self,
+        pool_gid: u32,
+        pool_name: &str,
+        is_mut: bool,
+        align: u16,
+        space: Option<String>,
+        owner_state: Option<(u32, u8)>,
+        owned_by_irq: Option<String>,
+        zero_on_enter: bool,
+    ) {
+        let Some(info) = self.soa_pools.get(&pool_gid).cloned() else {
+            return;
+        };
+        for (fname, expected_gid, fty, _) in &info.fields {
+            debug_assert_eq!(self.program.globals.len() as u32, *expected_gid);
+            let arr_ty = IrType::Array {
+                elem: Box::new(fty.clone()),
+                len: info.capacity,
+            };
+            let arr_sz = self.program.type_size(&arr_ty) as usize;
+            self.program.globals.push(IrGlobal {
+                name: format!("__soa_{pool_name}_{fname}"),
+                ty: arr_ty,
+                is_pub: false,
+                mutable: is_mut,
+                in_rom: false,
+                volatile: false,
+                fixed_addr: None,
+                is_extern: false,
+                align,
+                soa: false,
+                space: space.clone(),
+                owner_state,
+                owned_by_irq: owned_by_irq.clone(),
+                export_name: None,
+                zero_on_enter,
+                export_asm_layout: None,
+                init: vec![0u8; arr_sz],
+            });
+        }
     }
 
     fn parse_zero_on_enter(&mut self, attrs: &[Attr], is_mut: bool, in_state: bool) -> bool {

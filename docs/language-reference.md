@@ -222,8 +222,7 @@ Aun achieves static memory safety with **zero lifetime annotations** by restrict
 `Pool<T, N>` is a statically allocated fixed-capacity object pool. The current implementation supports `1 <= N <= 255`; capacities of 256 or more and 2-byte handles are not yet implemented and are rejected.
 
 ```aun
-// TODO(#103): restore `#[layout(soa, align(256))]` once SoA pools are implemented.
-#[layout(align(256))]
+#[layout(soa, align(256))]
 static mut BALLS: Pool<Ball, 16>;
 ```
 
@@ -243,9 +242,9 @@ static mut BALLS: Pool<Ball, 16>;
   - Liveness is read when the traversal reaches a slot, so the body may free the current slot (do not use `item` after freeing its slot), and a slot allocated ahead of the traversal is visited.
 
 ### 4.3 `#[layout(soa, align(256))]`
-*(Not yet implemented: the compiler rejects `soa`, and pools keep their array-of-structs layout. Tracked in issue `#103`. The rest of this section describes the intended design.)*
 
-- Transforms `Pool<Struct, N>` into one contiguous array per field, each aligned to a 256-byte boundary (`0xXX00`).
+- Transforms `Pool<Struct, N>` (for non-`#[bits]` structs) into a bitmap global plus one contiguous array per struct field, each aligned to `align(N)` (e.g. a 256-byte boundary `0xXX00`).
+- Individual fields are accessed via `pool.get(h).field`, `pool.get_mut(h).field`, or `for b in pool.iter_mut() { b.field ... }`. Because fields are stored in separate arrays, taking a whole-struct `&Struct` / `&mut Struct` reference to an SoA pool element is rejected at compile time.
 - On Z80, accessing `pool[h].field` compiles to:
   ```z80
   LD H, hi(POOL_FIELD_BASE)
@@ -429,7 +428,7 @@ asm!("ld a, (hl)", clobbers(A));
 
 | Attribute | Target | Effect |
 | :--- | :--- | :--- |
-| `#[layout(align(N))]` | `Pool` / `static` | Aligns the storage to `N` bytes (TODO(#103): `soa` is not yet implemented, see 4.3) |
+| `#[layout(soa, align(N))]` / `#[layout(align(N))]` | `Pool` / `static` | Aligns storage to `N` bytes and (with `soa` on `Pool<Struct, N>`) lays out each struct field as a separate contiguous array (see 4.3) |
 | `#[align(N)]` | `static` / `struct` | Forces address alignment to power-of-two `N` |
 | `#[strict_transitions]` | `mod` / `machine` | Forbids dynamic `.goto()`; requires statically narrowed transitions |
 | `#[smc]` | `machine` / `fn` | Permits self-modifying code (`JP xxxx` dispatch) when placed in RAM |

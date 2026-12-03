@@ -71,6 +71,13 @@ impl BorrowPlace {
     }
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct SoaPoolInfo {
+    pub struct_id: u32,
+    pub capacity: u16,
+    pub fields: Vec<(String, u32, IrType, u16)>,
+}
+
 pub struct Checker {
     pub(super) program: IrProgram,
     pub(super) diagnostics: Vec<Diagnostic>,
@@ -107,6 +114,8 @@ pub struct Checker {
     pub(super) type_exit_fns: HashMap<IrType, Option<u32>>,
     /// Custom `extern "asm"` multiply hooks bound via `#[fixed_mul(T)]` (#114).
     pub(super) fixed_mul_hooks: HashMap<(IntType, u8), u32>,
+    /// Metadata for `#[layout(soa)]` `Pool<Struct, N>` globals (#103).
+    pub(super) soa_pools: HashMap<u32, SoaPoolInfo>,
 }
 
 impl Checker {
@@ -140,6 +149,7 @@ impl Checker {
             queue_spsc_accesses: Vec::new(),
             type_exit_fns: HashMap::new(),
             fixed_mul_hooks: HashMap::new(),
+            soa_pools: HashMap::new(),
         };
         checker.collect_items(file);
         checker.synthesize_exit_hooks();
@@ -237,6 +247,9 @@ struct FnLowerer<'a> {
     pub(super) unsafe_depth: usize,
     /// True when `#[fixed_rounding(trunc)]` is active for this function (#114).
     pub(super) fixed_rounding_trunc: bool,
+    /// Active `for elem in &pool` / `&mut pool` bindings for `#[layout(soa)]` pools:
+    /// `var_name -> (pool_gid, handle_slot, is_mut)` (#103).
+    pub(super) soa_elem_vars: HashMap<String, (u32, SlotId, bool)>,
 }
 
 impl<'a> FnLowerer<'a> {
@@ -300,6 +313,7 @@ impl<'a> FnLowerer<'a> {
             expected_range: None,
             unsafe_depth: 0,
             fixed_rounding_trunc: false,
+            soa_elem_vars: HashMap::new(),
         }
     }
 

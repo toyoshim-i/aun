@@ -320,6 +320,15 @@ impl<'a> FnLowerer<'a> {
             ExprKind::StrLit(s) => self.lower_rom_bytes_expr(s.as_bytes(), expected, expr.span),
             ExprKind::ByteStrLit(bytes) => self.lower_rom_bytes_expr(bytes, expected, expr.span),
             ExprKind::Ident(name) => {
+                if self.soa_elem_vars.contains_key(name) {
+                    self.checker.error(
+                        format!(
+                            "cannot take whole-struct reference to element `{name}` of `#[layout(soa)]` pool; access individual fields (e.g. `{name}.field`)"
+                        ),
+                        expr.span,
+                    );
+                    return None;
+                }
                 if let Some((cty, cval)) = self.checker.consts.get(name).cloned() {
                     let dst = self.fresh_val();
                     self.emit(IrInst::ConstInt {
@@ -515,6 +524,20 @@ impl<'a> FnLowerer<'a> {
                 }
             }
             ExprKind::Field { base, field } => {
+                if let Some(soa_res) = self.try_lower_soa_field_lvalue(base, field, expr.span) {
+                    let (addr, ty, _, is_vol) = soa_res?;
+                    if ty.is_scalar() {
+                        let dst = self.fresh_val();
+                        self.emit(IrInst::LoadPtr {
+                            dst,
+                            addr,
+                            ty: ty.clone(),
+                            volatile: is_vol,
+                        });
+                        return Some((dst, ty));
+                    }
+                    return Some((addr, ty));
+                }
                 let field_range = self.struct_field_range_of_expr(expr);
                 let (base_addr, base_ty, is_mut, is_vol) = self.lower_field_base(base)?;
                 if let IrType::Struct(sid) = base_ty
@@ -1424,11 +1447,15 @@ impl<'a> FnLowerer<'a> {
                                         init_val
                                     };
                                     let dst = self.fresh_val();
+                                    let soa_info = self
+                                        .resolve_soa_pool_gid(receiver)
+                                        .and_then(|gid| self.checker.soa_pools.get(&gid).cloned());
+                                    let alloc_elem_size = if soa_info.is_some() { 0 } else { elem_size };
                                     self.emit(IrInst::PoolAlloc {
                                         dst,
                                         pool_addr: raddr,
                                         init_addr,
-                                        elem_size,
+                                        elem_size: alloc_elem_size,
                                         capacity,
                                     });
                                     let handle_ty = IrType::Handle(elem);
@@ -1446,6 +1473,23 @@ impl<'a> FnLowerer<'a> {
                                         self.emit(IrInst::Panic { code: PanicCode::InvalidHandle, site_id });
                                         self.set_term(Terminator::Unreachable);
                                         self.cur_bb = ok;
+                                        if let Some(soa) = soa_info {
+                                            self.emit_soa_scatter_init(&soa, dst, init_addr, site_id);
+                                        }
+                                    } else if let Some(soa) = soa_info {
+                                        let site_id = self.checker.program.intern_site(expr.span);
+                                        let none = self.fresh_val();
+                                        self.emit(IrInst::ConstInt { dst: none, ty: handle_ty.clone(), val: 255 });
+                                        let valid = self.fresh_val();
+                                        self.emit(IrInst::BinOp { dst: valid, op: IrBinOp::Ne,
+                                            mode: ArithMode::Wrapping, ty: handle_ty.clone(), lhs: dst, rhs: none, site_id });
+                                        let scatter_bb = self.new_block();
+                                        let done_bb = self.new_block();
+                                        self.set_term(Terminator::Branch { cond: valid, then_bb: scatter_bb, else_bb: done_bb });
+                                        self.cur_bb = scatter_bb;
+                                        self.emit_soa_scatter_init(&soa, dst, init_addr, site_id);
+                                        self.set_term(Terminator::Goto(done_bb));
+                                        self.cur_bb = done_bb;
                                     }
                                     return Some((dst, handle_ty));
                                 }
@@ -1470,6 +1514,16 @@ impl<'a> FnLowerer<'a> {
                                         return None;
                                     }
                                     let site_id = self.checker.program.intern_site(expr.span);
+                                    if self.resolve_soa_pool_gid(receiver).is_some() {
+                                        self.emit(IrInst::PoolFree {
+                                            pool_addr: raddr,
+                                            handle: hval,
+                                            elem_size: 0,
+                                            capacity,
+                                            site_id,
+                                        });
+                                        return Some((0, IrType::Unit));
+                                    }
                                     let (pool_addr, handle) = self.emit_pool_exit_hooks(
                                         &elem, raddr, hval, elem_size, capacity, site_id,
                                     );
@@ -1483,6 +1537,15 @@ impl<'a> FnLowerer<'a> {
                                     return Some((0, IrType::Unit));
                                 }
                                 "get" | "get_mut" => {
+                                    if self.resolve_soa_pool_gid(receiver).is_some() {
+                                        self.checker.error(
+                                            format!(
+                                                "cannot take whole-struct reference via `.{method}()` on `#[layout(soa)]` pool; access individual fields (e.g. `pool.{method}(h).field`)"
+                                            ),
+                                            expr.span,
+                                        );
+                                        return None;
+                                    }
                                     let want_mut = method == "get_mut";
                                     if want_mut && !rmut {
                                         self.checker.error("cannot call `.get_mut()` on immutable pool", expr.span);
@@ -5683,5 +5746,196 @@ impl<'a> FnLowerer<'a> {
             ty: result_ty.clone(),
         });
         Some((fat, result_ty))
+    }
+
+    pub(super) fn resolve_soa_pool_gid(&self, expr: &Expr) -> Option<u32> {
+        let ExprKind::Ident(name) = &expr.kind else {
+            return None;
+        };
+        if self.lookup_var(name).is_some() {
+            return None;
+        }
+        if let Some((mid, Some(sid), _)) = self.machine_ctx
+            && let Some(&(gid, _, _)) = self.checker.state_globals.get(&(mid, sid, name.clone()))
+            && self.checker.soa_pools.contains_key(&gid)
+        {
+            return Some(gid);
+        }
+        if let Some(&(gid, _, _)) = self.checker.global_ids.get(name)
+            && self.checker.soa_pools.contains_key(&gid)
+        {
+            return Some(gid);
+        }
+        None
+    }
+
+    fn emit_soa_scatter_init(
+        &mut self,
+        soa: &SoaPoolInfo,
+        handle_val: ValueId,
+        init_addr: ValueId,
+        site_id: u16,
+    ) {
+        for (_, fgid, fty, foff) in &soa.fields {
+            let src_faddr = if *foff == 0 {
+                init_addr
+            } else {
+                let a = self.fresh_val();
+                self.emit(IrInst::FieldAddr {
+                    dst: a,
+                    base: init_addr,
+                    byte_offset: *foff,
+                });
+                a
+            };
+            let arr_base = self.fresh_val();
+            self.emit(IrInst::AddrGlobal {
+                dst: arr_base,
+                global: *fgid,
+            });
+            let fsz = self.checker.program.type_size(fty);
+            let dst_faddr = self.fresh_val();
+            self.emit(IrInst::IndexAddr {
+                dst: dst_faddr,
+                base: arr_base,
+                index: handle_val,
+                elem_size: fsz,
+                len: soa.capacity,
+                site_id,
+            });
+            if fty.is_scalar() {
+                let fv = self.fresh_val();
+                self.emit(IrInst::LoadPtr {
+                    dst: fv,
+                    addr: src_faddr,
+                    ty: fty.clone(),
+                    volatile: false,
+                });
+                self.emit(IrInst::StorePtr {
+                    addr: dst_faddr,
+                    val: fv,
+                    ty: fty.clone(),
+                    volatile: false,
+                });
+            } else {
+                self.emit_aggregate_copy_to_addr(dst_faddr, src_faddr, fty);
+            }
+        }
+    }
+
+    pub(super) fn try_lower_soa_field_lvalue(
+        &mut self,
+        base: &Expr,
+        field: &str,
+        span: Span,
+    ) -> Option<Option<(ValueId, IrType, bool, bool)>> {
+        // Case 1: `b.field` where `b` is a `for b in &pool` / `&mut pool` SoA element binding.
+        if let ExprKind::Ident(vname) = &base.kind
+            && let Some(&(pool_gid, handle_slot, is_mut)) = self.soa_elem_vars.get(vname)
+        {
+            let soa = self.checker.soa_pools[&pool_gid].clone();
+            let Some((_, fgid, fty, _)) = soa.fields.iter().find(|(n, _, _, _)| n == field) else {
+                let sname = self.checker.program.structs[soa.struct_id as usize].name.clone();
+                self.checker
+                    .error(format!("struct `{sname}` has no field `{field}`"), span);
+                return Some(None);
+            };
+            let h = self.emit_load_u8(handle_slot);
+            let arr_base = self.fresh_val();
+            self.emit(IrInst::AddrGlobal {
+                dst: arr_base,
+                global: *fgid,
+            });
+            let fsz = self.checker.program.type_size(fty);
+            let site_id = self.checker.program.intern_site(span);
+            let elem_addr = self.fresh_val();
+            self.emit(IrInst::IndexAddr {
+                dst: elem_addr,
+                base: arr_base,
+                index: h,
+                elem_size: fsz,
+                len: soa.capacity,
+                site_id,
+            });
+            return Some(Some((elem_addr, fty.clone(), is_mut, false)));
+        }
+
+        // Case 2: `pool.get(h).field` / `pool.get_mut(h).field` on an SoA pool.
+        if let ExprKind::MethodCall {
+            receiver,
+            method,
+            args,
+        } = &base.kind
+            && matches!(method.as_str(), "get" | "get_mut")
+            && let Some(pool_gid) = self.resolve_soa_pool_gid(receiver)
+        {
+            let want_mut = method == "get_mut";
+            let pool_mut = self.checker.program.globals[pool_gid as usize].mutable;
+            if want_mut && !pool_mut {
+                self.checker
+                    .error("cannot call `.get_mut()` on immutable pool", base.span);
+                return Some(None);
+            }
+            if args.len() != 1 {
+                self.checker
+                    .error("`pool.get(handle)` expects 1 argument", base.span);
+                return Some(None);
+            }
+            let soa = self.checker.soa_pools[&pool_gid].clone();
+            let elem_ty = IrType::Struct(soa.struct_id);
+            let expected_h = IrType::Handle(Box::new(elem_ty));
+            let Some((hval, hty)) = self.lower_expr(&args[0], Some(&expected_h)) else {
+                return Some(None);
+            };
+            if hty != expected_h {
+                self.checker.error(
+                    format!(
+                        "`pool.{method}()` handle type mismatch: expected `{expected_h:?}`, found `{hty:?}`"
+                    ),
+                    args[0].span,
+                );
+                return Some(None);
+            }
+            let Some((_, fgid, fty, _)) = soa.fields.iter().find(|(n, _, _, _)| n == field) else {
+                let sname = self.checker.program.structs[soa.struct_id as usize].name.clone();
+                self.checker
+                    .error(format!("struct `{sname}` has no field `{field}`"), span);
+                return Some(None);
+            };
+            let site_id = self.checker.program.intern_site(span);
+            // Retain debug active-slot / bounds check via PoolElemAddr (elem_size = 0).
+            let pool_addr = self.fresh_val();
+            self.emit(IrInst::AddrGlobal {
+                dst: pool_addr,
+                global: pool_gid,
+            });
+            let _chk = self.fresh_val();
+            self.emit(IrInst::PoolElemAddr {
+                dst: _chk,
+                pool_addr,
+                handle: hval,
+                elem_size: 0,
+                capacity: soa.capacity,
+                site_id,
+            });
+            let arr_base = self.fresh_val();
+            self.emit(IrInst::AddrGlobal {
+                dst: arr_base,
+                global: *fgid,
+            });
+            let fsz = self.checker.program.type_size(fty);
+            let elem_addr = self.fresh_val();
+            self.emit(IrInst::IndexAddr {
+                dst: elem_addr,
+                base: arr_base,
+                index: hval,
+                elem_size: fsz,
+                len: soa.capacity,
+                site_id,
+            });
+            return Some(Some((elem_addr, fty.clone(), want_mut, false)));
+        }
+
+        None
     }
 }

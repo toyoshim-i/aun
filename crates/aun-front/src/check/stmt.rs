@@ -313,43 +313,54 @@ impl<'a> FnLowerer<'a> {
                 }
                 let (addr, target_ty, is_mut, is_volatile) =
                     if let ExprKind::Field { base, field } = &target.kind {
-                        let Some((base_addr, base_ty, b_mut, b_vol)) = self.lower_field_base(base)
-                        else {
-                            return;
-                        };
-                        if let IrType::Struct(sid) = base_ty
-                            && let Some(bfields) = self.checker.bit_structs.get(&sid).cloned()
+                        if let Some(soa_res) =
+                            self.try_lower_soa_field_lvalue(base, field, target.span)
                         {
-                            if !b_mut {
-                                self.checker.error("cannot assign to immutable place", *span);
-                                return;
-                            }
-                            let Some(bf) = bfields.iter().find(|f| &f.name == field).cloned()
-                            else {
-                                let sname = self.checker.program.structs[sid as usize].name.clone();
-                                self.checker.error(
-                                    format!("struct `{sname}` has no field `{field}`"),
-                                    target.span,
-                                );
+                            let Some(res) = soa_res else {
                                 return;
                             };
-                            self.lower_bitfield_assign(
-                                base_addr, &bf, *op, value, b_vol, *span,
-                            );
-                            return;
+                            res
+                        } else {
+                            let Some((base_addr, base_ty, b_mut, b_vol)) =
+                                self.lower_field_base(base)
+                            else {
+                                return;
+                            };
+                            if let IrType::Struct(sid) = base_ty
+                                && let Some(bfields) = self.checker.bit_structs.get(&sid).cloned()
+                            {
+                                if !b_mut {
+                                    self.checker.error("cannot assign to immutable place", *span);
+                                    return;
+                                }
+                                let Some(bf) = bfields.iter().find(|f| &f.name == field).cloned()
+                                else {
+                                    let sname =
+                                        self.checker.program.structs[sid as usize].name.clone();
+                                    self.checker.error(
+                                        format!("struct `{sname}` has no field `{field}`"),
+                                        target.span,
+                                    );
+                                    return;
+                                };
+                                self.lower_bitfield_assign(
+                                    base_addr, &bf, *op, value, b_vol, *span,
+                                );
+                                return;
+                            }
+                            let Some(res) = self.resolve_field_lvalue(
+                                base,
+                                base_addr,
+                                base_ty,
+                                b_mut,
+                                b_vol,
+                                field,
+                                target.span,
+                            ) else {
+                                return;
+                            };
+                            res
                         }
-                        let Some(res) = self.resolve_field_lvalue(
-                            base,
-                            base_addr,
-                            base_ty,
-                            b_mut,
-                            b_vol,
-                            field,
-                            target.span,
-                        ) else {
-                            return;
-                        };
-                        res
                     } else {
                         let Some(res) = self.lower_lvalue_ext(target) else {
                             return;
@@ -794,7 +805,12 @@ impl<'a> FnLowerer<'a> {
                 .error("cannot call `.iter_mut()` on immutable pool", pool.span);
             return;
         }
-        let elem_size = self.checker.program.type_size(&elem);
+        let soa_pool_gid = self.resolve_soa_pool_gid(pool);
+        let elem_size = if soa_pool_gid.is_some() {
+            0
+        } else {
+            self.checker.program.type_size(&elem)
+        };
         let site_id = self.checker.program.intern_site(span);
         let u8_ty = IrType::Int(IntType::U8);
         let pool_ty = IrType::Ref { mutable: is_mut, inner: Box::new(ty) };
@@ -858,25 +874,41 @@ impl<'a> FnLowerer<'a> {
 
         self.cur_bb = body_bb;
         let idx = self.emit_load_u8(idx_slot);
-        let item = self.fresh_val();
-        if by_ref {
-            let base = self.fresh_val();
-            self.emit(IrInst::LoadLocal { dst: base, slot: pool_slot, ty: pool_ty });
-            self.emit(IrInst::PoolElemAddr {
-                dst: item,
-                pool_addr: base,
-                handle: idx,
-                elem_size,
-                capacity,
-                site_id,
-            });
+        let mut prev_soa_var: Option<(u32, SlotId, bool)> = None;
+        if let Some(pgid) = soa_pool_gid
+            && by_ref
+        {
+            prev_soa_var = self
+                .soa_elem_vars
+                .insert(var.to_string(), (pgid, idx_slot, is_mut));
         } else {
-            self.emit(IrInst::Cast { dst: item, val: idx, from_ty: u8_ty.clone(), to_ty: var_ty.clone() });
+            let item = self.fresh_val();
+            if by_ref {
+                let base = self.fresh_val();
+                self.emit(IrInst::LoadLocal { dst: base, slot: pool_slot, ty: pool_ty });
+                self.emit(IrInst::PoolElemAddr {
+                    dst: item,
+                    pool_addr: base,
+                    handle: idx,
+                    elem_size,
+                    capacity,
+                    site_id,
+                });
+            } else {
+                self.emit(IrInst::Cast { dst: item, val: idx, from_ty: u8_ty.clone(), to_ty: var_ty.clone() });
+            }
+            self.emit(IrInst::StoreLocal { slot: var_slot, val: item, ty: var_ty });
         }
-        self.emit(IrInst::StoreLocal { slot: var_slot, val: item, ty: var_ty });
         self.loop_stack.push((step_bb, exit_bb));
         self.lower_block(body, None);
         self.loop_stack.pop();
+        if soa_pool_gid.is_some() && by_ref {
+            if let Some(prev) = prev_soa_var {
+                self.soa_elem_vars.insert(var.to_string(), prev);
+            } else {
+                self.soa_elem_vars.remove(var);
+            }
+        }
         if !self.is_terminated() {
             self.set_term(Terminator::Goto(step_bb));
         }
@@ -1068,6 +1100,9 @@ impl<'a> FnLowerer<'a> {
                 }
             }
             ExprKind::Field { base, field } => {
+                if let Some(soa_res) = self.try_lower_soa_field_lvalue(base, field, expr.span) {
+                    return soa_res;
+                }
                 let (base_addr, base_ty, is_mut, is_vol) = self.lower_field_base(base)?;
                 if let IrType::Struct(sid) = base_ty
                     && self.checker.bit_structs.contains_key(&sid)

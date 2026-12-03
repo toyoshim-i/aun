@@ -1826,6 +1826,8 @@ impl<'a> EmitCtx<'a> {
                         (!is_u || !self.opts.relocatable_ram) && (baddr & 0xFF) == 0
                     });
                 if aligned256_fixed_byte
+                    && !is_ix_static_elem
+                    && !is_outer_static_in_inner
                     && !is_iy_inner_static
                     && !self.iy_target_matches(*dst)
                     && can_defer_aligned256(
@@ -6902,9 +6904,12 @@ impl<'a> EmitCtx<'a> {
                 capacity,
                 site_id,
             } => {
-                let pa_mem = self.fmt_val_mem(*pool_addr);
+                let dst_used =
+                    self.try_val_addr(*dst).is_some() || self.val_aliases.contains_key(dst);
+                if !dst_used && !self.opts.check_bounds {
+                    return Ok(());
+                }
                 let ha_mem = self.fmt_val_mem(*handle);
-                let da_mem = self.fmt_dst_mem(*dst);
                 let bm_off = elem_size * capacity;
                 let dbg_labels = if self.opts.check_bounds {
                     self.runtime_needs.panic_stub = true;
@@ -6944,6 +6949,7 @@ impl<'a> EmitCtx<'a> {
                         emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::arg(&bm_imm)).unwrap();
                         emit_inst!(self.asm, Add, b::r16(Reg16::HL), b::r16(Reg16::DE)).unwrap();
                     } else {
+                        let pa_mem = self.fmt_val_mem(*pool_addr);
                         emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::arg(&pa_mem)).unwrap();
                         emit_inst!(self.asm, Add, b::r16(Reg16::HL), b::r16(Reg16::DE)).unwrap();
                         emit_inst!(self.asm, Ld, b::r16(Reg16::DE), b::arg(&bm_off)).unwrap();
@@ -6979,21 +6985,27 @@ impl<'a> EmitCtx<'a> {
                     self.asm
                         .emit_item(crate::lir::LirItem::Label(format!("{}", ok_live)))
                         .unwrap();
-                    emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::C)).unwrap();
-                } else {
+                    if dst_used {
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::C)).unwrap();
+                    }
+                } else if dst_used {
                     // Release: 0-byte check elimination!
                     emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::A)).unwrap();
                 }
-                emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::imm(0)).unwrap();
-                emit_mul_hl_const(*elem_size, self.asm);
-                if let Some(&(paddr, is_u)) = self.const_addrs.get(pool_addr) {
-                    let p_imm = self.fmt_addr_imm(paddr, is_u);
-                    emit_inst!(self.asm, Ld, b::r16(Reg16::DE), b::arg(&p_imm)).unwrap();
-                } else {
-                    emit_inst!(self.asm, Ld, b::r16(Reg16::DE), b::arg(&pa_mem)).unwrap();
+                if dst_used {
+                    let da_mem = self.fmt_dst_mem(*dst);
+                    emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::imm(0)).unwrap();
+                    emit_mul_hl_const(*elem_size, self.asm);
+                    if let Some(&(paddr, is_u)) = self.const_addrs.get(pool_addr) {
+                        let p_imm = self.fmt_addr_imm(paddr, is_u);
+                        emit_inst!(self.asm, Ld, b::r16(Reg16::DE), b::arg(&p_imm)).unwrap();
+                    } else {
+                        let pa_mem = self.fmt_val_mem(*pool_addr);
+                        emit_inst!(self.asm, Ld, b::r16(Reg16::DE), b::arg(&pa_mem)).unwrap();
+                    }
+                    emit_inst!(self.asm, Add, b::r16(Reg16::HL), b::r16(Reg16::DE)).unwrap();
+                    emit_inst!(self.asm, Ld, b::arg(&da_mem), b::r16(Reg16::HL)).unwrap();
                 }
-                emit_inst!(self.asm, Add, b::r16(Reg16::HL), b::r16(Reg16::DE)).unwrap();
-                emit_inst!(self.asm, Ld, b::arg(&da_mem), b::r16(Reg16::HL)).unwrap();
             }
             IrInst::BankEnter {
                 group,
