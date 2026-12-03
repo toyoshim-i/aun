@@ -357,7 +357,36 @@ pub(crate) fn inst_internal_clobber_mask(
 ) -> RegMask {
     let de = inst_de_clobber_mask(program, inst, const_ints);
     let bc = match inst {
-        IrInst::InlineAsm { .. } => RegMask(RegMask::BC.0 | RegMask::IX.0),
+        IrInst::InlineAsm {
+            inputs,
+            outputs,
+            clobbers,
+            ..
+        } => {
+            if clobbers.is_empty() && inputs.is_empty() && outputs.is_empty() {
+                RegMask(RegMask::BC.0 | RegMask::IX.0)
+            } else {
+                let mut m = RegMask::NONE.0;
+                for r in clobbers
+                    .iter()
+                    .map(String::as_str)
+                    .chain(inputs.iter().map(|(r, _, _)| r.as_str()))
+                    .chain(outputs.iter().map(|(r, _, _)| r.as_str()))
+                {
+                    match r.to_ascii_lowercase().as_str() {
+                        "b" => m |= RegMask::B.0,
+                        "c" => m |= RegMask::C.0,
+                        "bc" => m |= RegMask::BC.0,
+                        "d" => m |= RegMask::D.0,
+                        "e" => m |= RegMask::E.0,
+                        "de" | "hlde" | "dehl" => m |= RegMask::DE.0,
+                        "ix" => m |= RegMask::IX.0,
+                        _ => {}
+                    }
+                }
+                RegMask(m)
+            }
+        }
         IrInst::BcdCompare { .. } | IrInst::BcdRight { .. } | IrInst::BcdChain { .. } | IrInst::BcdFromInt { .. } => RegMask::BC,
         IrInst::BcdChainConst { .. } => RegMask::NONE,
         IrInst::PoolAlloc { .. }

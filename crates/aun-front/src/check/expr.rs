@@ -2696,9 +2696,98 @@ impl<'a> FnLowerer<'a> {
                 });
                 Some((0, IrType::Unit))
             }
-            ExprKind::InlineAsm { template, clobbers } => {
+            ExprKind::InlineAsm {
+                template,
+                inputs,
+                outputs,
+                clobbers,
+            } => {
+                let resolved_template = self.resolve_asm_template(template, expr.span);
+                let reg_width = |r: &str| -> Option<u16> {
+                    match r.to_ascii_lowercase().as_str() {
+                        "a" | "b" | "c" | "d" | "e" | "h" | "l" => Some(1),
+                        "bc" | "de" | "hl" | "ix" | "iy" => Some(2),
+                        "hlde" | "dehl" => Some(4),
+                        _ => None,
+                    }
+                };
+                let mut seen_in_regs = std::collections::HashSet::new();
+                let mut ir_inputs = Vec::with_capacity(inputs.len());
+                for op in inputs {
+                    let r_low = op.reg.to_ascii_lowercase();
+                    let Some(rw) = reg_width(&r_low) else {
+                        self.checker.error(
+                            format!("unsupported `asm!` input register `{}`", op.reg),
+                            op.span,
+                        );
+                        continue;
+                    };
+                    if !seen_in_regs.insert(r_low.clone()) {
+                        self.checker.error(
+                            format!("duplicate `asm!` input register `{}`", op.reg),
+                            op.span,
+                        );
+                        continue;
+                    }
+                    if let Some((val, ty)) = self.lower_expr(&op.expr, None) {
+                        let tsz = self.checker.program.type_size(&ty);
+                        if tsz != rw {
+                            self.checker.error(
+                                format!(
+                                    "`asm!` input register `{}` is {rw} byte(s), but operand has size {tsz} byte(s)",
+                                    op.reg
+                                ),
+                                op.span,
+                            );
+                        } else {
+                            ir_inputs.push((r_low, val, ty));
+                        }
+                    }
+                }
+                let mut seen_out_regs = std::collections::HashSet::new();
+                let mut ir_outputs = Vec::with_capacity(outputs.len());
+                for op in outputs {
+                    let r_low = op.reg.to_ascii_lowercase();
+                    let Some(rw) = reg_width(&r_low) else {
+                        self.checker.error(
+                            format!("unsupported `asm!` output register `{}`", op.reg),
+                            op.span,
+                        );
+                        continue;
+                    };
+                    if !seen_out_regs.insert(r_low.clone()) {
+                        self.checker.error(
+                            format!("duplicate `asm!` output register `{}`", op.reg),
+                            op.span,
+                        );
+                        continue;
+                    }
+                    if let Some((addr, ty, is_mut, _is_vol)) = self.lower_lvalue_ext(&op.expr) {
+                        if !is_mut {
+                            self.checker.error(
+                                "`asm!` output operand must be a mutable place",
+                                op.span,
+                            );
+                            continue;
+                        }
+                        let tsz = self.checker.program.type_size(&ty);
+                        if tsz != rw {
+                            self.checker.error(
+                                format!(
+                                    "`asm!` output register `{}` is {rw} byte(s), but destination has size {tsz} byte(s)",
+                                    op.reg
+                                ),
+                                op.span,
+                            );
+                        } else {
+                            ir_outputs.push((r_low, addr, ty));
+                        }
+                    }
+                }
                 self.emit(IrInst::InlineAsm {
-                    template: template.clone(),
+                    template: resolved_template,
+                    inputs: ir_inputs,
+                    outputs: ir_outputs,
                     clobbers: clobbers.clone(),
                 });
                 Some((0, IrType::Unit))
@@ -6085,6 +6174,162 @@ impl<'a> FnLowerer<'a> {
             return Some(Some((elem_addr, fty.clone(), want_mut, false)));
         }
 
+        None
+    }
+
+    pub(super) fn resolve_asm_template(&mut self, template: &str, span: Span) -> String {
+        if !template.contains('{') && !template.contains('}') {
+            return template.to_string();
+        }
+        let mut out = String::with_capacity(template.len());
+        let bytes = template.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'{' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                    out.push('{');
+                    i += 2;
+                    continue;
+                }
+                let start = i + 1;
+                let mut end = start;
+                while end < bytes.len() && bytes[end] != b'}' {
+                    end += 1;
+                }
+                if end >= bytes.len() {
+                    self.checker
+                        .error("unclosed `{` in `asm!` template", span);
+                    out.push('{');
+                    i += 1;
+                    continue;
+                }
+                let expr_str = template[start..end].trim();
+                match self.resolve_asm_interp_expr(expr_str, span) {
+                    Some(rep) => out.push_str(&rep),
+                    None => {
+                        self.checker.error(
+                            format!("unresolved `asm!` interpolation `{{{expr_str}}}`"),
+                            span,
+                        );
+                    }
+                }
+                i = end + 1;
+            } else if bytes[i] == b'}' && i + 1 < bytes.len() && bytes[i + 1] == b'}' {
+                out.push('}');
+                i += 2;
+            } else {
+                let ch = template[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+        out
+    }
+
+    fn resolve_asm_type_size(&mut self, ty_name: &str, span: Span) -> Option<u16> {
+        let name = ty_name.trim();
+        let ty = self
+            .checker
+            .resolve_type(&TypeExpr::Named(name.to_string()), span, false);
+        Some(self.checker.program.type_size(&ty))
+    }
+
+    fn resolve_asm_field_offset(&self, ty: &IrType, field: &str) -> Option<(IrType, u16)> {
+        match ty {
+            IrType::Struct(sid) => {
+                let sdef = &self.checker.program.structs[*sid as usize];
+                sdef.fields
+                    .iter()
+                    .find(|(n, _, _)| n == field)
+                    .map(|(_, fty, off)| (fty.clone(), *off))
+            }
+            IrType::Machine(mid) => {
+                let mdef = &self.checker.program.machines[*mid as usize];
+                mdef.shared_fields
+                    .iter()
+                    .find(|(n, _, _)| n == field)
+                    .map(|(_, fty, off)| (fty.clone(), *off))
+            }
+            _ => None,
+        }
+    }
+
+    fn resolve_asm_interp_expr(&mut self, expr_str: &str, span: Span) -> Option<String> {
+        // 1. `sizeof(Type)`
+        if let Some(inner) = expr_str
+            .strip_prefix("sizeof(")
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            return self
+                .resolve_asm_type_size(inner, span)
+                .map(|sz| sz.to_string());
+        }
+        // 2. `offset_of(Type, field)`
+        if let Some(inner) = expr_str
+            .strip_prefix("offset_of(")
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            let mut parts = inner.splitn(2, ',');
+            let ty_name = parts.next()?.trim();
+            let field_path = parts.next()?.trim();
+            let mut cur_ty = if let Some(&sid) = self.checker.struct_ids.get(ty_name) {
+                IrType::Struct(sid)
+            } else if let Some(&mid) = self.checker.machine_ids.get(ty_name) {
+                IrType::Machine(mid)
+            } else {
+                return None;
+            };
+            let mut total_off = 0u16;
+            for fseg in field_path.split('.') {
+                let (fty, off) = self.resolve_asm_field_offset(&cur_ty, fseg.trim())?;
+                total_off = total_off.checked_add(off)?;
+                cur_ty = fty;
+            }
+            return Some(total_off.to_string());
+        }
+        // 3. `Enum::Variant`
+        if let Some((ename, vname)) = expr_str.split_once("::")
+            && let Some((_, vs)) = self.checker.enums.get(ename.trim())
+            && let Some(&val) = vs.get(vname.trim())
+        {
+            return Some(val.to_string());
+        }
+        // 4. Scalar `const`
+        if let Some((_, cval)) = self.checker.consts.get(expr_str) {
+            return Some(cval.to_string());
+        }
+        // 5. Global or `Global.field(.subfield)*`
+        let mut dot_parts = expr_str.split('.');
+        let root = dot_parts.next()?.trim();
+        let rest_fields: Vec<&str> = dot_parts.map(str::trim).collect();
+        let found_global = self
+            .lookup_state_global(root)
+            .or_else(|| self.checker.global_ids.get(root).cloned());
+        if let Some((gid, mut cur_ty, _)) = found_global {
+            let mut total_off = 0u16;
+            for fseg in &rest_fields {
+                let (fty, off) = self.resolve_asm_field_offset(&cur_ty, fseg)?;
+                total_off = total_off.checked_add(off)?;
+                cur_ty = fty;
+            }
+            let gname = self.checker.program.globals[gid as usize].name.clone();
+            if total_off == 0 {
+                return Some(format!("@aun_sym({gname})"));
+            } else {
+                return Some(format!("(@aun_sym({gname}) + {total_off})"));
+            }
+        }
+        // 6. Function or extern "asm" symbol (no field access)
+        if rest_fields.is_empty() {
+            if let Some(sig) = self.checker.fn_sigs.get(root) {
+                let sym = if sig.is_extern {
+                    self.checker.program.externs[sig.id as usize].name.clone()
+                } else {
+                    self.checker.program.functions[sig.id as usize].name.clone()
+                };
+                return Some(format!("@aun_sym({sym})"));
+            }
+        }
         None
     }
 }

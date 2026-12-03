@@ -758,7 +758,16 @@ impl Resolver {
             ExprKind::Assert { cond } => {
                 self.rewrite_expr(mod_id, cond, locals);
             }
-            ExprKind::InlineAsm { .. } => {}
+            ExprKind::InlineAsm {
+                inputs, outputs, ..
+            } => {
+                for op in inputs {
+                    self.rewrite_expr(mod_id, &mut op.expr, locals);
+                }
+                for op in outputs {
+                    self.rewrite_expr(mod_id, &mut op.expr, locals);
+                }
+            }
         }
     }
 

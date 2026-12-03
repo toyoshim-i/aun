@@ -7438,17 +7438,228 @@ impl<'a> EmitCtx<'a> {
                 emit_inst!(self.asm, And, b::arg(&mask)).unwrap();
                 emit_inst!(self.asm, Ld, b::arg(&da_mem), b::r8(Reg8::A)).unwrap();
             }
-            IrInst::InlineAsm { template, .. } => {
+            IrInst::InlineAsm {
+                template,
+                inputs,
+                outputs,
+                ..
+            } => {
+                // 1. Load register inputs (deferred: HL before A, A last so A can be scratch).
+                let mut deferred_a: Option<ValueId> = None;
+                let mut deferred_hl: Option<ValueId> = None;
+                let mut deferred_hlde: Option<(ValueId, bool)> = None;
+                for (reg, val, ty) in inputs {
+                    let r = reg.to_ascii_lowercase();
+                    let sz = self.program.type_size(ty);
+                    match (sz, r.as_str()) {
+                        (1, "a") => deferred_a = Some(*val),
+                        (1, "b" | "c" | "d" | "e" | "h" | "l") => {
+                            if let Some(&c) = self.const_vals.get(val) {
+                                emit_inst!(self.asm, Ld, b::arg(&r), b::arg(&((c & 0xFF) as u8)))
+                                    .unwrap();
+                            } else if let Some(&vr) = self.val_in_reg.get(val) {
+                                emit_inst!(self.asm, Ld, b::arg(&r), b::arg(&vr.reg8_name()))
+                                    .unwrap();
+                            } else if let Some(&(disp, _)) = self.ix_val_loads.get(val) {
+                                emit_inst!(
+                                    self.asm,
+                                    Ld,
+                                    b::arg(&r),
+                                    b::index_arg(crate::lir::IndexReg::IX, b::arg(&disp), false)
+                                )
+                                .unwrap();
+                            } else {
+                                self.emit_load_a_from(*val);
+                                emit_inst!(self.asm, Ld, b::arg(&r), b::r8(Reg8::A)).unwrap();
+                            }
+                        }
+                        (2, "hl") => deferred_hl = Some(*val),
+                        (2, "de") => self.emit_load_de_from(*val),
+                        (2, "bc") => {
+                            if let Some(&c) = self.const_vals.get(val) {
+                                emit_inst!(self.asm, Ld, b::r16(Reg16::BC), b::arg(&(c as u16)))
+                                    .unwrap();
+                            } else if let Some(&(addr_c, is_u)) = self.const_addrs.get(val) {
+                                let imm = self.fmt_addr_imm(addr_c, is_u);
+                                emit_inst!(self.asm, Ld, b::r16(Reg16::BC), b::arg(&imm)).unwrap();
+                            } else if self.val_in_reg.get(val) == Some(&RegLoc::BC) {
+                                // already in BC
+                            } else {
+                                let aa_mem = self.fmt_val_addr_mem(*val, 0);
+                                emit_inst!(self.asm, Ld, b::r16(Reg16::BC), b::arg(&aa_mem))
+                                    .unwrap();
+                            }
+                        }
+                        (2, "ix") => {
+                            if let Some(&c) = self.const_vals.get(val) {
+                                emit_inst!(self.asm, Ld, b::r16(Reg16::IX), b::arg(&(c as u16)))
+                                    .unwrap();
+                            } else if let Some(&(addr_c, is_u)) = self.const_addrs.get(val) {
+                                let imm = self.fmt_addr_imm(addr_c, is_u);
+                                emit_inst!(self.asm, Ld, b::r16(Reg16::IX), b::arg(&imm)).unwrap();
+                            } else {
+                                let aa_mem = self.fmt_val_addr_mem(*val, 0);
+                                emit_inst!(self.asm, Ld, b::r16(Reg16::IX), b::arg(&aa_mem))
+                                    .unwrap();
+                            }
+                        }
+                        (2, "iy") => {
+                            if let Some(&c) = self.const_vals.get(val) {
+                                emit_inst!(self.asm, Ld, b::r16(Reg16::IY), b::arg(&(c as u16)))
+                                    .unwrap();
+                            } else if let Some(&(addr_c, is_u)) = self.const_addrs.get(val) {
+                                let imm = self.fmt_addr_imm(addr_c, is_u);
+                                emit_inst!(self.asm, Ld, b::r16(Reg16::IY), b::arg(&imm)).unwrap();
+                            } else {
+                                let aa_mem = self.fmt_val_addr_mem(*val, 0);
+                                emit_inst!(self.asm, Ld, b::r16(Reg16::IY), b::arg(&aa_mem))
+                                    .unwrap();
+                            }
+                        }
+                        (4, "hlde") => deferred_hlde = Some((*val, false)),
+                        (4, "dehl") => deferred_hlde = Some((*val, true)),
+                        _ => {}
+                    }
+                }
+                if let Some((hv, swap)) = deferred_hlde {
+                    self.emit_load_hlde_from(hv);
+                    if swap {
+                        emit_inst!(self.asm, Ex, b::r16(Reg16::DE), b::r16(Reg16::HL)).unwrap();
+                    }
+                }
+                if let Some(hv) = deferred_hl {
+                    self.emit_load_hl_from(hv);
+                }
+                if let Some(av) = deferred_a {
+                    self.emit_load_a_from(av);
+                }
+
+                // 2. Expand `@aun_sym(...)` placeholders and mangle local labels (`1$`, `.Lfoo`).
+                let expanded = self.expand_inline_asm_template(template);
                 self.asm
                     .emit_region(crate::lir::LirRegion::AsmBegin)
                     .unwrap();
-                for line in template.split(';') {
-                    let t = line.trim();
-                    if !t.is_empty() {
-                        self.asm.emit_inline_fmt(format_args!("    {t}")).unwrap();
+                if expanded.contains('\n') {
+                    for line in expanded.lines() {
+                        let t = line.trim();
+                        if t.is_empty() {
+                            continue;
+                        }
+                        if t.ends_with(':') && !t.starts_with(';') {
+                            self.asm.emit_inline_fmt(format_args!("{t}")).unwrap();
+                        } else {
+                            self.asm.emit_inline_fmt(format_args!("    {t}")).unwrap();
+                        }
+                    }
+                } else {
+                    for line in expanded.split(';') {
+                        let t = line.trim();
+                        if !t.is_empty() {
+                            self.asm.emit_inline_fmt(format_args!("    {t}")).unwrap();
+                        }
                     }
                 }
                 self.asm.emit_region(crate::lir::LirRegion::AsmEnd).unwrap();
+
+                // 3. Store register outputs (`a` first, then 16/32-bit pairs, then 8-bit non-A).
+                let mut outs_a = Vec::new();
+                let mut outs_pairs = Vec::new();
+                let mut outs_other8 = Vec::new();
+                for (reg, addr, ty) in outputs {
+                    let r = reg.to_ascii_lowercase();
+                    match r.as_str() {
+                        "a" => outs_a.push((*addr, ty.clone())),
+                        "b" | "c" | "d" | "e" | "h" | "l" => {
+                            outs_other8.push((r, *addr, ty.clone()))
+                        }
+                        _ => outs_pairs.push((r, *addr, ty.clone())),
+                    }
+                }
+                for (addr, _ty) in outs_a {
+                    if let Some(&(fa, is_u)) = self.const_addrs.get(&addr) {
+                        let mem = self.fmt_addr_mem(fa, is_u);
+                        emit_inst!(self.asm, Ld, b::arg(&mem), b::r8(Reg8::A)).unwrap();
+                    } else {
+                        emit_inst!(self.asm, Push, b::r16(Reg16::AF)).unwrap();
+                        self.emit_load_hl_from(addr);
+                        emit_inst!(self.asm, Pop, b::r16(Reg16::AF)).unwrap();
+                        emit_inst!(self.asm, Ld, b::mem(b::r16(Reg16::HL)), b::r8(Reg8::A))
+                            .unwrap();
+                    }
+                }
+                for (r, addr, _ty) in outs_pairs {
+                    if let Some(&(fa, is_u)) = self.const_addrs.get(&addr) {
+                        match r.as_str() {
+                            "hl" => {
+                                let mem = self.fmt_addr_mem(fa, is_u);
+                                emit_inst!(self.asm, Ld, b::arg(&mem), b::r16(Reg16::HL)).unwrap();
+                            }
+                            "de" => {
+                                let mem = self.fmt_addr_mem(fa, is_u);
+                                emit_inst!(self.asm, Ld, b::arg(&mem), b::r16(Reg16::DE)).unwrap();
+                            }
+                            "bc" => {
+                                let mem = self.fmt_addr_mem(fa, is_u);
+                                emit_inst!(self.asm, Ld, b::arg(&mem), b::r16(Reg16::BC)).unwrap();
+                            }
+                            "ix" => {
+                                let mem = self.fmt_addr_mem(fa, is_u);
+                                emit_inst!(self.asm, Ld, b::arg(&mem), b::r16(Reg16::IX)).unwrap();
+                            }
+                            "iy" => {
+                                let mem = self.fmt_addr_mem(fa, is_u);
+                                emit_inst!(self.asm, Ld, b::arg(&mem), b::r16(Reg16::IY)).unwrap();
+                            }
+                            "hlde" => {
+                                let lo = self.fmt_addr_mem(fa, is_u);
+                                let hi = self.fmt_addr_mem(fa.wrapping_add(2), is_u);
+                                emit_inst!(self.asm, Ld, b::arg(&lo), b::r16(Reg16::DE)).unwrap();
+                                emit_inst!(self.asm, Ld, b::arg(&hi), b::r16(Reg16::HL)).unwrap();
+                            }
+                            "dehl" => {
+                                let lo = self.fmt_addr_mem(fa, is_u);
+                                let hi = self.fmt_addr_mem(fa.wrapping_add(2), is_u);
+                                emit_inst!(self.asm, Ld, b::arg(&lo), b::r16(Reg16::HL)).unwrap();
+                                emit_inst!(self.asm, Ld, b::arg(&hi), b::r16(Reg16::DE)).unwrap();
+                            }
+                            _ => {}
+                        }
+                    } else {
+                        // Indirect address fallback: push value, load addr into HL, pop into DE, store.
+                        let pair = match r.as_str() {
+                            "hl" => Reg16::HL,
+                            "de" => Reg16::DE,
+                            "bc" => Reg16::BC,
+                            "ix" => Reg16::IX,
+                            "iy" => Reg16::IY,
+                            _ => Reg16::HL,
+                        };
+                        emit_inst!(self.asm, Push, b::r16(pair)).unwrap();
+                        self.emit_load_hl_from(addr);
+                        emit_inst!(self.asm, Pop, b::r16(Reg16::DE)).unwrap();
+                        emit_inst!(self.asm, Ld, b::mem(b::r16(Reg16::HL)), b::r8(Reg8::E))
+                            .unwrap();
+                        emit_inst!(self.asm, Inc, b::r16(Reg16::HL)).unwrap();
+                        emit_inst!(self.asm, Ld, b::mem(b::r16(Reg16::HL)), b::r8(Reg8::D))
+                            .unwrap();
+                    }
+                }
+                for (r, addr, _ty) in outs_other8 {
+                    if let Some(&(fa, is_u)) = self.const_addrs.get(&addr) {
+                        let mem = self.fmt_addr_mem(fa, is_u);
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::arg(&r)).unwrap();
+                        emit_inst!(self.asm, Ld, b::arg(&mem), b::r8(Reg8::A)).unwrap();
+                    } else {
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::arg(&r)).unwrap();
+                        emit_inst!(self.asm, Push, b::r16(Reg16::AF)).unwrap();
+                        self.emit_load_hl_from(addr);
+                        emit_inst!(self.asm, Pop, b::r16(Reg16::AF)).unwrap();
+                        emit_inst!(self.asm, Ld, b::mem(b::r16(Reg16::HL)), b::r8(Reg8::A))
+                            .unwrap();
+                    }
+                }
+                self.clear_hl_tracking();
+                self.val_in_reg.clear();
             }
             IrInst::Phi { .. } => {
                 return Err("unexpected Phi in Z80 codegen (run destruct_ssa first)".to_string());
@@ -7456,6 +7667,134 @@ impl<'a> EmitCtx<'a> {
         }
         Ok(())
     }
+
+    pub(super) fn expand_inline_asm_template(&mut self, template: &str) -> String {
+        let uid = self.label_counter;
+        self.label_counter += 1;
+        let fn_sym = z80_sym(&self.func.name);
+        expand_asm_template_for_program(self.program, &fn_sym, uid, template)
+    }
+}
+
+pub(crate) fn expand_asm_template_for_program(
+    program: &IrProgram,
+    scope_sym: &str,
+    uid: u32,
+    template: &str,
+) -> String {
+    // Pass 1: expand `@aun_sym(name)` placeholders to Z80 symbol names.
+    let mut pass1 = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(pos) = rest.find("@aun_sym(") {
+        pass1.push_str(&rest[..pos]);
+        let after = &rest[pos + "@aun_sym(".len()..];
+        if let Some(end) = after.find(')') {
+            let name = after[..end].trim();
+            let resolved = resolve_z80_asm_symbol(program, name);
+            pass1.push_str(&resolved);
+            rest = &after[end + 1..];
+        } else {
+            pass1.push_str("@aun_sym(");
+            rest = after;
+        }
+    }
+    pass1.push_str(rest);
+
+    // Pass 2: mangle local labels (`1$`, `.Lfoo`) per expansion site, skipping comments & strings.
+    let mut out = String::with_capacity(pass1.len() + 32);
+    let prefix = format!("__aun_asm_{scope_sym}_{uid}_");
+    for (line_idx, line) in pass1.split('\n').enumerate() {
+        if line_idx > 0 {
+            out.push('\n');
+        }
+        let bytes = line.as_bytes();
+        let mut i = 0;
+        let mut in_str = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if in_str {
+                out.push(b as char);
+                if b == b'"' {
+                    in_str = false;
+                }
+                i += 1;
+                continue;
+            }
+            if b == b'"' {
+                in_str = true;
+                out.push('"');
+                i += 1;
+                continue;
+            }
+            if b == b';' {
+                out.push_str(&line[i..]);
+                break;
+            }
+            let prev_is_ident = i > 0
+                && (bytes[i - 1].is_ascii_alphanumeric()
+                    || bytes[i - 1] == b'_'
+                    || bytes[i - 1] == b'.');
+            // Numeric local label: `1$` (not preceded by ident char or `0x` / `#`)
+            if !prev_is_ident && b.is_ascii_digit() {
+                let mut j = i;
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'$' {
+                    let next_is_ident = j + 1 < bytes.len()
+                        && (bytes[j + 1].is_ascii_alphanumeric() || bytes[j + 1] == b'_');
+                    if !next_is_ident {
+                        out.push_str(&prefix);
+                        out.push('L');
+                        out.push_str(&line[i..j]);
+                        i = j + 1;
+                        continue;
+                    }
+                }
+            }
+            // Dot-local label: `.L<ident>`
+            if !prev_is_ident
+                && b == b'.'
+                && i + 2 < bytes.len()
+                && bytes[i + 1] == b'L'
+                && (bytes[i + 2].is_ascii_alphanumeric() || bytes[i + 2] == b'_')
+            {
+                let mut j = i + 2;
+                while j < bytes.len()
+                    && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_')
+                {
+                    j += 1;
+                }
+                out.push_str(&prefix);
+                out.push_str(&line[i + 1..j]);
+                i = j;
+                continue;
+            }
+            let ch = line[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn resolve_z80_asm_symbol(program: &IrProgram, name: &str) -> String {
+    if let Some(g) = program.globals.iter().find(|g| g.name == name) {
+        return g
+            .export_name
+            .clone()
+            .unwrap_or_else(|| z80_sym(&g.name));
+    }
+    if let Some(f) = program.functions.iter().find(|f| f.name == name) {
+        return f
+            .export_name
+            .clone()
+            .unwrap_or_else(|| z80_sym(&f.name));
+    }
+    if let Some(e) = program.externs.iter().find(|e| e.name == name) {
+        return e.name.clone();
+    }
+    z80_sym(name)
 }
 
 fn slice_val_only_uses_ptr(func: &IrFunction, v: ValueId) -> bool {

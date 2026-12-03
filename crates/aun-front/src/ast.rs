@@ -403,6 +403,13 @@ pub enum CastMode {
 }
 
 #[derive(Debug, Clone)]
+pub struct AsmOperand {
+    pub reg: String,
+    pub expr: Expr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
 pub enum StructLitRest {
     None,
     /// `Struct { f: v, .. }` / `Struct { .. }` — fill omitted fields with declared defaults or type defaults.
@@ -474,7 +481,12 @@ pub enum ExprKind {
         segments: Vec<String>,
     },
     Assert { cond: Box<Expr> },
-    InlineAsm { template: String, clobbers: Vec<String> },
+    InlineAsm {
+        template: String,
+        inputs: Vec<AsmOperand>,
+        outputs: Vec<AsmOperand>,
+        clobbers: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

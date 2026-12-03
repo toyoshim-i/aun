@@ -976,6 +976,10 @@ pub enum IrInst {
     },
     InlineAsm {
         template: String,
+        /// `(reg_name, value, type)` inputs loaded into registers before executing `template`.
+        inputs: Vec<(String, ValueId, IrType)>,
+        /// `(reg_name, dst_addr, elem_type)` outputs stored from registers after executing `template`.
+        outputs: Vec<(String, ValueId, IrType)>,
         clobbers: Vec<String>,
     },
     /// Enters a `with bank(...)` scope, disabling interrupts if required and switching banks.
@@ -1271,6 +1275,16 @@ impl IrInst {
             IrInst::QueueIsEmpty { queue_addr, .. } | IrInst::QueueLen { queue_addr, .. } => {
                 f(*queue_addr);
             }
+            IrInst::InlineAsm {
+                inputs, outputs, ..
+            } => {
+                for (_, val, _) in inputs {
+                    f(*val);
+                }
+                for (_, addr, _) in outputs {
+                    f(*addr);
+                }
+            }
             IrInst::Phi { incoming, .. } => {
                 for &(_, val) in incoming {
                     f(val);
@@ -1395,6 +1409,16 @@ impl IrInst {
             }
             IrInst::QueueIsEmpty { queue_addr, .. } | IrInst::QueueLen { queue_addr, .. } => {
                 f(queue_addr);
+            }
+            IrInst::InlineAsm {
+                inputs, outputs, ..
+            } => {
+                for (_, val, _) in inputs {
+                    f(val);
+                }
+                for (_, addr, _) in outputs {
+                    f(addr);
+                }
             }
             IrInst::Phi { incoming, .. } => {
                 for (_, val) in incoming {

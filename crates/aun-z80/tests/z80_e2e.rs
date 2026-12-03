@@ -20563,5 +20563,71 @@ fn z80_e2e_issue176_fn_ptr_stack_arg_no_spill() {
     assert_eq!(cpu.hl(), 0x034E, "Z80 mismatch on #176:\n{}", out.asm_listing);
 }
 
+#[test]
+fn z80_e2e_issue177_phase_a_asm_operands_labels_and_interpolation() {
+    let src = r#"
+        struct Ball {
+            x: u8,
+            y: u8,
+            vx: u8,
+        }
+
+        const STEP_BONUS: u8 = 5u8;
+
+        static mut G_BALL: Ball;
+
+        pub fn main() -> u16 {
+            G_BALL.x = 10u8;
+            G_BALL.y = 20u8;
+            G_BALL.vx = 4u8;
+            let k: u8 = 3u8;
+            let mut out_a: u8 = 0u8;
+            let mut out_sz: u8 = 0u8;
+            unsafe {
+                asm!(
+                    "; add vx + STEP_BONUS k times into A\n",
+                    "ld b, a\n",
+                    "ld a, ({G_BALL.vx})\n",
+                    "ld c, a\n",
+                    "xor a\n",
+                    "1$:\n",
+                    "add a, c\n",
+                    "djnz 1$\n",
+                    "add a, {STEP_BONUS}\n",
+                    "ld l, {offset_of(Ball, vx)}\n",
+                    "add a, l\n",
+                    "ld l, {sizeof(Ball)}\n",
+                    "jr .Ldone\n",
+                    ".Ldone:\n",
+                    in("a") k,
+                    out("a") out_a,
+                    out("l") out_sz,
+                    clobbers(B, C, L, F),
+                );
+            }
+            // out_a = 4 * 3 + 5 + offset_of(Ball, vx)=2 = 19 (0x13)
+            // out_sz = sizeof(Ball) = 3 (0x03)
+            return ((out_sz as u16) << 8u16) | (out_a as u16);
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front compile #177 Phase A");
+    let out = compile_z80(&prog).expect("z80 compile #177 Phase A");
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.sp = 0xBFFF;
+    cpu.write8(0xFFFF, 0x76);
+    cpu.push16(0xFFFF);
+    cpu.pc = out.code_origin;
+    cpu.halted = false;
+    while !cpu.halted {
+        assert!(cpu.steps < 50_000, "Z80 timeout on #177 Phase A:\n{}", out.asm_listing);
+        cpu.step(&mut hal);
+    }
+    assert_eq!(cpu.hl(), 0x0313, "Z80 mismatch on #177 Phase A:\n{}", out.asm_listing);
+}
+
 #[path = "support/lir_effects.rs"]
 mod lir_effects;

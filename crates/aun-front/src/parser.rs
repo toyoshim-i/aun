@@ -2299,7 +2299,7 @@ impl Parser {
                 self.bump();
                 self.expect(&TokenKind::Bang, "expected `!` after `asm`")?;
                 self.expect(&TokenKind::LParen, "expected `(`")?;
-                let template = match self.bump().kind {
+                let mut template = match self.bump().kind {
                     TokenKind::StrLit(s) => s,
                     other => {
                         self.diagnostics.push(Diagnostic::error(
@@ -2309,24 +2309,99 @@ impl Parser {
                         return None;
                     }
                 };
+                let mut inputs = Vec::new();
+                let mut outputs = Vec::new();
                 let mut clobbers = Vec::new();
-                if self.eat(&TokenKind::Comma)
-                    && matches!(self.peek_kind(), TokenKind::Ident(s) if s == "clobbers")
-                {
-                    self.bump();
-                    self.expect(&TokenKind::LParen, "expected `(` after `clobbers`")?;
-                    while !self.check(&TokenKind::RParen) && !self.check(&TokenKind::Eof) {
-                        let (r, _) = self.expect_ident("expected register name")?;
-                        clobbers.push(r);
-                        if !self.eat(&TokenKind::Comma) {
-                            break;
+                while self.eat(&TokenKind::Comma) {
+                    if self.check(&TokenKind::RParen) || self.check(&TokenKind::Eof) {
+                        break;
+                    }
+                    match self.peek_kind().clone() {
+                        TokenKind::StrLit(s) => {
+                            self.bump();
+                            template.push('\n');
+                            template.push_str(&s);
+                        }
+                        TokenKind::In => {
+                            let op_start = self.bump().span;
+                            self.expect(&TokenKind::LParen, "expected `(` after `in`")?;
+                            let reg = match self.bump().kind {
+                                TokenKind::StrLit(r) | TokenKind::Ident(r) => r,
+                                other => {
+                                    self.diagnostics.push(Diagnostic::error(
+                                        format!(
+                                            "expected register name in `in(...)`, found `{other:?}`"
+                                        ),
+                                        op_start,
+                                    ));
+                                    return None;
+                                }
+                            };
+                            self.expect(&TokenKind::RParen, "expected `)` after register name")?;
+                            let expr = self.parse_expr(0)?;
+                            let op_span = Span::new(op_start.file_id, op_start.start, expr.span.end);
+                            inputs.push(AsmOperand {
+                                reg,
+                                expr,
+                                span: op_span,
+                            });
+                        }
+                        TokenKind::Ident(ref kw) if kw == "out" => {
+                            let op_start = self.bump().span;
+                            self.expect(&TokenKind::LParen, "expected `(` after `out`")?;
+                            let reg = match self.bump().kind {
+                                TokenKind::StrLit(r) | TokenKind::Ident(r) => r,
+                                other => {
+                                    self.diagnostics.push(Diagnostic::error(
+                                        format!(
+                                            "expected register name in `out(...)`, found `{other:?}`"
+                                        ),
+                                        op_start,
+                                    ));
+                                    return None;
+                                }
+                            };
+                            self.expect(&TokenKind::RParen, "expected `)` after register name")?;
+                            let expr = self.parse_expr(0)?;
+                            let op_span = Span::new(op_start.file_id, op_start.start, expr.span.end);
+                            outputs.push(AsmOperand {
+                                reg,
+                                expr,
+                                span: op_span,
+                            });
+                        }
+                        TokenKind::Ident(ref kw) if kw == "clobbers" => {
+                            self.bump();
+                            self.expect(&TokenKind::LParen, "expected `(` after `clobbers`")?;
+                            while !self.check(&TokenKind::RParen) && !self.check(&TokenKind::Eof) {
+                                let (r, _) = self.expect_ident("expected register name")?;
+                                clobbers.push(r);
+                                if !self.eat(&TokenKind::Comma) {
+                                    break;
+                                }
+                            }
+                            self.expect(&TokenKind::RParen, "expected `)`")?;
+                        }
+                        other => {
+                            let sp = self.peek().span;
+                            self.diagnostics.push(Diagnostic::error(
+                                format!(
+                                    "expected `in(...)`, `out(...)`, `clobbers(...)`, or string literal in `asm!`, found `{other:?}`"
+                                ),
+                                sp,
+                            ));
+                            return None;
                         }
                     }
-                    self.expect(&TokenKind::RParen, "expected `)`")?;
                 }
                 let end = self.expect(&TokenKind::RParen, "expected `)`")?.span;
                 Some(Expr {
-                    kind: ExprKind::InlineAsm { template, clobbers },
+                    kind: ExprKind::InlineAsm {
+                        template,
+                        inputs,
+                        outputs,
+                        clobbers,
+                    },
                     span: Span::new(tok.span.file_id, tok.span.start, end.end),
                 })
             }

@@ -12638,6 +12638,8 @@ pub fn find_u16_return(n: u16, want: u16) -> u16 {
                 "inline_asm",
                 IrInst::InlineAsm {
                     template: "nop".into(),
+                    inputs: Vec::new(),
+                    outputs: Vec::new(),
                     clobbers: Vec::new(),
                 },
             ),
