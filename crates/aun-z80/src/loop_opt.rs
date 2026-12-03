@@ -326,8 +326,170 @@ pub fn optimize_z80_program(program: &mut IrProgram, is_release: bool) {
         if aun_ir::opt::narrow_zero_extended_locals(func) {
             aun_ir::opt::dce(func);
         }
+        sink_branch_cmp_to_end(func);
     }
     drop_unused_smc_self(program);
+}
+
+/// Moves a single-use comparison feeding `Terminator::Branch` to the end of its basic block
+/// when only pure constants / non-conflicting `StoreLocal` copies (such as short-circuit `&&`/`||`
+/// default-value stores) intervene, so `collect_fused_cmp_dsts` fuses the comparison directly
+/// into the branch instead of materializing 0/1 and immediately re-testing (#197).
+fn sink_branch_cmp_to_end(func: &mut IrFunction) -> bool {
+    let mut changed = false;
+    let escaped = func.escaped_locals();
+    for bb_idx in 0..func.blocks.len() {
+        let Terminator::Branch { cond, .. } = func.blocks[bb_idx].term else {
+            continue;
+        };
+        let len = func.blocks[bb_idx].insts.len();
+        if len < 2 {
+            continue;
+        }
+        if func.blocks[bb_idx].insts[len - 1].dst() == Some(cond) {
+            continue;
+        }
+        let Some(cmp_ii) = func.blocks[bb_idx].insts.iter().position(|inst| {
+            matches!(
+                inst,
+                IrInst::BinOp {
+                    dst,
+                    op: IrBinOp::Eq
+                        | IrBinOp::Ne
+                        | IrBinOp::Lt
+                        | IrBinOp::Le
+                        | IrBinOp::Gt
+                        | IrBinOp::Ge,
+                    ..
+                } if *dst == cond
+            )
+        }) else {
+            continue;
+        };
+        // `cond` must not be used anywhere except this block's terminator.
+        let used_in_insts = func.blocks.iter().any(|b| {
+            b.insts.iter().any(|inst| inst.uses_val(cond))
+        }) || func.blocks.iter().enumerate().any(|(bi, b)| {
+            bi != bb_idx
+                && matches!(
+                    b.term,
+                    Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } if v == cond
+                )
+        });
+        if used_in_insts {
+            continue;
+        }
+        // Only move past call-free / side-effect-light tail instructions (typically `ConstBool`
+        // + `StoreLocal` for `&&`/`||` short-circuit defaults) so live ranges do not cross calls.
+        let tail_ok = func.blocks[bb_idx].insts[cmp_ii + 1..].iter().all(|inst| {
+            matches!(
+                inst,
+                IrInst::ConstInt { .. }
+                    | IrInst::ConstBool { .. }
+                    | IrInst::StoreLocal { .. }
+                    | IrInst::LoadLocal { .. }
+                    | IrInst::AddrGlobal { .. }
+                    | IrInst::AddrLocal { .. }
+                    | IrInst::FieldAddr { .. }
+            )
+        });
+        if !tail_ok {
+            continue;
+        }
+
+        // If the tail consists solely of `Const*` + non-escaping `StoreLocal(s)` to slots never
+        // read in `..=cmp_ii`, hoist those tail instructions BEFORE the comparison's immediate
+        // operand loads so `Load + Cmp + Branch` stay adjacent without spilling `A`.
+        let tail_slots: Vec<SlotId> = func.blocks[bb_idx].insts[cmp_ii + 1..]
+            .iter()
+            .filter_map(|inst| match inst {
+                IrInst::StoreLocal { slot, .. } => Some(*slot),
+                _ => None,
+            })
+            .collect();
+        let can_hoist_tail = !tail_slots.is_empty()
+            && func.blocks[bb_idx].insts[cmp_ii + 1..].iter().all(|inst| {
+                matches!(
+                    inst,
+                    IrInst::ConstInt { .. }
+                        | IrInst::ConstBool { .. }
+                        | IrInst::StoreLocal { .. }
+                )
+            })
+            && tail_slots
+                .iter()
+                .all(|&s| (s as usize) >= escaped.len() || !escaped[s as usize])
+            && !func.blocks[bb_idx].insts[..=cmp_ii].iter().any(|inst| {
+                matches!(
+                    inst,
+                    IrInst::LoadLocal { slot, .. }
+                        | IrInst::StoreLocal { slot, .. }
+                        | IrInst::AddrLocal { slot, .. }
+                        if tail_slots.contains(slot)
+                )
+            });
+
+        if can_hoist_tail {
+            // Find the earliest operand-producing instruction in this block for `cmp_ii`
+            // (walk back over pure Const/Addr/FieldAddr/LoadPtr/LoadLocal feeding `cmp_ii`).
+            let mut needed: HashSet<ValueId> = HashSet::new();
+            func.blocks[bb_idx].insts[cmp_ii].for_each_use(|v| {
+                needed.insert(v);
+            });
+            let mut insert_pos = cmp_ii;
+            for k in (0..cmp_ii).rev() {
+                if let Some(d) = func.blocks[bb_idx].insts[k].dst()
+                    && needed.contains(&d)
+                {
+                    if matches!(
+                        func.blocks[bb_idx].insts[k],
+                        IrInst::ConstInt { .. }
+                            | IrInst::ConstBool { .. }
+                            | IrInst::AddrGlobal { .. }
+                            | IrInst::FieldAddr { .. }
+                            | IrInst::LoadLocal { .. }
+                            | IrInst::LoadPtr { volatile: false, .. }
+                    ) {
+                        insert_pos = k;
+                        func.blocks[bb_idx].insts[k].for_each_use(|v| {
+                            needed.insert(v);
+                        });
+                    } else {
+                        break;
+                    }
+                }
+            }
+            let tail: Vec<IrInst> = func.blocks[bb_idx].insts.drain(cmp_ii + 1..).collect();
+            // Only hoist if every value used by `tail` is defined inside `tail` or before `insert_pos`.
+            let tail_defs: HashSet<ValueId> = tail.iter().filter_map(|i| i.dst()).collect();
+            let mid_defs: HashSet<ValueId> = func.blocks[bb_idx].insts[insert_pos..cmp_ii]
+                .iter()
+                .filter_map(|i| i.dst())
+                .collect();
+            let mut tail_uses_mid = false;
+            for ti in &tail {
+                ti.for_each_use(|v| {
+                    if !tail_defs.contains(&v) && mid_defs.contains(&v) {
+                        tail_uses_mid = true;
+                    }
+                });
+            }
+            if !tail_uses_mid {
+                func.blocks[bb_idx]
+                    .insts
+                    .splice(insert_pos..insert_pos, tail);
+                changed = true;
+                continue;
+            } else {
+                func.blocks[bb_idx].insts.extend(tail);
+            }
+        }
+
+        let cmp_inst = func.blocks[bb_idx].insts.remove(cmp_ii);
+        func.blocks[bb_idx].insts.push(cmp_inst);
+        changed = true;
+    }
+    changed
 }
 
 fn type_contains_machine_instance(

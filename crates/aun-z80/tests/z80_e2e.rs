@@ -21914,5 +21914,121 @@ fn z80_e2e_issue194_zero_hi_reg_reuse_and_no_spilled_u16_table_iv() {
     assert_eq!(cpu.a, 0, "issue #194 runtime failed at step {}", cpu.a);
 }
 
+#[test]
+fn z80_e2e_issue197_bool_and_chain_head_fuses_branch() {
+    let src = r#"
+        pub struct St {
+            armor_broken: u8,
+            core_grace: u8,
+            orbs: u8,
+            unlocked: bool,
+            elle: u8,
+            noel: u8,
+            last: u8,
+        }
+        static mut S: St = St {
+            armor_broken: 0u8,
+            core_grace: 0u8,
+            orbs: 0u8,
+            unlocked: false,
+            elle: 0u8,
+            noel: 0u8,
+            last: 0u8,
+        };
+
+        #[inline(never)]
+        fn orbs_alive() -> bool { S.orbs != 0u8 }
+
+        #[inline(never)]
+        pub fn sync_unlock() {
+            S.unlocked = S.armor_broken != 0u8 && S.core_grace == 0u8 && !orbs_alive();
+        }
+
+        #[inline(never)]
+        pub fn damage(force: u8, side: u8) -> u8 {
+            let both: bool = S.elle == 0u8 && S.noel == 0u8;
+            let synchro: bool = force == 0u8 && both && S.last != 0u8 && S.last != side;
+            if force > 0u8 { force } else if synchro { 2u8 } else { 1u8 }
+        }
+
+        pub fn main() -> u8 {
+            // Case 1: armor_broken = 0 -> unlocked = false
+            sync_unlock();
+            if S.unlocked { return 1u8; }
+            // Case 2: armor_broken = 1, core_grace = 0, orbs = 0 -> unlocked = true
+            S.armor_broken = 1u8;
+            sync_unlock();
+            if !S.unlocked { return 2u8; }
+            // Case 3: orbs = 2 -> unlocked = false
+            S.orbs = 2u8;
+            sync_unlock();
+            if S.unlocked { return 3u8; }
+            // Case 4: damage with force=5 -> 5
+            if damage(5u8, 1u8) != 5u8 { return 4u8; }
+            // Case 5: damage with force=0, elle=0, noel=0, last=2, side=1 -> synchro=true -> 2
+            S.last = 2u8;
+            if damage(0u8, 1u8) != 2u8 { return 5u8; }
+            // Case 6: damage with side == last -> synchro=false -> 1
+            if damage(0u8, 2u8) != 1u8 { return 6u8; }
+            0u8
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #197");
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("z80 release compile #197");
+
+    let extract_fn = |name: &str| -> String {
+        let mut body = Vec::new();
+        let mut in_fn = false;
+        let label = format!("{name}:");
+        let prefix = format!("{name}_");
+        for line in out.asm_listing.lines() {
+            if line == label {
+                in_fn = true;
+                continue;
+            }
+            if in_fn {
+                if !line.is_empty()
+                    && !line.starts_with(' ')
+                    && !line.starts_with(&prefix)
+                    && line.ends_with(':')
+                {
+                    break;
+                }
+                body.push(line);
+            }
+        }
+        body.join("\n")
+    };
+
+    let sync_asm = extract_fn("sync_unlock");
+    assert!(
+        !sync_asm.contains("_cmp_"),
+        "issue #197: sync_unlock must not materialize 0/1 and re-test in && chain:\n{sync_asm}"
+    );
+    let dmg_asm = extract_fn("damage");
+    assert!(
+        !dmg_asm.contains("damage_cmp_0:\n    or a")
+            && !dmg_asm.contains("damage_cmp_1:\n    or a")
+            && !dmg_asm.contains("damage_cmp_2:\n    or a"),
+        "issue #197: damage must not materialize 0/1 and immediately re-test in && chain:\n{dmg_asm}"
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.pc = out.code_origin;
+    cpu.sp = 0xBFFF;
+    cpu.write8(0xFFFF, 0x76);
+    cpu.push16(0xFFFF);
+    cpu.halted = false;
+    while !cpu.halted {
+        assert!(cpu.steps < 50_000, "Z80 timeout on #197");
+        cpu.step(&mut hal);
+    }
+    assert_eq!(cpu.a, 0, "issue #197 runtime failed at step {}", cpu.a);
+}
+
 #[path = "support/lir_effects.rs"]
 mod lir_effects;
