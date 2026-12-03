@@ -357,13 +357,13 @@ impl ProgramAnalysis {
                 Some((s, aliases)) => (Some(s), aliases),
                 None => (None, HashMap::new()),
             });
+            let pvals = if can_use_ix_in_fn(program, func) {
+                collect_param_idx_vals(program, func)
+            } else {
+                HashMap::new()
+            };
+            let (strict_ise, cands) = detect_ix_static_elem(program, func);
             if !has_param {
-                let pvals = if can_use_ix_in_fn(program, func) {
-                    collect_param_idx_vals(program, func)
-                } else {
-                    HashMap::new()
-                };
-                let (strict_ise, cands) = detect_ix_static_elem(program, func);
                 let callee_is_resident = !func.blocks.is_empty()
                     && func.interrupt_source.is_none()
                     && func.overlay_state.is_none()
@@ -378,12 +378,9 @@ impl ProgramAnalysis {
                         wanted_ix_keys.insert((c.global, c.base_offset, c.elem_size));
                     }
                 }
-                param_idx_vals_all.push(pvals);
-                strict_and_cands.push((strict_ise, cands));
-            } else {
-                param_idx_vals_all.push(HashMap::new());
-                strict_and_cands.push((None, Vec::new()));
             }
+            param_idx_vals_all.push(pvals);
+            strict_and_cands.push((strict_ise, cands));
         }
 
         let mut wanted_fn_keys: Vec<HashSet<(SlotId, u32, u16, u16)>> = vec![HashSet::new(); n];
@@ -455,13 +452,61 @@ impl ProgramAnalysis {
             let uses_p2 =
                 uses_reg_param2(program, func, uses_p1, &addr_taken_fns, &machine_method_fns);
             let byte_copy_loops = detect_byte_copy_loops(program, func);
-            let (ix_param_slot, ix_param_alias_slots) = ix_param_slots[i].clone();
+            let (mut ix_param_slot, mut ix_param_alias_slots) = ix_param_slots[i].clone();
+            let cand_ix_local = detect_ix_local(
+                program,
+                func,
+                &byte_copy_loops,
+                &wanted_ix_keys,
+                &wanted_fn_keys,
+            );
+            let strict_ise = strict_and_cands[i].0.clone();
+            let param_can_ix_in_reg = !func.is_pub
+                && !func.is_test
+                && func.interrupt_source.is_none()
+                && func.overlay_state.is_none()
+                && func.owner_state.is_none()
+                && !addr_taken_fns.contains(&i)
+                && !machine_method_fns.contains(&i);
+            if let Some(pslot) = ix_param_slot {
+                let pstats = ix_param_stats(program, func, pslot, &ix_param_alias_slots);
+                let (local_score, local_in_loop) = cand_ix_local
+                    .map(|(_, sc, il)| (sc, il))
+                    .unwrap_or((0, false));
+                let (ise_score, ise_in_loop) = strict_ise
+                    .as_ref()
+                    .map(|ise| ix_static_elem_score(func, ise))
+                    .unwrap_or((0, false));
+                let alt_in_loop = local_in_loop || ise_in_loop;
+                let alt_score = if local_in_loop && !ise_in_loop {
+                    local_score
+                } else if ise_in_loop && !local_in_loop {
+                    ise_score
+                } else {
+                    local_score.max(ise_score)
+                };
+                let drop_for_hotter_loop = !param_can_ix_in_reg
+                    && !pstats.in_loop
+                    && !pstats.in_call
+                    && alt_in_loop
+                    && alt_score > pstats.score;
+                let drop_cold_prefix = !param_can_ix_in_reg
+                    && !pstats.in_loop
+                    && !pstats.in_call
+                    && pstats.only_entry_bb
+                    && !pstats.has_store
+                    && pstats.access_count <= 4
+                    && pstats.all_byte_reads;
+                if drop_for_hotter_loop || drop_cold_prefix {
+                    ix_param_slot = None;
+                    ix_param_alias_slots.clear();
+                }
+            }
             let mut ix_local_slot = if ix_param_slot.is_none() {
-                detect_ix_local(program, func, &byte_copy_loops, &wanted_ix_keys, &wanted_fn_keys)
+                cand_ix_local.map(|(s, _, _)| s)
             } else {
                 None
             };
-            let strict_ise = strict_and_cands[i].0.clone();
             let mut ix_inner_region = None;
             let ix_static_elem = if ix_param_slot.is_none() {
                 if let Some(lslot) = ix_local_slot {
@@ -4213,7 +4258,7 @@ fn detect_ix_local(
     byte_copy_loops: &[ByteCopyLoop],
     wanted_ix_keys: &HashSet<(u32, u16, u16)>,
     wanted_fn_keys: &[HashSet<(SlotId, u32, u16, u16)>],
-) -> Option<SlotId> {
+) -> Option<(SlotId, usize, bool)> {
     if !can_use_ix_in_fn(program, func) {
         return None;
     }
@@ -4233,7 +4278,7 @@ fn detect_ix_local(
         }
     }
 
-    let mut best: Option<((bool, bool, usize), SlotId)> = None;
+    let mut best: Option<((bool, bool, usize), SlotId, bool)> = None;
     for s in func.param_count..func.locals.len() {
         let local = &func.locals[s];
         let cslot = s as SlotId;
@@ -4335,8 +4380,10 @@ fn detect_ix_local(
         let mut score = 0usize;
         let mut deref_or_field_count = 0usize;
         let mut has_nonzero_field = false;
+        let mut used_in_loop = false;
         for (bi, bb) in func.blocks.iter().enumerate() {
-            let weight = if in_loop.contains(&bb.id) { 8 } else { 1 };
+            let bb_in_loop = in_loop.contains(&bb.id);
+            let weight = if bb_in_loop { 8 } else { 1 };
             let mut epoch = 0u32;
             for inst in &bb.insts {
                 for (&v, &(def_bi, def_ep)) in &step_vals {
@@ -4375,6 +4422,9 @@ fn detect_ix_local(
                                     }
                                     score += weight;
                                     deref_or_field_count += 1;
+                                    if bb_in_loop {
+                                        used_in_loop = true;
+                                    }
                                     true
                                 } else {
                                     false
@@ -4385,6 +4435,9 @@ fn detect_ix_local(
                                 if *addr == v {
                                     score += weight;
                                     deref_or_field_count += 1;
+                                    if bb_in_loop {
+                                        used_in_loop = true;
+                                    }
                                     true
                                 } else {
                                     false
@@ -4394,6 +4447,9 @@ fn detect_ix_local(
                                 if *addr == v && *val != v {
                                     score += weight;
                                     deref_or_field_count += 1;
+                                    if bb_in_loop {
+                                        used_in_loop = true;
+                                    }
                                     true
                                 } else {
                                     false
@@ -4403,6 +4459,9 @@ fn detect_ix_local(
                                 if *dst_addr == v && *val != v {
                                     score += weight;
                                     deref_or_field_count += 1;
+                                    if bb_in_loop {
+                                        used_in_loop = true;
+                                    }
                                     true
                                 } else {
                                     false
@@ -4414,6 +4473,9 @@ fn detect_ix_local(
                                 if *dst_addr == v || *src_addr == v {
                                     score += weight;
                                     deref_or_field_count += 1;
+                                    if bb_in_loop {
+                                        used_in_loop = true;
+                                    }
                                     true
                                 } else {
                                     false
@@ -4489,12 +4551,200 @@ fn detect_ix_local(
                 continue;
             }
             let rank = (feeds_ix_callee, has_nonzero_field, score);
-            if best.is_none_or(|(br, _)| rank > br) {
-                best = Some((rank, cslot));
+            if best.is_none_or(|(br, _, _)| rank > br) {
+                best = Some((rank, cslot, used_in_loop));
             }
         }
     }
-    best.map(|(_, s)| s)
+    best.map(|(rank, s, il)| (s, rank.2, il))
+}
+
+struct IxParamStats {
+    score: usize,
+    access_count: usize,
+    in_loop: bool,
+    in_call: bool,
+    only_entry_bb: bool,
+    has_store: bool,
+    all_byte_reads: bool,
+}
+
+fn ix_param_stats(
+    program: &IrProgram,
+    func: &IrFunction,
+    cslot: SlotId,
+    alias_slots: &HashMap<SlotId, i8>,
+) -> IxParamStats {
+    let cfg = aun_ir::cfg::Cfg::build(func);
+    let mut in_loop_bbs: HashSet<BlockId> = HashSet::new();
+    for lp in cfg.natural_loops() {
+        in_loop_bbs.extend(lp.body.iter().copied());
+    }
+    let mut addr_of_p: HashSet<ValueId> = HashSet::new();
+    let mut ix_vals: HashSet<ValueId> = HashSet::new();
+    for &bi in cfg.rpo_indices() {
+        let bb = &func.blocks[bi];
+        for inst in &bb.insts {
+            match inst {
+                IrInst::AddrLocal { dst, slot }
+                    if *slot == cslot || alias_slots.contains_key(slot) =>
+                {
+                    addr_of_p.insert(*dst);
+                }
+                IrInst::LoadLocal { dst, slot, .. }
+                    if *slot == cslot || alias_slots.contains_key(slot) =>
+                {
+                    ix_vals.insert(*dst);
+                }
+                IrInst::LoadPtr { dst, addr, .. } if addr_of_p.contains(addr) => {
+                    ix_vals.insert(*dst);
+                }
+                IrInst::FieldAddr { dst, base, .. } if ix_vals.contains(base) => {
+                    ix_vals.insert(*dst);
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut stats = IxParamStats {
+        score: 0,
+        access_count: 0,
+        in_loop: false,
+        in_call: false,
+        only_entry_bb: true,
+        has_store: false,
+        all_byte_reads: true,
+    };
+    for (bi, bb) in func.blocks.iter().enumerate() {
+        let bb_in_loop = in_loop_bbs.contains(&bb.id);
+        let weight = if bb_in_loop { 8 } else { 1 };
+        for inst in &bb.insts {
+            let mut touches = false;
+            match inst {
+                IrInst::FieldAddr { base, .. } if ix_vals.contains(base) => {
+                    touches = true;
+                    stats.score += weight;
+                }
+                IrInst::LoadPtr { addr, ty, .. } if ix_vals.contains(addr) => {
+                    touches = true;
+                    stats.score += weight;
+                    stats.access_count += 1;
+                    if program.type_size(ty) != 1 {
+                        stats.all_byte_reads = false;
+                    }
+                }
+                IrInst::StorePtr { addr, .. } if ix_vals.contains(addr) => {
+                    touches = true;
+                    stats.score += weight;
+                    stats.access_count += 1;
+                    stats.has_store = true;
+                    stats.all_byte_reads = false;
+                }
+                IrInst::MemSet { dst_addr, .. } if ix_vals.contains(dst_addr) => {
+                    touches = true;
+                    stats.score += weight;
+                    stats.access_count += 1;
+                    stats.has_store = true;
+                    stats.all_byte_reads = false;
+                }
+                IrInst::MemCopy {
+                    dst_addr, src_addr, ..
+                } if ix_vals.contains(dst_addr) || ix_vals.contains(src_addr) => {
+                    touches = true;
+                    stats.score += weight;
+                    stats.access_count += 1;
+                    if ix_vals.contains(dst_addr) {
+                        stats.has_store = true;
+                    }
+                    stats.all_byte_reads = false;
+                }
+                IrInst::StateTag { machine_addr, .. } if ix_vals.contains(machine_addr) => {
+                    touches = true;
+                    stats.score += weight;
+                    stats.access_count += 1;
+                }
+                IrInst::StateTransition { machine_addr, .. } if ix_vals.contains(machine_addr) => {
+                    touches = true;
+                    stats.score += weight;
+                    stats.access_count += 1;
+                    stats.has_store = true;
+                    stats.all_byte_reads = false;
+                }
+                IrInst::Call { args, .. } if args.iter().any(|a| ix_vals.contains(a)) => {
+                    touches = true;
+                    stats.in_call = true;
+                }
+                IrInst::IndexAddr { base, .. } if ix_vals.contains(base) => {
+                    touches = true;
+                    stats.score += weight;
+                    stats.all_byte_reads = false;
+                }
+                _ => {}
+            }
+            if touches {
+                if bb_in_loop {
+                    stats.in_loop = true;
+                }
+                if bi != 0 {
+                    stats.only_entry_bb = false;
+                }
+            }
+        }
+    }
+    stats
+}
+
+fn ix_static_elem_score(func: &IrFunction, ise: &IxStaticElem) -> (usize, bool) {
+    let cfg = aun_ir::cfg::Cfg::build(func);
+    let mut in_loop_bbs: HashSet<BlockId> = HashSet::new();
+    for lp in cfg.natural_loops() {
+        in_loop_bbs.extend(lp.body.iter().copied());
+    }
+    let mut vals: HashSet<ValueId> = ise.index_vals.iter().copied().collect();
+    for &bi in cfg.rpo_indices() {
+        for inst in &func.blocks[bi].insts {
+            match inst {
+                IrInst::LoadLocal { dst, slot, .. } if ise.alias_slots.contains_key(slot) => {
+                    vals.insert(*dst);
+                }
+                IrInst::FieldAddr { dst, base, .. } if vals.contains(base) => {
+                    vals.insert(*dst);
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut score = 0usize;
+    let mut used_in_loop = false;
+    for bb in &func.blocks {
+        let bb_in_loop = in_loop_bbs.contains(&bb.id);
+        let weight = if bb_in_loop { 8 } else { 1 };
+        for inst in &bb.insts {
+            match inst {
+                IrInst::FieldAddr { base, .. }
+                | IrInst::LoadPtr { addr: base, .. }
+                | IrInst::StorePtr { addr: base, .. }
+                | IrInst::MemSet { dst_addr: base, .. }
+                    if vals.contains(base) =>
+                {
+                    score += weight;
+                    if bb_in_loop {
+                        used_in_loop = true;
+                    }
+                }
+                IrInst::MemCopy {
+                    dst_addr, src_addr, ..
+                } if vals.contains(dst_addr) || vals.contains(src_addr) => {
+                    score += weight;
+                    if bb_in_loop {
+                        used_in_loop = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    (score, used_in_loop)
 }
 
 /// Returns `true` when `ptr_slot` is the stepped pointer of a scan-loop shape (`header` loads

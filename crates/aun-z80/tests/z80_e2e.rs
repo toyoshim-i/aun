@@ -12068,29 +12068,7 @@ fn z80_e2e_issue70_multi_space_bin_packer_probes_secondary_and_best_fit() {
             1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8
         ];
 
-        const MID_LUT: [u8; 208] = [
-            2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8,
-            2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8,
-            2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8,
-            2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8,
-            2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8,
-            2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8,
-            2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8,
-            2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8,
-            2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8,
-            2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8,
-            2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8,
-            2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8,
-            2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8,
-            2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8,
-            2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8,
-            2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8,
-            2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8,
-            2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8,
-            2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8,
-            2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8,
-            2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8
-        ];
+        const MID_LUT: [u8; 224] = [2u8; 224];
 
         #[cold]
         fn small_helper(x: u8) -> u8 {
@@ -19734,6 +19712,128 @@ fn z80_e2e_issue169_typed_fn_ptr_api_table_and_volatile_ref() {
         cpu.step(&mut hal);
     }
     assert_eq!(cpu.hl(), 0x2240, "Z80 mismatch on #169:\n{}", out.asm_listing);
+}
+
+#[test]
+fn z80_e2e_issue175_cold_ref_param_yields_ix_to_hot_loop_pointer() {
+    let src = r#"
+        struct InputState {
+            flip_l: u8,
+            flip_r: u8,
+            plunger: u8,
+            nudge_dir: i8,
+        }
+        struct Ball {
+            active: u8,
+            x: u16,
+            y: u16,
+            vx: u8,
+            vy: u8,
+            flags: u8,
+            spin: u8,
+            timer: u8,
+            pad0: u8,
+            pad1: u8,
+            pad2: u8,
+            score_mul: u8,
+        }
+        static mut BALLS: [Ball; 4];
+        static mut INP: InputState = InputState {
+            flip_l: 1u8,
+            flip_r: 2u8,
+            plunger: 3u8,
+            nudge_dir: 4i8,
+        };
+
+        #[inline(never)]
+        pub fn read_input_pair(inp: &InputState) -> u8 {
+            inp.flip_l +% inp.flip_r
+        }
+
+        #[inline(never)]
+        pub fn physics_step_frame(_gs: u16, inp: &InputState) -> u8 {
+            let fl: u8 = inp.flip_l;
+            let fr: u8 = inp.flip_r;
+            let pl: u8 = inp.plunger;
+            let nd: u8 = inp.nudge_dir as u8;
+            let boost: u8 = fl +% fr +% pl +% nd;
+            let mut acc: u8 = 0u8;
+            for i in 0u8..4u8 {
+                let bi: u16 = i as u16;
+                if BALLS[bi].active != 0u8 {
+                    BALLS[bi].vx = BALLS[bi].vx +% boost;
+                    BALLS[bi].vy = BALLS[bi].vy +% 1u8;
+                    BALLS[bi].score_mul = BALLS[bi].score_mul +% BALLS[bi].vx +% BALLS[bi].vy;
+                    acc = acc +% BALLS[bi].score_mul;
+                }
+            }
+            acc
+        }
+
+        pub fn main() -> u16 {
+            BALLS[0].active = 1u8;
+            BALLS[0].vx = 2u8;
+            BALLS[0].vy = 3u8;
+            BALLS[0].score_mul = 5u8;
+            BALLS[2].active = 1u8;
+            BALLS[2].vx = 1u8;
+            BALLS[2].vy = 4u8;
+            BALLS[2].score_mul = 7u8;
+            let p: u8 = read_input_pair(&INP);
+            let s: u8 = physics_step_frame(0u16, &INP);
+            // boost = 1+2+3+4 = 10
+            // ball 0: vx=12, vy=4, score_mul=5+12+4=21
+            // ball 2: vx=11, vy=5, score_mul=7+11+5=23
+            // s = 44 (0x2C), p = 3 (0x03) -> 0x032C
+            ((p as u16) << 8u16) | (s as u16)
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front");
+    let out = aun_z80::compile_z80_with_options(
+        &prog,
+        &[],
+        CompileOptions {
+            code_origin: 0x0100,
+            ram_base: 0x9000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("z80");
+
+    let start_pair = out.asm_listing.find("read_input_pair:").unwrap();
+    let end_pair = out.asm_listing[start_pair + 1..]
+        .find("\nphysics_step_frame:")
+        .unwrap();
+    let pair_body = &out.asm_listing[start_pair..start_pair + 1 + end_pair];
+    assert!(
+        !pair_body.contains("push ix"),
+        "short read-only entry prefix `read_input_pair` must not bind IX:\n{pair_body}"
+    );
+
+    let start_phys = out.asm_listing.find("physics_step_frame:").unwrap();
+    let end_phys = out.asm_listing[start_phys + 1..]
+        .find("\nmain:")
+        .unwrap_or(out.asm_listing.len() - start_phys - 1);
+    let phys_body = &out.asm_listing[start_phys..start_phys + 1 + end_phys];
+    assert!(
+        phys_body.contains("(ix +") && !phys_body.contains("(iy +"),
+        "hot ball loop in `physics_step_frame` must get IX instead of being pushed to IY:\n{phys_body}"
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.sp = 0xBFFF;
+    cpu.write8(0xFFFF, 0x76);
+    cpu.push16(0xFFFF);
+    cpu.pc = out.code_origin;
+    cpu.halted = false;
+    while !cpu.halted {
+        assert!(cpu.steps < 50_000, "Z80 timeout on #175:\n{}", out.asm_listing);
+        cpu.step(&mut hal);
+    }
+    assert_eq!(cpu.hl(), 0x032C, "Z80 mismatch on #175:\n{}", out.asm_listing);
 }
 
 #[path = "support/lir_effects.rs"]
