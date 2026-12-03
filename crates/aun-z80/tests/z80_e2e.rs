@@ -21050,5 +21050,162 @@ fn z80_e2e_issue182_release_strips_dead_param_range_check() {
     assert_eq!(cpu.a, 0x42, "hit(0x42, 1) must write ARR[1]");
 }
 
+#[test]
+fn z80_e2e_issue178_saturating_cast_matches_if_chain_size() {
+    let src = r#"
+        struct Ball {
+            vx: i16,
+            vy: i16,
+        }
+        static mut N: u8 = 0u8;
+        static mut T: u16 = 0u16;
+        static mut V: i16 = 0i16;
+        static mut B: Ball = Ball { vx: 0i16, vy: 0i16 };
+
+        pub fn s_if() -> u8 {
+            let s: u8 = N;
+            if s >= 6u8 { 5u8 } else if s > 0u8 { s } else { 1u8 }
+        }
+        pub fn s_as() -> u8 in 1..=5 {
+            N as| u8 in 1..=5
+        }
+
+        pub fn p_if() -> u8 {
+            let r: u16 = T / 60u16;
+            if r >= 100u16 { 100u8 } else { r as u8 }
+        }
+        pub fn p_as() -> u8 {
+            let r: u16 = T / 60u16;
+            let p: u8 in 0..=100 = r as| u8 in 0..=100;
+            p
+        }
+
+        pub fn v_if() {
+            if V > 310i16 { V = 310i16; }
+        }
+        pub fn v_as() {
+            V = V as| i16 in -32768..=310;
+        }
+
+        pub fn b_if(b: &mut Ball) {
+            if b.vy > 310i16 { b.vy = 310i16; }
+        }
+        pub fn b_as(b: &mut Ball) {
+            b.vy = b.vy as| i16 in -32768..=310;
+        }
+
+        pub fn main() -> u8 {
+            // Exercise all functions so none are DCE'd.
+            N = 0u8;
+            if s_as() != s_if() || s_as() != 1u8 { return 1u8; }
+            N = 3u8;
+            if s_as() != s_if() || s_as() != 3u8 { return 2u8; }
+            N = 9u8;
+            if s_as() != s_if() || s_as() != 5u8 { return 3u8; }
+
+            T = 5940u16; // 99
+            if p_as() != p_if() || p_as() != 99u8 { return 4u8; }
+            T = 6000u16; // 100
+            if p_as() != p_if() || p_as() != 100u8 { return 5u8; }
+            T = 9000u16; // 150 -> 100
+            if p_as() != p_if() || p_as() != 100u8 { return 6u8; }
+
+            V = 309i16; v_as();
+            if V != 309i16 { return 7u8; }
+            V = 311i16; v_as();
+            if V != 310i16 { return 8u8; }
+            V = -1000i16; v_if();
+            if V != -1000i16 { return 9u8; }
+
+            B.vy = 309i16; b_as(&mut B);
+            if B.vy != 309i16 { return 10u8; }
+            B.vy = 500i16; b_as(&mut B);
+            if B.vy != 310i16 { return 11u8; }
+            B.vy = 500i16; b_if(&mut B);
+            if B.vy != 310i16 { return 12u8; }
+
+            0u8
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front compile #178");
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("z80 release compile #178");
+
+    let code_end = out.code_origin as usize + out.resident_bin.len();
+    let mut fn_starts: Vec<(usize, String)> = out
+        .symbols
+        .iter()
+        .filter(|(k, v)| {
+            let a = **v as usize;
+            a >= out.code_origin as usize
+                && a < code_end
+                && !k.contains("_bb")
+                && !k.contains("_cmp_")
+                && !k.contains("_tail")
+        })
+        .map(|(k, v)| (*v as usize, k.clone()))
+        .collect();
+    fn_starts.sort_by_key(|(addr, _)| *addr);
+    let fn_size = |name: &str| -> usize {
+        let idx = fn_starts
+            .iter()
+            .position(|(_, k)| k == name)
+            .unwrap_or_else(|| panic!("missing symbol {name}"));
+        let start = fn_starts[idx].0;
+        let end = fn_starts
+            .iter()
+            .skip(idx + 1)
+            .find(|(a, _)| *a > start)
+            .map(|(a, _)| *a)
+            .unwrap_or(code_end);
+        end - start
+    };
+    let s_if_sz = fn_size("s_if");
+    let s_as_sz = fn_size("s_as");
+    let p_if_sz = fn_size("p_if");
+    let p_as_sz = fn_size("p_as");
+    let v_if_sz = fn_size("v_if");
+    let v_as_sz = fn_size("v_as");
+    let b_if_sz = fn_size("b_if");
+    let b_as_sz = fn_size("b_as");
+
+    assert!(
+        s_as_sz <= s_if_sz,
+        "issue #178 (1): s_as ({s_as_sz} B) should be <= s_if ({s_if_sz} B):\n{}",
+        out.asm_listing
+    );
+    assert!(
+        p_as_sz <= p_if_sz,
+        "issue #178 (2): p_as ({p_as_sz} B) should be <= p_if ({p_if_sz} B):\n{}",
+        out.asm_listing
+    );
+    assert!(
+        v_as_sz <= v_if_sz,
+        "issue #178 (3a): v_as ({v_as_sz} B) should be <= v_if ({v_if_sz} B):\n{}",
+        out.asm_listing
+    );
+    assert!(
+        b_as_sz <= b_if_sz,
+        "issue #178 (3b): b_as ({b_as_sz} B) should be <= b_if ({b_if_sz} B):\n{}",
+        out.asm_listing
+    );
+
+    // Runtime verification on Z80.
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.pc = *out.symbols.get("main").expect("main symbol");
+    cpu.sp = 0xBFFF;
+    cpu.write8(0xFFFF, 0x76);
+    cpu.push16(0xFFFF);
+    cpu.halted = false;
+    while !cpu.halted {
+        assert!(cpu.steps < 50_000, "Z80 timeout on #178");
+        cpu.step(&mut hal);
+    }
+    assert_eq!(cpu.a, 0, "issue #178 runtime check failed at step {}", cpu.a);
+}
+
 #[path = "support/lir_effects.rs"]
 mod lir_effects;

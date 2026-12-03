@@ -1,5 +1,49 @@
 use super::*;
 
+fn same_pure_index_expr(a: &Expr, b: &Expr) -> bool {
+    match (&a.kind, &b.kind) {
+        (
+            ExprKind::IntLit {
+                value: x,
+                suffix: sx,
+            },
+            ExprKind::IntLit {
+                value: y,
+                suffix: sy,
+            },
+        ) => x == y && sx == sy,
+        _ => same_pure_place(a, b),
+    }
+}
+
+fn same_pure_place(a: &Expr, b: &Expr) -> bool {
+    match (&a.kind, &b.kind) {
+        (ExprKind::Ident(x), ExprKind::Ident(y)) => x == y,
+        (
+            ExprKind::Field {
+                base: ba,
+                field: fa,
+            },
+            ExprKind::Field {
+                base: bb,
+                field: fb,
+            },
+        ) => fa == fb && same_pure_place(ba, bb),
+        (
+            ExprKind::Index {
+                base: ba,
+                index: ia,
+            },
+            ExprKind::Index {
+                base: bb,
+                index: ib,
+            },
+        ) => same_pure_place(ba, bb) && same_pure_index_expr(ia, ib),
+        (ExprKind::Deref(da), ExprKind::Deref(db)) => same_pure_place(da, db),
+        _ => false,
+    }
+}
+
 fn is_recursion_budget_ok_call(expr: &Expr) -> bool {
     matches!(
         &expr.kind,
@@ -437,6 +481,144 @@ impl<'a> FnLowerer<'a> {
         res
     }
 
+    /// Lowers `X = X as| T in lo..=hi` on a non-volatile memory place `X` of integer
+    /// type `T` by sinking the store into the clamping branch(es), avoiding an
+    /// unconditional store-back and value-copy detour when `X` is already in range (#178).
+    fn try_lower_inplace_saturating_assign(
+        &mut self,
+        target: &Expr,
+        addr: ValueId,
+        target_ty: &IrType,
+        field_range: Option<IntRange>,
+        value: &Expr,
+        span: Span,
+    ) -> bool {
+        let IrType::Int(to_it) = *target_ty else {
+            return false;
+        };
+        let ExprKind::Cast {
+            expr: src_expr,
+            ty: cast_ty,
+            mode: CastMode::Saturating,
+        } = &value.kind
+        else {
+            return false;
+        };
+        if !same_pure_place(target, src_expr) {
+            return false;
+        }
+        let (resolved_ty, resolved_range) =
+            self.checker.resolve_type_with_range(cast_ty, value.span, true);
+        if resolved_ty != *target_ty {
+            return false;
+        }
+        let tr = resolved_range.unwrap_or_else(|| IntRange::full(to_it));
+        if let Some(req) = field_range
+            && (tr.min < req.min || tr.max > req.max)
+        {
+            return false;
+        }
+        let from_range = field_range.unwrap_or_else(|| IntRange::full(to_it));
+        let need_lo = from_range.min < tr.min;
+        let need_hi = from_range.max > tr.max;
+        if !need_lo && !need_hi {
+            return true;
+        }
+
+        let ty = IrType::Int(to_it);
+        let site_id = self.checker.program.intern_site(span);
+        let cur = self.fresh_val();
+        self.emit(IrInst::LoadPtr {
+            dst: cur,
+            addr,
+            ty: ty.clone(),
+            volatile: false,
+        });
+
+        let done_bb = self.new_block();
+        if need_lo {
+            let (lo_op, lo_imm) = if !to_it.is_signed() && tr.min == 1 {
+                (IrBinOp::Eq, 0)
+            } else {
+                (IrBinOp::Lt, tr.min)
+            };
+            let c_lo_cmp = self.fresh_val();
+            self.emit(IrInst::ConstInt {
+                dst: c_lo_cmp,
+                ty: ty.clone(),
+                val: lo_imm,
+            });
+            let cond_lo = self.fresh_val();
+            self.emit(IrInst::BinOp {
+                dst: cond_lo,
+                op: lo_op,
+                mode: ArithMode::Wrapping,
+                ty: ty.clone(),
+                lhs: cur,
+                rhs: c_lo_cmp,
+                site_id,
+            });
+            let lo_bb = self.new_block();
+            let next_bb = if need_hi { self.new_block() } else { done_bb };
+            self.set_term(Terminator::Branch {
+                cond: cond_lo,
+                then_bb: lo_bb,
+                else_bb: next_bb,
+            });
+            self.cur_bb = lo_bb;
+            let c_lo = self.fresh_val();
+            self.emit(IrInst::ConstInt {
+                dst: c_lo,
+                ty: ty.clone(),
+                val: tr.min,
+            });
+            self.emit(IrInst::StorePtr {
+                addr,
+                val: c_lo,
+                ty: ty.clone(),
+                volatile: false,
+            });
+            self.set_term(Terminator::Goto(done_bb));
+            self.cur_bb = next_bb;
+        }
+
+        if need_hi {
+            let c_hi = self.fresh_val();
+            self.emit(IrInst::ConstInt {
+                dst: c_hi,
+                ty: ty.clone(),
+                val: tr.max,
+            });
+            let cond_hi = self.fresh_val();
+            self.emit(IrInst::BinOp {
+                dst: cond_hi,
+                op: IrBinOp::Gt,
+                mode: ArithMode::Wrapping,
+                ty: ty.clone(),
+                lhs: cur,
+                rhs: c_hi,
+                site_id,
+            });
+            let hi_bb = self.new_block();
+            self.set_term(Terminator::Branch {
+                cond: cond_hi,
+                then_bb: hi_bb,
+                else_bb: done_bb,
+            });
+            self.cur_bb = hi_bb;
+            self.emit(IrInst::StorePtr {
+                addr,
+                val: c_hi,
+                ty,
+                volatile: false,
+            });
+            self.set_term(Terminator::Goto(done_bb));
+            self.cur_bb = done_bb;
+        }
+
+        true
+    }
+
     fn lower_stmt(&mut self, stmt: &Stmt) {
         match stmt {
             Stmt::Let {
@@ -707,6 +889,19 @@ impl<'a> FnLowerer<'a> {
                     return;
                 }
                 let field_range = self.struct_field_range_of_expr(target);
+                if !is_volatile
+                    && *op == AssignOp::Assign
+                    && self.try_lower_inplace_saturating_assign(
+                        target,
+                        addr,
+                        &target_ty,
+                        field_range,
+                        value,
+                        *span,
+                    )
+                {
+                    return;
+                }
                 let prev_exp_range = self.expected_range;
                 self.expected_range = if *op == AssignOp::Assign {
                     field_range

@@ -4002,38 +4002,44 @@ impl<'a> FnLowerer<'a> {
     fn emit_clamp_bound(
         &mut self,
         val: ValueId,
-        it: IntType,
+        cmp_it: IntType,
+        to_it: IntType,
         op: IrBinOp,
         bound: i64,
         span: Span,
     ) -> ValueId {
-        let ty = IrType::Int(it);
+        let cmp_ty = IrType::Int(cmp_it);
+        let to_ty = IrType::Int(to_it);
         let site_id = self.checker.program.intern_site(span);
-        let c = self.fresh_val();
-        self.emit(IrInst::ConstInt {
-            dst: c,
-            ty: ty.clone(),
-            val: bound,
-        });
-        let (cmp_op, then_val, else_val) = if op == IrBinOp::Gt {
+        // For unsigned lower bound 1 (`val < 1`), `val == 0` is equivalent and avoids
+        // `cp #0x01` on Z80 (`or a; jr z` is 1 byte shorter and faster).
+        let (cmp_op, cmp_imm, clamp_in_then) = if op == IrBinOp::Gt {
             // `val > bound ? bound : val` is identical to `val < bound ? val : bound`
             // (at `val == bound` both yield `bound`), avoiding `bound + 1` and matching
             // idiomatic `if x < K { x } else { K }` codegen (#160).
-            (IrBinOp::Lt, val, c)
+            (IrBinOp::Lt, bound, false)
+        } else if !cmp_it.is_signed() && op == IrBinOp::Lt && bound == 1 {
+            (IrBinOp::Eq, 0, true)
         } else {
-            (op, c, val)
+            (op, bound, true)
         };
+        let c_cmp = self.fresh_val();
+        self.emit(IrInst::ConstInt {
+            dst: c_cmp,
+            ty: cmp_ty.clone(),
+            val: cmp_imm,
+        });
         let cond = self.fresh_val();
         self.emit(IrInst::BinOp {
             dst: cond,
             op: cmp_op,
             mode: ArithMode::Wrapping,
-            ty: ty.clone(),
+            ty: cmp_ty,
             lhs: val,
-            rhs: c,
+            rhs: c_cmp,
             site_id,
         });
-        let slot = self.alloc_local("__clamp_tmp".into(), ty.clone(), true);
+        let slot = self.alloc_local("__clamp_tmp".into(), to_ty.clone(), true);
         let then_bb = self.new_block();
         let else_bb = self.new_block();
         let join_bb = self.new_block();
@@ -4043,17 +4049,39 @@ impl<'a> FnLowerer<'a> {
             else_bb,
         });
         self.cur_bb = then_bb;
+        let then_val = if clamp_in_then {
+            let c_out = self.fresh_val();
+            self.emit(IrInst::ConstInt {
+                dst: c_out,
+                ty: to_ty.clone(),
+                val: bound,
+            });
+            c_out
+        } else {
+            self.emit_cast_if_needed(val, cmp_it, to_it)
+        };
         self.emit(IrInst::StoreLocal {
             slot,
             val: then_val,
-            ty: ty.clone(),
+            ty: to_ty.clone(),
         });
         self.set_term(Terminator::Goto(join_bb));
         self.cur_bb = else_bb;
+        let else_val = if clamp_in_then {
+            self.emit_cast_if_needed(val, cmp_it, to_it)
+        } else {
+            let c_out = self.fresh_val();
+            self.emit(IrInst::ConstInt {
+                dst: c_out,
+                ty: to_ty.clone(),
+                val: bound,
+            });
+            c_out
+        };
         self.emit(IrInst::StoreLocal {
             slot,
             val: else_val,
-            ty: ty.clone(),
+            ty: to_ty.clone(),
         });
         self.set_term(Terminator::Goto(join_bb));
         self.cur_bb = join_bb;
@@ -4061,7 +4089,7 @@ impl<'a> FnLowerer<'a> {
         self.emit(IrInst::LoadLocal {
             dst: out,
             slot,
-            ty,
+            ty: to_ty,
         });
         out
     }
@@ -4069,30 +4097,37 @@ impl<'a> FnLowerer<'a> {
     fn emit_clamp_both(
         &mut self,
         val: ValueId,
-        it: IntType,
+        cmp_it: IntType,
+        to_it: IntType,
         lo: i64,
         hi: i64,
         span: Span,
     ) -> ValueId {
-        let ty = IrType::Int(it);
+        let cmp_ty = IrType::Int(cmp_it);
+        let to_ty = IrType::Int(to_it);
         let site_id = self.checker.program.intern_site(span);
-        let c_lo = self.fresh_val();
+        let (lo_cmp_op, lo_cmp_imm) = if !cmp_it.is_signed() && lo == 1 {
+            (IrBinOp::Eq, 0)
+        } else {
+            (IrBinOp::Lt, lo)
+        };
+        let c_lo_cmp = self.fresh_val();
         self.emit(IrInst::ConstInt {
-            dst: c_lo,
-            ty: ty.clone(),
-            val: lo,
+            dst: c_lo_cmp,
+            ty: cmp_ty.clone(),
+            val: lo_cmp_imm,
         });
         let cond_lo = self.fresh_val();
         self.emit(IrInst::BinOp {
             dst: cond_lo,
-            op: IrBinOp::Lt,
+            op: lo_cmp_op,
             mode: ArithMode::Wrapping,
-            ty: ty.clone(),
+            ty: cmp_ty.clone(),
             lhs: val,
-            rhs: c_lo,
+            rhs: c_lo_cmp,
             site_id,
         });
-        let slot = self.alloc_local("__clamp_tmp".into(), ty.clone(), true);
+        let slot = self.alloc_local("__clamp_tmp".into(), to_ty.clone(), true);
         let lo_bb = self.new_block();
         let check_hi_bb = self.new_block();
         let hi_bb = self.new_block();
@@ -4104,10 +4139,16 @@ impl<'a> FnLowerer<'a> {
             else_bb: check_hi_bb,
         });
         self.cur_bb = lo_bb;
+        let c_lo_out = self.fresh_val();
+        self.emit(IrInst::ConstInt {
+            dst: c_lo_out,
+            ty: to_ty.clone(),
+            val: lo,
+        });
         self.emit(IrInst::StoreLocal {
             slot,
-            val: c_lo,
-            ty: ty.clone(),
+            val: c_lo_out,
+            ty: to_ty.clone(),
         });
         self.set_term(Terminator::Goto(join_bb));
 
@@ -4115,7 +4156,7 @@ impl<'a> FnLowerer<'a> {
         let c_hi = self.fresh_val();
         self.emit(IrInst::ConstInt {
             dst: c_hi,
-            ty: ty.clone(),
+            ty: cmp_ty.clone(),
             val: hi,
         });
         let cond_hi = self.fresh_val();
@@ -4123,7 +4164,7 @@ impl<'a> FnLowerer<'a> {
             dst: cond_hi,
             op: IrBinOp::Gt,
             mode: ArithMode::Wrapping,
-            ty: ty.clone(),
+            ty: cmp_ty,
             lhs: val,
             rhs: c_hi,
             site_id,
@@ -4134,18 +4175,25 @@ impl<'a> FnLowerer<'a> {
             else_bb,
         });
         self.cur_bb = hi_bb;
+        let c_hi_out = self.fresh_val();
+        self.emit(IrInst::ConstInt {
+            dst: c_hi_out,
+            ty: to_ty.clone(),
+            val: hi,
+        });
         self.emit(IrInst::StoreLocal {
             slot,
-            val: c_hi,
-            ty: ty.clone(),
+            val: c_hi_out,
+            ty: to_ty.clone(),
         });
         self.set_term(Terminator::Goto(join_bb));
 
         self.cur_bb = else_bb;
+        let narrowed = self.emit_cast_if_needed(val, cmp_it, to_it);
         self.emit(IrInst::StoreLocal {
             slot,
-            val,
-            ty: ty.clone(),
+            val: narrowed,
+            ty: to_ty.clone(),
         });
         self.set_term(Terminator::Goto(join_bb));
 
@@ -4154,7 +4202,7 @@ impl<'a> FnLowerer<'a> {
         self.emit(IrInst::LoadLocal {
             dst: out,
             slot,
-            ty,
+            ty: to_ty,
         });
         out
     }
@@ -4200,17 +4248,18 @@ impl<'a> FnLowerer<'a> {
         let result = match mode {
             CastMode::Plain => unreachable!(),
             CastMode::Saturating => {
-                let mut v = self.emit_cast_if_needed(val, from_it, cmp_it);
+                let v = self.emit_cast_if_needed(val, from_it, cmp_it);
                 let need_lo = from_range.min < tr.min;
                 let need_hi = from_range.max > tr.max;
                 if need_lo && need_hi {
-                    v = self.emit_clamp_both(v, cmp_it, tr.min, tr.max, span);
+                    self.emit_clamp_both(v, cmp_it, to_it, tr.min, tr.max, span)
                 } else if need_lo {
-                    v = self.emit_clamp_bound(v, cmp_it, IrBinOp::Lt, tr.min, span);
+                    self.emit_clamp_bound(v, cmp_it, to_it, IrBinOp::Lt, tr.min, span)
                 } else if need_hi {
-                    v = self.emit_clamp_bound(v, cmp_it, IrBinOp::Gt, tr.max, span);
+                    self.emit_clamp_bound(v, cmp_it, to_it, IrBinOp::Gt, tr.max, span)
+                } else {
+                    self.emit_cast_if_needed(v, cmp_it, to_it)
                 }
-                self.emit_cast_if_needed(v, cmp_it, to_it)
             }
             CastMode::Checked => {
                 let v = self.emit_cast_if_needed(val, from_it, cmp_it);
