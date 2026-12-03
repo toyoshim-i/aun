@@ -5789,9 +5789,28 @@ pub fn reduce_loop_index_addrs_with_globals(
             }
         }
 
+        let global_offset_of = |mut v: ValueId| -> Option<(u32, u16)> {
+            let mut off = 0u16;
+            loop {
+                if let Some(&gid) = addr_global_of.get(&v) {
+                    return Some((gid, off));
+                }
+                if let Some(&(inner, foff)) = field_addr_of.get(&v) {
+                    off = off.checked_add(foff)?;
+                    v = inner;
+                } else {
+                    return None;
+                }
+            }
+        };
+
         let can_materialize_osr_base = |root_v: ValueId| -> Option<(OsrBaseKey, bool)> {
-            if let Some(&gid) = addr_global_of.get(&root_v) {
-                return Some((OsrBaseKey::Global(gid), false));
+            if let Some((gid, off)) = global_offset_of(root_v) {
+                return Some(if off == 0 {
+                    (OsrBaseKey::Global(gid), false)
+                } else {
+                    (OsrBaseKey::GlobalField(gid, off), false)
+                });
             }
             if def_block
                 .get(&root_v)
@@ -6070,7 +6089,7 @@ pub fn reduce_loop_index_addrs_with_globals(
                     let key = (base_key.clone(), iv_slot, *elem_size);
                     if let Some(&gi) = group_idx_map.get(&key) {
                         groups[gi].sites.push((bid, ii, *dst, field_disp));
-                    } else if groups.len() < MAX_OSR_PTRS_PER_LOOP {
+                    } else {
                         let gi = groups.len();
                         group_idx_map.insert(key, gi);
                         groups.push(OsrGroup {
@@ -6086,6 +6105,81 @@ pub fn reduce_loop_index_addrs_with_globals(
                     }
                 }
             }
+        }
+
+        // Coalesce sibling fixed-offset array fields of the same static global (e.g.
+        // `P.kind[pi]`, `P.sx[pi]`, `P.vy[pi]`) sharing `(gid, iv_slot, elem_size, init, step)`
+        // into one stepped base pointer with constant `(ix + d)` displacements (#185).
+        {
+            type GlobalClusterKey = (u32, SlotId, u16, Option<i64>, i64);
+            let mut global_buckets: HashMap<GlobalClusterKey, Vec<(u16, usize, OsrGroup)>> =
+                HashMap::new();
+            let mut merged: Vec<(usize, OsrGroup)> = Vec::new();
+            for (orig_idx, g) in groups.into_iter().enumerate() {
+                let goff = match g.base_key {
+                    OsrBaseKey::Global(gid) => Some((gid, 0u16)),
+                    OsrBaseKey::GlobalField(gid, off) => Some((gid, off)),
+                    _ => None,
+                };
+                if let Some((gid, off)) = goff {
+                    global_buckets
+                        .entry((gid, g.iv_slot, g.elem_size, g.init, g.step))
+                        .or_default()
+                        .push((off, orig_idx, g));
+                } else {
+                    merged.push((orig_idx, g));
+                }
+            }
+            for ((gid, _, elem_size, _, _), mut entries) in global_buckets {
+                entries.sort_by_key(|(off, orig_idx, _)| (*off, *orig_idx));
+                let max_disp = 127u16.saturating_sub(elem_size.saturating_sub(1));
+                let mut cur_cluster: Option<(u16, usize, OsrGroup)> = None;
+                for (off, orig_idx, g) in entries {
+                    let can_merge = cur_cluster.as_ref().is_some_and(|(anchor_off, _, _)| {
+                        let Some(delta) = off.checked_sub(*anchor_off) else {
+                            return false;
+                        };
+                        g.sites.iter().all(|&(_, _, _, fd)| {
+                            fd.checked_add(delta).is_some_and(|sum| sum <= max_disp)
+                        })
+                    });
+                    if can_merge {
+                        let (anchor_off, cur_idx, cur_g) = cur_cluster.as_mut().unwrap();
+                        let delta = off - *anchor_off;
+                        *cur_idx = (*cur_idx).min(orig_idx);
+                        for (bid, ii, dst, fd) in g.sites {
+                            cur_g.sites.push((bid, ii, dst, fd + delta));
+                        }
+                    } else {
+                        if let Some((_, cur_idx, cur_g)) = cur_cluster.take() {
+                            merged.push((cur_idx, cur_g));
+                        }
+                        let mut g = g;
+                        g.base_key = if off == 0 {
+                            OsrBaseKey::Global(gid)
+                        } else {
+                            OsrBaseKey::GlobalField(gid, off)
+                        };
+                        cur_cluster = Some((off, orig_idx, g));
+                    }
+                }
+                if let Some((_, cur_idx, cur_g)) = cur_cluster {
+                    merged.push((cur_idx, cur_g));
+                }
+            }
+            merged.sort_by_key(|(orig_idx, _)| *orig_idx);
+            if merged.len() > MAX_OSR_PTRS_PER_LOOP {
+                merged.sort_by_key(|(orig_idx, g)| {
+                    (
+                        std::cmp::Reverse(g.sites.len()),
+                        std::cmp::Reverse(g.elem_size),
+                        *orig_idx,
+                    )
+                });
+                merged.truncate(MAX_OSR_PTRS_PER_LOOP);
+                merged.sort_by_key(|(orig_idx, _)| *orig_idx);
+            }
+            groups = merged.into_iter().map(|(_, g)| g).collect();
         }
 
         let group_site_set: HashSet<(BlockId, usize)> = groups
@@ -6298,9 +6392,21 @@ pub fn reduce_loop_index_addrs_with_globals(
                         .push(IrInst::AddrGlobal { dst: bv, global: *gid });
                     bv
                 }
+                OsrBaseKey::GlobalField(gid, off) => {
+                    let ga = alloc_val();
+                    func.blocks[pre_idx]
+                        .insts
+                        .push(IrInst::AddrGlobal { dst: ga, global: *gid });
+                    let bv = alloc_val();
+                    func.blocks[pre_idx].insts.push(IrInst::FieldAddr {
+                        dst: bv,
+                        base: ga,
+                        byte_offset: *off,
+                    });
+                    bv
+                }
                 OsrBaseKey::Val(v) => *v,
-                OsrBaseKey::GlobalField(..)
-                | OsrBaseKey::Slice(..)
+                OsrBaseKey::Slice(..)
                 | OsrBaseKey::LocalPtr(..)
                 | OsrBaseKey::BodyExpr(..) => {
                     let mut pre_extra = Vec::new();

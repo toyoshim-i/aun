@@ -21570,5 +21570,125 @@ fn z80_e2e_issue186_loop_struct_ref_across_calls_uses_ix() {
     assert_eq!(cpu.a, 0, "issue #186 runtime failed at step {}", cpu.a);
 }
 
+#[test]
+fn z80_e2e_issue185_soa_struct_arrays_share_single_ix_base() {
+    let src = r#"
+        pub struct Proj {
+            kind: [u8; 6],
+            st: [u8; 6],
+            tmr: [u8; 6],
+            sx: [u8; 6],
+            sy: [u8; 6],
+            vx: [i8; 6],
+            vy: [i8; 6],
+        }
+        static mut P: Proj = Proj {
+            kind: [1u8, 0u8, 1u8, 1u8, 0u8, 0u8],
+            st: [1u8, 0u8, 0u8, 1u8, 0u8, 0u8],
+            tmr: [10u8, 0u8, 20u8, 30u8, 0u8, 0u8],
+            sx: [50u8, 0u8, 15u8, 80u8, 0u8, 0u8],
+            sy: [95u8, 0u8, 40u8, 98u8, 0u8, 0u8],
+            vx: [3i8, 0i8, 2i8, -2i8, 0i8, 0i8],
+            vy: [2i8, 0i8, 1i8, 5i8, 0i8, 0i8],
+        };
+        static mut HIT_MASK: u8 = 0u8;
+
+        #[inline(never)]
+        fn hit(pi: u8) {
+            HIT_MASK = HIT_MASK | (1u8 << pi);
+        }
+
+        #[inline(never)]
+        pub fn step() {
+            for pi in 0u8..6u8 {
+                let kind: u8 = P.kind[pi];
+                if kind == 0u8 { continue; }
+                let mut sx: u8 = P.sx[pi];
+                let mut sy: u8 = P.sy[pi];
+                let vx: i8 = P.vx[pi];
+                let vy: i8 = P.vy[pi];
+                if P.st[pi] == 1u8 { P.tmr[pi] = P.tmr[pi] +% 1u8; }
+                sx = sx +% (vx as u8);
+                sy = sy +% (vy as u8);
+                if (sx -% 20u8) > 228u8 { P.kind[pi] = 0u8; continue; }
+                P.sx[pi] = sx;
+                P.sy[pi] = sy;
+                if sy > 100u8 { hit(pi); }
+            }
+        }
+
+        pub fn main() -> u8 {
+            step();
+            // slot 0: kind=1, st=1 -> tmr=11, sx=53, sy=97 (<=100, no hit)
+            if P.tmr[0] != 11u8 { return 1u8; }
+            if P.sx[0] != 53u8 { return 2u8; }
+            if P.sy[0] != 97u8 { return 3u8; }
+            // slot 2: kind=1, st=0 -> tmr=20, sx=17 -> (17 -% 20) = 253 > 228 -> kind=0, sx unchanged
+            if P.kind[2] != 0u8 { return 4u8; }
+            if P.sx[2] != 15u8 { return 5u8; }
+            // slot 3: kind=1, st=1 -> tmr=31, sx=78, sy=103 (>100 -> hit(3))
+            if P.tmr[3] != 31u8 { return 6u8; }
+            if P.sx[3] != 78u8 { return 7u8; }
+            if P.sy[3] != 103u8 { return 8u8; }
+            if HIT_MASK != 8u8 { return 9u8; }
+            0u8
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #185");
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("z80 release compile #185");
+
+    let mut body = Vec::new();
+    let mut in_fn = false;
+    for line in out.asm_listing.lines() {
+        if line == "step:" {
+            in_fn = true;
+            continue;
+        }
+        if in_fn {
+            if !line.is_empty()
+                && !line.starts_with(' ')
+                && !line.starts_with("step_")
+                && line.ends_with(':')
+            {
+                break;
+            }
+            body.push(line);
+        }
+    }
+    let fn_asm = body.join("\n");
+    assert!(
+        fn_asm.contains("(ix + 0)")
+            && fn_asm.contains("(ix + 6)")
+            && fn_asm.contains("(ix + 12)")
+            && fn_asm.contains("(ix + 18)")
+            && fn_asm.contains("(ix + 24)")
+            && fn_asm.contains("(ix + 30)")
+            && fn_asm.contains("(ix + 36)")
+            && fn_asm.contains("inc ix"),
+        "issue #185: step must share a single IX base pointer with displacements and `inc ix`:\n{fn_asm}"
+    );
+    assert!(
+        !fn_asm.contains("add hl, de"),
+        "issue #185: step must not recompute array element addresses with `add hl, de`:\n{fn_asm}"
+    );
+
+    // Runtime verification.
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.pc = out.code_origin;
+    cpu.sp = 0xBFFF;
+    cpu.write8(0xFFFF, 0x76);
+    cpu.push16(0xFFFF);
+    cpu.halted = false;
+    while !cpu.halted {
+        assert!(cpu.steps < 50_000, "Z80 timeout on #185");
+        cpu.step(&mut hal);
+    }
+    assert_eq!(cpu.a, 0, "issue #185 runtime failed at step {}", cpu.a);
+}
+
 #[path = "support/lir_effects.rs"]
 mod lir_effects;
