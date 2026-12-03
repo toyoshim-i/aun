@@ -1,0 +1,1569 @@
+use super::super::EmitCtx;
+use crate::analysis::z80_sym;
+use crate::lir::builder as b;
+use crate::lir::{Reg8, Reg16};
+use crate::regalloc::{RegLoc, RegMask, extern_clobber_mask};
+use aun_ir::*;
+
+impl<'a> EmitCtx<'a> {
+    pub(super) fn emit_inst_call(
+        &mut self,
+        bb_idx: usize,
+        inst_idx: usize,
+        inst: &IrInst,
+    ) -> Result<(), String> {
+        match inst {
+            IrInst::Call {
+                dst,
+                func: callee_id,
+                args,
+            } => {
+                let cidx = *callee_id as usize;
+                let callee_fa = &self.analysis.fns[cidx];
+                let reg_p1 = callee_fa.uses_reg_param1;
+                let reg_p2 = callee_fa.uses_reg_param2;
+                let caller_has_matching_ix = self.fa.ix_loop_lockstep.is_some()
+                    || self.fa.ix_static_elem.as_ref().is_some_and(|ise| {
+                        (ise.hoist_param.is_some() && (!self.opts.check_bounds || ise.len == 0))
+                            || ise.hoist_local.is_some()
+                    });
+                let callee_fast_entry = callee_fa.uses_ix_static_fast_entry(self.opts.check_bounds);
+                let callee_only_fast = callee_fa.uses_ix_static_only_fast(self.opts.check_bounds);
+                let use_ix_static_fast_call = caller_has_matching_ix
+                    && callee_fast_entry
+                    && self.fa.ix_static_fast_calls.contains(&(bb_idx, inst_idx));
+                let skip_fast_idx_slot: Option<SlotId> = if use_ix_static_fast_call
+                    && let Some(c_ise) = callee_fa.ix_static_elem.as_ref()
+                    && c_ise.hoist_param_dead_in_body
+                {
+                    c_ise.hoist_param
+                } else {
+                    None
+                };
+                let ix_reg_slot = if callee_fa.ix_in_reg {
+                    callee_fa.ix_param_slot
+                } else {
+                    None
+                };
+                let ram_start = if reg_p2 {
+                    3
+                } else if reg_p1 {
+                    2
+                } else {
+                    1
+                };
+                // Write arguments ram_start..N directly into callee's Uchiguri parameter slots
+                for (idx, &arg_val) in args.iter().enumerate().skip(ram_start) {
+                    if skip_fast_idx_slot == Some(idx as SlotId)
+                        || callee_fa.extra_reg_params.iter().any(|&(p, _)| p == idx)
+                    {
+                        continue;
+                    }
+                    let slot_info = {
+                        let callee = &self.program.functions[cidx];
+                        callee.locals.get(idx).map(|p| {
+                            (
+                                self.layout.slot_addrs[&(callee.id, p.id)],
+                                self.program.type_size(&p.ty),
+                            )
+                        })
+                    };
+                    if let Some((pa, psz)) = slot_info {
+                        let pa_mem = self.fmt_ram_mem(pa);
+                        if self.ix_addrs.get(&arg_val) == Some(&0) {
+                            emit_inst!(self.asm, Ld, b::arg(&pa_mem), b::r16(Reg16::IX)).unwrap();
+                            continue;
+                        }
+                        match psz {
+                            1 => {
+                                self.emit_load_a_from(arg_val);
+                                emit_inst!(self.asm, Ld, b::arg(&pa_mem), b::r8(Reg8::A)).unwrap();
+                            }
+                            2 => {
+                                self.emit_load_hl_from(arg_val);
+                                emit_inst!(self.asm, Ld, b::arg(&pa_mem), b::r16(Reg16::HL))
+                                    .unwrap();
+                            }
+                            4 => {
+                                if let Some(&c) = self.const_vals.get(&arg_val) {
+                                    self.emit_const32_to(pa, true, c);
+                                } else if let Some(&(ptr, len)) = self.const_slices.get(&arg_val) {
+                                    let pa_lo = self.fmt_ram_mem(pa);
+                                    let pa_hi = self.fmt_ram_mem(pa.wrapping_add(2));
+                                    self.emit_load_hl_from(ptr);
+                                    emit_inst!(self.asm, Ld, b::arg(&pa_lo), b::r16(Reg16::HL))
+                                        .unwrap();
+                                    self.emit_load_hl_from(len);
+                                    emit_inst!(self.asm, Ld, b::arg(&pa_hi), b::r16(Reg16::HL))
+                                        .unwrap();
+                                } else {
+                                    self.emit_copy32_from_val(arg_val, pa, true);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                let live_regs = self.fa.reg_alloc.call_live_mask(bb_idx, inst_idx);
+                let callee_clob = self
+                    .analysis
+                    .fn_clobbers
+                    .get(cidx)
+                    .copied()
+                    .unwrap_or(RegMask::BC.union(RegMask::DE));
+                let need_save_bc = (live_regs.0 & callee_clob.0 & RegMask::BC.0) != 0;
+                let need_save_de = (live_regs.0 & callee_clob.0 & RegMask::DE.0) != 0;
+                if need_save_de {
+                    emit_inst!(self.asm, Push, b::r16(Reg16::DE)).unwrap();
+                }
+                // Computed extra arguments may live in registers that later arguments
+                // overwrite, and `B` / `D` may hold sources of those: evaluate them first and
+                // keep them on the stack until arguments 0..3 are in place.
+                let mut staged_regs = Vec::new();
+                let mut const_regs = Vec::new();
+                for &(p, reg) in &callee_fa.extra_reg_params {
+                    let Some(&arg) = args.get(p) else {
+                        continue;
+                    };
+                    match crate::analysis::const_value_of(self.func, arg) {
+                        Some(c) => const_regs.push((reg, c as u8)),
+                        None => staged_regs.push((reg, arg)),
+                    }
+                }
+                let bc_saved_early = need_save_bc && !staged_regs.is_empty();
+                if bc_saved_early {
+                    emit_inst!(self.asm, Push, b::r16(Reg16::BC)).unwrap();
+                }
+                for &(_, arg) in &staged_regs {
+                    self.emit_load_a_from(arg);
+                    emit_inst!(self.asm, Push, b::r16(Reg16::AF)).unwrap();
+                }
+                // Pass argument 1 in E (1-byte) or DE (2-byte) when eligible and not passed in IX
+                if reg_p1
+                    && ix_reg_slot != Some(1)
+                    && skip_fast_idx_slot != Some(1)
+                    && let Some(&a1) = args.get(1)
+                {
+                    let p1_sz = self.program.functions[cidx]
+                        .locals
+                        .get(1)
+                        .map(|p| self.program.type_size(&p.ty));
+                    if let Some(sz) = p1_sz {
+                        if self.ix_addrs.get(&a1) == Some(&0) {
+                            emit_inst!(self.asm, Push, b::r16(Reg16::IX)).unwrap();
+                            emit_inst!(self.asm, Pop, b::r16(Reg16::DE)).unwrap();
+                        } else {
+                            match sz {
+                                1 => {
+                                    if let Some(&c) = self.const_vals.get(&a1) {
+                                        emit_inst!(
+                                            self.asm,
+                                            Ld,
+                                            b::r8(Reg8::E),
+                                            b::arg(&((c & 0xFF) as u8))
+                                        )
+                                        .unwrap();
+                                    } else if let Some(&reg) = self.val_in_reg.get(&a1) {
+                                        emit_inst!(
+                                            self.asm,
+                                            Ld,
+                                            b::r8(Reg8::E),
+                                            b::arg(&reg.reg8_name())
+                                        )
+                                        .unwrap();
+                                    } else if let Some(&(disp, _)) = self.ix_val_loads.get(&a1) {
+                                        emit_inst!(
+                                            self.asm,
+                                            Ld,
+                                            b::r8(Reg8::E),
+                                            b::index_arg(
+                                                crate::lir::IndexReg::IX,
+                                                b::arg(&disp),
+                                                false,
+                                            )
+                                        )
+                                        .unwrap();
+                                    } else {
+                                        let aa_mem = self.fmt_val_mem(a1);
+                                        emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::arg(&aa_mem))
+                                            .unwrap();
+                                        emit_inst!(self.asm, Ld, b::r8(Reg8::E), b::r8(Reg8::A))
+                                            .unwrap();
+                                    }
+                                }
+                                2 => self.emit_load_de_from(a1),
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                // Pass argument 0 in A (1-byte) or HL (2-byte) when not passed in IX
+                if ix_reg_slot != Some(0)
+                    && skip_fast_idx_slot != Some(0)
+                    && let Some(&a0) = args.first()
+                {
+                    let p0_sz = self.program.functions[cidx]
+                        .locals
+                        .first()
+                        .map(|p| self.program.type_size(&p.ty));
+                    if let Some(sz) = p0_sz {
+                        if self.ix_addrs.get(&a0) == Some(&0) {
+                            emit_inst!(self.asm, Push, b::r16(Reg16::IX)).unwrap();
+                            emit_inst!(self.asm, Pop, b::r16(Reg16::HL)).unwrap();
+                        } else {
+                            match sz {
+                                1 => self.emit_load_a_from(a0),
+                                2 => self.emit_load_hl_from(a0),
+                                4 => self.emit_load_hlde_from(a0),
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                if need_save_bc && !bc_saved_early {
+                    emit_inst!(self.asm, Push, b::r16(Reg16::BC)).unwrap();
+                }
+                // An `IX` argument still held in `BC` must leave it before argument 2 lands in
+                // `C` / `BC`. It waits on the stack and is exchanged into `IX` afterwards.
+                let ix_arg_parked = reg_p2
+                    && skip_fast_idx_slot != Some(2)
+                    && args.len() > 2
+                    && ix_reg_slot
+                        .and_then(|p| args.get(p as usize))
+                        .is_some_and(|v| {
+                            self.val_in_reg.get(v) == Some(&RegLoc::BC)
+                                && !self.const_addrs.contains_key(v)
+                                && !self.rom_addrs.contains_key(v)
+                                && !self.const_vals.contains_key(v)
+                                && !self.ix_addrs.contains_key(v)
+                                && !(self.in_inner_ix_region
+                                    && self.outer_ix_spill_addr.is_some()
+                                    && self.outer_ix_addrs.contains_key(v))
+                        });
+                if ix_arg_parked {
+                    emit_inst!(self.asm, Push, b::r16(Reg16::BC)).unwrap();
+                }
+                if reg_p2
+                    && skip_fast_idx_slot != Some(2)
+                    && let Some(&a2) = args.get(2)
+                {
+                    let p2_sz = self
+                        .program
+                        .type_size(&self.program.functions[cidx].locals[2].ty);
+                    let a0_in_a = ix_reg_slot != Some(0)
+                        && skip_fast_idx_slot != Some(0)
+                        && self.program.functions[cidx]
+                            .locals
+                            .first()
+                            .is_some_and(|p| self.program.type_size(&p.ty) == 1);
+                    if p2_sz == 2 {
+                        if self.ix_addrs.get(&a2) == Some(&0) {
+                            emit_inst!(self.asm, Push, b::r16(Reg16::IX)).unwrap();
+                            emit_inst!(self.asm, Pop, b::r16(Reg16::BC)).unwrap();
+                        } else if let Some(&disp) = self.ix_addrs.get(&a2) {
+                            emit_inst!(self.asm, Push, b::r16(Reg16::HL)).unwrap();
+                            emit_inst!(self.asm, Push, b::r16(Reg16::DE)).unwrap();
+                            emit_inst!(self.asm, Push, b::r16(Reg16::IX)).unwrap();
+                            emit_inst!(self.asm, Pop, b::r16(Reg16::HL)).unwrap();
+                            emit_inst!(
+                                self.asm,
+                                Ld,
+                                b::r16(Reg16::DE),
+                                b::arg(&(disp as i16 as u16))
+                            )
+                            .unwrap();
+                            emit_inst!(self.asm, Add, b::r16(Reg16::HL), b::r16(Reg16::DE))
+                                .unwrap();
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::B), b::r8(Reg8::H)).unwrap();
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::C), b::r8(Reg8::L)).unwrap();
+                            emit_inst!(self.asm, Pop, b::r16(Reg16::DE)).unwrap();
+                            emit_inst!(self.asm, Pop, b::r16(Reg16::HL)).unwrap();
+                        } else if self.iy_addrs.get(&a2) == Some(&0) {
+                            emit_inst!(self.asm, Push, b::r16(Reg16::IY)).unwrap();
+                            emit_inst!(self.asm, Pop, b::r16(Reg16::BC)).unwrap();
+                        } else if let Some(&disp) = self.iy_addrs.get(&a2) {
+                            emit_inst!(self.asm, Push, b::r16(Reg16::HL)).unwrap();
+                            emit_inst!(self.asm, Push, b::r16(Reg16::DE)).unwrap();
+                            emit_inst!(self.asm, Push, b::r16(Reg16::IY)).unwrap();
+                            emit_inst!(self.asm, Pop, b::r16(Reg16::HL)).unwrap();
+                            emit_inst!(
+                                self.asm,
+                                Ld,
+                                b::r16(Reg16::DE),
+                                b::arg(&(disp as i16 as u16))
+                            )
+                            .unwrap();
+                            emit_inst!(self.asm, Add, b::r16(Reg16::HL), b::r16(Reg16::DE))
+                                .unwrap();
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::B), b::r8(Reg8::H)).unwrap();
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::C), b::r8(Reg8::L)).unwrap();
+                            emit_inst!(self.asm, Pop, b::r16(Reg16::DE)).unwrap();
+                            emit_inst!(self.asm, Pop, b::r16(Reg16::HL)).unwrap();
+                        } else if self.in_inner_ix_region
+                            && let Some(&disp) = self.outer_ix_addrs.get(&a2)
+                            && let Some(sa) = self.outer_ix_spill_addr
+                        {
+                            let sa_mem = self.fmt_ram_mem(sa);
+                            emit_inst!(self.asm, Push, b::r16(Reg16::HL)).unwrap();
+                            emit_inst!(self.asm, Push, b::r16(Reg16::DE)).unwrap();
+                            emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::arg(&sa_mem)).unwrap();
+                            if disp != 0 {
+                                emit_inst!(
+                                    self.asm,
+                                    Ld,
+                                    b::r16(Reg16::DE),
+                                    b::arg(&(disp as i16 as u16))
+                                )
+                                .unwrap();
+                                emit_inst!(self.asm, Add, b::r16(Reg16::HL), b::r16(Reg16::DE))
+                                    .unwrap();
+                            }
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::B), b::r8(Reg8::H)).unwrap();
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::C), b::r8(Reg8::L)).unwrap();
+                            emit_inst!(self.asm, Pop, b::r16(Reg16::DE)).unwrap();
+                            emit_inst!(self.asm, Pop, b::r16(Reg16::HL)).unwrap();
+                        } else if let Some(&c) = self.const_vals.get(&a2) {
+                            emit_inst!(self.asm, Ld, b::r16(Reg16::BC), b::arg(&(c as u16)))
+                                .unwrap();
+                        } else if let Some(&(addr, is_u)) = self.const_addrs.get(&a2) {
+                            let imm = self.fmt_addr_imm(addr, is_u);
+                            emit_inst!(self.asm, Ld, b::r16(Reg16::BC), b::arg(&imm)).unwrap();
+                        } else if let Some((sym, off)) = self.rom_addrs.get(&a2) {
+                            if *off == 0 {
+                                emit_inst!(self.asm, Ld, b::r16(Reg16::BC), b::arg(&sym)).unwrap();
+                            } else {
+                                emit_inst!(
+                                    self.asm,
+                                    Ld,
+                                    b::r16(Reg16::BC),
+                                    b::offset_arg(b::arg(&sym), b::arg(&off), false)
+                                )
+                                .unwrap();
+                            }
+                        } else if self.val_in_reg.get(&a2) == Some(&RegLoc::BC) {
+                            // already in BC
+                        } else if self.val_in_reg.get(&a2) == Some(&RegLoc::DE) {
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::B), b::r8(Reg8::D)).unwrap();
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::C), b::r8(Reg8::E)).unwrap();
+                        } else if let Some(&(disp, _)) = self.ix_val_loads.get(&a2) {
+                            emit_inst!(
+                                self.asm,
+                                Ld,
+                                b::r8(Reg8::C),
+                                b::index_arg(crate::lir::IndexReg::IX, b::arg(&disp), false,)
+                            )
+                            .unwrap();
+                            emit_inst!(
+                                self.asm,
+                                Ld,
+                                b::r8(Reg8::B),
+                                b::index_arg(crate::lir::IndexReg::IX, b::arg(&(disp + 1)), false,)
+                            )
+                            .unwrap();
+                        } else {
+                            let va_mem = self.fmt_val_mem(a2);
+                            emit_inst!(self.asm, Ld, b::r16(Reg16::BC), b::arg(&va_mem)).unwrap();
+                        }
+                    } else if p2_sz == 1 {
+                        if let Some(&c) = self.const_vals.get(&a2) {
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::C), b::arg(&((c & 0xFF) as u8)))
+                                .unwrap();
+                        } else if let Some(&reg) = self.val_in_reg.get(&a2) {
+                            match reg {
+                                RegLoc::C | RegLoc::BC => {}
+                                RegLoc::B => {
+                                    emit_inst!(self.asm, Ld, b::r8(Reg8::C), b::r8(Reg8::B))
+                                        .unwrap();
+                                }
+                                RegLoc::D => {
+                                    emit_inst!(self.asm, Ld, b::r8(Reg8::C), b::r8(Reg8::D))
+                                        .unwrap();
+                                }
+                                RegLoc::E | RegLoc::DE => {
+                                    emit_inst!(self.asm, Ld, b::r8(Reg8::C), b::r8(Reg8::E))
+                                        .unwrap();
+                                }
+                            }
+                        } else if let Some(&(disp, _)) = self.ix_val_loads.get(&a2) {
+                            emit_inst!(
+                                self.asm,
+                                Ld,
+                                b::r8(Reg8::C),
+                                b::index_arg(crate::lir::IndexReg::IX, b::arg(&disp), false,)
+                            )
+                            .unwrap();
+                        } else {
+                            let va_mem = self.fmt_val_mem(a2);
+                            if a0_in_a {
+                                emit_inst!(self.asm, Push, b::r16(Reg16::AF)).unwrap();
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::arg(&va_mem)).unwrap();
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::C), b::r8(Reg8::A)).unwrap();
+                                emit_inst!(self.asm, Pop, b::r16(Reg16::AF)).unwrap();
+                            } else {
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::arg(&va_mem)).unwrap();
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::C), b::r8(Reg8::A)).unwrap();
+                            }
+                        }
+                    }
+                }
+                // Pass shared-IX argument directly in IX (without clobbering already-loaded A/HL, E/DE, or C/BC)
+                let mut caller_saved_ix = false;
+                if let Some(p) = ix_reg_slot
+                    && let Some(&ix_arg) = args.get(p as usize)
+                    && self.ix_addrs.get(&ix_arg) != Some(&0)
+                {
+                    caller_saved_ix = self.fa.uses_ix();
+                    if caller_saved_ix && !ix_arg_parked {
+                        emit_inst!(self.asm, Push, b::r16(Reg16::IX)).unwrap();
+                    }
+                    if ix_arg_parked {
+                        // Swapping leaves the caller's `IX` on the stack when it must survive.
+                        if caller_saved_ix {
+                            emit_inst!(self.asm, Ex, b::mem(b::r16(Reg16::SP)), b::r16(Reg16::IX))
+                                .unwrap();
+                        } else {
+                            emit_inst!(self.asm, Pop, b::r16(Reg16::IX)).unwrap();
+                        }
+                    } else if let Some(&(addr, is_u)) = self.const_addrs.get(&ix_arg) {
+                        let imm = self.fmt_addr_imm(addr, is_u);
+                        emit_inst!(self.asm, Ld, b::r16(Reg16::IX), b::arg(&imm)).unwrap();
+                    } else if let Some((sym, off)) = self.rom_addrs.get(&ix_arg) {
+                        if *off == 0 {
+                            emit_inst!(self.asm, Ld, b::r16(Reg16::IX), b::arg(&sym)).unwrap();
+                        } else {
+                            emit_inst!(
+                                self.asm,
+                                Ld,
+                                b::r16(Reg16::IX),
+                                b::offset_arg(b::arg(&sym), b::arg(&off), false)
+                            )
+                            .unwrap();
+                        }
+                    } else if let Some(&c) = self.const_vals.get(&ix_arg) {
+                        emit_inst!(self.asm, Ld, b::r16(Reg16::IX), b::arg(&(c as u16))).unwrap();
+                    } else if let Some(&disp) = self.ix_addrs.get(&ix_arg) {
+                        if p == 0 {
+                            emit_inst!(self.asm, Push, b::r16(Reg16::IX)).unwrap();
+                            emit_inst!(self.asm, Pop, b::r16(Reg16::HL)).unwrap();
+                            emit_inst!(self.asm, Push, b::r16(Reg16::DE)).unwrap();
+                            emit_inst!(
+                                self.asm,
+                                Ld,
+                                b::r16(Reg16::DE),
+                                b::arg(&(disp as i16 as u16))
+                            )
+                            .unwrap();
+                            emit_inst!(self.asm, Add, b::r16(Reg16::HL), b::r16(Reg16::DE))
+                                .unwrap();
+                            emit_inst!(self.asm, Pop, b::r16(Reg16::DE)).unwrap();
+                            emit_inst!(self.asm, Push, b::r16(Reg16::HL)).unwrap();
+                            emit_inst!(self.asm, Pop, b::r16(Reg16::IX)).unwrap();
+                        } else {
+                            emit_inst!(self.asm, Push, b::r16(Reg16::HL)).unwrap();
+                            emit_inst!(self.asm, Push, b::r16(Reg16::IX)).unwrap();
+                            emit_inst!(self.asm, Pop, b::r16(Reg16::HL)).unwrap();
+                            emit_inst!(
+                                self.asm,
+                                Ld,
+                                b::r16(Reg16::DE),
+                                b::arg(&(disp as i16 as u16))
+                            )
+                            .unwrap();
+                            emit_inst!(self.asm, Add, b::r16(Reg16::HL), b::r16(Reg16::DE))
+                                .unwrap();
+                            emit_inst!(self.asm, Ex, b::r16(Reg16::DE), b::r16(Reg16::HL)).unwrap();
+                            emit_inst!(self.asm, Pop, b::r16(Reg16::HL)).unwrap();
+                            emit_inst!(self.asm, Push, b::r16(Reg16::DE)).unwrap();
+                            emit_inst!(self.asm, Pop, b::r16(Reg16::IX)).unwrap();
+                        }
+                    } else if let Some(&disp) = self.iy_addrs.get(&ix_arg) {
+                        if disp == 0 {
+                            emit_inst!(self.asm, Push, b::r16(Reg16::IY)).unwrap();
+                            emit_inst!(self.asm, Pop, b::r16(Reg16::IX)).unwrap();
+                        } else if p == 0 {
+                            emit_inst!(self.asm, Push, b::r16(Reg16::IY)).unwrap();
+                            emit_inst!(self.asm, Pop, b::r16(Reg16::HL)).unwrap();
+                            crate::codegen::emit_add_hl_disp_preserve_de(self.asm, disp);
+                            emit_inst!(self.asm, Push, b::r16(Reg16::HL)).unwrap();
+                            emit_inst!(self.asm, Pop, b::r16(Reg16::IX)).unwrap();
+                        } else {
+                            emit_inst!(self.asm, Push, b::r16(Reg16::HL)).unwrap();
+                            emit_inst!(self.asm, Push, b::r16(Reg16::IY)).unwrap();
+                            emit_inst!(self.asm, Pop, b::r16(Reg16::HL)).unwrap();
+                            crate::codegen::emit_add_hl_disp_clobber_de(self.asm, disp);
+                            emit_inst!(self.asm, Ex, b::r16(Reg16::DE), b::r16(Reg16::HL)).unwrap();
+                            emit_inst!(self.asm, Pop, b::r16(Reg16::HL)).unwrap();
+                            emit_inst!(self.asm, Push, b::r16(Reg16::DE)).unwrap();
+                            emit_inst!(self.asm, Pop, b::r16(Reg16::IX)).unwrap();
+                        }
+                    } else if self.in_inner_ix_region
+                        && let Some(&disp) = self.outer_ix_addrs.get(&ix_arg)
+                        && let Some(sa) = self.outer_ix_spill_addr
+                    {
+                        let sa_mem = self.fmt_ram_mem(sa);
+                        if disp == 0 {
+                            emit_inst!(self.asm, Ld, b::r16(Reg16::IX), b::arg(&sa_mem)).unwrap();
+                        } else if p == 0 {
+                            emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::arg(&sa_mem)).unwrap();
+                            crate::codegen::emit_add_hl_disp_preserve_de(self.asm, disp);
+                            emit_inst!(self.asm, Push, b::r16(Reg16::HL)).unwrap();
+                            emit_inst!(self.asm, Pop, b::r16(Reg16::IX)).unwrap();
+                        } else {
+                            emit_inst!(self.asm, Push, b::r16(Reg16::HL)).unwrap();
+                            emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::arg(&sa_mem)).unwrap();
+                            crate::codegen::emit_add_hl_disp_clobber_de(self.asm, disp);
+                            emit_inst!(self.asm, Ex, b::r16(Reg16::DE), b::r16(Reg16::HL)).unwrap();
+                            emit_inst!(self.asm, Pop, b::r16(Reg16::HL)).unwrap();
+                            emit_inst!(self.asm, Push, b::r16(Reg16::DE)).unwrap();
+                            emit_inst!(self.asm, Pop, b::r16(Reg16::IX)).unwrap();
+                        }
+                    } else if self.val_in_reg.get(&ix_arg) == Some(&RegLoc::BC) {
+                        // No argument 2 was loaded over `BC` (see `ix_arg_parked`).
+                        emit_inst!(self.asm, Push, b::r16(Reg16::BC)).unwrap();
+                        emit_inst!(self.asm, Pop, b::r16(Reg16::IX)).unwrap();
+                    } else if self.val_in_reg.get(&ix_arg) == Some(&RegLoc::DE) {
+                        emit_inst!(self.asm, Push, b::r16(Reg16::DE)).unwrap();
+                        emit_inst!(self.asm, Pop, b::r16(Reg16::IX)).unwrap();
+                    } else if let Some(&(disp, _)) = self.ix_val_loads.get(&ix_arg) {
+                        if p == 0 {
+                            emit_inst!(
+                                self.asm,
+                                Ld,
+                                b::r8(Reg8::L),
+                                b::index_arg(crate::lir::IndexReg::IX, b::arg(&disp), false,)
+                            )
+                            .unwrap();
+                            emit_inst!(
+                                self.asm,
+                                Ld,
+                                b::r8(Reg8::H),
+                                b::index_arg(crate::lir::IndexReg::IX, b::arg(&(disp + 1)), false,)
+                            )
+                            .unwrap();
+                            emit_inst!(self.asm, Push, b::r16(Reg16::HL)).unwrap();
+                            emit_inst!(self.asm, Pop, b::r16(Reg16::IX)).unwrap();
+                        } else {
+                            emit_inst!(
+                                self.asm,
+                                Ld,
+                                b::r8(Reg8::E),
+                                b::index_arg(crate::lir::IndexReg::IX, b::arg(&disp), false,)
+                            )
+                            .unwrap();
+                            emit_inst!(
+                                self.asm,
+                                Ld,
+                                b::r8(Reg8::D),
+                                b::index_arg(crate::lir::IndexReg::IX, b::arg(&(disp + 1)), false,)
+                            )
+                            .unwrap();
+                            emit_inst!(self.asm, Push, b::r16(Reg16::DE)).unwrap();
+                            emit_inst!(self.asm, Pop, b::r16(Reg16::IX)).unwrap();
+                        }
+                    } else {
+                        let va_mem = self.fmt_val_mem(ix_arg);
+                        emit_inst!(self.asm, Ld, b::r16(Reg16::IX), b::arg(&va_mem)).unwrap();
+                    }
+                }
+                let spill_outer_call_ix = use_ix_static_fast_call && self.in_inner_ix_region;
+                if spill_outer_call_ix && let Some(sa) = self.outer_ix_spill_addr {
+                    let sa_mem = self.fmt_ram_mem(sa);
+                    emit_inst!(self.asm, Push, b::r16(Reg16::IX)).unwrap();
+                    emit_inst!(self.asm, Ld, b::r16(Reg16::IX), b::arg(&sa_mem)).unwrap();
+                }
+                // Neither form disturbs the arguments already in place (`HL` is restored).
+                for &(reg, _) in staged_regs.iter().rev() {
+                    emit_inst!(self.asm, Ex, b::mem(b::r16(Reg16::SP)), b::r16(Reg16::HL)).unwrap();
+                    emit_inst!(self.asm, Ld, b::arg(&reg.reg8_name()), b::r8(Reg8::H)).unwrap();
+                    emit_inst!(self.asm, Pop, b::r16(Reg16::HL)).unwrap();
+                }
+                for &(reg, c) in &const_regs {
+                    emit_inst!(self.asm, Ld, b::arg(&reg.reg8_name()), b::arg(&c)).unwrap();
+                }
+                let callee_sym = z80_sym(&self.program.functions[cidx].name);
+                let uses_annot = {
+                    // Registers the callee may read on entry under the WPO-ABI (param 0 in A/HL/HLDE,
+                    // param 1 in E/DE, param 2 in C/BC). Consumed by peephole liveness analysis.
+                    let callee = &self.program.functions[cidx];
+                    let psz = |i: usize| {
+                        if i < args.len() {
+                            callee.locals.get(i).map(|p| self.program.type_size(&p.ty))
+                        } else {
+                            None
+                        }
+                    };
+                    let mut regs: Vec<&str> = Vec::new();
+                    match psz(0) {
+                        Some(1) => regs.push("a"),
+                        Some(2) => regs.extend(["h", "l"]),
+                        Some(4) => regs.extend(["h", "l", "d", "e"]),
+                        _ => {}
+                    }
+                    if reg_p1 {
+                        match psz(1) {
+                            Some(1) => regs.push("e"),
+                            Some(_) => regs.extend(["d", "e"]),
+                            None => {}
+                        }
+                    }
+                    if reg_p2 {
+                        match psz(2) {
+                            Some(1) => regs.push("c"),
+                            Some(_) => regs.extend(["b", "c"]),
+                            None => {}
+                        }
+                    }
+                    for &(_, reg) in &callee_fa.extra_reg_params {
+                        regs.push(reg.reg8_name());
+                    }
+                    regs.sort_unstable();
+                    regs.dedup();
+                    Some(
+                        regs.into_iter()
+                            .map(|r| crate::lir::Reg8::parse(r).unwrap())
+                            .collect(),
+                    )
+                };
+                if use_ix_static_fast_call && !callee_only_fast {
+                    self.asm
+                        .emit_annotated(
+                            b::build(
+                                b::Opcode::Call,
+                                vec![b::symbol(format!("{}__ix", callee_sym))],
+                            ),
+                            uses_annot.clone(),
+                            None,
+                        )
+                        .unwrap();
+                } else {
+                    self.asm
+                        .emit_annotated(
+                            b::build(b::Opcode::Call, vec![b::arg(&callee_sym)]),
+                            uses_annot.clone(),
+                            None,
+                        )
+                        .unwrap();
+                }
+                if spill_outer_call_ix && self.outer_ix_spill_addr.is_some() {
+                    emit_inst!(self.asm, Pop, b::r16(Reg16::IX)).unwrap();
+                }
+                if caller_saved_ix {
+                    emit_inst!(self.asm, Pop, b::r16(Reg16::IX)).unwrap();
+                }
+                if need_save_bc {
+                    emit_inst!(self.asm, Pop, b::r16(Reg16::BC)).unwrap();
+                } else {
+                    let bc_clob = RegMask(callee_clob.0 & RegMask::BC.0);
+                    self.val_in_reg
+                        .retain(|_, &mut vr| !bc_clob.intersects(vr.mask()));
+                }
+                if need_save_de {
+                    emit_inst!(self.asm, Pop, b::r16(Reg16::DE)).unwrap();
+                } else {
+                    let de_clob = RegMask(callee_clob.0 & RegMask::DE.0);
+                    self.val_in_reg
+                        .retain(|_, &mut vr| !de_clob.intersects(vr.mask()));
+                }
+                if let Some(d) = dst {
+                    let ret_sz = self.program.type_size(&self.program.functions[cidx].ret_ty);
+                    match ret_sz {
+                        1 => self.emit_store_dst_a(*d),
+                        2 => self.emit_store_dst_hl(*d),
+                        4 => {
+                            let da = self.val_addr(*d);
+                            self.emit_store_hlde_to(da, true);
+                        }
+                        _ => {
+                            debug_assert!(false, "unexpected non-unit return size {ret_sz}");
+                        }
+                    }
+                }
+            }
+            IrInst::CallIndirect {
+                dst,
+                addr,
+                args,
+                sig: Some(sig_id),
+            } => {
+                let direct_target = if let Some(&c) = self.const_vals.get(addr) {
+                    Some(b::imm(c as u16))
+                } else if let Some(&(ca, is_u)) = self.const_addrs.get(addr) {
+                    Some(self.fmt_addr_imm(ca, is_u))
+                } else if let Some((sym, off)) = self.rom_addrs.get(addr) {
+                    if *off == 0 {
+                        Some(b::symbol(sym.clone()))
+                    } else {
+                        Some(b::offset(b::symbol(sym.clone()), i32::from(*off)))
+                    }
+                } else {
+                    None
+                };
+                let fsig = self.program.fn_ptr_sigs[*sig_id as usize].clone();
+                let hl_used_by_param = fsig.params.iter().any(|(_, r)| {
+                    matches!(
+                        r.to_ascii_lowercase().as_str(),
+                        "hl" | "h" | "l" | "hlde" | "dehl"
+                    )
+                });
+                let use_jp_hl = direct_target.is_none() && !hl_used_by_param;
+                let use_jp_iy = direct_target.is_none() && !use_jp_hl;
+                let save_iy = use_jp_iy
+                    && (self.func.is_pub || self.analysis.fns.iter().any(|f| f.uses_iy()));
+                if use_jp_hl {
+                    self.runtime_needs.jp_hl = true;
+                } else if use_jp_iy {
+                    self.runtime_needs.jp_iy = true;
+                    if save_iy {
+                        emit_inst!(self.asm, Push, b::r16(Reg16::IY)).unwrap();
+                    }
+                    self.emit_load_hl_from(*addr);
+                    emit_inst!(self.asm, Push, b::r16(Reg16::HL)).unwrap();
+                    emit_inst!(self.asm, Pop, b::r16(Reg16::IY)).unwrap();
+                }
+
+                let live_regs = self.fa.reg_alloc.call_live_mask(bb_idx, inst_idx);
+                let ext_clob = crate::regalloc::fn_ptr_clobber_mask(&fsig);
+                let need_save_bc = (live_regs.0 & ext_clob.0 & RegMask::BC.0) != 0;
+                let need_save_de = (live_regs.0 & ext_clob.0 & RegMask::DE.0) != 0;
+
+                let mut stack_args: Vec<(ValueId, u16)> = Vec::new();
+                for ((arg_val, _), (pty, reg)) in args.iter().zip(fsig.params.iter()) {
+                    if reg.eq_ignore_ascii_case("stack") {
+                        stack_args.push((*arg_val, self.program.type_size(pty)));
+                    }
+                }
+                let has_stack_args = !stack_args.is_empty();
+                if has_stack_args {
+                    if need_save_de {
+                        emit_inst!(self.asm, Push, b::r16(Reg16::DE)).unwrap();
+                    }
+                    if need_save_bc {
+                        emit_inst!(self.asm, Push, b::r16(Reg16::BC)).unwrap();
+                    }
+                }
+                for (arg_val, psz) in stack_args.into_iter().rev() {
+                    match psz {
+                        1 => {
+                            self.emit_load_a_from(arg_val);
+                            emit_inst!(self.asm, Push, b::r16(Reg16::AF)).unwrap();
+                            emit_inst!(self.asm, Inc, b::r16(Reg16::SP)).unwrap();
+                        }
+                        2 => {
+                            if self.ix_addrs.get(&arg_val) == Some(&0) {
+                                emit_inst!(self.asm, Push, b::r16(Reg16::IX)).unwrap();
+                            } else {
+                                self.emit_load_hl_from(arg_val);
+                                emit_inst!(self.asm, Push, b::r16(Reg16::HL)).unwrap();
+                            }
+                        }
+                        4 => {
+                            self.emit_load_hlde_from(arg_val);
+                            emit_inst!(self.asm, Push, b::r16(Reg16::HL)).unwrap();
+                            emit_inst!(self.asm, Push, b::r16(Reg16::DE)).unwrap();
+                        }
+                        _ => {}
+                    }
+                }
+
+                let mut deferred_a: Option<ValueId> = None;
+                let mut deferred_hlde: Option<ValueId> = None;
+                for ((arg_val, _), (pty, reg)) in args.iter().zip(fsig.params.iter()) {
+                    let psz = self.program.type_size(pty);
+                    let r = reg.to_ascii_lowercase();
+                    if r == "stack" {
+                        continue;
+                    }
+                    match psz {
+                        1 => {
+                            if r == "a" {
+                                deferred_a = Some(*arg_val);
+                            } else if let Some(&c) = self.const_vals.get(arg_val) {
+                                emit_inst!(self.asm, Ld, b::arg(&r), b::arg(&((c & 0xFF) as u8)))
+                                    .unwrap();
+                            } else if let Some(&reg) = self.val_in_reg.get(arg_val) {
+                                emit_inst!(self.asm, Ld, b::arg(&r), b::arg(&reg.reg8_name()))
+                                    .unwrap();
+                            } else if let Some(&(disp, _)) = self.ix_val_loads.get(arg_val) {
+                                emit_inst!(
+                                    self.asm,
+                                    Ld,
+                                    b::arg(&r),
+                                    b::index_arg(crate::lir::IndexReg::IX, b::arg(&disp), false)
+                                )
+                                .unwrap();
+                            } else {
+                                self.emit_load_a_from(*arg_val);
+                                emit_inst!(self.asm, Ld, b::arg(&r), b::r8(Reg8::A)).unwrap();
+                            }
+                        }
+                        2 => {
+                            if let Some(&c) = self.const_vals.get(arg_val) {
+                                emit_inst!(self.asm, Ld, b::arg(&r), b::arg(&(c as u16))).unwrap();
+                            } else if let Some(&(addr_c, is_u)) = self.const_addrs.get(arg_val) {
+                                let imm = self.fmt_addr_imm(addr_c, is_u);
+                                emit_inst!(self.asm, Ld, b::arg(&r), b::arg(&imm)).unwrap();
+                            } else if let Some((sym, off)) = self.rom_addrs.get(arg_val) {
+                                if *off == 0 {
+                                    emit_inst!(self.asm, Ld, b::arg(&r), b::arg(&sym)).unwrap();
+                                } else {
+                                    emit_inst!(
+                                        self.asm,
+                                        Ld,
+                                        b::arg(&r),
+                                        b::offset_arg(b::arg(&sym), b::arg(&off), false)
+                                    )
+                                    .unwrap();
+                                }
+                            } else if self.val_in_reg.get(arg_val) == Some(&RegLoc::BC) && r == "hl"
+                            {
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::r8(Reg8::B)).unwrap();
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::C)).unwrap();
+                            } else if self.val_in_reg.get(arg_val) == Some(&RegLoc::BC) && r == "de"
+                            {
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::D), b::r8(Reg8::B)).unwrap();
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::E), b::r8(Reg8::C)).unwrap();
+                            } else if self.val_in_reg.get(arg_val) == Some(&RegLoc::DE) && r == "hl"
+                            {
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::r8(Reg8::D)).unwrap();
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::E)).unwrap();
+                            } else if self.val_in_reg.get(arg_val) == Some(&RegLoc::DE) && r == "de"
+                            {
+                                // already in DE
+                            } else if self.val_in_reg.get(arg_val) == Some(&RegLoc::DE) && r == "bc"
+                            {
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::B), b::r8(Reg8::D)).unwrap();
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::C), b::r8(Reg8::E)).unwrap();
+                            } else if let Some(&(disp, _)) = self.ix_val_loads.get(arg_val)
+                                && r == "hl"
+                            {
+                                emit_inst!(
+                                    self.asm,
+                                    Ld,
+                                    b::r8(Reg8::L),
+                                    b::index_arg(crate::lir::IndexReg::IX, b::arg(&disp), false)
+                                )
+                                .unwrap();
+                                emit_inst!(
+                                    self.asm,
+                                    Ld,
+                                    b::r8(Reg8::H),
+                                    b::index_arg(
+                                        crate::lir::IndexReg::IX,
+                                        b::arg(&(disp + 1)),
+                                        false,
+                                    )
+                                )
+                                .unwrap();
+                            } else if let Some(&(disp, _)) = self.ix_val_loads.get(arg_val)
+                                && r == "de"
+                            {
+                                emit_inst!(
+                                    self.asm,
+                                    Ld,
+                                    b::r8(Reg8::E),
+                                    b::index_arg(crate::lir::IndexReg::IX, b::arg(&disp), false)
+                                )
+                                .unwrap();
+                                emit_inst!(
+                                    self.asm,
+                                    Ld,
+                                    b::r8(Reg8::D),
+                                    b::index_arg(
+                                        crate::lir::IndexReg::IX,
+                                        b::arg(&(disp + 1)),
+                                        false,
+                                    )
+                                )
+                                .unwrap();
+                            } else if let Some(&disp) = self.ix_addrs.get(arg_val) {
+                                if disp == 0 {
+                                    emit_inst!(self.asm, Push, b::r16(Reg16::IX)).unwrap();
+                                    emit_inst!(self.asm, Pop, b::arg(&r)).unwrap();
+                                } else if r == "hl" {
+                                    self.emit_load_hl_from(*arg_val);
+                                } else if r == "de" {
+                                    self.emit_load_de_from(*arg_val);
+                                } else {
+                                    emit_inst!(self.asm, Push, b::r16(Reg16::HL)).unwrap();
+                                    emit_inst!(self.asm, Push, b::r16(Reg16::DE)).unwrap();
+                                    emit_inst!(self.asm, Push, b::r16(Reg16::IX)).unwrap();
+                                    emit_inst!(self.asm, Pop, b::r16(Reg16::HL)).unwrap();
+                                    emit_inst!(
+                                        self.asm,
+                                        Ld,
+                                        b::r16(Reg16::DE),
+                                        b::arg(&(disp as i16 as u16))
+                                    )
+                                    .unwrap();
+                                    emit_inst!(self.asm, Add, b::r16(Reg16::HL), b::r16(Reg16::DE))
+                                        .unwrap();
+                                    emit_inst!(self.asm, Ld, b::r8(Reg8::B), b::r8(Reg8::H))
+                                        .unwrap();
+                                    emit_inst!(self.asm, Ld, b::r8(Reg8::C), b::r8(Reg8::L))
+                                        .unwrap();
+                                    emit_inst!(self.asm, Pop, b::r16(Reg16::DE)).unwrap();
+                                    emit_inst!(self.asm, Pop, b::r16(Reg16::HL)).unwrap();
+                                }
+                            } else if self.in_inner_ix_region
+                                && let Some(&disp) = self.outer_ix_addrs.get(arg_val)
+                                && let Some(sa) = self.outer_ix_spill_addr
+                            {
+                                let sa_mem = self.fmt_ram_mem(sa);
+                                if r == "hl" {
+                                    self.emit_load_hl_from(*arg_val);
+                                } else if r == "de" {
+                                    self.emit_load_de_from(*arg_val);
+                                } else if disp == 0 {
+                                    emit_inst!(self.asm, Ld, b::arg(&r), b::arg(&sa_mem)).unwrap();
+                                } else {
+                                    emit_inst!(self.asm, Push, b::r16(Reg16::HL)).unwrap();
+                                    emit_inst!(self.asm, Push, b::r16(Reg16::DE)).unwrap();
+                                    emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::arg(&sa_mem))
+                                        .unwrap();
+                                    emit_inst!(
+                                        self.asm,
+                                        Ld,
+                                        b::r16(Reg16::DE),
+                                        b::arg(&(disp as i16 as u16))
+                                    )
+                                    .unwrap();
+                                    emit_inst!(self.asm, Add, b::r16(Reg16::HL), b::r16(Reg16::DE))
+                                        .unwrap();
+                                    emit_inst!(self.asm, Ld, b::r8(Reg8::B), b::r8(Reg8::H))
+                                        .unwrap();
+                                    emit_inst!(self.asm, Ld, b::r8(Reg8::C), b::r8(Reg8::L))
+                                        .unwrap();
+                                    emit_inst!(self.asm, Pop, b::r16(Reg16::DE)).unwrap();
+                                    emit_inst!(self.asm, Pop, b::r16(Reg16::HL)).unwrap();
+                                }
+                            } else {
+                                let aa_mem = self.fmt_val_addr_mem(*arg_val, 0);
+                                emit_inst!(self.asm, Ld, b::arg(&r), b::arg(&aa_mem)).unwrap();
+                            }
+                        }
+                        4 if r == "hlde" || r == "dehl" => {
+                            deferred_hlde = Some(*arg_val);
+                        }
+                        _ => {}
+                    }
+                }
+                if use_jp_hl {
+                    self.emit_load_hl_from(*addr);
+                }
+                if let Some(hv) = deferred_hlde {
+                    self.emit_load_hlde_from(hv);
+                }
+                if let Some(av) = deferred_a {
+                    self.emit_load_a_from(av);
+                }
+                if !has_stack_args {
+                    if need_save_de {
+                        emit_inst!(self.asm, Push, b::r16(Reg16::DE)).unwrap();
+                    }
+                    if need_save_bc {
+                        emit_inst!(self.asm, Push, b::r16(Reg16::BC)).unwrap();
+                    }
+                }
+                let uses_annot = {
+                    let mut regs: Vec<char> = Vec::new();
+                    let mut known = true;
+                    for (_, reg) in &fsig.params {
+                        let r = reg.to_ascii_lowercase();
+                        if r == "stack" {
+                            continue;
+                        }
+                        for c in r.chars() {
+                            if matches!(c, 'a' | 'b' | 'c' | 'd' | 'e' | 'h' | 'l') {
+                                regs.push(c);
+                            } else {
+                                known = false;
+                            }
+                        }
+                    }
+                    if use_jp_hl {
+                        regs.push('h');
+                        regs.push('l');
+                    }
+                    regs.sort_unstable();
+                    regs.dedup();
+                    if !known {
+                        None
+                    } else {
+                        Some(
+                            regs.into_iter()
+                                .map(|r| crate::lir::Reg8::parse(&r.to_string()).unwrap())
+                                .collect(),
+                        )
+                    }
+                };
+                if let Some(target) = direct_target {
+                    self.asm
+                        .emit_annotated(
+                            b::build(b::Opcode::Call, vec![b::arg(&target)]),
+                            uses_annot,
+                            None,
+                        )
+                        .unwrap();
+                } else if use_jp_hl {
+                    self.asm
+                        .emit_annotated(
+                            b::build(b::Opcode::Call, vec![b::symbol("__aun_jp_hl".to_string())]),
+                            uses_annot,
+                            None,
+                        )
+                        .unwrap();
+                } else {
+                    self.asm
+                        .emit_annotated(
+                            b::build(b::Opcode::Call, vec![b::symbol("__aun_jp_iy".to_string())]),
+                            uses_annot,
+                            None,
+                        )
+                        .unwrap();
+                }
+                if need_save_bc {
+                    emit_inst!(self.asm, Pop, b::r16(Reg16::BC)).unwrap();
+                } else {
+                    let bc_clob = RegMask(ext_clob.0 & RegMask::BC.0);
+                    self.val_in_reg
+                        .retain(|_, &mut vr| !bc_clob.intersects(vr.mask()));
+                }
+                if need_save_de {
+                    emit_inst!(self.asm, Pop, b::r16(Reg16::DE)).unwrap();
+                } else {
+                    let de_clob = RegMask(ext_clob.0 & RegMask::DE.0);
+                    self.val_in_reg
+                        .retain(|_, &mut vr| !de_clob.intersects(vr.mask()));
+                }
+                if save_iy {
+                    emit_inst!(self.asm, Pop, b::r16(Reg16::IY)).unwrap();
+                }
+                if let (Some(d), Some((rty, rreg))) = (dst, &fsig.ret) {
+                    let r = rreg.to_ascii_lowercase();
+                    match self.program.type_size(rty) {
+                        1 => {
+                            let da_mem = self.fmt_dst_mem(*d);
+                            if r != "a" {
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::arg(&r)).unwrap();
+                            }
+                            emit_inst!(self.asm, Ld, b::arg(&da_mem), b::r8(Reg8::A)).unwrap();
+                        }
+                        2 => {
+                            let da_mem = self.fmt_dst_mem(*d);
+                            emit_inst!(self.asm, Ld, b::arg(&da_mem), b::arg(&r)).unwrap();
+                        }
+                        4 if r == "hlde" || r == "dehl" => {
+                            let da = self.val_addr(*d);
+                            self.emit_store_hlde_to(da, true);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            IrInst::CallIndirect {
+                dst: _,
+                addr,
+                args,
+                sig: None,
+            } => {
+                let direct_target = if let Some(&c) = self.const_vals.get(addr) {
+                    Some(b::imm(c as u16))
+                } else if let Some(&(ca, is_u)) = self.const_addrs.get(addr) {
+                    Some(self.fmt_addr_imm(ca, is_u))
+                } else if let Some((sym, off)) = self.rom_addrs.get(addr) {
+                    if *off == 0 {
+                        Some(b::symbol(sym.clone()))
+                    } else {
+                        Some(b::offset(b::symbol(sym.clone()), i32::from(*off)))
+                    }
+                } else {
+                    None
+                };
+                let arg0_uses_hl = args
+                    .first()
+                    .is_some_and(|(_, t0)| self.program.type_size(t0) >= 2);
+                let use_jp_hl = direct_target.is_none() && args.len() <= 1 && !arg0_uses_hl;
+                let use_jp_iy = direct_target.is_none() && !use_jp_hl;
+                let save_iy = use_jp_iy
+                    && (self.func.is_pub || self.analysis.fns.iter().any(|f| f.uses_iy()));
+                if use_jp_hl {
+                    self.runtime_needs.jp_hl = true;
+                } else if use_jp_iy {
+                    self.runtime_needs.jp_iy = true;
+                    if save_iy {
+                        emit_inst!(self.asm, Push, b::r16(Reg16::IY)).unwrap();
+                    }
+                    self.emit_load_hl_from(*addr);
+                    emit_inst!(self.asm, Push, b::r16(Reg16::HL)).unwrap();
+                    emit_inst!(self.asm, Pop, b::r16(Reg16::IY)).unwrap();
+                }
+                let live_regs = self.fa.reg_alloc.call_live_mask(bb_idx, inst_idx);
+                let need_save_bc = live_regs.intersects(RegMask::BC);
+                let need_save_de = live_regs.intersects(RegMask::DE);
+                if need_save_de {
+                    emit_inst!(self.asm, Push, b::r16(Reg16::DE)).unwrap();
+                }
+                if let Some((a1, t1)) = args.get(1) {
+                    let sz = self.program.type_size(t1);
+                    if self.ix_addrs.get(a1) == Some(&0) {
+                        emit_inst!(self.asm, Push, b::r16(Reg16::IX)).unwrap();
+                        emit_inst!(self.asm, Pop, b::r16(Reg16::DE)).unwrap();
+                    } else {
+                        match sz {
+                            1 => {
+                                if let Some(&c) = self.const_vals.get(a1) {
+                                    emit_inst!(
+                                        self.asm,
+                                        Ld,
+                                        b::r8(Reg8::E),
+                                        b::arg(&((c & 0xFF) as u8))
+                                    )
+                                    .unwrap();
+                                } else if let Some(&reg) = self.val_in_reg.get(a1) {
+                                    emit_inst!(
+                                        self.asm,
+                                        Ld,
+                                        b::r8(Reg8::E),
+                                        b::arg(&reg.reg8_name())
+                                    )
+                                    .unwrap();
+                                } else if let Some(&(disp, _)) = self.ix_val_loads.get(a1) {
+                                    emit_inst!(
+                                        self.asm,
+                                        Ld,
+                                        b::r8(Reg8::E),
+                                        b::index_arg(
+                                            crate::lir::IndexReg::IX,
+                                            b::arg(&disp),
+                                            false,
+                                        )
+                                    )
+                                    .unwrap();
+                                } else {
+                                    self.emit_load_a_from(*a1);
+                                    emit_inst!(self.asm, Ld, b::r8(Reg8::E), b::r8(Reg8::A))
+                                        .unwrap();
+                                }
+                            }
+                            2 => self.emit_load_de_from(*a1),
+                            _ => {}
+                        }
+                    }
+                }
+                if use_jp_hl {
+                    // Load target into HL before loading the 1-byte arg into A (emit_load_a_from preserves HL).
+                    self.emit_load_hl_from(*addr);
+                }
+                if let Some((a0, t0)) = args.first() {
+                    let sz = self.program.type_size(t0);
+                    if self.ix_addrs.get(a0) == Some(&0) {
+                        emit_inst!(self.asm, Push, b::r16(Reg16::IX)).unwrap();
+                        emit_inst!(self.asm, Pop, b::r16(Reg16::HL)).unwrap();
+                    } else {
+                        match sz {
+                            1 => self.emit_load_a_from(*a0),
+                            2 => self.emit_load_hl_from(*a0),
+                            4 => self.emit_load_hlde_from(*a0),
+                            _ => {}
+                        }
+                    }
+                }
+                if need_save_bc {
+                    emit_inst!(self.asm, Push, b::r16(Reg16::BC)).unwrap();
+                }
+                if let Some(target) = direct_target {
+                    emit_inst!(self.asm, Call, b::arg(&target)).unwrap();
+                } else if use_jp_hl {
+                    emit_inst!(self.asm, Call, b::symbol("__aun_jp_hl".to_string())).unwrap();
+                } else {
+                    emit_inst!(self.asm, Call, b::symbol("__aun_jp_iy".to_string())).unwrap();
+                }
+                if need_save_bc {
+                    emit_inst!(self.asm, Pop, b::r16(Reg16::BC)).unwrap();
+                } else {
+                    self.val_in_reg
+                        .retain(|_, &mut vr| !RegMask::BC.intersects(vr.mask()));
+                }
+                if need_save_de {
+                    emit_inst!(self.asm, Pop, b::r16(Reg16::DE)).unwrap();
+                } else {
+                    self.val_in_reg
+                        .retain(|_, &mut vr| !RegMask::DE.intersects(vr.mask()));
+                }
+                if save_iy {
+                    emit_inst!(self.asm, Pop, b::r16(Reg16::IY)).unwrap();
+                }
+            }
+            IrInst::ExternCall {
+                dst,
+                extern_fn,
+                args,
+            } => {
+                let ef_idx = *extern_fn as usize;
+                let param_count = self.program.externs[ef_idx].params.len();
+                let live_regs = self.fa.reg_alloc.call_live_mask(bb_idx, inst_idx);
+                let ext_clob = extern_clobber_mask(&self.program.externs[ef_idx]);
+                let need_save_bc = (live_regs.0 & ext_clob.0 & RegMask::BC.0) != 0;
+                let need_save_de = (live_regs.0 & ext_clob.0 & RegMask::DE.0) != 0;
+
+                let mut stack_args: Vec<(ValueId, u16)> = Vec::new();
+                for (arg_val, i) in args.iter().zip(0..param_count) {
+                    let (psz, is_stack) = {
+                        let (_, pty, reg) = &self.program.externs[ef_idx].params[i];
+                        (
+                            self.program.type_size(pty),
+                            reg.eq_ignore_ascii_case("stack"),
+                        )
+                    };
+                    if is_stack {
+                        stack_args.push((*arg_val, psz));
+                    }
+                }
+                let has_stack_args = !stack_args.is_empty();
+                // Callee cleans stacked args in SDCC --sdcccall(1), so save live DE/BC underneath them.
+                if has_stack_args {
+                    if need_save_de {
+                        emit_inst!(self.asm, Push, b::r16(Reg16::DE)).unwrap();
+                    }
+                    if need_save_bc {
+                        emit_inst!(self.asm, Push, b::r16(Reg16::BC)).unwrap();
+                    }
+                }
+                for (arg_val, psz) in stack_args.into_iter().rev() {
+                    match psz {
+                        1 => {
+                            self.emit_load_a_from(arg_val);
+                            emit_inst!(self.asm, Push, b::r16(Reg16::AF)).unwrap();
+                            emit_inst!(self.asm, Inc, b::r16(Reg16::SP)).unwrap();
+                        }
+                        2 => {
+                            if self.ix_addrs.get(&arg_val) == Some(&0) {
+                                emit_inst!(self.asm, Push, b::r16(Reg16::IX)).unwrap();
+                            } else {
+                                self.emit_load_hl_from(arg_val);
+                                emit_inst!(self.asm, Push, b::r16(Reg16::HL)).unwrap();
+                            }
+                        }
+                        4 => {
+                            self.emit_load_hlde_from(arg_val);
+                            emit_inst!(self.asm, Push, b::r16(Reg16::HL)).unwrap();
+                            emit_inst!(self.asm, Push, b::r16(Reg16::DE)).unwrap();
+                        }
+                        _ => {}
+                    }
+                }
+
+                // Load non-A arguments first so `ld a, (addr); ld r, a` never clobbers an `in A` argument
+                let mut deferred_a: Option<ValueId> = None;
+                let mut deferred_hlde: Option<ValueId> = None;
+                for (arg_val, i) in args.iter().zip(0..param_count) {
+                    let (psz, r) = {
+                        let (_, pty, reg) = &self.program.externs[ef_idx].params[i];
+                        (self.program.type_size(pty), reg.to_ascii_lowercase())
+                    };
+                    if r == "stack" {
+                        continue;
+                    }
+                    match psz {
+                        1 => {
+                            if r == "a" {
+                                deferred_a = Some(*arg_val);
+                            } else if let Some(&c) = self.const_vals.get(arg_val) {
+                                emit_inst!(self.asm, Ld, b::arg(&r), b::arg(&((c & 0xFF) as u8)))
+                                    .unwrap();
+                            } else if let Some(&reg) = self.val_in_reg.get(arg_val) {
+                                emit_inst!(self.asm, Ld, b::arg(&r), b::arg(&reg.reg8_name()))
+                                    .unwrap();
+                            } else if let Some(&(disp, _)) = self.ix_val_loads.get(arg_val) {
+                                emit_inst!(
+                                    self.asm,
+                                    Ld,
+                                    b::arg(&r),
+                                    b::index_arg(crate::lir::IndexReg::IX, b::arg(&disp), false,)
+                                )
+                                .unwrap();
+                            } else {
+                                self.emit_load_a_from(*arg_val);
+                                emit_inst!(self.asm, Ld, b::arg(&r), b::r8(Reg8::A)).unwrap();
+                            }
+                        }
+                        2 => {
+                            if let Some(&c) = self.const_vals.get(arg_val) {
+                                emit_inst!(self.asm, Ld, b::arg(&r), b::arg(&(c as u16))).unwrap();
+                            } else if let Some(&(addr, is_u)) = self.const_addrs.get(arg_val) {
+                                let imm = self.fmt_addr_imm(addr, is_u);
+                                emit_inst!(self.asm, Ld, b::arg(&r), b::arg(&imm)).unwrap();
+                            } else if let Some((sym, off)) = self.rom_addrs.get(arg_val) {
+                                if *off == 0 {
+                                    emit_inst!(self.asm, Ld, b::arg(&r), b::arg(&sym)).unwrap();
+                                } else {
+                                    emit_inst!(
+                                        self.asm,
+                                        Ld,
+                                        b::arg(&r),
+                                        b::offset_arg(b::arg(&sym), b::arg(&off), false,)
+                                    )
+                                    .unwrap();
+                                }
+                            } else if self.val_in_reg.get(arg_val) == Some(&RegLoc::BC) && r == "hl"
+                            {
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::r8(Reg8::B)).unwrap();
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::C)).unwrap();
+                            } else if self.val_in_reg.get(arg_val) == Some(&RegLoc::BC) && r == "de"
+                            {
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::D), b::r8(Reg8::B)).unwrap();
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::E), b::r8(Reg8::C)).unwrap();
+                            } else if self.val_in_reg.get(arg_val) == Some(&RegLoc::DE) && r == "hl"
+                            {
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::r8(Reg8::D)).unwrap();
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::E)).unwrap();
+                            } else if self.val_in_reg.get(arg_val) == Some(&RegLoc::DE) && r == "de"
+                            {
+                                // already in DE
+                            } else if self.val_in_reg.get(arg_val) == Some(&RegLoc::DE) && r == "bc"
+                            {
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::B), b::r8(Reg8::D)).unwrap();
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::C), b::r8(Reg8::E)).unwrap();
+                            } else if let Some(&(disp, _)) = self.ix_val_loads.get(arg_val)
+                                && r == "hl"
+                            {
+                                emit_inst!(
+                                    self.asm,
+                                    Ld,
+                                    b::r8(Reg8::L),
+                                    b::index_arg(crate::lir::IndexReg::IX, b::arg(&disp), false,)
+                                )
+                                .unwrap();
+                                emit_inst!(
+                                    self.asm,
+                                    Ld,
+                                    b::r8(Reg8::H),
+                                    b::index_arg(
+                                        crate::lir::IndexReg::IX,
+                                        b::arg(&(disp + 1)),
+                                        false,
+                                    )
+                                )
+                                .unwrap();
+                            } else if let Some(&(disp, _)) = self.ix_val_loads.get(arg_val)
+                                && r == "de"
+                            {
+                                emit_inst!(
+                                    self.asm,
+                                    Ld,
+                                    b::r8(Reg8::E),
+                                    b::index_arg(crate::lir::IndexReg::IX, b::arg(&disp), false,)
+                                )
+                                .unwrap();
+                                emit_inst!(
+                                    self.asm,
+                                    Ld,
+                                    b::r8(Reg8::D),
+                                    b::index_arg(
+                                        crate::lir::IndexReg::IX,
+                                        b::arg(&(disp + 1)),
+                                        false,
+                                    )
+                                )
+                                .unwrap();
+                            } else if let Some(&disp) = self.ix_addrs.get(arg_val) {
+                                if disp == 0 {
+                                    emit_inst!(self.asm, Push, b::r16(Reg16::IX)).unwrap();
+                                    emit_inst!(self.asm, Pop, b::arg(&r)).unwrap();
+                                } else if r == "hl" {
+                                    self.emit_load_hl_from(*arg_val);
+                                } else if r == "de" {
+                                    self.emit_load_de_from(*arg_val);
+                                } else {
+                                    emit_inst!(self.asm, Push, b::r16(Reg16::HL)).unwrap();
+                                    emit_inst!(self.asm, Push, b::r16(Reg16::DE)).unwrap();
+                                    emit_inst!(self.asm, Push, b::r16(Reg16::IX)).unwrap();
+                                    emit_inst!(self.asm, Pop, b::r16(Reg16::HL)).unwrap();
+                                    emit_inst!(
+                                        self.asm,
+                                        Ld,
+                                        b::r16(Reg16::DE),
+                                        b::arg(&(disp as i16 as u16))
+                                    )
+                                    .unwrap();
+                                    emit_inst!(self.asm, Add, b::r16(Reg16::HL), b::r16(Reg16::DE))
+                                        .unwrap();
+                                    emit_inst!(self.asm, Ld, b::r8(Reg8::B), b::r8(Reg8::H))
+                                        .unwrap();
+                                    emit_inst!(self.asm, Ld, b::r8(Reg8::C), b::r8(Reg8::L))
+                                        .unwrap();
+                                    emit_inst!(self.asm, Pop, b::r16(Reg16::DE)).unwrap();
+                                    emit_inst!(self.asm, Pop, b::r16(Reg16::HL)).unwrap();
+                                }
+                            } else if self.in_inner_ix_region
+                                && let Some(&disp) = self.outer_ix_addrs.get(arg_val)
+                                && let Some(sa) = self.outer_ix_spill_addr
+                            {
+                                let sa_mem = self.fmt_ram_mem(sa);
+                                if r == "hl" {
+                                    self.emit_load_hl_from(*arg_val);
+                                } else if r == "de" {
+                                    self.emit_load_de_from(*arg_val);
+                                } else if disp == 0 {
+                                    emit_inst!(self.asm, Ld, b::arg(&r), b::arg(&sa_mem)).unwrap();
+                                } else {
+                                    emit_inst!(self.asm, Push, b::r16(Reg16::HL)).unwrap();
+                                    emit_inst!(self.asm, Push, b::r16(Reg16::DE)).unwrap();
+                                    emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::arg(&sa_mem))
+                                        .unwrap();
+                                    emit_inst!(
+                                        self.asm,
+                                        Ld,
+                                        b::r16(Reg16::DE),
+                                        b::arg(&(disp as i16 as u16))
+                                    )
+                                    .unwrap();
+                                    emit_inst!(self.asm, Add, b::r16(Reg16::HL), b::r16(Reg16::DE))
+                                        .unwrap();
+                                    emit_inst!(self.asm, Ld, b::r8(Reg8::B), b::r8(Reg8::H))
+                                        .unwrap();
+                                    emit_inst!(self.asm, Ld, b::r8(Reg8::C), b::r8(Reg8::L))
+                                        .unwrap();
+                                    emit_inst!(self.asm, Pop, b::r16(Reg16::DE)).unwrap();
+                                    emit_inst!(self.asm, Pop, b::r16(Reg16::HL)).unwrap();
+                                }
+                            } else if let Some(&disp) = self.iy_addrs.get(arg_val) {
+                                if disp == 0 {
+                                    emit_inst!(self.asm, Push, b::r16(Reg16::IY)).unwrap();
+                                    emit_inst!(self.asm, Pop, b::arg(&r)).unwrap();
+                                } else if r == "hl" {
+                                    self.emit_load_hl_from(*arg_val);
+                                } else if r == "de" {
+                                    self.emit_load_de_from(*arg_val);
+                                } else {
+                                    emit_inst!(self.asm, Push, b::r16(Reg16::HL)).unwrap();
+                                    emit_inst!(self.asm, Push, b::r16(Reg16::DE)).unwrap();
+                                    emit_inst!(self.asm, Push, b::r16(Reg16::IY)).unwrap();
+                                    emit_inst!(self.asm, Pop, b::r16(Reg16::HL)).unwrap();
+                                    emit_inst!(
+                                        self.asm,
+                                        Ld,
+                                        b::r16(Reg16::DE),
+                                        b::arg(&(disp as i16 as u16))
+                                    )
+                                    .unwrap();
+                                    emit_inst!(self.asm, Add, b::r16(Reg16::HL), b::r16(Reg16::DE))
+                                        .unwrap();
+                                    emit_inst!(self.asm, Push, b::r16(Reg16::HL)).unwrap();
+                                    emit_inst!(self.asm, Pop, b::arg(&r)).unwrap();
+                                    emit_inst!(self.asm, Pop, b::r16(Reg16::DE)).unwrap();
+                                    emit_inst!(self.asm, Pop, b::r16(Reg16::HL)).unwrap();
+                                }
+                            } else {
+                                let aa_mem = self.fmt_val_addr_mem(*arg_val, 0);
+                                emit_inst!(self.asm, Ld, b::arg(&r), b::arg(&aa_mem)).unwrap();
+                            }
+                        }
+                        4 if r == "hlde" => {
+                            deferred_hlde = Some(*arg_val);
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(hv) = deferred_hlde {
+                    self.emit_load_hlde_from(hv);
+                }
+                if let Some(av) = deferred_a {
+                    self.emit_load_a_from(av);
+                }
+                let ef = &self.program.externs[ef_idx];
+                if !has_stack_args {
+                    if need_save_de {
+                        emit_inst!(self.asm, Push, b::r16(Reg16::DE)).unwrap();
+                    }
+                    if need_save_bc {
+                        emit_inst!(self.asm, Push, b::r16(Reg16::BC)).unwrap();
+                    }
+                }
+                let uses_annot = {
+                    // Registers bound to `in <reg>` parameters (consumed by peephole liveness).
+                    let mut regs: Vec<char> = Vec::new();
+                    let mut known = true;
+                    for (_, _, reg) in ef.params.iter() {
+                        let r = reg.to_ascii_lowercase();
+                        if r == "stack" {
+                            continue;
+                        }
+                        for c in r.chars() {
+                            if matches!(c, 'a' | 'b' | 'c' | 'd' | 'e' | 'h' | 'l') {
+                                regs.push(c);
+                            } else {
+                                known = false;
+                            }
+                        }
+                    }
+                    regs.sort_unstable();
+                    regs.dedup();
+                    if !known {
+                        None
+                    } else {
+                        Some(
+                            regs.into_iter()
+                                .map(|r| crate::lir::Reg8::parse(&r.to_string()).unwrap())
+                                .collect(),
+                        )
+                    }
+                };
+                if let Some(fixed) = ef.fixed_addr {
+                    self.asm
+                        .emit_annotated(
+                            b::build(b::Opcode::Call, vec![b::arg(&fixed)]),
+                            uses_annot.clone(),
+                            None,
+                        )
+                        .unwrap();
+                } else {
+                    self.asm
+                        .emit_annotated(
+                            b::build(b::Opcode::Call, vec![b::arg(&ef.name)]),
+                            uses_annot.clone(),
+                            None,
+                        )
+                        .unwrap();
+                }
+                if need_save_bc {
+                    emit_inst!(self.asm, Pop, b::r16(Reg16::BC)).unwrap();
+                } else {
+                    let bc_clob = RegMask(ext_clob.0 & RegMask::BC.0);
+                    self.val_in_reg
+                        .retain(|_, &mut vr| !bc_clob.intersects(vr.mask()));
+                }
+                if need_save_de {
+                    emit_inst!(self.asm, Pop, b::r16(Reg16::DE)).unwrap();
+                } else {
+                    let de_clob = RegMask(ext_clob.0 & RegMask::DE.0);
+                    self.val_in_reg
+                        .retain(|_, &mut vr| !de_clob.intersects(vr.mask()));
+                }
+                if let (Some(d), Some((rty, rreg))) = (dst, &ef.ret) {
+                    let r = rreg.to_ascii_lowercase();
+                    match self.program.type_size(rty) {
+                        1 => {
+                            let da_mem = self.fmt_dst_mem(*d);
+                            if r != "a" {
+                                emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::arg(&r)).unwrap();
+                            }
+                            emit_inst!(self.asm, Ld, b::arg(&da_mem), b::r8(Reg8::A)).unwrap();
+                        }
+                        2 => {
+                            let da_mem = self.fmt_dst_mem(*d);
+                            emit_inst!(self.asm, Ld, b::arg(&da_mem), b::arg(&r)).unwrap();
+                        }
+                        4 if r == "hlde" => {
+                            let da = self.val_addr(*d);
+                            self.emit_store_hlde_to(da, true);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => unreachable!("unexpected instruction in emit_inst_call"),
+        }
+        Ok(())
+    }
+}
