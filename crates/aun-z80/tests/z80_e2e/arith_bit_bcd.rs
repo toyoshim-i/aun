@@ -132,7 +132,14 @@ fn z80_e2e_div_rem_u8_i8_u16_i16() {
         );
     }
 
-    for (a, b) in [(0u8, 1u8), (255, 1), (255, 128), (255, 255), (200, 13), (7, 20)] {
+    for (a, b) in [
+        (0u8, 1u8),
+        (255, 1),
+        (255, 128),
+        (255, 255),
+        (200, 13),
+        (7, 20),
+    ] {
         assert_eq!(call8(&mut vm, "_div_u8", a, b), a / b, "u8 {a}/{b}");
         assert_eq!(call8(&mut vm, "_rem_u8", a, b), a % b, "u8 {a}%{b}");
     }
@@ -532,8 +539,14 @@ fn z80_e2e_const_shifts_and_widening_mul16_to_32() {
     assert_eq!(read_u32(&cpu, oi32, 8) as i32, s32_val >> 27);
     assert_eq!(read_u32(&cpu, oi32, 9) as i32, s32_val >> 30);
     assert_eq!(read_u32(&cpu, oi32, 10) as i32, s32_val >> 31);
-    assert_eq!(read_u32(&cpu, oi32, 11), (0x8000u32).wrapping_mul(b_val as u32));
-    assert_eq!(read_u32(&cpu, oi32, 12), (a_val as u32).wrapping_mul(b_val as u32));
+    assert_eq!(
+        read_u32(&cpu, oi32, 11),
+        (0x8000u32).wrapping_mul(b_val as u32)
+    );
+    assert_eq!(
+        read_u32(&cpu, oi32, 12),
+        (a_val as u32).wrapping_mul(b_val as u32)
+    );
     assert_eq!(
         read_u32(&cpu, oi32, 13) as i32,
         (sa_val as i32).wrapping_mul(sb_val as i32)
@@ -678,14 +691,30 @@ fn z80_e2e_fast_udivrem32_8_mul8_and_cmp16_idioms() {
     for &v in &[0u16, 1, 2, 255, 256, 65535] {
         let (_, _, got_cmp) = run_fn("cmp16_cases", v, 0, 0);
         let mut expected_cmp = 0u8;
-        if v < 1 { expected_cmp |= 1; }
-        if v >= 1 { expected_cmp |= 2; }
-        if v == 1 { expected_cmp |= 4; }
-        if v != 1 { expected_cmp |= 8; }
-        if v < 256 { expected_cmp |= 16; }
-        if v >= 256 { expected_cmp |= 32; }
-        if v <= 255 { expected_cmp |= 64; }
-        if v > 255 { expected_cmp |= 128; }
+        if v < 1 {
+            expected_cmp |= 1;
+        }
+        if v >= 1 {
+            expected_cmp |= 2;
+        }
+        if v == 1 {
+            expected_cmp |= 4;
+        }
+        if v != 1 {
+            expected_cmp |= 8;
+        }
+        if v < 256 {
+            expected_cmp |= 16;
+        }
+        if v >= 256 {
+            expected_cmp |= 32;
+        }
+        if v <= 255 {
+            expected_cmp |= 64;
+        }
+        if v > 255 {
+            expected_cmp |= 128;
+        }
         assert_eq!(got_cmp, expected_cmp, "cmp16 mismatch for v={v}");
     }
 }
@@ -722,17 +751,14 @@ pub fn cmp_eq_bool() -> bool {
     )
     .expect("Z80 compile minimal u32 eq");
     assert!(
-        !min_out.asm_listing.contains("ld (0x800") && !min_out.asm_listing.contains("ld (__aun_ram"),
+        !min_out.asm_listing.contains("ld (0x800")
+            && !min_out.asm_listing.contains("ld (__aun_ram"),
         "expected zero scratch stores to __aun_ram for u32 ==/!=:\n{}",
         min_out.asm_listing
     );
 
-    let min_sdas = aun_z80::compile_z80_sdasz80(
-        "u32_eq_min",
-        &min_prog,
-        CompileOptions::release(),
-    )
-    .expect("sdasz80 compile minimal u32 eq");
+    let min_sdas = aun_z80::compile_z80_sdasz80("u32_eq_min", &min_prog, CompileOptions::release())
+        .expect("sdasz80 compile minimal u32 eq");
     assert!(
         min_sdas.0.contains("ld de, (__aun_ram"),
         "expected direct global load into DE in sdasz80:\n{}",
@@ -850,13 +876,65 @@ pub fn run_u32_eq_suite() -> u16 {
     type Case = (u32, u32, i32, i32, u32, u32, u32, u32, u32, u8, u32, u32);
     let cases: &[Case] = &[
         // Matching both halves
-        (0x1234_5678, 0x1234_5678, -1, -1, 0x9999_0001, 0xABCD_0000, 0x9999_0001, 0x0, 0x9999_0001, 0, 0x9999_0001, 0),
+        (
+            0x1234_5678,
+            0x1234_5678,
+            -1,
+            -1,
+            0x9999_0001,
+            0xABCD_0000,
+            0x9999_0001,
+            0x0,
+            0x9999_0001,
+            0,
+            0x9999_0001,
+            0,
+        ),
         // Low half differs, high half equal
-        (0x1234_5678, 0x1234_5679, -1, 0, 0x1111_2222, 0x1111_2223, 0x1111_2222, 0, 0x1111_2222, 1, 0, 0x1111_2222),
+        (
+            0x1234_5678,
+            0x1234_5679,
+            -1,
+            0,
+            0x1111_2222,
+            0x1111_2223,
+            0x1111_2222,
+            0,
+            0x1111_2222,
+            1,
+            0,
+            0x1111_2222,
+        ),
         // Low half equal, high half differs
-        (0x1234_5678, 0x1235_5678, 0x7FFF_0000, -0x7FFF_0000, 0xAAAA_5555, 0xAAAA_5555, 0xBBBB_5555, 0, 0xAAAA_5555, 1, 0, 0xFFFF_FFFF),
+        (
+            0x1234_5678,
+            0x1235_5678,
+            0x7FFF_0000,
+            -0x7FFF_0000,
+            0xAAAA_5555,
+            0xAAAA_5555,
+            0xBBBB_5555,
+            0,
+            0xAAAA_5555,
+            1,
+            0,
+            0xFFFF_FFFF,
+        ),
         // Zero and high-word const checks
-        (0, 0x1234_0000, -0x8000_0000, -0x8000_0000, 0x0000_0001, 0xABCD_0000, 0x0000_0002, 0, 0x0000_0001, 0, 0, 0),
+        (
+            0,
+            0x1234_0000,
+            -0x8000_0000,
+            -0x8000_0000,
+            0x0000_0001,
+            0xABCD_0000,
+            0x0000_0002,
+            0,
+            0x0000_0001,
+            0,
+            0,
+            0,
+        ),
     ];
 
     for &(ga, gb, gia, gib, p1x, p1y, p2x, p2y, key, idx, a0, a1) in cases {
@@ -964,7 +1042,8 @@ pub fn mul_s16_32() -> i32 {
     .expect("Z80 compile mul16->32 fast path");
 
     // WCET must remain finitely boundable through __aun_mulu16_32 / __aun_muls16_32.
-    let wcet_dbg = aun_z80::wcet::compute_wcet(&prog, &out.asm_listing, &out.symbols, &out.overlays);
+    let wcet_dbg =
+        aun_z80::wcet::compute_wcet(&prog, &out.asm_listing, &out.symbols, &out.overlays);
     assert!(
         out.fn_wcet_tstates.get("mul_u16_32").copied().unwrap_or(0) > 0,
         "expected finite WCET for mul_u16_32: bounds={:?}",
@@ -1042,15 +1121,23 @@ pub fn mul_s16_32() -> i32 {
         (mem_val, elapsed)
     };
 
-    let u_edge: &[u16] = &[0, 1, 2, 0x00FF, 0x0100, 0x0101, 0x7FFF, 0x8000, 0x8001, 0xFFFF];
+    let u_edge: &[u16] = &[
+        0, 1, 2, 0x00FF, 0x0100, 0x0101, 0x7FFF, 0x8000, 0x8001, 0xFFFF,
+    ];
     for &a in u_edge {
         for &b in u_edge {
             let (got, _) = run_u(&mut cpu, &mut hal, a, b);
-            assert_eq!(got, (a as u32) * (b as u32), "u16*u16 failed: {a:#x} * {b:#x}");
+            assert_eq!(
+                got,
+                (a as u32) * (b as u32),
+                "u16*u16 failed: {a:#x} * {b:#x}"
+            );
         }
     }
 
-    let s_edge: &[i16] = &[0, 1, -1, 127, -128, 255, -255, 256, -256, 0x7FFF, -0x7FFF, -32768];
+    let s_edge: &[i16] = &[
+        0, 1, -1, 127, -128, 255, -255, 256, -256, 0x7FFF, -0x7FFF, -32768,
+    ];
     for &a in s_edge {
         for &b in s_edge {
             let (got, _) = run_s(&mut cpu, &mut hal, a, b);
@@ -1225,7 +1312,10 @@ fn z80_e2e_issue52_u16_bitpack_8bit_de_accumulators_and_spillover_soundness() {
     let prog = aun_front::compile_str(0, src).expect("front");
     aun_ir::verify::verify_program(&prog).expect("verify");
 
-    for (is_release, opts) in [(false, CompileOptions::debug()), (true, CompileOptions::release())] {
+    for (is_release, opts) in [
+        (false, CompileOptions::debug()),
+        (true, CompileOptions::release()),
+    ] {
         let out = aun_z80::compile_z80_with_options(&prog, &[], opts).expect("compile_z80");
         if is_release {
             let fn_asm = |label: &str| -> String {
@@ -1399,7 +1489,10 @@ fn z80_e2e_issue60_dce_cmp_s16_and_cold_outliner() {
         cpu.pc = out.code_origin;
         cpu.halted = false;
         while !cpu.halted {
-            assert!(cpu.steps < 100_000, "Z80 timeout on #60 (release={is_release})");
+            assert!(
+                cpu.steps < 100_000,
+                "Z80 timeout on #60 (release={is_release})"
+            );
             cpu.step(&mut hal);
         }
         assert_eq!(cpu.sp, 0xBFFF);
@@ -2112,12 +2205,25 @@ fn z80_e2e_superopt_semantics_match_reference_emulator() {
             texts.push(format!("res {b}, {d}"));
         }
     }
-    for op in ["add a,", "adc a,", "sub", "sbc a,", "and", "xor", "or", "cp"] {
+    for op in [
+        "add a,", "adc a,", "sub", "sbc a,", "and", "xor", "or", "cp",
+    ] {
         for s in regs.iter().chain(imms.iter()) {
             texts.push(format!("{op} {s}"));
         }
     }
-    for t in ["neg", "cpl", "rla", "rra", "rlca", "rrca", "scf", "ccf", "nop", "ex de, hl"] {
+    for t in [
+        "neg",
+        "cpl",
+        "rla",
+        "rra",
+        "rlca",
+        "rrca",
+        "scf",
+        "ccf",
+        "nop",
+        "ex de, hl",
+    ] {
         texts.push(t.to_string());
     }
     for rr in ["bc", "de", "hl"] {
@@ -2147,8 +2253,9 @@ fn z80_e2e_superopt_semantics_match_reference_emulator() {
             .unwrap_or_else(|| panic!("`{text}` did not parse"));
         assert!(is_supported(&inst), "`{text}` should be modeled");
         let effects = inst.effects();
-        let code = aun_z80::asm::assemble_z80(&format!("    {}\n    halt\n", inst.format_zilog()), 0)
-            .unwrap_or_else(|e| panic!("assemble `{text}`: {e}"));
+        let code =
+            aun_z80::asm::assemble_z80(&format!("    {}\n    halt\n", inst.format_zilog()), 0)
+                .unwrap_or_else(|e| panic!("assemble `{text}`: {e}"));
         for _ in 0..400 {
             let r = next().to_le_bytes();
             let init = State { r };
@@ -2175,8 +2282,11 @@ fn z80_e2e_superopt_semantics_match_reference_emulator() {
                     0
                 };
                 let relevant = if i == 1 { F_DOCUMENTED } else { 0xff };
-                assert_eq!((r[i] ^ got[i]) & relevant & !written, 0,
-                    "undeclared write by `{text}` to register {i}");
+                assert_eq!(
+                    (r[i] ^ got[i]) & relevant & !written,
+                    0,
+                    "undeclared write by `{text}` to register {i}"
+                );
                 // A non-input bit must not influence any declared output.
                 // exec's semantics are cross-checked against the emulator below.
                 for bit in 0..8 {
@@ -2199,8 +2309,11 @@ fn z80_e2e_superopt_semantics_match_reference_emulator() {
                         } else {
                             0
                         };
-                        assert_eq!((alternate.r[j] ^ model.r[j]) & output, 0,
-                            "undeclared input to `{text}`: register {i}, bit {bit}, output {j}");
+                        assert_eq!(
+                            (alternate.r[j] ^ model.r[j]) & output,
+                            0,
+                            "undeclared input to `{text}`: register {i}, bit {bit}, output {j}"
+                        );
                     }
                 }
             }
@@ -2288,7 +2401,9 @@ fn z80_e2e_issue76_saturating_ops_clamp_on_every_width() {
                 continue;
             }
             let name = format!("op{ti}_{oi}");
-            src.push_str(&format!("pub fn {name}() {{ R{ti} = A{ti} {op} B{ti}; }}\n"));
+            src.push_str(&format!(
+                "pub fn {name}() {{ R{ti} = A{ti} {op} B{ti}; }}\n"
+            ));
             main_body.push_str(&format!("{name}();\n"));
             cases.push((name, ti, op, None));
 
@@ -2306,7 +2421,9 @@ fn z80_e2e_issue76_saturating_ops_clamp_on_every_width() {
     for (ci, &(ti, lit, raw)) in CONSTS.iter().enumerate() {
         for (oi, &op) in OPS.iter().enumerate() {
             let name = format!("k{ci}_{oi}");
-            src.push_str(&format!("pub fn {name}() {{ R{ti} = A{ti} {op} {lit}; }}\n"));
+            src.push_str(&format!(
+                "pub fn {name}() {{ R{ti} = A{ti} {op} {lit}; }}\n"
+            ));
             main_body.push_str(&format!("{name}();\n"));
             cases.push((name, ti, op, Some(raw)));
         }
@@ -2321,9 +2438,32 @@ fn z80_e2e_issue76_saturating_ops_clamp_on_every_width() {
         let bits = 8 * bytes as u32;
         let mask = (1u64 << bits) - 1;
         let mut raw: Vec<u64> = vec![
-            0, 1, 2, 3, 15, 16, 100, 127, 128, 181, 182, 255, 256, 300, 0x7FFF, 0x8000, 0xFFFF,
-            0x1_0000, 100_000, 46_340, 46_341, 0x7FFF_FFFF, 0x8000_0000, 0x8000_0001,
-            0xFFFF_0000, 0xFFFF_FFFF,
+            0,
+            1,
+            2,
+            3,
+            15,
+            16,
+            100,
+            127,
+            128,
+            181,
+            182,
+            255,
+            256,
+            300,
+            0x7FFF,
+            0x8000,
+            0xFFFF,
+            0x1_0000,
+            100_000,
+            46_340,
+            46_341,
+            0x7FFF_FFFF,
+            0x8000_0000,
+            0x8000_0001,
+            0xFFFF_0000,
+            0xFFFF_FFFF,
         ];
         raw.extend([1u64, 3, 300, 100_000].map(|v| 0u64.wrapping_sub(v)));
         raw.push(1u64 << (bits - 1));
@@ -2344,7 +2484,10 @@ fn z80_e2e_issue76_saturating_ops_clamp_on_every_width() {
         out
     };
 
-    for (label, opts) in [("debug", CompileOptions::debug()), ("release", CompileOptions::release())] {
+    for (label, opts) in [
+        ("debug", CompileOptions::debug()),
+        ("release", CompileOptions::release()),
+    ] {
         let out = aun_z80::compile_z80_with_options(&prog, &[], opts).expect("compile_z80");
         let addr_of = |name: String| -> u16 {
             out.globals
@@ -2361,7 +2504,10 @@ fn z80_e2e_issue76_saturating_ops_clamp_on_every_width() {
         let mut failures: Vec<String> = Vec::new();
         for (name, ti, op, konst) in &cases {
             let (ty, _, bytes, signed, _) = TYPES[*ti];
-            let entry = *out.symbols.get(name.as_str()).unwrap_or_else(|| panic!("missing {name}"));
+            let entry = *out
+                .symbols
+                .get(name.as_str())
+                .unwrap_or_else(|| panic!("missing {name}"));
             let write = |cpu: &mut Z80, addr: u16, v: i64| {
                 for i in 0..bytes {
                     cpu.write8(addr + i as u16, (v >> (8 * i)) as u8);
@@ -2401,13 +2547,19 @@ fn z80_e2e_issue76_saturating_ops_clamp_on_every_width() {
                         got.push(("RB", read(&cpu, addr_of(format!("RB{ti}"))), b));
                     }
                     if let Some((which, g, w)) = got.into_iter().find(|(_, g, w)| g != w) {
-                        failures.push(format!("{name} [{ty}] {a} {op} {b}: {which} = {g}, want {w}"));
+                        failures.push(format!(
+                            "{name} [{ty}] {a} {op} {b}: {which} = {g}, want {w}"
+                        ));
                         break 'pairs;
                     }
                 }
             }
         }
-        assert!(failures.is_empty(), "{label} mismatches:\n{}", failures.join("\n"));
+        assert!(
+            failures.is_empty(),
+            "{label} mismatches:\n{}",
+            failures.join("\n")
+        );
     }
 }
 
@@ -2466,10 +2618,14 @@ fn z80_e2e_bcd_odd_even_arithmetic_and_decimal_shifts() {
             }
             assert_eq!(cpu.sp, 0xf000);
             assert!(
-                0xf000 - min_sp <= out.max_stack_bytes.expect("complete final-code stack bound"),
+                0xf000 - min_sp
+                    <= out
+                        .max_stack_bytes
+                        .expect("complete final-code stack bound"),
                 "digits={digits}: used {}, bound {}",
                 0xf000 - min_sp,
-                out.max_stack_bytes.expect("complete final-code stack bound")
+                out.max_stack_bytes
+                    .expect("complete final-code stack bound")
             );
             for (name, v) in [
                 ("SUM", (a + b) % modulus),
@@ -2632,7 +2788,7 @@ fn z80_e2e_bcd_digit_traversal_cost_and_directions() {
         );
         let p = aun_front::compile_str(0, &source).unwrap();
         for opts in [CompileOptions::debug(), CompileOptions::release()] {
-            let release=opts.release;
+            let release = opts.release;
             let out = aun_z80::compile_z80_with_options(&p, &[], opts).unwrap();
             let addr = out.globals.iter().find(|g| g.name == "VALUE").unwrap().addr;
             let mut cpu = Z80::new();
@@ -2666,12 +2822,21 @@ fn z80_e2e_bcd_digit_traversal_cost_and_directions() {
             );
             // Both paths improved when implicit validity checks were removed.
             // Keep absolute ceilings as well as requiring a win over current digit().
-            assert!(lsd<=baseline && msd<=baseline);
-            let budget=match (n,release){(3,false)=>1100,(3,true)=>800,(8,false)=>2800,_=>1900};
+            assert!(lsd <= baseline && msd <= baseline);
+            let budget = match (n, release) {
+                (3, false) => 1100,
+                (3, true) => 800,
+                (8, false) => 2800,
+                _ => 1900,
+            };
             assert!(lsd <= budget, "LSD {lsd} exceeds {budget}");
             assert!(msd <= budget, "MSD {msd} exceeds {budget}");
             assert!(out.resident_bin.len() <= 900);
-            assert!(out.max_stack_bytes.expect("complete final-code stack bound") <= 32);
+            assert!(
+                out.max_stack_bytes
+                    .expect("complete final-code stack bound")
+                    <= 32
+            );
             for value in [0u64, 12, 123] {
                 for (i, byte) in aun_ir::bcd::pack(value as i64, n).iter().enumerate() {
                     cpu.write8(addr + i as u16, *byte);
@@ -2754,7 +2919,12 @@ fn z80_e2e_bcd_add_chain_costs() {
                     }
                 }
                 assert_eq!(cpu.sp, 0xf000);
-                assert!(0xf000 - min_sp <= out.max_stack_bytes.expect("complete final-code stack bound"));
+                assert!(
+                    0xf000 - min_sp
+                        <= out
+                            .max_stack_bytes
+                            .expect("complete final-code stack bound")
+                );
                 let cycles = cpu.tstates - start;
                 let budget = match (n, op.contains('|')) {
                     (3, false) => 1150,
@@ -2776,7 +2946,11 @@ fn z80_e2e_bcd_add_chain_costs() {
                             _ => 920,
                         }
                 );
-                assert!(out.max_stack_bytes.expect("complete final-code stack bound") <= 12);
+                assert!(
+                    out.max_stack_bytes
+                        .expect("complete final-code stack bound")
+                        <= 12
+                );
                 let expected = match op {
                     "+%" => (a + b) % modulus,
                     "-%" => (a + modulus - b) % modulus,
@@ -2791,7 +2965,8 @@ fn z80_e2e_bcd_add_chain_costs() {
                     eprintln!(
                         "BCD n={n} op={op} a={a} b={b}: cycles={cycles} bytes={} stack={}",
                         out.resident_bin.len(),
-                        out.max_stack_bytes.expect("complete final-code stack bound")
+                        out.max_stack_bytes
+                            .expect("complete final-code stack bound")
                     );
                 }
             }
@@ -2809,7 +2984,8 @@ fn z80_e2e_bcd_chain_preserves_checked_failures_and_aliases() {
             pub fn sat(){{let a:bcd<{n}>=bcd<{n}>::from(&RAW);R=a+|B;}}
             fn mutate()->bcd<{n}>{{R=2;3 as bcd<{n}>}}
             pub fn alias(){{R=R+%mutate();}}
-        "#,bytes=n.div_ceil(2)
+        "#,
+            bytes = n.div_ceil(2)
         );
         let p = aun_front::compile_str(0, &src).unwrap();
         for opts in [CompileOptions::debug(), CompileOptions::release()] {
@@ -2873,31 +3049,104 @@ fn z80_e2e_bcd_chain_preserves_checked_failures_and_aliases() {
 }
 
 #[test]
-fn z80_e2e_bcd_fast_integer_conversion_all_widths(){
-    for n in [1u8,2,3,4,5,8,9,10,15,16] {
-        let mut src=format!("static mut R:bcd<{n}>;");
-        for ty in ["i8","u8","i16","u16","i32","u32"]{src.push_str(&format!("static mut V{ty}:{ty};pub fn cv{ty}(){{R=V{ty} as bcd<{n}>;}}"));}
-        let p=aun_front::compile_str(0,&src).unwrap();let out=aun_z80::compile_z80_with_options(&p,&[],CompileOptions::release()).unwrap();
-        let addr=|name:&str|out.globals.iter().find(|g|g.name==name).unwrap().addr;let mut cpu=Z80::new();let mut hal=MockHal::default();cpu.ram[out.code_origin as usize..out.code_origin as usize+out.resident_bin.len()].copy_from_slice(&out.resident_bin);
-        for ty in ["i8","u8","i16","u16","i32","u32"] {
-            let len=if ty.ends_with('8'){1}else if ty.ends_with("16"){2}else{4};
-            let mut values=vec![0u32,1,9,10,99,100,255,256,32767,32768,65535,65536,0x7fff_ffff,0x8000_0000,u32::MAX];
-            if len==1{values=(0..=255).collect();}else{let mut seed=0x9876ab12u32;for _ in 0..32{seed=seed.wrapping_mul(1664525).wrapping_add(1013904223);values.push(seed);}}
+fn z80_e2e_bcd_fast_integer_conversion_all_widths() {
+    for n in [1u8, 2, 3, 4, 5, 8, 9, 10, 15, 16] {
+        let mut src = format!("static mut R:bcd<{n}>;");
+        for ty in ["i8", "u8", "i16", "u16", "i32", "u32"] {
+            src.push_str(&format!(
+                "static mut V{ty}:{ty};pub fn cv{ty}(){{R=V{ty} as bcd<{n}>;}}"
+            ));
+        }
+        let p = aun_front::compile_str(0, &src).unwrap();
+        let out = aun_z80::compile_z80_with_options(&p, &[], CompileOptions::release()).unwrap();
+        let addr = |name: &str| out.globals.iter().find(|g| g.name == name).unwrap().addr;
+        let mut cpu = Z80::new();
+        let mut hal = MockHal::default();
+        cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+            .copy_from_slice(&out.resident_bin);
+        for ty in ["i8", "u8", "i16", "u16", "i32", "u32"] {
+            let len = if ty.ends_with('8') {
+                1
+            } else if ty.ends_with("16") {
+                2
+            } else {
+                4
+            };
+            let mut values = vec![
+                0u32,
+                1,
+                9,
+                10,
+                99,
+                100,
+                255,
+                256,
+                32767,
+                32768,
+                65535,
+                65536,
+                0x7fff_ffff,
+                0x8000_0000,
+                u32::MAX,
+            ];
+            if len == 1 {
+                values = (0..=255).collect();
+            } else {
+                let mut seed = 0x9876ab12u32;
+                for _ in 0..32 {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    values.push(seed);
+                }
+            }
             for bits in values {
-                for(i,b)in bits.to_le_bytes().iter().take(len).enumerate(){cpu.write8(addr(&format!("V{ty}"))+i as u16,*b);}
-                cpu.sp=0xf000;cpu.write8(0xffff,0x76);cpu.push16(0xffff);cpu.pc=out.symbols[&format!("cv{ty}")];cpu.halted=false;let start=cpu.steps;let mut min=cpu.sp;
-                while !cpu.halted{assert!(cpu.steps-start<100000);cpu.step(&mut hal);if !cpu.halted{min=min.min(cpu.sp);}}
-                assert_eq!(cpu.sp,0xf000);assert!(0xf000-min<=out.max_stack_bytes.expect("complete final-code stack bound"),"{ty} n={n}: used {}, bound {}",0xf000-min,out.max_stack_bytes.expect("complete final-code stack bound"));
-                let value=match ty{"i8"=>bits as i8 as i64,"u8"=>bits as u8 as i64,"i16"=>bits as i16 as i64,"u16"=>bits as u16 as i64,"i32"=>bits as i32 as i64,_=>i64::from(bits)};
-                let got:Vec<_>=(0..n.div_ceil(2)).map(|i|cpu.read8(addr("R")+u16::from(i))).collect();assert_eq!(got,aun_ir::bcd::pack(value,n),"{ty} n={n} bits={bits:x}");
+                for (i, b) in bits.to_le_bytes().iter().take(len).enumerate() {
+                    cpu.write8(addr(&format!("V{ty}")) + i as u16, *b);
+                }
+                cpu.sp = 0xf000;
+                cpu.write8(0xffff, 0x76);
+                cpu.push16(0xffff);
+                cpu.pc = out.symbols[&format!("cv{ty}")];
+                cpu.halted = false;
+                let start = cpu.steps;
+                let mut min = cpu.sp;
+                while !cpu.halted {
+                    assert!(cpu.steps - start < 100000);
+                    cpu.step(&mut hal);
+                    if !cpu.halted {
+                        min = min.min(cpu.sp);
+                    }
+                }
+                assert_eq!(cpu.sp, 0xf000);
+                assert!(
+                    0xf000 - min
+                        <= out
+                            .max_stack_bytes
+                            .expect("complete final-code stack bound"),
+                    "{ty} n={n}: used {}, bound {}",
+                    0xf000 - min,
+                    out.max_stack_bytes
+                        .expect("complete final-code stack bound")
+                );
+                let value = match ty {
+                    "i8" => bits as i8 as i64,
+                    "u8" => bits as u8 as i64,
+                    "i16" => bits as i16 as i64,
+                    "u16" => bits as u16 as i64,
+                    "i32" => bits as i32 as i64,
+                    _ => i64::from(bits),
+                };
+                let got: Vec<_> = (0..n.div_ceil(2))
+                    .map(|i| cpu.read8(addr("R") + u16::from(i)))
+                    .collect();
+                assert_eq!(got, aun_ir::bcd::pack(value, n), "{ty} n={n} bits={bits:x}");
             }
         }
     }
 }
 
 #[test]
-fn z80_e2e_bcd_issue121_whole_score_path(){
-    let source=r#"
+fn z80_e2e_bcd_issue121_whole_score_path() {
+    let source = r#"
         static mut BASE:u16;static mut MULT:u16;static mut BUFF:u16;static mut LIL:u8;
         static mut SCORE:u32;static mut PEAK:u32;static mut BSCORE:bcd<10>;static mut BPEAK:bcd<10>;
         static mut LINE:[u8;9] @ 0x9000;
@@ -2919,35 +3168,113 @@ fn z80_e2e_bcd_issue121_whole_score_path(){
         }
         pub fn bcd_hud(){let mut k:u8=8u8;for digit in BSCORE.digits_lsd(){LINE[k]=b'0'+%digit;k=k-%1u8;}while k!=255u8{LINE[k]=b' ';k=k-%1u8;}}
     "#;
-    let p=aun_front::compile_str(0,source).unwrap();let out=aun_z80::compile_z80_with_options(&p,&[],CompileOptions::release()).unwrap();
-    let addr=|name:&str|out.globals.iter().find(|g|g.name==name).unwrap().addr;
-    let mut cpu=Z80::new();let mut hal=MockHal::default();cpu.ram[out.code_origin as usize..out.code_origin as usize+out.resident_bin.len()].copy_from_slice(&out.resident_bin);
-    let mut total_old=0;let mut total_bcd=0;
-    for (base,mult,buff,lil) in [(1200u16,10u16,10u16,0u8),(1200,10,25,0),(1200,25,35,1),(0,10,10,0),(65535,65535,10,0)] {
-        for score in [123456u32,98765432] {
-            for(name,v,len)in[("BASE",u32::from(base),2),("MULT",u32::from(mult),2),("BUFF",u32::from(buff),2),("LIL",u32::from(lil),1),("SCORE",score,4),("PEAK",score+500,4)]{for(i,b)in v.to_le_bytes().iter().take(len).enumerate(){cpu.write8(addr(name)+i as u16,*b);}}
-            for(name,v)in[("BSCORE",score),("BPEAK",score+500)]{for(i,b)in aun_ir::bcd::pack(i64::from(v),10).iter().enumerate(){cpu.write8(addr(name)+i as u16,*b);}}
-            let add_old=cpu.call(&mut hal,out.symbols["cur_add"],0,1_000_000);let hud_old=cpu.call(&mut hal,out.symbols["cur_hud"],0,1_000_000);let old_line:Vec<_>=(0..9).map(|i|cpu.read8(0x9000+i)).collect();
-            let add_bcd=cpu.call(&mut hal,out.symbols["bcd_add"],0,1_000_000);let hud_bcd=cpu.call(&mut hal,out.symbols["bcd_hud"],0,1_000_000);let bcd_line:Vec<_>=(0..9).map(|i|cpu.read8(0x9000+i)).collect();assert_eq!(bcd_line,old_line);
-            for (binary,decimal) in [("SCORE","BSCORE"),("PEAK","BPEAK")] {
-                let value=u32::from_le_bytes(std::array::from_fn(|i|cpu.read8(addr(binary)+i as u16)));let packed:Vec<_>=(0..5).map(|i|cpu.read8(addr(decimal)+i)).collect();assert_eq!(aun_ir::bcd::unpack(&packed,10),Some(u64::from(value)));if binary=="SCORE"{assert_eq!(old_line,format!("{value:>9}").as_bytes());}
+    let p = aun_front::compile_str(0, source).unwrap();
+    let out = aun_z80::compile_z80_with_options(&p, &[], CompileOptions::release()).unwrap();
+    let addr = |name: &str| out.globals.iter().find(|g| g.name == name).unwrap().addr;
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    let mut total_old = 0;
+    let mut total_bcd = 0;
+    for (base, mult, buff, lil) in [
+        (1200u16, 10u16, 10u16, 0u8),
+        (1200, 10, 25, 0),
+        (1200, 25, 35, 1),
+        (0, 10, 10, 0),
+        (65535, 65535, 10, 0),
+    ] {
+        for score in [123456u32, 98765432] {
+            for (name, v, len) in [
+                ("BASE", u32::from(base), 2),
+                ("MULT", u32::from(mult), 2),
+                ("BUFF", u32::from(buff), 2),
+                ("LIL", u32::from(lil), 1),
+                ("SCORE", score, 4),
+                ("PEAK", score + 500, 4),
+            ] {
+                for (i, b) in v.to_le_bytes().iter().take(len).enumerate() {
+                    cpu.write8(addr(name) + i as u16, *b);
+                }
             }
-            let old=add_old+hud_old;let new=add_bcd+hud_bcd;total_old+=old;total_bcd+=new;
-            eprintln!("SCOREPATH base={base} mult={mult} buff={buff} lil={lil} score={score}: u32={add_old}+{hud_old}={old}, bcd={add_bcd}+{hud_bcd}={new}");
-            assert!(new<old,"whole path regressed: {new} >= {old}");
+            for (name, v) in [("BSCORE", score), ("BPEAK", score + 500)] {
+                for (i, b) in aun_ir::bcd::pack(i64::from(v), 10).iter().enumerate() {
+                    cpu.write8(addr(name) + i as u16, *b);
+                }
+            }
+            let add_old = cpu.call(&mut hal, out.symbols["cur_add"], 0, 1_000_000);
+            let hud_old = cpu.call(&mut hal, out.symbols["cur_hud"], 0, 1_000_000);
+            let old_line: Vec<_> = (0..9).map(|i| cpu.read8(0x9000 + i)).collect();
+            let add_bcd = cpu.call(&mut hal, out.symbols["bcd_add"], 0, 1_000_000);
+            let hud_bcd = cpu.call(&mut hal, out.symbols["bcd_hud"], 0, 1_000_000);
+            let bcd_line: Vec<_> = (0..9).map(|i| cpu.read8(0x9000 + i)).collect();
+            assert_eq!(bcd_line, old_line);
+            for (binary, decimal) in [("SCORE", "BSCORE"), ("PEAK", "BPEAK")] {
+                let value =
+                    u32::from_le_bytes(std::array::from_fn(|i| cpu.read8(addr(binary) + i as u16)));
+                let packed: Vec<_> = (0..5).map(|i| cpu.read8(addr(decimal) + i)).collect();
+                assert_eq!(aun_ir::bcd::unpack(&packed, 10), Some(u64::from(value)));
+                if binary == "SCORE" {
+                    assert_eq!(old_line, format!("{value:>9}").as_bytes());
+                }
+            }
+            let old = add_old + hud_old;
+            let new = add_bcd + hud_bcd;
+            total_old += old;
+            total_bcd += new;
+            eprintln!(
+                "SCOREPATH base={base} mult={mult} buff={buff} lil={lil} score={score}: u32={add_old}+{hud_old}={old}, bcd={add_bcd}+{hud_bcd}={new}"
+            );
+            assert!(new < old, "whole path regressed: {new} >= {old}");
         }
     }
-    eprintln!("SCOREPATH total: u32={total_old} bcd={total_bcd}, code={} stack={}",out.resident_bin.len(),out.max_stack_bytes.expect("complete final-code stack bound"));
+    eprintln!(
+        "SCOREPATH total: u32={total_old} bcd={total_bcd}, code={} stack={}",
+        out.resident_bin.len(),
+        out.max_stack_bytes
+            .expect("complete final-code stack bound")
+    );
 }
 
 #[test]
-fn z80_e2e_bcd_fast_comparison_all_relations(){
-    for n in [1u8,2,3,8,16] {
-        let src=format!(r#"static mut A:bcd<{n}>;static mut B:bcd<{n}>;static mut R:u8;
-        pub fn main(){{let mut r:u8=0u8;if A==B{{r=r|1u8;}}if A!=B{{r=r|2u8;}}if A<B{{r=r|4u8;}}if A<=B{{r=r|8u8;}}if A>B{{r=r|16u8;}}if A>=B{{r=r|32u8;}}R=r;}}"#);
-        let p=aun_front::compile_str(0,&src).unwrap();let out=aun_z80::compile_z80_with_options(&p,&[],CompileOptions::release()).unwrap();let addr=|name:&str|out.globals.iter().find(|g|g.name==name).unwrap().addr;let mut cpu=Z80::new();let mut hal=MockHal::default();cpu.ram[out.code_origin as usize..out.code_origin as usize+out.resident_bin.len()].copy_from_slice(&out.resident_bin);
-        let modulus=aun_ir::bcd::modulus(n);let mut values=vec![0,1,modulus-1,modulus/2];for x in [9,10,99,100,999,1000]{if x<modulus{values.push(x);}}
-        for &a in &values{for &b in &values{for(name,value)in[("A",a),("B",b)]{for(i,byte)in aun_ir::bcd::pack(value as i64,n).iter().enumerate(){cpu.write8(addr(name)+i as u16,*byte);}}cpu.call(&mut hal,out.symbols["main"],0,100000);let expected=if a==b{1|8|32}else if a<b{2|4|8}else{2|16|32};assert_eq!(cpu.read8(addr("R")),expected,"n={n}: {a} vs {b}");}}
+fn z80_e2e_bcd_fast_comparison_all_relations() {
+    for n in [1u8, 2, 3, 8, 16] {
+        let src = format!(
+            r#"static mut A:bcd<{n}>;static mut B:bcd<{n}>;static mut R:u8;
+        pub fn main(){{let mut r:u8=0u8;if A==B{{r=r|1u8;}}if A!=B{{r=r|2u8;}}if A<B{{r=r|4u8;}}if A<=B{{r=r|8u8;}}if A>B{{r=r|16u8;}}if A>=B{{r=r|32u8;}}R=r;}}"#
+        );
+        let p = aun_front::compile_str(0, &src).unwrap();
+        let out = aun_z80::compile_z80_with_options(&p, &[], CompileOptions::release()).unwrap();
+        let addr = |name: &str| out.globals.iter().find(|g| g.name == name).unwrap().addr;
+        let mut cpu = Z80::new();
+        let mut hal = MockHal::default();
+        cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+            .copy_from_slice(&out.resident_bin);
+        let modulus = aun_ir::bcd::modulus(n);
+        let mut values = vec![0, 1, modulus - 1, modulus / 2];
+        for x in [9, 10, 99, 100, 999, 1000] {
+            if x < modulus {
+                values.push(x);
+            }
+        }
+        for &a in &values {
+            for &b in &values {
+                for (name, value) in [("A", a), ("B", b)] {
+                    for (i, byte) in aun_ir::bcd::pack(value as i64, n).iter().enumerate() {
+                        cpu.write8(addr(name) + i as u16, *byte);
+                    }
+                }
+                cpu.call(&mut hal, out.symbols["main"], 0, 100000);
+                let expected = if a == b {
+                    1 | 8 | 32
+                } else if a < b {
+                    2 | 4 | 8
+                } else {
+                    2 | 16 | 32
+                };
+                assert_eq!(cpu.read8(addr("R")), expected, "n={n}: {a} vs {b}");
+            }
+        }
     }
 }
 
@@ -3131,13 +3458,13 @@ fn z80_e2e_issue160_saturating_clamp_single_branch_and_both_bounds() {
     "#;
     let mut p_sat = aun_front::compile_str(0, as_sat_src).expect("front sat");
     p_sat.opt_goal = aun_ir::OptGoal::Size;
-    let out_sat = aun_z80::compile_z80_with_options(&p_sat, &[], CompileOptions::release())
-        .expect("z80 sat");
+    let out_sat =
+        aun_z80::compile_z80_with_options(&p_sat, &[], CompileOptions::release()).expect("z80 sat");
 
     let mut p_if = aun_front::compile_str(0, manual_if_src).expect("front if");
     p_if.opt_goal = aun_ir::OptGoal::Size;
-    let out_if = aun_z80::compile_z80_with_options(&p_if, &[], CompileOptions::release())
-        .expect("z80 if");
+    let out_if =
+        aun_z80::compile_z80_with_options(&p_if, &[], CompileOptions::release()).expect("z80 if");
 
     assert!(
         out_sat.resident_bin.len() <= out_if.resident_bin.len(),
@@ -3151,7 +3478,8 @@ fn z80_e2e_issue160_saturating_clamp_single_branch_and_both_bounds() {
     // Execute boundary inputs on Z80 emulator to verify exact semantics.
     let mut cpu = Z80::new();
     let mut hal = MockHal::default();
-    cpu.ram[out_sat.code_origin as usize..out_sat.code_origin as usize + out_sat.resident_bin.len()]
+    cpu.ram
+        [out_sat.code_origin as usize..out_sat.code_origin as usize + out_sat.resident_bin.len()]
         .copy_from_slice(&out_sat.resident_bin);
     let len_addr = out_sat.symbols["S_LEN"] as usize;
     let fn_u8 = out_sat.symbols["clamp_u8"];
@@ -3162,7 +3490,13 @@ fn z80_e2e_issue160_saturating_clamp_single_branch_and_both_bounds() {
         cpu.call(&mut hal, fn_u8, 0, 10_000);
         assert_eq!(cpu.a, exp, "clamp_u8({inp})");
     }
-    for (inp, exp) in [(-500i16, -100i16), (-100, -100), (0, 0), (100, 100), (500, 100)] {
+    for (inp, exp) in [
+        (-500i16, -100i16),
+        (-100, -100),
+        (0, 0),
+        (100, 100),
+        (500, 100),
+    ] {
         cpu.call(&mut hal, fn_i16, inp as u16, 10_000);
         assert_eq!(cpu.hl() as i16, exp, "clamp_i16({inp})");
     }
@@ -3249,7 +3583,9 @@ fn z80_e2e_issue138_disjoint_if_else_bools_not_bitpacked_and_keep_u8_in_reg() {
         .find(|f| f.name == "collect_capsule")
         .unwrap();
     assert!(
-        !cc.locals.iter().any(|l| l.name.starts_with("__aun_bool_pack_")),
+        !cc.locals
+            .iter()
+            .any(|l| l.name.starts_with("__aun_bool_pack_")),
         "disjoint `applied` and `done` bools in `collect_capsule` must not be bit-packed"
     );
 
@@ -3274,10 +3610,19 @@ fn z80_e2e_issue138_disjoint_if_else_bools_not_bitpacked_and_keep_u8_in_reg() {
     cpu.pc = out.code_origin;
     cpu.halted = false;
     while !cpu.halted {
-        assert!(cpu.steps < 50_000, "Z80 timeout on #138:\n{}", out.asm_listing);
+        assert!(
+            cpu.steps < 50_000,
+            "Z80 timeout on #138:\n{}",
+            out.asm_listing
+        );
         cpu.step(&mut hal);
     }
-    assert_eq!(cpu.hl(), 0x001D, "Z80 mismatch on #138:\n{}", out.asm_listing);
+    assert_eq!(
+        cpu.hl(),
+        0x001D,
+        "Z80 mismatch on #138:\n{}",
+        out.asm_listing
+    );
 }
 
 #[test]
@@ -3298,8 +3643,8 @@ fn z80_e2e_issue120_bcd_small_const_updates_and_checked_direct_dest() {
             "#
         );
         let prog = aun_front::compile_str(0, &src).expect("front");
-        let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
-            .expect("z80");
+        let out =
+            aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release()).expect("z80");
         assert!(
             !out.asm_listing.contains("__aun_bcd_add_"),
             "n={n} small const updates should lower to BcdChainConst without calling helper:\n{}",
@@ -3316,40 +3661,41 @@ fn z80_e2e_issue120_bcd_small_const_updates_and_checked_direct_dest() {
         let mut hal = MockHal::default();
         cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
             .copy_from_slice(&out.resident_bin);
-        let run_fn = |cpu: &mut Z80, hal: &mut MockHal, sym: &str, init_a: u64| -> (u64, u64, u64) {
-            for (i, b) in aun_ir::bcd::pack(init_a as i64, n).iter().enumerate() {
-                cpu.write8(addr_a + i as u16, *b);
-            }
-            for i in 0..u16::from(n.div_ceil(2)) {
-                cpu.write8(addr_r + i, 0);
-            }
-            cpu.sp = 0xF000;
-            cpu.write8(0xFFFF, 0x76);
-            cpu.push16(0xFFFF);
-            cpu.pc = out.symbols[sym];
-            cpu.halted = false;
-            let start = cpu.tstates;
-            while !cpu.halted {
-                assert!(cpu.steps < 50_000);
-                cpu.step(hal);
-                if n % 2 == 1 {
-                    assert!(cpu.read8(addr_a + u16::from(n / 2)) <= 9);
-                    assert!(cpu.read8(addr_r + u16::from(n / 2)) <= 9);
+        let run_fn =
+            |cpu: &mut Z80, hal: &mut MockHal, sym: &str, init_a: u64| -> (u64, u64, u64) {
+                for (i, b) in aun_ir::bcd::pack(init_a as i64, n).iter().enumerate() {
+                    cpu.write8(addr_a + i as u16, *b);
                 }
-            }
-            let cycles = cpu.tstates - start;
-            let a_bytes: Vec<u8> = (0..u16::from(n.div_ceil(2)))
-                .map(|i| cpu.read8(addr_a + i))
-                .collect();
-            let r_bytes: Vec<u8> = (0..u16::from(n.div_ceil(2)))
-                .map(|i| cpu.read8(addr_r + i))
-                .collect();
-            (
-                aun_ir::bcd::unpack(&a_bytes, n).unwrap(),
-                aun_ir::bcd::unpack(&r_bytes, n).unwrap(),
-                cycles,
-            )
-        };
+                for i in 0..u16::from(n.div_ceil(2)) {
+                    cpu.write8(addr_r + i, 0);
+                }
+                cpu.sp = 0xF000;
+                cpu.write8(0xFFFF, 0x76);
+                cpu.push16(0xFFFF);
+                cpu.pc = out.symbols[sym];
+                cpu.halted = false;
+                let start = cpu.tstates;
+                while !cpu.halted {
+                    assert!(cpu.steps < 50_000);
+                    cpu.step(hal);
+                    if n % 2 == 1 {
+                        assert!(cpu.read8(addr_a + u16::from(n / 2)) <= 9);
+                        assert!(cpu.read8(addr_r + u16::from(n / 2)) <= 9);
+                    }
+                }
+                let cycles = cpu.tstates - start;
+                let a_bytes: Vec<u8> = (0..u16::from(n.div_ceil(2)))
+                    .map(|i| cpu.read8(addr_a + i))
+                    .collect();
+                let r_bytes: Vec<u8> = (0..u16::from(n.div_ceil(2)))
+                    .map(|i| cpu.read8(addr_r + i))
+                    .collect();
+                (
+                    aun_ir::bcd::unpack(&a_bytes, n).unwrap(),
+                    aun_ir::bcd::unpack(&r_bytes, n).unwrap(),
+                    cycles,
+                )
+            };
         // Ordinary case vs all-nine worst case for in-place +1
         let (a1, _, cyc_ord) = run_fn(&mut cpu, &mut hal, "inc_in_place", 123);
         assert_eq!(a1, 124);
@@ -3399,7 +3745,8 @@ fn z80_e2e_issue120_bcd_small_const_updates_and_checked_direct_dest() {
     let addr_b_dbg = out_dbg.globals.iter().find(|g| g.name == "B").unwrap().addr;
     let mut cpu = Z80::new();
     let mut hal = MockHal::default();
-    cpu.ram[out_dbg.code_origin as usize..out_dbg.code_origin as usize + out_dbg.resident_bin.len()]
+    cpu.ram
+        [out_dbg.code_origin as usize..out_dbg.code_origin as usize + out_dbg.resident_bin.len()]
         .copy_from_slice(&out_dbg.resident_bin);
     // Set A = 9999, B = 1 -> overflow trap in debug mode MUST leave A == 9999!
     for (i, b) in aun_ir::bcd::pack(9999, 4).iter().enumerate() {
@@ -3509,4 +3856,68 @@ fn z80_e2e_issue198_abs_i16_leaf_preserves_bc_and_uses_hl_directly() {
         cpu.step(&mut hal);
     }
     assert_eq!(cpu.a, 0, "issue #198 runtime failed at step {}", cpu.a);
+}
+
+#[test]
+fn z80_e2e_issue205_u16_byte_boundary_bool_comparisons() {
+    let src = r#"
+        #[inline(never)] fn lt256(x: u16) -> bool { x < 256u16 }
+        #[inline(never)] fn le255(x: u16) -> bool { x <= 255u16 }
+        #[inline(never)] fn ge256(x: u16) -> bool { x >= 256u16 }
+        #[inline(never)] fn gt255(x: u16) -> bool { x > 255u16 }
+        #[inline(never)] fn lt512(x: u16) -> bool { x < 512u16 }
+        #[inline(never)] fn ge512(x: u16) -> bool { x >= 512u16 }
+        #[inline(never)] fn flipped_le(x: u16) -> bool { 256u16 <= x }
+
+        pub fn main() -> u8 {
+            if !lt256(0u16) { return 1u8; }
+            if !lt256(255u16) { return 2u8; }
+            if lt256(256u16) { return 3u8; }
+            if lt256(65535u16) { return 4u8; }
+
+            if !le255(255u16) { return 5u8; }
+            if le255(256u16) { return 6u8; }
+
+            if ge256(0u16) { return 7u8; }
+            if ge256(255u16) { return 8u8; }
+            if !ge256(256u16) { return 9u8; }
+            if !ge256(65535u16) { return 10u8; }
+
+            if gt255(255u16) { return 11u8; }
+            if !gt255(256u16) { return 12u8; }
+
+            if !lt512(511u16) { return 13u8; }
+            if lt512(512u16) { return 14u8; }
+
+            if ge512(511u16) { return 15u8; }
+            if !ge512(512u16) { return 16u8; }
+            if !ge512(65535u16) { return 17u8; }
+
+            if flipped_le(255u16) { return 18u8; }
+            if !flipped_le(256u16) { return 19u8; }
+            0u8
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).unwrap();
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release()).unwrap();
+    assert!(
+        !out.asm_listing.contains("sbc hl, de"),
+        "issue #205: u16 byte-boundary bool comparisons must not emit 16-bit sbc hl, de:\n{}",
+        out.asm_listing
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.pc = out.code_origin;
+    cpu.sp = 0xBFFF;
+    cpu.write8(0xFFFF, 0x76);
+    cpu.push16(0xFFFF);
+    cpu.halted = false;
+    while !cpu.halted {
+        assert!(cpu.steps < 50_000, "Z80 timeout on #205");
+        cpu.step(&mut hal);
+    }
+    assert_eq!(cpu.a, 0, "issue #205 runtime failed at step {}", cpu.a);
 }
