@@ -1129,55 +1129,74 @@ impl<'a> Codegen<'a> {
                 let vloc = self.val_loc(fid, *val);
                 let dloc = self.val_loc(fid, *dst);
                 let qsp = self.val_ptr_space(fid, *queue_addr);
-                let head_off = esz * capacity;
-                let mask = (*capacity as u8).wrapping_sub(1);
-                let full_lbl = self.fresh_lbl("qpush_full");
-                let done_lbl = self.fresh_lbl("qpush_dn");
+                let is_xdata_opt = match qsp {
+                    PtrSpace::XData => Some(true),
+                    PtrSpace::Data | PtrSpace::IData => Some(false),
+                    _ => None,
+                };
+                if let Some(is_xdata) = is_xdata_opt
+                    && self.outlined_qpush.contains(&(is_xdata, esz, *capacity))
+                {
+                    if is_xdata {
+                        self.emit_load_region_u16(qloc, R2, R3);
+                    } else {
+                        self.emit_load_region_byte_rn(qloc, 0, R2);
+                    }
+                    self.emit_load_region_n_to_regs(vloc, esz, R4);
+                    let tag = if is_xdata { 'x' } else { 'i' };
+                    writeln!(self.asm, "    lcall __aun_qpush_{tag}_{esz}_{capacity}").unwrap();
+                    self.emit_store_region_byte_a(dloc, 0);
+                } else {
+                    let head_off = esz * capacity;
+                    let mask = (*capacity as u8).wrapping_sub(1);
+                    let full_lbl = self.fresh_lbl("qpush_full");
+                    let done_lbl = self.fresh_lbl("qpush_dn");
 
-                // Read head into R4, tail into R5
-                self.emit_load_region_u16(qloc, R2, R3);
-                self.emit_add_r2r3_const(head_off);
-                self.emit_read_u8_from_ptr_to_a(qsp, None);
-                writeln!(self.asm, "    mov r4, a").unwrap();
-                self.emit_load_region_u16(qloc, R2, R3);
-                self.emit_add_r2r3_const(head_off + 1);
-                self.emit_read_u8_from_ptr_to_a(qsp, None);
-                writeln!(self.asm, "    mov r5, a").unwrap();
-                // next_tail = (tail + 1) & mask -> R6
-                writeln!(self.asm, "    inc a").unwrap();
-                writeln!(self.asm, "    anl a, #0x{mask:02X}").unwrap();
-                writeln!(self.asm, "    mov r6, a").unwrap();
-                writeln!(self.asm, "    xrl a, r4").unwrap();
-                writeln!(self.asm, "    jz {full_lbl}").unwrap();
+                    // Read head into R4, tail into R5
+                    self.emit_load_region_u16(qloc, R2, R3);
+                    self.emit_add_r2r3_const(head_off);
+                    self.emit_read_u8_from_ptr_to_a(qsp, None);
+                    writeln!(self.asm, "    mov r4, a").unwrap();
+                    self.emit_load_region_u16(qloc, R2, R3);
+                    self.emit_add_r2r3_const(head_off + 1);
+                    self.emit_read_u8_from_ptr_to_a(qsp, None);
+                    writeln!(self.asm, "    mov r5, a").unwrap();
+                    // next_tail = (tail + 1) & mask -> R6
+                    writeln!(self.asm, "    inc a").unwrap();
+                    writeln!(self.asm, "    anl a, #0x{mask:02X}").unwrap();
+                    writeln!(self.asm, "    mov r6, a").unwrap();
+                    writeln!(self.asm, "    xrl a, r4").unwrap();
+                    writeln!(self.asm, "    jz {full_lbl}").unwrap();
 
-                // slot_addr = queue + tail * esz -> R2:R3 (protect R6!)
-                writeln!(self.asm, "    mov a, r6").unwrap();
-                writeln!(self.asm, "    push acc").unwrap();
-                writeln!(self.asm, "    mov a, r5").unwrap();
-                writeln!(self.asm, "    mov r2, a").unwrap();
-                writeln!(self.asm, "    mov r3, #0x00").unwrap();
-                if esz != 1 {
-                    self.emit_mul_r2r3_const(esz);
+                    // slot_addr = queue + tail * esz -> R2:R3 (protect R6!)
+                    writeln!(self.asm, "    mov a, r6").unwrap();
+                    writeln!(self.asm, "    push acc").unwrap();
+                    writeln!(self.asm, "    mov a, r5").unwrap();
+                    writeln!(self.asm, "    mov r2, a").unwrap();
+                    writeln!(self.asm, "    mov r3, #0x00").unwrap();
+                    if esz != 1 {
+                        self.emit_mul_r2r3_const(esz);
+                    }
+                    self.emit_load_region_u16(qloc, R4, R5);
+                    writeln!(self.asm, "    mov a, r2").unwrap();
+                    writeln!(self.asm, "    add a, r4").unwrap();
+                    writeln!(self.asm, "    mov r2, a").unwrap();
+                    writeln!(self.asm, "    mov a, r3").unwrap();
+                    writeln!(self.asm, "    addc a, r5").unwrap();
+                    writeln!(self.asm, "    mov r3, a").unwrap();
+                    self.emit_store_to_ptr(qsp, None, vloc, esz);
+
+                    // Write tail = next_tail
+                    self.emit_load_region_u16(qloc, R2, R3);
+                    self.emit_add_r2r3_const(head_off + 1);
+                    writeln!(self.asm, "    pop acc").unwrap();
+                    self.emit_write_a_to_ptr(qsp, None);
+                    self.emit_store_region_imm_byte(dloc, 0, 1);
+                    writeln!(self.asm, "    ljmp {done_lbl}").unwrap();
+                    writeln!(self.asm, "{full_lbl}:").unwrap();
+                    self.emit_store_region_imm_byte(dloc, 0, 0);
+                    writeln!(self.asm, "{done_lbl}:").unwrap();
                 }
-                self.emit_load_region_u16(qloc, R4, R5);
-                writeln!(self.asm, "    mov a, r2").unwrap();
-                writeln!(self.asm, "    add a, r4").unwrap();
-                writeln!(self.asm, "    mov r2, a").unwrap();
-                writeln!(self.asm, "    mov a, r3").unwrap();
-                writeln!(self.asm, "    addc a, r5").unwrap();
-                writeln!(self.asm, "    mov r3, a").unwrap();
-                self.emit_store_to_ptr(qsp, None, vloc, esz);
-
-                // Write tail = next_tail
-                self.emit_load_region_u16(qloc, R2, R3);
-                self.emit_add_r2r3_const(head_off + 1);
-                writeln!(self.asm, "    pop acc").unwrap();
-                self.emit_write_a_to_ptr(qsp, None);
-                self.emit_store_region_imm_byte(dloc, 0, 1);
-                writeln!(self.asm, "    ljmp {done_lbl}").unwrap();
-                writeln!(self.asm, "{full_lbl}:").unwrap();
-                self.emit_store_region_imm_byte(dloc, 0, 0);
-                writeln!(self.asm, "{done_lbl}:").unwrap();
             }
             IrInst::QueuePop {
                 dst,
@@ -1191,61 +1210,71 @@ impl<'a> Codegen<'a> {
                 let dloc = self.val_loc(fid, *dst);
                 let qsp = self.val_ptr_space(fid, *queue_addr);
                 let osp = self.val_ptr_space(fid, *out_addr);
-                let head_off = elem_size * capacity;
-                let mask = (*capacity as u8).wrapping_sub(1);
-                let emp_lbl = self.fresh_lbl("qpop_emp");
-                let dn_lbl = self.fresh_lbl("qpop_dn");
+                if qsp == PtrSpace::XData
+                    && osp == PtrSpace::XData
+                    && self.outlined_qpop.contains(&(*elem_size, *capacity))
+                {
+                    self.emit_load_region_u16(qloc, R2, R3);
+                    self.emit_load_region_u16(oloc, R4, R5);
+                    writeln!(self.asm, "    lcall __aun_qpop_xx_{elem_size}_{capacity}").unwrap();
+                    self.emit_store_region_byte_a(dloc, 0);
+                } else {
+                    let head_off = elem_size * capacity;
+                    let mask = (*capacity as u8).wrapping_sub(1);
+                    let emp_lbl = self.fresh_lbl("qpop_emp");
+                    let dn_lbl = self.fresh_lbl("qpop_dn");
 
-                self.emit_load_region_u16(qloc, R2, R3);
-                self.emit_add_r2r3_const(head_off);
-                self.emit_read_u8_from_ptr_to_a(qsp, None);
-                writeln!(self.asm, "    mov r4, a").unwrap();
-                self.emit_load_region_u16(qloc, R2, R3);
-                self.emit_add_r2r3_const(head_off + 1);
-                self.emit_read_u8_from_ptr_to_a(qsp, None);
-                writeln!(self.asm, "    xrl a, r4").unwrap();
-                writeln!(self.asm, "    jz {emp_lbl}").unwrap();
+                    self.emit_load_region_u16(qloc, R2, R3);
+                    self.emit_add_r2r3_const(head_off);
+                    self.emit_read_u8_from_ptr_to_a(qsp, None);
+                    writeln!(self.asm, "    mov r4, a").unwrap();
+                    self.emit_load_region_u16(qloc, R2, R3);
+                    self.emit_add_r2r3_const(head_off + 1);
+                    self.emit_read_u8_from_ptr_to_a(qsp, None);
+                    writeln!(self.asm, "    xrl a, r4").unwrap();
+                    writeln!(self.asm, "    jz {emp_lbl}").unwrap();
 
-                // Copy element at head (`r4`) to `*out_addr`
-                writeln!(self.asm, "    mov a, r4").unwrap();
-                writeln!(self.asm, "    push acc").unwrap();
-                writeln!(self.asm, "    mov r2, a").unwrap();
-                writeln!(self.asm, "    mov r3, #0x00").unwrap();
-                if *elem_size != 1 {
-                    self.emit_mul_r2r3_const(*elem_size);
-                }
-                self.emit_load_region_u16(qloc, R4, R5);
-                writeln!(self.asm, "    mov a, r2").unwrap();
-                writeln!(self.asm, "    add a, r4").unwrap();
-                writeln!(self.asm, "    mov r2, a").unwrap();
-                writeln!(self.asm, "    mov a, r3").unwrap();
-                writeln!(self.asm, "    addc a, r5").unwrap();
-                writeln!(self.asm, "    mov r3, a").unwrap();
-                self.emit_load_region_u16(oloc, R4, R5);
-                writeln!(self.asm, "    mov r6, #0x{:02X}", (*elem_size & 0xFF) as u8).unwrap();
-                writeln!(self.asm, "    mov r7, #0x{:02X}", (*elem_size >> 8) as u8).unwrap();
-                match (qsp, osp) {
-                    (PtrSpace::Code, PtrSpace::XData) => {
-                        self.used_helpers.insert("__aun_memcpy_cx");
-                        writeln!(self.asm, "    lcall __aun_memcpy_cx").unwrap();
+                    // Copy element at head (`r4`) to `*out_addr`
+                    writeln!(self.asm, "    mov a, r4").unwrap();
+                    writeln!(self.asm, "    push acc").unwrap();
+                    writeln!(self.asm, "    mov r2, a").unwrap();
+                    writeln!(self.asm, "    mov r3, #0x00").unwrap();
+                    if *elem_size != 1 {
+                        self.emit_mul_r2r3_const(*elem_size);
                     }
-                    _ => {
-                        self.used_helpers.insert("__aun_memcpy_xx");
-                        writeln!(self.asm, "    lcall __aun_memcpy_xx").unwrap();
+                    self.emit_load_region_u16(qloc, R4, R5);
+                    writeln!(self.asm, "    mov a, r2").unwrap();
+                    writeln!(self.asm, "    add a, r4").unwrap();
+                    writeln!(self.asm, "    mov r2, a").unwrap();
+                    writeln!(self.asm, "    mov a, r3").unwrap();
+                    writeln!(self.asm, "    addc a, r5").unwrap();
+                    writeln!(self.asm, "    mov r3, a").unwrap();
+                    self.emit_load_region_u16(oloc, R4, R5);
+                    writeln!(self.asm, "    mov r6, #0x{:02X}", (*elem_size & 0xFF) as u8).unwrap();
+                    writeln!(self.asm, "    mov r7, #0x{:02X}", (*elem_size >> 8) as u8).unwrap();
+                    match (qsp, osp) {
+                        (PtrSpace::Code, PtrSpace::XData) => {
+                            self.used_helpers.insert("__aun_memcpy_cx");
+                            writeln!(self.asm, "    lcall __aun_memcpy_cx").unwrap();
+                        }
+                        _ => {
+                            self.used_helpers.insert("__aun_memcpy_xx");
+                            writeln!(self.asm, "    lcall __aun_memcpy_xx").unwrap();
+                        }
                     }
+                    // Advance head
+                    self.emit_load_region_u16(qloc, R2, R3);
+                    self.emit_add_r2r3_const(head_off);
+                    writeln!(self.asm, "    pop acc").unwrap();
+                    writeln!(self.asm, "    inc a").unwrap();
+                    writeln!(self.asm, "    anl a, #0x{mask:02X}").unwrap();
+                    self.emit_write_a_to_ptr(qsp, None);
+                    self.emit_store_region_imm_byte(dloc, 0, 1);
+                    writeln!(self.asm, "    ljmp {dn_lbl}").unwrap();
+                    writeln!(self.asm, "{emp_lbl}:").unwrap();
+                    self.emit_store_region_imm_byte(dloc, 0, 0);
+                    writeln!(self.asm, "{dn_lbl}:").unwrap();
                 }
-                // Advance head
-                self.emit_load_region_u16(qloc, R2, R3);
-                self.emit_add_r2r3_const(head_off);
-                writeln!(self.asm, "    pop acc").unwrap();
-                writeln!(self.asm, "    inc a").unwrap();
-                writeln!(self.asm, "    anl a, #0x{mask:02X}").unwrap();
-                self.emit_write_a_to_ptr(qsp, None);
-                self.emit_store_region_imm_byte(dloc, 0, 1);
-                writeln!(self.asm, "    ljmp {dn_lbl}").unwrap();
-                writeln!(self.asm, "{emp_lbl}:").unwrap();
-                self.emit_store_region_imm_byte(dloc, 0, 0);
-                writeln!(self.asm, "{dn_lbl}:").unwrap();
             }
             IrInst::Check { cond, .. } => {
                 let cloc = self.val_loc(fid, *cond);

@@ -47,6 +47,8 @@ pub(super) struct Codegen<'a> {
     pub(super) asm: String,
     pub(super) lbl_counter: u32,
     pub(super) used_helpers: BTreeSet<&'static str>,
+    pub(super) outlined_qpush: BTreeSet<(bool, u16, u16)>,
+    pub(super) outlined_qpop: BTreeSet<(u16, u16)>,
 }
 
 impl<'a> Codegen<'a> {
@@ -62,6 +64,8 @@ impl<'a> Codegen<'a> {
             asm: String::new(),
             lbl_counter: 0,
             used_helpers: BTreeSet::new(),
+            outlined_qpush: BTreeSet::new(),
+            outlined_qpop: BTreeSet::new(),
         }
     }
 
@@ -684,6 +688,80 @@ impl<'a> Codegen<'a> {
         }
         writeln!(self.asm, "__aun_halt:").unwrap();
         writeln!(self.asm, "    sjmp __aun_halt").unwrap();
+
+        // Collect QueuePush/QueuePop signatures with >= 2 call sites in release builds
+        // so they can be outlined into shared `__aun_qpush_*` / `__aun_qpop_*` helpers (#227).
+        if self.opts.release {
+            let mut push_counts: HashMap<(bool, u16, u16), usize> = HashMap::new();
+            let mut pop_counts: HashMap<(u16, u16), usize> = HashMap::new();
+            for f in &self.program.functions {
+                if f.is_test || f.blocks.is_empty() {
+                    continue;
+                }
+                for bb in &f.blocks {
+                    for inst in &bb.insts {
+                        match inst {
+                            IrInst::QueuePush {
+                                queue_addr,
+                                elem_ty,
+                                capacity,
+                                ..
+                            } => {
+                                let esz = self.program.type_size(elem_ty);
+                                let qsp = self.val_ptr_space(f.id, *queue_addr);
+                                if (1..=4).contains(&esz) && *capacity > 0 {
+                                    match qsp {
+                                        PtrSpace::XData => {
+                                            *push_counts
+                                                .entry((true, esz, *capacity))
+                                                .or_insert(0) += 1;
+                                        }
+                                        PtrSpace::Data | PtrSpace::IData
+                                            if esz.saturating_mul(*capacity).saturating_add(1)
+                                                <= 255 =>
+                                        {
+                                            *push_counts
+                                                .entry((false, esz, *capacity))
+                                                .or_insert(0) += 1;
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            IrInst::QueuePop {
+                                queue_addr,
+                                out_addr,
+                                elem_size,
+                                capacity,
+                                ..
+                            } => {
+                                let qsp = self.val_ptr_space(f.id, *queue_addr);
+                                let osp = self.val_ptr_space(f.id, *out_addr);
+                                if qsp == PtrSpace::XData
+                                    && osp == PtrSpace::XData
+                                    && (1..=255).contains(elem_size)
+                                    && *capacity > 0
+                                {
+                                    *pop_counts.entry((*elem_size, *capacity)).or_insert(0) += 1;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            for (k, cnt) in push_counts {
+                if cnt >= 2 {
+                    self.outlined_qpush.insert(k);
+                }
+            }
+            for (k, cnt) in pop_counts {
+                if cnt >= 2 {
+                    self.outlined_qpop.insert(k);
+                    self.used_helpers.insert("__aun_memcpy_xx");
+                }
+            }
+        }
 
         // Emit functions.
         for f in &self.program.functions {

@@ -1895,5 +1895,235 @@ impl<'a> Codegen<'a> {
             )
             .unwrap();
         }
+        // Outlined Queue<T, N>::push helpers (#227).
+        let qpush_keys: Vec<(bool, u16, u16)> = self.outlined_qpush.iter().copied().collect();
+        for (is_xdata, esz, capacity) in qpush_keys {
+            let head_off = esz * capacity;
+            let mask = (capacity as u8).wrapping_sub(1);
+            if is_xdata {
+                let lbl = format!("__aun_qpush_x_{esz}_{capacity}");
+                let ok = format!("{lbl}_ok");
+                writeln!(
+                    self.asm,
+                    "\n{lbl}:\n\
+                     mov a, r2\n\
+                     add a, #0x{:02X}\n\
+                     mov dpl, a\n\
+                     mov a, r3\n\
+                     addc a, #0x{:02X}\n\
+                     mov dph, a\n\
+                     movx a, @dptr\n\
+                     mov b, a\n\
+                     inc dptr\n\
+                     movx a, @dptr\n\
+                     mov r0, a\n\
+                     inc a\n\
+                     anl a, #0x{mask:02X}\n\
+                     mov r1, a\n\
+                     xrl a, b\n\
+                     jnz {ok}\n\
+                     clr a\n\
+                     ret\n\
+                     {ok}:\n\
+                     push dpl\n\
+                     push dph",
+                    (head_off & 0xFF) as u8,
+                    (head_off >> 8) as u8
+                )
+                .unwrap();
+                if esz == 1 {
+                    writeln!(
+                        self.asm,
+                        "    mov a, r0\n\
+                         add a, r2\n\
+                         mov dpl, a\n\
+                         clr a\n\
+                         addc a, r3\n\
+                         mov dph, a"
+                    )
+                    .unwrap();
+                } else {
+                    writeln!(
+                        self.asm,
+                        "    mov a, r0\n\
+                         mov b, #0x{:02X}\n\
+                         mul ab\n\
+                         add a, r2\n\
+                         mov dpl, a\n\
+                         mov a, b\n\
+                         addc a, r3\n\
+                         mov dph, a",
+                        esz as u8
+                    )
+                    .unwrap();
+                }
+                for i in 0..esz {
+                    if i > 0 {
+                        writeln!(self.asm, "    inc dptr").unwrap();
+                    }
+                    writeln!(self.asm, "    mov a, r{}", 4 + i as u8).unwrap();
+                    writeln!(self.asm, "    movx @dptr, a").unwrap();
+                }
+                writeln!(
+                    self.asm,
+                    "    pop dph\n\
+                     pop dpl\n\
+                     mov a, r1\n\
+                     movx @dptr, a\n\
+                     mov a, #0x01\n\
+                     ret"
+                )
+                .unwrap();
+            } else {
+                let lbl = format!("__aun_qpush_i_{esz}_{capacity}");
+                let ok = format!("{lbl}_ok");
+                writeln!(
+                    self.asm,
+                    "\n{lbl}:\n\
+                     mov a, r2\n\
+                     add a, #0x{:02X}\n\
+                     mov r0, a\n\
+                     mov a, @r0\n\
+                     mov b, a\n\
+                     inc r0\n\
+                     mov a, @r0\n\
+                     mov r3, a\n\
+                     inc a\n\
+                     anl a, #0x{mask:02X}\n\
+                     mov r1, a\n\
+                     xrl a, b\n\
+                     jnz {ok}\n\
+                     clr a\n\
+                     ret\n\
+                     {ok}:\n\
+                     mov a, r0\n\
+                     push acc\n\
+                     mov a, r3",
+                    head_off as u8
+                )
+                .unwrap();
+                if esz > 1 {
+                    writeln!(
+                        self.asm,
+                        "    mov b, #0x{:02X}\n\
+                         mul ab",
+                        esz as u8
+                    )
+                    .unwrap();
+                }
+                writeln!(
+                    self.asm,
+                    "    add a, r2\n\
+                     mov r0, a"
+                )
+                .unwrap();
+                for i in 0..esz {
+                    if i > 0 {
+                        writeln!(self.asm, "    inc r0").unwrap();
+                    }
+                    writeln!(self.asm, "    mov a, r{}", 4 + i as u8).unwrap();
+                    writeln!(self.asm, "    mov @r0, a").unwrap();
+                }
+                writeln!(
+                    self.asm,
+                    "    pop acc\n\
+                     mov r0, a\n\
+                     mov a, r1\n\
+                     mov @r0, a\n\
+                     mov a, #0x01\n\
+                     ret"
+                )
+                .unwrap();
+            }
+        }
+        // Outlined Queue<T, N>::pop helpers (#227).
+        let qpop_keys: Vec<(u16, u16)> = self.outlined_qpop.iter().copied().collect();
+        for (elem_size, capacity) in qpop_keys {
+            let head_off = elem_size * capacity;
+            let mask = (capacity as u8).wrapping_sub(1);
+            let lbl = format!("__aun_qpop_xx_{elem_size}_{capacity}");
+            let ok = format!("{lbl}_ok");
+            writeln!(
+                self.asm,
+                "\n{lbl}:\n\
+                 mov a, r2\n\
+                 add a, #0x{:02X}\n\
+                 mov dpl, a\n\
+                 mov a, r3\n\
+                 addc a, #0x{:02X}\n\
+                 mov dph, a\n\
+                 movx a, @dptr\n\
+                 mov r0, a\n\
+                 inc dptr\n\
+                 movx a, @dptr\n\
+                 xrl a, r0\n\
+                 jnz {ok}\n\
+                 clr a\n\
+                 ret\n\
+                 {ok}:\n\
+                 mov a, r2\n\
+                 push acc\n\
+                 mov a, r3\n\
+                 push acc\n\
+                 mov a, r0\n\
+                 inc a\n\
+                 anl a, #0x{mask:02X}\n\
+                 push acc",
+                (head_off & 0xFF) as u8,
+                (head_off >> 8) as u8
+            )
+            .unwrap();
+            if elem_size == 1 {
+                writeln!(
+                    self.asm,
+                    "    mov a, r0\n\
+                     add a, r2\n\
+                     mov r2, a\n\
+                     clr a\n\
+                     addc a, r3\n\
+                     mov r3, a"
+                )
+                .unwrap();
+            } else {
+                writeln!(
+                    self.asm,
+                    "    mov a, r0\n\
+                     mov b, #0x{:02X}\n\
+                     mul ab\n\
+                     add a, r2\n\
+                     mov r2, a\n\
+                     mov a, b\n\
+                     addc a, r3\n\
+                     mov r3, a",
+                    elem_size as u8
+                )
+                .unwrap();
+            }
+            writeln!(
+                self.asm,
+                "    mov r6, #0x{:02X}\n\
+                 mov r7, #0x{:02X}\n\
+                 lcall __aun_memcpy_xx\n\
+                 pop acc\n\
+                 mov b, a\n\
+                 pop acc\n\
+                 mov r3, a\n\
+                 pop acc\n\
+                 add a, #0x{:02X}\n\
+                 mov dpl, a\n\
+                 mov a, r3\n\
+                 addc a, #0x{:02X}\n\
+                 mov dph, a\n\
+                 mov a, b\n\
+                 movx @dptr, a\n\
+                 mov a, #0x01\n\
+                 ret",
+                (elem_size & 0xFF) as u8,
+                (elem_size >> 8) as u8,
+                (head_off & 0xFF) as u8,
+                (head_off >> 8) as u8
+            )
+            .unwrap();
+        }
     }
 }

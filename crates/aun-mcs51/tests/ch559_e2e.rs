@@ -2183,3 +2183,95 @@ fn ch559_e2e_issue226_shared_isr_epilogue() {
         out.asm_listing
     );
 }
+
+#[test]
+fn ch559_e2e_issue227_outlined_queue_push_pop() {
+    let src = r#"
+        target ch559 : mcs51 {
+            space Data  : data  @ 0x08..0x7F;
+            space IData : idata @ 0x80..0xFF;
+            space XData : xdata @ 0x0000..0x17FF;
+            space Sfr   : sfr   @ 0x80..0xFF;
+            space Bit   : bit   @ 0x80..0xFF;
+            stack IStack @ 0x80..0xFF;
+        }
+
+        static mut Q_X: Queue<u16, 4> in XData @ 0x0080;
+        static mut Q_D: Queue<u8, 4> in Data;
+        static mut OUT_X: [u8; 16] in XData @ 0x0100;
+
+        pub fn main() {
+            // Multiple XData Queue<u16, 4>::push sites (capacity 4 -> max 3 items).
+            let ok0: bool = Q_X.push(0x1122u16);
+            let ok1: bool = Q_X.push(0x3344u16);
+            let ok2: bool = Q_X.push(0x5566u16);
+            let full: bool = Q_X.push(0x7788u16);
+
+            let mut v0: u16 = 0u16;
+            let mut v1: u16 = 0u16;
+            let mut v2: u16 = 0u16;
+            let mut v3: u16 = 0u16;
+            let p0: bool = Q_X.pop(&mut v0);
+            let p1: bool = Q_X.pop(&mut v1);
+            // Push again to exercise wrap-around.
+            let ok3: bool = Q_X.push(0x99AAu16);
+            let p2: bool = Q_X.pop(&mut v2);
+            let p3: bool = Q_X.pop(&mut v3);
+            let mut v_emp: u16 = 0u16;
+            let emp: bool = Q_X.pop(&mut v_emp);
+
+            // Multiple Data Queue<u8, 4>::push sites.
+            let d0: bool = Q_D.push(0xA1u8);
+            let d1: bool = Q_D.push(0xB2u8);
+            let d2: bool = Q_D.push(0xC3u8);
+            let dfull: bool = Q_D.push(0xD4u8);
+
+            OUT_X[0] = (ok0 as u8) | ((ok1 as u8) << 1u8) | ((ok2 as u8) << 2u8) | ((full as u8) << 3u8);
+            OUT_X[1] = (p0 as u8) | ((p1 as u8) << 1u8) | ((p2 as u8) << 2u8) | ((p3 as u8) << 3u8) | ((emp as u8) << 4u8) | ((ok3 as u8) << 5u8);
+            OUT_X[2] = (v0 & 0xFFu16) as u8;
+            OUT_X[3] = (v0 >> 8u16) as u8;
+            OUT_X[4] = (v1 & 0xFFu16) as u8;
+            OUT_X[5] = (v1 >> 8u16) as u8;
+            OUT_X[6] = (v2 & 0xFFu16) as u8;
+            OUT_X[7] = (v2 >> 8u16) as u8;
+            OUT_X[8] = (v3 & 0xFFu16) as u8;
+            OUT_X[9] = (v3 >> 8u16) as u8;
+            OUT_X[10] = (d0 as u8) | ((d1 as u8) << 1u8) | ((d2 as u8) << 2u8) | ((dfull as u8) << 3u8);
+        }
+    "#;
+
+    for release in [false, true] {
+        let (out, sim) = compile_and_run_ch559(src, 100_000, release);
+        assert_eq!(
+            &sim.memory.xram[0x0100..0x010B],
+            &[
+                0b0111,    // ok0=1, ok1=1, ok2=1, full=0
+                0b10_1111, // p0..p3=1, emp=0, ok3=1
+                0x22, 0x11, // v0
+                0x44, 0x33, // v1
+                0x66, 0x55, // v2
+                0xAA, 0x99,   // v3 (wrapped!)
+                0b0111, // d0=1, d1=1, d2=1, dfull=0
+            ],
+            "outlined queue push/pop mismatch (release={release}):\n{}",
+            out.asm_listing
+        );
+        if release {
+            assert!(
+                out.asm_listing.contains("__aun_qpush_x_2_4:"),
+                "expected outlined __aun_qpush_x_2_4 helper:\n{}",
+                out.asm_listing
+            );
+            assert!(
+                out.asm_listing.contains("__aun_qpush_i_1_4:"),
+                "expected outlined __aun_qpush_i_1_4 helper:\n{}",
+                out.asm_listing
+            );
+            assert!(
+                out.asm_listing.contains("__aun_qpop_xx_2_4:"),
+                "expected outlined __aun_qpop_xx_2_4 helper:\n{}",
+                out.asm_listing
+            );
+        }
+    }
+}
