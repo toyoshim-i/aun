@@ -819,6 +819,41 @@ fn ch559_mcs51_target_spaces_isr_using_extern_and_guards() {
 }
 
 #[test]
+fn issue210_deref_assign_after_block_like_expr_stmt() {
+    let src = r#"
+        struct P { x: u8, y: u16 }
+        const T: [P; 2] = [P { x: 1u8, y: 2u16 }, P { x: 3u8, y: 4u16 }];
+
+        pub fn pos(idx: u8, x: &mut u8, y: &mut u16) {
+            if idx >= 2u8 {
+                return;
+            }
+            *x = T[idx as u16].x;
+            *y = T[idx as u16].y;
+        }
+
+        pub fn block_variants(flag: bool, out: &mut u8) -> u8 {
+            match flag {
+                true => { *out = 1u8; }
+                false => { *out = 2u8; }
+            }
+            *out = *out +% 10u8;
+            {
+                let _t: u8 = 0u8;
+            }
+            *out = *out +% 1u8;
+            unsafe {
+                let _u: u8 = 0u8;
+            }
+            *out = *out +% 2u8;
+            if flag { *out } else { 0u8 }
+        }
+    "#;
+    let f = Parser::parse_str(0, src).expect("parse #210");
+    Checker::check_and_lower(&f).expect("check #210");
+}
+
+#[test]
 fn nested_hsm_tree_state_buffers_and_boundary_checks() {
     let ok_src = r#"
             target pc88sr : z80 {
