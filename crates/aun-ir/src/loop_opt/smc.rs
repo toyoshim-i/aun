@@ -1,11 +1,11 @@
-use aun_ir::*;
+use crate::*;
 use std::collections::{HashMap, HashSet};
 
-pub(super) fn type_contains_machine_instance(
+pub fn type_contains_machine_instance(
     ty: &IrType,
     mid: u32,
-    structs: &[aun_ir::StructDef],
-    _machines: &[aun_ir::MachineDef],
+    structs: &[crate::StructDef],
+    _machines: &[crate::MachineDef],
 ) -> bool {
     match ty {
         IrType::Machine(m) => *m == mid,
@@ -22,7 +22,7 @@ pub(super) fn type_contains_machine_instance(
     }
 }
 
-pub(super) fn collect_direct_or_addr_taken_fns(program: &IrProgram) -> HashSet<u32> {
+pub fn collect_direct_or_addr_taken_fns(program: &IrProgram) -> HashSet<u32> {
     let mut out = HashSet::new();
     for f in &program.functions {
         for bb in &f.blocks {
@@ -32,7 +32,7 @@ pub(super) fn collect_direct_or_addr_taken_fns(program: &IrProgram) -> HashSet<u
                         out.insert(*func);
                     }
                     IrInst::AddrFn {
-                        target: aun_ir::IrFnTarget::Fn(func),
+                        target: crate::IrFnTarget::Fn(func),
                         ..
                     } => {
                         out.insert(*func);
@@ -48,7 +48,7 @@ pub(super) fn collect_direct_or_addr_taken_fns(program: &IrProgram) -> HashSet<u
 /// For `#[dispatch(patchable)]` singleton machines backed by a single static global `G_M`, replace reads of
 /// `self` (slot 0) inside state methods (`st.methods`) with `AddrGlobal(G_M)` so `self`
 /// accesses become direct static addresses and slot 0 becomes dead (#183).
-pub(super) fn specialize_smc_singleton_methods(program: &mut IrProgram) {
+pub fn specialize_smc_singleton_methods(program: &mut IrProgram) {
     let direct_fns = collect_direct_or_addr_taken_fns(program);
     let mut hook_fns: HashSet<u32> = HashSet::new();
     for mdef in &program.machines {
@@ -194,7 +194,7 @@ pub(super) fn specialize_smc_singleton_methods(program: &mut IrProgram) {
             }
         }
         if changed {
-            aun_ir::opt::dce(func);
+            crate::opt::dce(func);
         }
     }
 }
@@ -202,7 +202,7 @@ pub(super) fn specialize_smc_singleton_methods(program: &mut IrProgram) {
 /// Drops unused `self` (slot 0) from `#[dispatch(patchable)]` state methods whose implementations never
 /// reference slot 0, shifting remaining parameters down by 1 so `StateDispatch` passes
 /// them in Z80 registers (`A`/`HL`, `E`/`DE`) without loading `self` (#183).
-pub(super) fn drop_unused_smc_self(program: &mut IrProgram) {
+pub fn drop_unused_smc_self(program: &mut IrProgram) {
     let direct_fns = collect_direct_or_addr_taken_fns(program);
     let mut hook_fns: HashSet<u32> = HashSet::new();
     let mut fid_machine_count: HashMap<u32, usize> = HashMap::new();

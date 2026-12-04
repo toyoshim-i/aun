@@ -168,7 +168,11 @@ pub(super) fn coalesce_sibling_static_index_addrs(func: &mut IrFunction) -> bool
             // Pick the earliest site in RPO whose block dominates all sites in the cluster.
             let Some(dom_site) = csites
                 .iter()
-                .find(|cand| csites.iter().all(|other| cfg.dominates(cand.bid, other.bid)))
+                .find(|cand| {
+                    csites
+                        .iter()
+                        .all(|other| cfg.dominates(cand.bid, other.bid))
+                })
                 .copied()
             else {
                 continue;
@@ -195,7 +199,10 @@ pub(super) fn coalesce_sibling_static_index_addrs(func: &mut IrFunction) -> bool
                 let mut repl = Vec::new();
                 if s.bi == anchor_site.bi && s.ii == anchor_site.ii {
                     let ga = alloc_val();
-                    repl.push(IrInst::AddrGlobal { dst: ga, global: gid });
+                    repl.push(IrInst::AddrGlobal {
+                        dst: ga,
+                        global: gid,
+                    });
                     let base_v = if anchor_off == 0 {
                         ga
                     } else {
@@ -418,7 +425,11 @@ pub fn coalesce_zero_field_stores(func: &mut IrFunction) -> bool {
             }
             let start_off = sorted[0].off;
             let total_bytes = cursor.saturating_sub(start_off);
-            let min_bytes = if ref_param_loads.contains(&root) { 12 } else { 6 };
+            let min_bytes = if ref_param_loads.contains(&root) {
+                12
+            } else {
+                6
+            };
             if !valid || total_bytes < min_bytes {
                 continue;
             }
@@ -516,8 +527,8 @@ pub(super) fn coalesce_struct_init_spans(func: &mut IrFunction) -> bool {
     let mut zero_consts: HashSet<ValueId> = HashSet::new();
     for b in &func.blocks {
         for inst in &b.insts {
-            if let IrInst::ConstInt { dst, val: 0, .. }
-            | IrInst::ConstBool { dst, val: false } = inst
+            if let IrInst::ConstInt { dst, val: 0, .. } | IrInst::ConstBool { dst, val: false } =
+                inst
             {
                 zero_consts.insert(*dst);
             }
@@ -668,8 +679,7 @@ pub(super) fn coalesce_struct_init_spans(func: &mut IrFunction) -> bool {
                     _ => 0,
                 };
                 if w > 0 {
-                    let (root_base, off) =
-                        field_base_off.get(addr).copied().unwrap_or((*addr, 0));
+                    let (root_base, off) = field_base_off.get(addr).copied().unwrap_or((*addr, 0));
                     let rkey = match ref_param_loads.get(&root_base) {
                         Some(&(slot, al)) => RootKey::RefSlot(slot, al),
                         None => RootKey::Val(root_base),
@@ -749,7 +759,8 @@ pub(super) fn coalesce_struct_init_spans(func: &mut IrFunction) -> bool {
                     continue;
                 }
                 let start = pos;
-                while pos < bytes.len() && matches!(bytes[pos], ByteState::Zero | ByteState::NonZero)
+                while pos < bytes.len()
+                    && matches!(bytes[pos], ByteState::Zero | ByteState::NonZero)
                 {
                     pos += 1;
                 }
@@ -967,9 +978,7 @@ pub(super) fn non_overlapping_bases(
         (BaseRoot::Slot(s1, o1), BaseRoot::Slot(s2, o2)) if s1 == s2 => {
             o1 + n <= o2 || o2 + n <= o1
         }
-        (BaseRoot::Val(v1, o1), BaseRoot::Val(v2, o2)) if v1 == v2 => {
-            o1 + n <= o2 || o2 + n <= o1
-        }
+        (BaseRoot::Val(v1, o1), BaseRoot::Val(v2, o2)) if v1 == v2 => o1 + n <= o2 || o2 + n <= o1,
         (BaseRoot::Unknown, _) | (_, BaseRoot::Unknown) => false,
         _ => true,
     }
@@ -1034,8 +1043,12 @@ pub fn lower_memset_memcpy_loops_with_globals(
             continue;
         }
         let preheader_id = outside_preds[0];
-        let bb_idx_map: HashMap<BlockId, usize> =
-            func.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
+        let bb_idx_map: HashMap<BlockId, usize> = func
+            .blocks
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b.id, i))
+            .collect();
         let (Some(&pre_idx), Some(&hdr_idx), Some(&body_idx)) = (
             bb_idx_map.get(&preheader_id),
             bb_idx_map.get(&header),
@@ -1207,10 +1220,7 @@ pub fn lower_memset_memcpy_loops_with_globals(
                     }
                 }
                 IrInst::LoadPtr {
-                    addr,
-                    ty,
-                    volatile,
-                    ..
+                    addr, ty, volatile, ..
                 } => {
                     let is_ref_param_reload = !*volatile
                         && matches!(ty, IrType::Ref { .. })
@@ -1221,10 +1231,7 @@ pub fn lower_memset_memcpy_loops_with_globals(
                     if is_ref_param_reload {
                         // Pure reload of an immutable Ref parameter slot (not an array element read).
                     } else if *volatile
-                        || !matches!(
-                            ty,
-                            IrType::Int(IntType::U8 | IntType::I8) | IrType::Bool
-                        )
+                        || !matches!(ty, IrType::Int(IntType::U8 | IntType::I8) | IrType::Bool)
                     {
                         has_disallowed = true;
                         break;
@@ -1242,10 +1249,7 @@ pub fn lower_memset_memcpy_loops_with_globals(
                     volatile,
                 } => {
                     if *volatile
-                        || !matches!(
-                            ty,
-                            IrType::Int(IntType::U8 | IntType::I8) | IrType::Bool
-                        )
+                        || !matches!(ty, IrType::Int(IntType::U8 | IntType::I8) | IrType::Bool)
                     {
                         has_disallowed = true;
                         break;
@@ -1285,12 +1289,15 @@ pub fn lower_memset_memcpy_loops_with_globals(
 
         let is_iv_index = |idx_v: ValueId| -> bool {
             let mut cur = idx_v;
-            if let Some((_, IrInst::Cast {
-                val,
-                from_ty: IrType::Int(IntType::U8),
-                to_ty: IrType::Int(IntType::U16),
-                ..
-            })) = body_inst_by_dst.get(&cur)
+            if let Some((
+                _,
+                IrInst::Cast {
+                    val,
+                    from_ty: IrType::Int(IntType::U8),
+                    to_ty: IrType::Int(IntType::U16),
+                    ..
+                },
+            )) = body_inst_by_dst.get(&cur)
             {
                 cur = *val;
             }
@@ -1386,14 +1393,13 @@ pub fn lower_memset_memcpy_loops_with_globals(
                 return false;
             };
             let ok = match inst {
-                IrInst::ConstInt { .. }
-                | IrInst::ConstBool { .. }
-                | IrInst::AddrGlobal { .. } => true,
+                IrInst::ConstInt { .. } | IrInst::ConstBool { .. } | IrInst::AddrGlobal { .. } => {
+                    true
+                }
                 IrInst::AddrLocal { slot, .. } => *slot != ctx.iv_slot,
                 IrInst::LoadLocal { slot, .. } => {
                     *slot != ctx.iv_slot
-                        && ((*slot as usize) >= ctx.escaped.len()
-                            || !ctx.escaped[*slot as usize])
+                        && ((*slot as usize) >= ctx.escaped.len() || !ctx.escaped[*slot as usize])
                 }
                 IrInst::LoadPtr {
                     addr,
@@ -1410,11 +1416,7 @@ pub fn lower_memset_memcpy_loops_with_globals(
                     can_materialize_in_header(*val, ctx, needed)
                 }
                 IrInst::BinOp {
-                    op,
-                    mode,
-                    lhs,
-                    rhs,
-                    ..
+                    op, mode, lhs, rhs, ..
                 } if !matches!(op, IrBinOp::Div | IrBinOp::Rem)
                     && *mode != ArithMode::Saturating =>
                 {
@@ -1457,15 +1459,13 @@ pub fn lower_memset_memcpy_loops_with_globals(
             let (_, dst_elem, store_val) = store_ptrs[0];
             if let Some((dst_base, dst_extra_off)) = extract_byte_indexed_base(dst_elem)
                 && can_materialize_in_header(dst_base, &mat_ctx, &mut needed_body_insts)
-                && dst_extra_off.is_none_or(|k| {
-                    can_materialize_in_header(k, &mat_ctx, &mut needed_body_insts)
-                })
+                && dst_extra_off
+                    .is_none_or(|k| can_materialize_in_header(k, &mat_ctx, &mut needed_body_insts))
                 && let Some((_, IrInst::LoadPtr { addr: src_elem, .. })) =
                     body_inst_by_dst.get(&store_val)
                 && let Some((src_base, src_extra_off)) = extract_byte_indexed_base(*src_elem)
-                && src_extra_off.is_none_or(|k| {
-                    can_materialize_in_header(k, &mat_ctx, &mut needed_body_insts)
-                })
+                && src_extra_off
+                    .is_none_or(|k| can_materialize_in_header(k, &mat_ctx, &mut needed_body_insts))
                 && can_materialize_in_header(src_base, &mat_ctx, &mut needed_body_insts)
                 && non_overlapping_bases(
                     &all_defs,

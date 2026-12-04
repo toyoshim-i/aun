@@ -245,7 +245,7 @@ fn prepare_z80_mir<'a>(
     });
     aun_ir::slice_params::split_slice_params(&mut opt_prog, &opt_config);
     let is_release = !opts.check_bounds && !opts.check_transitions && !opts.check_overflow;
-    loop_opt::optimize_z80_program(&mut opt_prog, is_release);
+    crate::loop_opt::optimize_z80_program(&mut opt_prog, is_release);
     uchiguri::split_isr_shared_reentrant_fns(&mut opt_prog);
     if cfg!(debug_assertions)
         && let Err(errs) = aun_ir::verify::verify_program(&opt_prog)

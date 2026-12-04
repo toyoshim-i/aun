@@ -1,16 +1,20 @@
-use aun_ir::cfg::Cfg;
-use aun_ir::*;
+use crate::cfg::Cfg;
+use crate::*;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-pub(super) fn find_loop_iv_init(
+pub fn find_loop_iv_init(
     func: &IrFunction,
     cfg: &Cfg,
     preheader_id: BlockId,
     iv_slot: SlotId,
     consts: &HashMap<ValueId, i64>,
 ) -> Option<i64> {
-    let bb_idx_map: HashMap<BlockId, usize> =
-        func.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
+    let bb_idx_map: HashMap<BlockId, usize> = func
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.id, i))
+        .collect();
     let mut cur = preheader_id;
     for _ in 0..3 {
         let idx = *bb_idx_map.get(&cur)?;
@@ -34,7 +38,7 @@ pub(super) fn find_loop_iv_init(
 /// Whether the loop is only entered while `iv_slot < x` holds, for any `x`. With a step of
 /// one the induction variable then never wraps, so a pointer advanced beside it stays equal
 /// to `base + iv * stride` whatever the starting value was.
-pub(super) fn loop_header_guards_iv_below(
+pub fn loop_header_guards_iv_below(
     func: &IrFunction,
     header_id: BlockId,
     loop_body: &BTreeSet<BlockId>,
@@ -43,7 +47,12 @@ pub(super) fn loop_header_guards_iv_below(
     let Some(hdr) = func.blocks.iter().find(|b| b.id == header_id) else {
         return false;
     };
-    let Terminator::Branch { cond, then_bb, else_bb } = hdr.term else {
+    let Terminator::Branch {
+        cond,
+        then_bb,
+        else_bb,
+    } = hdr.term
+    else {
         return false;
     };
     if !loop_body.contains(&then_bb) || loop_body.contains(&else_bb) {
@@ -66,7 +75,7 @@ pub(super) fn loop_header_guards_iv_below(
     })
 }
 
-pub(super) fn find_loop_iv_upper_bound(
+pub fn find_loop_iv_upper_bound(
     func: &IrFunction,
     header_id: BlockId,
     loop_body: &BTreeSet<BlockId>,
@@ -115,7 +124,7 @@ pub(super) fn find_loop_iv_upper_bound(
     None
 }
 
-pub(super) fn remove_dead_pure_insts(func: &mut IrFunction) {
+pub fn remove_dead_pure_insts(func: &mut IrFunction) {
     loop {
         let mut uses: HashMap<ValueId, usize> = HashMap::new();
         for bb in &func.blocks {
@@ -143,7 +152,10 @@ pub(super) fn remove_dead_pure_insts(func: &mut IrFunction) {
                         | IrInst::FieldAddr { .. }
                         | IrInst::SlicePtr { .. }
                         | IrInst::SliceLen { .. }
-                        | IrInst::LoadPtr { volatile: false, .. }
+                        | IrInst::LoadPtr {
+                            volatile: false,
+                            ..
+                        }
                         | IrInst::Cast { .. }
                 ) || matches!(
                     inst,
@@ -439,8 +451,12 @@ pub fn reduce_loop_index_addrs_with_globals(
             continue;
         }
         let preheader_id = outside_preds[0];
-        let bb_idx_map: HashMap<BlockId, usize> =
-            func.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
+        let bb_idx_map: HashMap<BlockId, usize> = func
+            .blocks
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b.id, i))
+            .collect();
         let Some(&pre_idx) = bb_idx_map.get(&preheader_id) else {
             continue;
         };
@@ -569,11 +585,9 @@ pub fn reduce_loop_index_addrs_with_globals(
                 local_ptr_stored_in_body: &'a HashSet<SlotId>,
             }
             fn check_inv(v: ValueId, ctx: &CheckInvCtx<'_>) -> bool {
-                if ctx
-                    .def_block
-                    .get(&v)
-                    .is_some_and(|db| !ctx.body.contains(db) && ctx.cfg.dominates(*db, ctx.preheader_id))
-                {
+                if ctx.def_block.get(&v).is_some_and(|db| {
+                    !ctx.body.contains(db) && ctx.cfg.dominates(*db, ctx.preheader_id)
+                }) {
                     return true;
                 }
                 let Some((_, _, inst)) = ctx.body_inst_by_dst.get(&v) else {
@@ -661,9 +675,7 @@ pub fn reduce_loop_index_addrs_with_globals(
                         Some((OsrBaseKey::BodyExpr(root_v), true))
                     }
                 }
-                Some(IrInst::LoadLocal { slot, .. }) => {
-                    Some((OsrBaseKey::LocalPtr(*slot), true))
-                }
+                Some(IrInst::LoadLocal { slot, .. }) => Some((OsrBaseKey::LocalPtr(*slot), true)),
                 Some(IrInst::LoadPtr {
                     addr,
                     volatile: false,
@@ -749,9 +761,9 @@ pub fn reduce_loop_index_addrs_with_globals(
                     else {
                         continue;
                     };
-                    let init_opt = *init_cache
-                        .entry(iv_slot)
-                        .or_insert_with(|| find_loop_iv_init(func, &cfg, preheader_id, iv_slot, &consts));
+                    let init_opt = *init_cache.entry(iv_slot).or_insert_with(|| {
+                        find_loop_iv_init(func, &cfg, preheader_id, iv_slot, &consts)
+                    });
                     match init_opt {
                         Some(init) if init < 0 => continue,
                         Some(_) => {}
@@ -815,12 +827,15 @@ pub fn reduce_loop_index_addrs_with_globals(
             .natural_loops()
             .iter()
             .any(|nl| nl.header != header && body.contains(&nl.header));
-        let has_call = body.iter().filter_map(|bid| bb_idx_map.get(bid)).any(|&bi| {
-            func.blocks[bi]
-                .insts
-                .iter()
-                .any(|inst| matches!(inst, IrInst::Call { .. } | IrInst::ExternCall { .. }))
-        });
+        let has_call = body
+            .iter()
+            .filter_map(|bid| bb_idx_map.get(bid))
+            .any(|&bi| {
+                func.blocks[bi]
+                    .insts
+                    .iter()
+                    .any(|inst| matches!(inst, IrInst::Call { .. } | IrInst::ExternCall { .. }))
+            });
         let iv_read_after_loop = |iv_slot: SlotId| -> bool {
             func.blocks.iter().any(|bb| {
                 !body.contains(&bb.id)
@@ -836,11 +851,7 @@ pub fn reduce_loop_index_addrs_with_globals(
             if has_inner_loop || has_call {
                 return false;
             }
-            let iv_ty = func
-                .locals
-                .iter()
-                .find(|l| l.id == iv_slot)
-                .map(|l| &l.ty);
+            let iv_ty = func.locals.iter().find(|l| l.id == iv_slot).map(|l| &l.ty);
             let is_u8_iv = matches!(iv_ty, Some(IrType::Int(IntType::U8)));
             let is_u16_iv = matches!(iv_ty, Some(IrType::Int(IntType::U16)));
             if !is_u16_iv && !is_u8_iv {
@@ -1000,7 +1011,8 @@ pub fn reduce_loop_index_addrs_with_globals(
             let mut deps = Vec::new();
             cloned.for_each_use(|u| deps.push(u));
             for u in deps {
-                let mu = materialize_in_preheader(u, body_inst_by_dst, val_map, pre_insts, alloc_val);
+                let mu =
+                    materialize_in_preheader(u, body_inst_by_dst, val_map, pre_insts, alloc_val);
                 val_map.insert(u, mu);
             }
             let out_v = clone_pure_inst_remapped(&cloned, val_map, alloc_val);
@@ -1028,16 +1040,18 @@ pub fn reduce_loop_index_addrs_with_globals(
             let base_val = match &g.base_key {
                 OsrBaseKey::Global(gid) => {
                     let bv = alloc_val();
-                    func.blocks[pre_idx]
-                        .insts
-                        .push(IrInst::AddrGlobal { dst: bv, global: *gid });
+                    func.blocks[pre_idx].insts.push(IrInst::AddrGlobal {
+                        dst: bv,
+                        global: *gid,
+                    });
                     bv
                 }
                 OsrBaseKey::GlobalField(gid, off) => {
                     let ga = alloc_val();
-                    func.blocks[pre_idx]
-                        .insts
-                        .push(IrInst::AddrGlobal { dst: ga, global: *gid });
+                    func.blocks[pre_idx].insts.push(IrInst::AddrGlobal {
+                        dst: ga,
+                        global: *gid,
+                    });
                     let bv = alloc_val();
                     func.blocks[pre_idx].insts.push(IrInst::FieldAddr {
                         dst: bv,
@@ -1047,9 +1061,7 @@ pub fn reduce_loop_index_addrs_with_globals(
                     bv
                 }
                 OsrBaseKey::Val(v) => *v,
-                OsrBaseKey::Slice(..)
-                | OsrBaseKey::LocalPtr(..)
-                | OsrBaseKey::BodyExpr(..) => {
+                OsrBaseKey::Slice(..) | OsrBaseKey::LocalPtr(..) | OsrBaseKey::BodyExpr(..) => {
                     let mut pre_extra = Vec::new();
                     let bv = materialize_in_preheader(
                         g.base_val,
@@ -1281,8 +1293,12 @@ pub fn hoist_invariant_static_index_addrs(func: &mut IrFunction, is_release: boo
             continue;
         }
         let preheader_id = outside_preds[0];
-        let bb_idx_map: HashMap<BlockId, usize> =
-            func.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
+        let bb_idx_map: HashMap<BlockId, usize> = func
+            .blocks
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b.id, i))
+            .collect();
         let Some(&pre_idx) = bb_idx_map.get(&preheader_id) else {
             continue;
         };
@@ -1418,9 +1434,9 @@ pub fn hoist_invariant_static_index_addrs(func: &mut IrFunction, is_release: boo
                         || escaped[s]
                         || modified_in_body.contains(slot)
                         || !(s < func.param_count
-                            || store_blocks_outside
-                                .get(slot)
-                                .is_some_and(|bs| bs.iter().any(|&b| cfg.dominates(b, preheader_id))))
+                            || store_blocks_outside.get(slot).is_some_and(|bs| {
+                                bs.iter().any(|&b| cfg.dominates(b, preheader_id))
+                            }))
                     {
                         continue;
                     }
@@ -1462,9 +1478,10 @@ pub fn hoist_invariant_static_index_addrs(func: &mut IrFunction, is_release: boo
 
         for g in groups {
             let gv = alloc_val();
-            func.blocks[pre_idx]
-                .insts
-                .push(IrInst::AddrGlobal { dst: gv, global: g.gid });
+            func.blocks[pre_idx].insts.push(IrInst::AddrGlobal {
+                dst: gv,
+                global: g.gid,
+            });
             let base_v = if g.base_off == 0 {
                 gv
             } else {
@@ -1548,7 +1565,7 @@ pub fn hoist_invariant_static_index_addrs(func: &mut IrFunction, is_release: boo
     any_changed
 }
 
-pub(super) fn clone_pure_inst_remapped(
+pub fn clone_pure_inst_remapped(
     inst: &IrInst,
     val_map: &mut HashMap<ValueId, ValueId>,
     alloc_val: &mut dyn FnMut() -> ValueId,

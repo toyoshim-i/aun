@@ -1,4 +1,5 @@
 use super::*;
+use crate::loop_opt;
 use aun_ir::*;
 
 #[test]

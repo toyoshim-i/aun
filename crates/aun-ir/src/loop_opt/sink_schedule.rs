@@ -1,10 +1,10 @@
 use super::remove_dead_pure_insts;
-use aun_ir::cfg::Cfg;
-use aun_ir::*;
+use crate::cfg::Cfg;
+use crate::*;
 use std::collections::{HashMap, HashSet};
 
 /// Computes `(live_in, live_out)` slot sets per basic block for all non-escaped locals.
-pub(super) fn compute_non_escaped_slot_liveness(
+pub fn compute_non_escaped_slot_liveness(
     func: &IrFunction,
     cfg: &Cfg,
     escaped: &[bool],
@@ -31,8 +31,12 @@ pub(super) fn compute_non_escaped_slot_liveness(
             }
         }
     }
-    let id_to_idx: HashMap<BlockId, usize> =
-        func.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
+    let id_to_idx: HashMap<BlockId, usize> = func
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.id, i))
+        .collect();
     let mut live_in: Vec<HashSet<SlotId>> = vec![HashSet::new(); n];
     let mut live_out: Vec<HashSet<SlotId>> = vec![HashSet::new(); n];
     loop {
@@ -68,21 +72,21 @@ pub(super) fn compute_non_escaped_slot_liveness(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(super) enum PtrValRoot {
+pub enum PtrValRoot {
     UnmodSlot(SlotId),
     BlockSlotEpoch(SlotId, u32),
     Ssa(ValueId),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum PtrOrigin {
+pub enum PtrOrigin {
     Global(u32, Option<u16>),
     Local(SlotId, Option<u16>),
     Val(PtrValRoot, Option<u16>),
     Unknown,
 }
 
-pub(super) fn type_size_opt(ty: &IrType, structs: &[StructDef], machines: &[MachineDef]) -> Option<u16> {
+pub fn type_size_opt(ty: &IrType, structs: &[StructDef], machines: &[MachineDef]) -> Option<u16> {
     match ty {
         IrType::Struct(id) if (*id as usize) >= structs.len() => None,
         IrType::Machine(id) if (*id as usize) >= machines.len() => None,
@@ -94,7 +98,7 @@ pub(super) fn type_size_opt(ty: &IrType, structs: &[StructDef], machines: &[Mach
     }
 }
 
-pub(super) fn collect_escaped_slots(func: &IrFunction) -> Vec<bool> {
+pub fn collect_escaped_slots(func: &IrFunction) -> Vec<bool> {
     let mut escaped = func.escaped_locals();
     for bb in &func.blocks {
         for inst in &bb.insts {
@@ -109,7 +113,7 @@ pub(super) fn collect_escaped_slots(func: &IrFunction) -> Vec<bool> {
     escaped
 }
 
-pub(super) fn compute_ptr_origins(
+pub fn compute_ptr_origins(
     func: &IrFunction,
     escaped: &[bool],
     intra_block_idx: Option<usize>,
@@ -223,15 +227,18 @@ pub(super) fn compute_ptr_origins(
                         .copied()
                         .unwrap_or(PtrOrigin::Val(PtrValRoot::Ssa(*base), Some(0)));
                     let next = match parent {
-                        PtrOrigin::Global(g, o) => {
-                            PtrOrigin::Global(g, o.and_then(|v| const_off.and_then(|k| v.checked_add(k))))
-                        }
-                        PtrOrigin::Local(s, o) => {
-                            PtrOrigin::Local(s, o.and_then(|v| const_off.and_then(|k| v.checked_add(k))))
-                        }
-                        PtrOrigin::Val(r, o) => {
-                            PtrOrigin::Val(r, o.and_then(|v| const_off.and_then(|k| v.checked_add(k))))
-                        }
+                        PtrOrigin::Global(g, o) => PtrOrigin::Global(
+                            g,
+                            o.and_then(|v| const_off.and_then(|k| v.checked_add(k))),
+                        ),
+                        PtrOrigin::Local(s, o) => PtrOrigin::Local(
+                            s,
+                            o.and_then(|v| const_off.and_then(|k| v.checked_add(k))),
+                        ),
+                        PtrOrigin::Val(r, o) => PtrOrigin::Val(
+                            r,
+                            o.and_then(|v| const_off.and_then(|k| v.checked_add(k))),
+                        ),
                         PtrOrigin::Unknown => PtrOrigin::Unknown,
                     };
                     origins.insert(*dst, next);
@@ -248,7 +255,12 @@ pub(super) fn compute_ptr_origins(
     origins
 }
 
-pub(super) fn ranges_overlap_opt(o1: Option<u16>, s1: Option<u16>, o2: Option<u16>, s2: Option<u16>) -> bool {
+pub fn ranges_overlap_opt(
+    o1: Option<u16>,
+    s1: Option<u16>,
+    o2: Option<u16>,
+    s2: Option<u16>,
+) -> bool {
     let (Some(a), Some(sa), Some(b), Some(sb)) = (o1, s1, o2, s2) else {
         return true;
     };
@@ -257,7 +269,7 @@ pub(super) fn ranges_overlap_opt(o1: Option<u16>, s1: Option<u16>, o2: Option<u1
     (a as u32) < b_end && (b as u32) < a_end
 }
 
-pub(super) fn ptr_may_alias(
+pub fn ptr_may_alias(
     origins: &HashMap<ValueId, PtrOrigin>,
     a1: ValueId,
     s1: Option<u16>,
@@ -292,7 +304,11 @@ pub(super) fn ptr_may_alias(
     }
 }
 
-pub(super) fn escaped_slot_may_alias(origins: &HashMap<ValueId, PtrOrigin>, addr: ValueId, slot: SlotId) -> bool {
+pub fn escaped_slot_may_alias(
+    origins: &HashMap<ValueId, PtrOrigin>,
+    addr: ValueId,
+    slot: SlotId,
+) -> bool {
     match origins.get(&addr).copied().unwrap_or(PtrOrigin::Unknown) {
         PtrOrigin::Global(..) => false,
         PtrOrigin::Local(s, _) => s == slot,
@@ -300,7 +316,7 @@ pub(super) fn escaped_slot_may_alias(origins: &HashMap<ValueId, PtrOrigin>, addr
     }
 }
 
-pub(super) fn is_hard_mem_barrier_for_load_sink(inst: &IrInst) -> bool {
+pub fn is_hard_mem_barrier_for_load_sink(inst: &IrInst) -> bool {
     matches!(
         inst,
         IrInst::LoadPtr { volatile: true, .. }
@@ -329,7 +345,11 @@ pub(super) fn is_hard_mem_barrier_for_load_sink(inst: &IrInst) -> bool {
     )
 }
 
-pub(super) fn is_sinkable_pure_inst(inst: &IrInst, escaped: &[bool], kept_slots_written: &HashSet<SlotId>) -> bool {
+pub fn is_sinkable_pure_inst(
+    inst: &IrInst,
+    escaped: &[bool],
+    kept_slots_written: &HashSet<SlotId>,
+) -> bool {
     match inst {
         IrInst::ConstInt { .. }
         | IrInst::ConstBool { .. }
@@ -380,8 +400,12 @@ pub fn sink_cold_guard_spills_with_context(
             s < escaped.len() && escaped[s]
         };
         let (live_in, _live_out) = compute_non_escaped_slot_liveness(func, &cfg, &escaped);
-        let id_to_idx: HashMap<BlockId, usize> =
-            func.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
+        let id_to_idx: HashMap<BlockId, usize> = func
+            .blocks
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b.id, i))
+            .collect();
 
         // Collect all ValueId uses across the function: (use_block_for_dom_check, is_inside_bb).
         // For Phi incoming `(pred_bb, val)`, dominance must cover `pred_bb`.
@@ -534,9 +558,9 @@ pub fn sink_cold_guard_spills_with_context(
                                 && kept_stores_after.iter().all(|&(sa, s_sz)| {
                                     !ptr_may_alias(&b_origins, *addr, load_sz, sa, s_sz, globals)
                                 })
-                                && kept_escaped_slot_stores.iter().all(|&es| {
-                                    !escaped_slot_may_alias(&b_origins, *addr, es)
-                                })
+                                && kept_escaped_slot_stores
+                                    .iter()
+                                    .all(|&es| !escaped_slot_may_alias(&b_origins, *addr, es))
                         }
                         _ if is_sinkable_pure_inst(inst, &escaped, &kept_slots_written) => inst
                             .dst()
@@ -557,7 +581,8 @@ pub fn sink_cold_guard_spills_with_context(
                             }
                             if let Some(c_inst) = fn_consts.get(v) {
                                 let stays_outside = ext_uses.get(v).is_some_and(|us| {
-                                    us.iter().any(|&ub| ub != b_id && !cfg.dominates(target_id, ub))
+                                    us.iter()
+                                        .any(|&ub| ub != b_id && !cfg.dominates(target_id, ub))
                                 }) || kept_uses.contains(v);
                                 if stays_outside {
                                     let nv = next_val;
@@ -584,9 +609,8 @@ pub fn sink_cold_guard_spills_with_context(
                                 // are already inside `target_id` and not in `kept_uses`!
                                 let stays_outside = kept_uses.contains(v)
                                     || ext_uses.get(v).is_some_and(|us| {
-                                        us.iter().any(|&ub| {
-                                            ub != b_id && !cfg.dominates(target_id, ub)
-                                        })
+                                        us.iter()
+                                            .any(|&ub| ub != b_id && !cfg.dominates(target_id, ub))
                                     });
                                 if stays_outside {
                                     let nv = next_val;
@@ -699,7 +723,8 @@ pub fn sink_cold_guard_spills_with_context(
                             for inst in &mut bb.insts {
                                 if let IrInst::Phi { incoming, .. } = inst {
                                     for (pred_bb, v) in incoming {
-                                        if *pred_bb != b_id && cfg.dominates(target_id, *pred_bb)
+                                        if *pred_bb != b_id
+                                            && cfg.dominates(target_id, *pred_bb)
                                             && let Some(&nv) = gvn_remap.get(v)
                                         {
                                             *v = nv;
@@ -735,7 +760,9 @@ pub fn sink_cold_guard_spills_with_context(
                     sunk_rev.reverse();
                     let mut to_insert = gvn_loc_clones;
                     to_insert.extend(sunk_rev);
-                    func.blocks[target_idx].insts.splice(phi_end..phi_end, to_insert);
+                    func.blocks[target_idx]
+                        .insts
+                        .splice(phi_end..phi_end, to_insert);
 
                     modified_targets.push(target_idx);
                     round_changed = true;
@@ -875,7 +902,7 @@ pub fn sink_cold_guard_spills_with_context(
 }
 
 /// Verifies that no instruction in `insts` conflicts with sinking a non-volatile `LoadPtr(addr, load_sz)`.
-pub(super) fn insts_invariant_for_load(
+pub fn insts_invariant_for_load(
     insts: &[IrInst],
     origins: &HashMap<ValueId, PtrOrigin>,
     escaped: &[bool],
@@ -935,8 +962,12 @@ pub fn sink_cold_loads_with_context(
         let cfg = Cfg::build(func);
         let escaped = collect_escaped_slots(func);
         let origins = compute_ptr_origins(func, &escaped, None);
-        let id_to_idx: HashMap<BlockId, usize> =
-            func.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
+        let id_to_idx: HashMap<BlockId, usize> = func
+            .blocks
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b.id, i))
+            .collect();
 
         let mut use_blocks: HashMap<ValueId, Vec<BlockId>> = HashMap::new();
         let mut phi_blocks: HashMap<ValueId, HashSet<BlockId>> = HashMap::new();
@@ -1108,7 +1139,7 @@ pub fn schedule_loads_near_use(func: &mut IrFunction) -> bool {
     schedule_loads_near_use_with_context(func, &[], &[], &[], &[])
 }
 
-pub(super) fn is_movable_pure_for_schedule(inst: &IrInst) -> bool {
+pub fn is_movable_pure_for_schedule(inst: &IrInst) -> bool {
     match inst {
         IrInst::AddrLocal { .. }
         | IrInst::AddrGlobal { .. }
@@ -1266,9 +1297,7 @@ pub fn schedule_loads_near_use_with_context(
                         }
                     }
                     acc_idx.is_some_and(|ai| {
-                        args.iter()
-                            .enumerate()
-                            .all(|(i, &v)| i == ai || v != dst)
+                        args.iter().enumerate().all(|(i, &v)| i == ai || v != dst)
                     })
                 }),
                 _ => false,
@@ -1320,8 +1349,7 @@ pub fn schedule_loads_near_use_with_context(
                                     &func.blocks[bi].term,
                                     Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } if *v == md
                                 );
-                                let used_later =
-                                    term_uses || tail.iter().any(|t| t.uses_val(md));
+                                let used_later = term_uses || tail.iter().any(|t| t.uses_val(md));
                                 if used_later {
                                     ok = false;
                                     break;

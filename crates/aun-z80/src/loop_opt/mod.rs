@@ -5,27 +5,22 @@
 
 mod countdown;
 mod countdown_u16;
-mod iv_reduce;
 mod local_ssa;
 mod mem_coalesce;
 mod osr_byte_copy;
 mod reassoc_shift;
-mod sink_schedule;
-mod smc;
 
 #[cfg(test)]
 mod tests;
 
+pub use aun_ir::loop_opt::*;
 use aun_ir::*;
 pub use countdown::*;
 pub use countdown_u16::*;
-pub use iv_reduce::*;
 pub use local_ssa::*;
 pub use mem_coalesce::*;
 pub use osr_byte_copy::*;
 pub use reassoc_shift::*;
-pub use sink_schedule::*;
-use smc::*;
 
 /// Target-independent MIR loop and SSA pre-lowering passes (Phase 1 common group,
 /// staged here before lifting into `aun-ir` one pass at a time).

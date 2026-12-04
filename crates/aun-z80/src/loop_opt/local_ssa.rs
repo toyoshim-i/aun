@@ -83,9 +83,7 @@ pub(super) fn sink_branch_cmp_to_end(func: &mut IrFunction) -> bool {
             && func.blocks[bb_idx].insts[cmp_ii + 1..].iter().all(|inst| {
                 matches!(
                     inst,
-                    IrInst::ConstInt { .. }
-                        | IrInst::ConstBool { .. }
-                        | IrInst::StoreLocal { .. }
+                    IrInst::ConstInt { .. } | IrInst::ConstBool { .. } | IrInst::StoreLocal { .. }
                 )
             })
             && tail_slots
@@ -120,7 +118,10 @@ pub(super) fn sink_branch_cmp_to_end(func: &mut IrFunction) -> bool {
                             | IrInst::AddrGlobal { .. }
                             | IrInst::FieldAddr { .. }
                             | IrInst::LoadLocal { .. }
-                            | IrInst::LoadPtr { volatile: false, .. }
+                            | IrInst::LoadPtr {
+                                volatile: false,
+                                ..
+                            }
                     ) {
                         insert_pos = k;
                         func.blocks[bb_idx].insts[k].for_each_use(|v| {
@@ -174,8 +175,12 @@ pub fn rematerialize_cross_block_local_loads(func: &mut IrFunction) -> bool {
     }
     let escaped = func.escaped_locals();
     let cfg = Cfg::build(func);
-    let idx_of: HashMap<BlockId, usize> =
-        func.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
+    let idx_of: HashMap<BlockId, usize> = func
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.id, i))
+        .collect();
     let block_stores: Vec<HashSet<SlotId>> = func
         .blocks
         .iter()
@@ -208,7 +213,12 @@ pub fn rematerialize_cross_block_local_loads(func: &mut IrFunction) -> bool {
     let mut fields: HashMap<ValueId, (ValueId, u16, usize)> = HashMap::new();
     for (bi, bb) in func.blocks.iter().enumerate() {
         for inst in &bb.insts {
-            if let IrInst::FieldAddr { dst, base, byte_offset } = inst {
+            if let IrInst::FieldAddr {
+                dst,
+                base,
+                byte_offset,
+            } = inst
+            {
                 let root = if loads.contains_key(base) {
                     Some((*base, 0u16))
                 } else {
@@ -306,7 +316,9 @@ pub fn rematerialize_cross_block_local_loads(func: &mut IrFunction) -> bool {
             *t = nv;
         }
         match field_off {
-            None => block.insts.insert(upto, IrInst::LoadLocal { dst: nv, slot, ty }),
+            None => block
+                .insts
+                .insert(upto, IrInst::LoadLocal { dst: nv, slot, ty }),
             Some(off) => {
                 let base = next_val;
                 next_val += 1;
@@ -318,7 +330,14 @@ pub fn rematerialize_cross_block_local_loads(func: &mut IrFunction) -> bool {
                         byte_offset: off,
                     },
                 );
-                block.insts.insert(upto, IrInst::LoadLocal { dst: base, slot, ty });
+                block.insts.insert(
+                    upto,
+                    IrInst::LoadLocal {
+                        dst: base,
+                        slot,
+                        ty,
+                    },
+                );
             }
         }
         changed = true;
@@ -339,25 +358,36 @@ pub fn sink_join_copies_into_preds(func: &mut IrFunction) -> bool {
     let n_slots = func.locals.len();
     let escaped = func.escaped_locals();
     let cfg = Cfg::build(func);
-    let idx_of: HashMap<BlockId, usize> =
-        func.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
+    let idx_of: HashMap<BlockId, usize> = func
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.id, i))
+        .collect();
     let mut changed = false;
     for ji in 0..func.blocks.len() {
         let jid = func.blocks[ji].id;
         // `v = load p; store h, v` at the top of the join, before anything touching `p` or `h`.
         let insts = &func.blocks[ji].insts;
-        let Some(li) = insts.iter().position(|i| matches!(i, IrInst::LoadLocal { .. })) else {
+        let Some(li) = insts
+            .iter()
+            .position(|i| matches!(i, IrInst::LoadLocal { .. }))
+        else {
             continue;
         };
-        let (IrInst::LoadLocal { dst: v, slot: p, ty }, Some(IrInst::StoreLocal { slot: h, val, .. })) =
-            (&insts[li], insts.get(li + 1))
+        let (
+            IrInst::LoadLocal {
+                dst: v,
+                slot: p,
+                ty,
+            },
+            Some(IrInst::StoreLocal { slot: h, val, .. }),
+        ) = (&insts[li], insts.get(li + 1))
         else {
             continue;
         };
         let (v, p, h, ty) = (*v, *p, *h, ty.clone());
-        let touches = |i: &IrInst, s: SlotId| {
-            matches!(i, IrInst::LoadLocal { slot, .. } | IrInst::StoreLocal { slot, .. } | IrInst::AddrLocal { slot, .. } if *slot == s)
-        };
+        let touches = |i: &IrInst, s: SlotId| matches!(i, IrInst::LoadLocal { slot, .. } | IrInst::StoreLocal { slot, .. } | IrInst::AddrLocal { slot, .. } if *slot == s);
         if *val != v
             || p == h
             || (p as usize) < func.param_count
@@ -420,9 +450,10 @@ pub fn sink_join_copies_into_preds(func: &mut IrFunction) -> bool {
                 break;
             }
             // `p = h` with `h` unchanged since that load passes `h` through.
-            let passes_h = pb.insts[..si].iter().rposition(|i| touches(i, h)).is_some_and(|k| {
-                matches!(&pb.insts[k], IrInst::LoadLocal { dst, .. } if dst == x)
-            });
+            let passes_h = pb.insts[..si]
+                .iter()
+                .rposition(|i| touches(i, h))
+                .is_some_and(|k| matches!(&pb.insts[k], IrInst::LoadLocal { dst, .. } if dst == x));
             plan.push((pi, si, passes_h));
         }
         let p_stores = func
@@ -441,7 +472,8 @@ pub fn sink_join_copies_into_preds(func: &mut IrFunction) -> bool {
         for (pi, si, passes_h) in plan {
             if passes_h {
                 func.blocks[pi].insts.remove(si);
-            } else if let IrInst::StoreLocal { slot, ty: sty, .. } = &mut func.blocks[pi].insts[si] {
+            } else if let IrInst::StoreLocal { slot, ty: sty, .. } = &mut func.blocks[pi].insts[si]
+            {
                 *slot = h;
                 *sty = ty.clone();
             }
@@ -729,11 +761,21 @@ pub fn access_ref_locals_directly(func: &mut IrFunction) -> bool {
     for bb in &func.blocks {
         for inst in &bb.insts {
             let direct = match inst {
-                IrInst::LoadPtr { addr, ty, volatile: false, .. } => addr_of
+                IrInst::LoadPtr {
+                    addr,
+                    ty,
+                    volatile: false,
+                    ..
+                } => addr_of
                     .get(addr)
                     .is_some_and(|s| matches!(ty, IrType::Ref { .. }) && ref_locals.contains_key(s))
                     .then_some(*addr),
-                IrInst::StorePtr { addr, val, ty, volatile: false } => addr_of
+                IrInst::StorePtr {
+                    addr,
+                    val,
+                    ty,
+                    volatile: false,
+                } => addr_of
                     .get(addr)
                     .is_some_and(|_| matches!(ty, IrType::Ref { .. }) && val != addr)
                     .then_some(*addr),
@@ -763,12 +805,20 @@ pub fn access_ref_locals_directly(func: &mut IrFunction) -> bool {
                 IrInst::AddrLocal { dst, .. } => return !addr_of.contains_key(dst),
                 IrInst::LoadPtr { dst, addr, ty, .. } => {
                     if let Some(&slot) = addr_of.get(addr) {
-                        *inst = IrInst::LoadLocal { dst: *dst, slot, ty: ty.clone() };
+                        *inst = IrInst::LoadLocal {
+                            dst: *dst,
+                            slot,
+                            ty: ty.clone(),
+                        };
                     }
                 }
                 IrInst::StorePtr { addr, val, ty, .. } => {
                     if let Some(&slot) = addr_of.get(addr) {
-                        *inst = IrInst::StoreLocal { slot, val: *val, ty: ty.clone() };
+                        *inst = IrInst::StoreLocal {
+                            slot,
+                            val: *val,
+                            ty: ty.clone(),
+                        };
                     }
                 }
                 _ => {}
@@ -892,10 +942,22 @@ pub fn coalesce_phi_copies(func: &mut IrFunction) -> bool {
 /// other's current value while the other is still needed, or a value read from one is used
 /// after a write to the other (the backend may read it from the slot lazily).
 pub(super) fn slots_interfere(func: &IrFunction, a: SlotId, b: SlotId) -> bool {
-    let bit = |slot: SlotId| if slot == a { 1u8 } else if slot == b { 2 } else { 0 };
+    let bit = |slot: SlotId| {
+        if slot == a {
+            1u8
+        } else if slot == b {
+            2
+        } else {
+            0
+        }
+    };
     let cfg = Cfg::build(func);
-    let idx: HashMap<BlockId, usize> =
-        func.blocks.iter().enumerate().map(|(i, bb)| (bb.id, i)).collect();
+    let idx: HashMap<BlockId, usize> = func
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(i, bb)| (bb.id, i))
+        .collect();
 
     // Per block: values loaded from either slot, and for each store whether it writes the
     // other slot's current value.
@@ -1093,9 +1155,9 @@ pub(super) fn promote_multi_use_ssa_to_slots(
                     // Do not materialize 1-byte `LoadPtr` values that feed a `StorePtr` (preserves
                     // `ByteCopyLoop` pattern recognition in `analysis::detect_byte_copy_loops`).
                     let feeds_store_ptr = func.blocks.iter().any(|b| {
-                        b.insts.iter().any(|u| {
-                            matches!(u, IrInst::StorePtr { val, .. } if *val == *dst)
-                        })
+                        b.insts
+                            .iter()
+                            .any(|u| matches!(u, IrInst::StorePtr { val, .. } if *val == *dst))
                     });
                     if !feeds_store_ptr {
                         defs.insert(*dst, (bi, ii, DefKind::Computed(ty.clone())));
@@ -1154,14 +1216,16 @@ pub(super) fn promote_multi_use_ssa_to_slots(
                 .map(|&(_, oii)| oii.unwrap_or(func.blocks[def_bi].insts.len()))
                 .max()
                 .unwrap_or(def_ii);
-            func.blocks[def_bi].insts[def_ii + 1..last_ii].iter().any(|i| {
-                matches!(
-                    i,
-                    IrInst::Call { .. }
-                        | IrInst::CallIndirect { .. }
-                        | IrInst::ExternCall { .. }
-                )
-            })
+            func.blocks[def_bi].insts[def_ii + 1..last_ii]
+                .iter()
+                .any(|i| {
+                    matches!(
+                        i,
+                        IrInst::Call { .. }
+                            | IrInst::CallIndirect { .. }
+                            | IrInst::ExternCall { .. }
+                    )
+                })
         };
         if !cross_bb && !same_bb_across_call {
             continue;
@@ -1372,8 +1436,12 @@ pub fn thread_short_circuit_joins(func: &mut IrFunction) -> bool {
                 *val_uses.entry(v).or_insert(0) += 1;
             }
         }
-        let bb_map: HashMap<BlockId, usize> =
-            func.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
+        let bb_map: HashMap<BlockId, usize> = func
+            .blocks
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b.id, i))
+            .collect();
 
         let mut target_join: Option<(BlockId, SlotId, BlockId, BlockId, Vec<usize>)> = None;
         for bb in &func.blocks {

@@ -6,6 +6,7 @@ pub mod finite;
 pub mod gvn;
 pub mod inline;
 pub mod licm;
+pub mod loop_opt;
 pub mod opt;
 pub mod osr;
 pub mod outline;
