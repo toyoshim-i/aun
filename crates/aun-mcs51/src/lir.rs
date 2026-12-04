@@ -1147,3 +1147,342 @@ fn format_inst(out: &mut String, inst: &Mcs51Inst) {
         }
     }
 }
+
+#[derive(Debug, Clone, Copy, Default)]
+struct RegClobbers {
+    acc: bool,
+    b: bool,
+    dptr: bool,
+}
+
+impl RegClobbers {
+    const ALL: Self = Self {
+        acc: true,
+        b: true,
+        dptr: true,
+    };
+
+    fn merge(&mut self, other: Self) -> bool {
+        let mut changed = false;
+        if other.acc && !self.acc {
+            self.acc = true;
+            changed = true;
+        }
+        if other.b && !self.b {
+            self.b = true;
+            changed = true;
+        }
+        if other.dptr && !self.dptr {
+            self.dptr = true;
+            changed = true;
+        }
+        changed
+    }
+}
+
+fn mark_direct_clobber(da: u8, c: &mut RegClobbers) {
+    match da {
+        0xE0 => c.acc = true,
+        0xF0 => c.b = true,
+        0x82 | 0x83 | 0xA2 => c.dptr = true,
+        _ => {}
+    }
+}
+
+fn mark_op_clobber(op: &str, c: &mut RegClobbers) {
+    let u = op.trim().to_ascii_uppercase();
+    match u.as_str() {
+        "A" | "ACC" | "0XE0" => c.acc = true,
+        "B" | "0XF0" => c.b = true,
+        "DPL" | "DPH" | "DPTR" | "0X82" | "0X83" | "XBUS_AUX" | "0XA2" => c.dptr = true,
+        _ => {
+            if let Some(da) = parse_u8_hex_or_dec(&u) {
+                mark_direct_clobber(da, c);
+                if (0xE0..=0xE7).contains(&da) {
+                    c.acc = true;
+                } else if (0xF0..=0xF7).contains(&da) {
+                    c.b = true;
+                }
+            }
+        }
+    }
+}
+
+fn inst_reg_clobbers(inst: &Mcs51Inst) -> (RegClobbers, Option<&str>) {
+    let mut c = RegClobbers::default();
+    match inst {
+        Mcs51Inst::MovDptrImm(_)
+        | Mcs51Inst::MovxDptrA
+        | Mcs51Inst::MovxDptr1IncA
+        | Mcs51Inst::IncDptr => {
+            c.dptr = true;
+        }
+        Mcs51Inst::MovADirect(_)
+        | Mcs51Inst::MovAImm(_)
+        | Mcs51Inst::MovARn(_)
+        | Mcs51Inst::ClrA => {
+            c.acc = true;
+        }
+        Mcs51Inst::MovDirectA(d)
+        | Mcs51Inst::MovDirectRn(d, _)
+        | Mcs51Inst::MovDirectImm(d, _)
+        | Mcs51Inst::MovDirectDirect(d, _) => {
+            mark_direct_clobber(*d, &mut c);
+        }
+        Mcs51Inst::MovxADptr => {
+            c.acc = true;
+            c.dptr = true;
+        }
+        Mcs51Inst::Lcall(t) | Mcs51Inst::Acall(t) => {
+            return (c, Some(t.as_str()));
+        }
+        Mcs51Inst::MovRnA(_)
+        | Mcs51Inst::MovRnDirect(_, _)
+        | Mcs51Inst::MovRnImm(_, _)
+        | Mcs51Inst::Ljmp(_)
+        | Mcs51Inst::Sjmp(_)
+        | Mcs51Inst::Ajmp(_)
+        | Mcs51Inst::CondJump(_, _)
+        | Mcs51Inst::BitJump { .. }
+        | Mcs51Inst::DjnzDirect { .. }
+        | Mcs51Inst::DjnzReg { .. }
+        | Mcs51Inst::Ret
+        | Mcs51Inst::Reti => {}
+        Mcs51Inst::Raw { mnem, ops } => match mnem.as_str() {
+            "mul" | "div" => {
+                c.acc = true;
+                c.b = true;
+            }
+            "movc" => {
+                c.acc = true;
+            }
+            "movx" => {
+                c.acc = true;
+                c.dptr = true;
+            }
+            "add" | "addc" | "subb" | "rl" | "rlc" | "rr" | "rrc" | "swap" | "da" => {
+                c.acc = true;
+            }
+            "xch" | "xchd" => {
+                c.acc = true;
+                if let Some(op1) = ops.get(1) {
+                    mark_op_clobber(op1, &mut c);
+                }
+            }
+            "anl" | "orl" | "xrl" | "inc" | "dec" | "clr" | "cpl" | "setb" | "mov" | "pop" => {
+                if let Some(op0) = ops.first() {
+                    mark_op_clobber(op0, &mut c);
+                }
+            }
+            "cjne" | "push" | "nop" => {}
+            _ => {
+                c = RegClobbers::ALL;
+            }
+        },
+    }
+    (c, None)
+}
+
+fn is_push_of(item: Option<&Mcs51Item>, reg: &str) -> bool {
+    matches!(
+        item,
+        Some(Mcs51Item::Inst(Mcs51Inst::Raw { mnem, ops }))
+            if mnem == "push" && ops.len() == 1 && ops[0].eq_ignore_ascii_case(reg)
+    )
+}
+
+fn is_pop_of(item: Option<&Mcs51Item>, reg: &str) -> bool {
+    matches!(
+        item,
+        Some(Mcs51Item::Inst(Mcs51Inst::Raw { mnem, ops }))
+            if mnem == "pop" && ops.len() == 1 && ops[0].eq_ignore_ascii_case(reg)
+    )
+}
+
+/// Omits unused `acc`, `b`, and `dpl`/`dph` register saves/restores from ISR prologues
+/// and epilogues after scanning each ISR body and its transitive callees (#215).
+pub fn prune_unused_isr_saves(program: &aun_ir::IrProgram, items: &mut Vec<Mcs51Item>) {
+    let mut isr_labels: HashSet<String> = HashSet::new();
+    let mut fn_labels: HashSet<String> = HashSet::new();
+    for f in &program.functions {
+        if f.is_test || f.blocks.is_empty() {
+            continue;
+        }
+        let lbl = crate::codegen::fn_label(program, f.id);
+        if program.is_isr_root(f) {
+            isr_labels.insert(lbl.clone());
+        }
+        fn_labels.insert(lbl);
+    }
+    if isr_labels.is_empty() {
+        return;
+    }
+
+    // Identify top-level labels (user functions, naked bodies, runtime helpers).
+    let mut top_labels: HashSet<String> = fn_labels.clone();
+    for (&ext_id, body) in &program.naked_bodies {
+        let lbl = body
+            .export_name
+            .clone()
+            .unwrap_or_else(|| format!("_{}", program.externs[ext_id as usize].name));
+        top_labels.insert(lbl);
+    }
+    for item in items.iter() {
+        if let Mcs51Item::Label(l) = item
+            && l.starts_with("__aun_")
+            && !matches!(l.as_str(), "__aun_start" | "__aun_halt")
+        {
+            top_labels.insert(l.clone());
+        }
+    }
+
+    // Track ISR prologue/epilogue save/restore item indices so they are excluded from clobber
+    // analysis and can be selectively removed.
+    #[derive(Default)]
+    struct IsrSaves {
+        acc: Vec<usize>,
+        b: Vec<usize>,
+        dptr: Vec<usize>,
+    }
+    let mut isr_saves: HashMap<String, IsrSaves> = HashMap::new();
+    let mut excluded_indices: HashSet<usize> = HashSet::new();
+
+    let mut cur_fn: Option<String> = None;
+    for i in 0..items.len() {
+        match &items[i] {
+            Mcs51Item::Org(_) | Mcs51Item::Db(_) | Mcs51Item::Dw(_) | Mcs51Item::Ds(_) => {
+                cur_fn = None;
+            }
+            Mcs51Item::Label(l) => {
+                if top_labels.contains(l) {
+                    cur_fn = Some(l.clone());
+                    if isr_labels.contains(l)
+                        && is_push_of(items.get(i + 1), "psw")
+                        && is_push_of(items.get(i + 2), "acc")
+                        && is_push_of(items.get(i + 3), "b")
+                        && is_push_of(items.get(i + 4), "dpl")
+                        && is_push_of(items.get(i + 5), "dph")
+                    {
+                        let entry = isr_saves.entry(l.clone()).or_default();
+                        entry.acc.push(i + 2);
+                        entry.b.push(i + 3);
+                        entry.dptr.push(i + 4);
+                        entry.dptr.push(i + 5);
+                        excluded_indices.extend([i + 1, i + 2, i + 3, i + 4, i + 5]);
+                    }
+                } else if l.starts_with("__g_") {
+                    cur_fn = None;
+                }
+            }
+            Mcs51Item::Inst(Mcs51Inst::Reti) => {
+                if let Some(ref fname) = cur_fn
+                    && isr_labels.contains(fname)
+                    && i >= 5
+                    && is_pop_of(items.get(i - 5), "dph")
+                    && is_pop_of(items.get(i - 4), "dpl")
+                    && is_pop_of(items.get(i - 3), "b")
+                    && is_pop_of(items.get(i - 2), "acc")
+                    && is_pop_of(items.get(i - 1), "psw")
+                {
+                    let entry = isr_saves.entry(fname.clone()).or_default();
+                    entry.dptr.push(i - 5);
+                    entry.dptr.push(i - 4);
+                    entry.b.push(i - 3);
+                    entry.acc.push(i - 2);
+                    excluded_indices.extend([i - 5, i - 4, i - 3, i - 2, i - 1]);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Compute direct clobbers and call edges per top-level function/helper.
+    let mut clobbers: HashMap<String, RegClobbers> = HashMap::new();
+    let mut callees: HashMap<String, Vec<String>> = HashMap::new();
+    let mut cur_fn: Option<String> = None;
+    for (i, item) in items.iter().enumerate() {
+        match item {
+            Mcs51Item::Org(_) | Mcs51Item::Db(_) | Mcs51Item::Dw(_) | Mcs51Item::Ds(_) => {
+                cur_fn = None;
+            }
+            Mcs51Item::Label(l) => {
+                if top_labels.contains(l) {
+                    cur_fn = Some(l.clone());
+                    clobbers.entry(l.clone()).or_default();
+                } else if l.starts_with("__g_") {
+                    cur_fn = None;
+                }
+            }
+            Mcs51Item::Inst(inst) => {
+                if excluded_indices.contains(&i) {
+                    continue;
+                }
+                if let Some(ref fname) = cur_fn {
+                    let (c, call_target) = inst_reg_clobbers(inst);
+                    clobbers.entry(fname.clone()).or_default().merge(c);
+                    if let Some(target) = call_target {
+                        if top_labels.contains(target) {
+                            callees
+                                .entry(fname.clone())
+                                .or_default()
+                                .push(target.to_string());
+                        } else {
+                            // Unknown external callee: conservatively preserve all registers.
+                            clobbers
+                                .entry(fname.clone())
+                                .or_default()
+                                .merge(RegClobbers::ALL);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Fixed-point transitive propagation over the call graph.
+    let fn_keys: Vec<String> = clobbers.keys().cloned().collect();
+    for _ in 0..fn_keys.len().max(1) {
+        let mut changed = false;
+        for f in &fn_keys {
+            if let Some(targets) = callees.get(f) {
+                let mut combined = *clobbers.get(f).unwrap();
+                for t in targets {
+                    if let Some(&tc) = clobbers.get(t) {
+                        combined.merge(tc);
+                    } else {
+                        combined.merge(RegClobbers::ALL);
+                    }
+                }
+                if clobbers.get_mut(f).unwrap().merge(combined) {
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut remove: HashSet<usize> = HashSet::new();
+    for (isr, saves) in &isr_saves {
+        let c = clobbers.get(isr).copied().unwrap_or(RegClobbers::ALL);
+        if !c.b {
+            remove.extend(&saves.b);
+        }
+        if !c.dptr {
+            remove.extend(&saves.dptr);
+        }
+        if !c.acc {
+            remove.extend(&saves.acc);
+        }
+    }
+    if remove.is_empty() {
+        return;
+    }
+    let mut idx = 0usize;
+    items.retain(|_| {
+        let keep = !remove.contains(&idx);
+        idx += 1;
+        keep
+    });
+}

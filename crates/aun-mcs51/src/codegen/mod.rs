@@ -2069,6 +2069,7 @@ pub fn compile(program: &IrProgram, opts: CompileOptions) -> Result<Mcs51Output,
     let mut lir_items = crate::lir::parse_lir(&cg.asm);
     if opts.release {
         crate::lir::peephole_optimize(&mut lir_items);
+        crate::lir::prune_unused_isr_saves(&prog, &mut lir_items);
         crate::lir::relax_branches(&mut lir_items);
     }
     let (fn_cycles, fn_wcet_cycles) = crate::timing::estimate_program_cycles(&prog, &lir_items);

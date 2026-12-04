@@ -1530,3 +1530,87 @@ fn ch559_e2e_issue214_fused_cjne_branch() {
         }
     }
 }
+
+#[test]
+fn ch559_e2e_issue215_isr_omits_unused_reg_saves() {
+    let src = r#"
+        target ch559 : mcs51 {
+            space Data  : data  @ 0x08..0x7F;
+            space IData : idata @ 0x80..0xFF;
+            space XData : xdata @ 0x0000..0x17FF;
+            space Sfr   : sfr   @ 0x80..0xFF;
+            space Bit   : bit   @ 0x80..0xFF;
+            stack IStack @ 0x80..0xFF;
+
+            interrupt_controller Ch559Int {
+                disable => asm!("clr EA");
+                enable  => asm!("setb EA");
+                source Timer0 @ irq(1);
+            }
+        }
+
+        volatile static mut TMOD: u8 in Sfr @ 0x89;
+        volatile static mut TL0: u8 in Sfr @ 0x8A;
+        volatile static mut TH0: u8 in Sfr @ 0x8C;
+        volatile static mut TR0: bool in Bit @ 0x8C;
+        volatile static mut ET0: bool in Bit @ 0xA9;
+        volatile static mut EA: bool in Bit @ 0xAF;
+
+        volatile static mut TICKS: u16 in Data @ 0x10;
+        static mut OUT_X: [u8; 4] in XData @ 0x0100;
+
+        #[interrupt(Timer0, using(1))]
+        fn timer0_isr() {
+            TICKS = TICKS +% 1u16;
+        }
+
+        pub fn main() {
+            TICKS = 0u16;
+            TMOD = 0x02u8;
+            TH0 = 0xF0u8;
+            TL0 = 0xF0u8;
+            ET0 = true;
+            EA = true;
+            TR0 = true;
+
+            while TICKS < 5u16 {}
+
+            TR0 = false;
+            EA = false;
+            OUT_X[0] = (TICKS & 0xFFu16) as u8;
+            OUT_X[1] = (TICKS >> 8u16) as u8;
+        }
+    "#;
+
+    let (out, sim) = compile_and_run_ch559(src, 100_000, true);
+    assert!(
+        sim.memory.xram[0x0100] >= 5,
+        "expected timer0_isr to increment TICKS at least 5 times, got {}",
+        sim.memory.xram[0x0100]
+    );
+    let fn_start = out
+        .asm_listing
+        .find("__fn_timer0_isr:")
+        .expect("timer0_isr label should exist");
+    let fn_asm = &out.asm_listing[fn_start..];
+    let fn_end = fn_asm
+        .find("\nmain:")
+        .or_else(|| fn_asm.find("\n__fn_"))
+        .unwrap_or(fn_asm.len());
+    let body = &fn_asm[..fn_end];
+    assert!(
+        !body.contains("push b") && !body.contains("pop b"),
+        "expected unused `b` save/restore omitted in timer0_isr:\n{body}"
+    );
+    assert!(
+        !body.contains("push dpl")
+            && !body.contains("push dph")
+            && !body.contains("pop dpl")
+            && !body.contains("pop dph"),
+        "expected unused `dpl`/`dph` save/restore omitted in timer0_isr:\n{body}"
+    );
+    assert!(
+        body.contains("push psw") && body.contains("pop psw"),
+        "expected `psw` save/restore preserved in timer0_isr:\n{body}"
+    );
+}
