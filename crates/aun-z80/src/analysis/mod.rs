@@ -258,9 +258,10 @@ impl FnAnalysis {
     /// Returns `true` when this function emits a fast static-`IX` entry (`{sym}` or `{sym}__ix`).
     pub fn uses_ix_static_fast_entry(&self, check_bounds: bool) -> bool {
         self.has_ix_static_fast_entry
-            && self.ix_static_elem.as_ref().is_some_and(|ise| {
-                ise.hoist_param.is_some() && (!check_bounds || ise.len == 0)
-            })
+            && self
+                .ix_static_elem
+                .as_ref()
+                .is_some_and(|ise| ise.hoist_param.is_some() && (!check_bounds || ise.len == 0))
     }
 
     /// Returns `true` when all callers use the fast static-`IX` entry so the wrapper can be omitted.
@@ -479,7 +480,10 @@ impl ProgramAnalysis {
                 }
                 for bb in &caller.blocks {
                     for inst in &bb.insts {
-                        let IrInst::Call { func: cid, args, .. } = inst else {
+                        let IrInst::Call {
+                            func: cid, args, ..
+                        } = inst
+                        else {
                             continue;
                         };
                         let cidx = *cid as usize;
@@ -563,9 +567,8 @@ impl ProgramAnalysis {
                     && !pstats.in_loop
                     && !pstats.in_call
                     && pstats.only_entry_bb
-                    && !pstats.has_store
-                    && pstats.access_count <= 4
-                    && pstats.all_byte_reads;
+                    && ((!pstats.has_store && pstats.access_count <= 4 && pstats.all_byte_reads)
+                        || (pslot == 0 && pstats.access_count <= 1 && pstats.max_disp <= 3));
                 if drop_for_hotter_loop || drop_cold_prefix {
                     ix_param_slot = None;
                     ix_param_alias_slots.clear();
@@ -593,7 +596,8 @@ impl ProgramAnalysis {
                         strict_ise.clone()
                     } else if let Some(ref ise) = strict_ise
                         && ise.hoist_param.is_some()
-                        && let Some(region) = detect_ix_inner_region_local(program, func, lslot, ise)
+                        && let Some(region) =
+                            detect_ix_inner_region_local(program, func, lslot, ise)
                     {
                         ix_inner_region = Some(region);
                         strict_ise.clone()
@@ -693,8 +697,7 @@ impl ProgramAnalysis {
             {
                 return false;
             }
-            let callee_is_resident =
-                callee.overlay_state.is_none() && callee.owner_state.is_none();
+            let callee_is_resident = callee.overlay_state.is_none() && callee.owner_state.is_none();
             callee_is_resident
                 || (caller.overlay_state == callee.overlay_state
                     && caller.owner_state == callee.owner_state)
@@ -721,15 +724,17 @@ impl ProgramAnalysis {
                 }
                 // Key: (caller_pslot, global, base_offset, elem_size) -> (count, any_in_loop, max_len)
                 type GroupKey = (SlotId, u32, u16, u16);
-                let mut groups: HashMap<GroupKey, (usize, bool, u16)> =
-                    HashMap::new();
+                let mut groups: HashMap<GroupKey, (usize, bool, u16)> = HashMap::new();
                 for bb in &caller.blocks {
                     if !cfg.is_reachable(bb.id) {
                         continue;
                     }
                     let blk_in_lp = in_loop.contains(&bb.id);
                     for inst in &bb.insts {
-                        let IrInst::Call { func: cid, args, .. } = inst else {
+                        let IrInst::Call {
+                            func: cid, args, ..
+                        } = inst
+                        else {
                             continue;
                         };
                         let cidx = *cid as usize;
@@ -796,9 +801,15 @@ impl ProgramAnalysis {
                 if let Some(((pslot, global, base_offset, elem_size), (_, _, max_len))) = groups
                     .into_iter()
                     .filter(|&(_, (cnt, any_lp, _))| any_lp || cnt >= 2)
-                    .max_by_key(|&((pslot, global, base_offset, elem_size), (cnt, any_lp, _))| {
-                        (any_lp, cnt, std::cmp::Reverse((pslot, global, base_offset, elem_size)))
-                    })
+                    .max_by_key(
+                        |&((pslot, global, base_offset, elem_size), (cnt, any_lp, _))| {
+                            (
+                                any_lp,
+                                cnt,
+                                std::cmp::Reverse((pslot, global, base_offset, elem_size)),
+                            )
+                        },
+                    )
                 {
                     let allow_narrow = (max_len > 0 && max_len <= 256)
                         || program.type_size(&caller.locals[pslot as usize].ty) == 1;
@@ -855,7 +866,10 @@ impl ProgramAnalysis {
                         };
                         caller.blocks.iter().enumerate().any(|(bb_idx, bb)| {
                             bb.insts.iter().enumerate().any(|(inst_idx, inst)| {
-                                let IrInst::Call { func: cid, args, .. } = inst else {
+                                let IrInst::Call {
+                                    func: cid, args, ..
+                                } = inst
+                                else {
                                     return false;
                                 };
                                 if *cid as usize != cidx {
@@ -997,11 +1011,9 @@ impl ProgramAnalysis {
                 ) {
                     fns[i].iy_local_slot = Some(pair);
                     fns[i].iy_bb_ptrs.clear();
-                } else if let Some(v) = detect_iy_fn_ptr(
-                    program,
-                    func,
-                    fns[i].ix_static_elem.as_ref(),
-                ) {
+                } else if let Some(v) =
+                    detect_iy_fn_ptr(program, func, fns[i].ix_static_elem.as_ref())
+                {
                     fns[i].iy_fn_ptr = Some(v);
                     fns[i].iy_bb_ptrs.clear();
                 } else {
@@ -1034,7 +1046,10 @@ impl ProgramAnalysis {
             let mut needs_inner_spill = false;
             for (bb_idx, bb) in caller.blocks.iter().enumerate() {
                 for (inst_idx, inst) in bb.insts.iter().enumerate() {
-                    let IrInst::Call { func: cid, args, .. } = inst else {
+                    let IrInst::Call {
+                        func: cid, args, ..
+                    } = inst
+                    else {
                         continue;
                     };
                     let cidx = *cid as usize;

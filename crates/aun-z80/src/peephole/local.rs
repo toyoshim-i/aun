@@ -480,6 +480,108 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                     continue;
                 }
 
+                // Rule 3f3 (#203): bypass dead 16-bit pair copy into indexed stores:
+                //   ld h, d; ld l, e; ld (ix + d1), l; ld (ix + d2), h  (in either byte order)
+                // -> ld (ix + d1), e; ld (ix + d2), d  (saves 2 B / 8 T when dst pair is dead).
+                if !in_inline_asm
+                    && !in_volatile
+                    && mnemonic == "ld"
+                    && ops.len() == 2
+                    && let Some(n1) = next_non_comment(&kinds, i + 1)
+                    && let RuleKind::Inst {
+                        mnemonic: m1,
+                        ops: ops1,
+                        ..
+                    } = &kinds[n1]
+                    && m1 == "ld"
+                    && ops1.len() == 2
+                    && let Some(n2) = next_non_comment(&kinds, n1 + 1)
+                    && let RuleKind::Inst {
+                        mnemonic: m2,
+                        ops: ops2,
+                        ..
+                    } = &kinds[n2]
+                    && m2 == "ld"
+                    && ops2.len() == 2
+                    && let Some(n3) = next_non_comment(&kinds, n2 + 1)
+                    && let RuleKind::Inst {
+                        mnemonic: m3,
+                        ops: ops3,
+                        ..
+                    } = &kinds[n3]
+                    && m3 == "ld"
+                    && ops3.len() == 2
+                    && !lines[i + 1..n3].iter().any(|l| l.is_barrier())
+                {
+                    let pair_of = |r: &str| -> Option<(char, char)> {
+                        match r.to_ascii_lowercase().as_str() {
+                            "h" | "l" => Some(('h', 'l')),
+                            "d" | "e" => Some(('d', 'e')),
+                            "b" | "c" => Some(('b', 'c')),
+                            _ => None,
+                        }
+                    };
+                    let d0 = ops[0].trim().to_ascii_lowercase();
+                    let s0 = ops[1].trim().to_ascii_lowercase();
+                    let d1 = ops1[0].trim().to_ascii_lowercase();
+                    let s1 = ops1[1].trim().to_ascii_lowercase();
+                    if let (Some((dh, dl)), Some((sh, sl))) = (pair_of(&d0), pair_of(&s0))
+                        && (dh, dl) != (sh, sl)
+                        && ((d0.starts_with(dh)
+                            && s0.starts_with(sh)
+                            && d1.starts_with(dl)
+                            && s1.starts_with(sl))
+                            || (d0.starts_with(dl)
+                                && s0.starts_with(sl)
+                                && d1.starts_with(dh)
+                                && s1.starts_with(sh)))
+                        && (ix_displacement(&ops2[0]).is_some()
+                            || iy_displacement(&ops2[0]).is_some())
+                        && (ix_displacement(&ops3[0]).is_some()
+                            || iy_displacement(&ops3[0]).is_some())
+                    {
+                        let st0 = ops2[1].trim().to_ascii_lowercase();
+                        let st1 = ops3[1].trim().to_ascii_lowercase();
+                        let map_reg = |r: &str| -> Option<&'static str> {
+                            if r.len() == 1 {
+                                let c = r.as_bytes()[0] as char;
+                                if c == dh {
+                                    return Some(match sh {
+                                        'h' => "h",
+                                        'd' => "d",
+                                        _ => "b",
+                                    });
+                                }
+                                if c == dl {
+                                    return Some(match sl {
+                                        'l' => "l",
+                                        'e' => "e",
+                                        _ => "c",
+                                    });
+                                }
+                            }
+                            None
+                        };
+                        if st0 != st1
+                            && let (Some(src0), Some(src1)) = (map_reg(&st0), map_reg(&st1))
+                            && reg_pair_dead_after(lines, 0, lines.len(), n3 + 1, dh, dl)
+                        {
+                            out.push(LirLine::from(b::build(
+                                b::Opcode::Ld,
+                                vec![b::arg(&ops2[0]), b::arg(&src0)],
+                            )));
+                            out.push(LirLine::from(b::build(
+                                b::Opcode::Ld,
+                                vec![b::arg(&ops3[0]), b::arg(&src1)],
+                            )));
+                            a_is_zero = next_a_is_zero;
+                            changed = true;
+                            i = n3 + 1;
+                            continue;
+                        }
+                    }
+                }
+
                 // Rule 3g: `ld a, <src>; ld <r>, a` -> `ld <r>, <src>` when `A` is dead afterward and
                 // `<src>` is directly encodable for `ld <r>, <src>` (`b/c/d/e/h/l`, `(hl)`, `(ix/iy+d)`, imm).
                 if mnemonic == "ld"

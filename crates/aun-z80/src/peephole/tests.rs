@@ -2200,3 +2200,53 @@ f_live_hl:
         "issue #204: must not clobber live HL for fixed-address SET:\n{got_live_hl}"
     );
 }
+
+#[test]
+fn issue203_tiny_struct_store_avoids_ix_and_bypasses_dead_pair_copy() {
+    let src = r#"
+        struct Pair { x: u16, y: u16 }
+        #[inline(never)]
+        pub fn store_xy(p: &mut Pair, x: u16) { p.x = x; }
+    "#;
+    let program = aun_front::compile_str(0, src).unwrap();
+    let (sdas, _ram, _stack) =
+        crate::compile_z80_sdasz80("store", &program, crate::CompileOptions::release()).unwrap();
+    assert!(
+        !sdas.contains("push ix")
+            && sdas.contains("ld (hl), e")
+            && sdas.contains("inc hl")
+            && sdas.contains("ld (hl), d"),
+        "issue #203: store_xy must store directly via HL without pinning IX:\n{sdas}"
+    );
+
+    let dead_hl = "\
+store_ix:
+    ld h, d
+    ld l, e
+    ld (ix + 0), l
+    ld (ix + 1), h
+    ret ; @live=
+";
+    let got_dead = optimize_asm(dead_hl);
+    assert!(
+        got_dead.contains("ld (ix + 0), e")
+            && got_dead.contains("ld (ix + 1), d")
+            && !got_dead.contains("ld h, d")
+            && !got_dead.contains("ld l, e"),
+        "issue #203: dead HL copy into indexed store must bypass HL:\n{got_dead}"
+    );
+
+    let live_hl = "\
+store_ix_live:
+    ld h, d
+    ld l, e
+    ld (ix + 0), l
+    ld (ix + 1), h
+    ret ; @live=h,l
+";
+    let got_live = optimize_asm(live_hl);
+    assert!(
+        got_live.contains("ld h, d") && got_live.contains("ld l, e"),
+        "issue #203: live HL copy must be preserved:\n{got_live}"
+    );
+}

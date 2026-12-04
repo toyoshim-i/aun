@@ -618,7 +618,10 @@ pub(super) fn detect_ix_local(
                                 b.insts.len()
                             };
                             b.insts[..limit].iter().any(|inst| {
-                                let IrInst::Call { func: cid, args, .. } = inst else {
+                                let IrInst::Call {
+                                    func: cid, args, ..
+                                } = inst
+                                else {
                                     return false;
                                 };
                                 let cidx = *cid as usize;
@@ -658,6 +661,7 @@ pub(super) fn detect_ix_local(
 pub(super) struct IxParamStats {
     pub(super) score: usize,
     pub(super) access_count: usize,
+    pub(super) max_disp: u16,
     pub(super) in_loop: bool,
     pub(super) in_call: bool,
     pub(super) only_entry_bb: bool,
@@ -677,7 +681,7 @@ pub(super) fn ix_param_stats(
         in_loop_bbs.extend(lp.body.iter().copied());
     }
     let mut addr_of_p: HashSet<ValueId> = HashSet::new();
-    let mut ix_vals: HashSet<ValueId> = HashSet::new();
+    let mut ix_vals: HashMap<ValueId, u16> = HashMap::new();
     for &bi in cfg.rpo_indices() {
         let bb = &func.blocks[bi];
         for inst in &bb.insts {
@@ -690,13 +694,20 @@ pub(super) fn ix_param_stats(
                 IrInst::LoadLocal { dst, slot, .. }
                     if *slot == cslot || alias_slots.contains_key(slot) =>
                 {
-                    ix_vals.insert(*dst);
+                    let base_off = alias_slots.get(slot).copied().unwrap_or(0).max(0) as u16;
+                    ix_vals.insert(*dst, base_off);
                 }
                 IrInst::LoadPtr { dst, addr, .. } if addr_of_p.contains(addr) => {
-                    ix_vals.insert(*dst);
+                    ix_vals.insert(*dst, 0);
                 }
-                IrInst::FieldAddr { dst, base, .. } if ix_vals.contains(base) => {
-                    ix_vals.insert(*dst);
+                IrInst::FieldAddr {
+                    dst,
+                    base,
+                    byte_offset,
+                    ..
+                } if ix_vals.contains_key(base) => {
+                    let off = ix_vals[base].saturating_add(*byte_offset);
+                    ix_vals.insert(*dst, off);
                 }
                 _ => {}
             }
@@ -705,6 +716,7 @@ pub(super) fn ix_param_stats(
     let mut stats = IxParamStats {
         score: 0,
         access_count: 0,
+        max_disp: 0,
         in_loop: false,
         in_call: false,
         only_entry_bb: true,
@@ -717,60 +729,71 @@ pub(super) fn ix_param_stats(
         for inst in &bb.insts {
             let mut touches = false;
             match inst {
-                IrInst::FieldAddr { base, .. } if ix_vals.contains(base) => {
+                IrInst::FieldAddr { base, .. } if ix_vals.contains_key(base) => {
                     touches = true;
                     stats.score += weight;
                 }
-                IrInst::LoadPtr { addr, ty, .. } if ix_vals.contains(addr) => {
+                IrInst::LoadPtr { addr, ty, .. } if ix_vals.contains_key(addr) => {
                     touches = true;
                     stats.score += weight;
                     stats.access_count += 1;
+                    stats.max_disp = stats.max_disp.max(ix_vals[addr]);
                     if program.type_size(ty) != 1 {
                         stats.all_byte_reads = false;
                     }
                 }
-                IrInst::StorePtr { addr, .. } if ix_vals.contains(addr) => {
+                IrInst::StorePtr { addr, .. } if ix_vals.contains_key(addr) => {
                     touches = true;
                     stats.score += weight;
                     stats.access_count += 1;
+                    stats.max_disp = stats.max_disp.max(ix_vals[addr]);
                     stats.has_store = true;
                     stats.all_byte_reads = false;
                 }
-                IrInst::MemSet { dst_addr, .. } if ix_vals.contains(dst_addr) => {
+                IrInst::MemSet { dst_addr, .. } if ix_vals.contains_key(dst_addr) => {
                     touches = true;
                     stats.score += weight;
                     stats.access_count += 1;
+                    stats.max_disp = stats.max_disp.max(ix_vals[dst_addr]);
                     stats.has_store = true;
                     stats.all_byte_reads = false;
                 }
                 IrInst::MemCopy {
                     dst_addr, src_addr, ..
-                } if ix_vals.contains(dst_addr) || ix_vals.contains(src_addr) => {
+                } if ix_vals.contains_key(dst_addr) || ix_vals.contains_key(src_addr) => {
                     touches = true;
                     stats.score += weight;
                     stats.access_count += 1;
-                    if ix_vals.contains(dst_addr) {
+                    if let Some(&d) = ix_vals.get(dst_addr) {
+                        stats.max_disp = stats.max_disp.max(d);
                         stats.has_store = true;
+                    }
+                    if let Some(&s) = ix_vals.get(src_addr) {
+                        stats.max_disp = stats.max_disp.max(s);
                     }
                     stats.all_byte_reads = false;
                 }
-                IrInst::StateTag { machine_addr, .. } if ix_vals.contains(machine_addr) => {
+                IrInst::StateTag { machine_addr, .. } if ix_vals.contains_key(machine_addr) => {
                     touches = true;
                     stats.score += weight;
                     stats.access_count += 1;
+                    stats.max_disp = stats.max_disp.max(ix_vals[machine_addr]);
                 }
-                IrInst::StateTransition { machine_addr, .. } if ix_vals.contains(machine_addr) => {
+                IrInst::StateTransition { machine_addr, .. }
+                    if ix_vals.contains_key(machine_addr) =>
+                {
                     touches = true;
                     stats.score += weight;
                     stats.access_count += 1;
+                    stats.max_disp = stats.max_disp.max(ix_vals[machine_addr]);
                     stats.has_store = true;
                     stats.all_byte_reads = false;
                 }
-                IrInst::Call { args, .. } if args.iter().any(|a| ix_vals.contains(a)) => {
+                IrInst::Call { args, .. } if args.iter().any(|a| ix_vals.contains_key(a)) => {
                     touches = true;
                     stats.in_call = true;
                 }
-                IrInst::IndexAddr { base, .. } if ix_vals.contains(base) => {
+                IrInst::IndexAddr { base, .. } if ix_vals.contains_key(base) => {
                     touches = true;
                     stats.score += weight;
                     stats.all_byte_reads = false;
@@ -1543,8 +1566,7 @@ pub(super) fn detect_ix_static_elem(
         slot_addr_vals: &slot_addr_vals,
     };
     let mut best: Option<(StaticElemRank, IxStaticElem)> = None;
-    let mut relaxed_by_key: HashMap<StaticElemKey, (StaticElemRank, IxStaticElem)> =
-        HashMap::new();
+    let mut relaxed_by_key: HashMap<StaticElemKey, (StaticElemRank, IxStaticElem)> = HashMap::new();
     let mut record_relaxed = |rank: (usize, bool, usize), elem: IxStaticElem| {
         if let Some(hp) = elem.hoist_param {
             let key = (elem.global, elem.base_offset, elem.elem_size, hp);
@@ -1642,8 +1664,7 @@ pub(super) fn detect_ix_static_elem(
                     (slot == hp && (!narrowed || allow_narrow)).then_some(vid)
                 })
                 .collect();
-            elem.hoist_param_dead_in_body =
-                is_hoist_param_dead_in_body(func, hp, &elem.index_vals);
+            elem.hoist_param_dead_in_body = is_hoist_param_dead_in_body(func, hp, &elem.index_vals);
         } else if allow_hoist_local && elem.index_vals.len() == 1 {
             populate_hoist_local(program, func, &addr_escaped, &mut elem);
         }
@@ -1656,8 +1677,12 @@ pub(super) fn detect_ix_static_elem(
         .collect();
     hoist_cands.sort_by(|a, b| {
         b.0.cmp(&a.0).then_with(|| {
-            (a.1.global, a.1.base_offset, a.1.elem_size, a.1.hoist_param)
-                .cmp(&(b.1.global, b.1.base_offset, b.1.elem_size, b.1.hoist_param))
+            (a.1.global, a.1.base_offset, a.1.elem_size, a.1.hoist_param).cmp(&(
+                b.1.global,
+                b.1.base_offset,
+                b.1.elem_size,
+                b.1.hoist_param,
+            ))
         })
     });
     (
@@ -2334,11 +2359,10 @@ pub(super) fn detect_ix_loop_lockstep(
 
         // Preheader must initialize `lslot` to `&STATIC_GLOBAL + base_offset`.
         let pre_ptr_val = func.blocks[pre_bi].insts.iter().rev().find_map(|inst| {
-            matches!(inst, IrInst::StoreLocal { slot, .. } if *slot == lslot)
-                .then(|| match inst {
-                    IrInst::StoreLocal { val, .. } => *val,
-                    _ => unreachable!(),
-                })
+            matches!(inst, IrInst::StoreLocal { slot, .. } if *slot == lslot).then(|| match inst {
+                IrInst::StoreLocal { val, .. } => *val,
+                _ => unreachable!(),
+            })
         });
         let Some((global, base_offset)) = pre_ptr_val.and_then(|v| static_addrs.get(&v).copied())
         else {
@@ -2348,15 +2372,11 @@ pub(super) fn detect_ix_loop_lockstep(
         // Check `lslot` stores across `lp.body`: only in `latch_bi`, exactly once, stepping by `elem_size >= 1`.
         let lslot_clean = lp.body.iter().all(|&bid| {
             bid == lp.latch
-                || func
-                    .blocks
-                    .iter()
-                    .find(|b| b.id == bid)
-                    .is_some_and(|b| {
-                        !b.insts
-                            .iter()
-                            .any(|i| matches!(i, IrInst::StoreLocal { slot, .. } if *slot == lslot))
-                    })
+                || func.blocks.iter().find(|b| b.id == bid).is_some_and(|b| {
+                    !b.insts
+                        .iter()
+                        .any(|i| matches!(i, IrInst::StoreLocal { slot, .. } if *slot == lslot))
+                })
         });
         if !lslot_clean {
             continue;
@@ -2428,15 +2448,11 @@ pub(super) fn detect_ix_loop_lockstep(
             }
             let iv_clean = lp.body.iter().all(|&bid| {
                 bid == lp.latch
-                    || func
-                        .blocks
-                        .iter()
-                        .find(|b| b.id == bid)
-                        .is_some_and(|b| {
-                            !b.insts.iter().any(|i| {
-                                matches!(i, IrInst::StoreLocal { slot, .. } if *slot == iv_slot)
-                            })
-                        })
+                    || func.blocks.iter().find(|b| b.id == bid).is_some_and(|b| {
+                        !b.insts.iter().any(
+                            |i| matches!(i, IrInst::StoreLocal { slot, .. } if *slot == iv_slot),
+                        )
+                    })
             });
             if !iv_clean {
                 continue;
@@ -2543,13 +2559,13 @@ pub(super) fn call_site_matches_callee_ix(
     if let Some(ref reg) = caller_fa.ix_inner_region
         && !reg.use_iy
         && let IxInnerKind::LocalSlot { init_inst_idx } = reg.kind
-            && reg.pre_bb_idx == bb_idx
-            && inst_idx >= init_inst_idx
-        {
-            return false;
-        }
-        // Inside `inner_bbs`, allow fast calls only when outer IX is spilled to scratch
-        // (and note `Analyze` sets `spill_outer_ix = true` whenever any call inside `inner_bbs` matches!).
+        && reg.pre_bb_idx == bb_idx
+        && inst_idx >= init_inst_idx
+    {
+        return false;
+    }
+    // Inside `inner_bbs`, allow fast calls only when outer IX is spilled to scratch
+    // (and note `Analyze` sets `spill_outer_ix = true` whenever any call inside `inner_bbs` matches!).
     if let Some(c_ise) = caller_fa.ix_static_elem.as_ref()
         && c_ise.global == callee_ise.global
         && c_ise.base_offset == callee_ise.base_offset
@@ -2681,12 +2697,10 @@ pub(super) fn is_hoist_param_dead_in_body_with_calls(
     };
     let is_dead_direct_use = |bi: usize, ii: usize, inst: &IrInst, v: ValueId| -> bool {
         match inst {
-            IrInst::IndexAddr { dst, index, .. }
-                if index_vals.contains(dst) && *index == v =>
-            {
-                true
-            }
-            IrInst::Call { func: cid, args, .. } => is_dead_call(bi, ii, *cid, args, v),
+            IrInst::IndexAddr { dst, index, .. } if index_vals.contains(dst) && *index == v => true,
+            IrInst::Call {
+                func: cid, args, ..
+            } => is_dead_call(bi, ii, *cid, args, v),
             _ => false,
         }
     };
