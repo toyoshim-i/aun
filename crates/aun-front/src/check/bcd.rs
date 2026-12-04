@@ -458,7 +458,7 @@ impl FnLowerer<'_> {
                         };
                         put(&mut body, "out", i, &format!("{v}u8"));
                     }
-                    body.push_str("}");
+                    body.push('}');
                 }
                 _ => {}
             }
@@ -803,7 +803,7 @@ impl FnLowerer<'_> {
                 for d in 0..digits {
                     let p = digits - 1 - d;
                     let i = p / 2;
-                    let value = if p % 2 == 0 {
+                    let value = if p.is_multiple_of(2) {
                         format!("l{i}&15u8")
                     } else {
                         format!("l{i}>>4u8")

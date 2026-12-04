@@ -1057,7 +1057,7 @@ impl<'a> EmitCtx<'a> {
                     emit_inst!(self.asm, Ld, b::r8(Reg8::B), b::arg(&cnt)).unwrap();
                     let lp = self.fresh_label("memset");
                     self.asm
-                        .emit_item(crate::lir::LirItem::Label(format!("{}", lp)))
+                        .emit_item(crate::lir::LirItem::Label(lp.to_string()))
                         .unwrap();
                     emit_inst!(self.asm, Ld, b::mem(b::r16(Reg16::HL)), b::r8(Reg8::A)).unwrap();
                     emit_inst!(self.asm, Inc, b::r16(Reg16::HL)).unwrap();
@@ -1581,7 +1581,7 @@ impl<'a> EmitCtx<'a> {
                                 emit_inst!(self.asm, Push, b::r16(Reg16::BC)).unwrap();
                                 emit_inst!(self.asm, Ld, b::r8(Reg8::B), b::arg(&k)).unwrap();
                                 self.asm
-                                    .emit_item(crate::lir::LirItem::Label(format!("{}", lp)))
+                                    .emit_item(crate::lir::LirItem::Label(lp.to_string()))
                                     .unwrap();
                                 emit_inst!(self.asm, Sla, b::r8(Reg8::E)).unwrap();
                                 emit_inst!(self.asm, Rl, b::r8(Reg8::D)).unwrap();
@@ -1721,7 +1721,7 @@ impl<'a> EmitCtx<'a> {
                                 emit_inst!(self.asm, Push, b::r16(Reg16::BC)).unwrap();
                                 emit_inst!(self.asm, Ld, b::r8(Reg8::B), b::arg(&k)).unwrap();
                                 self.asm
-                                    .emit_item(crate::lir::LirItem::Label(format!("{}", lp)))
+                                    .emit_item(crate::lir::LirItem::Label(lp.to_string()))
                                     .unwrap();
                                 if from_signed {
                                     emit_inst!(self.asm, Sra, b::r8(Reg8::H)).unwrap();
@@ -1824,7 +1824,7 @@ impl<'a> EmitCtx<'a> {
                                 .unwrap();
                             emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::imm(1)).unwrap();
                             self.asm
-                                .emit_item(crate::lir::LirItem::Label(format!("{}", lbl)))
+                                .emit_item(crate::lir::LirItem::Label(lbl.to_string()))
                                 .unwrap();
                         }
                         self.emit_store_dst_a(*dst);
@@ -1871,7 +1871,7 @@ impl<'a> EmitCtx<'a> {
                                 .unwrap();
                             emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::imm(1)).unwrap();
                             self.asm
-                                .emit_item(crate::lir::LirItem::Label(format!("{}", lbl)))
+                                .emit_item(crate::lir::LirItem::Label(lbl.to_string()))
                                 .unwrap();
                             self.emit_store_dst_a(*dst);
                         } else {
@@ -1932,7 +1932,7 @@ impl<'a> EmitCtx<'a> {
                                 .unwrap();
                             emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::imm(1)).unwrap();
                             self.asm
-                                .emit_item(crate::lir::LirItem::Label(format!("{}", lbl)))
+                                .emit_item(crate::lir::LirItem::Label(lbl.to_string()))
                                 .unwrap();
                             self.emit_store_dst_a(*dst);
                         } else {
@@ -2021,7 +2021,7 @@ impl<'a> EmitCtx<'a> {
                         self.emit_load_hl_from(*val);
                         emit_inst!(self.asm, Ld, b::r8(Reg8::B), b::arg(&fb)).unwrap();
                         self.asm
-                            .emit_item(crate::lir::LirItem::Label(format!("{}", lbl)))
+                            .emit_item(crate::lir::LirItem::Label(lbl.to_string()))
                             .unwrap();
                         if base.is_signed() {
                             emit_inst!(self.asm, Sra, b::r8(Reg8::H)).unwrap();
@@ -2041,7 +2041,7 @@ impl<'a> EmitCtx<'a> {
                         self.emit_load_a_from(*val);
                         emit_inst!(self.asm, Ld, b::r8(Reg8::B), b::arg(&fb)).unwrap();
                         self.asm
-                            .emit_item(crate::lir::LirItem::Label(format!("{}", lbl)))
+                            .emit_item(crate::lir::LirItem::Label(lbl.to_string()))
                             .unwrap();
                         if base.is_signed() {
                             emit_inst!(self.asm, Sra, b::r8(Reg8::A)).unwrap();
@@ -2138,7 +2138,7 @@ impl<'a> EmitCtx<'a> {
                     emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::arg(&site_id)).unwrap();
                     emit_inst!(self.asm, Call, b::symbol("__aun_panic".to_string())).unwrap();
                     self.asm
-                        .emit_item(crate::lir::LirItem::Label(format!("{}", ok_lbl)))
+                        .emit_item(crate::lir::LirItem::Label(ok_lbl.to_string()))
                         .unwrap();
                 }
             }

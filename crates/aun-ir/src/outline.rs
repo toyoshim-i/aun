@@ -510,15 +510,13 @@ fn compute_hotness(program: &IrProgram) -> (Vec<bool>, Vec<HashSet<BlockId>>) {
                 loop_blocks[fid].insert(bid);
             }
         }
-        if func.interrupt_source.is_some()
+        if (func.interrupt_source.is_some()
             || program.is_isr_root(func)
-            || func.cycle_budget.is_some()
-        {
-            if !hot_fn[fid] {
+            || func.cycle_budget.is_some())
+            && !hot_fn[fid] {
                 hot_fn[fid] = true;
                 work.push_back(fid);
             }
-        }
         for bb in &func.blocks {
             let in_lp = loop_blocks[fid].contains(&bb.id);
             for inst in &bb.insts {

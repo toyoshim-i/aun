@@ -986,7 +986,7 @@ pub fn sink_cold_loads_with_context(
                 let Some(uses) = use_blocks.get(&dst) else {
                     continue;
                 };
-                if uses.is_empty() || uses.iter().any(|&ub| ub == def_bb_id) {
+                if uses.is_empty() || uses.contains(&def_bb_id) {
                     continue;
                 }
                 let Some(lca) = cfg.dom_lca(uses) else {

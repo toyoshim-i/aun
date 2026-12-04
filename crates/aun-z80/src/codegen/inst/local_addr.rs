@@ -102,7 +102,7 @@ impl<'a> EmitCtx<'a> {
                         emit_inst!(self.asm, Jr, b::symbol("z".to_string()), b::arg(&ok)).unwrap();
                         emit_inst!(self.asm, Inc, b::r8(Reg8::H)).unwrap();
                         self.asm
-                            .emit_item(crate::lir::LirItem::Label(format!("{}", ok)))
+                            .emit_item(crate::lir::LirItem::Label(ok.to_string()))
                             .unwrap();
                         emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::L)).unwrap();
                         emit_inst!(self.asm, And, b::imm(0x0F)).unwrap();
@@ -320,7 +320,7 @@ impl<'a> EmitCtx<'a> {
                     emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::arg(&(*code as u8))).unwrap();
                     emit_inst!(self.asm, Call, b::symbol("__aun_panic".to_string())).unwrap();
                     self.asm
-                        .emit_item(crate::lir::LirItem::Label(format!("{}", ok)))
+                        .emit_item(crate::lir::LirItem::Label(ok.to_string()))
                         .unwrap();
                     self.clear_hl_tracking();
                 }
@@ -1532,7 +1532,7 @@ impl<'a> EmitCtx<'a> {
                         emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::arg(&site_id)).unwrap();
                         emit_inst!(self.asm, Call, b::symbol("__aun_panic".to_string())).unwrap();
                         self.asm
-                            .emit_item(crate::lir::LirItem::Label(format!("{}", ok_lbl)))
+                            .emit_item(crate::lir::LirItem::Label(ok_lbl.to_string()))
                             .unwrap();
                     }
 

@@ -483,11 +483,10 @@ pub(crate) fn emit_sdasz80_lir_with_size(
             writeln!(out, "        .globl  {}", g.name).unwrap();
         }
         let alias = crate::global_export_alias(g, symbol_prefix);
-        if let Some(ref a) = alias {
-            if emitted_globl.insert(a.clone()) {
+        if let Some(ref a) = alias
+            && emitted_globl.insert(a.clone()) {
                 writeln!(out, "        .globl  {a}").unwrap();
             }
-        }
         pub_rom_globals.insert(g.name.clone(), alias);
     }
     for entry in &layout.global_entries {

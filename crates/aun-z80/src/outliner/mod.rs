@@ -1067,7 +1067,7 @@ pub fn outline_lir_with_options_and_annots(
 /// fallthroughs into `target` (-3 B, -10 T per eliminated jump).
 fn layout_fallthrough_units(
     items: &mut Vec<LirItem>,
-    mut annots: Option<&mut Vec<crate::superopt::Annot>>,
+    annots: Option<&mut Vec<crate::superopt::Annot>>,
 ) -> usize {
     struct Unit {
         start: usize,
@@ -1367,7 +1367,7 @@ fn layout_fallthrough_units(
         }
     }
     *items = next_items;
-    if let (Some(na), Some(a)) = (next_annots, annots.as_deref_mut()) {
+    if let (Some(na), Some(a)) = (next_annots, annots) {
         *a = na;
     }
     eliminated

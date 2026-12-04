@@ -120,7 +120,7 @@ fn block_unconditionally_returns_without_calls(block: &Block) -> bool {
     block.stmts.iter().any(|s| matches!(s, Stmt::Return(..)))
 }
 
-fn extract_enforced_recursion_entry_guard<'a>(body: &'a Block) -> Option<&'a Block> {
+fn extract_enforced_recursion_entry_guard(body: &Block) -> Option<&Block> {
     let first_expr = match body.stmts.first() {
         Some(Stmt::Expr(e)) => Some(e),
         _ => None,

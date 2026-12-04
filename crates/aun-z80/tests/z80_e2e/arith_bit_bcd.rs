@@ -476,7 +476,7 @@ fn z80_e2e_const_shifts_and_widening_mul16_to_32() {
     };
 
     let ou16 = addr("OUT_U16");
-    assert_eq!(cpu.read16(ou16 + 0), u_val << 5);
+    assert_eq!(cpu.read16(ou16), u_val << 5);
     assert_eq!(cpu.read16(ou16 + 2), u_val << 6);
     assert_eq!(cpu.read16(ou16 + 4), u_val << 7);
     assert_eq!(cpu.read16(ou16 + 6), u_val << 11);
@@ -489,7 +489,7 @@ fn z80_e2e_const_shifts_and_widening_mul16_to_32() {
     assert_eq!(cpu.read16(ou16 + 20), u_val);
 
     let oi16 = addr("OUT_I16");
-    assert_eq!(cpu.read16(oi16 + 0) as i16, s_val << 5);
+    assert_eq!(cpu.read16(oi16) as i16, s_val << 5);
     assert_eq!(cpu.read16(oi16 + 2) as i16, s_val << 6);
     assert_eq!(cpu.read16(oi16 + 4) as i16, s_val >> 4);
     assert_eq!(cpu.read16(oi16 + 6) as i16, s_val >> 5);

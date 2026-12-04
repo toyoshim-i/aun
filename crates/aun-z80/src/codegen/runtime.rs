@@ -75,7 +75,7 @@ pub(super) fn smc_target_states(
 pub(super) fn emit_smc_bind_helper(mdef: &MachineDef, method_count: usize, asm: &mut LirEmission) {
     let bind_lbl = smc_bind_label(mdef);
     asm.emit_item(crate::lir::LirItem::Blank).unwrap();
-    asm.emit_item(crate::lir::LirItem::Label(format!("{}", bind_lbl)))
+    asm.emit_item(crate::lir::LirItem::Label(bind_lbl.to_string()))
         .unwrap();
     emit_inst!(
         asm,
@@ -115,7 +115,7 @@ pub(super) fn emit_smc_state_table<F>(
 {
     let tbl_lbl = smc_table_label(mdef, state_id);
     asm.emit_item(crate::lir::LirItem::Blank).unwrap();
-    asm.emit_item(crate::lir::LirItem::Label(format!("{}", tbl_lbl)))
+    asm.emit_item(crate::lir::LirItem::Label(tbl_lbl.to_string()))
         .unwrap();
     let st = &mdef.states[state_id as usize];
     for method in methods {
@@ -141,7 +141,7 @@ pub(super) fn emit_dispatch_stub<F>(
 
     if !use_smc {
         asm.emit_item(crate::lir::LirItem::Blank).unwrap();
-        asm.emit_item(crate::lir::LirItem::Label(format!("{}", vtbl_lbl)))
+        asm.emit_item(crate::lir::LirItem::Label(vtbl_lbl.to_string()))
             .unwrap();
         for st in &mdef.states {
             let target = resolve_target(st);
@@ -152,7 +152,7 @@ pub(super) fn emit_dispatch_stub<F>(
         }
     }
 
-    asm.emit_item(crate::lir::LirItem::Label(format!("{}", disp_lbl)))
+    asm.emit_item(crate::lir::LirItem::Label(disp_lbl.to_string()))
         .unwrap();
     if use_smc {
         // Self-modifying direct JP (10T, 3B) — patched in RAM on every transition
@@ -2845,7 +2845,7 @@ pub(super) fn emit_swap_tables_and_trampolines(
         let lbl = key.label();
         let mdef = &program.machines[key.machine_id as usize];
         asm.emit_item(crate::lir::LirItem::Blank).unwrap();
-        asm.emit_item(crate::lir::LirItem::Label(format!("{}", lbl)))
+        asm.emit_item(crate::lir::LirItem::Label(lbl.to_string()))
             .unwrap();
 
         if let Some(from) = key.from_state {

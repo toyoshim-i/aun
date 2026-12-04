@@ -20,7 +20,7 @@ fn update_sp_state(kind: &RuleKind, sp_depth: &mut isize, sp_unknown: &mut bool)
 }
 
 pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
-    let kinds: Vec<RuleKind> = lines.iter().map(|l| rule_view(l)).collect();
+    let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
     let label_pos = build_label_positions(&kinds);
     let mut label_refs: HashMap<String, usize> = HashMap::new();
     for kind in &kinds {
@@ -94,7 +94,7 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                         && is_zero_imm(&ops[1]))
                 {
                     true
-                } else if !a_is_zero
+                } else { !(!a_is_zero
                     || matches!(
                         mnemonic.as_str(),
                         "call" | "jp" | "jr" | "djnz" | "ret" | "reti" | "retn" | "rst"
@@ -105,16 +105,10 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                         mnemonic.as_str(),
                         "and" | "or" | "xor" | "sub" | "sbc" | "adc" | "add" | "neg" | "cpl"
                             | "rla" | "rra" | "rlca" | "rrca"
-                    )
-                    || (matches!(
+                    ) || (matches!(
                         mnemonic.as_str(),
                         "inc" | "dec" | "sla" | "sra" | "srl" | "rl" | "rr"
-                    ) && ops.first().is_some_and(|o| o.eq_ignore_ascii_case("a")))
-                {
-                    false
-                } else {
-                    true
-                };
+                    ) && ops.first().is_some_and(|o| o.eq_ignore_ascii_case("a")))) };
 
                 // Rule 1: eliminate redundant `ld r, r`
                 if mnemonic == "ld" && ops.len() == 2 {

@@ -790,12 +790,12 @@ pub fn coalesce_phi_copies(func: &mut IrFunction) -> bool {
         let cfg = Cfg::build(func);
         let loop_bbs: HashSet<BlockId> = cfg
             .natural_loops()
-            .into_iter()
+            .iter()
             .flat_map(|lp| lp.body.iter().copied())
             .collect();
         let escaped = func.escaped_locals();
         let eligible = |slot: SlotId| {
-            slot as usize >= func.param_count as usize
+            slot as usize >= func.param_count
                 && !escaped.get(slot as usize).copied().unwrap_or(false)
         };
         let local = |slot: SlotId| func.locals.iter().find(|l| l.id == slot);
@@ -921,7 +921,7 @@ pub(super) fn slots_interfere(func: &IrFunction, a: SlotId, b: SlotId) -> bool {
                         copies.insert((bi, ii));
                     }
                     // Loads of either slot other than the stored value no longer match.
-                    for (&v, _) in &current {
+                    for &v in current.keys() {
                         if v != *val {
                             stale.insert(v);
                         }

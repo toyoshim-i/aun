@@ -41,7 +41,7 @@ impl Cfg {
             idx_to_id.push(bb.id);
         }
 
-        let entry_idx = id_to_idx.get(&0).copied().or_else(|| {
+        let entry_idx = id_to_idx.get(&0).copied().or({
             if num_blocks > 0 {
                 Some(0)
             } else {

@@ -445,7 +445,7 @@ pub(super) fn eliminate_redundant_reg_reloads(
     fn_sb_ranges: &HashMap<String, (u16, u16)>,
 ) -> (LineBuffer, bool) {
     let uchiguri_base = detect_uchiguri_base(lines);
-    let kinds: Vec<RuleKind> = lines.iter().map(|l| rule_view(l)).collect();
+    let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
     let mut fn_bounds: Vec<(usize, usize)> = vec![(0, lines.len()); lines.len()];
     {
         let mut cur_start = 0usize;

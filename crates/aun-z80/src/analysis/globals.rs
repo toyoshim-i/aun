@@ -568,13 +568,12 @@ pub(super) fn collect_entry_direct_params(
     // Track LoadLocal values that are known to live in a register (no A clobber on reg->reg move).
     let mut reg_load_vals: HashSet<ValueId> = HashSet::new();
     for (ii, inst) in bb0.insts.iter().enumerate() {
-        if let IrInst::LoadLocal { dst, slot, .. } = inst {
-            if fa.reg_alloc.slot_reg(*slot).is_some()
-                || eligible.contains_key(slot)
+        if let IrInst::LoadLocal { dst, slot, .. } = inst
+            && (fa.reg_alloc.slot_reg(*slot).is_some()
+                || eligible.contains_key(slot))
             {
                 reg_load_vals.insert(*dst);
             }
-        }
         let _ = ii;
     }
     let p0_load_dst = eligible.get(&0).map(|&(_, _, d, _)| d);

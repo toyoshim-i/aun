@@ -579,7 +579,7 @@ pub fn allocate_uchiguri_with_analysis(
             let max_params = fids
                 .iter()
                 .filter_map(|&fid| program.functions.get(fid))
-                .map(|f| f.param_count as usize)
+                .map(|f| f.param_count)
                 .max()
                 .unwrap_or(0);
             let self_dropped = analysis

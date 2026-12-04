@@ -2572,8 +2572,7 @@ pub(super) fn call_site_matches_callee_ix(
     };
     if let Some(ref reg) = caller_fa.ix_inner_region
         && !reg.use_iy
-    {
-        if let IxInnerKind::LocalSlot { init_inst_idx } = reg.kind
+        && let IxInnerKind::LocalSlot { init_inst_idx } = reg.kind
             && reg.pre_bb_idx == bb_idx
             && inst_idx >= init_inst_idx
         {
@@ -2581,7 +2580,6 @@ pub(super) fn call_site_matches_callee_ix(
         }
         // Inside `inner_bbs`, allow fast calls only when outer IX is spilled to scratch
         // (and note `Analyze` sets `spill_outer_ix = true` whenever any call inside `inner_bbs` matches!).
-    }
     if let Some(c_ise) = caller_fa.ix_static_elem.as_ref()
         && c_ise.global == callee_ise.global
         && c_ise.base_offset == callee_ise.base_offset

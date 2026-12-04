@@ -309,7 +309,7 @@ pub(super) fn detect_scan_loops(
                 _ => h_non_const.push(ii),
             }
         }
-        if !matches!(h_non_const.len(), 2 | 3 | 4) {
+        if !matches!(h_non_const.len(), 2..=4) {
             continue;
         }
 

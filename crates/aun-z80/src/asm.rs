@@ -721,17 +721,15 @@ fn assemble_parsed(mut lines: Vec<ParsedLine>, default_origin:u16, initial_ram_p
                 }
                     ParsedLine::TypedInst {inst,..} => {
                     let old_len=inst.byte_len() as u16;
-                    if !in_data2 {
-                        if let LirInst::Jp {cond,target}=inst {
-                            if matches!(cond,None|Some(Cond::NZ|Cond::Z|Cond::NC|Cond::C))
+                    if !in_data2
+                        && let LirInst::Jp {cond,target}=inst
+                            && matches!(cond,None|Some(Cond::NZ|Cond::Z|Cond::NC|Cond::C))
                                 && !scope2.contains("_disp_") && !scope2.starts_with("ovl_")
                                 && target.rsplit_once("_bb").is_some_and(|(_,d)|!d.is_empty()&&d.bytes().all(|b|b.is_ascii_digit()))
                                 && let Some(&addr)=eval_syms.get(target) {
                                 let rel=addr-(i32::from(pc2)+2);
                                 if (-120..=120).contains(&rel) {*inst=LirInst::Jr{cond:*cond,target:target.clone()};relaxed_any=true;}
                             }
-                        }
-                    }
                     if in_data2 {ram_pc2=ram_pc2.wrapping_add(old_len)} else {pc2=pc2.wrapping_add(old_len)}
                 }
             ParsedLine::Inst {
@@ -2186,11 +2184,10 @@ pub(crate) fn encode_inst(
             Err(format!("unsupported ADD {}, {}", ops[0], ops[1]))
         }
         "adc" if ops.len() == 2 => {
-            if ops[0].eq_ignore_ascii_case("hl") {
-                if let Some(rr) = reg16_sp_code(&ops[1]) {
+            if ops[0].eq_ignore_ascii_case("hl")
+                && let Some(rr) = reg16_sp_code(&ops[1]) {
                     return Ok((vec![0xED, 0x4A | (rr << 4)], 15));
                 }
-            }
             if ops[0].eq_ignore_ascii_case("a") {
                 return encode_alu8(1, &ops[1], pc, symbols, scope, ext_file, pass2);
             }
@@ -2207,11 +2204,10 @@ pub(crate) fn encode_inst(
             encode_alu8(2, rhs, pc, symbols, scope, ext_file, pass2)
         }
         "sbc" if ops.len() == 2 => {
-            if ops[0].eq_ignore_ascii_case("hl") {
-                if let Some(rr) = reg16_sp_code(&ops[1]) {
+            if ops[0].eq_ignore_ascii_case("hl")
+                && let Some(rr) = reg16_sp_code(&ops[1]) {
                     return Ok((vec![0xED, 0x42 | (rr << 4)], 15));
                 }
-            }
             if ops[0].eq_ignore_ascii_case("a") {
                 return encode_alu8(3, &ops[1], pc, symbols, scope, ext_file, pass2);
             }

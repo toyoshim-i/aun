@@ -136,7 +136,7 @@ pub const FLAG_S: u8 = 0x80;
 
 #[inline]
 pub fn parity_even(v: u8) -> bool {
-    v.count_ones() % 2 == 0
+    v.count_ones().is_multiple_of(2)
 }
 
 #[derive(Clone, Copy)]

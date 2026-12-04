@@ -291,7 +291,7 @@ _ext_double_de::
 
     let ext_state_addr = *out.symbols.get("_EXT_STATE").expect("_EXT_STATE symbol");
     assert!(ext_state_addr >= out.ram_base);
-    assert!(out.ram_end >= ext_state_addr + 1);
+    assert!(out.ram_end > ext_state_addr);
     assert!(out.symbols.contains_key("_ext_step"));
     assert!(out.symbols.contains_key("_ext_double_de"));
     assert!(out.fn_tstates.contains_key("_ext_step"));

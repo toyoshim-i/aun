@@ -2230,7 +2230,7 @@ fn z80_e2e_issue72_loop_carried_values_survive_slot_coalescing() {
             let mut data = [0u8; 16];
             for v in &mut data {
                 seed = seed.wrapping_mul(141).wrapping_add(29);
-                *v = if seed % 31 == 0 { 99 } else { seed.rotate_left(3) };
+                *v = if seed.is_multiple_of(31) { 99 } else { seed.rotate_left(3) };
             }
             let mut a = 11u16;
             let (mut b, mut last, mut prev, mut best, mut trail) = (3u16, 0u8, 7u8, 0u8, 0u16);

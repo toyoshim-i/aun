@@ -327,7 +327,9 @@ impl Interpreter {
         let mut cur_bb: BlockId = 0;
         let mut prev_bb: Option<BlockId> = None;
 
-        let result = loop {
+        
+
+        loop {
             let bb = &func.blocks[bb_map[&cur_bb]];
 
             // Evaluate all leading Phi nodes simultaneously using values from
@@ -1182,9 +1184,7 @@ impl Interpreter {
                 }
                 Terminator::Unreachable => break Ok(None),
             }
-        };
-
-        result
+        }
     }
 
     fn eval_binop(

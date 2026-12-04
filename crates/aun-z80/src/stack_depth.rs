@@ -934,17 +934,14 @@ pub fn analyze_program_with_contract(
         if current_label.is_some_and(|l| sd.lookup_extern_contract(l).is_some()) {
             continue;
         }
-        if let LirItem::Inst(inst) = item {
-            if let ControlFlow::Call { target, .. } | ControlFlow::Branch { target, .. } =
+        if let LirItem::Inst(inst) = item
+            && let ControlFlow::Call { target, .. } | ControlFlow::Branch { target, .. } =
                 inst.effects().flow
-            {
-                if !sd.labels.contains_key(target) && sd.lookup_extern_contract(target).is_none() {
+                && !sd.labels.contains_key(target) && sd.lookup_extern_contract(target).is_none() {
                     failures
                         .entry(target.to_string())
                         .or_insert_with(|| "target is outside the analyzed code".into());
                 }
-            }
-        }
     }
     for (symbol, outcome) in sd.memo {
         if let Some(reason) = outcome.unknown {
@@ -1007,15 +1004,14 @@ pub fn parse_external_asm_for_stack(ext_idx: usize, source: &str) -> Vec<LirItem
             }
             continue;
         }
-        if let Some((lbl, is_global, _)) = split_leading_asm_label(code) {
-            if !lbl.ends_with('$') {
+        if let Some((lbl, is_global, _)) = split_leading_asm_label(code)
+            && !lbl.ends_with('$') {
                 if is_global {
                     globals.insert(lbl.to_string());
                 } else {
                     file_locals.insert(lbl.to_string());
                 }
             }
-        }
     }
 
     let mut items = Vec::new();

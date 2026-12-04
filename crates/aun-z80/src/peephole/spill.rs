@@ -154,7 +154,7 @@ pub(super) fn promote_single_block_spills_to_de(
     fn_sb_ranges: &HashMap<String, (u16, u16)>,
 ) -> (LineBuffer, bool) {
     let uchiguri_base = detect_uchiguri_base(lines);
-    let kinds: Vec<RuleKind> = lines.iter().map(|l| rule_view(l)).collect();
+    let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
     let label_pos = build_label_positions(&kinds);
     let mut combined_ranges: HashMap<String, Vec<(u16, u16)>> = fn_private_ranges.clone();
     for (k, &r) in fn_sb_ranges {
@@ -484,7 +484,7 @@ pub(super) fn promote_single_block_spills_to_bc(
     no_bc_fns: &HashSet<String>,
 ) -> (LineBuffer, bool) {
     let uchiguri_base = detect_uchiguri_base(lines);
-    let kinds: Vec<RuleKind> = lines.iter().map(|l| rule_view(l)).collect();
+    let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
     let label_pos = build_label_positions(&kinds);
     let fn_spans = partition_fn_spans(&kinds, fn_private_ranges);
 
@@ -882,8 +882,8 @@ impl DupSpillState {
                 for off in 0..w {
                     self.kill_addr_byte(addr.add(off));
                 }
-                if in_private_ranges(addr, uchiguri_base, ranges) {
-                    if let Some(r_bytes) = reg_byte_indices(&ops[1]) {
+                if in_private_ranges(addr, uchiguri_base, ranges)
+                    && let Some(r_bytes) = reg_byte_indices(&ops[1]) {
                         for (off, r_idx) in r_bytes {
                             let ba = addr.add(off);
                             let existing: Vec<MemAddr> =
@@ -894,7 +894,6 @@ impl DupSpillState {
                             self.reg_bytes[r_idx].insert(ba);
                         }
                     }
-                }
                 return;
             }
             // Load `ld reg, (addr)`
@@ -971,7 +970,7 @@ pub(super) fn coalesce_duplicate_private_spills(
     fn_sb_ranges: &HashMap<String, (u16, u16)>,
 ) -> (LineBuffer, bool) {
     let uchiguri_base = detect_uchiguri_base(lines);
-    let kinds: Vec<RuleKind> = lines.iter().map(|l| rule_view(l)).collect();
+    let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
     let fn_spans = partition_fn_spans(&kinds, fn_private_ranges);
 
     let mut out: LineBuffer = LineBuffer::with_capacity(lines.len());
@@ -1227,7 +1226,7 @@ pub(super) fn eliminate_dead_scratch_stores(
     fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
 ) -> (LineBuffer, bool) {
     let uchiguri_base = detect_uchiguri_base(lines);
-    let kinds: Vec<RuleKind> = lines.iter().map(|l| rule_view(l)).collect();
+    let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
     let fn_spans = partition_fn_spans(&kinds, fn_private_ranges);
 
     let mut out: LineBuffer = LineBuffer::with_capacity(lines.len());
@@ -1459,7 +1458,7 @@ pub(super) fn eliminate_dead_bb_scratch_stores(
     fn_sb_ranges: &HashMap<String, (u16, u16)>,
 ) -> (LineBuffer, bool) {
     let uchiguri_base = detect_uchiguri_base(lines);
-    let kinds: Vec<RuleKind> = lines.iter().map(|l| rule_view(l)).collect();
+    let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
     let label_pos = build_label_positions(&kinds);
     let wrapped: HashMap<String, Vec<(u16, u16)>> = fn_sb_ranges
         .iter()
@@ -1699,7 +1698,7 @@ pub(super) fn promote_single_block_spills_to_stack(
     fn_sb_ranges: &HashMap<String, (u16, u16)>,
 ) -> (LineBuffer, bool) {
     let uchiguri_base = detect_uchiguri_base(lines);
-    let kinds: Vec<RuleKind> = lines.iter().map(|l| rule_view(l)).collect();
+    let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
     let label_pos = build_label_positions(&kinds);
     let mut combined_ranges: HashMap<String, Vec<(u16, u16)>> = fn_private_ranges.clone();
     for (k, &r) in fn_sb_ranges {
@@ -1984,7 +1983,7 @@ pub(super) fn coalesce_forward_store_copies(
     fn_sb_ranges: &HashMap<String, (u16, u16)>,
 ) -> (LineBuffer, bool) {
     let uchiguri_base = detect_uchiguri_base(lines);
-    let kinds: Vec<RuleKind> = lines.iter().map(|l| rule_view(l)).collect();
+    let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
     let label_pos = build_label_positions(&kinds);
 
     let mut fn_spans: Vec<(usize, usize, Option<(u16, u16)>, Option<&[(u16, u16)]>)> = Vec::new();
@@ -2220,7 +2219,7 @@ pub(super) fn rematerialize_indexed_spills(
     fn_sb_ranges: &HashMap<String, (u16, u16)>,
 ) -> (LineBuffer, bool) {
     let uchiguri_base = detect_uchiguri_base(lines);
-    let kinds: Vec<RuleKind> = lines.iter().map(|l| rule_view(l)).collect();
+    let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
     let label_pos = build_label_positions(&kinds);
     let mut sb: Option<(u16, u16)> = None;
     let mut cur_fn: Option<&str> = None;
@@ -2365,7 +2364,7 @@ pub(super) fn hoist_zero_reg_b(
     fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
     no_bc_fns: &HashSet<String>,
 ) -> LineBuffer {
-    let kinds: Vec<RuleKind> = lines.iter().map(|l| rule_view(l)).collect();
+    let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
     let fn_spans = partition_fn_spans(&kinds, fn_private_ranges);
     let mut out: LineBuffer = LineBuffer::with_capacity(lines.len() + 16);
 

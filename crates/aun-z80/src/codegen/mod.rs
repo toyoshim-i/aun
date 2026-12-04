@@ -1190,7 +1190,7 @@ pub fn emit_z80_lir_with_overlays(
     .unwrap();
     for g in &layout.global_entries {
         asm.emit_item(crate::lir::LirItem::Equ(
-            format!("{}", g.name),
+            g.name.to_string(),
             b::number(b::arg(&g.addr)),
         ))
         .unwrap();
@@ -1576,7 +1576,7 @@ pub fn emit_z80_lir_with_overlays(
             continue;
         }
         asm.emit_item(crate::lir::LirItem::Blank).unwrap();
-        asm.emit_item(crate::lir::LirItem::Label(format!("{}", g.name)))
+        asm.emit_item(crate::lir::LirItem::Label(g.name.to_string()))
             .unwrap();
         for chunk in g.init.chunks(16) {
             asm.emit_item(crate::lir::LirItem::DataBytes(chunk.to_vec()))
@@ -1662,7 +1662,7 @@ pub fn emit_overlay_blob_z80_lir(
         .collect();
     for g in &layout.global_entries {
         asm.emit_item(crate::lir::LirItem::Equ(
-            format!("{}", g.name),
+            g.name.to_string(),
             b::number(b::arg(&g.addr)),
         ))
         .unwrap();
@@ -1698,7 +1698,7 @@ pub fn emit_overlay_blob_z80_lir(
     sorted_syms.sort_by_key(|(k, _)| k.as_str());
     for (name, addr) in sorted_syms {
         asm.emit_item(crate::lir::LirItem::Equ(
-            format!("{}", name),
+            name.to_string(),
             b::number(b::arg(&addr)),
         ))
         .unwrap();
@@ -1745,13 +1745,13 @@ pub fn emit_overlay_blob_z80_lir(
         let g = &program.globals[gid];
         if let Some(alias) = crate::global_export_alias(g, opts.symbol_prefix.as_deref()) {
             asm.emit_item(crate::lir::LirItem::Blank).unwrap();
-            asm.emit_item(crate::lir::LirItem::Label(format!("{}", alias)))
+            asm.emit_item(crate::lir::LirItem::Label(alias.to_string()))
                 .unwrap();
-            asm.emit_item(crate::lir::LirItem::Label(format!("{}", g.name)))
+            asm.emit_item(crate::lir::LirItem::Label(g.name.to_string()))
                 .unwrap();
         } else {
             asm.emit_item(crate::lir::LirItem::Blank).unwrap();
-            asm.emit_item(crate::lir::LirItem::Label(format!("{}", g.name)))
+            asm.emit_item(crate::lir::LirItem::Label(g.name.to_string()))
                 .unwrap();
         }
         for chunk in g.init.chunks(16) {
@@ -1974,7 +1974,7 @@ pub fn emit_overlay_z80_lir(
     sorted_syms.sort_by_key(|(k, _)| k.as_str());
     for (name, addr) in sorted_syms {
         asm.emit_item(crate::lir::LirItem::Equ(
-            format!("{}", name),
+            name.to_string(),
             b::number(b::arg(&addr)),
         ))
         .unwrap();
@@ -1982,7 +1982,7 @@ pub fn emit_overlay_z80_lir(
     for g in &layout.global_entries {
         if !resident_symbols.contains_key(&g.name) {
             asm.emit_item(crate::lir::LirItem::Equ(
-                format!("{}", g.name),
+                g.name.to_string(),
                 b::number(b::arg(&g.addr)),
             ))
             .unwrap();

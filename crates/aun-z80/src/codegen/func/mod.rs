@@ -29,7 +29,7 @@ pub(super) fn emit_function(
 
     let fname = z80_sym(&func.name);
     asm.emit_item(crate::lir::LirItem::Blank).unwrap();
-    asm.emit_item(crate::lir::LirItem::Label(format!("{}", fname)))
+    asm.emit_item(crate::lir::LirItem::Label(fname.to_string()))
         .unwrap();
     // IPRA clobber set callers rely on (registers outside it must survive this function).
     let fn_clobber_mask = analysis
@@ -165,7 +165,7 @@ pub(super) fn emit_function(
             }
         }
     }
-    let countdown_branches: Vec<Option<(usize, SlotId, RegLoc, BlockId, BlockId)>> = func
+    let countdown_branches: Vec<Option<body::CountdownBranch>> = func
         .blocks
         .iter()
         .map(|bb| {

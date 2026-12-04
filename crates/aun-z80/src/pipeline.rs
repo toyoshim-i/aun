@@ -291,25 +291,6 @@ fn overlay_overflow_message(
     )
 }
 
-#[cfg(test)]
-mod overlay_overflow_message_tests {
-    use super::overlay_overflow_message;
-
-    #[test]
-    fn shows_the_aligned_size_that_exceeds_the_budget() {
-        let msg = overlay_overflow_message("S", "MainRam", 0x8DBB, (11142, 11264, 256), (11201, 0xB97B));
-        assert_eq!(
-            msg,
-            "overlay `S` exceeds `MainRam` budget (0x8DBB, 11142 bytes, aligned 11264 bytes to 256B > 11201 bytes, limit 0xB97B)"
-        );
-        let exact = overlay_overflow_message("S", "MainRam", 0x8000, (300, 300, 1), (200, 0x80C7));
-        assert_eq!(
-            exact,
-            "overlay `S` exceeds `MainRam` budget (0x8000, 300 > 200 bytes, limit 0x80C7)"
-        );
-    }
-}
-
 /// Reject operations that require an unimplemented 64-bit intermediate before
 /// MIR optimizations can turn their raw fixed-point operands into integer idioms.
 fn validate_fixed32_arithmetic(program: &IrProgram) -> Result<(), String> {
@@ -2100,5 +2081,24 @@ pub fn compile_z80_with_external_asms(
         ),
         memory_report,
     })
+}
+
+#[cfg(test)]
+mod overlay_overflow_message_tests {
+    use super::overlay_overflow_message;
+
+    #[test]
+    fn shows_the_aligned_size_that_exceeds_the_budget() {
+        let msg = overlay_overflow_message("S", "MainRam", 0x8DBB, (11142, 11264, 256), (11201, 0xB97B));
+        assert_eq!(
+            msg,
+            "overlay `S` exceeds `MainRam` budget (0x8DBB, 11142 bytes, aligned 11264 bytes to 256B > 11201 bytes, limit 0xB97B)"
+        );
+        let exact = overlay_overflow_message("S", "MainRam", 0x8000, (300, 300, 1), (200, 0x80C7));
+        assert_eq!(
+            exact,
+            "overlay `S` exceeds `MainRam` budget (0x8000, 300 > 200 bytes, limit 0x80C7)"
+        );
+    }
 }
 

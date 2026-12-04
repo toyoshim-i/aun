@@ -485,7 +485,7 @@ impl EmitCtx<'_> {
             let lp = self.fresh_label("bcd_cmp_lp");
             emit_inst!(self.asm, Ld, b::r8(Reg8::B), b::arg(&n)).unwrap();
             self.asm
-                .emit_item(crate::lir::LirItem::Label(format!("{}", lp)))
+                .emit_item(crate::lir::LirItem::Label(lp.to_string()))
                 .unwrap();
             emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::mem(b::r16(Reg16::DE))).unwrap();
             emit_inst!(self.asm, Cp, b::mem(b::r16(Reg16::HL))).unwrap();
@@ -511,7 +511,7 @@ impl EmitCtx<'_> {
         }
         emit_inst!(self.asm, Jr, b::arg(&done)).unwrap();
         self.asm
-            .emit_item(crate::lir::LirItem::Label(format!("{}", diff)))
+            .emit_item(crate::lir::LirItem::Label(diff.to_string()))
             .unwrap();
         match op {
             IrBinOp::Eq => {
@@ -529,7 +529,7 @@ impl EmitCtx<'_> {
             }
         }
         self.asm
-            .emit_item(crate::lir::LirItem::Label(format!("{}", done)))
+            .emit_item(crate::lir::LirItem::Label(done.to_string()))
             .unwrap();
         self.clear_hl_tracking();
         self.val_in_reg

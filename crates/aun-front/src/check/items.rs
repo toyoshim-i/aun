@@ -1299,7 +1299,7 @@ impl Checker {
                     };
                     let is_banked_space = effective_space.as_deref().is_some_and(|sname| {
                         if let Some(ref td) = self.program.target {
-                            !td.spaces.first().is_some_and(|s| s.name == sname)
+                            td.spaces.first().is_none_or(|s| s.name != sname)
                         } else {
                             true
                         }
@@ -1339,8 +1339,8 @@ impl Checker {
                         .insert(st.name.clone(), (id, ty.clone(), st.is_mut));
                     let mut storage_ty = ty.clone();
                     let mut storage_init = init;
-                    if soa {
-                        if let Some((bty, binit)) = self.register_soa_pool_fields(
+                    if soa
+                        && let Some((bty, binit)) = self.register_soa_pool_fields(
                             id,
                             &st.name,
                             &ty,
@@ -1355,7 +1355,6 @@ impl Checker {
                             storage_ty = bty;
                             storage_init = binit;
                         }
-                    }
                     self.program.globals.push(IrGlobal {
                         name: st.name.clone(),
                         ty: storage_ty,
@@ -1478,8 +1477,8 @@ impl Checker {
                                 .insert((mid, sid, st.name.clone()), (gid, ty.clone(), st.is_mut));
                             let mut storage_ty = ty.clone();
                             let mut storage_init = init;
-                            if soa {
-                                if let Some((bty, binit)) = self.register_soa_pool_fields(
+                            if soa
+                                && let Some((bty, binit)) = self.register_soa_pool_fields(
                                     gid,
                                     &mangled,
                                     &ty,
@@ -1494,7 +1493,6 @@ impl Checker {
                                     storage_ty = bty;
                                     storage_init = binit;
                                 }
-                            }
                             self.program.globals.push(IrGlobal {
                                 name: mangled.clone(),
                                 ty: storage_ty,
@@ -2054,8 +2052,7 @@ impl Checker {
     fn resolve_overlay_owner_state(&mut self, arg: &str, span: Span) -> Option<(u32, u8)> {
         if let Some((mname, sname)) = arg.split_once("::")
             && let Some(&mid) = self.machine_ids.get(mname)
-        {
-            if let Some(st) = self.program.machines[mid as usize]
+            && let Some(st) = self.program.machines[mid as usize]
                 .states
                 .iter()
                 .find(|s| s.name == sname)
@@ -2063,7 +2060,6 @@ impl Checker {
                 return Some((mid, st.id));
             }
             // Try nested `[mod::]Machine::State...` if module prefix is present
-        }
         let segs: Vec<&str> = arg.split("::").collect();
         for split in (1..segs.len()).rev() {
             let m_cand = segs[..split].join("::");
@@ -2257,7 +2253,7 @@ impl Checker {
         };
         let export_name = export_name.clone();
         // Extract the single `asm!(...)` expression (optionally wrapped in `unsafe { ... }`).
-        fn extract_single_asm<'a>(blk: &'a Block) -> Option<&'a Expr> {
+        fn extract_single_asm(blk: &Block) -> Option<&Expr> {
             let expr = match (blk.stmts.as_slice(), blk.tail.as_deref()) {
                 ([Stmt::Expr(e)], None) => e,
                 ([], Some(e)) => e,
@@ -2510,7 +2506,7 @@ impl Checker {
         let mut locals: Vec<LocalSlot> = f
             .params
             .iter()
-            .zip(sig_params.into_iter())
+            .zip(sig_params)
             .enumerate()
             .map(|(i, (p, ty))| LocalSlot {
                 id: i as SlotId,

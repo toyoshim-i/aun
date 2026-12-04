@@ -884,7 +884,7 @@ pub(super) fn prove_u16_val_range(
         }
         IrInst::LoadLocal { slot, .. } => {
             // If every store to this non-escaping local has a proven range, take their union.
-            if (*slot as usize) < func.param_count as usize {
+            if (*slot as usize) < func.param_count {
                 return (0, 65535);
             }
             let escaped = func.escaped_locals();
@@ -971,7 +971,7 @@ pub fn narrow_constant_countdowns(func: &mut IrFunction) -> bool {
             && uses.get(old) == Some(&1)
             && uses.get(new) == Some(&2)
             && !escaped.get(*slot as usize).copied().unwrap_or(false)
-            && *slot as usize >= func.param_count as usize
+            && *slot as usize >= func.param_count
         {
             latches.push((*slot, bi, [load, dec, store, test]));
         }

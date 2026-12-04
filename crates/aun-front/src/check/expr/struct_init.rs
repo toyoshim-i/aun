@@ -149,11 +149,10 @@ impl<'a> FnLowerer<'a> {
         let mut addr_local_count = 0usize;
         for b in blocks {
             for inst in &b.insts {
-                if let IrInst::AddrLocal { dst, slot } = inst {
-                    if *dst == dst_addr {
+                if let IrInst::AddrLocal { dst, slot } = inst
+                    && *dst == dst_addr {
                         target_slot = Some(*slot);
                     }
-                }
             }
         }
         if let Some(slot) = target_slot {
@@ -1440,8 +1439,8 @@ impl Checker {
             }
         }
         // 6. Function or extern "asm" symbol (no field access)
-        if rest_fields.is_empty() {
-            if let Some(sig) = self.fn_sigs.get(root) {
+        if rest_fields.is_empty()
+            && let Some(sig) = self.fn_sigs.get(root) {
                 let sym = if sig.is_extern {
                     self.program.externs[sig.id as usize].name.clone()
                 } else {
@@ -1449,7 +1448,6 @@ impl Checker {
                 };
                 return Some(format!("@aun_sym({sym})"));
             }
-        }
         None
     }
 }

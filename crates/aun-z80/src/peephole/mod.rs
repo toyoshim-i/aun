@@ -737,7 +737,7 @@ pub(super) fn reg8_dead_after(
         return false;
     }
     let fn_lines = &lines[fn_start..fn_end];
-    let fn_kinds: Vec<RuleKind> = fn_lines.iter().map(|l| rule_view(l)).collect();
+    let fn_kinds: Vec<RuleKind> = fn_lines.iter().map(rule_view).collect();
     let mut label_pos: HashMap<&str, usize> = HashMap::new();
     for (idx, kind) in fn_kinds.iter().enumerate() {
         if let RuleKind::Label(lbl) = kind {
@@ -881,7 +881,7 @@ pub(super) fn reg_pair_dead_after(
         return false;
     }
     let fn_lines = &lines[fn_start..fn_end];
-    let fn_kinds: Vec<RuleKind> = fn_lines.iter().map(|l| rule_view(l)).collect();
+    let fn_kinds: Vec<RuleKind> = fn_lines.iter().map(rule_view).collect();
     let mut label_pos: HashMap<&str, usize> = HashMap::new();
     for (idx, kind) in fn_kinds.iter().enumerate() {
         if let RuleKind::Label(lbl) = kind {
@@ -1029,7 +1029,7 @@ pub(super) fn flags_carry_dead_after(
         return false;
     }
     let fn_lines = &lines[fn_start..fn_end];
-    let fn_kinds: Vec<RuleKind> = fn_lines.iter().map(|l| rule_view(l)).collect();
+    let fn_kinds: Vec<RuleKind> = fn_lines.iter().map(rule_view).collect();
     let is_aun_helper =
         matches!(fn_kinds.first(), Some(RuleKind::Label(l)) if l.starts_with("__aun_"));
     let mut label_pos: HashMap<&str, usize> = HashMap::new();

@@ -222,8 +222,7 @@ fn global_values(p: &IrProgram, excluded: &[u32]) -> HashMap<(u32, u16), Set> {
                     ty,
                     volatile,
                 } = i
-                {
-                    if let Some(&key) = addrs.get(addr) {
+                    && let Some(&key) = addrs.get(addr) {
                         let expected_ty = field_tys.get(&key).map(|it| IrType::Int(*it));
                         if *volatile || expected_ty.as_ref() != Some(ty) {
                             sets.retain(|&(gg, _), _| gg != key.0);
@@ -238,29 +237,25 @@ fn global_values(p: &IrProgram, excluded: &[u32]) -> HashMap<(u32, u16), Set> {
                             sets.remove(&key);
                         }
                     }
-                }
                 i.for_each_use(|v| {
-                    if let Some(&(g, _)) = addrs.get(&v) {
-                        if !matches!(i, IrInst::LoadPtr { addr, volatile: false, .. } if *addr == v)
+                    if let Some(&(g, _)) = addrs.get(&v)
+                        && !matches!(i, IrInst::LoadPtr { addr, volatile: false, .. } if *addr == v)
                             && !matches!(i, IrInst::StorePtr { addr, val, volatile: false, .. } if *addr == v && *val != v)
                             && !matches!(i, IrInst::FieldAddr { base, .. } if *base == v)
                         {
                             sets.retain(|&(gg, _), _| gg != g);
                         }
-                    }
                 });
-                if let Some(dst) = i.dst() {
-                    if let Some(s) = eval(i, &env, &HashMap::new(), &addrs, &p.machines, f.next_val)
+                if let Some(dst) = i.dst()
+                    && let Some(s) = eval(i, &env, &HashMap::new(), &addrs, &p.machines, f.next_val)
                     {
                         env.insert(dst, s);
                     }
-                }
             }
-            if let Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } = b.term {
-                if let Some(&(g, _)) = addrs.get(&v) {
+            if let Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } = b.term
+                && let Some(&(g, _)) = addrs.get(&v) {
                     sets.retain(|&(gg, _), _| gg != g);
                 }
-            }
         }
     }
     sets
@@ -278,11 +273,10 @@ fn merge(old: &mut Env, incoming: &Env) -> bool {
     *old != before
 }
 fn edge(mut env: Env, cond: ValueId, taken: bool, defs: &HashMap<ValueId, IrInst>) -> Option<Env> {
-    if let Some(s) = env.get(&cond) {
-        if !s.contains(&ConstVal::Bool(taken)) {
+    if let Some(s) = env.get(&cond)
+        && !s.contains(&ConstVal::Bool(taken)) {
             return None;
         }
-    }
     if let Some(IrInst::BinOp {
         op,
         mode,
@@ -306,8 +300,8 @@ fn edge(mut env: Env, cond: ValueId, taken: bool, defs: &HashMap<ValueId, IrInst
         if matches!(
             op,
             IrBinOp::Eq | IrBinOp::Ne | IrBinOp::Lt | IrBinOp::Le | IrBinOp::Gt | IrBinOp::Ge
-        ) {
-            if let (Some(a), Some(b)) = (env.get(lhs).cloned(), env.get(rhs).cloned()) {
+        )
+            && let (Some(a), Some(b)) = (env.get(lhs).cloned(), env.get(rhs).cloned()) {
                 let keep_a: Set = a
                     .iter()
                     .filter(|x| {
@@ -332,7 +326,6 @@ fn edge(mut env: Env, cond: ValueId, taken: bool, defs: &HashMap<ValueId, IrInst
                 env.insert(*lhs, keep_a);
                 env.insert(*rhs, keep_b);
             }
-        }
     }
     env.insert(cond, singleton(ConstVal::Bool(taken)));
     Some(env)
@@ -663,16 +656,12 @@ pub fn fold_proven_branches(p: &mut IrProgram, config: &crate::opt::OptConfig) -
                 then_bb,
                 else_bb,
             } = b.term
-            {
-                if let Some(s) = outputs.get(&b.id).and_then(|env| env.get(&cond)) {
-                    if s.len() == 1 {
-                        if let Some(ConstVal::Bool(t)) = s.iter().next() {
+                && let Some(s) = outputs.get(&b.id).and_then(|env| env.get(&cond))
+                    && s.len() == 1
+                        && let Some(ConstVal::Bool(t)) = s.iter().next() {
                             b.term = Terminator::Goto(if *t { then_bb } else { else_bb });
                             function_changed = true;
                         }
-                    }
-                }
-            }
         }
         if function_changed {
             crate::ssa::destruct_ssa_with_options(

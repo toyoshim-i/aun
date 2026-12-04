@@ -7,12 +7,14 @@ use crate::regalloc::{RegLoc, RegMask};
 use aun_ir::*;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+pub(super) type CountdownBranch = (usize, SlotId, RegLoc, BlockId, BlockId);
+
 pub(super) struct FuncBodyEnv<'b> {
     pub(super) fname: &'b str,
     pub(super) fn_clobber_mask: RegMask,
     pub(super) save_iy: bool,
     pub(super) nonneg_ix_blocks: &'b HashMap<BlockId, i8>,
-    pub(super) countdown_branches: &'b [Option<(usize, SlotId, RegLoc, BlockId, BlockId)>],
+    pub(super) countdown_branches: &'b [Option<CountdownBranch>],
     pub(super) fn_consts: &'b HashMap<ValueId, i64>,
 }
 
@@ -45,8 +47,8 @@ impl<'a> EmitCtx<'a> {
             func,
             fa,
             &layout.slot_addrs,
-            &countdown_branches,
-            &fn_consts,
+            countdown_branches,
+            fn_consts,
         );
         let mut scan_by_preheader: HashMap<usize, usize> = HashMap::new();
         let mut scan_by_header: HashMap<usize, usize> = HashMap::new();
@@ -78,7 +80,7 @@ impl<'a> EmitCtx<'a> {
         }
         let loop_bbs: HashSet<BlockId> = aun_ir::cfg::Cfg::build(func)
             .natural_loops()
-            .into_iter()
+            .iter()
             .flat_map(|lp| lp.body.iter().copied())
             .collect();
         let inner_reg = fa.ix_inner_region.as_ref().filter(|r| !r.use_iy);
@@ -438,7 +440,7 @@ impl<'a> EmitCtx<'a> {
             }
 
             if let Some((op, ty, lhs, rhs, then_bb, else_bb)) = fused_cmp_branch {
-                self.emit_fused_cmp_branch(&fname, op, &ty, lhs, rhs, (then_bb, else_bb, next_bb_id));
+                self.emit_fused_cmp_branch(fname, op, &ty, lhs, rhs, (then_bb, else_bb, next_bb_id));
                 bb_exit_hl_ptr.insert(bb.id, self.hl_ptr);
                 continue;
             }
@@ -665,7 +667,7 @@ impl<'a> EmitCtx<'a> {
         }
         for (spill_lbl, dst_slot, exit_s) in bcl_spill_tramps {
             self.asm
-                .emit_item(crate::lir::LirItem::Label(format!("{}", spill_lbl)))
+                .emit_item(crate::lir::LirItem::Label(spill_lbl.to_string()))
                 .unwrap();
             let dst_mem = fmt_uchiguri_mem(layout.ram_base, layout.slot_addrs[&(func.id, dst_slot)]);
             emit_inst!(self.asm, Ld, b::arg(&dst_mem), b::r16(Reg16::DE)).unwrap();

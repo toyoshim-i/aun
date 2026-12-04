@@ -624,7 +624,7 @@ impl<'a> EmitCtx<'a> {
             )
             .unwrap();
             self.tail_cold_stubs
-                .emit_item(crate::lir::LirItem::Label(format!("{}", ovf_lbl)))
+                .emit_item(crate::lir::LirItem::Label(ovf_lbl.to_string()))
                 .unwrap();
             emit_inst!(
                 self.tail_cold_stubs,
@@ -654,7 +654,7 @@ impl<'a> EmitCtx<'a> {
                 emit_inst!(self.asm, Jp, b::symbol(format!("{}_bb{}", fname, else_bb))).unwrap();
             }
             self.tail_cold_stubs
-                .emit_item(crate::lir::LirItem::Label(format!("{}", ovf_lbl)))
+                .emit_item(crate::lir::LirItem::Label(ovf_lbl.to_string()))
                 .unwrap();
             emit_inst!(
                 self.tail_cold_stubs,
@@ -682,16 +682,16 @@ impl<'a> EmitCtx<'a> {
         emit_inst!(self.asm, Jp, b::symbol("pe".to_string()), b::arg(&ovf_lbl)).unwrap();
         emit_inst!(self.asm, Jp, b::arg(&no_ovf_true), b::arg(&done_lbl)).unwrap();
         self.asm
-            .emit_item(crate::lir::LirItem::Label(format!("{}", false_lbl)))
+            .emit_item(crate::lir::LirItem::Label(false_lbl.to_string()))
             .unwrap();
         emit_inst!(self.asm, Xor, b::r8(Reg8::A)).unwrap();
         self.asm
-            .emit_item(crate::lir::LirItem::Label(format!("{}", done_lbl)))
+            .emit_item(crate::lir::LirItem::Label(done_lbl.to_string()))
             .unwrap();
         self.emit_store_dst_a(dst);
 
         self.tail_cold_stubs
-            .emit_item(crate::lir::LirItem::Label(format!("{}", ovf_lbl)))
+            .emit_item(crate::lir::LirItem::Label(ovf_lbl.to_string()))
             .unwrap();
         emit_inst!(
             self.tail_cold_stubs,
@@ -789,7 +789,7 @@ impl<'a> EmitCtx<'a> {
                 emit_inst!(self.asm, Jr, b::arg(&cc), b::arg(&done)).unwrap();
                 emit_inst!(self.asm, Xor, b::r8(Reg8::A)).unwrap();
                 self.asm
-                    .emit_item(crate::lir::LirItem::Label(format!("{}", done)))
+                    .emit_item(crate::lir::LirItem::Label(done.to_string()))
                     .unwrap();
             }
         }
@@ -1060,7 +1060,7 @@ impl<'a> EmitCtx<'a> {
                 emit_inst!(self.asm, Sbc, b::r16(Reg16::HL), b::r16(Reg16::DE)).unwrap();
             }
             self.asm
-                .emit_item(crate::lir::LirItem::Label(format!("{}", ne_lbl)))
+                .emit_item(crate::lir::LirItem::Label(ne_lbl.to_string()))
                 .unwrap();
             return;
         }
@@ -1667,14 +1667,14 @@ impl<'a> EmitCtx<'a> {
             emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::imm(0x8000)).unwrap();
             emit_inst!(self.asm, Jr, b::arg(&ok)).unwrap();
             self.asm
-                .emit_item(crate::lir::LirItem::Label(format!("{}", max)))
+                .emit_item(crate::lir::LirItem::Label(max.to_string()))
                 .unwrap();
             emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::imm(0xFFFF)).unwrap();
             emit_inst!(self.asm, Ld, b::arg(&da_mem), b::r16(Reg16::HL)).unwrap();
             emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::imm(0x7FFF)).unwrap();
         }
         self.asm
-            .emit_item(crate::lir::LirItem::Label(format!("{}", ok)))
+            .emit_item(crate::lir::LirItem::Label(ok.to_string()))
             .unwrap();
     }
 
@@ -1709,8 +1709,8 @@ impl<'a> EmitCtx<'a> {
         }
 
         match self.program.type_size(ty) {
-            1 => self.emit_binop_1(dst, op, mode, signed, frac_bits, lhs, rhs),
-            2 => self.emit_binop_2(dst, op, mode, signed, frac_bits, lhs, rhs),
+            1 => self.emit_binop_1(dst, op, mode, (signed, frac_bits), lhs, rhs),
+            2 => self.emit_binop_2(dst, op, mode, (signed, frac_bits), lhs, rhs),
             4 => self.emit_binop_4(dst, op, mode, signed, lhs, rhs),
             _ => {}
         }
@@ -1744,7 +1744,7 @@ impl<'a> EmitCtx<'a> {
             emit_inst!(self.asm, Jr, b::arg(&cc), b::arg(&done)).unwrap();
             emit_inst!(self.asm, Xor, b::r8(Reg8::A)).unwrap();
             self.asm
-                .emit_item(crate::lir::LirItem::Label(format!("{}", done)))
+                .emit_item(crate::lir::LirItem::Label(done.to_string()))
                 .unwrap();
             self.emit_store_dst_a(dst);
             return;
@@ -1792,7 +1792,7 @@ impl<'a> EmitCtx<'a> {
                             .unwrap();
                         emit_inst!(self.asm, Xor, b::r8(Reg8::A)).unwrap();
                         self.asm
-                            .emit_item(crate::lir::LirItem::Label(format!("{}", done)))
+                            .emit_item(crate::lir::LirItem::Label(done.to_string()))
                             .unwrap();
                         self.emit_store_dst_a(dst);
                         return;
@@ -1809,7 +1809,7 @@ impl<'a> EmitCtx<'a> {
                             .unwrap();
                         emit_inst!(self.asm, Xor, b::r8(Reg8::A)).unwrap();
                         self.asm
-                            .emit_item(crate::lir::LirItem::Label(format!("{}", done)))
+                            .emit_item(crate::lir::LirItem::Label(done.to_string()))
                             .unwrap();
                         self.emit_store_dst_a(dst);
                         return;
@@ -1851,7 +1851,7 @@ impl<'a> EmitCtx<'a> {
             emit_inst!(self.asm, Jr, b::arg(&cc), b::arg(&done)).unwrap();
             emit_inst!(self.asm, Xor, b::r8(Reg8::A)).unwrap();
             self.asm
-                .emit_item(crate::lir::LirItem::Label(format!("{}", done)))
+                .emit_item(crate::lir::LirItem::Label(done.to_string()))
                 .unwrap();
             self.emit_store_dst_a(dst);
             return;
@@ -1894,7 +1894,7 @@ impl<'a> EmitCtx<'a> {
                 emit_inst!(self.asm, Jr, b::arg(&cc), b::arg(&done)).unwrap();
                 emit_inst!(self.asm, Xor, b::r8(Reg8::A)).unwrap();
                 self.asm
-                    .emit_item(crate::lir::LirItem::Label(format!("{}", done)))
+                    .emit_item(crate::lir::LirItem::Label(done.to_string()))
                     .unwrap();
                 self.emit_store_dst_a(dst);
                 return;
@@ -1913,7 +1913,7 @@ impl<'a> EmitCtx<'a> {
             emit_inst!(self.asm, Jr, b::arg(&cc), b::arg(&done)).unwrap();
             emit_inst!(self.asm, Xor, b::r8(Reg8::A)).unwrap();
             self.asm
-                .emit_item(crate::lir::LirItem::Label(format!("{}", done)))
+                .emit_item(crate::lir::LirItem::Label(done.to_string()))
                 .unwrap();
             self.emit_store_dst_a(dst);
             return;
@@ -2027,8 +2027,7 @@ impl<'a> EmitCtx<'a> {
         dst: ValueId,
         op: IrBinOp,
         mode: ArithMode,
-        signed: bool,
-        frac_bits: u8,
+        (signed, frac_bits): (bool, u8),
         lhs: ValueId,
         rhs: ValueId,
     ) {
@@ -2073,7 +2072,7 @@ impl<'a> EmitCtx<'a> {
                         let loop_lbl = self.fresh_label("sh_lp");
                         emit_inst!(self.asm, Ld, b::r8(Reg8::B), b::arg(&k)).unwrap();
                         self.asm
-                            .emit_item(crate::lir::LirItem::Label(format!("{}", loop_lbl)))
+                            .emit_item(crate::lir::LirItem::Label(loop_lbl.to_string()))
                             .unwrap();
                         match op {
                             IrBinOp::Shl => {
@@ -2119,7 +2118,7 @@ impl<'a> EmitCtx<'a> {
             emit_inst!(self.asm, Jr, b::symbol("z".to_string()), b::arg(&done_lbl))
                 .unwrap();
             self.asm
-                .emit_item(crate::lir::LirItem::Label(format!("{}", loop_lbl)))
+                .emit_item(crate::lir::LirItem::Label(loop_lbl.to_string()))
                 .unwrap();
             match op {
                 IrBinOp::Shl => {
@@ -2135,7 +2134,7 @@ impl<'a> EmitCtx<'a> {
             }
             emit_inst!(self.asm, Djnz, b::arg(&loop_lbl)).unwrap();
             self.asm
-                .emit_item(crate::lir::LirItem::Label(format!("{}", done_lbl)))
+                .emit_item(crate::lir::LirItem::Label(done_lbl.to_string()))
                 .unwrap();
             self.emit_store_dst_a(dst);
             return;
@@ -2236,7 +2235,7 @@ impl<'a> EmitCtx<'a> {
                     emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::imm(0x80)).unwrap();
                 }
                 self.asm
-                    .emit_item(crate::lir::LirItem::Label(format!("{}", lbl)))
+                    .emit_item(crate::lir::LirItem::Label(lbl.to_string()))
                     .unwrap();
                 self.emit_store_dst_a(dst);
                 return;
@@ -2598,7 +2597,7 @@ impl<'a> EmitCtx<'a> {
                     .unwrap();
                 emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::imm(0xFF)).unwrap();
                 self.asm
-                    .emit_item(crate::lir::LirItem::Label(format!("{}", lbl)))
+                    .emit_item(crate::lir::LirItem::Label(lbl.to_string()))
                     .unwrap();
             }
             (IrBinOp::Sub, ArithMode::Saturating) if !signed => {
@@ -2608,7 +2607,7 @@ impl<'a> EmitCtx<'a> {
                     .unwrap();
                 emit_inst!(self.asm, Xor, b::r8(Reg8::A)).unwrap();
                 self.asm
-                    .emit_item(crate::lir::LirItem::Label(format!("{}", lbl)))
+                    .emit_item(crate::lir::LirItem::Label(lbl.to_string()))
                     .unwrap();
             }
             (IrBinOp::Add, ArithMode::Saturating) => {
@@ -2620,7 +2619,7 @@ impl<'a> EmitCtx<'a> {
                 emit_inst!(self.asm, Jp, b::symbol("m".to_string()), b::arg(&lbl)).unwrap();
                 emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::imm(0x80)).unwrap();
                 self.asm
-                    .emit_item(crate::lir::LirItem::Label(format!("{}", lbl)))
+                    .emit_item(crate::lir::LirItem::Label(lbl.to_string()))
                     .unwrap();
             }
             (IrBinOp::Sub, ArithMode::Saturating) => {
@@ -2632,7 +2631,7 @@ impl<'a> EmitCtx<'a> {
                 emit_inst!(self.asm, Jp, b::symbol("m".to_string()), b::arg(&lbl)).unwrap();
                 emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::imm(0x80)).unwrap();
                 self.asm
-                    .emit_item(crate::lir::LirItem::Label(format!("{}", lbl)))
+                    .emit_item(crate::lir::LirItem::Label(lbl.to_string()))
                     .unwrap();
             }
             (IrBinOp::Add, _) => {
@@ -2693,8 +2692,7 @@ impl<'a> EmitCtx<'a> {
         dst: ValueId,
         op: IrBinOp,
         mode: ArithMode,
-        signed: bool,
-        frac_bits: u8,
+        (signed, frac_bits): (bool, u8),
         lhs: ValueId,
         rhs: ValueId,
     ) {
@@ -3341,7 +3339,7 @@ impl<'a> EmitCtx<'a> {
                     let lp = self.fresh_label("fdiv_sh");
                     emit_inst!(self.asm, Ld, b::r8(Reg8::B), b::arg(&frac_bits)).unwrap();
                     self.asm
-                        .emit_item(crate::lir::LirItem::Label(format!("{}", lp)))
+                        .emit_item(crate::lir::LirItem::Label(lp.to_string()))
                         .unwrap();
                     emit_inst!(self.asm, Sla, b::r8(Reg8::E)).unwrap();
                     emit_inst!(self.asm, Rl, b::r8(Reg8::D)).unwrap();
@@ -3358,7 +3356,7 @@ impl<'a> EmitCtx<'a> {
                         let lp = self.fresh_label("fdiv_sh");
                         emit_inst!(self.asm, Ld, b::r8(Reg8::B), b::arg(&rem_sh)).unwrap();
                         self.asm
-                            .emit_item(crate::lir::LirItem::Label(format!("{}", lp)))
+                            .emit_item(crate::lir::LirItem::Label(lp.to_string()))
                             .unwrap();
                         emit_inst!(self.asm, Sla, b::r8(Reg8::D)).unwrap();
                         emit_inst!(self.asm, Rl, b::r8(Reg8::L)).unwrap();
@@ -3413,7 +3411,7 @@ impl<'a> EmitCtx<'a> {
                 emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::imm(0)).unwrap();
                 emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::imm(16)).unwrap();
                 self.asm
-                    .emit_item(crate::lir::LirItem::Label(format!("{}", lp)))
+                    .emit_item(crate::lir::LirItem::Label(lp.to_string()))
                     .unwrap();
                 emit_inst!(self.asm, Add, b::r16(Reg16::HL), b::r16(Reg16::HL)).unwrap();
                 emit_inst!(self.asm, Sla, b::r8(Reg8::C)).unwrap();
@@ -3421,7 +3419,7 @@ impl<'a> EmitCtx<'a> {
                 emit_inst!(self.asm, Jr, b::symbol("nc".to_string()), b::arg(&sk)).unwrap();
                 emit_inst!(self.asm, Add, b::r16(Reg16::HL), b::r16(Reg16::DE)).unwrap();
                 self.asm
-                    .emit_item(crate::lir::LirItem::Label(format!("{}", sk)))
+                    .emit_item(crate::lir::LirItem::Label(sk.to_string()))
                     .unwrap();
                 emit_inst!(self.asm, Dec, b::r8(Reg8::A)).unwrap();
                 emit_inst!(self.asm, Jr, b::symbol("nz".to_string()), b::arg(&lp)).unwrap();
@@ -3513,7 +3511,7 @@ impl<'a> EmitCtx<'a> {
                 .unwrap();
             emit_inst!(self.asm, Ld, b::r8(Reg8::B), b::r8(Reg8::A)).unwrap();
             self.asm
-                .emit_item(crate::lir::LirItem::Label(format!("{}", loop_lbl)))
+                .emit_item(crate::lir::LirItem::Label(loop_lbl.to_string()))
                 .unwrap();
             match op {
                 IrBinOp::Shl => {
@@ -3532,7 +3530,7 @@ impl<'a> EmitCtx<'a> {
             }
             emit_inst!(self.asm, Djnz, b::arg(&loop_lbl)).unwrap();
             self.asm
-                .emit_item(crate::lir::LirItem::Label(format!("{}", done_lbl)))
+                .emit_item(crate::lir::LirItem::Label(done_lbl.to_string()))
                 .unwrap();
             self.emit_store_dst_hl(dst);
             return;
@@ -3794,7 +3792,7 @@ impl<'a> EmitCtx<'a> {
                 }
                 emit_inst!(self.asm, Dec, b::r16(Reg16::HL)).unwrap();
                 self.asm
-                    .emit_item(crate::lir::LirItem::Label(format!("{}", lbl)))
+                    .emit_item(crate::lir::LirItem::Label(lbl.to_string()))
                     .unwrap();
                 self.emit_store_dst_hl(dst);
                 return;
@@ -3810,7 +3808,7 @@ impl<'a> EmitCtx<'a> {
                     .unwrap();
                 emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::imm(0xFFFF)).unwrap();
                 self.asm
-                    .emit_item(crate::lir::LirItem::Label(format!("{}", lbl)))
+                    .emit_item(crate::lir::LirItem::Label(lbl.to_string()))
                     .unwrap();
             }
             (IrBinOp::Sub, ArithMode::Saturating) if !signed => {
@@ -3821,7 +3819,7 @@ impl<'a> EmitCtx<'a> {
                     .unwrap();
                 emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::imm(0x0000)).unwrap();
                 self.asm
-                    .emit_item(crate::lir::LirItem::Label(format!("{}", lbl)))
+                    .emit_item(crate::lir::LirItem::Label(lbl.to_string()))
                     .unwrap();
             }
             (IrBinOp::Add, ArithMode::Saturating) => {
@@ -3834,7 +3832,7 @@ impl<'a> EmitCtx<'a> {
                 emit_inst!(self.asm, Jp, b::symbol("m".to_string()), b::arg(&lbl)).unwrap();
                 emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::imm(0x8000)).unwrap();
                 self.asm
-                    .emit_item(crate::lir::LirItem::Label(format!("{}", lbl)))
+                    .emit_item(crate::lir::LirItem::Label(lbl.to_string()))
                     .unwrap();
             }
             (IrBinOp::Sub, ArithMode::Saturating) => {
@@ -3847,7 +3845,7 @@ impl<'a> EmitCtx<'a> {
                 emit_inst!(self.asm, Jp, b::symbol("m".to_string()), b::arg(&lbl)).unwrap();
                 emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::imm(0x8000)).unwrap();
                 self.asm
-                    .emit_item(crate::lir::LirItem::Label(format!("{}", lbl)))
+                    .emit_item(crate::lir::LirItem::Label(lbl.to_string()))
                     .unwrap();
             }
             (IrBinOp::Add, _) => {
@@ -3983,7 +3981,7 @@ impl<'a> EmitCtx<'a> {
                         .unwrap();
                     emit_inst!(self.asm, Inc, b::r16(Reg16::HL)).unwrap();
                     self.asm
-                        .emit_item(crate::lir::LirItem::Label(format!("{}", lbl)))
+                        .emit_item(crate::lir::LirItem::Label(lbl.to_string()))
                         .unwrap();
                 } else {
                     self.emit_load_word32(rhs, true, "de", false);
@@ -4013,7 +4011,7 @@ impl<'a> EmitCtx<'a> {
                         .unwrap();
                     emit_inst!(self.asm, Dec, b::r16(Reg16::HL)).unwrap();
                     self.asm
-                        .emit_item(crate::lir::LirItem::Label(format!("{}", lbl)))
+                        .emit_item(crate::lir::LirItem::Label(lbl.to_string()))
                         .unwrap();
                 } else {
                     self.emit_load_word32(rhs, true, "de", false);
@@ -4251,7 +4249,7 @@ impl<'a> EmitCtx<'a> {
                         emit_inst!(self.asm, Ld, b::r8(Reg8::E), b::imm(0)).unwrap();
                         emit_inst!(self.asm, Ld, b::r8(Reg8::B), b::arg(&(k - 8))).unwrap();
                         self.asm
-                            .emit_item(crate::lir::LirItem::Label(format!("{}", lp)))
+                            .emit_item(crate::lir::LirItem::Label(lp.to_string()))
                             .unwrap();
                         emit_inst!(self.asm, Sla, b::r8(Reg8::D)).unwrap();
                         emit_inst!(self.asm, Adc, b::r16(Reg16::HL), b::r16(Reg16::HL))
@@ -4296,7 +4294,7 @@ impl<'a> EmitCtx<'a> {
                         emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::H)).unwrap();
                         emit_inst!(self.asm, Ld, b::r8(Reg8::B), b::arg(&(k - 8))).unwrap();
                         self.asm
-                            .emit_item(crate::lir::LirItem::Label(format!("{}", lp)))
+                            .emit_item(crate::lir::LirItem::Label(lp.to_string()))
                             .unwrap();
                         if signed {
                             emit_inst!(self.asm, Sra, b::r8(Reg8::L)).unwrap();
@@ -4354,7 +4352,7 @@ impl<'a> EmitCtx<'a> {
                         self.emit_load_hlde_from(lhs);
                         emit_inst!(self.asm, Ld, b::r8(Reg8::B), b::arg(&k)).unwrap();
                         self.asm
-                            .emit_item(crate::lir::LirItem::Label(format!("{}", lp)))
+                            .emit_item(crate::lir::LirItem::Label(lp.to_string()))
                             .unwrap();
                         if op == IrBinOp::Shl {
                             emit_inst!(self.asm, Sla, b::r8(Reg8::E)).unwrap();
@@ -4387,7 +4385,7 @@ impl<'a> EmitCtx<'a> {
                         .unwrap();
                     emit_inst!(self.asm, Ld, b::r8(Reg8::B), b::r8(Reg8::A)).unwrap();
                     self.asm
-                        .emit_item(crate::lir::LirItem::Label(format!("{}", lp)))
+                        .emit_item(crate::lir::LirItem::Label(lp.to_string()))
                         .unwrap();
                     if op == IrBinOp::Shl {
                         emit_inst!(self.asm, Sla, b::r8(Reg8::E)).unwrap();
@@ -4406,7 +4404,7 @@ impl<'a> EmitCtx<'a> {
                     }
                     emit_inst!(self.asm, Djnz, b::arg(&lp)).unwrap();
                     self.asm
-                        .emit_item(crate::lir::LirItem::Label(format!("{}", dn)))
+                        .emit_item(crate::lir::LirItem::Label(dn.to_string()))
                         .unwrap();
                     self.emit_store_hlde_to(da, true);
                 }
@@ -4465,7 +4463,7 @@ impl<'a> EmitCtx<'a> {
                 emit_inst!(self.asm, Xor, b::r8(Reg8::A)).unwrap();
                 emit_inst!(self.asm, Ld, b::r8(Reg8::B), b::imm(8)).unwrap();
                 self.asm
-                    .emit_item(crate::lir::LirItem::Label(format!("{}", lp)))
+                    .emit_item(crate::lir::LirItem::Label(lp.to_string()))
                     .unwrap();
                 emit_inst!(self.asm, Add, b::r16(Reg16::HL), b::r16(Reg16::HL)).unwrap();
                 emit_inst!(self.asm, Rla).unwrap();
@@ -4474,7 +4472,7 @@ impl<'a> EmitCtx<'a> {
                 emit_inst!(self.asm, Add, b::r16(Reg16::HL), b::r16(Reg16::DE)).unwrap();
                 emit_inst!(self.asm, Adc, b::r8(Reg8::A), b::imm(0)).unwrap();
                 self.asm
-                    .emit_item(crate::lir::LirItem::Label(format!("{}", sk)))
+                    .emit_item(crate::lir::LirItem::Label(sk.to_string()))
                     .unwrap();
                 emit_inst!(self.asm, Djnz, b::arg(&lp)).unwrap();
                 emit_inst!(self.asm, Ex, b::r16(Reg16::DE), b::r16(Reg16::HL)).unwrap();

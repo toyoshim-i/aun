@@ -1390,11 +1390,10 @@ pub fn osr_byte_copy_loops(
 
         // Check live-out constraints on all exits.
         let mut all_exits = vec![exit_bound_bb];
-        if let Some((_, _, es)) = sentinel_info {
-            if !all_exits.contains(&es) {
+        if let Some((_, _, es)) = sentinel_info
+            && !all_exits.contains(&es) {
                 all_exits.push(es);
             }
-        }
         if all_exits
             .iter()
             .any(|&eb| slot_live_out_at_exit(func, &cfg, eb, iv_slot))
