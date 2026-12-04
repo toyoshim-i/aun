@@ -8,6 +8,22 @@ while IFS= read -r -d '' file; do
 done < <(git diff --cached --name-only -z --diff-filter=ACM -- '*.rs')
 
 if ((${#staged_rs[@]} > 0)); then
+    # 1a. Line-count check on staged Rust files (max 2500 lines).
+    max_lines=2500
+    oversized=()
+    for file in "${staged_rs[@]}"; do
+        line_count=$(wc -l < "$file")
+        if ((line_count > max_lines)); then
+            oversized+=("$file ($line_count lines > $max_lines)")
+        fi
+    done
+    if ((${#oversized[@]} > 0)); then
+        echo "pre-commit: Rust file line-count limit ($max_lines) exceeded:" >&2
+        printf '  %s\n' "${oversized[@]}" >&2
+        echo "Split oversized modules before committing." >&2
+        exit 1
+    fi
+
     echo "pre-commit: running rustfmt --check on ${#staged_rs[@]} staged Rust file(s)..."
     if ! rustfmt --edition 2024 --check "${staged_rs[@]}"; then
         echo "pre-commit: formatting check failed. Run 'rustfmt --edition 2024 <file>' or 'cargo fmt' and re-stage." >&2
