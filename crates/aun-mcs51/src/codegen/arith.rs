@@ -795,9 +795,9 @@ impl<'a> Codegen<'a> {
                     }
                 }
                 2 => {
-                    self.emit_load_region_u16(lloc, R2, R3);
-                    self.emit_load_region_u16(rloc, R4, R5);
                     if mode == aun_ir::ArithMode::Saturating {
+                        self.emit_load_region_u16(lloc, R2, R3);
+                        self.emit_load_region_u16(rloc, R4, R5);
                         if signed {
                             self.used_helpers.insert("__aun_muls16_32");
                             self.used_helpers.insert("__aun_mulu16_32");
@@ -808,7 +808,26 @@ impl<'a> Codegen<'a> {
                         }
                         self.emit_clamp_r2r5(2, signed);
                         self.emit_store_region_u16(dloc, R2, R3);
+                    } else if let Some((vloc, c)) = rconst
+                        .filter(|&c| {
+                            (0..=256).contains(&c) && (c == 0 || (c as u16).is_power_of_two())
+                        })
+                        .map(|c| (lloc, c as u16))
+                        .or_else(|| {
+                            lconst
+                                .filter(|&c| {
+                                    (0..=256).contains(&c)
+                                        && (c == 0 || (c as u16).is_power_of_two())
+                                })
+                                .map(|c| (rloc, c as u16))
+                        })
+                    {
+                        self.emit_load_region_u16(vloc, R2, R3);
+                        self.emit_mul_r2r3_const(c);
+                        self.emit_store_region_u16(dloc, R2, R3);
                     } else {
+                        self.emit_load_region_u16(lloc, R2, R3);
+                        self.emit_load_region_u16(rloc, R4, R5);
                         self.used_helpers.insert("__aun_mul16");
                         writeln!(self.asm, "    lcall __aun_mul16").unwrap();
                         self.emit_store_region_u16(dloc, R2, R3);

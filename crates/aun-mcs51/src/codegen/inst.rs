@@ -146,10 +146,7 @@ impl<'a> Codegen<'a> {
                     writeln!(self.asm, "{ok}:").unwrap();
                 }
                 if *elem_size != 1 {
-                    writeln!(self.asm, "    mov r4, #0x{:02X}", (*elem_size & 0xFF) as u8).unwrap();
-                    writeln!(self.asm, "    mov r5, #0x{:02X}", (*elem_size >> 8) as u8).unwrap();
-                    self.used_helpers.insert("__aun_mul16");
-                    writeln!(self.asm, "    lcall __aun_mul16").unwrap();
+                    self.emit_mul_r2r3_const(*elem_size);
                 }
                 let bloc = self.val_loc(fid, *base);
                 self.emit_load_region_u16(bloc, R4, R5);
@@ -1056,10 +1053,7 @@ impl<'a> Codegen<'a> {
                 self.emit_load_region_byte_rn(hloc, 0, R2);
                 writeln!(self.asm, "    mov r3, #0x00").unwrap();
                 if *elem_size != 1 {
-                    writeln!(self.asm, "    mov r4, #0x{:02X}", (*elem_size & 0xFF) as u8).unwrap();
-                    writeln!(self.asm, "    mov r5, #0x{:02X}", (*elem_size >> 8) as u8).unwrap();
-                    self.used_helpers.insert("__aun_mul16");
-                    writeln!(self.asm, "    lcall __aun_mul16").unwrap();
+                    self.emit_mul_r2r3_const(*elem_size);
                 }
                 self.emit_load_region_u16(ploc, R4, R5);
                 writeln!(self.asm, "    mov a, r2").unwrap();
@@ -1163,10 +1157,7 @@ impl<'a> Codegen<'a> {
                 writeln!(self.asm, "    mov r2, a").unwrap();
                 writeln!(self.asm, "    mov r3, #0x00").unwrap();
                 if esz != 1 {
-                    writeln!(self.asm, "    mov r4, #0x{:02X}", (esz & 0xFF) as u8).unwrap();
-                    writeln!(self.asm, "    mov r5, #0x{:02X}", (esz >> 8) as u8).unwrap();
-                    self.used_helpers.insert("__aun_mul16");
-                    writeln!(self.asm, "    lcall __aun_mul16").unwrap();
+                    self.emit_mul_r2r3_const(esz);
                 }
                 self.emit_load_region_u16(qloc, R4, R5);
                 writeln!(self.asm, "    mov a, r2").unwrap();
@@ -1221,10 +1212,7 @@ impl<'a> Codegen<'a> {
                 writeln!(self.asm, "    mov r2, a").unwrap();
                 writeln!(self.asm, "    mov r3, #0x00").unwrap();
                 if *elem_size != 1 {
-                    writeln!(self.asm, "    mov r4, #0x{:02X}", (*elem_size & 0xFF) as u8).unwrap();
-                    writeln!(self.asm, "    mov r5, #0x{:02X}", (*elem_size >> 8) as u8).unwrap();
-                    self.used_helpers.insert("__aun_mul16");
-                    writeln!(self.asm, "    lcall __aun_mul16").unwrap();
+                    self.emit_mul_r2r3_const(*elem_size);
                 }
                 self.emit_load_region_u16(qloc, R4, R5);
                 writeln!(self.asm, "    mov a, r2").unwrap();

@@ -2048,3 +2048,61 @@ fn ch559_e2e_issue224_fused_lt_ge_and_idata_eq_branch() {
         }
     }
 }
+
+#[test]
+fn ch559_e2e_issue225_pow2_stride_shift_no_mul16() {
+    let src = r#"
+        target ch559 : mcs51 {
+            space Data  : data  @ 0x08..0x7F;
+            space IData : idata @ 0x80..0xFF;
+            space XData : xdata @ 0x0000..0x17FF;
+            space Sfr   : sfr   @ 0x80..0xFF;
+            space Bit   : bit   @ 0x80..0xFF;
+            stack IStack @ 0x80..0xFF;
+        }
+
+        struct Attr {
+            a: u16,
+            b: u16,
+            c: u32,
+        }
+
+        static mut WORDS: [u16; 8] in XData @ 0x0100;
+        static mut ATTRS: [Attr; 4] in XData @ 0x0120;
+        static mut OUT_X: [u8; 4] in XData @ 0x0160;
+
+        #[export_name = "sum_strides"]
+        pub fn sum_strides(i: u8) -> u16 {
+            WORDS[i] +% ATTRS[i & 3u8].a
+        }
+
+        pub fn main() {
+            let mut i: u8 = 0u8;
+            while i < 8u8 {
+                WORDS[i] = (i as u16) *% 10u16;
+                i = i +% 1u8;
+            }
+            let mut j: u8 = 0u8;
+            while j < 4u8 {
+                ATTRS[j].a = (j as u16) +% 100u16;
+                j = j +% 1u8;
+            }
+            let s: u16 = sum_strides(3u8); // 30 + 103 = 133 (0x0085)
+            OUT_X[0] = (s & 0xFFu16) as u8;
+            OUT_X[1] = (s >> 8u16) as u8;
+        }
+    "#;
+
+    let (out, sim) = compile_and_run_ch559(src, 100_000, true);
+    assert_eq!(sim.memory.xram[0x0160], 133);
+    assert_eq!(sim.memory.xram[0x0161], 0);
+    // sum_strides only indexes 2-byte and 8-byte elements — must not call __aun_mul16.
+    let fn_start = out.asm_listing.find("sum_strides:").unwrap();
+    let fn_asm = &out.asm_listing[fn_start..];
+    let fn_end = fn_asm.find("\nmain:").unwrap_or(fn_asm.len());
+    let body = &fn_asm[..fn_end];
+    assert!(
+        !body.contains("__aun_mul16"),
+        "expected power-of-2 stride indexing without __aun_mul16:\n{body}"
+    );
+}

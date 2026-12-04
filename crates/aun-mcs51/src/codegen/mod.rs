@@ -269,6 +269,54 @@ impl<'a> Codegen<'a> {
         }
     }
 
+    /// Emits `r3:r2 = r3:r2 * stride`, strength-reducing power-of-2 strides to inline
+    /// shifts so 2/4/8-byte array and Queue indexing never pull in `__aun_mul16` (#225).
+    pub(super) fn emit_mul_r2r3_const(&mut self, stride: u16) {
+        if stride == 1 {
+            return;
+        }
+        if stride == 0 {
+            writeln!(self.asm, "    mov r2, #0x00").unwrap();
+            writeln!(self.asm, "    mov r3, #0x00").unwrap();
+            return;
+        }
+        if stride == 256 {
+            writeln!(self.asm, "    mov a, r2").unwrap();
+            writeln!(self.asm, "    mov r3, a").unwrap();
+            writeln!(self.asm, "    mov r2, #0x00").unwrap();
+            return;
+        }
+        if stride.is_power_of_two() && stride < 256 {
+            let shift = stride.trailing_zeros() as u8;
+            writeln!(self.asm, "    mov a, r2").unwrap();
+            if shift <= 2 {
+                for _ in 0..shift {
+                    writeln!(self.asm, "    clr c").unwrap();
+                    writeln!(self.asm, "    rlc a").unwrap();
+                    writeln!(self.asm, "    xch a, r3").unwrap();
+                    writeln!(self.asm, "    rlc a").unwrap();
+                    writeln!(self.asm, "    xch a, r3").unwrap();
+                }
+            } else {
+                let lp = self.fresh_lbl("shl16");
+                writeln!(self.asm, "    mov r4, #0x{shift:02X}").unwrap();
+                writeln!(self.asm, "{lp}:").unwrap();
+                writeln!(self.asm, "    clr c").unwrap();
+                writeln!(self.asm, "    rlc a").unwrap();
+                writeln!(self.asm, "    xch a, r3").unwrap();
+                writeln!(self.asm, "    rlc a").unwrap();
+                writeln!(self.asm, "    xch a, r3").unwrap();
+                writeln!(self.asm, "    djnz r4, {lp}").unwrap();
+            }
+            writeln!(self.asm, "    mov r2, a").unwrap();
+            return;
+        }
+        writeln!(self.asm, "    mov r4, #0x{:02X}", (stride & 0xFF) as u8).unwrap();
+        writeln!(self.asm, "    mov r5, #0x{:02X}", (stride >> 8) as u8).unwrap();
+        self.used_helpers.insert("__aun_mul16");
+        writeln!(self.asm, "    lcall __aun_mul16").unwrap();
+    }
+
     /// Emits `r3:r2` = `r3:r2 + imm16` (does not clobber `r4..r7`).
     pub(super) fn emit_add_r2r3_const(&mut self, c: u16) {
         if c == 0 {
