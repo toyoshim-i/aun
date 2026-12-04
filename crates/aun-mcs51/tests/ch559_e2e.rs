@@ -2338,3 +2338,72 @@ fn ch559_e2e_issue228_direct_const_and_slice_call_args() {
         }
     }
 }
+
+#[test]
+fn ch559_e2e_issue229_xdata_global_array_base_imm_fold() {
+    let src = r#"
+        target ch559 : mcs51 {
+            space Data  : data  @ 0x08..0x7F;
+            space IData : idata @ 0x80..0xFF;
+            space XData : xdata @ 0x0000..0x17FF;
+            space Sfr   : sfr   @ 0x80..0xFF;
+            space Bit   : bit   @ 0x80..0xFF;
+            stack IStack @ 0x80..0xFF;
+        }
+
+        static mut HUB_ST: [u8; 8] in XData @ 0x046E;
+        static mut HUB_U16: [u16; 8] in XData @ 0x0480;
+        static mut OUT_X: [u8; 4] in XData @ 0x0100;
+
+        #[export_name = "step_hub_read"]
+        pub fn step_hub_read(hub: u8) -> u8 {
+            HUB_ST[hub]
+        }
+
+        #[export_name = "step_hub_u16_rw"]
+        pub fn step_hub_u16_rw(hub: u8, v: u16) -> u16 {
+            HUB_U16[hub] = v;
+            HUB_U16[hub]
+        }
+
+        pub fn main() {
+            HUB_ST[3] = 0x5Au8;
+            OUT_X[0] = step_hub_read(3u8);
+            let w: u16 = step_hub_u16_rw(2u8, 0xCAFEu16);
+            OUT_X[1] = (w & 0xFFu16) as u8;
+            OUT_X[2] = (w >> 8u16) as u8;
+        }
+    "#;
+
+    for release in [false, true] {
+        let (out, sim) = compile_and_run_ch559(src, 100_000, release);
+        assert_eq!(
+            &sim.memory.xram[0x0100..0x0103],
+            &[0x5A, 0xFE, 0xCA],
+            "XData global array base fold mismatch (release={release}):\n{}",
+            out.asm_listing
+        );
+        if release {
+            assert!(
+                out.asm_listing.contains("add a, #0x6E")
+                    && out.asm_listing.contains("addc a, #0x04"),
+                "expected folded XData base immediate 0x046E in add/addc:\n{}",
+                out.asm_listing
+            );
+            let r_addr = out.symbols["step_hub_read"];
+            let next_after = out
+                .symbols
+                .iter()
+                .filter(|(k, v)| **v > r_addr && !k.contains("_bb") && !k.starts_with("__"))
+                .map(|(_, v)| *v)
+                .min()
+                .unwrap_or(out.resident_bin.len() as u16);
+            let r_sz = next_after.saturating_sub(r_addr);
+            assert!(
+                r_sz <= 22,
+                "expected compact step_hub_read (<= 22 B including param+ret, was ~42 B), got {r_sz} B:\n{}",
+                out.asm_listing
+            );
+        }
+    }
+}

@@ -115,11 +115,30 @@ impl<'a> Codegen<'a> {
                 base,
                 byte_offset,
             } => {
-                let bloc = self.val_loc(fid, *base);
                 let dloc = self.val_loc(fid, *dst);
-                self.emit_load_region_u16(bloc, R2, R3);
-                self.emit_add_r2r3_const(*byte_offset);
-                self.emit_store_region_u16(dloc, R2, R3);
+                let const_base = const_global
+                    .get(base)
+                    .and_then(|&gid| {
+                        let ga = self.layout.global(gid);
+                        ga.rom_label.is_none().then_some(ga.addr)
+                    })
+                    .or_else(|| {
+                        local_ptr_slot
+                            .get(base)
+                            .map(|&s| match self.slot_loc(fid, s) {
+                                SlotRegion::Data(a) | SlotRegion::IData(a) => a as u16,
+                                SlotRegion::XData(a) => a,
+                            })
+                    });
+                if let Some(base_addr) = const_base {
+                    let eff = base_addr.wrapping_add(*byte_offset);
+                    self.emit_store_region_imm_u64(dloc, eff as u64, 2);
+                } else {
+                    let bloc = self.val_loc(fid, *base);
+                    self.emit_load_region_u16(bloc, R2, R3);
+                    self.emit_add_r2r3_const(*byte_offset);
+                    self.emit_store_region_u16(dloc, R2, R3);
+                }
                 let bsp = self.val_ptr_space(fid, *base);
                 let bt = self.layout.val_ptr_tags.get(&(fid, *base)).copied();
                 self.copy_val_ptr_tag(fid, *dst, bsp, bt);
@@ -134,30 +153,61 @@ impl<'a> Codegen<'a> {
             } => {
                 let iloc = self.val_loc(fid, *index);
                 let isz = self.val_size_or(fid, *index, 1);
-                self.emit_load_region_byte_rn(iloc, 0, R2);
-                if isz >= 2 {
-                    self.emit_load_region_byte_rn(iloc, 1, R3);
+                let const_base = const_global
+                    .get(base)
+                    .and_then(|&gid| {
+                        let ga = self.layout.global(gid);
+                        ga.rom_label.is_none().then_some(ga.addr)
+                    })
+                    .or_else(|| {
+                        local_ptr_slot
+                            .get(base)
+                            .map(|&s| match self.slot_loc(fid, s) {
+                                SlotRegion::Data(a) | SlotRegion::IData(a) => a as u16,
+                                SlotRegion::XData(a) => a,
+                            })
+                    });
+                if let Some(base_addr) = const_base
+                    && *elem_size == 1
+                    && isz == 1
+                    && !(self.opts.check_bounds && *len > 0)
+                {
+                    self.emit_load_region_byte_a(iloc, 0);
+                    writeln!(self.asm, "    add a, #0x{:02X}", (base_addr & 0xFF) as u8).unwrap();
+                    writeln!(self.asm, "    mov r2, a").unwrap();
+                    writeln!(self.asm, "    clr a").unwrap();
+                    writeln!(self.asm, "    addc a, #0x{:02X}", (base_addr >> 8) as u8).unwrap();
+                    writeln!(self.asm, "    mov r3, a").unwrap();
                 } else {
-                    writeln!(self.asm, "    mov r3, #0x00").unwrap();
+                    self.emit_load_region_byte_rn(iloc, 0, R2);
+                    if isz >= 2 {
+                        self.emit_load_region_byte_rn(iloc, 1, R3);
+                    } else {
+                        writeln!(self.asm, "    mov r3, #0x00").unwrap();
+                    }
+                    if self.opts.check_bounds && *len > 0 {
+                        let ok = self.fresh_lbl("bnd_ok");
+                        self.emit_cmp_u16_r2r3_const(*len);
+                        writeln!(self.asm, "    jc {ok}").unwrap();
+                        writeln!(self.asm, "    sjmp $").unwrap();
+                        writeln!(self.asm, "{ok}:").unwrap();
+                    }
+                    if *elem_size != 1 {
+                        self.emit_mul_r2r3_const(*elem_size);
+                    }
+                    if let Some(base_addr) = const_base {
+                        self.emit_add_r2r3_const(base_addr);
+                    } else {
+                        let bloc = self.val_loc(fid, *base);
+                        self.emit_load_region_u16(bloc, R4, R5);
+                        writeln!(self.asm, "    mov a, r2").unwrap();
+                        writeln!(self.asm, "    add a, r4").unwrap();
+                        writeln!(self.asm, "    mov r2, a").unwrap();
+                        writeln!(self.asm, "    mov a, r3").unwrap();
+                        writeln!(self.asm, "    addc a, r5").unwrap();
+                        writeln!(self.asm, "    mov r3, a").unwrap();
+                    }
                 }
-                if self.opts.check_bounds && *len > 0 {
-                    let ok = self.fresh_lbl("bnd_ok");
-                    self.emit_cmp_u16_r2r3_const(*len);
-                    writeln!(self.asm, "    jc {ok}").unwrap();
-                    writeln!(self.asm, "    sjmp $").unwrap();
-                    writeln!(self.asm, "{ok}:").unwrap();
-                }
-                if *elem_size != 1 {
-                    self.emit_mul_r2r3_const(*elem_size);
-                }
-                let bloc = self.val_loc(fid, *base);
-                self.emit_load_region_u16(bloc, R4, R5);
-                writeln!(self.asm, "    mov a, r2").unwrap();
-                writeln!(self.asm, "    add a, r4").unwrap();
-                writeln!(self.asm, "    mov r2, a").unwrap();
-                writeln!(self.asm, "    mov a, r3").unwrap();
-                writeln!(self.asm, "    addc a, r5").unwrap();
-                writeln!(self.asm, "    mov r3, a").unwrap();
                 let dloc = self.val_loc(fid, *dst);
                 self.emit_store_region_u16(dloc, R2, R3);
                 let bsp = self.val_ptr_space(fid, *base);
@@ -218,10 +268,25 @@ impl<'a> Codegen<'a> {
                     return Ok(());
                 }
                 let aloc = self.val_loc(fid, *addr);
-                self.emit_load_region_u16(aloc, R2, R3);
                 let sp = self.val_ptr_space(fid, *addr);
                 let tl = self.layout.val_ptr_tags.get(&(fid, *addr)).copied();
-                self.emit_load_from_ptr(sp, tl, dloc, sz, *volatile);
+                if sp == PtrSpace::XData
+                    && tl.is_none()
+                    && sz == 1
+                    && let SlotRegion::Data(da) = aloc
+                {
+                    writeln!(self.asm, "    mov dpl, 0x{da:02X}").unwrap();
+                    writeln!(self.asm, "    mov dph, 0x{:02X}", da.wrapping_add(1)).unwrap();
+                    if *volatile {
+                        writeln!(self.asm, "    movx a, @dptr ; volatile").unwrap();
+                    } else {
+                        writeln!(self.asm, "    movx a, @dptr").unwrap();
+                    }
+                    self.emit_store_region_byte_a(dloc, 0);
+                } else {
+                    self.emit_load_region_u16(aloc, R2, R3);
+                    self.emit_load_from_ptr(sp, tl, dloc, sz, *volatile);
+                }
                 if let Some(&src_slot) = local_ptr_slot.get(addr) {
                     let sp_s = self.slot_ptr_space(fid, src_slot);
                     let st_s = self.layout.slot_ptr_tags.get(&(fid, src_slot)).copied();
@@ -327,10 +392,31 @@ impl<'a> Codegen<'a> {
                     return Ok(());
                 }
                 let aloc = self.val_loc(fid, *addr);
-                self.emit_load_region_u16(aloc, R2, R3);
                 let sp = self.val_ptr_space(fid, *addr);
                 let tl = self.layout.val_ptr_tags.get(&(fid, *addr)).copied();
-                self.emit_store_to_ptr(sp, tl, vloc, sz);
+                if sp == PtrSpace::XData
+                    && tl.is_none()
+                    && sz == 1
+                    && let SlotRegion::Data(da) = aloc
+                    && (const_vals.contains_key(val) || !matches!(vloc, SlotRegion::XData(_)))
+                {
+                    writeln!(self.asm, "    mov dpl, 0x{da:02X}").unwrap();
+                    writeln!(self.asm, "    mov dph, 0x{:02X}", da.wrapping_add(1)).unwrap();
+                    if let Some(&c) = const_vals.get(val) {
+                        let b = c as u8;
+                        if b == 0 {
+                            writeln!(self.asm, "    clr a").unwrap();
+                        } else {
+                            writeln!(self.asm, "    mov a, #0x{b:02X}").unwrap();
+                        }
+                    } else {
+                        self.emit_load_region_byte_a(vloc, 0);
+                    }
+                    writeln!(self.asm, "    movx @dptr, a").unwrap();
+                } else {
+                    self.emit_load_region_u16(aloc, R2, R3);
+                    self.emit_store_to_ptr(sp, tl, vloc, sz);
+                }
             }
             IrInst::MakeSlice { dst, ptr, len, .. } => {
                 if const_slices.contains_key(dst) && !slice_mem_needed.contains(dst) {

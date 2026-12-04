@@ -1458,6 +1458,7 @@ pub fn compute_layout(program: &IrProgram, code_origin: u16) -> Result<Mcs51Layo
             let mut const_globals: HashSet<ValueId> = HashSet::new();
             let mut local_ptrs: HashSet<ValueId> = HashSet::new();
             let mut direct_ptr_vals: HashSet<ValueId> = HashSet::new();
+            let mut numeric_addr_vals: HashSet<ValueId> = HashSet::new();
             for bb in &f.blocks {
                 for inst in &bb.insts {
                     match inst {
@@ -1467,17 +1468,23 @@ pub fn compute_layout(program: &IrProgram, code_origin: u16) -> Result<Mcs51Layo
                         IrInst::AddrGlobal { dst, global } => {
                             const_globals.insert(*dst);
                             let ga = &global_allocs[*global as usize];
-                            if matches!(
-                                ga.space,
-                                PtrSpace::Sfr | PtrSpace::Bit | PtrSpace::Data | PtrSpace::XData
-                            ) && ga.rom_label.is_none()
-                            {
-                                direct_ptr_vals.insert(*dst);
+                            if ga.rom_label.is_none() {
+                                numeric_addr_vals.insert(*dst);
+                                if matches!(
+                                    ga.space,
+                                    PtrSpace::Sfr
+                                        | PtrSpace::Bit
+                                        | PtrSpace::Data
+                                        | PtrSpace::XData
+                                ) {
+                                    direct_ptr_vals.insert(*dst);
+                                }
                             }
                         }
                         IrInst::AddrLocal { dst, .. } => {
                             local_ptrs.insert(*dst);
                             direct_ptr_vals.insert(*dst);
+                            numeric_addr_vals.insert(*dst);
                         }
                         _ => {}
                     }
@@ -1506,6 +1513,23 @@ pub fn compute_layout(program: &IrProgram, code_origin: u16) -> Result<Mcs51Layo
                             slice_mem_needed.insert(*addr);
                             if !direct_ptr_vals.contains(addr) {
                                 addr_mem_needed.insert(*addr);
+                            }
+                        }
+                        IrInst::FieldAddr { base, .. } => {
+                            const_mem_needed.insert(*base);
+                            slice_mem_needed.insert(*base);
+                            if !numeric_addr_vals.contains(base) {
+                                addr_mem_needed.insert(*base);
+                            }
+                        }
+                        IrInst::IndexAddr { base, index, .. } => {
+                            const_mem_needed.insert(*base);
+                            const_mem_needed.insert(*index);
+                            slice_mem_needed.insert(*base);
+                            slice_mem_needed.insert(*index);
+                            addr_mem_needed.insert(*index);
+                            if !numeric_addr_vals.contains(base) {
+                                addr_mem_needed.insert(*base);
                             }
                         }
                         IrInst::StoreLocal { val, .. } => {

@@ -1189,18 +1189,23 @@ impl<'a> Codegen<'a> {
             std::collections::HashSet::new();
         let mut direct_ptr_vals: std::collections::HashSet<ValueId> =
             std::collections::HashSet::new();
+        let mut numeric_addr_vals: std::collections::HashSet<ValueId> =
+            std::collections::HashSet::new();
         for (&v, &gid) in &const_global {
             let ga = self.layout.global(gid);
-            if matches!(
-                ga.space,
-                PtrSpace::Sfr | PtrSpace::Bit | PtrSpace::Data | PtrSpace::XData
-            ) && ga.rom_label.is_none()
-            {
-                direct_ptr_vals.insert(v);
+            if ga.rom_label.is_none() {
+                numeric_addr_vals.insert(v);
+                if matches!(
+                    ga.space,
+                    PtrSpace::Sfr | PtrSpace::Bit | PtrSpace::Data | PtrSpace::XData
+                ) {
+                    direct_ptr_vals.insert(v);
+                }
             }
         }
         for &v in local_ptr_slot.keys() {
             direct_ptr_vals.insert(v);
+            numeric_addr_vals.insert(v);
         }
         for bb in &func.blocks {
             for inst in &bb.insts {
@@ -1210,6 +1215,23 @@ impl<'a> Codegen<'a> {
                         slice_mem_needed.insert(*addr);
                         if !direct_ptr_vals.contains(addr) {
                             addr_mem_needed.insert(*addr);
+                        }
+                    }
+                    IrInst::FieldAddr { base, .. } => {
+                        const_mem_needed.insert(*base);
+                        slice_mem_needed.insert(*base);
+                        if !numeric_addr_vals.contains(base) {
+                            addr_mem_needed.insert(*base);
+                        }
+                    }
+                    IrInst::IndexAddr { base, index, .. } => {
+                        const_mem_needed.insert(*base);
+                        const_mem_needed.insert(*index);
+                        slice_mem_needed.insert(*base);
+                        slice_mem_needed.insert(*index);
+                        addr_mem_needed.insert(*index);
+                        if !numeric_addr_vals.contains(base) {
+                            addr_mem_needed.insert(*base);
                         }
                     }
                     IrInst::StoreLocal { val, .. } => {
@@ -2152,6 +2174,13 @@ impl<'a> Codegen<'a> {
 
             #[derive(Clone)]
             enum DptrAddrSpec {
+                ConstAddr(u16),
+                ConstBaseIndex {
+                    base_addr: u16,
+                    idx_reg: SlotRegion,
+                    idx_sz: u16,
+                    elem_size: u16,
+                },
                 Field {
                     base_reg: SlotRegion,
                     offset: u16,
@@ -2168,18 +2197,35 @@ impl<'a> Codegen<'a> {
                 },
             }
             enum FusedDptrOp {
-                Load1 {
+                Load {
                     spec: DptrAddrSpec,
                     sp: PtrSpace,
                     dst: SlotRegion,
+                    sz: u16,
                     volatile: bool,
                 },
-                Store1 {
+                Store {
                     spec: DptrAddrSpec,
-                    val_imm: Option<u8>,
+                    val_imm: Option<u64>,
                     val_loc: SlotRegion,
+                    sz: u16,
                 },
             }
+            let resolve_const_addr = |v: ValueId| -> Option<u16> {
+                if let Some(&gid) = const_global.get(&v) {
+                    let ga = self.layout.global(gid);
+                    if ga.rom_label.is_none() {
+                        return Some(ga.addr);
+                    }
+                }
+                if let Some(&lslot) = local_ptr_slot.get(&v) {
+                    return Some(match self.slot_loc(fid, lslot) {
+                        SlotRegion::Data(a) | SlotRegion::IData(a) => a as u16,
+                        SlotRegion::XData(a) => a,
+                    });
+                }
+                None
+            };
             let mut fused_dptr_at: HashMap<usize, FusedDptrOp> = HashMap::new();
             for i in 0..bb.insts.len() {
                 if skip_insts[i] || direct_rmw_at.contains_key(&i) {
@@ -2197,8 +2243,22 @@ impl<'a> Codegen<'a> {
                     }
                     _ => continue,
                 };
-                if self.program.type_size(ty_ref) != 1 || direct_ptr_vals.contains(&addr_v) {
+                let op_sz = self.program.type_size(ty_ref);
+                if !(1..=4).contains(&op_sz) || direct_ptr_vals.contains(&addr_v) {
                     continue;
+                }
+                if op_sz > 1 {
+                    if is_store {
+                        let vv = val_v_opt.unwrap();
+                        if !const_vals.contains_key(&vv)
+                            && matches!(self.val_loc(fid, vv), SlotRegion::XData(_))
+                        {
+                            continue;
+                        }
+                    } else if matches!(self.val_loc(fid, dst_v_opt.unwrap()), SlotRegion::XData(_))
+                    {
+                        continue;
+                    }
                 }
                 let sp = self.val_ptr_space(fid, addr_v);
                 if is_store && sp != PtrSpace::XData {
@@ -2289,15 +2349,24 @@ impl<'a> Codegen<'a> {
                 let matched: Option<(Option<usize>, DptrAddrSpec)> = match &bb.insts[dj] {
                     IrInst::FieldAddr {
                         base, byte_offset, ..
-                    } => resolve_base(*base).map(|(opt_sp, breg)| {
-                        (
-                            opt_sp,
-                            DptrAddrSpec::Field {
-                                base_reg: breg,
-                                offset: *byte_offset,
-                            },
-                        )
-                    }),
+                    } => {
+                        if let Some(base_addr) = resolve_const_addr(*base) {
+                            Some((
+                                None,
+                                DptrAddrSpec::ConstAddr(base_addr.wrapping_add(*byte_offset)),
+                            ))
+                        } else {
+                            resolve_base(*base).map(|(opt_sp, breg)| {
+                                (
+                                    opt_sp,
+                                    DptrAddrSpec::Field {
+                                        base_reg: breg,
+                                        offset: *byte_offset,
+                                    },
+                                )
+                            })
+                        }
+                    }
                     IrInst::SlicePtr { .. } => {
                         if let Some(&(sp_idx, breg, _)) = direct_ptr_alias.get(&addr_v)
                             && sp_idx == dj
@@ -2317,11 +2386,13 @@ impl<'a> Codegen<'a> {
                     IrInst::IndexAddr {
                         base,
                         index,
-                        elem_size: 1,
+                        elem_size,
                         len,
                         ..
                     } if !(self.opts.check_bounds && *len > 0) => {
-                        let rom_table = if !is_store
+                        let rom_table = if op_sz == 1
+                            && *elem_size == 1
+                            && !is_store
                             && sp == PtrSpace::Code
                             && let Some(&gid) = const_global.get(base)
                             && let Some(ref lbl) = self.layout.global(gid).rom_label
@@ -2356,6 +2427,37 @@ impl<'a> Codegen<'a> {
                             None
                         };
                         rom_table.or_else(|| {
+                            if let Some(base_addr) = resolve_const_addr(*base) {
+                                if let Some(&c) = const_vals.get(index) {
+                                    let off = (c as u16).wrapping_mul(*elem_size);
+                                    return Some((
+                                        None,
+                                        DptrAddrSpec::ConstAddr(base_addr.wrapping_add(off)),
+                                    ));
+                                }
+                                if matches!(*elem_size, 1 | 2 | 4 | 8)
+                                    && let Some(&ireg) = self.layout.val_locs.get(&(fid, *index))
+                                {
+                                    let isz = self.val_size_or(fid, *index, 1);
+                                    if (isz == 1 || isz == 2)
+                                        && !region_range_clobbered(dj, i, ireg, isz)
+                                    {
+                                        return Some((
+                                            None,
+                                            DptrAddrSpec::ConstBaseIndex {
+                                                base_addr,
+                                                idx_reg: ireg,
+                                                idx_sz: isz,
+                                                elem_size: *elem_size,
+                                            },
+                                        ));
+                                    }
+                                }
+                                return None;
+                            }
+                            if *elem_size != 1 {
+                                return None;
+                            }
                             let (opt_sp, breg) = resolve_base(*base)?;
                             if let Some(&c) = const_vals.get(index) {
                                 Some((
@@ -2396,7 +2498,7 @@ impl<'a> Codegen<'a> {
                     }
                     if is_store {
                         let vv = val_v_opt.unwrap();
-                        let val_imm = const_vals.get(&vv).map(|&c| c as u8);
+                        let val_imm = const_vals.get(&vv).map(|&c| c as u64);
                         let val_loc = if val_imm.is_some() {
                             self.layout
                                 .val_locs
@@ -2408,20 +2510,22 @@ impl<'a> Codegen<'a> {
                         };
                         fused_dptr_at.insert(
                             i,
-                            FusedDptrOp::Store1 {
+                            FusedDptrOp::Store {
                                 spec,
                                 val_imm,
                                 val_loc,
+                                sz: op_sz,
                             },
                         );
                     } else {
                         let dv = dst_v_opt.unwrap();
                         fused_dptr_at.insert(
                             i,
-                            FusedDptrOp::Load1 {
+                            FusedDptrOp::Load {
                                 spec,
                                 sp,
                                 dst: self.val_loc(fid, dv),
+                                sz: op_sz,
                                 volatile: is_vol,
                             },
                         );
@@ -2443,6 +2547,133 @@ impl<'a> Codegen<'a> {
                 }
                 if let Some(fop) = fused_dptr_at.get(&idx) {
                     let emit_set_dptr = |asm: &mut String, spec: &DptrAddrSpec| match spec {
+                        DptrAddrSpec::ConstAddr(addr) => {
+                            writeln!(asm, "    mov dptr, #0x{addr:04X}").unwrap();
+                        }
+                        DptrAddrSpec::ConstBaseIndex {
+                            base_addr,
+                            idx_reg,
+                            idx_sz,
+                            elem_size,
+                        } => {
+                            let lo = (*base_addr & 0xFF) as u8;
+                            let hi = (*base_addr >> 8) as u8;
+                            if *elem_size == 1 {
+                                match (*idx_reg, *idx_sz) {
+                                    (SlotRegion::Data(ia), 1) => {
+                                        writeln!(asm, "    mov a, 0x{ia:02X}").unwrap();
+                                        writeln!(asm, "    add a, #0x{lo:02X}").unwrap();
+                                        writeln!(asm, "    mov dpl, a").unwrap();
+                                        writeln!(asm, "    clr a").unwrap();
+                                        writeln!(asm, "    addc a, #0x{hi:02X}").unwrap();
+                                        writeln!(asm, "    mov dph, a").unwrap();
+                                    }
+                                    (SlotRegion::Data(ia), _) => {
+                                        writeln!(asm, "    mov a, 0x{ia:02X}").unwrap();
+                                        writeln!(asm, "    add a, #0x{lo:02X}").unwrap();
+                                        writeln!(asm, "    mov dpl, a").unwrap();
+                                        writeln!(asm, "    mov a, 0x{:02X}", ia.wrapping_add(1))
+                                            .unwrap();
+                                        writeln!(asm, "    addc a, #0x{hi:02X}").unwrap();
+                                        writeln!(asm, "    mov dph, a").unwrap();
+                                    }
+                                    (SlotRegion::IData(ia), 1) => {
+                                        writeln!(asm, "    mov r0, #0x{ia:02X}").unwrap();
+                                        writeln!(asm, "    mov a, @r0").unwrap();
+                                        writeln!(asm, "    add a, #0x{lo:02X}").unwrap();
+                                        writeln!(asm, "    mov dpl, a").unwrap();
+                                        writeln!(asm, "    clr a").unwrap();
+                                        writeln!(asm, "    addc a, #0x{hi:02X}").unwrap();
+                                        writeln!(asm, "    mov dph, a").unwrap();
+                                    }
+                                    (SlotRegion::IData(ia), _) => {
+                                        writeln!(asm, "    mov r0, #0x{ia:02X}").unwrap();
+                                        writeln!(asm, "    mov a, @r0").unwrap();
+                                        writeln!(asm, "    add a, #0x{lo:02X}").unwrap();
+                                        writeln!(asm, "    mov dpl, a").unwrap();
+                                        writeln!(asm, "    inc r0").unwrap();
+                                        writeln!(asm, "    mov a, @r0").unwrap();
+                                        writeln!(asm, "    addc a, #0x{hi:02X}").unwrap();
+                                        writeln!(asm, "    mov dph, a").unwrap();
+                                    }
+                                    (SlotRegion::XData(xa), 1) => {
+                                        writeln!(asm, "    mov dptr, #0x{xa:04X}").unwrap();
+                                        writeln!(asm, "    movx a, @dptr").unwrap();
+                                        writeln!(asm, "    add a, #0x{lo:02X}").unwrap();
+                                        writeln!(asm, "    mov dpl, a").unwrap();
+                                        writeln!(asm, "    clr a").unwrap();
+                                        writeln!(asm, "    addc a, #0x{hi:02X}").unwrap();
+                                        writeln!(asm, "    mov dph, a").unwrap();
+                                    }
+                                    (SlotRegion::XData(xa), _) => {
+                                        writeln!(asm, "    mov dptr, #0x{xa:04X}").unwrap();
+                                        writeln!(asm, "    movx a, @dptr").unwrap();
+                                        writeln!(asm, "    add a, #0x{lo:02X}").unwrap();
+                                        writeln!(asm, "    mov r2, a").unwrap();
+                                        writeln!(asm, "    inc dptr").unwrap();
+                                        writeln!(asm, "    movx a, @dptr").unwrap();
+                                        writeln!(asm, "    addc a, #0x{hi:02X}").unwrap();
+                                        writeln!(asm, "    mov dpl, r2").unwrap();
+                                        writeln!(asm, "    mov dph, a").unwrap();
+                                    }
+                                }
+                            } else {
+                                // elem_size in {2, 4, 8}: load idx -> r2:r3, shift left, add base_addr -> dptr.
+                                match (*idx_reg, *idx_sz) {
+                                    (SlotRegion::Data(ia), 1) => {
+                                        writeln!(asm, "    mov r2, 0x{ia:02X}").unwrap();
+                                        writeln!(asm, "    mov r3, #0x00").unwrap();
+                                    }
+                                    (SlotRegion::Data(ia), _) => {
+                                        writeln!(asm, "    mov r2, 0x{ia:02X}").unwrap();
+                                        writeln!(asm, "    mov r3, 0x{:02X}", ia.wrapping_add(1))
+                                            .unwrap();
+                                    }
+                                    (SlotRegion::IData(ia), 1) => {
+                                        writeln!(asm, "    mov r0, #0x{ia:02X}").unwrap();
+                                        writeln!(asm, "    mov a, @r0").unwrap();
+                                        writeln!(asm, "    mov r2, a").unwrap();
+                                        writeln!(asm, "    mov r3, #0x00").unwrap();
+                                    }
+                                    (SlotRegion::IData(ia), _) => {
+                                        writeln!(asm, "    mov r0, #0x{ia:02X}").unwrap();
+                                        writeln!(asm, "    mov a, @r0").unwrap();
+                                        writeln!(asm, "    mov r2, a").unwrap();
+                                        writeln!(asm, "    inc r0").unwrap();
+                                        writeln!(asm, "    mov a, @r0").unwrap();
+                                        writeln!(asm, "    mov r3, a").unwrap();
+                                    }
+                                    (SlotRegion::XData(xa), 1) => {
+                                        writeln!(asm, "    mov dptr, #0x{xa:04X}").unwrap();
+                                        writeln!(asm, "    movx a, @dptr").unwrap();
+                                        writeln!(asm, "    mov r2, a").unwrap();
+                                        writeln!(asm, "    mov r3, #0x00").unwrap();
+                                    }
+                                    (SlotRegion::XData(xa), _) => {
+                                        writeln!(asm, "    mov dptr, #0x{xa:04X}").unwrap();
+                                        writeln!(asm, "    movx a, @dptr").unwrap();
+                                        writeln!(asm, "    mov r2, a").unwrap();
+                                        writeln!(asm, "    inc dptr").unwrap();
+                                        writeln!(asm, "    movx a, @dptr").unwrap();
+                                        writeln!(asm, "    mov r3, a").unwrap();
+                                    }
+                                }
+                                for _ in 0..elem_size.trailing_zeros() {
+                                    writeln!(asm, "    mov a, r2").unwrap();
+                                    writeln!(asm, "    add a, acc").unwrap();
+                                    writeln!(asm, "    mov r2, a").unwrap();
+                                    writeln!(asm, "    mov a, r3").unwrap();
+                                    writeln!(asm, "    rlc a").unwrap();
+                                    writeln!(asm, "    mov r3, a").unwrap();
+                                }
+                                writeln!(asm, "    mov a, r2").unwrap();
+                                writeln!(asm, "    add a, #0x{lo:02X}").unwrap();
+                                writeln!(asm, "    mov dpl, a").unwrap();
+                                writeln!(asm, "    mov a, r3").unwrap();
+                                writeln!(asm, "    addc a, #0x{hi:02X}").unwrap();
+                                writeln!(asm, "    mov dph, a").unwrap();
+                            }
+                        }
                         DptrAddrSpec::Field { base_reg, offset } => match *base_reg {
                             SlotRegion::Data(base_data) => {
                                 let hi_a = base_data.wrapping_add(1);
@@ -2596,10 +2827,11 @@ impl<'a> Codegen<'a> {
                         DptrAddrSpec::RomTableU8 { .. } => unreachable!(),
                     };
                     match fop {
-                        FusedDptrOp::Load1 {
+                        FusedDptrOp::Load {
                             spec,
                             sp,
                             dst,
+                            sz,
                             volatile,
                         } => {
                             if let DptrAddrSpec::RomTableU8 {
@@ -2631,37 +2863,58 @@ impl<'a> Codegen<'a> {
                                     }
                                 }
                                 writeln!(self.asm, "    movc a, @a+dptr").unwrap();
+                                self.emit_store_region_byte_a(*dst, 0);
                             } else {
                                 emit_set_dptr(&mut self.asm, spec);
-                                if *sp == PtrSpace::Code {
-                                    writeln!(self.asm, "    clr a").unwrap();
-                                    writeln!(self.asm, "    movc a, @a+dptr").unwrap();
-                                } else if *volatile {
-                                    writeln!(self.asm, "    movx a, @dptr ; volatile").unwrap();
-                                } else {
-                                    writeln!(self.asm, "    movx a, @dptr").unwrap();
+                                for b in 0..*sz {
+                                    if b > 0 {
+                                        writeln!(self.asm, "    inc dptr").unwrap();
+                                    }
+                                    if *sp == PtrSpace::Code {
+                                        writeln!(self.asm, "    clr a").unwrap();
+                                        writeln!(self.asm, "    movc a, @a+dptr").unwrap();
+                                    } else if *volatile {
+                                        writeln!(self.asm, "    movx a, @dptr ; volatile").unwrap();
+                                    } else {
+                                        writeln!(self.asm, "    movx a, @dptr").unwrap();
+                                    }
+                                    self.emit_store_region_byte_a(*dst, b);
                                 }
                             }
-                            self.emit_store_region_byte_a(*dst, 0);
                         }
-                        FusedDptrOp::Store1 {
+                        FusedDptrOp::Store {
                             spec,
                             val_imm,
                             val_loc,
+                            sz,
                         } => {
-                            if val_imm.is_none() && matches!(val_loc, SlotRegion::XData(_)) {
+                            if *sz == 1
+                                && val_imm.is_none()
+                                && matches!(val_loc, SlotRegion::XData(_))
+                            {
                                 self.emit_load_region_byte_rn(*val_loc, 0, R4);
                                 emit_set_dptr(&mut self.asm, spec);
                                 writeln!(self.asm, "    mov a, r4").unwrap();
+                                writeln!(self.asm, "    movx @dptr, a").unwrap();
                             } else {
                                 emit_set_dptr(&mut self.asm, spec);
-                                if let Some(imm) = val_imm {
-                                    writeln!(self.asm, "    mov a, #0x{imm:02X}").unwrap();
-                                } else {
-                                    self.emit_load_region_byte_a(*val_loc, 0);
+                                for b in 0..*sz {
+                                    if b > 0 {
+                                        writeln!(self.asm, "    inc dptr").unwrap();
+                                    }
+                                    if let Some(imm) = val_imm {
+                                        let byte = ((imm >> (8 * b)) & 0xFF) as u8;
+                                        if byte == 0 {
+                                            writeln!(self.asm, "    clr a").unwrap();
+                                        } else {
+                                            writeln!(self.asm, "    mov a, #0x{byte:02X}").unwrap();
+                                        }
+                                    } else {
+                                        self.emit_load_region_byte_a(*val_loc, b);
+                                    }
+                                    writeln!(self.asm, "    movx @dptr, a").unwrap();
                                 }
                             }
-                            writeln!(self.asm, "    movx @dptr, a").unwrap();
                         }
                     }
                     continue;
