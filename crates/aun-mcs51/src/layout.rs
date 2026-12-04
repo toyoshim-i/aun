@@ -1450,11 +1450,14 @@ pub fn compute_layout(program: &IrProgram, code_origin: u16) -> Result<Mcs51Layo
             }
         }
         let mut vsizes = val_byte_sizes(program, f);
-        // Zero out sizes for folded ConstInt/ConstBool and direct Sfr/Bit/Data AddrGlobal
-        // values that codegen never materializes in RAM so they do not waste IRAM slots.
+        // Zero out sizes for folded ConstInt/ConstBool, AddrGlobal/AddrLocal, and constant
+        // MakeSlice values that codegen never materializes in RAM so they do not waste IRAM/XData
+        // slots (#228).
         {
             let mut const_vals: HashSet<ValueId> = HashSet::new();
-            let mut direct_globals: HashSet<ValueId> = HashSet::new();
+            let mut const_globals: HashSet<ValueId> = HashSet::new();
+            let mut local_ptrs: HashSet<ValueId> = HashSet::new();
+            let mut direct_ptr_vals: HashSet<ValueId> = HashSet::new();
             for bb in &f.blocks {
                 for inst in &bb.insts {
                     match inst {
@@ -1462,42 +1465,96 @@ pub fn compute_layout(program: &IrProgram, code_origin: u16) -> Result<Mcs51Layo
                             const_vals.insert(*dst);
                         }
                         IrInst::AddrGlobal { dst, global } => {
+                            const_globals.insert(*dst);
+                            let ga = &global_allocs[*global as usize];
                             if matches!(
-                                global_allocs[*global as usize].space,
-                                PtrSpace::Sfr | PtrSpace::Bit | PtrSpace::Data
-                            ) {
-                                direct_globals.insert(*dst);
+                                ga.space,
+                                PtrSpace::Sfr | PtrSpace::Bit | PtrSpace::Data | PtrSpace::XData
+                            ) && ga.rom_label.is_none()
+                            {
+                                direct_ptr_vals.insert(*dst);
                             }
+                        }
+                        IrInst::AddrLocal { dst, .. } => {
+                            local_ptrs.insert(*dst);
+                            direct_ptr_vals.insert(*dst);
                         }
                         _ => {}
                     }
                 }
             }
+            let mut const_slices: HashMap<ValueId, (ValueId, ValueId)> = HashMap::new();
+            for bb in &f.blocks {
+                for inst in &bb.insts {
+                    if let IrInst::MakeSlice { dst, ptr, len, ty } = inst
+                        && program.type_size(ty) == 4
+                        && (const_globals.contains(ptr) || local_ptrs.contains(ptr))
+                        && const_vals.contains(len)
+                    {
+                        const_slices.insert(*dst, (*ptr, *len));
+                    }
+                }
+            }
             let mut const_mem_needed: HashSet<ValueId> = HashSet::new();
             let mut addr_mem_needed: HashSet<ValueId> = HashSet::new();
+            let mut slice_mem_needed: HashSet<ValueId> = HashSet::new();
             for bb in &f.blocks {
                 for inst in &bb.insts {
                     match inst {
                         IrInst::LoadPtr { addr, .. } => {
                             const_mem_needed.insert(*addr);
-                            if !direct_globals.contains(addr) {
+                            slice_mem_needed.insert(*addr);
+                            if !direct_ptr_vals.contains(addr) {
                                 addr_mem_needed.insert(*addr);
                             }
                         }
                         IrInst::StoreLocal { val, .. } => {
                             addr_mem_needed.insert(*val);
+                            slice_mem_needed.insert(*val);
                         }
                         IrInst::StorePtr { addr, val, .. } => {
-                            if !direct_globals.contains(addr) {
+                            if !direct_ptr_vals.contains(addr) {
                                 const_mem_needed.insert(*addr);
                                 const_mem_needed.insert(*val);
                                 addr_mem_needed.insert(*addr);
                             }
                             addr_mem_needed.insert(*val);
+                            slice_mem_needed.insert(*addr);
+                            slice_mem_needed.insert(*val);
+                        }
+                        IrInst::MakeSlice { dst, ptr, len, .. } => {
+                            if !const_slices.contains_key(dst) {
+                                const_mem_needed.insert(*ptr);
+                                const_mem_needed.insert(*len);
+                                addr_mem_needed.insert(*ptr);
+                                addr_mem_needed.insert(*len);
+                                slice_mem_needed.insert(*ptr);
+                                slice_mem_needed.insert(*len);
+                            }
+                        }
+                        IrInst::Call {
+                            func: cid, args, ..
+                        } => {
+                            let callee = &program.functions[*cid as usize];
+                            for (i, &av) in args.iter().enumerate() {
+                                let sz = program.type_size(&callee.locals[i].ty);
+                                let direct_arg = const_vals.contains(&av)
+                                    || (sz == 2
+                                        && (const_globals.contains(&av)
+                                            || local_ptrs.contains(&av)))
+                                    || (sz == 4 && const_slices.contains_key(&av));
+                                if !direct_arg {
+                                    const_mem_needed.insert(av);
+                                    addr_mem_needed.insert(av);
+                                    slice_mem_needed.insert(av);
+                                }
+                            }
                         }
                         IrInst::BinOp { op, lhs, rhs, .. } => {
                             addr_mem_needed.insert(*lhs);
                             addr_mem_needed.insert(*rhs);
+                            slice_mem_needed.insert(*lhs);
+                            slice_mem_needed.insert(*rhs);
                             match op {
                                 IrBinOp::Lt | IrBinOp::Le | IrBinOp::Gt | IrBinOp::Ge => {}
                                 IrBinOp::Eq
@@ -1531,6 +1588,7 @@ pub fn compute_layout(program: &IrProgram, code_origin: u16) -> Result<Mcs51Layo
                             inst.for_each_use(|u| {
                                 const_mem_needed.insert(u);
                                 addr_mem_needed.insert(u);
+                                slice_mem_needed.insert(u);
                             });
                         }
                     }
@@ -1539,8 +1597,17 @@ pub fn compute_layout(program: &IrProgram, code_origin: u16) -> Result<Mcs51Layo
                     Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
                         const_mem_needed.insert(v);
                         addr_mem_needed.insert(v);
+                        slice_mem_needed.insert(v);
                     }
                     _ => {}
+                }
+            }
+            for (&sdst, &(ptr_v, len_v)) in &const_slices {
+                if slice_mem_needed.contains(&sdst) {
+                    addr_mem_needed.insert(ptr_v);
+                    const_mem_needed.insert(len_v);
+                } else if (sdst as usize) < vsizes.len() {
+                    vsizes[sdst as usize] = 0;
                 }
             }
             for v in const_vals {
@@ -1548,7 +1615,7 @@ pub fn compute_layout(program: &IrProgram, code_origin: u16) -> Result<Mcs51Layo
                     vsizes[v as usize] = 0;
                 }
             }
-            for v in direct_globals {
+            for v in const_globals.into_iter().chain(local_ptrs) {
                 if !addr_mem_needed.contains(&v) && (v as usize) < vsizes.len() {
                     vsizes[v as usize] = 0;
                 }

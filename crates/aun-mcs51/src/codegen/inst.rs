@@ -13,8 +13,10 @@ impl<'a> Codegen<'a> {
         const_vals: &HashMap<ValueId, i64>,
         const_mem_needed: &std::collections::HashSet<ValueId>,
         addr_mem_needed: &std::collections::HashSet<ValueId>,
+        slice_mem_needed: &std::collections::HashSet<ValueId>,
         const_global: &HashMap<ValueId, u32>,
         local_ptr_slot: &HashMap<ValueId, SlotId>,
+        const_slices: &HashMap<ValueId, (ValueId, ValueId)>,
     ) -> Result<(), String> {
         let fid = func.id;
         match inst {
@@ -331,6 +333,9 @@ impl<'a> Codegen<'a> {
                 self.emit_store_to_ptr(sp, tl, vloc, sz);
             }
             IrInst::MakeSlice { dst, ptr, len, .. } => {
+                if const_slices.contains_key(dst) && !slice_mem_needed.contains(dst) {
+                    return Ok(());
+                }
                 let dloc = self.val_loc(fid, *dst);
                 let ploc = self.val_loc(fid, *ptr);
                 let lloc = self.val_loc(fid, *len);
@@ -629,13 +634,68 @@ impl<'a> Codegen<'a> {
                 args,
             } => {
                 let callee = &self.program.functions[*cid as usize];
+                let slot_raw_addr = |r: SlotRegion| -> u16 {
+                    match r {
+                        SlotRegion::Data(a) | SlotRegion::IData(a) => a as u16,
+                        SlotRegion::XData(a) => a,
+                    }
+                };
                 if callee.is_reentrant {
                     for (i, &av) in args.iter().enumerate() {
                         let sz = self.program.type_size(&callee.locals[i].ty);
-                        let src = self.val_loc(fid, av);
-                        for b in 0..sz {
-                            self.emit_load_region_byte_a(src, b);
-                            writeln!(self.asm, "    push acc").unwrap();
+                        if let Some(&c) = const_vals.get(&av) {
+                            let mut u = c as u64;
+                            for _ in 0..sz {
+                                let b = (u & 0xFF) as u8;
+                                if b == 0 {
+                                    writeln!(self.asm, "    clr a").unwrap();
+                                } else {
+                                    writeln!(self.asm, "    mov a, #0x{b:02X}").unwrap();
+                                }
+                                writeln!(self.asm, "    push acc").unwrap();
+                                u >>= 8;
+                            }
+                        } else if sz == 2
+                            && let Some(&gid) = const_global.get(&av)
+                        {
+                            let ga = self.layout.global(gid);
+                            if let Some(ref lbl) = ga.rom_label {
+                                writeln!(self.asm, "    mov a, #lo({lbl})").unwrap();
+                                writeln!(self.asm, "    push acc").unwrap();
+                                writeln!(self.asm, "    mov a, #hi({lbl})").unwrap();
+                                writeln!(self.asm, "    push acc").unwrap();
+                            } else {
+                                self.emit_push_imm_u16(ga.addr);
+                            }
+                        } else if sz == 2
+                            && let Some(&lslot) = local_ptr_slot.get(&av)
+                        {
+                            self.emit_push_imm_u16(slot_raw_addr(self.slot_loc(fid, lslot)));
+                        } else if sz == 4
+                            && let Some(&(ptr_v, len_v)) = const_slices.get(&av)
+                        {
+                            if let Some(&gid) = const_global.get(&ptr_v) {
+                                let ga = self.layout.global(gid);
+                                if let Some(ref lbl) = ga.rom_label {
+                                    writeln!(self.asm, "    mov a, #lo({lbl})").unwrap();
+                                    writeln!(self.asm, "    push acc").unwrap();
+                                    writeln!(self.asm, "    mov a, #hi({lbl})").unwrap();
+                                    writeln!(self.asm, "    push acc").unwrap();
+                                } else {
+                                    self.emit_push_imm_u16(ga.addr);
+                                }
+                            } else {
+                                let addr =
+                                    slot_raw_addr(self.slot_loc(fid, local_ptr_slot[&ptr_v]));
+                                self.emit_push_imm_u16(addr);
+                            }
+                            self.emit_push_imm_u16(const_vals[&len_v] as u16);
+                        } else {
+                            let src = self.val_loc(fid, av);
+                            for b in 0..sz {
+                                self.emit_load_region_byte_a(src, b);
+                                writeln!(self.asm, "    push acc").unwrap();
+                            }
                         }
                         if self.layout.slot_ptr_tags.contains_key(&(*cid, i as SlotId)) {
                             if let Some(&vt) = self.layout.val_ptr_tags.get(&(fid, av)) {
@@ -650,9 +710,45 @@ impl<'a> Codegen<'a> {
                 } else {
                     for (i, &av) in args.iter().enumerate() {
                         let sz = self.program.type_size(&callee.locals[i].ty);
-                        let src = self.val_loc(fid, av);
                         let ploc = self.slot_loc(*cid, i as SlotId);
-                        self.emit_copy_region(ploc, src, sz);
+                        if let Some(&c) = const_vals.get(&av) {
+                            self.emit_store_region_imm_u64(ploc, c as u64, sz);
+                        } else if sz == 2
+                            && let Some(&gid) = const_global.get(&av)
+                        {
+                            let ga = self.layout.global(gid);
+                            if let Some(ref lbl) = ga.rom_label {
+                                self.emit_store_region_sym_u16(ploc, lbl);
+                            } else {
+                                self.emit_store_region_imm_u64(ploc, ga.addr as u64, 2);
+                            }
+                        } else if sz == 2
+                            && let Some(&lslot) = local_ptr_slot.get(&av)
+                        {
+                            let addr = slot_raw_addr(self.slot_loc(fid, lslot));
+                            self.emit_store_region_imm_u64(ploc, addr as u64, 2);
+                        } else if sz == 4
+                            && let Some(&(ptr_v, len_v)) = const_slices.get(&av)
+                        {
+                            let len = const_vals[&len_v] as u16;
+                            if let Some(&gid) = const_global.get(&ptr_v) {
+                                let ga = self.layout.global(gid);
+                                if let Some(ref lbl) = ga.rom_label {
+                                    self.emit_store_region_sym_slice(ploc, lbl, len);
+                                } else {
+                                    let packed = (ga.addr as u64) | ((len as u64) << 16);
+                                    self.emit_store_region_imm_u64(ploc, packed, 4);
+                                }
+                            } else {
+                                let addr =
+                                    slot_raw_addr(self.slot_loc(fid, local_ptr_slot[&ptr_v]));
+                                let packed = (addr as u64) | ((len as u64) << 16);
+                                self.emit_store_region_imm_u64(ploc, packed, 4);
+                            }
+                        } else {
+                            let src = self.val_loc(fid, av);
+                            self.emit_copy_region(ploc, src, sz);
+                        }
                         let sp = self.val_ptr_space(fid, av);
                         let vt = self.layout.val_ptr_tags.get(&(fid, av)).copied();
                         self.copy_slot_ptr_tag(*cid, i as SlotId, sp, vt);

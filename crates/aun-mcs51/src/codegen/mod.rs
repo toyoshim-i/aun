@@ -188,11 +188,161 @@ impl<'a> Codegen<'a> {
                 writeln!(self.asm, "    mov @r0, #0x{imm:02X}").unwrap();
             }
             SlotRegion::XData(a) => {
-                writeln!(self.asm, "    mov a, #0x{imm:02X}").unwrap();
+                if imm == 0 {
+                    writeln!(self.asm, "    clr a").unwrap();
+                } else {
+                    writeln!(self.asm, "    mov a, #0x{imm:02X}").unwrap();
+                }
                 writeln!(self.asm, "    mov dptr, #0x{:04X}", a.wrapping_add(off)).unwrap();
                 writeln!(self.asm, "    movx @dptr, a").unwrap();
             }
         }
+    }
+
+    /// Writes `sz` little-endian immediate bytes of `val` directly into `reg`, reusing
+    /// `r0` (IData) or `dptr` (XData) across consecutive bytes (#228).
+    pub(super) fn emit_store_region_imm_u64(&mut self, reg: SlotRegion, mut val: u64, sz: u16) {
+        if sz == 0 {
+            return;
+        }
+        match reg {
+            SlotRegion::Data(a) => {
+                for i in 0..sz {
+                    writeln!(
+                        self.asm,
+                        "    mov 0x{:02X}, #0x{:02X}",
+                        (a as u16 + i) as u8,
+                        (val & 0xFF) as u8
+                    )
+                    .unwrap();
+                    val >>= 8;
+                }
+            }
+            SlotRegion::IData(a) => {
+                writeln!(self.asm, "    mov r0, #0x{a:02X}").unwrap();
+                for i in 0..sz {
+                    if i > 0 {
+                        writeln!(self.asm, "    inc r0").unwrap();
+                    }
+                    writeln!(self.asm, "    mov @r0, #0x{:02X}", (val & 0xFF) as u8).unwrap();
+                    val >>= 8;
+                }
+            }
+            SlotRegion::XData(a) => {
+                writeln!(self.asm, "    mov dptr, #0x{a:04X}").unwrap();
+                for i in 0..sz {
+                    if i > 0 {
+                        writeln!(self.asm, "    inc dptr").unwrap();
+                    }
+                    let b = (val & 0xFF) as u8;
+                    if b == 0 {
+                        writeln!(self.asm, "    clr a").unwrap();
+                    } else {
+                        writeln!(self.asm, "    mov a, #0x{b:02X}").unwrap();
+                    }
+                    writeln!(self.asm, "    movx @dptr, a").unwrap();
+                    val >>= 8;
+                }
+            }
+        }
+    }
+
+    /// Writes a 2-byte ROM symbol address (`#lo(lbl)`, `#hi(lbl)`) directly into `reg` (#228).
+    pub(super) fn emit_store_region_sym_u16(&mut self, reg: SlotRegion, lbl: &str) {
+        match reg {
+            SlotRegion::Data(a) => {
+                writeln!(self.asm, "    mov 0x{a:02X}, #lo({lbl})").unwrap();
+                writeln!(self.asm, "    mov 0x{:02X}, #hi({lbl})", a.wrapping_add(1)).unwrap();
+            }
+            SlotRegion::IData(a) => {
+                writeln!(self.asm, "    mov r0, #0x{a:02X}").unwrap();
+                writeln!(self.asm, "    mov @r0, #lo({lbl})").unwrap();
+                writeln!(self.asm, "    inc r0").unwrap();
+                writeln!(self.asm, "    mov @r0, #hi({lbl})").unwrap();
+            }
+            SlotRegion::XData(a) => {
+                writeln!(self.asm, "    mov dptr, #0x{a:04X}").unwrap();
+                writeln!(self.asm, "    mov a, #lo({lbl})").unwrap();
+                writeln!(self.asm, "    movx @dptr, a").unwrap();
+                writeln!(self.asm, "    inc dptr").unwrap();
+                writeln!(self.asm, "    mov a, #hi({lbl})").unwrap();
+                writeln!(self.asm, "    movx @dptr, a").unwrap();
+            }
+        }
+    }
+
+    /// Writes a 4-byte constant ROM slice `(#lo(lbl), #hi(lbl), lo(len), hi(len))` directly
+    /// into `reg`, reusing `r0` / `dptr` across all 4 bytes (#228).
+    pub(super) fn emit_store_region_sym_slice(&mut self, reg: SlotRegion, lbl: &str, len: u16) {
+        let len_lo = (len & 0xFF) as u8;
+        let len_hi = (len >> 8) as u8;
+        match reg {
+            SlotRegion::Data(a) => {
+                writeln!(self.asm, "    mov 0x{a:02X}, #lo({lbl})").unwrap();
+                writeln!(self.asm, "    mov 0x{:02X}, #hi({lbl})", a.wrapping_add(1)).unwrap();
+                writeln!(
+                    self.asm,
+                    "    mov 0x{:02X}, #0x{len_lo:02X}",
+                    a.wrapping_add(2)
+                )
+                .unwrap();
+                writeln!(
+                    self.asm,
+                    "    mov 0x{:02X}, #0x{len_hi:02X}",
+                    a.wrapping_add(3)
+                )
+                .unwrap();
+            }
+            SlotRegion::IData(a) => {
+                writeln!(self.asm, "    mov r0, #0x{a:02X}").unwrap();
+                writeln!(self.asm, "    mov @r0, #lo({lbl})").unwrap();
+                writeln!(self.asm, "    inc r0").unwrap();
+                writeln!(self.asm, "    mov @r0, #hi({lbl})").unwrap();
+                writeln!(self.asm, "    inc r0").unwrap();
+                writeln!(self.asm, "    mov @r0, #0x{len_lo:02X}").unwrap();
+                writeln!(self.asm, "    inc r0").unwrap();
+                writeln!(self.asm, "    mov @r0, #0x{len_hi:02X}").unwrap();
+            }
+            SlotRegion::XData(a) => {
+                writeln!(self.asm, "    mov dptr, #0x{a:04X}").unwrap();
+                writeln!(self.asm, "    mov a, #lo({lbl})").unwrap();
+                writeln!(self.asm, "    movx @dptr, a").unwrap();
+                writeln!(self.asm, "    inc dptr").unwrap();
+                writeln!(self.asm, "    mov a, #hi({lbl})").unwrap();
+                writeln!(self.asm, "    movx @dptr, a").unwrap();
+                writeln!(self.asm, "    inc dptr").unwrap();
+                if len_lo == 0 {
+                    writeln!(self.asm, "    clr a").unwrap();
+                } else {
+                    writeln!(self.asm, "    mov a, #0x{len_lo:02X}").unwrap();
+                }
+                writeln!(self.asm, "    movx @dptr, a").unwrap();
+                writeln!(self.asm, "    inc dptr").unwrap();
+                if len_hi == 0 {
+                    writeln!(self.asm, "    clr a").unwrap();
+                } else {
+                    writeln!(self.asm, "    mov a, #0x{len_hi:02X}").unwrap();
+                }
+                writeln!(self.asm, "    movx @dptr, a").unwrap();
+            }
+        }
+    }
+
+    pub(super) fn emit_push_imm_u16(&mut self, val: u16) {
+        let lo = (val & 0xFF) as u8;
+        let hi = (val >> 8) as u8;
+        if lo == 0 {
+            writeln!(self.asm, "    clr a").unwrap();
+        } else {
+            writeln!(self.asm, "    mov a, #0x{lo:02X}").unwrap();
+        }
+        writeln!(self.asm, "    push acc").unwrap();
+        if hi == 0 {
+            writeln!(self.asm, "    clr a").unwrap();
+        } else {
+            writeln!(self.asm, "    mov a, #0x{hi:02X}").unwrap();
+        }
+        writeln!(self.asm, "    push acc").unwrap();
     }
 
     /// Loads `r_lo, r_hi` with the 16-bit value stored in `reg`.
@@ -1017,12 +1167,25 @@ impl<'a> Codegen<'a> {
             }
         }
 
-        // Determine which ConstInt/ConstBool values actually need to be materialized in RAM
-        // (those with at least one use not folded into an immediate operand), and which
-        // AddrGlobal / AddrLocal values actually need to be materialized in RAM (#211, #213).
+        // Determine which ConstInt/ConstBool, AddrGlobal/AddrLocal, and constant MakeSlice
+        // values actually need to be materialized in RAM (#211, #213, #228).
+        let mut const_slices: HashMap<ValueId, (ValueId, ValueId)> = HashMap::new();
+        for bb in &func.blocks {
+            for inst in &bb.insts {
+                if let IrInst::MakeSlice { dst, ptr, len, ty } = inst
+                    && self.program.type_size(ty) == 4
+                    && (const_global.contains_key(ptr) || local_ptr_slot.contains_key(ptr))
+                    && const_vals.contains_key(len)
+                {
+                    const_slices.insert(*dst, (*ptr, *len));
+                }
+            }
+        }
         let mut const_mem_needed: std::collections::HashSet<ValueId> =
             std::collections::HashSet::new();
         let mut addr_mem_needed: std::collections::HashSet<ValueId> =
+            std::collections::HashSet::new();
+        let mut slice_mem_needed: std::collections::HashSet<ValueId> =
             std::collections::HashSet::new();
         let mut direct_ptr_vals: std::collections::HashSet<ValueId> =
             std::collections::HashSet::new();
@@ -1044,12 +1207,14 @@ impl<'a> Codegen<'a> {
                 match inst {
                     IrInst::LoadPtr { addr, .. } => {
                         const_mem_needed.insert(*addr);
+                        slice_mem_needed.insert(*addr);
                         if !direct_ptr_vals.contains(addr) {
                             addr_mem_needed.insert(*addr);
                         }
                     }
                     IrInst::StoreLocal { val, .. } => {
                         addr_mem_needed.insert(*val);
+                        slice_mem_needed.insert(*val);
                     }
                     IrInst::StorePtr { addr, val, .. } => {
                         let is_direct = direct_ptr_vals.contains(addr);
@@ -1059,10 +1224,42 @@ impl<'a> Codegen<'a> {
                             addr_mem_needed.insert(*addr);
                         }
                         addr_mem_needed.insert(*val);
+                        slice_mem_needed.insert(*addr);
+                        slice_mem_needed.insert(*val);
+                    }
+                    IrInst::MakeSlice { dst, ptr, len, .. } => {
+                        if !const_slices.contains_key(dst) {
+                            const_mem_needed.insert(*ptr);
+                            const_mem_needed.insert(*len);
+                            addr_mem_needed.insert(*ptr);
+                            addr_mem_needed.insert(*len);
+                            slice_mem_needed.insert(*ptr);
+                            slice_mem_needed.insert(*len);
+                        }
+                    }
+                    IrInst::Call {
+                        func: cid, args, ..
+                    } => {
+                        let callee = &self.program.functions[*cid as usize];
+                        for (i, &av) in args.iter().enumerate() {
+                            let sz = self.program.type_size(&callee.locals[i].ty);
+                            let direct_arg = const_vals.contains_key(&av)
+                                || (sz == 2
+                                    && (const_global.contains_key(&av)
+                                        || local_ptr_slot.contains_key(&av)))
+                                || (sz == 4 && const_slices.contains_key(&av));
+                            if !direct_arg {
+                                const_mem_needed.insert(av);
+                                addr_mem_needed.insert(av);
+                                slice_mem_needed.insert(av);
+                            }
+                        }
                     }
                     IrInst::BinOp { op, lhs, rhs, .. } => {
                         addr_mem_needed.insert(*lhs);
                         addr_mem_needed.insert(*rhs);
+                        slice_mem_needed.insert(*lhs);
+                        slice_mem_needed.insert(*rhs);
                         match op {
                             IrBinOp::Lt | IrBinOp::Le | IrBinOp::Gt | IrBinOp::Ge => {}
                             IrBinOp::Eq
@@ -1096,6 +1293,7 @@ impl<'a> Codegen<'a> {
                         inst.for_each_use(|u| {
                             const_mem_needed.insert(u);
                             addr_mem_needed.insert(u);
+                            slice_mem_needed.insert(u);
                         });
                     }
                 }
@@ -1104,8 +1302,15 @@ impl<'a> Codegen<'a> {
                 Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
                     const_mem_needed.insert(v);
                     addr_mem_needed.insert(v);
+                    slice_mem_needed.insert(v);
                 }
                 _ => {}
+            }
+        }
+        for (&sdst, &(ptr_v, len_v)) in &const_slices {
+            if slice_mem_needed.contains(&sdst) {
+                addr_mem_needed.insert(ptr_v);
+                const_mem_needed.insert(len_v);
             }
         }
 
@@ -2509,8 +2714,10 @@ impl<'a> Codegen<'a> {
                     &const_vals,
                     &const_mem_needed,
                     &addr_mem_needed,
+                    &slice_mem_needed,
                     &const_global,
                     &local_ptr_slot,
+                    &const_slices,
                 )?;
             }
 

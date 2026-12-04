@@ -2275,3 +2275,66 @@ fn ch559_e2e_issue227_outlined_queue_push_pop() {
         }
     }
 }
+
+#[test]
+fn ch559_e2e_issue228_direct_const_and_slice_call_args() {
+    let src = r#"
+        target ch559 : mcs51 {
+            space Data  : data  @ 0x08..0x7F;
+            space IData : idata @ 0x80..0xFF;
+            space XData : xdata @ 0x0000..0x17FF;
+            space Sfr   : sfr   @ 0x80..0xFF;
+            space Bit   : bit   @ 0x80..0xFF;
+            stack IStack @ 0x80..0xFF;
+        }
+
+        const V_GAP: [u8; 2] = [0x00u8, 0x18u8];
+        const V_GATT: [u8; 2] = [0x01u8, 0x18u8];
+        static mut ACC: [u8; 8] in XData @ 0x0100;
+
+        #[export_name = "add_attr"]
+        pub fn add_attr(handle: u16, uuid: u16, data: &[u8], flags: u8) {
+            let idx: u8 = flags;
+            ACC[idx] = (handle & 0xFFu16) as u8;
+            ACC[idx +% 1u8] = (uuid >> 8u16) as u8;
+            ACC[idx +% 2u8] = data[0];
+            ACC[idx +% 3u8] = data[1];
+        }
+
+        #[export_name = "setup_attrs"]
+        pub fn setup_attrs() {
+            add_attr(0x0001u16, 0x2800u16, &V_GAP, 0u8);
+            add_attr(0x0002u16, 0x2803u16, &V_GATT, 4u8);
+        }
+
+        pub fn main() {
+            setup_attrs();
+        }
+    "#;
+
+    for release in [false, true] {
+        let (out, sim) = compile_and_run_ch559(src, 100_000, release);
+        assert_eq!(
+            &sim.memory.xram[0x0100..0x0108],
+            &[0x01, 0x28, 0x00, 0x18, 0x02, 0x28, 0x01, 0x18],
+            "direct const/slice call args mismatch (release={release}):\n{}",
+            out.asm_listing
+        );
+        if release {
+            let setup_addr = out.symbols["setup_attrs"];
+            let next_after = out
+                .symbols
+                .iter()
+                .filter(|(k, v)| **v > setup_addr && !k.contains("_bb") && !k.starts_with("__"))
+                .map(|(_, v)| *v)
+                .min()
+                .unwrap_or(out.resident_bin.len() as u16);
+            let setup_sz = next_after.saturating_sub(setup_addr);
+            assert!(
+                setup_sz < 80,
+                "expected compact setup_attrs (< 80 B for 2 calls, was ~240 B), got {setup_sz} B:\n{}",
+                out.asm_listing
+            );
+        }
+    }
+}
