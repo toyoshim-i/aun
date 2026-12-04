@@ -652,6 +652,160 @@ impl<'a> FnLowerer<'a> {
                 init,
                 span,
             } => {
+                // Built-in sequential byte-stream cursors: `Cursor::new(buf)` / `CursorMut::new(buf)` (#189).
+                if let ExprKind::Call { callee, args } = &init.kind
+                    && let ExprKind::Path(segs) = &callee.kind
+                    && segs.len() == 2
+                    && matches!(segs[0].as_str(), "Cursor" | "CursorMut")
+                    && segs[1] == "new"
+                {
+                    let is_cursor_mut = segs[0] == "CursorMut";
+                    if let Some(t) = ty.as_ref() {
+                        let ok = matches!(
+                            (t, is_cursor_mut),
+                            (TypeExpr::Named(n), false) if n == "Cursor"
+                        ) || matches!(
+                            (t, is_cursor_mut),
+                            (TypeExpr::Named(n), true) if n == "CursorMut"
+                        );
+                        if !ok {
+                            self.checker.error(
+                                format!(
+                                    "type mismatch: expected `{}` for `{}::new(...)`",
+                                    segs[0], segs[0]
+                                ),
+                                *span,
+                            );
+                        }
+                    }
+                    if args.len() != 1 {
+                        self.checker.error(
+                            format!(
+                                "`{}::new` expects 1 byte slice or array-ref argument",
+                                segs[0]
+                            ),
+                            init.span,
+                        );
+                        return;
+                    }
+                    let Some((arg_val, arg_ty)) = self.lower_expr(&args[0], None) else {
+                        return;
+                    };
+                    let u8t = IrType::Int(IntType::U8);
+                    let u16t = IrType::Int(IntType::U16);
+                    let (ptr_val, rem_val) = match arg_ty {
+                        IrType::Slice {
+                            mutable: src_mut,
+                            elem,
+                        } if *elem == u8t => {
+                            if is_cursor_mut && !src_mut {
+                                self.checker.error(
+                                    "`CursorMut::new` requires a mutable `&mut [u8]` or `&mut [u8; N]`",
+                                    args[0].span,
+                                );
+                            }
+                            let p = self.fresh_val();
+                            self.emit(IrInst::SlicePtr {
+                                dst: p,
+                                slice: arg_val,
+                                ty: IrType::Ref {
+                                    mutable: is_cursor_mut,
+                                    inner: Box::new(u8t.clone()),
+                                },
+                            });
+                            let l = self.fresh_val();
+                            self.emit(IrInst::SliceLen {
+                                dst: l,
+                                slice: arg_val,
+                            });
+                            (p, l)
+                        }
+                        IrType::ConstSlice(elem) if *elem == u8t => {
+                            if is_cursor_mut {
+                                self.checker.error(
+                                    "`CursorMut::new` requires a mutable `&mut [u8]` or `&mut [u8; N]`",
+                                    args[0].span,
+                                );
+                            }
+                            let p = self.fresh_val();
+                            self.emit(IrInst::SlicePtr {
+                                dst: p,
+                                slice: arg_val,
+                                ty: IrType::Ref {
+                                    mutable: is_cursor_mut,
+                                    inner: Box::new(u8t.clone()),
+                                },
+                            });
+                            let l = self.fresh_val();
+                            self.emit(IrInst::SliceLen {
+                                dst: l,
+                                slice: arg_val,
+                            });
+                            (p, l)
+                        }
+                        IrType::Ref {
+                            mutable: src_mut,
+                            inner,
+                        } => match *inner {
+                            IrType::Array { elem, len } if *elem == u8t => {
+                                if is_cursor_mut && !src_mut {
+                                    self.checker.error(
+                                        "`CursorMut::new` requires a mutable `&mut [u8]` or `&mut [u8; N]`",
+                                        args[0].span,
+                                    );
+                                }
+                                let l = self.fresh_val();
+                                self.emit(IrInst::ConstInt {
+                                    dst: l,
+                                    ty: u16t.clone(),
+                                    val: len as i64,
+                                });
+                                (arg_val, l)
+                            }
+                            _ => {
+                                self.checker.error(
+                                    format!(
+                                        "`{}::new` expects `&[u8]`, `&const [u8]`, or `&[u8; N]`",
+                                        segs[0]
+                                    ),
+                                    args[0].span,
+                                );
+                                return;
+                            }
+                        },
+                        _ => {
+                            self.checker.error(
+                                format!(
+                                    "`{}::new` expects `&[u8]`, `&const [u8]`, or `&[u8; N]`",
+                                    segs[0]
+                                ),
+                                args[0].span,
+                            );
+                            return;
+                        }
+                    };
+                    let ptr_ty = IrType::Ref {
+                        mutable: is_cursor_mut,
+                        inner: Box::new(u8t),
+                    };
+                    let ptr_slot = self.alloc_local_slot(name.clone(), ptr_ty.clone(), *mutable);
+                    let rem_slot =
+                        self.alloc_local_slot(format!("{name}__rem"), u16t.clone(), *mutable);
+                    self.emit(IrInst::StoreLocal {
+                        slot: ptr_slot,
+                        val: ptr_val,
+                        ty: ptr_ty.clone(),
+                    });
+                    self.emit(IrInst::StoreLocal {
+                        slot: rem_slot,
+                        val: rem_val,
+                        ty: u16t,
+                    });
+                    self.cursor_locals
+                        .insert(ptr_slot, (rem_slot, is_cursor_mut));
+                    self.bind_local(name.clone(), ptr_slot, ptr_ty, *mutable);
+                    return;
+                }
                 let (declared, declared_range) = match ty.as_ref() {
                     Some(t) => {
                         let (dt, dr) = self.checker.resolve_type_with_range(t, *span, true);

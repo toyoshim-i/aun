@@ -8,6 +8,22 @@ impl<'a> FnLowerer<'a> {
                 method,
                 args,
             } => {
+                // Built-in sequential byte-stream cursor methods (#189).
+                if let ExprKind::Ident(var_name) = &receiver.kind
+                    && let Some(var) = self.lookup_var(var_name)
+                    && let Some(&(rem_slot, is_cursor_mut)) = self.cursor_locals.get(&var.slot)
+                {
+                    return self.lower_cursor_method(
+                        var_name,
+                        var.slot,
+                        rem_slot,
+                        var.mutable,
+                        is_cursor_mut,
+                        method,
+                        args,
+                        expr.span,
+                    );
+                }
                 if method == "goto" && self.match_view_for_expr(receiver).is_some() {
                     return self.lower_match_goto(receiver, args, expr.span);
                 }
@@ -1410,5 +1426,369 @@ impl<'a> FnLowerer<'a> {
             ty: result_ty.clone(),
         });
         Some((fat, result_ty))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lower_cursor_method(
+        &mut self,
+        var_name: &str,
+        ptr_slot: SlotId,
+        rem_slot: SlotId,
+        var_mut: bool,
+        is_cursor_mut: bool,
+        method: &str,
+        args: &[Expr],
+        span: Span,
+    ) -> Option<(ValueId, IrType)> {
+        let u8t = IrType::Int(IntType::U8);
+        let u16t = IrType::Int(IntType::U16);
+        let ptr_ty = IrType::Ref {
+            mutable: is_cursor_mut,
+            inner: Box::new(u8t.clone()),
+        };
+        let site_id = self.checker.program.intern_site(span);
+
+        let emit_bounds_gt_zero = |this: &mut Self| -> ValueId {
+            let rem = this.fresh_val();
+            this.emit(IrInst::LoadLocal {
+                dst: rem,
+                slot: rem_slot,
+                ty: u16t.clone(),
+            });
+            let zero = this.fresh_val();
+            this.emit(IrInst::ConstInt {
+                dst: zero,
+                ty: u16t.clone(),
+                val: 0,
+            });
+            let ok = this.fresh_val();
+            this.emit(IrInst::BinOp {
+                dst: ok,
+                op: IrBinOp::Gt,
+                mode: ArithMode::Wrapping,
+                ty: u16t.clone(),
+                lhs: rem,
+                rhs: zero,
+                site_id,
+            });
+            this.emit(IrInst::Assert {
+                cond: ok,
+                kind: AssertKind::Bounds,
+                site_id,
+            });
+            rem
+        };
+
+        match method {
+            "peek_u8" => {
+                if !args.is_empty() {
+                    self.checker.error("`.peek_u8()` takes no arguments", span);
+                    return None;
+                }
+                let _rem = emit_bounds_gt_zero(self);
+                let ptr = self.fresh_val();
+                self.emit(IrInst::LoadLocal {
+                    dst: ptr,
+                    slot: ptr_slot,
+                    ty: ptr_ty,
+                });
+                let dst = self.fresh_val();
+                self.emit(IrInst::LoadPtr {
+                    dst,
+                    addr: ptr,
+                    ty: u8t.clone(),
+                    volatile: false,
+                });
+                Some((dst, u8t))
+            }
+            "next_u8" => {
+                if !args.is_empty() {
+                    self.checker.error("`.next_u8()` takes no arguments", span);
+                    return None;
+                }
+                if !var_mut {
+                    self.checker.error(
+                        format!(
+                            "cannot call `.next_u8()` on immutable cursor `{var_name}` (declare with `let mut`)"
+                        ),
+                        span,
+                    );
+                }
+                let rem = emit_bounds_gt_zero(self);
+                let ptr = self.fresh_val();
+                self.emit(IrInst::LoadLocal {
+                    dst: ptr,
+                    slot: ptr_slot,
+                    ty: ptr_ty.clone(),
+                });
+                let dst = self.fresh_val();
+                self.emit(IrInst::LoadPtr {
+                    dst,
+                    addr: ptr,
+                    ty: u8t.clone(),
+                    volatile: false,
+                });
+                let next_ptr = self.fresh_val();
+                self.emit(IrInst::FieldAddr {
+                    dst: next_ptr,
+                    base: ptr,
+                    byte_offset: 1,
+                });
+                self.emit(IrInst::StoreLocal {
+                    slot: ptr_slot,
+                    val: next_ptr,
+                    ty: ptr_ty,
+                });
+                let one = self.fresh_val();
+                self.emit(IrInst::ConstInt {
+                    dst: one,
+                    ty: u16t.clone(),
+                    val: 1,
+                });
+                let next_rem = self.fresh_val();
+                self.emit(IrInst::BinOp {
+                    dst: next_rem,
+                    op: IrBinOp::Sub,
+                    mode: ArithMode::Wrapping,
+                    ty: u16t.clone(),
+                    lhs: rem,
+                    rhs: one,
+                    site_id,
+                });
+                self.emit(IrInst::StoreLocal {
+                    slot: rem_slot,
+                    val: next_rem,
+                    ty: u16t,
+                });
+                Some((dst, u8t))
+            }
+            "write_u8" => {
+                if !is_cursor_mut {
+                    self.checker.error(
+                        "cannot call `.write_u8()` on read-only `Cursor` (use `CursorMut`)",
+                        span,
+                    );
+                }
+                if !var_mut {
+                    self.checker.error(
+                        format!(
+                            "cannot call `.write_u8()` on immutable cursor `{var_name}` (declare with `let mut`)"
+                        ),
+                        span,
+                    );
+                }
+                if args.len() != 1 {
+                    self.checker.error(
+                        format!(
+                            "`.write_u8()` expects 1 `u8` argument, found {}",
+                            args.len()
+                        ),
+                        span,
+                    );
+                    return None;
+                }
+                let (v, vt) = self.lower_expr(&args[0], Some(&u8t))?;
+                let final_v =
+                    if let Some((cv, _)) = self.coerce_value(v, vt.clone(), &u8t, args[0].span) {
+                        cv
+                    } else {
+                        self.checker.error(
+                            format!("`.write_u8()` expects `u8`, found `{vt:?}`"),
+                            args[0].span,
+                        );
+                        v
+                    };
+                let rem = emit_bounds_gt_zero(self);
+                let ptr = self.fresh_val();
+                self.emit(IrInst::LoadLocal {
+                    dst: ptr,
+                    slot: ptr_slot,
+                    ty: ptr_ty.clone(),
+                });
+                self.emit(IrInst::StorePtr {
+                    addr: ptr,
+                    val: final_v,
+                    ty: u8t,
+                    volatile: false,
+                });
+                let next_ptr = self.fresh_val();
+                self.emit(IrInst::FieldAddr {
+                    dst: next_ptr,
+                    base: ptr,
+                    byte_offset: 1,
+                });
+                self.emit(IrInst::StoreLocal {
+                    slot: ptr_slot,
+                    val: next_ptr,
+                    ty: ptr_ty,
+                });
+                let one = self.fresh_val();
+                self.emit(IrInst::ConstInt {
+                    dst: one,
+                    ty: u16t.clone(),
+                    val: 1,
+                });
+                let next_rem = self.fresh_val();
+                self.emit(IrInst::BinOp {
+                    dst: next_rem,
+                    op: IrBinOp::Sub,
+                    mode: ArithMode::Wrapping,
+                    ty: u16t.clone(),
+                    lhs: rem,
+                    rhs: one,
+                    site_id,
+                });
+                self.emit(IrInst::StoreLocal {
+                    slot: rem_slot,
+                    val: next_rem,
+                    ty: u16t,
+                });
+                Some((0, IrType::Unit))
+            }
+            "skip" => {
+                if !var_mut {
+                    self.checker.error(
+                        format!(
+                            "cannot call `.skip()` on immutable cursor `{var_name}` (declare with `let mut`)"
+                        ),
+                        span,
+                    );
+                }
+                if args.len() != 1 {
+                    self.checker.error(
+                        format!("`.skip()` expects 1 integer argument, found {}", args.len()),
+                        span,
+                    );
+                    return None;
+                }
+                let (n_val, n_ty) = self.lower_expr(&args[0], Some(&u16t))?;
+                let n_u16 = match n_ty {
+                    IrType::Int(IntType::U16) => n_val,
+                    IrType::Int(IntType::U8) => {
+                        let c = self.fresh_val();
+                        self.emit(IrInst::Cast {
+                            dst: c,
+                            val: n_val,
+                            from_ty: u8t,
+                            to_ty: u16t.clone(),
+                        });
+                        c
+                    }
+                    _ => {
+                        self.checker.error(
+                            format!("`.skip()` expects `u8` or `u16`, found `{n_ty:?}`"),
+                            args[0].span,
+                        );
+                        return None;
+                    }
+                };
+                let rem = self.fresh_val();
+                self.emit(IrInst::LoadLocal {
+                    dst: rem,
+                    slot: rem_slot,
+                    ty: u16t.clone(),
+                });
+                let ok = self.fresh_val();
+                self.emit(IrInst::BinOp {
+                    dst: ok,
+                    op: IrBinOp::Le,
+                    mode: ArithMode::Wrapping,
+                    ty: u16t.clone(),
+                    lhs: n_u16,
+                    rhs: rem,
+                    site_id,
+                });
+                self.emit(IrInst::Assert {
+                    cond: ok,
+                    kind: AssertKind::Bounds,
+                    site_id,
+                });
+                let ptr = self.fresh_val();
+                self.emit(IrInst::LoadLocal {
+                    dst: ptr,
+                    slot: ptr_slot,
+                    ty: ptr_ty.clone(),
+                });
+                let next_ptr = self.fresh_val();
+                self.emit(IrInst::IndexAddr {
+                    dst: next_ptr,
+                    base: ptr,
+                    index: n_u16,
+                    elem_size: 1,
+                    len: 0,
+                    site_id,
+                });
+                self.emit(IrInst::StoreLocal {
+                    slot: ptr_slot,
+                    val: next_ptr,
+                    ty: ptr_ty,
+                });
+                let next_rem = self.fresh_val();
+                self.emit(IrInst::BinOp {
+                    dst: next_rem,
+                    op: IrBinOp::Sub,
+                    mode: ArithMode::Wrapping,
+                    ty: u16t.clone(),
+                    lhs: rem,
+                    rhs: n_u16,
+                    site_id,
+                });
+                self.emit(IrInst::StoreLocal {
+                    slot: rem_slot,
+                    val: next_rem,
+                    ty: u16t,
+                });
+                Some((0, IrType::Unit))
+            }
+            "remaining" => {
+                if !args.is_empty() {
+                    self.checker
+                        .error("`.remaining()` takes no arguments", span);
+                    return None;
+                }
+                let rem = self.fresh_val();
+                self.emit(IrInst::LoadLocal {
+                    dst: rem,
+                    slot: rem_slot,
+                    ty: u16t.clone(),
+                });
+                Some((rem, u16t))
+            }
+            "is_empty" => {
+                if !args.is_empty() {
+                    self.checker.error("`.is_empty()` takes no arguments", span);
+                    return None;
+                }
+                let rem = self.fresh_val();
+                self.emit(IrInst::LoadLocal {
+                    dst: rem,
+                    slot: rem_slot,
+                    ty: u16t.clone(),
+                });
+                let zero = self.fresh_val();
+                self.emit(IrInst::ConstInt {
+                    dst: zero,
+                    ty: u16t.clone(),
+                    val: 0,
+                });
+                let dst = self.fresh_val();
+                self.emit(IrInst::BinOp {
+                    dst,
+                    op: IrBinOp::Eq,
+                    mode: ArithMode::Wrapping,
+                    ty: u16t,
+                    lhs: rem,
+                    rhs: zero,
+                    site_id,
+                });
+                Some((dst, IrType::Bool))
+            }
+            _ => {
+                let kind = if is_cursor_mut { "CursorMut" } else { "Cursor" };
+                self.checker
+                    .error(format!("unknown method `{method}` on `{kind}`"), span);
+                None
+            }
+        }
     }
 }

@@ -2720,3 +2720,76 @@ fn z80_e2e_issue190_hot_attr_and_likely_unlikely_branch_layout() {
     }
     assert_eq!(cpu.a, 0, "issue #190 runtime failed at step {}", cpu.a);
 }
+
+#[test]
+fn z80_e2e_issue189_byte_stream_cursor() {
+    let src = r#"
+        const STREAM: [u8; 8] = [0x10u8, 0x20u8, 0x99u8, 0xAAu8, 0x30u8, 0x40u8, 0x50u8, 0x60u8];
+        static mut OUT_BUF: [u8; 8] = [0u8; 8];
+
+        #[inline(never)]
+        fn sum_stream(s: &const [u8]) -> u8 {
+            let mut r: Cursor = Cursor::new(s);
+            let mut acc: u8 = 0u8;
+            while !r.is_empty() {
+                acc = acc +% r.next_u8();
+            }
+            acc
+        }
+
+        pub fn main() -> u8 {
+            let mut r: Cursor = Cursor::new(&STREAM);
+            let mut w: CursorMut = CursorMut::new(&mut OUT_BUF);
+            let p0: u8 = r.peek_u8();
+            let b0: u8 = r.next_u8();
+            let b1: u8 = r.next_u8();
+            r.skip(2u8);
+            let b2: u8 = r.next_u8();
+            let b3: u8 = r.next_u8();
+            w.write_u8(p0);
+            w.write_u8(b0);
+            w.write_u8(b1);
+            w.write_u8(b2);
+            w.write_u8(b3);
+            w.write_u8(r.remaining() as u8);
+            w.write_u8(if r.is_empty() { 1u8 } else { 0u8 });
+            r.skip(2u16);
+            w.write_u8(if r.is_empty() { 1u8 } else { 0u8 });
+            if OUT_BUF[0] != 0x10u8 { return 1u8; }
+            if OUT_BUF[1] != 0x10u8 { return 2u8; }
+            if OUT_BUF[2] != 0x20u8 { return 3u8; }
+            if OUT_BUF[3] != 0x30u8 { return 4u8; }
+            if OUT_BUF[4] != 0x40u8 { return 5u8; }
+            if OUT_BUF[5] != 2u8    { return 6u8; }
+            if OUT_BUF[6] != 0u8    { return 7u8; }
+            if OUT_BUF[7] != 1u8    { return 8u8; }
+            if sum_stream(&STREAM[..]) != 0x93u8 { return 9u8; }
+            0u8
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #189");
+    for opts in [CompileOptions::debug(), CompileOptions::release()] {
+        let out = aun_z80::compile_z80_with_options(&prog, &[], opts).expect("z80 #189");
+        assert!(
+            out.asm_listing.contains("inc hl")
+                || out.asm_listing.contains("inc de")
+                || out.asm_listing.contains("inc bc"),
+            "expected sequential pointer increment in Z80 asm:\n{}",
+            out.asm_listing
+        );
+        let mut cpu = Z80::new();
+        let mut hal = MockHal::default();
+        cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+            .copy_from_slice(&out.resident_bin);
+        cpu.pc = out.code_origin;
+        cpu.sp = 0xBFFF;
+        cpu.write8(0xFFFF, 0x76);
+        cpu.push16(0xFFFF);
+        cpu.halted = false;
+        while !cpu.halted {
+            assert!(cpu.steps < 50_000, "Z80 timeout on #189");
+            cpu.step(&mut hal);
+        }
+        assert_eq!(cpu.a, 0, "issue #189 Z80 runtime failed at step {}", cpu.a);
+    }
+}

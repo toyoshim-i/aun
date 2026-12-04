@@ -933,6 +933,72 @@ fn issue191_explicit_specialize_attr_validation_and_lowering() {
 }
 
 #[test]
+fn issue189_cursor_and_cursor_mut_typecheck_and_lowering() {
+    let ok_src = r#"
+        const STREAM: [u8; 6] = [0x10u8, 0x20u8, 0x30u8, 0x40u8, 0x50u8, 0x60u8];
+        static mut DST: [u8; 4] = [0u8; 4];
+
+        pub fn decode(src: &const [u8], dst: &mut [u8]) -> u16 {
+            let mut r: Cursor = Cursor::new(src);
+            let mut w: CursorMut = CursorMut::new(dst);
+            let first: u8 = r.peek_u8();
+            let a: u8 = r.next_u8();
+            r.skip(2u8);
+            let b: u8 = r.next_u8();
+            w.write_u8(first);
+            w.write_u8(a);
+            w.write_u8(b);
+            if !r.is_empty() {
+                w.write_u8(r.next_u8());
+            }
+            r.remaining()
+        }
+
+        pub fn main() -> u16 {
+            decode(&STREAM[..], &mut DST[..])
+        }
+    "#;
+    let f = Parser::parse_str(0, ok_src).expect("parse #189");
+    let prog = Checker::check_and_lower(&f).expect("check #189");
+    let dec = prog
+        .functions
+        .iter()
+        .find(|fn_| fn_.name == "decode")
+        .unwrap();
+    assert!(
+        dec.blocks.iter().any(|bb| bb
+            .insts
+            .iter()
+            .any(|i| matches!(i, IrInst::FieldAddr { byte_offset: 1, .. }))),
+        "expected Cursor stepping to lower to FieldAddr {{ byte_offset: 1 }}"
+    );
+
+    // Reject AD-3 escapes and mutability violations
+    for (bad_src, expected_err) in [
+        ("struct S { c: Cursor }", "second-class cursor"),
+        (
+            "fn f(s: &[u8]) { let c = Cursor::new(s); let _ = c.next_u8(); }",
+            "immutable cursor",
+        ),
+        (
+            "fn f(s: &[u8]) { let mut c = Cursor::new(s); c.write_u8(1u8); }",
+            "read-only `Cursor`",
+        ),
+        (
+            "fn f(s: &[u8]) { let mut c = CursorMut::new(s); c.write_u8(1u8); }",
+            "requires a mutable",
+        ),
+    ] {
+        let f = Parser::parse_str(0, bad_src).unwrap();
+        let errs = Checker::check_and_lower(&f).unwrap_err();
+        assert!(
+            errs.iter().any(|d| d.message.contains(expected_err)),
+            "expected `{expected_err}` for `{bad_src}`, got: {errs:?}"
+        );
+    }
+}
+
+#[test]
 fn nested_hsm_tree_state_buffers_and_boundary_checks() {
     let ok_src = r#"
             target pc88sr : z80 {

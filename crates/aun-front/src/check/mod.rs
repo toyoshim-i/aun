@@ -185,7 +185,11 @@ impl Checker {
         }
     }
 
-    pub(super) fn resolve_impl_target(&mut self, target: &str, span: Span) -> Option<(String, IrType)> {
+    pub(super) fn resolve_impl_target(
+        &mut self,
+        target: &str,
+        span: Span,
+    ) -> Option<(String, IrType)> {
         if let Some(&sid) = self.struct_ids.get(target) {
             Some((target.to_string(), IrType::Struct(sid)))
         } else if let Some(&(repr, _)) = self.enums.get(target) {
@@ -204,7 +208,6 @@ impl Checker {
             None
         }
     }
-
 }
 
 #[derive(Debug, Clone)]
@@ -263,6 +266,9 @@ struct FnLowerer<'a> {
     /// `entered_bool_slot == None` means the function passed its entry guard so all
     /// subsequent returns unconditionally decrement the global depth counter.
     pub(super) rdepth_active: Option<(u32, u16, Option<SlotId>)>,
+    /// Local `Cursor` / `CursorMut` split scalar slots:
+    /// `ptr_slot -> (rem_slot, is_cursor_mut)` (#189).
+    pub(super) cursor_locals: HashMap<SlotId, (SlotId, bool)>,
 }
 
 impl<'a> FnLowerer<'a> {
@@ -328,6 +334,7 @@ impl<'a> FnLowerer<'a> {
             fixed_rounding_trunc: false,
             soa_elem_vars: HashMap::new(),
             rdepth_active: None,
+            cursor_locals: HashMap::new(),
         }
     }
 
@@ -535,11 +542,7 @@ impl<'a> FnLowerer<'a> {
                     .get(&bg.name)
                     .is_some_and(|list| list.iter().any(|b| b == bank_name));
                 if !mapped {
-                    let cur = self
-                        .active_banks
-                        .get(&bg.name)
-                        .cloned()
-                        .unwrap_or_default();
+                    let cur = self.active_banks.get(&bg.name).cloned().unwrap_or_default();
                     self.checker.error(
                         format!(
                             "bank conflict: {context} requires bank `{bank_name}`, but `{}` currently has `{}` mapped",
@@ -608,12 +611,7 @@ impl<'a> FnLowerer<'a> {
         None
     }
 
-    pub(super) fn alloc_local_slot(
-        &mut self,
-        name: String,
-        ty: IrType,
-        mutable: bool,
-    ) -> SlotId {
+    pub(super) fn alloc_local_slot(&mut self, name: String, ty: IrType, mutable: bool) -> SlotId {
         let f = self.func_mut();
         let id = f.locals.len() as SlotId;
         f.locals.push(LocalSlot {
@@ -625,21 +623,11 @@ impl<'a> FnLowerer<'a> {
         id
     }
 
-    pub(super) fn bind_local(
-        &mut self,
-        name: String,
-        slot: SlotId,
-        ty: IrType,
-        mutable: bool,
-    ) {
-        self.scopes.last_mut().unwrap().insert(
-            name,
-            VarInfo {
-                slot,
-                ty,
-                mutable,
-            },
-        );
+    pub(super) fn bind_local(&mut self, name: String, slot: SlotId, ty: IrType, mutable: bool) {
+        self.scopes
+            .last_mut()
+            .unwrap()
+            .insert(name, VarInfo { slot, ty, mutable });
     }
 
     pub(super) fn alloc_local(&mut self, name: String, ty: IrType, mutable: bool) -> SlotId {
@@ -647,5 +635,4 @@ impl<'a> FnLowerer<'a> {
         self.bind_local(name, id, ty, mutable);
         id
     }
-
 }

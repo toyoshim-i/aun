@@ -1215,3 +1215,50 @@ fn ch559_e2e_issue108_mir_policy_preserves_native_mul_div_and_compact_frames() {
         out.data_bytes
     );
 }
+
+#[test]
+fn ch559_e2e_issue189_byte_stream_cursor_read_and_write() {
+    let src = r#"
+        target ch559 : mcs51 {
+            space Data  : data  @ 0x08..0x7F;
+            space IData : idata @ 0x80..0xFF;
+            space XData : xdata @ 0x0000..0x17FF;
+            space Sfr   : sfr   @ 0x80..0xFF;
+            space Bit   : bit   @ 0x80..0xFF;
+            stack IStack @ 0x80..0xFF;
+        }
+
+        const MML_STREAM: [u8; 8] = [0x11u8, 0x22u8, 0x99u8, 0xAAu8, 0x33u8, 0x44u8, 0x55u8, 0x66u8];
+        static mut OUT_X: [u8; 8] in XData @ 0x0100;
+
+        pub fn main() {
+            let mut r: Cursor = Cursor::new(&MML_STREAM);
+            let mut w: CursorMut = CursorMut::new(&mut OUT_X);
+            let p0: u8 = r.peek_u8(); // 0x11
+            let b0: u8 = r.next_u8(); // 0x11
+            let b1: u8 = r.next_u8(); // 0x22
+            r.skip(2u8);              // skip 0x99, 0xAA
+            let b2: u8 = r.next_u8(); // 0x33
+            let b3: u8 = r.next_u8(); // 0x44
+            w.write_u8(p0);
+            w.write_u8(b0);
+            w.write_u8(b1);
+            w.write_u8(b2);
+            w.write_u8(b3);
+            w.write_u8(r.remaining() as u8); // 2
+            w.write_u8(if r.is_empty() { 1u8 } else { 0u8 }); // 0
+            r.skip(2u16);
+            w.write_u8(if r.is_empty() { 1u8 } else { 0u8 }); // 1
+        }
+    "#;
+
+    for release in [false, true] {
+        let (_out, sim) = compile_and_run_ch559(src, 200_000, release);
+        let x = &sim.memory.xram[0x0100..0x0108];
+        assert_eq!(
+            x,
+            &[0x11, 0x11, 0x22, 0x33, 0x44, 2, 0, 1],
+            "Cursor/CursorMut decode mismatch (release={release})"
+        );
+    }
+}

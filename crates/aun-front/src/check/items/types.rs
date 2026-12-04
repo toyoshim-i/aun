@@ -101,6 +101,21 @@ impl Checker {
                 (base_ty, Some(eff))
             }
             TypeExpr::Named(name) => {
+                if matches!(name.as_str(), "Cursor" | "CursorMut") {
+                    if !allow_ref {
+                        self.error(
+                            "second-class cursor (`Cursor` / `CursorMut`) cannot be stored in structs, statics, or returned (AD-3)",
+                            span,
+                        );
+                    }
+                    return (
+                        IrType::Slice {
+                            mutable: name == "CursorMut",
+                            elem: Box::new(IrType::Int(IntType::U8)),
+                        },
+                        None,
+                    );
+                }
                 if let Some((alias_ty, alias_range)) = self.type_aliases.get(name).cloned() {
                     if !allow_ref && matches!(alias_ty, IrType::Ref { .. }) {
                         self.error(
