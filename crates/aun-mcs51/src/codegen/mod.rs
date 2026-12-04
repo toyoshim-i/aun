@@ -1135,6 +1135,31 @@ fn prepare_mcs51_mir(program: &IrProgram, opts: &CompileOptions) -> IrProgram {
         aun_ir::AssertKind::Range => opts.check_range,
         aun_ir::AssertKind::Bounds => opts.check_bounds,
     });
+    if opts.release {
+        // Apply size-beneficial target-independent passes from `aun_ir::loop_opt`
+        // (skipping speed-for-size loop rotation / branch duplication / pointer-OSR
+        // that fight MCS-51's folded XData base-immediate addressing).
+        aun_ir::loop_opt::specialize_smc_singleton_methods(&mut prog);
+        let globals = &prog.globals;
+        for func in &mut prog.functions {
+            if func.blocks.is_empty() {
+                continue;
+            }
+            aun_ir::loop_opt::access_ref_locals_directly(func);
+            aun_ir::loop_opt::thread_short_circuit_joins(func);
+            aun_ir::loop_opt::lower_memset_memcpy_loops_with_globals(func, globals, true);
+            aun_ir::loop_opt::coalesce_zero_field_stores(func);
+            aun_ir::loop_opt::convert_trip_counters_to_countdown(func);
+            aun_ir::loop_opt::narrow_constant_countdowns(func);
+            aun_ir::loop_opt::narrow_live_u8_ranged_u16_ivs(func);
+            aun_ir::loop_opt::coalesce_phi_copies(func);
+            if aun_ir::opt::narrow_zero_extended_locals(func) {
+                aun_ir::opt::dce(func);
+            }
+            aun_ir::loop_opt::sink_branch_cmp_to_end(func);
+        }
+        aun_ir::loop_opt::drop_unused_smc_self(&mut prog);
+    }
     if cfg!(debug_assertions)
         && let Err(errs) = aun_ir::verify::verify_program(&prog)
     {
