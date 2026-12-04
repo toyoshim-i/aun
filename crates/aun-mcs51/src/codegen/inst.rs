@@ -70,6 +70,7 @@ impl<'a> Codegen<'a> {
                 let dloc = self.val_loc(fid, *dst);
                 let (addr, sp) = match self.slot_loc(fid, *slot) {
                     SlotRegion::Data(a) => (a as u16, PtrSpace::Data),
+                    SlotRegion::IData(a) => (a as u16, PtrSpace::IData),
                     SlotRegion::XData(a) => (a, PtrSpace::XData),
                 };
                 self.emit_store_region_imm_byte(dloc, 0, (addr & 0xFF) as u8);

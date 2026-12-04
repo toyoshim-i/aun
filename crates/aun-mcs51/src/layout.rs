@@ -45,6 +45,7 @@ impl PtrSpace {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SlotRegion {
     Data(u8),
+    IData(u8),
     XData(u16),
 }
 
@@ -362,6 +363,7 @@ fn infer_ptr_spaces(
                         IrInst::AddrLocal { dst, slot } => {
                             let sp = match slot_spaces.get(&(f.id, *slot)) {
                                 Some(SlotRegion::Data(_)) => PtrSpace::Data,
+                                Some(SlotRegion::IData(_)) => PtrSpace::IData,
                                 Some(SlotRegion::XData(_)) => PtrSpace::XData,
                                 None => PtrSpace::Data,
                             };
@@ -1056,8 +1058,11 @@ impl<'a> IrqTree<'a> {
             }
             reaches[u] = r;
         }
+        // Assign bottom-up (leaves first) so hot leaf helpers get the lowest offsets
+        // (fastest direct `Data` IRAM `0x08..0x7F`) while cold outer entry functions
+        // spill first into `IData` / `XData` (#222).
         let mut assigned: HashMap<usize, (u16, u16)> = HashMap::new(); // fn -> (start, end)
-        for &u in &self.nodes {
+        for &u in self.nodes.iter().rev() {
             let sz = local_sizes[u];
             let mut busy: Vec<(u16, u16)> = Vec::new();
             for &other in &self.nodes {
@@ -1642,6 +1647,49 @@ pub fn compute_layout(program: &IrProgram, code_origin: u16) -> Result<Mcs51Layo
         uchiguri_xdata_sizes[fid] = 0;
     }
 
+    // Compute worst-case upward call stack depth before allocating call-graph overlay frames
+    // so spare upper IDATA (`0x80..=(0xFF - stack_reserve)`) can absorb Data overflows before
+    // spilling to XData (#222).
+    fn max_call_depth(
+        u: usize,
+        callees: &[Vec<usize>],
+        reentrant_frames: &HashMap<u32, ReentrantFrame>,
+        vis: &mut HashSet<usize>,
+    ) -> u16 {
+        let self_frame = reentrant_frames
+            .get(&(u as u32))
+            .map_or(0, ReentrantFrame::total_bytes);
+        if !vis.insert(u) {
+            return 2 + self_frame;
+        }
+        let sub = callees[u]
+            .iter()
+            .map(|&v| 2 + max_call_depth(v, callees, reentrant_frames, vis))
+            .max()
+            .unwrap_or(0);
+        vis.remove(&u);
+        self_frame + sub
+    }
+    let main_stack = main_roots
+        .iter()
+        .map(|&r| 2 + max_call_depth(r, &fn_callees, &reentrant_frames, &mut HashSet::new()))
+        .max()
+        .unwrap_or(2);
+    // Single-level ISR worst case (push PSW,ACC,B,DPL,DPH (+8 if no `using`) + PC + depth)
+    let isr_stack: u16 = isr_roots
+        .iter()
+        .map(|&ir| {
+            let f = &program.functions[ir];
+            let reg_save = if f.isr_using.is_some() { 7 } else { 15 };
+            reg_save + max_call_depth(ir, &fn_callees, &reentrant_frames, &mut HashSet::new())
+        })
+        .max()
+        .unwrap_or(0);
+    let max_stack_bytes = main_stack + isr_stack;
+    let stack_reserve = max_stack_bytes.max(min_stack_reserve).saturating_add(4);
+    let idata_budget_end = (idata_range.1 + 1).saturating_sub(stack_reserve);
+    let mut idata_frame_cursor = idata_range.0.max(data_range.1 + 1);
+
     for (_, reach_set, topo) in &trees {
         let tree = IrqTree {
             nodes: topo.clone(),
@@ -1653,12 +1701,17 @@ pub fn compute_layout(program: &IrProgram, code_origin: u16) -> Result<Mcs51Layo
             .map(|(&fid, &s)| s + uchiguri_data_sizes[fid])
             .max()
             .unwrap_or(0);
-        // Keep as much of the call-graph Data frame in fast IRAM Data (`0x08..=0x7F`) as fits,
-        // spilling only individual slots whose end exceeds the IRAM budget into XData.
-        let data_budget_end = (data_range.1 + 1).min(idata_range.1 + 1 - min_stack_reserve);
+        // Keep as much of the call-graph Data frame in fast direct Data (`0x08..=0x7F`) as fits,
+        // then overflow into spare upper IDATA (`0x80..idata_budget_end`, `@r0` indirect), and
+        // only spill remaining bytes into XData (#222).
+        let data_budget_end = (data_range.1 + 1).min(idata_budget_end);
         let data_avail = data_budget_end.saturating_sub(data_frame_cursor);
         let data_in_iram = d_total.min(data_avail);
-        let data_overflow = d_total.saturating_sub(data_in_iram);
+        let rem_after_data = d_total.saturating_sub(data_in_iram);
+
+        let idata_avail = idata_budget_end.saturating_sub(idata_frame_cursor);
+        let data_in_idata = rem_after_data.min(idata_avail);
+        let data_overflow = rem_after_data.saturating_sub(data_in_idata);
 
         let x_offsets = tree.compute_call_graph_frames(reach_set, &uchiguri_xdata_sizes, program);
         let x_total = x_offsets
@@ -1672,6 +1725,10 @@ pub fn compute_layout(program: &IrProgram, code_origin: u16) -> Result<Mcs51Layo
             data_used[d_iram_base as usize..(d_iram_base + data_in_iram) as usize].fill(true);
             data_frame_cursor += data_in_iram;
         }
+        let d_idata_base = idata_frame_cursor;
+        if data_in_idata > 0 {
+            idata_frame_cursor += data_in_idata;
+        }
         let d_spill_base = xdata_frame_cursor;
         xdata_frame_cursor += data_overflow;
         let x_base = xdata_frame_cursor;
@@ -1684,7 +1741,8 @@ pub fn compute_layout(program: &IrProgram, code_origin: u16) -> Result<Mcs51Layo
             ));
         }
 
-        // For any multi-byte slot that straddles `data_in_iram`, spill it cleanly to dedicated XData.
+        let iram_plus_idata = data_in_iram + data_in_idata;
+        // For any multi-byte slot that straddles a region boundary, place it cleanly in the next region.
         for &fid in topo {
             if program.functions[fid].is_reentrant {
                 continue;
@@ -1697,10 +1755,17 @@ pub fn compute_layout(program: &IrProgram, code_origin: u16) -> Result<Mcs51Layo
                     let tree_off = f_doff + r;
                     if tree_off + sz <= data_in_iram {
                         SlotRegion::Data((d_iram_base + tree_off) as u8)
-                    } else if tree_off >= data_in_iram {
-                        SlotRegion::XData(d_spill_base + (tree_off - data_in_iram))
+                    } else if tree_off >= data_in_iram && tree_off + sz <= iram_plus_idata {
+                        SlotRegion::IData((d_idata_base + (tree_off - data_in_iram)) as u8)
+                    } else if tree_off >= iram_plus_idata {
+                        SlotRegion::XData(d_spill_base + (tree_off - iram_plus_idata))
+                    } else if idata_frame_cursor + sz <= idata_budget_end {
+                        // Straddles Data/IData boundary: place cleanly in spare IDATA.
+                        let a = idata_frame_cursor as u8;
+                        idata_frame_cursor += sz;
+                        SlotRegion::IData(a)
                     } else {
-                        // Straddles boundary: allocate `sz` bytes cleanly in XData.
+                        // Straddles boundary and IDATA full: place cleanly in XData.
                         let a = xdata_frame_cursor;
                         xdata_frame_cursor += sz;
                         SlotRegion::XData(a)
@@ -1772,48 +1837,17 @@ pub fn compute_layout(program: &IrProgram, code_origin: u16) -> Result<Mcs51Layo
             highest_iram = idx + 1;
         }
     }
-    let highest_iram = (highest_iram as u16).max(data_frame_cursor) as u8;
+    let idata_used_end = if idata_frame_cursor > idata_range.0.max(data_range.1 + 1) {
+        idata_frame_cursor
+    } else {
+        0
+    };
+    let highest_iram = (highest_iram as u16)
+        .max(data_frame_cursor)
+        .max(idata_used_end) as u8;
     // SP points to highest used byte (since 8051 PUSH pre-increments SP); minimum 0x07.
     let sp_init = highest_iram.saturating_sub(1).max(0x07);
 
-    // Compute worst-case upward call stack depth (2 bytes per call + 5..13 bytes per ISR
-    // + 1 frame for each `#[reentrant]` function).
-    fn max_call_depth(
-        u: usize,
-        callees: &[Vec<usize>],
-        reentrant_frames: &HashMap<u32, ReentrantFrame>,
-        vis: &mut HashSet<usize>,
-    ) -> u16 {
-        let self_frame = reentrant_frames
-            .get(&(u as u32))
-            .map_or(0, ReentrantFrame::total_bytes);
-        if !vis.insert(u) {
-            return 2 + self_frame;
-        }
-        let sub = callees[u]
-            .iter()
-            .map(|&v| 2 + max_call_depth(v, callees, reentrant_frames, vis))
-            .max()
-            .unwrap_or(0);
-        vis.remove(&u);
-        self_frame + sub
-    }
-    let main_stack = main_roots
-        .iter()
-        .map(|&r| 2 + max_call_depth(r, &fn_callees, &reentrant_frames, &mut HashSet::new()))
-        .max()
-        .unwrap_or(2);
-    // Single-level ISR worst case (push PSW,ACC,B,DPL,DPH (+8 if no `using`) + PC + depth)
-    let isr_stack: u16 = isr_roots
-        .iter()
-        .map(|&ir| {
-            let f = &program.functions[ir];
-            let reg_save = if f.isr_using.is_some() { 7 } else { 15 };
-            reg_save + max_call_depth(ir, &fn_callees, &reentrant_frames, &mut HashSet::new())
-        })
-        .max()
-        .unwrap_or(0);
-    let max_stack_bytes = main_stack + isr_stack;
     let stack_avail = idata_range.1.saturating_sub(sp_init as u16);
     if max_stack_bytes > stack_avail {
         return Err(format!(

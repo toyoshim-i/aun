@@ -100,6 +100,10 @@ impl<'a> Codegen<'a> {
             SlotRegion::Data(a) => {
                 writeln!(self.asm, "    mov a, 0x{:02X}", (a as u16 + off) as u8).unwrap();
             }
+            SlotRegion::IData(a) => {
+                writeln!(self.asm, "    mov r0, #0x{:02X}", (a as u16 + off) as u8).unwrap();
+                writeln!(self.asm, "    mov a, @r0").unwrap();
+            }
             SlotRegion::XData(a) => {
                 writeln!(self.asm, "    mov dptr, #0x{:04X}", a.wrapping_add(off)).unwrap();
                 writeln!(self.asm, "    movx a, @dptr").unwrap();
@@ -111,6 +115,10 @@ impl<'a> Codegen<'a> {
         match reg {
             SlotRegion::Data(a) => {
                 writeln!(self.asm, "    mov 0x{:02X}, a", (a as u16 + off) as u8).unwrap();
+            }
+            SlotRegion::IData(a) => {
+                writeln!(self.asm, "    mov r0, #0x{:02X}", (a as u16 + off) as u8).unwrap();
+                writeln!(self.asm, "    mov @r0, a").unwrap();
             }
             SlotRegion::XData(a) => {
                 writeln!(self.asm, "    mov dptr, #0x{:04X}", a.wrapping_add(off)).unwrap();
@@ -124,6 +132,11 @@ impl<'a> Codegen<'a> {
             SlotRegion::Data(a) => {
                 writeln!(self.asm, "    mov r{rn}, 0x{:02X}", (a as u16 + off) as u8).unwrap();
             }
+            SlotRegion::IData(a) => {
+                writeln!(self.asm, "    mov r0, #0x{:02X}", (a as u16 + off) as u8).unwrap();
+                writeln!(self.asm, "    mov a, @r0").unwrap();
+                writeln!(self.asm, "    mov r{rn}, a").unwrap();
+            }
             SlotRegion::XData(a) => {
                 writeln!(self.asm, "    mov dptr, #0x{:04X}", a.wrapping_add(off)).unwrap();
                 writeln!(self.asm, "    movx a, @dptr").unwrap();
@@ -136,6 +149,17 @@ impl<'a> Codegen<'a> {
         match reg {
             SlotRegion::Data(a) => {
                 writeln!(self.asm, "    mov 0x{:02X}, r{rn}", (a as u16 + off) as u8).unwrap();
+            }
+            SlotRegion::IData(a) => {
+                if rn == 0 {
+                    writeln!(self.asm, "    mov a, r0").unwrap();
+                    writeln!(self.asm, "    mov r1, #0x{:02X}", (a as u16 + off) as u8).unwrap();
+                    writeln!(self.asm, "    mov @r1, a").unwrap();
+                } else {
+                    writeln!(self.asm, "    mov r0, #0x{:02X}", (a as u16 + off) as u8).unwrap();
+                    writeln!(self.asm, "    mov a, r{rn}").unwrap();
+                    writeln!(self.asm, "    mov @r0, a").unwrap();
+                }
             }
             SlotRegion::XData(a) => {
                 writeln!(self.asm, "    mov a, r{rn}").unwrap();
@@ -154,6 +178,10 @@ impl<'a> Codegen<'a> {
                     (a as u16 + off) as u8
                 )
                 .unwrap();
+            }
+            SlotRegion::IData(a) => {
+                writeln!(self.asm, "    mov r0, #0x{:02X}", (a as u16 + off) as u8).unwrap();
+                writeln!(self.asm, "    mov @r0, #0x{imm:02X}").unwrap();
             }
             SlotRegion::XData(a) => {
                 writeln!(self.asm, "    mov a, #0x{imm:02X}").unwrap();
@@ -316,7 +344,7 @@ impl<'a> Codegen<'a> {
                             writeln!(self.asm, "    mov r7, #0x{:02X}", (sz >> 8) as u8).unwrap();
                             writeln!(self.asm, "    lcall __aun_memcpy_xx").unwrap();
                         }
-                        SlotRegion::Data(da) => {
+                        SlotRegion::Data(da) | SlotRegion::IData(da) => {
                             writeln!(self.asm, "    mov dpl, r2").unwrap();
                             writeln!(self.asm, "    mov dph, r3").unwrap();
                             writeln!(self.asm, "    mov r0, #0x{da:02X}").unwrap();
@@ -378,7 +406,7 @@ impl<'a> Codegen<'a> {
                     writeln!(self.asm, "    mov r7, #0x{:02X}", (sz >> 8) as u8).unwrap();
                     writeln!(self.asm, "    lcall __aun_memcpy_cx").unwrap();
                 }
-                SlotRegion::Data(da) => {
+                SlotRegion::Data(da) | SlotRegion::IData(da) => {
                     writeln!(self.asm, "    mov dpl, r2").unwrap();
                     writeln!(self.asm, "    mov dph, r3").unwrap();
                     writeln!(self.asm, "    mov r0, #0x{da:02X}").unwrap();
@@ -454,7 +482,7 @@ impl<'a> Codegen<'a> {
                             writeln!(self.asm, "    mov r7, #0x{:02X}", (sz >> 8) as u8).unwrap();
                             writeln!(self.asm, "    lcall __aun_memcpy_xx").unwrap();
                         }
-                        SlotRegion::Data(sa) => {
+                        SlotRegion::Data(sa) | SlotRegion::IData(sa) => {
                             writeln!(self.asm, "    mov dpl, r2").unwrap();
                             writeln!(self.asm, "    mov dph, r3").unwrap();
                             writeln!(self.asm, "    mov r0, #0x{sa:02X}").unwrap();
@@ -1075,7 +1103,8 @@ impl<'a> Codegen<'a> {
                     };
                     let dsz = self.val_size_or(fid, d, 1);
                     match (scrut_loc, dloc) {
-                        (SlotRegion::Data(va), SlotRegion::Data(da)) => {
+                        (SlotRegion::Data(va), SlotRegion::Data(da))
+                        | (SlotRegion::IData(va), SlotRegion::IData(da)) => {
                             (va as u16) >= (da as u16) && (va as u16) < (da as u16) + dsz
                         }
                         (SlotRegion::XData(va), SlotRegion::XData(da)) => va >= da && va < da + dsz,
@@ -1572,7 +1601,8 @@ impl<'a> Codegen<'a> {
                                 {
                                     let dsz = self.val_size_or(fid, d, 1);
                                     match (vloc, dloc) {
-                                        (SlotRegion::Data(va), SlotRegion::Data(da)) => {
+                                        (SlotRegion::Data(va), SlotRegion::Data(da))
+                                        | (SlotRegion::IData(va), SlotRegion::IData(da)) => {
                                             let a0 = va as u16;
                                             let d0 = da as u16;
                                             if a0 >= d0 && a0 < d0 + dsz {
@@ -1817,7 +1847,8 @@ impl<'a> Codegen<'a> {
                             {
                                 let dsz = self.val_size_or(fid, d, 1);
                                 match (reg, dloc) {
-                                    (SlotRegion::Data(a), SlotRegion::Data(da)) => {
+                                    (SlotRegion::Data(a), SlotRegion::Data(da))
+                                    | (SlotRegion::IData(a), SlotRegion::IData(da)) => {
                                         let a0 = a as u16;
                                         let d0 = da as u16;
                                         if a0 < d0 + dsz && d0 < a0 + sz {
@@ -2030,6 +2061,22 @@ impl<'a> Codegen<'a> {
                                     writeln!(asm, "    mov dph, a").unwrap();
                                 }
                             }
+                            SlotRegion::IData(ia) => {
+                                writeln!(asm, "    mov r0, #0x{ia:02X}").unwrap();
+                                writeln!(asm, "    mov a, @r0").unwrap();
+                                if *offset != 0 {
+                                    writeln!(asm, "    add a, #0x{:02X}", (*offset & 0xFF) as u8)
+                                        .unwrap();
+                                }
+                                writeln!(asm, "    mov dpl, a").unwrap();
+                                writeln!(asm, "    inc r0").unwrap();
+                                writeln!(asm, "    mov a, @r0").unwrap();
+                                if *offset != 0 {
+                                    writeln!(asm, "    addc a, #0x{:02X}", (*offset >> 8) as u8)
+                                        .unwrap();
+                                }
+                                writeln!(asm, "    mov dph, a").unwrap();
+                            }
                             SlotRegion::XData(xa) => {
                                 writeln!(asm, "    mov dptr, #0x{xa:04X}").unwrap();
                                 writeln!(asm, "    movx a, @dptr").unwrap();
@@ -2080,6 +2127,16 @@ impl<'a> Codegen<'a> {
                                             .unwrap();
                                         }
                                     }
+                                    SlotRegion::IData(ia) => {
+                                        writeln!(asm, "    mov r0, #0x{ia:02X}").unwrap();
+                                        writeln!(asm, "    mov a, @r0").unwrap();
+                                        writeln!(asm, "    mov r2, a").unwrap();
+                                        if *idx_sz >= 2 {
+                                            writeln!(asm, "    inc r0").unwrap();
+                                            writeln!(asm, "    mov a, @r0").unwrap();
+                                            writeln!(asm, "    mov r3, a").unwrap();
+                                        }
+                                    }
                                     SlotRegion::XData(ia) => {
                                         writeln!(asm, "    mov dptr, #0x{ia:04X}").unwrap();
                                         writeln!(asm, "    movx a, @dptr").unwrap();
@@ -2098,6 +2155,20 @@ impl<'a> Codegen<'a> {
                                         writeln!(asm, "    mov dpl, a").unwrap();
                                         writeln!(asm, "    mov a, 0x{:02X}", ba.wrapping_add(1))
                                             .unwrap();
+                                        if *idx_sz >= 2 {
+                                            writeln!(asm, "    addc a, r3").unwrap();
+                                        } else {
+                                            writeln!(asm, "    addc a, #0x00").unwrap();
+                                        }
+                                        writeln!(asm, "    mov dph, a").unwrap();
+                                    }
+                                    SlotRegion::IData(ba) => {
+                                        writeln!(asm, "    mov r0, #0x{ba:02X}").unwrap();
+                                        writeln!(asm, "    mov a, @r0").unwrap();
+                                        writeln!(asm, "    add a, r2").unwrap();
+                                        writeln!(asm, "    mov dpl, a").unwrap();
+                                        writeln!(asm, "    inc r0").unwrap();
+                                        writeln!(asm, "    mov a, @r0").unwrap();
                                         if *idx_sz >= 2 {
                                             writeln!(asm, "    addc a, r3").unwrap();
                                         } else {
@@ -2146,6 +2217,11 @@ impl<'a> Codegen<'a> {
                                         SlotRegion::Data(ia) => {
                                             writeln!(self.asm, "    mov dptr, #{lbl}").unwrap();
                                             writeln!(self.asm, "    mov a, 0x{ia:02X}").unwrap();
+                                        }
+                                        SlotRegion::IData(ia) => {
+                                            writeln!(self.asm, "    mov dptr, #{lbl}").unwrap();
+                                            writeln!(self.asm, "    mov r0, #0x{ia:02X}").unwrap();
+                                            writeln!(self.asm, "    mov a, @r0").unwrap();
                                         }
                                         SlotRegion::XData(ia) => {
                                             writeln!(self.asm, "    mov dptr, #0x{ia:04X}")

@@ -1932,3 +1932,53 @@ fn ch559_e2e_issue221_spilled_xdata_slice_codegen_compact() {
         }
     }
 }
+
+#[test]
+fn ch559_e2e_issue222_spare_idata_spill_and_leaf_first_priority() {
+    let src = r#"
+        target ch559 : mcs51 {
+            space Data  : data  @ 0x08..0x7F;
+            space IData : idata @ 0x80..0xFF;
+            space XData : xdata @ 0x0000..0x17FF;
+            space Sfr   : sfr   @ 0x80..0xFF;
+            space Bit   : bit   @ 0x80..0xFF;
+            stack IStack @ 0x80..0xFF;
+        }
+
+        static mut IRAM_FILL: [u8; 118] in Data;
+        static mut OUT_X: [u8; 4] in XData @ 0x0100;
+
+        #[export_name = "leaf_sum"]
+        pub fn leaf_sum(a: u8, b: u8, c: u8) -> u8 {
+            let t: u8 = a +% b;
+            t +% c
+        }
+
+        pub fn main() {
+            IRAM_FILL[0] = 5u8;
+            let x: u8 = IRAM_FILL[0];
+            let y: u8 = leaf_sum(x, 10u8, 27u8);
+            OUT_X[0] = y;
+        }
+    "#;
+
+    for release in [false, true] {
+        let (out, sim) = compile_and_run_ch559(src, 50_000, release);
+        assert_eq!(
+            sim.memory.xram[0x0100], 42,
+            "IDATA-spilled frame execution mismatch (release={release})"
+        );
+        if release {
+            assert!(
+                out.sp_init >= 0x80,
+                "expected call-graph overflow to utilize spare IDATA (>= 0x80), got SP=0x{:02X}",
+                out.sp_init
+            );
+            assert!(
+                out.xdata_bytes <= 0x0104,
+                "expected no XData frame spill while spare IDATA is available, got xdata_bytes={}",
+                out.xdata_bytes
+            );
+        }
+    }
+}
