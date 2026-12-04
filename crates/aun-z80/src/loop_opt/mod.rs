@@ -27,18 +27,13 @@ pub use reassoc_shift::*;
 pub use sink_schedule::*;
 use smc::*;
 
-/// Entry point for all Z80-specific pre-codegen MIR optimizations.
-pub fn optimize_z80_program(program: &mut IrProgram, is_release: bool) {
+/// Target-independent MIR loop and SSA pre-lowering passes (Phase 1 common group,
+/// staged here before lifting into `aun-ir` one pass at a time).
+fn optimize_common_mir_loops(program: &mut IrProgram, is_release: bool) {
     specialize_smc_singleton_methods(program);
     let structs = &program.structs;
     let machines = &program.machines;
     let globals = &program.globals;
-    let fn_ret_tys: Vec<IrType> = program.functions.iter().map(|f| f.ret_ty.clone()).collect();
-    let ext_ret_tys: Vec<Option<IrType>> = program
-        .externs
-        .iter()
-        .map(|e| e.ret.as_ref().map(|(ty, _)| ty.clone()))
-        .collect();
     for func in &mut program.functions {
         if func.blocks.is_empty() {
             continue;
@@ -51,7 +46,6 @@ pub fn optimize_z80_program(program: &mut IrProgram, is_release: bool) {
         hoist_invariant_static_index_addrs(func, is_release);
         reduce_loop_index_addrs_with_globals(func, globals, is_release);
         collapse_osr_ref_aliases(func);
-        coalesce_sibling_static_index_addrs(func);
         reduce_loop_bitmask_shifts(func);
         coalesce_zero_field_stores(func);
         sink_cold_guard_spills_with_context(func, structs, machines, globals);
@@ -61,11 +55,8 @@ pub fn optimize_z80_program(program: &mut IrProgram, is_release: bool) {
         convert_u16_countup_to_countdown(func);
         narrow_constant_countdowns(func);
         narrow_live_u8_ranged_u16_ivs(func);
-        colocate_div_rem(func);
         coalesce_phi_copies(func);
         schedule_loads_near_use_with_context(func, structs, machines, globals, &program.externs);
-        promote_multi_use_ssa_to_slots(func, &fn_ret_tys, &ext_ret_tys);
-        rematerialize_cross_block_local_loads(func);
         sink_join_copies_into_preds(func);
         // Loop rewrites above leave counters such as `n: u16 = len as u16` used only as bytes.
         if aun_ir::opt::narrow_zero_extended_locals(func) {
@@ -74,4 +65,30 @@ pub fn optimize_z80_program(program: &mut IrProgram, is_release: bool) {
         sink_branch_cmp_to_end(func);
     }
     drop_unused_smc_self(program);
+}
+
+/// Z80-specific MIR pre-codegen passes (IX displacement coalescing, OSR byte-copy,
+/// div/rem colocation, and Z80 register-pressure/slot policies).
+fn optimize_z80_specific_mir(program: &mut IrProgram) {
+    let fn_ret_tys: Vec<IrType> = program.functions.iter().map(|f| f.ret_ty.clone()).collect();
+    let ext_ret_tys: Vec<Option<IrType>> = program
+        .externs
+        .iter()
+        .map(|e| e.ret.as_ref().map(|(ty, _)| ty.clone()))
+        .collect();
+    for func in &mut program.functions {
+        if func.blocks.is_empty() {
+            continue;
+        }
+        coalesce_sibling_static_index_addrs(func);
+        colocate_div_rem(func);
+        promote_multi_use_ssa_to_slots(func, &fn_ret_tys, &ext_ret_tys);
+        rematerialize_cross_block_local_loads(func);
+    }
+}
+
+/// Entry point for all Z80 pre-codegen MIR optimizations: common group first, then Z80-specific.
+pub fn optimize_z80_program(program: &mut IrProgram, is_release: bool) {
+    optimize_common_mir_loops(program, is_release);
+    optimize_z80_specific_mir(program);
 }
