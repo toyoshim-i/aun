@@ -4,10 +4,12 @@
 //! Uchiguri static RAM allocation so transformations keep exact IR semantics and scratch liveness.
 
 mod countdown;
+mod countdown_u16;
 mod iv_reduce;
 mod local_ssa;
 mod mem_coalesce;
 mod osr_byte_copy;
+mod reassoc_shift;
 mod sink_schedule;
 mod smc;
 
@@ -16,10 +18,12 @@ mod tests;
 
 use aun_ir::*;
 pub use countdown::*;
+pub use countdown_u16::*;
 pub use iv_reduce::*;
 pub use local_ssa::*;
 pub use mem_coalesce::*;
 pub use osr_byte_copy::*;
+pub use reassoc_shift::*;
 pub use sink_schedule::*;
 use smc::*;
 
