@@ -343,31 +343,41 @@ impl<'a> Codegen<'a> {
             IrBinOp::Eq | IrBinOp::Ne | IrBinOp::Lt | IrBinOp::Le | IrBinOp::Gt | IrBinOp::Ge
         ) {
             if matches!(op, IrBinOp::Eq | IrBinOp::Ne) {
-                // Fast path for 1-byte compare against immediate using `cjne a, #imm, rel`.
+                // Fast path for 1-byte compare against immediate using `jz`/`jnz`/`cjne`.
                 if sz == 1
                     && let Some((vloc, imm)) = rconst
                         .map(|c| (lloc, c as u8))
                         .or_else(|| lconst.map(|c| (rloc, c as u8)))
                 {
-                    let l_ne = self.fresh_lbl("eq_ne");
                     let l_done = self.fresh_lbl("eq_d");
                     self.emit_load_region_byte_a(vloc, 0);
-                    writeln!(self.asm, "    cjne a, #0x{imm:02X}, {l_ne}").unwrap();
-                    writeln!(
-                        self.asm,
-                        "    mov a, #0x{:02X}",
-                        u8::from(op == IrBinOp::Eq)
-                    )
-                    .unwrap();
-                    writeln!(self.asm, "    sjmp {l_done}").unwrap();
-                    writeln!(self.asm, "{l_ne}:").unwrap();
-                    writeln!(
-                        self.asm,
-                        "    mov a, #0x{:02X}",
-                        u8::from(op == IrBinOp::Ne)
-                    )
-                    .unwrap();
-                    writeln!(self.asm, "{l_done}:").unwrap();
+                    if imm == 0 && op == IrBinOp::Ne {
+                        writeln!(self.asm, "    jz {l_done}").unwrap();
+                        writeln!(self.asm, "    mov a, #0x01").unwrap();
+                        writeln!(self.asm, "{l_done}:").unwrap();
+                    } else {
+                        let l_ne = self.fresh_lbl("eq_ne");
+                        if imm == 0 {
+                            writeln!(self.asm, "    jnz {l_ne}").unwrap();
+                        } else {
+                            writeln!(self.asm, "    cjne a, #0x{imm:02X}, {l_ne}").unwrap();
+                        }
+                        writeln!(
+                            self.asm,
+                            "    mov a, #0x{:02X}",
+                            u8::from(op == IrBinOp::Eq)
+                        )
+                        .unwrap();
+                        writeln!(self.asm, "    sjmp {l_done}").unwrap();
+                        writeln!(self.asm, "{l_ne}:").unwrap();
+                        writeln!(
+                            self.asm,
+                            "    mov a, #0x{:02X}",
+                            u8::from(op == IrBinOp::Ne)
+                        )
+                        .unwrap();
+                        writeln!(self.asm, "{l_done}:").unwrap();
+                    }
                     self.emit_store_region_byte_a(dloc, 0);
                     return Ok(());
                 }
