@@ -443,94 +443,150 @@ pub fn compile_z80_with_options(
 
 /// Compiles `program` with optional state-owned external `.s` modules, running
 /// Call-graph LCA *Uchiguri* overlay partitioning and top-down multi-pass linking.
-pub fn compile_z80_with_external_asms(
-    program: &IrProgram,
-    external_asms: &[ExternalAsm],
-    mut opts: CompileOptions,
-) -> Result<LinkOutput, String> {
-    validate_fixed32_arithmetic(program)?;
-    if opts.overlay_load_align != 0 && !opts.overlay_load_align.is_power_of_two() {
-        return Err(format!(
-            "invalid overlay_load_align `{}` (must be a power of two)",
-            opts.overlay_load_align
-        ));
-    }
-    let ovl_align = opts.overlay_load_align.max(1);
-    let (opt_prog, ext_idents) = prepare_z80_mir(program, &opts, external_asms)?;
-    let program = &opt_prog;
+struct PipelineEnv<'a> {
+    program: &'a IrProgram,
+    external_asms: &'a [ExternalAsm],
+    opts: &'a CompileOptions,
+    analysis: analysis::ProgramAnalysis,
+    implicit_global_externs: HashSet<String>,
+    fn_aliases: HashMap<String, String>,
+    rom_global_aliases: HashMap<String, String>,
+    has_resident_main: bool,
+    forbidden_calls: HashSet<String>,
+    no_bc_fns: HashSet<String>,
+    fn_sym_names: HashSet<String>,
+    rom_sym_names: HashSet<String>,
+    ext_idents: &'a HashSet<&'a str>,
+    ovl_align: u16,
+}
 
-    let mut plan = overlay::partition_program(program, external_asms)?;
-    let analysis = analysis::ProgramAnalysis::analyze(program);
-
-    let mut implicit_global_externs: HashSet<String> = HashSet::new();
-    for ext in &program.externs {
-        implicit_global_externs.insert(ext.name.clone());
+fn effective_fn_alias_for(
+    f: &aun_ir::IrFunction,
+    pfx: Option<&str>,
+    ext_idents: &HashSet<&str>,
+    implicit_global_externs: &HashSet<String>,
+) -> Option<String> {
+    if let Some(alias) = fn_export_alias(f, pfx) {
+        return Some(alias);
     }
-    for g in &program.globals {
-        if g.is_extern {
-            implicit_global_externs.insert(g.name.clone());
-        }
-    }
-
-    let pfx = opts.symbol_prefix.as_deref();
-    let effective_fn_alias = |f: &aun_ir::IrFunction| -> Option<String> {
-        if let Some(alias) = fn_export_alias(f, pfx) {
-            return Some(alias);
-        }
-        if f.is_pub && pfx.is_none() {
-            let sym = analysis::z80_sym(&f.name);
-            if !sym.starts_with('_') {
-                let c_alias = format!("_{sym}");
-                if ext_idents.contains(c_alias.as_str())
-                    && !implicit_global_externs.contains(&c_alias)
-                {
-                    return Some(c_alias);
-                }
+    if f.is_pub && pfx.is_none() {
+        let sym = analysis::z80_sym(&f.name);
+        if !sym.starts_with('_') {
+            let c_alias = format!("_{sym}");
+            if ext_idents.contains(c_alias.as_str())
+                && !implicit_global_externs.contains(&c_alias)
+            {
+                return Some(c_alias);
             }
         }
-        None
-    };
-    let mut fn_aliases: HashMap<String, String> = HashMap::new();
-    for f in &program.functions {
-        if !f.is_test
-            && !f.blocks.is_empty()
-            && !plan.is_fn_in_overlay(f.id as usize)
-            && let Some(alias) = effective_fn_alias(f)
-        {
-            fn_aliases.insert(analysis::z80_sym(&f.name), alias);
-        }
     }
-    let mut rom_global_aliases: HashMap<String, String> = HashMap::new();
-    for (gid, g) in program.globals.iter().enumerate() {
-        if g.in_rom
-            && !g.is_extern
-            && plan.rom_global_owner.get(gid) == Some(&overlay::OverlayOwner::Resident)
-            && let Some(alias) = global_export_alias(g, pfx)
-        {
-            rom_global_aliases.insert(g.name.clone(), alias);
-        }
-    }
-    let has_resident_main = program.functions.iter().any(|f| {
-        !f.is_test
-            && !f.blocks.is_empty()
-            && f.name == "main"
-            && !plan.is_fn_in_overlay(f.id as usize)
-    });
-    let forbidden_calls = outliner::collect_stack_cleanup_extern_syms(program);
-    let no_bc_fns = analysis.no_bc_fns(program);
+    None
+}
 
-    let assemble_resident = |cur_plan: &overlay::OverlayPlan,
-                             cur_layout: &uchiguri::RamLayout,
-                             cur_opts: &CompileOptions,
-                             private_ranges: &HashMap<String, Vec<(u16, u16)>>,
-                             sb_ranges: &HashMap<String, (u16, u16)>,
-                             resolved_syms: &HashMap<String, u16>,
-                             resolved_spans: &[(u16, u16)],
-                             pass1: bool|
-     -> Result<(asm::AssemblyInput, asm::AsmOutput, Vec<String>, Vec<lir::LirItem>), String> {
+impl<'a> PipelineEnv<'a> {
+    fn new(
+        program: &'a IrProgram,
+        external_asms: &'a [ExternalAsm],
+        opts: &'a CompileOptions,
+        ext_idents: &'a HashSet<&'a str>,
+        plan: &overlay::OverlayPlan,
+        ovl_align: u16,
+    ) -> Self {
+        let analysis = analysis::ProgramAnalysis::analyze(program);
+        let mut implicit_global_externs: HashSet<String> = HashSet::new();
+        for ext in &program.externs {
+            implicit_global_externs.insert(ext.name.clone());
+        }
+        for g in &program.globals {
+            if g.is_extern {
+                implicit_global_externs.insert(g.name.clone());
+            }
+        }
+        let pfx = opts.symbol_prefix.as_deref();
+        let mut fn_aliases: HashMap<String, String> = HashMap::new();
+        for f in &program.functions {
+            if !f.is_test
+                && !f.blocks.is_empty()
+                && !plan.is_fn_in_overlay(f.id as usize)
+                && let Some(alias) =
+                    effective_fn_alias_for(f, pfx, ext_idents, &implicit_global_externs)
+            {
+                fn_aliases.insert(analysis::z80_sym(&f.name), alias);
+            }
+        }
+        let mut rom_global_aliases: HashMap<String, String> = HashMap::new();
+        for (gid, g) in program.globals.iter().enumerate() {
+            if g.in_rom
+                && !g.is_extern
+                && plan.rom_global_owner.get(gid) == Some(&overlay::OverlayOwner::Resident)
+                && let Some(alias) = global_export_alias(g, pfx)
+            {
+                rom_global_aliases.insert(g.name.clone(), alias);
+            }
+        }
+        let has_resident_main = program.functions.iter().any(|f| {
+            !f.is_test
+                && !f.blocks.is_empty()
+                && f.name == "main"
+                && !plan.is_fn_in_overlay(f.id as usize)
+        });
+        let forbidden_calls = outliner::collect_stack_cleanup_extern_syms(program);
+        let no_bc_fns = analysis.no_bc_fns(program);
+        let fn_sym_names = program
+            .functions
+            .iter()
+            .filter(|f| !f.is_test && !f.blocks.is_empty())
+            .map(|f| analysis::z80_sym(&f.name))
+            .collect();
+        let rom_sym_names = program
+            .globals
+            .iter()
+            .filter(|g| g.in_rom && !g.is_extern)
+            .map(|g| g.name.clone())
+            .collect();
+
+        Self {
+            program,
+            external_asms,
+            opts,
+            analysis,
+            implicit_global_externs,
+            fn_aliases,
+            rom_global_aliases,
+            has_resident_main,
+            forbidden_calls,
+            no_bc_fns,
+            fn_sym_names,
+            rom_sym_names,
+            ext_idents,
+            ovl_align,
+        }
+    }
+
+    fn effective_fn_alias(&self, f: &aun_ir::IrFunction) -> Option<String> {
+        effective_fn_alias_for(
+            f,
+            self.opts.symbol_prefix.as_deref(),
+            self.ext_idents,
+            &self.implicit_global_externs,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn assemble_resident(
+        &self,
+        cur_plan: &overlay::OverlayPlan,
+        cur_layout: &uchiguri::RamLayout,
+        cur_opts: &CompileOptions,
+        private_ranges: &HashMap<String, Vec<(u16, u16)>>,
+        sb_ranges: &HashMap<String, (u16, u16)>,
+        resolved_syms: &HashMap<String, u16>,
+        resolved_spans: &[(u16, u16)],
+        pass1: bool,
+    ) -> Result<(asm::AssemblyInput, asm::AsmOutput, Vec<String>, Vec<lir::LirItem>), String> {
         let mut ram_global_aliases: Vec<(String, u16)> = Vec::new();
         for entry in &cur_layout.global_entries {
-            if let Some(g) = program.globals.get(entry.global_id as usize)
+            if let Some(g) = self.program.globals.get(entry.global_id as usize)
                 && !g.in_rom
                 && let Some(alias) = global_export_alias(g, cur_opts.symbol_prefix.as_deref())
             {
@@ -538,8 +594,8 @@ pub fn compile_z80_with_external_asms(
             }
         }
         let raw_asm = codegen::emit_z80_lir_with_overlays(
-            program,
-            &analysis,
+            self.program,
+            &self.analysis,
             cur_layout,
             cur_opts.clone(),
             cur_plan,
@@ -547,10 +603,10 @@ pub fn compile_z80_with_external_asms(
             resolved_spans,
             pass1,
         )?;
-        let opt_asm = peephole::optimize_lir_full(raw_asm, private_ranges, sb_ranges, &no_bc_fns);
+        let opt_asm = peephole::optimize_lir_full(raw_asm, private_ranges, sb_ranges, &self.no_bc_fns);
         let (mut lir_items, mut lir_annots) = superopt::emission_parts(opt_asm);
         jumptable::compress_jump_tables_with_annots(
-            program,
+            self.program,
             &mut lir_items,
             "__aun_jt_",
             false,
@@ -558,7 +614,7 @@ pub fn compile_z80_with_external_asms(
         );
         outliner::outline_lir_with_options_and_annots(
             &mut lir_items,
-            &forbidden_calls,
+            &self.forbidden_calls,
             "__aun_out_",
             Some(&mut lir_annots),
         );
@@ -566,11 +622,14 @@ pub fn compile_z80_with_external_asms(
         lir::relax_jp_to_jr(&mut lir_items);
 
         let mut aliased_items = Vec::with_capacity(
-            lir_items.len() + fn_aliases.len() + rom_global_aliases.len(),
+            lir_items.len() + self.fn_aliases.len() + self.rom_global_aliases.len(),
         );
         for item in lir_items {
             if let lir::LirItem::Label(ref lbl) = item
-                && let Some(alias) = fn_aliases.get(lbl).or_else(|| rom_global_aliases.get(lbl))
+                && let Some(alias) = self
+                    .fn_aliases
+                    .get(lbl)
+                    .or_else(|| self.rom_global_aliases.get(lbl))
             {
                 aliased_items.push(lir::LirItem::Label(alias.clone()));
             }
@@ -580,11 +639,13 @@ pub fn compile_z80_with_external_asms(
         let mut assembly = asm::AssemblyInput::new();
         let mut resident_startups: Vec<(usize, &ExternalAsm)> = Vec::new();
         let mut resident_others: Vec<(usize, &ExternalAsm)> = Vec::new();
-        for (ei, ext) in external_asms.iter().enumerate() {
+        for (ei, ext) in self.external_asms.iter().enumerate() {
             if cur_plan.ext_asm_owner.get(ei) == Some(&overlay::OverlayOwner::Resident) {
                 if ext.is_startup || overlay::contains_header_area(&ext.source) {
                     resident_startups.push((ei, ext));
-                } else { resident_others.push((ei, ext)); }
+                } else {
+                    resident_others.push((ei, ext));
+                }
             }
         }
         let mut body_items = Vec::with_capacity(aliased_items.len());
@@ -594,7 +655,9 @@ pub fn compile_z80_with_external_asms(
             for item in aliased_items {
                 match item {
                     lir::LirItem::Org(addr) => {
-                        if resident_startups.is_empty() { assembly.push_item(lir::LirItem::Org(addr)); }
+                        if resident_startups.is_empty() {
+                            assembly.push_item(lir::LirItem::Org(addr));
+                        }
                     }
                     lir::LirItem::Equ(name, addr) => {
                         emitted_equs.insert(name.clone());
@@ -602,7 +665,10 @@ pub fn compile_z80_with_external_asms(
                         assembly.push_item(lir::LirItem::Equ(name, addr));
                         if is_ram && !emitted_init_end {
                             emitted_equs.insert("__aun_init_ram_end".to_string());
-                            assembly.push_item(lir::LirItem::Equ("__aun_init_ram_end".into(), cur_layout.init_ram_end));
+                            assembly.push_item(lir::LirItem::Equ(
+                                "__aun_init_ram_end".into(),
+                                cur_layout.init_ram_end,
+                            ));
                             emitted_init_end = true;
                         }
                     }
@@ -611,58 +677,99 @@ pub fn compile_z80_with_external_asms(
             }
             if !emitted_init_end {
                 emitted_equs.insert("__aun_init_ram_end".to_string());
-                assembly.push_item(lir::LirItem::Equ("__aun_init_ram_end".into(), cur_layout.init_ram_end));
+                assembly.push_item(lir::LirItem::Equ(
+                    "__aun_init_ram_end".into(),
+                    cur_layout.init_ram_end,
+                ));
             }
             for (alias, addr) in &ram_global_aliases {
-                if emitted_equs.insert(alias.clone()) { assembly.push_item(lir::LirItem::Equ(alias.clone(), *addr)); }
+                if emitted_equs.insert(alias.clone()) {
+                    assembly.push_item(lir::LirItem::Equ(alias.clone(), *addr));
+                }
             }
-            for (name, val) in collect_asm_layout_equates(program, cur_layout, cur_opts.symbol_prefix.as_deref(), true) {
-                if emitted_equs.insert(name.clone()) { assembly.push_item(lir::LirItem::Equ(name, val)); }
+            for (name, val) in collect_asm_layout_equates(
+                self.program,
+                cur_layout,
+                cur_opts.symbol_prefix.as_deref(),
+                true,
+            ) {
+                if emitted_equs.insert(name.clone()) {
+                    assembly.push_item(lir::LirItem::Equ(name, val));
+                }
             }
         }
         let mut startup = asm::AssemblyInput::new();
         if resident_startups.is_empty() {
-            if has_resident_main {
+            if self.has_resident_main {
                 startup.push_items(&[
                     lir::LirItem::Label("__aun_start".into()),
-                    lir::LirItem::Inst(lir::LirInst::Call { cond: None, target: "__aun_startup_init".into() }),
-                    lir::LirItem::Inst(lir::LirInst::Jp { cond: None, target: "main".into() }),
+                    lir::LirItem::Inst(lir::LirInst::Call {
+                        cond: None,
+                        target: "__aun_startup_init".into(),
+                    }),
+                    lir::LirItem::Inst(lir::LirInst::Jp {
+                        cond: None,
+                        target: "main".into(),
+                    }),
                     lir::LirItem::Blank,
                 ]);
             }
         } else {
             for (ei, ext) in &resident_startups {
                 let mut text = format!("\n; @aun:ext_begin {ei}\n{}", ext.source);
-                if !text.ends_with('\n') { text.push('\n'); }
-                text.push_str("; @aun:ext_end\n");startup.push_external_text(&text);
+                if !text.ends_with('\n') {
+                    text.push('\n');
+                }
+                text.push_str("; @aun:ext_end\n");
+                startup.push_external_text(&text);
             }
         }
         assembly.append(&startup);
-        let packed = packer::pack_resident_sections(cur_opts.code_origin, &startup, &body_items,
-            &cur_layout.init_bytes, &resident_others);
-        if let Some(tail) = packed.listing { assembly.append(&tail); } else {
-            if !resident_startups.is_empty() { assembly.push_code_area(); }
+        let packed = packer::pack_resident_sections(
+            cur_opts.code_origin,
+            &startup,
+            &body_items,
+            &cur_layout.init_bytes,
+            &resident_others,
+        );
+        if let Some(tail) = packed.listing {
+            assembly.append(&tail);
+        } else {
+            if !resident_startups.is_empty() {
+                assembly.push_code_area();
+            }
             assembly.push_items(&body_items);
             assembly.append(&asm::startup_initializer(!cur_layout.init_bytes.is_empty()));
-            if !cur_layout.init_bytes.is_empty() { assembly.append(&asm::initializer_rom(&cur_layout.init_bytes)); }
+            if !cur_layout.init_bytes.is_empty() {
+                assembly.append(&asm::initializer_rom(&cur_layout.init_bytes));
+            }
             for (ei, ext) in &resident_others {
-                let mut text = format!("\n        .area _CODE\n; @aun:ext_begin {ei}\n{}", ext.source);
-                if !text.ends_with('\n') {text.push('\n');}
-                text.push_str("; @aun:ext_end\n");assembly.push_external_text(&text);
+                let mut text =
+                    format!("\n        .area _CODE\n; @aun:ext_begin {ei}\n{}", ext.source);
+                if !text.ends_with('\n') {
+                    text.push('\n');
+                }
+                text.push_str("; @aun:ext_end\n");
+                assembly.push_external_text(&text);
             }
         }
-        let assembled = asm::assemble_input(&assembly, cur_opts.code_origin, cur_layout.ram_end, &implicit_global_externs)?;
+        let assembled = asm::assemble_input(
+            &assembly,
+            cur_opts.code_origin,
+            cur_layout.ram_end,
+            &self.implicit_global_externs,
+        )?;
         let final_lir = assembly.generated_items().to_vec();
         Ok((assembly, assembled, packed.warnings, final_lir))
-    };
+    }
 
-    if opts.auto_ram_base {
-        let primary_space = program.target.as_ref().and_then(|t| t.spaces.first());
+    fn resolve_auto_ram_base(&self, plan: &overlay::OverlayPlan) -> Result<u16, String> {
+        let primary_space = self.program.target.as_ref().and_then(|t| t.spaces.first());
         let (sp_start, sp_end) = primary_space
             .map(|s| (s.start, s.end))
             .unwrap_or((0x0000, 0xFFFF));
         let mut ram_ceiling: u32 = (sp_end as u32) + 1;
-        if let Some(target) = &program.target {
+        if let Some(target) = &self.program.target {
             for st in &target.stacks {
                 if st.start >= sp_start && st.start <= sp_end {
                     ram_ceiling = ram_ceiling.min(st.start as u32);
@@ -674,7 +781,8 @@ pub fn compile_z80_with_external_asms(
                 }
             }
         }
-        let max_global_align: u16 = program
+        let max_global_align: u16 = self
+            .program
             .globals
             .iter()
             .filter(|g| !g.in_rom && !g.is_extern && g.fixed_addr.is_none() && g.space.is_none())
@@ -688,16 +796,17 @@ pub fn compile_z80_with_external_asms(
         let probe_base = (align_up_usize(sp_start as usize, max_global_align)
             .min(ram_ceiling.saturating_sub(1) as usize)
             .min(0xFFFF)) as u16;
-        let probe_layout = uchiguri::allocate_uchiguri_with_analysis(program, &analysis, probe_base)?;
-        let probe_priv = build_fn_private_ranges(program, &analysis, &probe_layout);
-        let probe_sb = build_fn_sb_ranges(&analysis, &probe_layout);
+        let probe_layout =
+            uchiguri::allocate_uchiguri_with_analysis(self.program, &self.analysis, probe_base)?;
+        let probe_priv = build_fn_private_ranges(self.program, &self.analysis, &probe_layout);
+        let probe_sb = build_fn_sb_ranges(&self.analysis, &probe_layout);
         let probe_opts = CompileOptions {
             ram_base: probe_base,
-            ..opts.clone()
+            ..self.opts.clone()
         };
         let empty_syms = HashMap::new();
-        let (_, probe_assembled, _, _) = assemble_resident(
-            &plan,
+        let (_, probe_assembled, _, _) = self.assemble_resident(
+            plan,
             &probe_layout,
             &probe_opts,
             &probe_priv,
@@ -724,7 +833,7 @@ pub fn compile_z80_with_external_asms(
                     ));
                 }
                 let cand_layout =
-                    uchiguri::allocate_uchiguri_with_analysis(program, &analysis, candidate)?;
+                    uchiguri::allocate_uchiguri_with_analysis(self.program, &self.analysis, candidate)?;
                 let cand_end_excl = (cand_layout.ram_end as u32) + ext_ram_bytes;
                 if cand_end_excl <= ram_ceiling {
                     break;
@@ -733,55 +842,236 @@ pub fn compile_z80_with_external_asms(
                 candidate = align_down(candidate.saturating_sub(overshoot.max(1)));
             }
         }
-        opts.ram_base = candidate;
+        Ok(candidate)
     }
+}
 
-    let layout = uchiguri::allocate_uchiguri_with_analysis(program, &analysis, opts.ram_base)?;
-    let fn_private_ranges = build_fn_private_ranges(program, &analysis, &layout);
-    let fn_sb_ranges = build_fn_sb_ranges(&analysis, &layout);
+pub fn compile_z80_with_external_asms(
+    program: &IrProgram,
+    external_asms: &[ExternalAsm],
+    mut opts: CompileOptions,
+) -> Result<LinkOutput, String> {
+    validate_fixed32_arithmetic(program)?;
+    if opts.overlay_load_align != 0 && !opts.overlay_load_align.is_power_of_two() {
+        return Err(format!(
+            "invalid overlay_load_align `{}` (must be a power of two)",
+            opts.overlay_load_align
+        ));
+    }
+    let ovl_align = opts.overlay_load_align.max(1);
+    let (opt_prog, ext_idents) = prepare_z80_mir(program, &opts, external_asms)?;
+    let program = &opt_prog;
 
+    let mut plan = overlay::partition_program(program, external_asms)?;
+    if opts.auto_ram_base {
+        let probe_env = PipelineEnv::new(program, external_asms, &opts, &ext_idents, &plan, ovl_align);
+        opts.ram_base = probe_env.resolve_auto_ram_base(&plan)?;
+    }
+    let env = PipelineEnv::new(program, external_asms, &opts, &ext_idents, &plan, ovl_align);
+    let layout = uchiguri::allocate_uchiguri_with_analysis(program, &env.analysis, opts.ram_base)?;
+    let fn_private_ranges = build_fn_private_ranges(program, &env.analysis, &layout);
+    let fn_sb_ranges = build_fn_sb_ranges(&env.analysis, &layout);
+
+    // Pass 1: assemble Resident (emitting unique placeholders for unresolved overlay calls)
+    let empty_syms = HashMap::new();
+    let (mut full_asm, mut assembled, mut layout_warnings, mut resident_lir) = env
+        .assemble_resident(
+            &plan,
+            &layout,
+            &opts,
+            &fn_private_ranges,
+            &fn_sb_ranges,
+            &empty_syms,
+            &[],
+            true,
+        )?;
+    let OverlayLinkResult {
+        overlays,
+        blob_lir,
+        blob_inputs,
+        overlay_report_entries,
+    } = if !plan.blobs.is_empty() {
+        link_overlays(
+            &env,
+            &mut plan,
+            &layout,
+            &fn_private_ranges,
+            &fn_sb_ranges,
+            &mut full_asm,
+            &mut assembled,
+            &mut layout_warnings,
+            &mut resident_lir,
+        )?
+    } else {
+        OverlayLinkResult::default()
+    };
+
+    let fn_tstates = compute_resident_fn_tstates(program, &plan, &assembled);
+    let stack_analysis = analyze_program_stack(
+        program,
+        external_asms,
+        &plan,
+        &opts,
+        resident_lir,
+        blob_lir,
+        &mut layout_warnings,
+    );
+    let max_stack_bytes = stack_analysis.max_stack_bytes;
+    let mut fn_frames = layout.fn_frames.clone();
+    for frame in &mut fn_frames {
+        frame.stack_depth = stack_analysis
+            .function_bounds
+            .get(&analysis::z80_sym(&frame.name))
+            .copied();
+    }
+    let ram_top = mem_report::build_ram_top(&layout.global_entries, 8);
+    let stack_budget = program
+        .target
+        .as_ref()
+        .and_then(|t| t.stacks.first())
+        .map(|s| (s.name.clone(), s.end.saturating_sub(s.start).saturating_add(1)));
+
+    let wcet_res = wcet::compute_wcet_from_inputs(
+        program,
+        &full_asm,
+        &assembled.symbols,
+        &overlays,
+        &blob_inputs,
+    );
+    wcet::verify_cycle_budgets(program, &wcet_res)?;
+
+    let mut budget_errors: Vec<String> = Vec::new();
+    let (final_ram_end, ram_bytes) = verify_memory_budgets(
+        program,
+        &layout,
+        &assembled,
+        &stack_analysis,
+        &overlay_report_entries,
+        ovl_align,
+        &opts,
+        max_stack_bytes,
+        &ram_top,
+        &mut budget_errors,
+    )?;
+
+    let resident_all = mem_report::compute_region_top_symbols(
+        assembled.origin,
+        assembled.bytes.len(),
+        &assembled.symbols,
+        &env.fn_sym_names,
+        &env.rom_sym_names,
+        &assembled.alignment_pads,
+        usize::MAX,
+    );
+    let resident_top: Vec<SymbolSizeEntry> = resident_all.iter().take(10).cloned().collect();
+    let res_sizes: HashMap<String, usize> = resident_all
+        .iter()
+        .map(|e| (e.name.clone(), e.bytes))
+        .collect();
+    let lca_promoted_resident =
+        mem_report::build_lca_promoted_resident(program, &plan, &res_sizes, 10);
+    let opt_goal_candidates =
+        mem_report::build_opt_goal_candidates(program, &resident_all, &overlay_report_entries);
+    let memory_report = MemoryReport {
+        code_origin: assembled.origin,
+        resident_bytes: assembled.bytes.len(),
+        resident_top,
+        resident_all,
+        lca_promoted_resident,
+        overlays: overlay_report_entries,
+        opt_goal_candidates,
+        ram_base: layout.ram_base,
+        ram_bytes: ram_bytes as usize,
+        ram_top,
+        max_stack_bytes,
+        stack_analysis: stack_analysis.clone(),
+        stack_budget,
+        budget_errors,
+        layout_warnings,
+    };
+
+    verify_pinned_entry(program, external_asms, &assembled)?;
+
+    Ok(LinkOutput {
+        resident_bin: assembled.bytes,
+        overlays,
+        asm_listing: full_asm.listing().to_string(),
+        symbols: assembled.symbols,
+        code_origin: assembled.origin,
+        ram_base: layout.ram_base,
+        overlay_base: layout.overlay_base,
+        ram_end: final_ram_end,
+        ram_bytes,
+        max_stack_bytes,
+        stack_analysis,
+        total_tstates: assembled.total_tstates,
+        fn_tstates,
+        fn_wcet_tstates: wcet_res.fn_wcet_tstates,
+        globals: layout.global_entries.clone(),
+        fn_frames,
+        asm_layout_equates: collect_asm_layout_equates(
+            program,
+            &layout,
+            opts.symbol_prefix.as_deref(),
+            true,
+        ),
+        memory_report,
+    })
+}
+
+#[derive(Default)]
+struct OverlayLinkResult {
+    overlays: Vec<OverlayOutput>,
+    blob_lir: HashMap<usize, Vec<lir::LirItem>>,
+    blob_inputs: HashMap<usize, asm::AssemblyInput>,
+    overlay_report_entries: Vec<OverlayBudgetEntry>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn link_overlays(
+    env: &PipelineEnv<'_>,
+    plan: &mut overlay::OverlayPlan,
+    layout: &uchiguri::RamLayout,
+    fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
+    fn_sb_ranges: &HashMap<String, (u16, u16)>,
+    full_asm: &mut asm::AssemblyInput,
+    assembled: &mut asm::AsmOutput,
+    layout_warnings: &mut Vec<String>,
+    resident_lir: &mut Vec<lir::LirItem>,
+) -> Result<OverlayLinkResult, String> {
+    let program = env.program;
+    let external_asms = env.external_asms;
+    let opts = env.opts;
+    let analysis = &env.analysis;
+    let implicit_global_externs = &env.implicit_global_externs;
+    let effective_fn_alias = |f: &aun_ir::IrFunction| env.effective_fn_alias(f);
+    let forbidden_calls = &env.forbidden_calls;
+    let no_bc_fns = &env.no_bc_fns;
+    let fn_sym_names = &env.fn_sym_names;
+    let rom_sym_names = &env.rom_sym_names;
+    let ovl_align = env.ovl_align;
     let build_resident = |cur_plan: &overlay::OverlayPlan,
                           resolved_syms: &HashMap<String, u16>,
                           resolved_spans: &[(u16, u16)],
                           pass1: bool|
      -> Result<(asm::AssemblyInput, asm::AsmOutput, Vec<String>, Vec<lir::LirItem>), String> {
-        assemble_resident(
+        env.assemble_resident(
             cur_plan,
-            &layout,
-            &opts,
-            &fn_private_ranges,
-            &fn_sb_ranges,
+            layout,
+            opts,
+            fn_private_ranges,
+            fn_sb_ranges,
             resolved_syms,
             resolved_spans,
             pass1,
         )
     };
-
-    // Pass 1: assemble Resident (emitting unique placeholders for unresolved overlay calls)
-    let empty_syms = HashMap::new();
-    let (mut full_asm, mut assembled, mut layout_warnings, mut resident_lir) =
-        build_resident(&plan, &empty_syms, &[], true)?;
     let mut overlays = Vec::new();
-    // Final code of each overlay blob, for the stack bound over the whole program.
     let mut blob_lir: HashMap<usize, Vec<lir::LirItem>> = HashMap::new();
     let mut blob_inputs: HashMap<usize, asm::AssemblyInput> = HashMap::new();
-    let mut budget_errors: Vec<String> = Vec::new();
     let mut overlay_report_entries: Vec<OverlayBudgetEntry> = Vec::new();
 
-    let fn_sym_names: HashSet<String> = program
-        .functions
-        .iter()
-        .filter(|f| !f.is_test && !f.blocks.is_empty())
-        .map(|f| analysis::z80_sym(&f.name))
-        .collect();
-    let rom_sym_names: HashSet<String> = program
-        .globals
-        .iter()
-        .filter(|g| g.in_rom && !g.is_extern)
-        .map(|g| g.name.clone())
-        .collect();
-
-    if !plan.blobs.is_empty() {
+    {
         let is_internal_lir_sym =
             |name: &str| name.starts_with("__aun_out_") || name.starts_with("__aun_jt_");
         // A function with a separate static-`IX` entry also exports `{sym}__ix`, which callers
@@ -984,8 +1274,8 @@ pub fn compile_z80_with_external_asms(
             }
             let raw_ovl = codegen::emit_overlay_blob_z80_lir(
                 program,
-                &analysis,
-                &layout,
+                analysis,
+                layout,
                 opts.clone(),
                 cur_plan,
                 blob,
@@ -994,9 +1284,9 @@ pub fn compile_z80_with_external_asms(
             )?;
             let ovl_opt_asm = peephole::optimize_lir_full(
                 raw_ovl,
-                &fn_private_ranges,
-                &fn_sb_ranges,
-                &no_bc_fns,
+                fn_private_ranges,
+                fn_sb_ranges,
+                no_bc_fns,
             );
             let (mut ovl_lir_items, mut ovl_lir_annots) = superopt::emission_parts(ovl_opt_asm);
             let jtbl_prefix = format!("__aun_jt_ovl{}_", blob.blob_id);
@@ -1011,7 +1301,7 @@ pub fn compile_z80_with_external_asms(
             let out_prefix = format!("__aun_out_ovl{}_", blob.blob_id);
             outliner::outline_lir_with_options_and_annots(
                 &mut ovl_lir_items,
-                &forbidden_calls,
+                forbidden_calls,
                 &out_prefix,
                 Some(&mut ovl_lir_annots),
             );
@@ -1050,7 +1340,7 @@ pub fn compile_z80_with_external_asms(
                 &ovl_input,
                 origin,
                 0xC000,
-                &implicit_global_externs,
+                implicit_global_externs,
             )?;
             Ok((ovl_assembled.bytes.len(), ovl_assembled.symbols))
         };
@@ -1123,8 +1413,8 @@ pub fn compile_z80_with_external_asms(
                         p_orig,
                         cur_p_size,
                         &p_syms,
-                        &fn_sym_names,
-                        &rom_sym_names,
+                        fn_sym_names,
+                        rom_sym_names,
                         &[],
                     );
                     #[derive(Clone, Copy)]
@@ -1309,7 +1599,7 @@ pub fn compile_z80_with_external_asms(
         if has_multi_space {
             let (spilled_plan, probed_sizes) =
                 run_multi_space_spill(res_end, &assembled.symbols, &extra_margins)?;
-            plan = spilled_plan;
+            *plan = spilled_plan;
             last_spill_res_end = Some(res_end);
             last_probed_primary_sizes = probed_sizes;
         }
@@ -1439,19 +1729,19 @@ pub fn compile_z80_with_external_asms(
 
                 let raw_ovl = codegen::emit_overlay_blob_z80_lir(
                     program,
-                    &analysis,
-                    &layout,
+                    analysis,
+                    layout,
                     opts.clone(),
-                    &plan,
+                    plan,
                     blob,
                     origin,
                     &visible_syms,
                 )?;
                 let ovl_opt_asm = peephole::optimize_lir_full(
                     raw_ovl,
-                    &fn_private_ranges,
-                    &fn_sb_ranges,
-                    &no_bc_fns,
+                    fn_private_ranges,
+                    fn_sb_ranges,
+                    no_bc_fns,
                 );
                 let (mut ovl_lir_items, mut ovl_lir_annots) = superopt::emission_parts(ovl_opt_asm);
                 let jtbl_prefix = format!("__aun_jt_ovl{}_", blob.blob_id);
@@ -1466,7 +1756,7 @@ pub fn compile_z80_with_external_asms(
                 let out_prefix = format!("__aun_out_ovl{}_", blob.blob_id);
                 outliner::outline_lir_with_options_and_annots(
                     &mut ovl_lir_items,
-                    &forbidden_calls,
+                    forbidden_calls,
                     &out_prefix,
                     Some(&mut ovl_lir_annots),
                 );
@@ -1512,7 +1802,7 @@ pub fn compile_z80_with_external_asms(
                     &ovl_input,
                     origin,
                     0xC000,
-                    &implicit_global_externs,
+                    implicit_global_externs,
                 )?;
                 let size = ovl_assembled.bytes.len();
                 let aligned_size = align_up_usize(size, ovl_align);
@@ -1522,8 +1812,8 @@ pub fn compile_z80_with_external_asms(
                     origin,
                     size,
                     &ovl_assembled.symbols,
-                    &fn_sym_names,
-                    &rom_sym_names,
+                    fn_sym_names,
+                    rom_sym_names,
                     &ovl_assembled.alignment_pads,
                     usize::MAX,
                 );
@@ -1563,8 +1853,8 @@ pub fn compile_z80_with_external_asms(
                         }
                         let (new_plan, new_probed_sizes) =
                             run_multi_space_spill(res_end, &assembled.symbols, &next_margins)?;
-                        if plan_assignment_sig(&new_plan) != plan_assignment_sig(&plan) {
-                            plan = new_plan;
+                        if plan_assignment_sig(&new_plan) != plan_assignment_sig(plan) {
+                            *plan = new_plan;
                             extra_margins = next_margins;
                             last_spill_res_end = Some(res_end);
                             last_probed_primary_sizes = new_probed_sizes;
@@ -1592,8 +1882,8 @@ pub fn compile_z80_with_external_asms(
                             assembled.origin,
                             assembled.bytes.len(),
                             &assembled.symbols,
-                            &fn_sym_names,
-                            &rom_sym_names,
+                            fn_sym_names,
+                            rom_sym_names,
                             &assembled.alignment_pads,
                             5,
                         );
@@ -1601,13 +1891,13 @@ pub fn compile_z80_with_external_asms(
                             assembled.origin,
                             assembled.bytes.len(),
                             &assembled.symbols,
-                            &fn_sym_names,
-                            &rom_sym_names,
+                            fn_sym_names,
+                            rom_sym_names,
                             &assembled.alignment_pads,
                         );
                         let lca_promoted = mem_report::build_lca_promoted_resident(
                             program,
-                            &plan,
+                            plan,
                             &res_sizes,
                             3,
                         );
@@ -1716,15 +2006,15 @@ pub fn compile_z80_with_external_asms(
 
             // Pass 3: re-assemble Resident with concrete overlay addresses & LoadOp (dst, size)
             let (new_full_asm, new_assembled, new_layout_warnings, new_lir) =
-                build_resident(&plan, &resolved_overlay_syms, &resolved_blob_spans, false)?;
-            resident_lir = new_lir;
+                build_resident(plan, &resolved_overlay_syms, &resolved_blob_spans, false)?;
+            *resident_lir = new_lir;
             let new_res_end = new_assembled
                 .origin
                 .wrapping_add(new_assembled.bytes.len() as u16);
             let res_syms_converged = new_assembled.symbols == assembled.symbols;
-            full_asm = new_full_asm;
-            assembled = new_assembled;
-            layout_warnings = new_layout_warnings;
+            *full_asm = new_full_asm;
+            *assembled = new_assembled;
+            *layout_warnings = new_layout_warnings;
             overlays = pass_overlays;
             if new_res_end == res_end
                 && res_syms_converged
@@ -1737,7 +2027,19 @@ pub fn compile_z80_with_external_asms(
         }
     }
 
-    // Compute per-function T-states using sorted Resident function/extern symbol boundaries
+    Ok(OverlayLinkResult {
+        overlays,
+        blob_lir,
+        blob_inputs,
+        overlay_report_entries,
+    })
+}
+
+fn compute_resident_fn_tstates(
+    program: &IrProgram,
+    plan: &overlay::OverlayPlan,
+    assembled: &asm::AsmOutput,
+) -> HashMap<String, u32> {
     let mut top_syms: Vec<(u16, String)> = Vec::new();
     for f in &program.functions {
         let sym = analysis::z80_sym(&f.name);
@@ -1786,7 +2088,18 @@ pub fn compile_z80_with_external_asms(
             .sum();
         fn_tstates.insert(name.clone(), ts);
     }
+    fn_tstates
+}
 
+fn analyze_program_stack(
+    program: &IrProgram,
+    external_asms: &[ExternalAsm],
+    plan: &overlay::OverlayPlan,
+    opts: &CompileOptions,
+    resident_lir: Vec<lir::LirItem>,
+    mut blob_lir: HashMap<usize, Vec<lir::LirItem>>,
+    layout_warnings: &mut Vec<String>,
+) -> stack_depth::StackAnalysis {
     let mut final_items = resident_lir;
     let mut blob_ids: Vec<_> = blob_lir.keys().copied().collect();
     blob_ids.sort_unstable();
@@ -1829,11 +2142,16 @@ pub fn compile_z80_with_external_asms(
             }
         }
     }
-    let max_stack_bytes=stack_analysis.max_stack_bytes;
-    if let Some(first)=stack_analysis.unknowns.first() {
-        let budget_note=if program.target.as_ref().is_some_and(|target|!target.stacks.is_empty()) {
+    if let Some(first) = stack_analysis.unknowns.first() {
+        let budget_note = if program
+            .target
+            .as_ref()
+            .is_some_and(|target| !target.stacks.is_empty())
+        {
             "; declared stack budget is unverified"
-        } else {""};
+        } else {
+            ""
+        };
         layout_warnings.push(format!(
             "stack upper bound is {} ({} unresolved symbols){budget_note}; {}: {}",
             stack_analysis,
@@ -1842,19 +2160,24 @@ pub fn compile_z80_with_external_asms(
             first.reason
         ));
     }
-    let mut fn_frames=layout.fn_frames.clone();
-    for frame in &mut fn_frames {
-        frame.stack_depth=stack_analysis.function_bounds.get(&analysis::z80_sym(&frame.name)).copied();
-    }
-    let ram_top = mem_report::build_ram_top(&layout.global_entries, 8);
-    let stack_budget = program
-        .target
-        .as_ref()
-        .and_then(|t| t.stacks.first())
-        .map(|s| (s.name.clone(), s.end.saturating_sub(s.start).saturating_add(1)));
+    stack_analysis
+}
 
+#[allow(clippy::too_many_arguments)]
+fn verify_memory_budgets(
+    program: &IrProgram,
+    layout: &uchiguri::RamLayout,
+    assembled: &asm::AsmOutput,
+    stack_analysis: &stack_depth::StackAnalysis,
+    overlay_report_entries: &[OverlayBudgetEntry],
+    ovl_align: u16,
+    opts: &CompileOptions,
+    max_stack_bytes: Option<u16>,
+    ram_top: &[SymbolSizeEntry],
+    budget_errors: &mut Vec<String>,
+) -> Result<(u16, u16), String> {
     if opts.allow_budget_overflow {
-        for oe in &overlay_report_entries {
+        for oe in overlay_report_entries {
             if oe.overflow {
                 budget_errors.push(overlay_overflow_message(
                     &oe.state_name,
@@ -1884,16 +2207,14 @@ pub fn compile_z80_with_external_asms(
         }
     }
 
-    let wcet_res = wcet::compute_wcet_from_inputs(program, &full_asm, &assembled.symbols, &overlays, &blob_inputs);
-    wcet::verify_cycle_budgets(program, &wcet_res)?;
-
     let final_ram_end = assembled.ram_end.max(layout.ram_end);
     let ram_bytes = final_ram_end.saturating_sub(layout.ram_base);
     let ram_end_excl: u32 = (layout.ram_base as u32) + (ram_bytes as u32);
     if let Some(target) = &program.target {
         if ram_bytes > 0 {
             for st in &target.stacks {
-                if (layout.ram_base as u32) <= (st.end as u32) && ram_end_excl > (st.start as u32) {
+                if (layout.ram_base as u32) <= (st.end as u32) && ram_end_excl > (st.start as u32)
+                {
                     let msg = format!(
                         "RAM 0x{:04X}..0x{:04X} ({} bytes) overlaps stack `{}` (0x{:04X}..0x{:04X})",
                         layout.ram_base,
@@ -1906,8 +2227,11 @@ pub fn compile_z80_with_external_asms(
                     if opts.allow_budget_overflow {
                         budget_errors.push(msg);
                     } else {
-                        let summary =
-                            mem_report::format_ram_overflow_summary(ram_bytes, &ram_top, max_stack_bytes);
+                        let summary = mem_report::format_ram_overflow_summary(
+                            ram_bytes,
+                            ram_top,
+                            max_stack_bytes,
+                        );
                         return Err(format!("{msg}\n{summary}"));
                     }
                 }
@@ -1929,8 +2253,11 @@ pub fn compile_z80_with_external_asms(
                 if opts.allow_budget_overflow {
                     budget_errors.push(msg);
                 } else {
-                    let summary =
-                        mem_report::format_ram_overflow_summary(ram_bytes, &ram_top, max_stack_bytes);
+                    let summary = mem_report::format_ram_overflow_summary(
+                        ram_bytes,
+                        ram_top,
+                        max_stack_bytes,
+                    );
                     return Err(format!("{msg}\n{summary}"));
                 }
             }
@@ -2000,42 +2327,14 @@ pub fn compile_z80_with_external_asms(
         }
     }
 
-    let resident_all = mem_report::compute_region_top_symbols(
-        assembled.origin,
-        assembled.bytes.len(),
-        &assembled.symbols,
-        &fn_sym_names,
-        &rom_sym_names,
-        &assembled.alignment_pads,
-        usize::MAX,
-    );
-    let resident_top: Vec<SymbolSizeEntry> = resident_all.iter().take(10).cloned().collect();
-    let res_sizes: HashMap<String, usize> = resident_all
-        .iter()
-        .map(|e| (e.name.clone(), e.bytes))
-        .collect();
-    let lca_promoted_resident =
-        mem_report::build_lca_promoted_resident(program, &plan, &res_sizes, 10);
-    let opt_goal_candidates =
-        mem_report::build_opt_goal_candidates(program, &resident_all, &overlay_report_entries);
-    let memory_report = MemoryReport {
-        code_origin: assembled.origin,
-        resident_bytes: assembled.bytes.len(),
-        resident_top,
-        resident_all,
-        lca_promoted_resident,
-        overlays: overlay_report_entries,
-        opt_goal_candidates,
-        ram_base: layout.ram_base,
-        ram_bytes: ram_bytes as usize,
-        ram_top,
-        max_stack_bytes,
-        stack_analysis: stack_analysis.clone(),
-        stack_budget,
-        budget_errors,
-        layout_warnings,
-    };
+    Ok((final_ram_end, ram_bytes))
+}
 
+fn verify_pinned_entry(
+    program: &IrProgram,
+    external_asms: &[ExternalAsm],
+    assembled: &asm::AsmOutput,
+) -> Result<(), String> {
     if let Some(entry_fid) = program.entry_fn
         && !external_asms.iter().any(|a| a.is_startup)
         && let Some(entry_func) = program.functions.iter().find(|f| f.id == entry_fid)
@@ -2057,32 +2356,7 @@ pub fn compile_z80_with_external_asms(
             }
         }
     }
-
-    Ok(LinkOutput {
-        resident_bin: assembled.bytes,
-        overlays,
-        asm_listing: full_asm.listing().to_string(),
-        symbols: assembled.symbols,
-        code_origin: assembled.origin,
-        ram_base: layout.ram_base,
-        overlay_base: layout.overlay_base,
-        ram_end: final_ram_end,
-        ram_bytes,
-        max_stack_bytes,
-        stack_analysis,
-        total_tstates: assembled.total_tstates,
-        fn_tstates,
-        fn_wcet_tstates: wcet_res.fn_wcet_tstates,
-        globals: layout.global_entries.clone(),
-        fn_frames,
-        asm_layout_equates: collect_asm_layout_equates(
-            program,
-            &layout,
-            opts.symbol_prefix.as_deref(),
-            true,
-        ),
-        memory_report,
-    })
+    Ok(())
 }
 
 #[cfg(test)]
