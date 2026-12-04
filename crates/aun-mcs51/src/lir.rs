@@ -151,6 +151,7 @@ fn split_ops(s: &str) -> Vec<String> {
 pub fn parse_lir(asm: &str) -> Vec<Mcs51Item> {
     let mut items = Vec::new();
     for raw in asm.lines() {
+        let is_volatile = raw.contains("; volatile");
         let mut line = strip_comment(raw).trim();
         if line.is_empty() {
             continue;
@@ -210,7 +211,14 @@ pub fn parse_lir(asm: &str) -> Vec<Mcs51Item> {
         } else {
             split_ops(rest)
         };
-        items.push(Mcs51Item::Inst(parse_inst(&mnem, ops)));
+        let inst = match parse_inst(&mnem, ops) {
+            Mcs51Inst::MovxADptr if is_volatile => Mcs51Inst::Raw {
+                mnem: "movx".to_string(),
+                ops: vec!["a".to_string(), "@dptr".to_string()],
+            },
+            other => other,
+        };
+        items.push(Mcs51Item::Inst(inst));
     }
     items
 }
@@ -457,6 +465,7 @@ pub fn peephole_optimize(items: &mut Vec<Mcs51Item>) {
         let mut out = Vec::with_capacity(items.len());
         let mut known_dptr: Option<String> = None;
         let mut known_a: Option<AState> = None;
+        let mut a_matches_dptr = false;
         let mut dptr_auto_inc = false;
 
         for idx in 0..items.len() {
@@ -465,6 +474,7 @@ pub fn peephole_optimize(items: &mut Vec<Mcs51Item>) {
                 Mcs51Item::Org(_) | Mcs51Item::Label(_) => {
                     known_dptr = None;
                     known_a = None;
+                    a_matches_dptr = false;
                     dptr_auto_inc = false;
                     out.push(item.clone());
                 }
@@ -487,6 +497,7 @@ pub fn peephole_optimize(items: &mut Vec<Mcs51Item>) {
                                 continue;
                             }
                             known_dptr = Some(expr.clone());
+                            a_matches_dptr = false;
                             out.push(item.clone());
                         }
                         Mcs51Inst::MovAImm(0) => {
@@ -495,6 +506,7 @@ pub fn peephole_optimize(items: &mut Vec<Mcs51Item>) {
                                 continue;
                             }
                             known_a = Some(AState::Imm(0));
+                            a_matches_dptr = false;
                             out.push(Mcs51Item::Inst(Mcs51Inst::ClrA));
                             changed = true;
                         }
@@ -504,6 +516,7 @@ pub fn peephole_optimize(items: &mut Vec<Mcs51Item>) {
                                 continue;
                             }
                             known_a = Some(AState::Imm(0));
+                            a_matches_dptr = false;
                             out.push(item.clone());
                         }
                         Mcs51Inst::MovAImm(imm) => {
@@ -512,6 +525,7 @@ pub fn peephole_optimize(items: &mut Vec<Mcs51Item>) {
                                 continue;
                             }
                             known_a = Some(AState::Imm(*imm));
+                            a_matches_dptr = false;
                             out.push(item.clone());
                         }
                         Mcs51Inst::MovADirect(da) => {
@@ -524,12 +538,16 @@ pub fn peephole_optimize(items: &mut Vec<Mcs51Item>) {
                             } else {
                                 None
                             };
+                            a_matches_dptr = false;
                             out.push(item.clone());
                         }
                         Mcs51Inst::MovDirectA(da) => {
                             // Preserve `known_a` if it's an immediate, else record Direct(*da).
                             if *da < 0x80 {
                                 known_a = Some(AState::Direct(*da));
+                            } else if matches!(*da, 0x82 | 0x83 | 0xA2) {
+                                known_dptr = None;
+                                a_matches_dptr = false;
                             }
                             out.push(item.clone());
                         }
@@ -539,6 +557,7 @@ pub fn peephole_optimize(items: &mut Vec<Mcs51Item>) {
                                 continue;
                             }
                             known_a = Some(AState::Reg(*rn));
+                            a_matches_dptr = false;
                             out.push(item.clone());
                         }
                         Mcs51Inst::MovRnA(rn) => {
@@ -557,26 +576,42 @@ pub fn peephole_optimize(items: &mut Vec<Mcs51Item>) {
                             if known_a == Some(AState::Direct(*da)) {
                                 known_a = None;
                             }
+                            if matches!(*da, 0x82 | 0x83 | 0xA2) {
+                                known_dptr = None;
+                                a_matches_dptr = false;
+                            }
                             out.push(item.clone());
                         }
                         Mcs51Inst::MovxADptr => {
+                            if !dptr_auto_inc && a_matches_dptr {
+                                changed = true;
+                                continue;
+                            }
                             known_a = None;
                             if dptr_auto_inc {
                                 known_dptr = None;
+                                a_matches_dptr = false;
+                            } else {
+                                a_matches_dptr = true;
                             }
                             out.push(item.clone());
                         }
                         Mcs51Inst::MovxDptrA => {
                             if dptr_auto_inc {
                                 known_dptr = None;
+                                a_matches_dptr = false;
+                            } else {
+                                a_matches_dptr = true;
                             }
                             out.push(item.clone());
                         }
                         Mcs51Inst::MovxDptr1IncA => {
+                            a_matches_dptr = false;
                             out.push(item.clone());
                         }
                         Mcs51Inst::IncDptr => {
                             known_dptr = None;
+                            a_matches_dptr = false;
                             out.push(item.clone());
                         }
                         Mcs51Inst::Lcall(_)
@@ -588,6 +623,7 @@ pub fn peephole_optimize(items: &mut Vec<Mcs51Item>) {
                         | Mcs51Inst::Reti => {
                             known_dptr = None;
                             known_a = None;
+                            a_matches_dptr = false;
                             dptr_auto_inc = false;
                             out.push(item.clone());
                         }
@@ -616,12 +652,14 @@ pub fn peephole_optimize(items: &mut Vec<Mcs51Item>) {
                             }) {
                                 dptr_auto_inc = true;
                                 known_dptr = None;
+                                a_matches_dptr = false;
                             }
                             if ops.iter().any(|o| {
                                 let u = o.to_ascii_uppercase();
                                 matches!(u.as_str(), "DPL" | "DPH" | "DPTR")
                             }) {
                                 known_dptr = None;
+                                a_matches_dptr = false;
                             }
                             if matches!(
                                 mnem.as_str(),
@@ -644,10 +682,12 @@ pub fn peephole_optimize(items: &mut Vec<Mcs51Item>) {
                                     | "da"
                                     | "xch"
                                     | "movc"
+                                    | "movx"
                                     | "mov"
                                     | "pop"
                             ) {
                                 known_a = None;
+                                a_matches_dptr = false;
                             }
                             out.push(item.clone());
                         }
@@ -1485,4 +1525,34 @@ pub fn prune_unused_isr_saves(program: &aun_ir::IrProgram, items: &mut Vec<Mcs51
         idx += 1;
         keep
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn issue220_peephole_elides_non_volatile_movx_reload_and_keeps_volatile() {
+        let asm = "\
+main:
+    mov a, 0x22
+    mov dptr, #0x0100
+    movx @dptr, a
+    mov dptr, #0x0100
+    movx a, @dptr
+    anl a, #0x0F
+    mov dptr, #0x2446
+    movx @dptr, a
+    movx a, @dptr ; volatile
+    ret
+";
+        let mut items = parse_lir(asm);
+        peephole_optimize(&mut items);
+        let out = format_lir(&items);
+        let movx_reads = out.matches("movx a, @dptr").count();
+        assert_eq!(
+            movx_reads, 1,
+            "expected non-volatile movx reload removed and volatile reload preserved:\n{out}"
+        );
+    }
 }

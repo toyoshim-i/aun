@@ -262,6 +262,7 @@ impl<'a> Codegen<'a> {
         tag_loc: Option<SlotRegion>,
         dst: SlotRegion,
         sz: u16,
+        volatile: bool,
     ) {
         match sp {
             PtrSpace::Code => {
@@ -294,7 +295,11 @@ impl<'a> Codegen<'a> {
                     writeln!(self.asm, "    mov dpl, r2").unwrap();
                     writeln!(self.asm, "    mov dph, r3").unwrap();
                     for i in 0..sz {
-                        writeln!(self.asm, "    movx a, @dptr").unwrap();
+                        if volatile {
+                            writeln!(self.asm, "    movx a, @dptr ; volatile").unwrap();
+                        } else {
+                            writeln!(self.asm, "    movx a, @dptr").unwrap();
+                        }
                         writeln!(self.asm, "    mov r{}, a", 4 + i as u8).unwrap();
                         if i + 1 < sz {
                             writeln!(self.asm, "    inc dptr").unwrap();
@@ -340,14 +345,14 @@ impl<'a> Codegen<'a> {
                 let tl = tag_loc.expect("Mixed PtrSpace must have tag_loc");
                 self.emit_load_region_byte_a(tl, 0);
                 writeln!(self.asm, "    cjne a, #1, {lbl_xdata}").unwrap();
-                self.emit_load_from_ptr(PtrSpace::Data, None, dst, sz);
+                self.emit_load_from_ptr(PtrSpace::Data, None, dst, sz, volatile);
                 writeln!(self.asm, "    ljmp {lbl_done}").unwrap();
                 writeln!(self.asm, "{lbl_xdata}:").unwrap();
                 writeln!(self.asm, "    cjne a, #2, {lbl_code}").unwrap();
-                self.emit_load_from_ptr(PtrSpace::XData, None, dst, sz);
+                self.emit_load_from_ptr(PtrSpace::XData, None, dst, sz, volatile);
                 writeln!(self.asm, "    ljmp {lbl_done}").unwrap();
                 writeln!(self.asm, "{lbl_code}:").unwrap();
-                self.emit_load_from_ptr(PtrSpace::Code, None, dst, sz);
+                self.emit_load_from_ptr(PtrSpace::Code, None, dst, sz, volatile);
                 writeln!(self.asm, "{lbl_done}:").unwrap();
             }
         }
@@ -1487,6 +1492,7 @@ impl<'a> Codegen<'a> {
                     spec: DptrAddrSpec,
                     sp: PtrSpace,
                     dst: SlotRegion,
+                    volatile: bool,
                 },
                 Store1 {
                     spec: DptrAddrSpec,
@@ -1499,9 +1505,16 @@ impl<'a> Codegen<'a> {
                 if skip_insts[i] || direct_rmw_at.contains_key(&i) {
                     continue;
                 }
-                let (is_store, addr_v, ty_ref, dst_v_opt, val_v_opt) = match &bb.insts[i] {
-                    IrInst::LoadPtr { dst, addr, ty, .. } => (false, *addr, ty, Some(*dst), None),
-                    IrInst::StorePtr { addr, val, ty, .. } => (true, *addr, ty, None, Some(*val)),
+                let (is_store, addr_v, ty_ref, dst_v_opt, val_v_opt, is_vol) = match &bb.insts[i] {
+                    IrInst::LoadPtr {
+                        dst,
+                        addr,
+                        ty,
+                        volatile,
+                    } => (false, *addr, ty, Some(*dst), None, *volatile),
+                    IrInst::StorePtr { addr, val, ty, .. } => {
+                        (true, *addr, ty, None, Some(*val), false)
+                    }
                     _ => continue,
                 };
                 if self.program.type_size(ty_ref) != 1 || direct_ptr_vals.contains(&addr_v) {
@@ -1709,6 +1722,7 @@ impl<'a> Codegen<'a> {
                                 spec,
                                 sp,
                                 dst: self.val_loc(fid, dv),
+                                volatile: is_vol,
                             },
                         );
                     }
@@ -1766,7 +1780,12 @@ impl<'a> Codegen<'a> {
                         DptrAddrSpec::RomTableU8 { .. } => unreachable!(),
                     };
                     match fop {
-                        FusedDptrOp::Load1 { spec, sp, dst } => {
+                        FusedDptrOp::Load1 {
+                            spec,
+                            sp,
+                            dst,
+                            volatile,
+                        } => {
                             if let DptrAddrSpec::RomTableU8 {
                                 lbl,
                                 idx_imm,
@@ -1785,6 +1804,8 @@ impl<'a> Codegen<'a> {
                                 if *sp == PtrSpace::Code {
                                     writeln!(self.asm, "    clr a").unwrap();
                                     writeln!(self.asm, "    movc a, @a+dptr").unwrap();
+                                } else if *volatile {
+                                    writeln!(self.asm, "    movx a, @dptr ; volatile").unwrap();
                                 } else {
                                     writeln!(self.asm, "    movx a, @dptr").unwrap();
                                 }

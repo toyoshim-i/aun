@@ -168,7 +168,7 @@ impl<'a> Codegen<'a> {
                 dst,
                 addr,
                 ty,
-                volatile: _,
+                volatile,
             } => {
                 let sz = self.program.type_size(ty);
                 let dloc = self.val_loc(fid, *dst);
@@ -212,7 +212,7 @@ impl<'a> Codegen<'a> {
                 self.emit_load_region_u16(aloc, R2, R3);
                 let sp = self.val_ptr_space(fid, *addr);
                 let tl = self.layout.val_ptr_tags.get(&(fid, *addr)).copied();
-                self.emit_load_from_ptr(sp, tl, dloc, sz);
+                self.emit_load_from_ptr(sp, tl, dloc, sz, *volatile);
                 if let Some(&src_slot) = local_ptr_slot.get(addr) {
                     let sp_s = self.slot_ptr_space(fid, src_slot);
                     let st_s = self.layout.slot_ptr_tags.get(&(fid, src_slot)).copied();
@@ -752,7 +752,7 @@ impl<'a> Codegen<'a> {
                 let tl = self.layout.val_ptr_tags.get(&(fid, *machine_addr)).copied();
                 self.emit_load_region_u16(aloc, R2, R3);
                 self.emit_add_r2r3_const(mdef.tag_offset);
-                self.emit_load_from_ptr(sp, tl, dloc, 1);
+                self.emit_load_from_ptr(sp, tl, dloc, 1, false);
             }
             IrInst::StateTransition {
                 machine_addr,
