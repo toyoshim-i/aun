@@ -2106,3 +2106,80 @@ fn ch559_e2e_issue225_pow2_stride_shift_no_mul16() {
         "expected power-of-2 stride indexing without __aun_mul16:\n{body}"
     );
 }
+
+#[test]
+fn ch559_e2e_issue226_shared_isr_epilogue() {
+    let src = r#"
+        target ch559 : mcs51 {
+            space Data  : data  @ 0x08..0x7F;
+            space IData : idata @ 0x80..0xFF;
+            space XData : xdata @ 0x0000..0x17FF;
+            space Sfr   : sfr   @ 0x80..0xFF;
+            space Bit   : bit   @ 0x80..0xFF;
+            stack IStack @ 0x80..0xFF;
+
+            interrupt_controller Ch559Int {
+                disable => asm!("clr EA");
+                enable  => asm!("setb EA");
+                source Timer0 @ irq(1);
+            }
+        }
+
+        volatile static mut TMOD: u8 in Sfr @ 0x89;
+        volatile static mut TL0: u8 in Sfr @ 0x8A;
+        volatile static mut TH0: u8 in Sfr @ 0x8C;
+        volatile static mut TR0: bool in Bit @ 0x8C;
+        volatile static mut ET0: bool in Bit @ 0xA9;
+        volatile static mut EA: bool in Bit @ 0xAF;
+        volatile static mut STATE: u8 in Data @ 0x10;
+        volatile static mut ACC_OUT: u8 in Data @ 0x11;
+        static mut OUT_X: [u8; 2] in XData @ 0x0100;
+
+        #[interrupt(Timer0, using(1))]
+        fn t0_multi_ret_isr() {
+            let s: u8 = STATE;
+            STATE = s +% 1u8;
+            if s == 0u8 {
+                ACC_OUT = ACC_OUT +% 1u8;
+                return;
+            }
+            if s == 1u8 {
+                ACC_OUT = ACC_OUT +% 2u8;
+                return;
+            }
+            if s == 2u8 {
+                ACC_OUT = ACC_OUT +% 4u8;
+                return;
+            }
+            ACC_OUT = ACC_OUT +% 8u8;
+        }
+
+        pub fn main() {
+            STATE = 0u8;
+            ACC_OUT = 0u8;
+            TMOD = 0x02u8;
+            TH0 = 0xF0u8;
+            TL0 = 0xF0u8;
+            ET0 = true;
+            EA = true;
+            TR0 = true;
+            while STATE < 4u8 {}
+            TR0 = false;
+            EA = false;
+            OUT_X[0] = ACC_OUT;
+        }
+    "#;
+
+    let (out, sim) = compile_and_run_ch559(src, 100_000, true);
+    assert!(
+        sim.memory.xram[0x0100] >= 15,
+        "expected >= 15 (1+2+4+8), got {}",
+        sim.memory.xram[0x0100]
+    );
+    let reti_count = out.asm_listing.matches("    reti\n").count();
+    assert_eq!(
+        reti_count, 1,
+        "expected single shared ISR epilogue (1 reti), got {reti_count}:\n{}",
+        out.asm_listing
+    );
+}

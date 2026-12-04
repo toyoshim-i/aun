@@ -1292,6 +1292,16 @@ impl<'a> Codegen<'a> {
             }
         }
 
+        let shared_isr_exit = is_isr
+            && order
+                .iter()
+                .filter(|&&idx| {
+                    !skip_blocks.contains(&func.blocks[idx].id)
+                        && matches!(func.blocks[idx].term, Terminator::Return(_))
+                })
+                .count()
+                >= 2;
+
         for (pos, &bb_idx) in order.iter().enumerate() {
             let bb = &func.blocks[bb_idx];
             if skip_blocks.contains(&bb.id) {
@@ -2448,17 +2458,21 @@ impl<'a> Codegen<'a> {
                         writeln!(self.asm, "    mov a, r2").unwrap();
                     }
                     if is_isr {
-                        if func.isr_using.is_none() {
-                            for r in (0..8u8).rev() {
-                                writeln!(self.asm, "    pop 0x{r:02X}").unwrap();
+                        if shared_isr_exit {
+                            writeln!(self.asm, "    ljmp {fname}_isr_exit").unwrap();
+                        } else {
+                            if func.isr_using.is_none() {
+                                for r in (0..8u8).rev() {
+                                    writeln!(self.asm, "    pop 0x{r:02X}").unwrap();
+                                }
                             }
+                            writeln!(self.asm, "    pop dph").unwrap();
+                            writeln!(self.asm, "    pop dpl").unwrap();
+                            writeln!(self.asm, "    pop b").unwrap();
+                            writeln!(self.asm, "    pop acc").unwrap();
+                            writeln!(self.asm, "    pop psw").unwrap();
+                            writeln!(self.asm, "    reti").unwrap();
                         }
-                        writeln!(self.asm, "    pop dph").unwrap();
-                        writeln!(self.asm, "    pop dpl").unwrap();
-                        writeln!(self.asm, "    pop b").unwrap();
-                        writeln!(self.asm, "    pop acc").unwrap();
-                        writeln!(self.asm, "    pop psw").unwrap();
-                        writeln!(self.asm, "    reti").unwrap();
                     } else {
                         writeln!(self.asm, "    ret").unwrap();
                     }
@@ -2685,6 +2699,20 @@ impl<'a> Codegen<'a> {
                     }
                 }
             }
+        }
+        if shared_isr_exit {
+            writeln!(self.asm, "{fname}_isr_exit:").unwrap();
+            if func.isr_using.is_none() {
+                for r in (0..8u8).rev() {
+                    writeln!(self.asm, "    pop 0x{r:02X}").unwrap();
+                }
+            }
+            writeln!(self.asm, "    pop dph").unwrap();
+            writeln!(self.asm, "    pop dpl").unwrap();
+            writeln!(self.asm, "    pop b").unwrap();
+            writeln!(self.asm, "    pop acc").unwrap();
+            writeln!(self.asm, "    pop psw").unwrap();
+            writeln!(self.asm, "    reti").unwrap();
         }
         if let Some(saved_asm) = reent_saved_asm {
             let body_asm = std::mem::replace(&mut self.asm, saved_asm);
