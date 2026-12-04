@@ -467,23 +467,40 @@ pub fn peephole_optimize(items: &mut Vec<Mcs51Item>) {
         let mut known_a: Option<AState> = None;
         let mut a_matches_dptr = false;
         let mut dptr_auto_inc = false;
+        let mut in_jtab = false;
 
         for idx in 0..items.len() {
             let item = &items[idx];
             match item {
-                Mcs51Item::Org(_) | Mcs51Item::Label(_) => {
+                Mcs51Item::Org(_) => {
                     known_dptr = None;
                     known_a = None;
                     a_matches_dptr = false;
                     dptr_auto_inc = false;
+                    in_jtab = false;
+                    out.push(item.clone());
+                }
+                Mcs51Item::Label(l) => {
+                    known_dptr = None;
+                    known_a = None;
+                    a_matches_dptr = false;
+                    dptr_auto_inc = false;
+                    in_jtab = l.starts_with("__jtab_")
+                        && !l.starts_with("__jtab_chk_")
+                        && !l.starts_with("__jtab_def_");
                     out.push(item.clone());
                 }
                 Mcs51Item::Db(_) | Mcs51Item::Dw(_) | Mcs51Item::Ds(_) => {
+                    in_jtab = false;
                     out.push(item.clone());
                 }
                 Mcs51Item::Inst(inst) => {
-                    // Eliminate unconditional jump to immediately following label.
-                    if let Mcs51Inst::Ljmp(t) | Mcs51Inst::Sjmp(t) | Mcs51Inst::Ajmp(t) = inst
+                    if !matches!(inst, Mcs51Inst::Ljmp(_)) {
+                        in_jtab = false;
+                    }
+                    // Eliminate unconditional jump to immediately following label (never inside jump tables).
+                    if !in_jtab
+                        && let Mcs51Inst::Ljmp(t) | Mcs51Inst::Sjmp(t) | Mcs51Inst::Ajmp(t) = inst
                         && matches!(items.get(idx + 1), Some(Mcs51Item::Label(l)) if l == t)
                     {
                         changed = true;
@@ -887,8 +904,20 @@ pub fn relax_branches(items: &mut Vec<Mcs51Item>) {
         let mut changed = false;
         let mut out = Vec::with_capacity(items.len());
         let mut i = 0;
+        let mut in_jtab = false;
 
         while i < items.len() {
+            match &items[i] {
+                Mcs51Item::Label(l) => {
+                    in_jtab = l.starts_with("__jtab_")
+                        && !l.starts_with("__jtab_chk_")
+                        && !l.starts_with("__jtab_def_");
+                }
+                Mcs51Item::Inst(Mcs51Inst::Ljmp(_)) => {}
+                _ => {
+                    in_jtab = false;
+                }
+            }
             // Pattern A: `jnb/jb bit, skip; ljmp/sjmp target; skip:` -> `jb/jnb bit, target`
             if let (
                 Some(Mcs51Item::Inst(Mcs51Inst::BitJump {
@@ -1042,8 +1071,10 @@ pub fn relax_branches(items: &mut Vec<Mcs51Item>) {
                 }
             }
 
-            // Pattern D: `ljmp target` -> `sjmp target` when within -124..=124 bytes.
-            if let Mcs51Item::Inst(Mcs51Inst::Ljmp(target)) = &items[i]
+            // Pattern D: `ljmp target` -> `sjmp target` when within -124..=124 bytes
+            // (never shrink fixed 3-byte `ljmp` entries inside `__jtab_*` jump tables).
+            if !in_jtab
+                && let Mcs51Item::Inst(Mcs51Inst::Ljmp(target)) = &items[i]
                 && let Some(&t_addr) = syms.get(target)
             {
                 let end_pc = pcs[i].wrapping_add(2) as i32;
@@ -1072,9 +1103,17 @@ pub fn relax_branches(items: &mut Vec<Mcs51Item>) {
     for _ in 0..8 {
         let (pcs, syms) = compute_label_addrs(items);
         let mut changed = false;
+        let mut in_jtab = false;
         for (idx, item) in items.iter_mut().enumerate() {
             match item {
-                Mcs51Item::Inst(Mcs51Inst::Ljmp(target)) if !locked_long.contains(&idx) => {
+                Mcs51Item::Label(l) => {
+                    in_jtab = l.starts_with("__jtab_")
+                        && !l.starts_with("__jtab_chk_")
+                        && !l.starts_with("__jtab_def_");
+                }
+                Mcs51Item::Inst(Mcs51Inst::Ljmp(target))
+                    if !in_jtab && !locked_long.contains(&idx) =>
+                {
                     if let Some(&t_addr) = syms.get(target) {
                         let next_pc = pcs[idx].wrapping_add(2);
                         if (t_addr & 0xF800) == (next_pc & 0xF800) {
@@ -1083,7 +1122,9 @@ pub fn relax_branches(items: &mut Vec<Mcs51Item>) {
                         }
                     }
                 }
+                Mcs51Item::Inst(Mcs51Inst::Ljmp(_)) => {}
                 Mcs51Item::Inst(Mcs51Inst::Lcall(target)) if !locked_long.contains(&idx) => {
+                    in_jtab = false;
                     if let Some(&t_addr) = syms.get(target) {
                         let next_pc = pcs[idx].wrapping_add(2);
                         if (t_addr & 0xF800) == (next_pc & 0xF800) {
@@ -1092,7 +1133,9 @@ pub fn relax_branches(items: &mut Vec<Mcs51Item>) {
                         }
                     }
                 }
-                _ => {}
+                _ => {
+                    in_jtab = false;
+                }
             }
         }
         // Validate every `ajmp`/`acall` after shrinking; revert and lock any that crossed a page.
@@ -1315,6 +1358,7 @@ fn inst_reg_clobbers(inst: &Mcs51Inst) -> (RegClobbers, Option<&str>) {
                 }
             }
             "cjne" | "push" | "nop" => {}
+            "jmp" if ops.len() == 1 && ops[0].trim().eq_ignore_ascii_case("@a+dptr") => {}
             _ => {
                 c = RegClobbers::ALL;
             }

@@ -1792,3 +1792,70 @@ fn ch559_e2e_issue218_reentrant_inline_always_and_empty_frame() {
         out.asm_listing
     );
 }
+
+#[test]
+fn ch559_e2e_issue219_dense_u8_match_jump_table() {
+    let src = r#"
+        target ch559 : mcs51 {
+            space Data  : data  @ 0x08..0x7F;
+            space IData : idata @ 0x80..0xFF;
+            space XData : xdata @ 0x0000..0x17FF;
+            space Sfr   : sfr   @ 0x80..0xFF;
+            space Bit   : bit   @ 0x80..0xFF;
+            stack IStack @ 0x80..0xFF;
+        }
+
+        static mut OUT_X: [u8; 18] in XData @ 0x0100;
+
+        #[export_name = "dispatch_phase"]
+        pub fn dispatch_phase(p: u8) -> u8 {
+            match p {
+                0u8 => 0x10u8,
+                1u8 => 0x21u8,
+                2u8 => 0x32u8,
+                3u8 => 0x43u8,
+                4u8 => 0x54u8,
+                5u8 => 0x65u8,
+                6u8 => 0x76u8,
+                7u8 => 0x87u8,
+                8u8 => 0x98u8,
+                9u8 => 0xA9u8,
+                10u8 => 0xBAu8,
+                11u8 => 0xCBu8,
+                12u8 => 0xDCu8,
+                13u8 => 0xEDu8,
+                14u8 => 0xFEu8,
+                15u8 => 0x0Fu8,
+                _ => 0xFFu8,
+            }
+        }
+
+        pub fn main() {
+            let mut i: u8 = 0u8;
+            while i < 18u8 {
+                OUT_X[i] = dispatch_phase(i);
+                i = i +% 1u8;
+            }
+        }
+    "#;
+
+    let expected: [u8; 18] = [
+        0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87, 0x98, 0xA9, 0xBA, 0xCB, 0xDC, 0xED, 0xFE,
+        0x0F, 0xFF, 0xFF,
+    ];
+    for release in [false, true] {
+        let (out, sim) = compile_and_run_ch559(src, 100_000, release);
+        assert_eq!(
+            &sim.memory.xram[0x0100..0x0112],
+            &expected,
+            "dense u8 jump table dispatch mismatch (release={release})"
+        );
+        if release {
+            assert!(
+                out.asm_listing.contains("jmp @a+dptr"),
+                "expected O(1) `jmp @a+dptr` jump table in dispatch_phase:\n{}",
+                out.asm_listing
+            );
+        }
+    }
+}

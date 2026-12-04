@@ -989,9 +989,227 @@ impl<'a> Codegen<'a> {
         let mut skip_in_other_block: std::collections::HashSet<(BlockId, usize)> =
             std::collections::HashSet::new();
 
+        // Pre-scan CFG for dense u8 match/switch chains (>= 6 arms, span <= 85, density >= 50%)
+        // to lower directly into O(1) `jmp @a+dptr` jump tables (#219).
+        struct JumpTable {
+            cond_idx: usize,
+            scrutinee_loc: SlotRegion,
+            min_v: u8,
+            default_bb: BlockId,
+            targets: Vec<BlockId>,
+        }
+        let mut val_load_slot: HashMap<ValueId, SlotId> = HashMap::new();
+        for b in &func.blocks {
+            for inst in &b.insts {
+                if let IrInst::LoadLocal { dst, slot, .. } = inst {
+                    val_load_slot.insert(*dst, *slot);
+                }
+            }
+        }
+        let mut jump_table_at: HashMap<BlockId, JumpTable> = HashMap::new();
+        let mut skip_blocks: std::collections::HashSet<BlockId> = std::collections::HashSet::new();
+        for &bb_idx in order {
+            let bb0 = &func.blocks[bb_idx];
+            if skip_blocks.contains(&bb0.id) {
+                continue;
+            }
+            let Terminator::Branch {
+                cond,
+                then_bb,
+                else_bb,
+            } = bb0.term
+            else {
+                continue;
+            };
+            if use_counts.get(&cond).copied().unwrap_or(0) != 1 {
+                continue;
+            }
+            let mut cond_idx = None;
+            let mut clean = true;
+            for i in (0..bb0.insts.len()).rev() {
+                if bb0.insts[i].dst() == Some(cond) {
+                    cond_idx = Some(i);
+                    break;
+                }
+                if is_side_effect(&bb0.insts[i]) {
+                    clean = false;
+                    break;
+                }
+            }
+            let Some(ci0) = cond_idx else { continue };
+            if !clean {
+                continue;
+            }
+            let IrInst::BinOp {
+                op: op0 @ (IrBinOp::Eq | IrBinOp::Ne),
+                lhs: lhs0,
+                rhs: rhs0,
+                ty: ty0,
+                ..
+            } = &bb0.insts[ci0]
+            else {
+                continue;
+            };
+            if self.program.type_size(ty0) != 1 {
+                continue;
+            }
+            let Some((scrut_val, k0)) = (match (const_vals.get(lhs0), const_vals.get(rhs0)) {
+                (None, Some(&c)) if (0..=255).contains(&c) => Some((*lhs0, c as u8)),
+                (Some(&c), None) if (0..=255).contains(&c) => Some((*rhs0, c as u8)),
+                _ => None,
+            }) else {
+                continue;
+            };
+            let scrut_loc = self.val_loc(fid, scrut_val);
+            let scrut_clobbered = bb0.insts[ci0 + 1..].iter().any(|inst| {
+                inst.dst().is_some_and(|d| {
+                    let dloc = self.val_loc(fid, d);
+                    let dsz = self.val_size_or(fid, d, 1);
+                    match (scrut_loc, dloc) {
+                        (SlotRegion::Data(va), SlotRegion::Data(da)) => {
+                            (va as u16) >= (da as u16) && (va as u16) < (da as u16) + dsz
+                        }
+                        (SlotRegion::XData(va), SlotRegion::XData(da)) => va >= da && va < da + dsz,
+                        _ => false,
+                    }
+                })
+            });
+            if scrut_clobbered {
+                continue;
+            }
+            let scrut_slot = val_load_slot.get(&scrut_val).copied();
+            let (arm0, mut cur_next) = if *op0 == IrBinOp::Eq {
+                (then_bb, else_bb)
+            } else {
+                (else_bb, then_bb)
+            };
+            let mut arms: Vec<(u8, BlockId)> = vec![(k0, arm0)];
+            let mut absorbed: Vec<BlockId> = Vec::new();
+            let mut visited: std::collections::HashSet<BlockId> = std::collections::HashSet::new();
+            visited.insert(bb0.id);
+
+            while pred_counts.get(&cur_next).copied().unwrap_or(0) == 1
+                && !visited.contains(&cur_next)
+                && let Some(&cidx) = bid_to_idx.get(&cur_next)
+            {
+                let cbb = &func.blocks[cidx];
+                let Terminator::Branch {
+                    cond: c_cond,
+                    then_bb: c_then,
+                    else_bb: c_else,
+                } = cbb.term
+                else {
+                    break;
+                };
+                if use_counts.get(&c_cond).copied().unwrap_or(0) != 1 {
+                    break;
+                }
+                let mut c_cmp: Option<(IrBinOp, ValueId, ValueId)> = None;
+                let mut c_ok = true;
+                for inst in &cbb.insts {
+                    match inst {
+                        IrInst::ConstInt { dst, .. } | IrInst::ConstBool { dst, .. } => {
+                            if use_counts.get(dst).copied().unwrap_or(0) > 1 {
+                                c_ok = false;
+                                break;
+                            }
+                        }
+                        IrInst::LoadLocal { dst, slot, .. } => {
+                            if scrut_slot != Some(*slot)
+                                || use_counts.get(dst).copied().unwrap_or(0) != 1
+                            {
+                                c_ok = false;
+                                break;
+                            }
+                        }
+                        IrInst::BinOp {
+                            dst,
+                            op: op @ (IrBinOp::Eq | IrBinOp::Ne),
+                            lhs,
+                            rhs,
+                            ty,
+                            ..
+                        } if *dst == c_cond && self.program.type_size(ty) == 1 => {
+                            c_cmp = Some((*op, *lhs, *rhs));
+                        }
+                        _ => {
+                            c_ok = false;
+                            break;
+                        }
+                    }
+                }
+                let Some((cop, clhs, crhs)) = c_cmp else {
+                    break;
+                };
+                if !c_ok {
+                    break;
+                }
+                let Some((c_scrut, ck)) = (match (const_vals.get(&clhs), const_vals.get(&crhs)) {
+                    (None, Some(&c)) if (0..=255).contains(&c) => Some((clhs, c as u8)),
+                    (Some(&c), None) if (0..=255).contains(&c) => Some((crhs, c as u8)),
+                    _ => None,
+                }) else {
+                    break;
+                };
+                let same_scrut = c_scrut == scrut_val
+                    || (scrut_slot.is_some() && val_load_slot.get(&c_scrut).copied() == scrut_slot);
+                if !same_scrut {
+                    break;
+                }
+                let (c_arm, next_after) = if cop == IrBinOp::Eq {
+                    (c_then, c_else)
+                } else {
+                    (c_else, c_then)
+                };
+                visited.insert(cur_next);
+                absorbed.push(cur_next);
+                arms.push((ck, c_arm));
+                cur_next = next_after;
+            }
+
+            let mut dedup: Vec<(u8, BlockId)> = Vec::new();
+            let mut seen_vals = [false; 256];
+            for (v, arm) in arms {
+                if !seen_vals[v as usize] {
+                    seen_vals[v as usize] = true;
+                    dedup.push((v, arm));
+                }
+            }
+            if dedup.len() >= 6 {
+                let min_v = dedup.iter().map(|&(v, _)| v).min().unwrap();
+                let max_v = dedup.iter().map(|&(v, _)| v).max().unwrap();
+                let span = (max_v as usize - min_v as usize) + 1;
+                if span <= 85 && dedup.len() * 2 >= span {
+                    let mut targets = vec![cur_next; span];
+                    for (v, arm) in dedup {
+                        targets[(v - min_v) as usize] = arm;
+                    }
+                    for b_id in absorbed {
+                        skip_blocks.insert(b_id);
+                    }
+                    jump_table_at.insert(
+                        bb0.id,
+                        JumpTable {
+                            cond_idx: ci0,
+                            scrutinee_loc: scrut_loc,
+                            min_v,
+                            default_bb: cur_next,
+                            targets,
+                        },
+                    );
+                }
+            }
+        }
+
         for (pos, &bb_idx) in order.iter().enumerate() {
             let bb = &func.blocks[bb_idx];
-            let next_bb = order.get(pos + 1).map(|&idx| func.blocks[idx].id);
+            if skip_blocks.contains(&bb.id) {
+                continue;
+            }
+            let next_bb = order[pos + 1..]
+                .iter()
+                .find(|&&idx| !skip_blocks.contains(&func.blocks[idx].id))
+                .map(|&idx| func.blocks[idx].id);
             writeln!(self.asm, "{fname}_bb{}:", bb.id).unwrap();
 
             // Pre-scan basic block for 8051-native instruction selection patterns:
@@ -1017,6 +1235,10 @@ impl<'a> Codegen<'a> {
             let mut bit_branch: Option<(u8, bool)> = None;
             let mut djnz_branch: Option<(u8, BlockId, BlockId)> = None;
             let mut eq_branch: Option<EqBranch> = None;
+            let jt_here = jump_table_at.get(&bb.id);
+            if let Some(jt) = jt_here {
+                skip_insts[jt.cond_idx] = true;
+            }
 
             // Pattern 1: Direct SFR/Data RMW (`orl`/`anl`/`xrl direct, #imm`,
             // and 1-byte/2-byte Data `inc`/`dec`/`add` constant RMW).
@@ -1134,11 +1356,12 @@ impl<'a> Codegen<'a> {
             }
 
             // Pattern 2 & 3: Bit-space branch (`jb`/`jnb`) and countdown loop (`djnz`)
-            if let Terminator::Branch {
-                cond,
-                then_bb,
-                else_bb,
-            } = bb.term
+            if jt_here.is_none()
+                && let Terminator::Branch {
+                    cond,
+                    then_bb,
+                    else_bb,
+                } = bb.term
                 && use_counts.get(&cond).copied().unwrap_or(0) == 1
             {
                 let mut cond_idx = None;
@@ -1939,7 +2162,32 @@ impl<'a> Codegen<'a> {
                     then_bb,
                     else_bb,
                 } => {
-                    if let Some((direct_addr, nz_bb, z_bb)) = djnz_branch {
+                    if let Some(jt) = jt_here {
+                        let def_lbl = self.fresh_lbl("jtab_def");
+                        let chk_lbl = self.fresh_lbl("jtab_chk");
+                        let tab_lbl = self.fresh_lbl("jtab");
+                        self.emit_load_region_byte_a(jt.scrutinee_loc, 0);
+                        if jt.min_v != 0 {
+                            writeln!(self.asm, "    clr c").unwrap();
+                            writeln!(self.asm, "    subb a, #0x{:02X}", jt.min_v).unwrap();
+                            writeln!(self.asm, "    jc {def_lbl}").unwrap();
+                        }
+                        let span = jt.targets.len() as u8;
+                        writeln!(self.asm, "    cjne a, #0x{span:02X}, {chk_lbl}").unwrap();
+                        writeln!(self.asm, "{chk_lbl}:").unwrap();
+                        writeln!(self.asm, "    jnc {def_lbl}").unwrap();
+                        writeln!(self.asm, "    mov r2, a").unwrap();
+                        writeln!(self.asm, "    add a, r2").unwrap();
+                        writeln!(self.asm, "    add a, r2").unwrap();
+                        writeln!(self.asm, "    mov dptr, #{tab_lbl}").unwrap();
+                        writeln!(self.asm, "    jmp @a+dptr").unwrap();
+                        writeln!(self.asm, "{def_lbl}:").unwrap();
+                        writeln!(self.asm, "    ljmp {fname}_bb{}", jt.default_bb).unwrap();
+                        writeln!(self.asm, "{tab_lbl}:").unwrap();
+                        for &t_bb in &jt.targets {
+                            writeln!(self.asm, "    ljmp {fname}_bb{t_bb}").unwrap();
+                        }
+                    } else if let Some((direct_addr, nz_bb, z_bb)) = djnz_branch {
                         let go_nz = self.fresh_lbl("djnz_nz");
                         let done = self.fresh_lbl("djnz_dn");
                         writeln!(self.asm, "    djnz 0x{direct_addr:02X}, {go_nz}").unwrap();
