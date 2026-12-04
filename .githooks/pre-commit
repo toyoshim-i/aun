@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# 1. Format check on staged Rust files.
+staged_rs=()
+while IFS= read -r -d '' file; do
+    staged_rs+=("$file")
+done < <(git diff --cached --name-only -z --diff-filter=ACM -- '*.rs')
+
+if ((${#staged_rs[@]} > 0)); then
+    echo "pre-commit: running rustfmt --check on ${#staged_rs[@]} staged Rust file(s)..."
+    if ! rustfmt --edition 2024 --check "${staged_rs[@]}"; then
+        echo "pre-commit: formatting check failed. Run 'rustfmt --edition 2024 <file>' or 'cargo fmt' and re-stage." >&2
+        exit 1
+    fi
+fi
+
+# 2. Clippy check across the workspace when Rust or Cargo files are staged.
+if git diff --cached --name-only -- '*.rs' 'Cargo.toml' 'Cargo.lock' | grep -q .; then
+    echo "pre-commit: running cargo clippy --workspace --all-targets -- -D warnings..."
+    cargo clippy --workspace --all-targets -- -D warnings
+fi
