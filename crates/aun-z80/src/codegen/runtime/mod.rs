@@ -1,0 +1,118 @@
+mod div;
+mod mul;
+mod smc_swap;
+
+pub(super) use div::*;
+pub(super) use mul::*;
+pub(super) use smc_swap::*;
+
+use crate::lir::builder as b;
+use crate::lir::{LirEmission, Reg8, Reg16};
+
+/// Returns `true` when `IndexAddr` on a fixed-length array (`len > 0`) with a non-power-of-two
+/// `elem_size` has all valid byte offsets fitting in `u8` (`(len - 1) * elem_size <= 255`).
+pub(super) fn is_small_u8_array_mul(len: u16, elem_size: u16) -> bool {
+    len > 0
+        && (2..=255).contains(&elem_size)
+        && !elem_size.is_power_of_two()
+        && ((len as u32) - 1) * (elem_size as u32) <= 255
+}
+
+/// Multiplies `A` (`0..=255`) by a compile-time constant `k` (`1..=255`) using `src_reg`
+/// (which must already hold the same initial value as `A`, e.g., `"l"`, `"b"`, or `"c"`),
+/// and stores the zero-extended 16-bit result into `HL` (`H = 0`, `L = A * k`).
+///
+/// Precondition: `(A as u16) * k <= 255` for all valid runtime inputs.
+/// Clobbers `A, F, H, L`; preserves `B, C, D, E, IX, IY`.
+pub(super) fn emit_mul_u8_const(k: u16, src_reg: &str, asm: &mut LirEmission) {
+    debug_assert!((1..=255).contains(&k));
+    debug_assert!(src_reg != "a" && src_reg != "h");
+    if k == 1 {
+        if src_reg != "l" {
+            emit_inst!(asm, Ld, b::r8(Reg8::L), b::r8(Reg8::A)).unwrap();
+        }
+        emit_inst!(asm, Ld, b::r8(Reg8::H), b::imm(0)).unwrap();
+        return;
+    }
+    let msb = 7 - (k as u8).leading_zeros();
+    for bit in (0..msb).rev() {
+        emit_inst!(asm, Add, b::r8(Reg8::A), b::r8(Reg8::A)).unwrap();
+        if ((k >> bit) & 1) != 0 {
+            emit_inst!(asm, Add, b::r8(Reg8::A), b::arg(&src_reg)).unwrap();
+        }
+    }
+    emit_inst!(asm, Ld, b::r8(Reg8::L), b::r8(Reg8::A)).unwrap();
+    emit_inst!(asm, Ld, b::r8(Reg8::H), b::imm(0)).unwrap();
+}
+
+/// Multiplies `HL` by a compile-time constant `k` in-place (clobbers `DE`).
+pub(super) fn emit_mul_hl_const(k: u16, asm: &mut LirEmission) {
+    match k {
+        0 => {
+            emit_inst!(asm, Ld, b::r16(Reg16::HL), b::imm(0)).unwrap();
+        }
+        1 => {}
+        n if n.is_power_of_two() => {
+            for _ in 0..n.trailing_zeros() {
+                emit_inst!(asm, Add, b::r16(Reg16::HL), b::r16(Reg16::HL)).unwrap();
+            }
+        }
+        n => {
+            // Binary shift-and-add: DE = original HL, start from MSB
+            emit_inst!(asm, Ld, b::r8(Reg8::D), b::r8(Reg8::H)).unwrap();
+            emit_inst!(asm, Ld, b::r8(Reg8::E), b::r8(Reg8::L)).unwrap();
+            let msb = 15 - n.leading_zeros();
+            for bit in (0..msb).rev() {
+                emit_inst!(asm, Add, b::r16(Reg16::HL), b::r16(Reg16::HL)).unwrap();
+                if ((n >> bit) & 1) != 0 {
+                    emit_inst!(asm, Add, b::r16(Reg16::HL), b::r16(Reg16::DE)).unwrap();
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn emit_cmp_s16_helper(asm: &mut LirEmission) {
+    // Compare signed i16 HL < DE -> Carry = 1 (7 bytes, preserves A).
+    // `add hl, hl` moves bit 7 of H into C while leaving P/V intact from `sbc hl, de`.
+    asm.emit_item(crate::lir::LirItem::Blank).unwrap();
+    asm.emit_item(crate::lir::LirItem::Label("__aun_cmp_s16".to_string()))
+        .unwrap();
+    emit_inst!(asm, Or, b::r8(Reg8::A)).unwrap();
+    emit_inst!(asm, Sbc, b::r16(Reg16::HL), b::r16(Reg16::DE)).unwrap();
+    emit_inst!(asm, Add, b::r16(Reg16::HL), b::r16(Reg16::HL)).unwrap();
+    emit_inst!(asm, Ret, b::symbol("po".to_string())).unwrap();
+    emit_inst!(asm, Ccf).unwrap();
+    emit_inst!(asm, Ret).unwrap();
+}
+
+/// Shared resident zero-fill helper for `OptGoal::Size` (#161):
+/// - `__aun_memzero8`: `HL = dst`, `A = len - 1` (`len` in `2..=256`), 3 B prefix + shared tail.
+/// - `__aun_memzero`: `HL = dst`, `BC = len - 1` (`len >= 2`), 8 B tail (`ldir; ret`).
+///
+/// Preserves `IX` and `IY`; clobbers `AF`, `BC`, `DE`, `HL`.
+pub(super) fn emit_memzero_helper(asm: &mut LirEmission, include_8bit: bool) {
+    asm.emit_item(crate::lir::LirItem::Blank).unwrap();
+    if include_8bit {
+        asm.emit_item(crate::lir::LirItem::Label("__aun_memzero8".to_string()))
+            .unwrap();
+        emit_inst!(asm, Ld, b::r8(Reg8::C), b::r8(Reg8::A)).unwrap();
+        emit_inst!(asm, Ld, b::r8(Reg8::B), b::imm(0)).unwrap();
+    }
+    asm.emit_item(crate::lir::LirItem::Label("__aun_memzero".to_string()))
+        .unwrap();
+    emit_inst!(asm, Ld, b::mem(b::r16(Reg16::HL)), b::imm(0)).unwrap();
+    emit_inst!(asm, Ld, b::r8(Reg8::D), b::r8(Reg8::H)).unwrap();
+    emit_inst!(asm, Ld, b::r8(Reg8::E), b::r8(Reg8::L)).unwrap();
+    emit_inst!(asm, Inc, b::r16(Reg16::DE)).unwrap();
+    emit_inst!(asm, Ldir).unwrap();
+    emit_inst!(asm, Ret).unwrap();
+}
+
+pub(super) fn ranges_overlap(a_start: u16, a_len: u16, b_start: u16, b_len: u16) -> bool {
+    let a0 = a_start as u32;
+    let a1 = a0 + a_len as u32;
+    let b0 = b_start as u32;
+    let b1 = b0 + b_len as u32;
+    a0 < b1 && b0 < a1
+}

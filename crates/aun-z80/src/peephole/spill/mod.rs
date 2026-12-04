@@ -1,0 +1,1249 @@
+mod dead_store;
+
+pub(super) use dead_store::*;
+
+use crate::lir::builder as b;
+use super::*;
+
+fn immediate_value(op: &Operand) -> Option<u16> {
+    op.immediate()
+}
+
+fn reg_byte_width(op: &Operand) -> u16 {
+    if matches!(op.value, OperandValue::Reg16(_)) { 2 } else { 1 }
+}
+
+fn mem_ranges_overlap(a0: MemAddr, w0: u16, a1: MemAddr, w1: u16) -> bool {
+    use crate::lir::{MemoryAccess, MemoryAddress, MemoryKind, MemorySize, SymExpr};
+    let (x,y)=match (a0,a1) {
+        (MemAddr::Fixed(x),MemAddr::Fixed(y)) | (MemAddr::Uchiguri(x),MemAddr::Uchiguri(y)) => (x,y),
+        _=>return false,
+    };
+    let (x,y)=(SymExpr::Addr(x),SymExpr::Addr(y));
+    MemoryAccess { address:MemoryAddress::Fixed(&x),size:MemorySize::Bytes(w0),kind:MemoryKind::Read }
+        .may_overlap(MemoryAccess { address:MemoryAddress::Fixed(&y),size:MemorySize::Bytes(w1),kind:MemoryKind::Read })
+}
+
+fn inst_touches_mem_range_sz(kind: &RuleKind, addr: MemAddr, sz: u16) -> bool {
+    fixed_memory_accesses(kind).any(|(other,size,_)|match size {
+        crate::lir::MemorySize::Bytes(width)=>mem_ranges_overlap(other,width,addr,sz),
+        _=>true,
+    })
+}
+
+fn addr_in_sb(addr: MemAddr, uchiguri_base: Option<u16>, sz: u16, lo: u16, hi: u16) -> bool {
+    let resolved = match (addr, uchiguri_base) {
+        (MemAddr::Uchiguri(off), Some(base)) => base.wrapping_add(off),
+        (MemAddr::Fixed(a), None) => a,
+        _ => return false,
+    };
+    resolved >= lo && (resolved as u32) + (sz as u32) <= (hi as u32)
+}
+
+/// Verifies `[addr, addr + sz)` is not read again after `load_idx` before overwrite or IR BB end.
+fn sb_slot_dead_after_load(
+    kinds: &[RuleKind],
+    label_pos: &HashMap<String, usize>,
+    load_idx: usize,
+    end: usize,
+    addr: MemAddr,
+    sz: u16,
+) -> bool {
+    let mut saw_branch_or_synth = false;
+    let mut max_fwd_target = load_idx;
+    for (k, kind_k) in kinds[..end].iter().enumerate().skip(load_idx + 1) {
+        match kind_k {
+            RuleKind::EmptyOrComment => {}
+            RuleKind::Label(lbl) => {
+                if is_bb_label(lbl) && k >= max_fwd_target {
+                    return true;
+                }
+                if is_bb_label(lbl) {
+                    return false;
+                }
+                saw_branch_or_synth = true;
+            }
+            RuleKind::Directive => return k >= max_fwd_target,
+            RuleKind::Inst {
+                mnemonic: km,
+                ops: kops, .. } => {
+                if matches!(km.as_str(), "ret" | "reti" | "halt") && kops.is_empty() {
+                    if k >= max_fwd_target {
+                        return true;
+                    }
+                    continue;
+                }
+                if matches!(km.as_str(), "jp" | "jr") && kops.len() == 1 {
+                    if is_bb_label(&kops[0]) {
+                        if k >= max_fwd_target {
+                            return true;
+                        }
+                        continue;
+                    }
+                    if let Some(&tp) = label_pos.get(kops[0].as_str())
+                        && tp > k
+                        && tp < end
+                    {
+                        max_fwd_target = max_fwd_target.max(tp);
+                        saw_branch_or_synth = true;
+                        continue;
+                    }
+                    return false;
+                }
+                if km == "ret" && kops.len() == 1 {
+                    continue;
+                }
+                if matches!(km.as_str(), "jp" | "jr" | "djnz") {
+                    if kops.last().is_some_and(|t| is_bb_label(t)) {
+                        continue;
+                    }
+                    if let Some(t) = kops.last()
+                        && let Some(&tp) = label_pos.get(t.as_str())
+                        && tp > k
+                        && tp < end
+                    {
+                        max_fwd_target = max_fwd_target.max(tp);
+                        saw_branch_or_synth = true;
+                        continue;
+                    }
+                    return false;
+                }
+                if km == "ld" && kops.len() == 2 {
+                    if let Some(ra) = memory_address(&kops[1])
+                        && mem_ranges_overlap(ra, reg_byte_width(&kops[0]), addr, sz)
+                    {
+                        return false;
+                    }
+                    if !saw_branch_or_synth
+                        && let Some(wa) = memory_address(&kops[0])
+                        && wa == addr
+                        && reg_byte_width(&kops[1]) >= sz
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Returns `true` if both `H` and `L` are overwritten before being read across `[start..end)`.
+fn hl_overwritten_before_read(lines: &[LirLine], start: usize, end: usize) -> bool {
+    let mut h_dead = false;
+    let mut l_dead = false;
+    for raw in &lines[start..end] {
+        let line = rule_view(raw);
+        let (rh, wh) = inst_reads_writes_reg8(&line, 'h');
+        let (rl, wl) = inst_reads_writes_reg8(&line, 'l');
+        if (rh && !h_dead) || (rl && !l_dead) {
+            return false;
+        }
+        if wh {
+            h_dead = true;
+        }
+        if wl {
+            l_dead = true;
+        }
+        if h_dead && l_dead {
+            return true;
+        }
+    }
+    false
+}
+
+/// Promotes single-block scratch spills (`ld (addr), hl` -> `ld de/hl, (addr)` and
+/// `ld (addr), a` -> `ld r, (addr)`) in `fn_sb_ranges` (or function-unique private slots
+/// in `fn_private_ranges`) to `DE`, `E`, or `D` when the target register(s) are untouched
+/// in between and safe afterward.
+pub(super) fn promote_single_block_spills_to_de(
+    lines: &[LirLine],
+    fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
+    fn_sb_ranges: &HashMap<String, (u16, u16)>,
+) -> (LineBuffer, bool) {
+    let uchiguri_base = detect_uchiguri_base(lines);
+    let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
+    let label_pos = build_label_positions(&kinds);
+    let mut combined_ranges: HashMap<String, Vec<(u16, u16)>> = fn_private_ranges.clone();
+    for (k, &r) in fn_sb_ranges {
+        combined_ranges.entry(k.clone()).or_insert_with(|| vec![r]);
+    }
+    let fn_spans = partition_fn_spans(&kinds, &combined_ranges);
+
+    let mut out: LineBuffer = LineBuffer::with_capacity(lines.len());
+    let mut changed = false;
+
+    for (start, end, _) in fn_spans {
+        let sb_range = if let RuleKind::Label(lbl) = &kinds[start] {
+            fn_sb_ranges.get(lbl).copied()
+        } else {
+            None
+        };
+        let priv_ranges = if let RuleKind::Label(lbl) = &kinds[start] {
+            fn_private_ranges.get(lbl).map(Vec::as_slice)
+        } else {
+            None
+        };
+        if sb_range.is_none() && priv_ranges.is_none_or(|r| r.is_empty()) {
+            out.extend_from_slice(&lines[start..end]);
+            continue;
+        }
+
+        let mut ref_count: HashMap<MemAddr, usize> = HashMap::new();
+        let mut span_label_refs: HashMap<String, (usize, usize)> = HashMap::new();
+        for (idx, kind) in kinds[start..end].iter().enumerate() {
+            let abs_idx = start + idx;
+            if let RuleKind::Inst { mnemonic, ops, .. } = kind {
+                if mnemonic == "ld" && ops.len() == 2 {
+                    for op in ops {
+                        if let Some(a) = memory_address(op) {
+                            *ref_count.entry(a).or_insert(0) += 1;
+                        }
+                    }
+                } else if matches!(mnemonic.as_str(), "jp" | "jr" | "djnz" | "call")
+                    && let Some(t) = ops.last()
+                    && label_pos.contains_key(t.as_str())
+                {
+                    span_label_refs
+                        .entry(t.to_string())
+                        .and_modify(|(mn, mx)| {
+                            *mn = (*mn).min(abs_idx);
+                            *mx = (*mx).max(abs_idx);
+                        })
+                        .or_insert((abs_idx, abs_idx));
+                }
+            }
+        }
+
+        let mut replace: HashMap<usize, Vec<LirLine>> = HashMap::new();
+        let mut in_guarded = false;
+        let mut i = start;
+        while i < end {
+            if matches!(kinds[i], RuleKind::EmptyOrComment) {
+                let t = lines[i].annotations.region;
+                if t == Some(LirRegion::VolatileBegin) || t == Some(LirRegion::AsmBegin) {
+                    in_guarded = true;
+                } else if t == Some(LirRegion::VolatileEnd) || t == Some(LirRegion::AsmEnd) {
+                    in_guarded = false;
+                }
+                i += 1;
+                continue;
+            }
+            if in_guarded {
+                i += 1;
+                continue;
+            }
+            if let RuleKind::Inst { mnemonic, ops, .. } = &kinds[i]
+                && mnemonic == "ld"
+                && ops.len() == 2
+                && let Some(addr) = memory_address(&ops[0])
+            {
+                let is_sb16 =
+                    sb_range.is_some_and(|(lo, hi)| addr_in_sb(addr, uchiguri_base, 2, lo, hi));
+                let is_priv16_unique = priv_ranges.is_some_and(|r| {
+                    in_private_ranges(addr, uchiguri_base, r)
+                        && ref_count.get(&addr).copied() == Some(2)
+                        && ref_count.get(&addr.add(1)).copied().unwrap_or(0) == 0
+                        && addr
+                            .sub_one()
+                            .is_none_or(|p| ref_count.get(&p).copied().unwrap_or(0) == 0)
+                });
+                let is_sb8 =
+                    sb_range.is_some_and(|(lo, hi)| addr_in_sb(addr, uchiguri_base, 1, lo, hi));
+                let is_priv8_unique = priv_ranges.is_some_and(|r| {
+                    in_private_ranges(addr, uchiguri_base, r)
+                        && ref_count.get(&addr).copied() == Some(2)
+                        && addr
+                            .sub_one()
+                            .is_none_or(|p| ref_count.get(&p).copied().unwrap_or(0) == 0)
+                });
+                if ops[1].eq_ignore_ascii_case("hl") && (is_sb16 || is_priv16_unique) {
+                    let mut found_16: Option<(usize, String)> = None;
+                    let mut crossed_syn: Vec<String> = Vec::new();
+                    for j in (i + 1)..end {
+                        match &kinds[j] {
+                            RuleKind::EmptyOrComment => {
+                                if lines[j].is_barrier() {
+                                    break;
+                                }
+                            }
+                            RuleKind::Label(lbl) => {
+                                if is_bb_label(lbl)
+                                    || span_label_refs
+                                        .get(lbl)
+                                        .is_some_and(|&(mn, _)| mn <= i)
+                                {
+                                    break;
+                                }
+                                crossed_syn.push(lbl.clone());
+                            }
+                            RuleKind::Directive => break,
+                            RuleKind::Inst {
+                                mnemonic: m2,
+                                ops: ops2, .. } => {
+                                if m2 == "ld"
+                                    && ops2.len() == 2
+                                    && let Some(ra) = memory_address(&ops2[1])
+                                    && (ra == addr
+                                        || (ra == addr.add(1) && ops2[0].eq_ignore_ascii_case("a")))
+                                {
+                                    let dst = ops2[0].trim().to_ascii_lowercase();
+                                    let is_8_ok = dst == "a" && (ra == addr || ra == addr.add(1));
+                                    let tag = if ra == addr.add(1) {
+                                        "a_hi".to_string()
+                                    } else {
+                                        dst
+                                    };
+                                    if (matches!(tag.as_str(), "de" | "hl") || is_8_ok)
+                                        && crossed_syn.iter().all(|l| {
+                                            span_label_refs
+                                                .get(l)
+                                                .is_none_or(|&(mn, mx)| mn > i && mx < j)
+                                        })
+                                    {
+                                        found_16 = Some((j, tag));
+                                    }
+                                    break;
+                                }
+                                if matches!(
+                                    m2.as_str(),
+                                    "call" | "rst" | "jp" | "jr" | "djnz" | "ret" | "reti"
+                                        | "retn" | "halt" | "exx"
+                                ) {
+                                    break;
+                                }
+                                if inst_touches_mem_range_sz(&kinds[j], addr, 2) {
+                                    break;
+                                }
+                                if inst_reads_writes_reg8(&kinds[j], 'd') != (false, false)
+                                    || inst_reads_writes_reg8(&kinds[j], 'e') != (false, false)
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if let Some((load_idx, load_dst)) = found_16
+                        && (is_priv16_unique
+                            || sb_slot_dead_after_load(&kinds, &label_pos, load_idx, end, addr, 2))
+                    {
+                        if load_dst == "a" || load_dst == "a_hi" {
+                            let src_hl = if load_dst == "a_hi" { 'h' } else { 'l' };
+                            let mut did_promote = false;
+                            for r in ['e', 'd'] {
+                                let untouched = ((i + 1)..load_idx).all(|k| {
+                                    inst_reads_writes_reg8(&kinds[k], r) == (false, false)
+                                });
+                                if untouched
+                                    && reg8_dead_after(lines, start, end, load_idx + 1, r)
+                                {
+                                    replace.insert(i, vec![LirLine::from(b::build(b::Opcode::Ld, vec![b::arg(&(r)), b::arg(&(src_hl))]))]);
+                                    replace.insert(load_idx, vec![LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::A), b::arg(&(r))]))]);
+                                    changed = true;
+                                    did_promote = true;
+                                    break;
+                                }
+                            }
+                            if did_promote {
+                                i = load_idx + 1;
+                                continue;
+                            }
+                        } else if load_dst == "de" {
+                            let store_repl = if hl_overwritten_before_read(lines, i + 1, load_idx) {
+                                vec![LirLine::from(b::build(b::Opcode::Ex, vec![b::Arg::R16(crate::lir::Reg16::DE), b::Arg::R16(crate::lir::Reg16::HL)]))]
+                            } else {
+                                vec![LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::D), b::Arg::R8(crate::lir::Reg8::H)])), LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::E), b::Arg::R8(crate::lir::Reg8::L)]))]
+                            };
+                            replace.insert(i, store_repl);
+                            replace.insert(load_idx, Vec::new());
+                            changed = true;
+                            i = load_idx + 1;
+                            continue;
+                        } else if load_dst == "hl"
+                            && reg_pair_dead_after(lines, start, end, load_idx + 1, 'd', 'e')
+                        {
+                            let store_repl = if hl_overwritten_before_read(lines, i + 1, load_idx) {
+                                vec![LirLine::from(b::build(b::Opcode::Ex, vec![b::Arg::R16(crate::lir::Reg16::DE), b::Arg::R16(crate::lir::Reg16::HL)]))]
+                            } else {
+                                vec![LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::D), b::Arg::R8(crate::lir::Reg8::H)])), LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::E), b::Arg::R8(crate::lir::Reg8::L)]))]
+                            };
+                            replace.insert(i, store_repl);
+                            replace.insert(load_idx, vec![LirLine::from(b::build(b::Opcode::Ex, vec![b::Arg::R16(crate::lir::Reg16::DE), b::Arg::R16(crate::lir::Reg16::HL)]))]);
+                            changed = true;
+                            i = load_idx + 1;
+                            continue;
+                        }
+                    }
+                } else if ops[1].eq_ignore_ascii_case("a") && (is_sb8 || is_priv8_unique) {
+                    let mut found_8: Option<(usize, char)> = None;
+                    let mut crossed_syn: Vec<String> = Vec::new();
+                    for j in (i + 1)..end {
+                        match &kinds[j] {
+                            RuleKind::EmptyOrComment => {
+                                if lines[j].is_barrier() {
+                                    break;
+                                }
+                            }
+                            RuleKind::Label(lbl) => {
+                                if is_bb_label(lbl)
+                                    || span_label_refs
+                                        .get(lbl)
+                                        .is_some_and(|&(mn, _)| mn <= i)
+                                {
+                                    break;
+                                }
+                                crossed_syn.push(lbl.clone());
+                            }
+                            RuleKind::Directive => break,
+                            RuleKind::Inst {
+                                mnemonic: m2,
+                                ops: ops2, .. } => {
+                                if m2 == "ld"
+                                    && ops2.len() == 2
+                                    && memory_address(&ops2[1]) == Some(addr)
+                                {
+                                    let dst = ops2[0].trim().to_ascii_lowercase();
+                                    if dst.len() == 1
+                                        && matches!(
+                                            dst.as_str(),
+                                            "a" | "b" | "c" | "d" | "e" | "h" | "l"
+                                        )
+                                        && crossed_syn.iter().all(|l| {
+                                            span_label_refs
+                                                .get(l)
+                                                .is_none_or(|&(mn, mx)| mn > i && mx < j)
+                                        })
+                                    {
+                                        found_8 = Some((j, dst.chars().next().unwrap()));
+                                    }
+                                    break;
+                                }
+                                if matches!(
+                                    m2.as_str(),
+                                    "call" | "rst" | "jp" | "jr" | "djnz" | "ret" | "reti"
+                                        | "retn" | "halt" | "exx"
+                                ) {
+                                    break;
+                                }
+                                if inst_touches_mem_range_sz(&kinds[j], addr, 1) {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if let Some((load_idx, dst_char)) = found_8
+                        && (is_priv8_unique
+                            || sb_slot_dead_after_load(&kinds, &label_pos, load_idx, end, addr, 1))
+                    {
+                        let reg_order = if dst_char == 'd' { ['d', 'e'] } else { ['e', 'd'] };
+                        let mut promoted = false;
+                        for r in reg_order {
+                            let untouched = ((i + 1)..load_idx).all(|k| {
+                                inst_reads_writes_reg8(&kinds[k], r) == (false, false)
+                            });
+                            if untouched
+                                && (dst_char == r
+                                    || reg8_dead_after(lines, start, end, load_idx + 1, r))
+                            {
+                                replace.insert(i, vec![LirLine::from(b::build(b::Opcode::Ld, vec![b::arg(&(r)), b::Arg::R8(crate::lir::Reg8::A)]))]);
+                                replace.insert(
+                                    load_idx,
+                                    if dst_char == r {
+                                        Vec::new()
+                                    } else {
+                                        vec![LirLine::from(b::build(b::Opcode::Ld, vec![b::arg(&(dst_char)), b::arg(&(r))]))]
+                                    },
+                                );
+                                changed = true;
+                                i = load_idx + 1;
+                                promoted = true;
+                                break;
+                            }
+                        }
+                        if promoted {
+                            continue;
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+
+        for (idx, line) in lines[..end].iter().enumerate().skip(start) {
+            if let Some(repl) = replace.remove(&idx) {
+                out.extend(repl);
+            } else {
+                out.push(line.clone());
+            }
+        }
+    }
+
+    (out, changed)
+}
+
+/// Promotes a single-write / single-read 16-bit private RAM spill (`ld (S), hl` ... `ld hl/de/bc, (S)`)
+/// within the same basic block to `BC` (`ld b, h; ld c, l` ... `ld h, b; ld l, c`) whenever
+/// `BC` is untouched in between, `BC` is dead afterward (or overwritten by `ld bc, (S)`),
+/// and `S` is referenced nowhere else in the function (or is single-block scratch dead after load).
+pub(super) fn promote_single_block_spills_to_bc(
+    lines: &[LirLine],
+    fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
+    fn_sb_ranges: &HashMap<String, (u16, u16)>,
+    no_bc_fns: &HashSet<String>,
+) -> (LineBuffer, bool) {
+    let uchiguri_base = detect_uchiguri_base(lines);
+    let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
+    let label_pos = build_label_positions(&kinds);
+    let fn_spans = partition_fn_spans(&kinds, fn_private_ranges);
+
+    let mut out: LineBuffer = LineBuffer::with_capacity(lines.len());
+    let mut changed = false;
+
+    for (start, end, range_opt) in fn_spans {
+        let Some(ranges) = range_opt.filter(|r| !r.is_empty()) else {
+            out.extend_from_slice(&lines[start..end]);
+            continue;
+        };
+        let is_no_bc = matches!(&kinds[start], RuleKind::Label(l) if no_bc_fns.contains(l));
+        if is_no_bc {
+            out.extend_from_slice(&lines[start..end]);
+            continue;
+        }
+        let sb_range = if let RuleKind::Label(lbl) = &kinds[start] {
+            fn_sb_ranges.get(lbl).copied()
+        } else {
+            None
+        };
+
+        // Count all memory references (reads and writes) to each address in this function.
+        let mut ref_count: HashMap<MemAddr, usize> = HashMap::new();
+        for kind in &kinds[start..end] {
+            if let RuleKind::Inst { mnemonic, ops, .. } = kind
+                && mnemonic == "ld"
+                && ops.len() == 2
+            {
+                for op in ops {
+                    if let Some(a) = memory_address(op) {
+                        *ref_count.entry(a).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+
+        // Map line indices to replacement lines when a pair is promoted.
+        let mut replace: HashMap<usize, Vec<LirLine>> = HashMap::new();
+        let mut in_guarded = false;
+        let mut i = start;
+        while i < end {
+            if matches!(kinds[i], RuleKind::EmptyOrComment) {
+                let t = lines[i].annotations.region;
+                if t == Some(LirRegion::VolatileBegin) || t == Some(LirRegion::AsmBegin) {
+                    in_guarded = true;
+                } else if t == Some(LirRegion::VolatileEnd) || t == Some(LirRegion::AsmEnd) {
+                    in_guarded = false;
+                }
+                i += 1;
+                continue;
+            }
+            if in_guarded {
+                i += 1;
+                continue;
+            }
+            if let RuleKind::Inst { mnemonic, ops, .. } = &kinds[i]
+                && mnemonic == "ld"
+                && ops.len() == 2
+                && let Some(addr) = memory_address(&ops[0])
+                && ops[1].eq_ignore_ascii_case("hl")
+                && in_private_ranges(addr, uchiguri_base, ranges)
+                && ref_count.get(&addr.add(1)).copied().unwrap_or(0) == 0
+                && addr.sub_one().is_none_or(|prev| ref_count.get(&prev).copied().unwrap_or(0) == 0)
+            {
+                let is_sb =
+                    sb_range.is_some_and(|(lo, hi)| addr_in_sb(addr, uchiguri_base, 2, lo, hi));
+                let is_fn_unique = ref_count.get(&addr).copied() == Some(2);
+                if is_sb || is_fn_unique {
+                    // Scan forward in the same basic block for the matching `ld hl/de/bc, (addr)`
+                    let mut found_read: Option<(usize, String)> = None;
+                    for j in (i + 1)..end {
+                        match &kinds[j] {
+                            RuleKind::Label(_) | RuleKind::Directive => break,
+                            RuleKind::EmptyOrComment => {
+                                if lines[j].is_barrier() {
+                                    break;
+                                }
+                            }
+                            RuleKind::Inst {
+                                mnemonic: m2,
+                                ops: ops2, .. } => {
+                                if m2 == "ld"
+                                    && ops2.len() == 2
+                                    && memory_address(&ops2[1]) == Some(addr)
+                                {
+                                    let dst = ops2[0].trim().to_ascii_lowercase();
+                                    if matches!(dst.as_str(), "hl" | "de" | "bc") {
+                                        found_read = Some((j, dst));
+                                    }
+                                    break;
+                                }
+                                if matches!(
+                                    m2.as_str(),
+                                    "call" | "rst" | "jp" | "jr" | "djnz" | "ret" | "reti"
+                                        | "retn" | "halt" | "exx"
+                                ) {
+                                    break;
+                                }
+                                if inst_reads_writes_reg8(&kinds[j], 'b') != (false, false)
+                                    || inst_reads_writes_reg8(&kinds[j], 'c') != (false, false)
+                                {
+                                    break;
+                                }
+                                if inst_touches_mem_range_sz(&kinds[j], addr, 2) {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if let Some((j, load_dst)) = found_read
+                        && (is_fn_unique
+                            || sb_slot_dead_after_load(&kinds, &label_pos, j, end, addr, 2))
+                        && (load_dst == "bc"
+                            || reg_pair_dead_after(lines, start, end, j + 1, 'b', 'c'))
+                    {
+                        replace.insert(i, vec![LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::B), b::Arg::R8(crate::lir::Reg8::H)])), LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::C), b::Arg::R8(crate::lir::Reg8::L)]))]);
+                        let load_repl = match load_dst.as_str() {
+                            "bc" => Vec::new(),
+                            "hl" => vec![LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::H), b::Arg::R8(crate::lir::Reg8::B)])), LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::L), b::Arg::R8(crate::lir::Reg8::C)]))],
+                            "de" => vec![LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::D), b::Arg::R8(crate::lir::Reg8::B)])), LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::E), b::Arg::R8(crate::lir::Reg8::C)]))],
+                            _ => unreachable!(),
+                        };
+                        replace.insert(j, load_repl);
+                        changed = true;
+                        i = j + 1;
+                        continue;
+                    }
+                }
+            }
+            i += 1;
+        }
+
+        for (idx, line) in lines[..end].iter().enumerate().skip(start) {
+            if let Some(repl) = replace.remove(&idx) {
+                out.extend(repl);
+            } else {
+                out.push(line.clone());
+            }
+        }
+    }
+
+    (out, changed)
+}
+
+
+#[derive(Clone, Copy)]
+enum StackSpillKind {
+    Reg16(&'static str),
+    RegA,
+}
+
+impl StackSpillKind {
+    fn from_reg(op: &str) -> Option<Self> {
+        if op.eq_ignore_ascii_case("hl") {
+            Some(Self::Reg16("hl"))
+        } else if op.eq_ignore_ascii_case("de") {
+            Some(Self::Reg16("de"))
+        } else if op.eq_ignore_ascii_case("bc") {
+            Some(Self::Reg16("bc"))
+        } else if op.eq_ignore_ascii_case("a") {
+            Some(Self::RegA)
+        } else {
+            None
+        }
+    }
+
+    fn width(self) -> u16 {
+        match self {
+            Self::Reg16(_) => 2,
+            Self::RegA => 1,
+        }
+    }
+
+    fn lo_reg8(self) -> &'static str {
+        match self {
+            Self::Reg16("hl") => "l",
+            Self::Reg16("de") => "e",
+            Self::Reg16("bc") => "c",
+            _ => "a",
+        }
+    }
+
+    fn push_lines(self) -> Vec<LirLine> {
+        match self {
+            Self::Reg16(r) => vec![LirLine::from(b::build(b::Opcode::Push, vec![b::arg(&(r))]))],
+            Self::RegA => vec![LirLine::from(b::build(b::Opcode::Push, vec![b::Arg::R16(crate::lir::Reg16::AF)]))],
+        }
+    }
+
+    fn pop_lines(self) -> Vec<LirLine> {
+        match self {
+            Self::Reg16(r) => vec![LirLine::from(b::build(b::Opcode::Pop, vec![b::arg(&(r))]))],
+            Self::RegA => vec![LirLine::from(b::build(b::Opcode::Pop, vec![b::Arg::R16(crate::lir::Reg16::AF)]))],
+        }
+    }
+}
+
+/// Returns `true` if `pop af` at `load_idx` cannot observe/corrupt live CPU flags.
+fn pop_af_flags_safe(kinds: &[RuleKind], start: usize) -> bool {
+    let mut k = start;
+    while k < kinds.len() {
+        match &kinds[k] {
+            RuleKind::EmptyOrComment => k += 1,
+            RuleKind::Label(_) | RuleKind::Directive => return false,
+            kind @ RuleKind::Inst { mnemonic, ops, .. } => {
+                if reads_flags(kind)
+                    || (mnemonic == "ex" && ops.first().is_some_and(|o| o.eq_ignore_ascii_case("af")))
+                {
+                    return false;
+                }
+                if clobbers_all_flags(kind) {
+                    return true;
+                }
+                if (matches!(mnemonic.as_str(), "ret" | "reti") && ops.is_empty())
+                    || (matches!(mnemonic.as_str(), "call") && ops.len() == 1)
+                    || (matches!(mnemonic.as_str(), "jp" | "jr")
+                        && ops.len() == 1
+                        && is_bb_label(&ops[0]))
+                {
+                    return true;
+                }
+                if matches!(
+                    mnemonic.as_str(),
+                    "ld" | "push" | "pop" | "ex" | "nop" | "di" | "ei" | "out" | "inc" | "dec"
+                ) {
+                    k += 1;
+                    continue;
+                }
+                return false;
+            }
+        }
+    }
+    false
+}
+
+/// Promotes remaining balanced, LIFO-nested single-block scratch spills (`ld (nn), hl/de/bc/a`
+/// ... `ld hl/de/bc/a, (nn)`) in `fn_sb_ranges` and function-unique private locals to `push`/`pop`
+/// (including 16-bit store -> 8-bit load spills via `push af`/`pop af` or `push rr`/`pop af`).
+pub(super) fn promote_single_block_spills_to_stack(
+    lines: &[LirLine],
+    fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
+    fn_sb_ranges: &HashMap<String, (u16, u16)>,
+) -> (LineBuffer, bool) {
+    let uchiguri_base = detect_uchiguri_base(lines);
+    let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
+    let label_pos = build_label_positions(&kinds);
+    let mut combined_ranges: HashMap<String, Vec<(u16, u16)>> = fn_private_ranges.clone();
+    for (k, &r) in fn_sb_ranges {
+        combined_ranges.entry(k.clone()).or_insert_with(|| vec![r]);
+    }
+    let fn_spans = partition_fn_spans(&kinds, &combined_ranges);
+
+    let mut out: LineBuffer = LineBuffer::with_capacity(lines.len());
+    let mut changed = false;
+
+    for (start, end, _) in fn_spans {
+        let sb_range = if let RuleKind::Label(lbl) = &kinds[start] {
+            fn_sb_ranges.get(lbl).copied()
+        } else {
+            None
+        };
+        let priv_ranges = if let RuleKind::Label(lbl) = &kinds[start] {
+            fn_private_ranges.get(lbl).map(Vec::as_slice)
+        } else {
+            None
+        };
+        if sb_range.is_none() && priv_ranges.is_none_or(|r| r.is_empty()) {
+            out.extend_from_slice(&lines[start..end]);
+            continue;
+        }
+
+        let mut ref_count: HashMap<MemAddr, usize> = HashMap::new();
+        let mut imm_taken_ranges: Vec<(u16, u16)> = Vec::new();
+        for kind in &kinds[start..end] {
+            if let RuleKind::Inst { mnemonic, ops, .. } = kind
+                && mnemonic == "ld"
+                && ops.len() == 2
+            {
+                for op in ops {
+                    if let Some(a) = memory_address(op) {
+                        *ref_count.entry(a).or_insert(0) += 1;
+                    }
+                }
+                if let Some(pr) = priv_ranges {
+                    let abs_imm = if uchiguri_base.is_none() {
+                        immediate_value(&ops[1]).filter(|&imm| in_ranges(imm, pr))
+                    } else {
+                        uchiguri_base.and_then(|base| {
+                            uchiguri_immediate(&ops[1])
+                                .map(|off| base.wrapping_add(off))
+                                .filter(|&imm| in_ranges(imm, pr))
+                        })
+                    };
+                    if let Some(imm) = abs_imm {
+                        for &(rlo, rhi) in pr {
+                            if imm >= rlo && imm < rhi {
+                                imm_taken_ranges.push((rlo, rhi));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut replace: HashMap<usize, Vec<LirLine>> = HashMap::new();
+        // Partition the function into straight-line intra-block regions separated by labels/directives.
+        let mut reg_start = start;
+        while reg_start < end {
+            if matches!(kinds[reg_start], RuleKind::Label(_) | RuleKind::Directive) {
+                reg_start += 1;
+                continue;
+            }
+            let mut reg_end = reg_start;
+            while reg_end < end
+                && !matches!(kinds[reg_end], RuleKind::Label(_) | RuleKind::Directive)
+            {
+                reg_end += 1;
+            }
+
+            #[derive(Clone)]
+            struct StackCand {
+                store_idx: usize,
+                load_idx: usize,
+                push: Vec<LirLine>,
+                pop: Vec<LirLine>,
+            }
+            let mut cands: Vec<StackCand> = Vec::new();
+
+            for i in reg_start..reg_end {
+                let RuleKind::Inst { mnemonic, ops, .. } = &kinds[i] else {
+                    continue;
+                };
+                if mnemonic != "ld" || ops.len() != 2 {
+                    continue;
+                }
+                let Some(addr) = memory_address(&ops[0]) else {
+                    continue;
+                };
+                let Some(store_kind) = StackSpillKind::from_reg(&ops[1]) else {
+                    continue;
+                };
+                let sz = store_kind.width();
+                let is_sb =
+                    sb_range.is_some_and(|(lo, hi)| addr_in_sb(addr, uchiguri_base, sz, lo, hi));
+                let is_priv_safe = priv_ranges.is_some_and(|pr| {
+                    in_private_ranges(addr, uchiguri_base, pr)
+                        && !in_private_ranges(addr, uchiguri_base, &imm_taken_ranges)
+                        && addr
+                            .sub_one()
+                            .is_none_or(|p| ref_count.get(&p).copied().unwrap_or(0) == 0)
+                });
+                if !is_sb && !is_priv_safe {
+                    continue;
+                }
+
+                let mut depth: isize = 0;
+                let mut found: Option<(usize, StackSpillKind, bool)> = None;
+                for (j, kind_j) in kinds[..reg_end].iter().enumerate().skip(i + 1) {
+                    let RuleKind::Inst {
+                        mnemonic: m2,
+                        ops: ops2, .. } = kind_j
+                    else {
+                        continue;
+                    };
+                    // Abort on any branch, jump, return, or SP mutation.
+                    if matches!(
+                        m2.as_str(),
+                        "jp" | "jr" | "djnz" | "ret" | "reti" | "retn" | "halt" | "rst"
+                    ) {
+                        break;
+                    }
+                    if m2 == "call" && ops2.len() != 1 {
+                        break; // conditional call
+                    }
+                    if m2 == "ld" && ops2.first().is_some_and(|o| o.eq_ignore_ascii_case("sp")) {
+                        break;
+                    }
+                    if ops2.iter().any(|o| o.eq_ignore_ascii_case("(sp)"))
+                        || ((m2 == "add" || m2 == "inc" || m2 == "dec")
+                            && ops2.first().is_some_and(|o| o.eq_ignore_ascii_case("sp")))
+                    {
+                        break;
+                    }
+
+                    if m2 == "push" {
+                        depth += 1;
+                        continue;
+                    }
+                    if m2 == "pop" {
+                        depth -= 1;
+                        if depth < 0 {
+                            break;
+                        }
+                        continue;
+                    }
+
+                    if m2 == "ld" && ops2.len() == 2 {
+                        if let Some(load_addr) = memory_address(&ops2[1])
+                            && mem_ranges_overlap(load_addr, reg_byte_width(&ops2[0]), addr, sz)
+                        {
+                            if depth == 0
+                                && let Some(lk) = StackSpillKind::from_reg(&ops2[0])
+                            {
+                                if load_addr == addr && lk.width() == sz {
+                                    found = Some((j, lk, false));
+                                } else if sz == 2
+                                    && matches!(lk, StackSpillKind::RegA)
+                                    && (load_addr == addr || load_addr == addr.add(1))
+                                {
+                                    found = Some((j, lk, load_addr == addr.add(1)));
+                                }
+                            }
+                            break;
+                        }
+                        if let Some(st_addr) = memory_address(&ops2[0])
+                            && mem_ranges_overlap(st_addr, reg_byte_width(&ops2[1]), addr, sz)
+                        {
+                            break;
+                        }
+                    }
+                }
+
+                let Some((load_idx, load_kind, is_hi_byte)) = found else {
+                    continue;
+                };
+
+                let is_fn_unique = is_priv_safe
+                    && if is_hi_byte {
+                        ref_count.get(&addr).copied() == Some(1)
+                            && ref_count.get(&addr.add(1)).copied() == Some(1)
+                    } else {
+                        ref_count.get(&addr).copied() == Some(2)
+                            && (sz == 1 || ref_count.get(&addr.add(1)).copied().unwrap_or(0) == 0)
+                    };
+                if !is_sb && !is_fn_unique {
+                    continue;
+                }
+
+                // Verify `[addr, addr + sz)` is not read again after `load_idx` before overwrite or BB end.
+                if is_sb && !sb_slot_dead_after_load(&kinds, &label_pos, load_idx, end, addr, sz) {
+                    continue;
+                }
+
+                if matches!(load_kind, StackSpillKind::RegA)
+                    && !pop_af_flags_safe(&kinds[..reg_end], load_idx + 1)
+                {
+                    continue;
+                }
+
+                let (push_lines, pop_lines) = if sz == 2 && matches!(load_kind, StackSpillKind::RegA) {
+                    if is_hi_byte {
+                        (store_kind.push_lines(), vec![LirLine::from(b::build(b::Opcode::Pop, vec![b::Arg::R16(crate::lir::Reg16::AF)]))])
+                    } else {
+                        if !reg_a_dead_after(&kinds[..reg_end], &label_pos, i + 1) {
+                            continue;
+                        }
+                        (
+                            vec![
+                                LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::A), b::arg(&(store_kind.lo_reg8()))])),
+                                LirLine::from(b::build(b::Opcode::Push, vec![b::Arg::R16(crate::lir::Reg16::AF)])),
+                            ],
+                            vec![LirLine::from(b::build(b::Opcode::Pop, vec![b::Arg::R16(crate::lir::Reg16::AF)]))],
+                        )
+                    }
+                } else {
+                    (store_kind.push_lines(), load_kind.pop_lines())
+                };
+
+                cands.push(StackCand {
+                    store_idx: i,
+                    load_idx,
+                    push: push_lines,
+                    pop: pop_lines,
+                });
+            }
+
+            // Select a maximal strictly LIFO-nested / disjoint subset (innermost first).
+            cands.sort_by_key(|c| (c.load_idx - c.store_idx, c.store_idx));
+            let mut chosen: Vec<(usize, usize)> = Vec::new();
+            for c in cands {
+                let compatible = chosen.iter().all(|&(cs, cl)| {
+                    c.load_idx < cs
+                        || cl < c.store_idx
+                        || (cs < c.store_idx && c.load_idx < cl)
+                        || (c.store_idx < cs && cl < c.load_idx)
+                });
+                if compatible {
+                    chosen.push((c.store_idx, c.load_idx));
+                    replace.insert(c.store_idx, c.push);
+                    replace.insert(c.load_idx, c.pop);
+                    changed = true;
+                }
+            }
+
+            reg_start = reg_end;
+        }
+
+        for (idx, line) in lines[..end].iter().enumerate().skip(start) {
+            if let Some(repl) = replace.remove(&idx) {
+                out.extend(repl);
+            } else {
+                out.push(line.clone());
+            }
+        }
+    }
+
+    (out, changed)
+}
+
+
+/// Forward store-to-store copy coalescing for single-block scratch spills (#67-4):
+///
+/// Rewrites:
+/// ```asm
+///     ld (S1), a          ; S1 is a single-block scratch slot
+///     ...                 ; straight-line, does not touch S1 or S2 (and no aliasing write)
+///     ld a, (S1)          ; last read of S1
+///     ld (S2), a
+/// ```
+/// Hoists `ld b, 0x00` and replaces `ld h, 0` / `ld d, 0` with `ld h, b` / `ld d, b` (1 B, 4 T
+/// vs 2 B, 7 T) when `B` is completely untouched and at least 3 zero-high-byte loads appear in a
+/// function (or straight-line span) whose `BC` is already clobbered (`!no_bc_fns`) (#194).
+pub(super) fn hoist_zero_reg_b(
+    lines: &[LirLine],
+    fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
+    no_bc_fns: &HashSet<String>,
+) -> LineBuffer {
+    let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
+    let fn_spans = partition_fn_spans(&kinds, fn_private_ranges);
+    let mut out: LineBuffer = LineBuffer::with_capacity(lines.len() + 16);
+
+    let inst_touches_b = |kind: &RuleKind| -> bool {
+        match kind {
+            RuleKind::Inst { mnemonic, ops, inst } => {
+                if matches!(inst, LirInst::Raw(_)) {
+                    return true;
+                }
+                if matches!(
+                    mnemonic.as_str(),
+                    "djnz"
+                        | "ldir"
+                        | "lddr"
+                        | "ldi"
+                        | "ldd"
+                        | "cpir"
+                        | "cpdr"
+                        | "cpi"
+                        | "cpd"
+                        | "inir"
+                        | "indr"
+                        | "ini"
+                        | "ind"
+                        | "otir"
+                        | "otdr"
+                        | "outi"
+                        | "outd"
+                        | "exx"
+                        | "reti"
+                        | "retn"
+                        | "rst"
+                        | "di"
+                        | "ei"
+                ) {
+                    return true;
+                }
+                if matches!(mnemonic.as_str(), "in" | "out")
+                    && ops.iter().any(|op| op.trim().eq_ignore_ascii_case("(c)"))
+                {
+                    return true;
+                }
+                ops.iter().any(|op| {
+                    let t = op.trim();
+                    t.eq_ignore_ascii_case("b")
+                        || t.eq_ignore_ascii_case("bc")
+                        || t.eq_ignore_ascii_case("(bc)")
+                })
+            }
+            RuleKind::Directive => true,
+            _ => false,
+        }
+    };
+
+    let zero_hi_reg = |kind: &RuleKind| -> Option<crate::lir::Reg8> {
+        if let RuleKind::Inst { mnemonic, ops, .. } = kind
+            && mnemonic == "ld"
+            && ops.len() == 2
+            && is_zero_imm(&ops[1])
+        {
+            match ops[0].trim() {
+                "h" => Some(crate::lir::Reg8::H),
+                "d" => Some(crate::lir::Reg8::D),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    };
+
+    let ld_b_0 = || {
+        LirLine::from(b::build(
+            b::Opcode::Ld,
+            vec![b::r8(crate::lir::Reg8::B), b::imm(0)],
+        ))
+    };
+    let ld_r_b = |r: crate::lir::Reg8| {
+        LirLine::from(b::build(
+            b::Opcode::Ld,
+            vec![b::r8(r), b::r8(crate::lir::Reg8::B)],
+        ))
+    };
+
+    for (start, end, range_opt) in fn_spans {
+        let fn_lbl = match &kinds[start] {
+            RuleKind::Label(l) => Some(l.as_str()),
+            _ => None,
+        };
+        let eligible_fn = fn_lbl.is_some_and(|l| {
+            range_opt.is_some()
+                && !no_bc_fns.contains(l)
+                && !l.starts_with("__aun_")
+                && !l.contains("_disp_")
+                && !l.contains("_vtbl_")
+        });
+        if !eligible_fn {
+            out.extend_from_slice(&lines[start..end]);
+            continue;
+        }
+
+        // Case A: whole-function hoist when B is never touched and every call preserves BC.
+        let mut any_touches_b = false;
+        let mut any_clobber_call = false;
+        let mut zero_hi_count = 0usize;
+        for kind in &kinds[start + 1..end] {
+            if inst_touches_b(kind) {
+                any_touches_b = true;
+            }
+            if let RuleKind::Inst { mnemonic, ops, .. } = kind {
+                if mnemonic == "call" {
+                    let target = ops.last().map(|s| s.trim()).unwrap_or("");
+                    if !no_bc_fns.contains(target) {
+                        any_clobber_call = true;
+                    }
+                } else if mnemonic == "jp"
+                    && ops.first().is_some_and(|o| o.trim().starts_with('('))
+                {
+                    any_clobber_call = true;
+                }
+            }
+            if zero_hi_reg(kind).is_some() {
+                zero_hi_count += 1;
+            }
+        }
+
+        if any_touches_b {
+            out.extend_from_slice(&lines[start..end]);
+            continue;
+        }
+
+        if !any_clobber_call && zero_hi_count >= 3 {
+            out.push(lines[start].clone());
+            out.push(ld_b_0());
+            for i in start + 1..end {
+                if let Some(r) = zero_hi_reg(&kinds[i]) {
+                    out.push(ld_r_b(r));
+                } else {
+                    out.push(lines[i].clone());
+                }
+            }
+            continue;
+        }
+
+        // Case B: per-straight-line-span hoist between labels, calls, and branches.
+        let mut i = start;
+        while i < end {
+            if !matches!(kinds[i], RuleKind::Inst { .. }) {
+                out.push(lines[i].clone());
+                i += 1;
+                continue;
+            }
+            let span_start = i;
+            let mut span_touches_b = false;
+            let mut first_zero: Option<usize> = None;
+            let mut span_zeros = 0usize;
+            while i < end {
+                match &kinds[i] {
+                    RuleKind::Inst { mnemonic, .. } => {
+                        let is_cf = matches!(
+                            mnemonic.as_str(),
+                            "call" | "jp" | "jr" | "ret" | "reti" | "retn" | "djnz" | "rst"
+                        );
+                        if is_cf {
+                            break;
+                        }
+                        if inst_touches_b(&kinds[i]) {
+                            span_touches_b = true;
+                        }
+                        if zero_hi_reg(&kinds[i]).is_some() {
+                            if first_zero.is_none() {
+                                first_zero = Some(i);
+                            }
+                            span_zeros += 1;
+                        }
+                        i += 1;
+                    }
+                    RuleKind::EmptyOrComment => {
+                        i += 1;
+                    }
+                    _ => break,
+                }
+            }
+            let span_end = i;
+            if !span_touches_b && span_zeros >= 3 && let Some(fz) = first_zero {
+                for j in span_start..span_end {
+                    if j == fz {
+                        out.push(ld_b_0());
+                    }
+                    if let Some(r) = zero_hi_reg(&kinds[j]) {
+                        out.push(ld_r_b(r));
+                    } else {
+                        out.push(lines[j].clone());
+                    }
+                }
+            } else {
+                out.extend_from_slice(&lines[span_start..span_end]);
+            }
+            if i < end && matches!(kinds[i], RuleKind::Inst { .. }) {
+                out.push(lines[i].clone());
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod memory_effect_tests {
+    use super::*;
+    use crate::lir::{Reg16,SymExpr};
+
+    #[test]
+    fn fixed_memory_queries_take_word_widths_from_shared_effects() {
+        for pair in [Reg16::BC,Reg16::DE,Reg16::HL,Reg16::IX,Reg16::IY,Reg16::SP] {
+            for inst in [
+                LirInst::St16Mem{addr:SymExpr::Addr(0xffff),src:pair},
+                LirInst::Ld16Mem{dst:pair,addr:SymExpr::Addr(0xffff)},
+            ] {
+                let kind=rule_view(&LirLine::from(inst));
+                assert!(inst_touches_mem_range_sz(&kind,MemAddr::Fixed(0),1));
+                assert!(!inst_touches_mem_range_sz(&kind,MemAddr::Fixed(1),1));
+            }
+        }
+    }
+}

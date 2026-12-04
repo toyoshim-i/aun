@@ -1,0 +1,326 @@
+use super::*;
+
+impl Checker {
+    pub(in crate::check) fn resolve_addr_space(&self, name: &str) -> Option<IrAddrSpace> {
+        self.program
+            .target
+            .as_ref()
+            .and_then(|t| {
+                t.spaces
+                    .iter()
+                    .find(|s| s.name == name)
+                    .map(|s| s.kind)
+                    .or_else(|| {
+                        t.bank_groups
+                            .iter()
+                            .any(|bg| bg.banks.iter().any(|b| b.name == name))
+                            .then_some(IrAddrSpace::Flat)
+                    })
+            })
+            .or_else(|| IrAddrSpace::parse_name(name))
+    }
+
+    pub(in crate::check) fn intern_fn_ptr_sig(&mut self, sig: IrFnPtrSig) -> u32 {
+        if let Some(pos) = self.program.fn_ptr_sigs.iter().position(|s| s == &sig) {
+            return pos as u32;
+        }
+        let id = self.program.fn_ptr_sigs.len() as u32;
+        self.program.fn_ptr_sigs.push(sig);
+        id
+    }
+
+    pub(in crate::check) fn resolve_type(&mut self, ty: &TypeExpr, span: Span, allow_ref: bool) -> IrType {
+        self.resolve_type_with_range(ty, span, allow_ref).0
+    }
+
+    pub(in crate::check) fn resolve_type_with_range(
+        &mut self,
+        ty: &TypeExpr,
+        span: Span,
+        allow_ref: bool,
+    ) -> (IrType, Option<IntRange>) {
+        match ty {
+            TypeExpr::Infer => {
+                self.error(
+                    "`_` type inference is only valid in `as| _`, `as% _`, or `as! _` conversions",
+                    span,
+                );
+                (IrType::Unit, None)
+            }
+            TypeExpr::Ranged { base, min, max } => {
+                let (base_ty, base_range) = self.resolve_type_with_range(base, span, allow_ref);
+                let IrType::Int(it) = base_ty else {
+                    self.error(
+                        "range annotation `in a..=b` is only valid on integer types",
+                        span,
+                    );
+                    return (base_ty, None);
+                };
+                if *min > *max {
+                    self.error(
+                        format!("empty integer range `{min}..={max}` (lower bound exceeds upper bound)"),
+                        span,
+                    );
+                    return (base_ty, None);
+                }
+                let full = IntRange::full(it);
+                let req = IntRange::new(*min, *max);
+                if !full.contains(req) {
+                    self.error(
+                        format!(
+                            "range `{min}..={max}` does not fit in `{it}` ({}..={})",
+                            full.min, full.max
+                        ),
+                        span,
+                    );
+                    return (base_ty, None);
+                }
+                let eff = match base_range {
+                    Some(br) => match br.intersect(req) {
+                        Some(inter) => inter,
+                        None => {
+                            self.error(
+                                format!(
+                                    "range `{min}..={max}` does not overlap base range `{}..={}`",
+                                    br.min, br.max
+                                ),
+                                span,
+                            );
+                            req
+                        }
+                    },
+                    None => req,
+                };
+                (base_ty, Some(eff))
+            }
+            TypeExpr::Named(name) => {
+                if let Some((alias_ty, alias_range)) = self.type_aliases.get(name).cloned() {
+                    if !allow_ref && matches!(alias_ty, IrType::Ref { .. }) {
+                        self.error(
+                            format!("reference type alias `{name}` is not allowed in this position"),
+                            span,
+                        );
+                    }
+                    return (alias_ty, alias_range);
+                }
+                (self.resolve_type_inner(ty, span, allow_ref), None)
+            }
+            _ => (self.resolve_type_inner(ty, span, allow_ref), None),
+        }
+    }
+
+    fn resolve_type_inner(&mut self, ty: &TypeExpr, span: Span, allow_ref: bool) -> IrType {
+        match ty {
+            TypeExpr::Infer | TypeExpr::Ranged { .. } => {
+                self.resolve_type_with_range(ty, span, allow_ref).0
+            }
+            TypeExpr::Bcd { digits } => IrType::Bcd { digits: *digits },
+            TypeExpr::Unit => IrType::Unit,
+            TypeExpr::Never => IrType::Never,
+            TypeExpr::Named(name) => match name.as_str() {
+                "bool" => IrType::Bool,
+                "u8" => IrType::Int(IntType::U8),
+                "i8" => IrType::Int(IntType::I8),
+                "u16" => IrType::Int(IntType::U16),
+                "i16" => IrType::Int(IntType::I16),
+                "u32" => IrType::Int(IntType::U32),
+                "i32" => IrType::Int(IntType::I32),
+                "q8_8" => IrType::Fixed {
+                    base: IntType::I16,
+                    frac_bits: 8,
+                },
+                "q10_6" => IrType::Fixed {
+                    base: IntType::I16,
+                    frac_bits: 6,
+                },
+                "Self" => {
+                    if let Some((_, ref ty)) = self.current_self_type {
+                        ty.clone()
+                    } else if let Some(mid) = self.current_self_machine {
+                        IrType::Machine(mid)
+                    } else {
+                        self.error(
+                            "`Self` is only valid inside a `machine` or `impl` block",
+                            span,
+                        );
+                        IrType::Unit
+                    }
+                }
+                other => {
+                    if let Some(&id) = self.struct_ids.get(other) {
+                        IrType::Struct(id)
+                    } else if let Some(&id) = self.machine_ids.get(other) {
+                        IrType::Machine(id)
+                    } else if let Some(&(repr, _)) = self.enums.get(other) {
+                        IrType::Enum { name: other.to_string(), repr }
+                    } else {
+                        self.error(format!("unknown type `{other}`"), span);
+                        IrType::Unit
+                    }
+                }
+            },
+            TypeExpr::Fixed { base, frac_bits } => {
+                let base_ty = self.resolve_type(base, span, false);
+                match base_ty {
+                    IrType::Int(it) => {
+                        if *frac_bits == 0 || *frac_bits >= it.bit_width() {
+                            self.error(
+                                format!(
+                                    "invalid fractional bits `{frac_bits}` for `{it}` (must be 1..{})",
+                                    it.bit_width()
+                                ),
+                                span,
+                            );
+                        }
+                        IrType::Fixed {
+                            base: it,
+                            frac_bits: *frac_bits,
+                        }
+                    }
+                    _ => {
+                        self.error("`fixed<Base, Frac>` requires an integer Base type", span);
+                        IrType::Unit
+                    }
+                }
+            }
+            TypeExpr::Ref { mutable, inner } => {
+                if !allow_ref {
+                    self.error(
+                        "second-class references (`&T` / `&mut T`) cannot be stored in structs, statics, or returned from functions (AD-3)",
+                        span,
+                    );
+                }
+                let inner_ty = self.resolve_type(inner, span, false);
+                IrType::Ref {
+                    mutable: *mutable,
+                    inner: Box::new(inner_ty),
+                }
+            }
+            TypeExpr::VolatileRef { mutable, inner } => {
+                let inner_ty = self.resolve_type(inner, span, false);
+                if !matches!(
+                    inner_ty,
+                    IrType::Bool
+                        | IrType::Int(_)
+                        | IrType::Enum { .. }
+                        | IrType::Fixed { .. }
+                        | IrType::Handle(_)
+                ) {
+                    self.error(
+                        format!(
+                            "`&volatile` target must be a scalar type (bool, int, enum, fixed, or Handle), found `{inner_ty:?}`"
+                        ),
+                        span,
+                    );
+                }
+                IrType::VolatileRef {
+                    mutable: *mutable,
+                    inner: Box::new(inner_ty),
+                }
+            }
+            TypeExpr::FnPtr {
+                params,
+                ret,
+                requires_di,
+                requires_banks,
+                clobbers,
+            } => {
+                let resolved_params: Vec<(IrType, String)> = params
+                    .iter()
+                    .map(|(pty, reg)| (self.resolve_type(pty, span, true), reg.clone()))
+                    .collect();
+                let resolved_ret = ret
+                    .as_ref()
+                    .map(|(rty, reg)| (self.resolve_type(rty, span, false), reg.clone()));
+                let sig = IrFnPtrSig {
+                    params: resolved_params,
+                    ret: resolved_ret,
+                    clobbers: clobbers.clone(),
+                    requires_di: *requires_di,
+                    requires_banks: requires_banks.clone(),
+                    wcet_tstates: None,
+                    stack_bytes: None,
+                };
+                IrType::FnPtr(self.intern_fn_ptr_sig(sig))
+            }
+            TypeExpr::ConstSlice(inner) => {
+                let inner_ty = self.resolve_type(inner, span, false);
+                IrType::ConstSlice(Box::new(inner_ty))
+            }
+            TypeExpr::Slice { mutable, inner } => {
+                if !allow_ref {
+                    self.error(
+                        "second-class slices (`&[T]` / `&mut [T]`) cannot be stored in structs, statics, or returned (AD-3)",
+                        span,
+                    );
+                }
+                let inner_ty = self.resolve_type(inner, span, false);
+                IrType::Slice {
+                    mutable: *mutable,
+                    elem: Box::new(inner_ty),
+                }
+            }
+            TypeExpr::Array { elem, len } => {
+                let elem_ty = self.resolve_type(elem, span, false);
+                IrType::Array {
+                    elem: Box::new(elem_ty),
+                    len: *len,
+                }
+            }
+            TypeExpr::Pool { elem, capacity } => {
+                // 2-byte handles for `N >= 256` are not implemented (see the language reference).
+                if *capacity == 0 || *capacity > 255 {
+                    self.error(
+                        format!("`Pool<T, {capacity}>` capacity must be in 1..=255 for 1-byte Handle<T>"),
+                        span,
+                    );
+                }
+                let elem_ty = self.resolve_type(elem, span, false);
+                if let IrType::Machine(mid) = elem_ty
+                    && self.program.machines[mid as usize].smc
+                {
+                    self.error(
+                        format!(
+                            "`#[smc]` machine `{}` cannot be stored in `Pool` (SMC requires a singleton instance)",
+                            self.program.machines[mid as usize].name
+                        ),
+                        span,
+                    );
+                }
+                IrType::Pool {
+                    elem: Box::new(elem_ty),
+                    capacity: *capacity,
+                }
+            }
+            TypeExpr::Queue { elem, capacity } => {
+                if !capacity.is_power_of_two() || !(2..=128).contains(capacity) {
+                    self.error(
+                        format!("`Queue<T, {capacity}>` capacity must be a power of two in 2..=128"),
+                        span,
+                    );
+                }
+                let elem_ty = self.resolve_type(elem, span, false);
+                if let IrType::Machine(mid) = elem_ty
+                    && self.program.machines[mid as usize].smc
+                {
+                    self.error(
+                        format!(
+                            "`#[smc]` machine `{}` cannot be stored in `Queue` (SMC requires a singleton instance)",
+                            self.program.machines[mid as usize].name
+                        ),
+                        span,
+                    );
+                }
+                IrType::Queue {
+                    elem: Box::new(elem_ty),
+                    capacity: *capacity,
+                }
+            }
+            TypeExpr::Handle(elem) => {
+                let elem_ty = self.resolve_type(elem, span, false);
+                IrType::Handle(Box::new(elem_ty))
+            }
+        }
+    }
+
+}

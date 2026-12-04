@@ -1,0 +1,112 @@
+    use super::*;
+
+    #[test]
+    fn parse_phase1_program() {
+        let src = r#"
+            struct Vec2 {
+                x: q8_8,
+                y: q8_8,
+            }
+
+            extern "asm" {
+                fn hal_wait_vsync(prev: u8 in A) -> u16 in DE
+                    clobbers(BC, HL, F);
+                fn gfx_fill_rect_alu(col: u8 in A, y: u8 in L)
+                    requires bank(VramAlu), di
+                    clobbers(AF, BC, DE, HL);
+            }
+
+            #[test]
+            fn add_vec(a: &Vec2, out: &mut Vec2) {
+                out.x = a.x +| 1.5q8_8;
+                out.y = a.y +% 0.25q8_8;
+                io_out(0xFE, 1u8);
+                assert!(out.x.int() >= 0);
+            }
+        "#;
+
+        let file = Parser::parse_str(0, src).expect("parse should succeed");
+        assert_eq!(file.items.len(), 3);
+        assert!(matches!(file.items[0], Item::Struct(_)));
+        assert!(matches!(file.items[1], Item::ExternAsm(_)));
+        assert!(matches!(file.items[2], Item::Fn(_)));
+    }
+
+    #[test]
+    fn extern_asm_omitted_clobbers_defaults_to_caller_saved_and_empty_is_preserved() {
+        let src = r#"
+            extern "asm" {
+                fn omitted_clobbers(x: u8 in A) -> u16 in DE;
+                fn explicit_empty() clobbers();
+            }
+        "#;
+        let file = Parser::parse_str(0, src).expect("parse should succeed");
+        let Item::ExternAsm(ext) = &file.items[0] else {
+            panic!("expected ExternAsm item");
+        };
+        assert_eq!(ext.fns.len(), 2);
+        assert_eq!(ext.fns[0].clobbers, None);
+        assert_eq!(ext.fns[1].clobbers.as_deref(), Some(&[][..]));
+    }
+
+    #[test]
+    fn extern_asm_parses_no_callback_on_block_and_fn() {
+        let src = r#"
+            #[no_callback]
+            extern "asm" {
+                fn block_leaf(x: u8 in A) clobbers(BC);
+            }
+            extern "asm" {
+                #[no_callback]
+                fn fn_leaf(x: u8 in A) clobbers(BC);
+                fn normal_cb(x: u8 in A) clobbers(BC);
+            }
+        "#;
+        let file = Parser::parse_str(0, src).expect("parse should succeed");
+        let Item::ExternAsm(b0) = &file.items[0] else {
+            panic!("expected ExternAsm item 0");
+        };
+        assert_eq!(b0.attrs.len(), 1);
+        assert_eq!(b0.attrs[0].name, "no_callback");
+        let Item::ExternAsm(b1) = &file.items[1] else {
+            panic!("expected ExternAsm item 1");
+        };
+        assert!(b1.attrs.is_empty());
+        assert_eq!(b1.fns[0].attrs.len(), 1);
+        assert_eq!(b1.fns[0].attrs[0].name, "no_callback");
+        assert!(b1.fns[1].attrs.is_empty());
+    }
+
+    #[test]
+    fn parses_budget_suffix_and_loop_max_iters() {
+        let src = r#"
+            #[budget(8000T)]
+            fn a() {}
+
+            #[budget(vblank = 4500T)]
+            fn b() {
+                #[max_iters(16)]
+                while true {
+                    break;
+                }
+                #[max_iters(4)]
+                loop {
+                    break;
+                }
+                #[max_iters(8)]
+                for i in 0u8..8u8 {
+                }
+            }
+        "#;
+        let file = Parser::parse_str(0, src).expect("parse should succeed");
+        let Item::Fn(fa) = &file.items[0] else { panic!() };
+        assert_eq!(fa.attrs[0].name, "budget");
+        assert_eq!(fa.attrs[0].args, vec!["8000T"]);
+
+        let Item::Fn(fb) = &file.items[1] else { panic!() };
+        assert_eq!(fb.attrs[0].name, "budget");
+        assert_eq!(fb.attrs[0].args, vec!["vblank=4500T"]);
+        assert!(matches!(fb.body.stmts[0], Stmt::While { max_iters: Some(16), .. }));
+        assert!(matches!(fb.body.stmts[1], Stmt::Loop { max_iters: Some(4), .. }));
+        assert!(matches!(fb.body.stmts[2], Stmt::For { max_iters: Some(8), .. }));
+    }
