@@ -999,10 +999,17 @@ impl<'a> Codegen<'a> {
             targets: Vec<BlockId>,
         }
         let mut val_load_slot: HashMap<ValueId, SlotId> = HashMap::new();
+        let mut val_store_slot: HashMap<ValueId, SlotId> = HashMap::new();
         for b in &func.blocks {
             for inst in &b.insts {
-                if let IrInst::LoadLocal { dst, slot, .. } = inst {
-                    val_load_slot.insert(*dst, *slot);
+                match inst {
+                    IrInst::LoadLocal { dst, slot, .. } => {
+                        val_load_slot.insert(*dst, *slot);
+                    }
+                    IrInst::StoreLocal { slot, val, .. } => {
+                        val_store_slot.insert(*val, *slot);
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1079,7 +1086,10 @@ impl<'a> Codegen<'a> {
             if scrut_clobbered {
                 continue;
             }
-            let scrut_slot = val_load_slot.get(&scrut_val).copied();
+            let scrut_slot = val_load_slot
+                .get(&scrut_val)
+                .or_else(|| val_store_slot.get(&scrut_val))
+                .copied();
             let (arm0, mut cur_next) = if *op0 == IrBinOp::Eq {
                 (then_bb, else_bb)
             } else {
@@ -1111,7 +1121,9 @@ impl<'a> Codegen<'a> {
                 for inst in &cbb.insts {
                     match inst {
                         IrInst::ConstInt { dst, .. } | IrInst::ConstBool { dst, .. } => {
-                            if use_counts.get(dst).copied().unwrap_or(0) > 1 {
+                            if const_mem_needed.contains(dst)
+                                && use_counts.get(dst).copied().unwrap_or(0) > 1
+                            {
                                 c_ok = false;
                                 break;
                             }
