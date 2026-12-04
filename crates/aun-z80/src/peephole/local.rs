@@ -1,14 +1,28 @@
-use crate::lir::builder as b;
 use super::*;
+use crate::lir::builder as b;
 
 fn update_sp_state(kind: &RuleKind, sp_depth: &mut isize, sp_unknown: &mut bool) {
     use crate::lir::{ControlFlow, MemoryAddress, Reg16, StackEffect};
-    let RuleKind::Inst { inst, .. } = kind else { return; };
+    let RuleKind::Inst { inst, .. } = kind else {
+        return;
+    };
     let effects = inst.effects();
-    if effects.unknown { *sp_unknown = true; return; }
+    if effects.unknown {
+        *sp_unknown = true;
+        return;
+    }
     // EX (SP),rr changes the saved return-address region even though SP is unchanged.
-    if effects.stack == StackEffect::Adjust(0) && effects.memory.iter().flatten().any(|access|
-        matches!(access.address, MemoryAddress::Indirect { base: Reg16::SP, .. })) {
+    if effects.stack == StackEffect::Adjust(0)
+        && effects.memory.iter().flatten().any(|access| {
+            matches!(
+                access.address,
+                MemoryAddress::Indirect {
+                    base: Reg16::SP,
+                    ..
+                }
+            )
+        })
+    {
         *sp_unknown = true;
     }
     if effects.flow == ControlFlow::Next {
@@ -58,7 +72,10 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                         && ix_displacement(&ops[0]).is_some()
                         && is_zero_imm(&ops[1])
                     {
-                        out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::arg(&(ops[0])), b::Arg::R8(crate::lir::Reg8::A)])));
+                        out.push(LirLine::from(b::build(
+                            b::Opcode::Ld,
+                            vec![b::arg(&(ops[0])), b::Arg::R8(crate::lir::Reg8::A)],
+                        )));
                         changed = true;
                         i += 1;
                         continue;
@@ -85,30 +102,52 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
 
                 // Compute updated `a_is_zero` state for fallthrough past the instruction at `i`
                 // (used whenever we keep the original instruction or transform cleanly).
-                let next_a_is_zero = if (mnemonic == "xor"
-                    && ops.len() == 1
-                    && ops[0].eq_ignore_ascii_case("a"))
-                    || (mnemonic == "ld"
-                        && ops.len() == 2
-                        && ops[0].eq_ignore_ascii_case("a")
-                        && is_zero_imm(&ops[1]))
-                {
-                    true
-                } else { !(!a_is_zero
-                    || matches!(
-                        mnemonic.as_str(),
-                        "call" | "jp" | "jr" | "djnz" | "ret" | "reti" | "retn" | "rst"
-                            | "halt" | "exx" | "ex"
-                    )
-                    || inst_writes_a_without_reading(&kinds[i])
-                    || matches!(
-                        mnemonic.as_str(),
-                        "and" | "or" | "xor" | "sub" | "sbc" | "adc" | "add" | "neg" | "cpl"
-                            | "rla" | "rra" | "rlca" | "rrca"
-                    ) || (matches!(
-                        mnemonic.as_str(),
-                        "inc" | "dec" | "sla" | "sra" | "srl" | "rl" | "rr"
-                    ) && ops.first().is_some_and(|o| o.eq_ignore_ascii_case("a")))) };
+                let next_a_is_zero =
+                    if (mnemonic == "xor" && ops.len() == 1 && ops[0].eq_ignore_ascii_case("a"))
+                        || (mnemonic == "ld"
+                            && ops.len() == 2
+                            && ops[0].eq_ignore_ascii_case("a")
+                            && is_zero_imm(&ops[1]))
+                    {
+                        true
+                    } else {
+                        !(!a_is_zero
+                            || matches!(
+                                mnemonic.as_str(),
+                                "call"
+                                    | "jp"
+                                    | "jr"
+                                    | "djnz"
+                                    | "ret"
+                                    | "reti"
+                                    | "retn"
+                                    | "rst"
+                                    | "halt"
+                                    | "exx"
+                                    | "ex"
+                            )
+                            || inst_writes_a_without_reading(&kinds[i])
+                            || matches!(
+                                mnemonic.as_str(),
+                                "and"
+                                    | "or"
+                                    | "xor"
+                                    | "sub"
+                                    | "sbc"
+                                    | "adc"
+                                    | "add"
+                                    | "neg"
+                                    | "cpl"
+                                    | "rla"
+                                    | "rra"
+                                    | "rlca"
+                                    | "rrca"
+                            )
+                            || (matches!(
+                                mnemonic.as_str(),
+                                "inc" | "dec" | "sla" | "sra" | "srl" | "rl" | "rr"
+                            ) && ops.first().is_some_and(|o| o.eq_ignore_ascii_case("a"))))
+                    };
 
                 // Rule 1: eliminate redundant `ld r, r`
                 if mnemonic == "ld" && ops.len() == 2 {
@@ -128,7 +167,10 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                             && ops[0].eq_ignore_ascii_case("a")
                             && is_zero_imm(&ops[1])))
                 {
-                    out.push(LirLine::from(b::build(b::Opcode::Or, vec![b::Arg::R8(crate::lir::Reg8::A)])));
+                    out.push(LirLine::from(b::build(
+                        b::Opcode::Or,
+                        vec![b::Arg::R8(crate::lir::Reg8::A)],
+                    )));
                     changed = true;
                     i += 1;
                     continue;
@@ -141,7 +183,9 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                 if let Some(ni) = next_non_comment(&kinds, i + 1)
                     && let RuleKind::Inst {
                         mnemonic: nm,
-                        ops: nops, .. } = &kinds[ni]
+                        ops: nops,
+                        ..
+                    } = &kinds[ni]
                     && nm == "or"
                     && nops.len() == 1
                     && nops[0].eq_ignore_ascii_case("a")
@@ -153,10 +197,8 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                     let sets_z_from_a = (mnemonic == "sub")
                         || (mnemonic == "add"
                             && ops.first().is_some_and(|o| o.eq_ignore_ascii_case("a")))
-                        || (matches!(
-                            mnemonic.as_str(),
-                            "inc" | "dec" | "srl" | "sla" | "sra"
-                        ) && ops.first().is_some_and(|o| o.eq_ignore_ascii_case("a")));
+                        || (matches!(mnemonic.as_str(), "inc" | "dec" | "srl" | "sla" | "sra")
+                            && ops.first().is_some_and(|o| o.eq_ignore_ascii_case("a")));
                     let only_z_after = next_non_comment(&kinds, ni + 1).is_some_and(|nn| {
                         matches!(
                             &kinds[nn],
@@ -181,7 +223,10 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                     && is_zero_imm(&ops[1])
                     && flags_dead_after(&kinds, i + 1)
                 {
-                    out.push(LirLine::from(b::build(b::Opcode::Xor, vec![b::Arg::R8(crate::lir::Reg8::A)])));
+                    out.push(LirLine::from(b::build(
+                        b::Opcode::Xor,
+                        vec![b::Arg::R8(crate::lir::Reg8::A)],
+                    )));
                     a_is_zero = true;
                     changed = true;
                     i += 1;
@@ -195,7 +240,9 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                     && let Some(ni) = next_non_comment(&kinds, i + 1)
                     && let RuleKind::Inst {
                         mnemonic: nm,
-                        ops: nops, .. } = &kinds[ni]
+                        ops: nops,
+                        ..
+                    } = &kinds[ni]
                     && nm == "xor"
                     && nops.len() == 1
                     && nops[0].eq_ignore_ascii_case("a")
@@ -217,7 +264,9 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                     && let Some(n1) = next_non_comment(&kinds, i + 1)
                     && let RuleKind::Inst {
                         mnemonic: m1,
-                        ops: ops1, .. } = &kinds[n1]
+                        ops: ops1,
+                        ..
+                    } = &kinds[n1]
                     && m1 == "ld"
                     && ops1.len() == 2
                     && ops1[0].eq_ignore_ascii_case("a")
@@ -225,7 +274,9 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                     && let Some(n2) = next_non_comment(&kinds, n1 + 1)
                     && let RuleKind::Inst {
                         mnemonic: m2,
-                        ops: ops2, .. } = &kinds[n2]
+                        ops: ops2,
+                        ..
+                    } = &kinds[n2]
                     && m2 == "ld"
                     && ops2.len() == 2
                     && ops2[1].eq_ignore_ascii_case("a")
@@ -236,13 +287,18 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                     && let Some(n3) = next_non_comment(&kinds, n2 + 1)
                     && let RuleKind::Inst {
                         mnemonic: m3,
-                        ops: ops3, .. } = &kinds[n3]
+                        ops: ops3,
+                        ..
+                    } = &kinds[n3]
                     && m3 == "pop"
                     && ops3.len() == 1
                     && ops3[0].eq_ignore_ascii_case("af")
                 {
                     let dst_r = ops2[0].to_ascii_lowercase();
-                    out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::arg(&(dst_r)), b::arg(&(ops1[1]))])));
+                    out.push(LirLine::from(b::build(
+                        b::Opcode::Ld,
+                        vec![b::arg(&(dst_r)), b::arg(&(ops1[1]))],
+                    )));
                     a_is_zero = next_a_is_zero;
                     changed = true;
                     i = n3 + 1;
@@ -259,7 +315,9 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                     && let Some(n1) = next_non_comment(&kinds, i + 1)
                     && let RuleKind::Inst {
                         mnemonic: m1,
-                        ops: ops1, .. } = &kinds[n1]
+                        ops: ops1,
+                        ..
+                    } = &kinds[n1]
                     && m1 == "ld"
                     && ops1.len() == 2
                     && ops1[0].eq_ignore_ascii_case("a")
@@ -267,14 +325,18 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                     && let Some(n2) = next_non_comment(&kinds, n1 + 1)
                     && let RuleKind::Inst {
                         mnemonic: m2,
-                        ops: ops2, .. } = &kinds[n2]
+                        ops: ops2,
+                        ..
+                    } = &kinds[n2]
                     && m2 == "ld"
                     && ops2.len() == 2
                     && ops2[1].eq_ignore_ascii_case("a")
                     && let Some(n3) = next_non_comment(&kinds, n2 + 1)
                     && let RuleKind::Inst {
                         mnemonic: m3,
-                        ops: ops3, .. } = &kinds[n3]
+                        ops: ops3,
+                        ..
+                    } = &kinds[n3]
                     && m3 == "pop"
                     && ops3.len() == 1
                     && ops3[0].eq_ignore_ascii_case("af")
@@ -292,7 +354,13 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                     if let Some((rr, partner, load_off)) = plan
                         && reg8_dead_after(lines, 0, lines.len(), n3 + 1, partner)
                     {
-                        out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::arg(&(rr)), b::mem(b::arg(&(MemAddr::Uchiguri(load_off).format_imm())))])));
+                        out.push(LirLine::from(b::build(
+                            b::Opcode::Ld,
+                            vec![
+                                b::arg(&(rr)),
+                                b::mem(b::arg(&(MemAddr::Uchiguri(load_off).format_imm()))),
+                            ],
+                        )));
                         a_is_zero = next_a_is_zero;
                         changed = true;
                         i = n3 + 1;
@@ -316,7 +384,9 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                             }
                             RuleKind::Inst {
                                 mnemonic: mj,
-                                ops: oj, .. } => {
+                                ops: oj,
+                                ..
+                            } => {
                                 if mj == "pop" && oj.len() == 1 && oj[0].eq_ignore_ascii_case("af")
                                 {
                                     ok = j > i + 1;
@@ -350,6 +420,66 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                     }
                 }
 
+                // Rule 3f2 (#208): collapse `push src; pop mid; push mid; pop dst` -> `push src; pop dst`
+                // (or remove completely when `src == dst`) when `mid` is dead afterward (or `dst == mid`).
+                // Saves 2 B / 21 T with identical flags and final SP.
+                if !in_inline_asm
+                    && !in_volatile
+                    && mnemonic == "push"
+                    && ops.len() == 1
+                    && matches!(
+                        ops[0].to_ascii_lowercase().as_str(),
+                        "ix" | "iy" | "hl" | "de" | "bc"
+                    )
+                    && let Some(n1) = next_non_comment(&kinds, i + 1)
+                    && let RuleKind::Inst {
+                        mnemonic: m1,
+                        ops: ops1,
+                        ..
+                    } = &kinds[n1]
+                    && m1 == "pop"
+                    && ops1.len() == 1
+                    && let Some((mid_hi, mid_lo)) = match ops1[0].to_ascii_lowercase().as_str() {
+                        "hl" => Some(('h', 'l')),
+                        "de" => Some(('d', 'e')),
+                        "bc" => Some(('b', 'c')),
+                        _ => None,
+                    }
+                    && let Some(n2) = next_non_comment(&kinds, n1 + 1)
+                    && let RuleKind::Inst {
+                        mnemonic: m2,
+                        ops: ops2,
+                        ..
+                    } = &kinds[n2]
+                    && m2 == "push"
+                    && ops2.len() == 1
+                    && ops2[0].eq_ignore_ascii_case(&ops1[0])
+                    && let Some(n3) = next_non_comment(&kinds, n2 + 1)
+                    && let RuleKind::Inst {
+                        mnemonic: m3,
+                        ops: ops3,
+                        ..
+                    } = &kinds[n3]
+                    && m3 == "pop"
+                    && ops3.len() == 1
+                    && matches!(
+                        ops3[0].to_ascii_lowercase().as_str(),
+                        "ix" | "iy" | "hl" | "de" | "bc"
+                    )
+                    && !lines[i + 1..n3].iter().any(|l| l.is_barrier())
+                    && (ops3[0].eq_ignore_ascii_case(&ops1[0])
+                        || reg_pair_dead_after(lines, 0, lines.len(), n3 + 1, mid_hi, mid_lo))
+                {
+                    if !ops[0].eq_ignore_ascii_case(&ops3[0]) {
+                        out.push(lines[i].clone());
+                        out.push(lines[n3].clone());
+                    }
+                    a_is_zero = next_a_is_zero;
+                    changed = true;
+                    i = n3 + 1;
+                    continue;
+                }
+
                 // Rule 3g: `ld a, <src>; ld <r>, a` -> `ld <r>, <src>` when `A` is dead afterward and
                 // `<src>` is directly encodable for `ld <r>, <src>` (`b/c/d/e/h/l`, `(hl)`, `(ix/iy+d)`, imm).
                 if mnemonic == "ld"
@@ -358,7 +488,9 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                     && let Some(ni) = next_non_comment(&kinds, i + 1)
                     && let RuleKind::Inst {
                         mnemonic: m2,
-                        ops: ops2, .. } = &kinds[ni]
+                        ops: ops2,
+                        ..
+                    } = &kinds[ni]
                     && m2 == "ld"
                     && ops2.len() == 2
                     && ops2[1].eq_ignore_ascii_case("a")
@@ -366,21 +498,21 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                         ops2[0].trim().to_ascii_lowercase().as_str(),
                         "b" | "c" | "d" | "e" | "h" | "l"
                     )
-                    && !lines[i + 1..ni].iter().any(|l| {
-                        l.is_barrier()
-                    })
+                    && !lines[i + 1..ni].iter().any(|l| l.is_barrier())
                 {
                     let src_l = ops[1].trim().to_ascii_lowercase();
-                    let valid_src = matches!(
-                        src_l.as_str(),
-                        "b" | "c" | "d" | "e" | "h" | "l" | "(hl)"
-                    ) || ix_displacement(&ops[1]).is_some()
-                        || iy_displacement(&ops[1]).is_some()
-                        || (!is_fixed_or_indexed_operand(&ops[1])
-                            && !matches!(src_l.as_str(), "a" | "i" | "r" | "(bc)" | "(de)"));
+                    let valid_src =
+                        matches!(src_l.as_str(), "b" | "c" | "d" | "e" | "h" | "l" | "(hl)")
+                            || ix_displacement(&ops[1]).is_some()
+                            || iy_displacement(&ops[1]).is_some()
+                            || (!is_fixed_or_indexed_operand(&ops[1])
+                                && !matches!(src_l.as_str(), "a" | "i" | "r" | "(bc)" | "(de)"));
                     if valid_src && reg8_dead_after(lines, 0, lines.len(), ni + 1, 'a') {
                         let dst_r = ops2[0].trim().to_ascii_lowercase();
-                        out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::arg(&(dst_r)), b::arg(&(ops[1]))])));
+                        out.push(LirLine::from(b::build(
+                            b::Opcode::Ld,
+                            vec![b::arg(&(dst_r)), b::arg(&(ops[1]))],
+                        )));
                         for line in &lines[i + 1..ni] {
                             out.push(line.clone());
                         }
@@ -400,14 +532,18 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                     && let Some(n1) = next_non_comment(&kinds, i + 1)
                     && let RuleKind::Inst {
                         mnemonic: m1,
-                        ops: ops1, .. } = &kinds[n1]
+                        ops: ops1,
+                        ..
+                    } = &kinds[n1]
                     && matches!(m1.as_str(), "inc" | "dec")
                     && ops1.len() == 1
                     && ops1[0].eq_ignore_ascii_case("a")
                     && let Some(n2) = next_non_comment(&kinds, n1 + 1)
                     && let RuleKind::Inst {
                         mnemonic: m2,
-                        ops: ops2, .. } = &kinds[n2]
+                        ops: ops2,
+                        ..
+                    } = &kinds[n2]
                     && m2 == "ld"
                     && ops2.len() == 2
                     && ix_displacement(&ops2[0]) == Some(disp)
@@ -419,7 +555,9 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                     if let Some(n3) = next_non_comment(&kinds, n2 + 1)
                         && let RuleKind::Inst {
                             mnemonic: m3,
-                            ops: ops3, .. } = &kinds[n3]
+                            ops: ops3,
+                            ..
+                        } = &kinds[n3]
                         && m3 == "ld"
                         && ops3.len() == 2
                         && ops3[0].eq_ignore_ascii_case("a")
@@ -427,20 +565,27 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                         && let Some(n4) = next_non_comment(&kinds, n3 + 1)
                         && let RuleKind::Inst {
                             mnemonic: m4,
-                            ops: ops4, .. } = &kinds[n4]
+                            ops: ops4,
+                            ..
+                        } = &kinds[n4]
                         && m4 == "or"
                         && ops4.len() == 1
                         && ops4[0].eq_ignore_ascii_case("a")
                         && let Some(n5) = next_non_comment(&kinds, n4 + 1)
                         && let RuleKind::Inst {
                             mnemonic: m5,
-                            ops: ops5, .. } = &kinds[n5]
+                            ops: ops5,
+                            ..
+                        } = &kinds[n5]
                         && matches!(m5.as_str(), "jp" | "jr")
                         && ops5.len() == 2
                         && matches!(ops5[0].to_ascii_lowercase().as_str(), "z" | "nz")
                         && is_bb_label(&ops5[1])
                     {
-                        out.push(LirLine::from(b::build(rule_opcode(&kinds[n1]), vec![b::arg(&(ix_op))])));
+                        out.push(LirLine::from(b::build(
+                            rule_opcode(&kinds[n1]),
+                            vec![b::arg(&(ix_op))],
+                        )));
                         changed = true;
                         i = n4 + 1;
                         folded_test = true;
@@ -448,26 +593,32 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                     if folded_test {
                         continue;
                     }
-                    let a_dead = next_non_comment(&kinds, n2 + 1).is_some_and(|n3| match &kinds[n3] {
-                        RuleKind::Label(lbl) => is_bb_label(lbl),
-                        RuleKind::Inst {
-                            mnemonic: m3,
-                            ops: ops3, .. } => {
-                            (m3 == "ld"
-                                && ops3.len() == 2
-                                && ops3[0].eq_ignore_ascii_case("a")
-                                && !ops3[1].eq_ignore_ascii_case("a"))
-                                || (m3 == "xor"
-                                    && ops3.len() == 1
-                                    && ops3[0].eq_ignore_ascii_case("a"))
-                                || (matches!(m3.as_str(), "jp" | "jr")
-                                    && ops3.len() == 1
-                                    && is_bb_label(&ops3[0]))
-                        }
-                        _ => false,
-                    });
+                    let a_dead =
+                        next_non_comment(&kinds, n2 + 1).is_some_and(|n3| match &kinds[n3] {
+                            RuleKind::Label(lbl) => is_bb_label(lbl),
+                            RuleKind::Inst {
+                                mnemonic: m3,
+                                ops: ops3,
+                                ..
+                            } => {
+                                (m3 == "ld"
+                                    && ops3.len() == 2
+                                    && ops3[0].eq_ignore_ascii_case("a")
+                                    && !ops3[1].eq_ignore_ascii_case("a"))
+                                    || (m3 == "xor"
+                                        && ops3.len() == 1
+                                        && ops3[0].eq_ignore_ascii_case("a"))
+                                    || (matches!(m3.as_str(), "jp" | "jr")
+                                        && ops3.len() == 1
+                                        && is_bb_label(&ops3[0]))
+                            }
+                            _ => false,
+                        });
                     if a_dead {
-                        out.push(LirLine::from(b::build(rule_opcode(&kinds[n1]), vec![b::arg(&(ix_op))])));
+                        out.push(LirLine::from(b::build(
+                            rule_opcode(&kinds[n1]),
+                            vec![b::arg(&(ix_op))],
+                        )));
                         changed = true;
                         i = n2 + 1;
                         continue;
@@ -482,39 +633,49 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                     && let Some(n1) = next_non_comment(&kinds, i + 1)
                     && let RuleKind::Inst {
                         mnemonic: m1,
-                        ops: ops1, .. } = &kinds[n1]
+                        ops: ops1,
+                        ..
+                    } = &kinds[n1]
                     && matches!(m1.as_str(), "inc" | "dec")
                     && ops1.len() == 1
                     && ops1[0].eq_ignore_ascii_case("a")
                     && let Some(n2) = next_non_comment(&kinds, n1 + 1)
                     && let RuleKind::Inst {
                         mnemonic: m2,
-                        ops: ops2, .. } = &kinds[n2]
+                        ops: ops2,
+                        ..
+                    } = &kinds[n2]
                     && m2 == "ld"
                     && ops2.len() == 2
                     && ops2[0].eq_ignore_ascii_case("(hl)")
                     && ops2[1].eq_ignore_ascii_case("a")
                 {
-                    let a_dead = next_non_comment(&kinds, n2 + 1).is_some_and(|n3| match &kinds[n3] {
-                        RuleKind::Label(lbl) => is_bb_label(lbl),
-                        RuleKind::Inst {
-                            mnemonic: m3,
-                            ops: ops3, .. } => {
-                            (m3 == "ld"
-                                && ops3.len() == 2
-                                && ops3[0].eq_ignore_ascii_case("a")
-                                && !ops3[1].eq_ignore_ascii_case("a"))
-                                || (m3 == "xor"
-                                    && ops3.len() == 1
-                                    && ops3[0].eq_ignore_ascii_case("a"))
-                                || (matches!(m3.as_str(), "jp" | "jr")
-                                    && ops3.len() == 1
-                                    && is_bb_label(&ops3[0]))
-                        }
-                        _ => false,
-                    });
+                    let a_dead =
+                        next_non_comment(&kinds, n2 + 1).is_some_and(|n3| match &kinds[n3] {
+                            RuleKind::Label(lbl) => is_bb_label(lbl),
+                            RuleKind::Inst {
+                                mnemonic: m3,
+                                ops: ops3,
+                                ..
+                            } => {
+                                (m3 == "ld"
+                                    && ops3.len() == 2
+                                    && ops3[0].eq_ignore_ascii_case("a")
+                                    && !ops3[1].eq_ignore_ascii_case("a"))
+                                    || (m3 == "xor"
+                                        && ops3.len() == 1
+                                        && ops3[0].eq_ignore_ascii_case("a"))
+                                    || (matches!(m3.as_str(), "jp" | "jr")
+                                        && ops3.len() == 1
+                                        && is_bb_label(&ops3[0]))
+                            }
+                            _ => false,
+                        });
                     if a_dead {
-                        out.push(LirLine::from(b::build(rule_opcode(&kinds[n1]), vec![b::mem(b::Arg::R16(crate::lir::Reg16::HL))])));
+                        out.push(LirLine::from(b::build(
+                            rule_opcode(&kinds[n1]),
+                            vec![b::mem(b::Arg::R16(crate::lir::Reg16::HL))],
+                        )));
                         changed = true;
                         i = n2 + 1;
                         continue;
@@ -529,40 +690,50 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                     && let Some(n1) = next_non_comment(&kinds, i + 1)
                     && let RuleKind::Inst {
                         mnemonic: m1,
-                        ops: ops1, .. } = &kinds[n1]
+                        ops: ops1,
+                        ..
+                    } = &kinds[n1]
                     && matches!(m1.as_str(), "inc" | "dec")
                     && ops1.len() == 1
                     && ops1[0].eq_ignore_ascii_case("a")
                     && let Some(n2) = next_non_comment(&kinds, n1 + 1)
                     && let RuleKind::Inst {
                         mnemonic: m2,
-                        ops: ops2, .. } = &kinds[n2]
+                        ops: ops2,
+                        ..
+                    } = &kinds[n2]
                     && m2 == "ld"
                     && ops2.len() == 2
                     && ops2[0].eq_ignore_ascii_case(&ops[1])
                     && ops2[1].eq_ignore_ascii_case("a")
                 {
                     let reg = ops[1].to_ascii_lowercase();
-                    let a_dead = next_non_comment(&kinds, n2 + 1).is_some_and(|n3| match &kinds[n3] {
-                        RuleKind::Label(lbl) => is_bb_label(lbl),
-                        RuleKind::Inst {
-                            mnemonic: m3,
-                            ops: ops3, .. } => {
-                            (m3 == "ld"
-                                && ops3.len() == 2
-                                && ops3[0].eq_ignore_ascii_case("a")
-                                && !ops3[1].eq_ignore_ascii_case("a"))
-                                || (m3 == "xor"
-                                    && ops3.len() == 1
-                                    && ops3[0].eq_ignore_ascii_case("a"))
-                                || (matches!(m3.as_str(), "jp" | "jr")
-                                    && ops3.len() == 1
-                                    && is_bb_label(&ops3[0]))
-                        }
-                        _ => false,
-                    });
+                    let a_dead =
+                        next_non_comment(&kinds, n2 + 1).is_some_and(|n3| match &kinds[n3] {
+                            RuleKind::Label(lbl) => is_bb_label(lbl),
+                            RuleKind::Inst {
+                                mnemonic: m3,
+                                ops: ops3,
+                                ..
+                            } => {
+                                (m3 == "ld"
+                                    && ops3.len() == 2
+                                    && ops3[0].eq_ignore_ascii_case("a")
+                                    && !ops3[1].eq_ignore_ascii_case("a"))
+                                    || (m3 == "xor"
+                                        && ops3.len() == 1
+                                        && ops3[0].eq_ignore_ascii_case("a"))
+                                    || (matches!(m3.as_str(), "jp" | "jr")
+                                        && ops3.len() == 1
+                                        && is_bb_label(&ops3[0]))
+                            }
+                            _ => false,
+                        });
                     if a_dead {
-                        out.push(LirLine::from(b::build(rule_opcode(&kinds[n1]), vec![b::arg(&(reg))])));
+                        out.push(LirLine::from(b::build(
+                            rule_opcode(&kinds[n1]),
+                            vec![b::arg(&(reg))],
+                        )));
                         changed = true;
                         i = n2 + 1;
                         continue;
@@ -578,14 +749,18 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                     && let Some(n1) = next_non_comment(&kinds, i + 1)
                     && let RuleKind::Inst {
                         mnemonic: m1,
-                        ops: ops1, .. } = &kinds[n1]
+                        ops: ops1,
+                        ..
+                    } = &kinds[n1]
                     && matches!(m1.as_str(), "inc" | "dec")
                     && ops1.len() == 1
                     && ops1[0].eq_ignore_ascii_case("a")
                     && let Some(n2) = next_non_comment(&kinds, n1 + 1)
                     && let RuleKind::Inst {
                         mnemonic: m2,
-                        ops: ops2, .. } = &kinds[n2]
+                        ops: ops2,
+                        ..
+                    } = &kinds[n2]
                     && m2 == "ld"
                     && ops2.len() == 2
                     && memory_address(&ops2[0]) == Some(addr)
@@ -593,8 +768,17 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                     && reg_a_dead_after(&kinds, &label_pos, n2 + 1)
                     && reg_hl_dead_after(&kinds, &label_pos, n2 + 1)
                 {
-                    out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R16(crate::lir::Reg16::HL), b::arg(&(addr.format_imm()))])));
-                    out.push(LirLine::from(b::build(rule_opcode(&kinds[n1]), vec![b::mem(b::Arg::R16(crate::lir::Reg16::HL))])));
+                    out.push(LirLine::from(b::build(
+                        b::Opcode::Ld,
+                        vec![
+                            b::Arg::R16(crate::lir::Reg16::HL),
+                            b::arg(&(addr.format_imm())),
+                        ],
+                    )));
+                    out.push(LirLine::from(b::build(
+                        rule_opcode(&kinds[n1]),
+                        vec![b::mem(b::Arg::R16(crate::lir::Reg16::HL))],
+                    )));
                     a_is_zero = false;
                     changed = true;
                     i = n2 + 1;
@@ -606,7 +790,10 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                 // (6B -> 3B) when `DE` is.
                 if mnemonic == "ld"
                     && ops.len() == 2
-                    && let Some((src, dst)) = match (ops[0].to_ascii_lowercase().as_str(), ops[1].to_ascii_lowercase().as_str()) {
+                    && let Some((src, dst)) = match (
+                        ops[0].to_ascii_lowercase().as_str(),
+                        ops[1].to_ascii_lowercase().as_str(),
+                    ) {
                         ("h", "d") => Some(("de", "hl")),
                         ("d", "h") => Some(("hl", "de")),
                         _ => None,
@@ -614,7 +801,9 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                     && let Some(n1) = next_non_comment(&kinds, i + 1)
                     && let RuleKind::Inst {
                         mnemonic: m1,
-                        ops: ops1, .. } = &kinds[n1]
+                        ops: ops1,
+                        ..
+                    } = &kinds[n1]
                     && m1 == "ld"
                     && ops1.len() == 2
                     && ops1[0].eq_ignore_ascii_case(&dst[1..])
@@ -622,7 +811,9 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                     && let Some(n2) = next_non_comment(&kinds, n1 + 1)
                     && let RuleKind::Inst {
                         mnemonic: m2,
-                        ops: ops2, .. } = &kinds[n2]
+                        ops: ops2,
+                        ..
+                    } = &kinds[n2]
                     && m2 == "ld"
                     && ops2.len() == 2
                     && let Some(addr) = memory_address(&ops2[0])
@@ -634,7 +825,10 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                             && reg8_dead_after(lines, 0, lines.len(), n2 + 1, 'e')
                     })
                 {
-                    out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::mem(b::arg(&(addr.format_imm()))), b::arg(&(src))])));
+                    out.push(LirLine::from(b::build(
+                        b::Opcode::Ld,
+                        vec![b::mem(b::arg(&(addr.format_imm()))), b::arg(&(src))],
+                    )));
                     changed = true;
                     i = n2 + 1;
                     continue;
@@ -653,7 +847,9 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                     while let Some(ni) = next_non_comment(&kinds, cur + 1) {
                         if let RuleKind::Inst {
                             mnemonic: nm,
-                            ops: nops, .. } = &kinds[ni]
+                            ops: nops,
+                            ..
+                        } = &kinds[ni]
                             && nm == "ld"
                             && nops.len() == 2
                             && ix_displacement(&nops[0]).is_some()
@@ -673,15 +869,24 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                     if zero_count >= 2 {
                         let last_idx = *span_idxs.last().unwrap();
                         let a_dead = reg_a_dead_after(&kinds, &label_pos, last_idx + 1)
-                            || next_non_comment(&kinds, last_idx + 1).is_some_and(|n3| {
-                                matches!(&kinds[n3], RuleKind::Label(lbl) if is_bb_label(lbl))
-                            });
+                            || next_non_comment(&kinds, last_idx + 1).is_some_and(
+                                |n3| matches!(&kinds[n3], RuleKind::Label(lbl) if is_bb_label(lbl)),
+                            );
                         if a_dead && flags_dead_after(&kinds, last_idx + 1) {
-                            out.push(LirLine::from(b::build(b::Opcode::Xor, vec![b::Arg::R8(crate::lir::Reg8::A)])));
+                            out.push(LirLine::from(b::build(
+                                b::Opcode::Xor,
+                                vec![b::Arg::R8(crate::lir::Reg8::A)],
+                            )));
                             for &ri in &span_idxs {
                                 if let RuleKind::Inst { ops: rops, .. } = &kinds[ri] {
                                     if is_zero_imm(&rops[1]) {
-                                        out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::arg(&(rops[0])), b::Arg::R8(crate::lir::Reg8::A)])));
+                                        out.push(LirLine::from(b::build(
+                                            b::Opcode::Ld,
+                                            vec![
+                                                b::arg(&(rops[0])),
+                                                b::Arg::R8(crate::lir::Reg8::A),
+                                            ],
+                                        )));
                                     } else {
                                         out.push(lines[ri].clone());
                                     }
@@ -778,8 +983,7 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                         && imm.count_ones() == 1
                         && (m3 == "jp" || m3 == "jr")
                         && ops3.len() == 2
-                        && (ops3[0].eq_ignore_ascii_case("z")
-                            || ops3[0].eq_ignore_ascii_case("nz"))
+                        && (ops3[0].eq_ignore_ascii_case("z") || ops3[0].eq_ignore_ascii_case("nz"))
                         && reg_a_dead_after(&kinds, &label_pos, n2)
                         && flags_dead_after(&kinds, n2 + 1)
                         && label_pos
@@ -957,7 +1161,9 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                             break;
                         }
                         match &kinds[nj] {
-                            RuleKind::Inst { inst: next_inst, .. } => {
+                            RuleKind::Inst {
+                                inst: next_inst, ..
+                            } => {
                                 scanned += 1;
                                 let eff = next_inst.effects();
                                 if eff.unknown || (eff.reads.bits() & r_bit.bits()) != 0 {
@@ -1001,7 +1207,9 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                         && ops.len() == 2
                         && let RuleKind::Inst {
                             mnemonic: m2,
-                            ops: ops2, .. } = &kinds[ni]
+                            ops: ops2,
+                            ..
+                        } = &kinds[ni]
                         && m2 == "ld"
                         && ops2.len() == 2
                     {
@@ -1052,7 +1260,9 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                         )
                         && let RuleKind::Inst {
                             mnemonic: m2,
-                            ops: ops2, .. } = &kinds[ni]
+                            ops: ops2,
+                            ..
+                        } = &kinds[ni]
                         && m2 == "ld"
                         && ops2.len() == 2
                         && ops2[0].eq_ignore_ascii_case(&ops[1])
@@ -1077,7 +1287,9 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                         )
                         && let RuleKind::Inst {
                             mnemonic: m2,
-                            ops: ops2, .. } = &kinds[ni]
+                            ops: ops2,
+                            ..
+                        } = &kinds[ni]
                         && m2 == "ld"
                         && ops2.len() == 2
                         && ops2[1].eq_ignore_ascii_case("a")
@@ -1090,7 +1302,10 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                         let r1 = ops[1].to_ascii_lowercase();
                         let r2 = ops2[0].to_ascii_lowercase();
                         if r1 != r2 {
-                            out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::arg(&(r2)), b::arg(&(r1))])));
+                            out.push(LirLine::from(b::build(
+                                b::Opcode::Ld,
+                                vec![b::arg(&(r2)), b::arg(&(r1))],
+                            )));
                         }
                         for line in &lines[i + 1..ni] {
                             out.push(line.clone());
@@ -1110,7 +1325,9 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                         && ops[1].eq_ignore_ascii_case("a")
                         && let RuleKind::Inst {
                             mnemonic: m2,
-                            ops: ops2, .. } = &kinds[ni]
+                            ops: ops2,
+                            ..
+                        } = &kinds[ni]
                         && m2 == "ld"
                         && ops2.len() == 2
                         && ops2[0].eq_ignore_ascii_case("a")
@@ -1122,13 +1339,18 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                         && let Some(ni2) = next_non_comment(&kinds, ni + 1)
                         && let RuleKind::Inst {
                             mnemonic: m3,
-                            ops: ops3, .. } = &kinds[ni2]
+                            ops: ops3,
+                            ..
+                        } = &kinds[ni2]
                         && matches!(m3.as_str(), "xor" | "and" | "or")
                         && ops3.len() == 1
                         && ops3[0].eq_ignore_ascii_case(&ops[0])
                     {
                         out.push(lines[i].clone());
-                        out.push(LirLine::from(b::build(rule_opcode(&kinds[ni2]), vec![b::arg(&(ops2[1]))])));
+                        out.push(LirLine::from(b::build(
+                            rule_opcode(&kinds[ni2]),
+                            vec![b::arg(&(ops2[1]))],
+                        )));
                         changed = true;
                         i = ni2 + 1;
                         continue;
@@ -1138,13 +1360,12 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                     if mnemonic == "ld"
                         && ops.len() == 2
                         && is_fixed_or_indexed_operand(&ops[0])
-                        && matches!(
-                            ops[1].to_ascii_lowercase().as_str(),
-                            "a" | "hl" | "de"
-                        )
+                        && matches!(ops[1].to_ascii_lowercase().as_str(), "a" | "hl" | "de")
                         && let RuleKind::Inst {
                             mnemonic: m2,
-                            ops: ops2, .. } = &kinds[ni]
+                            ops: ops2,
+                            ..
+                        } = &kinds[ni]
                         && m2 == "ld"
                         && ops2.len() == 2
                         && ops2[0].eq_ignore_ascii_case(&ops[1])
@@ -1169,7 +1390,9 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                         && ops[1].eq_ignore_ascii_case("hl")
                         && let RuleKind::Inst {
                             mnemonic: m2,
-                            ops: ops2, .. } = &kinds[ni]
+                            ops: ops2,
+                            ..
+                        } = &kinds[ni]
                         && m2 == "ld"
                         && ops2.len() == 2
                     {
@@ -1178,14 +1401,22 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                             && let Some(ni2) = next_non_comment(&kinds, ni + 1)
                             && let RuleKind::Inst {
                                 mnemonic: m3,
-                                ops: ops3, .. } = &kinds[ni2]
+                                ops: ops3,
+                                ..
+                            } = &kinds[ni2]
                             && m3 == "ld"
                             && ops3.len() == 2
                             && ops3[0].eq_ignore_ascii_case("de")
                             && ops3[1].eq_ignore_ascii_case(&ops[0])
                         {
                             out.push(lines[i].clone());
-                            out.push(LirLine::from(b::build(b::Opcode::Ex, vec![b::Arg::R16(crate::lir::Reg16::DE), b::Arg::R16(crate::lir::Reg16::HL)])));
+                            out.push(LirLine::from(b::build(
+                                b::Opcode::Ex,
+                                vec![
+                                    b::Arg::R16(crate::lir::Reg16::DE),
+                                    b::Arg::R16(crate::lir::Reg16::HL),
+                                ],
+                            )));
                             out.push(lines[ni].clone());
                             changed = true;
                             i = ni2 + 1;
@@ -1200,7 +1431,9 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                             && let Some(ni2) = next_non_comment(&kinds, ni + 1)
                             && let RuleKind::Inst {
                                 mnemonic: m3,
-                                ops: ops3, .. } = &kinds[ni2]
+                                ops: ops3,
+                                ..
+                            } = &kinds[ni2]
                             && m3 == "ld"
                             && ops3.len() == 2
                             && ops3[0].eq_ignore_ascii_case("h")
@@ -1212,14 +1445,22 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                             && let Some(ni3) = next_non_comment(&kinds, ni2 + 1)
                             && let RuleKind::Inst {
                                 mnemonic: m4,
-                                ops: ops4, .. } = &kinds[ni3]
+                                ops: ops4,
+                                ..
+                            } = &kinds[ni3]
                             && m4 == "ld"
                             && ops4.len() == 2
                             && ops4[0].eq_ignore_ascii_case("de")
                             && ops4[1].eq_ignore_ascii_case(&ops[0])
                         {
                             out.push(lines[i].clone());
-                            out.push(LirLine::from(b::build(b::Opcode::Ex, vec![b::Arg::R16(crate::lir::Reg16::DE), b::Arg::R16(crate::lir::Reg16::HL)])));
+                            out.push(LirLine::from(b::build(
+                                b::Opcode::Ex,
+                                vec![
+                                    b::Arg::R16(crate::lir::Reg16::DE),
+                                    b::Arg::R16(crate::lir::Reg16::HL),
+                                ],
+                            )));
                             out.push(lines[ni].clone());
                             out.push(lines[ni2].clone());
                             changed = true;
@@ -1239,7 +1480,9 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                         && (ops[1].starts_with("(ix") || ops[1].starts_with("(iy"))
                         && let RuleKind::Inst {
                             mnemonic: m1,
-                            ops: ops1, .. } = &kinds[ni]
+                            ops: ops1,
+                            ..
+                        } = &kinds[ni]
                         && m1 == "ld"
                         && ops1.len() == 2
                         && ops1[0].eq_ignore_ascii_case("h")
@@ -1247,7 +1490,9 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                         && let Some(ni2) = next_non_comment(&kinds, ni + 1)
                         && let RuleKind::Inst {
                             mnemonic: m2,
-                            ops: ops2, .. } = &kinds[ni2]
+                            ops: ops2,
+                            ..
+                        } = &kinds[ni2]
                         && m2 == "ex"
                         && ops2.len() == 2
                         && ops2[0].eq_ignore_ascii_case("de")
@@ -1256,7 +1501,9 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                     {
                         if let RuleKind::Inst {
                             mnemonic: m3,
-                            ops: ops3, .. } = &kinds[ni3]
+                            ops: ops3,
+                            ..
+                        } = &kinds[ni3]
                             && m3 == "ld"
                             && ops3.len() == 2
                             && ops3[0].eq_ignore_ascii_case("l")
@@ -1264,7 +1511,9 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                             && let Some(ni4) = next_non_comment(&kinds, ni3 + 1)
                             && let RuleKind::Inst {
                                 mnemonic: m4,
-                                ops: ops4, .. } = &kinds[ni4]
+                                ops: ops4,
+                                ..
+                            } = &kinds[ni4]
                             && m4 == "ld"
                             && ops4.len() == 2
                             && ops4[0].eq_ignore_ascii_case("h")
@@ -1273,38 +1522,66 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                             if let Some(ni5) = next_non_comment(&kinds, ni4 + 1)
                                 && let RuleKind::Inst {
                                     mnemonic: m5,
-                                    ops: ops5, .. } = &kinds[ni5]
+                                    ops: ops5,
+                                    ..
+                                } = &kinds[ni5]
                                 && m5 == "ex"
                                 && ops5.len() == 2
                                 && ops5[0].eq_ignore_ascii_case("de")
                                 && ops5[1].eq_ignore_ascii_case("hl")
                             {
                                 // Pattern A
-                                out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::E), b::arg(&(ops3[1]))])));
-                                out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::D), b::arg(&(ops4[1]))])));
-                                out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::L), b::arg(&(ops[1]))])));
-                                out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::H), b::arg(&(ops1[1]))])));
+                                out.push(LirLine::from(b::build(
+                                    b::Opcode::Ld,
+                                    vec![b::Arg::R8(crate::lir::Reg8::E), b::arg(&(ops3[1]))],
+                                )));
+                                out.push(LirLine::from(b::build(
+                                    b::Opcode::Ld,
+                                    vec![b::Arg::R8(crate::lir::Reg8::D), b::arg(&(ops4[1]))],
+                                )));
+                                out.push(LirLine::from(b::build(
+                                    b::Opcode::Ld,
+                                    vec![b::Arg::R8(crate::lir::Reg8::L), b::arg(&(ops[1]))],
+                                )));
+                                out.push(LirLine::from(b::build(
+                                    b::Opcode::Ld,
+                                    vec![b::Arg::R8(crate::lir::Reg8::H), b::arg(&(ops1[1]))],
+                                )));
                                 changed = true;
                                 i = ni5 + 1;
                                 continue;
                             } else {
                                 // Pattern B (followed by ld l,(ix+..); ld h,(ix+..))
-                                out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::E), b::arg(&(ops[1]))])));
-                                out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::D), b::arg(&(ops1[1]))])));
+                                out.push(LirLine::from(b::build(
+                                    b::Opcode::Ld,
+                                    vec![b::Arg::R8(crate::lir::Reg8::E), b::arg(&(ops[1]))],
+                                )));
+                                out.push(LirLine::from(b::build(
+                                    b::Opcode::Ld,
+                                    vec![b::Arg::R8(crate::lir::Reg8::D), b::arg(&(ops1[1]))],
+                                )));
                                 changed = true;
                                 i = ni2 + 1;
                                 continue;
                             }
                         } else if let RuleKind::Inst {
                             mnemonic: m3,
-                            ops: ops3, .. } = &kinds[ni3]
+                            ops: ops3,
+                            ..
+                        } = &kinds[ni3]
                             && m3 == "ld"
                             && ops3.len() == 2
                             && ops3[0].eq_ignore_ascii_case("hl")
                         {
                             // Pattern B (followed by `ld hl, ...`, which fully overwrites HL)
-                            out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::E), b::arg(&(ops[1]))])));
-                            out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::D), b::arg(&(ops1[1]))])));
+                            out.push(LirLine::from(b::build(
+                                b::Opcode::Ld,
+                                vec![b::Arg::R8(crate::lir::Reg8::E), b::arg(&(ops[1]))],
+                            )));
+                            out.push(LirLine::from(b::build(
+                                b::Opcode::Ld,
+                                vec![b::Arg::R8(crate::lir::Reg8::D), b::arg(&(ops1[1]))],
+                            )));
                             changed = true;
                             i = ni2 + 1;
                             continue;
@@ -1318,7 +1595,9 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                         && ops[1].eq_ignore_ascii_case("hl")
                         && let RuleKind::Inst {
                             mnemonic: m2,
-                            ops: ops2, .. } = &kinds[ni]
+                            ops: ops2,
+                            ..
+                        } = &kinds[ni]
                         && m2 == "ex"
                         && ops2.len() == 2
                         && ops2[0].eq_ignore_ascii_case("de")
@@ -1340,7 +1619,9 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                         && ops[1].eq_ignore_ascii_case("b")
                         && let RuleKind::Inst {
                             mnemonic: m1,
-                            ops: ops1, .. } = &kinds[ni]
+                            ops: ops1,
+                            ..
+                        } = &kinds[ni]
                         && m1 == "ld"
                         && ops1.len() == 2
                         && ops1[0].eq_ignore_ascii_case("l")
@@ -1348,14 +1629,18 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                         && let Some(ni2) = next_non_comment(&kinds, ni + 1)
                         && let RuleKind::Inst {
                             mnemonic: m2,
-                            ops: ops2, .. } = &kinds[ni2]
+                            ops: ops2,
+                            ..
+                        } = &kinds[ni2]
                         && matches!(m2.as_str(), "inc" | "dec")
                         && ops2.len() == 1
                         && ops2[0].eq_ignore_ascii_case("hl")
                         && let Some(ni3) = next_non_comment(&kinds, ni2 + 1)
                         && let RuleKind::Inst {
                             mnemonic: m3,
-                            ops: ops3, .. } = &kinds[ni3]
+                            ops: ops3,
+                            ..
+                        } = &kinds[ni3]
                         && m3 == "ld"
                         && ops3.len() == 2
                         && ops3[0].eq_ignore_ascii_case("b")
@@ -1363,14 +1648,19 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                         && let Some(ni4) = next_non_comment(&kinds, ni3 + 1)
                         && let RuleKind::Inst {
                             mnemonic: m4,
-                            ops: ops4, .. } = &kinds[ni4]
+                            ops: ops4,
+                            ..
+                        } = &kinds[ni4]
                         && m4 == "ld"
                         && ops4.len() == 2
                         && ops4[0].eq_ignore_ascii_case("c")
                         && ops4[1].eq_ignore_ascii_case("l")
                         && reg_hl_dead_after(&kinds, &label_pos, ni4 + 1)
                     {
-                        out.push(LirLine::from(b::build(rule_opcode(&kinds[ni2]), vec![b::Arg::R16(crate::lir::Reg16::BC)])));
+                        out.push(LirLine::from(b::build(
+                            rule_opcode(&kinds[ni2]),
+                            vec![b::Arg::R16(crate::lir::Reg16::BC)],
+                        )));
                         changed = true;
                         i = ni4 + 1;
                         continue;
@@ -1385,25 +1675,29 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                         && ops[0].eq_ignore_ascii_case("bc")
                         && let RuleKind::Inst {
                             mnemonic: m1,
-                            ops: ops1, .. } = &kinds[ni]
+                            ops: ops1,
+                            ..
+                        } = &kinds[ni]
                         && m1 == "call"
                         && ops1.len() == 1
                         && let Some(ni2) = next_non_comment(&kinds, ni + 1)
                         && let RuleKind::Inst {
                             mnemonic: m2,
-                            ops: ops2, .. } = &kinds[ni2]
+                            ops: ops2,
+                            ..
+                        } = &kinds[ni2]
                         && m2 == "pop"
                         && ops2.len() == 1
                         && ops2[0].eq_ignore_ascii_case("bc")
                         && let Some(ni3) = next_non_comment(&kinds, ni2 + 1)
                         && let RuleKind::Inst {
                             mnemonic: m3,
-                            ops: ops3, .. } = &kinds[ni3]
+                            ops: ops3,
+                            ..
+                        } = &kinds[ni3]
                         && m3 == "ret"
                         && ops3.is_empty()
-                        && !lines[i + 1..ni3].iter().any(|l| {
-                            l.is_barrier()
-                        })
+                        && !lines[i + 1..ni3].iter().any(|l| l.is_barrier())
                     {
                         out.push(tail_jump(&ops1[0], &lines[ni], &lines[ni3]));
                         for line in &lines[i + 1..ni] {
@@ -1445,19 +1739,29 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                                 RuleKind::Label(_) | RuleKind::Directive => break,
                                 RuleKind::Inst {
                                     mnemonic: km,
-                                    ops: kops, .. } => {
+                                    ops: kops,
+                                    ..
+                                } => {
                                     if matches!(
                                         km.as_str(),
-                                        "call" | "rst" | "jp" | "jr" | "djnz" | "ret" | "reti"
-                                            | "retn" | "halt" | "exx"
+                                        "call"
+                                            | "rst"
+                                            | "jp"
+                                            | "jr"
+                                            | "djnz"
+                                            | "ret"
+                                            | "reti"
+                                            | "retn"
+                                            | "halt"
+                                            | "exx"
                                     ) {
                                         break;
                                     }
                                     if kops.iter().any(|o| o.trim().eq_ignore_ascii_case("(sp)"))
                                         || (matches!(km.as_str(), "ld" | "inc" | "dec" | "add")
-                                            && kops
-                                                .first()
-                                                .is_some_and(|o| o.trim().eq_ignore_ascii_case("sp")))
+                                            && kops.first().is_some_and(|o| {
+                                                o.trim().eq_ignore_ascii_case("sp")
+                                            }))
                                     {
                                         break;
                                     }
@@ -1467,8 +1771,7 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                                     }
                                     if km == "pop" {
                                         if depth == 0 {
-                                            if kops.len() == 1
-                                                && kops[0].eq_ignore_ascii_case(&rr)
+                                            if kops.len() == 1 && kops[0].eq_ignore_ascii_case(&rr)
                                             {
                                                 pop_idx = Some(k);
                                             }
@@ -1510,18 +1813,22 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                                     .rev()
                                     .find(|&idx| !matches!(kinds[idx], RuleKind::EmptyOrComment));
                                 let prev2 = prev1.and_then(|p1| {
-                                    (i + 1..p1)
-                                        .rev()
-                                        .find(|&idx| !matches!(kinds[idx], RuleKind::EmptyOrComment))
+                                    (i + 1..p1).rev().find(|&idx| {
+                                        !matches!(kinds[idx], RuleKind::EmptyOrComment)
+                                    })
                                 });
                                 if let (Some(p2), Some(p1)) = (prev2, prev1)
                                     && let (
                                         RuleKind::Inst {
                                             mnemonic: m1,
-                                            ops: o1, .. },
+                                            ops: o1,
+                                            ..
+                                        },
                                         RuleKind::Inst {
                                             mnemonic: m2,
-                                            ops: o2, .. },
+                                            ops: o2,
+                                            ..
+                                        },
                                     ) = (&kinds[p2], &kinds[p1])
                                     && m1 == "ld"
                                     && m2 == "ld"
@@ -1559,11 +1866,23 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                                         l_written |= wl;
                                     }
                                     if de_untouched_and_hl_redef && h_written && l_written {
-                                        out.push(LirLine::from(b::build(b::Opcode::Ex, vec![b::Arg::R16(crate::lir::Reg16::DE), b::Arg::R16(crate::lir::Reg16::HL)])));
+                                        out.push(LirLine::from(b::build(
+                                            b::Opcode::Ex,
+                                            vec![
+                                                b::Arg::R16(crate::lir::Reg16::DE),
+                                                b::Arg::R16(crate::lir::Reg16::HL),
+                                            ],
+                                        )));
                                         for line in &lines[i + 1..p2] {
                                             out.push(line.clone());
                                         }
-                                        out.push(LirLine::from(b::build(b::Opcode::Ex, vec![b::Arg::R16(crate::lir::Reg16::DE), b::Arg::R16(crate::lir::Reg16::HL)])));
+                                        out.push(LirLine::from(b::build(
+                                            b::Opcode::Ex,
+                                            vec![
+                                                b::Arg::R16(crate::lir::Reg16::DE),
+                                                b::Arg::R16(crate::lir::Reg16::HL),
+                                            ],
+                                        )));
                                         a_is_zero = false;
                                         changed = true;
                                         i = pj + 1;
@@ -1582,12 +1901,12 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                         && ops.len() == 1
                         && let RuleKind::Inst {
                             mnemonic: m2,
-                            ops: ops2, .. } = &kinds[ni]
+                            ops: ops2,
+                            ..
+                        } = &kinds[ni]
                         && m2 == "ret"
                         && ops2.is_empty()
-                        && !lines[i + 1..ni].iter().any(|l| {
-                            l.is_barrier()
-                        })
+                        && !lines[i + 1..ni].iter().any(|l| l.is_barrier())
                     {
                         out.push(tail_jump(&ops[0], &lines[i], &lines[ni]));
                         for line in &lines[i + 1..ni] {
@@ -1603,7 +1922,9 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                     // control falls through into `L_else`!
                     if let RuleKind::Inst {
                         mnemonic: jm,
-                        ops: jops, .. } = &kinds[ni]
+                        ops: jops,
+                        ..
+                    } = &kinds[ni]
                         && (jm == "jp" || jm == "jr")
                         && jops.len() == 1
                         && is_bb_label(&jops[0])
@@ -1625,9 +1946,9 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                     // (never drops jumps targeting `__aun_noop_ret` or functions, preserving #[smc] stubs!)
                     if (mnemonic == "jp" || mnemonic == "jr")
                         && ops.len() == 1
-                        && ops[0]
-                            .rsplit_once("_bb")
-                            .is_some_and(|(_, d)| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+                        && ops[0].rsplit_once("_bb").is_some_and(|(_, d)| {
+                            !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit())
+                        })
                     {
                         let target = &ops[0];
                         let mut k = ni;
