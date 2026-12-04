@@ -1982,3 +1982,69 @@ fn ch559_e2e_issue222_spare_idata_spill_and_leaf_first_priority() {
         }
     }
 }
+
+#[test]
+fn ch559_e2e_issue224_fused_lt_ge_and_idata_eq_branch() {
+    let src = r#"
+        target ch559 : mcs51 {
+            space Data  : data  @ 0x08..0x7F;
+            space IData : idata @ 0x80..0xFF;
+            space XData : xdata @ 0x0000..0x17FF;
+            space Sfr   : sfr   @ 0x80..0xFF;
+            space Bit   : bit   @ 0x80..0xFF;
+            stack IStack @ 0x80..0xFF;
+        }
+
+        static mut IRAM_FILL: [u8; 118] in Data;
+        static mut OUT_X: [u8; 6] in XData @ 0x0100;
+
+        #[export_name = "check_bounds"]
+        pub fn check_bounds(a: u8, b: u8) -> u8 {
+            if a == b {
+                1u8
+            } else if a < 5u8 {
+                2u8
+            } else if a >= b {
+                3u8
+            } else {
+                4u8
+            }
+        }
+
+        pub fn main() {
+            IRAM_FILL[0] = 0u8;
+            OUT_X[0] = check_bounds(7u8, 7u8); // 1 (eq)
+            OUT_X[1] = check_bounds(3u8, 9u8); // 2 (lt 5)
+            OUT_X[2] = check_bounds(9u8, 6u8); // 3 (ge)
+            OUT_X[3] = check_bounds(6u8, 9u8); // 4 (else)
+            OUT_X[4] = check_bounds(5u8, 9u8); // 4 (5 is not < 5, and 5 < 9)
+            OUT_X[5] = check_bounds(0u8, 1u8); // 2 (0 < 5)
+        }
+    "#;
+
+    for release in [false, true] {
+        let (out, sim) = compile_and_run_ch559(src, 50_000, release);
+        assert_eq!(
+            &sim.memory.xram[0x0100..0x0106],
+            &[1, 2, 3, 4, 4, 2],
+            "fused Lt/Ge/IData Eq branch mismatch (release={release})"
+        );
+        if release {
+            let fn_start = out
+                .asm_listing
+                .find("check_bounds:")
+                .expect("check_bounds label should exist");
+            let fn_asm = &out.asm_listing[fn_start..];
+            let fn_end = fn_asm.find("\nmain:").unwrap_or(fn_asm.len());
+            let body = &fn_asm[..fn_end];
+            assert!(
+                !body.contains("rlc a") && !body.contains("__eq_t_"),
+                "expected no bool materialization in check_bounds:\n{body}"
+            );
+            assert!(
+                body.contains("jc ") || body.contains("jnc "),
+                "expected direct jc/jnc branch in check_bounds:\n{body}"
+            );
+        }
+    }
+}
