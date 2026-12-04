@@ -1,0 +1,676 @@
+use super::super::runtime::emit_port_write_op;
+use super::super::{EmitCtx, HlBase, fmt_uchiguri_mem};
+use super::prepass::*;
+use crate::lir::builder as b;
+use crate::lir::{Reg8, Reg16};
+use crate::regalloc::{RegLoc, RegMask};
+use aun_ir::*;
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+pub(super) struct FuncBodyEnv<'b> {
+    pub(super) fname: &'b str,
+    pub(super) fn_clobber_mask: RegMask,
+    pub(super) save_iy: bool,
+    pub(super) nonneg_ix_blocks: &'b HashMap<BlockId, i8>,
+    pub(super) countdown_branches: &'b [Option<(usize, SlotId, RegLoc, BlockId, BlockId)>],
+    pub(super) fn_consts: &'b HashMap<ValueId, i64>,
+}
+
+impl<'a> EmitCtx<'a> {
+    pub(super) fn emit_function_body(&mut self, env: FuncBodyEnv<'_>) -> Result<(), String> {
+        let fname = env.fname;
+        let fn_clobber_mask = env.fn_clobber_mask;
+        let save_iy = env.save_iy;
+        let nonneg_ix_blocks = env.nonneg_ix_blocks;
+        let countdown_branches = env.countdown_branches;
+        let fn_consts = env.fn_consts;
+        let program = self.program;
+        let func = self.func;
+        let fa = self.fa;
+        let layout = self.layout;
+        let body_save_ix = self.body_save_ix;
+        let fused_cmp_dsts = &fa.fused_cmp_dsts;
+        let bcl_by_hdr: HashMap<BlockId, &crate::analysis::ByteCopyLoop> =
+            fa.byte_copy_loops.iter().map(|b| (b.hdr_bb, b)).collect();
+        let bcl_skip_steps: HashSet<BlockId> = fa
+            .byte_copy_loops
+            .iter()
+            .filter(|b| b.step_bb != b.hdr_bb)
+            .map(|b| b.step_bb)
+            .collect();
+        let mut bcl_spill_tramps: Vec<(String, SlotId, BlockId)> = Vec::new();
+
+        let scan_loops = detect_scan_loops(
+            program,
+            func,
+            fa,
+            &layout.slot_addrs,
+            &countdown_branches,
+            &fn_consts,
+        );
+        let mut scan_by_preheader: HashMap<usize, usize> = HashMap::new();
+        let mut scan_by_header: HashMap<usize, usize> = HashMap::new();
+        let mut scan_by_latch: HashMap<usize, usize> = HashMap::new();
+        let mut scan_by_cold_end: HashMap<usize, usize> = HashMap::new();
+        let mut scan_block_to_loop: HashMap<BlockId, usize> = HashMap::new();
+        let mut scan_reenter_referenced: HashSet<usize> = HashSet::new();
+        for (si, sl) in scan_loops.iter().enumerate() {
+            scan_by_preheader.insert(sl.preheader_bi, si);
+            scan_by_header.insert(sl.header_bi, si);
+            scan_by_latch.insert(sl.latch_bi, si);
+            for &cid in &sl.cold_region {
+                scan_block_to_loop.insert(cid, si);
+            }
+        }
+
+        let mut bb_order = compute_bb_order(func, &scan_loops);
+        bb_order.retain(|&idx| !bcl_skip_steps.contains(&func.blocks[idx].id));
+        // Find the last block in `bb_order` belonging to each scan loop's `cold_region` so `__scan_reenter`
+        // is emitted right after it (allowing fall-through when it ends in `Goto(latch_id)`).
+        for (si, sl) in scan_loops.iter().enumerate() {
+            if sl.reenters_latch
+                && let Some(last_pos) = bb_order
+                    .iter()
+                    .rposition(|&bi| sl.cold_region.contains(&func.blocks[bi].id))
+            {
+                scan_by_cold_end.insert(bb_order[last_pos], si);
+            }
+        }
+        let loop_bbs: HashSet<BlockId> = aun_ir::cfg::Cfg::build(func)
+            .natural_loops()
+            .into_iter()
+            .flat_map(|lp| lp.body.iter().copied())
+            .collect();
+        let inner_reg = fa.ix_inner_region.as_ref().filter(|r| !r.use_iy);
+        let inner_bbs_ref = inner_reg.map(|r| &r.inner_bbs);
+        let pure_exits_ref = inner_reg.map(|r| &r.pure_exit_bbs);
+        let resolve_edge_target = |src_bi: usize, src_id: BlockId, target: BlockId| -> (String, bool) {
+            if let Some(reg) = inner_reg {
+                if reg.inner_bbs.contains(&src_id) && reg.mixed_exit_bbs.contains(&target) {
+                    return (format!("{fname}_ixpop_{target}"), true);
+                }
+                if reg.pre_bb_idx == src_bi {
+                    if matches!(reg.kind, crate::analysis::IxInnerKind::LocalSlot { .. })
+                        && reg.pre_branch_skip_bb == Some(target)
+                    {
+                        return (format!("{fname}_ixpop_{target}"), true);
+                    }
+                    if matches!(reg.kind, crate::analysis::IxInnerKind::StaticElem(_))
+                        && reg.pre_branch_skip_bb.is_some()
+                        && target == reg.header_id
+                    {
+                        return (format!("{fname}_ixpush_{target}"), true);
+                    }
+                }
+            }
+            (format!("{fname}_bb{target}"), false)
+        };
+        let mut bb_preds: HashMap<BlockId, Vec<BlockId>> = HashMap::new();
+        for &bi in &bb_order {
+            let src_id = func.blocks[bi].id;
+            match func.blocks[bi].term {
+                Terminator::Goto(t) => {
+                    let entry = bb_preds.entry(t).or_default();
+                    if !entry.contains(&src_id) {
+                        entry.push(src_id);
+                    }
+                }
+                Terminator::Branch {
+                    then_bb, else_bb, ..
+                } => {
+                    for t in [then_bb, else_bb] {
+                        let entry = bb_preds.entry(t).or_default();
+                        if !entry.contains(&src_id) {
+                            entry.push(src_id);
+                        }
+                    }
+                }
+                Terminator::Return(_) | Terminator::Unreachable => {}
+            }
+        }
+        let mut bb_exit_hl_ptr: HashMap<BlockId, Option<(HlBase, i32)>> = HashMap::new();
+
+        for (order_pos, &bb_idx) in bb_order.iter().enumerate() {
+            let bb = &func.blocks[bb_idx];
+            self.cur_bb_in_loop = loop_bbs.contains(&bb.id);
+            self.asm
+                .emit_item(crate::lir::LirItem::Label(format!("{}_bb{}", fname, bb.id)))
+                .unwrap();
+            if pure_exits_ref.is_some_and(|exits| exits.contains(&bb.id)) {
+                emit_inst!(self.asm, Pop, b::r16(Reg16::IX)).unwrap();
+            }
+            let next_bb_id = bb_order.get(order_pos + 1).map(|&idx| func.blocks[idx].id);
+
+            if let Some(&bcl) = bcl_by_hdr.get(&bb.id) {
+                emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::mem(b::r16(Reg16::HL))).unwrap();
+                if let Some((sval, exit_on_eq)) = bcl.sentinel {
+                    if sval == 0 {
+                        emit_inst!(self.asm, Or, b::r8(Reg8::A)).unwrap();
+                    } else {
+                        emit_inst!(self.asm, Cp, b::arg(&sval)).unwrap();
+                    }
+                    let exit_s = bcl.exit_sentinel_bb.unwrap();
+                    let cc = if exit_on_eq { "z" } else { "nz" };
+                    if bcl.dst_live_out {
+                        let spill_lbl = self.fresh_label("bcl_exit");
+                        emit_inst!(self.asm, Jp, b::arg(&cc), b::arg(&spill_lbl)).unwrap();
+                        bcl_spill_tramps.push((spill_lbl, bcl.dst_slot, exit_s));
+                    } else {
+                        emit_inst!(
+                            self.asm,
+                            Jp,
+                            b::arg(&cc),
+                            b::symbol(format!("{}_bb{}", fname, exit_s))
+                        )
+                        .unwrap();
+                    }
+                }
+                emit_inst!(self.asm, Ld, b::mem(b::r16(Reg16::DE)), b::r8(Reg8::A)).unwrap();
+                emit_inst!(self.asm, Inc, b::r16(Reg16::HL)).unwrap();
+                let inc_e = bcl.inc_e_fixed || (bcl.inc_e_ram_global && !self.opts.relocatable_ram);
+                if inc_e {
+                    emit_inst!(self.asm, Inc, b::r8(Reg8::E)).unwrap();
+                } else {
+                    emit_inst!(self.asm, Inc, b::r16(Reg16::DE)).unwrap();
+                }
+                if bcl.is_u8_cnt {
+                    emit_inst!(
+                        self.asm,
+                        Djnz,
+                        b::symbol(format!("{}_bb{}", fname, bcl.hdr_bb))
+                    )
+                    .unwrap();
+                } else {
+                    emit_inst!(self.asm, Dec, b::r16(Reg16::BC)).unwrap();
+                    emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::B)).unwrap();
+                    emit_inst!(self.asm, Or, b::r8(Reg8::C)).unwrap();
+                    emit_inst!(
+                        self.asm,
+                        Jp,
+                        b::symbol("nz".to_string()),
+                        b::symbol(format!("{}_bb{}", fname, bcl.hdr_bb))
+                    )
+                    .unwrap();
+                }
+                if bcl.dst_live_out {
+                    let dst_mem =
+                        fmt_uchiguri_mem(layout.ram_base, layout.slot_addrs[&(func.id, bcl.dst_slot)]);
+                    emit_inst!(self.asm, Ld, b::arg(&dst_mem), b::r16(Reg16::DE)).unwrap();
+                }
+                if next_bb_id != Some(bcl.exit_bound_bb) {
+                    emit_inst!(
+                        self.asm,
+                        Jp,
+                        b::symbol(format!("{}_bb{}", fname, bcl.exit_bound_bb))
+                    )
+                    .unwrap();
+                }
+                bb_exit_hl_ptr.insert(bb.id, None);
+                continue;
+            }
+
+            if let Some(&si) = scan_by_header.get(&bb_idx) {
+                let sl = &scan_loops[si];
+                self.reset_bb(None, bb.id);
+                emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::mem(b::r16(Reg16::HL))).unwrap();
+                match sl.cmp_imm {
+                    None | Some(0) => {
+                        emit_inst!(self.asm, Or, b::r8(Reg8::A)).unwrap();
+                    }
+                    Some(k) => {
+                        emit_inst!(self.asm, Cp, b::arg(&k)).unwrap();
+                    }
+                }
+                let cold_entry = if sl.needs_cold_save {
+                    format!("__scan_cold_save_{fname}_{}", sl.header_id)
+                } else {
+                    format!("{fname}_bb{}", sl.cold_id)
+                };
+                emit_inst!(self.asm, Jp, b::arg(&sl.jp_cc_to_cold), b::arg(&cold_entry)).unwrap();
+                if next_bb_id != Some(sl.latch_id) {
+                    emit_inst!(
+                        self.asm,
+                        Jp,
+                        b::symbol(format!("{}_bb{}", fname, sl.latch_id))
+                    )
+                    .unwrap();
+                }
+                bb_exit_hl_ptr.insert(bb.id, None);
+                continue;
+            }
+
+            if let Some(&si) = scan_by_latch.get(&bb_idx) {
+                let sl = &scan_loops[si];
+                self.reset_bb(None, bb.id);
+                emit_inst!(self.asm, Add, b::r16(Reg16::HL), b::r16(Reg16::DE)).unwrap();
+                match sl.countdown_reg {
+                    RegLoc::B => {
+                        emit_inst!(
+                            self.asm,
+                            Djnz,
+                            b::symbol(format!("{}_bb{}", fname, sl.header_id))
+                        )
+                        .unwrap();
+                    }
+                    RegLoc::C => {
+                        emit_inst!(self.asm, Dec, b::r8(Reg8::C)).unwrap();
+                        emit_inst!(
+                            self.asm,
+                            Jp,
+                            b::symbol("nz".to_string()),
+                            b::symbol(format!("{}_bb{}", fname, sl.header_id))
+                        )
+                        .unwrap();
+                    }
+                    RegLoc::BC | RegLoc::DE | RegLoc::D | RegLoc::E => unreachable!(),
+                }
+                if next_bb_id != Some(sl.exit_id) {
+                    emit_inst!(
+                        self.asm,
+                        Jp,
+                        b::symbol(format!("{}_bb{}", fname, sl.exit_id))
+                    )
+                    .unwrap();
+                }
+                if sl.needs_cold_save {
+                    self.asm
+                        .emit_item(crate::lir::LirItem::Label(format!(
+                            "__scan_cold_save_{}_{}",
+                            fname, sl.header_id
+                        )))
+                        .unwrap();
+                    emit_scan_hl_sub_field_off(self.asm, sl.field_off);
+                    if sl.ptr_is_ix {
+                        emit_inst!(self.asm, Push, b::r16(Reg16::HL)).unwrap();
+                        emit_inst!(self.asm, Pop, b::r16(Reg16::IX)).unwrap();
+                    } else {
+                        let mem = fmt_uchiguri_mem(layout.ram_base, sl.ptr_addr);
+                        emit_inst!(self.asm, Ld, b::arg(&mem), b::r16(Reg16::HL)).unwrap();
+                    }
+                    if next_bb_id != Some(sl.cold_id) {
+                        emit_inst!(
+                            self.asm,
+                            Jp,
+                            b::symbol(format!("{}_bb{}", fname, sl.cold_id))
+                        )
+                        .unwrap();
+                    }
+                }
+                bb_exit_hl_ptr.insert(bb.id, None);
+                continue;
+            }
+
+            // Detect countdown loop latch (`slot = slot - 1; slot != 0 -> branch then_bb / else_bb`)
+            // where `slot` is allocated to `B`, `C`, or `BC` so we can lower directly to `djnz` / `dec r; jp nz` / `dec bc; ld a, b; or c; jp nz`.
+            let countdown_branch = countdown_branches[bb_idx];
+
+            // Detect fused Compare + Branch at the end of the basic block!
+            let fused_cmp_branch = if countdown_branch.is_some() {
+                None
+            } else if let Terminator::Branch {
+                cond,
+                then_bb,
+                else_bb,
+            } = bb.term
+                && !resolve_edge_target(bb_idx, bb.id, then_bb).1
+                && !resolve_edge_target(bb_idx, bb.id, else_bb).1
+                && let Some(IrInst::BinOp {
+                    dst,
+                    op,
+                    ty,
+                    lhs,
+                    rhs,
+                    ..
+                }) = bb.insts.last()
+                && *dst == cond
+                && fused_cmp_dsts.contains(dst)
+            {
+                Some((*op, ty.clone(), *lhs, *rhs, then_bb, else_bb))
+            } else {
+                None
+            };
+
+            let inst_count = if let Some((skip_from, _, _, _, _)) = countdown_branch {
+                skip_from
+            } else if fused_cmp_branch.is_some() {
+                bb.insts.len() - 1
+            } else {
+                bb.insts.len()
+            };
+
+            self.reset_bb(nonneg_ix_blocks.get(&bb.id).copied(), bb.id);
+            if bb_idx != 0
+                && let Some(preds) = bb_preds.get(&bb.id)
+                && !preds.is_empty()
+                && preds.iter().all(|p| bb_exit_hl_ptr.contains_key(p))
+            {
+                let first = bb_exit_hl_ptr[&preds[0]];
+                if first.is_some() && preds[1..].iter().all(|p| bb_exit_hl_ptr[p] == first) {
+                    self.hl_ptr = first;
+                }
+            }
+            self.iy_bb_ptr_target = fa.iy_bb_ptrs.get(&bb_idx).copied();
+            let in_inner_ix_region = inner_bbs_ref.is_some_and(|inner| inner.contains(&bb.id));
+            self.cur_bb_is_tail_return_none = matches!(bb.term, Terminator::Return(None))
+                && func.interrupt_source.is_none()
+                && !in_inner_ix_region
+                && inst_count == bb.insts.len();
+            self.cur_bb_inst_len = inst_count;
+
+            let scan_skip_ii = scan_by_preheader
+                .get(&bb_idx)
+                .and_then(|&si| scan_loops[si].preheader_ix_init.map(|(ii, _)| ii));
+            for (inst_idx, inst) in bb.insts[..inst_count].iter().enumerate() {
+                if self.fused_skip_insts.contains(&(bb_idx, inst_idx))
+                    || scan_skip_ii == Some(inst_idx)
+                {
+                    continue;
+                }
+                self.emit_inst(bb_idx, inst_idx, inst)?;
+            }
+
+            if let Some(&si) = scan_by_preheader.get(&bb_idx) {
+                let sl = &scan_loops[si];
+                if let Some((_, init_val)) = sl.preheader_ix_init {
+                    self.emit_load_hl_from(init_val);
+                    emit_scan_field_off_and_de(self.asm, sl);
+                } else {
+                    emit_scan_load_hl_and_de(self.asm, layout.ram_base, sl);
+                }
+                if next_bb_id != Some(sl.header_id) {
+                    emit_inst!(
+                        self.asm,
+                        Jp,
+                        b::symbol(format!("{}_bb{}", fname, sl.header_id))
+                    )
+                    .unwrap();
+                }
+                bb_exit_hl_ptr.insert(bb.id, None);
+                continue;
+            }
+
+            if let Some((_, _, reg, then_bb, else_bb)) = countdown_branch {
+                let (then_lbl, then_redir) = resolve_edge_target(bb_idx, bb.id, then_bb);
+                let (else_lbl, else_redir) = resolve_edge_target(bb_idx, bb.id, else_bb);
+                match reg {
+                    RegLoc::B
+                        if !then_redir
+                            && can_use_direct_djnz(program, func, &bb_order, order_pos, then_bb) =>
+                    {
+                        emit_inst!(self.asm, Djnz, b::arg(&then_lbl)).unwrap();
+                    }
+                    RegLoc::B | RegLoc::C | RegLoc::D | RegLoc::E => {
+                        let r_ch = reg.reg8_name();
+                        emit_inst!(self.asm, Dec, b::arg(&r_ch)).unwrap();
+                        emit_inst!(self.asm, Jp, b::symbol("nz".to_string()), b::arg(&then_lbl))
+                            .unwrap();
+                    }
+                    RegLoc::BC => {
+                        emit_inst!(self.asm, Dec, b::r16(Reg16::BC)).unwrap();
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::B)).unwrap();
+                        emit_inst!(self.asm, Or, b::r8(Reg8::C)).unwrap();
+                        emit_inst!(self.asm, Jp, b::symbol("nz".to_string()), b::arg(&then_lbl))
+                            .unwrap();
+                    }
+                    RegLoc::DE => {
+                        emit_inst!(self.asm, Dec, b::r16(Reg16::DE)).unwrap();
+                        emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::D)).unwrap();
+                        emit_inst!(self.asm, Or, b::r8(Reg8::E)).unwrap();
+                        emit_inst!(self.asm, Jp, b::symbol("nz".to_string()), b::arg(&then_lbl))
+                            .unwrap();
+                    }
+                }
+                if else_redir || next_bb_id != Some(else_bb) {
+                    emit_inst!(self.asm, Jp, b::arg(&else_lbl)).unwrap();
+                }
+                if reg == RegLoc::BC && matches!(self.hl_ptr, Some((HlBase::BcReg, _))) {
+                    self.hl_ptr = None;
+                }
+                bb_exit_hl_ptr.insert(
+                    bb.id,
+                    if then_redir || else_redir {
+                        None
+                    } else {
+                        self.hl_ptr
+                    },
+                );
+                continue;
+            }
+
+            if let Some((op, ty, lhs, rhs, then_bb, else_bb)) = fused_cmp_branch {
+                self.emit_fused_cmp_branch(&fname, op, &ty, lhs, rhs, (then_bb, else_bb, next_bb_id));
+                bb_exit_hl_ptr.insert(bb.id, self.hl_ptr);
+                continue;
+            }
+            let mut term_exit_hl = None;
+            match &bb.term {
+                Terminator::Return(Some(v)) => {
+                    let ret_sz = program.type_size(&func.ret_ty);
+                    match ret_sz {
+                        1 => self.emit_load_a_from(*v),
+                        2 => self.emit_load_hl_from(*v),
+                        4 => self.emit_load_hlde_from(*v),
+                        _ => {
+                            debug_assert!(false, "unexpected non-unit return size {ret_sz}");
+                        }
+                    }
+                    if save_iy {
+                        emit_inst!(self.asm, Pop, b::r16(Reg16::IY)).unwrap();
+                    }
+                    if in_inner_ix_region {
+                        emit_inst!(self.asm, Pop, b::r16(Reg16::IX)).unwrap();
+                    }
+                    if body_save_ix {
+                        emit_inst!(self.asm, Pop, b::r16(Reg16::IX)).unwrap();
+                    }
+                    self.asm
+                        .emit_annotated(
+                            b::build(b::Opcode::Ret, vec![]),
+                            None,
+                            ret_live_annot(ret_sz, fn_clobber_mask),
+                        )
+                        .unwrap();
+                }
+                Terminator::Return(None) => {
+                    if let Some(src_name) = &func.interrupt_source {
+                        // Emit interrupt controller rearm port writes, restore regs, EI + RETI
+                        if let Some(target) = &program.target {
+                            for ic in &target.interrupt_controllers {
+                                if let Some(src) = ic.sources.iter().find(|s| &s.name == src_name) {
+                                    for op in &src.rearm {
+                                        emit_port_write_op(op, self.asm);
+                                    }
+                                }
+                            }
+                        }
+                        emit_inst!(self.asm, Pop, b::r16(Reg16::IY)).unwrap();
+                        emit_inst!(self.asm, Pop, b::r16(Reg16::IX)).unwrap();
+                        emit_inst!(self.asm, Pop, b::r16(Reg16::HL)).unwrap();
+                        emit_inst!(self.asm, Pop, b::r16(Reg16::DE)).unwrap();
+                        emit_inst!(self.asm, Pop, b::r16(Reg16::BC)).unwrap();
+                        emit_inst!(self.asm, Pop, b::r16(Reg16::AF)).unwrap();
+                        emit_inst!(self.asm, Ei).unwrap();
+                        emit_inst!(self.asm, Reti).unwrap();
+                    } else if !self.tail_jumped_trampoline {
+                        if save_iy {
+                            emit_inst!(self.asm, Pop, b::r16(Reg16::IY)).unwrap();
+                        }
+                        if in_inner_ix_region {
+                            emit_inst!(self.asm, Pop, b::r16(Reg16::IX)).unwrap();
+                        }
+                        if body_save_ix {
+                            emit_inst!(self.asm, Pop, b::r16(Reg16::IX)).unwrap();
+                        }
+                        self.asm
+                            .emit_annotated(
+                                b::build(b::Opcode::Ret, vec![]),
+                                None,
+                                ret_live_annot(0, fn_clobber_mask),
+                            )
+                            .unwrap();
+                    }
+                }
+                Terminator::Goto(target) => {
+                    if let Some(&bcl) = bcl_by_hdr.get(target) {
+                        let src_mem = fmt_uchiguri_mem(
+                            layout.ram_base,
+                            layout.slot_addrs[&(func.id, bcl.src_slot)],
+                        );
+                        let dst_mem = fmt_uchiguri_mem(
+                            layout.ram_base,
+                            layout.slot_addrs[&(func.id, bcl.dst_slot)],
+                        );
+                        let cnt_mem = fmt_uchiguri_mem(
+                            layout.ram_base,
+                            layout.slot_addrs[&(func.id, bcl.cnt_slot)],
+                        );
+                        emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::arg(&src_mem)).unwrap();
+                        emit_inst!(self.asm, Ld, b::r16(Reg16::DE), b::arg(&dst_mem)).unwrap();
+                        if bcl.is_u8_cnt {
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::arg(&cnt_mem)).unwrap();
+                            emit_inst!(self.asm, Ld, b::r8(Reg8::B), b::r8(Reg8::A)).unwrap();
+                        } else {
+                            emit_inst!(self.asm, Ld, b::r16(Reg16::BC), b::arg(&cnt_mem)).unwrap();
+                        }
+                    }
+                    if let Some(&si) = scan_block_to_loop.get(&bb.id)
+                        && *target == scan_loops[si].latch_id
+                    {
+                        let is_cold_end = scan_by_cold_end.get(&bb_idx) == Some(&si);
+                        if !is_cold_end {
+                            scan_reenter_referenced.insert(si);
+                            emit_inst!(
+                                self.asm,
+                                Jp,
+                                b::symbol(format!(
+                                    "__scan_reenter_{}_{}",
+                                    fname, scan_loops[si].header_id
+                                ))
+                            )
+                            .unwrap();
+                        }
+                    } else {
+                        if let Some(reg) = inner_reg
+                            && matches!(reg.kind, crate::analysis::IxInnerKind::StaticElem(_))
+                            && reg.pre_bb_idx == bb_idx
+                            && reg.pre_branch_skip_bb.is_none()
+                            && *target == reg.header_id
+                        {
+                            emit_inst!(self.asm, Push, b::r16(Reg16::IX)).unwrap();
+                            if reg.spill_outer_ix
+                                && let Some(sa) = self.outer_ix_spill_addr
+                            {
+                                let sa_mem = fmt_uchiguri_mem(layout.ram_base, sa);
+                                emit_inst!(self.asm, Ld, b::arg(&sa_mem), b::r16(Reg16::IX)).unwrap();
+                            }
+                        }
+                        let (t_lbl, redir) = resolve_edge_target(bb_idx, bb.id, *target);
+                        if redir || next_bb_id != Some(*target) {
+                            emit_inst!(self.asm, Jp, b::arg(&t_lbl)).unwrap();
+                        }
+                        if !bcl_by_hdr.contains_key(target) && !redir {
+                            term_exit_hl = self.hl_ptr;
+                        }
+                    }
+                }
+                Terminator::Branch {
+                    cond,
+                    then_bb,
+                    else_bb,
+                } => {
+                    self.emit_load_a_from(*cond);
+                    emit_inst!(self.asm, Or, b::r8(Reg8::A)).unwrap();
+                    let (then_lbl, then_redir) = resolve_edge_target(bb_idx, bb.id, *then_bb);
+                    let (else_lbl, else_redir) = resolve_edge_target(bb_idx, bb.id, *else_bb);
+                    if !then_redir && next_bb_id == Some(*then_bb) {
+                        emit_inst!(self.asm, Jp, b::symbol("z".to_string()), b::arg(&else_lbl)).unwrap();
+                    } else {
+                        emit_inst!(self.asm, Jp, b::symbol("nz".to_string()), b::arg(&then_lbl))
+                            .unwrap();
+                        if else_redir || next_bb_id != Some(*else_bb) {
+                            emit_inst!(self.asm, Jp, b::arg(&else_lbl)).unwrap();
+                        }
+                    }
+                    if !then_redir && !else_redir {
+                        term_exit_hl = self.hl_ptr;
+                    }
+                }
+                Terminator::Unreachable => {
+                    emit_inst!(self.asm, Halt).unwrap();
+                }
+            }
+            bb_exit_hl_ptr.insert(bb.id, term_exit_hl);
+            if let Some(&si) = scan_by_cold_end.get(&bb_idx) {
+                let sl = &scan_loops[si];
+                if scan_reenter_referenced.contains(&si) {
+                    self.asm
+                        .emit_item(crate::lir::LirItem::Label(format!(
+                            "__scan_reenter_{}_{}",
+                            fname, sl.header_id
+                        )))
+                        .unwrap();
+                }
+                emit_scan_load_hl_and_de(self.asm, layout.ram_base, sl);
+                emit_inst!(
+                    self.asm,
+                    Jp,
+                    b::symbol(format!("{}_bb{}", fname, sl.latch_id))
+                )
+                .unwrap();
+            }
+        }
+        if !self.tail_cold_stubs.is_empty() {
+            self.asm.append(&mut self.tail_cold_stubs);
+        }
+        if let Some(reg) = inner_reg {
+            let mut pop_targets: BTreeSet<BlockId> = reg.mixed_exit_bbs.iter().copied().collect();
+            if matches!(reg.kind, crate::analysis::IxInnerKind::LocalSlot { .. })
+                && let Some(skip) = reg.pre_branch_skip_bb
+            {
+                pop_targets.insert(skip);
+            }
+            for eb in pop_targets {
+                self.asm
+                    .emit_item(crate::lir::LirItem::Label(format!(
+                        "{}_ixpop_{}",
+                        fname, eb
+                    )))
+                    .unwrap();
+                emit_inst!(self.asm, Pop, b::r16(Reg16::IX)).unwrap();
+                emit_inst!(self.asm, Jp, b::symbol(format!("{}_bb{}", fname, eb))).unwrap();
+            }
+            if matches!(reg.kind, crate::analysis::IxInnerKind::StaticElem(_))
+                && reg.pre_branch_skip_bb.is_some()
+            {
+                self.asm
+                    .emit_item(crate::lir::LirItem::Label(format!(
+                        "{}_ixpush_{}",
+                        fname, reg.header_id
+                    )))
+                    .unwrap();
+                emit_inst!(self.asm, Push, b::r16(Reg16::IX)).unwrap();
+                if reg.spill_outer_ix
+                    && let Some(sa) = self.outer_ix_spill_addr
+                {
+                    let sa_mem = fmt_uchiguri_mem(layout.ram_base, sa);
+                    emit_inst!(self.asm, Ld, b::arg(&sa_mem), b::r16(Reg16::IX)).unwrap();
+                }
+                emit_inst!(
+                    self.asm,
+                    Jp,
+                    b::symbol(format!("{}_bb{}", fname, reg.header_id))
+                )
+                .unwrap();
+            }
+        }
+        for (spill_lbl, dst_slot, exit_s) in bcl_spill_tramps {
+            self.asm
+                .emit_item(crate::lir::LirItem::Label(format!("{}", spill_lbl)))
+                .unwrap();
+            let dst_mem = fmt_uchiguri_mem(layout.ram_base, layout.slot_addrs[&(func.id, dst_slot)]);
+            emit_inst!(self.asm, Ld, b::arg(&dst_mem), b::r16(Reg16::DE)).unwrap();
+            emit_inst!(self.asm, Jp, b::symbol(format!("{}_bb{}", fname, exit_s))).unwrap();
+        }
+        Ok(())
+    }
+}
