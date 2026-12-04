@@ -132,7 +132,15 @@ impl<'a> StackDepths<'a> {
             labels.get(l).is_some_and(|&i: &usize| {
                 items[i + 1..]
                     .iter()
-                    .find(|it| !matches!(it, LirItem::Label(_) | LirItem::Blank | LirItem::Comment(_) | LirItem::Region(_)))
+                    .find(|it| {
+                        !matches!(
+                            it,
+                            LirItem::Label(_)
+                                | LirItem::Blank
+                                | LirItem::Comment(_)
+                                | LirItem::Region(_)
+                        )
+                    })
                     .is_some_and(|it| matches!(it, LirItem::Inst(_)))
             })
         };
@@ -148,7 +156,10 @@ impl<'a> StackDepths<'a> {
                 let start = labels[l.as_str()] + 1;
                 for (j, it) in items.iter().enumerate().skip(start) {
                     match it {
-                        LirItem::Label(_) | LirItem::Blank | LirItem::Comment(_) | LirItem::Region(_) => {}
+                        LirItem::Label(_)
+                        | LirItem::Blank
+                        | LirItem::Comment(_)
+                        | LirItem::Region(_) => {}
                         LirItem::Inst(LirInst::Jp { cond: None, .. } | LirInst::Call { .. }) => {
                             patched.insert(j);
                         }
@@ -242,14 +253,15 @@ impl<'a> StackDepths<'a> {
     }
 
     fn is_extern(&self, target: &str) -> bool {
-        !self.labels.contains_key(target)
-            && self.externs.contains_key(target)
+        !self.labels.contains_key(target) && self.externs.contains_key(target)
     }
 
     /// Supply a proven complete target set for indirect/rewritten dispatch.
     /// The compiler does not infer this contract merely from address-taking.
-    pub fn with_indirect_targets(mut self, targets:Vec<String>)->Self {
-        self.indirect_targets=Some(targets);self.memo.clear();self
+    pub fn with_indirect_targets(mut self, targets: Vec<String>) -> Self {
+        self.indirect_targets = Some(targets);
+        self.memo.clear();
+        self
     }
 
     fn any_target_depth(&mut self, entry: &str) -> DepthOutcome {
@@ -426,9 +438,18 @@ impl<'a> StackDepths<'a> {
     }
 
     fn walk(&mut self, start: usize, entry: &str) -> DepthOutcome {
+        use crate::lir::{Reg16, RegSet};
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum RetState {
+            /// Return address is on the stack at `entry_sp - base .. entry_sp - base + 2`,
+            /// where `base <= 0` (`0` at entry, `-N` after callee-cleanup of `N` arg bytes).
+            OnStack(i32),
+            /// Return address was popped into this register and has not yet been pushed back.
+            InReg(Reg16),
+        }
         let items = self.items;
-        let mut seen: HashMap<usize, i32> = HashMap::new();
-        let mut work: Vec<(usize, i32)> = vec![(start, 0)];
+        let mut seen: HashMap<usize, (i32, RetState)> = HashMap::new();
+        let mut work: Vec<(usize, i32, RetState)> = vec![(start, 0, RetState::OnStack(0))];
         let mut max_depth: i32 = 0;
         let mut max_local_depth: i32 = 0;
         let mut rec_backedges: Vec<(String, u16)> = Vec::new();
@@ -438,21 +459,32 @@ impl<'a> StackDepths<'a> {
                 first_unknown = Some(reason);
             }
         };
-        while let Some((mut i, mut d)) = work.pop() {
+        while let Some((mut i, mut d, mut ret_state)) = work.pop() {
             loop {
                 if i >= items.len() {
+                    if matches!(ret_state, RetState::InReg(_)) {
+                        note_unknown(format!(
+                            "{entry} pops its entry return address; saved-return tracking is unknown"
+                        ));
+                    }
                     break;
                 }
                 match seen.get(&i) {
-                    Some(&prev) if prev == d => break,
-                    Some(&prev) => {
+                    Some(&(prev_d, prev_ret)) if prev_d == d && prev_ret == ret_state => break,
+                    Some(&(prev_d, _)) if prev_d != d => {
                         note_unknown(format!(
-                            "`{entry}` reaches the same instruction with stack depths {prev} and {d}"
+                            "`{entry}` reaches the same instruction with stack depths {prev_d} and {d}"
+                        ));
+                        break;
+                    }
+                    Some(_) => {
+                        note_unknown(format!(
+                            "`{entry}` reaches the same instruction with inconsistent return-address tracking"
                         ));
                         break;
                     }
                     None => {
-                        seen.insert(i, d);
+                        seen.insert(i, (d, ret_state));
                     }
                 }
                 max_depth = max_depth.max(d);
@@ -474,42 +506,88 @@ impl<'a> StackDepths<'a> {
                     }
                 };
                 let effects = inst.effects();
-                // The entry return address is at entry-SP .. entry-SP+2.
-                // Once code reads it into a register or overwrites it, treating
-                // a later RET as a normal return requires a value-flow proof.
-                if matches!(inst, LirInst::Pop(_)) && (-2..2).contains(&d) {
-                    note_unknown(format!(
-                        "{entry} pops its entry return address; saved-return tracking is unknown"
-                    ));
-                    break;
-                }
-                let mut bad_stack_write = false;
-                for access in effects.memory.iter().flatten() {
-                    use crate::lir::{MemoryAddress, MemoryKind, MemorySize, Reg16};
-                    if access.kind != MemoryKind::Read
-                        && let MemoryAddress::Indirect {
-                            base: Reg16::SP,
-                            displacement,
-                        } = access.address
-                    {
-                        let start_off = -d + i32::from(displacement);
-                        let size = match access.size {
-                            MemorySize::Bytes(n) => i32::from(n),
-                            _ => {
-                                note_unknown(format!("{entry} has an unknown stack write"));
-                                bad_stack_write = true;
+                // Track the return address across callee-cleanup wrappers (e.g.
+                // sdcccall(1) `pop iy; ...; push iy`) while rejecting clobbers,
+                // partial pops, or returns/calls while the return address is off-stack.
+                match ret_state {
+                    RetState::OnStack(ret_base) => {
+                        let d_rel = d - ret_base;
+                        if let LirInst::Pop(reg) = inst {
+                            if d_rel == 0
+                                && matches!(
+                                    reg,
+                                    Reg16::BC | Reg16::DE | Reg16::HL | Reg16::IX | Reg16::IY
+                                )
+                            {
+                                ret_state = RetState::InReg(*reg);
+                            } else if (-2..2).contains(&d_rel) {
+                                note_unknown(format!(
+                                    "{entry} pops its entry return address; saved-return tracking is unknown"
+                                ));
                                 break;
                             }
-                        };
-                        if start_off < 2 && start_off + size > 0 {
-                            note_unknown(format!("{entry} overwrites its entry return address"));
-                            bad_stack_write = true;
+                        }
+                        if matches!(ret_state, RetState::OnStack(_)) {
+                            let mut bad_stack_write = false;
+                            for access in effects.memory.iter().flatten() {
+                                use crate::lir::{MemoryAddress, MemoryKind, MemorySize};
+                                if access.kind != MemoryKind::Read
+                                    && let MemoryAddress::Indirect {
+                                        base: Reg16::SP,
+                                        displacement,
+                                    } = access.address
+                                {
+                                    let start_off = -d_rel + i32::from(displacement);
+                                    let size = match access.size {
+                                        MemorySize::Bytes(n) => i32::from(n),
+                                        _ => {
+                                            note_unknown(format!(
+                                                "{entry} has an unknown stack write"
+                                            ));
+                                            bad_stack_write = true;
+                                            break;
+                                        }
+                                    };
+                                    if start_off < 2 && start_off + size > 0 {
+                                        note_unknown(format!(
+                                            "{entry} overwrites its entry return address"
+                                        ));
+                                        bad_stack_write = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if bad_stack_write {
+                                break;
+                            }
+                        }
+                    }
+                    RetState::InReg(saved_reg) => {
+                        if effects.flow != ControlFlow::Next {
+                            note_unknown(format!(
+                                "{entry} pops its entry return address; saved-return tracking is unknown"
+                            ));
+                            break;
+                        }
+                        if matches!(inst, LirInst::Push(r) if *r == saved_reg) {
+                            d += 2;
+                            if d > 0 {
+                                note_unknown(format!(
+                                    "{entry} pops its entry return address; saved-return tracking is unknown"
+                                ));
+                                break;
+                            }
+                            ret_state = RetState::OnStack(d);
+                            i += 1;
+                            continue;
+                        }
+                        if effects.writes.intersects(RegSet::r16(saved_reg)) {
+                            note_unknown(format!(
+                                "{entry} pops its entry return address; saved-return tracking is unknown"
+                            ));
                             break;
                         }
                     }
-                }
-                if bad_stack_write {
-                    break;
                 }
                 // Control-flow stack effects are handled at the call/return
                 // boundary below, not as an enduring change in the caller.
@@ -526,6 +604,10 @@ impl<'a> StackDepths<'a> {
                         }
                     }
                 }
+                let d_rel = match ret_state {
+                    RetState::OnStack(base) => d - base,
+                    RetState::InReg(_) => 0,
+                };
                 match effects.flow {
                     ControlFlow::Call { .. } if self.patched.contains(&i) => {
                         let callee = self.any_target_depth(entry);
@@ -556,7 +638,9 @@ impl<'a> StackDepths<'a> {
                             note_unknown(reason);
                         }
                         for (anc, step) in callee.rec_backedges {
-                            let step_sum = (d + call_ret + i32::from(step)).clamp(0, i32::from(u16::MAX)) as u16;
+                            let step_sum = (d + call_ret + i32::from(step))
+                                .clamp(0, i32::from(u16::MAX))
+                                as u16;
                             rec_backedges.push((anc, step_sum));
                         }
                         max_depth = max_depth.max(d + call_ret + i32::from(callee.bytes));
@@ -601,12 +685,14 @@ impl<'a> StackDepths<'a> {
                             continue;
                         }
                         let Some(&t) = self.labels.get(target) else {
-                            self.memo.entry(target.to_string()).or_insert_with(|| DepthOutcome {
-                                bytes: 0,
-                                local_bytes: 0,
-                                unknown: Some("target is outside the analyzed code".into()),
-                                rec_backedges: Vec::new(),
-                            });
+                            self.memo
+                                .entry(target.to_string())
+                                .or_insert_with(|| DepthOutcome {
+                                    bytes: 0,
+                                    local_bytes: 0,
+                                    unknown: Some("target is outside the analyzed code".into()),
+                                    rec_backedges: Vec::new(),
+                                });
                             note_unknown(format!("`{entry}` jumps to `{target}` outside the code"));
                             if !conditional {
                                 break;
@@ -626,10 +712,10 @@ impl<'a> StackDepths<'a> {
                             i = t;
                             continue;
                         }
-                        work.push((t, d));
+                        work.push((t, d, ret_state));
                     }
                     ControlFlow::Indirect { .. } => {
-                        if d != 0 {
+                        if d_rel != 0 {
                             note_unknown(format!("{entry} jumps indirectly with live stack data"));
                             break;
                         }
@@ -640,12 +726,12 @@ impl<'a> StackDepths<'a> {
                         max_depth = max_depth.max(d + i32::from(target.bytes));
                         break;
                     }
-                    ControlFlow::Return { conditional } if d != 0 => {
+                    ControlFlow::Return { conditional } if d_rel != 0 => {
                         // PUSH target; RET is an indirect tail jump, not a
                         // return. Only this balanced shape can reuse the entry
                         // return address for a callee with a complete target set.
-                        if d != 2 {
-                            note_unknown(format!("{entry} returns at unknown stack depth {d}"));
+                        if d_rel != 2 {
+                            note_unknown(format!("{entry} returns at unknown stack depth {d_rel}"));
                             if !conditional {
                                 break;
                             }
@@ -656,7 +742,7 @@ impl<'a> StackDepths<'a> {
                         if let Some(reason) = target.unknown {
                             note_unknown(reason);
                         }
-                        max_depth = max_depth.max(i32::from(target.bytes));
+                        max_depth = max_depth.max(d - 2 + i32::from(target.bytes));
                         if !conditional {
                             break;
                         }
@@ -747,7 +833,12 @@ impl StackAnalysis {
         self.max_stack_bytes = None;
     }
 
-    pub fn note_assumption(&mut self, symbol: String, detail: String, extra_main_bytes: Option<u16>) {
+    pub fn note_assumption(
+        &mut self,
+        symbol: String,
+        detail: String,
+        extra_main_bytes: Option<u16>,
+    ) {
         if !self.assumptions.iter().any(|a| a.symbol == symbol) {
             self.assumptions.push(StackAssumption { symbol, detail });
             self.assumptions.sort_by(|a, b| a.symbol.cmp(&b.symbol));
@@ -831,7 +922,10 @@ pub fn analyze_program_with_contract(
     }
     if saw_any_indirect && all_indirect_bounded {
         let detail = format!("declared #[stack({max_fn_ptr_stack})] on typed function pointer(s)");
-        indirect_site_max_bytes.insert("__aun_jp_hl".to_string(), (max_fn_ptr_stack, detail.clone()));
+        indirect_site_max_bytes.insert(
+            "__aun_jp_hl".to_string(),
+            (max_fn_ptr_stack, detail.clone()),
+        );
         indirect_site_max_bytes.insert("__aun_jp_iy".to_string(), (max_fn_ptr_stack, detail));
     }
     for (k, &bytes) in &contract.indirect_max_bytes {
@@ -937,11 +1031,13 @@ pub fn analyze_program_with_contract(
         if let LirItem::Inst(inst) = item
             && let ControlFlow::Call { target, .. } | ControlFlow::Branch { target, .. } =
                 inst.effects().flow
-                && !sd.labels.contains_key(target) && sd.lookup_extern_contract(target).is_none() {
-                    failures
-                        .entry(target.to_string())
-                        .or_insert_with(|| "target is outside the analyzed code".into());
-                }
+            && !sd.labels.contains_key(target)
+            && sd.lookup_extern_contract(target).is_none()
+        {
+            failures
+                .entry(target.to_string())
+                .or_insert_with(|| "target is outside the analyzed code".into());
+        }
     }
     for (symbol, outcome) in sd.memo {
         if let Some(reason) = outcome.unknown {
@@ -1005,13 +1101,14 @@ pub fn parse_external_asm_for_stack(ext_idx: usize, source: &str) -> Vec<LirItem
             continue;
         }
         if let Some((lbl, is_global, _)) = split_leading_asm_label(code)
-            && !lbl.ends_with('$') {
-                if is_global {
-                    globals.insert(lbl.to_string());
-                } else {
-                    file_locals.insert(lbl.to_string());
-                }
+            && !lbl.ends_with('$')
+        {
+            if is_global {
+                globals.insert(lbl.to_string());
+            } else {
+                file_locals.insert(lbl.to_string());
             }
+        }
     }
 
     let mut items = Vec::new();
@@ -1106,8 +1203,22 @@ pub fn parse_external_asm_for_stack(ext_idx: usize, source: &str) -> Vec<LirItem
         }
         if matches!(
             head,
-            ".db" | ".dw" | ".ds" | ".blkb" | ".ascii" | ".asciz" | ".str" | ".strz" | ".byte"
-                | ".word" | "db" | "dw" | "ds" | "defb" | "defw" | "defs"
+            ".db"
+                | ".dw"
+                | ".ds"
+                | ".blkb"
+                | ".ascii"
+                | ".asciz"
+                | ".str"
+                | ".strz"
+                | ".byte"
+                | ".word"
+                | "db"
+                | "dw"
+                | "ds"
+                | "defb"
+                | "defw"
+                | "defs"
         ) {
             items.push(LirItem::DataBytes(vec![0]));
             continue;
@@ -1454,7 +1565,7 @@ h:
     ret
 ";
         let items = parse_zilog_to_lir(src);
-        let mut sd = StackDepths::new(&items).with_indirect_targets(vec!["g".into(),"h".into()]);
+        let mut sd = StackDepths::new(&items).with_indirect_targets(vec!["g".into(), "h".into()]);
         assert_eq!(sd.depth("f"), Ok(2));
         assert_eq!(sd.depth("s"), Ok(4));
     }
@@ -1469,7 +1580,6 @@ h:
     }
 }
 
-
 #[cfg(test)]
 mod report_tests {
     use super::*;
@@ -1477,60 +1587,69 @@ mod report_tests {
 
     #[test]
     fn unknown_dependencies_do_not_hide_known_function_bounds() {
-        let program=aun_front::compile_str(0,"pub fn unknown() {} pub fn known() {}").unwrap();
-        let items=parse_zilog_to_lir("unknown:\n call ext\n ret\nknown:\n push hl\n pop hl\n ret\n");
-        let report=analyze_program(&items,&program,&[]);
-        assert_eq!(report.max_stack_bytes,None);
-        assert_eq!(report.known_stack_bytes,4);
-        assert_eq!(report.function_bounds.get("known"),Some(&4));
+        let program = aun_front::compile_str(0, "pub fn unknown() {} pub fn known() {}").unwrap();
+        let items =
+            parse_zilog_to_lir("unknown:\n call ext\n ret\nknown:\n push hl\n pop hl\n ret\n");
+        let report = analyze_program(&items, &program, &[]);
+        assert_eq!(report.max_stack_bytes, None);
+        assert_eq!(report.known_stack_bytes, 4);
+        assert_eq!(report.function_bounds.get("known"), Some(&4));
         assert!(!report.function_bounds.contains_key("unknown"));
-        assert!(report.unknowns.iter().any(|u|u.symbol=="ext"));
-        assert!(report.unknowns.iter().any(|u|u.symbol=="unknown"));
+        assert!(report.unknowns.iter().any(|u| u.symbol == "ext"));
+        assert!(report.unknowns.iter().any(|u| u.symbol == "unknown"));
     }
 
     #[test]
     fn return_based_dispatch_is_not_mistaken_for_a_return() {
-        let items=parse_zilog_to_lir("caller:\n push ix\n call dispatch\n pop ix\n ret\ndispatch:\n push hl\n pop hl\n push de\n ret\nhandler:\n push ix\n push hl\n pop hl\n pop ix\n ret\n");
+        let items = parse_zilog_to_lir(
+            "caller:\n push ix\n call dispatch\n pop ix\n ret\ndispatch:\n push hl\n pop hl\n push de\n ret\nhandler:\n push ix\n push hl\n pop hl\n pop ix\n ret\n",
+        );
         assert!(StackDepths::new(&items).depth("caller").is_err());
-        let mut analyzer=StackDepths::new(&items).with_indirect_targets(vec!["handler".into()]);
-        assert_eq!(analyzer.depth("caller"),Ok(8)); // Plus the caller's 2-byte return address.
-        for body in ["ex (sp), hl\n ret","pop hl\n push de\n ret"] {
-            let items=parse_zilog_to_lir(&format!("f:\n {body}\n"));
-            assert!(StackDepths::new(&items).depth("f").is_err(),"{body}");
+        let mut analyzer = StackDepths::new(&items).with_indirect_targets(vec!["handler".into()]);
+        assert_eq!(analyzer.depth("caller"), Ok(8)); // Plus the caller's 2-byte return address.
+        for body in ["ex (sp), hl\n ret", "pop hl\n push de\n ret"] {
+            let items = parse_zilog_to_lir(&format!("f:\n {body}\n"));
+            assert!(StackDepths::new(&items).depth("f").is_err(), "{body}");
         }
-        let staging=parse_zilog_to_lir("f:\n push de\n ex (sp), hl\n pop de\n ret\n");
-        assert_eq!(StackDepths::new(&staging).depth("f"),Ok(2));
+        let staging = parse_zilog_to_lir("f:\n push de\n ex (sp), hl\n pop de\n ret\n");
+        assert_eq!(StackDepths::new(&staging).depth("f"), Ok(2));
     }
 
     #[test]
     fn changing_an_explicit_target_contract_invalidates_cached_depths() {
-        let items=parse_zilog_to_lir("f:\n jp (hl)\ng:\n ret\nh:\n push bc\n pop bc\n ret\n");
-        let mut analyzer=StackDepths::new(&items).with_indirect_targets(vec!["g".into()]);
-        assert_eq!(analyzer.depth("f"),Ok(0));
-        let mut analyzer=analyzer.with_indirect_targets(vec!["h".into()]);
-        assert_eq!(analyzer.depth("f"),Ok(2));
+        let items = parse_zilog_to_lir("f:\n jp (hl)\ng:\n ret\nh:\n push bc\n pop bc\n ret\n");
+        let mut analyzer = StackDepths::new(&items).with_indirect_targets(vec!["g".into()]);
+        assert_eq!(analyzer.depth("f"), Ok(0));
+        let mut analyzer = analyzer.with_indirect_targets(vec!["h".into()]);
+        assert_eq!(analyzer.depth("f"), Ok(2));
     }
 
     #[test]
     fn recursion_numeric_targets_and_empty_indirect_sets_are_explicit_unknowns() {
-        let program=aun_front::compile_str(0,"pub fn f() {}").unwrap();
-        for body in ["call f\n ret","call 0x1234\n ret","jp (hl)","ld hl, g\n jp (hl)\ng:\n ret","ld sp, hl\n ret"] {
-            let items=parse_zilog_to_lir(&format!("f:\n {body}\n"));
-            let report=analyze_program(&items,&program,&[]);
-            assert!(report.max_stack_bytes.is_none(),"{body}");
-            assert!(!report.unknowns.is_empty(),"{body}");
+        let program = aun_front::compile_str(0, "pub fn f() {}").unwrap();
+        for body in [
+            "call f\n ret",
+            "call 0x1234\n ret",
+            "jp (hl)",
+            "ld hl, g\n jp (hl)\ng:\n ret",
+            "ld sp, hl\n ret",
+        ] {
+            let items = parse_zilog_to_lir(&format!("f:\n {body}\n"));
+            let report = analyze_program(&items, &program, &[]);
+            assert!(report.max_stack_bytes.is_none(), "{body}");
+            assert!(!report.unknowns.is_empty(), "{body}");
         }
-        let tail=parse_zilog_to_lir("f:\n jp f\n");
-        assert_eq!(analyze_program(&tail,&program,&[]).max_stack_bytes,Some(2));
+        let tail = parse_zilog_to_lir("f:\n jp f\n");
+        assert_eq!(
+            analyze_program(&tail, &program, &[]).max_stack_bytes,
+            Some(2)
+        );
     }
 
     #[test]
     fn managed_stack_accumulates_across_unmanaged_calls_and_formats_display() {
-        let program = aun_front::compile_str(
-            0,
-            "pub fn outer() { inner(); } fn inner() {}",
-        )
-        .unwrap();
+        let program =
+            aun_front::compile_str(0, "pub fn outer() { inner(); } fn inner() {}").unwrap();
         // outer: entry(2) + push ix(2) + call inner(2) + inner[push bc(2) + call ext(2) + push de(2)] = 10 B
         let items = parse_zilog_to_lir(
             "outer:\n push ix\n call inner\n pop ix\n ret\ninner:\n push bc\n call ext\n push de\n pop de\n pop bc\n ret\n",
@@ -1579,7 +1698,12 @@ mod report_tests {
         items.extend(parse_external_asm_for_stack(0, ext_s));
         let report = analyze_program(&items, &program, &[]);
         // main(2) + call _hal_put(2) + push bc(2) + call local_helper(2) + push de(2) = 10 B
-        assert_eq!(report.max_stack_bytes, Some(10), "unknowns: {:?}", report.unknowns);
+        assert_eq!(
+            report.max_stack_bytes,
+            Some(10),
+            "unknowns: {:?}",
+            report.unknowns
+        );
         assert!(report.unknowns.is_empty());
         assert!(report.assumptions.is_empty());
 
@@ -1605,9 +1729,68 @@ mod report_tests {
             .insert("dispatch".into(), vec!["h1".into()]);
         let report2 = analyze_program_with_contract(&items2, &program2, &[], &contract);
         // main: entry(2) + call 0xC000(2) + stack(24) = 28 B; dispatch: entry(2) + h1(2) = 4 B
-        assert_eq!(report2.max_stack_bytes, Some(28), "unknowns: {:?}", report2.unknowns);
+        assert_eq!(
+            report2.max_stack_bytes,
+            Some(28),
+            "unknowns: {:?}",
+            report2.unknowns
+        );
         assert!(report2.unknowns.is_empty());
         assert_eq!(report2.assumptions.len(), 2);
         assert!(report2.to_string().contains("28 (with 2 assumption(s))"));
+    }
+
+    #[test]
+    fn issue207_tracks_saved_return_in_sdcccall_entry_wrappers() {
+        let src = r#"
+            target pc88 : z80 {
+                space Ram @ 0x0100..0xBFFF;
+                stack MainStack @ 0xBF80..0xBFFF;
+            }
+            #[inline(never)]
+            pub fn mix(a: u16, b: u8) -> u8 { (a as u8) +% b }
+            #[inline(never)]
+            pub fn mix16(a: u16, b: u8) -> u16 { a +% (b as u16) }
+            #[inline(never)]
+            pub fn mix3(a: u16, b: u16, c: u16) -> u16 { a +% b +% c }
+        "#;
+        for opt_goal in [aun_ir::OptGoal::Size, aun_ir::OptGoal::Speed] {
+            let mut program = aun_front::compile_str(0, src).unwrap();
+            program.opt_goal = opt_goal;
+            let (_sdas, _ram, analysis) =
+                crate::compile_z80_sdasz80("abi_stack", &program, crate::CompileOptions::release())
+                    .unwrap();
+            assert!(
+                analysis.unknowns.is_empty(),
+                "opt_goal={opt_goal:?} had unknowns: {:?}",
+                analysis.unknowns
+            );
+            assert!(
+                analysis.max_stack_bytes.is_some(),
+                "opt_goal={opt_goal:?} had unknown max_stack_bytes"
+            );
+            assert_eq!(analysis.function_bounds.get("_mix"), Some(&2));
+        }
+
+        // Negative cases: clobbering, calling, returning, or restoring below entry SP must stay unknown.
+        for (name, asm) in [
+            ("clobber", "f:\n pop iy\n ld iy, 0\n push iy\n ret\n"),
+            (
+                "call_while_saved",
+                "f:\n pop iy\n call g\n push iy\n ret\ng:\n ret\n",
+            ),
+            ("ret_while_saved", "f:\n pop iy\n ret\n"),
+            (
+                "restore_below_entry",
+                "f:\n pop iy\n push af\n push iy\n ret\n",
+            ),
+        ] {
+            let items = parse_zilog_to_lir(asm);
+            let mut analyzer = StackDepths::new(&items);
+            assert!(
+                analyzer.depth("f").is_err(),
+                "case `{name}` should remain unknown"
+            );
+        }
     }
 }
