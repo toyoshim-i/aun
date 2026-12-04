@@ -3393,11 +3393,45 @@ impl<'a> EmitCtx<'a> {
             } else if let Some(&c) = self.const_vals.get(&lhs) {
                 self.emit_load_hl_from(rhs);
                 emit_mul_hl_const(c as u16, self.asm);
+            } else if (self.possible_bits(lhs) & 0xFF00) == 0
+                || (self.possible_bits(rhs) & 0xFF00) == 0
+            {
+                // #202: 8x8->16 or 16x8->16 wrapping multiply in 8 DJNZ iterations (~380 T vs ~1028 T).
+                let rhs_u8 = (self.possible_bits(rhs) & 0xFF00) == 0;
+                let (wide_v, byte_v) = if rhs_u8 { (lhs, rhs) } else { (rhs, lhs) };
+                let lp = self.fresh_label("mul16x8_lp");
+                let sk = self.fresh_label("mul16x8_sk");
+                self.emit_load_de_from(wide_v);
+                self.emit_load_hl_from(byte_v);
+                self.clear_hl_tracking();
+                self.val_in_reg.retain(|_, &mut vr| {
+                    !crate::regalloc::RegMask::BC.intersects(vr.mask())
+                        && !crate::regalloc::RegMask::DE.intersects(vr.mask())
+                });
+                emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::L)).unwrap();
+                emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::imm(0)).unwrap();
+                emit_inst!(self.asm, Ld, b::r8(Reg8::B), b::imm(8)).unwrap();
+                self.asm
+                    .emit_item(crate::lir::LirItem::Label(lp.to_string()))
+                    .unwrap();
+                emit_inst!(self.asm, Add, b::r16(Reg16::HL), b::r16(Reg16::HL)).unwrap();
+                emit_inst!(self.asm, Add, b::r8(Reg8::A), b::r8(Reg8::A)).unwrap();
+                emit_inst!(self.asm, Jr, b::symbol("nc".to_string()), b::arg(&sk)).unwrap();
+                emit_inst!(self.asm, Add, b::r16(Reg16::HL), b::r16(Reg16::DE)).unwrap();
+                self.asm
+                    .emit_item(crate::lir::LirItem::Label(sk.to_string()))
+                    .unwrap();
+                emit_inst!(self.asm, Djnz, b::arg(&lp)).unwrap();
             } else {
                 let lp = self.fresh_label("mul16_lp");
                 let sk = self.fresh_label("mul16_sk");
                 self.emit_load_de_from(lhs);
                 self.emit_load_hl_from(rhs);
+                self.clear_hl_tracking();
+                self.val_in_reg.retain(|_, &mut vr| {
+                    !crate::regalloc::RegMask::BC.intersects(vr.mask())
+                        && !crate::regalloc::RegMask::DE.intersects(vr.mask())
+                });
                 emit_inst!(self.asm, Ld, b::r8(Reg8::B), b::r8(Reg8::H)).unwrap();
                 emit_inst!(self.asm, Ld, b::r8(Reg8::C), b::r8(Reg8::L)).unwrap();
                 emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::imm(0)).unwrap();

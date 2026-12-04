@@ -201,7 +201,10 @@ pub fn narrow_zero_extended_locals(func: &mut IrFunction) -> bool {
     let byte_of = |v: ValueId| -> Option<Result<ValueId, i64>> {
         match defs.get(&v)? {
             IrInst::Cast {
-                val, from_ty, to_ty, ..
+                val,
+                from_ty,
+                to_ty,
+                ..
             } if *from_ty == u8t && *to_ty == u16t => Some(Ok(*val)),
             IrInst::ConstInt { val, .. } if (0..=255).contains(val) => Some(Err(*val)),
             _ => None,
@@ -220,10 +223,19 @@ pub fn narrow_zero_extended_locals(func: &mut IrFunction) -> bool {
                     }
                 }
                 IrInst::Cast {
-                    val, from_ty, to_ty, ..
+                    val,
+                    from_ty,
+                    to_ty,
+                    ..
                 } if *from_ty == u16t && *to_ty == u8t => {}
                 IrInst::BinOp {
-                    op: IrBinOp::Eq | IrBinOp::Ne | IrBinOp::Lt | IrBinOp::Le | IrBinOp::Gt | IrBinOp::Ge,
+                    op:
+                        IrBinOp::Eq
+                        | IrBinOp::Ne
+                        | IrBinOp::Lt
+                        | IrBinOp::Le
+                        | IrBinOp::Gt
+                        | IrBinOp::Ge,
                     ty,
                     lhs,
                     rhs,
@@ -300,9 +312,9 @@ pub fn narrow_zero_extended_locals(func: &mut IrFunction) -> bool {
                     *ty = u8t.clone();
                 }
                 IrInst::LoadLocal { slot, ty, .. } if ok[*slot as usize] => *ty = u8t.clone(),
-                IrInst::Cast { dst, val, from_ty, .. }
-                    if *from_ty == u16t && narrowed_load(*val) =>
-                {
+                IrInst::Cast {
+                    dst, val, from_ty, ..
+                } if *from_ty == u16t && narrowed_load(*val) => {
                     remap.insert(*dst, *val);
                     continue;
                 }
@@ -376,7 +388,13 @@ pub(super) fn narrow_truncating_binops(func: &mut IrFunction) -> bool {
                 }
                 IrInst::BinOp {
                     dst,
-                    op: op @ (IrBinOp::BitAnd | IrBinOp::BitOr | IrBinOp::BitXor | IrBinOp::Add | IrBinOp::Sub),
+                    op:
+                        op @ (IrBinOp::BitAnd
+                        | IrBinOp::BitOr
+                        | IrBinOp::BitXor
+                        | IrBinOp::Add
+                        | IrBinOp::Sub
+                        | IrBinOp::Mul),
                     mode,
                     ty: ty @ IrType::Int(IntType::U16 | IntType::I16),
                     lhs,

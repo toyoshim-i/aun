@@ -4024,3 +4024,64 @@ fn z80_e2e_issue206_signed_pow2_div_and_rem() {
         "issue #206: size mode with general sdiv16 should share runtime:\n{mixed_sdas}"
     );
 }
+
+#[test]
+fn z80_e2e_issue202_narrow_byte_product_multiplies() {
+    let src = r#"
+        #[inline(never)] fn mul8wide(a: u8, b: u8) -> u16 { (a as u16) *% (b as u16) }
+        #[inline(never)] fn mul16x8_r(a: u16, b: u8) -> u16 { a *% (b as u16) }
+        #[inline(never)] fn mul16x8_l(a: u8, b: u16) -> u16 { (a as u16) *% b }
+        #[inline(never)] fn lowmul(a: u16, b: u16) -> u8 { (a *% b) as u8 }
+        #[inline(never)] fn sat_lowmul(a: u16, b: u16) -> u8 { (a *| b) as u8 }
+
+        pub fn main() -> u8 {
+            if mul8wide(0u8, 255u8) != 0u16 { return 1u8; }
+            if mul8wide(255u8, 255u8) != 65025u16 { return 2u8; }
+            if mul8wide(17u8, 19u8) != 323u16 { return 3u8; }
+
+            if mul16x8_r(0x1234u16, 0x56u8) != (0x1234u16 *% 0x0056u16) { return 4u8; }
+            if mul16x8_l(0x56u8, 0x1234u16) != (0x0056u16 *% 0x1234u16) { return 5u8; }
+            if mul16x8_r(0xFFFFu16, 0xFFu8) != 0xFF01u16 { return 6u8; }
+            if mul16x8_l(0xFFu8, 0xFFFFu16) != 0xFF01u16 { return 7u8; }
+
+            if lowmul(0xA503u16, 0x5A07u16) != 21u8 { return 8u8; }
+            if lowmul(0xA5FFu16, 0x5AFFu16) != 1u8 { return 9u8; }
+            if lowmul(0x1234u16, 0x5678u16) != ((0x34u8) *% (0x78u8)) { return 10u8; }
+
+            // Saturating multiply must NOT be narrowed to u8: 300 *| 300 = 65535, low byte 0xFF
+            // (whereas (300 as u8) *% (300 as u8) = 44 * 44 = 1936 -> 0x90).
+            if sat_lowmul(300u16, 300u16) != 0xFFu8 { return 11u8; }
+            0u8
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).unwrap();
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release()).unwrap();
+    assert!(
+        out.asm_listing.contains("mul16x8_lp"),
+        "issue #202: mul8wide/mul16x8 must use 8-iteration mul16x8 loop:\n{}",
+        out.asm_listing
+    );
+    assert!(
+        !out.asm_listing.contains("mul8wide_mul16_lp")
+            && !out.asm_listing.contains("mul16x8_r_mul16_lp")
+            && !out.asm_listing.contains("mul16x8_l_mul16_lp")
+            && !out.asm_listing.contains("lowmul_mul16_lp"),
+        "issue #202: byte-product multiplies must not emit 16-iteration mul16_lp:\n{}",
+        out.asm_listing
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.pc = out.code_origin;
+    cpu.sp = 0xBFFF;
+    cpu.write8(0xFFFF, 0x76);
+    cpu.push16(0xFFFF);
+    cpu.halted = false;
+    while !cpu.halted {
+        assert!(cpu.steps < 50_000, "Z80 timeout on #202");
+        cpu.step(&mut hal);
+    }
+    assert_eq!(cpu.a, 0, "issue #202 runtime failed at step {}", cpu.a);
+}
