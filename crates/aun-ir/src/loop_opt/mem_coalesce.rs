@@ -1,279 +1,7 @@
 use super::*;
-use aun_ir::cfg::Cfg;
-use aun_ir::*;
+use crate::cfg::Cfg;
+use crate::*;
 use std::collections::{BTreeSet, HashMap, HashSet};
-
-/// Coalesces non-loop `IndexAddr`s over sibling array fields of the same static global
-/// sharing an immutable index slot and element size (e.g. `SH.x[si]`, `SH.y[si]`,
-/// `SH.vx[si]`, `SH.vy[si]`) whose field offsets fit in Z80 `(ix + d)` displacement range
-/// into a single base pointer local promoted to `IX` (#196).
-pub(super) fn coalesce_sibling_static_index_addrs(func: &mut IrFunction) -> bool {
-    if func.blocks.is_empty() {
-        return false;
-    }
-    let cfg = Cfg::build(func);
-    let mut in_loop: HashSet<BlockId> = HashSet::new();
-    for lp in cfg.natural_loops() {
-        in_loop.extend(lp.body.iter().copied());
-    }
-    let escaped = func.escaped_locals();
-    let mut store_counts = vec![0usize; func.locals.len()];
-    for bb in &func.blocks {
-        for inst in &bb.insts {
-            if let IrInst::StoreLocal { slot, .. } = inst
-                && (*slot as usize) < store_counts.len()
-            {
-                store_counts[*slot as usize] += 1;
-            }
-        }
-    }
-
-    let mut addr_global_of: HashMap<ValueId, u32> = HashMap::new();
-    let mut field_addr_of: HashMap<ValueId, (ValueId, u16)> = HashMap::new();
-    let mut val_idx_slot: HashMap<ValueId, SlotId> = HashMap::new();
-    for &bi in cfg.rpo_indices() {
-        for inst in &func.blocks[bi].insts {
-            match inst {
-                IrInst::AddrGlobal { dst, global } => {
-                    addr_global_of.insert(*dst, *global);
-                }
-                IrInst::FieldAddr {
-                    dst,
-                    base,
-                    byte_offset,
-                } => {
-                    field_addr_of.insert(*dst, (*base, *byte_offset));
-                }
-                IrInst::LoadLocal { dst, slot, ty }
-                    if (*slot as usize) < store_counts.len()
-                        && store_counts[*slot as usize] == 0
-                        && ((*slot as usize) >= escaped.len() || !escaped[*slot as usize])
-                        && matches!(ty, IrType::Int(IntType::U8 | IntType::U16)) =>
-                {
-                    val_idx_slot.insert(*dst, *slot);
-                }
-                IrInst::Cast {
-                    dst,
-                    val,
-                    from_ty: IrType::Int(IntType::U8),
-                    to_ty: IrType::Int(IntType::U16),
-                } => {
-                    if let Some(&s) = val_idx_slot.get(val) {
-                        val_idx_slot.insert(*dst, s);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    let global_offset_of = |mut v: ValueId| -> Option<(u32, u16)> {
-        let mut off = 0u16;
-        loop {
-            if let Some(&gid) = addr_global_of.get(&v) {
-                return Some((gid, off));
-            }
-            if let Some(&(inner, foff)) = field_addr_of.get(&v) {
-                off = off.checked_add(foff)?;
-                v = inner;
-            } else {
-                return None;
-            }
-        }
-    };
-
-    #[derive(Clone)]
-    struct SibSite {
-        bid: BlockId,
-        bi: usize,
-        ii: usize,
-        dst: ValueId,
-        off: u16,
-        len: u16,
-        site_id: u16,
-    }
-    let mut buckets: std::collections::BTreeMap<(u32, SlotId, u16), Vec<SibSite>> =
-        std::collections::BTreeMap::new();
-    for &bi in cfg.rpo_indices() {
-        let bb = &func.blocks[bi];
-        if in_loop.contains(&bb.id) {
-            continue;
-        }
-        for (ii, inst) in bb.insts.iter().enumerate() {
-            if let IrInst::IndexAddr {
-                dst,
-                base,
-                index,
-                elem_size,
-                len,
-                site_id,
-            } = inst
-                && *elem_size >= 1
-                && let Some((gid, off)) = global_offset_of(*base)
-                && let Some(&idx_slot) = val_idx_slot.get(index)
-            {
-                buckets
-                    .entry((gid, idx_slot, *elem_size))
-                    .or_default()
-                    .push(SibSite {
-                        bid: bb.id,
-                        bi,
-                        ii,
-                        dst: *dst,
-                        off,
-                        len: *len,
-                        site_id: *site_id,
-                    });
-            }
-        }
-    }
-
-    let u16t = IrType::Int(IntType::U16);
-    let mut next_slot: SlotId = func.locals.iter().map(|l| l.id + 1).max().unwrap_or(0);
-    let mut next_val = func.next_val;
-    let mut alloc_val = || {
-        let v = next_val;
-        next_val += 1;
-        v
-    };
-
-    // Planned per-block rewrites: (bi, ii, replacement_insts) and insertions before an anchor.
-    let mut rewrites: HashMap<usize, Vec<(usize, Vec<IrInst>)>> = HashMap::new();
-    let mut any_changed = false;
-
-    for ((gid, idx_slot, elem_size), sites) in buckets {
-        // Distinct offsets in this bucket.
-        let mut distinct_offs: Vec<u16> = sites.iter().map(|s| s.off).collect();
-        distinct_offs.sort_unstable();
-        distinct_offs.dedup();
-        if distinct_offs.len() < 2 {
-            continue;
-        }
-        let max_disp = 127u16.saturating_sub(elem_size.saturating_sub(1));
-        let mut clusters: Vec<(u16, Vec<u16>)> = Vec::new();
-        for off in distinct_offs {
-            if let Some((anchor_off, offs)) = clusters.last_mut()
-                && off - *anchor_off <= max_disp
-            {
-                offs.push(off);
-            } else {
-                clusters.push((off, vec![off]));
-            }
-        }
-        for (anchor_off, offs) in clusters {
-            if offs.len() < 2 {
-                continue;
-            }
-            let csites: Vec<&SibSite> = sites.iter().filter(|s| offs.contains(&s.off)).collect();
-            // Pick the earliest site in RPO whose block dominates all sites in the cluster.
-            let Some(dom_site) = csites
-                .iter()
-                .find(|cand| {
-                    csites
-                        .iter()
-                        .all(|other| cfg.dominates(cand.bid, other.bid))
-                })
-                .copied()
-            else {
-                continue;
-            };
-            // Among sites in `dom_site.bid`, anchor at the earliest instruction index.
-            let anchor_site = csites
-                .iter()
-                .filter(|s| s.bid == dom_site.bid)
-                .min_by_key(|s| s.ii)
-                .copied()
-                .unwrap();
-
-            let ptr_slot = next_slot;
-            next_slot += 1;
-            func.locals.push(LocalSlot {
-                id: ptr_slot,
-                name: format!("__sib_ptr_{ptr_slot}"),
-                ty: u16t.clone(),
-                mutable: true,
-            });
-            let idx_ty = func.locals[idx_slot as usize].ty.clone();
-
-            for s in &csites {
-                let mut repl = Vec::new();
-                if s.bi == anchor_site.bi && s.ii == anchor_site.ii {
-                    let ga = alloc_val();
-                    repl.push(IrInst::AddrGlobal {
-                        dst: ga,
-                        global: gid,
-                    });
-                    let base_v = if anchor_off == 0 {
-                        ga
-                    } else {
-                        let fa = alloc_val();
-                        repl.push(IrInst::FieldAddr {
-                            dst: fa,
-                            base: ga,
-                            byte_offset: anchor_off,
-                        });
-                        fa
-                    };
-                    let iv = alloc_val();
-                    repl.push(IrInst::LoadLocal {
-                        dst: iv,
-                        slot: idx_slot,
-                        ty: idx_ty.clone(),
-                    });
-                    let pv = alloc_val();
-                    repl.push(IrInst::IndexAddr {
-                        dst: pv,
-                        base: base_v,
-                        index: iv,
-                        elem_size,
-                        len: s.len,
-                        site_id: s.site_id,
-                    });
-                    repl.push(IrInst::StoreLocal {
-                        slot: ptr_slot,
-                        val: pv,
-                        ty: u16t.clone(),
-                    });
-                }
-                let disp = s.off - anchor_off;
-                if disp == 0 {
-                    repl.push(IrInst::LoadLocal {
-                        dst: s.dst,
-                        slot: ptr_slot,
-                        ty: u16t.clone(),
-                    });
-                } else {
-                    let lv = alloc_val();
-                    repl.push(IrInst::LoadLocal {
-                        dst: lv,
-                        slot: ptr_slot,
-                        ty: u16t.clone(),
-                    });
-                    repl.push(IrInst::FieldAddr {
-                        dst: s.dst,
-                        base: lv,
-                        byte_offset: disp,
-                    });
-                }
-                rewrites.entry(s.bi).or_default().push((s.ii, repl));
-            }
-            any_changed = true;
-        }
-    }
-
-    if !any_changed {
-        return false;
-    }
-    for (bi, mut list) in rewrites {
-        list.sort_by_key(|(ii, _)| std::cmp::Reverse(*ii));
-        for (ii, repl) in list {
-            func.blocks[bi].insts.splice(ii..=ii, repl);
-        }
-    }
-    func.next_val = next_val;
-    remove_dead_pure_insts(func);
-    true
-}
 
 /// Coalesces contiguous runs of non-volatile zero stores (`0u8`, `0i8`, `false`, `0u16`, `0i16`)
 /// into adjacent struct fields on the same base pointer into a single `IrInst::MemSet` (>= 6 bytes).
@@ -501,7 +229,7 @@ pub fn coalesce_zero_field_stores(func: &mut IrFunction) -> bool {
 /// `StorePtr`s into a leading `IrInst::MemSet(..., 0, span_len)` followed by only the non-zero
 /// stores. Soundness requires every byte in the span to be written before any read/alias, and
 /// no non-zero write to be later overwritten by a zero write within the same window.
-pub(super) fn coalesce_struct_init_spans(func: &mut IrFunction) -> bool {
+pub fn coalesce_struct_init_spans(func: &mut IrFunction) -> bool {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum ByteState {
         Uncovered,
@@ -879,7 +607,7 @@ pub(super) fn coalesce_struct_init_spans(func: &mut IrFunction) -> bool {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum BaseRoot {
+pub enum BaseRoot {
     Global(u32, u32),
     RomGlobal(u32, u32),
     Fixed(u32),
@@ -889,7 +617,7 @@ pub(super) enum BaseRoot {
     Unknown,
 }
 
-pub(super) fn resolve_base_root(
+pub fn resolve_base_root(
     defs: &HashMap<ValueId, IrInst>,
     globals: &[IrGlobal],
     consts: &HashMap<ValueId, i64>,
@@ -955,7 +683,7 @@ pub(super) fn resolve_base_root(
     BaseRoot::Unknown
 }
 
-pub(super) fn non_overlapping_bases(
+pub fn non_overlapping_bases(
     defs: &HashMap<ValueId, IrInst>,
     globals: &[IrGlobal],
     consts: &HashMap<ValueId, i64>,
