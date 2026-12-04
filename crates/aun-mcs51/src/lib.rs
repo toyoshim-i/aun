@@ -1,6 +1,8 @@
 pub mod asm;
 pub mod codegen;
 pub mod layout;
+pub mod lir;
+pub mod timing;
 
 use aun_ir::IrProgram;
 use std::collections::HashMap;
@@ -61,6 +63,10 @@ pub struct Mcs51Output {
     pub idata_stack_bytes: u16,
     pub xdata_bytes: u16,
     pub sp_init: u8,
+    /// Per-function static 1T E8051 (CH559) cycle span sum.
+    pub fn_cycles: HashMap<String, u32>,
+    /// Per-function 1T E8051 WCET cycle estimate (omitted for unbounded loops / recursion).
+    pub fn_wcet_cycles: HashMap<String, u32>,
 }
 
 pub fn compile_mcs51(program: &IrProgram, opts: CompileOptions) -> Result<Mcs51Output, String> {

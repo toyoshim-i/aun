@@ -1083,3 +1083,83 @@ fn ch559_e2e_issue45_slot_coloring_imm_folding_and_native_bit_sfr_djnz() {
         );
     }
 }
+
+#[test]
+fn ch559_e2e_issue46_lir_peephole_relaxation_dual_dptr_and_timing() {
+    let src = r#"
+        target ch559 : mcs51 {
+            space Data  : data  @ 0x08..0x7F;
+            space IData : idata @ 0x80..0xFF;
+            space XData : xdata @ 0x0000..0x17FF;
+            space Sfr   : sfr   @ 0x80..0xFF;
+            space Bit   : bit   @ 0x80..0xFF;
+            stack IStack @ 0x80..0xFF;
+        }
+
+        static mut SRC_X: [u8; 32] in XData = [
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+            17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32
+        ];
+        static mut DST_X: [u8; 32] in XData @ 0x0140;
+        static mut OUT_X: [u8; 8] in XData @ 0x0100;
+
+        fn leaf_mix(a: u8, b: u8) -> u8 {
+            (a +% b) ^ 0x5Au8
+        }
+
+        pub fn main() {
+            // Bulk XData -> XData struct/array copy via CH559 dual-DPTR (`movx @dptr1++, a`)
+            DST_X = SRC_X;
+            OUT_X[0] = DST_X[0];
+            OUT_X[1] = DST_X[15];
+            OUT_X[2] = DST_X[31];
+            OUT_X[3] = leaf_mix(DST_X[4], DST_X[9]); // (5 + 10) ^ 0x5A = 15 ^ 0x5A = 0x55
+        }
+    "#;
+
+    let (dbg_out, dbg_sim) = compile_and_run_ch559(src, 200_000, false);
+    let (rel_out, rel_sim) = compile_and_run_ch559(src, 200_000, true);
+
+    for (label, sim) in [("debug", &dbg_sim), ("release", &rel_sim)] {
+        let x = &sim.memory.xram[0x0100..0x0104];
+        assert_eq!(x[0], 1, "{label} DST_X[0]");
+        assert_eq!(x[1], 16, "{label} DST_X[15]");
+        assert_eq!(x[2], 32, "{label} DST_X[31]");
+        assert_eq!(x[3], 0x55, "{label} leaf_mix");
+        for i in 0..32 {
+            assert_eq!(
+                sim.memory.xram[0x0140 + i],
+                (i + 1) as u8,
+                "{label} DST_X[{i}]"
+            );
+        }
+    }
+
+    // Dual-DPTR fast copy instruction emitted
+    assert!(
+        rel_out.asm_listing.contains("movx @dptr1++, a"),
+        "expected CH559 dual-DPTR `movx @dptr1++, a`:\n{}",
+        rel_out.asm_listing
+    );
+    // Release LIR peephole + branch/call relaxation shrinks ROM vs debug
+    assert!(
+        rel_out.resident_bin.len() < dbg_out.resident_bin.len(),
+        "expected release ROM ({} B) < debug ROM ({} B)",
+        rel_out.resident_bin.len(),
+        dbg_out.resident_bin.len()
+    );
+    assert!(
+        rel_out.asm_listing.contains("acall ") || rel_out.asm_listing.contains("sjmp "),
+        "expected relaxed `acall`/`sjmp` in release:\n{}",
+        rel_out.asm_listing
+    );
+    // 1T E8051 cycle and WCET estimation populated
+    assert!(
+        rel_out.fn_cycles.get("main").copied().unwrap_or(0) > 0,
+        "expected non-zero 1T static cycles for main"
+    );
+    assert!(
+        rel_out.fn_wcet_cycles.get("main").copied().unwrap_or(0) > 0,
+        "expected non-zero 1T WCET cycles for acyclic main"
+    );
+}

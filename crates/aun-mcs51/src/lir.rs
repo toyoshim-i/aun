@@ -1,0 +1,1042 @@
+//! Typed MCS-51 Low-Level IR (LIR), peephole optimizer, and fixed-point branch/call relaxer.
+
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Mcs51Item {
+    Org(u16),
+    Label(String),
+    Db(Vec<String>),
+    Dw(Vec<String>),
+    Ds(usize),
+    Inst(Mcs51Inst),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CondKind {
+    Jz,
+    Jnz,
+    Jc,
+    Jnc,
+}
+
+impl CondKind {
+    pub fn invert(self) -> Self {
+        match self {
+            Self::Jz => Self::Jnz,
+            Self::Jnz => Self::Jz,
+            Self::Jc => Self::Jnc,
+            Self::Jnc => Self::Jc,
+        }
+    }
+
+    pub fn mnem(self) -> &'static str {
+        match self {
+            Self::Jz => "jz",
+            Self::Jnz => "jnz",
+            Self::Jc => "jc",
+            Self::Jnc => "jnc",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Mcs51Inst {
+    MovDptrImm(String),
+    MovADirect(u8),
+    MovDirectA(u8),
+    MovAImm(u8),
+    MovARn(u8),
+    MovRnA(u8),
+    MovRnDirect(u8, u8),
+    MovDirectRn(u8, u8),
+    MovDirectImm(u8, u8),
+    MovDirectDirect(u8, u8),
+    MovRnImm(u8, String),
+    MovxADptr,
+    MovxDptrA,
+    MovxDptr1IncA,
+    ClrA,
+    IncDptr,
+    Ljmp(String),
+    Sjmp(String),
+    Ajmp(String),
+    Lcall(String),
+    Acall(String),
+    CondJump(CondKind, String),
+    BitJump {
+        bit: String,
+        set: bool,
+        target: String,
+    },
+    DjnzDirect {
+        direct: u8,
+        target: String,
+    },
+    DjnzReg {
+        reg: u8,
+        target: String,
+    },
+    Ret,
+    Reti,
+    Raw {
+        mnem: String,
+        ops: Vec<String>,
+    },
+}
+
+fn parse_u8_hex_or_dec(s: &str) -> Option<u8> {
+    let t = s.trim();
+    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        u8::from_str_radix(hex, 16).ok()
+    } else if let Some(hex) = t.strip_prefix('$') {
+        u8::from_str_radix(hex, 16).ok()
+    } else {
+        t.parse::<u8>().ok()
+    }
+}
+
+fn parse_imm_u8(s: &str) -> Option<u8> {
+    let rest = s.trim().strip_prefix('#')?;
+    parse_u8_hex_or_dec(rest)
+}
+
+fn parse_rn(s: &str) -> Option<u8> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "r0" => Some(0),
+        "r1" => Some(1),
+        "r2" => Some(2),
+        "r3" => Some(3),
+        "r4" => Some(4),
+        "r5" => Some(5),
+        "r6" => Some(6),
+        "r7" => Some(7),
+        _ => None,
+    }
+}
+
+fn strip_comment(line: &str) -> &str {
+    line.split(';').next().unwrap_or("")
+}
+
+fn split_ops(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut depth = 0usize;
+    for ch in s.chars() {
+        match ch {
+            '(' => {
+                depth += 1;
+                cur.push(ch);
+            }
+            ')' => {
+                depth = depth.saturating_sub(1);
+                cur.push(ch);
+            }
+            ',' if depth == 0 => {
+                out.push(cur.trim().to_string());
+                cur.clear();
+            }
+            _ => cur.push(ch),
+        }
+    }
+    if !cur.trim().is_empty() {
+        out.push(cur.trim().to_string());
+    }
+    out
+}
+
+/// Parses MCS-51 assembly text into a typed LIR stream.
+pub fn parse_lir(asm: &str) -> Vec<Mcs51Item> {
+    let mut items = Vec::new();
+    for raw in asm.lines() {
+        let mut line = strip_comment(raw).trim();
+        if line.is_empty() {
+            continue;
+        }
+        while let Some(idx) = line.find(':') {
+            let before = line[..idx].trim();
+            if before.is_empty() || before.contains(char::is_whitespace) || before.starts_with('.')
+            {
+                break;
+            }
+            items.push(Mcs51Item::Label(before.to_string()));
+            line = line[idx + 1..].trim();
+            if line.is_empty() {
+                break;
+            }
+        }
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line
+            .strip_prefix(".org")
+            .or_else(|| line.strip_prefix(".ORG"))
+        {
+            let t = rest.trim();
+            let v = if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+                u16::from_str_radix(hex, 16).unwrap_or(0)
+            } else {
+                t.parse::<u16>().unwrap_or(0)
+            };
+            items.push(Mcs51Item::Org(v));
+            continue;
+        }
+        if let Some(rest) = line
+            .strip_prefix(".db")
+            .or_else(|| line.strip_prefix(".byte"))
+        {
+            items.push(Mcs51Item::Db(split_ops(rest)));
+            continue;
+        }
+        if let Some(rest) = line
+            .strip_prefix(".dw")
+            .or_else(|| line.strip_prefix(".word"))
+        {
+            items.push(Mcs51Item::Dw(split_ops(rest)));
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix(".ds") {
+            let n = rest.trim().parse::<usize>().unwrap_or(0);
+            items.push(Mcs51Item::Ds(n));
+            continue;
+        }
+        let mut parts = line.splitn(2, char::is_whitespace);
+        let mnem = parts.next().unwrap_or("").trim().to_ascii_lowercase();
+        let rest = parts.next().unwrap_or("").trim();
+        let ops = if rest.is_empty() {
+            Vec::new()
+        } else {
+            split_ops(rest)
+        };
+        items.push(Mcs51Item::Inst(parse_inst(&mnem, ops)));
+    }
+    items
+}
+
+fn parse_inst(mnem: &str, ops: Vec<String>) -> Mcs51Inst {
+    let op_lo = |i: usize| {
+        ops.get(i)
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default()
+    };
+    match (mnem, ops.len()) {
+        ("ret", 0) => Mcs51Inst::Ret,
+        ("reti", 0) => Mcs51Inst::Reti,
+        ("clr", 1) if op_lo(0) == "a" => Mcs51Inst::ClrA,
+        ("inc", 1) if op_lo(0) == "dptr" => Mcs51Inst::IncDptr,
+        ("ljmp", 1) => Mcs51Inst::Ljmp(ops[0].clone()),
+        ("sjmp", 1) => Mcs51Inst::Sjmp(ops[0].clone()),
+        ("ajmp", 1) => Mcs51Inst::Ajmp(ops[0].clone()),
+        ("lcall", 1) => Mcs51Inst::Lcall(ops[0].clone()),
+        ("acall", 1) => Mcs51Inst::Acall(ops[0].clone()),
+        ("jz", 1) => Mcs51Inst::CondJump(CondKind::Jz, ops[0].clone()),
+        ("jnz", 1) => Mcs51Inst::CondJump(CondKind::Jnz, ops[0].clone()),
+        ("jc", 1) => Mcs51Inst::CondJump(CondKind::Jc, ops[0].clone()),
+        ("jnc", 1) => Mcs51Inst::CondJump(CondKind::Jnc, ops[0].clone()),
+        ("jb", 2) => Mcs51Inst::BitJump {
+            bit: ops[0].clone(),
+            set: true,
+            target: ops[1].clone(),
+        },
+        ("jnb", 2) => Mcs51Inst::BitJump {
+            bit: ops[0].clone(),
+            set: false,
+            target: ops[1].clone(),
+        },
+        ("djnz", 2) => {
+            if let Some(rn) = parse_rn(&ops[0]) {
+                Mcs51Inst::DjnzReg {
+                    reg: rn,
+                    target: ops[1].clone(),
+                }
+            } else if let Some(d) = parse_u8_hex_or_dec(&ops[0]) {
+                Mcs51Inst::DjnzDirect {
+                    direct: d,
+                    target: ops[1].clone(),
+                }
+            } else {
+                Mcs51Inst::Raw {
+                    mnem: mnem.to_string(),
+                    ops,
+                }
+            }
+        }
+        ("movx", 2) => {
+            let d = op_lo(0).replace(' ', "");
+            let s = op_lo(1).replace(' ', "");
+            match (d.as_str(), s.as_str()) {
+                ("a", "@dptr") => Mcs51Inst::MovxADptr,
+                ("@dptr", "a") => Mcs51Inst::MovxDptrA,
+                ("@dptr1++", "a") => Mcs51Inst::MovxDptr1IncA,
+                _ => Mcs51Inst::Raw {
+                    mnem: mnem.to_string(),
+                    ops,
+                },
+            }
+        }
+        ("mov", 2) => {
+            let d = op_lo(0);
+            let s = op_lo(1);
+            if d == "dptr"
+                && let Some(expr) = ops[1].trim().strip_prefix('#')
+            {
+                return Mcs51Inst::MovDptrImm(expr.trim().to_string());
+            }
+            if d == "a" {
+                if let Some(imm) = parse_imm_u8(&ops[1]) {
+                    return Mcs51Inst::MovAImm(imm);
+                }
+                if let Some(rn) = parse_rn(&ops[1]) {
+                    return Mcs51Inst::MovARn(rn);
+                }
+                if let Some(da) = parse_u8_hex_or_dec(&ops[1]) {
+                    return Mcs51Inst::MovADirect(da);
+                }
+            } else if let Some(rn) = parse_rn(&ops[0]) {
+                if s == "a" {
+                    return Mcs51Inst::MovRnA(rn);
+                }
+                if let Some(expr) = ops[1].trim().strip_prefix('#') {
+                    return Mcs51Inst::MovRnImm(rn, expr.trim().to_string());
+                }
+                if let Some(da) = parse_u8_hex_or_dec(&ops[1]) {
+                    return Mcs51Inst::MovRnDirect(rn, da);
+                }
+            } else if let Some(da) = parse_u8_hex_or_dec(&ops[0]) {
+                if s == "a" {
+                    return Mcs51Inst::MovDirectA(da);
+                }
+                if let Some(rn) = parse_rn(&ops[1]) {
+                    return Mcs51Inst::MovDirectRn(da, rn);
+                }
+                if let Some(imm) = parse_imm_u8(&ops[1]) {
+                    return Mcs51Inst::MovDirectImm(da, imm);
+                }
+                if let Some(sa) = parse_u8_hex_or_dec(&ops[1]) {
+                    return Mcs51Inst::MovDirectDirect(da, sa);
+                }
+            }
+            Mcs51Inst::Raw {
+                mnem: mnem.to_string(),
+                ops,
+            }
+        }
+        _ => Mcs51Inst::Raw {
+            mnem: mnem.to_string(),
+            ops,
+        },
+    }
+}
+
+/// Exact encoded byte size of a single LIR instruction (matching `asm.rs`).
+pub fn inst_byte_size(inst: &Mcs51Inst) -> u16 {
+    match inst {
+        Mcs51Inst::MovDptrImm(_)
+        | Mcs51Inst::MovDirectImm(_, _)
+        | Mcs51Inst::MovDirectDirect(_, _)
+        | Mcs51Inst::Ljmp(_)
+        | Mcs51Inst::Lcall(_)
+        | Mcs51Inst::BitJump { .. }
+        | Mcs51Inst::DjnzDirect { .. } => 3,
+        Mcs51Inst::MovADirect(_)
+        | Mcs51Inst::MovDirectA(_)
+        | Mcs51Inst::MovAImm(_)
+        | Mcs51Inst::MovRnDirect(_, _)
+        | Mcs51Inst::MovDirectRn(_, _)
+        | Mcs51Inst::MovRnImm(_, _)
+        | Mcs51Inst::Sjmp(_)
+        | Mcs51Inst::Ajmp(_)
+        | Mcs51Inst::Acall(_)
+        | Mcs51Inst::CondJump(_, _)
+        | Mcs51Inst::DjnzReg { .. } => 2,
+        Mcs51Inst::MovARn(_)
+        | Mcs51Inst::MovRnA(_)
+        | Mcs51Inst::MovxADptr
+        | Mcs51Inst::MovxDptrA
+        | Mcs51Inst::MovxDptr1IncA
+        | Mcs51Inst::ClrA
+        | Mcs51Inst::IncDptr
+        | Mcs51Inst::Ret
+        | Mcs51Inst::Reti => 1,
+        Mcs51Inst::Raw { mnem, ops } => raw_inst_byte_size(mnem, ops),
+    }
+}
+
+fn raw_inst_byte_size(mnem: &str, ops: &[String]) -> u16 {
+    let op_up = |i: usize| {
+        ops.get(i)
+            .map(|s| s.trim().to_ascii_uppercase())
+            .unwrap_or_default()
+    };
+    let is_reg = |s: &str| parse_rn(s).is_some();
+    let is_ind = |s: &str| matches!(s.trim().to_ascii_uppercase().as_str(), "@R0" | "@R1");
+    match mnem {
+        "nop" | "ret" | "reti" | "mul" | "div" | "da" | "rr" | "rrc" | "rl" | "rlc" | "swap"
+        | "jmp" | "movc" | "movx" => 1,
+        "inc" | "dec" => {
+            let o = op_up(0);
+            if o == "A" || o == "DPTR" || is_ind(&o) || is_reg(&o) {
+                1
+            } else {
+                2
+            }
+        }
+        "clr" | "cpl" | "setb" => {
+            let o = op_up(0);
+            if o == "A" || o == "C" { 1 } else { 2 }
+        }
+        "push" | "pop" | "ajmp" | "acall" | "sjmp" | "jz" | "jnz" | "jc" | "jnc" => 2,
+        "ljmp" | "lcall" | "jb" | "jnb" | "jbc" | "cjne" => 3,
+        "djnz" => {
+            if is_reg(&ops[0]) {
+                2
+            } else {
+                3
+            }
+        }
+        "add" | "addc" | "subb" | "xch" => {
+            if is_ind(&ops[1]) || is_reg(&ops[1]) {
+                1
+            } else {
+                2
+            }
+        }
+        "orl" | "anl" | "xrl" => {
+            let d = op_up(0);
+            if d == "C" {
+                2
+            } else if d == "A" {
+                if is_ind(&ops[1]) || is_reg(&ops[1]) {
+                    1
+                } else {
+                    2
+                }
+            } else if op_up(1) == "A" {
+                2
+            } else {
+                3
+            }
+        }
+        "mov" => {
+            let d = op_up(0);
+            let s = op_up(1);
+            if d == "DPTR" {
+                3
+            } else if d == "C" || s == "C" {
+                2
+            } else if d == "A" {
+                if is_ind(&s) || is_reg(&s) { 1 } else { 2 }
+            } else if is_ind(&d) || is_reg(&d) {
+                if s == "A" { 1 } else { 2 }
+            } else if s == "A" || is_ind(&s) || is_reg(&s) {
+                2
+            } else {
+                3
+            }
+        }
+        _ => 3,
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum AState {
+    Imm(u8),
+    Direct(u8),
+    Reg(u8),
+}
+
+/// Runs basic-block peephole optimizations on the LIR stream until fixed point.
+pub fn peephole_optimize(items: &mut Vec<Mcs51Item>) {
+    for _round in 0..4 {
+        let before_len = items.len();
+        let mut changed = false;
+
+        // Pass A: forward value tracking (`A`, `DPTR`) + jump-to-next elimination.
+        let mut out = Vec::with_capacity(items.len());
+        let mut known_dptr: Option<String> = None;
+        let mut known_a: Option<AState> = None;
+        let mut dptr_auto_inc = false;
+
+        for idx in 0..items.len() {
+            let item = &items[idx];
+            match item {
+                Mcs51Item::Org(_) | Mcs51Item::Label(_) => {
+                    known_dptr = None;
+                    known_a = None;
+                    dptr_auto_inc = false;
+                    out.push(item.clone());
+                }
+                Mcs51Item::Db(_) | Mcs51Item::Dw(_) | Mcs51Item::Ds(_) => {
+                    out.push(item.clone());
+                }
+                Mcs51Item::Inst(inst) => {
+                    // Eliminate unconditional jump to immediately following label.
+                    if let Mcs51Inst::Ljmp(t) | Mcs51Inst::Sjmp(t) | Mcs51Inst::Ajmp(t) = inst
+                        && matches!(items.get(idx + 1), Some(Mcs51Item::Label(l)) if l == t)
+                    {
+                        changed = true;
+                        continue;
+                    }
+
+                    match inst {
+                        Mcs51Inst::MovDptrImm(expr) => {
+                            if !dptr_auto_inc && known_dptr.as_deref() == Some(expr.as_str()) {
+                                changed = true;
+                                continue;
+                            }
+                            known_dptr = Some(expr.clone());
+                            out.push(item.clone());
+                        }
+                        Mcs51Inst::MovAImm(0) => {
+                            if known_a == Some(AState::Imm(0)) {
+                                changed = true;
+                                continue;
+                            }
+                            known_a = Some(AState::Imm(0));
+                            out.push(Mcs51Item::Inst(Mcs51Inst::ClrA));
+                            changed = true;
+                        }
+                        Mcs51Inst::ClrA => {
+                            if known_a == Some(AState::Imm(0)) {
+                                changed = true;
+                                continue;
+                            }
+                            known_a = Some(AState::Imm(0));
+                            out.push(item.clone());
+                        }
+                        Mcs51Inst::MovAImm(imm) => {
+                            if known_a == Some(AState::Imm(*imm)) {
+                                changed = true;
+                                continue;
+                            }
+                            known_a = Some(AState::Imm(*imm));
+                            out.push(item.clone());
+                        }
+                        Mcs51Inst::MovADirect(da) => {
+                            if *da < 0x80 && known_a == Some(AState::Direct(*da)) {
+                                changed = true;
+                                continue;
+                            }
+                            known_a = if *da < 0x80 {
+                                Some(AState::Direct(*da))
+                            } else {
+                                None
+                            };
+                            out.push(item.clone());
+                        }
+                        Mcs51Inst::MovDirectA(da) => {
+                            // Preserve `known_a` if it's an immediate, else record Direct(*da).
+                            if *da < 0x80 {
+                                known_a = Some(AState::Direct(*da));
+                            }
+                            out.push(item.clone());
+                        }
+                        Mcs51Inst::MovARn(rn) => {
+                            if known_a == Some(AState::Reg(*rn)) {
+                                changed = true;
+                                continue;
+                            }
+                            known_a = Some(AState::Reg(*rn));
+                            out.push(item.clone());
+                        }
+                        Mcs51Inst::MovRnA(rn) => {
+                            known_a = Some(AState::Reg(*rn));
+                            out.push(item.clone());
+                        }
+                        Mcs51Inst::MovRnDirect(rn, _) | Mcs51Inst::MovRnImm(rn, _) => {
+                            if known_a == Some(AState::Reg(*rn)) {
+                                known_a = None;
+                            }
+                            out.push(item.clone());
+                        }
+                        Mcs51Inst::MovDirectRn(da, _)
+                        | Mcs51Inst::MovDirectImm(da, _)
+                        | Mcs51Inst::MovDirectDirect(da, _) => {
+                            if known_a == Some(AState::Direct(*da)) {
+                                known_a = None;
+                            }
+                            out.push(item.clone());
+                        }
+                        Mcs51Inst::MovxADptr => {
+                            known_a = None;
+                            if dptr_auto_inc {
+                                known_dptr = None;
+                            }
+                            out.push(item.clone());
+                        }
+                        Mcs51Inst::MovxDptrA => {
+                            if dptr_auto_inc {
+                                known_dptr = None;
+                            }
+                            out.push(item.clone());
+                        }
+                        Mcs51Inst::MovxDptr1IncA => {
+                            out.push(item.clone());
+                        }
+                        Mcs51Inst::IncDptr => {
+                            known_dptr = None;
+                            out.push(item.clone());
+                        }
+                        Mcs51Inst::Lcall(_)
+                        | Mcs51Inst::Acall(_)
+                        | Mcs51Inst::Ljmp(_)
+                        | Mcs51Inst::Sjmp(_)
+                        | Mcs51Inst::Ajmp(_)
+                        | Mcs51Inst::Ret
+                        | Mcs51Inst::Reti => {
+                            known_dptr = None;
+                            known_a = None;
+                            dptr_auto_inc = false;
+                            out.push(item.clone());
+                        }
+                        Mcs51Inst::CondJump(_, _)
+                        | Mcs51Inst::BitJump { .. }
+                        | Mcs51Inst::DjnzDirect { .. }
+                        | Mcs51Inst::DjnzReg { .. } => {
+                            // Branch doesn't clobber A/DPTR on fallthrough, except DjnzDirect mutates direct.
+                            if let Mcs51Inst::DjnzDirect { direct, .. } = inst
+                                && known_a == Some(AState::Direct(*direct))
+                            {
+                                known_a = None;
+                            }
+                            if let Mcs51Inst::DjnzReg { reg, .. } = inst
+                                && known_a == Some(AState::Reg(*reg))
+                            {
+                                known_a = None;
+                            }
+                            out.push(item.clone());
+                        }
+                        Mcs51Inst::Raw { mnem, ops } => {
+                            // Conservatively invalidate `A` and `DPTR` if touched.
+                            if ops.iter().any(|o| {
+                                let u = o.to_ascii_uppercase();
+                                u.contains("XBUS_AUX") || u == "0XA2"
+                            }) {
+                                dptr_auto_inc = true;
+                                known_dptr = None;
+                            }
+                            if ops.iter().any(|o| {
+                                let u = o.to_ascii_uppercase();
+                                matches!(u.as_str(), "DPL" | "DPH" | "DPTR")
+                            }) {
+                                known_dptr = None;
+                            }
+                            if matches!(
+                                mnem.as_str(),
+                                "add"
+                                    | "addc"
+                                    | "subb"
+                                    | "anl"
+                                    | "orl"
+                                    | "xrl"
+                                    | "rl"
+                                    | "rlc"
+                                    | "rr"
+                                    | "rrc"
+                                    | "cpl"
+                                    | "swap"
+                                    | "inc"
+                                    | "dec"
+                                    | "mul"
+                                    | "div"
+                                    | "da"
+                                    | "xch"
+                                    | "movc"
+                                    | "mov"
+                                    | "pop"
+                            ) {
+                                known_a = None;
+                            }
+                            out.push(item.clone());
+                        }
+                    }
+                }
+            }
+        }
+        *items = out;
+
+        // Pass B: collapse `mov a, 0xS; mov 0xD, a` into `mov 0xD, 0xS` when `A` is immediately dead,
+        // and eliminate consecutive dead IRAM stores (`mov 0xD, ...; mov 0xD, ...`).
+        let mut out2 = Vec::with_capacity(items.len());
+        let mut i = 0;
+        while i < items.len() {
+            if let (
+                Some(Mcs51Item::Inst(Mcs51Inst::MovADirect(sa))),
+                Some(Mcs51Item::Inst(Mcs51Inst::MovDirectA(da))),
+            ) = (items.get(i), items.get(i + 1))
+                && *sa < 0x80
+                && *da < 0x80
+                && items.get(i + 2).is_some_and(overwrites_a_unconditionally)
+            {
+                if sa != da {
+                    out2.push(Mcs51Item::Inst(Mcs51Inst::MovDirectDirect(*da, *sa)));
+                }
+                i += 2;
+                changed = true;
+                continue;
+            }
+            // Dead consecutive store to the same non-SFR IRAM byte.
+            if let (Some(Mcs51Item::Inst(i1)), Some(Mcs51Item::Inst(i2))) =
+                (items.get(i), items.get(i + 1))
+                && let (Some(d1), Some(d2)) = (pure_iram_store_dst(i1), pure_iram_store_dst(i2))
+                && d1 == d2
+                && !inst_reads_direct(i2, d1)
+            {
+                i += 1;
+                changed = true;
+                continue;
+            }
+            out2.push(items[i].clone());
+            i += 1;
+        }
+        *items = out2;
+
+        if !changed && items.len() == before_len {
+            break;
+        }
+    }
+}
+
+fn overwrites_a_unconditionally(item: &Mcs51Item) -> bool {
+    matches!(
+        item,
+        Mcs51Item::Inst(
+            Mcs51Inst::MovADirect(_)
+                | Mcs51Inst::MovAImm(_)
+                | Mcs51Inst::MovARn(_)
+                | Mcs51Inst::MovxADptr
+                | Mcs51Inst::ClrA
+        )
+    )
+}
+
+fn pure_iram_store_dst(inst: &Mcs51Inst) -> Option<u8> {
+    match inst {
+        Mcs51Inst::MovDirectA(d)
+        | Mcs51Inst::MovDirectRn(d, _)
+        | Mcs51Inst::MovDirectImm(d, _)
+        | Mcs51Inst::MovDirectDirect(d, _)
+            if *d < 0x80 =>
+        {
+            Some(*d)
+        }
+        _ => None,
+    }
+}
+
+fn inst_reads_direct(inst: &Mcs51Inst, addr: u8) -> bool {
+    match inst {
+        Mcs51Inst::MovDirectDirect(_, sa) => *sa == addr,
+        _ => false,
+    }
+}
+
+fn compute_label_addrs(items: &[Mcs51Item]) -> (Vec<u16>, HashMap<String, u16>) {
+    let mut pc = 0u16;
+    let mut pcs = Vec::with_capacity(items.len());
+    let mut syms = HashMap::new();
+    for item in items {
+        pcs.push(pc);
+        match item {
+            Mcs51Item::Org(a) => {
+                pc = *a;
+            }
+            Mcs51Item::Label(l) => {
+                syms.insert(l.clone(), pc);
+            }
+            Mcs51Item::Db(v) => {
+                pc = pc.wrapping_add(v.len() as u16);
+            }
+            Mcs51Item::Dw(v) => {
+                pc = pc.wrapping_add((v.len() * 2) as u16);
+            }
+            Mcs51Item::Ds(n) => {
+                pc = pc.wrapping_add(*n as u16);
+            }
+            Mcs51Item::Inst(inst) => {
+                pc = pc.wrapping_add(inst_byte_size(inst));
+            }
+        }
+    }
+    (pcs, syms)
+}
+
+fn count_label_refs(items: &[Mcs51Item]) -> HashMap<String, usize> {
+    let mut refs: HashMap<String, usize> = HashMap::new();
+    for item in items {
+        if let Mcs51Item::Inst(inst) = item {
+            match inst {
+                Mcs51Inst::Ljmp(t)
+                | Mcs51Inst::Sjmp(t)
+                | Mcs51Inst::Ajmp(t)
+                | Mcs51Inst::Lcall(t)
+                | Mcs51Inst::Acall(t)
+                | Mcs51Inst::CondJump(_, t)
+                | Mcs51Inst::BitJump { target: t, .. }
+                | Mcs51Inst::DjnzDirect { target: t, .. }
+                | Mcs51Inst::DjnzReg { target: t, .. } => {
+                    *refs.entry(t.clone()).or_insert(0) += 1;
+                }
+                Mcs51Inst::Raw { ops, .. } => {
+                    for op in ops {
+                        let t = op.trim();
+                        if !t.is_empty() && !t.starts_with('#') {
+                            *refs.entry(t.to_string()).or_insert(0) += 1;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    refs
+}
+
+/// Fixed-point branch and call relaxation:
+/// 1. Folds conditional-jump-over-jump trampolines (`jz skip; ljmp target; skip:` -> `jnz target`)
+///    and `djnz` trampolines when the real target is within `-128..=127` bytes.
+/// 2. Shrinks `ljmp` -> `sjmp` (when within `±127` B).
+/// 3. Shrinks remaining `ljmp` -> `ajmp` and `lcall` -> `acall` (when in the same 2 KB page).
+pub fn relax_branches(items: &mut Vec<Mcs51Item>) {
+    // Phase 1: relative-branch folding & `ljmp` -> `sjmp` to fixed point.
+    for _ in 0..8 {
+        let (pcs, syms) = compute_label_addrs(items);
+        let refs = count_label_refs(items);
+        let mut changed = false;
+        let mut out = Vec::with_capacity(items.len());
+        let mut i = 0;
+
+        while i < items.len() {
+            // Pattern A: `jnb/jb bit, skip; ljmp/sjmp target; skip:` -> `jb/jnb bit, target`
+            if let (
+                Some(Mcs51Item::Inst(Mcs51Inst::BitJump {
+                    bit,
+                    set,
+                    target: skip,
+                })),
+                Some(Mcs51Item::Inst(Mcs51Inst::Ljmp(real_t) | Mcs51Inst::Sjmp(real_t))),
+                Some(Mcs51Item::Label(lbl)),
+            ) = (items.get(i), items.get(i + 1), items.get(i + 2))
+                && skip == lbl
+                && refs.get(skip).copied().unwrap_or(0) == 1
+                && let Some(&t_addr) = syms.get(real_t)
+            {
+                let end_pc = pcs[i].wrapping_add(3) as i32;
+                let diff = (t_addr as i32) - end_pc;
+                if (-120..=120).contains(&diff) {
+                    out.push(Mcs51Item::Inst(Mcs51Inst::BitJump {
+                        bit: bit.clone(),
+                        set: !*set,
+                        target: real_t.clone(),
+                    }));
+                    i += 3;
+                    changed = true;
+                    continue;
+                }
+            }
+
+            // Pattern B: `jz/jnz/jc/jnc skip; ljmp/sjmp target; skip:` -> `inverted target`
+            if let (
+                Some(Mcs51Item::Inst(Mcs51Inst::CondJump(ck, skip))),
+                Some(Mcs51Item::Inst(Mcs51Inst::Ljmp(real_t) | Mcs51Inst::Sjmp(real_t))),
+                Some(Mcs51Item::Label(lbl)),
+            ) = (items.get(i), items.get(i + 1), items.get(i + 2))
+                && skip == lbl
+                && refs.get(skip).copied().unwrap_or(0) == 1
+                && let Some(&t_addr) = syms.get(real_t)
+            {
+                let end_pc = pcs[i].wrapping_add(2) as i32;
+                let diff = (t_addr as i32) - end_pc;
+                if (-120..=120).contains(&diff) {
+                    out.push(Mcs51Item::Inst(Mcs51Inst::CondJump(
+                        ck.invert(),
+                        real_t.clone(),
+                    )));
+                    i += 3;
+                    changed = true;
+                    continue;
+                }
+            }
+
+            // Pattern C: `djnz direct, go_nz; sjmp done; go_nz: ljmp/sjmp nz_bb; done:`
+            if let (
+                Some(Mcs51Item::Inst(Mcs51Inst::DjnzDirect {
+                    direct,
+                    target: go_nz,
+                })),
+                Some(Mcs51Item::Inst(Mcs51Inst::Sjmp(done_lbl))),
+                Some(Mcs51Item::Label(l_go)),
+                Some(Mcs51Item::Inst(Mcs51Inst::Ljmp(nz_t) | Mcs51Inst::Sjmp(nz_t))),
+                Some(Mcs51Item::Label(l_done)),
+            ) = (
+                items.get(i),
+                items.get(i + 1),
+                items.get(i + 2),
+                items.get(i + 3),
+                items.get(i + 4),
+            ) && go_nz == l_go
+                && done_lbl == l_done
+                && refs.get(go_nz).copied().unwrap_or(0) == 1
+                && refs.get(done_lbl).copied().unwrap_or(0) == 1
+                && let Some(&t_addr) = syms.get(nz_t)
+            {
+                let end_pc = pcs[i].wrapping_add(3) as i32;
+                let diff = (t_addr as i32) - end_pc;
+                if (-120..=120).contains(&diff) {
+                    out.push(Mcs51Item::Inst(Mcs51Inst::DjnzDirect {
+                        direct: *direct,
+                        target: nz_t.clone(),
+                    }));
+                    i += 5;
+                    changed = true;
+                    continue;
+                }
+            }
+
+            // Pattern D: `ljmp target` -> `sjmp target` when within -124..=124 bytes.
+            if let Mcs51Item::Inst(Mcs51Inst::Ljmp(target)) = &items[i]
+                && let Some(&t_addr) = syms.get(target)
+            {
+                let end_pc = pcs[i].wrapping_add(2) as i32;
+                let diff = (t_addr as i32) - end_pc;
+                if (-124..=124).contains(&diff) {
+                    out.push(Mcs51Item::Inst(Mcs51Inst::Sjmp(target.clone())));
+                    i += 1;
+                    changed = true;
+                    continue;
+                }
+            }
+
+            out.push(items[i].clone());
+            i += 1;
+        }
+        *items = out;
+        if !changed {
+            break;
+        }
+    }
+
+    // Phase 2: `ljmp` -> `ajmp` and `lcall` -> `acall` within the same 2 KB page.
+    // Re-verify after shrinking because moving an instruction across a 2 KB page boundary
+    // could invalidate an earlier `ajmp`/`acall` (revert any invalidated one to `ljmp`/`lcall`).
+    let mut locked_long: HashSet<usize> = HashSet::new();
+    for _ in 0..8 {
+        let (pcs, syms) = compute_label_addrs(items);
+        let mut changed = false;
+        for (idx, item) in items.iter_mut().enumerate() {
+            match item {
+                Mcs51Item::Inst(Mcs51Inst::Ljmp(target)) if !locked_long.contains(&idx) => {
+                    if let Some(&t_addr) = syms.get(target) {
+                        let next_pc = pcs[idx].wrapping_add(2);
+                        if (t_addr & 0xF800) == (next_pc & 0xF800) {
+                            *item = Mcs51Item::Inst(Mcs51Inst::Ajmp(target.clone()));
+                            changed = true;
+                        }
+                    }
+                }
+                Mcs51Item::Inst(Mcs51Inst::Lcall(target)) if !locked_long.contains(&idx) => {
+                    if let Some(&t_addr) = syms.get(target) {
+                        let next_pc = pcs[idx].wrapping_add(2);
+                        if (t_addr & 0xF800) == (next_pc & 0xF800) {
+                            *item = Mcs51Item::Inst(Mcs51Inst::Acall(target.clone()));
+                            changed = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Validate every `ajmp`/`acall` after shrinking; revert and lock any that crossed a page.
+        let (pcs2, syms2) = compute_label_addrs(items);
+        for (idx, item) in items.iter_mut().enumerate() {
+            match item {
+                Mcs51Item::Inst(Mcs51Inst::Ajmp(target)) => {
+                    if let Some(&t_addr) = syms2.get(target) {
+                        let next_pc = pcs2[idx].wrapping_add(2);
+                        if (t_addr & 0xF800) != (next_pc & 0xF800) {
+                            *item = Mcs51Item::Inst(Mcs51Inst::Ljmp(target.clone()));
+                            locked_long.insert(idx);
+                            changed = true;
+                        }
+                    }
+                }
+                Mcs51Item::Inst(Mcs51Inst::Acall(target)) => {
+                    if let Some(&t_addr) = syms2.get(target) {
+                        let next_pc = pcs2[idx].wrapping_add(2);
+                        if (t_addr & 0xF800) != (next_pc & 0xF800) {
+                            *item = Mcs51Item::Inst(Mcs51Inst::Lcall(target.clone()));
+                            locked_long.insert(idx);
+                            changed = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+}
+
+/// Formats a typed LIR stream back into MCS-51 assembly text.
+pub fn format_lir(items: &[Mcs51Item]) -> String {
+    let mut out = String::from("; Aun MCS-51 / WCH CH559 generated assembly\n");
+    for item in items {
+        match item {
+            Mcs51Item::Org(a) => writeln!(out, ".org 0x{a:04X}").unwrap(),
+            Mcs51Item::Label(l) => writeln!(out, "{l}:").unwrap(),
+            Mcs51Item::Db(v) => writeln!(out, "    .db {}", v.join(", ")).unwrap(),
+            Mcs51Item::Dw(v) => writeln!(out, "    .dw {}", v.join(", ")).unwrap(),
+            Mcs51Item::Ds(n) => writeln!(out, "    .ds {n}").unwrap(),
+            Mcs51Item::Inst(inst) => format_inst(&mut out, inst),
+        }
+    }
+    out
+}
+
+fn format_inst(out: &mut String, inst: &Mcs51Inst) {
+    match inst {
+        Mcs51Inst::MovDptrImm(e) => writeln!(out, "    mov dptr, #{e}").unwrap(),
+        Mcs51Inst::MovADirect(d) => writeln!(out, "    mov a, 0x{d:02X}").unwrap(),
+        Mcs51Inst::MovDirectA(d) => writeln!(out, "    mov 0x{d:02X}, a").unwrap(),
+        Mcs51Inst::MovAImm(v) => writeln!(out, "    mov a, #0x{v:02X}").unwrap(),
+        Mcs51Inst::MovARn(r) => writeln!(out, "    mov a, r{r}").unwrap(),
+        Mcs51Inst::MovRnA(r) => writeln!(out, "    mov r{r}, a").unwrap(),
+        Mcs51Inst::MovRnDirect(r, d) => writeln!(out, "    mov r{r}, 0x{d:02X}").unwrap(),
+        Mcs51Inst::MovDirectRn(d, r) => writeln!(out, "    mov 0x{d:02X}, r{r}").unwrap(),
+        Mcs51Inst::MovDirectImm(d, v) => writeln!(out, "    mov 0x{d:02X}, #0x{v:02X}").unwrap(),
+        Mcs51Inst::MovDirectDirect(d, s) => writeln!(out, "    mov 0x{d:02X}, 0x{s:02X}").unwrap(),
+        Mcs51Inst::MovRnImm(r, e) => writeln!(out, "    mov r{r}, #{e}").unwrap(),
+        Mcs51Inst::MovxADptr => writeln!(out, "    movx a, @dptr").unwrap(),
+        Mcs51Inst::MovxDptrA => writeln!(out, "    movx @dptr, a").unwrap(),
+        Mcs51Inst::MovxDptr1IncA => writeln!(out, "    movx @dptr1++, a").unwrap(),
+        Mcs51Inst::ClrA => writeln!(out, "    clr a").unwrap(),
+        Mcs51Inst::IncDptr => writeln!(out, "    inc dptr").unwrap(),
+        Mcs51Inst::Ljmp(t) => writeln!(out, "    ljmp {t}").unwrap(),
+        Mcs51Inst::Sjmp(t) => writeln!(out, "    sjmp {t}").unwrap(),
+        Mcs51Inst::Ajmp(t) => writeln!(out, "    ajmp {t}").unwrap(),
+        Mcs51Inst::Lcall(t) => writeln!(out, "    lcall {t}").unwrap(),
+        Mcs51Inst::Acall(t) => writeln!(out, "    acall {t}").unwrap(),
+        Mcs51Inst::CondJump(ck, t) => writeln!(out, "    {} {t}", ck.mnem()).unwrap(),
+        Mcs51Inst::BitJump { bit, set, target } => {
+            let m = if *set { "jb" } else { "jnb" };
+            writeln!(out, "    {m} {bit}, {target}").unwrap();
+        }
+        Mcs51Inst::DjnzDirect { direct, target } => {
+            writeln!(out, "    djnz 0x{direct:02X}, {target}").unwrap();
+        }
+        Mcs51Inst::DjnzReg { reg, target } => writeln!(out, "    djnz r{reg}, {target}").unwrap(),
+        Mcs51Inst::Ret => writeln!(out, "    ret").unwrap(),
+        Mcs51Inst::Reti => writeln!(out, "    reti").unwrap(),
+        Mcs51Inst::Raw { mnem, ops } => {
+            if ops.is_empty() {
+                writeln!(out, "    {mnem}").unwrap();
+            } else {
+                writeln!(out, "    {mnem} {}", ops.join(", ")).unwrap();
+            }
+        }
+    }
+}

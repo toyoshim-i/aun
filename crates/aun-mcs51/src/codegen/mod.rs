@@ -29,7 +29,7 @@ pub(super) fn is_signed_ty(ty: &IrType) -> bool {
     )
 }
 
-pub(super) fn fn_label(program: &IrProgram, fid: u32) -> String {
+pub(crate) fn fn_label(program: &IrProgram, fid: u32) -> String {
     let f = &program.functions[fid as usize];
     if f.name == "main" {
         "main".to_string()
@@ -1325,6 +1325,10 @@ fn prepare_mcs51_mir(program: &IrProgram, opts: &CompileOptions) -> IrProgram {
     aun_ir::bcd::lower_portable(&mut prog);
     let mut opt_config = mcs51_opt_config();
     opt_config.assertions_enabled = true;
+    if !opts.release {
+        // Keep debug builds faithful to source function boundaries and fast to compile.
+        opt_config.inline_policy.max_inline_rounds = 0;
+    }
     aun_ir::opt::optimize_program_with_config(&mut prog, &opt_config);
     aun_ir::opt::strip_disabled_asserts(&mut prog, &opt_config, |k| match k {
         aun_ir::AssertKind::User => opts.check_asserts,
@@ -1344,15 +1348,28 @@ pub fn compile(program: &IrProgram, opts: CompileOptions) -> Result<Mcs51Output,
     let layout = compute_layout(&prog, opts.code_origin)?;
     let mut cg = Codegen::new(&prog, &layout, &opts);
     cg.emit_program()?;
-    let assembled = assemble_mcs51(&cg.asm, layout.code_end)?;
+    let mut lir_items = crate::lir::parse_lir(&cg.asm);
+    if opts.release {
+        crate::lir::peephole_optimize(&mut lir_items);
+        crate::lir::relax_branches(&mut lir_items);
+    }
+    let (fn_cycles, fn_wcet_cycles) = crate::timing::estimate_program_cycles(&prog, &lir_items);
+    let final_asm = if opts.release {
+        crate::lir::format_lir(&lir_items)
+    } else {
+        cg.asm
+    };
+    let assembled = assemble_mcs51(&final_asm, layout.code_end)?;
     Ok(Mcs51Output {
         resident_bin: assembled.bin,
         intel_hex: assembled.intel_hex,
-        asm_listing: cg.asm,
+        asm_listing: final_asm,
         symbols: assembled.symbols,
         data_bytes: layout.data_end.saturating_sub(layout.data_start) as u16,
         idata_stack_bytes: layout.max_stack_bytes,
         xdata_bytes: layout.xdata_end.saturating_sub(layout.xdata_start),
         sp_init: layout.sp_init,
+        fn_cycles,
+        fn_wcet_cycles,
     })
 }

@@ -122,6 +122,40 @@ pub(crate) fn cmd_inspect(args: &[String]) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
+        if let Some(target_fn) = tstates_fn {
+            let cyc_opt = out.fn_cycles.get(&target_fn).copied();
+            let wcet_opt = out.fn_wcet_cycles.get(&target_fn).copied();
+            if cyc_opt.is_none() && wcet_opt.is_none() {
+                eprintln!("error: function `{target_fn}` not found in `{path}`");
+                return ExitCode::FAILURE;
+            }
+            let addr = out
+                .symbols
+                .get(&target_fn)
+                .or_else(|| {
+                    out.symbols
+                        .get(&format!("__fn_{}", target_fn.replace("::", "__")))
+                })
+                .copied()
+                .unwrap_or(0);
+            match (cyc_opt, wcet_opt) {
+                (Some(c), Some(w)) => {
+                    println!(
+                        "{target_fn} @ 0x{addr:04X}: {c} 1T-cycles static span sum (WCET: {w} 1T-cycles)"
+                    );
+                }
+                (Some(c), None) => {
+                    println!(
+                        "{target_fn} @ 0x{addr:04X}: {c} 1T-cycles static span sum (WCET: unbounded)"
+                    );
+                }
+                (None, Some(w)) => {
+                    println!("{target_fn} @ 0x{addr:04X}: WCET {w} 1T-cycles");
+                }
+                (None, None) => unreachable!(),
+            }
+            return ExitCode::SUCCESS;
+        }
         println!("=== Aun Inspect (MCS-51 / CH559): {path} ===");
         println!("Code ROM:    {} bytes", out.resident_bin.len());
         println!(
@@ -130,6 +164,17 @@ pub(crate) fn cmd_inspect(args: &[String]) -> ExitCode {
         );
         println!("IData Stack: {} bytes max", out.idata_stack_bytes);
         println!("XData RAM:   {} bytes", out.xdata_bytes);
+        if !out.fn_cycles.is_empty() {
+            println!("\nFunctions (1T E8051 cycles):");
+            let mut fns: Vec<(&String, &u32)> = out.fn_cycles.iter().collect();
+            fns.sort_by(|a, b| a.0.cmp(b.0));
+            for (name, cyc) in fns {
+                match out.fn_wcet_cycles.get(name) {
+                    Some(w) => println!("  {name:<24} {cyc} cycles (WCET: {w})"),
+                    None => println!("  {name:<24} {cyc} cycles (WCET: unbounded)"),
+                }
+            }
+        }
         println!("\nSymbols:");
         let mut syms: Vec<(&String, &u16)> = out.symbols.iter().collect();
         syms.sort_by(|a, b| a.1.cmp(b.1).then_with(|| a.0.cmp(b.0)));
@@ -162,10 +207,14 @@ pub(crate) fn cmd_inspect(args: &[String]) -> ExitCode {
             .unwrap_or(0);
         match (ts_opt, wcet_opt) {
             (Some(ts), Some(wcet)) => {
-                println!("{target_fn} @ 0x{addr:04X}: {ts} T-states static span sum (WCET: {wcet} T-states)");
+                println!(
+                    "{target_fn} @ 0x{addr:04X}: {ts} T-states static span sum (WCET: {wcet} T-states)"
+                );
             }
             (Some(ts), None) => {
-                println!("{target_fn} @ 0x{addr:04X}: {ts} T-states static span sum (WCET: unbounded)");
+                println!(
+                    "{target_fn} @ 0x{addr:04X}: {ts} T-states static span sum (WCET: unbounded)"
+                );
             }
             (None, Some(wcet)) => {
                 println!("{target_fn} @ 0x{addr:04X}: WCET {wcet} T-states");
@@ -199,7 +248,11 @@ pub(crate) fn cmd_inspect(args: &[String]) -> ExitCode {
     println!("Max Stack:   {} bytes", out.stack_analysis);
     if out.max_stack_bytes.is_none() {
         for unknown in &out.stack_analysis.unknowns {
-            if let Some(&local_b) = out.stack_analysis.function_local_bounds.get(&unknown.symbol) {
+            if let Some(&local_b) = out
+                .stack_analysis
+                .function_local_bounds
+                .get(&unknown.symbol)
+            {
                 println!(
                     "  unresolved {} (local max: {} B): {}",
                     unknown.symbol, local_b, unknown.reason
@@ -245,7 +298,12 @@ pub(crate) fn cmd_inspect(args: &[String]) -> ExitCode {
         let frame_end = f.scratch_base.wrapping_add(f.scratch_size);
         println!(
             "  fn     {:<20} 0x{:04X}..0x{:04X} (locals {}B, scratch {}B, stack {}B)",
-            f.name, f.locals_base, frame_end, f.locals_size, f.scratch_size, stack_text(f.stack_depth)
+            f.name,
+            f.locals_base,
+            frame_end,
+            f.locals_size,
+            f.scratch_size,
+            stack_text(f.stack_depth)
         );
     }
 
@@ -279,4 +337,3 @@ pub(crate) fn cmd_inspect(args: &[String]) -> ExitCode {
 
     ExitCode::SUCCESS
 }
-

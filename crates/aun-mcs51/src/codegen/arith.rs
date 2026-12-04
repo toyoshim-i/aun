@@ -987,60 +987,68 @@ impl<'a> Codegen<'a> {
 
     pub(super) fn emit_helpers(&mut self) {
         if self.used_helpers.contains("__aun_memcpy_cx") {
-            // R2:R3 = Code src, R4:R5 = XData dst, R6:R7 = count (preserve R4..R5? no)
+            // CH559 XBUS_AUX dual-DPTR fast Code -> XData copy (DPTR0 = Code src, DPTR1 = XData dst).
             writeln!(
                 self.asm,
                 "\n__aun_memcpy_cx:\n\
-                 __aun_mcx_lp:\n\
                  mov a, r6\n\
                  orl a, r7\n\
                  jz __aun_mcx_dn\n\
+                 push XBUS_AUX\n\
+                 orl XBUS_AUX, #0x01\n\
+                 mov dpl, r4\n\
+                 mov dph, r5\n\
+                 anl XBUS_AUX, #0xFE\n\
                  mov dpl, r2\n\
                  mov dph, r3\n\
+                 orl XBUS_AUX, #0x10\n\
+                 __aun_mcx_lp:\n\
                  clr a\n\
                  movc a, @a+dptr\n\
                  inc dptr\n\
-                 mov r2, dpl\n\
-                 mov r3, dph\n\
-                 mov dpl, r4\n\
-                 mov dph, r5\n\
-                 movx @dptr, a\n\
-                 inc dptr\n\
-                 mov r4, dpl\n\
-                 mov r5, dph\n\
+                 movx @dptr1++, a\n\
                  dec r6\n\
-                 cjne r6, #0xFF, __aun_mcx_lp\n\
+                 cjne r6, #0xFF, __aun_mcx_chk\n\
                  dec r7\n\
-                 sjmp __aun_mcx_lp\n\
+                 __aun_mcx_chk:\n\
+                 mov a, r6\n\
+                 orl a, r7\n\
+                 jnz __aun_mcx_lp\n\
+                 pop XBUS_AUX\n\
                  __aun_mcx_dn:\n\
                  ret"
             )
             .unwrap();
         }
         if self.used_helpers.contains("__aun_memcpy_xx") {
+            // CH559 XBUS_AUX dual-DPTR auto-increment fast copy (DPTR0 = src, DPTR1 = dst).
+            // Saves and restores XBUS_AUX (0xA2) so bDPS / bDPTR_AUTO_INC never leak.
             writeln!(
                 self.asm,
                 "\n__aun_memcpy_xx:\n\
-                 __aun_mxx_lp:\n\
                  mov a, r6\n\
                  orl a, r7\n\
                  jz __aun_mxx_dn\n\
-                 mov dpl, r2\n\
-                 mov dph, r3\n\
-                 movx a, @dptr\n\
-                 inc dptr\n\
-                 mov r2, dpl\n\
-                 mov r3, dph\n\
+                 push XBUS_AUX\n\
+                 orl XBUS_AUX, #0x01\n\
                  mov dpl, r4\n\
                  mov dph, r5\n\
-                 movx @dptr, a\n\
+                 anl XBUS_AUX, #0xFE\n\
+                 mov dpl, r2\n\
+                 mov dph, r3\n\
+                 orl XBUS_AUX, #0x10\n\
+                 __aun_mxx_lp:\n\
+                 movx a, @dptr\n\
                  inc dptr\n\
-                 mov r4, dpl\n\
-                 mov r5, dph\n\
+                 movx @dptr1++, a\n\
                  dec r6\n\
-                 cjne r6, #0xFF, __aun_mxx_lp\n\
+                 cjne r6, #0xFF, __aun_mxx_chk\n\
                  dec r7\n\
-                 sjmp __aun_mxx_lp\n\
+                 __aun_mxx_chk:\n\
+                 mov a, r6\n\
+                 orl a, r7\n\
+                 jnz __aun_mxx_lp\n\
+                 pop XBUS_AUX\n\
                  __aun_mxx_dn:\n\
                  ret"
             )
