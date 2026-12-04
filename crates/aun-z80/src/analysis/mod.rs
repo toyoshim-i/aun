@@ -574,14 +574,15 @@ impl ProgramAnalysis {
                     ix_param_alias_slots.clear();
                 }
             }
-            let (mut ix_local_slot, mut ix_local_entry_addrs) = if ix_param_slot.is_none() {
-                match cand_ix_local {
-                    Some((s, _, _, entry_addrs)) => (Some(s), entry_addrs),
-                    None => (None, HashMap::new()),
-                }
-            } else {
-                (None, HashMap::new())
-            };
+            let (mut ix_local_slot, local_score, local_in_loop, mut ix_local_entry_addrs) =
+                if ix_param_slot.is_none() {
+                    match cand_ix_local {
+                        Some((s, sc, il, entry_addrs)) => (Some(s), sc, il, entry_addrs),
+                        None => (None, 0, false, HashMap::new()),
+                    }
+                } else {
+                    (None, 0, false, HashMap::new())
+                };
             let mut ix_inner_region = None;
             let ix_static_elem = if ix_param_slot.is_none() {
                 if let Some(lslot) = ix_local_slot {
@@ -600,6 +601,62 @@ impl ProgramAnalysis {
                             detect_ix_inner_region_local(program, func, lslot, ise)
                     {
                         ix_inner_region = Some(region);
+                        strict_ise.clone()
+                    } else if let Some(ref ise) = strict_ise
+                        && !local_in_loop
+                        && {
+                            let (ise_score, ise_in_loop) = ix_static_elem_score(func, ise);
+                            let lslot_is_sib_ptr = func
+                                .locals
+                                .get(lslot as usize)
+                                .is_some_and(|l| l.name.starts_with("__sib_ptr"));
+                            let ise_feeds_callee = ise.hoist_param.is_some_and(|hp| {
+                                func.blocks.iter().any(|bb| {
+                                    bb.insts.iter().any(|inst| {
+                                        let IrInst::Call {
+                                            func: cid, args, ..
+                                        } = inst
+                                        else {
+                                            return false;
+                                        };
+                                        let cidx = *cid as usize;
+                                        cidx < n
+                                            && cidx != i
+                                            && wanted_fn_keys[cidx].iter().any(
+                                                |&(k_hp, g, off, esz)| {
+                                                    g == ise.global
+                                                        && off == ise.base_offset
+                                                        && esz == ise.elem_size
+                                                        && args.get(k_hp as usize).is_some_and(
+                                                            |arg_v| {
+                                                                param_idx_vals_all[i]
+                                                                    .get(arg_v)
+                                                                    .is_some_and(
+                                                                        |&(pslot, narrowed)| {
+                                                                            pslot == hp
+                                                                    && (!narrowed
+                                                                        || program.type_size(
+                                                                            &func.locals
+                                                                                [pslot as usize]
+                                                                                .ty,
+                                                                        ) == 1)
+                                                                        },
+                                                                    )
+                                                            },
+                                                        )
+                                                },
+                                            )
+                                    })
+                                })
+                            });
+                            ise_in_loop
+                                || ise_feeds_callee
+                                || (lslot_is_sib_ptr && ise.hoist_param.is_some())
+                                || ise_score > local_score
+                        }
+                    {
+                        ix_local_slot = None;
+                        ix_local_entry_addrs.clear();
                         strict_ise.clone()
                     } else {
                         None

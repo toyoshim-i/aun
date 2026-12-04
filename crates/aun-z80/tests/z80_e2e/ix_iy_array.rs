@@ -400,7 +400,8 @@ fn z80_e2e_hud_mem_write_ldir_slice_osr_and_aligned256_store() {
             let trimmed = line.trim();
             if trimmed == format!("{label}:") {
                 inside = true;
-            } else if inside && trimmed.ends_with(':') && !trimmed.starts_with(&format!("{label}_")) {
+            } else if inside && trimmed.ends_with(':') && !trimmed.starts_with(&format!("{label}_"))
+            {
                 break;
             }
             if inside {
@@ -408,10 +409,17 @@ fn z80_e2e_hud_mem_write_ldir_slice_osr_and_aligned256_store() {
             }
         }
         // Follow a final jump into a tail shared with another function (`_tail<N>`).
-        if let Some(tail) = lines.iter().rev().find(|l| !l.trim().is_empty()).and_then(|l| {
-            let t = l.trim();
-            t.strip_prefix("jr ").or_else(|| t.strip_prefix("jp ")).filter(|x| x.contains("_tail"))
-        }) {
+        if let Some(tail) = lines
+            .iter()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .and_then(|l| {
+                let t = l.trim();
+                t.strip_prefix("jr ")
+                    .or_else(|| t.strip_prefix("jp "))
+                    .filter(|x| x.contains("_tail"))
+            })
+        {
             let tail_lbl = format!("{tail}:");
             let mut in_tail = false;
             for line in out.asm_listing.lines() {
@@ -445,8 +453,15 @@ fn z80_e2e_hud_mem_write_ldir_slice_osr_and_aligned256_store() {
     );
 
     let hud_addr = out.globals.iter().find(|g| g.name == "G_HUD").unwrap().addr;
-    assert_eq!(hud_addr & 0x00FF, 0, "G_HUD must be 256B-aligned: {hud_addr:#06x}");
-    assert_eq!(hud_addr, 0xC100, "G_HUD expected at 0xC100 after PAD_BEFORE");
+    assert_eq!(
+        hud_addr & 0x00FF,
+        0,
+        "G_HUD must be 256B-aligned: {hud_addr:#06x}"
+    );
+    assert_eq!(
+        hud_addr, 0xC100,
+        "G_HUD expected at 0xC100 after PAD_BEFORE"
+    );
 
     for fname in ["put_str", "put_str_for"] {
         let asm = fn_asm(fname);
@@ -512,7 +527,10 @@ fn z80_e2e_hud_mem_write_ldir_slice_osr_and_aligned256_store() {
         assert!(cpu.steps < 50_000, "Z80 step timeout in read_vram_loop");
         cpu.step(&mut hal);
     }
-    assert_eq!(&cpu.ram[hud_addr as usize..hud_addr as usize + 44], &pattern[..]);
+    assert_eq!(
+        &cpu.ram[hud_addr as usize..hud_addr as usize + 44],
+        &pattern[..]
+    );
 }
 
 #[test]
@@ -612,9 +630,7 @@ fn z80_e2e_issue40_phi_inlining_and_small_array_u8_mul() {
         .find("\nmain:\n")
         .expect("main label in listing");
     let main_tail = &out.asm_listing[main_pos + 1..];
-    let main_end = main_tail
-        .find("\ncold_")
-        .unwrap_or(main_tail.len());
+    let main_end = main_tail.find("\ncold_").unwrap_or(main_tail.len());
     let main_asm = &main_tail[..main_end];
     assert!(
         !main_asm.contains("call clamp_u8") && !main_asm.contains("call is_moving"),
@@ -633,7 +649,8 @@ fn z80_e2e_issue40_phi_inlining_and_small_array_u8_mul() {
         let bin_out = aun_z80::compile_z80_with_options(&prog, &[], opts).expect(mode_name);
         let mut cpu = Z80::new();
         let mut hal = MockHal::default();
-        cpu.ram[bin_out.code_origin as usize..bin_out.code_origin as usize + bin_out.resident_bin.len()]
+        cpu.ram[bin_out.code_origin as usize
+            ..bin_out.code_origin as usize + bin_out.resident_bin.len()]
             .copy_from_slice(&bin_out.resident_bin);
         cpu.sp = 0xF000;
         cpu.write8(0xFFFF, 0x76);
@@ -725,9 +742,9 @@ fn z80_e2e_issue41_slice_copy_loop_no_dead_len_and_reg_osr() {
     );
 
     let put_str_asm = fn_slice("put_str");
-    let loop_start = put_str_asm
-        .find("ld a, (hl)")
-        .unwrap_or_else(|| panic!("expected walking-pointer OSR `ld a, (hl)` in put_str:\n{put_str_asm}"));
+    let loop_start = put_str_asm.find("ld a, (hl)").unwrap_or_else(|| {
+        panic!("expected walking-pointer OSR `ld a, (hl)` in put_str:\n{put_str_asm}")
+    });
     let loop_end = put_str_asm[loop_start..]
         .find("djnz")
         .map(|o| loop_start + o + 4)
@@ -1005,7 +1022,10 @@ fn z80_e2e_issue49_selective_hot_inlining_and_post_inline_static_ix() {
     };
 
     let mut results = Vec::new();
-    for (is_release, opts) in [(false, CompileOptions::debug()), (true, CompileOptions::release())] {
+    for (is_release, opts) in [
+        (false, CompileOptions::debug()),
+        (true, CompileOptions::release()),
+    ] {
         let out = aun_z80::compile_z80_with_options(&prog, &[], opts).expect("compile_z80");
         if is_release {
             assert!(
@@ -1063,7 +1083,10 @@ fn z80_e2e_issue49_selective_hot_inlining_and_post_inline_static_ix() {
         cpu.pc = out.code_origin;
         cpu.halted = false;
         while !cpu.halted {
-            assert!(cpu.steps < 500_000, "Z80 timeout on issue49 (is_release={is_release})");
+            assert!(
+                cpu.steps < 500_000,
+                "Z80 timeout on issue49 (is_release={is_release})"
+            );
             cpu.step(&mut hal);
         }
         assert_eq!(cpu.sp, 0xF000);
@@ -1148,7 +1171,10 @@ fn z80_e2e_issue50_put_str_iv_bound_exit_and_aligned_static_struct_array() {
     let prog = aun_front::compile_str(0, src).expect("front");
     aun_ir::verify::verify_program(&prog).expect("verify");
 
-    for (is_release, opts) in [(false, CompileOptions::debug()), (true, CompileOptions::release())] {
+    for (is_release, opts) in [
+        (false, CompileOptions::debug()),
+        (true, CompileOptions::release()),
+    ] {
         let out = aun_z80::compile_z80_with_options(&prog, &[], opts).expect("z80");
         let asm = &out.asm_listing;
 
@@ -1185,9 +1211,7 @@ fn z80_e2e_issue50_put_str_iv_bound_exit_and_aligned_static_struct_array() {
             let loop_end = put_str_asm[loop_start..]
                 .find("djnz")
                 .map(|o| loop_start + o + 4)
-                .unwrap_or_else(|| {
-                    panic!("expected `djnz` countdown in put_str:\n{put_str_asm}")
-                });
+                .unwrap_or_else(|| panic!("expected `djnz` countdown in put_str:\n{put_str_asm}"));
             let loop_body = &put_str_asm[loop_start..loop_end];
             assert!(
                 loop_body.contains("or a")
@@ -1220,17 +1244,28 @@ fn z80_e2e_issue50_put_str_iv_bound_exit_and_aligned_static_struct_array() {
         cpu.pc = out.code_origin;
         cpu.halted = false;
         while !cpu.halted {
-            assert!(cpu.steps < 50_000, "Z80 timeout on #50 (release={is_release})");
+            assert!(
+                cpu.steps < 50_000,
+                "Z80 timeout on #50 (release={is_release})"
+            );
             cpu.step(&mut hal);
         }
 
         assert_eq!(cpu.sp, 0xF000);
-        assert_eq!(cpu.hl(), 0x5050, "unexpected return 0x{:04X} (release={is_release})", cpu.hl());
+        assert_eq!(
+            cpu.hl(),
+            0x5050,
+            "unexpected return 0x{:04X} (release={is_release})",
+            cpu.hl()
+        );
         assert_eq!(&cpu.ram[0xF102..0xF107], b"HELLO");
         assert_eq!(cpu.ram[0xF107], 0xAA);
         assert_eq!(&cpu.ram[0xF10A..0xF10C], b"AB");
         assert_eq!(cpu.ram[0xF10C], 0xAA);
-        assert_eq!(cpu.ram[0xF114], 0xAA, "empty/NUL string at 20 must not write");
+        assert_eq!(
+            cpu.ram[0xF114], 0xAA,
+            "empty/NUL string at 20 must not write"
+        );
         assert_eq!(&cpu.ram[0xF128..0xF12C], b"0123");
         for addr in 0xF12Cu16..=0xF138u16 {
             assert_eq!(
@@ -1385,7 +1420,10 @@ fn z80_e2e_issue55_ix_static_ptr_in_ix_abi_debug_and_release() {
         cpu.pc = out.code_origin;
         cpu.halted = false;
         while !cpu.halted {
-            assert!(cpu.steps < 100_000, "Z80 timeout on #55 (release={is_release})");
+            assert!(
+                cpu.steps < 100_000,
+                "Z80 timeout on #55 (release={is_release})"
+            );
             cpu.step(&mut hal);
         }
         assert_eq!(cpu.sp, 0xBF80);
@@ -1393,7 +1431,11 @@ fn z80_e2e_issue55_ix_static_ptr_in_ix_abi_debug_and_release() {
     }
 
     assert_eq!(results[0], 5003, "unexpected debug result: {}", results[0]);
-    assert_eq!(results[1], 5003, "unexpected release result: {}", results[1]);
+    assert_eq!(
+        results[1], 5003,
+        "unexpected release result: {}",
+        results[1]
+    );
 }
 
 #[test]
@@ -1539,9 +1581,10 @@ fn z80_e2e_issue61_ptr_in_ix_inner_loop_and_outer_loop_propagation() {
 
         if is_release {
             for fname in ["step_substep:", "apply_gravity:", "collide_walls:"] {
-                let start = out.asm_listing.find(fname).unwrap_or_else(|| {
-                    panic!("missing {fname} in listing:\n{}", out.asm_listing)
-                });
+                let start = out
+                    .asm_listing
+                    .find(fname)
+                    .unwrap_or_else(|| panic!("missing {fname} in listing:\n{}", out.asm_listing));
                 let rest = &out.asm_listing[start + fname.len()..];
                 let end = rest
                     .find("\napply_gravity:")
@@ -1576,7 +1619,10 @@ fn z80_e2e_issue61_ptr_in_ix_inner_loop_and_outer_loop_propagation() {
         cpu.pc = out.code_origin;
         cpu.halted = false;
         while !cpu.halted {
-            assert!(cpu.steps < 200_000, "Z80 timeout on #61 (release={is_release})");
+            assert!(
+                cpu.steps < 200_000,
+                "Z80 timeout on #61 (release={is_release})"
+            );
             cpu.step(&mut hal);
         }
         assert_eq!(cpu.sp, 0xBFFF);
@@ -2167,9 +2213,18 @@ fn z80_e2e_issue84_interrupt_preserves_iy() {
     for (ty, zero, op, helper, a, b, expected) in [
         ("u32", "0u32", "*%", "__aun_mul32", 7u32, 9u32, 63u32),
         ("u32", "0u32", "/", "__aun_udiv32", 81, 9, 9),
-        ("i32", "0i32", "/", "__aun_sdiv32", (-81i32) as u32, 9, (-9i32) as u32),
+        (
+            "i32",
+            "0i32",
+            "/",
+            "__aun_sdiv32",
+            (-81i32) as u32,
+            9,
+            (-9i32) as u32,
+        ),
     ] {
-        let src = format!(r#"
+        let src = format!(
+            r#"
             target t : z80 {{
                 space MainRam @ 0x0100..0x7FFF;
                 stack MainStack @ 0x7E00..0x7FFF;
@@ -2184,7 +2239,8 @@ fn z80_e2e_issue84_interrupt_preserves_iy() {
             #[owned_by(Vrtc)] static mut R: {ty} = {zero};
             #[interrupt(Vrtc)] fn on_vrtc() {{ R = A {op} B; }}
             pub fn main() {{}}
-        "#);
+        "#
+        );
         let prog = aun_front::compile_str(0, &src).expect("front");
         for opts in [CompileOptions::debug(), CompileOptions::release()] {
             let out = aun_z80::compile_z80_with_options(&prog, &[], opts).expect("z80");
@@ -2193,7 +2249,8 @@ fn z80_e2e_issue84_interrupt_preserves_iy() {
             let mut hal = MockHal::default();
             cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
                 .copy_from_slice(&out.resident_bin);
-            let addr = |name: &str| out.globals.iter().find(|g| g.name == name).unwrap().addr as usize;
+            let addr =
+                |name: &str| out.globals.iter().find(|g| g.name == name).unwrap().addr as usize;
             cpu.ram[addr("A")..addr("A") + 4].copy_from_slice(&a.to_le_bytes());
             cpu.ram[addr("B")..addr("B") + 4].copy_from_slice(&b.to_le_bytes());
             cpu.iy = 0x1234;
@@ -2240,14 +2297,20 @@ fn z80_e2e_issue80_inlined_reference_parameters_use_ix() {
         }
     "#;
     let p = aun_front::compile_str(0, src).expect("front");
-    for (mode, opts) in [("debug", CompileOptions::debug()), ("release", CompileOptions::release())] {
+    for (mode, opts) in [
+        ("debug", CompileOptions::debug()),
+        ("release", CompileOptions::release()),
+    ] {
         let out = aun_z80::compile_z80_with_options(&p, &[], opts)
             .unwrap_or_else(|e| panic!("[{mode}]: {e}"));
         if mode == "release" {
             let listing = &out.asm_listing;
             let body = &listing[listing.find("step_all:").expect("step_all")..];
             let body = &body[..body.find("\n\n").unwrap_or(body.len())];
-            assert!(body.contains("(ix + 7)"), "inlined `&mut` field access through IX:\n{body}");
+            assert!(
+                body.contains("(ix + 7)"),
+                "inlined `&mut` field access through IX:\n{body}"
+            );
         }
         let mut cpu = Z80::new();
         let mut hal = MockHal::default();
@@ -2278,7 +2341,11 @@ fn z80_e2e_issue80_inlined_reference_parameters_use_ix() {
             let mut y = y.wrapping_add(vy >> 2);
             let mut x = x.wrapping_add(ovx);
             let (mut tag, mut vx) = (tag, vx);
-            if active == 1 { tag = tag.wrapping_add(otag); } else { vx = vx.wrapping_add(7); }
+            if active == 1 {
+                tag = tag.wrapping_add(otag);
+            } else {
+                vx = vx.wrapping_add(7);
+            }
             vy = vy.wrapping_add(64);
             y = y.wrapping_add(vy >> 2);
             x ^= y;
@@ -2288,7 +2355,13 @@ fn z80_e2e_issue80_inlined_reference_parameters_use_ix() {
         let read16 = |a: u16| u16::from_le_bytes([cpu.read8(a), cpu.read8(a + 1)]);
         for (i, w) in want.iter().enumerate() {
             let b = balls + 10 * i as u16;
-            let got = (read16(b + 1), read16(b + 3), read16(b + 5), read16(b + 7), cpu.read8(b + 9));
+            let got = (
+                read16(b + 1),
+                read16(b + 3),
+                read16(b + 5),
+                read16(b + 7),
+                cpu.read8(b + 9),
+            );
             assert_eq!(got, *w, "[{mode}] ball {i}");
         }
     }
@@ -2491,7 +2564,11 @@ fn z80_e2e_slice_params_are_split_into_registers() {
     let sum = |s: &[u8]| s.iter().map(|&b| u16::from(b)).sum::<u16>();
     let expected = |seed: u8| {
         let out: Vec<u8> = (0..8).map(|i| seed.wrapping_add(i)).collect();
-        let chosen = if seed > 4 { "z".repeat(40) } else { "xy".into() };
+        let chosen = if seed > 4 {
+            "z".repeat(40)
+        } else {
+            "xy".into()
+        };
         let forward = u16::from(seed) + sum(b"ABC") + 3 + 7;
         let late = u16::from(seed.wrapping_add(5)) + sum(b"hi") + u16::from(seed);
         forward
@@ -2557,8 +2634,12 @@ fn z80_e2e_iy_pointer_survives_32bit_mul_div_helpers() {
             (BALLS[1u16].x as u16) ^ (b as u16) ^ ((b >> 16u32) as u16) ^ (BALLS[1u16].f.raw() as u16)
         }
     "#;
-    let segs: [(u8, i16, u32, i32); 4] =
-        [(1, 3, 100003, 512), (2, -7, 7, -512), (0, 300, 65537, 128), (5, -1, 3, 1024)];
+    let segs: [(u8, i16, u32, i32); 4] = [
+        (1, 3, 100003, 512),
+        (2, -7, 7, -512),
+        (0, 300, 65537, 128),
+        (5, -1, 3, 1024),
+    ];
     let expected = |seed: u8| {
         let px = seed & 7;
         let y = i16::from(seed).wrapping_sub(50);
@@ -2592,8 +2673,17 @@ fn z80_e2e_iy_pointer_survives_32bit_mul_div_helpers() {
         let (sdas, got) = run_seeds(tag, src, opts, &seeds);
         let want: Vec<u16> = seeds.iter().map(|&s| expected(s)).collect();
         assert_eq!(got, want, "{tag}");
-        let step = sdas.split("\nstep:").nth(1).unwrap().split("\n\n").next().unwrap();
-        assert!(step.contains("(iy)"), "{tag}: SEGS should stay in IY:\n{step}");
+        let step = sdas
+            .split("\nstep:")
+            .nth(1)
+            .unwrap()
+            .split("\n\n")
+            .next()
+            .unwrap();
+        assert!(
+            step.contains("(iy)"),
+            "{tag}: SEGS should stay in IY:\n{step}"
+        );
         assert!(step.contains("call __aun_mul32"), "{tag}:\n{step}");
     }
 }
@@ -2666,7 +2756,14 @@ fn z80_e2e_loop_element_pointer_passes_ix_to_index_callee() {
         cd: [u8; 4],
     }
     let expected = |seed: u8| {
-        let mut balls = [B { x: 0, y: 0, vx: 0, vy: 0, active: 0, cd: [0; 4] }; 3];
+        let mut balls = [B {
+            x: 0,
+            y: 0,
+            vx: 0,
+            vy: 0,
+            active: 0,
+            cd: [0; 4],
+        }; 3];
         for (i, b) in balls.iter_mut().enumerate() {
             let k = seed.wrapping_add(i as u8);
             b.x = i16::from(k).wrapping_mul(3);
@@ -2729,10 +2826,25 @@ fn z80_e2e_loop_element_pointer_passes_ix_to_index_callee() {
         if tag == "i75_rel" {
             // Neither caller rebuilds the element pointer from `bi` for `step`: it is entered
             // with `IX` already pointing at the element.
-            let step = sdas.split("\nstep:").nth(1).unwrap().split("\n\n").next().unwrap();
-            assert!(!step.lines().take(4).any(|l| l.contains("pop ix")), "{step}");
+            let step = sdas
+                .split("\nstep:")
+                .nth(1)
+                .unwrap()
+                .split("\n\n")
+                .next()
+                .unwrap();
+            assert!(
+                !step.lines().take(4).any(|l| l.contains("pop ix")),
+                "{step}"
+            );
             for name in ["frame_a", "frame_b"] {
-                let body = sdas.split(&format!("\n{name}:")).nth(1).unwrap().split("\n\n").next().unwrap();
+                let body = sdas
+                    .split(&format!("\n{name}:"))
+                    .nth(1)
+                    .unwrap()
+                    .split("\n\n")
+                    .next()
+                    .unwrap();
                 assert!(body.contains("add ix, de"), "{name}:\n{body}");
             }
         }
@@ -2832,7 +2944,10 @@ fn z80_e2e_issue123_4byte_ix_iy_disp_124_and_125() {
         }
     "#;
     let p = aun_front::compile_str(0, src).expect("front");
-    for (mode, opts) in [("debug", CompileOptions::debug()), ("release", CompileOptions::release())] {
+    for (mode, opts) in [
+        ("debug", CompileOptions::debug()),
+        ("release", CompileOptions::release()),
+    ] {
         let out = aun_z80::compile_z80_with_options(&p, &[], opts)
             .unwrap_or_else(|e| panic!("[{mode}]: {e}"));
         let slice_fn = |name: &str| -> String {
@@ -2888,11 +3003,7 @@ fn z80_e2e_issue123_4byte_ix_iy_disp_124_and_125() {
         let sum1 = 20u32
             .wrapping_add(0x11223346 + 1)
             .wrapping_add(0x5566778A + 1);
-        assert_eq!(
-            read32(&cpu, addr("OUT_C")),
-            sum0 ^ sum1,
-            "[{mode}] OUT_C"
-        );
+        assert_eq!(read32(&cpu, addr("OUT_C")), sum0 ^ sum1, "[{mode}] OUT_C");
         // OUT_D = sum0 + (100 + 5 + 10) + (200 + 5 + 12) = sum0 + 332
         assert_eq!(
             read32(&cpu, addr("OUT_D")),
@@ -2995,7 +3106,10 @@ fn z80_e2e_issue127_scan_loops_avoid_unnecessary_ix_promotion() {
         120
     );
     assert_eq!(
-        u16::from_le_bytes([cpu.read8(addr("ST") + 12 + 2), cpu.read8(addr("ST") + 12 + 3)]),
+        u16::from_le_bytes([
+            cpu.read8(addr("ST") + 12 + 2),
+            cpu.read8(addr("ST") + 12 + 3)
+        ]),
         (-40i16) as u16
     );
 }
@@ -3053,7 +3167,10 @@ fn z80_e2e_issue124_collide_walls_loop_carried_ptr_in_iy() {
         }
     "#;
     let prog = aun_front::compile_str(0, src).expect("front");
-    for (mode, opts) in [("debug", CompileOptions::debug()), ("release", CompileOptions::release())] {
+    for (mode, opts) in [
+        ("debug", CompileOptions::debug()),
+        ("release", CompileOptions::release()),
+    ] {
         let out = aun_z80::compile_z80_with_options(&prog, &[], opts)
             .unwrap_or_else(|e| panic!("[{mode}]: {e}"));
         if mode == "release" {
@@ -3328,8 +3445,7 @@ fn z80_e2e_phase3_impl_receiver_methods_pin_ix_across_subtree() {
                 .next()
                 .unwrap();
             assert!(
-                tick_body.contains("call Ch__advance_env")
-                    && adv_body.contains("(ix + "),
+                tick_body.contains("call Ch__advance_env") && adv_body.contains("(ix + "),
                 "expected IX-pinned receiver call subtree:\n{tick_body}\n---\n{adv_body}"
             );
         }
@@ -3457,9 +3573,21 @@ fn z80_e2e_issue170_mut_array_param_loop_cursor_initialized() {
         }
     "#;
     for (label, base_opts, opt_goal) in [
-        ("debug/speed", CompileOptions::debug(), aun_ir::OptGoal::Speed),
-        ("release/speed", CompileOptions::release(), aun_ir::OptGoal::Speed),
-        ("release/size", CompileOptions::release(), aun_ir::OptGoal::Size),
+        (
+            "debug/speed",
+            CompileOptions::debug(),
+            aun_ir::OptGoal::Speed,
+        ),
+        (
+            "release/speed",
+            CompileOptions::release(),
+            aun_ir::OptGoal::Speed,
+        ),
+        (
+            "release/size",
+            CompileOptions::release(),
+            aun_ir::OptGoal::Size,
+        ),
     ] {
         let mut prog = aun_front::compile_str(0, src).expect("front");
         prog.opt_goal = opt_goal;
@@ -3566,7 +3694,12 @@ fn z80_e2e_issue168_array_equality_compares_contents_in_interp_and_z80() {
             assert!(cpu.steps < 50_000, "Z80 timeout on #168 ({label})");
             cpu.step(&mut hal);
         }
-        assert_eq!(cpu.hl(), 63, "Z80 mismatch on #168 ({label}):\n{}", out.asm_listing);
+        assert_eq!(
+            cpu.hl(),
+            63,
+            "Z80 mismatch on #168 ({label}):\n{}",
+            out.asm_listing
+        );
     }
 }
 
@@ -3641,7 +3774,12 @@ fn z80_e2e_issue115_subslice_const_fold_and_runtime() {
             assert!(cpu.steps < 50_000, "Z80 timeout on #115 ({label})");
             cpu.step(&mut hal);
         }
-        assert_eq!(cpu.hl(), 679, "Z80 mismatch on #115 ({label}):\n{}", out.asm_listing);
+        assert_eq!(
+            cpu.hl(),
+            679,
+            "Z80 mismatch on #115 ({label}):\n{}",
+            out.asm_listing
+        );
     }
 }
 
@@ -3851,10 +3989,19 @@ fn z80_e2e_issue175_cold_ref_param_yields_ix_to_hot_loop_pointer() {
     cpu.pc = out.code_origin;
     cpu.halted = false;
     while !cpu.halted {
-        assert!(cpu.steps < 50_000, "Z80 timeout on #175:\n{}", out.asm_listing);
+        assert!(
+            cpu.steps < 50_000,
+            "Z80 timeout on #175:\n{}",
+            out.asm_listing
+        );
         cpu.step(&mut hal);
     }
-    assert_eq!(cpu.hl(), 0x032C, "Z80 mismatch on #175:\n{}", out.asm_listing);
+    assert_eq!(
+        cpu.hl(),
+        0x032C,
+        "Z80 mismatch on #175:\n{}",
+        out.asm_listing
+    );
 }
 
 #[test]
@@ -3920,10 +4067,19 @@ fn z80_e2e_issue103_soa_pool_aligned_field_arrays() {
     cpu.pc = out.code_origin;
     cpu.halted = false;
     while !cpu.halted {
-        assert!(cpu.steps < 50_000, "Z80 timeout on #103:\n{}", out.asm_listing);
+        assert!(
+            cpu.steps < 50_000,
+            "Z80 timeout on #103:\n{}",
+            out.asm_listing
+        );
         cpu.step(&mut hal);
     }
-    assert_eq!(cpu.hl(), 0x5A2D, "Z80 mismatch on #103:\n{}", out.asm_listing);
+    assert_eq!(
+        cpu.hl(),
+        0x5A2D,
+        "Z80 mismatch on #103:\n{}",
+        out.asm_listing
+    );
 }
 
 #[test]
@@ -4325,4 +4481,129 @@ fn z80_e2e_issue196_non_loop_mixed_size_sibling_arrays_share_ix() {
         cpu.step(&mut hal);
     }
     assert_eq!(cpu.a, 0, "issue #196 runtime failed at step {}", cpu.a);
+}
+
+#[test]
+fn z80_e2e_issue209_sibling_ptr_does_not_displace_ix_static_elem_or_fast_callee() {
+    let src = r#"
+        struct Ball {
+            x: i16,
+            y: i16,
+            vx: i16,
+            vy: i16,
+            pad: [u8; 8],
+            target_cd: [u8; 15],
+            cd_max: u8,
+            active: u8,
+        }
+        struct GameState {
+            balls: [Ball; 3],
+            sink: u16,
+        }
+        struct StageState {
+            ramp_id: [u8; 3],
+            ramp_step: [u8; 3],
+            ramp_spd: [u8; 3],
+            ramp_vis: [u8; 3],
+        }
+        static mut G_STATE: GameState = GameState {
+            balls: [Ball { x: 0i16, y: 0i16, vx: 0i16, vy: 0i16, pad: [0u8; 8], target_cd: [0u8; 15], cd_max: 0u8, active: 0u8 }; 3],
+            sink: 0u16,
+        };
+        static mut S_STATE: StageState = StageState {
+            ramp_id: [0u8; 3],
+            ramp_step: [0u8; 3],
+            ramp_spd: [0u8; 3],
+            ramp_vis: [0u8; 3],
+        };
+
+        #[inline(never)]
+        fn set_cd(bi: u8, idx: u8, cd: u8) {
+            G_STATE.balls[bi].target_cd[idx] = cd;
+            if cd > G_STATE.balls[bi].cd_max {
+                G_STATE.balls[bi].cd_max = cd;
+            }
+        }
+
+        #[inline(never)]
+        pub fn caller_a(bi: u8, tidx: u8) {
+            if tidx < 15u8 {
+                let b: &mut Ball = &mut G_STATE.balls[bi];
+                if b.active != 0u8 {
+                    b.x = 1i16;
+                    b.y = 2i16;
+                    set_cd(bi, tidx, 5u8);
+                }
+            }
+        }
+
+        #[inline(never)]
+        pub fn caller_b(bi: u8, tidx: u8) {
+            if tidx == 20u8 {
+                let b: &mut Ball = &mut G_STATE.balls[bi];
+                S_STATE.ramp_id[bi] = 1u8;
+                S_STATE.ramp_step[bi] = 4u8;
+                S_STATE.ramp_spd[bi] = 12u8;
+                S_STATE.ramp_vis[bi] = 0u8;
+                b.active = 2u8;
+                G_STATE.sink = (b.vx +% b.vy) as u16;
+            } else if tidx < 15u8 {
+                set_cd(bi, tidx, 5u8);
+            }
+            if bi < 3u8 {
+                let b2: &Ball = &G_STATE.balls[bi];
+                G_STATE.sink = G_STATE.sink +% ((b2.x +% b2.y) as u16);
+            }
+        }
+
+        pub fn main() -> u8 {
+            G_STATE.balls[0].vx = 10i16;
+            G_STATE.balls[0].vy = 20i16;
+            caller_b(0u8, 20u8);
+            if S_STATE.ramp_id[0] != 1u8 || S_STATE.ramp_step[0] != 4u8 || S_STATE.ramp_spd[0] != 12u8 {
+                return 1u8;
+            }
+            if G_STATE.balls[0].active != 2u8 || G_STATE.sink != 30u16 {
+                return 2u8;
+            }
+            caller_a(0u8, 3u8);
+            if G_STATE.balls[0].target_cd[3] != 5u8 || G_STATE.balls[0].cd_max != 5u8 {
+                return 3u8;
+            }
+            caller_b(0u8, 4u8);
+            if G_STATE.balls[0].target_cd[4] != 5u8 || G_STATE.sink != 33u16 {
+                return 4u8;
+            }
+            0u8
+        }
+    "#;
+    for opt_goal in [aun_ir::OptGoal::Size, aun_ir::OptGoal::Speed] {
+        let mut prog = aun_front::compile_str(0, src).unwrap();
+        prog.opt_goal = opt_goal;
+        let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release()).unwrap();
+        assert!(
+            !out.asm_listing.contains("set_cd__ix:"),
+            "issue #209 ({opt_goal:?}): set_cd must keep ix_static_only_fast without dual-entry wrapper:\n{}",
+            out.asm_listing
+        );
+
+        let mut cpu = Z80::new();
+        let mut hal = MockHal::default();
+        cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+            .copy_from_slice(&out.resident_bin);
+        cpu.pc = out.code_origin;
+        cpu.sp = 0xBFFF;
+        cpu.write8(0xFFFF, 0x76);
+        cpu.push16(0xFFFF);
+        cpu.halted = false;
+        while !cpu.halted {
+            assert!(cpu.steps < 50_000, "Z80 timeout on #209 ({opt_goal:?})");
+            cpu.step(&mut hal);
+        }
+        assert_eq!(
+            cpu.a, 0,
+            "issue #209 ({opt_goal:?}) runtime failed at step {}:\n{}",
+            cpu.a, out.asm_listing
+        );
+    }
 }
