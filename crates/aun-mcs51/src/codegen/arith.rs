@@ -769,10 +769,8 @@ impl<'a> Codegen<'a> {
 
     pub(super) fn emit_shift_const_into(
         &mut self,
-        src: SlotRegion,
-        src_sz: u16,
-        dst: SlotRegion,
-        dst_sz: u16,
+        (src, src_sz): (SlotRegion, u16),
+        (dst, dst_sz): (SlotRegion, u16),
         op: IrBinOp,
         signed: bool,
         amount: u8,
@@ -837,7 +835,7 @@ impl<'a> Codegen<'a> {
         signed: bool,
         amount: u8,
     ) {
-        self.emit_shift_const_into(src, sz, dst, sz, op, signed, amount);
+        self.emit_shift_const_into((src, sz), (dst, sz), op, signed, amount);
     }
 
     pub(super) fn emit_helpers(&mut self) {

@@ -243,7 +243,7 @@ pub fn gvn(func: &mut IrFunction) -> bool {
         let inst_len = ctx.func.blocks[bb_idx].insts.len();
         let mut drop = vec![false; inst_len];
 
-        for idx in 0..inst_len {
+        for (idx, drop_flag) in drop.iter_mut().enumerate().take(inst_len) {
             let inst = &mut ctx.func.blocks[bb_idx].insts[idx];
             // Rewrite uses in this non-Phi instruction immediately from currently active leaders.
             if !matches!(inst, IrInst::Phi { .. }) {
@@ -446,7 +446,7 @@ pub fn gvn(func: &mut IrFunction) -> bool {
 
             if let Some((dst, rep)) = direct_alias {
                 ctx.remap.insert(dst, rep);
-                drop[idx] = true;
+                *drop_flag = true;
                 ctx.changed = true;
             } else if let Some((dst, cv)) = identity_const {
                 ctx.consts.insert(dst, cv);
@@ -456,7 +456,7 @@ pub fn gvn(func: &mut IrFunction) -> bool {
                 };
                 if let Some(leader) = insert_expr(&mut ctx.table, &mut scope_keys, c_key, dst) {
                     ctx.remap.insert(dst, leader);
-                    drop[idx] = true;
+                    *drop_flag = true;
                 } else {
                     *inst = cv.to_inst(dst);
                 }
@@ -465,7 +465,7 @@ pub fn gvn(func: &mut IrFunction) -> bool {
                 && let Some(leader) = insert_expr(&mut ctx.table, &mut scope_keys, key, dst)
             {
                 ctx.remap.insert(dst, leader);
-                drop[idx] = true;
+                *drop_flag = true;
                 ctx.changed = true;
             }
         }

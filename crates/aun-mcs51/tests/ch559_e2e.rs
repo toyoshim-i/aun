@@ -724,8 +724,8 @@ fn ch559_e2e_issue83_saturating_arithmetic() {
         assert_eq!(x[9], 0x80, "i8 -20 *| 20 (release={release})");
         assert_eq!(x[10], 127, "i8 -128 *| -1 (release={release})");
         assert_eq!(x[11], (-30i8) as u8, "i8 5 *| -6 (release={release})");
-        for idx in 12..=26 {
-            assert_eq!(x[idx], 1, "check OUT_X[{idx}] failed (release={release})");
+        for (idx, &val) in x.iter().enumerate().take(27).skip(12) {
+            assert_eq!(val, 1, "check OUT_X[{idx}] failed (release={release})");
         }
     }
 }

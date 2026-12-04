@@ -226,25 +226,19 @@ impl FnLowerer<'_> {
 
     pub(super) fn bcd_binary(
         &mut self,
-        lhs: ValueId,
-        digits: u8,
-        rhs: ValueId,
-        rty: IrType,
-        op: BinOp,
-        mode: ArithMode,
+        (lhs, digits): (ValueId, u8),
+        (rhs, rty): (ValueId, IrType),
+        (op, mode): (BinOp, ArithMode),
         span: Span,
     ) -> Option<(ValueId, IrType)> {
-        self.bcd_binary_to(lhs, digits, rhs, rty, op, mode, span, None)
+        self.bcd_binary_to((lhs, digits), (rhs, rty), (op, mode), span, None)
     }
 
     pub(super) fn bcd_binary_to(
         &mut self,
-        lhs: ValueId,
-        digits: u8,
-        rhs: ValueId,
-        rty: IrType,
-        op: BinOp,
-        mode: ArithMode,
+        (lhs, digits): (ValueId, u8),
+        (rhs, rty): (ValueId, IrType),
+        (op, mode): (BinOp, ArithMode),
         span: Span,
         destination: Option<ValueId>,
     ) -> Option<(ValueId, IrType)> {
@@ -852,8 +846,7 @@ impl FnLowerer<'_> {
         &mut self,
         var: &str,
         value: &Expr,
-        msd: bool,
-        padded: bool,
+        (msd, padded): (bool, bool),
         body: &Block,
         max_iters: Option<u32>,
         span: Span,

@@ -1250,7 +1250,7 @@ impl<'a> FnLowerer<'a> {
                 kind: AssertKind::Bounds,
             });
         }
-        if !end_bounds_checked && !(const_end.is_some() && base_const_len.is_some()) {
+        if !(end_bounds_checked || const_end.is_some() && base_const_len.is_some()) {
             let ev = materialize_opt_u16(self, const_end, end_val_opt);
             let blen_v = get_base_len_val(self, &mut materialized_base_len);
             let ok = self.fresh_val();

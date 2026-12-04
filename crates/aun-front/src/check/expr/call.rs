@@ -1220,7 +1220,7 @@ impl<'a> FnLowerer<'a> {
             BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
         );
         if let IrType::Bcd { digits } = lty {
-            return self.bcd_binary(lval, digits, rval, rty, op, mode, span);
+            return self.bcd_binary((lval, digits), (rval, rty), (op, mode), span);
         }
         if lty != rty {
             self.checker.error(
@@ -1326,12 +1326,10 @@ impl<'a> FnLowerer<'a> {
     pub(in crate::check) fn lower_array_eq_cond_from_lhs(
         &mut self,
         laddr: ValueId,
-        elem: &IrType,
-        len: u16,
+        (elem, len): (&IrType, u16),
         rhs: &Expr,
         is_ne: bool,
-        then_bb: BlockId,
-        else_bb: BlockId,
+        (then_bb, else_bb): (BlockId, BlockId),
         span: Span,
     ) {
         let arr_ty = IrType::Array {
@@ -1432,18 +1430,15 @@ impl<'a> FnLowerer<'a> {
             );
             return;
         }
-        self.emit_array_eq_cond(laddr, raddr, elem, len, is_ne, then_bb, else_bb, span);
+        self.emit_array_eq_cond((laddr, raddr), (elem, len), is_ne, (then_bb, else_bb), span);
     }
 
     fn emit_array_eq_cond(
         &mut self,
-        laddr: ValueId,
-        raddr: ValueId,
-        elem: &IrType,
-        len: u16,
+        (laddr, raddr): (ValueId, ValueId),
+        (elem, len): (&IrType, u16),
         is_ne: bool,
-        then_bb: BlockId,
-        else_bb: BlockId,
+        (then_bb, else_bb): (BlockId, BlockId),
         span: Span,
     ) {
         let eq_bb = if is_ne { else_bb } else { then_bb };
@@ -1489,7 +1484,7 @@ impl<'a> FnLowerer<'a> {
                 } = elem
                 {
                     self.emit_array_eq_cond(
-                        la, ra, inner, *inner_len, false, next_eq_bb, ne_bb, span,
+                        (la, ra), (inner, *inner_len), false, (next_eq_bb, ne_bb), span,
                     );
                 } else {
                     let lv = self.fresh_val();
@@ -1611,7 +1606,7 @@ impl<'a> FnLowerer<'a> {
             len: inner_len,
         } = elem
         {
-            self.emit_array_eq_cond(la, ra, inner, *inner_len, false, latch_bb, ne_bb, span);
+            self.emit_array_eq_cond((la, ra), (inner, *inner_len), false, (latch_bb, ne_bb), span);
         } else {
             let lv = self.fresh_val();
             self.emit(IrInst::LoadPtr {
@@ -1688,7 +1683,7 @@ impl<'a> FnLowerer<'a> {
         let then_bb = self.new_block();
         let else_bb = self.new_block();
         let join_bb = self.new_block();
-        self.lower_array_eq_cond_from_lhs(laddr, elem, len, rhs, is_ne, then_bb, else_bb, span);
+        self.lower_array_eq_cond_from_lhs(laddr, (elem, len), rhs, is_ne, (then_bb, else_bb), span);
 
         self.cur_bb = then_bb;
         let tval = self.fresh_val();

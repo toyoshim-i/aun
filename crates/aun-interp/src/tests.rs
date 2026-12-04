@@ -1714,8 +1714,10 @@ fn bcd_host_and_portable() {
                 aun_ir::bcd::lower_portable(&mut p);
             }
             if optimize {
-                let mut cfg = aun_ir::opt::OptConfig::default();
-                cfg.keep_test_roots = true;
+                let cfg = aun_ir::opt::OptConfig {
+                    keep_test_roots: true,
+                    ..Default::default()
+                };
                 aun_ir::opt::optimize_program_with_config(&mut p, &cfg);
             }
             aun_ir::verify::verify_program(&p).unwrap();
@@ -1780,8 +1782,10 @@ fn bcd_all_widths_and_shift_boundaries() {
             if portable {
                 aun_ir::bcd::lower_portable(&mut p);
             }
-            let mut cfg = aun_ir::opt::OptConfig::default();
-            cfg.keep_test_roots = true;
+            let cfg = aun_ir::opt::OptConfig {
+                keep_test_roots: true,
+                ..Default::default()
+            };
             aun_ir::opt::optimize_program_with_config(&mut p, &cfg);
             aun_ir::verify::verify_program(&p).unwrap();
             let mut interp = Interpreter::new();
@@ -1826,8 +1830,10 @@ fn bcd_digit_iteration_widths_order_and_snapshot() {
         for optimize in [false, true] {
             let mut p = raw.clone();
             if optimize {
-                let mut cfg = aun_ir::opt::OptConfig::default();
-                cfg.keep_test_roots = true;
+                let cfg = aun_ir::opt::OptConfig {
+                    keep_test_roots: true,
+                    ..Default::default()
+                };
                 aun_ir::opt::optimize_program_with_config(&mut p, &cfg);
             }
             aun_ir::verify::verify_program(&p).unwrap();
@@ -1858,8 +1864,10 @@ fn bcd_digit_iteration_widths_order_and_snapshot() {
         #[test] #[should_panic(InvalidBcd)] fn invalid(){let raw:[u8;3]=[69u8,35u8,16u8];let value:bcd<5>=bcd<5>::from(&raw);for d in value.digits_lsd(){break;}}
     "#;
     let mut p = aun_front::compile_str(0, src).unwrap_or_else(|e| panic!("{e:#?}"));
-    let mut cfg = aun_ir::opt::OptConfig::default();
-    cfg.keep_test_roots = true;
+    let cfg = aun_ir::opt::OptConfig {
+        keep_test_roots: true,
+        ..Default::default()
+    };
     aun_ir::opt::optimize_program_with_config(&mut p, &cfg);
     let mut interp = Interpreter::new();
     interp.check_overflow = false;
@@ -1880,7 +1888,7 @@ fn packed_from_checks_all_bytes_once_and_owns_the_result(){
         #[test] fn owns(){let mut bytes:[u8;2]=[35u8,1u8];let value:bcd<3>=bcd<3>::from(&bytes);bytes[0u8]=255u8;assert!(value as u16==123u16);}
     "#;
     let raw=aun_front::compile_str(0,src).unwrap();
-    for portable in [false,true]{let mut p=raw.clone();if portable{aun_ir::bcd::lower_portable(&mut p);}let mut cfg=aun_ir::opt::OptConfig::default();cfg.keep_test_roots=true;aun_ir::opt::optimize_program_with_config(&mut p,&cfg);
+    for portable in [false,true]{let mut p=raw.clone();if portable{aun_ir::bcd::lower_portable(&mut p);}let cfg=aun_ir::opt::OptConfig{keep_test_roots:true,..Default::default()};aun_ir::opt::optimize_program_with_config(&mut p,&cfg);
         for (name,result) in Interpreter::new().run_tests(&p){assert_eq!(result,TestOutcome::Passed,"{name}");}
         for byte in 0..=255u8 {for (name,valid,expected) in [("low",byte&15<=9 && byte>>4<=9,u16::from(byte>>4)*10+u16::from(byte&15)),("top",byte<=9,u16::from(byte)*100)] {
             let fid=p.functions.iter().find(|f|f.name==name).unwrap().id;let result=Interpreter::new().exec_function(&p,fid,&[i64::from(byte)]);

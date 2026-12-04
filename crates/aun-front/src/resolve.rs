@@ -360,10 +360,9 @@ impl Resolver {
 
     fn resolve_use_tree(
         &self,
-        from_mod: usize,
+        (from_mod, is_pub): (usize, bool),
         prefix: &[String],
         tree: &UseTree,
-        is_pub: bool,
         out: &mut Vec<(String, ImportTarget)>,
         errs: &mut Vec<(String, Span)>,
         span: Span,
@@ -372,11 +371,11 @@ impl Resolver {
             UseTree::Path { seg, rest } => {
                 let mut next = prefix.to_vec();
                 next.push(seg.clone());
-                self.resolve_use_tree(from_mod, &next, rest, is_pub, out, errs, span);
+                self.resolve_use_tree((from_mod, is_pub), &next, rest, out, errs, span);
             }
             UseTree::Group(items) => {
                 for sub in items {
-                    self.resolve_use_tree(from_mod, prefix, sub, is_pub, out, errs, span);
+                    self.resolve_use_tree((from_mod, is_pub), prefix, sub, out, errs, span);
                 }
             }
             UseTree::Glob => {
@@ -477,7 +476,7 @@ impl Resolver {
             for mid in 0..self.nodes.len() {
                 let mut bindings = Vec::new();
                 for u in &self.nodes[mid].uses {
-                    self.resolve_use_tree(mid, &[], &u.tree, u.is_pub, &mut bindings, &mut errs, u.span);
+                    self.resolve_use_tree((mid, u.is_pub), &[], &u.tree, &mut bindings, &mut errs, u.span);
                 }
                 updates.push((mid, bindings));
             }

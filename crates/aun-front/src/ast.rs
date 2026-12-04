@@ -110,6 +110,9 @@ pub struct TargetDecl {
     pub span: Span,
 }
 
+pub type BankSwitchSpec = (Vec<String>, Vec<(u8, String)>);
+pub type IntCtrlSourceSpec = (String, String, u16, Vec<(u8, String)>, Span);
+
 #[derive(Debug, Clone)]
 pub struct BankGroupDecl {
     pub name: String,
@@ -117,7 +120,7 @@ pub struct BankGroupDecl {
     pub end: u16,
     pub banks: Vec<(String, u16, u16, bool /* requires_di */, Span)>,
     pub default_banks: Vec<String>,
-    pub switches: Vec<(Vec<String>, Vec<(u8, String)>)>,
+    pub switches: Vec<BankSwitchSpec>,
     pub span: Span,
 }
 
@@ -126,7 +129,7 @@ pub struct IntCtrlDecl {
     pub name: String,
     pub disable_asm: Option<String>,
     pub enable_asm: Option<String>,
-    pub sources: Vec<(String, String, u16, Vec<(u8, String)>, Span)>,
+    pub sources: Vec<IntCtrlSourceSpec>,
     pub span: Span,
 }
 

@@ -270,14 +270,16 @@ fn is_ptr_like_ty(ty: &IrType) -> bool {
     )
 }
 
+type PtrSpaceMaps = (
+    HashMap<(u32, ValueId), PtrSpace>,
+    HashMap<(u32, SlotId), PtrSpace>,
+);
+
 fn infer_ptr_spaces(
     program: &IrProgram,
     global_spaces: &[PtrSpace],
     slot_spaces: &HashMap<(u32, SlotId), SlotRegion>,
-) -> (
-    HashMap<(u32, ValueId), PtrSpace>,
-    HashMap<(u32, SlotId), PtrSpace>,
-) {
+) -> PtrSpaceMaps {
     let mut val_sp: HashMap<(u32, ValueId), PtrSpace> = HashMap::new();
     let mut slot_sp: HashMap<(u32, SlotId), PtrSpace> = HashMap::new();
 
@@ -668,14 +670,10 @@ pub fn compute_layout(program: &IrProgram, code_origin: u16) -> Result<Mcs51Layo
     let mut data_used = [false; 256];
     for (b, &used) in reserved_banks.iter().enumerate() {
         if used {
-            for addr in b * 8..(b + 1) * 8 {
-                data_used[addr] = true;
-            }
+            data_used[b * 8..(b + 1) * 8].fill(true);
         }
     }
-    for addr in (data_range.1 as usize + 1)..256 {
-        data_used[addr] = true;
-    }
+    data_used[(data_range.1 as usize + 1)..256].fill(true);
 
     // Check `#[space(Name)]` lookup helper.
     let space_kind_of = |name: &str| -> Option<IrAddrSpace> {
@@ -1001,9 +999,7 @@ pub fn compute_layout(program: &IrProgram, code_origin: u16) -> Result<Mcs51Layo
             b
         } else {
             let b = data_frame_cursor;
-            for i in b as usize..(b + d_total) as usize {
-                data_used[i] = true;
-            }
+            data_used[b as usize..(b + d_total) as usize].fill(true);
             data_frame_cursor += d_total;
             b
         };

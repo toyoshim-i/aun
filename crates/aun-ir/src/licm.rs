@@ -288,15 +288,13 @@ pub fn licm(func: &mut IrFunction) -> bool {
         let mut hoisted_insts = Vec::with_capacity(to_hoist.len());
         for &bb_id in &loop_rpo {
             let bb = &mut func.blocks[bb_map[&bb_id]];
-            let mut idx = 0usize;
             let mut new_insts = Vec::with_capacity(bb.insts.len());
-            for inst in bb.insts.drain(..) {
+            for (idx, inst) in bb.insts.drain(..).enumerate() {
                 if to_hoist.contains(&(bb_id, idx)) {
                     hoisted_insts.push(inst);
                 } else {
                     new_insts.push(inst);
                 }
-                idx += 1;
             }
             bb.insts = new_insts;
         }

@@ -144,7 +144,7 @@ pub fn specialize_call_contexts(program: &mut IrProgram, cfg: &OptConfig) -> usi
     let orig_fn_count = program.functions.len();
     let mut sensitive_by_fn: Vec<HashSet<usize>> = vec![HashSet::new(); orig_fn_count];
 
-    for fid in 0..orig_fn_count {
+    for (fid, sens) in sensitive_by_fn.iter_mut().enumerate().take(orig_fn_count) {
         let f = &program.functions[fid];
         if f.blocks.is_empty()
             || f.is_test
@@ -162,12 +162,13 @@ pub fn specialize_call_contexts(program: &mut IrProgram, cfg: &OptConfig) -> usi
         {
             continue;
         }
-        sensitive_by_fn[fid] = sensitive_params(program, fid);
+        *sens = sensitive_params(program, fid);
     }
 
     // Collect candidate (callee_id, spec_args) -> Vec<(caller_fid, bb_idx, inst_idx)>
     type SpecKey = (usize, Vec<(usize, ConstArg)>);
-    let mut sites: BTreeMap<SpecKey, Vec<(usize, usize, usize)>> = BTreeMap::new();
+    type CallSiteLoc = (usize, usize, usize);
+    let mut sites: BTreeMap<SpecKey, Vec<CallSiteLoc>> = BTreeMap::new();
 
     for caller_fid in 0..orig_fn_count {
         let caller = &program.functions[caller_fid];
@@ -222,7 +223,7 @@ pub fn specialize_call_contexts(program: &mut IrProgram, cfg: &OptConfig) -> usi
     let mut clones_per_callee: HashMap<usize, usize> = HashMap::new();
 
     // Order candidates by descending call-site count, then deterministic key order.
-    let mut ordered: Vec<(SpecKey, Vec<(usize, usize, usize)>)> = sites.into_iter().collect();
+    let mut ordered: Vec<(SpecKey, Vec<CallSiteLoc>)> = sites.into_iter().collect();
     ordered.sort_by(|(ka, sa), (kb, sb)| sb.len().cmp(&sa.len()).then_with(|| ka.cmp(kb)));
 
     for ((callee_id, spec), call_sites) in ordered {

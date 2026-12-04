@@ -658,7 +658,8 @@ pub fn destruct_ssa_with_options(
         let drained_phis: Vec<IrInst> = func.blocks[b_idx].insts.drain(0..phi_count).collect();
         let mut loads = Vec::with_capacity(drained_phis.len());
 
-        let mut phi_copies: Vec<(SlotId, IrType, Vec<(BlockId, ValueId)>)> =
+        type PhiCopy = (SlotId, IrType, Vec<(BlockId, ValueId)>);
+        let mut phi_copies: Vec<PhiCopy> =
             Vec::with_capacity(drained_phis.len());
         let mut phi_val_to_slot: HashMap<ValueId, SlotId> =
             HashMap::with_capacity(drained_phis.len());

@@ -1,6 +1,7 @@
 use super::*;
 use crate::{ArithMode, BasicBlock, IntType, IrBinOp, verify};
 
+#[allow(clippy::too_many_arguments)]
 fn make_test_fn(
     id: u32,
     name: &str,

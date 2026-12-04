@@ -882,7 +882,7 @@ impl<'a> FnLowerer<'a> {
                         return;
                     };
                     if let Some((out, _)) =
-                        self.bcd_binary(addr, digits, rhs, rty, bin, ArithMode::Checked, *span)
+                        self.bcd_binary((addr, digits), (rhs, rty), (bin, ArithMode::Checked), *span)
                     {
                         self.emit_aggregate_copy_to_addr(addr, out, &target_ty);
                     }
@@ -1232,7 +1232,7 @@ impl<'a> FnLowerer<'a> {
                 self.cur_bb = exit_bb;
             }
             Stmt::ForBcd { var, value, msd, padded, body, max_iters, span } =>
-                self.lower_for_bcd(var,value,*msd,*padded,body,*max_iters,*span),
+                self.lower_for_bcd(var, value, (*msd, *padded), body, *max_iters, *span),
             Stmt::ForPool {
                 var,
                 pool,
@@ -1804,12 +1804,10 @@ impl<'a> FnLowerer<'a> {
                     if let IrType::Array { elem, len } = left.1.clone() {
                         self.lower_array_eq_cond_from_lhs(
                             left.0,
-                            &elem,
-                            len,
+                            (&elem, len),
                             rhs,
                             *op == BinOp::Ne,
-                            then_bb,
-                            else_bb,
+                            (then_bb, else_bb),
                             expr.span,
                         );
                     } else if let Some(right) = self.lower_expr(rhs, Some(&left.1))

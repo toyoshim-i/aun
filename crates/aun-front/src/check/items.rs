@@ -1044,8 +1044,8 @@ impl Checker {
                     for sid in 0..states.len() {
                         let mut lo = u8::MAX;
                         let mut hi = 0u8;
-                        for cid in 0..states.len() {
-                            if is_leafs[cid] && is_anc(sid as u8, cid as u8) {
+                        for (cid, &is_leaf) in is_leafs.iter().enumerate().take(states.len()) {
+                            if is_leaf && is_anc(sid as u8, cid as u8) {
                                 lo = lo.min(cid as u8);
                                 hi = hi.max(cid as u8);
                             }

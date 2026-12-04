@@ -836,7 +836,7 @@ pub fn optimize_bcd_chains(program: &mut IrProgram) -> bool {
                                 continue;
                             }
                             let in_place = out_raw == lhs_raw
-                                || (val_addr.get(&out_raw).is_some()
+                                || (val_addr.contains_key(&out_raw)
                                     && val_addr.get(&out_raw) == val_addr.get(&lhs_raw));
                             let mut dead_stores = Vec::new();
                             if let Some(lslot) = dead_lit_slot

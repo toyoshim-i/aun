@@ -420,7 +420,7 @@ impl Builder<'_> {
         });
         dst
     }
-    fn from_bool(&mut self, val: ValueId, int: IntType) -> ValueId {
+    fn cast_from_bool(&mut self, val: ValueId, int: IntType) -> ValueId {
         let dst = self.fresh();
         self.insts.push(IrInst::Cast {
             dst,
@@ -452,7 +452,7 @@ fn expand_from_int(program: &mut IrProgram) {
                     let (mut number, mask) = if int.is_signed() {
                         let z = b.int_const(0, int);
                         let negative = b.int_bin(IrBinOp::Lt, val, z, int);
-                        let sign = b.from_bool(negative, IntType::U32);
+                        let sign = b.cast_from_bool(negative, IntType::U32);
                         let zero = b.int_const(0, IntType::U32);
                         let mask = b.int_bin(IrBinOp::Sub, zero, sign, IntType::U32);
                         let flipped = b.int_bin(IrBinOp::BitXor, raw, mask, IntType::U32);
@@ -557,8 +557,8 @@ fn expand_compare_and_right(program: &mut IrProgram) {
                             }
                             let lt = b.int_bin(IrBinOp::Lt, vals[0], vals[1], IntType::U8);
                             let eq = b.int_bin(IrBinOp::Eq, vals[0], vals[1], IntType::U8);
-                            let lt = b.from_bool(lt, IntType::U8);
-                            let eq = b.from_bool(eq, IntType::U8);
+                            let lt = b.cast_from_bool(lt, IntType::U8);
+                            let eq = b.cast_from_bool(eq, IntType::U8);
                             let term = b.int_bin(IrBinOp::BitAnd, equal, lt, IntType::U8);
                             less = b.int_bin(IrBinOp::BitOr, less, term, IntType::U8);
                             equal = b.int_bin(IrBinOp::BitAnd, equal, eq, IntType::U8);

@@ -375,7 +375,7 @@ impl<'a> FnLowerer<'a> {
                         .error("BCD operands require identical digit widths", expr.span);
                     return None;
                 }
-                self.bcd_binary_to(l, *digits, r, rty, *op, *mode, expr.span, Some(dst_addr))?;
+                self.bcd_binary_to((l, *digits), (r, rty), (*op, *mode), expr.span, Some(dst_addr))?;
                 Some(())
             }
             (
@@ -397,12 +397,9 @@ impl<'a> FnLowerer<'a> {
                     return None;
                 }
                 self.bcd_binary_to(
-                    l,
-                    *digits,
-                    r,
-                    rty,
-                    BinOp::Shr,
-                    *mode,
+                    (l, *digits),
+                    (r, rty),
+                    (BinOp::Shr, *mode),
                     expr.span,
                     Some(dst_addr),
                 )?;

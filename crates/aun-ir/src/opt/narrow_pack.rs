@@ -577,9 +577,9 @@ pub fn pack_bool_locals(func: &mut IrFunction) -> bool {
         }
         bb_use[bi] = used;
         bb_def[bi] = defined;
-        for ci in 0..cands.len() {
+        for (ci, touch_bbs) in cand_touch_bbs.iter_mut().enumerate().take(cands.len()) {
             if (touched & (1u64 << ci)) != 0 {
-                cand_touch_bbs[ci].push(bi);
+                touch_bbs.push(bi);
             }
         }
     }

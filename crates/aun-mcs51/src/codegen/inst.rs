@@ -406,10 +406,8 @@ impl<'a> Codegen<'a> {
                 } else if fixed_shift < 0 {
                     let amount = (-fixed_shift) as u8;
                     self.emit_shift_const_into(
-                        vloc,
-                        fsz,
-                        dloc,
-                        tsz,
+                        (vloc, fsz),
+                        (dloc, tsz),
                         IrBinOp::Shr,
                         is_signed_ty(from_ty),
                         amount,

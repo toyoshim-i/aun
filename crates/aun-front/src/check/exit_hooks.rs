@@ -189,7 +189,8 @@ impl Checker {
         wrapped[mid as usize] = true;
 
         let payload_offset = self.program.machines[mid as usize].payload_offset;
-        let state_inputs: Vec<(u8, Vec<(IrType, u16)>, Option<u32>, Option<(String, String)>)> = {
+        type StateExitInput = (u8, Vec<(IrType, u16)>, Option<u32>, Option<(String, String)>);
+        let state_inputs: Vec<StateExitInput> = {
             let mdef = &self.program.machines[mid as usize];
             mdef.states
                 .iter()
@@ -277,7 +278,9 @@ impl Checker {
     fn build_machine_exit_fn(&mut self, mid: u32, wrapped: &mut [bool]) -> Option<u32> {
         self.ensure_machine_states_wrapped(mid, wrapped);
 
-        let (chains, shared_fields): (Vec<(u8, Vec<u32>)>, Vec<(IrType, u16)>) = {
+        type LeafHookChain = (u8, Vec<u32>);
+        type FieldOffset = (IrType, u16);
+        let (chains, shared_fields): (Vec<LeafHookChain>, Vec<FieldOffset>) = {
             let mdef = &self.program.machines[mid as usize];
             let chains = mdef
                 .states
