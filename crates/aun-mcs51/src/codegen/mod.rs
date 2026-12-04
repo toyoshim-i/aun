@@ -693,11 +693,12 @@ impl<'a> Codegen<'a> {
         total
     }
 
-    pub(super) fn emit_reentrant_prologue(&mut self, func: &IrFunction) {
+    pub(super) fn emit_reentrant_prologue_with(
+        &mut self,
+        func: &IrFunction,
+        rf: &crate::layout::ReentrantFrame,
+    ) {
         let fid = func.id;
-        let Some(rf) = self.layout.reentrant_frames.get(&fid).cloned() else {
-            return;
-        };
         if rf.data_size > 0 {
             let lp = self.fresh_lbl("reent_sd");
             writeln!(self.asm, "    mov r0, #0x{:02X}", rf.data_base).unwrap();
@@ -746,11 +747,11 @@ impl<'a> Codegen<'a> {
         }
     }
 
-    pub(super) fn emit_reentrant_epilogue(&mut self, func: &IrFunction) {
-        let fid = func.id;
-        let Some(rf) = self.layout.reentrant_frames.get(&fid).cloned() else {
-            return;
-        };
+    pub(super) fn emit_reentrant_epilogue_with(
+        &mut self,
+        func: &IrFunction,
+        rf: &crate::layout::ReentrantFrame,
+    ) {
         // Return value is in R2..R5; only R0, R6, R7, A, DPTR are clobbered here.
         for &tloc in rf.extra_tags.iter().rev() {
             writeln!(self.asm, "    pop acc").unwrap();
@@ -820,9 +821,13 @@ impl<'a> Codegen<'a> {
                 }
             }
         }
-        if func.is_reentrant {
-            self.emit_reentrant_prologue(func);
-        }
+        // For `#[reentrant]` functions, buffer the body so we can inspect which frame bytes
+        // are actually touched before emitting the save/restore prologue/epilogue (#218).
+        let reent_saved_asm = if func.is_reentrant {
+            Some(std::mem::take(&mut self.asm))
+        } else {
+            None
+        };
 
         // Map constants observed per-function for immediate folding and direct Sfr/Bit access.
         let mut const_vals: HashMap<ValueId, i64> = HashMap::new();
@@ -1903,7 +1908,7 @@ impl<'a> Codegen<'a> {
                         0
                     };
                     if func.is_reentrant {
-                        self.emit_reentrant_epilogue(func);
+                        writeln!(self.asm, "    ; __REENT_EPILOGUE__").unwrap();
                     }
                     if ret_sz == 1 {
                         writeln!(self.asm, "    mov a, r2").unwrap();
@@ -2035,6 +2040,82 @@ impl<'a> Codegen<'a> {
                         }
                     }
                 }
+            }
+        }
+        if let Some(saved_asm) = reent_saved_asm {
+            let body_asm = std::mem::replace(&mut self.asm, saved_asm);
+            if let Some(mut eff_rf) = self.layout.reentrant_frames.get(&fid).cloned() {
+                if self.reentrant_param_bytes(func) == 0 {
+                    let body_items = crate::lir::parse_lir(&body_asm);
+                    let mut touches_data = false;
+                    let mut touches_xdata = false;
+                    let d_lo = eff_rf.data_base as u16;
+                    let d_hi = d_lo + eff_rf.data_size;
+                    for item in &body_items {
+                        if let crate::lir::Mcs51Item::Inst(inst) = item {
+                            match inst {
+                                crate::lir::Mcs51Inst::MovADirect(a)
+                                | crate::lir::Mcs51Inst::MovDirectA(a)
+                                | crate::lir::Mcs51Inst::MovRnDirect(_, a)
+                                | crate::lir::Mcs51Inst::MovDirectRn(a, _)
+                                | crate::lir::Mcs51Inst::MovDirectImm(a, _)
+                                | crate::lir::Mcs51Inst::DjnzDirect { direct: a, .. } => {
+                                    let v = *a as u16;
+                                    if v >= d_lo && v < d_hi {
+                                        touches_data = true;
+                                    }
+                                }
+                                crate::lir::Mcs51Inst::MovDirectDirect(d, s) => {
+                                    let dv = *d as u16;
+                                    let sv = *s as u16;
+                                    if (dv >= d_lo && dv < d_hi) || (sv >= d_lo && sv < d_hi) {
+                                        touches_data = true;
+                                    }
+                                }
+                                crate::lir::Mcs51Inst::MovxADptr
+                                | crate::lir::Mcs51Inst::MovxDptrA
+                                | crate::lir::Mcs51Inst::MovxDptr1IncA => {
+                                    touches_xdata = true;
+                                }
+                                crate::lir::Mcs51Inst::Raw { mnem, ops } => {
+                                    if mnem == "movx" {
+                                        touches_xdata = true;
+                                    }
+                                    for op in ops {
+                                        let u = op.trim().to_ascii_uppercase();
+                                        if u.contains("@R0") || u.contains("@R1") {
+                                            touches_data = true;
+                                        }
+                                        if let Some(hex) = u.strip_prefix("0X")
+                                            && let Ok(v) = u16::from_str_radix(hex, 16)
+                                            && v >= d_lo
+                                            && v < d_hi
+                                        {
+                                            touches_data = true;
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    if !touches_data {
+                        eff_rf.data_size = 0;
+                    }
+                    if !touches_xdata {
+                        eff_rf.xdata_size = 0;
+                    }
+                }
+                self.emit_reentrant_prologue_with(func, &eff_rf);
+                for line in body_asm.lines() {
+                    if line.trim() == "; __REENT_EPILOGUE__" {
+                        self.emit_reentrant_epilogue_with(func, &eff_rf);
+                    } else {
+                        writeln!(self.asm, "{line}").unwrap();
+                    }
+                }
+            } else {
+                self.asm.push_str(&body_asm);
             }
         }
         Ok(())

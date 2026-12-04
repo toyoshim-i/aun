@@ -1729,3 +1729,66 @@ fn ch559_e2e_issue217_multi_xdata_spaces_and_fixed_mmio() {
         out2.xdata_bytes
     );
 }
+
+#[test]
+fn ch559_e2e_issue218_reentrant_inline_always_and_empty_frame() {
+    let src = r#"
+        target ch559 : mcs51 {
+            space Data  : data  @ 0x08..0x7F;
+            space IData : idata @ 0x80..0xFF;
+            space XData : xdata @ 0x0000..0x17FF;
+            space Sfr   : sfr   @ 0x80..0xFF;
+            space Bit   : bit   @ 0x80..0xFF;
+            stack IStack @ 0x80..0xFF;
+
+            interrupt_controller Ch559Int {
+                disable => asm!("clr EA");
+                enable  => asm!("setb EA");
+                source Timer0 @ irq(1);
+            }
+        }
+
+        volatile static mut P1_DIR: u8 in Sfr @ 0xBA;
+
+        #[reentrant]
+        #[inline(always)]
+        fn sda_dir_in() {
+            P1_DIR = P1_DIR & 0xFEu8;
+        }
+
+        #[reentrant]
+        #[inline(never)]
+        fn scl_dir_in() {
+            P1_DIR = P1_DIR & 0xFBu8;
+        }
+
+        #[interrupt(Timer0, using(1))]
+        fn t0_isr() {
+            sda_dir_in();
+            scl_dir_in();
+        }
+
+        pub fn main() {
+            P1_DIR = 0xFFu8;
+            sda_dir_in();
+            scl_dir_in();
+        }
+    "#;
+
+    let (out, _sim) = compile_and_run_ch559(src, 50_000, true);
+    assert!(
+        !out.asm_listing.contains("__fn_sda_dir_in:"),
+        "expected #[reentrant] #[inline(always)] helper to be inlined and DCE'd:\n{}",
+        out.asm_listing
+    );
+    assert!(
+        out.asm_listing.contains("__fn_scl_dir_in:"),
+        "expected #[reentrant] #[inline(never)] helper to remain out-of-line:\n{}",
+        out.asm_listing
+    );
+    assert!(
+        !out.asm_listing.contains("__reent_sd_") && !out.asm_listing.contains("__reent_rd_"),
+        "expected empty reentrant frame save/restore loops omitted:\n{}",
+        out.asm_listing
+    );
+}

@@ -800,7 +800,7 @@ fn is_callee_basically_inlineable(
         || callee.isr_using.is_some()
         || callee.overlay_state.is_some()
         || callee.owner_state.is_some()
-        || callee.is_reentrant
+        || (callee.is_reentrant && callee.inline_hint != InlineHint::Always)
         || !callee.requires_banks.is_empty()
         || callee.requires_di
         || addr_taken.contains(&callee.id)
