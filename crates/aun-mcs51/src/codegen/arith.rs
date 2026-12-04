@@ -308,6 +308,7 @@ impl<'a> Codegen<'a> {
         ty: &IrType,
         lhs: ValueId,
         rhs: ValueId,
+        const_vals: &HashMap<ValueId, i64>,
     ) -> Result<(), String> {
         let sz = self.program.type_size(ty);
         let signed = is_signed_ty(ty);
@@ -318,18 +319,59 @@ impl<'a> Codegen<'a> {
         let lloc = self.val_loc(fid, lhs);
         let rloc = self.val_loc(fid, rhs);
         let dloc = self.val_loc(fid, dst);
+        let lconst = const_vals.get(&lhs).copied();
+        let rconst = const_vals.get(&rhs).copied();
 
         if matches!(
             op,
             IrBinOp::Eq | IrBinOp::Ne | IrBinOp::Lt | IrBinOp::Le | IrBinOp::Gt | IrBinOp::Ge
         ) {
             if matches!(op, IrBinOp::Eq | IrBinOp::Ne) {
+                // Fast path for 1-byte compare against immediate using `cjne a, #imm, rel`.
+                if sz == 1
+                    && let Some((vloc, imm)) = rconst
+                        .map(|c| (lloc, c as u8))
+                        .or_else(|| lconst.map(|c| (rloc, c as u8)))
+                {
+                    let l_ne = self.fresh_lbl("eq_ne");
+                    let l_done = self.fresh_lbl("eq_d");
+                    self.emit_load_region_byte_a(vloc, 0);
+                    writeln!(self.asm, "    cjne a, #0x{imm:02X}, {l_ne}").unwrap();
+                    writeln!(
+                        self.asm,
+                        "    mov a, #0x{:02X}",
+                        u8::from(op == IrBinOp::Eq)
+                    )
+                    .unwrap();
+                    writeln!(self.asm, "    sjmp {l_done}").unwrap();
+                    writeln!(self.asm, "{l_ne}:").unwrap();
+                    writeln!(
+                        self.asm,
+                        "    mov a, #0x{:02X}",
+                        u8::from(op == IrBinOp::Ne)
+                    )
+                    .unwrap();
+                    writeln!(self.asm, "{l_done}:").unwrap();
+                    self.emit_store_region_byte_a(dloc, 0);
+                    return Ok(());
+                }
+                let imm_pair = rconst
+                    .map(|c| (lloc, c as u64))
+                    .or_else(|| lconst.map(|c| (rloc, c as u64)));
                 writeln!(self.asm, "    clr a").unwrap();
                 writeln!(self.asm, "    mov r7, a").unwrap();
                 for i in 0..sz {
-                    self.emit_load_region_byte_rn(lloc, i, R2);
-                    self.emit_load_region_byte_a(rloc, i);
-                    writeln!(self.asm, "    xrl a, r2").unwrap();
+                    if let Some((vloc, imm)) = imm_pair {
+                        let b = ((imm >> (i * 8)) & 0xFF) as u8;
+                        self.emit_load_region_byte_a(vloc, i);
+                        if b != 0 {
+                            writeln!(self.asm, "    xrl a, #0x{b:02X}").unwrap();
+                        }
+                    } else {
+                        self.emit_load_region_byte_rn(lloc, i, R2);
+                        self.emit_load_region_byte_a(rloc, i);
+                        writeln!(self.asm, "    xrl a, r2").unwrap();
+                    }
                     writeln!(self.asm, "    orl a, r7").unwrap();
                     writeln!(self.asm, "    mov r7, a").unwrap();
                 }
@@ -351,26 +393,60 @@ impl<'a> Codegen<'a> {
             }
 
             // Ordered compares: swap (a, b) for Gt/Le so test reduces cleanly to `CY` (borrow).
-            let (sa, sb, invert) = match op {
-                IrBinOp::Lt => (lloc, rloc, false),
-                IrBinOp::Ge => (lloc, rloc, true),
-                IrBinOp::Gt => (rloc, lloc, false),
-                IrBinOp::Le => (rloc, lloc, true),
+            let (sa, sa_c, sb, sb_c, invert) = match op {
+                IrBinOp::Lt => (lloc, lconst, rloc, rconst, false),
+                IrBinOp::Ge => (lloc, lconst, rloc, rconst, true),
+                IrBinOp::Gt => (rloc, rconst, lloc, lconst, false),
+                IrBinOp::Le => (rloc, rconst, lloc, lconst, true),
                 _ => unreachable!(),
             };
             writeln!(self.asm, "    clr c").unwrap();
             for i in 0..sz {
-                self.emit_load_region_byte_rn(sb, i, R2);
-                self.emit_load_region_byte_a(sa, i);
-                if signed && i + 1 == sz {
-                    writeln!(self.asm, "    xrl a, #0x80").unwrap();
-                    writeln!(self.asm, "    mov r3, a").unwrap();
-                    writeln!(self.asm, "    mov a, r2").unwrap();
-                    writeln!(self.asm, "    xrl a, #0x80").unwrap();
-                    writeln!(self.asm, "    mov r2, a").unwrap();
-                    writeln!(self.asm, "    mov a, r3").unwrap();
+                let is_msb = i + 1 == sz;
+                if let Some(bc) = sb_c {
+                    let mut b_byte = (((bc as u64) >> (i * 8)) & 0xFF) as u8;
+                    if signed && is_msb {
+                        b_byte ^= 0x80;
+                    }
+                    if let Some(ac) = sa_c {
+                        let mut a_byte = (((ac as u64) >> (i * 8)) & 0xFF) as u8;
+                        if signed && is_msb {
+                            a_byte ^= 0x80;
+                        }
+                        writeln!(self.asm, "    mov a, #0x{a_byte:02X}").unwrap();
+                    } else {
+                        self.emit_load_region_byte_a(sa, i);
+                        if signed && is_msb {
+                            writeln!(self.asm, "    xrl a, #0x80").unwrap();
+                        }
+                    }
+                    writeln!(self.asm, "    subb a, #0x{b_byte:02X}").unwrap();
+                } else {
+                    self.emit_load_region_byte_rn(sb, i, R2);
+                    if let Some(ac) = sa_c {
+                        let mut a_byte = (((ac as u64) >> (i * 8)) & 0xFF) as u8;
+                        if signed && is_msb {
+                            a_byte ^= 0x80;
+                        }
+                        if signed && is_msb {
+                            writeln!(self.asm, "    mov a, r2").unwrap();
+                            writeln!(self.asm, "    xrl a, #0x80").unwrap();
+                            writeln!(self.asm, "    mov r2, a").unwrap();
+                        }
+                        writeln!(self.asm, "    mov a, #0x{a_byte:02X}").unwrap();
+                    } else {
+                        self.emit_load_region_byte_a(sa, i);
+                        if signed && is_msb {
+                            writeln!(self.asm, "    xrl a, #0x80").unwrap();
+                            writeln!(self.asm, "    mov r3, a").unwrap();
+                            writeln!(self.asm, "    mov a, r2").unwrap();
+                            writeln!(self.asm, "    xrl a, #0x80").unwrap();
+                            writeln!(self.asm, "    mov r2, a").unwrap();
+                            writeln!(self.asm, "    mov a, r3").unwrap();
+                        }
+                    }
+                    writeln!(self.asm, "    subb a, r2").unwrap();
                 }
-                writeln!(self.asm, "    subb a, r2").unwrap();
             }
             if invert {
                 writeln!(self.asm, "    cpl c").unwrap();
@@ -383,12 +459,28 @@ impl<'a> Codegen<'a> {
 
         match op {
             IrBinOp::Add => {
-                writeln!(self.asm, "    clr c").unwrap();
-                for i in 0..sz {
-                    self.emit_load_region_byte_rn(rloc, i, R2);
-                    self.emit_load_region_byte_a(lloc, i);
-                    writeln!(self.asm, "    addc a, r2").unwrap();
-                    self.emit_store_region_byte_a(dloc, i);
+                if let Some((vloc, imm)) = rconst
+                    .map(|c| (lloc, c as u64))
+                    .or_else(|| lconst.map(|c| (rloc, c as u64)))
+                {
+                    for i in 0..sz {
+                        let b = ((imm >> (i * 8)) & 0xFF) as u8;
+                        self.emit_load_region_byte_a(vloc, i);
+                        if i == 0 {
+                            writeln!(self.asm, "    add a, #0x{b:02X}").unwrap();
+                        } else {
+                            writeln!(self.asm, "    addc a, #0x{b:02X}").unwrap();
+                        }
+                        self.emit_store_region_byte_a(dloc, i);
+                    }
+                } else {
+                    writeln!(self.asm, "    clr c").unwrap();
+                    for i in 0..sz {
+                        self.emit_load_region_byte_rn(rloc, i, R2);
+                        self.emit_load_region_byte_a(lloc, i);
+                        writeln!(self.asm, "    addc a, r2").unwrap();
+                        self.emit_store_region_byte_a(dloc, i);
+                    }
                 }
                 if mode == aun_ir::ArithMode::Saturating {
                     if signed {
@@ -405,12 +497,23 @@ impl<'a> Codegen<'a> {
                 }
             }
             IrBinOp::Sub => {
-                writeln!(self.asm, "    clr c").unwrap();
-                for i in 0..sz {
-                    self.emit_load_region_byte_rn(rloc, i, R2);
-                    self.emit_load_region_byte_a(lloc, i);
-                    writeln!(self.asm, "    subb a, r2").unwrap();
-                    self.emit_store_region_byte_a(dloc, i);
+                if let Some(rc) = rconst {
+                    let imm = rc as u64;
+                    writeln!(self.asm, "    clr c").unwrap();
+                    for i in 0..sz {
+                        let b = ((imm >> (i * 8)) & 0xFF) as u8;
+                        self.emit_load_region_byte_a(lloc, i);
+                        writeln!(self.asm, "    subb a, #0x{b:02X}").unwrap();
+                        self.emit_store_region_byte_a(dloc, i);
+                    }
+                } else {
+                    writeln!(self.asm, "    clr c").unwrap();
+                    for i in 0..sz {
+                        self.emit_load_region_byte_rn(rloc, i, R2);
+                        self.emit_load_region_byte_a(lloc, i);
+                        writeln!(self.asm, "    subb a, r2").unwrap();
+                        self.emit_store_region_byte_a(dloc, i);
+                    }
                 }
                 if mode == aun_ir::ArithMode::Saturating {
                     if signed {
@@ -433,11 +536,34 @@ impl<'a> Codegen<'a> {
                     IrBinOp::BitXor => "xrl",
                     _ => unreachable!(),
                 };
-                for i in 0..sz {
-                    self.emit_load_region_byte_rn(rloc, i, R2);
-                    self.emit_load_region_byte_a(lloc, i);
-                    writeln!(self.asm, "    {mnem} a, r2").unwrap();
-                    self.emit_store_region_byte_a(dloc, i);
+                if let Some((vloc, imm)) = rconst
+                    .map(|c| (lloc, c as u64))
+                    .or_else(|| lconst.map(|c| (rloc, c as u64)))
+                {
+                    for i in 0..sz {
+                        let b = ((imm >> (i * 8)) & 0xFF) as u8;
+                        if op == IrBinOp::BitAnd && b == 0 {
+                            self.emit_store_region_imm_byte(dloc, i, 0);
+                        } else if op == IrBinOp::BitOr && b == 0xFF {
+                            self.emit_store_region_imm_byte(dloc, i, 0xFF);
+                        } else if (op == IrBinOp::BitAnd && b == 0xFF)
+                            || (matches!(op, IrBinOp::BitOr | IrBinOp::BitXor) && b == 0)
+                        {
+                            self.emit_load_region_byte_a(vloc, i);
+                            self.emit_store_region_byte_a(dloc, i);
+                        } else {
+                            self.emit_load_region_byte_a(vloc, i);
+                            writeln!(self.asm, "    {mnem} a, #0x{b:02X}").unwrap();
+                            self.emit_store_region_byte_a(dloc, i);
+                        }
+                    }
+                } else {
+                    for i in 0..sz {
+                        self.emit_load_region_byte_rn(rloc, i, R2);
+                        self.emit_load_region_byte_a(lloc, i);
+                        writeln!(self.asm, "    {mnem} a, r2").unwrap();
+                        self.emit_store_region_byte_a(dloc, i);
+                    }
                 }
             }
             IrBinOp::Mul | IrBinOp::MulFixedTrunc if frac_bits > 0 && (sz == 1 || sz == 2) => {
@@ -731,38 +857,57 @@ impl<'a> Codegen<'a> {
                 }
             }
             IrBinOp::Shl | IrBinOp::Shr => {
-                self.emit_load_region_n_to_regs(lloc, sz, R2);
-                self.emit_load_region_byte_rn(rloc, 0, R6);
-                let l_dn = self.fresh_lbl("sh_dn");
-                let l_lp = self.fresh_lbl("sh_lp");
-                writeln!(self.asm, "    mov a, r6").unwrap();
-                writeln!(self.asm, "    anl a, #0x1F").unwrap();
-                writeln!(self.asm, "    jz {l_dn}").unwrap();
-                writeln!(self.asm, "    mov r6, a").unwrap();
-                writeln!(self.asm, "{l_lp}:").unwrap();
-                if op == IrBinOp::Shl {
-                    writeln!(self.asm, "    clr c").unwrap();
-                    for i in 0..sz as u8 {
-                        writeln!(self.asm, "    mov a, r{}", 2 + i).unwrap();
-                        writeln!(self.asm, "    rlc a").unwrap();
-                        writeln!(self.asm, "    mov r{}, a", 2 + i).unwrap();
+                if let Some(rc) = rconst {
+                    let amt = (rc as u8) & 0x1F;
+                    if amt == 0 {
+                        self.emit_copy_region(dloc, lloc, sz);
+                    } else if sz == 2 && amt == 8 && !signed {
+                        if op == IrBinOp::Shl {
+                            self.emit_load_region_byte_a(lloc, 0);
+                            self.emit_store_region_byte_a(dloc, 1);
+                            self.emit_store_region_imm_byte(dloc, 0, 0);
+                        } else {
+                            self.emit_load_region_byte_a(lloc, 1);
+                            self.emit_store_region_byte_a(dloc, 0);
+                            self.emit_store_region_imm_byte(dloc, 1, 0);
+                        }
+                    } else {
+                        self.emit_shift_const(lloc, dloc, sz, op, signed, amt);
                     }
                 } else {
-                    if signed {
-                        writeln!(self.asm, "    mov a, r{}", 2 + (sz as u8) - 1).unwrap();
-                        writeln!(self.asm, "    mov c, ACC.7").unwrap();
-                    } else {
+                    self.emit_load_region_n_to_regs(lloc, sz, R2);
+                    self.emit_load_region_byte_rn(rloc, 0, R6);
+                    let l_dn = self.fresh_lbl("sh_dn");
+                    let l_lp = self.fresh_lbl("sh_lp");
+                    writeln!(self.asm, "    mov a, r6").unwrap();
+                    writeln!(self.asm, "    anl a, #0x1F").unwrap();
+                    writeln!(self.asm, "    jz {l_dn}").unwrap();
+                    writeln!(self.asm, "    mov r6, a").unwrap();
+                    writeln!(self.asm, "{l_lp}:").unwrap();
+                    if op == IrBinOp::Shl {
                         writeln!(self.asm, "    clr c").unwrap();
+                        for i in 0..sz as u8 {
+                            writeln!(self.asm, "    mov a, r{}", 2 + i).unwrap();
+                            writeln!(self.asm, "    rlc a").unwrap();
+                            writeln!(self.asm, "    mov r{}, a", 2 + i).unwrap();
+                        }
+                    } else {
+                        if signed {
+                            writeln!(self.asm, "    mov a, r{}", 2 + (sz as u8) - 1).unwrap();
+                            writeln!(self.asm, "    mov c, ACC.7").unwrap();
+                        } else {
+                            writeln!(self.asm, "    clr c").unwrap();
+                        }
+                        for i in (0..sz as u8).rev() {
+                            writeln!(self.asm, "    mov a, r{}", 2 + i).unwrap();
+                            writeln!(self.asm, "    rrc a").unwrap();
+                            writeln!(self.asm, "    mov r{}, a", 2 + i).unwrap();
+                        }
                     }
-                    for i in (0..sz as u8).rev() {
-                        writeln!(self.asm, "    mov a, r{}", 2 + i).unwrap();
-                        writeln!(self.asm, "    rrc a").unwrap();
-                        writeln!(self.asm, "    mov r{}, a", 2 + i).unwrap();
-                    }
+                    writeln!(self.asm, "    djnz r6, {l_lp}").unwrap();
+                    writeln!(self.asm, "{l_dn}:").unwrap();
+                    self.emit_store_region_n_from_regs(dloc, sz, R2);
                 }
-                writeln!(self.asm, "    djnz r6, {l_lp}").unwrap();
-                writeln!(self.asm, "{l_dn}:").unwrap();
-                self.emit_store_region_n_from_regs(dloc, sz, R2);
             }
             _ => unreachable!(),
         }

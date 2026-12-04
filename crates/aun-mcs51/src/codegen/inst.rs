@@ -4,18 +4,23 @@ use aun_ir::*;
 use std::fmt::Write;
 
 impl<'a> Codegen<'a> {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn emit_inst(
         &mut self,
         func: &IrFunction,
         is_isr: bool,
         inst: &IrInst,
-        _const_vals: &HashMap<ValueId, i64>,
+        const_vals: &HashMap<ValueId, i64>,
+        const_mem_needed: &std::collections::HashSet<ValueId>,
         const_global: &HashMap<ValueId, u32>,
         local_ptr_slot: &HashMap<ValueId, SlotId>,
     ) -> Result<(), String> {
         let fid = func.id;
         match inst {
             IrInst::ConstInt { dst, ty, val } => {
+                if !const_mem_needed.contains(dst) {
+                    return Ok(());
+                }
                 let sz = self.program.type_size(ty);
                 let loc = self.val_loc(fid, *dst);
                 let mut u = *val as u64;
@@ -25,6 +30,9 @@ impl<'a> Codegen<'a> {
                 }
             }
             IrInst::ConstBool { dst, val } => {
+                if !const_mem_needed.contains(dst) {
+                    return Ok(());
+                }
                 let loc = self.val_loc(fid, *dst);
                 self.emit_store_region_imm_byte(loc, 0, u8::from(*val));
             }
@@ -39,9 +47,17 @@ impl<'a> Codegen<'a> {
             }
             IrInst::StoreLocal { slot, val, ty } => {
                 let sz = self.program.type_size(ty);
-                let src = self.val_loc(fid, *val);
                 let dloc = self.slot_loc(fid, *slot);
-                self.emit_copy_region(dloc, src, sz);
+                if let Some(&c) = const_vals.get(val) {
+                    let mut u = c as u64;
+                    for i in 0..sz {
+                        self.emit_store_region_imm_byte(dloc, i, (u & 0xFF) as u8);
+                        u >>= 8;
+                    }
+                } else {
+                    let src = self.val_loc(fid, *val);
+                    self.emit_copy_region(dloc, src, sz);
+                }
                 let sp = self.val_ptr_space(fid, *val);
                 let vt = self.layout.val_ptr_tags.get(&(fid, *val)).copied();
                 self.copy_slot_ptr_tag(fid, *slot, sp, vt);
@@ -198,6 +214,14 @@ impl<'a> Codegen<'a> {
                     let ga = self.layout.global(gid);
                     match ga.space {
                         PtrSpace::Bit => {
+                            if let Some(&c) = const_vals.get(val) {
+                                if c != 0 {
+                                    writeln!(self.asm, "    setb 0x{:02X}", ga.addr as u8).unwrap();
+                                } else {
+                                    writeln!(self.asm, "    clr 0x{:02X}", ga.addr as u8).unwrap();
+                                }
+                                return Ok(());
+                            }
                             let s0 = self.fresh_lbl("bit_clr");
                             let s1 = self.fresh_lbl("bit_dn");
                             self.emit_load_region_byte_a(vloc, 0);
@@ -210,6 +234,15 @@ impl<'a> Codegen<'a> {
                             return Ok(());
                         }
                         PtrSpace::Sfr => {
+                            if let Some(&c) = const_vals.get(val) {
+                                writeln!(
+                                    self.asm,
+                                    "    mov 0x{:02X}, #0x{:02X}",
+                                    ga.addr as u8, c as u8
+                                )
+                                .unwrap();
+                                return Ok(());
+                            }
                             self.emit_load_region_byte_a(vloc, 0);
                             writeln!(self.asm, "    mov 0x{:02X}, a", ga.addr as u8).unwrap();
                             return Ok(());
@@ -474,7 +507,7 @@ impl<'a> Codegen<'a> {
                 rhs,
                 ..
             } => {
-                self.emit_binop(fid, *dst, *op, *mode, ty, *lhs, *rhs)?;
+                self.emit_binop(fid, *dst, *op, *mode, ty, *lhs, *rhs, const_vals)?;
             }
             IrInst::CriticalEnter => {
                 let dis = self

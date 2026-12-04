@@ -983,3 +983,103 @@ fn ch559_e2e_issue44_reentrant_recursion_and_isr_sharing() {
         assert_eq!(x[3], 28, "ISR shared_step(9) (release={release})");
     }
 }
+
+#[test]
+fn ch559_e2e_issue45_slot_coloring_imm_folding_and_native_bit_sfr_djnz() {
+    let src = r#"
+        target ch559 : mcs51 {
+            space Data  : data  @ 0x08..0x7F;
+            space IData : idata @ 0x80..0xFF;
+            space XData : xdata @ 0x0000..0x17FF;
+            space Sfr   : sfr   @ 0x80..0xFF;
+            space Bit   : bit   @ 0x80..0xFF;
+            stack IStack @ 0x80..0xFF;
+        }
+
+        volatile static mut TL0: u8 in Sfr @ 0x8A;
+        volatile static mut TR0: bool in Bit @ 0x8C;
+        static mut OUT_X: [u8; 8] in XData @ 0x0100;
+
+        pub fn main() {
+            // 1. Direct SFR immediate store + RMW (`orl`/`anl`/`xrl direct, #imm`)
+            TL0 = 0x10u8;
+            TL0 = TL0 | 0x05u8; // 0x15
+            TL0 = TL0 & 0xFEu8; // 0x14
+            TL0 = TL0 ^ 0x02u8; // 0x16
+            OUT_X[0] = TL0;
+
+            // 2. Direct Bit `setb`/`clr` + native `jb`/`jnb` branches
+            TR0 = true;
+            let mut bres: u8 = 0u8;
+            if TR0 {
+                bres = bres | 1u8;
+            }
+            TR0 = false;
+            if !TR0 {
+                bres = bres | 2u8;
+            }
+            OUT_X[1] = bres; // 3
+
+            // 3. Countdown loop lowered to `djnz direct, label`
+            let mut n: u8 = 10u8;
+            let mut sum: u8 = 0u8;
+            loop {
+                sum = sum +% n;
+                n = n -% 1u8;
+                if n == 0u8 {
+                    break;
+                }
+            }
+            OUT_X[2] = sum; // 55
+
+            // 4. Many sequential temporaries fit cleanly in Data via SSA liveness coloring
+            let mut acc: u16 = 1u16;
+            acc = (acc +% 3u16) ^ 0x0010u16;
+            acc = (acc +% 5u16) & 0x00FFu16;
+            acc = acc +% 7u16;
+            OUT_X[3] = (acc & 0xFFu16) as u8; // ((4 ^ 16) + 5) & 0xFF + 7 = 20 + 5 + 7 = 32
+        }
+    "#;
+
+    for release in [false, true] {
+        let (out, sim) = compile_and_run_ch559(src, 200_000, release);
+        let x = &sim.memory.xram[0x0100..0x0104];
+        assert_eq!(x[0], 0x16, "SFR RMW P1 (release={release})");
+        assert_eq!(x[1], 3, "Bit branch (release={release})");
+        assert_eq!(x[2], 55, "djnz countdown sum (release={release})");
+        assert_eq!(x[3], 32, "imm folded arithmetic (release={release})");
+
+        // Verify native 8051 instruction selection
+        assert!(
+            out.asm_listing.contains("orl 0x8A, #0x05"),
+            "expected `orl 0x8A, #0x05`:\n{}",
+            out.asm_listing
+        );
+        assert!(
+            out.asm_listing.contains("anl 0x8A, #0xFE"),
+            "expected `anl 0x8A, #0xFE`:\n{}",
+            out.asm_listing
+        );
+        assert!(
+            out.asm_listing.contains("xrl 0x8A, #0x02"),
+            "expected `xrl 0x8A, #0x02`:\n{}",
+            out.asm_listing
+        );
+        assert!(
+            out.asm_listing.contains("jnb 0x8C,") || out.asm_listing.contains("jb 0x8C,"),
+            "expected `jb`/`jnb 0x8C`:\n{}",
+            out.asm_listing
+        );
+        assert!(
+            out.asm_listing.contains("djnz 0x"),
+            "expected `djnz direct`:\n{}",
+            out.asm_listing
+        );
+        // Function frame stays in IRAM Data, not overflowing to XData
+        assert!(
+            out.data_bytes > 0 && out.data_bytes < 48,
+            "expected compact Data frame, got {} B",
+            out.data_bytes
+        );
+    }
+}

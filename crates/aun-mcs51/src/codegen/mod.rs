@@ -795,10 +795,11 @@ impl<'a> Codegen<'a> {
             self.emit_reentrant_prologue(func);
         }
 
-        // Map constants observed per-function for direct Sfr/Bit access.
+        // Map constants observed per-function for immediate folding and direct Sfr/Bit access.
         let mut const_vals: HashMap<ValueId, i64> = HashMap::new();
         let mut const_global: HashMap<ValueId, u32> = HashMap::new();
         let mut local_ptr_slot: HashMap<ValueId, SlotId> = HashMap::new();
+        let mut use_counts: HashMap<ValueId, u32> = HashMap::new();
         for bb in &func.blocks {
             for inst in &bb.insts {
                 match inst {
@@ -816,22 +817,399 @@ impl<'a> Codegen<'a> {
                     }
                     _ => {}
                 }
+                inst.for_each_use(|u| {
+                    *use_counts.entry(u).or_insert(0) += 1;
+                });
+            }
+            match bb.term {
+                Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
+                    *use_counts.entry(v).or_insert(0) += 1;
+                }
+                _ => {}
             }
         }
 
+        // Determine which ConstInt/ConstBool values actually need to be materialized in RAM
+        // (those with at least one use not folded into an immediate operand).
+        let mut const_mem_needed: std::collections::HashSet<ValueId> =
+            std::collections::HashSet::new();
+        for bb in &func.blocks {
+            for inst in &bb.insts {
+                match inst {
+                    IrInst::StoreLocal { .. } => {}
+                    IrInst::StorePtr { addr, val, .. } => {
+                        let is_sfr_or_bit = const_global.get(addr).is_some_and(|&gid| {
+                            matches!(self.layout.global(gid).space, PtrSpace::Sfr | PtrSpace::Bit)
+                        });
+                        if !is_sfr_or_bit {
+                            const_mem_needed.insert(*addr);
+                            const_mem_needed.insert(*val);
+                        }
+                    }
+                    IrInst::BinOp { op, lhs, rhs, .. } => match op {
+                        IrBinOp::Lt | IrBinOp::Le | IrBinOp::Gt | IrBinOp::Ge => {}
+                        IrBinOp::Eq
+                        | IrBinOp::Ne
+                        | IrBinOp::Add
+                        | IrBinOp::BitAnd
+                        | IrBinOp::BitOr
+                        | IrBinOp::BitXor => {
+                            if const_vals.contains_key(rhs) {
+                                if const_vals.contains_key(lhs) {
+                                    const_mem_needed.insert(*lhs);
+                                }
+                            } else if !const_vals.contains_key(lhs) {
+                                const_mem_needed.insert(*lhs);
+                                const_mem_needed.insert(*rhs);
+                            }
+                        }
+                        IrBinOp::Sub | IrBinOp::Shl | IrBinOp::Shr => {
+                            const_mem_needed.insert(*lhs);
+                            if !const_vals.contains_key(rhs) {
+                                const_mem_needed.insert(*rhs);
+                            }
+                        }
+                        _ => {
+                            const_mem_needed.insert(*lhs);
+                            const_mem_needed.insert(*rhs);
+                        }
+                    },
+                    _ => {
+                        inst.for_each_use(|u| {
+                            const_mem_needed.insert(u);
+                        });
+                    }
+                }
+            }
+            match bb.term {
+                Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
+                    const_mem_needed.insert(v);
+                }
+                _ => {}
+            }
+        }
+
+        let is_side_effect = |inst: &IrInst| {
+            matches!(
+                inst,
+                IrInst::StorePtr { .. }
+                    | IrInst::Call { .. }
+                    | IrInst::ExternCall { .. }
+                    | IrInst::CallIndirect { .. }
+                    | IrInst::InlineAsm { .. }
+                    | IrInst::StateTransition { .. }
+                    | IrInst::StateDispatch { .. }
+                    | IrInst::MemCopy { .. }
+                    | IrInst::MemFill { .. }
+                    | IrInst::CriticalEnter
+                    | IrInst::CriticalExit
+            )
+        };
+
         let cfg = aun_ir::cfg::Cfg::build(func);
         let order = cfg.rpo_indices();
+        let bid_to_idx: HashMap<BlockId, usize> = func
+            .blocks
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b.id, i))
+            .collect();
+        let mut pred_counts: HashMap<BlockId, usize> = HashMap::new();
+        for b in &func.blocks {
+            for &s in cfg.succs(b.id) {
+                *pred_counts.entry(s).or_insert(0) += 1;
+            }
+        }
+        let mut skip_in_other_block: std::collections::HashSet<(BlockId, usize)> =
+            std::collections::HashSet::new();
+
         for (pos, &bb_idx) in order.iter().enumerate() {
             let bb = &func.blocks[bb_idx];
             let next_bb = order.get(pos + 1).map(|&idx| func.blocks[idx].id);
             writeln!(self.asm, "{fname}_bb{}:", bb.id).unwrap();
 
-            for inst in &bb.insts {
+            // Pre-scan basic block for 8051-native instruction selection patterns:
+            // 1. SFR read-modify-write: `SFR |= imm` / `SFR &= imm` / `SFR ^= imm` -> `orl`/`anl`/`xrl direct, #imm`
+            // 2. Bit-space branch condition: `if BIT { ... }` / `if !BIT { ... }` -> `jb`/`jnb bit, label`
+            // 3. Countdown loop latch: `i = i - 1; if i != 0` (u8 in Data) -> `djnz direct, label`
+            let mut skip_insts = vec![false; bb.insts.len()];
+            let mut sfr_rmw_at: HashMap<usize, (&'static str, u8, u8)> = HashMap::new();
+            let mut bit_branch: Option<(u8, bool)> = None;
+            let mut djnz_branch: Option<(u8, BlockId, BlockId)> = None;
+
+            // Pattern 1: SFR RMW (`orl`/`anl`/`xrl direct, #imm`)
+            for i in 0..bb.insts.len() {
+                if let IrInst::StorePtr {
+                    addr: store_addr,
+                    val: store_val,
+                    ty,
+                    ..
+                } = &bb.insts[i]
+                    && self.program.type_size(ty) == 1
+                    && let Some(&gid) = const_global.get(store_addr)
+                    && self.layout.global(gid).space == PtrSpace::Sfr
+                    && use_counts.get(store_val).copied().unwrap_or(0) == 1
+                {
+                    let sfr_addr = self.layout.global(gid).addr as u8;
+                    let mut bin_idx = None;
+                    let mut clean = true;
+                    for j in (0..i).rev() {
+                        if bb.insts[j].dst() == Some(*store_val) {
+                            bin_idx = Some(j);
+                            break;
+                        }
+                        if is_side_effect(&bb.insts[j]) {
+                            clean = false;
+                            break;
+                        }
+                    }
+                    if clean
+                        && let Some(bj) = bin_idx
+                        && let IrInst::BinOp {
+                            op: op @ (IrBinOp::BitOr | IrBinOp::BitAnd | IrBinOp::BitXor),
+                            lhs,
+                            rhs,
+                            ..
+                        } = &bb.insts[bj]
+                    {
+                        let imm_and_src = if let Some(&c) = const_vals.get(rhs) {
+                            Some((*lhs, c as u8))
+                        } else {
+                            const_vals.get(lhs).map(|&c| (*rhs, c as u8))
+                        };
+                        if let Some((src_v, imm8)) = imm_and_src
+                            && use_counts.get(&src_v).copied().unwrap_or(0) == 1
+                        {
+                            let mut load_idx = None;
+                            let mut clean2 = true;
+                            for k in (0..bj).rev() {
+                                if bb.insts[k].dst() == Some(src_v) {
+                                    load_idx = Some(k);
+                                    break;
+                                }
+                                if is_side_effect(&bb.insts[k]) {
+                                    clean2 = false;
+                                    break;
+                                }
+                            }
+                            if clean2
+                                && let Some(lk) = load_idx
+                                && let IrInst::LoadPtr {
+                                    addr: load_addr, ..
+                                } = &bb.insts[lk]
+                                && let Some(&lgid) = const_global.get(load_addr)
+                                && self.layout.global(lgid).space == PtrSpace::Sfr
+                                && self.layout.global(lgid).addr as u8 == sfr_addr
+                            {
+                                let mnem = match op {
+                                    IrBinOp::BitOr => "orl",
+                                    IrBinOp::BitAnd => "anl",
+                                    IrBinOp::BitXor => "xrl",
+                                    _ => unreachable!(),
+                                };
+                                skip_insts[lk] = true;
+                                skip_insts[bj] = true;
+                                sfr_rmw_at.insert(i, (mnem, sfr_addr, imm8));
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Pattern 2 & 3: Bit-space branch (`jb`/`jnb`) and countdown loop (`djnz`)
+            if let Terminator::Branch {
+                cond,
+                then_bb,
+                else_bb,
+            } = bb.term
+                && use_counts.get(&cond).copied().unwrap_or(0) == 1
+            {
+                let mut cond_idx = None;
+                let mut clean = true;
+                for i in (0..bb.insts.len()).rev() {
+                    if bb.insts[i].dst() == Some(cond) {
+                        cond_idx = Some(i);
+                        break;
+                    }
+                    if is_side_effect(&bb.insts[i]) {
+                        clean = false;
+                        break;
+                    }
+                }
+                if clean && let Some(ci) = cond_idx {
+                    if let IrInst::LoadPtr { addr, .. } = &bb.insts[ci]
+                        && let Some(&gid) = const_global.get(addr)
+                        && self.layout.global(gid).space == PtrSpace::Bit
+                    {
+                        skip_insts[ci] = true;
+                        bit_branch = Some((self.layout.global(gid).addr as u8, false));
+                    } else if let IrInst::UnOp {
+                        op: IrUnOp::Not,
+                        val: inner,
+                        ..
+                    } = &bb.insts[ci]
+                        && use_counts.get(inner).copied().unwrap_or(0) == 1
+                    {
+                        let mut load_idx = None;
+                        let mut clean2 = true;
+                        for j in (0..ci).rev() {
+                            if bb.insts[j].dst() == Some(*inner) {
+                                load_idx = Some(j);
+                                break;
+                            }
+                            if is_side_effect(&bb.insts[j]) {
+                                clean2 = false;
+                                break;
+                            }
+                        }
+                        if clean2
+                            && let Some(lj) = load_idx
+                            && let IrInst::LoadPtr { addr, .. } = &bb.insts[lj]
+                            && let Some(&gid) = const_global.get(addr)
+                            && self.layout.global(gid).space == PtrSpace::Bit
+                        {
+                            skip_insts[lj] = true;
+                            skip_insts[ci] = true;
+                            bit_branch = Some((self.layout.global(gid).addr as u8, true));
+                        }
+                    } else if let IrInst::BinOp {
+                        op: cmp_op @ (IrBinOp::Ne | IrBinOp::Gt | IrBinOp::Eq),
+                        ty: cmp_ty,
+                        lhs,
+                        rhs,
+                        ..
+                    } = &bb.insts[ci]
+                        && self.program.type_size(cmp_ty) == 1
+                        && !is_signed_ty(cmp_ty)
+                    {
+                        let v2_opt = if const_vals.get(rhs) == Some(&0) {
+                            Some(*lhs)
+                        } else if matches!(cmp_op, IrBinOp::Ne | IrBinOp::Eq)
+                            && const_vals.get(lhs) == Some(&0)
+                        {
+                            Some(*rhs)
+                        } else {
+                            None
+                        };
+                        if let Some(v2) = v2_opt
+                            && use_counts.get(&v2).copied().unwrap_or(0) == 2
+                        {
+                            let (nz_bb, z_bb) = if *cmp_op == IrBinOp::Eq {
+                                (else_bb, then_bb)
+                            } else {
+                                (then_bb, else_bb)
+                            };
+                            // Find `v2 = Sub(v1, 1)` in this block, and `StoreLocal(slot, v2)` either
+                            // in this block or in single-predecessor `nz_bb` (SSA-destructed back-edge).
+                            let mut store_in_same: Option<(usize, SlotId)> = None;
+                            let mut store_in_nz: Option<(usize, SlotId)> = None;
+                            let mut sub_idx = None;
+                            for j in (0..ci).rev() {
+                                if store_in_same.is_none()
+                                    && let IrInst::StoreLocal { slot, val, ty } = &bb.insts[j]
+                                    && *val == v2
+                                    && self.program.type_size(ty) == 1
+                                {
+                                    store_in_same = Some((j, *slot));
+                                }
+                                if bb.insts[j].dst() == Some(v2) {
+                                    sub_idx = Some(j);
+                                    break;
+                                }
+                            }
+                            if store_in_same.is_none()
+                                && pred_counts.get(&nz_bb).copied().unwrap_or(0) == 1
+                                && let Some(&nz_idx) = bid_to_idx.get(&nz_bb)
+                            {
+                                let nz_block = &func.blocks[nz_idx];
+                                for (j, ninst) in nz_block.insts.iter().enumerate() {
+                                    if let IrInst::StoreLocal { slot, val, ty } = ninst
+                                        && *val == v2
+                                        && self.program.type_size(ty) == 1
+                                    {
+                                        store_in_nz = Some((j, *slot));
+                                        break;
+                                    }
+                                }
+                            }
+                            let target_slot = store_in_same
+                                .map(|(_, s)| s)
+                                .or_else(|| store_in_nz.map(|(_, s)| s));
+                            if let (Some(sbi), Some(slot)) = (sub_idx, target_slot)
+                                && let SlotRegion::Data(direct_addr) = self.slot_loc(fid, slot)
+                                && let IrInst::BinOp {
+                                    op: IrBinOp::Sub,
+                                    mode: aun_ir::ArithMode::Wrapping,
+                                    lhs: sub_lhs,
+                                    rhs: sub_rhs,
+                                    ..
+                                } = &bb.insts[sbi]
+                                && const_vals.get(sub_rhs) == Some(&1)
+                            {
+                                let mut load_idx = None;
+                                for k in (0..sbi).rev() {
+                                    if bb.insts[k].dst() == Some(*sub_lhs) {
+                                        load_idx = Some(k);
+                                        break;
+                                    }
+                                }
+                                if let Some(li) = load_idx
+                                    && let IrInst::LoadLocal { slot: lslot, .. } = &bb.insts[li]
+                                    && *lslot == slot
+                                {
+                                    let same_si = store_in_same.map(|(idx, _)| idx);
+                                    let slot_clean = ((li + 1)..bb.insts.len()).all(|idx| {
+                                        same_si == Some(idx)
+                                            || !matches!(
+                                                &bb.insts[idx],
+                                                IrInst::StoreLocal { slot: s, .. }
+                                                    | IrInst::AddrLocal { slot: s, .. }
+                                                    if *s == slot
+                                            )
+                                    });
+                                    // Also ensure no LoadLocal of `slot` after `same_si` if stored in same block.
+                                    let no_late_load = same_si.is_none_or(|si| {
+                                        ((si + 1)..bb.insts.len()).all(|idx| {
+                                            !matches!(
+                                                &bb.insts[idx],
+                                                IrInst::LoadLocal { slot: s, .. } if *s == slot
+                                            )
+                                        })
+                                    });
+                                    if slot_clean && no_late_load {
+                                        if use_counts.get(sub_lhs).copied().unwrap_or(0) == 1 {
+                                            skip_insts[li] = true;
+                                        }
+                                        skip_insts[sbi] = true;
+                                        if let Some(si) = same_si {
+                                            skip_insts[si] = true;
+                                        } else if let Some((ni, _)) = store_in_nz {
+                                            skip_in_other_block.insert((nz_bb, ni));
+                                        }
+                                        skip_insts[ci] = true;
+                                        djnz_branch = Some((direct_addr, nz_bb, z_bb));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            for (idx, inst) in bb.insts.iter().enumerate() {
+                if skip_insts[idx] || skip_in_other_block.contains(&(bb.id, idx)) {
+                    continue;
+                }
+                if let Some(&(mnem, sfr_addr, imm8)) = sfr_rmw_at.get(&idx) {
+                    writeln!(self.asm, "    {mnem} 0x{sfr_addr:02X}, #0x{imm8:02X}").unwrap();
+                    continue;
+                }
                 self.emit_inst(
                     func,
                     is_isr,
                     inst,
                     &const_vals,
+                    &const_mem_needed,
                     &const_global,
                     &local_ptr_slot,
                 )?;
@@ -884,14 +1262,42 @@ impl<'a> Codegen<'a> {
                     then_bb,
                     else_bb,
                 } => {
-                    let cloc = self.val_loc(fid, cond);
-                    self.emit_load_region_byte_a(cloc, 0);
-                    let skip = self.fresh_lbl("br_else");
-                    writeln!(self.asm, "    jz {skip}").unwrap();
-                    writeln!(self.asm, "    ljmp {fname}_bb{then_bb}").unwrap();
-                    writeln!(self.asm, "{skip}:").unwrap();
-                    if next_bb != Some(else_bb) {
-                        writeln!(self.asm, "    ljmp {fname}_bb{else_bb}").unwrap();
+                    if let Some((direct_addr, nz_bb, z_bb)) = djnz_branch {
+                        let go_nz = self.fresh_lbl("djnz_nz");
+                        let done = self.fresh_lbl("djnz_dn");
+                        writeln!(self.asm, "    djnz 0x{direct_addr:02X}, {go_nz}").unwrap();
+                        if next_bb == Some(z_bb) {
+                            writeln!(self.asm, "    sjmp {done}").unwrap();
+                        } else {
+                            writeln!(self.asm, "    ljmp {fname}_bb{z_bb}").unwrap();
+                        }
+                        writeln!(self.asm, "{go_nz}:").unwrap();
+                        writeln!(self.asm, "    ljmp {fname}_bb{nz_bb}").unwrap();
+                        if next_bb == Some(z_bb) {
+                            writeln!(self.asm, "{done}:").unwrap();
+                        }
+                    } else if let Some((bit_addr, inverted)) = bit_branch {
+                        let skip = self.fresh_lbl("br_bit");
+                        if inverted {
+                            writeln!(self.asm, "    jb 0x{bit_addr:02X}, {skip}").unwrap();
+                        } else {
+                            writeln!(self.asm, "    jnb 0x{bit_addr:02X}, {skip}").unwrap();
+                        }
+                        writeln!(self.asm, "    ljmp {fname}_bb{then_bb}").unwrap();
+                        writeln!(self.asm, "{skip}:").unwrap();
+                        if next_bb != Some(else_bb) {
+                            writeln!(self.asm, "    ljmp {fname}_bb{else_bb}").unwrap();
+                        }
+                    } else {
+                        let cloc = self.val_loc(fid, cond);
+                        self.emit_load_region_byte_a(cloc, 0);
+                        let skip = self.fresh_lbl("br_else");
+                        writeln!(self.asm, "    jz {skip}").unwrap();
+                        writeln!(self.asm, "    ljmp {fname}_bb{then_bb}").unwrap();
+                        writeln!(self.asm, "{skip}:").unwrap();
+                        if next_bb != Some(else_bb) {
+                            writeln!(self.asm, "    ljmp {fname}_bb{else_bb}").unwrap();
+                        }
                     }
                 }
             }

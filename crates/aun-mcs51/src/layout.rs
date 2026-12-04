@@ -539,6 +539,183 @@ fn infer_ptr_spaces(
     (val_sp, slot_sp)
 }
 
+/// Intra-function SSA liveness interval coloring for `ValueId` slots.
+///
+/// Computes exact CFG backward liveness (`live_in`/`live_out`) and interference
+/// between `ValueId`s, then packs non-interfering `Data` (`<= 4B`) and `XData`
+/// (`> 4B`) temporaries into minimal byte offsets so normal functions fit in
+/// 128 B IRAM (`Data`) instead of spilling their frames to `XData`.
+fn color_ssa_values(
+    func: &IrFunction,
+    vsizes: &[u16],
+    d_base_off: u16,
+    x_base_off: u16,
+) -> (HashMap<ValueId, (bool, u16)>, u16, u16) {
+    let n_vals = vsizes.len();
+    let n_blocks = func.blocks.len();
+    if n_vals == 0 || n_blocks == 0 {
+        return (HashMap::new(), d_base_off, x_base_off);
+    }
+
+    let cfg = aun_ir::cfg::Cfg::build(func);
+    let bid_to_idx: HashMap<BlockId, usize> = func
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.id, i))
+        .collect();
+    let mut use_sets: Vec<HashSet<usize>> = vec![HashSet::new(); n_blocks];
+    let mut def_sets: Vec<HashSet<usize>> = vec![HashSet::new(); n_blocks];
+
+    for (bi, bb) in func.blocks.iter().enumerate() {
+        for inst in &bb.insts {
+            inst.for_each_use(|u| {
+                let ui = u as usize;
+                if ui < n_vals && !def_sets[bi].contains(&ui) {
+                    use_sets[bi].insert(ui);
+                }
+            });
+            if let Some(d) = inst.dst() {
+                let di = d as usize;
+                if di < n_vals {
+                    def_sets[bi].insert(di);
+                }
+            }
+        }
+        match bb.term {
+            Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
+                let vi = v as usize;
+                if vi < n_vals && !def_sets[bi].contains(&vi) {
+                    use_sets[bi].insert(vi);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut live_in: Vec<HashSet<usize>> = vec![HashSet::new(); n_blocks];
+    let mut live_out: Vec<HashSet<usize>> = vec![HashSet::new(); n_blocks];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for bi in (0..n_blocks).rev() {
+            let mut new_out = HashSet::new();
+            for &succ_bid in cfg.succs(func.blocks[bi].id) {
+                if let Some(&succ_idx) = bid_to_idx.get(&succ_bid) {
+                    new_out.extend(live_in[succ_idx].iter().copied());
+                }
+            }
+            let mut new_in = use_sets[bi].clone();
+            for &v in &new_out {
+                if !def_sets[bi].contains(&v) {
+                    new_in.insert(v);
+                }
+            }
+            if new_out != live_out[bi] || new_in != live_in[bi] {
+                live_out[bi] = new_out;
+                live_in[bi] = new_in;
+                changed = true;
+            }
+        }
+    }
+
+    let mut adj: Vec<HashSet<usize>> = vec![HashSet::new(); n_vals];
+    for (bi, bb) in func.blocks.iter().enumerate() {
+        let mut live = live_out[bi].clone();
+        match bb.term {
+            Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
+                let vi = v as usize;
+                if vi < n_vals {
+                    live.insert(vi);
+                }
+            }
+            _ => {}
+        }
+        for inst in bb.insts.iter().rev() {
+            // Mark `dst` as interfering with all operands of `inst` too so multi-byte
+            // byte-by-byte ops never suffer partial overlap between dst and src.
+            inst.for_each_use(|u| {
+                let ui = u as usize;
+                if ui < n_vals {
+                    live.insert(ui);
+                }
+            });
+            if let Some(d) = inst.dst() {
+                let di = d as usize;
+                if di < n_vals {
+                    for &other in &live {
+                        if other != di {
+                            adj[di].insert(other);
+                            adj[other].insert(di);
+                        }
+                    }
+                    live.remove(&di);
+                }
+            }
+        }
+    }
+
+    let pack_space = |candidates: &mut Vec<usize>, base_off: u16| -> (Vec<(usize, u16)>, u16) {
+        candidates.sort_by(|&a, &b| {
+            vsizes[b]
+                .cmp(&vsizes[a])
+                .then_with(|| adj[b].len().cmp(&adj[a].len()))
+                .then_with(|| a.cmp(&b))
+        });
+        let mut assigned: HashMap<usize, u16> = HashMap::new();
+        let mut max_end = 0u16;
+        let mut out = Vec::with_capacity(candidates.len());
+        for &v in candidates.iter() {
+            let sz = vsizes[v];
+            let mut blocked: Vec<(u16, u16)> = Vec::new();
+            for &nbr in &adj[v] {
+                if let Some(&n_off) = assigned.get(&nbr) {
+                    blocked.push((n_off, n_off + vsizes[nbr]));
+                }
+            }
+            blocked.sort_unstable();
+            let mut off = 0u16;
+            for (bs, be) in blocked {
+                if off + sz <= bs {
+                    break;
+                }
+                if off < be {
+                    off = be;
+                }
+            }
+            assigned.insert(v, off);
+            max_end = max_end.max(off + sz);
+            out.push((v, base_off + off));
+        }
+        (out, base_off + max_end)
+    };
+
+    let mut data_vals = Vec::new();
+    let mut xdata_vals = Vec::new();
+    for (vi, &vsz) in vsizes.iter().enumerate() {
+        if vsz == 0 {
+            continue;
+        }
+        if vsz <= 4 {
+            data_vals.push(vi);
+        } else {
+            xdata_vals.push(vi);
+        }
+    }
+
+    let (d_assigned, d_end) = pack_space(&mut data_vals, d_base_off);
+    let (x_assigned, x_end) = pack_space(&mut xdata_vals, x_base_off);
+
+    let mut result = HashMap::with_capacity(d_assigned.len() + x_assigned.len());
+    for (v, off) in d_assigned {
+        result.insert(v as ValueId, (true, off));
+    }
+    for (v, off) in x_assigned {
+        result.insert(v as ValueId, (false, off));
+    }
+    (result, d_end, x_end)
+}
+
 pub fn val_byte_sizes(program: &IrProgram, func: &IrFunction) -> Vec<u16> {
     let mut sizes = vec![0u16; func.next_val as usize];
     let mut set = |v: ValueId, sz: u16| {
@@ -1021,20 +1198,19 @@ pub fn compute_layout(program: &IrProgram, code_origin: u16) -> Result<Mcs51Layo
             }
         }
         let vsizes = val_byte_sizes(program, f);
-        for (vi, &vsz) in vsizes.iter().enumerate() {
-            if vsz == 0 {
-                continue;
-            }
-            if vsz <= 4 {
-                fn_val_rel[fid].insert(vi as ValueId, RelRegion::Data(d_off));
-                d_off += vsz;
-            } else {
-                fn_val_rel[fid].insert(vi as ValueId, RelRegion::XData(x_off));
-                x_off += vsz;
-            }
+        let (colored, next_d, next_x) = color_ssa_values(f, &vsizes, d_off, x_off);
+        for (vid, (is_data, off)) in colored {
+            fn_val_rel[fid].insert(
+                vid,
+                if is_data {
+                    RelRegion::Data(off)
+                } else {
+                    RelRegion::XData(off)
+                },
+            );
         }
-        fn_data_sizes[fid] = d_off;
-        fn_xdata_sizes[fid] = x_off;
+        fn_data_sizes[fid] = next_d;
+        fn_xdata_sizes[fid] = next_x;
     }
 
     // Color Data frames first; if total Data exceeds budget (leaving 24 bytes for stack), overflow whole Data tree frames to XData.
