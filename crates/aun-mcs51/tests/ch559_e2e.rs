@@ -1163,3 +1163,55 @@ fn ch559_e2e_issue46_lir_peephole_relaxation_dual_dptr_and_timing() {
         "expected non-zero 1T WCET cycles for acyclic main"
     );
 }
+
+#[test]
+fn ch559_e2e_issue108_mir_policy_preserves_native_mul_div_and_compact_frames() {
+    let cfg_mcs51 = aun_mcs51::codegen::mcs51_opt_config();
+    let cfg_z80 = aun_ir::opt::OptConfig::z80();
+    assert!(!cfg_mcs51.reduce_u8_pow2_mul_div);
+    assert!(!cfg_mcs51.enable_osr_u8);
+    assert_ne!(cfg_mcs51.inline_policy, cfg_z80.inline_policy);
+
+    let src = r#"
+        target ch559 : mcs51 {
+            space Data  : data  @ 0x08..0x7F;
+            space IData : idata @ 0x80..0xFF;
+            space XData : xdata @ 0x0000..0x17FF;
+            space Sfr   : sfr   @ 0x80..0xFF;
+            space Bit   : bit   @ 0x80..0xFF;
+            stack IStack @ 0x80..0xFF;
+        }
+
+        static mut IN_X: [u8; 4] in XData = [19u8, 72u8, 4u8, 8u8];
+        static mut OUT_X: [u8; 4] in XData @ 0x0100;
+
+        pub fn main() {
+            // Power-of-two u8 mul/div must keep hardware `mul ab` / `div ab` on MCS-51 (#108).
+            let a: u8 = IN_X[0];
+            let b: u8 = IN_X[1];
+            OUT_X[0] = a *% 4u8; // 76
+            OUT_X[1] = b / 8u8;  // 9
+            OUT_X[2] = b % 8u8;  // 0
+        }
+    "#;
+
+    let (out, sim) = compile_and_run_ch559(src, 200_000, true);
+    assert_eq!(sim.memory.xram[0x0100], 76);
+    assert_eq!(sim.memory.xram[0x0101], 9);
+    assert_eq!(sim.memory.xram[0x0102], 0);
+    assert!(
+        out.asm_listing.contains("mul ab"),
+        "expected native `mul ab` preserved for u8 * 4:\n{}",
+        out.asm_listing
+    );
+    assert!(
+        out.asm_listing.contains("div ab"),
+        "expected native `div ab` preserved for u8 / 8:\n{}",
+        out.asm_listing
+    );
+    assert!(
+        out.data_bytes < 32,
+        "expected compact IRAM Data frame, got {} B",
+        out.data_bytes
+    );
+}

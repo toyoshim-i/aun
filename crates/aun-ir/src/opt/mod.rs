@@ -55,6 +55,28 @@ impl InlinePolicy {
             max_inline_rounds: 4,
         }
     }
+    /// MCS-51 / CH559 inline profitability thresholds (#108).
+    ///
+    /// Tighter than `default_8bit()` (Z80) because MCS-51 has a 128 B IRAM `Data`
+    /// budget where Uchiguri overlays separate callee frames, whereas aggressive
+    /// inlining merges callee locals into the caller frame and risks spilling to
+    /// `XData`. Meanwhile `acall` + `ret` is only 3 B / 8 1T-cycles on CH559.
+    pub const fn mcs51() -> Self {
+        Self {
+            max_single_caller_insts: 40,
+            max_hot_single_caller_insts: 96,
+            max_tiny_leaf_insts: 8,
+            max_hot_leaf_helper_insts: 48,
+            max_hot_nonleaf_helper_insts: 24,
+            max_hot_leaf_total_dup_insts: 160,
+            max_hot_nonleaf_total_dup_insts: 80,
+            max_small_hot_leaf_partial_insts: 40,
+            max_ref_mismatch_insts: 16,
+            max_caller_insts_after_inline: 320,
+            max_hot_caller_insts_after_inline: 480,
+            max_inline_rounds: 3,
+        }
+    }
 }
 
 impl Default for InlinePolicy {
@@ -106,7 +128,7 @@ impl OptConfig {
             demote_cross_block_ssa: false,
             reduce_u8_pow2_mul_div: false,
             enable_osr_u8: false,
-            inline_policy: InlinePolicy::default_8bit(),
+            inline_policy: InlinePolicy::mcs51(),
             keep_test_roots: false,
             prove_private_globals: true,
             excluded_private_globals: Vec::new(),
