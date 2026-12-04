@@ -229,7 +229,15 @@ impl<'a> Codegen<'a> {
                 volatile: _,
             } => {
                 let sz = self.program.type_size(ty);
-                let vloc = self.val_loc(fid, *val);
+                let vloc = if const_vals.contains_key(val) {
+                    self.layout
+                        .val_locs
+                        .get(&(fid, *val))
+                        .copied()
+                        .unwrap_or(SlotRegion::Data(0))
+                } else {
+                    self.val_loc(fid, *val)
+                };
                 if let Some(&dst_slot) = local_ptr_slot.get(addr) {
                     let sp_v = self.val_ptr_space(fid, *val);
                     let vt = self.layout.val_ptr_tags.get(&(fid, *val)).copied();
@@ -438,7 +446,15 @@ impl<'a> Codegen<'a> {
                 dst, op, ty, val, ..
             } => {
                 let sz = self.program.type_size(ty);
-                let vloc = self.val_loc(fid, *val);
+                let vloc = if const_vals.contains_key(val) {
+                    self.layout
+                        .val_locs
+                        .get(&(fid, *val))
+                        .copied()
+                        .unwrap_or(SlotRegion::Data(0))
+                } else {
+                    self.val_loc(fid, *val)
+                };
                 let dloc = self.val_loc(fid, *dst);
                 match op {
                     IrUnOp::Not if *ty == IrType::Bool => {

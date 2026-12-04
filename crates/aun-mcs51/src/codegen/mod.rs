@@ -1063,7 +1063,9 @@ impl<'a> Codegen<'a> {
             let scrut_loc = self.val_loc(fid, scrut_val);
             let scrut_clobbered = bb0.insts[ci0 + 1..].iter().any(|inst| {
                 inst.dst().is_some_and(|d| {
-                    let dloc = self.val_loc(fid, d);
+                    let Some(&dloc) = self.layout.val_locs.get(&(fid, d)) else {
+                        return false;
+                    };
                     let dsz = self.val_size_or(fid, d, 1);
                     match (scrut_loc, dloc) {
                         (SlotRegion::Data(va), SlotRegion::Data(da)) => {
@@ -1553,8 +1555,9 @@ impl<'a> Codegen<'a> {
                                 if skipped {
                                     continue;
                                 }
-                                if let Some(d) = bb.insts[k].dst() {
-                                    let dloc = self.val_loc(fid, d);
+                                if let Some(d) = bb.insts[k].dst()
+                                    && let Some(&dloc) = self.layout.val_locs.get(&(fid, d))
+                                {
                                     let dsz = self.val_size_or(fid, d, 1);
                                     match (vloc, dloc) {
                                         (SlotRegion::Data(va), SlotRegion::Data(da)) => {
@@ -1792,7 +1795,8 @@ impl<'a> Codegen<'a> {
                                 continue;
                             }
                             if let Some(d) = bb.insts[k].dst()
-                                && let SlotRegion::Data(da) = self.val_loc(fid, d)
+                                && let Some(&SlotRegion::Data(da)) =
+                                    self.layout.val_locs.get(&(fid, d))
                             {
                                 let dsz = self.val_size_or(fid, d, 1);
                                 let d0 = da as u16;
@@ -1934,12 +1938,22 @@ impl<'a> Codegen<'a> {
                     }
                     if is_store {
                         let vv = val_v_opt.unwrap();
+                        let val_imm = const_vals.get(&vv).map(|&c| c as u8);
+                        let val_loc = if val_imm.is_some() {
+                            self.layout
+                                .val_locs
+                                .get(&(fid, vv))
+                                .copied()
+                                .unwrap_or(SlotRegion::Data(0))
+                        } else {
+                            self.val_loc(fid, vv)
+                        };
                         fused_dptr_at.insert(
                             i,
                             FusedDptrOp::Store1 {
                                 spec,
-                                val_imm: const_vals.get(&vv).map(|&c| c as u8),
-                                val_loc: self.val_loc(fid, vv),
+                                val_imm,
+                                val_loc,
                             },
                         );
                     } else {

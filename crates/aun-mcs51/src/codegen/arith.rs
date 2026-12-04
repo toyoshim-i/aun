@@ -316,11 +316,27 @@ impl<'a> Codegen<'a> {
             IrType::Fixed { frac_bits, .. } => *frac_bits,
             _ => 0,
         };
-        let lloc = self.val_loc(fid, lhs);
-        let rloc = self.val_loc(fid, rhs);
-        let dloc = self.val_loc(fid, dst);
         let lconst = const_vals.get(&lhs).copied();
         let rconst = const_vals.get(&rhs).copied();
+        let lloc = if lconst.is_some() {
+            self.layout
+                .val_locs
+                .get(&(fid, lhs))
+                .copied()
+                .unwrap_or(SlotRegion::Data(0))
+        } else {
+            self.val_loc(fid, lhs)
+        };
+        let rloc = if rconst.is_some() {
+            self.layout
+                .val_locs
+                .get(&(fid, rhs))
+                .copied()
+                .unwrap_or(SlotRegion::Data(0))
+        } else {
+            self.val_loc(fid, rhs)
+        };
+        let dloc = self.val_loc(fid, dst);
 
         if matches!(
             op,

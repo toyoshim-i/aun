@@ -1444,7 +1444,111 @@ pub fn compute_layout(program: &IrProgram, code_origin: u16) -> Result<Mcs51Layo
                 );
             }
         }
-        let vsizes = val_byte_sizes(program, f);
+        let mut vsizes = val_byte_sizes(program, f);
+        // Zero out sizes for folded ConstInt/ConstBool and direct Sfr/Bit/Data AddrGlobal
+        // values that codegen never materializes in RAM so they do not waste IRAM slots.
+        {
+            let mut const_vals: HashSet<ValueId> = HashSet::new();
+            let mut direct_globals: HashSet<ValueId> = HashSet::new();
+            for bb in &f.blocks {
+                for inst in &bb.insts {
+                    match inst {
+                        IrInst::ConstInt { dst, .. } | IrInst::ConstBool { dst, .. } => {
+                            const_vals.insert(*dst);
+                        }
+                        IrInst::AddrGlobal { dst, global } => {
+                            if matches!(
+                                global_allocs[*global as usize].space,
+                                PtrSpace::Sfr | PtrSpace::Bit | PtrSpace::Data
+                            ) {
+                                direct_globals.insert(*dst);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let mut const_mem_needed: HashSet<ValueId> = HashSet::new();
+            let mut addr_mem_needed: HashSet<ValueId> = HashSet::new();
+            for bb in &f.blocks {
+                for inst in &bb.insts {
+                    match inst {
+                        IrInst::LoadPtr { addr, .. } => {
+                            const_mem_needed.insert(*addr);
+                            if !direct_globals.contains(addr) {
+                                addr_mem_needed.insert(*addr);
+                            }
+                        }
+                        IrInst::StoreLocal { val, .. } => {
+                            addr_mem_needed.insert(*val);
+                        }
+                        IrInst::StorePtr { addr, val, .. } => {
+                            if !direct_globals.contains(addr) {
+                                const_mem_needed.insert(*addr);
+                                const_mem_needed.insert(*val);
+                                addr_mem_needed.insert(*addr);
+                            }
+                            addr_mem_needed.insert(*val);
+                        }
+                        IrInst::BinOp { op, lhs, rhs, .. } => {
+                            addr_mem_needed.insert(*lhs);
+                            addr_mem_needed.insert(*rhs);
+                            match op {
+                                IrBinOp::Lt | IrBinOp::Le | IrBinOp::Gt | IrBinOp::Ge => {}
+                                IrBinOp::Eq
+                                | IrBinOp::Ne
+                                | IrBinOp::Add
+                                | IrBinOp::BitAnd
+                                | IrBinOp::BitOr
+                                | IrBinOp::BitXor => {
+                                    if const_vals.contains(rhs) {
+                                        if const_vals.contains(lhs) {
+                                            const_mem_needed.insert(*lhs);
+                                        }
+                                    } else if !const_vals.contains(lhs) {
+                                        const_mem_needed.insert(*lhs);
+                                        const_mem_needed.insert(*rhs);
+                                    }
+                                }
+                                IrBinOp::Sub | IrBinOp::Shl | IrBinOp::Shr => {
+                                    const_mem_needed.insert(*lhs);
+                                    if !const_vals.contains(rhs) {
+                                        const_mem_needed.insert(*rhs);
+                                    }
+                                }
+                                _ => {
+                                    const_mem_needed.insert(*lhs);
+                                    const_mem_needed.insert(*rhs);
+                                }
+                            }
+                        }
+                        _ => {
+                            inst.for_each_use(|u| {
+                                const_mem_needed.insert(u);
+                                addr_mem_needed.insert(u);
+                            });
+                        }
+                    }
+                }
+                match bb.term {
+                    Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
+                        const_mem_needed.insert(v);
+                        addr_mem_needed.insert(v);
+                    }
+                    _ => {}
+                }
+            }
+            for v in const_vals {
+                if !const_mem_needed.contains(&v) && (v as usize) < vsizes.len() {
+                    vsizes[v as usize] = 0;
+                }
+            }
+            for v in direct_globals {
+                if !addr_mem_needed.contains(&v) && (v as usize) < vsizes.len() {
+                    vsizes[v as usize] = 0;
+                }
+            }
+        }
         let (colored, next_d, next_x) = color_ssa_values(f, &vsizes, d_off, x_off);
         for (vid, (is_data, off)) in colored {
             let vsz = vsizes[vid as usize];
