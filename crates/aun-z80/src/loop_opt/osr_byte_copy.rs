@@ -534,6 +534,496 @@ pub fn reduce_loop_bitmask_shifts(func: &mut IrFunction) -> bool {
 /// `limit <= 255`) or an early byte-sentinel exit (e.g. NUL-terminated `if ch == 0 { break/return; }`)
 /// into a canonical walking-pointer countdown loop (`src_ptr`, `dst_ptr`, `cnt`) so Z80 codegen
 /// keeps `HL = src`, `DE = dst`, `B/BC = cnt`, and `A = ch` without per-character RAM spills.
+struct BodyMemOps {
+    elem_load: (BlockId, usize, ValueId, ValueId, IrType),
+    elem_store: (BlockId, usize, ValueId, ValueId, IrType),
+    slot_stores: HashMap<SlotId, Vec<(BlockId, usize, ValueId)>>,
+    slot_loads: HashMap<SlotId, Vec<(BlockId, usize, ValueId)>>,
+    local_ptr_stored_in_body: HashSet<SlotId>,
+}
+
+fn collect_body_mem_ops(
+    func: &IrFunction,
+    bb_idx_map: &HashMap<BlockId, usize>,
+    body: &BTreeSet<BlockId>,
+    escaped: &[bool],
+    addr_local_of: &HashMap<ValueId, SlotId>,
+) -> Option<BodyMemOps> {
+    let mut elem_load: Option<(BlockId, usize, ValueId, ValueId, IrType)> = None;
+    let mut elem_store: Option<(BlockId, usize, ValueId, ValueId, IrType)> = None;
+    let mut slot_stores: HashMap<SlotId, Vec<(BlockId, usize, ValueId)>> = HashMap::new();
+    let mut slot_loads: HashMap<SlotId, Vec<(BlockId, usize, ValueId)>> = HashMap::new();
+    let mut local_ptr_stored_in_body: HashSet<SlotId> = HashSet::new();
+
+    for &bid in body {
+        let &bi = bb_idx_map.get(&bid)?;
+        for (ii, inst) in func.blocks[bi].insts.iter().enumerate() {
+            match inst {
+                IrInst::ConstInt { .. }
+                | IrInst::ConstBool { .. }
+                | IrInst::AddrLocal { .. }
+                | IrInst::AddrGlobal { .. }
+                | IrInst::FieldAddr { .. }
+                | IrInst::SlicePtr { .. }
+                | IrInst::SliceLen { .. }
+                | IrInst::Cast { .. }
+                | IrInst::UnOp { .. }
+                | IrInst::BinOp { .. } => {}
+                IrInst::IndexAddr { elem_size, .. } => {
+                    if *elem_size != 1 {
+                        return None;
+                    }
+                }
+                IrInst::LoadLocal { dst, slot, .. } => {
+                    slot_loads.entry(*slot).or_default().push((bid, ii, *dst));
+                }
+                IrInst::StoreLocal { slot, val, .. } => {
+                    if (*slot as usize) < escaped.len() && escaped[*slot as usize] {
+                        return None;
+                    }
+                    slot_stores.entry(*slot).or_default().push((bid, ii, *val));
+                }
+                IrInst::LoadPtr {
+                    dst,
+                    addr,
+                    ty,
+                    volatile: false,
+                } => {
+                    if matches!(ty, IrType::Slice { .. } | IrType::ConstSlice(_))
+                        && addr_local_of.contains_key(addr)
+                    {
+                        // Invariant slice parameter/local load
+                    } else if matches!(ty, IrType::Int(IntType::U8 | IntType::I8) | IrType::Bool) {
+                        if elem_load.is_some() {
+                            return None;
+                        }
+                        elem_load = Some((bid, ii, *dst, *addr, ty.clone()));
+                    } else {
+                        return None;
+                    }
+                }
+                IrInst::StorePtr {
+                    addr,
+                    val,
+                    ty,
+                    volatile: false,
+                } if matches!(ty, IrType::Int(IntType::U8 | IntType::I8) | IrType::Bool) => {
+                    if let Some(&slot) = addr_local_of.get(addr) {
+                        local_ptr_stored_in_body.insert(slot);
+                    }
+                    if elem_store.is_some() {
+                        return None;
+                    }
+                    elem_store = Some((bid, ii, *addr, *val, ty.clone()));
+                }
+                _ => return None,
+            }
+        }
+    }
+    Some(BodyMemOps {
+        elem_load: elem_load?,
+        elem_store: elem_store?,
+        slot_stores,
+        slot_loads,
+        local_ptr_stored_in_body,
+    })
+}
+
+fn peel_empty_to_header(
+    func: &IrFunction,
+    bb_idx_map: &HashMap<BlockId, usize>,
+    header: BlockId,
+    body: &BTreeSet<BlockId>,
+    mut cur: BlockId,
+) -> Option<Vec<BlockId>> {
+    let mut trail = Vec::new();
+    let mut seen = HashSet::new();
+    while cur != header {
+        if !body.contains(&cur) || !seen.insert(cur) {
+            return None;
+        }
+        let &bi = bb_idx_map.get(&cur)?;
+        let bb = &func.blocks[bi];
+        if !bb.insts.is_empty() {
+            return None;
+        }
+        let Terminator::Goto(next) = bb.term else {
+            return None;
+        };
+        trail.push(cur);
+        cur = next;
+    }
+    Some(trail)
+}
+
+type IvCandInfo = (BlockId, Option<(BlockId, usize, ValueId)>);
+
+fn find_step_one_ivs(
+    func: &IrFunction,
+    bb_idx_map: &HashMap<BlockId, usize>,
+    (header, body, latch_set): (BlockId, &BTreeSet<BlockId>, &HashSet<BlockId>),
+    slot_stores: &HashMap<SlotId, Vec<(BlockId, usize, ValueId)>>,
+    escaped: &[bool],
+    body_inst_by_dst: &HashMap<ValueId, (BlockId, usize, IrInst)>,
+    consts: &HashMap<ValueId, i64>,
+) -> HashMap<SlotId, IvCandInfo> {
+    let reaches_latch_via_empty = |bid: BlockId| -> bool {
+        if latch_set.contains(&bid) {
+            return true;
+        }
+        let Some(&bi) = bb_idx_map.get(&bid) else {
+            return false;
+        };
+        let Terminator::Goto(next) = func.blocks[bi].term else {
+            return false;
+        };
+        peel_empty_to_header(func, bb_idx_map, header, body, next).is_some()
+    };
+
+    let mut iv_cands_info: HashMap<SlotId, IvCandInfo> = HashMap::new();
+    for (&slot, stores) in slot_stores {
+        if !(1..=2).contains(&stores.len())
+            || (slot as usize) >= escaped.len()
+            || escaped[slot as usize]
+        {
+            continue;
+        }
+        if !matches!(
+            func.locals.get(slot as usize).map(|l| &l.ty),
+            Some(IrType::Int(IntType::U8 | IntType::U16))
+        ) {
+            continue;
+        }
+        let is_step_one = |sbid: BlockId, sval: ValueId| -> bool {
+            if !reaches_latch_via_empty(sbid) {
+                return false;
+            }
+            let Some((
+                _,
+                _,
+                IrInst::BinOp {
+                    op: IrBinOp::Add,
+                    mode,
+                    ty,
+                    lhs,
+                    rhs,
+                    ..
+                },
+            )) = body_inst_by_dst.get(&sval)
+            else {
+                return false;
+            };
+            if *mode == ArithMode::Saturating
+                || !matches!(ty, IrType::Int(IntType::U8 | IntType::U16))
+            {
+                return false;
+            }
+            let is_slot_load = |v: ValueId| {
+                matches!(
+                    body_inst_by_dst.get(&v),
+                    Some((lb, _, IrInst::LoadLocal { slot: ls, .. }))
+                        if *lb == sbid && *ls == slot
+                )
+            };
+            (is_slot_load(*lhs) && consts.get(rhs) == Some(&1))
+                || (is_slot_load(*rhs) && consts.get(lhs) == Some(&1))
+        };
+        if stores.len() == 1 {
+            let (sbid, _, sval) = stores[0];
+            if is_step_one(sbid, sval) {
+                iv_cands_info.insert(slot, (sbid, None));
+            }
+        } else {
+            let (s0, s1) = (stores[0], stores[1]);
+            if is_step_one(s0.0, s0.2) && s1.0 != s0.0 && reaches_latch_via_empty(s1.0) {
+                iv_cands_info.insert(slot, (s0.0, Some(s1)));
+            } else if is_step_one(s1.0, s1.2) && s0.0 != s1.0 && reaches_latch_via_empty(s0.0) {
+                iv_cands_info.insert(slot, (s1.0, Some(s0)));
+            }
+        }
+    }
+    iv_cands_info
+}
+
+fn extract_indexed_addr(
+    addr_v: ValueId,
+    body_inst_by_dst: &HashMap<ValueId, (BlockId, usize, IrInst)>,
+    iv_cands: &HashSet<SlotId>,
+) -> Option<(ValueId, Option<ValueId>, u16, SlotId)> {
+    let unwrap_idx_slot = |iv: ValueId| -> Option<SlotId> {
+        let mut cur = iv;
+        if let Some((
+            _,
+            _,
+            IrInst::Cast {
+                val,
+                from_ty: IrType::Int(IntType::U8),
+                to_ty: IrType::Int(IntType::U16),
+                ..
+            },
+        )) = body_inst_by_dst.get(&cur)
+        {
+            cur = *val;
+        }
+        match body_inst_by_dst.get(&cur) {
+            Some((_, _, IrInst::LoadLocal { slot, .. })) if iv_cands.contains(slot) => Some(*slot),
+            _ => None,
+        }
+    };
+    match body_inst_by_dst.get(&addr_v) {
+        Some((
+            _,
+            _,
+            IrInst::IndexAddr {
+                base,
+                index,
+                elem_size: 1,
+                len,
+                ..
+            },
+        )) => unwrap_idx_slot(*index).map(|s| (*base, None, *len, s)),
+        Some((
+            _,
+            _,
+            IrInst::BinOp {
+                op: IrBinOp::Add,
+                mode,
+                ty: IrType::Int(IntType::U16),
+                lhs,
+                rhs,
+                ..
+            },
+        )) if *mode != ArithMode::Saturating => {
+            if let Some(s) = unwrap_idx_slot(*rhs) {
+                Some((*lhs, None, 0, s))
+            } else if let Some(s) = unwrap_idx_slot(*lhs) {
+                Some((*rhs, None, 0, s))
+            } else {
+                let match_inner = |cand: ValueId| -> Option<(ValueId, SlotId)> {
+                    if let Some((
+                        _,
+                        _,
+                        IrInst::BinOp {
+                            op: IrBinOp::Add,
+                            mode: m2,
+                            ty: IrType::Int(IntType::U16),
+                            lhs: l2,
+                            rhs: r2,
+                            ..
+                        },
+                    )) = body_inst_by_dst.get(&cand)
+                        && *m2 != ArithMode::Saturating
+                    {
+                        if let Some(s) = unwrap_idx_slot(*r2) {
+                            return Some((*l2, s));
+                        }
+                        if let Some(s) = unwrap_idx_slot(*l2) {
+                            return Some((*r2, s));
+                        }
+                    }
+                    None
+                };
+                if let Some((k, s)) = match_inner(*rhs) {
+                    Some((*lhs, Some(k), 0, s))
+                } else if let Some((k, s)) = match_inner(*lhs) {
+                    Some((*rhs, Some(k), 0, s))
+                } else {
+                    None
+                }
+            }
+        }
+        _ => None,
+    }
+}
+
+struct GuardInfo {
+    slot: SlotId,
+    limit_val: ValueId,
+    inclusive: bool,
+    exit_bb: BlockId,
+}
+
+fn walk_guard_blocks(
+    func: &IrFunction,
+    bb_idx_map: &HashMap<BlockId, usize>,
+    header: BlockId,
+    load_bid: BlockId,
+    body: &BTreeSet<BlockId>,
+    body_inst_by_dst: &HashMap<ValueId, (BlockId, usize, IrInst)>,
+    (iv_slot, col_slot): (SlotId, Option<SlotId>),
+) -> Option<(HashSet<BlockId>, Vec<GuardInfo>)> {
+    let mut visited_body: HashSet<BlockId> = HashSet::new();
+    let mut guards: Vec<GuardInfo> = Vec::new();
+    let mut cur_bid = header;
+
+    while cur_bid != load_bid {
+        if !visited_body.insert(cur_bid) {
+            return None;
+        }
+        let bb = &func.blocks[bb_idx_map[&cur_bid]];
+        let pure_guard = bb.insts.iter().all(|inst| {
+            matches!(
+                inst,
+                IrInst::ConstInt { .. }
+                    | IrInst::ConstBool { .. }
+                    | IrInst::LoadLocal { .. }
+                    | IrInst::LoadPtr { volatile: false, .. }
+                    | IrInst::SliceLen { .. }
+                    | IrInst::Cast { .. }
+                    | IrInst::BinOp {
+                        op: IrBinOp::Lt | IrBinOp::Le | IrBinOp::Gt | IrBinOp::Ge,
+                        ..
+                    }
+            )
+        });
+        if !pure_guard {
+            return None;
+        }
+        let Terminator::Branch {
+            cond,
+            then_bb,
+            else_bb,
+        } = bb.term
+        else {
+            return None;
+        };
+        let (next_bb, exit_bb, cont_on_true) =
+            if body.contains(&then_bb) && !body.contains(&else_bb) {
+                (then_bb, else_bb, true)
+            } else if body.contains(&else_bb) && !body.contains(&then_bb) {
+                (else_bb, then_bb, false)
+            } else {
+                return None;
+            };
+        let Some(IrInst::BinOp {
+            dst: cmp_dst,
+            op,
+            ty: IrType::Int(IntType::U8 | IntType::U16),
+            lhs,
+            rhs,
+            ..
+        }) = bb.insts.last()
+        else {
+            return None;
+        };
+        if *cmp_dst != cond {
+            return None;
+        }
+        let eff_op = if cont_on_true {
+            *op
+        } else {
+            match *op {
+                IrBinOp::Lt => IrBinOp::Ge,
+                IrBinOp::Le => IrBinOp::Gt,
+                IrBinOp::Gt => IrBinOp::Le,
+                IrBinOp::Ge => IrBinOp::Lt,
+                _ => unreachable!(),
+            }
+        };
+        let slot_of_load = |v: ValueId| -> Option<SlotId> {
+            match body_inst_by_dst.get(&v) {
+                Some((_, _, IrInst::LoadLocal { slot, .. })) => Some(*slot),
+                _ => None,
+            }
+        };
+        let matched_guard = match eff_op {
+            IrBinOp::Lt | IrBinOp::Le => slot_of_load(*lhs)
+                .filter(|&s| s == iv_slot || Some(s) == col_slot)
+                .map(|s| (s, *rhs, eff_op == IrBinOp::Le)),
+            IrBinOp::Gt | IrBinOp::Ge => slot_of_load(*rhs)
+                .filter(|&s| s == iv_slot || Some(s) == col_slot)
+                .map(|s| (s, *lhs, eff_op == IrBinOp::Ge)),
+            _ => None,
+        };
+        let (g_slot, g_limit, inclusive) = matched_guard?;
+        guards.push(GuardInfo {
+            slot: g_slot,
+            limit_val: g_limit,
+            inclusive,
+            exit_bb,
+        });
+        cur_bid = next_bb;
+    }
+
+    if !visited_body.insert(load_bid) {
+        return None;
+    }
+    Some((visited_body, guards))
+}
+
+fn resolve_aligned256_dst(
+    defs: &HashMap<ValueId, IrInst>,
+    globals: &[IrGlobal],
+    consts: &HashMap<ValueId, i64>,
+    mut v: ValueId,
+) -> Option<&'static str> {
+    let mut off = 0u32;
+    for _ in 0..8 {
+        match defs.get(&v) {
+            Some(IrInst::ConstInt { val, .. }) => {
+                let addr = ((*val as u16) as u32).checked_add(off)?;
+                return (addr <= 0xFFFF && (addr & 0xFF) == 0).then_some("fixed");
+            }
+            Some(IrInst::AddrGlobal { global, .. }) => {
+                let g = globals.get(*global as usize)?;
+                if let Some(fa) = g.fixed_addr {
+                    let addr = (fa as u32).checked_add(off)?;
+                    return (addr <= 0xFFFF && (addr & 0xFF) == 0).then_some("fixed");
+                }
+                if !g.in_rom
+                    && !g.is_extern
+                    && g.fixed_addr.is_none()
+                    && g.align >= 256
+                    && (off & 0xFF) == 0
+                {
+                    return Some("global");
+                }
+                return None;
+            }
+            Some(IrInst::FieldAddr {
+                base, byte_offset, ..
+            }) => {
+                off = off.checked_add(*byte_offset as u32)?;
+                v = *base;
+            }
+            Some(IrInst::Cast {
+                val,
+                from_ty,
+                to_ty,
+                ..
+            }) if matches!(
+                from_ty,
+                IrType::Int(IntType::U16 | IntType::I16) | IrType::Ref { .. }
+            ) && matches!(
+                to_ty,
+                IrType::Int(IntType::U16 | IntType::I16) | IrType::Ref { .. }
+            ) =>
+            {
+                v = *val;
+            }
+            Some(IrInst::BinOp {
+                op: IrBinOp::Add,
+                mode,
+                lhs,
+                rhs,
+                ..
+            }) if *mode != ArithMode::Saturating => {
+                if let Some(&c) = consts.get(rhs) {
+                    off = off.checked_add((c as u16) as u32)?;
+                    v = *lhs;
+                } else if let Some(&c) = consts.get(lhs) {
+                    off = off.checked_add((c as u16) as u32)?;
+                    v = *rhs;
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
 pub fn osr_byte_copy_loops(
     func: &mut IrFunction,
     globals: &[IrGlobal],
@@ -661,98 +1151,13 @@ pub fn osr_byte_copy_loops(
         }
 
         // Validate allowed instructions inside `body` and locate the single 1B LoadPtr and StorePtr.
-        let mut bad_inst = false;
-        let mut elem_load: Option<(BlockId, usize, ValueId, ValueId, IrType)> = None;
-        let mut elem_store: Option<(BlockId, usize, ValueId, ValueId, IrType)> = None;
-        let mut slot_stores: HashMap<SlotId, Vec<(BlockId, usize, ValueId)>> = HashMap::new();
-        let mut slot_loads: HashMap<SlotId, Vec<(BlockId, usize, ValueId)>> = HashMap::new();
-        let mut local_ptr_stored_in_body: HashSet<SlotId> = HashSet::new();
-
-        for &bid in &body {
-            let Some(&bi) = bb_idx_map.get(&bid) else {
-                bad_inst = true;
-                break;
-            };
-            for (ii, inst) in func.blocks[bi].insts.iter().enumerate() {
-                match inst {
-                    IrInst::ConstInt { .. }
-                    | IrInst::ConstBool { .. }
-                    | IrInst::AddrLocal { .. }
-                    | IrInst::AddrGlobal { .. }
-                    | IrInst::FieldAddr { .. }
-                    | IrInst::SlicePtr { .. }
-                    | IrInst::SliceLen { .. }
-                    | IrInst::Cast { .. }
-                    | IrInst::UnOp { .. }
-                    | IrInst::BinOp { .. } => {}
-                    IrInst::IndexAddr { elem_size, .. } => {
-                        if *elem_size != 1 {
-                            bad_inst = true;
-                            break;
-                        }
-                    }
-                    IrInst::LoadLocal { dst, slot, .. } => {
-                        slot_loads.entry(*slot).or_default().push((bid, ii, *dst));
-                    }
-                    IrInst::StoreLocal { slot, val, .. } => {
-                        if (*slot as usize) < escaped.len() && escaped[*slot as usize] {
-                            bad_inst = true;
-                            break;
-                        }
-                        slot_stores.entry(*slot).or_default().push((bid, ii, *val));
-                    }
-                    IrInst::LoadPtr {
-                        dst,
-                        addr,
-                        ty,
-                        volatile: false,
-                    } => {
-                        if matches!(ty, IrType::Slice { .. } | IrType::ConstSlice(_))
-                            && addr_local_of.contains_key(addr)
-                        {
-                            // Invariant slice parameter/local load
-                        } else if matches!(ty, IrType::Int(IntType::U8 | IntType::I8) | IrType::Bool)
-                        {
-                            if elem_load.is_some() {
-                                bad_inst = true;
-                                break;
-                            }
-                            elem_load = Some((bid, ii, *dst, *addr, ty.clone()));
-                        } else {
-                            bad_inst = true;
-                            break;
-                        }
-                    }
-                    IrInst::StorePtr {
-                        addr,
-                        val,
-                        ty,
-                        volatile: false,
-                    } if matches!(ty, IrType::Int(IntType::U8 | IntType::I8) | IrType::Bool) => {
-                        if let Some(&slot) = addr_local_of.get(addr) {
-                            local_ptr_stored_in_body.insert(slot);
-                        }
-                        if elem_store.is_some() {
-                            bad_inst = true;
-                            break;
-                        }
-                        elem_store = Some((bid, ii, *addr, *val, ty.clone()));
-                    }
-                    _ => {
-                        bad_inst = true;
-                        break;
-                    }
-                }
-            }
-            if bad_inst {
-                break;
-            }
-        }
-        if bad_inst {
-            continue;
-        }
-        let (Some((load_bid, load_ii, load_dst, src_addr, load_ty)), Some((store_bid, _store_ii, dst_addr, store_val, store_ty))) =
-            (elem_load, elem_store)
+        let Some(BodyMemOps {
+            elem_load: (load_bid, load_ii, load_dst, src_addr, load_ty),
+            elem_store: (store_bid, _store_ii, dst_addr, store_val, store_ty),
+            slot_stores,
+            slot_loads,
+            local_ptr_stored_in_body,
+        }) = collect_body_mem_ops(func, &bb_idx_map, &body, &escaped, &addr_local_of)
         else {
             continue;
         };
@@ -760,181 +1165,22 @@ pub fn osr_byte_copy_loops(
         // Identify +1 induction variable(s) updated once in a loop latch (or pre-join step block),
         // optionally with a second early-exit assignment (`iv = bound`) in another block of `body`.
         let latch_set: HashSet<BlockId> = latches.iter().copied().collect();
-        let peel_empty_to_header = |mut cur: BlockId| -> Option<Vec<BlockId>> {
-            let mut trail = Vec::new();
-            let mut seen = HashSet::new();
-            while cur != header {
-                if !body.contains(&cur) || !seen.insert(cur) {
-                    return None;
-                }
-                let &bi = bb_idx_map.get(&cur)?;
-                let bb = &func.blocks[bi];
-                if !bb.insts.is_empty() {
-                    return None;
-                }
-                let Terminator::Goto(next) = bb.term else {
-                    return None;
-                };
-                trail.push(cur);
-                cur = next;
-            }
-            Some(trail)
-        };
-        let reaches_latch_via_empty = |bid: BlockId| -> bool {
-            if latch_set.contains(&bid) {
-                return true;
-            }
-            let Some(&bi) = bb_idx_map.get(&bid) else {
-                return false;
-            };
-            let Terminator::Goto(next) = func.blocks[bi].term else {
-                return false;
-            };
-            peel_empty_to_header(next).is_some()
-        };
-
-        type IvCandInfo = (BlockId, Option<(BlockId, usize, ValueId)>);
-        let mut iv_cands_info: HashMap<SlotId, IvCandInfo> = HashMap::new();
-        for (&slot, stores) in &slot_stores {
-            if !(1..=2).contains(&stores.len())
-                || (slot as usize) >= escaped.len()
-                || escaped[slot as usize]
-            {
-                continue;
-            }
-            if !matches!(
-                func.locals.get(slot as usize).map(|l| &l.ty),
-                Some(IrType::Int(IntType::U8 | IntType::U16))
-            ) {
-                continue;
-            }
-            let is_step_one = |sbid: BlockId, sval: ValueId| -> bool {
-                if !reaches_latch_via_empty(sbid) {
-                    return false;
-                }
-                let Some((_, _, IrInst::BinOp {
-                    op: IrBinOp::Add,
-                    mode,
-                    ty,
-                    lhs,
-                    rhs,
-                    ..
-                })) = body_inst_by_dst.get(&sval)
-                else {
-                    return false;
-                };
-                if *mode == ArithMode::Saturating
-                    || !matches!(ty, IrType::Int(IntType::U8 | IntType::U16))
-                {
-                    return false;
-                }
-                let is_slot_load = |v: ValueId| {
-                    matches!(
-                        body_inst_by_dst.get(&v),
-                        Some((lb, _, IrInst::LoadLocal { slot: ls, .. }))
-                            if *lb == sbid && *ls == slot
-                    )
-                };
-                (is_slot_load(*lhs) && consts.get(rhs) == Some(&1))
-                    || (is_slot_load(*rhs) && consts.get(lhs) == Some(&1))
-            };
-            if stores.len() == 1 {
-                let (sbid, _, sval) = stores[0];
-                if is_step_one(sbid, sval) {
-                    iv_cands_info.insert(slot, (sbid, None));
-                }
-            } else {
-                let (s0, s1) = (stores[0], stores[1]);
-                if is_step_one(s0.0, s0.2) && s1.0 != s0.0 && reaches_latch_via_empty(s1.0) {
-                    iv_cands_info.insert(slot, (s0.0, Some(s1)));
-                } else if is_step_one(s1.0, s1.2)
-                    && s0.0 != s1.0
-                    && reaches_latch_via_empty(s0.0)
-                {
-                    iv_cands_info.insert(slot, (s1.0, Some(s0)));
-                }
-            }
-        }
+        let iv_cands_info = find_step_one_ivs(
+            func,
+            &bb_idx_map,
+            (header, &body, &latch_set),
+            &slot_stores,
+            &escaped,
+            &body_inst_by_dst,
+            &consts,
+        );
         let iv_cands: HashSet<SlotId> = iv_cands_info.keys().copied().collect();
         if iv_cands.is_empty() {
             continue;
         }
 
-        // Helper: extract `(base, extra_off, addr_len, idx_slot)` from an `IndexAddr` or `base + (idx as u16)` address.
-        let extract_indexed = |addr_v: ValueId| -> Option<(ValueId, Option<ValueId>, u16, SlotId)> {
-            let unwrap_idx_slot = |iv: ValueId| -> Option<SlotId> {
-                let mut cur = iv;
-                if let Some((_, _, IrInst::Cast {
-                    val,
-                    from_ty: IrType::Int(IntType::U8),
-                    to_ty: IrType::Int(IntType::U16),
-                    ..
-                })) = body_inst_by_dst.get(&cur)
-                {
-                    cur = *val;
-                }
-                match body_inst_by_dst.get(&cur) {
-                    Some((_, _, IrInst::LoadLocal { slot, .. })) if iv_cands.contains(slot) => {
-                        Some(*slot)
-                    }
-                    _ => None,
-                }
-            };
-            match body_inst_by_dst.get(&addr_v) {
-                Some((_, _, IrInst::IndexAddr {
-                    base,
-                    index,
-                    elem_size: 1,
-                    len,
-                    ..
-                })) => unwrap_idx_slot(*index).map(|s| (*base, None, *len, s)),
-                Some((_, _, IrInst::BinOp {
-                    op: IrBinOp::Add,
-                    mode,
-                    ty: IrType::Int(IntType::U16),
-                    lhs,
-                    rhs,
-                    ..
-                })) if *mode != ArithMode::Saturating => {
-                    if let Some(s) = unwrap_idx_slot(*rhs) {
-                        Some((*lhs, None, 0, s))
-                    } else if let Some(s) = unwrap_idx_slot(*lhs) {
-                        Some((*rhs, None, 0, s))
-                    } else {
-                        let match_inner = |cand: ValueId| -> Option<(ValueId, SlotId)> {
-                            if let Some((_, _, IrInst::BinOp {
-                                op: IrBinOp::Add,
-                                mode: m2,
-                                ty: IrType::Int(IntType::U16),
-                                lhs: l2,
-                                rhs: r2,
-                                ..
-                            })) = body_inst_by_dst.get(&cand)
-                                && *m2 != ArithMode::Saturating
-                            {
-                                if let Some(s) = unwrap_idx_slot(*r2) {
-                                    return Some((*l2, s));
-                                }
-                                if let Some(s) = unwrap_idx_slot(*l2) {
-                                    return Some((*r2, s));
-                                }
-                            }
-                            None
-                        };
-                        if let Some((k, s)) = match_inner(*rhs) {
-                            Some((*lhs, Some(k), 0, s))
-                        } else if let Some((k, s)) = match_inner(*lhs) {
-                            Some((*rhs, Some(k), 0, s))
-                        } else {
-                            None
-                        }
-                    }
-                }
-                _ => None,
-            }
-        };
-
-        let Some((src_base, src_extra_off, src_addr_len, iv_slot)) = extract_indexed(src_addr)
+        let Some((src_base, src_extra_off, src_addr_len, iv_slot)) =
+            extract_indexed_addr(src_addr, &body_inst_by_dst, &iv_cands)
         else {
             continue;
         };
@@ -944,7 +1190,8 @@ pub fn osr_byte_copy_loops(
         if find_loop_iv_init(func, &cfg, pre_or_guard_id, iv_slot, &consts) != Some(0) {
             continue;
         }
-        let Some((dst_base, dst_extra_off, dst_addr_len, dst_idx_slot)) = extract_indexed(dst_addr)
+        let Some((dst_base, dst_extra_off, dst_addr_len, dst_idx_slot)) =
+            extract_indexed_addr(dst_addr, &body_inst_by_dst, &iv_cands)
         else {
             continue;
         };
@@ -1025,118 +1272,17 @@ pub fn osr_byte_copy_loops(
         }
 
         // Walk CFG inside `body`: guard_blocks* -> load_bid [-> store_bid] -> header.
-        struct GuardInfo {
-            slot: SlotId,
-            limit_val: ValueId,
-            inclusive: bool,
-            exit_bb: BlockId,
-        }
-        let mut visited_body: HashSet<BlockId> = HashSet::new();
-        let mut guards: Vec<GuardInfo> = Vec::new();
-        let mut cur_bid = header;
-        let mut cfg_ok = true;
-
-        while cur_bid != load_bid {
-            if !visited_body.insert(cur_bid) {
-                cfg_ok = false;
-                break;
-            }
-            let bb = &func.blocks[bb_idx_map[&cur_bid]];
-            let pure_guard = bb.insts.iter().all(|inst| {
-                matches!(
-                    inst,
-                    IrInst::ConstInt { .. }
-                        | IrInst::ConstBool { .. }
-                        | IrInst::LoadLocal { .. }
-                        | IrInst::LoadPtr { volatile: false, .. }
-                        | IrInst::SliceLen { .. }
-                        | IrInst::Cast { .. }
-                        | IrInst::BinOp {
-                            op: IrBinOp::Lt | IrBinOp::Le | IrBinOp::Gt | IrBinOp::Ge,
-                            ..
-                        }
-                )
-            });
-            if !pure_guard {
-                cfg_ok = false;
-                break;
-            }
-            let Terminator::Branch {
-                cond,
-                then_bb,
-                else_bb,
-            } = bb.term
-            else {
-                cfg_ok = false;
-                break;
-            };
-            let (next_bb, exit_bb, cont_on_true) =
-                if body.contains(&then_bb) && !body.contains(&else_bb) {
-                    (then_bb, else_bb, true)
-                } else if body.contains(&else_bb) && !body.contains(&then_bb) {
-                    (else_bb, then_bb, false)
-                } else {
-                    cfg_ok = false;
-                    break;
-                };
-            let Some(IrInst::BinOp {
-                dst: cmp_dst,
-                op,
-                ty: IrType::Int(IntType::U8 | IntType::U16),
-                lhs,
-                rhs,
-                ..
-            }) = bb.insts.last()
-            else {
-                cfg_ok = false;
-                break;
-            };
-            if *cmp_dst != cond {
-                cfg_ok = false;
-                break;
-            }
-            // Normalize condition when continuing into loop (`cont_on_true == true` vs `false`):
-            let eff_op = if cont_on_true {
-                *op
-            } else {
-                match *op {
-                    IrBinOp::Lt => IrBinOp::Ge,
-                    IrBinOp::Le => IrBinOp::Gt,
-                    IrBinOp::Gt => IrBinOp::Le,
-                    IrBinOp::Ge => IrBinOp::Lt,
-                    _ => unreachable!(),
-                }
-            };
-            let slot_of_load = |v: ValueId| -> Option<SlotId> {
-                match body_inst_by_dst.get(&v) {
-                    Some((_, _, IrInst::LoadLocal { slot, .. })) => Some(*slot),
-                    _ => None,
-                }
-            };
-            let matched_guard = match eff_op {
-                IrBinOp::Lt | IrBinOp::Le => slot_of_load(*lhs)
-                    .filter(|&s| s == iv_slot || Some(s) == col_slot)
-                    .map(|s| (s, *rhs, eff_op == IrBinOp::Le)),
-                IrBinOp::Gt | IrBinOp::Ge => slot_of_load(*rhs)
-                    .filter(|&s| s == iv_slot || Some(s) == col_slot)
-                    .map(|s| (s, *lhs, eff_op == IrBinOp::Ge)),
-                _ => None,
-            };
-            let Some((g_slot, g_limit, inclusive)) = matched_guard else {
-                cfg_ok = false;
-                break;
-            };
-            guards.push(GuardInfo {
-                slot: g_slot,
-                limit_val: g_limit,
-                inclusive,
-                exit_bb,
-            });
-            cur_bid = next_bb;
-        }
-        if !cfg_ok || !visited_body.insert(load_bid) {
+        let Some((mut visited_body, guards)) = walk_guard_blocks(
+            func,
+            &bb_idx_map,
+            header,
+            load_bid,
+            &body,
+            &body_inst_by_dst,
+            (iv_slot, col_slot),
+        ) else {
             continue;
-        }
+        };
 
         // Check `load_bid` -> optional sentinel exit (`break`/`return` or `iv = bound` idiom)
         // -> `store_bid` -> (optional empty join) -> `header`.
@@ -1161,7 +1307,7 @@ pub fn osr_byte_copy_loops(
             let Terminator::Goto(store_next) = store_bb.term else {
                 continue;
             };
-            let Some(store_trail) = peel_empty_to_header(store_next) else {
+            let Some(store_trail) = peel_empty_to_header(func, &bb_idx_map, header, &body, store_next) else {
                 continue;
             };
             if store_trail.iter().any(|b| visited_body.contains(b)) {
@@ -1275,7 +1421,7 @@ pub fn osr_byte_copy_loops(
                 let Terminator::Goto(early_next) = early_block.term else {
                     continue;
                 };
-                let Some(early_trail) = peel_empty_to_header(early_next) else {
+                let Some(early_trail) = peel_empty_to_header(func, &bb_idx_map, header, &body, early_next) else {
                     continue;
                 };
                 if early_trail.iter().any(|b| visited_body.contains(b)) {
@@ -1673,78 +1819,6 @@ pub fn osr_byte_copy_loops(
         let dst_page_bounded = col_u8_limit.is_some()
             || (col_slot.is_none() && iv_excl_const.is_some_and(|c| (1..=255).contains(&c)));
         let dst_aligned_kind = if dst_page_bounded && dst_extra_off.is_none() {
-            fn resolve_aligned256_dst(
-                defs: &HashMap<ValueId, IrInst>,
-                globals: &[IrGlobal],
-                consts: &HashMap<ValueId, i64>,
-                mut v: ValueId,
-            ) -> Option<&'static str> {
-                let mut off = 0u32;
-                for _ in 0..8 {
-                    match defs.get(&v) {
-                        Some(IrInst::ConstInt { val, .. }) => {
-                            let addr = ((*val as u16) as u32).checked_add(off)?;
-                            return (addr <= 0xFFFF && (addr & 0xFF) == 0).then_some("fixed");
-                        }
-                        Some(IrInst::AddrGlobal { global, .. }) => {
-                            let g = globals.get(*global as usize)?;
-                            if let Some(fa) = g.fixed_addr {
-                                let addr = (fa as u32).checked_add(off)?;
-                                return (addr <= 0xFFFF && (addr & 0xFF) == 0).then_some("fixed");
-                            }
-                            if !g.in_rom
-                                && !g.is_extern
-                                && g.fixed_addr.is_none()
-                                && g.align >= 256
-                                && (off & 0xFF) == 0
-                            {
-                                return Some("global");
-                            }
-                            return None;
-                        }
-                        Some(IrInst::FieldAddr {
-                            base, byte_offset, ..
-                        }) => {
-                            off = off.checked_add(*byte_offset as u32)?;
-                            v = *base;
-                        }
-                        Some(IrInst::Cast {
-                            val,
-                            from_ty,
-                            to_ty,
-                            ..
-                        }) if matches!(
-                            from_ty,
-                            IrType::Int(IntType::U16 | IntType::I16) | IrType::Ref { .. }
-                        ) && matches!(
-                            to_ty,
-                            IrType::Int(IntType::U16 | IntType::I16) | IrType::Ref { .. }
-                        ) =>
-                        {
-                            v = *val;
-                        }
-                        Some(IrInst::BinOp {
-                            op: IrBinOp::Add,
-                            mode,
-                            lhs,
-                            rhs,
-                            ..
-                        }) if *mode != ArithMode::Saturating => {
-                            if let Some(&c) = consts.get(rhs) {
-                                off = off.checked_add((c as u16) as u32)?;
-                                v = *lhs;
-                            } else if let Some(&c) = consts.get(lhs) {
-                                off = off.checked_add((c as u16) as u32)?;
-                                v = *rhs;
-                            } else {
-                                return None;
-                            }
-                        }
-                        _ => return None,
-                    }
-                }
-                None
-            }
             resolve_aligned256_dst(&all_defs, globals, &consts, dst_base)
         } else {
             None
