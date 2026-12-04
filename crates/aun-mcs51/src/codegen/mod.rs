@@ -873,17 +873,17 @@ impl<'a> Codegen<'a> {
         let mut direct_ptr_vals: std::collections::HashSet<ValueId> =
             std::collections::HashSet::new();
         for (&v, &gid) in &const_global {
+            let ga = self.layout.global(gid);
             if matches!(
-                self.layout.global(gid).space,
-                PtrSpace::Sfr | PtrSpace::Bit | PtrSpace::Data
-            ) {
+                ga.space,
+                PtrSpace::Sfr | PtrSpace::Bit | PtrSpace::Data | PtrSpace::XData
+            ) && ga.rom_label.is_none()
+            {
                 direct_ptr_vals.insert(v);
             }
         }
-        for (&v, &slot) in &local_ptr_slot {
-            if matches!(self.slot_loc(fid, slot), SlotRegion::Data(_)) {
-                direct_ptr_vals.insert(v);
-            }
+        for &v in local_ptr_slot.keys() {
+            direct_ptr_vals.insert(v);
         }
         for bb in &func.blocks {
             for inst in &bb.insts {
@@ -1670,19 +1670,27 @@ impl<'a> Codegen<'a> {
                                     self.layout.slot_ptr_tags.get(&(fid, *slot)).copied(),
                                 )),
                                 IrInst::LoadPtr { addr, .. } => {
-                                    if let Some(&slot) = local_ptr_slot.get(addr)
-                                        && matches!(self.slot_loc(fid, slot), SlotRegion::Data(_))
-                                    {
+                                    if let Some(&slot) = local_ptr_slot.get(addr) {
                                         Some((
                                             self.slot_loc(fid, slot),
                                             self.slot_ptr_space(fid, slot),
                                             self.layout.slot_ptr_tags.get(&(fid, slot)).copied(),
                                         ))
                                     } else if let Some(&gid) = const_global.get(addr)
-                                        && self.layout.global(gid).space == PtrSpace::Data
+                                        && matches!(
+                                            self.layout.global(gid).space,
+                                            PtrSpace::Data | PtrSpace::XData
+                                        )
+                                        && self.layout.global(gid).rom_label.is_none()
                                     {
+                                        let ga = self.layout.global(gid);
+                                        let reg = if ga.space == PtrSpace::Data {
+                                            SlotRegion::Data(ga.addr as u8)
+                                        } else {
+                                            SlotRegion::XData(ga.addr)
+                                        };
                                         Some((
-                                            SlotRegion::Data(self.layout.global(gid).addr as u8),
+                                            reg,
                                             self.val_ptr_space(fid, *slice),
                                             self.layout.val_ptr_tags.get(&(fid, *slice)).copied(),
                                         ))
@@ -1695,7 +1703,7 @@ impl<'a> Codegen<'a> {
                             if let Some((s_reg, s_sp, s_tag)) = src_info {
                                 skip_insts[lj] = true;
                                 slice_ptr_src.insert(i, (s_reg, s_sp, s_tag));
-                                if s_tag.is_none() && matches!(s_reg, SlotRegion::Data(_)) {
+                                if s_tag.is_none() {
                                     direct_ptr_alias.insert(*dst, (i, s_reg, s_sp));
                                 }
                                 aliased = true;
@@ -1705,7 +1713,7 @@ impl<'a> Codegen<'a> {
                     if !aliased {
                         let sloc = self.val_loc(fid, *slice);
                         let st = self.layout.val_ptr_tags.get(&(fid, *slice)).copied();
-                        if st.is_none() && matches!(sloc, SlotRegion::Data(_)) {
+                        if st.is_none() {
                             direct_ptr_alias
                                 .insert(*dst, (i, sloc, self.val_ptr_space(fid, *slice)));
                         }
@@ -1716,18 +1724,18 @@ impl<'a> Codegen<'a> {
             #[derive(Clone)]
             enum DptrAddrSpec {
                 Field {
-                    base_data: u8,
+                    base_reg: SlotRegion,
                     offset: u16,
                 },
                 Index {
-                    base_data: u8,
-                    idx_data: u8,
+                    base_reg: SlotRegion,
+                    idx_reg: SlotRegion,
                     idx_sz: u16,
                 },
                 RomTableU8 {
                     lbl: String,
                     idx_imm: Option<u8>,
-                    idx_data: u8,
+                    idx_reg: SlotRegion,
                 },
             }
             enum FusedDptrOp {
@@ -1793,10 +1801,8 @@ impl<'a> Codegen<'a> {
                 if !clean || skip_insts[dj] {
                     continue;
                 }
-                let data_range_clobbered =
-                    |from_excl: usize, to_excl: usize, addr: u8, sz: u16| -> bool {
-                        let a0 = addr as u16;
-                        let a1 = a0 + sz;
+                let region_range_clobbered =
+                    |from_excl: usize, to_excl: usize, reg: SlotRegion, sz: u16| -> bool {
                         for (k, &skipped) in skip_insts
                             .iter()
                             .enumerate()
@@ -1807,36 +1813,45 @@ impl<'a> Codegen<'a> {
                                 continue;
                             }
                             if let Some(d) = bb.insts[k].dst()
-                                && let Some(&SlotRegion::Data(da)) =
-                                    self.layout.val_locs.get(&(fid, d))
+                                && let Some(&dloc) = self.layout.val_locs.get(&(fid, d))
                             {
                                 let dsz = self.val_size_or(fid, d, 1);
-                                let d0 = da as u16;
-                                let d1 = d0 + dsz;
-                                if a0 < d1 && d0 < a1 {
-                                    return true;
+                                match (reg, dloc) {
+                                    (SlotRegion::Data(a), SlotRegion::Data(da)) => {
+                                        let a0 = a as u16;
+                                        let d0 = da as u16;
+                                        if a0 < d0 + dsz && d0 < a0 + sz {
+                                            return true;
+                                        }
+                                    }
+                                    (SlotRegion::XData(a), SlotRegion::XData(da)) => {
+                                        if a < da + dsz && da < a + sz {
+                                            return true;
+                                        }
+                                    }
+                                    _ => {}
                                 }
                             }
                         }
                         false
                     };
-                let resolve_base = |base_v: ValueId| -> Option<(Option<usize>, u8)> {
-                    if let Some(&(sp_idx, SlotRegion::Data(ba), _)) = direct_ptr_alias.get(&base_v)
+                let resolve_base = |base_v: ValueId| -> Option<(Option<usize>, SlotRegion)> {
+                    if let Some(&(sp_idx, breg, _)) = direct_ptr_alias.get(&base_v)
                         && use_counts.get(&base_v).copied().unwrap_or(0) == 1
                         && !skip_insts[sp_idx]
                     {
                         let sp_clean = (sp_idx + 1..dj).all(|k| {
                             !is_side_effect(&bb.insts[k])
                                 && !matches!(bb.insts[k], IrInst::StoreLocal { .. })
-                        }) && !data_range_clobbered(sp_idx, i, ba, 2);
+                        }) && !region_range_clobbered(sp_idx, i, breg, 2);
                         if sp_clean {
-                            return Some((Some(sp_idx), ba));
+                            return Some((Some(sp_idx), breg));
                         }
                     }
-                    if let SlotRegion::Data(ba) = self.val_loc(fid, base_v)
-                        && !data_range_clobbered(dj, i, ba, 2)
+                    if let Some(&breg) = self.layout.val_locs.get(&(fid, base_v))
+                        && !region_range_clobbered(dj, i, breg, 2)
                     {
-                        return Some((None, ba));
+                        return Some((None, breg));
                     }
                     None
                 };
@@ -1844,25 +1859,24 @@ impl<'a> Codegen<'a> {
                 let matched: Option<(Option<usize>, DptrAddrSpec)> = match &bb.insts[dj] {
                     IrInst::FieldAddr {
                         base, byte_offset, ..
-                    } => resolve_base(*base).map(|(opt_sp, ba)| {
+                    } => resolve_base(*base).map(|(opt_sp, breg)| {
                         (
                             opt_sp,
                             DptrAddrSpec::Field {
-                                base_data: ba,
+                                base_reg: breg,
                                 offset: *byte_offset,
                             },
                         )
                     }),
                     IrInst::SlicePtr { .. } => {
-                        if let Some(&(sp_idx, SlotRegion::Data(ba), _)) =
-                            direct_ptr_alias.get(&addr_v)
+                        if let Some(&(sp_idx, breg, _)) = direct_ptr_alias.get(&addr_v)
                             && sp_idx == dj
-                            && !data_range_clobbered(dj, i, ba, 2)
+                            && !region_range_clobbered(dj, i, breg, 2)
                         {
                             Some((
                                 None,
                                 DptrAddrSpec::Field {
-                                    base_data: ba,
+                                    base_reg: breg,
                                     offset: 0,
                                 },
                             ))
@@ -1890,19 +1904,19 @@ impl<'a> Codegen<'a> {
                                     DptrAddrSpec::RomTableU8 {
                                         lbl: lbl.clone(),
                                         idx_imm: Some(c as u8),
-                                        idx_data: 0,
+                                        idx_reg: SlotRegion::Data(0),
                                     },
                                 ))
                             } else if self.val_size_or(fid, *index, 1) == 1
-                                && let SlotRegion::Data(ia) = self.val_loc(fid, *index)
-                                && !data_range_clobbered(dj, i, ia, 1)
+                                && let Some(&ireg) = self.layout.val_locs.get(&(fid, *index))
+                                && !region_range_clobbered(dj, i, ireg, 1)
                             {
                                 Some((
                                     None,
                                     DptrAddrSpec::RomTableU8 {
                                         lbl: lbl.clone(),
                                         idx_imm: None,
-                                        idx_data: ia,
+                                        idx_reg: ireg,
                                     },
                                 ))
                             } else {
@@ -1912,23 +1926,25 @@ impl<'a> Codegen<'a> {
                             None
                         };
                         rom_table.or_else(|| {
-                            let (opt_sp, ba) = resolve_base(*base)?;
+                            let (opt_sp, breg) = resolve_base(*base)?;
                             if let Some(&c) = const_vals.get(index) {
                                 Some((
                                     opt_sp,
                                     DptrAddrSpec::Field {
-                                        base_data: ba,
+                                        base_reg: breg,
                                         offset: c as u16,
                                     },
                                 ))
-                            } else if let SlotRegion::Data(ia) = self.val_loc(fid, *index) {
+                            } else if let Some(&ireg) = self.layout.val_locs.get(&(fid, *index)) {
                                 let isz = self.val_size_or(fid, *index, 1);
-                                if (isz == 1 || isz == 2) && !data_range_clobbered(dj, i, ia, isz) {
+                                if (isz == 1 || isz == 2)
+                                    && !region_range_clobbered(dj, i, ireg, isz)
+                                {
                                     Some((
                                         opt_sp,
                                         DptrAddrSpec::Index {
-                                            base_data: ba,
-                                            idx_data: ia,
+                                            base_reg: breg,
+                                            idx_reg: ireg,
                                             idx_sz: isz,
                                         },
                                     ))
@@ -1997,40 +2013,116 @@ impl<'a> Codegen<'a> {
                 }
                 if let Some(fop) = fused_dptr_at.get(&idx) {
                     let emit_set_dptr = |asm: &mut String, spec: &DptrAddrSpec| match spec {
-                        DptrAddrSpec::Field { base_data, offset } => {
-                            let hi_a = base_data.wrapping_add(1);
-                            if *offset == 0 {
-                                writeln!(asm, "    mov dpl, 0x{base_data:02X}").unwrap();
-                                writeln!(asm, "    mov dph, 0x{hi_a:02X}").unwrap();
-                            } else {
-                                writeln!(asm, "    mov a, 0x{base_data:02X}").unwrap();
-                                writeln!(asm, "    add a, #0x{:02X}", (*offset & 0xFF) as u8)
-                                    .unwrap();
-                                writeln!(asm, "    mov dpl, a").unwrap();
-                                writeln!(asm, "    mov a, 0x{hi_a:02X}").unwrap();
-                                writeln!(asm, "    addc a, #0x{:02X}", (*offset >> 8) as u8)
-                                    .unwrap();
+                        DptrAddrSpec::Field { base_reg, offset } => match *base_reg {
+                            SlotRegion::Data(base_data) => {
+                                let hi_a = base_data.wrapping_add(1);
+                                if *offset == 0 {
+                                    writeln!(asm, "    mov dpl, 0x{base_data:02X}").unwrap();
+                                    writeln!(asm, "    mov dph, 0x{hi_a:02X}").unwrap();
+                                } else {
+                                    writeln!(asm, "    mov a, 0x{base_data:02X}").unwrap();
+                                    writeln!(asm, "    add a, #0x{:02X}", (*offset & 0xFF) as u8)
+                                        .unwrap();
+                                    writeln!(asm, "    mov dpl, a").unwrap();
+                                    writeln!(asm, "    mov a, 0x{hi_a:02X}").unwrap();
+                                    writeln!(asm, "    addc a, #0x{:02X}", (*offset >> 8) as u8)
+                                        .unwrap();
+                                    writeln!(asm, "    mov dph, a").unwrap();
+                                }
+                            }
+                            SlotRegion::XData(xa) => {
+                                writeln!(asm, "    mov dptr, #0x{xa:04X}").unwrap();
+                                writeln!(asm, "    movx a, @dptr").unwrap();
+                                if *offset != 0 {
+                                    writeln!(asm, "    add a, #0x{:02X}", (*offset & 0xFF) as u8)
+                                        .unwrap();
+                                }
+                                writeln!(asm, "    mov r2, a").unwrap();
+                                writeln!(asm, "    inc dptr").unwrap();
+                                writeln!(asm, "    movx a, @dptr").unwrap();
+                                if *offset != 0 {
+                                    writeln!(asm, "    addc a, #0x{:02X}", (*offset >> 8) as u8)
+                                        .unwrap();
+                                }
+                                writeln!(asm, "    mov dpl, r2").unwrap();
                                 writeln!(asm, "    mov dph, a").unwrap();
                             }
-                        }
+                        },
                         DptrAddrSpec::Index {
-                            base_data,
-                            idx_data,
+                            base_reg,
+                            idx_reg,
                             idx_sz,
-                        } => {
-                            let hi_a = base_data.wrapping_add(1);
-                            writeln!(asm, "    mov a, 0x{base_data:02X}").unwrap();
-                            writeln!(asm, "    add a, 0x{idx_data:02X}").unwrap();
-                            writeln!(asm, "    mov dpl, a").unwrap();
-                            writeln!(asm, "    mov a, 0x{hi_a:02X}").unwrap();
-                            if *idx_sz >= 2 {
-                                writeln!(asm, "    addc a, 0x{:02X}", idx_data.wrapping_add(1))
-                                    .unwrap();
-                            } else {
-                                writeln!(asm, "    addc a, #0x00").unwrap();
+                        } => match (*base_reg, *idx_reg) {
+                            (SlotRegion::Data(base_data), SlotRegion::Data(idx_data)) => {
+                                let hi_a = base_data.wrapping_add(1);
+                                writeln!(asm, "    mov a, 0x{base_data:02X}").unwrap();
+                                writeln!(asm, "    add a, 0x{idx_data:02X}").unwrap();
+                                writeln!(asm, "    mov dpl, a").unwrap();
+                                writeln!(asm, "    mov a, 0x{hi_a:02X}").unwrap();
+                                if *idx_sz >= 2 {
+                                    writeln!(asm, "    addc a, 0x{:02X}", idx_data.wrapping_add(1))
+                                        .unwrap();
+                                } else {
+                                    writeln!(asm, "    addc a, #0x00").unwrap();
+                                }
+                                writeln!(asm, "    mov dph, a").unwrap();
                             }
-                            writeln!(asm, "    mov dph, a").unwrap();
-                        }
+                            (breg, ireg) => {
+                                match ireg {
+                                    SlotRegion::Data(ia) => {
+                                        writeln!(asm, "    mov r2, 0x{ia:02X}").unwrap();
+                                        if *idx_sz >= 2 {
+                                            writeln!(
+                                                asm,
+                                                "    mov r3, 0x{:02X}",
+                                                ia.wrapping_add(1)
+                                            )
+                                            .unwrap();
+                                        }
+                                    }
+                                    SlotRegion::XData(ia) => {
+                                        writeln!(asm, "    mov dptr, #0x{ia:04X}").unwrap();
+                                        writeln!(asm, "    movx a, @dptr").unwrap();
+                                        writeln!(asm, "    mov r2, a").unwrap();
+                                        if *idx_sz >= 2 {
+                                            writeln!(asm, "    inc dptr").unwrap();
+                                            writeln!(asm, "    movx a, @dptr").unwrap();
+                                            writeln!(asm, "    mov r3, a").unwrap();
+                                        }
+                                    }
+                                }
+                                match breg {
+                                    SlotRegion::Data(ba) => {
+                                        writeln!(asm, "    mov a, 0x{ba:02X}").unwrap();
+                                        writeln!(asm, "    add a, r2").unwrap();
+                                        writeln!(asm, "    mov dpl, a").unwrap();
+                                        writeln!(asm, "    mov a, 0x{:02X}", ba.wrapping_add(1))
+                                            .unwrap();
+                                        if *idx_sz >= 2 {
+                                            writeln!(asm, "    addc a, r3").unwrap();
+                                        } else {
+                                            writeln!(asm, "    addc a, #0x00").unwrap();
+                                        }
+                                        writeln!(asm, "    mov dph, a").unwrap();
+                                    }
+                                    SlotRegion::XData(xa) => {
+                                        writeln!(asm, "    mov dptr, #0x{xa:04X}").unwrap();
+                                        writeln!(asm, "    movx a, @dptr").unwrap();
+                                        writeln!(asm, "    add a, r2").unwrap();
+                                        writeln!(asm, "    mov r2, a").unwrap();
+                                        writeln!(asm, "    inc dptr").unwrap();
+                                        writeln!(asm, "    movx a, @dptr").unwrap();
+                                        if *idx_sz >= 2 {
+                                            writeln!(asm, "    addc a, r3").unwrap();
+                                        } else {
+                                            writeln!(asm, "    addc a, #0x00").unwrap();
+                                        }
+                                        writeln!(asm, "    mov dpl, r2").unwrap();
+                                        writeln!(asm, "    mov dph, a").unwrap();
+                                    }
+                                }
+                            }
+                        },
                         DptrAddrSpec::RomTableU8 { .. } => unreachable!(),
                     };
                     match fop {
@@ -2043,14 +2135,25 @@ impl<'a> Codegen<'a> {
                             if let DptrAddrSpec::RomTableU8 {
                                 lbl,
                                 idx_imm,
-                                idx_data,
+                                idx_reg,
                             } = spec
                             {
-                                writeln!(self.asm, "    mov dptr, #{lbl}").unwrap();
                                 if let Some(imm) = idx_imm {
+                                    writeln!(self.asm, "    mov dptr, #{lbl}").unwrap();
                                     writeln!(self.asm, "    mov a, #0x{imm:02X}").unwrap();
                                 } else {
-                                    writeln!(self.asm, "    mov a, 0x{idx_data:02X}").unwrap();
+                                    match *idx_reg {
+                                        SlotRegion::Data(ia) => {
+                                            writeln!(self.asm, "    mov dptr, #{lbl}").unwrap();
+                                            writeln!(self.asm, "    mov a, 0x{ia:02X}").unwrap();
+                                        }
+                                        SlotRegion::XData(ia) => {
+                                            writeln!(self.asm, "    mov dptr, #0x{ia:04X}")
+                                                .unwrap();
+                                            writeln!(self.asm, "    movx a, @dptr").unwrap();
+                                            writeln!(self.asm, "    mov dptr, #{lbl}").unwrap();
+                                        }
+                                    }
                                 }
                                 writeln!(self.asm, "    movc a, @a+dptr").unwrap();
                             } else {

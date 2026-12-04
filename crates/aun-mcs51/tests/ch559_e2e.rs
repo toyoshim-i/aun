@@ -1859,3 +1859,76 @@ fn ch559_e2e_issue219_dense_u8_match_jump_table() {
         }
     }
 }
+
+#[test]
+fn ch559_e2e_issue221_spilled_xdata_slice_codegen_compact() {
+    let src = r#"
+        target ch559 : mcs51 {
+            space Data  : data  @ 0x08..0x7F;
+            space IData : idata @ 0x80..0xFF;
+            space XData : xdata @ 0x0000..0x17FF;
+            space Sfr   : sfr   @ 0x80..0xFF;
+            space Bit   : bit   @ 0x80..0xFF;
+            stack IStack @ 0x80..0xFF;
+        }
+
+        // Fill Data IRAM so helper frames spill completely into XData.
+        static mut IRAM_FILL: [u8; 118] in Data;
+        static mut BUF: [u8; 8] in XData @ 0x0100;
+        static mut OUT_X: [u8; 4] in XData @ 0x0110;
+
+        #[export_name = "read_u16_le"]
+        pub fn read_u16_le(buf: &[u8], off: u8) -> u16 {
+            (buf[off] as u16) | ((buf[off +% 1u8] as u16) << 8u16)
+        }
+
+        #[export_name = "write_u16_le"]
+        pub fn write_u16_le(buf: &mut [u8], off: u8, val: u16) {
+            buf[off] = (val & 0xFFu16) as u8;
+            buf[off +% 1u8] = (val >> 8u16) as u8;
+        }
+
+        pub fn main() {
+            IRAM_FILL[0] = 1u8;
+            write_u16_le(&mut BUF, 2u8, 0xBEEFu16);
+            let v: u16 = read_u16_le(&BUF, 2u8);
+            OUT_X[0] = (v & 0xFFu16) as u8;
+            OUT_X[1] = (v >> 8u16) as u8;
+            OUT_X[2] = BUF[2];
+            OUT_X[3] = BUF[3];
+        }
+    "#;
+
+    for release in [false, true] {
+        let (out, sim) = compile_and_run_ch559(src, 100_000, release);
+        assert_eq!(
+            &sim.memory.xram[0x0110..0x0114],
+            &[0xEF, 0xBE, 0xEF, 0xBE],
+            "spilled XData read_u16_le/write_u16_le mismatch (release={release})"
+        );
+        if release {
+            let r_addr = out.symbols["read_u16_le"];
+            let w_addr = out.symbols["write_u16_le"];
+            let next_after = |a: u16| -> u16 {
+                out.symbols
+                    .iter()
+                    .filter(|(k, v)| **v > a && !k.contains("_bb") && !k.starts_with("__"))
+                    .map(|(_, v)| *v)
+                    .min()
+                    .unwrap_or(out.resident_bin.len() as u16)
+            };
+            let r_sz = next_after(r_addr).saturating_sub(r_addr);
+            let w_sz = next_after(w_addr).saturating_sub(w_addr);
+            assert!(
+                r_sz < 170,
+                "expected compact spilled read_u16_le (< 170 B, was 348 B), got {r_sz} B:\n{}",
+                out.asm_listing
+            );
+            assert!(
+                w_sz < 170,
+                "expected compact spilled write_u16_le (< 170 B, was 330 B), got {w_sz} B:\n{}",
+                out.asm_listing
+            );
+        }
+    }
+}

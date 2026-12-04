@@ -187,9 +187,19 @@ impl<'a> Codegen<'a> {
                             self.emit_store_region_byte_a(dloc, 0);
                             return Ok(());
                         }
-                        PtrSpace::Data => {
-                            let src_reg = SlotRegion::Data(ga.addr as u8);
-                            self.emit_copy_region(dloc, src_reg, sz);
+                        PtrSpace::Data | PtrSpace::XData if ga.rom_label.is_none() => {
+                            let src_reg = if ga.space == PtrSpace::Data {
+                                SlotRegion::Data(ga.addr as u8)
+                            } else {
+                                SlotRegion::XData(ga.addr)
+                            };
+                            if *volatile && ga.space == PtrSpace::XData && sz == 1 {
+                                writeln!(self.asm, "    mov dptr, #0x{:04X}", ga.addr).unwrap();
+                                writeln!(self.asm, "    movx a, @dptr ; volatile").unwrap();
+                                self.emit_store_region_byte_a(dloc, 0);
+                            } else {
+                                self.emit_copy_region(dloc, src_reg, sz);
+                            }
                             if sz == 2 {
                                 let sp_d = self.val_ptr_space(fid, *dst);
                                 self.copy_val_ptr_tag(fid, *dst, sp_d, None);
@@ -199,10 +209,9 @@ impl<'a> Codegen<'a> {
                         _ => {}
                     }
                 }
-                if let Some(&src_slot) = local_ptr_slot.get(addr)
-                    && let SlotRegion::Data(sa) = self.slot_loc(fid, src_slot)
-                {
-                    self.emit_copy_region(dloc, SlotRegion::Data(sa), sz);
+                if let Some(&src_slot) = local_ptr_slot.get(addr) {
+                    let sreg = self.slot_loc(fid, src_slot);
+                    self.emit_copy_region(dloc, sreg, sz);
                     let sp_s = self.slot_ptr_space(fid, src_slot);
                     let st_s = self.layout.slot_ptr_tags.get(&(fid, src_slot)).copied();
                     self.copy_val_ptr_tag(fid, *dst, sp_s, st_s);
@@ -280,8 +289,12 @@ impl<'a> Codegen<'a> {
                             writeln!(self.asm, "    mov 0x{:02X}, a", ga.addr as u8).unwrap();
                             return Ok(());
                         }
-                        PtrSpace::Data => {
-                            let dst_reg = SlotRegion::Data(ga.addr as u8);
+                        PtrSpace::Data | PtrSpace::XData if ga.rom_label.is_none() => {
+                            let dst_reg = if ga.space == PtrSpace::Data {
+                                SlotRegion::Data(ga.addr as u8)
+                            } else {
+                                SlotRegion::XData(ga.addr)
+                            };
                             if let Some(&c) = const_vals.get(val) {
                                 for b in 0..sz {
                                     self.emit_store_region_imm_byte(
@@ -298,10 +311,8 @@ impl<'a> Codegen<'a> {
                         _ => {}
                     }
                 }
-                if let Some(&dst_slot) = local_ptr_slot.get(addr)
-                    && let SlotRegion::Data(da) = self.slot_loc(fid, dst_slot)
-                {
-                    let dst_reg = SlotRegion::Data(da);
+                if let Some(&dst_slot) = local_ptr_slot.get(addr) {
+                    let dst_reg = self.slot_loc(fid, dst_slot);
                     if let Some(&c) = const_vals.get(val) {
                         for b in 0..sz {
                             self.emit_store_region_imm_byte(
