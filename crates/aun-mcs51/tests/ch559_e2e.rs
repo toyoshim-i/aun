@@ -1262,3 +1262,70 @@ fn ch559_e2e_issue189_byte_stream_cursor_read_and_write() {
         );
     }
 }
+
+#[test]
+fn ch559_e2e_issue212_dead_function_elimination() {
+    let src = r#"
+        target ch559 : mcs51 {
+            space Data  : data  @ 0x08..0x7F;
+            space IData : idata @ 0x80..0xFF;
+            space XData : xdata @ 0x0000..0x17FF;
+            space Sfr   : sfr   @ 0x80..0xFF;
+            space Bit   : bit   @ 0x80..0xFF;
+            stack IStack @ 0x80..0xFF;
+        }
+
+        static mut OUT_X: [u8; 4] in XData @ 0x0100;
+
+        // Dead pub fn that pulls in __aun_udiv16 if not eliminated.
+        pub fn unused_div_helper(a: u16, b: u16) -> u16 {
+            a / b
+        }
+
+        // Specialized pub fn: only the specialized clone is called.
+        #[specialize(mode)]
+        pub fn compute_mode(mode: u8, x: u8) -> u8 {
+            if mode == 0u8 {
+                x +% 10u8
+            } else if mode == 1u8 {
+                x +% 20u8
+            } else {
+                x +% 30u8
+            }
+        }
+
+        // Tiny private helper that gets inlined into main; must not leave an empty label.
+        fn tiny_add(x: u8) -> u8 {
+            x +% 1u8
+        }
+
+        pub fn main() {
+            OUT_X[0] = compute_mode(0u8, 5u8);
+            OUT_X[1] = tiny_add(41u8);
+        }
+    "#;
+
+    let (out, sim) = compile_and_run_ch559(src, 50_000, true);
+    assert_eq!(sim.memory.xram[0x0100], 15);
+    assert_eq!(sim.memory.xram[0x0101], 42);
+    assert!(
+        !out.asm_listing.contains("__fn_unused_div_helper"),
+        "expected unreachable pub fn eliminated:\n{}",
+        out.asm_listing
+    );
+    assert!(
+        !out.asm_listing.contains("__aun_udiv16"),
+        "expected runtime helper referenced only by dead fn eliminated:\n{}",
+        out.asm_listing
+    );
+    assert!(
+        !out.asm_listing.contains("__fn_compute_mode:"),
+        "expected unspecialized original eliminated when all calls are specialized:\n{}",
+        out.asm_listing
+    );
+    assert!(
+        !out.asm_listing.contains("__fn_tiny_add:"),
+        "expected fully-inlined private fn not to leave an empty label:\n{}",
+        out.asm_listing
+    );
+}

@@ -58,7 +58,7 @@ pub fn estimate_program_cycles(
     let label_to_fn: HashMap<String, &IrFunction> = program
         .functions
         .iter()
-        .filter(|f| !f.is_test)
+        .filter(|f| !f.is_test && !f.blocks.is_empty())
         .map(|f| (fn_label(program, f.id), f))
         .collect();
 
@@ -231,7 +231,7 @@ pub fn estimate_program_cycles(
     let mut out_cycles = HashMap::new();
     let mut out_wcet = HashMap::new();
     for f in &program.functions {
-        if f.is_test {
+        if f.is_test || f.blocks.is_empty() {
             continue;
         }
         let lbl = fn_label(program, f.id);

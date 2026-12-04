@@ -1331,7 +1331,7 @@ pub fn compute_layout(program: &IrProgram, code_origin: u16) -> Result<Mcs51Layo
     let mut main_roots = Vec::new();
     let mut isr_roots = Vec::new();
     for f in &program.functions {
-        if f.is_test {
+        if f.is_test || f.blocks.is_empty() {
             continue;
         }
         if program.is_isr_root(f) {
@@ -1342,7 +1342,7 @@ pub fn compute_layout(program: &IrProgram, code_origin: u16) -> Result<Mcs51Layo
     }
     if main_roots.is_empty() && !program.functions.is_empty() {
         for f in &program.functions {
-            if !f.is_test && !program.is_isr_root(f) {
+            if !f.is_test && !f.blocks.is_empty() && !program.is_isr_root(f) {
                 main_roots.push(f.id as usize);
             }
         }
@@ -1384,7 +1384,7 @@ pub fn compute_layout(program: &IrProgram, code_origin: u16) -> Result<Mcs51Layo
         vec![HashMap::new(); program.functions.len()];
 
     for f in &program.functions {
-        if f.is_test {
+        if f.is_test || f.blocks.is_empty() {
             continue;
         }
         let fid = f.id as usize;
@@ -1448,7 +1448,7 @@ pub fn compute_layout(program: &IrProgram, code_origin: u16) -> Result<Mcs51Layo
     let mut uchiguri_data_sizes = fn_data_sizes.clone();
     let mut uchiguri_xdata_sizes = fn_xdata_sizes.clone();
     for f in &program.functions {
-        if f.is_test || !f.is_reentrant {
+        if f.is_test || f.blocks.is_empty() || !f.is_reentrant {
             continue;
         }
         let fid = f.id as usize;

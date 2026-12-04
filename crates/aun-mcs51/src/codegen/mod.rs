@@ -573,7 +573,7 @@ impl<'a> Codegen<'a> {
             .program
             .functions
             .iter()
-            .any(|f| !f.is_test && f.name == "main");
+            .any(|f| !f.is_test && !f.blocks.is_empty() && f.name == "main");
         if has_main {
             writeln!(self.asm, "    lcall main").unwrap();
         }
@@ -582,7 +582,7 @@ impl<'a> Codegen<'a> {
 
         // Emit functions.
         for f in &self.program.functions {
-            if f.is_test {
+            if f.is_test || f.blocks.is_empty() {
                 continue;
             }
             self.emit_function(f)?;
@@ -1344,7 +1344,11 @@ fn prepare_mcs51_mir(program: &IrProgram, opts: &CompileOptions) -> IrProgram {
 }
 
 pub fn compile(program: &IrProgram, opts: CompileOptions) -> Result<Mcs51Output, String> {
-    let prog = prepare_mcs51_mir(program, &opts);
+    let mut prog = prepare_mcs51_mir(program, &opts);
+    // Eliminate unreachable functions (including unspecialized `#[specialize]` originals
+    // and fully-inlined helpers) and unreferenced globals before layout and codegen (#212).
+    let empty_syms = std::collections::HashSet::new();
+    aun_ir::opt::eliminate_dead_whole_program_bin(&mut prog, &empty_syms, None);
     let layout = compute_layout(&prog, opts.code_origin)?;
     let mut cg = Codegen::new(&prog, &layout, &opts);
     cg.emit_program()?;
