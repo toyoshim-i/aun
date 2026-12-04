@@ -1,4 +1,4 @@
-use super::*;
+use super::remove_dead_pure_insts;
 use aun_ir::cfg::Cfg;
 use aun_ir::*;
 use std::collections::{HashMap, HashSet};
