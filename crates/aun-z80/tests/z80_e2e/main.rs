@@ -12,11 +12,17 @@ mod z80_vm;
 use z80_vm::*;
 
 mod abi_call_layout;
+mod abi_call_layout_2;
 mod arith_bit_bcd;
+mod arith_bit_bcd_2;
 mod ix_iy_array;
+mod ix_iy_array_2;
 mod loop_osr;
+mod loop_osr_2;
 mod opt_misc;
+mod opt_misc_2;
 mod overlay_asm;
+mod overlay_asm_2;
 
 #[path = "../support/tracking_bench.rs"]
 mod tracking_bench;
