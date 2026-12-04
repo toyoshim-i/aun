@@ -461,11 +461,13 @@ pub fn peephole_optimize(items: &mut Vec<Mcs51Item>) {
         let before_len = items.len();
         let mut changed = false;
 
-        // Pass A: forward value tracking (`A`, `DPTR`) + jump-to-next elimination.
+        // Pass A: forward value tracking (`A`, `DPTR`, `R0`) + jump-to-next elimination.
         let mut out = Vec::with_capacity(items.len());
         let mut known_dptr: Option<String> = None;
         let mut known_a: Option<AState> = None;
+        let mut known_r0: Option<u8> = None;
         let mut a_matches_dptr = false;
+        let mut a_matches_r0 = false;
         let mut dptr_auto_inc = false;
         let mut in_jtab = false;
 
@@ -475,7 +477,9 @@ pub fn peephole_optimize(items: &mut Vec<Mcs51Item>) {
                 Mcs51Item::Org(_) => {
                     known_dptr = None;
                     known_a = None;
+                    known_r0 = None;
                     a_matches_dptr = false;
+                    a_matches_r0 = false;
                     dptr_auto_inc = false;
                     in_jtab = false;
                     out.push(item.clone());
@@ -483,7 +487,9 @@ pub fn peephole_optimize(items: &mut Vec<Mcs51Item>) {
                 Mcs51Item::Label(l) => {
                     known_dptr = None;
                     known_a = None;
+                    known_r0 = None;
                     a_matches_dptr = false;
+                    a_matches_r0 = false;
                     dptr_auto_inc = false;
                     in_jtab = l.starts_with("__jtab_")
                         && !l.starts_with("__jtab_chk_")
@@ -524,6 +530,7 @@ pub fn peephole_optimize(items: &mut Vec<Mcs51Item>) {
                             }
                             known_a = Some(AState::Imm(0));
                             a_matches_dptr = false;
+                            a_matches_r0 = false;
                             out.push(Mcs51Item::Inst(Mcs51Inst::ClrA));
                             changed = true;
                         }
@@ -534,6 +541,7 @@ pub fn peephole_optimize(items: &mut Vec<Mcs51Item>) {
                             }
                             known_a = Some(AState::Imm(0));
                             a_matches_dptr = false;
+                            a_matches_r0 = false;
                             out.push(item.clone());
                         }
                         Mcs51Inst::MovAImm(imm) => {
@@ -543,6 +551,7 @@ pub fn peephole_optimize(items: &mut Vec<Mcs51Item>) {
                             }
                             known_a = Some(AState::Imm(*imm));
                             a_matches_dptr = false;
+                            a_matches_r0 = false;
                             out.push(item.clone());
                         }
                         Mcs51Inst::MovADirect(da) => {
@@ -556,6 +565,7 @@ pub fn peephole_optimize(items: &mut Vec<Mcs51Item>) {
                                 None
                             };
                             a_matches_dptr = false;
+                            a_matches_r0 = false;
                             out.push(item.clone());
                         }
                         Mcs51Inst::MovDirectA(da) => {
@@ -566,6 +576,12 @@ pub fn peephole_optimize(items: &mut Vec<Mcs51Item>) {
                                 known_dptr = None;
                                 a_matches_dptr = false;
                             }
+                            if *da < 0x20 || *da == 0xD0 {
+                                known_r0 = None;
+                                a_matches_r0 = false;
+                            } else if known_r0 == Some(*da) {
+                                a_matches_r0 = false;
+                            }
                             out.push(item.clone());
                         }
                         Mcs51Inst::MovARn(rn) => {
@@ -575,13 +591,69 @@ pub fn peephole_optimize(items: &mut Vec<Mcs51Item>) {
                             }
                             known_a = Some(AState::Reg(*rn));
                             a_matches_dptr = false;
+                            a_matches_r0 = false;
                             out.push(item.clone());
                         }
                         Mcs51Inst::MovRnA(rn) => {
                             known_a = Some(AState::Reg(*rn));
+                            if *rn == 0 {
+                                known_r0 = None;
+                                a_matches_r0 = false;
+                            }
                             out.push(item.clone());
                         }
-                        Mcs51Inst::MovRnDirect(rn, _) | Mcs51Inst::MovRnImm(rn, _) => {
+                        Mcs51Inst::MovRnDirect(rn, _) => {
+                            if known_a == Some(AState::Reg(*rn)) {
+                                known_a = None;
+                            }
+                            if *rn == 0 {
+                                known_r0 = None;
+                                a_matches_r0 = false;
+                            }
+                            out.push(item.clone());
+                        }
+                        Mcs51Inst::MovRnImm(rn, expr) => {
+                            if *rn == 0 {
+                                if let Some(target) = parse_u8_hex_or_dec(expr) {
+                                    if known_r0 == Some(target) {
+                                        changed = true;
+                                        continue;
+                                    }
+                                    if let Some(prev) = known_r0 {
+                                        if prev.wrapping_add(1) == target {
+                                            known_r0 = Some(target);
+                                            a_matches_r0 = false;
+                                            if known_a == Some(AState::Reg(0)) {
+                                                known_a = None;
+                                            }
+                                            out.push(Mcs51Item::Inst(Mcs51Inst::Raw {
+                                                mnem: "inc".to_string(),
+                                                ops: vec!["r0".to_string()],
+                                            }));
+                                            changed = true;
+                                            continue;
+                                        }
+                                        if prev.wrapping_sub(1) == target {
+                                            known_r0 = Some(target);
+                                            a_matches_r0 = false;
+                                            if known_a == Some(AState::Reg(0)) {
+                                                known_a = None;
+                                            }
+                                            out.push(Mcs51Item::Inst(Mcs51Inst::Raw {
+                                                mnem: "dec".to_string(),
+                                                ops: vec!["r0".to_string()],
+                                            }));
+                                            changed = true;
+                                            continue;
+                                        }
+                                    }
+                                    known_r0 = Some(target);
+                                    a_matches_r0 = false;
+                                } else {
+                                    known_r0 = None;
+                                    a_matches_r0 = false;
+                                }
+                            }
                             if known_a == Some(AState::Reg(*rn)) {
                                 known_a = None;
                             }
@@ -597,6 +669,12 @@ pub fn peephole_optimize(items: &mut Vec<Mcs51Item>) {
                                 known_dptr = None;
                                 a_matches_dptr = false;
                             }
+                            if *da < 0x20 || *da == 0xD0 {
+                                known_r0 = None;
+                                a_matches_r0 = false;
+                            } else if known_r0 == Some(*da) {
+                                a_matches_r0 = false;
+                            }
                             out.push(item.clone());
                         }
                         Mcs51Inst::MovxADptr => {
@@ -605,6 +683,7 @@ pub fn peephole_optimize(items: &mut Vec<Mcs51Item>) {
                                 continue;
                             }
                             known_a = None;
+                            a_matches_r0 = false;
                             if dptr_auto_inc {
                                 known_dptr = None;
                                 a_matches_dptr = false;
@@ -640,7 +719,9 @@ pub fn peephole_optimize(items: &mut Vec<Mcs51Item>) {
                         | Mcs51Inst::Reti => {
                             known_dptr = None;
                             known_a = None;
+                            known_r0 = None;
                             a_matches_dptr = false;
+                            a_matches_r0 = false;
                             dptr_auto_inc = false;
                             out.push(item.clone());
                         }
@@ -648,21 +729,76 @@ pub fn peephole_optimize(items: &mut Vec<Mcs51Item>) {
                         | Mcs51Inst::BitJump { .. }
                         | Mcs51Inst::DjnzDirect { .. }
                         | Mcs51Inst::DjnzReg { .. } => {
-                            // Branch doesn't clobber A/DPTR on fallthrough, except DjnzDirect mutates direct.
-                            if let Mcs51Inst::DjnzDirect { direct, .. } = inst
-                                && known_a == Some(AState::Direct(*direct))
-                            {
-                                known_a = None;
+                            // Branch doesn't clobber A/DPTR/R0 on fallthrough, except Djnz mutates target.
+                            if let Mcs51Inst::DjnzDirect { direct, .. } = inst {
+                                if known_a == Some(AState::Direct(*direct)) {
+                                    known_a = None;
+                                }
+                                if *direct < 0x20 {
+                                    known_r0 = None;
+                                    a_matches_r0 = false;
+                                } else if known_r0 == Some(*direct) {
+                                    a_matches_r0 = false;
+                                }
                             }
-                            if let Mcs51Inst::DjnzReg { reg, .. } = inst
-                                && known_a == Some(AState::Reg(*reg))
-                            {
-                                known_a = None;
+                            if let Mcs51Inst::DjnzReg { reg, .. } = inst {
+                                if known_a == Some(AState::Reg(*reg)) {
+                                    known_a = None;
+                                }
+                                if *reg == 0 {
+                                    known_r0 = None;
+                                    a_matches_r0 = false;
+                                }
                             }
                             out.push(item.clone());
                         }
                         Mcs51Inst::Raw { mnem, ops } => {
-                            // Conservatively invalidate `A` and `DPTR` if touched.
+                            // Handle `@r0` store/reload and `inc r0` / `dec r0` (#223).
+                            if mnem == "mov"
+                                && ops.len() == 2
+                                && ops[0].eq_ignore_ascii_case("a")
+                                && ops[1].eq_ignore_ascii_case("@r0")
+                            {
+                                if a_matches_r0 {
+                                    changed = true;
+                                    continue;
+                                }
+                                known_a = None;
+                                a_matches_dptr = false;
+                                a_matches_r0 = true;
+                                out.push(item.clone());
+                                continue;
+                            }
+                            if mnem == "mov"
+                                && ops.len() == 2
+                                && ops[0].eq_ignore_ascii_case("@r0")
+                                && ops[1].eq_ignore_ascii_case("a")
+                            {
+                                a_matches_r0 = true;
+                                out.push(item.clone());
+                                continue;
+                            }
+                            if mnem == "inc" && ops.len() == 1 && ops[0].eq_ignore_ascii_case("r0")
+                            {
+                                known_r0 = known_r0.map(|v| v.wrapping_add(1));
+                                a_matches_r0 = false;
+                                if known_a == Some(AState::Reg(0)) {
+                                    known_a = None;
+                                }
+                                out.push(item.clone());
+                                continue;
+                            }
+                            if mnem == "dec" && ops.len() == 1 && ops[0].eq_ignore_ascii_case("r0")
+                            {
+                                known_r0 = known_r0.map(|v| v.wrapping_sub(1));
+                                a_matches_r0 = false;
+                                if known_a == Some(AState::Reg(0)) {
+                                    known_a = None;
+                                }
+                                out.push(item.clone());
+                                continue;
+                            }
+                            // Conservatively invalidate `A`, `DPTR`, and `R0` if touched.
                             if ops.iter().any(|o| {
                                 let u = o.to_ascii_uppercase();
                                 u.contains("XBUS_AUX") || u == "0XA2"
@@ -677,6 +813,21 @@ pub fn peephole_optimize(items: &mut Vec<Mcs51Item>) {
                             }) {
                                 known_dptr = None;
                                 a_matches_dptr = false;
+                            }
+                            if ops.first().is_some_and(|o| {
+                                let u = o.trim().to_ascii_uppercase();
+                                u == "R0" || u == "PSW" || u == "0XD0" || u == "@R0" || u == "@R1"
+                            }) || matches!(mnem.as_str(), "pop" | "xch" | "xchd" | "jmp")
+                            {
+                                if ops
+                                    .first()
+                                    .is_some_and(|o| o.trim().eq_ignore_ascii_case("@r0"))
+                                {
+                                    a_matches_r0 = false;
+                                } else {
+                                    known_r0 = None;
+                                    a_matches_r0 = false;
+                                }
                             }
                             if matches!(
                                 mnem.as_str(),
@@ -698,6 +849,7 @@ pub fn peephole_optimize(items: &mut Vec<Mcs51Item>) {
                                     | "div"
                                     | "da"
                                     | "xch"
+                                    | "xchd"
                                     | "movc"
                                     | "movx"
                                     | "mov"
@@ -705,6 +857,7 @@ pub fn peephole_optimize(items: &mut Vec<Mcs51Item>) {
                             ) {
                                 known_a = None;
                                 a_matches_dptr = false;
+                                a_matches_r0 = false;
                             }
                             out.push(item.clone());
                         }
@@ -1597,6 +1750,46 @@ main:
         assert_eq!(
             movx_reads, 1,
             "expected non-volatile movx reload removed and volatile reload preserved:\n{out}"
+        );
+    }
+
+    #[test]
+    fn issue223_idata_r0_tracking_and_store_reload_peephole() {
+        let asm = "\
+main:
+    mov a, 0x28
+    mov r0, #0x81
+    mov @r0, a
+    mov r0, #0x81
+    mov a, @r0
+    mov 0x7C, a
+    mov r0, #0x8F
+    mov a, @r0
+    mov 0x4D, a
+    mov r0, #0x90
+    mov a, @r0
+    mov 0x4E, a
+    mov r0, #0x8F
+    mov a, @r0
+    mov 0x4F, a
+    ret
+";
+        let mut items = parse_lir(asm);
+        peephole_optimize(&mut items);
+        let out = format_lir(&items);
+        assert_eq!(
+            out.matches("mov r0, #0x81").count(),
+            1,
+            "expected duplicate mov r0, #0x81 eliminated:\n{out}"
+        );
+        assert_eq!(
+            out.matches("mov a, @r0").count(),
+            3,
+            "expected store-then-reload mov a, @r0 eliminated:\n{out}"
+        );
+        assert!(
+            out.contains("inc r0") && out.contains("dec r0"),
+            "expected sequential mov r0, #0x90 / #0x8F folded to inc/dec r0:\n{out}"
         );
     }
 }
