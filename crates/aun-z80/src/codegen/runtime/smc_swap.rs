@@ -72,7 +72,11 @@ pub(in crate::codegen) fn smc_target_states(
     out
 }
 
-pub(in crate::codegen) fn emit_smc_bind_helper(mdef: &MachineDef, method_count: usize, asm: &mut LirEmission) {
+pub(in crate::codegen) fn emit_smc_bind_helper(
+    mdef: &MachineDef,
+    method_count: usize,
+    asm: &mut LirEmission,
+) {
     let bind_lbl = smc_bind_label(mdef);
     asm.emit_item(crate::lir::LirItem::Blank).unwrap();
     asm.emit_item(crate::lir::LirItem::Label(bind_lbl.to_string()))
@@ -238,7 +242,11 @@ pub(in crate::codegen) fn emit_port_write_op(op: &PortWriteOp, asm: &mut LirEmis
 }
 
 /// Returns `true` if `state_id` owns any mutable non-ROM `#[zero_on_enter]` buffer.
-pub(in crate::codegen) fn has_zero_state_buffers(program: &IrProgram, machine_id: u32, state_id: u8) -> bool {
+pub(in crate::codegen) fn has_zero_state_buffers(
+    program: &IrProgram,
+    machine_id: u32,
+    state_id: u8,
+) -> bool {
     program.globals.iter().any(|g| {
         g.owner_state == Some((machine_id, state_id))
             && g.zero_on_enter
@@ -602,7 +610,15 @@ pub(in crate::codegen) fn emit_swap_tables_and_trampolines(
                 .into_iter()
                 .filter(|&a| lca.is_none_or(|l| a != l && mdef.is_ancestor(l, a)))
                 .collect();
-            emit_zero_state_buffers(asm, program, layout, key.machine_id, &enter_states, false, None);
+            emit_zero_state_buffers(
+                asm,
+                program,
+                layout,
+                key.machine_id,
+                &enter_states,
+                false,
+                None,
+            );
             emit_inst!(asm, Pop, b::r16(Reg16::HL)).unwrap();
 
             let enter_fns: Vec<u32> = enter_states
@@ -869,7 +885,15 @@ pub(in crate::codegen) fn emit_swap_tables_and_trampolines(
                     if !enter_fns.is_empty() {
                         emit_inst!(asm, Push, b::r16(Reg16::HL)).unwrap();
                     }
-                    emit_zero_state_buffers(asm, program, layout, key.machine_id, &enter_states, false, None);
+                    emit_zero_state_buffers(
+                        asm,
+                        program,
+                        layout,
+                        key.machine_id,
+                        &enter_states,
+                        false,
+                        None,
+                    );
                     if !enter_fns.is_empty() {
                         emit_inst!(asm, Pop, b::r16(Reg16::HL)).unwrap();
                     }

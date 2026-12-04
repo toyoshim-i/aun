@@ -122,7 +122,11 @@ fn target_reserved_regs_iy_disables_iy_promotion() {
     assert_eq!(prog.target.as_ref().unwrap().reserved_regs, vec!["IY"]);
     aun_ir::opt::optimize_program(&mut prog);
     let an = ProgramAnalysis::analyze(&prog);
-    let idx = prog.functions.iter().position(|f| f.name == "sum_two").unwrap();
+    let idx = prog
+        .functions
+        .iter()
+        .position(|f| f.name == "sum_two")
+        .unwrap();
     assert!(an.fns[idx].iy_bb_ptrs.is_empty());
     assert!(an.fns[idx].iy_stepped_slot.is_none());
 

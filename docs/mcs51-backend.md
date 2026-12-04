@@ -23,7 +23,7 @@ While `aun-z80` targets a flat 64 KB Von Neumann address space (optionally with 
 | **Register transfers** | `LD r, r'` directly between any pair | **No `mov rX, rY`**: register-to-register transfers must route through `A` |
 | **Hardware math** | No `MUL`/`DIV`; relies on helper/constant shifts | 1T `MUL AB` and `DIV AB` hardware 8-bit multiply/divide (`OptConfig::mcs51()` preserves `u8` pow2 mul/div) |
 | **Pointer width & indirection** | Uniform 16-bit `HL`/`IX` | Tagged by memory space (`Data` `@r0/@r1` `mov`, `XData` `@dptr` `movx`, `Code` `@a+dptr` `movc`, or 1-byte `Mixed` tag) |
-| **Special restrictions** | `#[smc]` self-modifying code allowed in RAM | `#[smc]` forbidden (Harvard ROM), port I/O (`io_in`/`io_out`) forbidden, `&Sfr`/`&Bit` references forbidden |
+| **Special restrictions** | `#[dispatch(patchable)]` self-modifying code allowed in RAM | `#[dispatch(patchable)]` forbidden (Harvard ROM), port I/O (`io_in`/`io_out`) forbidden, `&Sfr`/`&Bit` references forbidden |
 | **Stack growth** | Downward `PUSH`/`POP` in arbitrary RAM | Upward `PUSH`/`POP` (`SP` pre-increments) inside internal `Data`/`IData` (`sp_init..=0xFF`) |
 
 ---

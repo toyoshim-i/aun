@@ -222,7 +222,7 @@ machine App {
    2. When a `goto` occurs at tail position inside an overlay method, tail-jump (`jp __aun_tr_*`) out of the overlay so the return PC on the hardware stack always stays in intact Resident/Ancestor code.
    3. Run bottom-up `on_exit()` hooks from the active leaf up to `LCA(from, to)`.
    4. Invoke `target.on_swap(ops)` once with the contiguous `&const [LoadOp]` suffix slice covering `(LCA(from, to) .. to]` (skipping shared ancestors such as `InGame` during `Stage1 -> Stage2`), or invoke legacy `overlay_slot.load(...)` hooks.
-   5. Copy staged payload fields via `ldir`, write the new leaf tag, patch `#[smc]` dispatch stubs if enabled, and run top-down `on_enter()` hooks along `(LCA(from, to) .. to]`.
+   5. Copy staged payload fields via `ldir`, write the new leaf tag, patch `#[dispatch(patchable)]` dispatch stubs if enabled, and run top-down `on_enter()` hooks along `(LCA(from, to) .. to]`.
 
 ---
 

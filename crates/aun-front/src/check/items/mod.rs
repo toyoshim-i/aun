@@ -199,7 +199,25 @@ impl Checker {
                 Item::Machine(m) => {
                     let id = self.program.machines.len() as u32;
                     self.machine_ids.insert(m.name.clone(), id);
-                    let is_smc = m.attrs.iter().any(|a| a.name == "smc");
+                    let mut is_smc = false;
+                    for attr in &m.attrs {
+                        match attr.name.as_str() {
+                            "smc" => {
+                                self.error(
+                                    "`#[smc]` is obsolete; use `#[dispatch(patchable)]` instead",
+                                    attr.span,
+                                );
+                            }
+                            "dispatch" => {
+                                if attr.args.len() == 1 && attr.args[0] == "patchable" {
+                                    is_smc = true;
+                                } else {
+                                    self.error("`#[dispatch(...)]` expects `patchable`", attr.span);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                     if is_smc
                         && self
                             .program
@@ -208,7 +226,7 @@ impl Checker {
                             .is_some_and(|t| t.resolved_arch() != Ok(TargetArch::Z80))
                     {
                         self.error(
-                            "`#[smc]` self-modifying dispatch is only supported on `z80` targets",
+                            "`#[dispatch(patchable)]` patchable dispatch is only supported on `z80` targets",
                             m.span,
                         );
                     }
@@ -1256,7 +1274,7 @@ impl Checker {
                                 if !self.program.machines[mid as usize].smc {
                                     self.error(
                                         format!(
-                                            "`#[naked]` state method `{}` on `{}` requires `#[smc]` on `machine {}`",
+                                            "`#[naked]` state method `{}` on `{}` requires `#[dispatch(patchable)]` on `machine {}`",
                                             method.name, m.name, m.name
                                         ),
                                         method.span,
@@ -2337,6 +2355,12 @@ impl Checker {
                         self.error("`#[hot]` takes no arguments", attr.span);
                     }
                     seen_hot = true;
+                }
+                "smc" => {
+                    self.error(
+                        "`#[smc]` is obsolete; use `#[dispatch(patchable)]` on `machine` declarations instead",
+                        attr.span,
+                    );
                 }
                 _ => {}
             }

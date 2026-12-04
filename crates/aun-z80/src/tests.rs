@@ -298,7 +298,7 @@ fn codegen_phase1_edge_cases_assemble_cleanly() {
 #[test]
 fn e2e_phase2_state_machine_smc_and_pool_to_z80() {
     let src = r#"
-        #[smc]
+        #[dispatch(patchable)]
         machine GamePhase {
             state Title;
             state Playing { frames: u16 };

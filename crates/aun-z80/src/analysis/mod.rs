@@ -275,7 +275,7 @@ impl FnAnalysis {
 pub struct ProgramAnalysis {
     pub fns: Vec<FnAnalysis>,
     pub fn_clobbers: Vec<RegMask>,
-    /// `(machine_id, method_name)` pairs on `#[smc]` machines whose unused `self` parameter
+    /// `(machine_id, method_name)` pairs on `#[dispatch(patchable)]` machines whose unused `self` parameter
     /// was dropped so `StateDispatch` omits loading `self` and passes args in registers (#183).
     pub smc_self_dropped: HashSet<(u32, String)>,
 }

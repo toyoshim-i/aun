@@ -138,7 +138,7 @@ machine Ball {
    - Adding `#[strict_transitions]` to a module or `machine` forbids dynamic transitions altogether, requiring every transition to occur in a statically narrowed (`on` / `match`) context.
 
 #### Z80 Code Generation
-* Instead of an integer tag ID, the state tag directly stores the **dispatch table or handler address** for that state and dispatches via `JP (HL)` (when running from RAM with `#[smc]` enabled, self-modifying `JP xxxx` dispatch is also selectable).
+* Instead of an integer tag ID, the state tag directly stores the **dispatch table or handler address** for that state and dispatches via `JP (HL)` (when running from RAM with `#[dispatch(patchable)]` enabled, self-modifying `JP xxxx` dispatch is also selectable).
 
 ---
 

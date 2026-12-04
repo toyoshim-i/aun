@@ -92,7 +92,10 @@ pub(crate) fn can_alias_reg_load(
                     || (reg_sz == 2 && *base == dst && *index != dst)
             }
             IrInst::Cast {
-                from_ty, to_ty, val, ..
+                from_ty,
+                to_ty,
+                val,
+                ..
             } => {
                 *val == dst
                     && if reg_sz == 1 {
@@ -117,11 +120,7 @@ pub(crate) fn can_alias_reg_load(
             IrInst::ExternCall { .. } | IrInst::UnOp { .. } => true,
             IrInst::PortOut { val, port } => reg_sz == 1 && *val == dst && *port != dst,
             IrInst::BinOp {
-                op,
-                ty,
-                lhs,
-                rhs,
-                ..
+                op, ty, lhs, rhs, ..
             } => {
                 // 8-bit fallback ALU/compare uses `D` as scratch (`ld d, a`), so never alias `D`
                 // directly into a `BinOp` operand.
@@ -139,8 +138,8 @@ pub(crate) fn can_alias_reg_load(
                     );
                     if is_cmp {
                         true
-                } else if reg_sz == 1 {
-                    program.type_size(ty) == 1
+                    } else if reg_sz == 1 {
+                        program.type_size(ty) == 1
                         && (matches!(
                             op,
                             IrBinOp::Add
@@ -155,16 +154,16 @@ pub(crate) fn can_alias_reg_load(
                                 .iter()
                                 .any(|pi| matches!(pi, IrInst::ConstInt { dst: cd, .. } if *cd == *rhs))))
                         && !(*lhs == dst && *rhs == dst)
-                } else {
-                    program.type_size(ty) == 2
-                        && matches!(
-                            op,
-                            IrBinOp::Add
-                                | IrBinOp::Sub
-                                | IrBinOp::BitAnd
-                                | IrBinOp::BitOr
-                                | IrBinOp::BitXor
-                        )
+                    } else {
+                        program.type_size(ty) == 2
+                            && matches!(
+                                op,
+                                IrBinOp::Add
+                                    | IrBinOp::Sub
+                                    | IrBinOp::BitAnd
+                                    | IrBinOp::BitOr
+                                    | IrBinOp::BitXor
+                            )
                     }
                 }
             }
@@ -283,9 +282,9 @@ pub(crate) fn can_alias_local_load(
     if is_slice_slot {
         let unmodified_unescaped = !slot_truly_escaped
             && !func.blocks.iter().any(|b| {
-                b.insts.iter().any(|inst| {
-                    matches!(inst, IrInst::StoreLocal { slot: s, .. } if *s == slot)
-                })
+                b.insts
+                    .iter()
+                    .any(|inst| matches!(inst, IrInst::StoreLocal { slot: s, .. } if *s == slot))
             });
         if unmodified_unescaped {
             return true;
@@ -388,7 +387,10 @@ pub(crate) fn can_alias_ix_load(
             IrInst::SlicePtr { slice, .. } | IrInst::SliceLen { slice, .. } => *slice == dst,
             IrInst::FixedInt { val, .. } => *val == dst,
             IrInst::Cast {
-                from_ty, to_ty, val, ..
+                from_ty,
+                to_ty,
+                val,
+                ..
             } => {
                 *val == dst
                     && matches!(
@@ -538,7 +540,10 @@ pub(crate) fn can_alias_const_addr_load(
             IrInst::FieldAddr { base, .. } => *base == dst,
             IrInst::IndexAddr { base, index, .. } => *base == dst && *index != dst,
             IrInst::Cast {
-                from_ty, to_ty, val, ..
+                from_ty,
+                to_ty,
+                val,
+                ..
             } => {
                 *val == dst
                     && matches!(
@@ -551,11 +556,7 @@ pub(crate) fn can_alias_const_addr_load(
             IrInst::Assert { cond, .. } => *cond == dst,
             IrInst::Call { .. } | IrInst::ExternCall { .. } | IrInst::CallIndirect { .. } => true,
             IrInst::BinOp {
-                op,
-                ty,
-                lhs,
-                rhs,
-                ..
+                op, ty, lhs, rhs, ..
             } => {
                 if matches!(
                     op,
@@ -693,11 +694,17 @@ pub(super) fn collect_val_sizes(program: &IrProgram, func: &IrFunction) -> HashM
     for bb in &func.blocks {
         for inst in &bb.insts {
             match inst {
-                IrInst::BcdByte { dst, .. } => { sizes.insert(*dst, 2); }
+                IrInst::BcdByte { dst, .. } => {
+                    sizes.insert(*dst, 2);
+                }
                 IrInst::ConstInt { dst, ty, .. } => {
                     sizes.insert(*dst, program.type_size(ty));
                 }
-                IrInst::ConstBool { dst, .. } | IrInst::StateTag { dst, .. } | IrInst::BcdShiftByte { dst, .. } | IrInst::BcdChain { dst, .. } | IrInst::BcdCompare { dst, .. } => {
+                IrInst::ConstBool { dst, .. }
+                | IrInst::StateTag { dst, .. }
+                | IrInst::BcdShiftByte { dst, .. }
+                | IrInst::BcdChain { dst, .. }
+                | IrInst::BcdCompare { dst, .. } => {
                     sizes.insert(*dst, 1);
                 }
                 IrInst::BcdChainConst { dst: Some(dst), .. } => {
@@ -718,8 +725,7 @@ pub(super) fn collect_val_sizes(program: &IrProgram, func: &IrFunction) -> HashM
                 IrInst::UnOp { dst, ty, .. } => {
                     sizes.insert(*dst, program.type_size(ty));
                 }
-                IrInst::Cast { dst, to_ty, .. }
-                | IrInst::MakeSlice { dst, ty: to_ty, .. } => {
+                IrInst::Cast { dst, to_ty, .. } | IrInst::MakeSlice { dst, ty: to_ty, .. } => {
                     sizes.insert(*dst, program.type_size(to_ty));
                 }
                 IrInst::FixedInt { dst, base, .. } => {
@@ -990,7 +996,11 @@ pub(super) fn collect_direct_reg_dsts(
                 }
                 IrInst::UnOp { ty, .. } => Some(program.type_size(ty)),
                 IrInst::Cast { to_ty, .. } => Some(program.type_size(to_ty)),
-                IrInst::LoadPtr { ty, volatile: false, .. } => Some(program.type_size(ty)),
+                IrInst::LoadPtr {
+                    ty,
+                    volatile: false,
+                    ..
+                } => Some(program.type_size(ty)),
                 IrInst::PortIn { .. } => Some(1),
                 IrInst::Call { func: cid, .. } => program
                     .functions
@@ -1004,8 +1014,12 @@ pub(super) fn collect_direct_reg_dsts(
             if count_val_uses(func, d) != 1 {
                 continue;
             }
-            let Some((store_ii, slot, reg)) =
-                bb.insts.iter().enumerate().skip(def_ii + 1).find_map(|(j, u)| {
+            let Some((store_ii, slot, reg)) = bb
+                .insts
+                .iter()
+                .enumerate()
+                .skip(def_ii + 1)
+                .find_map(|(j, u)| {
                     if let IrInst::StoreLocal { slot, val, .. } = u
                         && *val == d
                         && let Some(reg) = reg_alloc.slot_reg(*slot)
@@ -1075,8 +1089,12 @@ pub(super) fn detect_byte_copy_loops(program: &IrProgram, func: &IrFunction) -> 
     }
     let cfg = aun_ir::cfg::Cfg::build(func);
     let escaped = func.escaped_locals();
-    let bb_map: HashMap<BlockId, usize> =
-        func.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
+    let bb_map: HashMap<BlockId, usize> = func
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.id, i))
+        .collect();
     let mut const_ints: HashMap<ValueId, i64> = HashMap::new();
     for bb in &func.blocks {
         for inst in &bb.insts {
@@ -1115,9 +1133,9 @@ pub(super) fn detect_byte_copy_loops(program: &IrProgram, func: &IrFunction) -> 
             .collect();
         if outside_preds.is_empty()
             || !outside_preds.iter().all(|p| {
-                bb_map
-                    .get(p)
-                    .is_some_and(|&pi| matches!(func.blocks[pi].term, Terminator::Goto(t) if t == hdr_bb))
+                bb_map.get(p).is_some_and(
+                    |&pi| matches!(func.blocks[pi].term, Terminator::Goto(t) if t == hdr_bb),
+                )
             })
         {
             continue;
@@ -1253,7 +1271,9 @@ pub(super) fn detect_byte_copy_loops(program: &IrProgram, func: &IrFunction) -> 
 
         let check_inc1 = |insts: &[IrInst], expected_slot: SlotId| -> bool {
             let [
-                IrInst::LoadLocal { dst: l, slot: s1, .. },
+                IrInst::LoadLocal {
+                    dst: l, slot: s1, ..
+                },
                 IrInst::ConstInt { dst: o, val: 1, .. },
                 IrInst::BinOp {
                     dst: a,
@@ -1262,7 +1282,9 @@ pub(super) fn detect_byte_copy_loops(program: &IrProgram, func: &IrFunction) -> 
                     rhs,
                     ..
                 },
-                IrInst::StoreLocal { slot: s2, val: sv, .. },
+                IrInst::StoreLocal {
+                    slot: s2, val: sv, ..
+                },
             ] = insts
             else {
                 return false;
@@ -1282,7 +1304,9 @@ pub(super) fn detect_byte_copy_loops(program: &IrProgram, func: &IrFunction) -> 
                 slot: cnt_slot,
                 ty: cnt_ty,
             },
-            IrInst::ConstInt { dst: c_one, val: 1, .. },
+            IrInst::ConstInt {
+                dst: c_one, val: 1, ..
+            },
             IrInst::BinOp {
                 dst: c_dec,
                 op: IrBinOp::Sub,
@@ -1295,7 +1319,11 @@ pub(super) fn detect_byte_copy_loops(program: &IrProgram, func: &IrFunction) -> 
                 val: cnt_sv,
                 ..
             },
-            IrInst::ConstInt { dst: c_zero, val: 0, .. },
+            IrInst::ConstInt {
+                dst: c_zero,
+                val: 0,
+                ..
+            },
             IrInst::BinOp {
                 dst: c_nz,
                 op: IrBinOp::Ne,
@@ -1323,9 +1351,7 @@ pub(super) fn detect_byte_copy_loops(program: &IrProgram, func: &IrFunction) -> 
             continue;
         }
         if [src_slot, dst_slot, cnt_slot].iter().any(|&s| {
-            (s as usize) < func.param_count
-                || (s as usize) >= escaped.len()
-                || escaped[s as usize]
+            (s as usize) < func.param_count || (s as usize) >= escaped.len() || escaped[s as usize]
         }) {
             continue;
         }

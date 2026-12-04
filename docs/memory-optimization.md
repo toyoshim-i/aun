@@ -52,7 +52,7 @@ Every byte in `Resident` (or a parent `#[swap_boundary]` such as `InGame`) shrin
 - Inspect the **LCA-promoted to Resident** section of `--memory-report`.
 - If a helper is pinned in `Resident` because of one stray call from an unrelated state (e.g., `Title` or `Result` calling an `InGame` helper), break that dependency or move the cold caller into the appropriate subtree.
 - Move scene-specific logic, `const` tables, and external `.s` modules (`[overlay_asm]`) out of Resident / parent states into deeper `#[swap_boundary]` leaf states so siblings reuse the same address window.
-- For singleton scene FSMs, mark the machine `#[smc]`: Aun places per-state handler tables inside each overlay blob and drops unused `*_vtbl_*` tables from Resident.
+- For singleton scene FSMs, mark the machine `#[dispatch(patchable)]`: Aun places per-state handler tables inside each overlay blob and drops unused `*_vtbl_*` tables from Resident.
 
 ## Step 4: Share RAM via Uchiguri State-Scoped Buffers (`E007`)
 

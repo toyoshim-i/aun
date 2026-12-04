@@ -29,7 +29,9 @@ impl AssemblyInput {
     pub fn new() -> Self {
         Self::default()
     }
-    pub fn generated_items(&self)->&[LirItem] {&self.generated_items}
+    pub fn generated_items(&self) -> &[LirItem] {
+        &self.generated_items
+    }
     pub fn listing(&self) -> &str {
         &self.listing
     }
@@ -38,7 +40,8 @@ impl AssemblyInput {
         let offset = self.next_line - 1;
         self.lines
             .extend(other.lines.iter().map(|(n, l)| (n + offset, l.clone())));
-        self.generated_items.extend_from_slice(&other.generated_items);
+        self.generated_items
+            .extend_from_slice(&other.generated_items);
         self.listing.push_str(&other.listing);
         self.next_line += other.next_line - 1;
     }

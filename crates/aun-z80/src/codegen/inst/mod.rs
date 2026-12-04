@@ -6,8 +6,8 @@ mod state_pool;
 use super::runtime::ranges_overlap;
 use super::{EmitCtx, HlBase, IndexKey};
 use crate::analysis::{is_signed_ty, z80_sym};
-use crate::lir::builder as b;
 use crate::lir::Reg16;
+use crate::lir::builder as b;
 use crate::regalloc::{
     FnRegAlloc, RegLoc, RegMask, extern_clobber_mask, inst_internal_clobber_mask,
 };
@@ -460,9 +460,9 @@ impl<'a> EmitCtx<'a> {
             | IrInst::PortIn { .. }
             | IrInst::Assert { .. }
             | IrInst::Panic { .. } => self.emit_inst_mem_scalar(bb_idx, inst_idx, inst)?,
-            IrInst::Call { .. }
-            | IrInst::CallIndirect { .. }
-            | IrInst::ExternCall { .. } => self.emit_inst_call(bb_idx, inst_idx, inst)?,
+            IrInst::Call { .. } | IrInst::CallIndirect { .. } | IrInst::ExternCall { .. } => {
+                self.emit_inst_call(bb_idx, inst_idx, inst)?
+            }
             IrInst::StateTag { .. }
             | IrInst::StateDispatch { .. }
             | IrInst::StateTransition { .. }
@@ -577,9 +577,7 @@ pub(crate) fn expand_asm_template_for_program(
                 && (bytes[i + 2].is_ascii_alphanumeric() || bytes[i + 2] == b'_')
             {
                 let mut j = i + 2;
-                while j < bytes.len()
-                    && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_')
-                {
+                while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
                     j += 1;
                 }
                 out.push_str(&prefix);
@@ -597,16 +595,10 @@ pub(crate) fn expand_asm_template_for_program(
 
 fn resolve_z80_asm_symbol(program: &IrProgram, name: &str) -> String {
     if let Some(g) = program.globals.iter().find(|g| g.name == name) {
-        return g
-            .export_name
-            .clone()
-            .unwrap_or_else(|| z80_sym(&g.name));
+        return g.export_name.clone().unwrap_or_else(|| z80_sym(&g.name));
     }
     if let Some(f) = program.functions.iter().find(|f| f.name == name) {
-        return f
-            .export_name
-            .clone()
-            .unwrap_or_else(|| z80_sym(&f.name));
+        return f.export_name.clone().unwrap_or_else(|| z80_sym(&f.name));
     }
     if let Some(e) = program.externs.iter().find(|e| e.name == name) {
         return e.name.clone();

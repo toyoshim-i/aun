@@ -85,11 +85,9 @@ pub(super) fn resolve_extern_target(
         .get(&eid)
         .and_then(|b| b.export_name.clone())
         .unwrap_or_else(|| z80_sym(&ef.name));
-    let in_overlay = ef.owner_state.is_some_and(|st| {
-        plan.blobs
-            .iter()
-            .any(|b| (b.machine_id, b.state_id) == st)
-    });
+    let in_overlay = ef
+        .owner_state
+        .is_some_and(|st| plan.blobs.iter().any(|b| (b.machine_id, b.state_id) == st));
     if !in_overlay {
         return sym;
     }
@@ -112,7 +110,13 @@ pub(super) fn resolve_state_method_target(
     method: &str,
 ) -> String {
     if let Some(&fid) = st.methods.get(method) {
-        return resolve_fn_target(program, plan, resolved_overlay_syms, pass1_placeholders, fid);
+        return resolve_fn_target(
+            program,
+            plan,
+            resolved_overlay_syms,
+            pass1_placeholders,
+            fid,
+        );
     }
     if let Some(&eid) = program
         .naked_state_methods
@@ -1315,10 +1319,10 @@ pub fn emit_z80_lir_with_overlays(
     if runtime_needs.cmp_s16 || (use_cmp_s16_helper && !plan.blobs.is_empty()) {
         runtime::emit_cmp_s16_helper(&mut asm);
     }
-    let need_memzero8 =
-        runtime_needs.memzero8 || (use_memzero_helper && memzero8_sites > 0 && !plan.blobs.is_empty());
-    let need_memzero =
-        runtime_needs.memzero || (use_memzero_helper && memzero16_sites > 0 && !plan.blobs.is_empty());
+    let need_memzero8 = runtime_needs.memzero8
+        || (use_memzero_helper && memzero8_sites > 0 && !plan.blobs.is_empty());
+    let need_memzero = runtime_needs.memzero
+        || (use_memzero_helper && memzero16_sites > 0 && !plan.blobs.is_empty());
     if need_memzero8 {
         runtime::emit_memzero_helper(&mut asm, true);
     } else if need_memzero {
@@ -1600,7 +1604,6 @@ pub fn emit_z80_lir_with_overlays(
     Ok(asm)
 }
 
-
 /// Emits Aun-generated Z80 assembly for a single HSM/overlay blob (`LoadOpSpec`) linked
 /// at `origin` against `visible_syms` (`resident_symbols ∪ ancestor_blob_symbols`).
 /// External `.s` blocks owned by the blob should be appended via `append_overlay_external_asms`
@@ -1760,7 +1763,7 @@ pub fn emit_overlay_blob_z80_lir(
         }
     }
 
-    // Emit overlay-owned #[smc] per-state handler tables into their innermost overlay blob.
+    // Emit overlay-owned #[dispatch(patchable)] per-state handler tables into their innermost overlay blob.
     if let Some(mdef) = program.machines.get(blob.machine_id as usize) {
         let methods = runtime::smc_methods(program, mdef);
         let has_boundaries = plan
@@ -1888,7 +1891,6 @@ pub fn emit_overlay_blob_z80_lir(
 
     Ok(asm)
 }
-
 
 /// Appends external `.s` modules owned by `blob` after peephole/LIR passes have finished
 /// optimizing the Aun-generated portion of the overlay assembly.
@@ -2126,7 +2128,6 @@ pub fn emit_overlay_z80_lir(
     Ok(asm)
 }
 
-
 fn emit_naked_asm_body(
     asm: &mut LirEmission,
     program: &IrProgram,
@@ -2210,19 +2211,36 @@ mod tests {
             pub fn main() {}
         "#;
         let prog = aun_front::compile_str(0, src).expect("front");
-        for opts in [crate::CompileOptions::debug(), crate::CompileOptions::release()] {
+        for opts in [
+            crate::CompileOptions::debug(),
+            crate::CompileOptions::release(),
+        ] {
             let out = crate::compile_z80_with_options(&prog, &[], opts).expect("z80");
             assert!(
                 !out.asm_listing.contains("-128"),
                 "unexpected wrapping displacement -128:\n{}",
                 out.asm_listing
             );
-            let f125 = out.asm_listing.split("bump125:").nth(1).unwrap().split("\n\n").next().unwrap();
+            let f125 = out
+                .asm_listing
+                .split("bump125:")
+                .nth(1)
+                .unwrap()
+                .split("\n\n")
+                .next()
+                .unwrap();
             assert!(
                 f125.contains("0x007D") && !f125.contains("(ix + 125)"),
                 "bump125 should fall back to HL + 0x007D without (ix + 125):\n{f125}"
             );
-            let f124 = out.asm_listing.split("bump124:").nth(1).unwrap().split("\n\n").next().unwrap();
+            let f124 = out
+                .asm_listing
+                .split("bump124:")
+                .nth(1)
+                .unwrap()
+                .split("\n\n")
+                .next()
+                .unwrap();
             assert!(
                 f124.contains("(ix + 124)") && f124.contains("(ix + 127)"),
                 "bump124 should still use (ix + 124..127):\n{f124}"

@@ -73,8 +73,8 @@ Debug builds and `--checks=overflow` lower checked arithmetic into MIR guards be
     LD HL, (ball_state)   ; 16T, 3B (single-method machine)
     JP (HL)               ;  4T, 1B
     ```
-- **Self-Modifying Code (`#[smc]` in RAM)**:
-  - When a `machine` is marked `#[smc]` and resides in writable RAM, the transition updates the 2-byte immediate target of a `JP xxxx` instruction directly:
+- **Self-Modifying Code (`#[dispatch(patchable)]` in RAM)**:
+  - When a `machine` is marked `#[dispatch(patchable)]` and resides in writable RAM, the transition updates the 2-byte immediate target of a `JP xxxx` instruction directly:
     ```z80
     ball_step_dispatch:
         JP state_in_shooter_step  ; 10T, 3B (overwritten on transition)

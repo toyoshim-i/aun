@@ -775,8 +775,8 @@ fn ch559_mcs51_target_spaces_isr_using_extern_and_guards() {
             "address-space static",
         ),
         (
-            "target ch : mcs51 { } #[smc] machine M { state A; } fn f() {}",
-            "#[smc]",
+            "target ch : mcs51 { } #[dispatch(patchable)] machine M { state A; } fn f() {}",
+            "#[dispatch(patchable)]",
         ),
         (
             "target ch : mcs51 { } fn f() { io_out(0x10u8, 1u8); }",
@@ -3164,6 +3164,40 @@ fn issue190_hot_attribute_and_likely_unlikely_branch_hints() {
         assert!(
             crate::compile_str(0, bad).is_err(),
             "expected error for invalid #190 syntax: {bad}"
+        );
+    }
+}
+
+#[test]
+fn issue188_dispatch_patchable_and_obsolete_smc_diagnostic() {
+    let ok = r#"
+        #[dispatch(patchable)]
+        machine M {
+            state A;
+            state B;
+            transitions { A -> B; }
+        }
+        pub fn main() {}
+    "#;
+    let prog = crate::compile_str(0, ok).expect("#[dispatch(patchable)] must succeed");
+    assert!(prog.machines[0].smc, "expected MachineDef::smc == true");
+
+    for (bad, needle) in [
+        ("#[smc] machine M { state A; } pub fn main() {}", "obsolete"),
+        ("#[smc] pub fn f() {}", "obsolete"),
+        (
+            "#[dispatch] machine M { state A; } pub fn main() {}",
+            "expects `patchable`",
+        ),
+        (
+            "#[dispatch(unknown)] machine M { state A; } pub fn main() {}",
+            "expects `patchable`",
+        ),
+    ] {
+        let errs = crate::compile_str(0, bad).expect_err(&format!("expected error for: {bad}"));
+        assert!(
+            errs.iter().any(|d| d.message.contains(needle)),
+            "expected `{needle}` in diagnostics for `{bad}`, got: {errs:?}"
         );
     }
 }

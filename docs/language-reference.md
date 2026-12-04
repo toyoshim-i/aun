@@ -440,7 +440,7 @@ pub fn step_ball_fast(b: &mut Ball in HL) -> u8 in A clobbers(A, B, C, H, L, F) 
 - `asm!` accepts one or more string literals (joined with newlines), `in("reg") expr`, `out("reg") mut_place`, and `clobbers(...)`.
 - Template interpolations resolve at compile time: `{G_STATE}`, `{G_STATE.field}`, `{offset_of(Type, field)}`, `{sizeof(Type)}`, `{CONST}`, `{Enum::Variant}`, and `{fn_name}`.
 - Numeric (`1$:`) and dot-local (`.Ldone:`) labels are mangled uniquely per expansion site, and `;` comments are preserved in multi-line templates.
-- `#[naked]` functions declare an explicit register ABI (`p: T in REG`, `-> R in REG`, `clobbers(...)`), emit no prologue/epilogue, support inline `.db`/`.dw` data, `#[stack(N)]`, `#[wcet(NT)]`, `#[overlay(...)]`, `#[requires(...)]`, `#[export_name = "..."]`, typed `extern "asm" fn` pointers, and direct `#[smc]` `machine` state method dispatch (without passing `self` in `HL` or spilling arguments to *Uchiguri* RAM).
+- `#[naked]` functions declare an explicit register ABI (`p: T in REG`, `-> R in REG`, `clobbers(...)`), emit no prologue/epilogue, support inline `.db`/`.dw` data, `#[stack(N)]`, `#[wcet(NT)]`, `#[overlay(...)]`, `#[requires(...)]`, `#[export_name = "..."]`, typed `extern "asm" fn` pointers, and direct `#[dispatch(patchable)]` `machine` state method dispatch (without passing `self` in `HL` or spilling arguments to *Uchiguri* RAM).
 
 ---
 
@@ -451,8 +451,8 @@ pub fn step_ball_fast(b: &mut Ball in HL) -> u8 in A clobbers(A, B, C, H, L, F) 
 | `#[layout(soa, align(N))]` / `#[layout(align(N))]` | `Pool` / `static` | Aligns storage to `N` bytes and (with `soa` on `Pool<Struct, N>`) lays out each struct field as a separate contiguous array (see 4.3) |
 | `#[align(N)]` | `static` / `struct` | Forces address alignment to power-of-two `N` |
 | `#[strict_transitions]` | `mod` / `machine` | Forbids dynamic `.goto()`; requires statically narrowed transitions |
-| `#[smc]` | `machine` / `fn` | Permits self-modifying code (`JP xxxx` dispatch) when placed in RAM |
-| `#[naked]` | `fn` / `state` method | Emits a raw assembly body with declared register ABI (`p: T in REG`, `-> R in REG`, `clobbers(...)`), usable as `pub fn`, typed fn pointer target, and direct `#[smc]` state method |
+| `#[dispatch(patchable)]` | `machine` | Permits RAM-resident patchable jump-table dispatch (`JP xxxx` on Z80; rejected on Harvard ROM targets such as MCS-51) |
+| `#[naked]` | `fn` / `state` method | Emits a raw assembly body with declared register ABI (`p: T in REG`, `-> R in REG`, `clobbers(...)`), usable as `pub fn`, typed fn pointer target, and direct `#[dispatch(patchable)]` state method |
 | `#[inline]` / `#[inline(always\|never)]` | `fn` | Overrides automatic inlining heuristic (`always` forces inlining up to budget; `never` keeps out-of-line) |
 | `#[hot]` / `#[cold]` | `fn` | Marks a function as speed-critical (`#[hot]`, prioritizes inlining in `speed` mode) or rarely executed (`#[cold]`, never inlined); mutually exclusive |
 | `#[reentrant]` / `#[reentrant(max_depth = N)]` | `fn` | Allows recursion / main+ISR sharing; with `max_depth = N` (`1..=255`) and a terminating entry `if !recursion_budget_ok() { return ...; }` guard, enforces a finite recursion depth counter so static stack analysis proves a finite stack bound |

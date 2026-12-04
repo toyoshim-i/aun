@@ -44,7 +44,8 @@ pub(super) fn emit_bcd_from_int_helper(asm: &mut LirEmission, int: IntType, digi
         2 => 3,
         _ => 5,
     });
-    asm.emit_item(crate::lir::LirItem::Label(name.clone())).unwrap();
+    asm.emit_item(crate::lir::LirItem::Label(name.clone()))
+        .unwrap();
     if int.byte_size() == 4 {
         emit_inst!(asm, Ld, b::r8(Reg8::A), b::imm(0)).unwrap();
         if int.is_signed() {
@@ -102,7 +103,8 @@ pub(super) fn emit_bcd_from_int_helper(asm: &mut LirEmission, int: IntType, digi
             let lp = format!("{name}_lp{offset}");
             asm.emit_item(crate::lir::LirItem::Label(entry)).unwrap();
             emit_inst!(asm, Ld, b::r8(Reg8::B), b::imm(8)).unwrap();
-            asm.emit_item(crate::lir::LirItem::Label(lp.clone())).unwrap();
+            asm.emit_item(crate::lir::LirItem::Label(lp.clone()))
+                .unwrap();
             emit_inst!(
                 asm,
                 Sla,
@@ -117,7 +119,8 @@ pub(super) fn emit_bcd_from_int_helper(asm: &mut LirEmission, int: IntType, digi
             }
             emit_inst!(asm, Djnz, b::arg(&lp)).unwrap();
         }
-        asm.emit_item(crate::lir::LirItem::Label(done_loops)).unwrap();
+        asm.emit_item(crate::lir::LirItem::Label(done_loops))
+            .unwrap();
         emit_inst!(asm, Push, b::r16(Reg16::BC)).unwrap();
         emit_inst!(asm, Push, b::r16(Reg16::DE)).unwrap();
         emit_inst!(asm, Push, b::r16(Reg16::HL)).unwrap();
@@ -228,7 +231,8 @@ pub(super) fn emit_bcd_from_int_helper(asm: &mut LirEmission, int: IntType, digi
             asm.emit_item(crate::lir::LirItem::Label(full16)).unwrap();
             emit_inst!(asm, Ld, b::r16(Reg16::BC), b::imm(16 * 256)).unwrap();
         }
-        asm.emit_item(crate::lir::LirItem::Label(lp.clone())).unwrap();
+        asm.emit_item(crate::lir::LirItem::Label(lp.clone()))
+            .unwrap();
         emit_inst!(asm, Add, b::r16(Reg16::HL), b::r16(Reg16::HL)).unwrap();
         for reg in ["e", "d", "c"].iter().take(usize::from(active)) {
             emit_inst!(asm, Ld, b::r8(Reg8::A), b::arg(&reg)).unwrap();
@@ -355,7 +359,8 @@ pub(super) fn emit_bcd_to_ascii_fast(
         let lp = format!("{fname}_lp");
         if full_bytes > 1 {
             emit_inst!(asm, Ld, b::r8(Reg8::B), b::imm(u16::from(full_bytes))).unwrap();
-            asm.emit_item(crate::lir::LirItem::Label(lp.clone())).unwrap();
+            asm.emit_item(crate::lir::LirItem::Label(lp.clone()))
+                .unwrap();
         }
         emit_inst!(asm, Ld, b::r8(Reg8::A), b::mem(b::r16(Reg16::HL))).unwrap();
         emit_inst!(asm, Ld, b::r8(Reg8::C), b::r8(Reg8::A)).unwrap();
@@ -398,7 +403,8 @@ pub(super) fn emit_bcd_digit_count_fast(asm: &mut LirEmission, fname: &str, digi
     let lp = format!("{fname}_lp");
     let found = format!("{fname}_fd");
     emit_inst!(asm, Ld, b::r8(Reg8::B), b::imm(u16::from(bytes))).unwrap();
-    asm.emit_item(crate::lir::LirItem::Label(lp.clone())).unwrap();
+    asm.emit_item(crate::lir::LirItem::Label(lp.clone()))
+        .unwrap();
     emit_inst!(asm, Ld, b::r8(Reg8::A), b::mem(b::r16(Reg16::HL))).unwrap();
     emit_inst!(asm, Or, b::r8(Reg8::A)).unwrap();
     emit_inst!(asm, Jr, b::symbol("nz".to_string()), b::arg(&found)).unwrap();
@@ -435,8 +441,10 @@ impl EmitCtx<'_> {
         {
             // Keep local Uchiguri base symbols visible to LIR dead-store elimination by
             // folding `+ top_off` into the immediate only for globals (or `top_off == 0`).
-            let l_fold = top_off == 0 || !lu || self.layout.global_addrs.values().any(|&ga| ga == la);
-            let r_fold = top_off == 0 || !ru || self.layout.global_addrs.values().any(|&ga| ga == ra);
+            let l_fold =
+                top_off == 0 || !lu || self.layout.global_addrs.values().any(|&ga| ga == la);
+            let r_fold =
+                top_off == 0 || !ru || self.layout.global_addrs.values().any(|&ga| ga == ra);
             let l_imm = self.fmt_addr_imm(if l_fold { la.wrapping_add(top_off) } else { la }, lu);
             let r_imm = self.fmt_addr_imm(if r_fold { ra.wrapping_add(top_off) } else { ra }, ru);
             emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::arg(&l_imm)).unwrap();
@@ -561,8 +569,8 @@ impl EmitCtx<'_> {
                         let o_fold = top_off == 0
                             || !ou
                             || self.layout.global_addrs.values().any(|&ga| ga == oa);
-                        let o_imm =
-                            self.fmt_addr_imm(if o_fold { oa.wrapping_add(top_off) } else { oa }, ou);
+                        let o_imm = self
+                            .fmt_addr_imm(if o_fold { oa.wrapping_add(top_off) } else { oa }, ou);
                         emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::arg(&o_imm)).unwrap();
                         if !o_fold {
                             for _ in 0..top_off {
@@ -587,9 +595,8 @@ impl EmitCtx<'_> {
                 if let (Some(&(va, vu)), Some(&(oa, ou))) =
                     (self.const_addrs.get(&val), self.const_addrs.get(&out))
                 {
-                    let v_fold = offset == 0
-                        || !vu
-                        || self.layout.global_addrs.values().any(|&ga| ga == va);
+                    let v_fold =
+                        offset == 0 || !vu || self.layout.global_addrs.values().any(|&ga| ga == va);
                     let v_imm = self.fmt_addr_imm(
                         if v_fold {
                             va.wrapping_add(u16::from(offset))

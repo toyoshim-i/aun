@@ -34,7 +34,9 @@ pub fn detect_render_mode(args: &[String]) -> RenderMode {
 
 pub fn classify_error_code(msg: &str) -> Option<&'static str> {
     let lower = msg.to_ascii_lowercase();
-    if lower.contains("mixed-width")
+    if lower.contains("#[smc]") && lower.contains("obsolete") {
+        Some("O001")
+    } else if lower.contains("mixed-width")
         || (lower.contains("type mismatch")
             && (lower.contains("u8")
                 || lower.contains("i8")
@@ -134,7 +136,7 @@ mod tests {
         let guides = engine.list_topics(Some("guide"));
         assert_eq!(guides.len(), 11, "expected 11 guide pages: {guides:?}");
         let rules = engine.list_topics(Some("rule"));
-        assert_eq!(rules.len(), 10, "expected 10 rule pages: {rules:?}");
+        assert_eq!(rules.len(), 11, "expected 11 rule pages: {rules:?}");
 
         let overview = engine
             .guide(None, RenderMode::Agent)
@@ -164,7 +166,9 @@ mod tests {
             .expect("language-reference should render");
         assert!(lang.contains("Second-Class References"));
         assert!(lang.contains("bcd<N>"));
-        let bcd=engine.guide(Some("bcd"),RenderMode::Agent).expect("BCD guide should render");
+        let bcd = engine
+            .guide(Some("bcd"), RenderMode::Agent)
+            .expect("BCD guide should render");
         assert!(bcd.contains("Odd digit counts"));
         assert!(bcd.contains("even width"));
         assert!(bcd.contains("InvalidBcd"));
@@ -191,7 +195,11 @@ mod tests {
     #[test]
     fn diagnostic_hints_map_to_rule_pages() {
         let engine = create_doc_engine();
-        let h1 = diagnostic_hint(&engine, "mixed-width arithmetic between u8 and u16", RenderMode::Agent);
+        let h1 = diagnostic_hint(
+            &engine,
+            "mixed-width arithmetic between u8 and u16",
+            RenderMode::Agent,
+        );
         assert_eq!(h1.as_deref(), Some("Help: run 'aun explain E001'"));
 
         let h2 = diagnostic_hint(
@@ -234,6 +242,17 @@ mod tests {
             RenderMode::Agent,
         );
         assert_eq!(h9.as_deref(), Some("Help: run 'aun explain E009'"));
+
+        let o1 = diagnostic_hint(
+            &engine,
+            "`#[smc]` is obsolete; use `#[dispatch(patchable)]` instead",
+            RenderMode::Agent,
+        );
+        assert_eq!(o1.as_deref(), Some("Help: run 'aun explain O001'"));
+        let o1_doc = engine
+            .explain("O001", RenderMode::Agent)
+            .expect("O001 explain should render");
+        assert!(o1_doc.contains("#[dispatch(patchable)]"));
     }
 
     #[test]

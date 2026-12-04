@@ -2,9 +2,9 @@
 
 mod input;
 pub(crate) mod typed;
-pub(crate) use input::{AssemblyInput, initializer_rom, startup_initializer};
-use input::InputLine;
 use crate::lir::{Cond, LirInst};
+use input::InputLine;
+pub(crate) use input::{AssemblyInput, initializer_rom, startup_initializer};
 
 use std::collections::{HashMap, HashSet};
 
@@ -26,16 +26,46 @@ pub(crate) enum ParsedLine {
     ExtScope(Option<usize>),
     Globl(Vec<String>),
     Area(bool /* is_data */),
-    Org { expr: String, line_no: usize },
-    Equ { name: String, expr: String, line_no: usize, is_global: bool },
-    Label { name: String, is_global: bool },
+    Org {
+        expr: String,
+        line_no: usize,
+    },
+    Equ {
+        name: String,
+        expr: String,
+        line_no: usize,
+        is_global: bool,
+    },
+    Label {
+        name: String,
+        is_global: bool,
+    },
     LocalLabel(String),
-    Db { items: Vec<String>, line_no: usize },
-    Dw { items: Vec<String>, line_no: usize },
-    Ds { expr: String, line_no: usize },
-    Align { expr: String, line_no: usize },
-    Inst { mnemonic: String, operands: Vec<String>, line_no: usize },
-    TypedInst { inst: LirInst, line_no: usize },
+    Db {
+        items: Vec<String>,
+        line_no: usize,
+    },
+    Dw {
+        items: Vec<String>,
+        line_no: usize,
+    },
+    Ds {
+        expr: String,
+        line_no: usize,
+    },
+    Align {
+        expr: String,
+        line_no: usize,
+    },
+    Inst {
+        mnemonic: String,
+        operands: Vec<String>,
+        line_no: usize,
+    },
+    TypedInst {
+        inst: LirInst,
+        line_no: usize,
+    },
 }
 
 fn private_sym_key(ext_file: usize, name: &str) -> String {
@@ -203,7 +233,8 @@ pub fn measure_code_profile(src: &str, start_pc: u16) -> Option<CodeProfile> {
             }
             ParsedLine::Align { expr, .. } => {
                 let cur_pc = if in_data_area { ram_pc } else { pc };
-                let align_val = eval_expr_in(expr, &eval_syms, &current_scope, None, cur_pc).ok()?;
+                let align_val =
+                    eval_expr_in(expr, &eval_syms, &current_scope, None, cur_pc).ok()?;
                 if align_val <= 0 {
                     return None;
                 }
@@ -218,19 +249,30 @@ pub fn measure_code_profile(src: &str, start_pc: u16) -> Option<CodeProfile> {
                     pc = pc.wrapping_add(pad);
                 }
             }
-            ParsedLine::TypedInst {inst,..} => {
-                let size=inst.byte_len() as u16;
-                if in_data_area {ram_pc=ram_pc.wrapping_add(size)} else {
-                    if first_align.is_none(){prefix_bytes+=usize::from(size)}
-                    pc=pc.wrapping_add(size);
+            ParsedLine::TypedInst { inst, .. } => {
+                let size = inst.byte_len() as u16;
+                if in_data_area {
+                    ram_pc = ram_pc.wrapping_add(size)
+                } else {
+                    if first_align.is_none() {
+                        prefix_bytes += usize::from(size)
+                    }
+                    pc = pc.wrapping_add(size);
                 }
             }
             ParsedLine::Inst {
                 mnemonic, operands, ..
             } => {
-                let (sz, _) =
-                    encode_inst(mnemonic, operands, pc, &eval_syms, &current_scope, None, false)
-                        .ok()?;
+                let (sz, _) = encode_inst(
+                    mnemonic,
+                    operands,
+                    pc,
+                    &eval_syms,
+                    &current_scope,
+                    None,
+                    false,
+                )
+                .ok()?;
                 if in_data_area {
                     ram_pc = ram_pc.wrapping_add(sz.len() as u16);
                 } else {
@@ -262,10 +304,10 @@ pub fn measure_code_advance(src: &str, start_pc: u16) -> Option<u16> {
     measure_parsed_advance(&lines, start_pc)
 }
 
-pub(crate) fn measure_input_advance(input:&AssemblyInput,start_pc:u16)->Option<u16>{
-    measure_parsed_advance(&input.parse().ok()?,start_pc)
+pub(crate) fn measure_input_advance(input: &AssemblyInput, start_pc: u16) -> Option<u16> {
+    measure_parsed_advance(&input.parse().ok()?, start_pc)
 }
-fn measure_parsed_advance(lines:&[ParsedLine],start_pc:u16)->Option<u16>{
+fn measure_parsed_advance(lines: &[ParsedLine], start_pc: u16) -> Option<u16> {
     let mut pc = start_pc;
     let mut ram_pc = 0u16;
     let mut in_data_area = false;
@@ -280,7 +322,8 @@ fn measure_parsed_advance(lines:&[ParsedLine],start_pc:u16)->Option<u16>{
             }
             ParsedLine::Org { expr, .. } => {
                 let cur_pc = if in_data_area { ram_pc } else { pc };
-                let addr = eval_expr_in(expr, &eval_syms, &current_scope, None, cur_pc).ok()? as u16;
+                let addr =
+                    eval_expr_in(expr, &eval_syms, &current_scope, None, cur_pc).ok()? as u16;
                 if in_data_area {
                     ram_pc = addr;
                 } else {
@@ -336,16 +379,27 @@ fn measure_parsed_advance(lines:&[ParsedLine],start_pc:u16)->Option<u16>{
                     pc = pc.wrapping_add(pad);
                 }
             }
-            ParsedLine::TypedInst {inst,..} => {
-                let size=inst.byte_len() as u16;
-                if in_data_area {ram_pc=ram_pc.wrapping_add(size)} else {pc=pc.wrapping_add(size)}
+            ParsedLine::TypedInst { inst, .. } => {
+                let size = inst.byte_len() as u16;
+                if in_data_area {
+                    ram_pc = ram_pc.wrapping_add(size)
+                } else {
+                    pc = pc.wrapping_add(size)
+                }
             }
             ParsedLine::Inst {
                 mnemonic, operands, ..
             } => {
-                let (sz, _) =
-                    encode_inst(mnemonic, operands, pc, &eval_syms, &current_scope, None, false)
-                        .ok()?;
+                let (sz, _) = encode_inst(
+                    mnemonic,
+                    operands,
+                    pc,
+                    &eval_syms,
+                    &current_scope,
+                    None,
+                    false,
+                )
+                .ok()?;
                 if in_data_area {
                     ram_pc = ram_pc.wrapping_add(sz.len() as u16);
                 } else {
@@ -395,16 +449,34 @@ pub fn assemble_z80_with_ram_and_externs(
     initial_ram_pc: u16,
     implicit_global_externs: &HashSet<String>,
 ) -> Result<AsmOutput, String> {
-    assemble_parsed(parse_lines(src)?, default_origin, initial_ram_pc, implicit_global_externs)
+    assemble_parsed(
+        parse_lines(src)?,
+        default_origin,
+        initial_ram_pc,
+        implicit_global_externs,
+    )
 }
 
-pub(crate) fn assemble_input(input: &AssemblyInput, default_origin:u16, initial_ram_pc:u16,
-    implicit_global_externs:&HashSet<String>) -> Result<AsmOutput,String> {
-    assemble_parsed(input.parse()?, default_origin, initial_ram_pc, implicit_global_externs)
+pub(crate) fn assemble_input(
+    input: &AssemblyInput,
+    default_origin: u16,
+    initial_ram_pc: u16,
+    implicit_global_externs: &HashSet<String>,
+) -> Result<AsmOutput, String> {
+    assemble_parsed(
+        input.parse()?,
+        default_origin,
+        initial_ram_pc,
+        implicit_global_externs,
+    )
 }
 
-fn assemble_parsed(mut lines: Vec<ParsedLine>, default_origin:u16, initial_ram_pc:u16,
-    implicit_global_externs:&HashSet<String>) -> Result<AsmOutput,String> {
+fn assemble_parsed(
+    mut lines: Vec<ParsedLine>,
+    default_origin: u16,
+    initial_ram_pc: u16,
+    implicit_global_externs: &HashSet<String>,
+) -> Result<AsmOutput, String> {
     let mut eval_syms: HashMap<String, i32>;
 
     // Pre-scan external file `.globl` exports so single-colon `label:` and `NAME = expr`
@@ -440,7 +512,9 @@ fn assemble_parsed(mut lines: Vec<ParsedLine>, default_origin:u16, initial_ram_p
             match item {
                 ParsedLine::ExtScope(f) => scan_ext = *f,
                 ParsedLine::Label { name, is_global }
-                | ParsedLine::Equ { name, is_global, .. } => {
+                | ParsedLine::Equ {
+                    name, is_global, ..
+                } => {
                     if let Some(fid) = scan_ext {
                         if *is_global || file_globls.get(&fid).is_some_and(|g| g.contains(name)) {
                             explicit_global_defs.insert(name.clone());
@@ -470,7 +544,7 @@ fn assemble_parsed(mut lines: Vec<ParsedLine>, default_origin:u16, initial_ram_p
     };
 
     // Iterative Pass 1 + JP -> JR branch relaxation for intra-function basic-block labels.
-    // Never relaxes `jp` targeting external/function symbols (preserves #[smc] 3-byte `jp` stubs!).
+    // Never relaxes `jp` targeting external/function symbols (preserves #[dispatch(patchable)] 3-byte `jp` stubs!).
     let mut origin;
     loop {
         eval_syms = HashMap::new();
@@ -498,7 +572,8 @@ fn assemble_parsed(mut lines: Vec<ParsedLine>, default_origin:u16, initial_ram_p
                 ParsedLine::Org { expr, line_no } => {
                     let cur_pc = if in_data_area { ram_pc } else { pc };
                     let addr = eval_expr_in(expr, &eval_syms, &current_scope, cur_ext_file, cur_pc)
-                        .map_err(|e| format!("line {line_no}: {e}"))? as u16;
+                        .map_err(|e| format!("line {line_no}: {e}"))?
+                        as u16;
                     if in_data_area {
                         ram_pc = addr;
                     } else {
@@ -584,8 +659,9 @@ fn assemble_parsed(mut lines: Vec<ParsedLine>, default_origin:u16, initial_ram_p
                 }
                 ParsedLine::Align { expr, line_no } => {
                     let cur_pc = if in_data_area { ram_pc } else { pc };
-                    let pad = compute_align_pad(expr, &eval_syms, &current_scope, cur_ext_file, cur_pc)
-                        .map_err(|e| format!("line {line_no}: {e}"))?;
+                    let pad =
+                        compute_align_pad(expr, &eval_syms, &current_scope, cur_ext_file, cur_pc)
+                            .map_err(|e| format!("line {line_no}: {e}"))?;
                     if in_data_area {
                         ram_pc = ram_pc.wrapping_add(pad);
                     } else {
@@ -595,11 +671,16 @@ fn assemble_parsed(mut lines: Vec<ParsedLine>, default_origin:u16, initial_ram_p
                         pc = pc.wrapping_add(pad);
                     }
                 }
-                    ParsedLine::TypedInst {inst,..} => {
-                    let size=inst.byte_len() as u16;
-                    if in_data_area {ram_pc=ram_pc.wrapping_add(size)} else {emitted_any=true;pc=pc.wrapping_add(size)}
+                ParsedLine::TypedInst { inst, .. } => {
+                    let size = inst.byte_len() as u16;
+                    if in_data_area {
+                        ram_pc = ram_pc.wrapping_add(size)
+                    } else {
+                        emitted_any = true;
+                        pc = pc.wrapping_add(size)
+                    }
                 }
-            ParsedLine::Inst {
+                ParsedLine::Inst {
                     mnemonic,
                     operands,
                     line_no,
@@ -721,49 +802,61 @@ fn assemble_parsed(mut lines: Vec<ParsedLine>, default_origin:u16, initial_ram_p
                         pc2 = pc2.wrapping_add(pad);
                     }
                 }
-                    ParsedLine::TypedInst {inst,..} => {
-                    let old_len=inst.byte_len() as u16;
+                ParsedLine::TypedInst { inst, .. } => {
+                    let old_len = inst.byte_len() as u16;
                     if !in_data2
-                        && let LirInst::Jp {cond,target}=inst
-                            && matches!(cond,None|Some(Cond::NZ|Cond::Z|Cond::NC|Cond::C))
-                                && !scope2.contains("_disp_") && !scope2.starts_with("ovl_")
-                                && target.rsplit_once("_bb").is_some_and(|(_,d)|!d.is_empty()&&d.bytes().all(|b|b.is_ascii_digit()))
-                                && let Some(&addr)=eval_syms.get(target) {
-                                let rel=addr-(i32::from(pc2)+2);
-                                if (-120..=120).contains(&rel) {*inst=LirInst::Jr{cond:*cond,target:target.clone()};relaxed_any=true;}
-                            }
-                    if in_data2 {ram_pc2=ram_pc2.wrapping_add(old_len)} else {pc2=pc2.wrapping_add(old_len)}
+                        && let LirInst::Jp { cond, target } = inst
+                        && matches!(cond, None | Some(Cond::NZ | Cond::Z | Cond::NC | Cond::C))
+                        && !scope2.contains("_disp_")
+                        && !scope2.starts_with("ovl_")
+                        && target.rsplit_once("_bb").is_some_and(|(_, d)| {
+                            !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit())
+                        })
+                        && let Some(&addr) = eval_syms.get(target)
+                    {
+                        let rel = addr - (i32::from(pc2) + 2);
+                        if (-120..=120).contains(&rel) {
+                            *inst = LirInst::Jr {
+                                cond: *cond,
+                                target: target.clone(),
+                            };
+                            relaxed_any = true;
+                        }
+                    }
+                    if in_data2 {
+                        ram_pc2 = ram_pc2.wrapping_add(old_len)
+                    } else {
+                        pc2 = pc2.wrapping_add(old_len)
+                    }
                 }
-            ParsedLine::Inst {
-                    mnemonic,
-                    operands,
-                    ..
+                ParsedLine::Inst {
+                    mnemonic, operands, ..
                 } => {
-                    let old_len =
-                        encode_inst(mnemonic, operands, pc2, &eval_syms, &scope2, cur_ext2, false)
-                            .map(|(b, _)| b.len() as u16)
-                            .unwrap_or(0);
+                    let old_len = encode_inst(
+                        mnemonic, operands, pc2, &eval_syms, &scope2, cur_ext2, false,
+                    )
+                    .map(|(b, _)| b.len() as u16)
+                    .unwrap_or(0);
                     if !in_data2 && mnemonic == "jp" {
-                        let target_opt = if operands.len() == 1
-                            && !operands[0].eq_ignore_ascii_case("(hl)")
-                        {
-                            Some(operands[0].as_str())
-                        } else if operands.len() == 2
-                            && matches!(
-                                operands[0].to_ascii_lowercase().as_str(),
-                                "nz" | "z" | "nc" | "c"
-                            )
-                        {
-                            Some(operands[1].as_str())
-                        } else {
-                            None
-                        };
+                        let target_opt =
+                            if operands.len() == 1 && !operands[0].eq_ignore_ascii_case("(hl)") {
+                                Some(operands[0].as_str())
+                            } else if operands.len() == 2
+                                && matches!(
+                                    operands[0].to_ascii_lowercase().as_str(),
+                                    "nz" | "z" | "nc" | "c"
+                                )
+                            {
+                                Some(operands[1].as_str())
+                            } else {
+                                None
+                            };
                         if let Some(target) = target_opt
                             && !scope2.contains("_disp_")
                             && !scope2.starts_with("ovl_")
-                            && target
-                                .rsplit_once("_bb")
-                                .is_some_and(|(_, d)| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+                            && target.rsplit_once("_bb").is_some_and(|(_, d)| {
+                                !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit())
+                            })
                             && let Some(&taddr) = eval_syms.get(target)
                         {
                             let rel = taddr - (pc2 as i32 + 2);
@@ -874,12 +967,17 @@ fn assemble_parsed(mut lines: Vec<ParsedLine>, default_origin:u16, initial_ram_p
                     pc = pc.wrapping_add(pad);
                 }
             }
-            ParsedLine::TypedInst {inst,line_no} => {
-                let (enc,ts)=typed::encode_lir(inst,pc,&eval_syms,&current_scope,cur_ext_file,true)
-                    .map_err(|e|format!("line {line_no}: {e}"))?;
-                if in_data_area {ram_pc=ram_pc.wrapping_add(enc.len() as u16)} else {
-                    inst_tstates.push((pc,ts));pc=pc.wrapping_add(enc.len() as u16);
-                    total_tstates+=u32::from(ts);bytes.extend(enc);
+            ParsedLine::TypedInst { inst, line_no } => {
+                let (enc, ts) =
+                    typed::encode_lir(inst, pc, &eval_syms, &current_scope, cur_ext_file, true)
+                        .map_err(|e| format!("line {line_no}: {e}"))?;
+                if in_data_area {
+                    ram_pc = ram_pc.wrapping_add(enc.len() as u16)
+                } else {
+                    inst_tstates.push((pc, ts));
+                    pc = pc.wrapping_add(enc.len() as u16);
+                    total_tstates += u32::from(ts);
+                    bytes.extend(enc);
                 }
             }
             ParsedLine::Inst {
@@ -1024,10 +1122,16 @@ fn parse_ascii_bytes(tail: &str, nul_term: bool) -> Result<Vec<String>, String> 
 }
 
 pub(crate) fn parse_lines(src: &str) -> Result<Vec<ParsedLine>, String> {
-    parse_inputs(src.lines().enumerate().map(|(i,s)|(i+1,InputLine::Text(s.into()))))
+    parse_inputs(
+        src.lines()
+            .enumerate()
+            .map(|(i, s)| (i + 1, InputLine::Text(s.into()))),
+    )
 }
 
-fn parse_inputs(inputs: impl IntoIterator<Item=(usize,InputLine)>) -> Result<Vec<ParsedLine>,String> {
+fn parse_inputs(
+    inputs: impl IntoIterator<Item = (usize, InputLine)>,
+) -> Result<Vec<ParsedLine>, String> {
     let mut out = Vec::new();
     let mut defined_syms: HashSet<String> = HashSet::new();
     let mut file_defined_syms: HashMap<usize, HashSet<String>> = HashMap::new();
@@ -1037,11 +1141,14 @@ fn parse_inputs(inputs: impl IntoIterator<Item=(usize,InputLine)>) -> Result<Vec
     for (line_no, input) in inputs {
         let raw_line = match input {
             InputLine::Parsed(line) => {
-                if cond_stack.last().is_some_and(|&(active,_)| !active) {continue}
+                if cond_stack.last().is_some_and(|&(active, _)| !active) {
+                    continue;
+                }
                 if let ParsedLine::Label { name, .. } | ParsedLine::Equ { name, .. } = &line {
                     defined_syms.insert(name.clone());
                 }
-                out.push(line);continue;
+                out.push(line);
+                continue;
             }
             InputLine::Text(text) => text,
         };
@@ -1136,7 +1243,10 @@ fn parse_inputs(inputs: impl IntoIterator<Item=(usize,InputLine)>) -> Result<Vec
             if is_global {
                 defined_syms.insert(name.clone());
             } else if let Some(fid) = cur_ext_file {
-                file_defined_syms.entry(fid).or_default().insert(name.clone());
+                file_defined_syms
+                    .entry(fid)
+                    .or_default()
+                    .insert(name.clone());
             }
             out.push(ParsedLine::Equ {
                 name,
@@ -1163,7 +1273,10 @@ fn parse_inputs(inputs: impl IntoIterator<Item=(usize,InputLine)>) -> Result<Vec
                 if is_global {
                     defined_syms.insert(name.clone());
                 } else if let Some(fid) = cur_ext_file {
-                    file_defined_syms.entry(fid).or_default().insert(name.clone());
+                    file_defined_syms
+                        .entry(fid)
+                        .or_default()
+                        .insert(name.clone());
                 }
                 out.push(ParsedLine::Equ {
                     name,
@@ -1249,13 +1362,13 @@ fn parse_inputs(inputs: impl IntoIterator<Item=(usize,InputLine)>) -> Result<Vec
                 out.push(ParsedLine::Db { items, line_no });
             }
             ".ascii" => {
-                let items = parse_ascii_bytes(tail, false)
-                    .map_err(|e| format!("line {line_no}: {e}"))?;
+                let items =
+                    parse_ascii_bytes(tail, false).map_err(|e| format!("line {line_no}: {e}"))?;
                 out.push(ParsedLine::Db { items, line_no });
             }
             ".asciz" | ".ascis" => {
-                let items = parse_ascii_bytes(tail, true)
-                    .map_err(|e| format!("line {line_no}: {e}"))?;
+                let items =
+                    parse_ascii_bytes(tail, true).map_err(|e| format!("line {line_no}: {e}"))?;
                 out.push(ParsedLine::Db { items, line_no });
             }
             ".dw" | ".word" | "dw" | "defw" => {
@@ -1465,7 +1578,11 @@ impl<'a> ExprParser<'a> {
                 if rhs < 0 {
                     return Err(format!("negative shift count `{rhs}`"));
                 }
-                lhs = if rhs >= 32 { 0 } else { lhs.wrapping_shl(rhs as u32) };
+                lhs = if rhs >= 32 {
+                    0
+                } else {
+                    lhs.wrapping_shl(rhs as u32)
+                };
             } else if self.eat_str(">>") {
                 let rhs = self.parse_add()?;
                 if rhs < 0 {
@@ -2187,9 +2304,10 @@ pub(crate) fn encode_inst(
         }
         "adc" if ops.len() == 2 => {
             if ops[0].eq_ignore_ascii_case("hl")
-                && let Some(rr) = reg16_sp_code(&ops[1]) {
-                    return Ok((vec![0xED, 0x4A | (rr << 4)], 15));
-                }
+                && let Some(rr) = reg16_sp_code(&ops[1])
+            {
+                return Ok((vec![0xED, 0x4A | (rr << 4)], 15));
+            }
             if ops[0].eq_ignore_ascii_case("a") {
                 return encode_alu8(1, &ops[1], pc, symbols, scope, ext_file, pass2);
             }
@@ -2207,9 +2325,10 @@ pub(crate) fn encode_inst(
         }
         "sbc" if ops.len() == 2 => {
             if ops[0].eq_ignore_ascii_case("hl")
-                && let Some(rr) = reg16_sp_code(&ops[1]) {
-                    return Ok((vec![0xED, 0x42 | (rr << 4)], 15));
-                }
+                && let Some(rr) = reg16_sp_code(&ops[1])
+            {
+                return Ok((vec![0xED, 0x42 | (rr << 4)], 15));
+            }
             if ops[0].eq_ignore_ascii_case("a") {
                 return encode_alu8(3, &ops[1], pc, symbols, scope, ext_file, pass2);
             }
@@ -2345,8 +2464,7 @@ pub(crate) fn encode_inst(
                 let [lo, hi] = nn.to_le_bytes();
                 Ok((vec![0xCD, lo, hi], 17))
             } else if ops.len() == 2 {
-                let cc =
-                    cc_code(&ops[0]).ok_or_else(|| format!("invalid CALL cc `{}`", ops[0]))?;
+                let cc = cc_code(&ops[0]).ok_or_else(|| format!("invalid CALL cc `{}`", ops[0]))?;
                 let nn = eval_or_zero(&ops[1], symbols, scope, ext_file, pc, pass2)? as u16;
                 let [lo, hi] = nn.to_le_bytes();
                 Ok((vec![0xC4 | (cc << 3), lo, hi], 17))
@@ -2363,7 +2481,8 @@ pub(crate) fn encode_inst(
                     .ok_or_else(|| format!("invalid OUT (C), `{}`", ops[1]))?;
                 Ok((vec![0xED, 0x41 | (r << 3)], 12))
             } else if ops[1].eq_ignore_ascii_case("a") {
-                let n = (eval_or_zero(port_inner, symbols, scope, ext_file, pc, pass2)? & 0xFF) as u8;
+                let n =
+                    (eval_or_zero(port_inner, symbols, scope, ext_file, pc, pass2)? & 0xFF) as u8;
                 Ok((vec![0xD3, n], 11))
             } else {
                 Err(format!("unsupported OUT {}, {}", ops[0], ops[1]))
@@ -2378,7 +2497,8 @@ pub(crate) fn encode_inst(
                     .ok_or_else(|| format!("invalid IN `{}`, (C)", ops[0]))?;
                 Ok((vec![0xED, 0x40 | (r << 3)], 12))
             } else if ops[0].eq_ignore_ascii_case("a") {
-                let n = (eval_or_zero(port_inner, symbols, scope, ext_file, pc, pass2)? & 0xFF) as u8;
+                let n =
+                    (eval_or_zero(port_inner, symbols, scope, ext_file, pc, pass2)? & 0xFF) as u8;
                 Ok((vec![0xDB, n], 11))
             } else {
                 Err(format!("unsupported IN {}, {}", ops[0], ops[1]))
@@ -2590,20 +2710,33 @@ mod tests {
         assert_eq!(
             &out.bytes[..28],
             &[
-                0x18, 0x00, // jr .+2
-                0x01, 21, 0x00, // ld bc, #(_chain_stub_end - _chain_stub)
-                0x3E, 0xFA, // ld a, #-6 & 0xFF
-                0x16, 0x00, // ld d, #(0 * 80)
-                0x1E, b'B', // ld e, #'A' + 1
-                0x26, 0x12, // ld h, #>0x1234
-                0x2E, 0x34, // ld l, #<0x1234
-                0x3E, 0x16, // ld a, #(1 << 4) | (0b101 ^ 0x03)
-                0x06, 0x0A, // ld b, #$0a
-                0x0E, 0x0F, // ld c, #0fh
-                0x00, 0x00, // .dw .-table (at table, so 0)
-                21, 0x00, // .dw _chain_stub_end - _chain_stub
-                0xF0, // MASK = ~0x0F & 0xFF
-                8, // 10 / 2 + 7 % 4 = 5 + 3
+                0x18,
+                0x00, // jr .+2
+                0x01,
+                21,
+                0x00, // ld bc, #(_chain_stub_end - _chain_stub)
+                0x3E,
+                0xFA, // ld a, #-6 & 0xFF
+                0x16,
+                0x00, // ld d, #(0 * 80)
+                0x1E,
+                b'B', // ld e, #'A' + 1
+                0x26,
+                0x12, // ld h, #>0x1234
+                0x2E,
+                0x34, // ld l, #<0x1234
+                0x3E,
+                0x16, // ld a, #(1 << 4) | (0b101 ^ 0x03)
+                0x06,
+                0x0A, // ld b, #$0a
+                0x0E,
+                0x0F, // ld c, #0fh
+                0x00,
+                0x00, // .dw .-table (at table, so 0)
+                21,
+                0x00,      // .dw _chain_stub_end - _chain_stub
+                0xF0,      // MASK = ~0x0F & 0xFF
+                8,         // 10 / 2 + 7 % 4 = 5 + 3
                 b'Z' >> 1, // 'Z' >> 1 = 45
             ]
         );
@@ -2681,7 +2814,8 @@ mod tests {
         ext_b:
             .ds 6
         "#;
-        let out = assemble_z80_with_ram(src, 0x0100, 0xC010).expect("header/align/ram should assemble");
+        let out =
+            assemble_z80_with_ram(src, 0x0100, 0xC010).expect("header/align/ram should assemble");
         assert_eq!(out.origin, 0x0100);
         assert_eq!(out.symbols.get("init"), Some(&0x0100));
         assert_eq!(out.symbols.get("im2_vec"), Some(&0x0200));
@@ -2707,7 +2841,8 @@ mod tests {
         my_bss:
             .ds 5
         "#;
-        let out2 = assemble_z80_with_ram(custom, 0x0100, 0xC000).expect("custom bounds should assemble");
+        let out2 =
+            assemble_z80_with_ram(custom, 0x0100, 0xC000).expect("custom bounds should assemble");
         assert_eq!(out2.symbols.get("s__DATA"), Some(&0xD000));
         assert_eq!(out2.symbols.get("l__DATA"), Some(&0x0080));
         assert_eq!(out2.symbols.get("s__BSS"), Some(&0xC000));

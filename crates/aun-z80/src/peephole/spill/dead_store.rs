@@ -153,16 +153,29 @@ fn build_private_fn_cfg(
 
 fn reg8_slot_index(op: &Operand) -> Option<usize> {
     use crate::lir::Reg8;
-    match op.value { OperandValue::Reg8(reg) => Some(match reg { Reg8::A=>0,Reg8::B=>1,Reg8::C=>2,Reg8::D=>3,Reg8::E=>4,Reg8::H=>5,Reg8::L=>6 }), _=>None }
+    match op.value {
+        OperandValue::Reg8(reg) => Some(match reg {
+            Reg8::A => 0,
+            Reg8::B => 1,
+            Reg8::C => 2,
+            Reg8::D => 3,
+            Reg8::E => 4,
+            Reg8::H => 5,
+            Reg8::L => 6,
+        }),
+        _ => None,
+    }
 }
 fn reg_byte_indices(op: &Operand) -> Option<Vec<(u16, usize)>> {
     use crate::lir::Reg16;
-    if let Some(index)=reg8_slot_index(op) { return Some(vec![(0,index)]); }
+    if let Some(index) = reg8_slot_index(op) {
+        return Some(vec![(0, index)]);
+    }
     match op.value {
-        OperandValue::Reg16(Reg16::HL)=>Some(vec![(0,6),(1,5)]),
-        OperandValue::Reg16(Reg16::DE)=>Some(vec![(0,4),(1,3)]),
-        OperandValue::Reg16(Reg16::BC)=>Some(vec![(0,2),(1,1)]),
-        _=>None,
+        OperandValue::Reg16(Reg16::HL) => Some(vec![(0, 6), (1, 5)]),
+        OperandValue::Reg16(Reg16::DE) => Some(vec![(0, 4), (1, 3)]),
+        OperandValue::Reg16(Reg16::BC) => Some(vec![(0, 2), (1, 1)]),
+        _ => None,
     }
 }
 
@@ -255,17 +268,18 @@ impl DupSpillState {
                     self.kill_addr_byte(addr.add(off));
                 }
                 if in_private_ranges(addr, uchiguri_base, ranges)
-                    && let Some(r_bytes) = reg_byte_indices(&ops[1]) {
-                        for (off, r_idx) in r_bytes {
-                            let ba = addr.add(off);
-                            let existing: Vec<MemAddr> =
-                                self.reg_bytes[r_idx].iter().copied().collect();
-                            for other in existing {
-                                self.link_equiv(ba, other);
-                            }
-                            self.reg_bytes[r_idx].insert(ba);
+                    && let Some(r_bytes) = reg_byte_indices(&ops[1])
+                {
+                    for (off, r_idx) in r_bytes {
+                        let ba = addr.add(off);
+                        let existing: Vec<MemAddr> =
+                            self.reg_bytes[r_idx].iter().copied().collect();
+                        for other in existing {
+                            self.link_equiv(ba, other);
                         }
+                        self.reg_bytes[r_idx].insert(ba);
                     }
+                }
                 return;
             }
             // Load `ld reg, (addr)`
@@ -306,7 +320,10 @@ impl DupSpillState {
             self.reg_bytes.swap(4, 6); // e <-> l
             return;
         }
-        if matches!(mnemonic.as_str(), "push" | "bit" | "cp" | "nop" | "jp" | "jr" | "ret") {
+        if matches!(
+            mnemonic.as_str(),
+            "push" | "bit" | "cp" | "nop" | "jp" | "jr" | "ret"
+        ) {
             return;
         }
         if mnemonic == "call" {
@@ -468,9 +485,9 @@ pub(in crate::peephole) fn coalesce_duplicate_private_spills(
             }
             if w == 2 {
                 !slot_access_widths.contains_key(&addr.add(1))
-                    && addr
-                        .sub_one()
-                        .is_none_or(|p| !slot_access_widths.get(&p).is_some_and(|pw| pw.contains(&2)))
+                    && addr.sub_one().is_none_or(|p| {
+                        !slot_access_widths.get(&p).is_some_and(|pw| pw.contains(&2))
+                    })
             } else {
                 addr.sub_one()
                     .is_none_or(|p| !slot_access_widths.get(&p).is_some_and(|pw| pw.contains(&2)))
@@ -512,7 +529,9 @@ pub(in crate::peephole) fn coalesce_duplicate_private_spills(
                         {
                             s0.iter()
                                 .copied()
-                                .filter(|&y| y != addr && s1.contains(&y.add(1)) && clean_slot(y, 2))
+                                .filter(|&y| {
+                                    y != addr && s1.contains(&y.add(1)) && clean_slot(y, 2)
+                                })
                                 .collect()
                         } else {
                             Vec::new()
@@ -549,7 +568,8 @@ pub(in crate::peephole) fn coalesce_duplicate_private_spills(
             }
         };
         let is_sb = |addr: MemAddr, w: u16| -> bool {
-            fn_name.and_then(|name| fn_sb_ranges.get(name))
+            fn_name
+                .and_then(|name| fn_sb_ranges.get(name))
                 .is_some_and(|&(lo, hi)| addr_in_sb(addr, uchiguri_base, w, lo, hi))
         };
         let rank_slot = |addr: MemAddr, w: u16| -> (u8, u8, u16) {
@@ -572,7 +592,13 @@ pub(in crate::peephole) fn coalesce_duplicate_private_spills(
                 .min_by_key(|&y| rank_slot(y, w))
                 && let RuleKind::Inst { ops, .. } = &kinds[idx]
             {
-                replace_line.insert(idx, LirLine::from(b::build(b::Opcode::Ld, vec![b::arg(&(ops[0])), b::mem(b::arg(&(best_y.format_imm())))])));
+                replace_line.insert(
+                    idx,
+                    LirLine::from(b::build(
+                        b::Opcode::Ld,
+                        vec![b::arg(&(ops[0])), b::mem(b::arg(&(best_y.format_imm())))],
+                    )),
+                );
                 changed = true;
             }
         }
@@ -707,14 +733,15 @@ pub(in crate::peephole) fn eliminate_dead_scratch_stores(
                             changed = true;
                             let reg = ops[1].to_ascii_lowercase();
                             let next_surviving = ((idx + 1)..end).find(|&ni| {
-                                !matches!(kinds[ni], RuleKind::EmptyOrComment)
-                                    && !drop[ni - start]
+                                !matches!(kinds[ni], RuleKind::EmptyOrComment) && !drop[ni - start]
                             });
-                            let next_overwrites = next_surviving.is_some_and(|ni| {
-                                match &kinds[ni] {
+                            let next_overwrites =
+                                next_surviving.is_some_and(|ni| match &kinds[ni] {
                                     RuleKind::Inst {
                                         mnemonic: nm,
-                                        ops: nops, .. } => {
+                                        ops: nops,
+                                        ..
+                                    } => {
                                         (nm == "ld"
                                             && nops.len() == 2
                                             && nops[0].eq_ignore_ascii_case(&reg)
@@ -728,8 +755,7 @@ pub(in crate::peephole) fn eliminate_dead_scratch_stores(
                                                 && reg == "a")
                                     }
                                     _ => false,
-                                }
-                            });
+                                });
                             let reg_dead = next_overwrites
                                 || match reg.as_str() {
                                     "a" => reg_a_dead_after(&kinds[..end], &label_pos, idx + 1),
@@ -743,7 +769,9 @@ pub(in crate::peephole) fn eliminate_dead_scratch_stores(
                                 && !drop[prev_inst - start]
                                 && let RuleKind::Inst {
                                     mnemonic: pm,
-                                    ops: pops, .. } = &kinds[prev_inst]
+                                    ops: pops,
+                                    ..
+                                } = &kinds[prev_inst]
                                 && ((pm == "ld"
                                     && pops.len() == 2
                                     && pops[0].eq_ignore_ascii_case(&reg)
@@ -906,8 +934,7 @@ pub(in crate::peephole) fn eliminate_dead_bb_scratch_stores(
                             continue;
                         }
                         if let Some(t) = ops.last() {
-                            if is_bb_label(t)
-                                || is_pure_bb_branch_stub(&kinds, &label_pos, t, end)
+                            if is_bb_label(t) || is_pure_bb_branch_stub(&kinds, &label_pos, t, end)
                             {
                                 continue;
                             } else if let Some((tl, ta)) = live_at_label.get(t.as_str()) {
@@ -1085,11 +1112,21 @@ pub(in crate::peephole) fn coalesce_forward_store_copies(
                     RuleKind::Label(_) | RuleKind::Directive => break,
                     RuleKind::Inst {
                         mnemonic: km,
-                        ops: kops, .. } => {
+                        ops: kops,
+                        ..
+                    } => {
                         if matches!(
                             km.as_str(),
-                            "jp" | "jr" | "djnz" | "call" | "ret" | "reti" | "retn" | "rst"
-                                | "halt" | "in" | "out"
+                            "jp" | "jr"
+                                | "djnz"
+                                | "call"
+                                | "ret"
+                                | "reti"
+                                | "retn"
+                                | "rst"
+                                | "halt"
+                                | "in"
+                                | "out"
                         ) {
                             break;
                         }
@@ -1104,7 +1141,9 @@ pub(in crate::peephole) fn coalesce_forward_store_copies(
                                 && !touched.contains(&copy_idx)
                                 && let RuleKind::Inst {
                                     mnemonic: cm,
-                                    ops: cops, .. } = &kinds[copy_idx]
+                                    ops: cops,
+                                    ..
+                                } = &kinds[copy_idx]
                                 && cm == "ld"
                                 && cops.len() == 2
                                 && cops[1].trim().eq_ignore_ascii_case(&reg_lower)
@@ -1134,8 +1173,8 @@ pub(in crate::peephole) fn coalesce_forward_store_copies(
             if !in_private_ranges(s2, uchiguri_base, priv_ranges) {
                 continue;
             }
-            let s2_touched = ((idx + 1)..load_idx)
-                .any(|k| inst_touches_mem_range_sz(&kinds[k], s2, sz));
+            let s2_touched =
+                ((idx + 1)..load_idx).any(|k| inst_touches_mem_range_sz(&kinds[k], s2, sz));
             if s2_touched {
                 continue;
             }
@@ -1149,7 +1188,11 @@ pub(in crate::peephole) fn coalesce_forward_store_copies(
                 if k == load_idx {
                     return false;
                 }
-                if let RuleKind::Inst { mnemonic: km, ops: kops, .. } = &kinds[k]
+                if let RuleKind::Inst {
+                    mnemonic: km,
+                    ops: kops,
+                    ..
+                } = &kinds[k]
                     && km == "ld"
                     && kops.len() == 2
                     && let Some(ra) = memory_address(&kops[1])
@@ -1172,12 +1215,24 @@ pub(in crate::peephole) fn coalesce_forward_store_copies(
             for k in idx..=copy_idx {
                 touched.insert(k);
             }
-            replace.insert(idx, Some(LirLine::from(b::build(b::Opcode::Ld, vec![b::arg(&(s2_text)), b::arg(&(reg_lower))]))));
+            replace.insert(
+                idx,
+                Some(LirLine::from(b::build(
+                    b::Opcode::Ld,
+                    vec![b::arg(&(s2_text)), b::arg(&(reg_lower))],
+                ))),
+            );
             if reg_dead {
                 replace.insert(load_idx, None);
                 replace.insert(copy_idx, None);
             } else {
-                replace.insert(load_idx, Some(LirLine::from(b::build(b::Opcode::Ld, vec![b::arg(&(reg_lower)), b::arg(&(s2_text))]))));
+                replace.insert(
+                    load_idx,
+                    Some(LirLine::from(b::build(
+                        b::Opcode::Ld,
+                        vec![b::arg(&(reg_lower)), b::arg(&(s2_text))],
+                    ))),
+                );
                 replace.insert(copy_idx, None);
             }
             changed = true;
@@ -1250,19 +1305,40 @@ pub(in crate::peephole) fn rematerialize_indexed_spills(
             continue;
         }
         // `ld l, (xy + d)` `ld h, (xy + d + 1)` `ld (S), hl`
-        let Some(("ld", [lo_reg, lo_src])) = inst(idx) else { continue };
-        let Some(i1) = next_non_comment(&kinds, idx + 1) else { continue };
-        let Some(i2) = i1.checked_add(0).and_then(|i| next_non_comment(&kinds, i + 1)) else {
+        let Some(("ld", [lo_reg, lo_src])) = inst(idx) else {
+            continue;
+        };
+        let Some(i1) = next_non_comment(&kinds, idx + 1) else {
+            continue;
+        };
+        let Some(i2) = i1
+            .checked_add(0)
+            .and_then(|i| next_non_comment(&kinds, i + 1))
+        else {
             continue;
         };
         let (Some(("ld", [hi_reg, hi_src])), Some(("ld", [st_dst, st_src]))) = (inst(i1), inst(i2))
         else {
             continue;
         };
-        let idx_reg = if ix_displacement(lo_src).is_some() { "ix" } else { "iy" };
-        let disp = |op: &Operand| if idx_reg == "ix" { ix_displacement(op) } else { iy_displacement(op) };
-        let (Some(d), Some(d1)) = (disp(lo_src), disp(hi_src)) else { continue };
-        let Some(slot) = memory_address(st_dst) else { continue };
+        let idx_reg = if ix_displacement(lo_src).is_some() {
+            "ix"
+        } else {
+            "iy"
+        };
+        let disp = |op: &Operand| {
+            if idx_reg == "ix" {
+                ix_displacement(op)
+            } else {
+                iy_displacement(op)
+            }
+        };
+        let (Some(d), Some(d1)) = (disp(lo_src), disp(hi_src)) else {
+            continue;
+        };
+        let Some(slot) = memory_address(st_dst) else {
+            continue;
+        };
         if !lo_reg.eq_ignore_ascii_case("l")
             || !hi_reg.eq_ignore_ascii_case("h")
             || i16::from(d1) != i16::from(d) + 1
@@ -1286,7 +1362,9 @@ pub(in crate::peephole) fn rematerialize_indexed_spills(
                     continue;
                 }
                 RuleKind::Label(_) | RuleKind::Directive => break,
-                RuleKind::Inst { mnemonic: m, ops, .. } => {
+                RuleKind::Inst {
+                    mnemonic: m, ops, ..
+                } => {
                     if m == "ld"
                         && ops.len() == 2
                         && memory_address(&ops[1]) == Some(slot)
@@ -1297,15 +1375,21 @@ pub(in crate::peephole) fn rematerialize_indexed_spills(
                         reload = Some((k, pair));
                         break;
                     }
-                    let RuleKind::Inst{inst,..}=&kinds[k] else {unreachable!()};
+                    let RuleKind::Inst { inst, .. } = &kinds[k] else {
+                        unreachable!()
+                    };
                     let writes_mem = writes_nonstack_memory(inst);
                     // A write may only target other fixed addresses that miss `S`.
                     let safe_write = m == "ld"
                         && ops.len() == 2
-                        && memory_address(&ops[0]).is_some_and(|a| !mem_ranges_overlap(a, 2, slot, 2));
-                    let touches_idx_reg = ops.iter().any(|o| o.trim().eq_ignore_ascii_case(idx_reg));
-                    if matches!(m.as_str(), "jp" | "jr" | "djnz" | "call" | "rst" | "ret" | "reti" | "retn" | "halt")
-                        || (writes_mem && !safe_write)
+                        && memory_address(&ops[0])
+                            .is_some_and(|a| !mem_ranges_overlap(a, 2, slot, 2));
+                    let touches_idx_reg =
+                        ops.iter().any(|o| o.trim().eq_ignore_ascii_case(idx_reg));
+                    if matches!(
+                        m.as_str(),
+                        "jp" | "jr" | "djnz" | "call" | "rst" | "ret" | "reti" | "retn" | "halt"
+                    ) || (writes_mem && !safe_write)
                         || touches_idx_reg
                         || inst_touches_mem_range_sz(&kinds[k], slot, 2)
                     {
@@ -1328,8 +1412,14 @@ pub(in crate::peephole) fn rematerialize_indexed_spills(
         replace.insert(
             rk,
             [
-                LirLine::from(b::build(b::Opcode::Ld, vec![b::arg(&(lo)), b::arg(&(lo_src))])),
-                LirLine::from(b::build(b::Opcode::Ld, vec![b::arg(&(hi)), b::arg(&(hi_src))])),
+                LirLine::from(b::build(
+                    b::Opcode::Ld,
+                    vec![b::arg(&(lo)), b::arg(&(lo_src))],
+                )),
+                LirLine::from(b::build(
+                    b::Opcode::Ld,
+                    vec![b::arg(&(hi)), b::arg(&(hi_src))],
+                )),
             ],
         );
     }

@@ -39,7 +39,7 @@ flowchart LR
 ## 2. Layer 1: Frontend (`crates/aun-front`)
 
 - **Lexing & Parsing** (`lexer.rs`, `parser.rs`, `ast.rs`):
-  - Parses Aun's Rust-like syntax plus hardware-first declarations: `target`, `machine` (with `on <State>` methods and `#[smc]`), `extern "asm"` with explicit register bindings (`in A`, `in HL`, `clobbers(...)`), `with bank(...)`, `#[interrupt(...)]`, `#[overlay(...)]`, `#[layout(align(N))]` (TODO(#103): `soa`), `const`, and `static mut`.
+  - Parses Aun's Rust-like syntax plus hardware-first declarations: `target`, `machine` (with `on <State>` methods and `#[dispatch(patchable)]`), `extern "asm"` with explicit register bindings (`in A`, `in HL`, `clobbers(...)`), `with bank(...)`, `#[interrupt(...)]`, `#[overlay(...)]`, `#[layout(align(N))]` (TODO(#103): `soa`), `const`, and `static mut`.
 - **3-Pass Semantic Analysis & Lowering** (`check/{mod,items,stmt,expr,tests}.rs`):
   - **Declarations**: Resolves `target` memory/bank/stack/interrupt specs, structs/enums, state machines, `extern "asm"` signatures, scalar `const`s vs. ROM `const` aggregates (`[T; N]` / structs lowered to `IrGlobal { in_rom: true }` with 0 RAM), `static` RAM globals, and functions.
   - **Strict Typing & Coercion**: Rejects implicit integer widening/narrowing (`as` required); allows implicit `&mut T -> &T` coercion at function call sites.

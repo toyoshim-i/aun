@@ -295,7 +295,7 @@ impl Checker {
                 {
                     self.error(
                         format!(
-                            "`#[smc]` machine `{}` cannot be stored in `Pool` (SMC requires a singleton instance)",
+                            "`#[dispatch(patchable)]` machine `{}` cannot be stored in `Pool` (patchable dispatch requires a singleton instance)",
                             self.program.machines[mid as usize].name
                         ),
                         span,
@@ -321,7 +321,7 @@ impl Checker {
                 {
                     self.error(
                         format!(
-                            "`#[smc]` machine `{}` cannot be stored in `Queue` (SMC requires a singleton instance)",
+                            "`#[dispatch(patchable)]` machine `{}` cannot be stored in `Queue` (patchable dispatch requires a singleton instance)",
                             self.program.machines[mid as usize].name
                         ),
                         span,

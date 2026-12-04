@@ -12,13 +12,11 @@ pub(super) fn type_contains_machine_instance(
         IrType::Array { elem, .. } | IrType::Pool { elem, .. } | IrType::Queue { elem, .. } => {
             type_contains_machine_instance(elem, mid, structs, _machines)
         }
-        IrType::Struct(sid) => structs
-            .get(*sid as usize)
-            .is_some_and(|sd| {
-                sd.fields
-                    .iter()
-                    .any(|(_, fty, _)| type_contains_machine_instance(fty, mid, structs, _machines))
-            }),
+        IrType::Struct(sid) => structs.get(*sid as usize).is_some_and(|sd| {
+            sd.fields
+                .iter()
+                .any(|(_, fty, _)| type_contains_machine_instance(fty, mid, structs, _machines))
+        }),
         IrType::Ref { .. } | IrType::Slice { .. } => false,
         _ => false,
     }
@@ -47,7 +45,7 @@ pub(super) fn collect_direct_or_addr_taken_fns(program: &IrProgram) -> HashSet<u
     out
 }
 
-/// For `#[smc]` singleton machines backed by a single static global `G_M`, replace reads of
+/// For `#[dispatch(patchable)]` singleton machines backed by a single static global `G_M`, replace reads of
 /// `self` (slot 0) inside state methods (`st.methods`) with `AddrGlobal(G_M)` so `self`
 /// accesses become direct static addresses and slot 0 becomes dead (#183).
 pub(super) fn specialize_smc_singleton_methods(program: &mut IrProgram) {
@@ -75,8 +73,12 @@ pub(super) fn specialize_smc_singleton_methods(program: &mut IrProgram) {
         for (gid, g) in program.globals.iter().enumerate() {
             if g.ty == IrType::Machine(mid) {
                 direct_globals.push(gid as u32);
-            } else if type_contains_machine_instance(&g.ty, mid, &program.structs, &program.machines)
-            {
+            } else if type_contains_machine_instance(
+                &g.ty,
+                mid,
+                &program.structs,
+                &program.machines,
+            ) {
                 extra_instance = true;
             }
         }
@@ -95,10 +97,7 @@ pub(super) fn specialize_smc_singleton_methods(program: &mut IrProgram) {
         let mut seen_fids: HashSet<u32> = HashSet::new();
         for st in &mdef.states {
             for &fid in st.methods.values() {
-                if seen_fids.insert(fid)
-                    && !direct_fns.contains(&fid)
-                    && !hook_fns.contains(&fid)
-                {
+                if seen_fids.insert(fid) && !direct_fns.contains(&fid) && !hook_fns.contains(&fid) {
                     work.push((fid, singleton_gid));
                 }
             }
@@ -200,7 +199,7 @@ pub(super) fn specialize_smc_singleton_methods(program: &mut IrProgram) {
     }
 }
 
-/// Drops unused `self` (slot 0) from `#[smc]` state methods whose implementations never
+/// Drops unused `self` (slot 0) from `#[dispatch(patchable)]` state methods whose implementations never
 /// reference slot 0, shifting remaining parameters down by 1 so `StateDispatch` passes
 /// them in Z80 registers (`A`/`HL`, `E`/`DE`) without loading `self` (#183).
 pub(super) fn drop_unused_smc_self(program: &mut IrProgram) {

@@ -1482,7 +1482,7 @@ fn flags_carry_dead_dfs(
     false
 }
 
-/// Collapses 3-byte forwarding stubs on `#[smc]` state methods whose final lowered body is
+/// Collapses 3-byte forwarding stubs on `#[dispatch(patchable)]` state methods whose final lowered body is
 /// solely an unconditional `jp <target>` (whether produced by tail-call optimization of a
 /// regular state method or by a `#[naked]` forwarding method). Rewrites SMC state tables,
 /// initial `M_disp_<method>` vectors, and inline `ld hl, <stub>` patches directly to `<target>`,

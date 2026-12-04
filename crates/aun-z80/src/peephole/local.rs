@@ -2068,7 +2068,7 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                     }
 
                     // Rule 6: `jp lbl` / `jr lbl` falling through to an intra-function `_bb<digits>` label
-                    // (never drops jumps targeting `__aun_noop_ret` or functions, preserving #[smc] stubs!)
+                    // (never drops jumps targeting `__aun_noop_ret` or functions, preserving #[dispatch(patchable)] stubs!)
                     if (mnemonic == "jp" || mnemonic == "jr")
                         && ops.len() == 1
                         && ops[0].rsplit_once("_bb").is_some_and(|(_, d)| {

@@ -3,8 +3,8 @@ use super::super::runtime::{
 };
 use super::super::{EmitCtx, HlBase, IndexKey};
 use crate::analysis::{
-    ConstAddrSrc, can_alias_const_addr_load, can_alias_local_load,
-    can_alias_reg_load, is_const_addr_always_folded, is_const_always_folded, z80_sym,
+    ConstAddrSrc, can_alias_const_addr_load, can_alias_local_load, can_alias_reg_load,
+    is_const_addr_always_folded, is_const_always_folded, z80_sym,
 };
 use crate::lir::builder as b;
 use crate::lir::{LirEmission, Reg8, Reg16};

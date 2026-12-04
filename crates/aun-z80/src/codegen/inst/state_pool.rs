@@ -1,5 +1,5 @@
-use super::super::runtime::{emit_bank_switch, emit_mul_hl_const};
 use super::super::EmitCtx;
+use super::super::runtime::{emit_bank_switch, emit_mul_hl_const};
 use crate::analysis::z80_sym;
 use crate::lir::builder as b;
 use crate::lir::{Reg8, Reg16};
@@ -98,13 +98,8 @@ impl<'a> EmitCtx<'a> {
                                 }
                                 2 => {
                                     self.emit_load_hl_from(arg_val);
-                                    emit_inst!(
-                                        self.asm,
-                                        Ld,
-                                        b::arg(&pa_mem),
-                                        b::r16(Reg16::HL)
-                                    )
-                                    .unwrap();
+                                    emit_inst!(self.asm, Ld, b::arg(&pa_mem), b::r16(Reg16::HL))
+                                        .unwrap();
                                 }
                                 4 => {
                                     if let Some(&c) = self.const_vals.get(&arg_val) {
@@ -115,37 +110,24 @@ impl<'a> EmitCtx<'a> {
                                         let pa_lo = self.fmt_ram_mem(pa);
                                         let pa_hi = self.fmt_ram_mem(pa.wrapping_add(2));
                                         self.emit_load_hl_from(ptr);
-                                        emit_inst!(
-                                            self.asm,
-                                            Ld,
-                                            b::arg(&pa_lo),
-                                            b::r16(Reg16::HL)
-                                        )
-                                        .unwrap();
+                                        emit_inst!(self.asm, Ld, b::arg(&pa_lo), b::r16(Reg16::HL))
+                                            .unwrap();
                                         self.emit_load_hl_from(len);
-                                        emit_inst!(
-                                            self.asm,
-                                            Ld,
-                                            b::arg(&pa_hi),
-                                            b::r16(Reg16::HL)
-                                        )
-                                        .unwrap();
+                                        emit_inst!(self.asm, Ld, b::arg(&pa_hi), b::r16(Reg16::HL))
+                                            .unwrap();
                                     } else {
                                         self.emit_copy32_from_val(arg_val, pa, true);
                                     }
                                 }
                                 psz => {
-                                    debug_assert!(
-                                        false,
-                                        "unexpected StateDispatch arg size {psz}"
-                                    );
+                                    debug_assert!(false, "unexpected StateDispatch arg size {psz}");
                                 }
                             }
                         }
                     }
                 }
                 if self_dropped {
-                    // Self is unused/specialized away on #[smc]: pass remaining args in standard
+                    // Self is unused/specialized away on #[dispatch(patchable)]: pass remaining args in standard
                     // Z80 registers (arg 0 in A/HL/DE:HL, arg 1 in E/DE when `reg_p1`) (#183).
                     let first_callee = impl_fids
                         .first()
@@ -886,18 +868,12 @@ impl<'a> EmitCtx<'a> {
                             .unwrap();
                         emit_inst!(self.asm, Add, b::r16(Reg16::HL), b::r16(Reg16::DE)).unwrap();
                     }
-                    emit_inst!(
-                        self.asm,
-                        Ld,
-                        b::mem(b::r16(Reg16::HL)),
-                        b::arg(to_state)
-                    )
-                    .unwrap();
+                    emit_inst!(self.asm, Ld, b::mem(b::r16(Reg16::HL)), b::arg(to_state)).unwrap();
                     emit_inst!(self.asm, Inc, b::r16(Reg16::HL)).unwrap();
                     emit_inst!(self.asm, Ld, b::mem(b::r16(Reg16::HL)), b::imm(0)).unwrap();
                 }
 
-                // 5. If #[smc], patch direct JP target in RAM for each dispatched method
+                // 5. If #[dispatch(patchable)], patch direct JP target in RAM for each dispatched method
                 if mdef.smc {
                     let methods = crate::codegen::runtime::smc_methods(self.program, mdef);
                     if crate::codegen::runtime::smc_uses_table_binder(mdef, methods.len(), false) {

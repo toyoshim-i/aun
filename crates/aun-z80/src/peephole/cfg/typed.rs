@@ -2,7 +2,10 @@
 use super::*;
 
 fn is_trivia(line: &LirLine) -> bool {
-    matches!(line.item, LirItem::Blank | LirItem::Comment(_) | LirItem::Region(_))
+    matches!(
+        line.item,
+        LirItem::Blank | LirItem::Comment(_) | LirItem::Region(_)
+    )
 }
 
 fn is_unconditional_terminator(line: &LirLine) -> bool {
@@ -655,6 +658,9 @@ mod tests {
         let (out, changed) = rewrite_cond_returns(&lines(source));
         assert!(changed);
         let rendered = text(out);
-        assert!(rendered.contains("ret nz\nf_bb1:\n nop\n    ret c\nf_bb2:\n nop"), "{rendered}");
+        assert!(
+            rendered.contains("ret nz\nf_bb1:\n nop\n    ret c\nf_bb2:\n nop"),
+            "{rendered}"
+        );
     }
 }

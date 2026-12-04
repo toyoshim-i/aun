@@ -86,27 +86,28 @@ impl<'a> EmitCtx<'a> {
         let inner_reg = fa.ix_inner_region.as_ref().filter(|r| !r.use_iy);
         let inner_bbs_ref = inner_reg.map(|r| &r.inner_bbs);
         let pure_exits_ref = inner_reg.map(|r| &r.pure_exit_bbs);
-        let resolve_edge_target = |src_bi: usize, src_id: BlockId, target: BlockId| -> (String, bool) {
-            if let Some(reg) = inner_reg {
-                if reg.inner_bbs.contains(&src_id) && reg.mixed_exit_bbs.contains(&target) {
-                    return (format!("{fname}_ixpop_{target}"), true);
-                }
-                if reg.pre_bb_idx == src_bi {
-                    if matches!(reg.kind, crate::analysis::IxInnerKind::LocalSlot { .. })
-                        && reg.pre_branch_skip_bb == Some(target)
-                    {
+        let resolve_edge_target =
+            |src_bi: usize, src_id: BlockId, target: BlockId| -> (String, bool) {
+                if let Some(reg) = inner_reg {
+                    if reg.inner_bbs.contains(&src_id) && reg.mixed_exit_bbs.contains(&target) {
                         return (format!("{fname}_ixpop_{target}"), true);
                     }
-                    if matches!(reg.kind, crate::analysis::IxInnerKind::StaticElem(_))
-                        && reg.pre_branch_skip_bb.is_some()
-                        && target == reg.header_id
-                    {
-                        return (format!("{fname}_ixpush_{target}"), true);
+                    if reg.pre_bb_idx == src_bi {
+                        if matches!(reg.kind, crate::analysis::IxInnerKind::LocalSlot { .. })
+                            && reg.pre_branch_skip_bb == Some(target)
+                        {
+                            return (format!("{fname}_ixpop_{target}"), true);
+                        }
+                        if matches!(reg.kind, crate::analysis::IxInnerKind::StaticElem(_))
+                            && reg.pre_branch_skip_bb.is_some()
+                            && target == reg.header_id
+                        {
+                            return (format!("{fname}_ixpush_{target}"), true);
+                        }
                     }
                 }
-            }
-            (format!("{fname}_bb{target}"), false)
-        };
+                (format!("{fname}_bb{target}"), false)
+            };
         let mut bb_preds: HashMap<BlockId, Vec<BlockId>> = HashMap::new();
         for &bi in &bb_order {
             let src_id = func.blocks[bi].id;
@@ -195,8 +196,10 @@ impl<'a> EmitCtx<'a> {
                     .unwrap();
                 }
                 if bcl.dst_live_out {
-                    let dst_mem =
-                        fmt_uchiguri_mem(layout.ram_base, layout.slot_addrs[&(func.id, bcl.dst_slot)]);
+                    let dst_mem = fmt_uchiguri_mem(
+                        layout.ram_base,
+                        layout.slot_addrs[&(func.id, bcl.dst_slot)],
+                    );
                     emit_inst!(self.asm, Ld, b::arg(&dst_mem), b::r16(Reg16::DE)).unwrap();
                 }
                 if next_bb_id != Some(bcl.exit_bound_bb) {
@@ -397,7 +400,9 @@ impl<'a> EmitCtx<'a> {
                 match reg {
                     RegLoc::B
                         if !then_redir
-                            && can_use_direct_djnz(program, func, &bb_order, order_pos, then_bb) =>
+                            && can_use_direct_djnz(
+                                program, func, &bb_order, order_pos, then_bb,
+                            ) =>
                     {
                         emit_inst!(self.asm, Djnz, b::arg(&then_lbl)).unwrap();
                     }
@@ -440,7 +445,14 @@ impl<'a> EmitCtx<'a> {
             }
 
             if let Some((op, ty, lhs, rhs, then_bb, else_bb)) = fused_cmp_branch {
-                self.emit_fused_cmp_branch(fname, op, &ty, lhs, rhs, (then_bb, else_bb, next_bb_id));
+                self.emit_fused_cmp_branch(
+                    fname,
+                    op,
+                    &ty,
+                    lhs,
+                    rhs,
+                    (then_bb, else_bb, next_bb_id),
+                );
                 bb_exit_hl_ptr.insert(bb.id, self.hl_ptr);
                 continue;
             }
@@ -563,7 +575,8 @@ impl<'a> EmitCtx<'a> {
                                 && let Some(sa) = self.outer_ix_spill_addr
                             {
                                 let sa_mem = fmt_uchiguri_mem(layout.ram_base, sa);
-                                emit_inst!(self.asm, Ld, b::arg(&sa_mem), b::r16(Reg16::IX)).unwrap();
+                                emit_inst!(self.asm, Ld, b::arg(&sa_mem), b::r16(Reg16::IX))
+                                    .unwrap();
                             }
                         }
                         let (t_lbl, redir) = resolve_edge_target(bb_idx, bb.id, *target);
@@ -585,7 +598,8 @@ impl<'a> EmitCtx<'a> {
                     let (then_lbl, then_redir) = resolve_edge_target(bb_idx, bb.id, *then_bb);
                     let (else_lbl, else_redir) = resolve_edge_target(bb_idx, bb.id, *else_bb);
                     if !then_redir && next_bb_id == Some(*then_bb) {
-                        emit_inst!(self.asm, Jp, b::symbol("z".to_string()), b::arg(&else_lbl)).unwrap();
+                        emit_inst!(self.asm, Jp, b::symbol("z".to_string()), b::arg(&else_lbl))
+                            .unwrap();
                     } else {
                         emit_inst!(self.asm, Jp, b::symbol("nz".to_string()), b::arg(&then_lbl))
                             .unwrap();
@@ -669,7 +683,8 @@ impl<'a> EmitCtx<'a> {
             self.asm
                 .emit_item(crate::lir::LirItem::Label(spill_lbl.to_string()))
                 .unwrap();
-            let dst_mem = fmt_uchiguri_mem(layout.ram_base, layout.slot_addrs[&(func.id, dst_slot)]);
+            let dst_mem =
+                fmt_uchiguri_mem(layout.ram_base, layout.slot_addrs[&(func.id, dst_slot)]);
             emit_inst!(self.asm, Ld, b::arg(&dst_mem), b::r16(Reg16::DE)).unwrap();
             emit_inst!(self.asm, Jp, b::symbol(format!("{}_bb{}", fname, exit_s))).unwrap();
         }

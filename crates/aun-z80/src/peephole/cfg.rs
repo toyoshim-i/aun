@@ -10,8 +10,5 @@ pub(super) fn optimize_cfg(lines: &[LirLine]) -> (LineBuffer, bool) {
     let (s3, c3) = typed::deduplicate_identical_blocks(&s2);
     let (s4, c4) = typed::strip_unreferenced_bb_labels_and_invert_branches(&s3);
     let (s5, c5) = typed::thread_empty_jumps(&s4);
-    (
-        s5.into(),
-        c0 || c1 || c2 || c3 || c4 || c5,
-    )
+    (s5.into(), c0 || c1 || c2 || c3 || c4 || c5)
 }

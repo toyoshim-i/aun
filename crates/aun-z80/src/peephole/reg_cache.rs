@@ -1,5 +1,5 @@
-use crate::lir::builder as b;
 use super::*;
+use crate::lir::builder as b;
 
 /// CFG-aware register-value cache across basic blocks within each function:
 /// Tracks which fixed/relocatable memory addresses currently match `HL`, `DE`, and `A`
@@ -308,20 +308,30 @@ impl RegCache {
     }
 }
 
-fn format_mem_addr(addr: MemAddr) -> b::Arg { b::mem(addr.format_imm()) }
+fn format_mem_addr(addr: MemAddr) -> b::Arg {
+    b::mem(addr.format_imm())
+}
 
 fn inst_touches_de(inst: &crate::lir::LirInst) -> bool {
     use crate::lir::{LirInst, Reg16, RegSet};
     let effects = inst.effects();
-    effects.unknown || (effects.reads | effects.writes).intersects(RegSet::r16(Reg16::DE))
-        || matches!(inst, LirInst::ExDeHl | LirInst::ExSpHl | LirInst::ExSpIndex(_))
+    effects.unknown
+        || (effects.reads | effects.writes).intersects(RegSet::r16(Reg16::DE))
+        || matches!(
+            inst,
+            LirInst::ExDeHl | LirInst::ExSpHl | LirInst::ExSpIndex(_)
+        )
 }
 
 fn inst_writes_hl(inst: &crate::lir::LirInst) -> bool {
     use crate::lir::{LirInst, Reg16, RegSet};
     let effects = inst.effects();
-    effects.unknown || effects.writes.intersects(RegSet::r16(Reg16::HL))
-        || matches!(inst, LirInst::ExDeHl | LirInst::ExSpHl | LirInst::ExSpIndex(_))
+    effects.unknown
+        || effects.writes.intersects(RegSet::r16(Reg16::HL))
+        || matches!(
+            inst,
+            LirInst::ExDeHl | LirInst::ExSpHl | LirInst::ExSpIndex(_)
+        )
 }
 
 /// Checks whether a straight-line basic block after `ld (ix + wd), l; ld (ix + wd + 1), h`
@@ -349,9 +359,15 @@ fn should_save_ix_store_to_de(
                 j += 1;
             }
             RuleKind::Label(_) | RuleKind::Directive => return false,
-            RuleKind::Inst { mnemonic, ops, inst } => {
-                let effects=inst.effects();
-                if effects.unknown || effects.flow!=crate::lir::ControlFlow::Next {return false;}
+            RuleKind::Inst {
+                mnemonic,
+                ops,
+                inst,
+            } => {
+                let effects = inst.effects();
+                if effects.unknown || effects.flow != crate::lir::ControlFlow::Next {
+                    return false;
+                }
                 // Check for a 16-bit reload of `(ix + wd)` into `HL` or `DE`.
                 if mnemonic == "ld"
                     && ops.len() == 2
@@ -360,7 +376,9 @@ fn should_save_ix_store_to_de(
                     && let Some(nj) = next_non_comment(kinds, j + 1)
                     && let RuleKind::Inst {
                         mnemonic: m2,
-                        ops: ops2, .. } = &kinds[nj]
+                        ops: ops2,
+                        ..
+                    } = &kinds[nj]
                     && m2 == "ld"
                     && ops2.len() == 2
                     && ((ops[0].eq_ignore_ascii_case("l") && ops2[0].eq_ignore_ascii_case("h"))
@@ -382,33 +400,59 @@ fn should_save_ix_store_to_de(
                 if inst_touches_de(inst) {
                     return false;
                 }
-                if effects.writes.intersects(crate::lir::RegSet::r16(crate::lir::Reg16::IX)) {return false;}
+                if effects
+                    .writes
+                    .intersects(crate::lir::RegSet::r16(crate::lir::Reg16::IX))
+                {
+                    return false;
+                }
                 for access in effects.memory.iter().flatten() {
-                    use crate::lir::{MemoryAddress,MemoryKind,MemorySize,Reg16};
-                    if access.kind==MemoryKind::Read {continue}
+                    use crate::lir::{MemoryAddress, MemoryKind, MemorySize, Reg16};
+                    if access.kind == MemoryKind::Read {
+                        continue;
+                    }
                     match access.address {
-                        MemoryAddress::Indirect{base:Reg16::SP,..}=>{}, // Disjoint hardware stack.
-                        MemoryAddress::Indirect{base:Reg16::IX,displacement}
-                            if matches!(inst,LirInst::LdInd8{..})=>{
-                            let MemorySize::Bytes(width)=access.size else {return false};
-                            let start=i32::from(displacement);let end=start+i32::from(width);
-                            let target=i32::from(wd);
-                            if start<target+2 && target<end {return false}
-                        }
-                        MemoryAddress::Fixed(expr)=>{
-                            let Some(addr)=view::expression_address(expr) else {return false};
-                            let MemorySize::Bytes(width)=access.size else {return false};
-                            let start=match(addr,uchiguri_base) {
-                                (MemAddr::Fixed(a),None)=>Some(a),
-                                (MemAddr::Uchiguri(off),Some(base))=>base.checked_add(off),
-                                _=>None,
+                        MemoryAddress::Indirect {
+                            base: Reg16::SP, ..
+                        } => {} // Disjoint hardware stack.
+                        MemoryAddress::Indirect {
+                            base: Reg16::IX,
+                            displacement,
+                        } if matches!(inst, LirInst::LdInd8 { .. }) => {
+                            let MemorySize::Bytes(width) = access.size else {
+                                return false;
                             };
-                            if !start.is_some_and(|start|cur_private.is_some_and(|ranges|
-                                ranges.iter().any(|&(lo,hi)|start>=lo && u32::from(start)+u32::from(width)<=u32::from(hi)))) {
+                            let start = i32::from(displacement);
+                            let end = start + i32::from(width);
+                            let target = i32::from(wd);
+                            if start < target + 2 && target < end {
                                 return false;
                             }
                         }
-                        _=>return false,
+                        MemoryAddress::Fixed(expr) => {
+                            let Some(addr) = view::expression_address(expr) else {
+                                return false;
+                            };
+                            let MemorySize::Bytes(width) = access.size else {
+                                return false;
+                            };
+                            let start = match (addr, uchiguri_base) {
+                                (MemAddr::Fixed(a), None) => Some(a),
+                                (MemAddr::Uchiguri(off), Some(base)) => base.checked_add(off),
+                                _ => None,
+                            };
+                            if !start.is_some_and(|start| {
+                                cur_private.is_some_and(|ranges| {
+                                    ranges.iter().any(|&(lo, hi)| {
+                                        start >= lo
+                                            && u32::from(start) + u32::from(width) <= u32::from(hi)
+                                    })
+                                })
+                            }) {
+                                return false;
+                            }
+                        }
+                        _ => return false,
                     }
                 }
 
@@ -422,7 +466,9 @@ fn should_save_ix_store_to_de(
     false
 }
 
-fn immediate_value(op: &Operand) -> Option<u16> { op.immediate() }
+fn immediate_value(op: &Operand) -> Option<u16> {
+    op.immediate()
+}
 
 fn next_plain_inst(lines: &[LirLine], kinds: &[RuleKind], start: usize) -> Option<usize> {
     for idx in start..kinds.len() {
@@ -518,20 +564,21 @@ pub(super) fn eliminate_redundant_reg_reloads(
     }
 
     let mut incoming: HashMap<String, Option<RegCache>> = HashMap::new();
-    let record_edge = |target: &str, state: &RegCache, map: &mut HashMap<String, Option<RegCache>>| {
-        if !is_bb_label(target) {
-            return;
-        }
-        match map.get_mut(target) {
-            None => {
-                map.insert(target.to_string(), Some(state.clone()));
+    let record_edge =
+        |target: &str, state: &RegCache, map: &mut HashMap<String, Option<RegCache>>| {
+            if !is_bb_label(target) {
+                return;
             }
-            Some(Some(existing)) => {
-                existing.intersect_with(state);
+            match map.get_mut(target) {
+                None => {
+                    map.insert(target.to_string(), Some(state.clone()));
+                }
+                Some(Some(existing)) => {
+                    existing.intersect_with(state);
+                }
+                Some(None) => {}
             }
-            Some(None) => {}
-        }
-    };
+        };
 
     let mut out: LineBuffer = LineBuffer::with_capacity(lines.len());
     let mut changed = false;
@@ -571,9 +618,7 @@ pub(super) fn eliminate_redundant_reg_reloads(
                     cur_private = Some(ranges);
                     cur_sb = fn_sb_ranges.get(lbl).copied();
                     cur_fn_prefix = Some(format!("{lbl}_"));
-                } else if !cur_fn_prefix
-                    .as_deref()
-                    .is_some_and(|p| lbl.starts_with(p))
+                } else if !cur_fn_prefix.as_deref().is_some_and(|p| lbl.starts_with(p))
                     && !lbl.starts_with("__scan_cold_save_")
                     && !lbl.starts_with("__scan_reenter_")
                 {
@@ -611,12 +656,13 @@ pub(super) fn eliminate_redundant_reg_reloads(
                     && let Some(ni) = next_non_comment(&kinds, i + 1)
                     && let RuleKind::Inst {
                         mnemonic: m2,
-                        ops: ops2, .. } = &kinds[ni]
+                        ops: ops2,
+                        ..
+                    } = &kinds[ni]
                     && m2 == "ld"
                     && ops2.len() == 2
                     && ((ops[0].eq_ignore_ascii_case("l") && ops2[0].eq_ignore_ascii_case("h"))
-                        || (ops[0].eq_ignore_ascii_case("e")
-                            && ops2[0].eq_ignore_ascii_case("d")))
+                        || (ops[0].eq_ignore_ascii_case("e") && ops2[0].eq_ignore_ascii_case("d")))
                     && ix_displacement(&ops2[1]) == d0.checked_add(1)
                 {
                     let to_hl = ops[0].eq_ignore_ascii_case("l");
@@ -629,8 +675,20 @@ pub(super) fn eliminate_redundant_reg_reloads(
                     }
                     cache.invalidate_r8(if to_hl { "hl" } else { "de" });
                     if to_hl && cache.de_ix_disp == Some(d0) {
-                        out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::H), b::Arg::R8(crate::lir::Reg8::D)])));
-                        out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::L), b::Arg::R8(crate::lir::Reg8::E)])));
+                        out.push(LirLine::from(b::build(
+                            b::Opcode::Ld,
+                            vec![
+                                b::Arg::R8(crate::lir::Reg8::H),
+                                b::Arg::R8(crate::lir::Reg8::D),
+                            ],
+                        )));
+                        out.push(LirLine::from(b::build(
+                            b::Opcode::Ld,
+                            vec![
+                                b::Arg::R8(crate::lir::Reg8::L),
+                                b::Arg::R8(crate::lir::Reg8::E),
+                            ],
+                        )));
                         cache.hl_addrs = cache.de_addrs.clone();
                         cache.hl_ix_disp = Some(d0);
                         cache.hl_base_off = None;
@@ -639,8 +697,20 @@ pub(super) fn eliminate_redundant_reg_reloads(
                         continue;
                     }
                     if !to_hl && cache.hl_ix_disp == Some(d0) {
-                        out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::D), b::Arg::R8(crate::lir::Reg8::H)])));
-                        out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::E), b::Arg::R8(crate::lir::Reg8::L)])));
+                        out.push(LirLine::from(b::build(
+                            b::Opcode::Ld,
+                            vec![
+                                b::Arg::R8(crate::lir::Reg8::D),
+                                b::Arg::R8(crate::lir::Reg8::H),
+                            ],
+                        )));
+                        out.push(LirLine::from(b::build(
+                            b::Opcode::Ld,
+                            vec![
+                                b::Arg::R8(crate::lir::Reg8::E),
+                                b::Arg::R8(crate::lir::Reg8::L),
+                            ],
+                        )));
                         cache.de_addrs = cache.hl_addrs.clone();
                         cache.de_ix_disp = Some(d0);
                         cache.de_imm = None;
@@ -649,8 +719,20 @@ pub(super) fn eliminate_redundant_reg_reloads(
                         continue;
                     }
                     if to_hl && cache.bc_ix_disp == Some(d0) {
-                        out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::H), b::Arg::R8(crate::lir::Reg8::B)])));
-                        out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::L), b::Arg::R8(crate::lir::Reg8::C)])));
+                        out.push(LirLine::from(b::build(
+                            b::Opcode::Ld,
+                            vec![
+                                b::Arg::R8(crate::lir::Reg8::H),
+                                b::Arg::R8(crate::lir::Reg8::B),
+                            ],
+                        )));
+                        out.push(LirLine::from(b::build(
+                            b::Opcode::Ld,
+                            vec![
+                                b::Arg::R8(crate::lir::Reg8::L),
+                                b::Arg::R8(crate::lir::Reg8::C),
+                            ],
+                        )));
                         cache.hl_addrs.clear();
                         cache.hl_ix_disp = Some(d0);
                         cache.hl_base_off = None;
@@ -659,8 +741,20 @@ pub(super) fn eliminate_redundant_reg_reloads(
                         continue;
                     }
                     if !to_hl && cache.bc_ix_disp == Some(d0) {
-                        out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::D), b::Arg::R8(crate::lir::Reg8::B)])));
-                        out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::E), b::Arg::R8(crate::lir::Reg8::C)])));
+                        out.push(LirLine::from(b::build(
+                            b::Opcode::Ld,
+                            vec![
+                                b::Arg::R8(crate::lir::Reg8::D),
+                                b::Arg::R8(crate::lir::Reg8::B),
+                            ],
+                        )));
+                        out.push(LirLine::from(b::build(
+                            b::Opcode::Ld,
+                            vec![
+                                b::Arg::R8(crate::lir::Reg8::E),
+                                b::Arg::R8(crate::lir::Reg8::C),
+                            ],
+                        )));
                         cache.de_addrs.clear();
                         cache.de_ix_disp = Some(d0);
                         cache.de_imm = None;
@@ -671,13 +765,19 @@ pub(super) fn eliminate_redundant_reg_reloads(
                     if let Some(&mem_addr) = cache.ix_disp_in_mem.get(&d0) {
                         let mem_str = format_mem_addr(mem_addr);
                         if to_hl {
-                            out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R16(crate::lir::Reg16::HL), b::arg(&(mem_str))])));
+                            out.push(LirLine::from(b::build(
+                                b::Opcode::Ld,
+                                vec![b::Arg::R16(crate::lir::Reg16::HL), b::arg(&(mem_str))],
+                            )));
                             cache.hl_addrs.clear();
                             cache.hl_addrs.insert(mem_addr);
                             cache.hl_ix_disp = Some(d0);
                             cache.hl_base_off = Some((mem_addr, 0));
                         } else {
-                            out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R16(crate::lir::Reg16::DE), b::arg(&(mem_str))])));
+                            out.push(LirLine::from(b::build(
+                                b::Opcode::Ld,
+                                vec![b::Arg::R16(crate::lir::Reg16::DE), b::arg(&(mem_str))],
+                            )));
                             cache.de_addrs.clear();
                             cache.de_addrs.insert(mem_addr);
                             cache.de_ix_disp = Some(d0);
@@ -891,7 +991,9 @@ pub(super) fn eliminate_redundant_reg_reloads(
                             if let Some(i1) = next_plain_inst(lines, &kinds, i + 1)
                                 && let RuleKind::Inst {
                                     mnemonic: m1,
-                                    ops: ops1, .. } = &kinds[i1]
+                                    ops: ops1,
+                                    ..
+                                } = &kinds[i1]
                                 && m1 == "ld"
                                 && ops1.len() == 2
                                 && ops1[0].eq_ignore_ascii_case("de")
@@ -899,7 +1001,9 @@ pub(super) fn eliminate_redundant_reg_reloads(
                                 && let Some(i2) = next_plain_inst(lines, &kinds, i1 + 1)
                                 && let RuleKind::Inst {
                                     mnemonic: m2,
-                                    ops: ops2, .. } = &kinds[i2]
+                                    ops: ops2,
+                                    ..
+                                } = &kinds[i2]
                                 && m2 == "add"
                                 && ops2.len() == 2
                                 && ops2[0].eq_ignore_ascii_case("hl")
@@ -947,7 +1051,9 @@ pub(super) fn eliminate_redundant_reg_reloads(
                                 };
                                 let RuleKind::Inst {
                                     mnemonic: nm,
-                                    ops: nops, .. } = &kinds[ni]
+                                    ops: nops,
+                                    ..
+                                } = &kinds[ni]
                                 else {
                                     break;
                                 };
@@ -1009,8 +1115,20 @@ pub(super) fn eliminate_redundant_reg_reloads(
                         }
                         // Cross-register copy from already-cached 16-bit pair (2B/8T vs 3B/16T)
                         if dst_l == "hl" && cache.de_addrs.contains(&addr) {
-                            out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::H), b::Arg::R8(crate::lir::Reg8::D)])));
-                            out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::L), b::Arg::R8(crate::lir::Reg8::E)])));
+                            out.push(LirLine::from(b::build(
+                                b::Opcode::Ld,
+                                vec![
+                                    b::Arg::R8(crate::lir::Reg8::H),
+                                    b::Arg::R8(crate::lir::Reg8::D),
+                                ],
+                            )));
+                            out.push(LirLine::from(b::build(
+                                b::Opcode::Ld,
+                                vec![
+                                    b::Arg::R8(crate::lir::Reg8::L),
+                                    b::Arg::R8(crate::lir::Reg8::E),
+                                ],
+                            )));
                             cache.hl_addrs = cache.de_addrs.clone();
                             cache.hl_ix_disp = cache.de_ix_disp;
                             cache.hl_base_off = None;
@@ -1019,8 +1137,20 @@ pub(super) fn eliminate_redundant_reg_reloads(
                             continue;
                         }
                         if dst_l == "de" && cache.hl_addrs.contains(&addr) {
-                            out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::D), b::Arg::R8(crate::lir::Reg8::H)])));
-                            out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::E), b::Arg::R8(crate::lir::Reg8::L)])));
+                            out.push(LirLine::from(b::build(
+                                b::Opcode::Ld,
+                                vec![
+                                    b::Arg::R8(crate::lir::Reg8::D),
+                                    b::Arg::R8(crate::lir::Reg8::H),
+                                ],
+                            )));
+                            out.push(LirLine::from(b::build(
+                                b::Opcode::Ld,
+                                vec![
+                                    b::Arg::R8(crate::lir::Reg8::E),
+                                    b::Arg::R8(crate::lir::Reg8::L),
+                                ],
+                            )));
                             cache.de_addrs = cache.hl_addrs.clone();
                             cache.de_ix_disp = cache.hl_ix_disp;
                             cache.de_imm = None;
@@ -1031,7 +1161,13 @@ pub(super) fn eliminate_redundant_reg_reloads(
                         // Byte-slice reload from already-cached 16-bit register (e.g., 16->8 cast!)
                         if dst_l == "a" {
                             if cache.hl_addrs.contains(&addr) {
-                                out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::A), b::Arg::R8(crate::lir::Reg8::L)])));
+                                out.push(LirLine::from(b::build(
+                                    b::Opcode::Ld,
+                                    vec![
+                                        b::Arg::R8(crate::lir::Reg8::A),
+                                        b::Arg::R8(crate::lir::Reg8::L),
+                                    ],
+                                )));
                                 cache.a_addrs.clear();
                                 cache.a_addrs.insert(addr);
                                 cache.a_ix_disp = None;
@@ -1044,7 +1180,13 @@ pub(super) fn eliminate_redundant_reg_reloads(
                             if let Some(prev) = addr.sub_one()
                                 && cache.hl_addrs.contains(&prev)
                             {
-                                out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::A), b::Arg::R8(crate::lir::Reg8::H)])));
+                                out.push(LirLine::from(b::build(
+                                    b::Opcode::Ld,
+                                    vec![
+                                        b::Arg::R8(crate::lir::Reg8::A),
+                                        b::Arg::R8(crate::lir::Reg8::H),
+                                    ],
+                                )));
                                 cache.a_addrs.clear();
                                 cache.a_addrs.insert(addr);
                                 cache.a_ix_disp = None;
@@ -1055,7 +1197,13 @@ pub(super) fn eliminate_redundant_reg_reloads(
                                 continue;
                             }
                             if cache.de_addrs.contains(&addr) {
-                                out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::A), b::Arg::R8(crate::lir::Reg8::E)])));
+                                out.push(LirLine::from(b::build(
+                                    b::Opcode::Ld,
+                                    vec![
+                                        b::Arg::R8(crate::lir::Reg8::A),
+                                        b::Arg::R8(crate::lir::Reg8::E),
+                                    ],
+                                )));
                                 cache.a_addrs.clear();
                                 cache.a_addrs.insert(addr);
                                 cache.a_ix_disp = None;
@@ -1068,7 +1216,13 @@ pub(super) fn eliminate_redundant_reg_reloads(
                             if let Some(prev) = addr.sub_one()
                                 && cache.de_addrs.contains(&prev)
                             {
-                                out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::A), b::Arg::R8(crate::lir::Reg8::D)])));
+                                out.push(LirLine::from(b::build(
+                                    b::Opcode::Ld,
+                                    vec![
+                                        b::Arg::R8(crate::lir::Reg8::A),
+                                        b::Arg::R8(crate::lir::Reg8::D),
+                                    ],
+                                )));
                                 cache.a_addrs.clear();
                                 cache.a_addrs.insert(addr);
                                 cache.a_ix_disp = None;
@@ -1143,10 +1297,18 @@ pub(super) fn eliminate_redundant_reg_reloads(
 
                     // Store `ld (mem), reg`: invalidate overlapping cached addresses, then record `addr`
                     if let Some(addr) = memory_address(&ops[0]) {
-                        let w=fixed_memory_accesses(&kinds[i]).find_map(|(target,size,kind)| {
-                            if target==addr && kind!=crate::lir::MemoryKind::Read
-                                && let crate::lir::MemorySize::Bytes(width)=size {Some(width)} else {None}
-                        }).expect("typed fixed store width");
+                        let w = fixed_memory_accesses(&kinds[i])
+                            .find_map(|(target, size, kind)| {
+                                if target == addr
+                                    && kind != crate::lir::MemoryKind::Read
+                                    && let crate::lir::MemorySize::Bytes(width) = size
+                                {
+                                    Some(width)
+                                } else {
+                                    None
+                                }
+                            })
+                            .expect("typed fixed store width");
                         // A cached value written back unchanged is a no-op only
                         // for private RAM. Preserve global/MMIO and volatile writes,
                         // and require the entire access to lie in the private range.
@@ -1240,7 +1402,9 @@ pub(super) fn eliminate_redundant_reg_reloads(
                                 && let Some(ni) = next_plain_inst(lines, &kinds, i + 1)
                                 && let RuleKind::Inst {
                                     mnemonic: m2,
-                                    ops: ops2, .. } = &kinds[ni]
+                                    ops: ops2,
+                                    ..
+                                } = &kinds[ni]
                                 && m2 == "ld"
                                 && ops2.len() == 2
                                 && ix_displacement(&ops2[0]) == wd.checked_add(1)
@@ -1273,8 +1437,20 @@ pub(super) fn eliminate_redundant_reg_reloads(
                                         cur_private,
                                         uchiguri_base,
                                     ) {
-                                        out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::D), b::Arg::R8(crate::lir::Reg8::H)])));
-                                        out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::E), b::Arg::R8(crate::lir::Reg8::L)])));
+                                        out.push(LirLine::from(b::build(
+                                            b::Opcode::Ld,
+                                            vec![
+                                                b::Arg::R8(crate::lir::Reg8::D),
+                                                b::Arg::R8(crate::lir::Reg8::H),
+                                            ],
+                                        )));
+                                        out.push(LirLine::from(b::build(
+                                            b::Opcode::Ld,
+                                            vec![
+                                                b::Arg::R8(crate::lir::Reg8::E),
+                                                b::Arg::R8(crate::lir::Reg8::L),
+                                            ],
+                                        )));
                                         cache.de_addrs = cache.hl_addrs.clone();
                                         cache.de_ix_disp = Some(wd);
                                         cache.de_imm = None;
@@ -1320,7 +1496,9 @@ pub(super) fn eliminate_redundant_reg_reloads(
                         && let Some(i1) = next_plain_inst(lines, &kinds, i + 1)
                         && let RuleKind::Inst {
                             mnemonic: m1,
-                            ops: ops1, .. } = &kinds[i1]
+                            ops: ops1,
+                            ..
+                        } = &kinds[i1]
                         && m1 == "ld"
                         && ops1.len() == 2
                         && ops1[0].eq_ignore_ascii_case("h")
@@ -1328,7 +1506,9 @@ pub(super) fn eliminate_redundant_reg_reloads(
                         && let Some(i2) = next_plain_inst(lines, &kinds, i1 + 1)
                         && let RuleKind::Inst {
                             mnemonic: m2,
-                            ops: ops2, .. } = &kinds[i2]
+                            ops: ops2,
+                            ..
+                        } = &kinds[i2]
                         && m2 == "ld"
                         && ops2.len() == 2
                         && ops2[0].eq_ignore_ascii_case("de")
@@ -1337,7 +1517,9 @@ pub(super) fn eliminate_redundant_reg_reloads(
                         && let Some(i3) = next_plain_inst(lines, &kinds, i2 + 1)
                         && let RuleKind::Inst {
                             mnemonic: m3,
-                            ops: ops3, .. } = &kinds[i3]
+                            ops: ops3,
+                            ..
+                        } = &kinds[i3]
                         && m3 == "add"
                         && ops3.len() == 2
                         && ops3[0].eq_ignore_ascii_case("hl")
@@ -1350,7 +1532,10 @@ pub(super) fn eliminate_redundant_reg_reloads(
                     {
                         let hi = (base >> 8) as u8;
                         out.push(lines[i].clone());
-                        out.push(LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::H), b::arg(&(hi))])));
+                        out.push(LirLine::from(b::build(
+                            b::Opcode::Ld,
+                            vec![b::Arg::R8(crate::lir::Reg8::H), b::arg(&(hi))],
+                        )));
                         cache.hl_addrs.clear();
                         cache.hl_ix_disp = None;
                         cache.hl_base_off = None;
@@ -1364,7 +1549,9 @@ pub(super) fn eliminate_redundant_reg_reloads(
                         && let Some(ni) = next_plain_inst(lines, &kinds, i + 1)
                         && let RuleKind::Inst {
                             mnemonic: m2,
-                            ops: ops2, .. } = &kinds[ni]
+                            ops: ops2,
+                            ..
+                        } = &kinds[ni]
                         && m2 == "ld"
                         && ops2.len() == 2
                         && ((dst_l == "d"
@@ -1389,7 +1576,9 @@ pub(super) fn eliminate_redundant_reg_reloads(
                         && let Some(ni) = next_plain_inst(lines, &kinds, i + 1)
                         && let RuleKind::Inst {
                             mnemonic: m2,
-                            ops: ops2, .. } = &kinds[ni]
+                            ops: ops2,
+                            ..
+                        } = &kinds[ni]
                         && m2 == "ld"
                         && ops2.len() == 2
                         && ((dst_l == "h"
@@ -1415,7 +1604,9 @@ pub(super) fn eliminate_redundant_reg_reloads(
                         && let Some(ni) = next_plain_inst(lines, &kinds, i + 1)
                         && let RuleKind::Inst {
                             mnemonic: m2,
-                            ops: ops2, .. } = &kinds[ni]
+                            ops: ops2,
+                            ..
+                        } = &kinds[ni]
                         && m2 == "ld"
                         && ops2.len() == 2
                         && ((dst_l == "b"
@@ -1439,7 +1630,9 @@ pub(super) fn eliminate_redundant_reg_reloads(
                         && let Some(ni) = next_plain_inst(lines, &kinds, i + 1)
                         && let RuleKind::Inst {
                             mnemonic: m2,
-                            ops: ops2, .. } = &kinds[ni]
+                            ops: ops2,
+                            ..
+                        } = &kinds[ni]
                         && m2 == "ld"
                         && ops2.len() == 2
                         && ((dst_l == "b"
@@ -1463,7 +1656,9 @@ pub(super) fn eliminate_redundant_reg_reloads(
                         && let Some(ni) = next_plain_inst(lines, &kinds, i + 1)
                         && let RuleKind::Inst {
                             mnemonic: m2,
-                            ops: ops2, .. } = &kinds[ni]
+                            ops: ops2,
+                            ..
+                        } = &kinds[ni]
                         && m2 == "ld"
                         && ops2.len() == 2
                         && ((dst_l == "h"
@@ -1616,8 +1811,19 @@ pub(super) fn eliminate_redundant_reg_reloads(
                 }
                 if matches!(
                     mnemonic.as_str(),
-                    "add" | "adc" | "sub" | "sbc" | "and" | "or" | "xor" | "cpl" | "neg"
-                        | "rlca" | "rrca" | "rla" | "rra"
+                    "add"
+                        | "adc"
+                        | "sub"
+                        | "sbc"
+                        | "and"
+                        | "or"
+                        | "xor"
+                        | "cpl"
+                        | "neg"
+                        | "rlca"
+                        | "rrca"
+                        | "rla"
+                        | "rra"
                 ) {
                     let mut emitted_alu_override: Option<LirLine> = None;
                     if let Some(alu_op) = match mnemonic.as_str() {

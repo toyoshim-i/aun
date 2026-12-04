@@ -32,10 +32,15 @@ impl<'a> EmitCtx<'a> {
                 if !*volatile && let Some(&disp) = self.ix_param_addr_vals.get(addr) {
                     if let Some(&reg) = self.fa.direct_reg_dsts.get(dst) {
                         if disp == 0 && matches!(reg, RegLoc::BC | RegLoc::DE) {
-                            let r16 = if reg == RegLoc::BC { Reg16::BC } else { Reg16::DE };
+                            let r16 = if reg == RegLoc::BC {
+                                Reg16::BC
+                            } else {
+                                Reg16::DE
+                            };
                             emit_inst!(self.asm, Push, b::r16(Reg16::IX)).unwrap();
                             emit_inst!(self.asm, Pop, b::r16(r16)).unwrap();
-                            if matches!(self.hl_ptr, Some((HlBase::BcReg, _))) && reg == RegLoc::BC {
+                            if matches!(self.hl_ptr, Some((HlBase::BcReg, _))) && reg == RegLoc::BC
+                            {
                                 self.hl_ptr = None;
                             }
                             self.val_in_reg
@@ -147,11 +152,9 @@ impl<'a> EmitCtx<'a> {
                             .unwrap();
                     }
                     self.emit_store_dst_a(*dst);
-                } else if let Some(&disp) = self
-                    .ix_addrs
-                    .get(addr)
-                    .filter(|&&d| matches!(sz, 1 | 2 | 4) && crate::codegen::index_disp_fits(d, eff_sz))
-                {
+                } else if let Some(&disp) = self.ix_addrs.get(addr).filter(|&&d| {
+                    matches!(sz, 1 | 2 | 4) && crate::codegen::index_disp_fits(d, eff_sz)
+                }) {
                     match sz {
                         1 => {
                             emit_inst!(
@@ -335,11 +338,9 @@ impl<'a> EmitCtx<'a> {
                         }
                         _ => {}
                     }
-                } else if let Some(&disp) = self
-                    .iy_addrs
-                    .get(addr)
-                    .filter(|&&d| matches!(sz, 1 | 2 | 4) && crate::codegen::index_disp_fits(d, eff_sz))
-                {
+                } else if let Some(&disp) = self.iy_addrs.get(addr).filter(|&&d| {
+                    matches!(sz, 1 | 2 | 4) && crate::codegen::index_disp_fits(d, eff_sz)
+                }) {
                     match sz {
                         1 => {
                             emit_inst!(
@@ -673,7 +674,9 @@ impl<'a> EmitCtx<'a> {
                     .get(addr)
                     .map(|&d| ("ix", d))
                     .or_else(|| self.iy_addrs.get(addr).map(|&d| ("iy", d)))
-                    .filter(|&(_, d)| matches!(sz, 1 | 2 | 4) && crate::codegen::index_disp_fits(d, sz))
+                    .filter(|&(_, d)| {
+                        matches!(sz, 1 | 2 | 4) && crate::codegen::index_disp_fits(d, sz)
+                    })
                 {
                     if let Some(&c) = self.const_vals.get(val) {
                         match sz {
@@ -1082,8 +1085,7 @@ impl<'a> EmitCtx<'a> {
                     } else {
                         self.runtime_needs.memzero = true;
                         emit_inst!(self.asm, Ld, b::r16(Reg16::BC), b::arg(&(*len - 1))).unwrap();
-                        emit_inst!(self.asm, Call, b::symbol("__aun_memzero".to_string()))
-                            .unwrap();
+                        emit_inst!(self.asm, Call, b::symbol("__aun_memzero".to_string())).unwrap();
                     }
                     self.val_in_reg
                         .retain(|_, &mut vr| !RegMask::BC.intersects(vr.mask()));

@@ -1675,7 +1675,7 @@ fn z80_e2e_issue69_multi_space_swap_boundary_bidirectional_and_bank_safe() {
             acc +% (blitted as u16)
         }
 
-        #[smc]
+        #[dispatch(patchable)]
         machine Game {
             initial Boot;
             state Boot;
@@ -1934,7 +1934,7 @@ fn z80_e2e_issue70_multi_space_bin_packer_probes_secondary_and_best_fit() {
             s
         }
 
-        #[smc]
+        #[dispatch(patchable)]
         machine App {
             initial Boot;
             state Boot;
@@ -2082,7 +2082,7 @@ copy_blob_stub::
         #[cold]
         fn work_b(k: u8) -> u8 {{ LUT_C[k as u16] +% LUT_D[k as u16] }}
 
-        #[smc]
+        #[dispatch(patchable)]
         machine App {{
             initial Boot;
             state Boot;

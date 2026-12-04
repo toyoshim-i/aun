@@ -80,22 +80,8 @@ fn is_internal_code_label(sym: &str) -> bool {
         return true;
     }
     for suffix in [
-        "_lp",
-        "_sk",
-        "_ok",
-        "_done",
-        "_end",
-        "_nz",
-        "_z",
-        "_neg",
-        "_pos",
-        "_pos1",
-        "_pos2",
-        "_de8",
-        "_8x16",
-        "_16x16",
-        "_8lp",
-        "_8sk",
+        "_lp", "_sk", "_ok", "_done", "_end", "_nz", "_z", "_neg", "_pos", "_pos1", "_pos2",
+        "_de8", "_8x16", "_16x16", "_8lp", "_8sk",
     ] {
         if sym.ends_with(suffix) {
             return true;
@@ -166,7 +152,9 @@ pub fn compute_region_top_symbols(
             "fn"
         } else if rom_names.contains(name) {
             "const"
-        } else if name.starts_with("__aun_") || name.contains("_disp_") || name.contains("_vtbl_")
+        } else if name.starts_with("__aun_")
+            || name.contains("_disp_")
+            || name.contains("_vtbl_")
             || name.contains("_smc_tbl_")
         {
             "rt"
@@ -190,10 +178,8 @@ pub fn compute_region_top_symbols(
         }
     }
 
-    let ordered: Vec<(usize, String, &'static str)> = by_addr
-        .into_iter()
-        .map(|(a, (n, k))| (a, n, k))
-        .collect();
+    let ordered: Vec<(usize, String, &'static str)> =
+        by_addr.into_iter().map(|(a, (n, k))| (a, n, k)).collect();
     let region_pads: Vec<(usize, usize)> = alignment_pads
         .iter()
         .filter_map(|&(pad_addr, pad_len)| {
@@ -548,10 +534,7 @@ pub fn format_memory_report_full(report: &MemoryReport, full: bool) -> String {
         let _ = writeln!(out, "Overlays ({}):", report.overlays.len());
         for ovl in &report.overlays {
             let status = if ovl.overflow {
-                format!(
-                    "OVER by {} B",
-                    ovl.aligned_size.saturating_sub(ovl.budget)
-                )
+                format!("OVER by {} B", ovl.aligned_size.saturating_sub(ovl.budget))
             } else {
                 format!("{} B free", ovl.budget.saturating_sub(ovl.aligned_size))
             };
@@ -618,7 +601,11 @@ pub fn format_memory_report_full(report: &MemoryReport, full: bool) -> String {
         Some((name, b)) => format!(
             "stack `{name}`: {} / {b} B{}",
             report.stack_analysis,
-            if report.max_stack_bytes.is_none() { " (unverified)" } else { "" }
+            if report.max_stack_bytes.is_none() {
+                " (unverified)"
+            } else {
+                ""
+            }
         ),
         None => format!("static stack: {} B", report.stack_analysis),
     };
@@ -629,7 +616,10 @@ pub fn format_memory_report_full(report: &MemoryReport, full: bool) -> String {
     );
     if report.max_stack_bytes.is_none() {
         for unknown in &report.stack_analysis.unknowns {
-            if let Some(&local_b) = report.stack_analysis.function_local_bounds.get(&unknown.symbol)
+            if let Some(&local_b) = report
+                .stack_analysis
+                .function_local_bounds
+                .get(&unknown.symbol)
             {
                 let _ = writeln!(
                     out,
@@ -696,7 +686,7 @@ mod tests {
 
             const STAGE1_BIG: [u8; 900] = [0x5Au8; 900];
 
-            #[smc]
+            #[dispatch(patchable)]
             machine Game {
                 state Title { c: u8 };
                 #[swap_boundary]
@@ -735,9 +725,18 @@ mod tests {
         opts.ram_base = 0xC000;
         let err = compile_z80_with_options(&prog, &[], opts.clone())
             .expect_err("expected Stage1 overlay budget overflow");
-        assert!(err.contains("overlay `Stage1` exceeds `MainRam` budget"), "err:\n{err}");
-        assert!(err.contains("Resident:"), "expected Resident line in:\n{err}");
-        assert!(err.contains("STAGE1_BIG"), "expected top overlay symbol STAGE1_BIG in:\n{err}");
+        assert!(
+            err.contains("overlay `Stage1` exceeds `MainRam` budget"),
+            "err:\n{err}"
+        );
+        assert!(
+            err.contains("Resident:"),
+            "expected Resident line in:\n{err}"
+        );
+        assert!(
+            err.contains("STAGE1_BIG"),
+            "expected top overlay symbol STAGE1_BIG in:\n{err}"
+        );
         assert!(
             err.contains("shared_helper") && err.contains("LCA of"),
             "expected LCA promotion reason for shared_helper in:\n{err}"

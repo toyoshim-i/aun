@@ -2,32 +2,46 @@ mod dead_store;
 
 pub(super) use dead_store::*;
 
-use crate::lir::builder as b;
 use super::*;
+use crate::lir::builder as b;
 
 fn immediate_value(op: &Operand) -> Option<u16> {
     op.immediate()
 }
 
 fn reg_byte_width(op: &Operand) -> u16 {
-    if matches!(op.value, OperandValue::Reg16(_)) { 2 } else { 1 }
+    if matches!(op.value, OperandValue::Reg16(_)) {
+        2
+    } else {
+        1
+    }
 }
 
 fn mem_ranges_overlap(a0: MemAddr, w0: u16, a1: MemAddr, w1: u16) -> bool {
     use crate::lir::{MemoryAccess, MemoryAddress, MemoryKind, MemorySize, SymExpr};
-    let (x,y)=match (a0,a1) {
-        (MemAddr::Fixed(x),MemAddr::Fixed(y)) | (MemAddr::Uchiguri(x),MemAddr::Uchiguri(y)) => (x,y),
-        _=>return false,
+    let (x, y) = match (a0, a1) {
+        (MemAddr::Fixed(x), MemAddr::Fixed(y)) | (MemAddr::Uchiguri(x), MemAddr::Uchiguri(y)) => {
+            (x, y)
+        }
+        _ => return false,
     };
-    let (x,y)=(SymExpr::Addr(x),SymExpr::Addr(y));
-    MemoryAccess { address:MemoryAddress::Fixed(&x),size:MemorySize::Bytes(w0),kind:MemoryKind::Read }
-        .may_overlap(MemoryAccess { address:MemoryAddress::Fixed(&y),size:MemorySize::Bytes(w1),kind:MemoryKind::Read })
+    let (x, y) = (SymExpr::Addr(x), SymExpr::Addr(y));
+    MemoryAccess {
+        address: MemoryAddress::Fixed(&x),
+        size: MemorySize::Bytes(w0),
+        kind: MemoryKind::Read,
+    }
+    .may_overlap(MemoryAccess {
+        address: MemoryAddress::Fixed(&y),
+        size: MemorySize::Bytes(w1),
+        kind: MemoryKind::Read,
+    })
 }
 
 fn inst_touches_mem_range_sz(kind: &RuleKind, addr: MemAddr, sz: u16) -> bool {
-    fixed_memory_accesses(kind).any(|(other,size,_)|match size {
-        crate::lir::MemorySize::Bytes(width)=>mem_ranges_overlap(other,width,addr,sz),
-        _=>true,
+    fixed_memory_accesses(kind).any(|(other, size, _)| match size {
+        crate::lir::MemorySize::Bytes(width) => mem_ranges_overlap(other, width, addr, sz),
+        _ => true,
     })
 }
 
@@ -66,7 +80,9 @@ fn sb_slot_dead_after_load(
             RuleKind::Directive => return k >= max_fwd_target,
             RuleKind::Inst {
                 mnemonic: km,
-                ops: kops, .. } => {
+                ops: kops,
+                ..
+            } => {
                 if matches!(km.as_str(), "ret" | "reti" | "halt") && kops.is_empty() {
                     if k >= max_fwd_target {
                         return true;
@@ -269,9 +285,7 @@ pub(super) fn promote_single_block_spills_to_de(
                             }
                             RuleKind::Label(lbl) => {
                                 if is_bb_label(lbl)
-                                    || span_label_refs
-                                        .get(lbl)
-                                        .is_some_and(|&(mn, _)| mn <= i)
+                                    || span_label_refs.get(lbl).is_some_and(|&(mn, _)| mn <= i)
                                 {
                                     break;
                                 }
@@ -280,7 +294,9 @@ pub(super) fn promote_single_block_spills_to_de(
                             RuleKind::Directive => break,
                             RuleKind::Inst {
                                 mnemonic: m2,
-                                ops: ops2, .. } => {
+                                ops: ops2,
+                                ..
+                            } => {
                                 if m2 == "ld"
                                     && ops2.len() == 2
                                     && let Some(ra) = memory_address(&ops2[1])
@@ -307,8 +323,16 @@ pub(super) fn promote_single_block_spills_to_de(
                                 }
                                 if matches!(
                                     m2.as_str(),
-                                    "call" | "rst" | "jp" | "jr" | "djnz" | "ret" | "reti"
-                                        | "retn" | "halt" | "exx"
+                                    "call"
+                                        | "rst"
+                                        | "jp"
+                                        | "jr"
+                                        | "djnz"
+                                        | "ret"
+                                        | "reti"
+                                        | "retn"
+                                        | "halt"
+                                        | "exx"
                                 ) {
                                     break;
                                 }
@@ -334,11 +358,22 @@ pub(super) fn promote_single_block_spills_to_de(
                                 let untouched = ((i + 1)..load_idx).all(|k| {
                                     inst_reads_writes_reg8(&kinds[k], r) == (false, false)
                                 });
-                                if untouched
-                                    && reg8_dead_after(lines, start, end, load_idx + 1, r)
+                                if untouched && reg8_dead_after(lines, start, end, load_idx + 1, r)
                                 {
-                                    replace.insert(i, vec![LirLine::from(b::build(b::Opcode::Ld, vec![b::arg(&(r)), b::arg(&(src_hl))]))]);
-                                    replace.insert(load_idx, vec![LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::A), b::arg(&(r))]))]);
+                                    replace.insert(
+                                        i,
+                                        vec![LirLine::from(b::build(
+                                            b::Opcode::Ld,
+                                            vec![b::arg(&(r)), b::arg(&(src_hl))],
+                                        ))],
+                                    );
+                                    replace.insert(
+                                        load_idx,
+                                        vec![LirLine::from(b::build(
+                                            b::Opcode::Ld,
+                                            vec![b::Arg::R8(crate::lir::Reg8::A), b::arg(&(r))],
+                                        ))],
+                                    );
                                     changed = true;
                                     did_promote = true;
                                     break;
@@ -350,9 +385,30 @@ pub(super) fn promote_single_block_spills_to_de(
                             }
                         } else if load_dst == "de" {
                             let store_repl = if hl_overwritten_before_read(lines, i + 1, load_idx) {
-                                vec![LirLine::from(b::build(b::Opcode::Ex, vec![b::Arg::R16(crate::lir::Reg16::DE), b::Arg::R16(crate::lir::Reg16::HL)]))]
+                                vec![LirLine::from(b::build(
+                                    b::Opcode::Ex,
+                                    vec![
+                                        b::Arg::R16(crate::lir::Reg16::DE),
+                                        b::Arg::R16(crate::lir::Reg16::HL),
+                                    ],
+                                ))]
                             } else {
-                                vec![LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::D), b::Arg::R8(crate::lir::Reg8::H)])), LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::E), b::Arg::R8(crate::lir::Reg8::L)]))]
+                                vec![
+                                    LirLine::from(b::build(
+                                        b::Opcode::Ld,
+                                        vec![
+                                            b::Arg::R8(crate::lir::Reg8::D),
+                                            b::Arg::R8(crate::lir::Reg8::H),
+                                        ],
+                                    )),
+                                    LirLine::from(b::build(
+                                        b::Opcode::Ld,
+                                        vec![
+                                            b::Arg::R8(crate::lir::Reg8::E),
+                                            b::Arg::R8(crate::lir::Reg8::L),
+                                        ],
+                                    )),
+                                ]
                             };
                             replace.insert(i, store_repl);
                             replace.insert(load_idx, Vec::new());
@@ -363,12 +419,42 @@ pub(super) fn promote_single_block_spills_to_de(
                             && reg_pair_dead_after(lines, start, end, load_idx + 1, 'd', 'e')
                         {
                             let store_repl = if hl_overwritten_before_read(lines, i + 1, load_idx) {
-                                vec![LirLine::from(b::build(b::Opcode::Ex, vec![b::Arg::R16(crate::lir::Reg16::DE), b::Arg::R16(crate::lir::Reg16::HL)]))]
+                                vec![LirLine::from(b::build(
+                                    b::Opcode::Ex,
+                                    vec![
+                                        b::Arg::R16(crate::lir::Reg16::DE),
+                                        b::Arg::R16(crate::lir::Reg16::HL),
+                                    ],
+                                ))]
                             } else {
-                                vec![LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::D), b::Arg::R8(crate::lir::Reg8::H)])), LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::E), b::Arg::R8(crate::lir::Reg8::L)]))]
+                                vec![
+                                    LirLine::from(b::build(
+                                        b::Opcode::Ld,
+                                        vec![
+                                            b::Arg::R8(crate::lir::Reg8::D),
+                                            b::Arg::R8(crate::lir::Reg8::H),
+                                        ],
+                                    )),
+                                    LirLine::from(b::build(
+                                        b::Opcode::Ld,
+                                        vec![
+                                            b::Arg::R8(crate::lir::Reg8::E),
+                                            b::Arg::R8(crate::lir::Reg8::L),
+                                        ],
+                                    )),
+                                ]
                             };
                             replace.insert(i, store_repl);
-                            replace.insert(load_idx, vec![LirLine::from(b::build(b::Opcode::Ex, vec![b::Arg::R16(crate::lir::Reg16::DE), b::Arg::R16(crate::lir::Reg16::HL)]))]);
+                            replace.insert(
+                                load_idx,
+                                vec![LirLine::from(b::build(
+                                    b::Opcode::Ex,
+                                    vec![
+                                        b::Arg::R16(crate::lir::Reg16::DE),
+                                        b::Arg::R16(crate::lir::Reg16::HL),
+                                    ],
+                                ))],
+                            );
                             changed = true;
                             i = load_idx + 1;
                             continue;
@@ -386,9 +472,7 @@ pub(super) fn promote_single_block_spills_to_de(
                             }
                             RuleKind::Label(lbl) => {
                                 if is_bb_label(lbl)
-                                    || span_label_refs
-                                        .get(lbl)
-                                        .is_some_and(|&(mn, _)| mn <= i)
+                                    || span_label_refs.get(lbl).is_some_and(|&(mn, _)| mn <= i)
                                 {
                                     break;
                                 }
@@ -397,7 +481,9 @@ pub(super) fn promote_single_block_spills_to_de(
                             RuleKind::Directive => break,
                             RuleKind::Inst {
                                 mnemonic: m2,
-                                ops: ops2, .. } => {
+                                ops: ops2,
+                                ..
+                            } => {
                                 if m2 == "ld"
                                     && ops2.len() == 2
                                     && memory_address(&ops2[1]) == Some(addr)
@@ -420,8 +506,16 @@ pub(super) fn promote_single_block_spills_to_de(
                                 }
                                 if matches!(
                                     m2.as_str(),
-                                    "call" | "rst" | "jp" | "jr" | "djnz" | "ret" | "reti"
-                                        | "retn" | "halt" | "exx"
+                                    "call"
+                                        | "rst"
+                                        | "jp"
+                                        | "jr"
+                                        | "djnz"
+                                        | "ret"
+                                        | "reti"
+                                        | "retn"
+                                        | "halt"
+                                        | "exx"
                                 ) {
                                     break;
                                 }
@@ -435,23 +529,35 @@ pub(super) fn promote_single_block_spills_to_de(
                         && (is_priv8_unique
                             || sb_slot_dead_after_load(&kinds, &label_pos, load_idx, end, addr, 1))
                     {
-                        let reg_order = if dst_char == 'd' { ['d', 'e'] } else { ['e', 'd'] };
+                        let reg_order = if dst_char == 'd' {
+                            ['d', 'e']
+                        } else {
+                            ['e', 'd']
+                        };
                         let mut promoted = false;
                         for r in reg_order {
-                            let untouched = ((i + 1)..load_idx).all(|k| {
-                                inst_reads_writes_reg8(&kinds[k], r) == (false, false)
-                            });
+                            let untouched = ((i + 1)..load_idx)
+                                .all(|k| inst_reads_writes_reg8(&kinds[k], r) == (false, false));
                             if untouched
                                 && (dst_char == r
                                     || reg8_dead_after(lines, start, end, load_idx + 1, r))
                             {
-                                replace.insert(i, vec![LirLine::from(b::build(b::Opcode::Ld, vec![b::arg(&(r)), b::Arg::R8(crate::lir::Reg8::A)]))]);
+                                replace.insert(
+                                    i,
+                                    vec![LirLine::from(b::build(
+                                        b::Opcode::Ld,
+                                        vec![b::arg(&(r)), b::Arg::R8(crate::lir::Reg8::A)],
+                                    ))],
+                                );
                                 replace.insert(
                                     load_idx,
                                     if dst_char == r {
                                         Vec::new()
                                     } else {
-                                        vec![LirLine::from(b::build(b::Opcode::Ld, vec![b::arg(&(dst_char)), b::arg(&(r))]))]
+                                        vec![LirLine::from(b::build(
+                                            b::Opcode::Ld,
+                                            vec![b::arg(&(dst_char)), b::arg(&(r))],
+                                        ))]
                                     },
                                 );
                                 changed = true;
@@ -556,7 +662,9 @@ pub(super) fn promote_single_block_spills_to_bc(
                 && ops[1].eq_ignore_ascii_case("hl")
                 && in_private_ranges(addr, uchiguri_base, ranges)
                 && ref_count.get(&addr.add(1)).copied().unwrap_or(0) == 0
-                && addr.sub_one().is_none_or(|prev| ref_count.get(&prev).copied().unwrap_or(0) == 0)
+                && addr
+                    .sub_one()
+                    .is_none_or(|prev| ref_count.get(&prev).copied().unwrap_or(0) == 0)
             {
                 let is_sb =
                     sb_range.is_some_and(|(lo, hi)| addr_in_sb(addr, uchiguri_base, 2, lo, hi));
@@ -574,7 +682,9 @@ pub(super) fn promote_single_block_spills_to_bc(
                             }
                             RuleKind::Inst {
                                 mnemonic: m2,
-                                ops: ops2, .. } => {
+                                ops: ops2,
+                                ..
+                            } => {
                                 if m2 == "ld"
                                     && ops2.len() == 2
                                     && memory_address(&ops2[1]) == Some(addr)
@@ -587,8 +697,16 @@ pub(super) fn promote_single_block_spills_to_bc(
                                 }
                                 if matches!(
                                     m2.as_str(),
-                                    "call" | "rst" | "jp" | "jr" | "djnz" | "ret" | "reti"
-                                        | "retn" | "halt" | "exx"
+                                    "call"
+                                        | "rst"
+                                        | "jp"
+                                        | "jr"
+                                        | "djnz"
+                                        | "ret"
+                                        | "reti"
+                                        | "retn"
+                                        | "halt"
+                                        | "exx"
                                 ) {
                                     break;
                                 }
@@ -609,11 +727,59 @@ pub(super) fn promote_single_block_spills_to_bc(
                         && (load_dst == "bc"
                             || reg_pair_dead_after(lines, start, end, j + 1, 'b', 'c'))
                     {
-                        replace.insert(i, vec![LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::B), b::Arg::R8(crate::lir::Reg8::H)])), LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::C), b::Arg::R8(crate::lir::Reg8::L)]))]);
+                        replace.insert(
+                            i,
+                            vec![
+                                LirLine::from(b::build(
+                                    b::Opcode::Ld,
+                                    vec![
+                                        b::Arg::R8(crate::lir::Reg8::B),
+                                        b::Arg::R8(crate::lir::Reg8::H),
+                                    ],
+                                )),
+                                LirLine::from(b::build(
+                                    b::Opcode::Ld,
+                                    vec![
+                                        b::Arg::R8(crate::lir::Reg8::C),
+                                        b::Arg::R8(crate::lir::Reg8::L),
+                                    ],
+                                )),
+                            ],
+                        );
                         let load_repl = match load_dst.as_str() {
                             "bc" => Vec::new(),
-                            "hl" => vec![LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::H), b::Arg::R8(crate::lir::Reg8::B)])), LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::L), b::Arg::R8(crate::lir::Reg8::C)]))],
-                            "de" => vec![LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::D), b::Arg::R8(crate::lir::Reg8::B)])), LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::E), b::Arg::R8(crate::lir::Reg8::C)]))],
+                            "hl" => vec![
+                                LirLine::from(b::build(
+                                    b::Opcode::Ld,
+                                    vec![
+                                        b::Arg::R8(crate::lir::Reg8::H),
+                                        b::Arg::R8(crate::lir::Reg8::B),
+                                    ],
+                                )),
+                                LirLine::from(b::build(
+                                    b::Opcode::Ld,
+                                    vec![
+                                        b::Arg::R8(crate::lir::Reg8::L),
+                                        b::Arg::R8(crate::lir::Reg8::C),
+                                    ],
+                                )),
+                            ],
+                            "de" => vec![
+                                LirLine::from(b::build(
+                                    b::Opcode::Ld,
+                                    vec![
+                                        b::Arg::R8(crate::lir::Reg8::D),
+                                        b::Arg::R8(crate::lir::Reg8::B),
+                                    ],
+                                )),
+                                LirLine::from(b::build(
+                                    b::Opcode::Ld,
+                                    vec![
+                                        b::Arg::R8(crate::lir::Reg8::E),
+                                        b::Arg::R8(crate::lir::Reg8::C),
+                                    ],
+                                )),
+                            ],
                             _ => unreachable!(),
                         };
                         replace.insert(j, load_repl);
@@ -637,7 +803,6 @@ pub(super) fn promote_single_block_spills_to_bc(
 
     (out, changed)
 }
-
 
 #[derive(Clone, Copy)]
 enum StackSpillKind {
@@ -679,14 +844,20 @@ impl StackSpillKind {
     fn push_lines(self) -> Vec<LirLine> {
         match self {
             Self::Reg16(r) => vec![LirLine::from(b::build(b::Opcode::Push, vec![b::arg(&(r))]))],
-            Self::RegA => vec![LirLine::from(b::build(b::Opcode::Push, vec![b::Arg::R16(crate::lir::Reg16::AF)]))],
+            Self::RegA => vec![LirLine::from(b::build(
+                b::Opcode::Push,
+                vec![b::Arg::R16(crate::lir::Reg16::AF)],
+            ))],
         }
     }
 
     fn pop_lines(self) -> Vec<LirLine> {
         match self {
             Self::Reg16(r) => vec![LirLine::from(b::build(b::Opcode::Pop, vec![b::arg(&(r))]))],
-            Self::RegA => vec![LirLine::from(b::build(b::Opcode::Pop, vec![b::Arg::R16(crate::lir::Reg16::AF)]))],
+            Self::RegA => vec![LirLine::from(b::build(
+                b::Opcode::Pop,
+                vec![b::Arg::R16(crate::lir::Reg16::AF)],
+            ))],
         }
     }
 }
@@ -700,7 +871,8 @@ fn pop_af_flags_safe(kinds: &[RuleKind], start: usize) -> bool {
             RuleKind::Label(_) | RuleKind::Directive => return false,
             kind @ RuleKind::Inst { mnemonic, ops, .. } => {
                 if reads_flags(kind)
-                    || (mnemonic == "ex" && ops.first().is_some_and(|o| o.eq_ignore_ascii_case("af")))
+                    || (mnemonic == "ex"
+                        && ops.first().is_some_and(|o| o.eq_ignore_ascii_case("af")))
                 {
                     return false;
                 }
@@ -854,7 +1026,9 @@ pub(super) fn promote_single_block_spills_to_stack(
                 for (j, kind_j) in kinds[..reg_end].iter().enumerate().skip(i + 1) {
                     let RuleKind::Inst {
                         mnemonic: m2,
-                        ops: ops2, .. } = kind_j
+                        ops: ops2,
+                        ..
+                    } = kind_j
                     else {
                         continue;
                     };
@@ -943,24 +1117,43 @@ pub(super) fn promote_single_block_spills_to_stack(
                     continue;
                 }
 
-                let (push_lines, pop_lines) = if sz == 2 && matches!(load_kind, StackSpillKind::RegA) {
-                    if is_hi_byte {
-                        (store_kind.push_lines(), vec![LirLine::from(b::build(b::Opcode::Pop, vec![b::Arg::R16(crate::lir::Reg16::AF)]))])
-                    } else {
-                        if !reg_a_dead_after(&kinds[..reg_end], &label_pos, i + 1) {
-                            continue;
+                let (push_lines, pop_lines) =
+                    if sz == 2 && matches!(load_kind, StackSpillKind::RegA) {
+                        if is_hi_byte {
+                            (
+                                store_kind.push_lines(),
+                                vec![LirLine::from(b::build(
+                                    b::Opcode::Pop,
+                                    vec![b::Arg::R16(crate::lir::Reg16::AF)],
+                                ))],
+                            )
+                        } else {
+                            if !reg_a_dead_after(&kinds[..reg_end], &label_pos, i + 1) {
+                                continue;
+                            }
+                            (
+                                vec![
+                                    LirLine::from(b::build(
+                                        b::Opcode::Ld,
+                                        vec![
+                                            b::Arg::R8(crate::lir::Reg8::A),
+                                            b::arg(&(store_kind.lo_reg8())),
+                                        ],
+                                    )),
+                                    LirLine::from(b::build(
+                                        b::Opcode::Push,
+                                        vec![b::Arg::R16(crate::lir::Reg16::AF)],
+                                    )),
+                                ],
+                                vec![LirLine::from(b::build(
+                                    b::Opcode::Pop,
+                                    vec![b::Arg::R16(crate::lir::Reg16::AF)],
+                                ))],
+                            )
                         }
-                        (
-                            vec![
-                                LirLine::from(b::build(b::Opcode::Ld, vec![b::Arg::R8(crate::lir::Reg8::A), b::arg(&(store_kind.lo_reg8()))])),
-                                LirLine::from(b::build(b::Opcode::Push, vec![b::Arg::R16(crate::lir::Reg16::AF)])),
-                            ],
-                            vec![LirLine::from(b::build(b::Opcode::Pop, vec![b::Arg::R16(crate::lir::Reg16::AF)]))],
-                        )
-                    }
-                } else {
-                    (store_kind.push_lines(), load_kind.pop_lines())
-                };
+                    } else {
+                        (store_kind.push_lines(), load_kind.pop_lines())
+                    };
 
                 cands.push(StackCand {
                     store_idx: i,
@@ -1003,7 +1196,6 @@ pub(super) fn promote_single_block_spills_to_stack(
     (out, changed)
 }
 
-
 /// Forward store-to-store copy coalescing for single-block scratch spills (#67-4):
 ///
 /// Rewrites:
@@ -1027,7 +1219,11 @@ pub(super) fn hoist_zero_reg_b(
 
     let inst_touches_b = |kind: &RuleKind| -> bool {
         match kind {
-            RuleKind::Inst { mnemonic, ops, inst } => {
+            RuleKind::Inst {
+                mnemonic,
+                ops,
+                inst,
+            } => {
                 if matches!(inst, LirInst::Raw(_)) {
                     return true;
                 }
@@ -1136,8 +1332,7 @@ pub(super) fn hoist_zero_reg_b(
                     if !no_bc_fns.contains(target) {
                         any_clobber_call = true;
                     }
-                } else if mnemonic == "jp"
-                    && ops.first().is_some_and(|o| o.trim().starts_with('('))
+                } else if mnemonic == "jp" && ops.first().is_some_and(|o| o.trim().starts_with('('))
                 {
                     any_clobber_call = true;
                 }
@@ -1205,7 +1400,10 @@ pub(super) fn hoist_zero_reg_b(
                 }
             }
             let span_end = i;
-            if !span_touches_b && span_zeros >= 3 && let Some(fz) = first_zero {
+            if !span_touches_b
+                && span_zeros >= 3
+                && let Some(fz) = first_zero
+            {
                 for j in span_start..span_end {
                     if j == fz {
                         out.push(ld_b_0());
@@ -1231,18 +1429,31 @@ pub(super) fn hoist_zero_reg_b(
 #[cfg(test)]
 mod memory_effect_tests {
     use super::*;
-    use crate::lir::{Reg16,SymExpr};
+    use crate::lir::{Reg16, SymExpr};
 
     #[test]
     fn fixed_memory_queries_take_word_widths_from_shared_effects() {
-        for pair in [Reg16::BC,Reg16::DE,Reg16::HL,Reg16::IX,Reg16::IY,Reg16::SP] {
+        for pair in [
+            Reg16::BC,
+            Reg16::DE,
+            Reg16::HL,
+            Reg16::IX,
+            Reg16::IY,
+            Reg16::SP,
+        ] {
             for inst in [
-                LirInst::St16Mem{addr:SymExpr::Addr(0xffff),src:pair},
-                LirInst::Ld16Mem{dst:pair,addr:SymExpr::Addr(0xffff)},
+                LirInst::St16Mem {
+                    addr: SymExpr::Addr(0xffff),
+                    src: pair,
+                },
+                LirInst::Ld16Mem {
+                    dst: pair,
+                    addr: SymExpr::Addr(0xffff),
+                },
             ] {
-                let kind=rule_view(&LirLine::from(inst));
-                assert!(inst_touches_mem_range_sz(&kind,MemAddr::Fixed(0),1));
-                assert!(!inst_touches_mem_range_sz(&kind,MemAddr::Fixed(1),1));
+                let kind = rule_view(&LirLine::from(inst));
+                assert!(inst_touches_mem_range_sz(&kind, MemAddr::Fixed(0), 1));
+                assert!(!inst_touches_mem_range_sz(&kind, MemAddr::Fixed(1), 1));
             }
         }
     }

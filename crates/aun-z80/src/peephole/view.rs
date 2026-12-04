@@ -121,12 +121,18 @@ pub(super) fn view(line: &LirLine) -> RuleKind {
     let inst = match &line.item {
         LirItem::Inst(LirInst::Raw(_)) => return RuleKind::Directive,
         LirItem::Inst(inst) => inst,
-        LirItem::Blank | LirItem::Comment(_) | LirItem::Region(_) => return RuleKind::EmptyOrComment,
+        LirItem::Blank | LirItem::Comment(_) | LirItem::Region(_) => {
+            return RuleKind::EmptyOrComment;
+        }
         LirItem::Label(label) => return RuleKind::Label(label.clone()),
         _ => return RuleKind::Directive,
     };
     let (name, ops) = instruction_view(inst);
-    RuleKind::Inst { mnemonic: name.into(), ops, inst: inst.clone() }
+    RuleKind::Inst {
+        mnemonic: name.into(),
+        ops,
+        inst: inst.clone(),
+    }
 }
 
 pub(crate) fn instruction_view(inst: &LirInst) -> (&'static str, Vec<Operand>) {

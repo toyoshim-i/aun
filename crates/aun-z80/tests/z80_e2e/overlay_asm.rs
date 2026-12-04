@@ -1956,7 +1956,7 @@ fn z80_e2e_issue65_smc_overlay_tables_no_vtbl_and_clean_prologue() {
             }
         }
 
-        #[smc]
+        #[dispatch(patchable)]
         machine Game {
             state Title { cursor: u8 };
             #[swap_boundary]
@@ -2057,10 +2057,10 @@ fn z80_e2e_issue65_smc_overlay_tables_no_vtbl_and_clean_prologue() {
     let out = aun_z80::compile_z80_with_external_asms(&prog, &ext, CompileOptions::release())
         .expect("compile_z80_with_external_asms");
 
-    // 1. No unused *_vtbl_* emitted for #[smc] machine!
+    // 1. No unused *_vtbl_* emitted for #[dispatch(patchable)] machine!
     assert!(
         !out.symbols.keys().any(|k| k.contains("_vtbl_")),
-        "expected zero *_vtbl_* symbols for #[smc] machine, found: {:?}",
+        "expected zero *_vtbl_* symbols for #[dispatch(patchable)] machine, found: {:?}",
         out.symbols
             .keys()
             .filter(|k| k.contains("_vtbl_"))
@@ -2466,7 +2466,7 @@ fn z80_e2e_issue68_state_dispatch_canonical_param_slots_no_clobber() {
         fn pad_s1(a: u16, b: u16) -> u16 { a +% b }
         fn pad_s2(a: u16) -> u16 { a +% 1u16 }
 
-        #[smc]
+        #[dispatch(patchable)]
         machine Game {
             state Boot { x: u8 };
             state Stage1 { hp: u8 };
@@ -3235,7 +3235,7 @@ fn z80_e2e_issue177_phase_c_naked_state_method_direct_dispatch() {
             vx: u8,
         }
 
-        #[smc]
+        #[dispatch(patchable)]
         machine Game {
             state Stage1;
             state Stage2;
@@ -3618,7 +3618,7 @@ fn z80_e2e_issue193_smc_dispatch_binds_directly_to_tail_called_extern_asm() {
             fn _asm_step_s2(x: u8 in A) -> u8 in A clobbers(A, F);
         }
 
-        #[smc]
+        #[dispatch(patchable)]
         machine Stage {
             state S1;
             state S2;

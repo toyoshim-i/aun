@@ -6,11 +6,11 @@ pub(super) fn can_use_iy_in_fn(program: &IrProgram, func: &IrFunction) -> bool {
     if func.interrupt_source.is_some() {
         return false;
     }
-    if program.target.as_ref().is_some_and(|t| {
-        t.reserved_regs
-            .iter()
-            .any(|r| r.eq_ignore_ascii_case("iy"))
-    }) {
+    if program
+        .target
+        .as_ref()
+        .is_some_and(|t| t.reserved_regs.iter().any(|r| r.eq_ignore_ascii_case("iy")))
+    {
         return false;
     }
     for bb in &func.blocks {
@@ -231,8 +231,7 @@ pub(super) fn detect_iy_local_slot(
                     continue;
                 }
                 match inst {
-                    IrInst::StoreLocal { slot: ss, val, .. }
-                        if *ss == slot && *val == src_val => {}
+                    IrInst::StoreLocal { slot: ss, val, .. } if *ss == slot && *val == src_val => {}
                     IrInst::FieldAddr { dst, .. } | IrInst::BinOp { dst, .. }
                         if derived_disps.contains_key(dst) => {}
                     IrInst::LoadPtr {
@@ -255,9 +254,7 @@ pub(super) fn detect_iy_local_slot(
                         val,
                         ty,
                         volatile: false,
-                    } if derived_disps.contains_key(addr)
-                        && !derived_disps.contains_key(val) =>
-                    {
+                    } if derived_disps.contains_key(addr) && !derived_disps.contains_key(val) => {
                         let sz = program.type_size(ty);
                         let d = derived_disps[addr];
                         if !(sz == 1 || sz == 2) || d + (sz as i32) > 127 {
@@ -585,8 +582,7 @@ pub(super) fn detect_iy_fn_ptr(
                 continue;
             };
             let cand_v = *dst;
-            if *elem_size <= 1
-                || ix_static_elem.is_some_and(|ise| ise.index_vals.contains(&cand_v))
+            if *elem_size <= 1 || ix_static_elem.is_some_and(|ise| ise.index_vals.contains(&cand_v))
             {
                 continue;
             }
@@ -819,7 +815,9 @@ pub(super) fn detect_iy_bb_ptrs(
                     IrInst::Cast { dst, val, .. } if fn_ix_vals.contains(val) => {
                         changed |= fn_ix_vals.insert(*dst);
                     }
-                    IrInst::IndexAddr { dst, base, index, .. } => {
+                    IrInst::IndexAddr {
+                        dst, base, index, ..
+                    } => {
                         if ix_static_elem.is_some_and(|ise| ise.index_vals.contains(dst))
                             || (in_inner
                                 && ix_inner_region.is_some_and(|r| match &r.kind {
