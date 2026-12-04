@@ -1669,3 +1669,63 @@ fn ch559_e2e_issue216_match_or_pattern_const_idents() {
         );
     }
 }
+
+#[test]
+fn ch559_e2e_issue217_multi_xdata_spaces_and_fixed_mmio() {
+    // Case 1: Dedicated XMmio : xdata space alongside general XData : xdata space.
+    let src_multi = r#"
+        target ch559 : mcs51 {
+            space Data  : data  @ 0x08..0x7F;
+            space IData : idata @ 0x80..0xFF;
+            space XData : xdata @ 0x0000..0x17FF;
+            space XMmio : xdata @ 0x2440..0x24FF;
+            space Sfr   : sfr   @ 0x80..0xFF;
+            space Bit   : bit   @ 0x80..0xFF;
+            stack IStack @ 0x80..0xFF;
+        }
+
+        // Larger than XMmio (192 B), so this overflows if XMmio overwrote XData's range.
+        static mut BIG_BUF: [u8; 256] in XData;
+        volatile static mut UEP4_1_MOD: u8 in XMmio @ 0x2446;
+
+        pub fn main() {
+            BIG_BUF[0] = 0x5Au8;
+            BIG_BUF[255] = 0xA5u8;
+            UEP4_1_MOD = 0x40u8;
+        }
+    "#;
+
+    let (out1, _sim1) = compile_and_run_ch559(src_multi, 50_000, true);
+    assert!(
+        out1.xdata_bytes >= 256 && out1.xdata_bytes < 512,
+        "expected xdata_bytes to reflect ~256 B RAM (not inflated by XMmio @ 0x2446), got {}",
+        out1.xdata_bytes
+    );
+
+    // Case 2: Fixed volatile MMIO inside an expanded XData space must not inflate xdata_bytes.
+    let src_expanded = r#"
+        target ch559 : mcs51 {
+            space Data  : data  @ 0x08..0x7F;
+            space IData : idata @ 0x80..0xFF;
+            space XData : xdata @ 0x0000..0x24FF;
+            space Sfr   : sfr   @ 0x80..0xFF;
+            space Bit   : bit   @ 0x80..0xFF;
+            stack IStack @ 0x80..0xFF;
+        }
+
+        static mut SMALL_BUF: [u8; 32] in XData;
+        volatile static mut UEP4_1_MOD: u8 in XData @ 0x2446;
+
+        pub fn main() {
+            SMALL_BUF[0] = 0x11u8;
+            UEP4_1_MOD = 0x40u8;
+        }
+    "#;
+
+    let (out2, _sim2) = compile_and_run_ch559(src_expanded, 50_000, true);
+    assert!(
+        out2.xdata_bytes >= 32 && out2.xdata_bytes < 128,
+        "expected fixed volatile MMIO @ 0x2446 not to inflate xdata_bytes, got {}",
+        out2.xdata_bytes
+    );
+}

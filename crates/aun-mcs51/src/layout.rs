@@ -1091,14 +1091,40 @@ pub fn compute_layout(program: &IrProgram, code_origin: u16) -> Result<Mcs51Layo
     let mut idata_range = (0x80u16, 0xFFu16);
     let mut xdata_range = (0x0000u16, 0x17FFu16);
     let mut code_range = (code_origin, 0xEFFFu16);
+    let mut named_xdata_ranges: HashMap<&str, (u16, u16)> = HashMap::new();
+    let mut seen_data = false;
+    let mut seen_idata = false;
+    let mut seen_xdata = false;
+    let mut seen_code = false;
 
     if let Some(t) = &program.target {
         for sp in &t.spaces {
             match sp.kind {
-                IrAddrSpace::Data => data_range = (sp.start.max(0x08), sp.end.min(0x7F)),
-                IrAddrSpace::IData => idata_range = (sp.start.max(0x80), sp.end.min(0xFF)),
-                IrAddrSpace::XData => xdata_range = (sp.start, sp.end),
-                IrAddrSpace::Code => code_range = (sp.start.max(code_origin), sp.end),
+                IrAddrSpace::Data => {
+                    if !seen_data || sp.name == "Data" {
+                        data_range = (sp.start.max(0x08), sp.end.min(0x7F));
+                        seen_data = true;
+                    }
+                }
+                IrAddrSpace::IData => {
+                    if !seen_idata || sp.name == "IData" {
+                        idata_range = (sp.start.max(0x80), sp.end.min(0xFF));
+                        seen_idata = true;
+                    }
+                }
+                IrAddrSpace::XData => {
+                    named_xdata_ranges.insert(sp.name.as_str(), (sp.start, sp.end));
+                    if !seen_xdata || sp.name == "XData" {
+                        xdata_range = (sp.start, sp.end);
+                        seen_xdata = true;
+                    }
+                }
+                IrAddrSpace::Code => {
+                    if !seen_code || sp.name == "Code" {
+                        code_range = (sp.start.max(code_origin), sp.end);
+                        seen_code = true;
+                    }
+                }
                 _ => {}
             }
         }
@@ -1137,6 +1163,7 @@ pub fn compute_layout(program: &IrProgram, code_origin: u16) -> Result<Mcs51Layo
     let mut data_inits = Vec::new();
     let mut xdata_inits = Vec::new();
     let mut xdata_used_intervals: Vec<(u16, u16)> = Vec::new();
+    let mut xdata_ram_intervals: Vec<(u16, u16)> = Vec::new();
 
     // First pass: fixed-address & ROM/SFR/Bit globals.
     let mut pending_globals: Vec<usize> = Vec::new();
@@ -1211,6 +1238,9 @@ pub fn compute_layout(program: &IrProgram, code_origin: u16) -> Result<Mcs51Layo
                 }
                 PtrSpace::XData => {
                     xdata_used_intervals.push((fa, fa.saturating_add(size)));
+                    if !g.volatile && fa >= xdata_range.0 && fa <= xdata_range.1 {
+                        xdata_ram_intervals.push((fa, fa.saturating_add(size)));
+                    }
                     if g.init.iter().any(|&b| b != 0) {
                         xdata_inits.push(InitSpan {
                             dst_addr: fa,
@@ -1314,7 +1344,15 @@ pub fn compute_layout(program: &IrProgram, code_origin: u16) -> Result<Mcs51Layo
                     g.name
                 ));
             }
-            let addr = alloc_xdata(&mut xdata_used_intervals, xdata_range, size, g.align)?;
+            let target_range = g
+                .space
+                .as_deref()
+                .and_then(|n| named_xdata_ranges.get(n).copied())
+                .unwrap_or(xdata_range);
+            let addr = alloc_xdata(&mut xdata_used_intervals, target_range, size, g.align)?;
+            if target_range == xdata_range {
+                xdata_ram_intervals.push((addr, addr.saturating_add(size)));
+            }
             global_allocs[gid].space = PtrSpace::XData;
             global_allocs[gid].addr = addr;
             if g.init.iter().any(|&b| b != 0) {
@@ -1433,7 +1471,7 @@ pub fn compute_layout(program: &IrProgram, code_origin: u16) -> Result<Mcs51Layo
         .rposition(|&u| u)
         .map_or(data_range.0 as usize, |p| data_range.0 as usize + p + 1);
     let mut data_frame_cursor = first_free_data as u16;
-    let mut xdata_frame_cursor = xdata_used_intervals
+    let mut xdata_frame_cursor = xdata_ram_intervals
         .iter()
         .map(|&(_, e)| e)
         .max()
