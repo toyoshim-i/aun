@@ -900,15 +900,16 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                     }
                 }
 
-                // Rule 3f: single-bit RMW (`ld a, mem; or/and imm; ld mem, a` -> `set/res k, mem`)
-                // and single-bit branch test (`ld a, mem; and 1<<k; jp/jr z|nz, L` -> `bit k, mem; jp/jr z|nz, L`)
-                // where `mem` is `(hl)`, `(ix + d)`, or `(iy + d)`.
-                if mnemonic == "ld"
+                // Rule 3f (#204): single-bit RMW (`ld a, mem; or/and imm; ld mem, a` -> `set/res k, mem`)
+                // and single-bit branch test (`ld a, mem; and 1<<k; jp/jr/ret z|nz` -> `bit k, mem; ...`)
+                // where `mem` is `(hl)`, `(ix + d)`, or `(iy + d)`, plus fixed-address RMW
+                // (`ld a, (addr); or/and imm; ld (addr), a` -> `ld hl, addr; set/res k, (hl)`)
+                // when `HL`, `A`, and flags are all dead afterward.
+                if !in_inline_asm
+                    && !in_volatile
+                    && mnemonic == "ld"
                     && ops.len() == 2
                     && ops[0].eq_ignore_ascii_case("a")
-                    && (ops[1].trim().eq_ignore_ascii_case("(hl)")
-                        || ix_displacement(&ops[1]).is_some()
-                        || iy_displacement(&ops[1]).is_some())
                     && let Some(ni) = next_non_comment(&kinds, i + 1)
                     && let RuleKind::Inst {
                         mnemonic: m2,
@@ -924,51 +925,31 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                         ops: ops3,
                         ..
                     } = &kinds[n2]
+                    && !lines[i + 1..n2].iter().any(|l| l.is_barrier())
                 {
-                    let mem_op = &ops[1];
-                    let flags_dead_or_ret = |start: usize| -> bool {
-                        if flags_dead_after(&kinds, start) {
-                            return true;
-                        }
-                        let mut k = start;
-                        while k < kinds.len() {
-                            match &kinds[k] {
-                                RuleKind::EmptyOrComment => k += 1,
-                                RuleKind::Inst { mnemonic, ops, .. }
-                                    if mnemonic == "ret" && ops.is_empty() =>
-                                {
-                                    return true;
-                                }
-                                RuleKind::Inst { mnemonic, .. }
-                                    if matches!(
-                                        mnemonic.as_str(),
-                                        "ld" | "push" | "pop" | "ex" | "nop"
-                                    ) =>
-                                {
-                                    k += 1;
-                                }
-                                _ => return false,
-                            }
-                        }
-                        false
+                    let is_indirect_mem = ops[1].trim().eq_ignore_ascii_case("(hl)")
+                        || ix_displacement(&ops[1]).is_some()
+                        || iy_displacement(&ops[1]).is_some();
+                    let bit_rmw = if m2 == "or" && imm.count_ones() == 1 {
+                        Some((b::Opcode::Set, imm.trailing_zeros() as u16))
+                    } else if m2 == "and" && (!imm).count_ones() == 1 {
+                        Some((b::Opcode::Res, (!imm).trailing_zeros() as u16))
+                    } else {
+                        None
                     };
-                    // 3f-a: `ld a, mem; or (1<<k); ld mem, a` -> `set k, mem`
-                    //       `ld a, mem; and !(1<<k); ld mem, a` -> `res k, mem`
-                    if m3 == "ld"
-                        && ops3.len() == 2
-                        && ops3[1].eq_ignore_ascii_case("a")
-                        && ops3[0].trim().eq_ignore_ascii_case(mem_op.trim())
-                        && reg_a_dead_after(&kinds, &label_pos, n2 + 1)
-                        && flags_dead_or_ret(n2 + 1)
-                    {
-                        let bit_op = if m2 == "or" && imm.count_ones() == 1 {
-                            Some((b::Opcode::Set, imm.trailing_zeros() as u16))
-                        } else if m2 == "and" && (!imm).count_ones() == 1 {
-                            Some((b::Opcode::Res, (!imm).trailing_zeros() as u16))
-                        } else {
-                            None
-                        };
-                        if let Some((opcode, bit)) = bit_op {
+                    if is_indirect_mem {
+                        let mem_op = &ops[1];
+                        // 3f-a: `ld a, mem; or (1<<k); ld mem, a` -> `set k, mem`
+                        //       `ld a, mem; and !(1<<k); ld mem, a` -> `res k, mem`
+                        if m3 == "ld"
+                            && ops3.len() == 2
+                            && ops3[1].eq_ignore_ascii_case("a")
+                            && ops3[0].trim().eq_ignore_ascii_case(mem_op.trim())
+                            && let Some((opcode, bit)) = bit_rmw
+                            && (reg_a_dead_after(&kinds, &label_pos, n2 + 1)
+                                || reg8_dead_after(lines, 0, lines.len(), n2 + 1, 'a'))
+                            && flags_dead_after_cfg(lines, &kinds, &label_pos, n2 + 1)
+                        {
                             out.push(LirLine::from(b::build(
                                 opcode,
                                 vec![b::imm(bit), b::arg(mem_op)],
@@ -977,25 +958,67 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                             i = n2 + 1;
                             continue;
                         }
-                    }
-                    // 3f-b: `ld a, mem; and (1<<k); jp/jr z|nz, L` -> `bit k, mem; jp/jr z|nz, L`
-                    if m2 == "and"
-                        && imm.count_ones() == 1
-                        && (m3 == "jp" || m3 == "jr")
-                        && ops3.len() == 2
-                        && (ops3[0].eq_ignore_ascii_case("z") || ops3[0].eq_ignore_ascii_case("nz"))
-                        && reg_a_dead_after(&kinds, &label_pos, n2)
-                        && flags_dead_after(&kinds, n2 + 1)
-                        && label_pos
-                            .get(ops3[1].trim())
-                            .is_some_and(|&tidx| flags_dead_after(&kinds, tidx + 1))
+                        // 3f-b: `ld a, mem; and (1<<k); jp/jr/ret z|nz` -> `bit k, mem; jp/jr/ret z|nz`
+                        let is_z_branch = (m3 == "jp" || m3 == "jr")
+                            && ops3.len() == 2
+                            && (ops3[0].eq_ignore_ascii_case("z")
+                                || ops3[0].eq_ignore_ascii_case("nz"));
+                        let is_z_ret = m3 == "ret"
+                            && ops3.len() == 1
+                            && (ops3[0].eq_ignore_ascii_case("z")
+                                || ops3[0].eq_ignore_ascii_case("nz"));
+                        if m2 == "and"
+                            && imm.count_ones() == 1
+                            && (is_z_branch || is_z_ret)
+                            && (reg_a_dead_after(&kinds, &label_pos, n2)
+                                || reg8_dead_after(lines, 0, lines.len(), n2, 'a'))
+                            && flags_dead_after_cfg(lines, &kinds, &label_pos, n2 + 1)
+                            && (is_z_ret
+                                || label_pos.get(ops3[1].trim()).is_some_and(|&tidx| {
+                                    flags_dead_after_cfg(lines, &kinds, &label_pos, tidx + 1)
+                                }))
+                        {
+                            let bit = imm.trailing_zeros() as u16;
+                            out.push(LirLine::from(b::build(
+                                b::Opcode::Bit,
+                                vec![b::imm(bit), b::arg(mem_op)],
+                            )));
+                            out.push(lines[n2].clone());
+                            changed = true;
+                            i = n2 + 1;
+                            continue;
+                        }
+                    } else if let Some((opcode, bit)) = bit_rmw
+                        && let LirItem::Inst(LirInst::LdMem8 {
+                            dst: crate::lir::Reg8::A,
+                            addr,
+                        }) = &lines[i].item
+                        && let LirItem::Inst(LirInst::StMem8 {
+                            addr: st_addr,
+                            src: crate::lir::Reg8::A,
+                        }) = &lines[n2].item
+                        && addr == st_addr
+                        && (reg_a_dead_after(&kinds, &label_pos, n2 + 1)
+                            || reg8_dead_after(lines, 0, lines.len(), n2 + 1, 'a'))
+                        && reg_pair_dead_after(lines, 0, lines.len(), n2 + 1, 'h', 'l')
+                        && flags_dead_after_cfg(lines, &kinds, &label_pos, n2 + 1)
                     {
-                        let bit = imm.trailing_zeros() as u16;
-                        out.push(LirLine::from(b::build(
-                            b::Opcode::Bit,
-                            vec![b::imm(bit), b::arg(mem_op)],
-                        )));
-                        out.push(lines[n2].clone());
+                        out.push(LirLine::from(LirInst::Ld16Imm {
+                            dst: crate::lir::Reg16::HL,
+                            val: addr.clone(),
+                        }));
+                        let bit_inst = if matches!(opcode, b::Opcode::Set) {
+                            LirInst::Set {
+                                bit: bit as u8,
+                                target: crate::lir::Op8::HlInd,
+                            }
+                        } else {
+                            LirInst::Res {
+                                bit: bit as u8,
+                                target: crate::lir::Op8::HlInd,
+                            }
+                        };
+                        out.push(LirLine::from(bit_inst));
                         changed = true;
                         i = n2 + 1;
                         continue;

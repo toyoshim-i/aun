@@ -2137,3 +2137,66 @@ tick_live:
         "issue #208: compiled Ball::tick must not emit pop hl; push hl:\n{sdas}"
     );
 }
+
+#[test]
+fn issue204_selects_bit_set_res_for_u8_flag_fields_and_respects_liveness() {
+    let src = r#"
+        struct State { flags: u8, life: u16 }
+        static mut PATCH_PENDING: u8;
+        #[inline(never)]
+        pub fn set_flag(s: &mut State) { s.flags = s.flags | 4u8; }
+        #[inline(never)]
+        pub fn clear_flag(s: &mut State) { s.flags = s.flags & 251u8; }
+        #[inline(never)]
+        pub fn branch_flag(s: &mut State) { if (s.flags & 4u8) != 0u8 { s.life = 0u16; } }
+        #[inline(never)]
+        pub fn set_static_flag() { PATCH_PENDING = PATCH_PENDING | 1u8; }
+    "#;
+    let program = aun_front::compile_str(0, src).unwrap();
+    let (sdas, _ram, _stack) =
+        crate::compile_z80_sdasz80("bits", &program, crate::CompileOptions::release()).unwrap();
+    assert!(
+        sdas.contains("set 2, 0(ix)") || sdas.contains("set 2, (hl)"),
+        "issue #204: set_flag must emit SET 2:\n{sdas}"
+    );
+    assert!(
+        sdas.contains("res 2, 0(ix)") || sdas.contains("res 2, (hl)"),
+        "issue #204: clear_flag must emit RES 2:\n{sdas}"
+    );
+    assert!(
+        sdas.contains("bit 2, 0(ix)") || sdas.contains("bit 2, (hl)"),
+        "issue #204: branch_flag must emit BIT 2:\n{sdas}"
+    );
+    assert!(
+        sdas.contains("set 0, (hl)"),
+        "issue #204: fixed-address static flag RMW must emit ld hl, addr; set 0, (hl):\n{sdas}"
+    );
+
+    // Negative: when A is live after the RMW, must keep `ld a, (ix + 0); or 4; ld (ix + 0), a`.
+    let live_a = "\
+f_live_a:
+    ld a, (ix + 0)
+    or 4
+    ld (ix + 0), a
+    ret ; @live=a
+";
+    let got_live_a = optimize_asm(live_a);
+    assert!(
+        !got_live_a.contains("set 2"),
+        "issue #204: must not rewrite to SET when A is live:\n{got_live_a}"
+    );
+
+    // Negative: when HL is live after a fixed-address RMW, must not clobber HL.
+    let live_hl = "\
+f_live_hl:
+    ld a, (0xECAF)
+    or 4
+    ld (0xECAF), a
+    ret ; @live=h,l
+";
+    let got_live_hl = optimize_asm(live_hl);
+    assert!(
+        !got_live_hl.contains("set 2, (hl)"),
+        "issue #204: must not clobber live HL for fixed-address SET:\n{got_live_hl}"
+    );
+}

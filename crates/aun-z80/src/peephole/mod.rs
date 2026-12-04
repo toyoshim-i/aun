@@ -4,15 +4,15 @@
 //! or directives) and preserve Z80 flag semantics.
 
 use crate::lir::builder as b;
-use std::collections::{HashMap, HashSet};
 use crate::lir::{LirEmission, LirInst, LirItem, LirLine, LirRegion};
+use std::collections::{HashMap, HashSet};
 mod buffer;
 use buffer::LineBuffer;
 
 mod cfg;
 mod view;
-use view::{Operand, OperandValue};
 pub(crate) use view::instruction_view;
+use view::{Operand, OperandValue};
 mod local;
 mod reg_cache;
 mod spill;
@@ -23,11 +23,10 @@ use cfg::optimize_cfg;
 use local::run_pass;
 use reg_cache::eliminate_redundant_reg_reloads;
 use spill::{
-    rematerialize_indexed_spills,
     coalesce_duplicate_private_spills, coalesce_forward_store_copies,
-    eliminate_dead_bb_scratch_stores, eliminate_dead_scratch_stores,
-    hoist_zero_reg_b, promote_single_block_spills_to_bc, promote_single_block_spills_to_de,
-    promote_single_block_spills_to_stack,
+    eliminate_dead_bb_scratch_stores, eliminate_dead_scratch_stores, hoist_zero_reg_b,
+    promote_single_block_spills_to_bc, promote_single_block_spills_to_de,
+    promote_single_block_spills_to_stack, rematerialize_indexed_spills,
 };
 
 /// Runs peephole optimization passes on Aun-generated Z80 assembly until convergence.
@@ -61,7 +60,9 @@ pub fn optimize_asm_full(
     let lines = LirLine::parse_legacy_lines(&src.lines().map(String::from).collect::<Vec<_>>());
     let lines = optimize_lines(lines, fn_private_ranges, fn_sb_ranges, no_bc_fns);
     let mut out = LirLine::into_legacy_lines(lines).join("\n");
-    if src.ends_with('\n') { out.push('\n'); }
+    if src.ends_with('\n') {
+        out.push('\n');
+    }
     out
 }
 
@@ -71,7 +72,12 @@ pub(crate) fn optimize_lir_full(
     fn_sb_ranges: &HashMap<String, (u16, u16)>,
     no_bc_fns: &HashSet<String>,
 ) -> LirEmission {
-    LirEmission::from_lines(optimize_lines(stream.into_lines(), fn_private_ranges, fn_sb_ranges, no_bc_fns))
+    LirEmission::from_lines(optimize_lines(
+        stream.into_lines(),
+        fn_private_ranges,
+        fn_sb_ranges,
+        no_bc_fns,
+    ))
 }
 
 fn optimize_lines(
@@ -160,8 +166,12 @@ pub(super) fn is_bb_label(lbl: &str) -> bool {
         .is_some_and(|(_, d)| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
 }
 
-pub(super) fn ix_displacement(op: &Operand) -> Option<i8> { op.indexed(crate::lir::IndexReg::IX) }
-pub(super) fn iy_displacement(op: &Operand) -> Option<i8> { op.indexed(crate::lir::IndexReg::IY) }
+pub(super) fn ix_displacement(op: &Operand) -> Option<i8> {
+    op.indexed(crate::lir::IndexReg::IX)
+}
+pub(super) fn iy_displacement(op: &Operand) -> Option<i8> {
+    op.indexed(crate::lir::IndexReg::IY)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) enum MemAddr {
@@ -191,36 +201,56 @@ impl MemAddr {
             MemAddr::Uchiguri(o) => b::offset(b::symbol("__aun_ram"), i32::from(o)),
         }
     }
-
 }
 
 pub(super) fn detect_uchiguri_base(lines: &[LirLine]) -> Option<u16> {
-    lines.iter().find_map(|line| match &line.item { LirItem::Equ(name, value) if name=="__aun_ram" => Some(*value), _=>None })
+    lines.iter().find_map(|line| match &line.item {
+        LirItem::Equ(name, value) if name == "__aun_ram" => Some(*value),
+        _ => None,
+    })
 }
 
-pub(super) fn uchiguri_immediate(op: &Operand) -> Option<u16> { op.uchiguri_immediate() }
-pub(super) fn memory_address(op: &Operand) -> Option<MemAddr> { op.memory_ref() }
+pub(super) fn uchiguri_immediate(op: &Operand) -> Option<u16> {
+    op.uchiguri_immediate()
+}
+pub(super) fn memory_address(op: &Operand) -> Option<MemAddr> {
+    op.memory_ref()
+}
 
 /// Accesses in the pass's fixed-address/private-RAM tracking domain. Other
 /// address classes retain their pass-specific alias and control-flow barriers.
-pub(super) fn fixed_memory_accesses(kind:&RuleKind)
-    ->impl Iterator<Item=(MemAddr,crate::lir::MemorySize,crate::lir::MemoryKind)> + '_ {
+pub(super) fn fixed_memory_accesses(
+    kind: &RuleKind,
+) -> impl Iterator<Item = (MemAddr, crate::lir::MemorySize, crate::lir::MemoryKind)> + '_ {
     use crate::lir::MemoryAddress;
-    let accesses=match kind {RuleKind::Inst{inst,..}=>inst.effects().memory,_=>[None,None]};
+    let accesses = match kind {
+        RuleKind::Inst { inst, .. } => inst.effects().memory,
+        _ => [None, None],
+    };
     accesses.into_iter().flatten().filter_map(|access| {
-        let MemoryAddress::Fixed(expr)=access.address else {return None};
-        Some((view::expression_address(expr)?,access.size,access.kind))
+        let MemoryAddress::Fixed(expr) = access.address else {
+            return None;
+        };
+        Some((view::expression_address(expr)?, access.size, access.kind))
     })
 }
 
 /// Private static scratch cannot alias the hardware stack. Every other write
 /// remains an alias barrier until the transformation proves a fixed disjoint span.
-pub(super) fn writes_nonstack_memory(inst:&LirInst)->bool {
-    use crate::lir::{MemoryAddress,MemoryKind,Reg16};
-    let effects=inst.effects();
-    effects.unknown || effects.memory.iter().flatten().any(|access|
-        access.kind!=MemoryKind::Read &&
-        !matches!(access.address,MemoryAddress::Indirect{base:Reg16::SP,..}))
+pub(super) fn writes_nonstack_memory(inst: &LirInst) -> bool {
+    use crate::lir::{MemoryAddress, MemoryKind, Reg16};
+    let effects = inst.effects();
+    effects.unknown
+        || effects.memory.iter().flatten().any(|access| {
+            access.kind != MemoryKind::Read
+                && !matches!(
+                    access.address,
+                    MemoryAddress::Indirect {
+                        base: Reg16::SP,
+                        ..
+                    }
+                )
+        })
 }
 
 pub(super) fn in_ranges(addr: u16, ranges: &[(u16, u16)]) -> bool {
@@ -331,7 +361,11 @@ pub(super) enum RuleKind {
     EmptyOrComment,
     Label(String),
     Directive,
-    Inst { mnemonic: String, ops: Vec<Operand>, inst: crate::lir::LirInst },
+    Inst {
+        mnemonic: String,
+        ops: Vec<Operand>,
+        inst: crate::lir::LirInst,
+    },
 }
 
 pub(super) fn rule_view(raw: &LirLine) -> RuleKind {
@@ -339,9 +373,14 @@ pub(super) fn rule_view(raw: &LirLine) -> RuleKind {
 }
 
 pub(super) fn is_fixed_or_indexed_operand(op: &Operand) -> bool {
-    matches!(op.value, OperandValue::Memory(_) | OperandValue::Indexed(..))
+    matches!(
+        op.value,
+        OperandValue::Memory(_) | OperandValue::Indexed(..)
+    )
 }
-pub(super) fn is_zero_imm(op: &Operand) -> bool { op.immediate() == Some(0) }
+pub(super) fn is_zero_imm(op: &Operand) -> bool {
+    op.immediate() == Some(0)
+}
 
 pub(super) fn reads_flags(kind: &RuleKind) -> bool {
     matches!(kind, RuleKind::Inst { inst, .. } if inst.effects().flags_read != crate::lir::FlagSet::NONE)
@@ -350,13 +389,31 @@ pub(super) fn reads_flags(kind: &RuleKind) -> bool {
 /// Keep the old rule-selection boundary while sourcing flag facts from LIR.
 pub(super) fn clobbers_all_flags(kind: &RuleKind) -> bool {
     use crate::lir::{AluOp8, FlagSet, LirInst, ShiftOp};
-    let RuleKind::Inst { inst, ops, .. } = kind else { return false; };
-    let eligible = matches!(inst,
-        LirInst::Alu8 { op: AluOp8::And | AluOp8::Or | AluOp8::Xor | AluOp8::Cp | AluOp8::Sub, .. }
-        | LirInst::Neg | LirInst::Shift8 { op: ShiftOp::Srl | ShiftOp::Sra | ShiftOp::Sla, .. })
-        || matches!(inst, LirInst::Alu8 { op: AluOp8::Add, .. }) && ops.len() == 2;
+    let RuleKind::Inst { inst, ops, .. } = kind else {
+        return false;
+    };
+    let eligible = matches!(
+        inst,
+        LirInst::Alu8 {
+            op: AluOp8::And | AluOp8::Or | AluOp8::Xor | AluOp8::Cp | AluOp8::Sub,
+            ..
+        } | LirInst::Neg
+            | LirInst::Shift8 {
+                op: ShiftOp::Srl | ShiftOp::Sra | ShiftOp::Sla,
+                ..
+            }
+    ) || matches!(
+        inst,
+        LirInst::Alu8 {
+            op: AluOp8::Add,
+            ..
+        }
+    ) && ops.len() == 2;
     let effects = inst.effects();
-    eligible && effects.flags_written.contains(FlagSet::S | FlagSet::Z | FlagSet::PV | FlagSet::C)
+    eligible
+        && effects
+            .flags_written
+            .contains(FlagSet::S | FlagSet::Z | FlagSet::PV | FlagSet::C)
         && effects.flags_read == FlagSet::NONE
 }
 
@@ -376,11 +433,93 @@ pub(super) fn flags_dead_after(kinds: &[RuleKind], start: usize) -> bool {
                     return true;
                 }
                 // Flag-preserving instructions: keep scanning forward
-                if matches!(mnemonic.as_str(), "ld" | "push" | "pop" | "ex" | "nop" | "di" | "ei") {
+                if matches!(
+                    mnemonic.as_str(),
+                    "ld" | "push" | "pop" | "ex" | "nop" | "di" | "ei"
+                ) {
                     k += 1;
                     continue;
                 }
                 // Unconditional control transfer or unknown flag behavior: conservative
+                return false;
+            }
+        }
+    }
+    false
+}
+
+/// CFG-aware check that all CPU flags are dead starting at `start` (overwritten or
+/// reaching an unconditional `ret` on all reachable intra-function paths without being read).
+pub(super) fn flags_dead_after_cfg(
+    lines: &[LirLine],
+    kinds: &[RuleKind],
+    label_pos: &HashMap<String, usize>,
+    start: usize,
+) -> bool {
+    let mut visited = HashSet::new();
+    let mut budget = 64usize;
+    let mut k = start;
+    while k < kinds.len() {
+        if budget == 0 {
+            return false;
+        }
+        budget -= 1;
+        if !visited.insert(k) {
+            return true;
+        }
+        if matches!(
+            lines[k].annotations.region,
+            Some(LirRegion::VolatileBegin | LirRegion::AsmBegin)
+        ) {
+            return false;
+        }
+        match &kinds[k] {
+            RuleKind::EmptyOrComment => k += 1,
+            RuleKind::Label(lbl) => {
+                if is_bb_label(lbl) {
+                    k += 1;
+                } else {
+                    return false;
+                }
+            }
+            RuleKind::Directive => return false,
+            kind @ RuleKind::Inst { mnemonic, ops, .. } => {
+                if reads_flags(kind) {
+                    return false;
+                }
+                if clobbers_all_flags(kind) {
+                    return true;
+                }
+                if mnemonic == "ret" && ops.is_empty() {
+                    return true;
+                }
+                if matches!(mnemonic.as_str(), "jp" | "jr")
+                    && ops.len() == 1
+                    && !ops[0].trim().starts_with('(')
+                {
+                    if is_bb_label(ops[0].trim())
+                        && let Some(&tp) = label_pos.get(ops[0].trim())
+                    {
+                        k = tp + 1;
+                        continue;
+                    }
+                    return false;
+                }
+                let is_inc_dec_16 = matches!(mnemonic.as_str(), "inc" | "dec")
+                    && ops.len() == 1
+                    && matches!(
+                        ops[0].to_ascii_lowercase().as_str(),
+                        "bc" | "de" | "hl" | "ix" | "iy" | "sp"
+                    );
+                if is_inc_dec_16
+                    || matches!(
+                        mnemonic.as_str(),
+                        "ld" | "push" | "pop" | "ex" | "nop" | "di" | "ei" | "set" | "res"
+                    )
+                {
+                    k += 1;
+                    continue;
+                }
                 return false;
             }
         }
@@ -404,31 +543,74 @@ pub(super) fn build_label_positions(kinds: &[RuleKind]) -> HashMap<String, usize
 
 pub(super) fn inst_reads_a(kind: &RuleKind) -> bool {
     use crate::lir::{AluOp8, LirInst, Op8, Reg8, RegSet};
-    let RuleKind::Inst { inst, .. } = kind else { return true; };
-    if matches!(inst, LirInst::Alu8 { op: AluOp8::Xor | AluOp8::Sub, src: Op8::Reg(Reg8::A) }) { return false; }
+    let RuleKind::Inst { inst, .. } = kind else {
+        return true;
+    };
+    if matches!(
+        inst,
+        LirInst::Alu8 {
+            op: AluOp8::Xor | AluOp8::Sub,
+            src: Op8::Reg(Reg8::A)
+        }
+    ) {
+        return false;
+    }
     // Retain this DFS's deliberately narrow scan policy. These instruction forms
     // previously consulted operands; other forms remain conservative barriers.
     match inst {
-        LirInst::Ld8 { .. } | LirInst::LdAInd16(_) | LirInst::StInd16A(_)
-        | LirInst::LdMem8 { .. } | LirInst::StMem8 { .. } | LirInst::LdInd8 { .. }
-        | LirInst::StHlInd8 { .. } | LirInst::Ld16Imm { .. } | LirInst::Ld16Mem { .. }
-        | LirInst::St16Mem { .. } | LirInst::LdSp(_) | LirInst::Inc8(_) | LirInst::Dec8(_)
-        | LirInst::Inc16(_) | LirInst::Dec16(_) | LirInst::Shift8 { .. }
-        | LirInst::Bit { .. } | LirInst::Set { .. } | LirInst::Res { .. }
-        | LirInst::Push(_) | LirInst::OutImmA(_) | LirInst::OutCA =>
-            inst.effects().reads.contains(RegSet::r8(Reg8::A)),
+        LirInst::Ld8 { .. }
+        | LirInst::LdAInd16(_)
+        | LirInst::StInd16A(_)
+        | LirInst::LdMem8 { .. }
+        | LirInst::StMem8 { .. }
+        | LirInst::LdInd8 { .. }
+        | LirInst::StHlInd8 { .. }
+        | LirInst::Ld16Imm { .. }
+        | LirInst::Ld16Mem { .. }
+        | LirInst::St16Mem { .. }
+        | LirInst::LdSp(_)
+        | LirInst::Inc8(_)
+        | LirInst::Dec8(_)
+        | LirInst::Inc16(_)
+        | LirInst::Dec16(_)
+        | LirInst::Shift8 { .. }
+        | LirInst::Bit { .. }
+        | LirInst::Set { .. }
+        | LirInst::Res { .. }
+        | LirInst::Push(_)
+        | LirInst::OutImmA(_)
+        | LirInst::OutCA => inst.effects().reads.contains(RegSet::r8(Reg8::A)),
         _ => true,
     }
 }
 
 pub(super) fn inst_writes_a_without_reading(kind: &RuleKind) -> bool {
     use crate::lir::{AluOp8, LirInst, Op8, Reg8, Reg16, RegSet};
-    let RuleKind::Inst { inst, .. } = kind else { return false; };
-    if matches!(inst, LirInst::Alu8 { op: AluOp8::Xor | AluOp8::Sub, src: Op8::Reg(Reg8::A) }) { return true; }
-    let eligible = matches!(inst, LirInst::Ld8 { dst: Reg8::A, .. } | LirInst::LdMem8 { dst: Reg8::A, .. }
-        | LirInst::LdAInd16(_) | LirInst::Pop(Reg16::AF) | LirInst::InAImm(_) | LirInst::InAC);
+    let RuleKind::Inst { inst, .. } = kind else {
+        return false;
+    };
+    if matches!(
+        inst,
+        LirInst::Alu8 {
+            op: AluOp8::Xor | AluOp8::Sub,
+            src: Op8::Reg(Reg8::A)
+        }
+    ) {
+        return true;
+    }
+    let eligible = matches!(
+        inst,
+        LirInst::Ld8 { dst: Reg8::A, .. }
+            | LirInst::LdMem8 { dst: Reg8::A, .. }
+            | LirInst::LdAInd16(_)
+            | LirInst::Pop(Reg16::AF)
+            | LirInst::InAImm(_)
+            | LirInst::InAC
+    );
     let effects = inst.effects();
-    eligible && effects.writes.contains(RegSet::r8(Reg8::A)) && !effects.reads.contains(RegSet::r8(Reg8::A))
+    eligible
+        && effects.writes.contains(RegSet::r8(Reg8::A))
+        && !effects.reads.contains(RegSet::r8(Reg8::A))
 }
 
 /// Returns `true` if `A` is provably overwritten before being read on all reachable
@@ -508,7 +690,15 @@ pub(super) fn reg_hl_dead_after(
 ) -> bool {
     let mut visited = HashSet::new();
     let mut budget = 48usize;
-    reg_hl_dead_dfs(kinds, label_pos, start, false, false, &mut visited, &mut budget)
+    reg_hl_dead_dfs(
+        kinds,
+        label_pos,
+        start,
+        false,
+        false,
+        &mut visited,
+        &mut budget,
+    )
 }
 
 fn reg_hl_dead_dfs(
@@ -558,16 +748,23 @@ fn reg_hl_dead_dfs(
                         && is_bb_label(&ops[1])
                         && let Some(&tp) = label_pos.get(ops[1].as_str())
                     {
-                        return reg_hl_dead_dfs(kinds, label_pos, k + 1, h_dead, l_dead, visited, budget)
-                            && reg_hl_dead_dfs(
-                                kinds,
-                                label_pos,
-                                tp + 1,
-                                h_dead,
-                                l_dead,
-                                visited,
-                                budget,
-                            );
+                        return reg_hl_dead_dfs(
+                            kinds,
+                            label_pos,
+                            k + 1,
+                            h_dead,
+                            l_dead,
+                            visited,
+                            budget,
+                        ) && reg_hl_dead_dfs(
+                            kinds,
+                            label_pos,
+                            tp + 1,
+                            h_dead,
+                            l_dead,
+                            visited,
+                            budget,
+                        );
                     }
                     return false;
                 }
@@ -601,16 +798,39 @@ fn reg_hl_dead_dfs(
                 // Instructions guaranteed not to read/clobber live H or L:
                 if matches!(
                     mnemonic.as_str(),
-                    "push" | "pop" | "xor" | "and" | "or" | "cp" | "sub" | "adc" | "sbc" | "add"
-                        | "inc" | "dec" | "sla" | "sra" | "srl" | "rl" | "rr" | "bit" | "set"
-                        | "res" | "neg" | "cpl" | "rla" | "rra" | "rlca" | "rrca" | "scf" | "ccf"
+                    "push"
+                        | "pop"
+                        | "xor"
+                        | "and"
+                        | "or"
+                        | "cp"
+                        | "sub"
+                        | "adc"
+                        | "sbc"
+                        | "add"
+                        | "inc"
+                        | "dec"
+                        | "sla"
+                        | "sra"
+                        | "srl"
+                        | "rl"
+                        | "rr"
+                        | "bit"
+                        | "set"
+                        | "res"
+                        | "neg"
+                        | "cpl"
+                        | "rla"
+                        | "rra"
+                        | "rlca"
+                        | "rrca"
+                        | "scf"
+                        | "ccf"
                         | "nop"
-                ) && !ops.iter().any(|o| {
-                    matches!(
-                        o.to_ascii_lowercase().as_str(),
-                        "h" | "l" | "hl" | "(hl)"
-                    )
-                }) {
+                ) && !ops
+                    .iter()
+                    .any(|o| matches!(o.to_ascii_lowercase().as_str(), "h" | "l" | "hl" | "(hl)"))
+                {
                     k += 1;
                     continue;
                 }
@@ -625,8 +845,12 @@ fn reg_hl_dead_dfs(
 /// comment part of `line`. Returns `None` when the annotation is absent (callers must then
 /// treat the instruction conservatively).
 pub(super) fn annot_regs(line: &LirLine, key: &str) -> Option<String> {
-    let regs = match key { "@uses=" => line.annotations.uses.as_ref(), "@live=" => line.annotations.live.as_ref(), _=>None }?;
-    Some(regs.iter().map(|r|r.as_str()).collect())
+    let regs = match key {
+        "@uses=" => line.annotations.uses.as_ref(),
+        "@live=" => line.annotations.live.as_ref(),
+        _ => None,
+    }?;
+    Some(regs.iter().map(|r| r.as_str()).collect())
 }
 
 /// Keep both call inputs and return outputs when fusing a tail jump.
@@ -635,21 +859,34 @@ pub(super) fn tail_jump(target: &Operand, call: &LirLine, ret: &LirLine) -> LirL
         (Some(u), Some(l)) => (Some(u.clone()), Some(l.clone())),
         _ => (None, None),
     };
-    LirLine::annotated_instruction(LirInst::Jp { cond: None, target: target.to_string() }, uses, live)
+    LirLine::annotated_instruction(
+        LirInst::Jp {
+            cond: None,
+            target: target.to_string(),
+        },
+        uses,
+        live,
+    )
 }
 
 /// The replacement retains the matched typed operation and changes its operand.
 pub(super) fn rule_opcode(kind: &RuleKind) -> b::Opcode {
-    let RuleKind::Inst { inst, .. } = kind else { unreachable!("typed instruction rule") };
+    let RuleKind::Inst { inst, .. } = kind else {
+        unreachable!("typed instruction rule")
+    };
     use crate::lir::AluOp8;
     match inst {
         LirInst::Inc8(_) | LirInst::Inc16(_) => b::Opcode::Inc,
         LirInst::Dec8(_) | LirInst::Dec16(_) => b::Opcode::Dec,
         LirInst::Alu8 { op, .. } => match op {
-            AluOp8::Add => b::Opcode::Add, AluOp8::Adc => b::Opcode::Adc,
-            AluOp8::Sub => b::Opcode::Sub, AluOp8::Sbc => b::Opcode::Sbc,
-            AluOp8::And => b::Opcode::And, AluOp8::Or => b::Opcode::Or,
-            AluOp8::Xor => b::Opcode::Xor, AluOp8::Cp => b::Opcode::Cp,
+            AluOp8::Add => b::Opcode::Add,
+            AluOp8::Adc => b::Opcode::Adc,
+            AluOp8::Sub => b::Opcode::Sub,
+            AluOp8::Sbc => b::Opcode::Sbc,
+            AluOp8::And => b::Opcode::And,
+            AluOp8::Or => b::Opcode::Or,
+            AluOp8::Xor => b::Opcode::Xor,
+            AluOp8::Cp => b::Opcode::Cp,
         },
         _ => panic!("unexpected unary rule source: {inst:?}"),
     }
@@ -709,18 +946,30 @@ pub(super) fn annotated_effect(
 /// barriers and value-sensitive zeroing rule used by this pass before migration.
 pub(super) fn inst_reads_writes_reg8(kind: &RuleKind, reg: char) -> (bool, bool) {
     use crate::lir::{AluOp8, ControlFlow, LirInst, Op8, Reg8, RegSet};
-    let Some(reg) = Reg8::parse(&reg.to_string()) else { return (true, true); };
+    let Some(reg) = Reg8::parse(&reg.to_string()) else {
+        return (true, true);
+    };
     match kind {
         RuleKind::EmptyOrComment => (false, false),
         RuleKind::Label(_) | RuleKind::Directive => (true, true),
         RuleKind::Inst { inst, .. } => {
             let effects = inst.effects();
-            if effects.unknown || !matches!(effects.flow, ControlFlow::Next | ControlFlow::Branch { .. }) {
+            if effects.unknown
+                || !matches!(effects.flow, ControlFlow::Next | ControlFlow::Branch { .. })
+            {
                 return (true, true);
             }
-            let zeroing = matches!(inst, LirInst::Alu8 { op: AluOp8::Xor | AluOp8::Sub, src: Op8::Reg(Reg8::A) });
-            (effects.reads.contains(RegSet::r8(reg)) && !(zeroing && reg == Reg8::A),
-             effects.writes.contains(RegSet::r8(reg)))
+            let zeroing = matches!(
+                inst,
+                LirInst::Alu8 {
+                    op: AluOp8::Xor | AluOp8::Sub,
+                    src: Op8::Reg(Reg8::A)
+                }
+            );
+            (
+                effects.reads.contains(RegSet::r8(reg)) && !(zeroing && reg == Reg8::A),
+                effects.writes.contains(RegSet::r8(reg)),
+            )
         }
     }
 }
@@ -831,9 +1080,21 @@ fn reg8_dead_dfs(
                         && let Some(&tp) = label_pos.get(ops[1].as_str())
                     {
                         return reg8_dead_dfs(
-                            fn_lines, fn_kinds, label_pos, k + 1, reg, visited, budget,
+                            fn_lines,
+                            fn_kinds,
+                            label_pos,
+                            k + 1,
+                            reg,
+                            visited,
+                            budget,
                         ) && reg8_dead_dfs(
-                            fn_lines, fn_kinds, label_pos, tp + 1, reg, visited, budget,
+                            fn_lines,
+                            fn_kinds,
+                            label_pos,
+                            tp + 1,
+                            reg,
+                            visited,
+                            budget,
                         );
                     }
                     return false;
@@ -846,9 +1107,21 @@ fn reg8_dead_dfs(
                         && let Some(&tp) = label_pos.get(ops[0].as_str())
                     {
                         return reg8_dead_dfs(
-                            fn_lines, fn_kinds, label_pos, k + 1, reg, visited, budget,
+                            fn_lines,
+                            fn_kinds,
+                            label_pos,
+                            k + 1,
+                            reg,
+                            visited,
+                            budget,
                         ) && reg8_dead_dfs(
-                            fn_lines, fn_kinds, label_pos, tp + 1, reg, visited, budget,
+                            fn_lines,
+                            fn_kinds,
+                            label_pos,
+                            tp + 1,
+                            reg,
+                            visited,
+                            budget,
                         );
                     }
                     return false;
@@ -975,11 +1248,27 @@ fn reg_pair_dead_dfs(
                         && let Some(&tp) = label_pos.get(ops[1].as_str())
                     {
                         return reg_pair_dead_dfs(
-                            fn_lines, fn_kinds, label_pos, k + 1, hi, lo, hi_dead, lo_dead,
-                            visited, budget,
+                            fn_lines,
+                            fn_kinds,
+                            label_pos,
+                            k + 1,
+                            hi,
+                            lo,
+                            hi_dead,
+                            lo_dead,
+                            visited,
+                            budget,
                         ) && reg_pair_dead_dfs(
-                            fn_lines, fn_kinds, label_pos, tp + 1, hi, lo, hi_dead, lo_dead,
-                            visited, budget,
+                            fn_lines,
+                            fn_kinds,
+                            label_pos,
+                            tp + 1,
+                            hi,
+                            lo,
+                            hi_dead,
+                            lo_dead,
+                            visited,
+                            budget,
                         );
                     }
                     return false;
@@ -992,11 +1281,27 @@ fn reg_pair_dead_dfs(
                         && let Some(&tp) = label_pos.get(ops[0].as_str())
                     {
                         return reg_pair_dead_dfs(
-                            fn_lines, fn_kinds, label_pos, k + 1, hi, lo, hi_dead, lo_dead,
-                            visited, budget,
+                            fn_lines,
+                            fn_kinds,
+                            label_pos,
+                            k + 1,
+                            hi,
+                            lo,
+                            hi_dead,
+                            lo_dead,
+                            visited,
+                            budget,
                         ) && reg_pair_dead_dfs(
-                            fn_lines, fn_kinds, label_pos, tp + 1, hi, lo, hi_dead, lo_dead,
-                            visited, budget,
+                            fn_lines,
+                            fn_kinds,
+                            label_pos,
+                            tp + 1,
+                            hi,
+                            lo,
+                            hi_dead,
+                            lo_dead,
+                            visited,
+                            budget,
                         );
                     }
                     return false;
@@ -1165,11 +1470,11 @@ fn flags_carry_dead_dfs(
                     }
                     return false;
                 }
-                "or" | "and" | "xor" | "cp" | "sub" | "add" | "sla" | "sra" | "srl"
-                | "rlca" | "rrca" | "rlc" | "rrc" | "neg" => return true,
+                "or" | "and" | "xor" | "cp" | "sub" | "add" | "sla" | "sra" | "srl" | "rlca"
+                | "rrca" | "rlc" | "rrc" | "neg" => return true,
                 "ld" | "inc" | "dec" | "bit" | "set" | "res" | "cpl" | "push" | "pop" | "ex"
-                | "nop" | "di" | "ei" | "in" | "out" | "ldi" | "ldd" | "ldir" | "lddr"
-                | "cpi" | "cpd" | "cpir" | "cpdr" | "rld" | "rrd" => k += 1,
+                | "nop" | "di" | "ei" | "in" | "out" | "ldi" | "ldd" | "ldir" | "lddr" | "cpi"
+                | "cpd" | "cpir" | "cpdr" | "rld" | "rrd" => k += 1,
                 _ => return false,
             },
         }
