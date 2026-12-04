@@ -677,6 +677,46 @@ pub fn peephole_optimize(items: &mut Vec<Mcs51Item>) {
                 changed = true;
                 continue;
             }
+            // Redundant store-then-immediate-reload to the same Rn (`mov 0xD, rN; mov rN, 0xD`).
+            if let (
+                Some(Mcs51Item::Inst(Mcs51Inst::MovDirectRn(d1, r1))),
+                Some(Mcs51Item::Inst(Mcs51Inst::MovRnDirect(r2, d2))),
+            ) = (items.get(i), items.get(i + 1))
+                && *d1 < 0x80
+                && d1 == d2
+                && r1 == r2
+            {
+                out2.push(items[i].clone());
+                i += 2;
+                changed = true;
+                continue;
+            }
+            // Redundant 16-bit store-then-immediate-reload (`mov 0xD0, rA; mov 0xD1, rB; mov rA, 0xD0; mov rB, 0xD1`).
+            if let (
+                Some(Mcs51Item::Inst(Mcs51Inst::MovDirectRn(d0, ra))),
+                Some(Mcs51Item::Inst(Mcs51Inst::MovDirectRn(d1, rb))),
+                Some(Mcs51Item::Inst(Mcs51Inst::MovRnDirect(ra2, d02))),
+                Some(Mcs51Item::Inst(Mcs51Inst::MovRnDirect(rb2, d12))),
+            ) = (
+                items.get(i),
+                items.get(i + 1),
+                items.get(i + 2),
+                items.get(i + 3),
+            ) && *d0 < 0x80
+                && *d1 < 0x80
+                && d0 != d1
+                && ra != rb
+                && d0 == d02
+                && d1 == d12
+                && ra == ra2
+                && rb == rb2
+            {
+                out2.push(items[i].clone());
+                out2.push(items[i + 1].clone());
+                i += 4;
+                changed = true;
+                continue;
+            }
             // Dead consecutive store to the same non-SFR IRAM byte.
             if let (Some(Mcs51Item::Inst(i1)), Some(Mcs51Item::Inst(i2))) =
                 (items.get(i), items.get(i + 1))

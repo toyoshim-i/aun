@@ -64,6 +64,9 @@ impl<'a> Codegen<'a> {
                 self.copy_slot_ptr_tag(fid, *slot, sp, vt);
             }
             IrInst::AddrLocal { dst, slot } => {
+                if !addr_mem_needed.contains(dst) {
+                    return Ok(());
+                }
                 let dloc = self.val_loc(fid, *dst);
                 let (addr, sp) = match self.slot_loc(fid, *slot) {
                     SlotRegion::Data(a) => (a as u16, PtrSpace::Data),
@@ -196,6 +199,15 @@ impl<'a> Codegen<'a> {
                         _ => {}
                     }
                 }
+                if let Some(&src_slot) = local_ptr_slot.get(addr)
+                    && let SlotRegion::Data(sa) = self.slot_loc(fid, src_slot)
+                {
+                    self.emit_copy_region(dloc, SlotRegion::Data(sa), sz);
+                    let sp_s = self.slot_ptr_space(fid, src_slot);
+                    let st_s = self.layout.slot_ptr_tags.get(&(fid, src_slot)).copied();
+                    self.copy_val_ptr_tag(fid, *dst, sp_s, st_s);
+                    return Ok(());
+                }
                 let aloc = self.val_loc(fid, *addr);
                 self.emit_load_region_u16(aloc, R2, R3);
                 let sp = self.val_ptr_space(fid, *addr);
@@ -277,6 +289,23 @@ impl<'a> Codegen<'a> {
                         }
                         _ => {}
                     }
+                }
+                if let Some(&dst_slot) = local_ptr_slot.get(addr)
+                    && let SlotRegion::Data(da) = self.slot_loc(fid, dst_slot)
+                {
+                    let dst_reg = SlotRegion::Data(da);
+                    if let Some(&c) = const_vals.get(val) {
+                        for b in 0..sz {
+                            self.emit_store_region_imm_byte(
+                                dst_reg,
+                                b,
+                                ((c as u64) >> (b * 8)) as u8,
+                            );
+                        }
+                    } else {
+                        self.emit_copy_region(dst_reg, vloc, sz);
+                    }
+                    return Ok(());
                 }
                 let aloc = self.val_loc(fid, *addr);
                 self.emit_load_region_u16(aloc, R2, R3);

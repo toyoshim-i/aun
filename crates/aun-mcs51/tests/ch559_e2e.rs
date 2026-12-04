@@ -1389,3 +1389,80 @@ fn ch559_e2e_issue213_direct_sfr_and_data_statics() {
         "expected 8-bit Data static RMW via direct `orl`:\n{body}"
     );
 }
+
+#[test]
+fn ch559_e2e_issue211_slice_indexing_direct_dptr() {
+    let src = r#"
+        target ch559 : mcs51 {
+            space Data  : data  @ 0x08..0x7F;
+            space IData : idata @ 0x80..0xFF;
+            space XData : xdata @ 0x0000..0x17FF;
+            space Sfr   : sfr   @ 0x80..0xFF;
+            space Bit   : bit   @ 0x80..0xFF;
+            stack IStack @ 0x80..0xFF;
+        }
+
+        const SBOX: [u8; 16] = [
+            0x63u8, 0x7Cu8, 0x77u8, 0x7Bu8, 0xF2u8, 0x6Bu8, 0x6Fu8, 0xC5u8,
+            0x30u8, 0x01u8, 0x67u8, 0x2Bu8, 0xFEu8, 0xD7u8, 0xABu8, 0x76u8,
+        ];
+        static mut STATE: [u8; 16] in XData @ 0x0100;
+
+        #[export_name = "shift_and_sub"]
+        pub fn shift_and_sub(s: &mut [u8]) {
+            let t: u8 = s[1];
+            s[1] = s[5];
+            s[5] = s[9];
+            s[9] = s[13];
+            s[13] = t;
+            let mut i: u8 = 0u8;
+            while i < 16u8 {
+                let b: u8 = s[i];
+                s[i] = SBOX[b & 0x0Fu8];
+                i = i +% 1u8;
+            }
+        }
+
+        pub fn main() {
+            let mut i: u8 = 0u8;
+            while i < 16u8 {
+                STATE[i] = i;
+                i = i +% 1u8;
+            }
+            shift_and_sub(&mut STATE);
+        }
+    "#;
+
+    let expected: [u8; 16] = [
+        0x63, 0x6B, 0x77, 0x7B, 0xF2, 0x01, 0x6F, 0xC5, 0x30, 0xD7, 0x67, 0x2B, 0xFE, 0x7C, 0xAB,
+        0x76,
+    ];
+    for release in [false, true] {
+        let (out, sim) = compile_and_run_ch559(src, 100_000, release);
+        assert_eq!(
+            &sim.memory.xram[0x0100..0x0110],
+            &expected,
+            "shift_and_sub mismatch (release={release})"
+        );
+        if release {
+            let fn_start = out
+                .asm_listing
+                .find("shift_and_sub:")
+                .expect("shift_and_sub label should exist");
+            let fn_asm = &out.asm_listing[fn_start..];
+            let fn_end = fn_asm
+                .find("\nmain:")
+                .or_else(|| fn_asm.find("\n__g_"))
+                .unwrap_or(fn_asm.len());
+            let body = &fn_asm[..fn_end];
+            assert!(
+                !body.contains("@r0"),
+                "expected no @r0 fat-pointer indirection in shift_and_sub:\n{body}"
+            );
+            assert!(
+                body.contains("movc a, @a+dptr"),
+                "expected direct ROM table lookup `movc a, @a+dptr`:\n{body}"
+            );
+        }
+    }
+}

@@ -855,25 +855,32 @@ impl<'a> Codegen<'a> {
 
         // Determine which ConstInt/ConstBool values actually need to be materialized in RAM
         // (those with at least one use not folded into an immediate operand), and which
-        // AddrGlobal values actually need to be materialized in RAM (#213).
+        // AddrGlobal / AddrLocal values actually need to be materialized in RAM (#211, #213).
         let mut const_mem_needed: std::collections::HashSet<ValueId> =
             std::collections::HashSet::new();
         let mut addr_mem_needed: std::collections::HashSet<ValueId> =
             std::collections::HashSet::new();
-        let is_direct_global_ptr = |v: &ValueId| -> bool {
-            const_global.get(v).is_some_and(|&gid| {
-                matches!(
-                    self.layout.global(gid).space,
-                    PtrSpace::Sfr | PtrSpace::Bit | PtrSpace::Data
-                )
-            })
-        };
+        let mut direct_ptr_vals: std::collections::HashSet<ValueId> =
+            std::collections::HashSet::new();
+        for (&v, &gid) in &const_global {
+            if matches!(
+                self.layout.global(gid).space,
+                PtrSpace::Sfr | PtrSpace::Bit | PtrSpace::Data
+            ) {
+                direct_ptr_vals.insert(v);
+            }
+        }
+        for (&v, &slot) in &local_ptr_slot {
+            if matches!(self.slot_loc(fid, slot), SlotRegion::Data(_)) {
+                direct_ptr_vals.insert(v);
+            }
+        }
         for bb in &func.blocks {
             for inst in &bb.insts {
                 match inst {
                     IrInst::LoadPtr { addr, .. } => {
                         const_mem_needed.insert(*addr);
-                        if !is_direct_global_ptr(addr) {
+                        if !direct_ptr_vals.contains(addr) {
                             addr_mem_needed.insert(*addr);
                         }
                     }
@@ -881,7 +888,7 @@ impl<'a> Codegen<'a> {
                         addr_mem_needed.insert(*val);
                     }
                     IrInst::StorePtr { addr, val, .. } => {
-                        let is_direct = is_direct_global_ptr(addr);
+                        let is_direct = direct_ptr_vals.contains(addr);
                         if !is_direct {
                             const_mem_needed.insert(*addr);
                             const_mem_needed.insert(*val);
@@ -1285,8 +1292,433 @@ impl<'a> Codegen<'a> {
                 }
             }
 
+            // Pattern 4 (#211): Zero-copy SlicePtr (load only 2-byte ptr instead of 4-byte fat
+            // pointer) and direct DPTR fusion for 1-byte FieldAddr/IndexAddr/SlicePtr LoadPtr/StorePtr.
+            let mut slice_ptr_src: HashMap<usize, (SlotRegion, PtrSpace, Option<SlotRegion>)> =
+                HashMap::new();
+            let mut direct_ptr_alias: HashMap<ValueId, (usize, SlotRegion, PtrSpace)> =
+                HashMap::new();
+            for i in 0..bb.insts.len() {
+                if skip_insts[i] {
+                    continue;
+                }
+                if let IrInst::SlicePtr { dst, slice, .. } = &bb.insts[i] {
+                    let mut aliased = false;
+                    if use_counts.get(slice).copied().unwrap_or(0) == 1 {
+                        let mut load_idx = None;
+                        let mut clean = true;
+                        for j in (0..i).rev() {
+                            if bb.insts[j].dst() == Some(*slice) {
+                                load_idx = Some(j);
+                                break;
+                            }
+                            if is_side_effect(&bb.insts[j])
+                                || matches!(bb.insts[j], IrInst::StoreLocal { .. })
+                            {
+                                clean = false;
+                                break;
+                            }
+                        }
+                        if clean
+                            && let Some(lj) = load_idx
+                            && !skip_insts[lj]
+                        {
+                            let src_info = match &bb.insts[lj] {
+                                IrInst::LoadLocal { slot, .. } => Some((
+                                    self.slot_loc(fid, *slot),
+                                    self.slot_ptr_space(fid, *slot),
+                                    self.layout.slot_ptr_tags.get(&(fid, *slot)).copied(),
+                                )),
+                                IrInst::LoadPtr { addr, .. } => {
+                                    if let Some(&slot) = local_ptr_slot.get(addr)
+                                        && matches!(self.slot_loc(fid, slot), SlotRegion::Data(_))
+                                    {
+                                        Some((
+                                            self.slot_loc(fid, slot),
+                                            self.slot_ptr_space(fid, slot),
+                                            self.layout.slot_ptr_tags.get(&(fid, slot)).copied(),
+                                        ))
+                                    } else if let Some(&gid) = const_global.get(addr)
+                                        && self.layout.global(gid).space == PtrSpace::Data
+                                    {
+                                        Some((
+                                            SlotRegion::Data(self.layout.global(gid).addr as u8),
+                                            self.val_ptr_space(fid, *slice),
+                                            self.layout.val_ptr_tags.get(&(fid, *slice)).copied(),
+                                        ))
+                                    } else {
+                                        None
+                                    }
+                                }
+                                _ => None,
+                            };
+                            if let Some((s_reg, s_sp, s_tag)) = src_info {
+                                skip_insts[lj] = true;
+                                slice_ptr_src.insert(i, (s_reg, s_sp, s_tag));
+                                if s_tag.is_none() && matches!(s_reg, SlotRegion::Data(_)) {
+                                    direct_ptr_alias.insert(*dst, (i, s_reg, s_sp));
+                                }
+                                aliased = true;
+                            }
+                        }
+                    }
+                    if !aliased {
+                        let sloc = self.val_loc(fid, *slice);
+                        let st = self.layout.val_ptr_tags.get(&(fid, *slice)).copied();
+                        if st.is_none() && matches!(sloc, SlotRegion::Data(_)) {
+                            direct_ptr_alias
+                                .insert(*dst, (i, sloc, self.val_ptr_space(fid, *slice)));
+                        }
+                    }
+                }
+            }
+
+            #[derive(Clone)]
+            enum DptrAddrSpec {
+                Field {
+                    base_data: u8,
+                    offset: u16,
+                },
+                Index {
+                    base_data: u8,
+                    idx_data: u8,
+                    idx_sz: u16,
+                },
+                RomTableU8 {
+                    lbl: String,
+                    idx_imm: Option<u8>,
+                    idx_data: u8,
+                },
+            }
+            enum FusedDptrOp {
+                Load1 {
+                    spec: DptrAddrSpec,
+                    sp: PtrSpace,
+                    dst: SlotRegion,
+                },
+                Store1 {
+                    spec: DptrAddrSpec,
+                    val_imm: Option<u8>,
+                    val_loc: SlotRegion,
+                },
+            }
+            let mut fused_dptr_at: HashMap<usize, FusedDptrOp> = HashMap::new();
+            for i in 0..bb.insts.len() {
+                if skip_insts[i] || direct_rmw_at.contains_key(&i) {
+                    continue;
+                }
+                let (is_store, addr_v, ty_ref, dst_v_opt, val_v_opt) = match &bb.insts[i] {
+                    IrInst::LoadPtr { dst, addr, ty, .. } => (false, *addr, ty, Some(*dst), None),
+                    IrInst::StorePtr { addr, val, ty, .. } => (true, *addr, ty, None, Some(*val)),
+                    _ => continue,
+                };
+                if self.program.type_size(ty_ref) != 1 || direct_ptr_vals.contains(&addr_v) {
+                    continue;
+                }
+                let sp = self.val_ptr_space(fid, addr_v);
+                if is_store && sp != PtrSpace::XData {
+                    continue;
+                }
+                if !is_store && !matches!(sp, PtrSpace::XData | PtrSpace::Code) {
+                    continue;
+                }
+                if self.layout.val_ptr_tags.contains_key(&(fid, addr_v))
+                    || use_counts.get(&addr_v).copied().unwrap_or(0) != 1
+                {
+                    continue;
+                }
+                let mut def_idx = None;
+                let mut clean = true;
+                for j in (0..i).rev() {
+                    if bb.insts[j].dst() == Some(addr_v) {
+                        def_idx = Some(j);
+                        break;
+                    }
+                    if is_side_effect(&bb.insts[j])
+                        || matches!(bb.insts[j], IrInst::StoreLocal { .. })
+                    {
+                        clean = false;
+                        break;
+                    }
+                }
+                let Some(dj) = def_idx else { continue };
+                if !clean || skip_insts[dj] {
+                    continue;
+                }
+                let data_range_clobbered =
+                    |from_excl: usize, to_excl: usize, addr: u8, sz: u16| -> bool {
+                        let a0 = addr as u16;
+                        let a1 = a0 + sz;
+                        for (k, &skipped) in skip_insts
+                            .iter()
+                            .enumerate()
+                            .take(to_excl)
+                            .skip(from_excl + 1)
+                        {
+                            if skipped {
+                                continue;
+                            }
+                            if let Some(d) = bb.insts[k].dst()
+                                && let SlotRegion::Data(da) = self.val_loc(fid, d)
+                            {
+                                let dsz = self.val_size_or(fid, d, 1);
+                                let d0 = da as u16;
+                                let d1 = d0 + dsz;
+                                if a0 < d1 && d0 < a1 {
+                                    return true;
+                                }
+                            }
+                        }
+                        false
+                    };
+                let resolve_base = |base_v: ValueId| -> Option<(Option<usize>, u8)> {
+                    if let Some(&(sp_idx, SlotRegion::Data(ba), _)) = direct_ptr_alias.get(&base_v)
+                        && use_counts.get(&base_v).copied().unwrap_or(0) == 1
+                        && !skip_insts[sp_idx]
+                    {
+                        let sp_clean = (sp_idx + 1..dj).all(|k| {
+                            !is_side_effect(&bb.insts[k])
+                                && !matches!(bb.insts[k], IrInst::StoreLocal { .. })
+                        }) && !data_range_clobbered(sp_idx, i, ba, 2);
+                        if sp_clean {
+                            return Some((Some(sp_idx), ba));
+                        }
+                    }
+                    if let SlotRegion::Data(ba) = self.val_loc(fid, base_v)
+                        && !data_range_clobbered(dj, i, ba, 2)
+                    {
+                        return Some((None, ba));
+                    }
+                    None
+                };
+
+                let matched: Option<(Option<usize>, DptrAddrSpec)> = match &bb.insts[dj] {
+                    IrInst::FieldAddr {
+                        base, byte_offset, ..
+                    } => resolve_base(*base).map(|(opt_sp, ba)| {
+                        (
+                            opt_sp,
+                            DptrAddrSpec::Field {
+                                base_data: ba,
+                                offset: *byte_offset,
+                            },
+                        )
+                    }),
+                    IrInst::SlicePtr { .. } => {
+                        if let Some(&(sp_idx, SlotRegion::Data(ba), _)) =
+                            direct_ptr_alias.get(&addr_v)
+                            && sp_idx == dj
+                            && !data_range_clobbered(dj, i, ba, 2)
+                        {
+                            Some((
+                                None,
+                                DptrAddrSpec::Field {
+                                    base_data: ba,
+                                    offset: 0,
+                                },
+                            ))
+                        } else {
+                            None
+                        }
+                    }
+                    IrInst::IndexAddr {
+                        base,
+                        index,
+                        elem_size: 1,
+                        len,
+                        ..
+                    } if !(self.opts.check_bounds && *len > 0) => {
+                        let rom_table = if !is_store
+                            && sp == PtrSpace::Code
+                            && let Some(&gid) = const_global.get(base)
+                            && let Some(ref lbl) = self.layout.global(gid).rom_label
+                        {
+                            if let Some(&c) = const_vals.get(index)
+                                && (0..=255).contains(&c)
+                            {
+                                Some((
+                                    None,
+                                    DptrAddrSpec::RomTableU8 {
+                                        lbl: lbl.clone(),
+                                        idx_imm: Some(c as u8),
+                                        idx_data: 0,
+                                    },
+                                ))
+                            } else if self.val_size_or(fid, *index, 1) == 1
+                                && let SlotRegion::Data(ia) = self.val_loc(fid, *index)
+                                && !data_range_clobbered(dj, i, ia, 1)
+                            {
+                                Some((
+                                    None,
+                                    DptrAddrSpec::RomTableU8 {
+                                        lbl: lbl.clone(),
+                                        idx_imm: None,
+                                        idx_data: ia,
+                                    },
+                                ))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        rom_table.or_else(|| {
+                            let (opt_sp, ba) = resolve_base(*base)?;
+                            if let Some(&c) = const_vals.get(index) {
+                                Some((
+                                    opt_sp,
+                                    DptrAddrSpec::Field {
+                                        base_data: ba,
+                                        offset: c as u16,
+                                    },
+                                ))
+                            } else if let SlotRegion::Data(ia) = self.val_loc(fid, *index) {
+                                let isz = self.val_size_or(fid, *index, 1);
+                                if (isz == 1 || isz == 2) && !data_range_clobbered(dj, i, ia, isz) {
+                                    Some((
+                                        opt_sp,
+                                        DptrAddrSpec::Index {
+                                            base_data: ba,
+                                            idx_data: ia,
+                                            idx_sz: isz,
+                                        },
+                                    ))
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        })
+                    }
+                    _ => None,
+                };
+
+                if let Some((opt_sp, spec)) = matched {
+                    skip_insts[dj] = true;
+                    if let Some(si) = opt_sp {
+                        skip_insts[si] = true;
+                    }
+                    if is_store {
+                        let vv = val_v_opt.unwrap();
+                        fused_dptr_at.insert(
+                            i,
+                            FusedDptrOp::Store1 {
+                                spec,
+                                val_imm: const_vals.get(&vv).map(|&c| c as u8),
+                                val_loc: self.val_loc(fid, vv),
+                            },
+                        );
+                    } else {
+                        let dv = dst_v_opt.unwrap();
+                        fused_dptr_at.insert(
+                            i,
+                            FusedDptrOp::Load1 {
+                                spec,
+                                sp,
+                                dst: self.val_loc(fid, dv),
+                            },
+                        );
+                    }
+                }
+            }
+
             for (idx, inst) in bb.insts.iter().enumerate() {
                 if skip_insts[idx] || skip_in_other_block.contains(&(bb.id, idx)) {
+                    continue;
+                }
+                if let Some(&(s_reg, s_sp, s_tag)) = slice_ptr_src.get(&idx)
+                    && let IrInst::SlicePtr { dst, .. } = inst
+                {
+                    let dloc = self.val_loc(fid, *dst);
+                    self.emit_copy_region(dloc, s_reg, 2);
+                    self.copy_val_ptr_tag(fid, *dst, s_sp, s_tag);
+                    continue;
+                }
+                if let Some(fop) = fused_dptr_at.get(&idx) {
+                    let emit_set_dptr = |asm: &mut String, spec: &DptrAddrSpec| match spec {
+                        DptrAddrSpec::Field { base_data, offset } => {
+                            let hi_a = base_data.wrapping_add(1);
+                            if *offset == 0 {
+                                writeln!(asm, "    mov dpl, 0x{base_data:02X}").unwrap();
+                                writeln!(asm, "    mov dph, 0x{hi_a:02X}").unwrap();
+                            } else {
+                                writeln!(asm, "    mov a, 0x{base_data:02X}").unwrap();
+                                writeln!(asm, "    add a, #0x{:02X}", (*offset & 0xFF) as u8)
+                                    .unwrap();
+                                writeln!(asm, "    mov dpl, a").unwrap();
+                                writeln!(asm, "    mov a, 0x{hi_a:02X}").unwrap();
+                                writeln!(asm, "    addc a, #0x{:02X}", (*offset >> 8) as u8)
+                                    .unwrap();
+                                writeln!(asm, "    mov dph, a").unwrap();
+                            }
+                        }
+                        DptrAddrSpec::Index {
+                            base_data,
+                            idx_data,
+                            idx_sz,
+                        } => {
+                            let hi_a = base_data.wrapping_add(1);
+                            writeln!(asm, "    mov a, 0x{base_data:02X}").unwrap();
+                            writeln!(asm, "    add a, 0x{idx_data:02X}").unwrap();
+                            writeln!(asm, "    mov dpl, a").unwrap();
+                            writeln!(asm, "    mov a, 0x{hi_a:02X}").unwrap();
+                            if *idx_sz >= 2 {
+                                writeln!(asm, "    addc a, 0x{:02X}", idx_data.wrapping_add(1))
+                                    .unwrap();
+                            } else {
+                                writeln!(asm, "    addc a, #0x00").unwrap();
+                            }
+                            writeln!(asm, "    mov dph, a").unwrap();
+                        }
+                        DptrAddrSpec::RomTableU8 { .. } => unreachable!(),
+                    };
+                    match fop {
+                        FusedDptrOp::Load1 { spec, sp, dst } => {
+                            if let DptrAddrSpec::RomTableU8 {
+                                lbl,
+                                idx_imm,
+                                idx_data,
+                            } = spec
+                            {
+                                writeln!(self.asm, "    mov dptr, #{lbl}").unwrap();
+                                if let Some(imm) = idx_imm {
+                                    writeln!(self.asm, "    mov a, #0x{imm:02X}").unwrap();
+                                } else {
+                                    writeln!(self.asm, "    mov a, 0x{idx_data:02X}").unwrap();
+                                }
+                                writeln!(self.asm, "    movc a, @a+dptr").unwrap();
+                            } else {
+                                emit_set_dptr(&mut self.asm, spec);
+                                if *sp == PtrSpace::Code {
+                                    writeln!(self.asm, "    clr a").unwrap();
+                                    writeln!(self.asm, "    movc a, @a+dptr").unwrap();
+                                } else {
+                                    writeln!(self.asm, "    movx a, @dptr").unwrap();
+                                }
+                            }
+                            self.emit_store_region_byte_a(*dst, 0);
+                        }
+                        FusedDptrOp::Store1 {
+                            spec,
+                            val_imm,
+                            val_loc,
+                        } => {
+                            if val_imm.is_none() && matches!(val_loc, SlotRegion::XData(_)) {
+                                self.emit_load_region_byte_rn(*val_loc, 0, R4);
+                                emit_set_dptr(&mut self.asm, spec);
+                                writeln!(self.asm, "    mov a, r4").unwrap();
+                            } else {
+                                emit_set_dptr(&mut self.asm, spec);
+                                if let Some(imm) = val_imm {
+                                    writeln!(self.asm, "    mov a, #0x{imm:02X}").unwrap();
+                                } else {
+                                    self.emit_load_region_byte_a(*val_loc, 0);
+                                }
+                            }
+                            writeln!(self.asm, "    movx @dptr, a").unwrap();
+                        }
+                    }
                     continue;
                 }
                 if let Some(rmw) = direct_rmw_at.get(&idx) {
