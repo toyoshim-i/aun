@@ -992,10 +992,21 @@ impl<'a> Codegen<'a> {
                 BitOp(&'static str, u8, u8),
                 AddConst { addr: u8, sz: u16, imm: u16 },
             }
+            enum EqBranchRhs {
+                Imm(u8),
+                Direct(u8),
+            }
+            struct EqBranch {
+                lhs_loc: SlotRegion,
+                rhs: EqBranchRhs,
+                eq_bb: BlockId,
+                ne_bb: BlockId,
+            }
             let mut skip_insts = vec![false; bb.insts.len()];
             let mut direct_rmw_at: HashMap<usize, DirectRmw> = HashMap::new();
             let mut bit_branch: Option<(u8, bool)> = None;
             let mut djnz_branch: Option<(u8, BlockId, BlockId)> = None;
+            let mut eq_branch: Option<EqBranch> = None;
 
             // Pattern 1: Direct SFR/Data RMW (`orl`/`anl`/`xrl direct, #imm`,
             // and 1-byte/2-byte Data `inc`/`dec`/`add` constant RMW).
@@ -1287,6 +1298,87 @@ impl<'a> Codegen<'a> {
                                     }
                                 }
                             }
+                        }
+                    }
+
+                    // Pattern 3b (#214): Fuse 1-byte Eq/Ne + Branch into direct `cjne`/`jz`/`jnz`
+                    // without materializing a boolean or spilling to IRAM.
+                    if bit_branch.is_none()
+                        && djnz_branch.is_none()
+                        && let IrInst::BinOp {
+                            op: op @ (IrBinOp::Eq | IrBinOp::Ne),
+                            lhs,
+                            rhs,
+                            ty,
+                            ..
+                        } = &bb.insts[ci]
+                        && self.program.type_size(ty) == 1
+                    {
+                        let val_clobbered_after = |v: ValueId| -> bool {
+                            let vloc = self.val_loc(fid, v);
+                            for (k, &skipped) in skip_insts.iter().enumerate().skip(ci + 1) {
+                                if skipped {
+                                    continue;
+                                }
+                                if let Some(d) = bb.insts[k].dst() {
+                                    let dloc = self.val_loc(fid, d);
+                                    let dsz = self.val_size_or(fid, d, 1);
+                                    match (vloc, dloc) {
+                                        (SlotRegion::Data(va), SlotRegion::Data(da)) => {
+                                            let a0 = va as u16;
+                                            let d0 = da as u16;
+                                            if a0 >= d0 && a0 < d0 + dsz {
+                                                return true;
+                                            }
+                                        }
+                                        (SlotRegion::XData(va), SlotRegion::XData(da)) => {
+                                            if va >= da && va < da + dsz {
+                                                return true;
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            false
+                        };
+                        let matched_eq = match (const_vals.get(lhs), const_vals.get(rhs)) {
+                            (None, Some(&c)) if !val_clobbered_after(*lhs) => {
+                                Some((self.val_loc(fid, *lhs), EqBranchRhs::Imm(c as u8)))
+                            }
+                            (Some(&c), None) if !val_clobbered_after(*rhs) => {
+                                Some((self.val_loc(fid, *rhs), EqBranchRhs::Imm(c as u8)))
+                            }
+                            (None, None)
+                                if !val_clobbered_after(*lhs) && !val_clobbered_after(*rhs) =>
+                            {
+                                let lloc = self.val_loc(fid, *lhs);
+                                let rloc = self.val_loc(fid, *rhs);
+                                match (lloc, rloc) {
+                                    (_, SlotRegion::Data(da)) => {
+                                        Some((lloc, EqBranchRhs::Direct(da)))
+                                    }
+                                    (SlotRegion::Data(da), _) => {
+                                        Some((rloc, EqBranchRhs::Direct(da)))
+                                    }
+                                    _ => None,
+                                }
+                            }
+                            _ => None,
+                        };
+                        if let Some((lhs_loc, rhs_op)) = matched_eq {
+                            skip_insts[ci] = true;
+                            let (eq_bb, ne_bb) = if *op == IrBinOp::Eq {
+                                (then_bb, else_bb)
+                            } else {
+                                (else_bb, then_bb)
+                            };
+                            eq_branch = Some(EqBranch {
+                                lhs_loc,
+                                rhs: rhs_op,
+                                eq_bb,
+                                ne_bb,
+                            });
                         }
                     }
                 }
@@ -1846,6 +1938,69 @@ impl<'a> Codegen<'a> {
                         writeln!(self.asm, "{skip}:").unwrap();
                         if next_bb != Some(else_bb) {
                             writeln!(self.asm, "    ljmp {fname}_bb{else_bb}").unwrap();
+                        }
+                    } else if let Some(eb) = eq_branch {
+                        self.emit_load_region_byte_a(eb.lhs_loc, 0);
+                        match eb.rhs {
+                            EqBranchRhs::Imm(0) => {
+                                if next_bb == Some(eb.eq_bb) {
+                                    let skip = self.fresh_lbl("eq0_eq");
+                                    writeln!(self.asm, "    jz {skip}").unwrap();
+                                    writeln!(self.asm, "    ljmp {fname}_bb{}", eb.ne_bb).unwrap();
+                                    writeln!(self.asm, "{skip}:").unwrap();
+                                } else {
+                                    let skip = self.fresh_lbl("eq0_ne");
+                                    writeln!(self.asm, "    jnz {skip}").unwrap();
+                                    writeln!(self.asm, "    ljmp {fname}_bb{}", eb.eq_bb).unwrap();
+                                    writeln!(self.asm, "{skip}:").unwrap();
+                                    if next_bb != Some(eb.ne_bb) {
+                                        writeln!(self.asm, "    ljmp {fname}_bb{}", eb.ne_bb)
+                                            .unwrap();
+                                    }
+                                }
+                            }
+                            EqBranchRhs::Imm(imm) => {
+                                if next_bb == Some(eb.eq_bb) {
+                                    let go_ne = self.fresh_lbl("cjne_ne");
+                                    let done = self.fresh_lbl("cjne_eq");
+                                    writeln!(self.asm, "    cjne a, #0x{imm:02X}, {go_ne}")
+                                        .unwrap();
+                                    writeln!(self.asm, "    sjmp {done}").unwrap();
+                                    writeln!(self.asm, "{go_ne}:").unwrap();
+                                    writeln!(self.asm, "    ljmp {fname}_bb{}", eb.ne_bb).unwrap();
+                                    writeln!(self.asm, "{done}:").unwrap();
+                                } else {
+                                    let go_ne = self.fresh_lbl("cjne_ne");
+                                    writeln!(self.asm, "    cjne a, #0x{imm:02X}, {go_ne}")
+                                        .unwrap();
+                                    writeln!(self.asm, "    ljmp {fname}_bb{}", eb.eq_bb).unwrap();
+                                    writeln!(self.asm, "{go_ne}:").unwrap();
+                                    if next_bb != Some(eb.ne_bb) {
+                                        writeln!(self.asm, "    ljmp {fname}_bb{}", eb.ne_bb)
+                                            .unwrap();
+                                    }
+                                }
+                            }
+                            EqBranchRhs::Direct(da) => {
+                                if next_bb == Some(eb.eq_bb) {
+                                    let go_ne = self.fresh_lbl("cjne_ne");
+                                    let done = self.fresh_lbl("cjne_eq");
+                                    writeln!(self.asm, "    cjne a, 0x{da:02X}, {go_ne}").unwrap();
+                                    writeln!(self.asm, "    sjmp {done}").unwrap();
+                                    writeln!(self.asm, "{go_ne}:").unwrap();
+                                    writeln!(self.asm, "    ljmp {fname}_bb{}", eb.ne_bb).unwrap();
+                                    writeln!(self.asm, "{done}:").unwrap();
+                                } else {
+                                    let go_ne = self.fresh_lbl("cjne_ne");
+                                    writeln!(self.asm, "    cjne a, 0x{da:02X}, {go_ne}").unwrap();
+                                    writeln!(self.asm, "    ljmp {fname}_bb{}", eb.eq_bb).unwrap();
+                                    writeln!(self.asm, "{go_ne}:").unwrap();
+                                    if next_bb != Some(eb.ne_bb) {
+                                        writeln!(self.asm, "    ljmp {fname}_bb{}", eb.ne_bb)
+                                            .unwrap();
+                                    }
+                                }
+                            }
                         }
                     } else {
                         let cloc = self.val_loc(fid, cond);

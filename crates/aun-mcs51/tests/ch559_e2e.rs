@@ -1466,3 +1466,67 @@ fn ch559_e2e_issue211_slice_indexing_direct_dptr() {
         }
     }
 }
+
+#[test]
+fn ch559_e2e_issue214_fused_cjne_branch() {
+    let src = r#"
+        target ch559 : mcs51 {
+            space Data  : data  @ 0x08..0x7F;
+            space IData : idata @ 0x80..0xFF;
+            space XData : xdata @ 0x0000..0x17FF;
+            space Sfr   : sfr   @ 0x80..0xFF;
+            space Bit   : bit   @ 0x80..0xFF;
+            stack IStack @ 0x80..0xFF;
+        }
+
+        static mut OUT_X: [u8; 4] in XData @ 0x0100;
+
+        #[export_name = "classify_level"]
+        pub fn classify_level(v: u8, cmp: u8) -> u8 {
+            if v == 1u8 {
+                10u8
+            } else if v == 2u8 {
+                20u8
+            } else if v == cmp {
+                30u8
+            } else if v != 0u8 {
+                40u8
+            } else {
+                50u8
+            }
+        }
+
+        pub fn main() {
+            OUT_X[0] = classify_level(1u8, 9u8);
+            OUT_X[1] = classify_level(2u8, 9u8);
+            OUT_X[2] = classify_level(7u8, 7u8);
+            OUT_X[3] = classify_level(0u8, 9u8);
+        }
+    "#;
+
+    for release in [false, true] {
+        let (out, sim) = compile_and_run_ch559(src, 50_000, release);
+        assert_eq!(
+            &sim.memory.xram[0x0100..0x0104],
+            &[10, 20, 30, 50],
+            "classify_level mismatch (release={release})"
+        );
+        if release {
+            let fn_start = out
+                .asm_listing
+                .find("classify_level:")
+                .expect("classify_level label should exist");
+            let fn_asm = &out.asm_listing[fn_start..];
+            let fn_end = fn_asm.find("\nmain:").unwrap_or(fn_asm.len());
+            let body = &fn_asm[..fn_end];
+            assert!(
+                !body.contains("__eq_ne_") && !body.contains("__eq_d_"),
+                "expected no materialized bool comparison labels:\n{body}"
+            );
+            assert!(
+                body.contains("cjne a, #0x01,") && body.contains("cjne a, #0x02,"),
+                "expected direct fused `cjne` branches:\n{body}"
+            );
+        }
+    }
+}

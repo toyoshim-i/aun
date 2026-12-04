@@ -935,6 +935,73 @@ pub fn relax_branches(items: &mut Vec<Mcs51Item>) {
                 }
             }
 
+            // Pattern C2 (#214): `cjne op0, op1, go_ne; sjmp done; go_ne: ljmp/sjmp real_ne; done:`
+            // -> `cjne op0, op1, real_ne` when `real_ne` is within relative branch range.
+            if let (
+                Some(Mcs51Item::Inst(Mcs51Inst::Raw { mnem, ops })),
+                Some(Mcs51Item::Inst(Mcs51Inst::Sjmp(done_lbl))),
+                Some(Mcs51Item::Label(l_go)),
+                Some(Mcs51Item::Inst(Mcs51Inst::Ljmp(real_ne) | Mcs51Inst::Sjmp(real_ne))),
+                Some(Mcs51Item::Label(l_done)),
+            ) = (
+                items.get(i),
+                items.get(i + 1),
+                items.get(i + 2),
+                items.get(i + 3),
+                items.get(i + 4),
+            ) && mnem == "cjne"
+                && ops.len() == 3
+                && ops[2] == *l_go
+                && done_lbl == l_done
+                && refs.get(l_go).copied().unwrap_or(0) == 1
+                && refs.get(done_lbl).copied().unwrap_or(0) == 1
+                && let Some(&t_addr) = syms.get(real_ne)
+            {
+                let end_pc = pcs[i].wrapping_add(3) as i32;
+                let diff = (t_addr as i32) - end_pc;
+                if (-120..=120).contains(&diff) {
+                    out.push(Mcs51Item::Inst(Mcs51Inst::Raw {
+                        mnem: "cjne".to_string(),
+                        ops: vec![ops[0].clone(), ops[1].clone(), real_ne.clone()],
+                    }));
+                    i += 5;
+                    changed = true;
+                    continue;
+                }
+            }
+
+            // Pattern C3 (#214): `cjne op0, op1, go_ne; ljmp/sjmp eq_t; go_ne: ljmp/sjmp real_ne`
+            // -> `cjne op0, op1, real_ne; ljmp/sjmp eq_t` when `real_ne` is in range.
+            if let (
+                Some(Mcs51Item::Inst(Mcs51Inst::Raw { mnem, ops })),
+                Some(Mcs51Item::Inst(Mcs51Inst::Ljmp(_) | Mcs51Inst::Sjmp(_))),
+                Some(Mcs51Item::Label(l_go)),
+                Some(Mcs51Item::Inst(Mcs51Inst::Ljmp(real_ne) | Mcs51Inst::Sjmp(real_ne))),
+            ) = (
+                items.get(i),
+                items.get(i + 1),
+                items.get(i + 2),
+                items.get(i + 3),
+            ) && mnem == "cjne"
+                && ops.len() == 3
+                && ops[2] == *l_go
+                && refs.get(l_go).copied().unwrap_or(0) == 1
+                && let Some(&t_addr) = syms.get(real_ne)
+            {
+                let end_pc = pcs[i].wrapping_add(3) as i32;
+                let diff = (t_addr as i32) - end_pc;
+                if (-120..=120).contains(&diff) {
+                    out.push(Mcs51Item::Inst(Mcs51Inst::Raw {
+                        mnem: "cjne".to_string(),
+                        ops: vec![ops[0].clone(), ops[1].clone(), real_ne.clone()],
+                    }));
+                    out.push(items[i + 1].clone());
+                    i += 4;
+                    changed = true;
+                    continue;
+                }
+            }
+
             // Pattern D: `ljmp target` -> `sjmp target` when within -124..=124 bytes.
             if let Mcs51Item::Inst(Mcs51Inst::Ljmp(target)) = &items[i]
                 && let Some(&t_addr) = syms.get(target)
