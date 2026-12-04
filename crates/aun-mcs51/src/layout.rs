@@ -539,6 +539,217 @@ fn infer_ptr_spaces(
     (val_sp, slot_sp)
 }
 
+/// Intra-function CFG liveness coloring for non-escaped, non-parameter `Data`-eligible
+/// `LocalSlot`s (`locals[param_count..]`).
+///
+/// Parameters (`0..param_count`) keep distinct non-overlapping offsets `0..param_end`
+/// because callers copy arguments directly into `slot_loc(callee, 0..param_count)`.
+/// Non-parameter scalar locals that are never simultaneously live reuse the same IRAM
+/// byte offsets, dramatically shrinking per-function `Data` frames (e.g. AES / USB / BLE).
+fn color_data_locals(
+    program: &IrProgram,
+    func: &IrFunction,
+    escaped: &[bool],
+) -> (HashMap<SlotId, (bool, u16)>, u16, u16) {
+    let n_locals = func.locals.len();
+    let n_blocks = func.blocks.len();
+    let mut result: HashMap<SlotId, (bool, u16)> = HashMap::new();
+    let mut d_off = 0u16;
+    let mut x_off = 0u16;
+
+    // Collect any local whose address is taken via `AddrLocal` (even if `escaped_locals()`
+    // treats direct LoadPtr/StorePtr as non-escaping): such locals are accessed indirectly
+    // and must keep dedicated non-overlapping offsets.
+    let mut addr_taken: HashSet<SlotId> = HashSet::new();
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            if let IrInst::AddrLocal { slot, .. } = inst {
+                addr_taken.insert(*slot);
+            }
+        }
+    }
+
+    // 1. Place parameters, addr-taken Data locals, and XData locals first.
+    let mut colorable_locals: Vec<(usize, SlotId, u16)> = Vec::new();
+    for (si, sl) in func.locals.iter().enumerate() {
+        let sz = program.type_size(&sl.ty).max(1);
+        let esc = escaped.get(si).copied().unwrap_or(false);
+        let is_data_eligible = !esc
+            && sz <= 4
+            && !matches!(
+                sl.ty,
+                IrType::Machine(_) | IrType::Pool { .. } | IrType::Queue { .. }
+            );
+        if !is_data_eligible {
+            result.insert(sl.id, (false, x_off));
+            x_off += sz;
+        } else if si < func.param_count || addr_taken.contains(&sl.id) {
+            result.insert(sl.id, (true, d_off));
+            d_off += sz;
+        } else {
+            colorable_locals.push((si, sl.id, sz));
+        }
+    }
+
+    if colorable_locals.is_empty() || n_blocks == 0 {
+        for (_, sid, sz) in colorable_locals {
+            result.insert(sid, (true, d_off));
+            d_off += sz;
+        }
+        return (result, d_off, x_off);
+    }
+
+    let slot_to_idx: HashMap<SlotId, usize> = func
+        .locals
+        .iter()
+        .enumerate()
+        .map(|(i, sl)| (sl.id, i))
+        .collect();
+    let colorable_set: HashSet<usize> = colorable_locals.iter().map(|&(si, _, _)| si).collect();
+
+    // 2. CFG backward liveness on `LoadLocal` / `StoreLocal` for colorable locals.
+    let cfg = aun_ir::cfg::Cfg::build(func);
+    let bid_to_idx: HashMap<BlockId, usize> = func
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.id, i))
+        .collect();
+    let mut use_sets: Vec<HashSet<usize>> = vec![HashSet::new(); n_blocks];
+    let mut def_sets: Vec<HashSet<usize>> = vec![HashSet::new(); n_blocks];
+    let mut referenced: HashSet<usize> = HashSet::new();
+
+    for (bi, bb) in func.blocks.iter().enumerate() {
+        for inst in &bb.insts {
+            match inst {
+                IrInst::LoadLocal { slot, .. } => {
+                    if let Some(&si) = slot_to_idx.get(slot)
+                        && colorable_set.contains(&si)
+                    {
+                        referenced.insert(si);
+                        if !def_sets[bi].contains(&si) {
+                            use_sets[bi].insert(si);
+                        }
+                    }
+                }
+                IrInst::StoreLocal { slot, .. } => {
+                    if let Some(&si) = slot_to_idx.get(slot)
+                        && colorable_set.contains(&si)
+                    {
+                        referenced.insert(si);
+                        def_sets[bi].insert(si);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut live_in: Vec<HashSet<usize>> = vec![HashSet::new(); n_blocks];
+    let mut live_out: Vec<HashSet<usize>> = vec![HashSet::new(); n_blocks];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for bi in (0..n_blocks).rev() {
+            let mut new_out = HashSet::new();
+            for &succ_bid in cfg.succs(func.blocks[bi].id) {
+                if let Some(&succ_idx) = bid_to_idx.get(&succ_bid) {
+                    new_out.extend(live_in[succ_idx].iter().copied());
+                }
+            }
+            let mut new_in = use_sets[bi].clone();
+            for &s in &new_out {
+                if !def_sets[bi].contains(&s) {
+                    new_in.insert(s);
+                }
+            }
+            if new_out != live_out[bi] || new_in != live_in[bi] {
+                live_out[bi] = new_out;
+                live_in[bi] = new_in;
+                changed = true;
+            }
+        }
+    }
+
+    let mut adj: Vec<HashSet<usize>> = vec![HashSet::new(); n_locals];
+    for (bi, bb) in func.blocks.iter().enumerate() {
+        let mut live = live_out[bi].clone();
+        for inst in bb.insts.iter().rev() {
+            match inst {
+                IrInst::StoreLocal { slot, .. } => {
+                    if let Some(&si) = slot_to_idx.get(slot)
+                        && colorable_set.contains(&si)
+                    {
+                        for &other in &live {
+                            if other != si {
+                                adj[si].insert(other);
+                                adj[other].insert(si);
+                            }
+                        }
+                        live.remove(&si);
+                    }
+                }
+                IrInst::LoadLocal { slot, .. } => {
+                    if let Some(&si) = slot_to_idx.get(slot)
+                        && colorable_set.contains(&si)
+                    {
+                        for &other in &live {
+                            if other != si {
+                                adj[si].insert(other);
+                                adj[other].insert(si);
+                            }
+                        }
+                        live.insert(si);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // 3. Greedy byte-offset packing for referenced colorable locals; dead locals get offset 0.
+    let mut sizes = vec![0u16; n_locals];
+    let mut active: Vec<(usize, SlotId, u16)> = Vec::new();
+    for (si, sid, sz) in colorable_locals {
+        sizes[si] = sz;
+        if referenced.contains(&si) {
+            active.push((si, sid, sz));
+        } else {
+            result.insert(sid, (true, 0));
+        }
+    }
+    active.sort_by(|a, b| {
+        b.2.cmp(&a.2)
+            .then_with(|| adj[b.0].len().cmp(&adj[a.0].len()))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    let mut assigned: HashMap<usize, u16> = HashMap::new();
+    let mut max_end = 0u16;
+    for (si, sid, sz) in active {
+        let mut blocked: Vec<(u16, u16)> = Vec::new();
+        for &nbr in &adj[si] {
+            if let Some(&n_off) = assigned.get(&nbr) {
+                blocked.push((n_off, n_off + sizes[nbr]));
+            }
+        }
+        blocked.sort_unstable();
+        let mut off = 0u16;
+        for (bs, be) in blocked {
+            if off + sz <= bs {
+                break;
+            }
+            if off < be {
+                off = be;
+            }
+        }
+        assigned.insert(si, off);
+        max_end = max_end.max(off + sz);
+        result.insert(sid, (true, d_off + off));
+    }
+
+    (result, d_off + max_end, x_off)
+}
+
 /// Intra-function SSA liveness interval coloring for `ValueId` slots.
 ///
 /// Computes exact CFG backward liveness (`live_in`/`live_out`) and interference
@@ -1167,9 +1378,9 @@ pub fn compute_layout(program: &IrProgram, code_origin: u16) -> Result<Mcs51Layo
 
     let mut fn_data_sizes = vec![0u16; program.functions.len()];
     let mut fn_xdata_sizes = vec![0u16; program.functions.len()];
-    let mut fn_slot_rel: Vec<HashMap<SlotId, RelRegion>> =
+    let mut fn_slot_rel: Vec<HashMap<SlotId, (RelRegion, u16)>> =
         vec![HashMap::new(); program.functions.len()];
-    let mut fn_val_rel: Vec<HashMap<ValueId, RelRegion>> =
+    let mut fn_val_rel: Vec<HashMap<ValueId, (RelRegion, u16)>> =
         vec![HashMap::new(); program.functions.len()];
 
     for f in &program.functions {
@@ -1178,35 +1389,37 @@ pub fn compute_layout(program: &IrProgram, code_origin: u16) -> Result<Mcs51Layo
         }
         let fid = f.id as usize;
         let escaped = f.escaped_locals();
-        let mut d_off = 0u16;
-        let mut x_off = 0u16;
-        for (si, sl) in f.locals.iter().enumerate() {
+        let (local_colored, d_off, x_off) = color_data_locals(program, f, &escaped);
+        for sl in &f.locals {
             let sz = program.type_size(&sl.ty).max(1);
-            let esc = escaped.get(si).copied().unwrap_or(false);
-            if !esc
-                && sz <= 4
-                && !matches!(
-                    sl.ty,
-                    IrType::Machine(_) | IrType::Pool { .. } | IrType::Queue { .. }
-                )
-            {
-                fn_slot_rel[fid].insert(sl.id, RelRegion::Data(d_off));
-                d_off += sz;
-            } else {
-                fn_slot_rel[fid].insert(sl.id, RelRegion::XData(x_off));
-                x_off += sz;
+            if let Some(&(is_data, off)) = local_colored.get(&sl.id) {
+                fn_slot_rel[fid].insert(
+                    sl.id,
+                    (
+                        if is_data {
+                            RelRegion::Data(off)
+                        } else {
+                            RelRegion::XData(off)
+                        },
+                        sz,
+                    ),
+                );
             }
         }
         let vsizes = val_byte_sizes(program, f);
         let (colored, next_d, next_x) = color_ssa_values(f, &vsizes, d_off, x_off);
         for (vid, (is_data, off)) in colored {
+            let vsz = vsizes[vid as usize];
             fn_val_rel[fid].insert(
                 vid,
-                if is_data {
-                    RelRegion::Data(off)
-                } else {
-                    RelRegion::XData(off)
-                },
+                (
+                    if is_data {
+                        RelRegion::Data(off)
+                    } else {
+                        RelRegion::XData(off)
+                    },
+                    vsz,
+                ),
             );
         }
         fn_data_sizes[fid] = next_d;
@@ -1267,10 +1480,10 @@ pub fn compute_layout(program: &IrProgram, code_origin: u16) -> Result<Mcs51Layo
             RelRegion::XData(r) if use_xdata_for_data => SlotRegion::XData(x_base + d_sz + r),
             RelRegion::XData(r) => SlotRegion::XData(x_base + r),
         };
-        for (&sid, &rel) in &fn_slot_rel[fid] {
+        for (&sid, &(rel, _)) in &fn_slot_rel[fid] {
             slot_locs.insert((f.id, sid), materialize(rel));
         }
-        for (&vid, &rel) in &fn_val_rel[fid] {
+        for (&vid, &(rel, _)) in &fn_val_rel[fid] {
             val_locs.insert((f.id, vid), materialize(rel));
         }
         reentrant_frames.insert(
@@ -1298,9 +1511,12 @@ pub fn compute_layout(program: &IrProgram, code_origin: u16) -> Result<Mcs51Layo
             .map(|(&fid, &s)| s + uchiguri_data_sizes[fid])
             .max()
             .unwrap_or(0);
-        let use_xdata_for_data = data_frame_cursor + d_total + min_stack_reserve
-            > idata_range.1 + 1
-            || data_frame_cursor + d_total > data_range.1 + 1;
+        // Keep as much of the call-graph Data frame in fast IRAM Data (`0x08..=0x7F`) as fits,
+        // spilling only individual slots whose end exceeds the IRAM budget into XData.
+        let data_budget_end = (data_range.1 + 1).min(idata_range.1 + 1 - min_stack_reserve);
+        let data_avail = data_budget_end.saturating_sub(data_frame_cursor);
+        let data_in_iram = d_total.min(data_avail);
+        let data_overflow = d_total.saturating_sub(data_in_iram);
 
         let x_offsets = tree.compute_call_graph_frames(reach_set, &uchiguri_xdata_sizes, program);
         let x_total = x_offsets
@@ -1309,16 +1525,13 @@ pub fn compute_layout(program: &IrProgram, code_origin: u16) -> Result<Mcs51Layo
             .max()
             .unwrap_or(0);
 
-        let d_base = if use_xdata_for_data {
-            let b = xdata_frame_cursor;
-            xdata_frame_cursor += d_total;
-            b
-        } else {
-            let b = data_frame_cursor;
-            data_used[b as usize..(b + d_total) as usize].fill(true);
-            data_frame_cursor += d_total;
-            b
-        };
+        let d_iram_base = data_frame_cursor;
+        if data_in_iram > 0 {
+            data_used[d_iram_base as usize..(d_iram_base + data_in_iram) as usize].fill(true);
+            data_frame_cursor += data_in_iram;
+        }
+        let d_spill_base = xdata_frame_cursor;
+        xdata_frame_cursor += data_overflow;
         let x_base = xdata_frame_cursor;
         xdata_frame_cursor += x_total;
 
@@ -1329,23 +1542,35 @@ pub fn compute_layout(program: &IrProgram, code_origin: u16) -> Result<Mcs51Layo
             ));
         }
 
+        // For any multi-byte slot that straddles `data_in_iram`, spill it cleanly to dedicated XData.
         for &fid in topo {
             if program.functions[fid].is_reentrant {
                 continue;
             }
             let f_id = fid as u32;
-            let fdb = d_base + d_offsets.get(&fid).copied().unwrap_or(0);
+            let f_doff = d_offsets.get(&fid).copied().unwrap_or(0);
             let fxb = x_base + x_offsets.get(&fid).copied().unwrap_or(0);
-            let materialize = |rel: RelRegion| match rel {
-                RelRegion::Data(r) if !use_xdata_for_data => SlotRegion::Data((fdb + r) as u8),
-                RelRegion::Data(r) => SlotRegion::XData(fdb + r),
+            let mut materialize = |rel: RelRegion, sz: u16| match rel {
+                RelRegion::Data(r) => {
+                    let tree_off = f_doff + r;
+                    if tree_off + sz <= data_in_iram {
+                        SlotRegion::Data((d_iram_base + tree_off) as u8)
+                    } else if tree_off >= data_in_iram {
+                        SlotRegion::XData(d_spill_base + (tree_off - data_in_iram))
+                    } else {
+                        // Straddles boundary: allocate `sz` bytes cleanly in XData.
+                        let a = xdata_frame_cursor;
+                        xdata_frame_cursor += sz;
+                        SlotRegion::XData(a)
+                    }
+                }
                 RelRegion::XData(r) => SlotRegion::XData(fxb + r),
             };
-            for (&sid, &rel) in &fn_slot_rel[fid] {
-                slot_locs.insert((f_id, sid), materialize(rel));
+            for (&sid, &(rel, sz)) in &fn_slot_rel[fid] {
+                slot_locs.insert((f_id, sid), materialize(rel, sz));
             }
-            for (&vid, &rel) in &fn_val_rel[fid] {
-                val_locs.insert((f_id, vid), materialize(rel));
+            for (&vid, &(rel, sz)) in &fn_val_rel[fid] {
+                val_locs.insert((f_id, vid), materialize(rel, sz));
             }
         }
     }
