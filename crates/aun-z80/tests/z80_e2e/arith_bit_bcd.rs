@@ -3921,3 +3921,106 @@ fn z80_e2e_issue205_u16_byte_boundary_bool_comparisons() {
     }
     assert_eq!(cpu.a, 0, "issue #205 runtime failed at step {}", cpu.a);
 }
+
+#[test]
+fn z80_e2e_issue206_signed_pow2_div_and_rem() {
+    let src = r#"
+        #[inline(never)] fn q2(n: i16) -> i16 { n / 2i16 }
+        #[inline(never)] fn r2(n: i16) -> i16 { n % 2i16 }
+        #[inline(never)] fn q8(n: i16) -> i16 { n / 8i16 }
+        #[inline(never)] fn r8(n: i16) -> i16 { n % 8i16 }
+        #[inline(never)] fn q256(n: i16) -> i16 { n / 256i16 }
+        #[inline(never)] fn r256(n: i16) -> i16 { n % 256i16 }
+        #[inline(never)] fn q512(n: i16) -> i16 { n / 512i16 }
+        #[inline(never)] fn r512(n: i16) -> i16 { n % 512i16 }
+        #[inline(never)] fn q16384(n: i16) -> i16 { n / 16384i16 }
+        #[inline(never)] fn r16384(n: i16) -> i16 { n % 16384i16 }
+
+        pub fn main() -> u8 {
+            let min_i16: i16 = -32767i16 -% 1i16;
+            if q2(min_i16) != -16384i16 || r2(min_i16) != 0i16 { return 1u8; }
+            if q2(-3i16) != -1i16 || r2(-3i16) != -1i16 { return 2u8; }
+            if q2(-1i16) != 0i16 || r2(-1i16) != -1i16 { return 3u8; }
+            if q2(3i16) != 1i16 || r2(3i16) != 1i16 { return 4u8; }
+
+            if q8(min_i16) != -4096i16 || r8(min_i16) != 0i16 { return 5u8; }
+            if q8(-9i16) != -1i16 || r8(-9i16) != -1i16 { return 6u8; }
+            if q8(-8i16) != -1i16 || r8(-8i16) != 0i16 { return 7u8; }
+            if q8(-7i16) != 0i16 || r8(-7i16) != -7i16 { return 8u8; }
+            if q8(-1i16) != 0i16 || r8(-1i16) != -1i16 { return 9u8; }
+            if q8(0i16) != 0i16 || r8(0i16) != 0i16 { return 10u8; }
+            if q8(9i16) != 1i16 || r8(9i16) != 1i16 { return 11u8; }
+            if q8(32767i16) != 4095i16 || r8(32767i16) != 7i16 { return 12u8; }
+
+            if q256(min_i16) != -128i16 || r256(min_i16) != 0i16 { return 13u8; }
+            if q256(-257i16) != -1i16 || r256(-257i16) != -1i16 { return 14u8; }
+            if q256(-256i16) != -1i16 || r256(-256i16) != 0i16 { return 15u8; }
+            if q256(-1i16) != 0i16 || r256(-1i16) != -1i16 { return 16u8; }
+            if q256(257i16) != 1i16 || r256(257i16) != 1i16 { return 17u8; }
+
+            if q512(min_i16) != -64i16 || r512(min_i16) != 0i16 { return 18u8; }
+            if q512(-513i16) != -1i16 || r512(-513i16) != -1i16 { return 19u8; }
+            if q512(-512i16) != -1i16 || r512(-512i16) != 0i16 { return 20u8; }
+            if q512(-1i16) != 0i16 || r512(-1i16) != -1i16 { return 21u8; }
+            if q512(513i16) != 1i16 || r512(513i16) != 1i16 { return 22u8; }
+
+            if q16384(min_i16) != -2i16 || r16384(min_i16) != 0i16 { return 23u8; }
+            if q16384(-16385i16) != -1i16 || r16384(-16385i16) != -1i16 { return 24u8; }
+            if q16384(-16384i16) != -1i16 || r16384(-16384i16) != 0i16 { return 25u8; }
+            if q16384(-1i16) != 0i16 || r16384(-1i16) != -1i16 { return 26u8; }
+            if q16384(32767i16) != 1i16 || r16384(32767i16) != 16383i16 { return 27u8; }
+            0u8
+        }
+    "#;
+    let mut prog = aun_front::compile_str(0, src).unwrap();
+    prog.opt_goal = aun_ir::OptGoal::Speed;
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release()).unwrap();
+    assert!(
+        !out.asm_listing.contains("__aun_sdiv16") && !out.asm_listing.contains("__aun_srem16"),
+        "issue #206: speed mode must not call generic divider for signed pow2:\n{}",
+        out.asm_listing
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.pc = out.code_origin;
+    cpu.sp = 0xBFFF;
+    cpu.write8(0xFFFF, 0x76);
+    cpu.push16(0xFFFF);
+    cpu.halted = false;
+    while !cpu.halted {
+        assert!(cpu.steps < 50_000, "Z80 timeout on #206");
+        cpu.step(&mut hal);
+    }
+    assert_eq!(cpu.a, 0, "issue #206 runtime failed at step {}", cpu.a);
+
+    // Size mode: small pow2-only program avoids pulling in __aun_sdiv16 runtime.
+    let small_src = r#"
+        #[inline(never)] pub fn quotient(n: i16) -> i16 { n / 8i16 }
+        #[inline(never)] pub fn remainder(n: i16) -> i16 { n % 8i16 }
+    "#;
+    let mut small_prog = aun_front::compile_str(0, small_src).unwrap();
+    small_prog.opt_goal = aun_ir::OptGoal::Size;
+    let (small_sdas, _, _) =
+        aun_z80::compile_z80_sdasz80("divpow", &small_prog, CompileOptions::release()).unwrap();
+    assert!(
+        !small_sdas.contains("__aun_sdiv16") && !small_sdas.contains("__aun_srem16"),
+        "issue #206: size mode without general sdiv16 should omit divider runtime:\n{small_sdas}"
+    );
+
+    // Size mode: when a general signed divider is already required, reuse the 6 B call.
+    let mixed_src = r#"
+        #[inline(never)] pub fn general(n: i16, d: i16) -> i16 { n / d }
+        #[inline(never)] pub fn quotient(n: i16) -> i16 { n / 8i16 }
+    "#;
+    let mut mixed_prog = aun_front::compile_str(0, mixed_src).unwrap();
+    mixed_prog.opt_goal = aun_ir::OptGoal::Size;
+    let (mixed_sdas, _, _) =
+        aun_z80::compile_z80_sdasz80("divmix", &mixed_prog, CompileOptions::release()).unwrap();
+    assert!(
+        mixed_sdas.contains("jp __aun_sdiv16") || mixed_sdas.contains("call __aun_sdiv16"),
+        "issue #206: size mode with general sdiv16 should share runtime:\n{mixed_sdas}"
+    );
+}

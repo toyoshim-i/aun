@@ -2739,6 +2739,60 @@ impl<'a> EmitCtx<'a> {
         self.emit_store_dst_a(dst);
     }
 
+    /// Returns `true` if a signed 16-bit power-of-two `Div`/`Rem` should be strength-reduced
+    /// inline rather than calling `__aun_sdiv16`/`__aun_srem16`.
+    /// - Under `OptGoal::Speed`, always inline to avoid the 16-round divider loop.
+    /// - Under `OptGoal::Size`, inline only when no general signed 16-bit div/rem requires the
+    ///   shared runtime anyway and the total number of pow2 sites is small enough that omitting
+    ///   the ~110 B runtime saves bytes overall.
+    fn should_inline_signed_pow2_divrem16(&self) -> bool {
+        if self.program.fn_opt_goal(self.func.id) == aun_ir::OptGoal::Speed {
+            return true;
+        }
+        if self.runtime_needs.sdiv16 {
+            return false;
+        }
+        let mut pow2_sites = 0usize;
+        for f in &self.program.functions {
+            let mut fn_consts: std::collections::HashMap<ValueId, i64> =
+                std::collections::HashMap::new();
+            for bb in &f.blocks {
+                for inst in &bb.insts {
+                    if let IrInst::ConstInt { dst, val, .. } = inst {
+                        fn_consts.insert(*dst, *val);
+                    }
+                }
+            }
+            for bb in &f.blocks {
+                for inst in &bb.insts {
+                    if let IrInst::BinOp { op, ty, rhs, .. } = inst
+                        && matches!(op, IrBinOp::Div | IrBinOp::Rem)
+                        && self.program.type_size(ty) == 2
+                        && is_signed_ty(ty)
+                    {
+                        let fb = match ty {
+                            IrType::Fixed { frac_bits, .. } => *frac_bits,
+                            _ => 0,
+                        };
+                        if fb == 0
+                            && let Some(&c) = fn_consts.get(rhs)
+                            && (2..=16384).contains(&c)
+                            && (c as u16).is_power_of_two()
+                        {
+                            pow2_sites += 1;
+                            if pow2_sites > 6 {
+                                return false;
+                            }
+                        } else {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+
     fn emit_binop_2(
         &mut self,
         dst: ValueId,
@@ -3711,6 +3765,103 @@ impl<'a> EmitCtx<'a> {
                 self.emit_store_dst_hl(dst);
                 return;
             }
+        }
+        // #206: Signed 16-bit division / remainder by positive power of two (2..=16384).
+        if signed
+            && frac_bits == 0
+            && matches!(op, IrBinOp::Div | IrBinOp::Rem)
+            && let Some(&c_raw) = self.const_vals.get(&rhs)
+            && (2..=16384).contains(&c_raw)
+            && (c_raw as u16).is_power_of_two()
+            && self.should_inline_signed_pow2_divrem16()
+        {
+            let k = (c_raw as u16).trailing_zeros() as u8;
+            let bias = (c_raw as u16) - 1;
+            self.emit_load_hl_from(lhs);
+            self.clear_hl_tracking();
+            if op == IrBinOp::Div {
+                let non_neg = self.fresh_label("sdivp2");
+                emit_inst!(self.asm, Bit, b::imm(7), b::r8(Reg8::H)).unwrap();
+                emit_inst!(self.asm, Jr, b::symbol("z".to_string()), b::arg(&non_neg)).unwrap();
+                if bias == 1 {
+                    emit_inst!(self.asm, Inc, b::r16(Reg16::HL)).unwrap();
+                } else {
+                    self.val_in_reg
+                        .retain(|_, &mut vr| !crate::regalloc::RegMask::DE.intersects(vr.mask()));
+                    emit_inst!(self.asm, Ld, b::r16(Reg16::DE), b::arg(&bias)).unwrap();
+                    emit_inst!(self.asm, Add, b::r16(Reg16::HL), b::r16(Reg16::DE)).unwrap();
+                }
+                self.asm
+                    .emit_item(crate::lir::LirItem::Label(non_neg))
+                    .unwrap();
+                emit_shift16_hl_const(self.asm, IrBinOp::Shr, true, k);
+            } else {
+                // Signed remainder by 2^k preserving dividend sign:
+                // let m = n & (2^k - 1); if m == 0 || n >= 0 { m } else { m | !(2^k - 1) }.
+                let zero_hi = self.fresh_label("sremp2_pos");
+                let done = self.fresh_label("sremp2_done");
+                if k <= 7 {
+                    let mask_lo = bias as u8;
+                    let neg_or = !mask_lo;
+                    emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::L)).unwrap();
+                    emit_inst!(self.asm, And, b::arg(&mask_lo)).unwrap();
+                    emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::A)).unwrap();
+                    emit_inst!(self.asm, Jr, b::symbol("z".to_string()), b::arg(&zero_hi)).unwrap();
+                    emit_inst!(self.asm, Bit, b::imm(7), b::r8(Reg8::H)).unwrap();
+                    emit_inst!(self.asm, Jr, b::symbol("z".to_string()), b::arg(&zero_hi)).unwrap();
+                    emit_inst!(self.asm, Or, b::arg(&neg_or)).unwrap();
+                    emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::A)).unwrap();
+                    emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::imm(0xFF)).unwrap();
+                    emit_inst!(self.asm, Jr, b::arg(&done)).unwrap();
+                    self.asm
+                        .emit_item(crate::lir::LirItem::Label(zero_hi))
+                        .unwrap();
+                    emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::imm(0)).unwrap();
+                    self.asm
+                        .emit_item(crate::lir::LirItem::Label(done))
+                        .unwrap();
+                } else if k == 8 {
+                    emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::L)).unwrap();
+                    emit_inst!(self.asm, Or, b::r8(Reg8::A)).unwrap();
+                    emit_inst!(self.asm, Jr, b::symbol("z".to_string()), b::arg(&zero_hi)).unwrap();
+                    emit_inst!(self.asm, Bit, b::imm(7), b::r8(Reg8::H)).unwrap();
+                    emit_inst!(self.asm, Jr, b::symbol("z".to_string()), b::arg(&zero_hi)).unwrap();
+                    emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::imm(0xFF)).unwrap();
+                    emit_inst!(self.asm, Jr, b::arg(&done)).unwrap();
+                    self.asm
+                        .emit_item(crate::lir::LirItem::Label(zero_hi))
+                        .unwrap();
+                    emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::imm(0)).unwrap();
+                    self.asm
+                        .emit_item(crate::lir::LirItem::Label(done))
+                        .unwrap();
+                } else {
+                    let mask_hi = (bias >> 8) as u8;
+                    let neg_or_hi = !mask_hi;
+                    self.val_in_reg
+                        .retain(|_, &mut vr| !crate::regalloc::RegMask::DE.intersects(vr.mask()));
+                    emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::H)).unwrap();
+                    emit_inst!(self.asm, And, b::arg(&mask_hi)).unwrap();
+                    emit_inst!(self.asm, Ld, b::r8(Reg8::D), b::r8(Reg8::A)).unwrap();
+                    emit_inst!(self.asm, Or, b::r8(Reg8::L)).unwrap();
+                    emit_inst!(self.asm, Jr, b::symbol("z".to_string()), b::arg(&zero_hi)).unwrap();
+                    emit_inst!(self.asm, Bit, b::imm(7), b::r8(Reg8::H)).unwrap();
+                    emit_inst!(self.asm, Jr, b::symbol("z".to_string()), b::arg(&zero_hi)).unwrap();
+                    emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::D)).unwrap();
+                    emit_inst!(self.asm, Or, b::arg(&neg_or_hi)).unwrap();
+                    emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::r8(Reg8::A)).unwrap();
+                    emit_inst!(self.asm, Jr, b::arg(&done)).unwrap();
+                    self.asm
+                        .emit_item(crate::lir::LirItem::Label(zero_hi))
+                        .unwrap();
+                    emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::r8(Reg8::D)).unwrap();
+                    self.asm
+                        .emit_item(crate::lir::LirItem::Label(done))
+                        .unwrap();
+                }
+            }
+            self.emit_store_dst_hl(dst);
+            return;
         }
         self.emit_load_hl_from(lhs);
         self.emit_load_de_from(rhs);
