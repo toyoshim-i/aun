@@ -2325,6 +2325,7 @@ impl Checker {
         let mut seen_inline_never = false;
         let mut seen_cold = false;
         let mut seen_hot = false;
+        let mut specialize_params: Vec<usize> = Vec::new();
         for attr in &f.attrs {
             match attr.name.as_str() {
                 "inline" => {
@@ -2363,6 +2364,57 @@ impl Checker {
                     }
                     seen_hot = true;
                 }
+                "specialize" => {
+                    if attr.args.is_empty() {
+                        self.error(
+                            "`#[specialize(...)]` requires at least one parameter name",
+                            attr.span,
+                        );
+                    }
+                    for pname in &attr.args {
+                        let Some(slot_idx) = locals.iter().position(|l| l.name == *pname) else {
+                            self.error(
+                                format!(
+                                    "unknown parameter `{pname}` in `#[specialize]` on `{sig_name}`"
+                                ),
+                                attr.span,
+                            );
+                            continue;
+                        };
+                        if pname == "self" || pname == "__sret" {
+                            self.error(
+                                format!(
+                                    "`#[specialize({pname})]` on `{sig_name}` cannot specialize receiver or return slot"
+                                ),
+                                attr.span,
+                            );
+                            continue;
+                        }
+                        if !matches!(
+                            locals[slot_idx].ty,
+                            IrType::Bool | IrType::Int(_) | IrType::Enum { .. }
+                        ) {
+                            self.error(
+                                format!(
+                                    "`#[specialize({pname})]` on `{sig_name}` requires a scalar integer, bool, or enum parameter, found `{:?}`",
+                                    locals[slot_idx].ty
+                                ),
+                                attr.span,
+                            );
+                            continue;
+                        }
+                        if specialize_params.contains(&slot_idx) {
+                            self.error(
+                                format!(
+                                    "duplicate parameter `{pname}` in `#[specialize]` on `{sig_name}`"
+                                ),
+                                attr.span,
+                            );
+                            continue;
+                        }
+                        specialize_params.push(slot_idx);
+                    }
+                }
                 "smc" => {
                     self.error(
                         "`#[smc]` is obsolete; use `#[dispatch(patchable)]` on `machine` declarations instead",
@@ -2371,6 +2423,25 @@ impl Checker {
                 }
                 _ => {}
             }
+        }
+        if !specialize_params.is_empty() {
+            if is_reentrant {
+                self.error(
+                    format!(
+                        "function `{sig_name}` cannot combine `#[specialize]` with `#[reentrant]`"
+                    ),
+                    f.span,
+                );
+            }
+            if interrupt_source.is_some() {
+                self.error(
+                    format!(
+                        "function `{sig_name}` cannot combine `#[specialize]` with `#[interrupt]`"
+                    ),
+                    f.span,
+                );
+            }
+            specialize_params.sort_unstable();
         }
         if seen_hot && seen_cold {
             self.error(
@@ -2422,6 +2493,9 @@ impl Checker {
         });
         if f.span.file_id != u16::MAX {
             self.program.fn_source_files.insert(id, f.span.file_id);
+        }
+        if !specialize_params.is_empty() {
+            self.program.specialize_params.insert(id, specialize_params);
         }
         id
     }

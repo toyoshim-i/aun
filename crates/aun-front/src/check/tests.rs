@@ -854,6 +854,85 @@ fn issue210_deref_assign_after_block_like_expr_stmt() {
 }
 
 #[test]
+fn issue191_explicit_specialize_attr_validation_and_lowering() {
+    let ok_src = r#"
+        enum Channel : u8 { Ch0 = 0, Ch1 = 1 }
+
+        #[inline(never)]
+        #[specialize(ch, shift)]
+        fn write_ch(ch: Channel, val: u8, shift: u8) -> u8 {
+            ((val << shift) +% (ch as u8))
+        }
+
+        pub fn main() -> u8 {
+            write_ch(Channel::Ch0, 3u8, 2u8) +% write_ch(Channel::Ch1, 5u8, 1u8)
+        }
+    "#;
+    let f = Parser::parse_str(0, ok_src).expect("parse #191");
+    let mut prog = Checker::check_and_lower(&f).expect("check #191");
+    let callee = prog
+        .functions
+        .iter()
+        .find(|fn_| fn_.name == "write_ch")
+        .unwrap();
+    assert_eq!(
+        prog.specialize_params.get(&callee.id).map(Vec::as_slice),
+        Some(&[0usize, 2usize][..])
+    );
+
+    // Even under OptGoal::Size, explicit #[specialize] creates specialized clones with 1 remaining param (`val`).
+    prog.opt_goal = OptGoal::Size;
+    aun_ir::opt::optimize_program(&mut prog);
+    let specs: Vec<_> = prog
+        .functions
+        .iter()
+        .filter(|fn_| fn_.name.starts_with("write_ch__spec_"))
+        .collect();
+    assert_eq!(
+        specs.len(),
+        2,
+        "expected 2 specialized clones under OptGoal::Size"
+    );
+    for s in specs {
+        assert_eq!(
+            s.param_count, 1,
+            "specialized constant params should be dropped"
+        );
+    }
+
+    // Reject invalid usages of #[specialize]
+    for (bad_src, expected_err) in [
+        (
+            "#[specialize] fn f(x: u8) -> u8 { x }",
+            "requires at least one parameter",
+        ),
+        (
+            "#[specialize(nope)] fn f(x: u8) -> u8 { x }",
+            "unknown parameter `nope`",
+        ),
+        (
+            "#[specialize(x, x)] fn f(x: u8) -> u8 { x }",
+            "duplicate parameter `x`",
+        ),
+        (
+            "#[specialize(p)] fn f(p: &u8) -> u8 { *p }",
+            "requires a scalar integer, bool, or enum",
+        ),
+        (
+            "#[reentrant] #[specialize(x)] fn f(x: u8) -> u8 { x }",
+            "cannot combine `#[specialize]` with `#[reentrant]`",
+        ),
+    ] {
+        let f = Parser::parse_str(0, bad_src).unwrap();
+        let errs = Checker::check_and_lower(&f).unwrap_err();
+        assert!(
+            errs.iter().any(|d| d.message.contains(expected_err)),
+            "expected `{expected_err}` for `{bad_src}`, got: {errs:?}"
+        );
+    }
+}
+
+#[test]
 fn nested_hsm_tree_state_buffers_and_boundary_checks() {
     let ok_src = r#"
             target pc88sr : z80 {

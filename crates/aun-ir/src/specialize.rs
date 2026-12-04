@@ -10,8 +10,10 @@ use crate::{IrBinOp, IrInst, IrProgram, IrType, OptGoal, SlotId, Terminator, Val
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 const MAX_SPEC_INSTS: usize = 80;
+const MAX_EXPLICIT_SPEC_INSTS: usize = 240;
 const MAX_CLONES_PER_CALLEE: usize = 4;
-const MAX_TOTAL_CLONES: usize = 16;
+const MAX_EXPLICIT_CLONES_PER_CALLEE: usize = 8;
+const MAX_TOTAL_CLONES: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum ConstArg {
@@ -20,7 +22,7 @@ enum ConstArg {
 }
 
 fn is_specializable_ty(ty: &IrType) -> bool {
-    matches!(ty, IrType::Bool | IrType::Int(_))
+    matches!(ty, IrType::Bool | IrType::Int(_) | IrType::Enum { .. })
 }
 
 fn fn_inst_count(program: &IrProgram, fid: usize) -> usize {
@@ -138,31 +140,66 @@ fn is_direct_recursive(program: &IrProgram, fid: usize) -> bool {
     })
 }
 
-/// Specializes `OptGoal::Speed` functions for recurring constant call contexts.
+/// Specializes `OptGoal::Speed` functions for recurring constant call contexts,
+/// as well as functions annotated with explicit `#[specialize(param, ...)]` (#191)
+/// under any `OptGoal`.
 /// Returns the number of specialized clones created.
 pub fn specialize_call_contexts(program: &mut IrProgram, cfg: &OptConfig) -> usize {
     let orig_fn_count = program.functions.len();
     let mut sensitive_by_fn: Vec<HashSet<usize>> = vec![HashSet::new(); orig_fn_count];
+    let mut explicit_by_fn: Vec<bool> = vec![false; orig_fn_count];
 
-    for (fid, sens) in sensitive_by_fn.iter_mut().enumerate().take(orig_fn_count) {
+    for fid in 0..orig_fn_count {
         let f = &program.functions[fid];
+        let explicit_params = program.specialize_params.get(&f.id);
+        let is_explicit = explicit_params.is_some_and(|v| !v.is_empty());
         if f.blocks.is_empty()
             || f.is_test
             || f.is_reentrant
-            || f.inline_hint == crate::InlineHint::Never
+            || (!is_explicit && f.inline_hint == crate::InlineHint::Never)
             || f.mock_target.is_some()
             || f.interrupt_source.is_some()
             || program.is_isr_root(f)
             || f.owner_state.is_some()
             || f.overlay_state.is_some()
             || f.param_count == 0
-            || program.fn_opt_goal(f.id) != OptGoal::Speed
-            || fn_inst_count(program, fid) > MAX_SPEC_INSTS
+            || (!is_explicit && program.fn_opt_goal(f.id) != OptGoal::Speed)
+            || fn_inst_count(program, fid)
+                > if is_explicit {
+                    MAX_EXPLICIT_SPEC_INSTS
+                } else {
+                    MAX_SPEC_INSTS
+                }
             || is_direct_recursive(program, fid)
         {
             continue;
         }
-        *sens = sensitive_params(program, fid);
+        if let Some(ep) = explicit_params
+            && !ep.is_empty()
+        {
+            // Explicit `#[specialize(...)]`: accept every listed read-only scalar param.
+            let mut written_or_addr: HashSet<usize> = HashSet::new();
+            for bb in &f.blocks {
+                for inst in &bb.insts {
+                    if let IrInst::StoreLocal { slot, .. } | IrInst::AddrLocal { slot, .. } = inst
+                        && (*slot as usize) < f.param_count
+                    {
+                        written_or_addr.insert(*slot as usize);
+                    }
+                }
+            }
+            for &p in ep {
+                if p < f.param_count
+                    && !written_or_addr.contains(&p)
+                    && f.locals.get(p).is_some_and(|l| is_specializable_ty(&l.ty))
+                {
+                    sensitive_by_fn[fid].insert(p);
+                }
+            }
+            explicit_by_fn[fid] = !sensitive_by_fn[fid].is_empty();
+        } else {
+            sensitive_by_fn[fid] = sensitive_params(program, fid);
+        }
     }
 
     // Collect candidate (callee_id, spec_args) -> Vec<(caller_fid, bb_idx, inst_idx)>
@@ -172,12 +209,10 @@ pub fn specialize_call_contexts(program: &mut IrProgram, cfg: &OptConfig) -> usi
 
     for caller_fid in 0..orig_fn_count {
         let caller = &program.functions[caller_fid];
-        if caller.blocks.is_empty()
-            || caller.is_test
-            || program.fn_opt_goal(caller.id) != OptGoal::Speed
-        {
+        if caller.blocks.is_empty() || caller.is_test {
             continue;
         }
+        let caller_is_speed = program.fn_opt_goal(caller.id) == OptGoal::Speed;
         let mut consts: HashMap<ValueId, ConstArg> = HashMap::new();
         for bb in &caller.blocks {
             for inst in &bb.insts {
@@ -201,7 +236,10 @@ pub fn specialize_call_contexts(program: &mut IrProgram, cfg: &OptConfig) -> usi
                     continue;
                 };
                 let callee_id = *cid as usize;
-                if callee_id >= orig_fn_count || sensitive_by_fn[callee_id].is_empty() {
+                if callee_id >= orig_fn_count
+                    || sensitive_by_fn[callee_id].is_empty()
+                    || (!explicit_by_fn[callee_id] && !caller_is_speed)
+                {
                     continue;
                 }
                 let mut spec: Vec<(usize, ConstArg)> = Vec::new();
@@ -225,16 +263,27 @@ pub fn specialize_call_contexts(program: &mut IrProgram, cfg: &OptConfig) -> usi
     let mut clones_created = 0usize;
     let mut clones_per_callee: HashMap<usize, usize> = HashMap::new();
 
-    // Order candidates by descending call-site count, then deterministic key order.
+    // Order candidates: explicit `#[specialize]` first, then descending call-site count.
     let mut ordered: Vec<(SpecKey, Vec<CallSiteLoc>)> = sites.into_iter().collect();
-    ordered.sort_by(|(ka, sa), (kb, sb)| sb.len().cmp(&sa.len()).then_with(|| ka.cmp(kb)));
+    ordered.sort_by(|(ka, sa), (kb, sb)| {
+        explicit_by_fn[kb.0]
+            .cmp(&explicit_by_fn[ka.0])
+            .then_with(|| sb.len().cmp(&sa.len()))
+            .then_with(|| ka.cmp(kb))
+    });
 
     for ((callee_id, spec), call_sites) in ordered {
+        let is_explicit = explicit_by_fn[callee_id];
         if clones_created >= MAX_TOTAL_CLONES {
             break;
         }
+        let max_per_callee = if is_explicit {
+            MAX_EXPLICIT_CLONES_PER_CALLEE
+        } else {
+            MAX_CLONES_PER_CALLEE
+        };
         let cnt = clones_per_callee.entry(callee_id).or_insert(0);
-        if *cnt >= MAX_CLONES_PER_CALLEE {
+        if *cnt >= max_per_callee {
             continue;
         }
 
@@ -313,9 +362,10 @@ pub fn specialize_call_contexts(program: &mut IrProgram, cfg: &OptConfig) -> usi
         let orig_expensive = count_expensive(&program.functions[callee_id]);
         let new_expensive = count_expensive(&clone);
         let new_insts: usize = clone.blocks.iter().map(|bb| bb.insts.len()).sum();
-        // Accept the clone only when specialization substantially simplifies it:
-        // folds an expensive mul/div/rem, or shrinks instruction count by >=25%.
-        let simplified = new_expensive < orig_expensive || new_insts * 4 <= orig_insts * 3;
+        // Accept the clone when explicitly requested via `#[specialize(...)]`, or when
+        // heuristic specialization substantially simplifies it (folds mul/div/rem or >=25% smaller).
+        let simplified =
+            is_explicit || new_expensive < orig_expensive || new_insts * 4 <= orig_insts * 3;
         if !simplified {
             continue;
         }
@@ -324,7 +374,9 @@ pub fn specialize_call_contexts(program: &mut IrProgram, cfg: &OptConfig) -> usi
         if let Some(&sf) = program.fn_source_files.get(&orig_fn_id) {
             program.fn_source_files.insert(new_id, sf);
         }
-        program.fn_opt_goals.insert(new_id, OptGoal::Speed);
+        program
+            .fn_opt_goals
+            .insert(new_id, program.fn_opt_goal(orig_fn_id));
         program.functions.push(clone);
 
         for (caller_fid, bi, ii) in call_sites {
