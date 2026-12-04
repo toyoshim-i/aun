@@ -1,8 +1,8 @@
 mod body;
 mod prepass;
 
-use prepass::*;
 pub(crate) use prepass::detect_countdown_latch;
+use prepass::*;
 
 use super::{BitPackAction, EmitCtx, EmitGlobalEnv, RuntimeNeeds, U8PackTerm, fmt_uchiguri_mem};
 use crate::analysis::{count_val_uses, is_signed_ty, z80_sym};
@@ -61,7 +61,10 @@ pub(super) fn emit_function(
         emit_inst!(asm, Ret).unwrap();
         return Ok(());
     }
-    if env.opts.release && !env.opts.check_overflow && !func.is_pub && func.interrupt_source.is_none()
+    if env.opts.release
+        && !env.opts.check_overflow
+        && !func.is_pub
+        && func.interrupt_source.is_none()
     {
         if let Some(d_str) = func.name.strip_prefix("__aun_bcd_to_ascii_")
             && let Ok(digits) = d_str.parse::<u8>()
@@ -232,7 +235,9 @@ pub(super) fn emit_function(
                         };
                         if let Some((slot, reg, k)) = matched {
                             let ok = match reg {
-                                RegLoc::BC | RegLoc::DE => sz == 2 && (-2..=2).contains(&k) && k != 0,
+                                RegLoc::BC | RegLoc::DE => {
+                                    sz == 2 && (-2..=2).contains(&k) && k != 0
+                                }
                                 RegLoc::B | RegLoc::C | RegLoc::D | RegLoc::E => {
                                     sz == 1 && (-1..=1).contains(&k) && k != 0
                                 }
@@ -374,10 +379,10 @@ pub(super) fn emit_function(
         let extra_uses_d = fa.extra_reg_params.iter().any(|&(_, r)| r == RegLoc::D);
         let extra_uses_b = fa.extra_reg_params.iter().any(|&(_, r)| r == RegLoc::B);
         let preserve_p0 = func.param_count > 0 && (idx_slot != 0 || !ise.hoist_param_dead_in_body);
-        let preserve_p1 =
-            (fa.uses_reg_param1 && (idx_slot != 1 || !ise.hoist_param_dead_in_body)) || extra_uses_d;
-        let preserve_p2 =
-            (fa.uses_reg_param2 && (idx_slot != 2 || !ise.hoist_param_dead_in_body)) || extra_uses_b;
+        let preserve_p1 = (fa.uses_reg_param1 && (idx_slot != 1 || !ise.hoist_param_dead_in_body))
+            || extra_uses_d;
+        let preserve_p2 = (fa.uses_reg_param2 && (idx_slot != 2 || !ise.hoist_param_dead_in_body))
+            || extra_uses_b;
         if preserve_p0 {
             match p0_sz {
                 1 => {
@@ -563,10 +568,7 @@ pub(super) fn emit_function(
 
     // Entry: 1st param passed in A/HL (or IX); 2nd in E/DE (or IX); 3rd in C/BC (when `uses_reg_param2`);
     // remaining params live in Uchiguri parameter slots. Unpack p2 first when needed so p0/p1 don't clobber `C`/`BC`.
-    if fa.uses_reg_param2
-        && fast_skip_slot != Some(2)
-        && !fa.entry_direct_params.contains_key(&2)
-    {
+    if fa.uses_reg_param2 && fast_skip_slot != Some(2) && !fa.entry_direct_params.contains_key(&2) {
         let p2 = &func.locals[2];
         let p2_sz = program.type_size(&p2.ty);
         match fa.reg_alloc.slot_reg(2) {
@@ -763,6 +765,16 @@ pub(super) fn emit_function(
         && let Some(ise) = fa.ix_static_elem.as_ref()
         && let Some(idx_slot) = ise.hoist_param
     {
+        let preserve_de = (0..func.param_count as SlotId).any(|p| {
+            slot_is_read(func, p)
+                && fa
+                    .reg_alloc
+                    .slot_reg(p)
+                    .is_some_and(|r| crate::regalloc::RegMask::DE.intersects(r.mask()))
+        });
+        if preserve_de {
+            emit_inst!(asm, Push, b::r16(Reg16::DE)).unwrap();
+        }
         let idx_size = program.type_size(&func.locals[idx_slot as usize].ty);
         let small_u8_mul = super::runtime::is_small_u8_array_mul(ise.len, ise.elem_size);
         let use_mul_a = idx_size == 1 && !small_u8_mul && env.shared_muls.contains(&ise.elem_size);
@@ -866,6 +878,9 @@ pub(super) fn emit_function(
         emit_inst!(asm, Add, b::r16(Reg16::HL), b::r16(Reg16::DE)).unwrap();
         emit_inst!(asm, Push, b::r16(Reg16::HL)).unwrap();
         emit_inst!(asm, Pop, b::r16(Reg16::IX)).unwrap();
+        if preserve_de {
+            emit_inst!(asm, Pop, b::r16(Reg16::DE)).unwrap();
+        }
     }
 
     if hoisted_static_ix && let Some(ise) = fa.ix_static_elem.as_ref() {
