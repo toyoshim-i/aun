@@ -5,19 +5,19 @@ pub(super) fn type_contains_machine_instance(
     ty: &IrType,
     mid: u32,
     structs: &[aun_ir::StructDef],
-    machines: &[aun_ir::MachineDef],
+    _machines: &[aun_ir::MachineDef],
 ) -> bool {
     match ty {
         IrType::Machine(m) => *m == mid,
         IrType::Array { elem, .. } | IrType::Pool { elem, .. } | IrType::Queue { elem, .. } => {
-            type_contains_machine_instance(elem, mid, structs, machines)
+            type_contains_machine_instance(elem, mid, structs, _machines)
         }
         IrType::Struct(sid) => structs
             .get(*sid as usize)
             .is_some_and(|sd| {
                 sd.fields
                     .iter()
-                    .any(|(_, fty, _)| type_contains_machine_instance(fty, mid, structs, machines))
+                    .any(|(_, fty, _)| type_contains_machine_instance(fty, mid, structs, _machines))
             }),
         IrType::Ref { .. } | IrType::Slice { .. } => false,
         _ => false,

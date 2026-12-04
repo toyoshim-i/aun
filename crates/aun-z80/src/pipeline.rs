@@ -849,7 +849,8 @@ pub fn compile_z80_with_external_asms(
         } else {
             None
         };
-        let plan_assignment_sig = |p: &overlay::OverlayPlan| -> Vec<(u32, u8, String, Vec<usize>, Vec<usize>)> {
+        type BlobSig = (u32, u8, String, Vec<usize>, Vec<usize>);
+        let plan_assignment_sig = |p: &overlay::OverlayPlan| -> Vec<BlobSig> {
             p.blobs
                 .iter()
                 .map(|b| {
@@ -1054,10 +1055,11 @@ pub fn compile_z80_with_external_asms(
             Ok((ovl_assembled.bytes.len(), ovl_assembled.symbols))
         };
 
+        type MultiSpaceSpillResult = (overlay::OverlayPlan, HashMap<(u32, u8), usize>);
         let run_multi_space_spill = |cur_res_end: u16,
                                      cur_res_syms: &HashMap<String, u16>,
                                      extra_margins: &HashMap<(u32, u8), usize>|
-         -> Result<(overlay::OverlayPlan, HashMap<(u32, u8), usize>), String> {
+         -> Result<MultiSpaceSpillResult, String> {
             let mut cur_plan = base_plan
                 .as_ref()
                 .expect("run_multi_space_spill requires base_plan")

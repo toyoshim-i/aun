@@ -1363,91 +1363,51 @@ pub fn lower_memset_memcpy_loops_with_globals(
 
         // Check whether `v` is loop-invariant and gather any `body_bb` helper instructions needed
         // to rematerialize `v` in `header`.
-        fn can_materialize_in_header(
-            v: ValueId,
+        struct MatHeaderCtx<'a> {
             body_id: BlockId,
             iv_slot: SlotId,
-            escaped: &[bool],
-            hdr_defs: &HashSet<ValueId>,
-            def_bb: &HashMap<ValueId, BlockId>,
-            body_inst_by_dst: &HashMap<ValueId, (usize, IrInst)>,
+            escaped: &'a [bool],
+            hdr_defs: &'a HashSet<ValueId>,
+            def_bb: &'a HashMap<ValueId, BlockId>,
+            body_inst_by_dst: &'a HashMap<ValueId, (usize, IrInst)>,
+        }
+        fn can_materialize_in_header(
+            v: ValueId,
+            ctx: &MatHeaderCtx<'_>,
             needed: &mut BTreeSet<usize>,
         ) -> bool {
-            if hdr_defs.contains(&v) {
+            if ctx.hdr_defs.contains(&v) {
                 return false;
             }
-            if def_bb.get(&v).copied() != Some(body_id) {
+            if ctx.def_bb.get(&v).copied() != Some(ctx.body_id) {
                 return true;
             }
-            let Some((ii, inst)) = body_inst_by_dst.get(&v) else {
+            let Some((ii, inst)) = ctx.body_inst_by_dst.get(&v) else {
                 return false;
             };
             let ok = match inst {
                 IrInst::ConstInt { .. }
                 | IrInst::ConstBool { .. }
                 | IrInst::AddrGlobal { .. } => true,
-                IrInst::AddrLocal { slot, .. } => *slot != iv_slot,
+                IrInst::AddrLocal { slot, .. } => *slot != ctx.iv_slot,
                 IrInst::LoadLocal { slot, .. } => {
-                    *slot != iv_slot && ((*slot as usize) >= escaped.len() || !escaped[*slot as usize])
+                    *slot != ctx.iv_slot
+                        && ((*slot as usize) >= ctx.escaped.len()
+                            || !ctx.escaped[*slot as usize])
                 }
                 IrInst::LoadPtr {
                     addr,
                     ty: IrType::Ref { .. },
                     volatile: false,
                     ..
-                } => can_materialize_in_header(
-                    *addr,
-                    body_id,
-                    iv_slot,
-                    escaped,
-                    hdr_defs,
-                    def_bb,
-                    body_inst_by_dst,
-                    needed,
-                ),
-                IrInst::FieldAddr { base, .. } => can_materialize_in_header(
-                    *base,
-                    body_id,
-                    iv_slot,
-                    escaped,
-                    hdr_defs,
-                    def_bb,
-                    body_inst_by_dst,
-                    needed,
-                ),
+                } => can_materialize_in_header(*addr, ctx, needed),
+                IrInst::FieldAddr { base, .. } => can_materialize_in_header(*base, ctx, needed),
                 IrInst::SlicePtr { slice, .. } | IrInst::SliceLen { slice, .. } => {
-                    can_materialize_in_header(
-                        *slice,
-                        body_id,
-                        iv_slot,
-                        escaped,
-                        hdr_defs,
-                        def_bb,
-                        body_inst_by_dst,
-                        needed,
-                    )
+                    can_materialize_in_header(*slice, ctx, needed)
                 }
-                IrInst::Cast { val, .. } => can_materialize_in_header(
-                    *val,
-                    body_id,
-                    iv_slot,
-                    escaped,
-                    hdr_defs,
-                    def_bb,
-                    body_inst_by_dst,
-                    needed,
-                ),
+                IrInst::Cast { val, .. } => can_materialize_in_header(*val, ctx, needed),
                 IrInst::UnOp { mode, val, .. } if *mode != ArithMode::Saturating => {
-                    can_materialize_in_header(
-                        *val,
-                        body_id,
-                        iv_slot,
-                        escaped,
-                        hdr_defs,
-                        def_bb,
-                        body_inst_by_dst,
-                        needed,
-                    )
+                    can_materialize_in_header(*val, ctx, needed)
                 }
                 IrInst::BinOp {
                     op,
@@ -1458,25 +1418,8 @@ pub fn lower_memset_memcpy_loops_with_globals(
                 } if !matches!(op, IrBinOp::Div | IrBinOp::Rem)
                     && *mode != ArithMode::Saturating =>
                 {
-                    can_materialize_in_header(
-                        *lhs,
-                        body_id,
-                        iv_slot,
-                        escaped,
-                        hdr_defs,
-                        def_bb,
-                        body_inst_by_dst,
-                        needed,
-                    ) && can_materialize_in_header(
-                        *rhs,
-                        body_id,
-                        iv_slot,
-                        escaped,
-                        hdr_defs,
-                        def_bb,
-                        body_inst_by_dst,
-                        needed,
-                    )
+                    can_materialize_in_header(*lhs, ctx, needed)
+                        && can_materialize_in_header(*rhs, ctx, needed)
                 }
                 _ => false,
             };
@@ -1486,6 +1429,14 @@ pub fn lower_memset_memcpy_loops_with_globals(
             ok
         }
 
+        let mat_ctx = MatHeaderCtx {
+            body_id,
+            iv_slot,
+            escaped: &escaped,
+            hdr_defs: &hdr_defs,
+            def_bb: &def_bb,
+            body_inst_by_dst: &body_inst_by_dst,
+        };
         let mut needed_body_insts: BTreeSet<usize> = BTreeSet::new();
         enum BulkKind {
             Copy {
@@ -1505,53 +1456,17 @@ pub fn lower_memset_memcpy_loops_with_globals(
         if store_ptrs.len() == 1 && !load_ptrs.is_empty() {
             let (_, dst_elem, store_val) = store_ptrs[0];
             if let Some((dst_base, dst_extra_off)) = extract_byte_indexed_base(dst_elem)
-                && can_materialize_in_header(
-                    dst_base,
-                    body_id,
-                    iv_slot,
-                    &escaped,
-                    &hdr_defs,
-                    &def_bb,
-                    &body_inst_by_dst,
-                    &mut needed_body_insts,
-                )
+                && can_materialize_in_header(dst_base, &mat_ctx, &mut needed_body_insts)
                 && dst_extra_off.is_none_or(|k| {
-                    can_materialize_in_header(
-                        k,
-                        body_id,
-                        iv_slot,
-                        &escaped,
-                        &hdr_defs,
-                        &def_bb,
-                        &body_inst_by_dst,
-                        &mut needed_body_insts,
-                    )
+                    can_materialize_in_header(k, &mat_ctx, &mut needed_body_insts)
                 })
                 && let Some((_, IrInst::LoadPtr { addr: src_elem, .. })) =
                     body_inst_by_dst.get(&store_val)
                 && let Some((src_base, src_extra_off)) = extract_byte_indexed_base(*src_elem)
                 && src_extra_off.is_none_or(|k| {
-                    can_materialize_in_header(
-                        k,
-                        body_id,
-                        iv_slot,
-                        &escaped,
-                        &hdr_defs,
-                        &def_bb,
-                        &body_inst_by_dst,
-                        &mut needed_body_insts,
-                    )
+                    can_materialize_in_header(k, &mat_ctx, &mut needed_body_insts)
                 })
-                && can_materialize_in_header(
-                    src_base,
-                    body_id,
-                    iv_slot,
-                    &escaped,
-                    &hdr_defs,
-                    &def_bb,
-                    &body_inst_by_dst,
-                    &mut needed_body_insts,
-                )
+                && can_materialize_in_header(src_base, &mat_ctx, &mut needed_body_insts)
                 && non_overlapping_bases(
                     &all_defs,
                     globals,
@@ -1573,38 +1488,11 @@ pub fn lower_memset_memcpy_loops_with_globals(
         } else if load_ptrs.is_empty() {
             for &(_, dst_elem, store_val) in &store_ptrs {
                 if let Some((dst_base, dst_extra_off)) = extract_byte_indexed_base(dst_elem)
-                    && can_materialize_in_header(
-                        dst_base,
-                        body_id,
-                        iv_slot,
-                        &escaped,
-                        &hdr_defs,
-                        &def_bb,
-                        &body_inst_by_dst,
-                        &mut needed_body_insts,
-                    )
+                    && can_materialize_in_header(dst_base, &mat_ctx, &mut needed_body_insts)
                     && dst_extra_off.is_none_or(|k| {
-                        can_materialize_in_header(
-                            k,
-                            body_id,
-                            iv_slot,
-                            &escaped,
-                            &hdr_defs,
-                            &def_bb,
-                            &body_inst_by_dst,
-                            &mut needed_body_insts,
-                        )
+                        can_materialize_in_header(k, &mat_ctx, &mut needed_body_insts)
                     })
-                    && can_materialize_in_header(
-                        store_val,
-                        body_id,
-                        iv_slot,
-                        &escaped,
-                        &hdr_defs,
-                        &def_bb,
-                        &body_inst_by_dst,
-                        &mut needed_body_insts,
-                    )
+                    && can_materialize_in_header(store_val, &mat_ctx, &mut needed_body_insts)
                 {
                     bulk_items.push(BulkKind::Set {
                         dst_base,

@@ -55,8 +55,10 @@ pub fn assemble_z80(src: &str, default_origin: u16) -> Result<AsmOutput, String>
     assemble_z80_with_ram(src, default_origin, 0xC000)
 }
 
+type DeferredEqu = (String, String, String, Option<usize>, u16, usize);
+
 fn resolve_deferred_equs(
-    deferred: &mut Vec<(String, String, String, Option<usize>, u16, usize)>,
+    deferred: &mut Vec<DeferredEqu>,
     eval_syms: &mut HashMap<String, i32>,
     fail_on_unresolved: bool,
 ) -> Result<(), String> {

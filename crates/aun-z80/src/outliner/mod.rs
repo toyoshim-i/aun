@@ -159,14 +159,17 @@ fn sinkable_store_spec(inst: &LirInst) -> Option<(u16, u16, bool)> {
 ///   register so immediate, register, and memory sources share one helper);
 /// - stores/copies (`ld (addr), r/rr`, `ld (ix/iy+d), r/imm`, `ld dst, src`) that can be sunk
 ///   to the window end stay after the `call` at each call site.
+///
 /// When `imm_only` is true, only immediate loads (`ld r, imm`, `ld rr, imm`) are parameterized,
 /// preserving exact memory/register loads inside the helper body so sites sharing an identical
 /// memory load are not merged with unrelated sites that load a different address.
 /// Returns `(hoist_offsets, sink_offsets, normalized_key, used_extended)`.
+type ParamWindowKey = (Vec<usize>, Vec<usize>, Vec<LirInst>, bool);
+
 fn param_window_key_mode(
     slice: &[LirInst],
     imm_only: bool,
-) -> Option<(Vec<usize>, Vec<usize>, Vec<LirInst>, bool)> {
+) -> Option<ParamWindowKey> {
     let mut hoist: Vec<usize> = Vec::new();
     let mut prefix_fp = 0u16;
     let mut prefix_defs = 0u16;
@@ -744,7 +747,8 @@ pub fn outline_lir_with_options_and_annots(
         // Count non-overlapping occurrences of each sub-slice of length `MIN_LEN..=MAX_LEN`.
         let mut occs: HashMap<&[LirInst], Vec<usize>> = HashMap::new();
         // Parameterized windows: normalized key -> (hoisted offsets, sunk offsets, positions).
-        let mut pocc: HashMap<Vec<LirInst>, (Vec<usize>, Vec<usize>, Vec<usize>)> = HashMap::new();
+        type ParamOccValue = (Vec<usize>, Vec<usize>, Vec<usize>);
+        let mut pocc: HashMap<Vec<LirInst>, ParamOccValue> = HashMap::new();
         for (run_start, run_insts) in &runs {
             let rlen = run_insts.len();
             let max_w = MAX_LEN.min(rlen);
@@ -1262,8 +1266,9 @@ fn layout_fallthrough_units(
         let run_end = ui;
 
         let mut label_to_unit: HashMap<&str, usize> = HashMap::new();
-        for u in run_start..run_end {
-            for lbl in &units[u].entry_labels {
+        for (u, unit) in units[run_start..run_end].iter().enumerate() {
+            let u = run_start + u;
+            for lbl in &unit.entry_labels {
                 label_to_unit.insert(lbl.as_str(), u);
             }
         }
@@ -1279,8 +1284,9 @@ fn layout_fallthrough_units(
 
         let mut next_of: HashMap<usize, usize> = HashMap::new();
         let mut prev_of: HashMap<usize, usize> = HashMap::new();
-        for u in run_start..run_end {
-            let Some(tgt) = tail_jp_target(&units[u]) else {
+        for (u, unit) in units[run_start..run_end].iter().enumerate() {
+            let u = run_start + u;
+            let Some(tgt) = tail_jp_target(unit) else {
                 continue;
             };
             let Some(&v) = label_to_unit.get(tgt) else {

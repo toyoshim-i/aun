@@ -288,11 +288,13 @@ pub(crate) fn is_intra_fn_label(lbl: &str, cur_fn_name: Option<&str>) -> bool {
         || lbl.contains("_fxint_")
 }
 
+pub(super) type FnSpan<'a> = (usize, usize, Option<&'a [(u16, u16)]>);
+
 pub(super) fn partition_fn_spans<'a>(
     kinds: &[RuleKind],
     fn_private_ranges: &'a HashMap<String, Vec<(u16, u16)>>,
-) -> Vec<(usize, usize, Option<&'a [(u16, u16)]>)> {
-    let mut fn_spans: Vec<(usize, usize, Option<&'a [(u16, u16)]>)> = Vec::new();
+) -> Vec<FnSpan<'a>> {
+    let mut fn_spans: Vec<FnSpan<'a>> = Vec::new();
     let mut cur_start = 0usize;
     let mut cur_range: Option<&'a [(u16, u16)]> = None;
     let mut cur_fn_name: Option<&str> = None;

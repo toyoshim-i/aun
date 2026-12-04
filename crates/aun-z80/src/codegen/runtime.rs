@@ -317,6 +317,7 @@ pub(super) fn emit_cmp_s16_helper(asm: &mut LirEmission) {
 /// Shared resident zero-fill helper for `OptGoal::Size` (#161):
 /// - `__aun_memzero8`: `HL = dst`, `A = len - 1` (`len` in `2..=256`), 3 B prefix + shared tail.
 /// - `__aun_memzero`: `HL = dst`, `BC = len - 1` (`len >= 2`), 8 B tail (`ldir; ret`).
+///
 /// Preserves `IX` and `IY`; clobbers `AF`, `BC`, `DE`, `HL`.
 pub(super) fn emit_memzero_helper(asm: &mut LirEmission, include_8bit: bool) {
     asm.emit_item(crate::lir::LirItem::Blank).unwrap();

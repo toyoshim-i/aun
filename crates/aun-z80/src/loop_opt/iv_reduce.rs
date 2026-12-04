@@ -46,7 +46,7 @@ pub(super) fn loop_header_guards_iv_below(
     let Terminator::Branch { cond, then_bb, else_bb } = hdr.term else {
         return false;
     };
-    if !(loop_body.contains(&then_bb) && !loop_body.contains(&else_bb)) {
+    if !loop_body.contains(&then_bb) || loop_body.contains(&else_bb) {
         return false;
     }
     let mut iv_values: HashSet<ValueId> = HashSet::new();
@@ -82,7 +82,7 @@ pub(super) fn find_loop_iv_upper_bound(
     else {
         return None;
     };
-    if !(loop_body.contains(&then_bb) && !loop_body.contains(&else_bb)) {
+    if !loop_body.contains(&then_bb) || loop_body.contains(&else_bb) {
         return None;
     }
     let mut local_loads: HashMap<ValueId, SlotId> = HashMap::new();
@@ -412,85 +412,53 @@ pub fn reduce_loop_index_addrs_with_globals(
                 return Some((OsrBaseKey::Val(root_v), true));
             }
             // Check pure loop-invariant expressions inside `body` (e.g. SlicePtr(LoadLocal(s)), FieldAddr(AddrGlobal(g), off)).
-            fn check_inv(
-                v: ValueId,
-                body: &BTreeSet<BlockId>,
+            struct CheckInvCtx<'a> {
+                body: &'a BTreeSet<BlockId>,
                 preheader_id: BlockId,
-                cfg: &Cfg,
-                def_block: &HashMap<ValueId, BlockId>,
-                body_inst_by_dst: &HashMap<ValueId, (BlockId, usize, IrInst)>,
-                escaped: &[bool],
-                slot_stores: &HashMap<SlotId, Vec<(BlockId, usize, ValueId)>>,
-                addr_local_of: &HashMap<ValueId, SlotId>,
-                local_ptr_stored_in_body: &HashSet<SlotId>,
-            ) -> bool {
-                if def_block
+                cfg: &'a Cfg,
+                def_block: &'a HashMap<ValueId, BlockId>,
+                body_inst_by_dst: &'a HashMap<ValueId, (BlockId, usize, IrInst)>,
+                escaped: &'a [bool],
+                slot_stores: &'a HashMap<SlotId, Vec<(BlockId, usize, ValueId)>>,
+                addr_local_of: &'a HashMap<ValueId, SlotId>,
+                local_ptr_stored_in_body: &'a HashSet<SlotId>,
+            }
+            fn check_inv(v: ValueId, ctx: &CheckInvCtx<'_>) -> bool {
+                if ctx
+                    .def_block
                     .get(&v)
-                    .is_some_and(|db| !body.contains(db) && cfg.dominates(*db, preheader_id))
+                    .is_some_and(|db| !ctx.body.contains(db) && ctx.cfg.dominates(*db, ctx.preheader_id))
                 {
                     return true;
                 }
-                let Some((_, _, inst)) = body_inst_by_dst.get(&v) else {
+                let Some((_, _, inst)) = ctx.body_inst_by_dst.get(&v) else {
                     return false;
                 };
                 match inst {
                     IrInst::ConstInt { .. }
                     | IrInst::ConstBool { .. }
-                    | IrInst::AddrGlobal { .. } => true,
-                    IrInst::AddrLocal { .. } => true,
+                    | IrInst::AddrGlobal { .. }
+                    | IrInst::AddrLocal { .. } => true,
                     IrInst::LoadLocal { slot, .. } => {
-                        ((*slot as usize) >= escaped.len() || !escaped[*slot as usize])
-                            && !slot_stores.contains_key(slot)
+                        ((*slot as usize) >= ctx.escaped.len() || !ctx.escaped[*slot as usize])
+                            && !ctx.slot_stores.contains_key(slot)
                     }
                     IrInst::LoadPtr {
                         addr,
                         volatile: false,
                         ..
                     } => {
-                        if let Some(&slot) = addr_local_of.get(addr) {
-                            ((slot as usize) >= escaped.len() || !escaped[slot as usize])
-                                && !slot_stores.contains_key(&slot)
-                                && !local_ptr_stored_in_body.contains(&slot)
-                                && check_inv(
-                                    *addr,
-                                    body,
-                                    preheader_id,
-                                    cfg,
-                                    def_block,
-                                    body_inst_by_dst,
-                                    escaped,
-                                    slot_stores,
-                                    addr_local_of,
-                                    local_ptr_stored_in_body,
-                                )
+                        if let Some(&slot) = ctx.addr_local_of.get(addr) {
+                            ((slot as usize) >= ctx.escaped.len() || !ctx.escaped[slot as usize])
+                                && !ctx.slot_stores.contains_key(&slot)
+                                && !ctx.local_ptr_stored_in_body.contains(&slot)
+                                && check_inv(*addr, ctx)
                         } else {
                             false
                         }
                     }
-                    IrInst::FieldAddr { base, .. } => check_inv(
-                        *base,
-                        body,
-                        preheader_id,
-                        cfg,
-                        def_block,
-                        body_inst_by_dst,
-                        escaped,
-                        slot_stores,
-                        addr_local_of,
-                        local_ptr_stored_in_body,
-                    ),
-                    IrInst::SlicePtr { slice, .. } => check_inv(
-                        *slice,
-                        body,
-                        preheader_id,
-                        cfg,
-                        def_block,
-                        body_inst_by_dst,
-                        escaped,
-                        slot_stores,
-                        addr_local_of,
-                        local_ptr_stored_in_body,
-                    ),
+                    IrInst::FieldAddr { base, .. } => check_inv(*base, ctx),
+                    IrInst::SlicePtr { slice, .. } => check_inv(*slice, ctx),
                     IrInst::Cast {
                         val,
                         from_ty,
@@ -504,35 +472,24 @@ pub fn reduce_loop_index_addrs_with_globals(
                         IrType::Int(IntType::U16 | IntType::I16) | IrType::Ref { .. }
                     ) =>
                     {
-                        check_inv(
-                            *val,
-                            body,
-                            preheader_id,
-                            cfg,
-                            def_block,
-                            body_inst_by_dst,
-                            escaped,
-                            slot_stores,
-                            addr_local_of,
-                            local_ptr_stored_in_body,
-                        )
+                        check_inv(*val, ctx)
                     }
                     _ => false,
                 }
             }
 
-            if !check_inv(
-                root_v,
-                &body,
+            let inv_ctx = CheckInvCtx {
+                body: &body,
                 preheader_id,
-                &cfg,
-                &def_block,
-                &body_inst_by_dst,
-                &escaped,
-                &slot_stores,
-                &addr_local_of,
-                &local_ptr_stored_in_body,
-            ) {
+                cfg: &cfg,
+                def_block: &def_block,
+                body_inst_by_dst: &body_inst_by_dst,
+                escaped: &escaped,
+                slot_stores: &slot_stores,
+                addr_local_of: &addr_local_of,
+                local_ptr_stored_in_body: &local_ptr_stored_in_body,
+            };
+            if !check_inv(root_v, &inv_ctx) {
                 return None;
             }
             match body_inst_by_dst.get(&root_v).map(|(_, _, i)| i) {

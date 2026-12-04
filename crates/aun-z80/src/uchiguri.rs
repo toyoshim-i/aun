@@ -1360,6 +1360,7 @@ fn color_fn_locals(
 /// - Always-folded constants/addresses and aliased `LoadLocal`s need 0 scratch bytes.
 /// - Any `ValueId` used in a different basic block than where it was defined gets a dedicated slot.
 /// - Single-block `ValueId`s are byte-range interval-colored per block and share a tiny scratch pool.
+///
 /// Returns `(val_offsets, total_scratch_bytes, dedicated_bytes)`.
 fn color_fn_scratch(
     program: &IrProgram,
@@ -1563,8 +1564,7 @@ fn color_fn_scratch(
                                     func,
                                     &fa.reg_alloc,
                                     fn_clobbers,
-                                    bi,
-                                    ii,
+                                    (bi, ii),
                                     d,
                                     reg,
                                 )
@@ -1603,8 +1603,7 @@ fn color_fn_scratch(
                                 func,
                                 &fa.reg_alloc,
                                 fn_clobbers,
-                                bi,
-                                ii,
+                                (bi, ii),
                                 d,
                                 reg,
                             )

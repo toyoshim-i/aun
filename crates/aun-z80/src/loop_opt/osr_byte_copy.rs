@@ -1414,26 +1414,26 @@ pub fn osr_byte_copy_loops(
         });
 
         // Verify all base/limit expressions can be materialized in `pre_or_guard_id`.
-        fn can_mat_pre(
-            v: ValueId,
-            body: &BTreeSet<BlockId>,
+        struct MatPreCtx<'a> {
+            body: &'a BTreeSet<BlockId>,
             pre_id: BlockId,
             iv_slot: SlotId,
             col_slot: Option<SlotId>,
-            cfg: &Cfg,
-            def_bb: &HashMap<ValueId, BlockId>,
-            body_inst_by_dst: &HashMap<ValueId, (BlockId, usize, IrInst)>,
-            escaped: &[bool],
-            slot_stores: &HashMap<SlotId, Vec<(BlockId, usize, ValueId)>>,
-            addr_local_of: &HashMap<ValueId, SlotId>,
-            local_ptr_stored_in_body: &HashSet<SlotId>,
-        ) -> bool {
-            if let Some(db) = def_bb.get(&v)
-                && !body.contains(db)
+            cfg: &'a Cfg,
+            def_bb: &'a HashMap<ValueId, BlockId>,
+            body_inst_by_dst: &'a HashMap<ValueId, (BlockId, usize, IrInst)>,
+            escaped: &'a [bool],
+            slot_stores: &'a HashMap<SlotId, Vec<(BlockId, usize, ValueId)>>,
+            addr_local_of: &'a HashMap<ValueId, SlotId>,
+            local_ptr_stored_in_body: &'a HashSet<SlotId>,
+        }
+        fn can_mat_pre(v: ValueId, ctx: &MatPreCtx<'_>) -> bool {
+            if let Some(db) = ctx.def_bb.get(&v)
+                && !ctx.body.contains(db)
             {
-                return cfg.dominates(*db, pre_id);
+                return ctx.cfg.dominates(*db, ctx.pre_id);
             }
-            let Some((_, _, inst)) = body_inst_by_dst.get(&v) else {
+            let Some((_, _, inst)) = ctx.body_inst_by_dst.get(&v) else {
                 return false;
             };
             match inst {
@@ -1442,117 +1442,51 @@ pub fn osr_byte_copy_loops(
                 | IrInst::AddrGlobal { .. }
                 | IrInst::AddrLocal { .. } => true,
                 IrInst::LoadLocal { slot, .. } => {
-                    *slot != iv_slot
-                        && Some(*slot) != col_slot
-                        && ((*slot as usize) >= escaped.len() || !escaped[*slot as usize])
-                        && !slot_stores.contains_key(slot)
+                    *slot != ctx.iv_slot
+                        && Some(*slot) != ctx.col_slot
+                        && ((*slot as usize) >= ctx.escaped.len()
+                            || !ctx.escaped[*slot as usize])
+                        && !ctx.slot_stores.contains_key(slot)
                 }
                 IrInst::LoadPtr {
                     addr,
                     volatile: false,
                     ..
-                } => addr_local_of.get(addr).is_some_and(|&slot| {
-                    slot != iv_slot
-                        && Some(slot) != col_slot
-                        && ((slot as usize) >= escaped.len() || !escaped[slot as usize])
-                        && !slot_stores.contains_key(&slot)
-                        && !local_ptr_stored_in_body.contains(&slot)
-                        && can_mat_pre(
-                            *addr,
-                            body,
-                            pre_id,
-                            iv_slot,
-                            col_slot,
-                            cfg,
-                            def_bb,
-                            body_inst_by_dst,
-                            escaped,
-                            slot_stores,
-                            addr_local_of,
-                            local_ptr_stored_in_body,
-                        )
+                } => ctx.addr_local_of.get(addr).is_some_and(|&slot| {
+                    slot != ctx.iv_slot
+                        && Some(slot) != ctx.col_slot
+                        && ((slot as usize) >= ctx.escaped.len() || !ctx.escaped[slot as usize])
+                        && !ctx.slot_stores.contains_key(&slot)
+                        && !ctx.local_ptr_stored_in_body.contains(&slot)
+                        && can_mat_pre(*addr, ctx)
                 }),
                 IrInst::FieldAddr { base, .. }
                 | IrInst::SlicePtr { slice: base, .. }
-                | IrInst::SliceLen { slice: base, .. } => can_mat_pre(
-                    *base,
-                    body,
-                    pre_id,
-                    iv_slot,
-                    col_slot,
-                    cfg,
-                    def_bb,
-                    body_inst_by_dst,
-                    escaped,
-                    slot_stores,
-                    addr_local_of,
-                    local_ptr_stored_in_body,
-                ),
-                IrInst::Cast { val, .. } | IrInst::UnOp { val, .. } => can_mat_pre(
-                    *val,
-                    body,
-                    pre_id,
-                    iv_slot,
-                    col_slot,
-                    cfg,
-                    def_bb,
-                    body_inst_by_dst,
-                    escaped,
-                    slot_stores,
-                    addr_local_of,
-                    local_ptr_stored_in_body,
-                ),
+                | IrInst::SliceLen { slice: base, .. } => can_mat_pre(*base, ctx),
+                IrInst::Cast { val, .. } | IrInst::UnOp { val, .. } => can_mat_pre(*val, ctx),
                 IrInst::BinOp {
                     mode, lhs, rhs, ..
                 } if *mode != ArithMode::Saturating => {
-                    can_mat_pre(
-                        *lhs,
-                        body,
-                        pre_id,
-                        iv_slot,
-                        col_slot,
-                        cfg,
-                        def_bb,
-                        body_inst_by_dst,
-                        escaped,
-                        slot_stores,
-                        addr_local_of,
-                        local_ptr_stored_in_body,
-                    ) && can_mat_pre(
-                        *rhs,
-                        body,
-                        pre_id,
-                        iv_slot,
-                        col_slot,
-                        cfg,
-                        def_bb,
-                        body_inst_by_dst,
-                        escaped,
-                        slot_stores,
-                        addr_local_of,
-                        local_ptr_stored_in_body,
-                    )
+                    can_mat_pre(*lhs, ctx) && can_mat_pre(*rhs, ctx)
                 }
                 _ => false,
             }
         }
 
-        let check_mat = |v: ValueId| {
-            can_mat_pre(
-                v,
-                &body,
-                pre_or_guard_id,
-                iv_slot,
-                col_slot,
-                &cfg,
-                &def_bb,
-                &body_inst_by_dst,
-                &escaped,
-                &slot_stores,
-                &addr_local_of,
-                &local_ptr_stored_in_body,
-            )
+        let mat_pre_ctx = MatPreCtx {
+            body: &body,
+            pre_id: pre_or_guard_id,
+            iv_slot,
+            col_slot,
+            cfg: &cfg,
+            def_bb: &def_bb,
+            body_inst_by_dst: &body_inst_by_dst,
+            escaped: &escaped,
+            slot_stores: &slot_stores,
+            addr_local_of: &addr_local_of,
+            local_ptr_stored_in_body: &local_ptr_stored_in_body,
         };
+        let check_mat = |v: ValueId| can_mat_pre(v, &mat_pre_ctx);
         if !check_mat(src_base)
             || !src_extra_off.is_none_or(check_mat)
             || !check_mat(dst_base)

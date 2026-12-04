@@ -1539,18 +1539,18 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                                     let mut h_written = false;
                                     let mut l_written = false;
                                     let mut de_untouched_and_hl_redef = true;
-                                    for k in (i + 1)..p2 {
-                                        if !matches!(kinds[k], RuleKind::Inst { .. }) {
+                                    for kind_k in &kinds[(i + 1)..p2] {
+                                        if !matches!(kind_k, RuleKind::Inst { .. }) {
                                             continue;
                                         }
-                                        if inst_reads_writes_reg8(&kinds[k], 'd') != (false, false)
-                                            || inst_reads_writes_reg8(&kinds[k], 'e') != (false, false)
+                                        if inst_reads_writes_reg8(kind_k, 'd') != (false, false)
+                                            || inst_reads_writes_reg8(kind_k, 'e') != (false, false)
                                         {
                                             de_untouched_and_hl_redef = false;
                                             break;
                                         }
-                                        let (rh, wh) = inst_reads_writes_reg8(&kinds[k], 'h');
-                                        let (rl, wl) = inst_reads_writes_reg8(&kinds[k], 'l');
+                                        let (rh, wh) = inst_reads_writes_reg8(kind_k, 'h');
+                                        let (rl, wl) = inst_reads_writes_reg8(kind_k, 'l');
                                         if (!h_written && rh) || (!l_written && rl) {
                                             de_untouched_and_hl_redef = false;
                                             break;

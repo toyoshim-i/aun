@@ -66,12 +66,14 @@ pub(super) fn emit_scan_load_hl_and_de(asm: &mut LirEmission, ram_base: u16, sl:
     emit_scan_field_off_and_de(asm, sl);
 }
 
+pub(super) type CountdownBranch = (usize, SlotId, RegLoc, BlockId, BlockId);
+
 pub(super) fn detect_scan_loops(
     program: &IrProgram,
     func: &IrFunction,
     fa: &crate::analysis::FnAnalysis,
     slot_addrs: &HashMap<(u32, SlotId), u16>,
-    countdown_branches: &[Option<(usize, SlotId, RegLoc, BlockId, BlockId)>],
+    countdown_branches: &[Option<CountdownBranch>],
     fn_consts: &HashMap<ValueId, i64>,
 ) -> Vec<ScanLoopInfo> {
     if fa.ix_inner_region.is_some() {
@@ -337,7 +339,7 @@ pub(super) fn detect_scan_loops(
             else {
                 unreachable!()
             };
-            let off_u16 = u16::try_from(byte_offset).unwrap();
+            let off_u16 = byte_offset;
             if base != hv_ptr {
                 continue;
             }
@@ -730,8 +732,8 @@ pub(super)     fn dfs_po(
         }
     }
     // Append any remaining blocks (unreachable or irreducible cycles) in original order
-    for i in 0..n {
-        if !emitted[i] {
+    for (i, &was_emitted) in emitted.iter().enumerate() {
+        if !was_emitted {
             order.push(i);
         }
     }
@@ -1226,7 +1228,7 @@ pub(super) fn collect_bb_bitpack_plans(
     val_offsets: &[u16],
     fn_consts: &HashMap<ValueId, i64>,
     fused_cmp_dsts: &BTreeSet<ValueId>,
-    countdown_branches: &[Option<(usize, SlotId, RegLoc, BlockId, BlockId)>],
+    countdown_branches: &[Option<CountdownBranch>],
     bi: usize,
     bb: &BasicBlock,
     limit_ii: usize,

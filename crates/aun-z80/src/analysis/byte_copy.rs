@@ -66,8 +66,7 @@ pub(crate) fn can_alias_reg_load(
     func: &IrFunction,
     reg_alloc: &FnRegAlloc,
     fn_clobbers: &[RegMask],
-    bb_idx: usize,
-    inst_idx: usize,
+    (bb_idx, inst_idx): (usize, usize),
     dst: ValueId,
     reg: RegLoc,
 ) -> bool {

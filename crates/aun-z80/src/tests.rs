@@ -1670,7 +1670,7 @@ fn issue53_overlay_blobs_run_lir_passes_without_symbol_collisions_and_track_stac
         let prog = aun_front::compile_str(0, &src).expect("front compile");
         let out = compile_z80_with_external_asms(
             &prog,
-            &[ext_s.clone()],
+            std::slice::from_ref(&ext_s),
             CompileOptions {
                 code_origin: 0x0100,
                 ram_base: 0x9000,
@@ -1772,7 +1772,7 @@ fn issue54_ram_stack_bounds_overlay_alignment_and_auto_ram_base() {
     };
     let err = compile_z80_with_external_asms(
         &prog,
-        &[big_ext.clone()],
+        std::slice::from_ref(&big_ext),
         CompileOptions {
             code_origin: 0x0100,
             ram_base: 0xBE00,

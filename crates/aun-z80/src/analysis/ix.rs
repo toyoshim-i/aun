@@ -278,13 +278,15 @@ pub(super) fn detect_ix_param(
 /// to `IX` when every loaded value and `FieldAddr` derived from it is consumed in the same
 /// basic block and before any `StoreLocal` to that slot, and updates are either arbitrary
 /// reloads or single-use `p + const_i16` steps.
+pub(super) type IxLocalResult = (SlotId, usize, bool, HashMap<BlockId, Vec<(ValueId, i8)>>);
+
 pub(super) fn detect_ix_local(
     program: &IrProgram,
     func: &IrFunction,
     byte_copy_loops: &[ByteCopyLoop],
     wanted_ix_keys: &HashSet<(u32, u16, u16)>,
     wanted_fn_keys: &[HashSet<(SlotId, u32, u16, u16)>],
-) -> Option<(SlotId, usize, bool, HashMap<BlockId, Vec<(ValueId, i8)>>)> {
+) -> Option<IxLocalResult> {
     if !can_use_ix_in_fn(program, func) {
         return None;
     }
@@ -310,14 +312,14 @@ pub(super) fn detect_ix_local(
         }
     }
 
-    let mut best: Option<(
+    type IxBestCandidate = (
         (bool, bool, usize),
         SlotId,
         bool,
         HashMap<BlockId, Vec<(ValueId, i8)>>,
-    )> = None;
-    for s in func.param_count..func.locals.len() {
-        let local = &func.locals[s];
+    );
+    let mut best: Option<IxBestCandidate> = None;
+    for (s, local) in func.locals.iter().enumerate().skip(func.param_count) {
         let cslot = s as SlotId;
         if byte_copy_loops
             .iter()
@@ -931,16 +933,28 @@ pub(super) struct IxStaticCand {
     roots: BTreeSet<ValueId>,
 }
 
+pub(super) struct IxStaticEvalCtx<'a> {
+    pub program: &'a IrProgram,
+    pub func: &'a IrFunction,
+    pub cfg: &'a aun_ir::cfg::Cfg,
+    pub in_loop: &'a HashSet<BlockId>,
+    pub slot_store_vals: &'a HashMap<SlotId, Vec<ValueId>>,
+    pub slot_addr_vals: &'a HashMap<SlotId, Vec<ValueId>>,
+}
+
 pub(super) fn eval_ix_static_cand(
-    program: &IrProgram,
-    func: &IrFunction,
-    cfg: &aun_ir::cfg::Cfg,
-    in_loop: &HashSet<BlockId>,
-    slot_store_vals: &HashMap<SlotId, Vec<ValueId>>,
-    slot_addr_vals: &HashMap<SlotId, Vec<ValueId>>,
+    ctx: &IxStaticEvalCtx<'_>,
     cand: &IxStaticCand,
     require_min_accesses: bool,
 ) -> Option<((usize, bool, usize), IxStaticElem)> {
+    let IxStaticEvalCtx {
+        program,
+        func,
+        cfg,
+        in_loop,
+        slot_store_vals,
+        slot_addr_vals,
+    } = *ctx;
     let mut ix_vals: HashMap<ValueId, i32> = cand.roots.iter().map(|&r| (r, 0)).collect();
     let mut candidate_alias_slots: BTreeMap<SlotId, i8> = BTreeMap::new();
     let mut alias_addr_vals: HashMap<ValueId, i8> = HashMap::new();
@@ -1518,8 +1532,18 @@ pub(super) fn detect_ix_static_elem(
         return (None, Vec::new());
     }
 
-    let mut best: Option<((usize, bool, usize), IxStaticElem)> = None;
-    let mut relaxed_by_key: HashMap<(u32, u16, u16, SlotId), ((usize, bool, usize), IxStaticElem)> =
+    type StaticElemRank = (usize, bool, usize);
+    type StaticElemKey = (u32, u16, u16, SlotId);
+    let eval_ctx = IxStaticEvalCtx {
+        program,
+        func,
+        cfg: &cfg,
+        in_loop: &in_loop,
+        slot_store_vals: &slot_store_vals,
+        slot_addr_vals: &slot_addr_vals,
+    };
+    let mut best: Option<(StaticElemRank, IxStaticElem)> = None;
+    let mut relaxed_by_key: HashMap<StaticElemKey, (StaticElemRank, IxStaticElem)> =
         HashMap::new();
     let mut record_relaxed = |rank: (usize, bool, usize), elem: IxStaticElem| {
         if let Some(hp) = elem.hoist_param {
@@ -1546,31 +1570,13 @@ pub(super) fn detect_ix_static_elem(
             hoist_param: s.param_slot,
             roots: BTreeSet::from([s.dst]),
         };
-        if let Some((rank, elem)) = eval_ix_static_cand(
-            program,
-            func,
-            &cfg,
-            &in_loop,
-            &slot_store_vals,
-            &slot_addr_vals,
-            &cand,
-            true,
-        ) {
+        if let Some((rank, elem)) = eval_ix_static_cand(&eval_ctx, &cand, true) {
             valid_single_sites.insert(s.dst);
             if best.as_ref().is_none_or(|(br, _)| rank > *br) {
                 best = Some((rank, elem.clone()));
             }
             record_relaxed(rank, elem);
-        } else if let Some((rank, elem)) = eval_ix_static_cand(
-            program,
-            func,
-            &cfg,
-            &in_loop,
-            &slot_store_vals,
-            &slot_addr_vals,
-            &cand,
-            false,
-        ) {
+        } else if let Some((rank, elem)) = eval_ix_static_cand(&eval_ctx, &cand, false) {
             valid_single_sites.insert(s.dst);
             record_relaxed(rank, elem);
         }
@@ -1599,31 +1605,13 @@ pub(super) fn detect_ix_static_elem(
             continue;
         }
         let full_cand = make_group_cand(gid, base_off, pslot, esz, &group);
-        if let Some((rank, elem)) = eval_ix_static_cand(
-            program,
-            func,
-            &cfg,
-            &in_loop,
-            &slot_store_vals,
-            &slot_addr_vals,
-            &full_cand,
-            true,
-        ) {
+        if let Some((rank, elem)) = eval_ix_static_cand(&eval_ctx, &full_cand, true) {
             if best.as_ref().is_none_or(|(br, _)| rank > *br) {
                 best = Some((rank, elem.clone()));
             }
             record_relaxed(rank, elem);
             continue;
-        } else if let Some((rank, elem)) = eval_ix_static_cand(
-            program,
-            func,
-            &cfg,
-            &in_loop,
-            &slot_store_vals,
-            &slot_addr_vals,
-            &full_cand,
-            false,
-        ) {
+        } else if let Some((rank, elem)) = eval_ix_static_cand(&eval_ctx, &full_cand, false) {
             record_relaxed(rank, elem);
             continue;
         }
@@ -1633,30 +1621,12 @@ pub(super) fn detect_ix_static_elem(
             .collect();
         if filtered.len() >= 2 {
             let sub_cand = make_group_cand(gid, base_off, pslot, esz, &filtered);
-            if let Some((rank, elem)) = eval_ix_static_cand(
-                program,
-                func,
-                &cfg,
-                &in_loop,
-                &slot_store_vals,
-                &slot_addr_vals,
-                &sub_cand,
-                true,
-            ) {
+            if let Some((rank, elem)) = eval_ix_static_cand(&eval_ctx, &sub_cand, true) {
                 if best.as_ref().is_none_or(|(br, _)| rank > *br) {
                     best = Some((rank, elem.clone()));
                 }
                 record_relaxed(rank, elem);
-            } else if let Some((rank, elem)) = eval_ix_static_cand(
-                program,
-                func,
-                &cfg,
-                &in_loop,
-                &slot_store_vals,
-                &slot_addr_vals,
-                &sub_cand,
-                false,
-            ) {
+            } else if let Some((rank, elem)) = eval_ix_static_cand(&eval_ctx, &sub_cand, false) {
                 record_relaxed(rank, elem);
             }
         }

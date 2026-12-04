@@ -847,7 +847,8 @@ pub fn run_u32_eq_suite() -> u16 {
         cpu.ram[addr..addr + 4].copy_from_slice(&b);
     };
 
-    let cases: &[(u32, u32, i32, i32, u32, u32, u32, u32, u32, u8, u32, u32)] = &[
+    type Case = (u32, u32, i32, i32, u32, u32, u32, u32, u32, u8, u32, u32);
+    let cases: &[Case] = &[
         // Matching both halves
         (0x1234_5678, 0x1234_5678, -1, -1, 0x9999_0001, 0xABCD_0000, 0x9999_0001, 0x0, 0x9999_0001, 0, 0x9999_0001, 0),
         // Low half differs, high half equal
@@ -2043,7 +2044,7 @@ copy_blob_stub::
     let probe_prog = aun_front::compile_str(0, &probe_src).expect("probe compile");
     let probe_out = aun_z80::compile_z80_with_external_asms(
         &probe_prog,
-        &[ext_asm.clone()],
+        std::slice::from_ref(&ext_asm),
         CompileOptions {
             code_origin: 0x0100,
             ram_base: 0x6000,
@@ -2062,7 +2063,7 @@ copy_blob_stub::
         let prog = aun_front::compile_str(0, &src).expect("issue #132 source should compile");
         let out = aun_z80::compile_z80_with_external_asms(
             &prog,
-            &[ext_asm.clone()],
+            std::slice::from_ref(&ext_asm),
             CompileOptions {
                 code_origin: 0x0100,
                 ram_base: 0x6000,

@@ -278,12 +278,8 @@ fn inst_de_clobber_mask(
                 | IrBinOp::BitAnd
                 | IrBinOp::BitOr
                 | IrBinOp::BitXor => {
-                    if *mode != ArithMode::Saturating
-                        && (const_ints.contains_key(rhs) || const_ints.contains_key(lhs))
-                    {
-                        RegMask::NONE
-                    } else if *mode == ArithMode::Saturating
-                        && *op == IrBinOp::Add
+                    if (*mode != ArithMode::Saturating
+                        || (*mode == ArithMode::Saturating && *op == IrBinOp::Add))
                         && (const_ints.contains_key(rhs) || const_ints.contains_key(lhs))
                     {
                         RegMask::NONE
@@ -2022,8 +2018,7 @@ mod tests {
             &prog.functions[2],
             &analysis.fns[2].reg_alloc,
             &analysis.fn_clobbers,
-            0,
-            1,
+            (0, 1),
             1,
             RegLoc::C,
         ));
@@ -2155,8 +2150,7 @@ mod tests {
             &prog.functions[1],
             &analysis.fns[1].reg_alloc,
             &analysis.fn_clobbers,
-            0,
-            1,
+            (0, 1),
             1,
             RegLoc::B,
         ));

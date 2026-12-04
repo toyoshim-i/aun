@@ -478,8 +478,7 @@ impl<'a> EmitCtx<'a> {
                         self.func,
                         &self.fa.reg_alloc,
                         &self.analysis.fn_clobbers,
-                        bb_idx,
-                        inst_idx,
+                        (bb_idx, inst_idx),
                         *dst,
                         reg,
                     ) {

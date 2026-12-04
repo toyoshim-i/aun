@@ -514,8 +514,9 @@ pub fn compress_jump_tables_with_annots(
             &fn_ret_reg,
             false,
         ) {
-            if expected_load.is_none() && ek.load_inst.is_some() {
-                let lk = ek.load_inst.as_ref().unwrap();
+            if expected_load.is_none()
+                && let Some(lk) = ek.load_inst.as_ref()
+            {
                 if chain.len() == 1 && prev_saved_a_into(items, chain[0].start_idx, lk) {
                     expected_load = ek.load_inst.clone();
                 } else {

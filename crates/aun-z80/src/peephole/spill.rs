@@ -43,8 +43,8 @@ fn sb_slot_dead_after_load(
 ) -> bool {
     let mut saw_branch_or_synth = false;
     let mut max_fwd_target = load_idx;
-    for k in (load_idx + 1)..end {
-        match &kinds[k] {
+    for (k, kind_k) in kinds[..end].iter().enumerate().skip(load_idx + 1) {
+        match kind_k {
             RuleKind::EmptyOrComment => {}
             RuleKind::Label(lbl) => {
                 if is_bb_label(lbl) && k >= max_fwd_target {
@@ -461,11 +461,11 @@ pub(super) fn promote_single_block_spills_to_de(
             i += 1;
         }
 
-        for idx in start..end {
+        for (idx, line) in lines[..end].iter().enumerate().skip(start) {
             if let Some(repl) = replace.remove(&idx) {
                 out.extend(repl);
             } else {
-                out.push(lines[idx].clone());
+                out.push(line.clone());
             }
         }
     }
@@ -618,11 +618,11 @@ pub(super) fn promote_single_block_spills_to_bc(
             i += 1;
         }
 
-        for idx in start..end {
+        for (idx, line) in lines[..end].iter().enumerate().skip(start) {
             if let Some(repl) = replace.remove(&idx) {
                 out.extend(repl);
             } else {
-                out.push(lines[idx].clone());
+                out.push(line.clone());
             }
         }
     }
@@ -740,8 +740,8 @@ fn build_private_fn_cfg(
     for (b, &(bs, be)) in blk_ranges.iter().enumerate() {
         let mut falls_through = true;
         let mut blk_end = be;
-        for idx in bs..be {
-            let RuleKind::Inst { mnemonic, ops, .. } = &kinds[idx] else {
+        for (idx, kind) in kinds[..be].iter().enumerate().skip(bs) {
+            let RuleKind::Inst { mnemonic, ops, .. } = kind else {
                 continue;
             };
             if matches!(mnemonic.as_str(), "ret" | "reti" | "retn" | "halt") && ops.is_empty() {
@@ -1064,8 +1064,8 @@ pub(super) fn coalesce_duplicate_private_spills(
 
         // Collect private slot bases `(addr, width)` and check for overlapping byte accesses.
         let mut slot_access_widths: HashMap<MemAddr, BTreeSet<u16>> = HashMap::new();
-        for idx in start..end {
-            if let RuleKind::Inst { mnemonic, ops, .. } = &kinds[idx]
+        for kind in &kinds[start..end] {
+            if let RuleKind::Inst { mnemonic, ops, .. } = kind
                 && mnemonic == "ld"
                 && ops.len() == 2
             {
@@ -1205,11 +1205,11 @@ pub(super) fn coalesce_duplicate_private_spills(
             }
         }
 
-        for idx in start..end {
+        for (idx, line) in lines[..end].iter().enumerate().skip(start) {
             if let Some(repl) = replace_line.remove(&idx) {
                 out.push(repl);
             } else {
-                out.push(lines[idx].clone());
+                out.push(line.clone());
             }
         }
     }
@@ -1254,8 +1254,8 @@ pub(super) fn eliminate_dead_scratch_stores(
         let mut kill_bytes: Vec<HashSet<MemAddr>> = vec![HashSet::new(); nb];
 
         for (b, &(bs, _)) in blk_ranges.iter().enumerate() {
-            for idx in bs..eff_ends[b] {
-                let RuleKind::Inst { mnemonic, ops, .. } = &kinds[idx] else {
+            for (idx, kind) in kinds[..eff_ends[b]].iter().enumerate().skip(bs) {
+                let RuleKind::Inst { mnemonic, ops, .. } = kind else {
                     continue;
                 };
                 if let Some(&addr) = hl_rmw_insts.get(&idx) {
@@ -1431,8 +1431,8 @@ fn is_pure_bb_branch_stub(
         return false;
     };
     let mut saw_jump = false;
-    for k in (pos + 1)..end {
-        match &kinds[k] {
+    for kind_k in &kinds[(pos + 1)..end] {
+        match kind_k {
             RuleKind::EmptyOrComment => {}
             RuleKind::Label(_) | RuleKind::Directive => break,
             RuleKind::Inst { mnemonic, ops, .. } => {
@@ -1811,10 +1811,10 @@ pub(super) fn promote_single_block_spills_to_stack(
 
                 let mut depth: isize = 0;
                 let mut found: Option<(usize, StackSpillKind, bool)> = None;
-                for j in (i + 1)..reg_end {
+                for (j, kind_j) in kinds[..reg_end].iter().enumerate().skip(i + 1) {
                     let RuleKind::Inst {
                         mnemonic: m2,
-                        ops: ops2, .. } = &kinds[j]
+                        ops: ops2, .. } = kind_j
                     else {
                         continue;
                     };
@@ -1951,11 +1951,11 @@ pub(super) fn promote_single_block_spills_to_stack(
             reg_start = reg_end;
         }
 
-        for idx in start..end {
+        for (idx, line) in lines[..end].iter().enumerate().skip(start) {
             if let Some(repl) = replace.remove(&idx) {
                 out.extend(repl);
             } else {
-                out.push(lines[idx].clone());
+                out.push(line.clone());
             }
         }
     }
@@ -1986,7 +1986,8 @@ pub(super) fn coalesce_forward_store_copies(
     let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
     let label_pos = build_label_positions(&kinds);
 
-    let mut fn_spans: Vec<(usize, usize, Option<(u16, u16)>, Option<&[(u16, u16)]>)> = Vec::new();
+    type FnSpan<'a> = (usize, usize, Option<(u16, u16)>, Option<&'a [(u16, u16)]>);
+    let mut fn_spans: Vec<FnSpan<'_>> = Vec::new();
     let mut cur_start = 0usize;
     let mut cur_fn: Option<&str> = None;
     let mut cur_sb: Option<(u16, u16)> = None;
@@ -2188,13 +2189,13 @@ pub(super) fn coalesce_forward_store_copies(
             changed = true;
         }
 
-        for idx in start..end {
+        for (idx, line) in lines[..end].iter().enumerate().skip(start) {
             if let Some(repl) = replace.remove(&idx) {
                 if let Some(line) = repl {
                     out.push(line);
                 }
             } else {
-                out.push(lines[idx].clone());
+                out.push(line.clone());
             }
         }
     }

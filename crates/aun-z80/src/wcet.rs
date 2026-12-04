@@ -755,17 +755,19 @@ fn compiler_loop_bound(lbl: &str) -> Option<u32> {
     if is_num(n) { capacity.parse().ok() } else { None }
 }
 
+type OutlinedInst = (String, Vec<String>, LirInst);
+
 fn build_fn_cfg(
     unit: &FnUnit,
     top_syms: &HashSet<String>,
     addr_to_sym: &HashMap<u16, String>,
     data_tables: &HashMap<String, Vec<String>>,
-    outlined: &HashMap<String, Vec<(String, Vec<String>, LirInst)>>,
+    outlined: &HashMap<String, Vec<OutlinedInst>>,
 ) -> FnCfg {
     // Pass 1: split `unit.items` into raw blocks (keeping raw instructions per block).
     struct RawBlock {
         labels: Vec<String>,
-        insts: Vec<(String, Vec<String>, LirInst)>,
+        insts: Vec<OutlinedInst>,
         falls_through: bool,
     }
 

@@ -77,7 +77,7 @@ pub fn rotate_counted_loops(func: &mut IrFunction) -> bool {
         else {
             continue;
         };
-        if !(body.contains(&then_bb) && !body.contains(&else_bb)) {
+        if !body.contains(&then_bb) || body.contains(&else_bb) {
             continue;
         }
         if func.blocks[hdr_idx].insts.len() > 6 {
@@ -350,7 +350,7 @@ pub fn convert_trip_counters_to_countdown(func: &mut IrFunction) -> bool {
         else {
             continue;
         };
-        if !(then_bb == header && !body.contains(&else_bb)) {
+        if then_bb != header || body.contains(&else_bb) {
             continue;
         }
 
@@ -1455,65 +1455,47 @@ pub fn convert_u16_countup_to_countdown(func: &mut IrFunction) -> bool {
                 find_loop_iv_init(func, &cfg, pre_or_guard_id, iv_slot, &consts) == Some(0);
 
             // Check `limit` (`rhs`) can be materialized in `pre_or_guard_id`.
-            fn can_inv_hdr(
-                v: ValueId,
+            struct CanInvHdrCtx<'a> {
                 header: BlockId,
                 pre_id: BlockId,
                 iv_slot: SlotId,
-                cfg: &Cfg,
-                def_bb: &HashMap<ValueId, BlockId>,
-                hdr_by_dst: &HashMap<ValueId, IrInst>,
-                escaped: &[bool],
-                body_slot_stores: &HashSet<SlotId>,
-            ) -> bool {
-                if def_bb.get(&v).copied() != Some(header) {
-                    return def_bb
+                cfg: &'a Cfg,
+                def_bb: &'a HashMap<ValueId, BlockId>,
+                hdr_by_dst: &'a HashMap<ValueId, IrInst>,
+                escaped: &'a [bool],
+                body_slot_stores: &'a HashSet<SlotId>,
+            }
+            fn can_inv_hdr(v: ValueId, ctx: &CanInvHdrCtx<'_>) -> bool {
+                if ctx.def_bb.get(&v).copied() != Some(ctx.header) {
+                    return ctx
+                        .def_bb
                         .get(&v)
-                        .is_some_and(|db| cfg.dominates(*db, pre_id));
+                        .is_some_and(|db| ctx.cfg.dominates(*db, ctx.pre_id));
                 }
-                match hdr_by_dst.get(&v) {
+                match ctx.hdr_by_dst.get(&v) {
                     Some(IrInst::ConstInt { .. } | IrInst::ConstBool { .. }) => true,
                     Some(IrInst::LoadLocal { slot, .. }) => {
-                        *slot != iv_slot
-                            && ((*slot as usize) >= escaped.len() || !escaped[*slot as usize])
-                            && !body_slot_stores.contains(slot)
+                        *slot != ctx.iv_slot
+                            && ((*slot as usize) >= ctx.escaped.len()
+                                || !ctx.escaped[*slot as usize])
+                            && !ctx.body_slot_stores.contains(slot)
                     }
-                    Some(IrInst::SliceLen { slice, .. }) => can_inv_hdr(
-                        *slice,
-                        header,
-                        pre_id,
-                        iv_slot,
-                        cfg,
-                        def_bb,
-                        hdr_by_dst,
-                        escaped,
-                        body_slot_stores,
-                    ),
-                    Some(IrInst::Cast { val, .. }) => can_inv_hdr(
-                        *val,
-                        header,
-                        pre_id,
-                        iv_slot,
-                        cfg,
-                        def_bb,
-                        hdr_by_dst,
-                        escaped,
-                        body_slot_stores,
-                    ),
+                    Some(IrInst::SliceLen { slice, .. }) => can_inv_hdr(*slice, ctx),
+                    Some(IrInst::Cast { val, .. }) => can_inv_hdr(*val, ctx),
                     _ => false,
                 }
             }
-            if !can_inv_hdr(
-                *rhs,
+            let inv_ctx = CanInvHdrCtx {
                 header,
-                pre_or_guard_id,
+                pre_id: pre_or_guard_id,
                 iv_slot,
-                &cfg,
-                &def_bb,
-                &hdr_by_dst,
-                &escaped,
-                &body_slot_stores,
-            ) {
+                cfg: &cfg,
+                def_bb: &def_bb,
+                hdr_by_dst: &hdr_by_dst,
+                escaped: &escaped,
+                body_slot_stores: &body_slot_stores,
+            };
+            if !can_inv_hdr(*rhs, &inv_ctx) {
                 continue;
             }
 

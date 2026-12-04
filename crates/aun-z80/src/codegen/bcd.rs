@@ -34,6 +34,7 @@ fn bcd_write_byte_to(asm: &mut LirEmission, reg: b::Arg, index: u8, bytes: u8, d
 ///   calls helper, then pops `out`.
 /// - 8/16-bit (`u8`/`i8`/`u16`/`i16`): caller passes `DE` = `out` pointer, `HL` = value
 ///   (zero-extended for 8-bit), calls helper.
+///
 /// Preserves `IX` and `IY`; clobbers `AF`, `BC`, `DE`, `HL`.
 pub(super) fn emit_bcd_from_int_helper(asm: &mut LirEmission, int: IntType, digits: u8) {
     let name = bcd_from_int_helper_name(int, digits);

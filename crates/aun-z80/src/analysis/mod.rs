@@ -720,7 +720,8 @@ impl ProgramAnalysis {
                     in_loop.extend(lp.body.iter().copied());
                 }
                 // Key: (caller_pslot, global, base_offset, elem_size) -> (count, any_in_loop, max_len)
-                let mut groups: HashMap<(SlotId, u32, u16, u16), (usize, bool, u16)> =
+                type GroupKey = (SlotId, u32, u16, u16);
+                let mut groups: HashMap<GroupKey, (usize, bool, u16)> =
                     HashMap::new();
                 for bb in &caller.blocks {
                     if !cfg.is_reachable(bb.id) {

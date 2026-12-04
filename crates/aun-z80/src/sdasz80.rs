@@ -162,11 +162,13 @@ fn collect_pub_trampoline_stack_slots(
     }
 }
 
+type PubFnEntry<'a> = (&'a String, &'a (u32, u16, usize, String));
+
 fn compute_used_ram_bytes(
     items: &[LirItem],
     program: &IrProgram,
     layout: &RamLayout,
-    sorted_pubs: &[(&String, &(u32, u16, usize, String))],
+    sorted_pubs: &[PubFnEntry<'_>],
 ) -> u16 {
     let data_base = layout.init_ram_end;
     let ram_end = layout.ram_end;
@@ -460,7 +462,7 @@ pub(crate) fn emit_sdasz80_lir_with_size(
         }
     }
     // Public C-compatible exports
-    let mut sorted_pubs: Vec<(&String, &(u32, u16, usize, String))> = pub_fns.iter().collect();
+    let mut sorted_pubs: Vec<PubFnEntry<'_>> = pub_fns.iter().collect();
     sorted_pubs.sort_by_key(|(k, _)| k.as_str());
     for (_, (_, _, _, c_sym)) in &sorted_pubs {
         if emitted_globl.insert(c_sym.clone()) {
