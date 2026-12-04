@@ -1,0 +1,1107 @@
+use super::*;
+use crate::layout::{PtrSpace, SlotRegion};
+use aun_ir::*;
+use std::fmt::Write;
+
+impl<'a> Codegen<'a> {
+    pub(super) fn emit_inst(
+        &mut self,
+        func: &IrFunction,
+        is_isr: bool,
+        inst: &IrInst,
+        _const_vals: &HashMap<ValueId, i64>,
+        const_global: &HashMap<ValueId, u32>,
+        local_ptr_slot: &HashMap<ValueId, SlotId>,
+    ) -> Result<(), String> {
+        let fid = func.id;
+        match inst {
+            IrInst::ConstInt { dst, ty, val } => {
+                let sz = self.program.type_size(ty);
+                let loc = self.val_loc(fid, *dst);
+                let mut u = *val as u64;
+                for i in 0..sz {
+                    self.emit_store_region_imm_byte(loc, i, (u & 0xFF) as u8);
+                    u >>= 8;
+                }
+            }
+            IrInst::ConstBool { dst, val } => {
+                let loc = self.val_loc(fid, *dst);
+                self.emit_store_region_imm_byte(loc, 0, u8::from(*val));
+            }
+            IrInst::LoadLocal { dst, slot, ty } => {
+                let sz = self.program.type_size(ty);
+                let src = self.slot_loc(fid, *slot);
+                let dloc = self.val_loc(fid, *dst);
+                self.emit_copy_region(dloc, src, sz);
+                let sp = self.slot_ptr_space(fid, *slot);
+                let st = self.layout.slot_ptr_tags.get(&(fid, *slot)).copied();
+                self.copy_val_ptr_tag(fid, *dst, sp, st);
+            }
+            IrInst::StoreLocal { slot, val, ty } => {
+                let sz = self.program.type_size(ty);
+                let src = self.val_loc(fid, *val);
+                let dloc = self.slot_loc(fid, *slot);
+                self.emit_copy_region(dloc, src, sz);
+                let sp = self.val_ptr_space(fid, *val);
+                let vt = self.layout.val_ptr_tags.get(&(fid, *val)).copied();
+                self.copy_slot_ptr_tag(fid, *slot, sp, vt);
+            }
+            IrInst::AddrLocal { dst, slot } => {
+                let dloc = self.val_loc(fid, *dst);
+                let (addr, sp) = match self.slot_loc(fid, *slot) {
+                    SlotRegion::Data(a) => (a as u16, PtrSpace::Data),
+                    SlotRegion::XData(a) => (a, PtrSpace::XData),
+                };
+                self.emit_store_region_imm_byte(dloc, 0, (addr & 0xFF) as u8);
+                self.emit_store_region_imm_byte(dloc, 1, (addr >> 8) as u8);
+                self.copy_val_ptr_tag(fid, *dst, sp, None);
+            }
+            IrInst::AddrGlobal { dst, global } => {
+                let dloc = self.val_loc(fid, *dst);
+                let ga = self.layout.global(*global);
+                if let Some(ref lbl) = ga.rom_label {
+                    writeln!(self.asm, "    mov a, #lo({lbl})").unwrap();
+                    self.emit_store_region_byte_a(dloc, 0);
+                    writeln!(self.asm, "    mov a, #hi({lbl})").unwrap();
+                    self.emit_store_region_byte_a(dloc, 1);
+                } else {
+                    self.emit_store_region_imm_byte(dloc, 0, (ga.addr & 0xFF) as u8);
+                    self.emit_store_region_imm_byte(dloc, 1, (ga.addr >> 8) as u8);
+                }
+                self.copy_val_ptr_tag(fid, *dst, ga.space, None);
+            }
+            IrInst::AddrFn { dst, target } => {
+                let dloc = self.val_loc(fid, *dst);
+                let lbl = match target {
+                    IrFnTarget::Fn(id) => fn_label(self.program, *id),
+                    IrFnTarget::Extern(id) => format!("_{}", self.program.externs[*id as usize].name),
+                };
+                writeln!(self.asm, "    mov a, #lo({lbl})").unwrap();
+                self.emit_store_region_byte_a(dloc, 0);
+                writeln!(self.asm, "    mov a, #hi({lbl})").unwrap();
+                self.emit_store_region_byte_a(dloc, 1);
+                self.copy_val_ptr_tag(fid, *dst, PtrSpace::Code, None);
+            }
+            IrInst::FieldAddr {
+                dst,
+                base,
+                byte_offset,
+            } => {
+                let bloc = self.val_loc(fid, *base);
+                let dloc = self.val_loc(fid, *dst);
+                self.emit_load_region_u16(bloc, R2, R3);
+                self.emit_add_r2r3_const(*byte_offset);
+                self.emit_store_region_u16(dloc, R2, R3);
+                let bsp = self.val_ptr_space(fid, *base);
+                let bt = self.layout.val_ptr_tags.get(&(fid, *base)).copied();
+                self.copy_val_ptr_tag(fid, *dst, bsp, bt);
+            }
+            IrInst::IndexAddr {
+                dst,
+                base,
+                index,
+                elem_size,
+                len,
+                ..
+            } => {
+                let iloc = self.val_loc(fid, *index);
+                let isz = self.val_size_or(fid, *index, 1);
+                self.emit_load_region_byte_rn(iloc, 0, R2);
+                if isz >= 2 {
+                    self.emit_load_region_byte_rn(iloc, 1, R3);
+                } else {
+                    writeln!(self.asm, "    mov r3, #0x00").unwrap();
+                }
+                if self.opts.check_bounds && *len > 0 {
+                    let ok = self.fresh_lbl("bnd_ok");
+                    self.emit_cmp_u16_r2r3_const(*len);
+                    writeln!(self.asm, "    jc {ok}").unwrap();
+                    writeln!(self.asm, "    sjmp $").unwrap();
+                    writeln!(self.asm, "{ok}:").unwrap();
+                }
+                if *elem_size != 1 {
+                    writeln!(self.asm, "    mov r4, #0x{:02X}", (*elem_size & 0xFF) as u8).unwrap();
+                    writeln!(self.asm, "    mov r5, #0x{:02X}", (*elem_size >> 8) as u8).unwrap();
+                    self.used_helpers.insert("__aun_mul16");
+                    writeln!(self.asm, "    lcall __aun_mul16").unwrap();
+                }
+                let bloc = self.val_loc(fid, *base);
+                self.emit_load_region_u16(bloc, R4, R5);
+                writeln!(self.asm, "    mov a, r2").unwrap();
+                writeln!(self.asm, "    add a, r4").unwrap();
+                writeln!(self.asm, "    mov r2, a").unwrap();
+                writeln!(self.asm, "    mov a, r3").unwrap();
+                writeln!(self.asm, "    addc a, r5").unwrap();
+                writeln!(self.asm, "    mov r3, a").unwrap();
+                let dloc = self.val_loc(fid, *dst);
+                self.emit_store_region_u16(dloc, R2, R3);
+                let bsp = self.val_ptr_space(fid, *base);
+                let bt = self.layout.val_ptr_tags.get(&(fid, *base)).copied();
+                self.copy_val_ptr_tag(fid, *dst, bsp, bt);
+            }
+            IrInst::LoadPtr {
+                dst,
+                addr,
+                ty,
+                volatile: _,
+            } => {
+                let sz = self.program.type_size(ty);
+                let dloc = self.val_loc(fid, *dst);
+                if let Some(&gid) = const_global.get(addr) {
+                    let ga = self.layout.global(gid);
+                    match ga.space {
+                        PtrSpace::Bit => {
+                            writeln!(self.asm, "    mov c, 0x{:02X}", ga.addr as u8).unwrap();
+                            writeln!(self.asm, "    clr a").unwrap();
+                            writeln!(self.asm, "    rlc a").unwrap();
+                            self.emit_store_region_byte_a(dloc, 0);
+                            return Ok(());
+                        }
+                        PtrSpace::Sfr => {
+                            writeln!(self.asm, "    mov a, 0x{:02X}", ga.addr as u8).unwrap();
+                            self.emit_store_region_byte_a(dloc, 0);
+                            return Ok(());
+                        }
+                        _ => {}
+                    }
+                }
+                let aloc = self.val_loc(fid, *addr);
+                self.emit_load_region_u16(aloc, R2, R3);
+                let sp = self.val_ptr_space(fid, *addr);
+                let tl = self.layout.val_ptr_tags.get(&(fid, *addr)).copied();
+                self.emit_load_from_ptr(sp, tl, dloc, sz);
+                if let Some(&src_slot) = local_ptr_slot.get(addr) {
+                    let sp_s = self.slot_ptr_space(fid, src_slot);
+                    let st_s = self.layout.slot_ptr_tags.get(&(fid, src_slot)).copied();
+                    self.copy_val_ptr_tag(fid, *dst, sp_s, st_s);
+                } else if self.program.type_size(ty) == 2 {
+                    let sp_d = self.val_ptr_space(fid, *dst);
+                    self.copy_val_ptr_tag(fid, *dst, sp_d, None);
+                }
+            }
+            IrInst::StorePtr {
+                addr,
+                val,
+                ty,
+                volatile: _,
+            } => {
+                let sz = self.program.type_size(ty);
+                let vloc = self.val_loc(fid, *val);
+                if let Some(&dst_slot) = local_ptr_slot.get(addr) {
+                    let sp_v = self.val_ptr_space(fid, *val);
+                    let vt = self.layout.val_ptr_tags.get(&(fid, *val)).copied();
+                    self.copy_slot_ptr_tag(fid, dst_slot, sp_v, vt);
+                }
+                if let Some(&gid) = const_global.get(addr) {
+                    let ga = self.layout.global(gid);
+                    match ga.space {
+                        PtrSpace::Bit => {
+                            let s0 = self.fresh_lbl("bit_clr");
+                            let s1 = self.fresh_lbl("bit_dn");
+                            self.emit_load_region_byte_a(vloc, 0);
+                            writeln!(self.asm, "    jz {s0}").unwrap();
+                            writeln!(self.asm, "    setb 0x{:02X}", ga.addr as u8).unwrap();
+                            writeln!(self.asm, "    sjmp {s1}").unwrap();
+                            writeln!(self.asm, "{s0}:").unwrap();
+                            writeln!(self.asm, "    clr 0x{:02X}", ga.addr as u8).unwrap();
+                            writeln!(self.asm, "{s1}:").unwrap();
+                            return Ok(());
+                        }
+                        PtrSpace::Sfr => {
+                            self.emit_load_region_byte_a(vloc, 0);
+                            writeln!(self.asm, "    mov 0x{:02X}, a", ga.addr as u8).unwrap();
+                            return Ok(());
+                        }
+                        _ => {}
+                    }
+                }
+                let aloc = self.val_loc(fid, *addr);
+                self.emit_load_region_u16(aloc, R2, R3);
+                let sp = self.val_ptr_space(fid, *addr);
+                let tl = self.layout.val_ptr_tags.get(&(fid, *addr)).copied();
+                self.emit_store_to_ptr(sp, tl, vloc, sz);
+            }
+            IrInst::MakeSlice { dst, ptr, len, .. } => {
+                let dloc = self.val_loc(fid, *dst);
+                let ploc = self.val_loc(fid, *ptr);
+                let lloc = self.val_loc(fid, *len);
+                self.emit_copy_region(dloc, ploc, 2);
+                self.emit_load_region_u16(lloc, R2, R3);
+                self.emit_store_region_byte_rn(dloc, 2, R2);
+                self.emit_store_region_byte_rn(dloc, 3, R3);
+                let sp = self.val_ptr_space(fid, *ptr);
+                let pt = self.layout.val_ptr_tags.get(&(fid, *ptr)).copied();
+                self.copy_val_ptr_tag(fid, *dst, sp, pt);
+            }
+            IrInst::SlicePtr { dst, slice, .. } => {
+                let dloc = self.val_loc(fid, *dst);
+                let sloc = self.val_loc(fid, *slice);
+                self.emit_copy_region(dloc, sloc, 2);
+                let sp = self.val_ptr_space(fid, *slice);
+                let st = self.layout.val_ptr_tags.get(&(fid, *slice)).copied();
+                self.copy_val_ptr_tag(fid, *dst, sp, st);
+            }
+            IrInst::SliceLen { dst, slice } => {
+                let dloc = self.val_loc(fid, *dst);
+                let sloc = self.val_loc(fid, *slice);
+                self.emit_load_region_byte_a(sloc, 2);
+                self.emit_store_region_byte_a(dloc, 0);
+                self.emit_load_region_byte_a(sloc, 3);
+                self.emit_store_region_byte_a(dloc, 1);
+            }
+            IrInst::MemSet { dst_addr, val, len } => {
+                let aloc = self.val_loc(fid, *dst_addr);
+                let vloc = self.val_loc(fid, *val);
+                let sp = self.val_ptr_space(fid, *dst_addr);
+                self.emit_load_region_u16(aloc, R2, R3);
+                self.emit_load_region_byte_rn(vloc, 0, R4);
+                match sp {
+                    PtrSpace::Data | PtrSpace::IData => {
+                        let lp = self.fresh_lbl("mset_d");
+                        writeln!(self.asm, "    mov a, r2").unwrap();
+                        writeln!(self.asm, "    mov r0, a").unwrap();
+                        writeln!(self.asm, "    mov r7, #0x{:02X}", *len as u8).unwrap();
+                        writeln!(self.asm, "{lp}:").unwrap();
+                        writeln!(self.asm, "    mov a, r4").unwrap();
+                        writeln!(self.asm, "    mov @r0, a").unwrap();
+                        writeln!(self.asm, "    inc r0").unwrap();
+                        writeln!(self.asm, "    djnz r7, {lp}").unwrap();
+                    }
+                    _ => {
+                        self.used_helpers.insert("__aun_memset_x");
+                        writeln!(self.asm, "    mov r6, #0x{:02X}", (*len & 0xFF) as u8).unwrap();
+                        writeln!(self.asm, "    mov r7, #0x{:02X}", (*len >> 8) as u8).unwrap();
+                        writeln!(self.asm, "    lcall __aun_memset_x").unwrap();
+                    }
+                }
+            }
+            IrInst::MemCopy {
+                dst_addr,
+                src_addr,
+                len,
+            } => {
+                let sloc = self.val_loc(fid, *src_addr);
+                let dloc = self.val_loc(fid, *dst_addr);
+                let ssp = self.val_ptr_space(fid, *src_addr);
+                let dsp = self.val_ptr_space(fid, *dst_addr);
+                self.emit_load_region_u16(sloc, R2, R3);
+                self.emit_load_region_u16(dloc, R4, R5);
+                writeln!(self.asm, "    mov r6, #0x{:02X}", (*len & 0xFF) as u8).unwrap();
+                writeln!(self.asm, "    mov r7, #0x{:02X}", (*len >> 8) as u8).unwrap();
+                match (ssp, dsp) {
+                    (PtrSpace::Code, PtrSpace::XData) => {
+                        self.used_helpers.insert("__aun_memcpy_cx");
+                        writeln!(self.asm, "    lcall __aun_memcpy_cx").unwrap();
+                    }
+                    _ => {
+                        self.used_helpers.insert("__aun_memcpy_xx");
+                        writeln!(self.asm, "    lcall __aun_memcpy_xx").unwrap();
+                    }
+                }
+            }
+            IrInst::MemFill {
+                dst_addr,
+                elem_size,
+                count,
+            } => {
+                if *count <= 1 || *elem_size == 0 {
+                    return Ok(());
+                }
+                let total_tail = elem_size * (*count - 1);
+                let dloc = self.val_loc(fid, *dst_addr);
+                let dsp = self.val_ptr_space(fid, *dst_addr);
+                self.emit_load_region_u16(dloc, R2, R3);
+                writeln!(self.asm, "    mov a, r2").unwrap();
+                writeln!(self.asm, "    add a, #0x{:02X}", (*elem_size & 0xFF) as u8).unwrap();
+                writeln!(self.asm, "    mov r4, a").unwrap();
+                writeln!(self.asm, "    mov a, r3").unwrap();
+                writeln!(self.asm, "    addc a, #0x{:02X}", (*elem_size >> 8) as u8).unwrap();
+                writeln!(self.asm, "    mov r5, a").unwrap();
+                match dsp {
+                    PtrSpace::Data | PtrSpace::IData => {
+                        let lp = self.fresh_lbl("mfill_d");
+                        writeln!(self.asm, "    mov a, r2").unwrap();
+                        writeln!(self.asm, "    mov r0, a").unwrap();
+                        writeln!(self.asm, "    mov a, r4").unwrap();
+                        writeln!(self.asm, "    mov r1, a").unwrap();
+                        writeln!(self.asm, "    mov r7, #0x{:02X}", total_tail as u8).unwrap();
+                        writeln!(self.asm, "{lp}:").unwrap();
+                        writeln!(self.asm, "    mov a, @r0").unwrap();
+                        writeln!(self.asm, "    mov @r1, a").unwrap();
+                        writeln!(self.asm, "    inc r0").unwrap();
+                        writeln!(self.asm, "    inc r1").unwrap();
+                        writeln!(self.asm, "    djnz r7, {lp}").unwrap();
+                    }
+                    _ => {
+                        self.used_helpers.insert("__aun_memcpy_xx");
+                        writeln!(self.asm, "    mov r6, #0x{:02X}", (total_tail & 0xFF) as u8)
+                            .unwrap();
+                        writeln!(self.asm, "    mov r7, #0x{:02X}", (total_tail >> 8) as u8)
+                            .unwrap();
+                        writeln!(self.asm, "    lcall __aun_memcpy_xx").unwrap();
+                    }
+                }
+            }
+            IrInst::UnOp {
+                dst, op, ty, val, ..
+            } => {
+                let sz = self.program.type_size(ty);
+                let vloc = self.val_loc(fid, *val);
+                let dloc = self.val_loc(fid, *dst);
+                match op {
+                    IrUnOp::Not if *ty == IrType::Bool => {
+                        self.emit_load_region_byte_a(vloc, 0);
+                        writeln!(self.asm, "    xrl a, #0x01").unwrap();
+                        self.emit_store_region_byte_a(dloc, 0);
+                    }
+                    IrUnOp::Not => {
+                        for i in 0..sz {
+                            self.emit_load_region_byte_a(vloc, i);
+                            writeln!(self.asm, "    cpl a").unwrap();
+                            self.emit_store_region_byte_a(dloc, i);
+                        }
+                    }
+                    IrUnOp::Neg => {
+                        writeln!(self.asm, "    setb c").unwrap();
+                        for i in 0..sz {
+                            self.emit_load_region_byte_a(vloc, i);
+                            writeln!(self.asm, "    cpl a").unwrap();
+                            writeln!(self.asm, "    addc a, #0x00").unwrap();
+                            self.emit_store_region_byte_a(dloc, i);
+                        }
+                    }
+                }
+            }
+            IrInst::Cast {
+                dst,
+                val,
+                from_ty,
+                to_ty,
+            } => {
+                let fsz = self.program.type_size(from_ty);
+                let tsz = self.program.type_size(to_ty);
+                let vloc = self.val_loc(fid, *val);
+                let dloc = self.val_loc(fid, *dst);
+                let fixed_shift: i8 = match (from_ty, to_ty) {
+                    (IrType::Int(_), IrType::Fixed { frac_bits, .. }) => *frac_bits as i8,
+                    (IrType::Fixed { frac_bits, .. }, IrType::Int(_)) => -(*frac_bits as i8),
+                    (IrType::Fixed { frac_bits: f1, .. }, IrType::Fixed { frac_bits: f2, .. }) => {
+                        (*f2 as i8) - (*f1 as i8)
+                    }
+                    _ => 0,
+                };
+                if *to_ty == IrType::Bool {
+                    writeln!(self.asm, "    mov r7, #0x00").unwrap();
+                    for i in 0..fsz {
+                        self.emit_load_region_byte_a(vloc, i);
+                        writeln!(self.asm, "    orl a, r7").unwrap();
+                        writeln!(self.asm, "    mov r7, a").unwrap();
+                    }
+                    writeln!(self.asm, "    mov a, r7").unwrap();
+                    let nz = self.fresh_lbl("cbool");
+                    writeln!(self.asm, "    jz {nz}").unwrap();
+                    writeln!(self.asm, "    mov a, #0x01").unwrap();
+                    writeln!(self.asm, "{nz}:").unwrap();
+                    self.emit_store_region_byte_a(dloc, 0);
+                } else if fixed_shift < 0 {
+                    let amount = (-fixed_shift) as u8;
+                    self.emit_shift_const_into(
+                        vloc,
+                        fsz,
+                        dloc,
+                        tsz,
+                        IrBinOp::Shr,
+                        is_signed_ty(from_ty),
+                        amount,
+                    );
+                } else {
+                    let copy_bytes = fsz.min(tsz);
+                    self.emit_copy_region(dloc, vloc, copy_bytes);
+                    if tsz > fsz {
+                        if is_signed_ty(from_ty) {
+                            let pos = self.fresh_lbl("sext_p");
+                            let dn = self.fresh_lbl("sext_d");
+                            self.emit_load_region_byte_a(vloc, fsz - 1);
+                            writeln!(self.asm, "    jnb ACC.7, {pos}").unwrap();
+                            writeln!(self.asm, "    mov a, #0xFF").unwrap();
+                            writeln!(self.asm, "    sjmp {dn}").unwrap();
+                            writeln!(self.asm, "{pos}:").unwrap();
+                            writeln!(self.asm, "    clr a").unwrap();
+                            writeln!(self.asm, "{dn}:").unwrap();
+                            for i in fsz..tsz {
+                                self.emit_store_region_byte_a(dloc, i);
+                            }
+                        } else {
+                            for i in fsz..tsz {
+                                self.emit_store_region_imm_byte(dloc, i, 0);
+                            }
+                        }
+                    }
+                    if fixed_shift > 0 {
+                        self.emit_shift_const(
+                            dloc,
+                            dloc,
+                            tsz,
+                            IrBinOp::Shl,
+                            is_signed_ty(to_ty),
+                            fixed_shift as u8,
+                        );
+                    }
+                }
+                if fsz == 2 && tsz == 2 {
+                    let sp = self.val_ptr_space(fid, *val);
+                    let vt = self.layout.val_ptr_tags.get(&(fid, *val)).copied();
+                    self.copy_val_ptr_tag(fid, *dst, sp, vt);
+                }
+            }
+            IrInst::FixedInt {
+                dst,
+                val,
+                base,
+                frac_bits,
+            } => {
+                let sz = base.byte_size();
+                let vloc = self.val_loc(fid, *val);
+                let dloc = self.val_loc(fid, *dst);
+                self.emit_shift_const(vloc, dloc, sz, IrBinOp::Shr, base.is_signed(), *frac_bits);
+            }
+            IrInst::BinOp {
+                dst,
+                op,
+                mode,
+                ty,
+                lhs,
+                rhs,
+                ..
+            } => {
+                self.emit_binop(fid, *dst, *op, *mode, ty, *lhs, *rhs)?;
+            }
+            IrInst::CriticalEnter => {
+                let dis = self
+                    .program
+                    .target
+                    .as_ref()
+                    .and_then(|t| t.interrupt_controllers.first())
+                    .map(|ic| ic.disable_asm.as_str())
+                    .unwrap_or("clr EA");
+                if !is_isr {
+                    writeln!(self.asm, "    {dis}").unwrap();
+                }
+            }
+            IrInst::CriticalExit => {
+                let en = self
+                    .program
+                    .target
+                    .as_ref()
+                    .and_then(|t| t.interrupt_controllers.first())
+                    .map(|ic| ic.enable_asm.as_str())
+                    .unwrap_or("setb EA");
+                if !is_isr {
+                    writeln!(self.asm, "    {en}").unwrap();
+                }
+            }
+            IrInst::InlineAsm { template, .. } => {
+                for l in template.lines() {
+                    let t = l.trim();
+                    if !t.is_empty() {
+                        writeln!(self.asm, "    {t}").unwrap();
+                    }
+                }
+            }
+            IrInst::Call {
+                dst,
+                func: cid,
+                args,
+            } => {
+                let callee = &self.program.functions[*cid as usize];
+                for (i, &av) in args.iter().enumerate() {
+                    let sz = self.program.type_size(&callee.locals[i].ty);
+                    let src = self.val_loc(fid, av);
+                    let ploc = self.slot_loc(*cid, i as SlotId);
+                    self.emit_copy_region(ploc, src, sz);
+                    let sp = self.val_ptr_space(fid, av);
+                    let vt = self.layout.val_ptr_tags.get(&(fid, av)).copied();
+                    self.copy_slot_ptr_tag(*cid, i as SlotId, sp, vt);
+                }
+                writeln!(self.asm, "    lcall {}", fn_label(self.program, *cid)).unwrap();
+                if let Some(d) = dst {
+                    let sz = self.program.type_size(&callee.ret_ty);
+                    let dloc = self.val_loc(fid, *d);
+                    if sz == 1 {
+                        self.emit_store_region_byte_a(dloc, 0);
+                    } else if sz > 1 && sz <= 4 {
+                        self.emit_store_region_n_from_regs(dloc, sz, 2);
+                    }
+                }
+            }
+            IrInst::ExternCall {
+                dst,
+                extern_fn,
+                args,
+            } => {
+                let ef = &self.program.externs[*extern_fn as usize];
+                for (i, &av) in args.iter().enumerate() {
+                    let sz = self.program.type_size(&ef.params[i].1);
+                    let reg = ef.params[i].2.to_ascii_lowercase();
+                    let src = self.val_loc(fid, av);
+                    if sz == 1 {
+                        self.emit_load_region_byte_a(src, 0);
+                        match reg.as_str() {
+                            "a" | "acc" => {}
+                            "dpl" => writeln!(self.asm, "    mov dpl, a").unwrap(),
+                            "r0" => writeln!(self.asm, "    mov r0, a").unwrap(),
+                            "r1" => writeln!(self.asm, "    mov r1, a").unwrap(),
+                            "r7" => writeln!(self.asm, "    mov r7, a").unwrap(),
+                            "b" => writeln!(self.asm, "    mov b, a").unwrap(),
+                            _ => writeln!(self.asm, "    mov dpl, a").unwrap(),
+                        }
+                    } else if sz == 2 {
+                        self.emit_load_region_u16(src, R2, R3);
+                        if reg == "dptr" {
+                            writeln!(self.asm, "    mov dpl, r2").unwrap();
+                            writeln!(self.asm, "    mov dph, r3").unwrap();
+                        }
+                    }
+                }
+                writeln!(self.asm, "    lcall _{}", ef.name).unwrap();
+                if let Some(d) = dst
+                    && let Some((ref rty, ref rreg)) = ef.ret
+                {
+                    let sz = self.program.type_size(rty);
+                    let dloc = self.val_loc(fid, *d);
+                    if sz == 1 {
+                        if rreg.eq_ignore_ascii_case("dpl") {
+                            writeln!(self.asm, "    mov a, dpl").unwrap();
+                        }
+                        self.emit_store_region_byte_a(dloc, 0);
+                    } else if sz == 2 {
+                        if rreg.eq_ignore_ascii_case("dptr") {
+                            writeln!(self.asm, "    mov r2, dpl").unwrap();
+                            writeln!(self.asm, "    mov r3, dph").unwrap();
+                        }
+                        self.emit_store_region_u16(dloc, R2, R3);
+                    }
+                }
+            }
+            IrInst::StateTag {
+                dst,
+                machine_addr,
+                machine_id,
+            } => {
+                let mdef = &self.program.machines[*machine_id as usize];
+                let aloc = self.val_loc(fid, *machine_addr);
+                let dloc = self.val_loc(fid, *dst);
+                let sp = self.val_ptr_space(fid, *machine_addr);
+                let tl = self.layout.val_ptr_tags.get(&(fid, *machine_addr)).copied();
+                self.emit_load_region_u16(aloc, R2, R3);
+                self.emit_add_r2r3_const(mdef.tag_offset);
+                self.emit_load_from_ptr(sp, tl, dloc, 1);
+            }
+            IrInst::StateTransition {
+                machine_addr,
+                machine_id,
+                from_state,
+                to_state,
+                field_vals,
+                ..
+            } => {
+                let mdef = &self.program.machines[*machine_id as usize];
+                let target_leaf = mdef.resolve_to_leaf(*to_state);
+                let sp = self.val_ptr_space(fid, *machine_addr);
+                let tl = self.layout.val_ptr_tags.get(&(fid, *machine_addr)).copied();
+                let aloc = self.val_loc(fid, *machine_addr);
+
+                // 1. Evaluate transition payload args first, copy into temporary machine buffer region?
+                // Even simpler: copy `field_vals` AFTER saving/reading `from_state` and calling `on_exit`,
+                // wait: payload fields belong to the NEW state, so hold in `R2..` or temp? Since `field_vals`
+                // are already evaluated as `ValueId`s in `val_locs`, calling `on_exit` (different Uchiguri
+                // frame when sibling? Wait: caller & `on_exit` are ancestor/callee, so their Uchiguri frames
+                // NEVER overlap!! That means `val_locs` of caller's `field_vals` are 100% preserved across `lcall on_exit`!!).
+
+                // 2. Call `on_exit` hooks (bottom-up up to LCA)
+                if let Some(from) = from_state {
+                    let lca = mdef.lca(*from, target_leaf);
+                    let mut ancs = mdef.ancestors(*from);
+                    ancs.reverse();
+                    for anc in ancs {
+                        if lca.is_some_and(|l| anc == l || !mdef.is_ancestor(l, anc)) {
+                            continue;
+                        }
+                        if let Some(ex) = mdef.states[anc as usize].on_exit {
+                            let ploc = self.slot_loc(ex, 0);
+                            self.emit_copy_region(ploc, aloc, 2);
+                            self.copy_slot_ptr_tag(ex, 0, sp, tl);
+                            writeln!(self.asm, "    lcall {}", fn_label(self.program, ex)).unwrap();
+                        }
+                    }
+                } else {
+                    // Runtime tag dispatch for `on_exit` (leaf state IDs, bottom-up strictly below LCA)
+                    let leaf_chains: Vec<(u8, Vec<u32>)> = mdef
+                        .states
+                        .iter()
+                        .filter(|st| st.is_leaf)
+                        .filter_map(|st| {
+                            let lca = mdef.lca(st.id, target_leaf);
+                            let mut ancs = mdef.ancestors(st.id);
+                            ancs.reverse();
+                            let hooks: Vec<u32> = ancs
+                                .into_iter()
+                                .filter(|&anc| lca.is_none_or(|l| anc != l && mdef.is_ancestor(l, anc)))
+                                .filter_map(|anc| mdef.states[anc as usize].on_exit)
+                                .collect();
+                            (!hooks.is_empty()).then_some((st.id, hooks))
+                        })
+                        .collect();
+                    if !leaf_chains.is_empty() {
+                        let ex_done = self.fresh_lbl("ex_done");
+                        for (leaf_id, hooks) in leaf_chains {
+                            let skip = self.fresh_lbl("ex_skip");
+                            self.emit_load_region_u16(aloc, R2, R3);
+                            self.emit_add_r2r3_const(mdef.tag_offset);
+                            self.emit_read_u8_from_ptr_to_a(sp, tl);
+                            writeln!(self.asm, "    cjne a, #0x{leaf_id:02X}, {skip}").unwrap();
+                            for ex in hooks {
+                                let ploc = self.slot_loc(ex, 0);
+                                self.emit_copy_region(ploc, aloc, 2);
+                                self.copy_slot_ptr_tag(ex, 0, sp, tl);
+                                writeln!(self.asm, "    lcall {}", fn_label(self.program, ex)).unwrap();
+                            }
+                            writeln!(self.asm, "    ljmp {ex_done}").unwrap();
+                            writeln!(self.asm, "{skip}:").unwrap();
+                        }
+                        writeln!(self.asm, "{ex_done}:").unwrap();
+                    }
+                }
+
+                // 3. Write new tag (`target_leaf`) & payload fields
+                self.emit_load_region_u16(aloc, R2, R3);
+                self.emit_add_r2r3_const(mdef.tag_offset);
+                // Store 2-byte tag (leaf_id, 0) via R4/R5 or scratch byte
+                self.emit_store_const_to_ptr_u16(sp, tl, target_leaf as u16);
+
+                for &(rel_off, fv, ref fty) in field_vals {
+                    let fsz = self.program.type_size(fty);
+                    let fvloc = self.val_loc(fid, fv);
+                    if fty.is_scalar() {
+                        self.emit_load_region_u16(aloc, R2, R3);
+                        self.emit_add_r2r3_const(mdef.payload_offset + rel_off);
+                        self.emit_store_to_ptr(sp, tl, fvloc, fsz);
+                    } else if fsz > 0 {
+                        let ssp = self.val_ptr_space(fid, fv);
+                        let stl = self.layout.val_ptr_tags.get(&(fid, fv)).copied();
+                        self.emit_load_region_u16(aloc, R2, R3);
+                        self.emit_add_r2r3_const(mdef.payload_offset + rel_off);
+                        writeln!(self.asm, "    mov a, r2").unwrap();
+                        writeln!(self.asm, "    mov r4, a").unwrap();
+                        writeln!(self.asm, "    mov a, r3").unwrap();
+                        writeln!(self.asm, "    mov r5, a").unwrap();
+                        self.emit_load_region_u16(fvloc, R2, R3);
+                        self.emit_copy_ptr_bytes(ssp, stl, sp, tl, fsz);
+                    }
+                }
+
+                // 4. Call `on_enter` hooks (top-down from LCA)
+                let ancs = mdef.ancestors(target_leaf);
+                for anc in ancs {
+                    let below = from_state.is_none_or(|from| {
+                        let lca = mdef.lca(from, target_leaf);
+                        lca.is_none_or(|l| anc != l && mdef.is_ancestor(l, anc))
+                    });
+                    if below && let Some(en) = mdef.states[anc as usize].on_enter {
+                        let ploc = self.slot_loc(en, 0);
+                        self.emit_copy_region(ploc, aloc, 2);
+                        self.copy_slot_ptr_tag(en, 0, sp, tl);
+                        writeln!(self.asm, "    lcall {}", fn_label(self.program, en)).unwrap();
+                    }
+                }
+            }
+            IrInst::StateDispatch {
+                dst,
+                machine_addr,
+                machine_id,
+                method,
+                args,
+            } => {
+                let mdef = &self.program.machines[*machine_id as usize];
+                let aloc = self.val_loc(fid, *machine_addr);
+                let sp = self.val_ptr_space(fid, *machine_addr);
+                let tl = self.layout.val_ptr_tags.get(&(fid, *machine_addr)).copied();
+                self.emit_load_region_u16(aloc, R2, R3);
+                self.emit_add_r2r3_const(mdef.tag_offset);
+                // Put tag into R6 via temporary Data write? Better: use LoadFromPtr into direct R6 (addr 0x06? No! Read 1B into temp or direct movx/mov).
+                self.emit_read_u8_from_ptr_to_a(sp, tl);
+                writeln!(self.asm, "    mov b, a").unwrap();
+                let done = self.fresh_lbl("disp_dn");
+                for st in &mdef.states {
+                    if let Some(&cid) = st.methods.get(method) {
+                        let skip = self.fresh_lbl("disp_sk");
+                        writeln!(self.asm, "    mov a, b").unwrap();
+                        writeln!(self.asm, "    cjne a, #0x{:02X}, {skip}", st.id).unwrap();
+                        let callee = &self.program.functions[cid as usize];
+                        let p0 = self.slot_loc(cid, 0);
+                        self.emit_copy_region(p0, aloc, 2);
+                        self.copy_slot_ptr_tag(cid, 0, sp, tl);
+                        for (ai, &av) in args.iter().enumerate() {
+                            let sz = self.program.type_size(&callee.locals[ai + 1].ty);
+                            let src = self.val_loc(fid, av);
+                            let dst_s = self.slot_loc(cid, (ai + 1) as SlotId);
+                            self.emit_copy_region(dst_s, src, sz);
+                            let asp = self.val_ptr_space(fid, av);
+                            let at = self.layout.val_ptr_tags.get(&(fid, av)).copied();
+                            self.copy_slot_ptr_tag(cid, (ai + 1) as SlotId, asp, at);
+                        }
+                        writeln!(self.asm, "    lcall {}", fn_label(self.program, cid)).unwrap();
+                        if let Some(d) = dst {
+                            let sz = self.program.type_size(&callee.ret_ty);
+                            let dloc = self.val_loc(fid, *d);
+                            if sz == 1 {
+                                self.emit_store_region_byte_a(dloc, 0);
+                            } else if sz > 1 && sz <= 4 {
+                                self.emit_store_region_n_from_regs(dloc, sz, 2);
+                            }
+                        }
+                        writeln!(self.asm, "    ljmp {done}").unwrap();
+                        writeln!(self.asm, "{skip}:").unwrap();
+                    }
+                }
+                writeln!(self.asm, "{done}:").unwrap();
+            }
+            IrInst::PoolAlloc {
+                dst,
+                pool_addr,
+                init_addr,
+                elem_size,
+                capacity,
+            } => {
+                let ploc = self.val_loc(fid, *pool_addr);
+                let iloc = self.val_loc(fid, *init_addr);
+                let dloc = self.val_loc(fid, *dst);
+                let psp = self.val_ptr_space(fid, *pool_addr);
+                let isp = self.val_ptr_space(fid, *init_addr);
+                let elem_bytes = elem_size * capacity;
+
+                let full_lbl = self.fresh_lbl("palloc_full");
+                let done_lbl = self.fresh_lbl("palloc_dn");
+
+                // Linear scan slots 0..capacity
+                for i in 0..*capacity {
+                    let next_lbl = self.fresh_lbl("palloc_nxt");
+                    let bm_off = elem_bytes + (i >> 3);
+                    let mask = 1u8 << (i & 7);
+                    self.emit_load_region_u16(ploc, R2, R3);
+                    self.emit_add_r2r3_const(bm_off);
+                    self.emit_read_u8_from_ptr_to_a(psp, None);
+                    writeln!(self.asm, "    anl a, #0x{mask:02X}").unwrap();
+                    writeln!(self.asm, "    jnz {next_lbl}").unwrap();
+                    // Found free slot `i`: set bit and copy `elem_size` from `init_addr`
+                    self.emit_load_region_u16(ploc, R2, R3);
+                    self.emit_add_r2r3_const(bm_off);
+                    self.emit_read_u8_from_ptr_to_a(psp, None);
+                    writeln!(self.asm, "    orl a, #0x{mask:02X}").unwrap();
+                    self.emit_write_a_to_ptr(psp, None);
+
+                    self.emit_load_region_u16(iloc, R2, R3);
+                    self.emit_load_region_u16(ploc, R4, R5);
+                    if i * elem_size != 0 {
+                        let off = i * elem_size;
+                        writeln!(self.asm, "    mov a, r4").unwrap();
+                        writeln!(self.asm, "    add a, #0x{:02X}", (off & 0xFF) as u8).unwrap();
+                        writeln!(self.asm, "    mov r4, a").unwrap();
+                        writeln!(self.asm, "    mov a, r5").unwrap();
+                        writeln!(self.asm, "    addc a, #0x{:02X}", (off >> 8) as u8).unwrap();
+                        writeln!(self.asm, "    mov r5, a").unwrap();
+                    }
+                    writeln!(self.asm, "    mov r6, #0x{:02X}", (*elem_size & 0xFF) as u8).unwrap();
+                    writeln!(self.asm, "    mov r7, #0x{:02X}", (*elem_size >> 8) as u8).unwrap();
+                    let helper = if isp == PtrSpace::Code && psp == PtrSpace::XData {
+                        "__aun_memcpy_cx"
+                    } else {
+                        "__aun_memcpy_xx"
+                    };
+                    self.used_helpers.insert(helper);
+                    writeln!(self.asm, "    lcall {helper}").unwrap();
+                    self.emit_store_region_imm_byte(dloc, 0, i as u8);
+                    writeln!(self.asm, "    ljmp {done_lbl}").unwrap();
+                    writeln!(self.asm, "{next_lbl}:").unwrap();
+                }
+                writeln!(self.asm, "{full_lbl}:").unwrap();
+                self.emit_store_region_imm_byte(dloc, 0, 0xFF);
+                writeln!(self.asm, "{done_lbl}:").unwrap();
+            }
+            IrInst::PoolFree {
+                pool_addr,
+                handle,
+                elem_size,
+                capacity,
+                ..
+            } => {
+                let ploc = self.val_loc(fid, *pool_addr);
+                let hloc = self.val_loc(fid, *handle);
+                let psp = self.val_ptr_space(fid, *pool_addr);
+                let elem_bytes = elem_size * capacity;
+                for i in 0..*capacity {
+                    let skip = self.fresh_lbl("pfree_sk");
+                    self.emit_load_region_byte_a(hloc, 0);
+                    writeln!(self.asm, "    cjne a, #0x{:02X}, {skip}", i as u8).unwrap();
+                    let bm_off = elem_bytes + (i >> 3);
+                    let clear_mask = !(1u8 << (i & 7));
+                    self.emit_load_region_u16(ploc, R2, R3);
+                    self.emit_add_r2r3_const(bm_off);
+                    self.emit_read_u8_from_ptr_to_a(psp, None);
+                    writeln!(self.asm, "    anl a, #0x{clear_mask:02X}").unwrap();
+                    self.emit_write_a_to_ptr(psp, None);
+                    writeln!(self.asm, "{skip}:").unwrap();
+                }
+            }
+            IrInst::PoolElemAddr {
+                dst,
+                pool_addr,
+                handle,
+                elem_size,
+                capacity: _,
+                ..
+            } => {
+                let ploc = self.val_loc(fid, *pool_addr);
+                let hloc = self.val_loc(fid, *handle);
+                let dloc = self.val_loc(fid, *dst);
+                let psp = self.val_ptr_space(fid, *pool_addr);
+                self.emit_load_region_byte_rn(hloc, 0, R2);
+                writeln!(self.asm, "    mov r3, #0x00").unwrap();
+                if *elem_size != 1 {
+                    writeln!(self.asm, "    mov r4, #0x{:02X}", (*elem_size & 0xFF) as u8).unwrap();
+                    writeln!(self.asm, "    mov r5, #0x{:02X}", (*elem_size >> 8) as u8).unwrap();
+                    self.used_helpers.insert("__aun_mul16");
+                    writeln!(self.asm, "    lcall __aun_mul16").unwrap();
+                }
+                self.emit_load_region_u16(ploc, R4, R5);
+                writeln!(self.asm, "    mov a, r2").unwrap();
+                writeln!(self.asm, "    add a, r4").unwrap();
+                writeln!(self.asm, "    mov r2, a").unwrap();
+                writeln!(self.asm, "    mov a, r3").unwrap();
+                writeln!(self.asm, "    addc a, r5").unwrap();
+                writeln!(self.asm, "    mov r3, a").unwrap();
+                self.emit_store_region_u16(dloc, R2, R3);
+                let ptl = self.layout.val_ptr_tags.get(&(fid, *pool_addr)).copied();
+                self.copy_val_ptr_tag(fid, *dst, psp, ptl);
+            }
+            IrInst::QueueIsEmpty {
+                dst,
+                queue_addr,
+                elem_size,
+                capacity,
+            } => {
+                let qloc = self.val_loc(fid, *queue_addr);
+                let dloc = self.val_loc(fid, *dst);
+                let qsp = self.val_ptr_space(fid, *queue_addr);
+                let head_off = elem_size * capacity;
+                self.emit_load_region_u16(qloc, R2, R3);
+                self.emit_add_r2r3_const(head_off);
+                self.emit_read_u8_from_ptr_to_a(qsp, None);
+                writeln!(self.asm, "    mov b, a").unwrap();
+                self.emit_load_region_u16(qloc, R2, R3);
+                self.emit_add_r2r3_const(head_off + 1);
+                self.emit_read_u8_from_ptr_to_a(qsp, None);
+                writeln!(self.asm, "    xrl a, b").unwrap();
+                let ne = self.fresh_lbl("qemp_nz");
+                let dn = self.fresh_lbl("qemp_dn");
+                writeln!(self.asm, "    jnz {ne}").unwrap();
+                writeln!(self.asm, "    mov a, #0x01").unwrap();
+                writeln!(self.asm, "    sjmp {dn}").unwrap();
+                writeln!(self.asm, "{ne}:").unwrap();
+                writeln!(self.asm, "    clr a").unwrap();
+                writeln!(self.asm, "{dn}:").unwrap();
+                self.emit_store_region_byte_a(dloc, 0);
+            }
+            IrInst::QueueLen {
+                dst,
+                queue_addr,
+                elem_size,
+                capacity,
+            } => {
+                let qloc = self.val_loc(fid, *queue_addr);
+                let dloc = self.val_loc(fid, *dst);
+                let qsp = self.val_ptr_space(fid, *queue_addr);
+                let head_off = elem_size * capacity;
+                let mask = (*capacity as u8).wrapping_sub(1);
+                self.emit_load_region_u16(qloc, R2, R3);
+                self.emit_add_r2r3_const(head_off);
+                self.emit_read_u8_from_ptr_to_a(qsp, None);
+                writeln!(self.asm, "    mov b, a").unwrap();
+                self.emit_load_region_u16(qloc, R2, R3);
+                self.emit_add_r2r3_const(head_off + 1);
+                self.emit_read_u8_from_ptr_to_a(qsp, None);
+                writeln!(self.asm, "    clr c").unwrap();
+                writeln!(self.asm, "    subb a, b").unwrap();
+                writeln!(self.asm, "    anl a, #0x{mask:02X}").unwrap();
+                self.emit_store_region_byte_a(dloc, 0);
+            }
+            IrInst::QueuePush {
+                dst,
+                queue_addr,
+                val,
+                elem_ty,
+                capacity,
+            } => {
+                let esz = self.program.type_size(elem_ty);
+                let qloc = self.val_loc(fid, *queue_addr);
+                let vloc = self.val_loc(fid, *val);
+                let dloc = self.val_loc(fid, *dst);
+                let qsp = self.val_ptr_space(fid, *queue_addr);
+                let head_off = esz * capacity;
+                let mask = (*capacity as u8).wrapping_sub(1);
+                let full_lbl = self.fresh_lbl("qpush_full");
+                let done_lbl = self.fresh_lbl("qpush_dn");
+
+                // Read head into R4, tail into R5
+                self.emit_load_region_u16(qloc, R2, R3);
+                self.emit_add_r2r3_const(head_off);
+                self.emit_read_u8_from_ptr_to_a(qsp, None);
+                writeln!(self.asm, "    mov r4, a").unwrap();
+                self.emit_load_region_u16(qloc, R2, R3);
+                self.emit_add_r2r3_const(head_off + 1);
+                self.emit_read_u8_from_ptr_to_a(qsp, None);
+                writeln!(self.asm, "    mov r5, a").unwrap();
+                // next_tail = (tail + 1) & mask -> R6
+                writeln!(self.asm, "    inc a").unwrap();
+                writeln!(self.asm, "    anl a, #0x{mask:02X}").unwrap();
+                writeln!(self.asm, "    mov r6, a").unwrap();
+                writeln!(self.asm, "    xrl a, r4").unwrap();
+                writeln!(self.asm, "    jz {full_lbl}").unwrap();
+
+                // slot_addr = queue + tail * esz -> R2:R3 (protect R6!)
+                writeln!(self.asm, "    mov a, r6").unwrap();
+                writeln!(self.asm, "    push acc").unwrap();
+                writeln!(self.asm, "    mov a, r5").unwrap();
+                writeln!(self.asm, "    mov r2, a").unwrap();
+                writeln!(self.asm, "    mov r3, #0x00").unwrap();
+                if esz != 1 {
+                    writeln!(self.asm, "    mov r4, #0x{:02X}", (esz & 0xFF) as u8).unwrap();
+                    writeln!(self.asm, "    mov r5, #0x{:02X}", (esz >> 8) as u8).unwrap();
+                    self.used_helpers.insert("__aun_mul16");
+                    writeln!(self.asm, "    lcall __aun_mul16").unwrap();
+                }
+                self.emit_load_region_u16(qloc, R4, R5);
+                writeln!(self.asm, "    mov a, r2").unwrap();
+                writeln!(self.asm, "    add a, r4").unwrap();
+                writeln!(self.asm, "    mov r2, a").unwrap();
+                writeln!(self.asm, "    mov a, r3").unwrap();
+                writeln!(self.asm, "    addc a, r5").unwrap();
+                writeln!(self.asm, "    mov r3, a").unwrap();
+                self.emit_store_to_ptr(qsp, None, vloc, esz);
+
+                // Write tail = next_tail
+                self.emit_load_region_u16(qloc, R2, R3);
+                self.emit_add_r2r3_const(head_off + 1);
+                writeln!(self.asm, "    pop acc").unwrap();
+                self.emit_write_a_to_ptr(qsp, None);
+                self.emit_store_region_imm_byte(dloc, 0, 1);
+                writeln!(self.asm, "    ljmp {done_lbl}").unwrap();
+                writeln!(self.asm, "{full_lbl}:").unwrap();
+                self.emit_store_region_imm_byte(dloc, 0, 0);
+                writeln!(self.asm, "{done_lbl}:").unwrap();
+            }
+            IrInst::QueuePop {
+                dst,
+                queue_addr,
+                out_addr,
+                elem_size,
+                capacity,
+            } => {
+                let qloc = self.val_loc(fid, *queue_addr);
+                let oloc = self.val_loc(fid, *out_addr);
+                let dloc = self.val_loc(fid, *dst);
+                let qsp = self.val_ptr_space(fid, *queue_addr);
+                let osp = self.val_ptr_space(fid, *out_addr);
+                let head_off = elem_size * capacity;
+                let mask = (*capacity as u8).wrapping_sub(1);
+                let emp_lbl = self.fresh_lbl("qpop_emp");
+                let dn_lbl = self.fresh_lbl("qpop_dn");
+
+                self.emit_load_region_u16(qloc, R2, R3);
+                self.emit_add_r2r3_const(head_off);
+                self.emit_read_u8_from_ptr_to_a(qsp, None);
+                writeln!(self.asm, "    mov r4, a").unwrap();
+                self.emit_load_region_u16(qloc, R2, R3);
+                self.emit_add_r2r3_const(head_off + 1);
+                self.emit_read_u8_from_ptr_to_a(qsp, None);
+                writeln!(self.asm, "    xrl a, r4").unwrap();
+                writeln!(self.asm, "    jz {emp_lbl}").unwrap();
+
+                // Copy element at head (`r4`) to `*out_addr`
+                writeln!(self.asm, "    mov a, r4").unwrap();
+                writeln!(self.asm, "    push acc").unwrap();
+                writeln!(self.asm, "    mov r2, a").unwrap();
+                writeln!(self.asm, "    mov r3, #0x00").unwrap();
+                if *elem_size != 1 {
+                    writeln!(self.asm, "    mov r4, #0x{:02X}", (*elem_size & 0xFF) as u8)
+                        .unwrap();
+                    writeln!(self.asm, "    mov r5, #0x{:02X}", (*elem_size >> 8) as u8)
+                        .unwrap();
+                    self.used_helpers.insert("__aun_mul16");
+                    writeln!(self.asm, "    lcall __aun_mul16").unwrap();
+                }
+                self.emit_load_region_u16(qloc, R4, R5);
+                writeln!(self.asm, "    mov a, r2").unwrap();
+                writeln!(self.asm, "    add a, r4").unwrap();
+                writeln!(self.asm, "    mov r2, a").unwrap();
+                writeln!(self.asm, "    mov a, r3").unwrap();
+                writeln!(self.asm, "    addc a, r5").unwrap();
+                writeln!(self.asm, "    mov r3, a").unwrap();
+                self.emit_load_region_u16(oloc, R4, R5);
+                writeln!(self.asm, "    mov r6, #0x{:02X}", (*elem_size & 0xFF) as u8).unwrap();
+                writeln!(self.asm, "    mov r7, #0x{:02X}", (*elem_size >> 8) as u8).unwrap();
+                match (qsp, osp) {
+                    (PtrSpace::Code, PtrSpace::XData) => {
+                        self.used_helpers.insert("__aun_memcpy_cx");
+                        writeln!(self.asm, "    lcall __aun_memcpy_cx").unwrap();
+                    }
+                    _ => {
+                        self.used_helpers.insert("__aun_memcpy_xx");
+                        writeln!(self.asm, "    lcall __aun_memcpy_xx").unwrap();
+                    }
+                }
+                // Advance head
+                self.emit_load_region_u16(qloc, R2, R3);
+                self.emit_add_r2r3_const(head_off);
+                writeln!(self.asm, "    pop acc").unwrap();
+                writeln!(self.asm, "    inc a").unwrap();
+                writeln!(self.asm, "    anl a, #0x{mask:02X}").unwrap();
+                self.emit_write_a_to_ptr(qsp, None);
+                self.emit_store_region_imm_byte(dloc, 0, 1);
+                writeln!(self.asm, "    ljmp {dn_lbl}").unwrap();
+                writeln!(self.asm, "{emp_lbl}:").unwrap();
+                self.emit_store_region_imm_byte(dloc, 0, 0);
+                writeln!(self.asm, "{dn_lbl}:").unwrap();
+            }
+            IrInst::Check { cond, .. } => {
+                let cloc=self.val_loc(fid,*cond);let ok=self.fresh_lbl("bcd_check_ok");
+                self.emit_load_region_byte_a(cloc,0);
+                writeln!(self.asm,"    jnz {ok}\n    sjmp $\n{ok}:").unwrap();
+            }
+            IrInst::Assert { cond, kind, .. } => {
+                let keep = match kind {
+                    aun_ir::AssertKind::User => self.opts.check_asserts,
+                    aun_ir::AssertKind::Range => self.opts.check_range,
+                    aun_ir::AssertKind::Bounds => self.opts.check_bounds,
+                };
+                if keep {
+                    let cloc = self.val_loc(fid, *cond);
+                    let ok = self.fresh_lbl("assert_ok");
+                    self.emit_load_region_byte_a(cloc, 0);
+                    writeln!(self.asm, "    jnz {ok}").unwrap();
+                    writeln!(self.asm, "    sjmp $").unwrap();
+                    writeln!(self.asm, "{ok}:").unwrap();
+                }
+            }
+            IrInst::Panic { .. } => {
+                writeln!(self.asm, "    sjmp $").unwrap();
+            }
+            IrInst::BankEnter { .. } | IrInst::BankExit { .. } | IrInst::Phi { .. } => {}
+            other => {
+                return Err(format!("unsupported IR instruction on MCS-51: {other:?}"));
+            }
+        }
+        Ok(())
+    }
+
+}
