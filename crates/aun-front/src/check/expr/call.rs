@@ -29,18 +29,39 @@ impl<'a> FnLowerer<'a> {
 
                 // Built-in port I/O intrinsics: io_out(port, val) / io_in(port)
                 if let ExprKind::Ident(name) = &callee.kind {
-                    if matches!(name.as_str(), "__aun_bcd_byte_add" | "__aun_bcd_byte_sub" | "__aun_bcd_chain_add" | "__aun_bcd_chain_sub"
-                        | "__aun_bcd_shift_left" | "__aun_bcd_shift_right"
-                        | "__aun_bcd_valid" | "__aun_bcd_overflow")
-                    {
+                    if matches!(
+                        name.as_str(),
+                        "__aun_bcd_byte_add"
+                            | "__aun_bcd_byte_sub"
+                            | "__aun_bcd_chain_add"
+                            | "__aun_bcd_chain_sub"
+                            | "__aun_bcd_shift_left"
+                            | "__aun_bcd_shift_right"
+                            | "__aun_bcd_valid"
+                            | "__aun_bcd_overflow"
+                    ) {
                         return self.bcd_intrinsic(name, args, expr.span);
+                    }
+                    if name == "likely" || name == "unlikely" {
+                        if args.len() != 1 {
+                            self.checker.error(
+                                format!("`{name}()` expects exactly 1 `bool` argument"),
+                                expr.span,
+                            );
+                            return None;
+                        }
+                        let (val, ty) = self.lower_expr(&args[0], Some(&IrType::Bool))?;
+                        if ty != IrType::Bool {
+                            self.checker
+                                .error(format!("`{name}()` argument must be `bool`"), args[0].span);
+                            return None;
+                        }
+                        return Some((val, IrType::Bool));
                     }
                     if name == "recursion_budget_ok" {
                         if !args.is_empty() {
-                            self.checker.error(
-                                "`recursion_budget_ok()` takes no arguments",
-                                expr.span,
-                            );
+                            self.checker
+                                .error("`recursion_budget_ok()` takes no arguments", expr.span);
                             return None;
                         }
                         let Some((gid, max_depth, entered_slot_opt)) = self.rdepth_active else {
@@ -199,8 +220,10 @@ impl<'a> FnLowerer<'a> {
                             return None;
                         }
                         if args.len() != 2 {
-                            self.checker
-                                .error("`io_out` expects 2 arguments (port: u8, val: u8)", expr.span);
+                            self.checker.error(
+                                "`io_out` expects 2 arguments (port: u8, val: u8)",
+                                expr.span,
+                            );
                             return None;
                         }
                         let (p, _) = self.lower_expr(&args[0], Some(&IrType::Int(IntType::U8)))?;
@@ -310,8 +333,10 @@ impl<'a> FnLowerer<'a> {
                     }
                     if name == "addr_of" {
                         if args.len() != 1 {
-                            self.checker
-                                .error("`addr_of` expects 1 lvalue or function argument", expr.span);
+                            self.checker.error(
+                                "`addr_of` expects 1 lvalue or function argument",
+                                expr.span,
+                            );
                             return None;
                         }
                         if let ExprKind::Ident(ref fname) = args[0].kind
@@ -401,7 +426,9 @@ impl<'a> FnLowerer<'a> {
                         return Some((0, IrType::Unit));
                     }
 
-                    if self.lookup_var(name).is_some_and(|v| matches!(v.ty, IrType::FnPtr(_)))
+                    if self
+                        .lookup_var(name)
+                        .is_some_and(|v| matches!(v.ty, IrType::FnPtr(_)))
                         || self
                             .checker
                             .global_ids
@@ -423,9 +450,12 @@ impl<'a> FnLowerer<'a> {
                 }
 
                 // Fixed-point / FnPtr / VolatileRef constructor path: q8_8::from_raw(x) / SfxFn::from_raw(x) / Machine::new()
-                if let ExprKind::Path(segs) = &callee.kind && segs.len() == 2 {
+                if let ExprKind::Path(segs) = &callee.kind
+                    && segs.len() == 2
+                {
                     if segs[1] == "from_raw"
-                        && let Some((alias_ty, _)) = self.checker.type_aliases.get(&segs[0]).cloned()
+                        && let Some((alias_ty, _)) =
+                            self.checker.type_aliases.get(&segs[0]).cloned()
                         && matches!(alias_ty, IrType::FnPtr(_) | IrType::VolatileRef { .. })
                     {
                         if self.unsafe_depth == 0 {
@@ -448,10 +478,7 @@ impl<'a> FnLowerer<'a> {
                         let (av, at) = self.lower_expr(&args[0], Some(&u16t))?;
                         if at != u16t {
                             self.checker.error(
-                                format!(
-                                    "`{}::from_raw` expects `u16`, found `{at:?}`",
-                                    segs[0]
-                                ),
+                                format!("`{}::from_raw` expects `u16`, found `{at:?}`", segs[0]),
                                 args[0].span,
                             );
                             return None;
@@ -471,9 +498,11 @@ impl<'a> FnLowerer<'a> {
                         );
                     }
                     if segs[1] == "from_raw" {
-                        let target_ty =
-                            self.checker
-                                .resolve_type(&TypeExpr::Named(segs[0].clone()), expr.span, false);
+                        let target_ty = self.checker.resolve_type(
+                            &TypeExpr::Named(segs[0].clone()),
+                            expr.span,
+                            false,
+                        );
                         if let IrType::Fixed { base, .. } = target_ty {
                             if args.len() != 1 {
                                 self.checker
@@ -555,10 +584,8 @@ impl<'a> FnLowerer<'a> {
                         }
                         // Call initial state's ancestor chain `on_enter` hooks top-down.
                         for anc_id in mdef.ancestors(mdef.initial_state) {
-                            if let Some(enter_fn) = mdef
-                                .states
-                                .get(anc_id as usize)
-                                .and_then(|s| s.on_enter)
+                            if let Some(enter_fn) =
+                                mdef.states.get(anc_id as usize).and_then(|s| s.on_enter)
                             {
                                 self.emit(IrInst::Call {
                                     dst: None,
@@ -575,8 +602,7 @@ impl<'a> FnLowerer<'a> {
                     return self.lower_fn_ptr_call(fp_val, sig_id, args, expr.span);
                 }
 
-                self.checker
-                    .error("unsupported call target", expr.span);
+                self.checker.error("unsupported call target", expr.span);
                 None
             }
             _ => unreachable!("unexpected expr kind in lower_call_expr"),
@@ -676,8 +702,7 @@ impl<'a> FnLowerer<'a> {
             );
         }
         if sig.ret_ty.is_aggregate() {
-            let ret_slot =
-                self.alloc_local_slot("__sret_tmp".into(), sig.ret_ty.clone(), true);
+            let ret_slot = self.alloc_local_slot("__sret_tmp".into(), sig.ret_ty.clone(), true);
             let ret_addr = self.fresh_val();
             self.emit(IrInst::AddrLocal {
                 dst: ret_addr,
@@ -948,7 +973,10 @@ impl<'a> FnLowerer<'a> {
                 4 => "DEHL",
                 _ => {
                     self.checker.error(
-                        format!("Aun function `{name}` return type `{:?}` is not register-returned", fn_sig.ret_ty),
+                        format!(
+                            "Aun function `{name}` return type `{:?}` is not register-returned",
+                            fn_sig.ret_ty
+                        ),
                         span,
                     );
                     return None;
@@ -983,12 +1011,8 @@ impl<'a> FnLowerer<'a> {
         if let Some(target_cs) = &target.clobbers {
             // Aun functions may clobber caller-saved registers AF, BC, DE, HL (IX is preserved
             // for address-taken functions).
-            let needed = Self::reg_clobber_bits(&[
-                "AF".into(),
-                "BC".into(),
-                "DE".into(),
-                "HL".into(),
-            ]);
+            let needed =
+                Self::reg_clobber_bits(&["AF".into(), "BC".into(), "DE".into(), "HL".into()]);
             let tbits = Self::reg_clobber_bits(target_cs);
             if (needed & !tbits) != 0 {
                 self.checker.error(
@@ -1118,11 +1142,8 @@ impl<'a> FnLowerer<'a> {
                     if self_ty.is_aggregate() {
                         val
                     } else {
-                        let tmp = self.alloc_local_slot(
-                            "__recv_tmp".into(),
-                            self_ty.clone(),
-                            false,
-                        );
+                        let tmp =
+                            self.alloc_local_slot("__recv_tmp".into(), self_ty.clone(), false);
                         let addr = self.fresh_val();
                         self.emit(IrInst::AddrLocal {
                             dst: addr,
@@ -1250,7 +1271,11 @@ impl<'a> FnLowerer<'a> {
         {
             let ef = self.checker.program.externs[ef_id as usize].clone();
             for req_bank in &ef.requires_banks {
-                self.check_bank_mapped(req_bank, &format!("calling `#[fixed_mul]` `{}`", ef.name), span);
+                self.check_bank_mapped(
+                    req_bank,
+                    &format!("calling `#[fixed_mul]` `{}`", ef.name),
+                    span,
+                );
             }
             if ef.requires_di && !self.irq_disabled {
                 self.checker.error(
@@ -1301,8 +1326,7 @@ impl<'a> FnLowerer<'a> {
         let site_id = self.checker.program.intern_site(span);
         let out_range = if !is_cmp
             && let IrType::Int(it) = lty
-            && let (Some(lr), Some(rr)) =
-                (self.val_range(lval, &lty), self.val_range(rval, &rty))
+            && let (Some(lr), Some(rr)) = (self.val_range(lval, &lty), self.val_range(rval, &rty))
         {
             Some(IntRange::eval_binop(op, mode, it, lr, rr))
         } else {
@@ -1473,18 +1497,18 @@ impl<'a> FnLowerer<'a> {
                     });
                     a
                 };
-                let next_eq_bb = if i + 1 < len {
-                    self.new_block()
-                } else {
-                    eq_bb
-                };
+                let next_eq_bb = if i + 1 < len { self.new_block() } else { eq_bb };
                 if let IrType::Array {
                     elem: inner,
                     len: inner_len,
                 } = elem
                 {
                     self.emit_array_eq_cond(
-                        (la, ra), (inner, *inner_len), false, (next_eq_bb, ne_bb), span,
+                        (la, ra),
+                        (inner, *inner_len),
+                        false,
+                        (next_eq_bb, ne_bb),
+                        span,
                     );
                 } else {
                     let lv = self.fresh_val();
@@ -1606,7 +1630,13 @@ impl<'a> FnLowerer<'a> {
             len: inner_len,
         } = elem
         {
-            self.emit_array_eq_cond((la, ra), (inner, *inner_len), false, (latch_bb, ne_bb), span);
+            self.emit_array_eq_cond(
+                (la, ra),
+                (inner, *inner_len),
+                false,
+                (latch_bb, ne_bb),
+                span,
+            );
         } else {
             let lv = self.fresh_val();
             self.emit(IrInst::LoadPtr {

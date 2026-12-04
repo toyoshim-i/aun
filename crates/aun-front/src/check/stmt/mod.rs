@@ -254,7 +254,12 @@ impl<'a> FnLowerer<'a> {
         let mut rdepth_skip_first_stmt = false;
         if let Some(&(gid, max_depth)) = self.checker.reentrant_depth_globals.get(&fid_for_rdepth) {
             if let Some(reject_block) = extract_enforced_recursion_entry_guard(&f.body) {
-                if let Some(b) = self.checker.program.reentrant_budgets.get_mut(&fid_for_rdepth) {
+                if let Some(b) = self
+                    .checker
+                    .program
+                    .reentrant_budgets
+                    .get_mut(&fid_for_rdepth)
+                {
                     b.enforced = true;
                 }
                 let gaddr = self.fresh_val();
@@ -367,7 +372,8 @@ impl<'a> FnLowerer<'a> {
                         inner: Box::new(ty.clone()),
                     },
                 });
-                let slot = self.alloc_local_slot(format!("__bcd_param_{}", p.name), ty.clone(), false);
+                let slot =
+                    self.alloc_local_slot(format!("__bcd_param_{}", p.name), ty.clone(), false);
                 let dst = self.fresh_val();
                 self.emit(IrInst::AddrLocal { dst, slot });
                 self.emit_aggregate_copy_to_addr(dst, src, &ty);
@@ -405,7 +411,10 @@ impl<'a> FnLowerer<'a> {
                     }
                     None => {
                         self.checker.error(
-                            format!("function `{}` must return a value of type `{agg_ty:?}`", f.name),
+                            format!(
+                                "function `{}` must return a value of type `{agg_ty:?}`",
+                                f.name
+                            ),
                             f.span,
                         );
                         self.emit_return(None);
@@ -418,7 +427,9 @@ impl<'a> FnLowerer<'a> {
         let ret_ty = self.logical_ret_ty();
         let fid = self.func().id;
         let ret_range = self.checker.fn_ret_ranges.get(&fid).copied();
-        let prev_exp_range = self.expected_range.replace(ret_range.unwrap_or(IntRange::new(0, 0)));
+        let prev_exp_range = self
+            .expected_range
+            .replace(ret_range.unwrap_or(IntRange::new(0, 0)));
         if ret_range.is_none() {
             self.expected_range = None;
         }
@@ -438,7 +449,10 @@ impl<'a> FnLowerer<'a> {
                 Some((val, ty)) => {
                     if ret_ty != IrType::Unit && ty != ret_ty && ty != IrType::Never {
                         self.checker.error(
-                            format!("function `{}` returns `{ty:?}`, expected `{ret_ty:?}`", f.name),
+                            format!(
+                                "function `{}` returns `{ty:?}`, expected `{ret_ty:?}`",
+                                f.name
+                            ),
                             f.span,
                         );
                     } else if ty != IrType::Never {
@@ -453,7 +467,10 @@ impl<'a> FnLowerer<'a> {
                 None => {
                     if ret_ty != IrType::Unit {
                         self.checker.error(
-                            format!("function `{}` must return a value of type `{ret_ty:?}`", f.name),
+                            format!(
+                                "function `{}` must return a value of type `{ret_ty:?}`",
+                                f.name
+                            ),
                             f.span,
                         );
                     }
@@ -463,7 +480,11 @@ impl<'a> FnLowerer<'a> {
         }
     }
 
-    pub(super) fn lower_block(&mut self, block: &Block, expected: Option<&IrType>) -> Option<(ValueId, IrType)> {
+    pub(super) fn lower_block(
+        &mut self,
+        block: &Block,
+        expected: Option<&IrType>,
+    ) -> Option<(ValueId, IrType)> {
         self.scopes.push(HashMap::new());
         for stmt in &block.stmts {
             if self.is_terminated() {
@@ -509,8 +530,9 @@ impl<'a> FnLowerer<'a> {
         if !same_pure_place(target, src_expr) {
             return false;
         }
-        let (resolved_ty, resolved_range) =
-            self.checker.resolve_type_with_range(cast_ty, value.span, true);
+        let (resolved_ty, resolved_range) = self
+            .checker
+            .resolve_type_with_range(cast_ty, value.span, true);
         if resolved_ty != *target_ty {
             return false;
         }
@@ -694,9 +716,7 @@ impl<'a> FnLowerer<'a> {
                 let slot = self.alloc_local(name.clone(), final_ty.clone(), *mutable);
                 if let Some(r) = declared_range {
                     self.local_ranges.insert(slot, r);
-                } else if !*mutable
-                    && let Some(&r) = self.val_ranges.get(&val)
-                {
+                } else if !*mutable && let Some(&r) = self.val_ranges.get(&val) {
                     self.local_ranges.insert(slot, r);
                 }
                 if final_ty.is_scalar() {
@@ -721,7 +741,8 @@ impl<'a> FnLowerer<'a> {
                     && v.ty.is_scalar()
                 {
                     if !v.mutable {
-                        self.checker.error("cannot assign to immutable place", *span);
+                        self.checker
+                            .error("cannot assign to immutable place", *span);
                         return;
                     }
                     let target_range = self.local_ranges.get(&v.slot).copied();
@@ -738,7 +759,10 @@ impl<'a> FnLowerer<'a> {
                     };
                     if rhs_ty != v.ty && rhs_ty != IrType::Never {
                         self.checker.error(
-                            format!("type mismatch in assignment: expected `{:?}`, found `{rhs_ty:?}`", v.ty),
+                            format!(
+                                "type mismatch in assignment: expected `{:?}`, found `{rhs_ty:?}`",
+                                v.ty
+                            ),
                             *span,
                         );
                         return;
@@ -786,64 +810,64 @@ impl<'a> FnLowerer<'a> {
                     });
                     return;
                 }
-                let (addr, target_ty, is_mut, is_volatile) =
-                    if let ExprKind::Field { base, field } = &target.kind {
-                        if let Some(soa_res) =
-                            self.try_lower_soa_field_lvalue(base, field, target.span)
-                        {
-                            let Some(res) = soa_res else {
-                                return;
-                            };
-                            res
-                        } else {
-                            let Some((base_addr, base_ty, b_mut, b_vol)) =
-                                self.lower_field_base(base)
-                            else {
-                                return;
-                            };
-                            if let IrType::Struct(sid) = base_ty
-                                && let Some(bfields) = self.checker.bit_structs.get(&sid).cloned()
-                            {
-                                if !b_mut {
-                                    self.checker.error("cannot assign to immutable place", *span);
-                                    return;
-                                }
-                                let Some(bf) = bfields.iter().find(|f| &f.name == field).cloned()
-                                else {
-                                    let sname =
-                                        self.checker.program.structs[sid as usize].name.clone();
-                                    self.checker.error(
-                                        format!("struct `{sname}` has no field `{field}`"),
-                                        target.span,
-                                    );
-                                    return;
-                                };
-                                self.lower_bitfield_assign(
-                                    base_addr, &bf, *op, value, b_vol, *span,
-                                );
-                                return;
-                            }
-                            let Some(res) = self.resolve_field_lvalue(
-                                base,
-                                base_addr,
-                                base_ty,
-                                b_mut,
-                                b_vol,
-                                field,
-                                target.span,
-                            ) else {
-                                return;
-                            };
-                            res
-                        }
-                    } else {
-                        let Some(res) = self.lower_lvalue_ext(target) else {
+                let (addr, target_ty, is_mut, is_volatile) = if let ExprKind::Field {
+                    base,
+                    field,
+                } = &target.kind
+                {
+                    if let Some(soa_res) = self.try_lower_soa_field_lvalue(base, field, target.span)
+                    {
+                        let Some(res) = soa_res else {
                             return;
                         };
                         res
+                    } else {
+                        let Some((base_addr, base_ty, b_mut, b_vol)) = self.lower_field_base(base)
+                        else {
+                            return;
+                        };
+                        if let IrType::Struct(sid) = base_ty
+                            && let Some(bfields) = self.checker.bit_structs.get(&sid).cloned()
+                        {
+                            if !b_mut {
+                                self.checker
+                                    .error("cannot assign to immutable place", *span);
+                                return;
+                            }
+                            let Some(bf) = bfields.iter().find(|f| &f.name == field).cloned()
+                            else {
+                                let sname = self.checker.program.structs[sid as usize].name.clone();
+                                self.checker.error(
+                                    format!("struct `{sname}` has no field `{field}`"),
+                                    target.span,
+                                );
+                                return;
+                            };
+                            self.lower_bitfield_assign(base_addr, &bf, *op, value, b_vol, *span);
+                            return;
+                        }
+                        let Some(res) = self.resolve_field_lvalue(
+                            base,
+                            base_addr,
+                            base_ty,
+                            b_mut,
+                            b_vol,
+                            field,
+                            target.span,
+                        ) else {
+                            return;
+                        };
+                        res
+                    }
+                } else {
+                    let Some(res) = self.lower_lvalue_ext(target) else {
+                        return;
                     };
+                    res
+                };
                 if !is_mut {
-                    self.checker.error("cannot assign to immutable place", *span);
+                    self.checker
+                        .error("cannot assign to immutable place", *span);
                     return;
                 }
                 if !is_volatile
@@ -883,9 +907,12 @@ impl<'a> FnLowerer<'a> {
                     let Some((rhs, rty)) = self.lower_expr(value, Some(&exp)) else {
                         return;
                     };
-                    if let Some((out, _)) =
-                        self.bcd_binary((addr, digits), (rhs, rty), (bin, ArithMode::Checked), *span)
-                    {
+                    if let Some((out, _)) = self.bcd_binary(
+                        (addr, digits),
+                        (rhs, rty),
+                        (bin, ArithMode::Checked),
+                        *span,
+                    ) {
                         self.emit_aggregate_copy_to_addr(addr, out, &target_ty);
                     }
                     return;
@@ -993,10 +1020,8 @@ impl<'a> FnLowerer<'a> {
                             }
                         }
                         None => {
-                            self.checker.error(
-                                format!("missing return value of type `{agg_ty:?}`"),
-                                *span,
-                            );
+                            self.checker
+                                .error(format!("missing return value of type `{agg_ty:?}`"), *span);
                             self.unwind_bank_scopes(0);
                             self.emit_return(None);
                         }
@@ -1033,10 +1058,8 @@ impl<'a> FnLowerer<'a> {
                     }
                     None => {
                         if ret_ty != IrType::Unit {
-                            self.checker.error(
-                                format!("missing return value of type `{ret_ty:?}`"),
-                                *span,
-                            );
+                            self.checker
+                                .error(format!("missing return value of type `{ret_ty:?}`"), *span);
                         }
                         self.unwind_bank_scopes(0);
                         self.emit_return(None);
@@ -1074,7 +1097,13 @@ impl<'a> FnLowerer<'a> {
                 self.set_term(Terminator::Goto(cond_bb));
 
                 self.cur_bb = cond_bb;
-                self.lower_cond(cond, body_bb, exit_bb, "`while` condition must be `bool`", *span);
+                self.lower_cond(
+                    cond,
+                    body_bb,
+                    exit_bb,
+                    "`while` condition must be `bool`",
+                    *span,
+                );
 
                 self.cur_bb = body_bb;
                 self.loop_stack.push((cond_bb, exit_bb));
@@ -1120,7 +1149,9 @@ impl<'a> FnLowerer<'a> {
                 };
                 if sty != ety {
                     self.checker.error(
-                        format!("`for` range bounds must have identical types (`{sty:?}` vs `{ety:?}`)"),
+                        format!(
+                            "`for` range bounds must have identical types (`{sty:?}` vs `{ety:?}`)"
+                        ),
                         *span,
                     );
                     return;
@@ -1233,8 +1264,15 @@ impl<'a> FnLowerer<'a> {
                 self.scopes.pop();
                 self.cur_bb = exit_bb;
             }
-            Stmt::ForBcd { var, value, msd, padded, body, max_iters, span } =>
-                self.lower_for_bcd(var, value, (*msd, *padded), body, *max_iters, *span),
+            Stmt::ForBcd {
+                var,
+                value,
+                msd,
+                padded,
+                body,
+                max_iters,
+                span,
+            } => self.lower_for_bcd(var, value, (*msd, *padded), body, *max_iters, *span),
             Stmt::ForPool {
                 var,
                 pool,
@@ -1261,11 +1299,16 @@ impl<'a> FnLowerer<'a> {
         let method = if by_ref { "iter_mut" } else { "iter_handles" };
         let is_place = matches!(
             pool.kind,
-            ExprKind::Ident(_) | ExprKind::Field { .. } | ExprKind::Index { .. } | ExprKind::Deref(_)
+            ExprKind::Ident(_)
+                | ExprKind::Field { .. }
+                | ExprKind::Index { .. }
+                | ExprKind::Deref(_)
         );
         if !is_place {
-            self.checker
-                .error(format!("`.{method}()` requires a `Pool` variable"), pool.span);
+            self.checker.error(
+                format!("`.{method}()` requires a `Pool` variable"),
+                pool.span,
+            );
             return;
         }
         let Some((mut addr, mut ty, mut is_mut, mut is_vol)) = self.lower_lvalue_ext(pool) else {
@@ -1276,7 +1319,10 @@ impl<'a> FnLowerer<'a> {
             self.emit(IrInst::LoadPtr {
                 dst: loaded,
                 addr,
-                ty: IrType::Ref { mutable, inner: inner.clone() },
+                ty: IrType::Ref {
+                    mutable,
+                    inner: inner.clone(),
+                },
                 volatile: is_vol,
             });
             (addr, ty, is_mut, is_vol) = (loaded, *inner, mutable, false);
@@ -1301,21 +1347,35 @@ impl<'a> FnLowerer<'a> {
         };
         let site_id = self.checker.program.intern_site(span);
         let u8_ty = IrType::Int(IntType::U8);
-        let pool_ty = IrType::Ref { mutable: is_mut, inner: Box::new(ty) };
+        let pool_ty = IrType::Ref {
+            mutable: is_mut,
+            inner: Box::new(ty),
+        };
         let var_ty = if by_ref {
-            IrType::Ref { mutable: true, inner: elem.clone() }
+            IrType::Ref {
+                mutable: true,
+                inner: elem.clone(),
+            }
         } else {
             IrType::Handle(elem.clone())
         };
 
         self.scopes.push(HashMap::new());
         let pool_slot = self.alloc_local_slot(format!("__pool_{var}"), pool_ty.clone(), false);
-        self.emit(IrInst::StoreLocal { slot: pool_slot, val: addr, ty: pool_ty.clone() });
+        self.emit(IrInst::StoreLocal {
+            slot: pool_slot,
+            val: addr,
+            ty: pool_ty.clone(),
+        });
         let idx_slot = self.alloc_local_slot(format!("__idx_{var}"), u8_ty.clone(), true);
         let mask_slot = self.alloc_local_slot(format!("__mask_{var}"), u8_ty.clone(), true);
         for (slot, init) in [(idx_slot, 0), (mask_slot, 1)] {
             let val = self.emit_u8_const(init);
-            self.emit(IrInst::StoreLocal { slot, val, ty: u8_ty.clone() });
+            self.emit(IrInst::StoreLocal {
+                slot,
+                val,
+                ty: u8_ty.clone(),
+            });
         }
         let var_slot = self.alloc_local(var.to_string(), var_ty.clone(), false);
 
@@ -1333,13 +1393,25 @@ impl<'a> FnLowerer<'a> {
         let idx = self.emit_load_u8(idx_slot);
         let cap = self.emit_u8_const(i64::from(capacity));
         let in_range = self.emit_u8_op(IrBinOp::Lt, idx, cap, site_id);
-        self.set_term(Terminator::Branch { cond: in_range, then_bb: test_bb, else_bb: exit_bb });
+        self.set_term(Terminator::Branch {
+            cond: in_range,
+            then_bb: test_bb,
+            else_bb: exit_bb,
+        });
 
         self.cur_bb = test_bb;
         let base = self.fresh_val();
-        self.emit(IrInst::LoadLocal { dst: base, slot: pool_slot, ty: pool_ty.clone() });
+        self.emit(IrInst::LoadLocal {
+            dst: base,
+            slot: pool_slot,
+            ty: pool_ty.clone(),
+        });
         let bitmap = self.fresh_val();
-        self.emit(IrInst::FieldAddr { dst: bitmap, base, byte_offset: elem_size * capacity });
+        self.emit(IrInst::FieldAddr {
+            dst: bitmap,
+            base,
+            byte_offset: elem_size * capacity,
+        });
         let idx = self.emit_load_u8(idx_slot);
         let three = self.emit_u8_const(3);
         let byte_index = self.emit_u8_op(IrBinOp::Shr, idx, three, site_id);
@@ -1353,12 +1425,21 @@ impl<'a> FnLowerer<'a> {
             site_id,
         });
         let byte = self.fresh_val();
-        self.emit(IrInst::LoadPtr { dst: byte, addr: byte_addr, ty: u8_ty.clone(), volatile: is_vol });
+        self.emit(IrInst::LoadPtr {
+            dst: byte,
+            addr: byte_addr,
+            ty: u8_ty.clone(),
+            volatile: is_vol,
+        });
         let mask = self.emit_load_u8(mask_slot);
         let bit = self.emit_u8_op(IrBinOp::BitAnd, byte, mask, site_id);
         let zero = self.emit_u8_const(0);
         let live = self.emit_u8_op(IrBinOp::Ne, bit, zero, site_id);
-        self.set_term(Terminator::Branch { cond: live, then_bb: body_bb, else_bb: step_bb });
+        self.set_term(Terminator::Branch {
+            cond: live,
+            then_bb: body_bb,
+            else_bb: step_bb,
+        });
 
         self.cur_bb = body_bb;
         let idx = self.emit_load_u8(idx_slot);
@@ -1373,7 +1454,11 @@ impl<'a> FnLowerer<'a> {
             let item = self.fresh_val();
             if by_ref {
                 let base = self.fresh_val();
-                self.emit(IrInst::LoadLocal { dst: base, slot: pool_slot, ty: pool_ty });
+                self.emit(IrInst::LoadLocal {
+                    dst: base,
+                    slot: pool_slot,
+                    ty: pool_ty,
+                });
                 self.emit(IrInst::PoolElemAddr {
                     dst: item,
                     pool_addr: base,
@@ -1383,9 +1468,18 @@ impl<'a> FnLowerer<'a> {
                     site_id,
                 });
             } else {
-                self.emit(IrInst::Cast { dst: item, val: idx, from_ty: u8_ty.clone(), to_ty: var_ty.clone() });
+                self.emit(IrInst::Cast {
+                    dst: item,
+                    val: idx,
+                    from_ty: u8_ty.clone(),
+                    to_ty: var_ty.clone(),
+                });
             }
-            self.emit(IrInst::StoreLocal { slot: var_slot, val: item, ty: var_ty });
+            self.emit(IrInst::StoreLocal {
+                slot: var_slot,
+                val: item,
+                ty: var_ty,
+            });
         }
         self.loop_stack.push((step_bb, exit_bb));
         self.lower_block(body, None);
@@ -1405,7 +1499,11 @@ impl<'a> FnLowerer<'a> {
         let idx = self.emit_load_u8(idx_slot);
         let one = self.emit_u8_const(1);
         let next = self.emit_u8_op(IrBinOp::Add, idx, one, site_id);
-        self.emit(IrInst::StoreLocal { slot: idx_slot, val: next, ty: u8_ty.clone() });
+        self.emit(IrInst::StoreLocal {
+            slot: idx_slot,
+            val: next,
+            ty: u8_ty.clone(),
+        });
         // Rotate the bit mask left so it wraps back to bit 0 at each bitmap byte.
         let mask = self.emit_load_u8(mask_slot);
         let one = self.emit_u8_const(1);
@@ -1413,7 +1511,11 @@ impl<'a> FnLowerer<'a> {
         let high = self.emit_u8_op(IrBinOp::Shl, mask, one, site_id);
         let low = self.emit_u8_op(IrBinOp::Shr, mask, seven, site_id);
         let rotated = self.emit_u8_op(IrBinOp::BitOr, high, low, site_id);
-        self.emit(IrInst::StoreLocal { slot: mask_slot, val: rotated, ty: u8_ty });
+        self.emit(IrInst::StoreLocal {
+            slot: mask_slot,
+            val: rotated,
+            ty: u8_ty,
+        });
         self.set_term(Terminator::Goto(cond_bb));
 
         self.scopes.pop();
@@ -1422,17 +1524,31 @@ impl<'a> FnLowerer<'a> {
 
     pub(super) fn emit_u8_const(&mut self, val: i64) -> ValueId {
         let dst = self.fresh_val();
-        self.emit(IrInst::ConstInt { dst, ty: IrType::Int(IntType::U8), val });
+        self.emit(IrInst::ConstInt {
+            dst,
+            ty: IrType::Int(IntType::U8),
+            val,
+        });
         dst
     }
 
     pub(super) fn emit_load_u8(&mut self, slot: SlotId) -> ValueId {
         let dst = self.fresh_val();
-        self.emit(IrInst::LoadLocal { dst, slot, ty: IrType::Int(IntType::U8) });
+        self.emit(IrInst::LoadLocal {
+            dst,
+            slot,
+            ty: IrType::Int(IntType::U8),
+        });
         dst
     }
 
-    pub(super) fn emit_u8_op(&mut self, op: IrBinOp, lhs: ValueId, rhs: ValueId, site_id: u16) -> ValueId {
+    pub(super) fn emit_u8_op(
+        &mut self,
+        op: IrBinOp,
+        lhs: ValueId,
+        rhs: ValueId,
+        site_id: u16,
+    ) -> ValueId {
         let dst = self.fresh_val();
         self.emit(IrInst::BinOp {
             dst,
@@ -1500,7 +1616,12 @@ impl<'a> FnLowerer<'a> {
         }
     }
 
-    pub(super) fn emit_aggregate_copy_to_local(&mut self, dst_slot: SlotId, src_addr: ValueId, ty: &IrType) {
+    pub(super) fn emit_aggregate_copy_to_local(
+        &mut self,
+        dst_slot: SlotId,
+        src_addr: ValueId,
+        ty: &IrType,
+    ) {
         let dst_base = self.fresh_val();
         self.emit(IrInst::AddrLocal {
             dst: dst_base,
@@ -1555,12 +1676,7 @@ impl<'a> FnLowerer<'a> {
                     });
                     Some((addr, gty, gmut, is_vol))
                 } else {
-                    if self
-                        .checker
-                        .state_globals
-                        .keys()
-                        .any(|(_, _, n)| n == name)
-                    {
+                    if self.checker.state_globals.keys().any(|(_, _, n)| n == name) {
                         self.checker.error(
                             format!(
                                 "state-scoped buffer `{name}` cannot be accessed outside its owning state subtree"
@@ -1625,7 +1741,10 @@ impl<'a> FnLowerer<'a> {
                                 });
                                 (loaded, *inner, mutable, false)
                             }
-                            ref sty @ (IrType::Slice { mutable: _, ref elem }
+                            ref sty @ (IrType::Slice {
+                                mutable: _,
+                                ref elem,
+                            }
                             | IrType::ConstSlice(ref elem)) => {
                                 let mutable = matches!(sty, IrType::Slice { mutable: true, .. });
                                 let elem = elem.clone();
@@ -1649,12 +1768,7 @@ impl<'a> FnLowerer<'a> {
                                     slice: fat,
                                     ty: ptr_ty,
                                 });
-                                (
-                                    ptr,
-                                    IrType::Array { elem, len: 0 },
-                                    mutable,
-                                    false,
-                                )
+                                (ptr, IrType::Array { elem, len: 0 }, mutable, false)
                             }
                             other => (baddr, other, bmut, bvol),
                         }
@@ -1662,7 +1776,10 @@ impl<'a> FnLowerer<'a> {
                         let (val, ty) = self.lower_expr(base, None)?;
                         match ty {
                             IrType::Ref { mutable, inner } => (val, *inner, mutable, false),
-                            ref sty @ (IrType::Slice { mutable: _, ref elem }
+                            ref sty @ (IrType::Slice {
+                                mutable: _,
+                                ref elem,
+                            }
                             | IrType::ConstSlice(ref elem)) => {
                                 let mutable = matches!(sty, IrType::Slice { mutable: true, .. });
                                 let elem = elem.clone();
@@ -1679,12 +1796,7 @@ impl<'a> FnLowerer<'a> {
                                     slice: val,
                                     ty: ptr_ty,
                                 });
-                                (
-                                    ptr,
-                                    IrType::Array { elem, len: 0 },
-                                    mutable,
-                                    false,
-                                )
+                                (ptr, IrType::Array { elem, len: 0 }, mutable, false)
                             }
                             other => (val, other, false, false),
                         }
@@ -1694,7 +1806,8 @@ impl<'a> FnLowerer<'a> {
                     IrType::Array { elem, len } => {
                         let (idx_val, idx_ty) = self.lower_expr(index, None)?;
                         if !matches!(idx_ty, IrType::Int(_)) {
-                            self.checker.error("array index must be an integer", index.span);
+                            self.checker
+                                .error("array index must be an integer", index.span);
                             return None;
                         }
                         let elem_size = self.checker.program.type_size(&elem);
@@ -1711,10 +1824,8 @@ impl<'a> FnLowerer<'a> {
                         Some((dst, *elem, is_mut, is_vol))
                     }
                     other => {
-                        self.checker.error(
-                            format!("indexing non-array type `{other:?}`"),
-                            expr.span,
-                        );
+                        self.checker
+                            .error(format!("indexing non-array type `{other:?}`"), expr.span);
                         None
                     }
                 }
@@ -1767,7 +1878,39 @@ impl<'a> FnLowerer<'a> {
         err_msg: &str,
         err_span: Span,
     ) {
+        self.lower_cond_with_hint(expr, then_bb, else_bb, err_msg, err_span, None);
+    }
+
+    fn lower_cond_with_hint(
+        &mut self,
+        expr: &Expr,
+        then_bb: BlockId,
+        else_bb: BlockId,
+        err_msg: &str,
+        err_span: Span,
+        hint: Option<BranchHint>,
+    ) {
         match &expr.kind {
+            ExprKind::Call { callee, args } if matches!(&callee.kind, ExprKind::Ident(n) if n == "likely" || n == "unlikely") =>
+            {
+                let name = match &callee.kind {
+                    ExprKind::Ident(n) => n.as_str(),
+                    _ => unreachable!(),
+                };
+                if args.len() != 1 {
+                    self.checker.error(
+                        format!("`{name}()` expects exactly 1 `bool` argument"),
+                        expr.span,
+                    );
+                    return;
+                }
+                let h = if name == "likely" {
+                    BranchHint::Likely
+                } else {
+                    BranchHint::Unlikely
+                };
+                self.lower_cond_with_hint(&args[0], then_bb, else_bb, err_msg, err_span, Some(h));
+            }
             ExprKind::Binary {
                 op: BinOp::And,
                 lhs,
@@ -1775,9 +1918,23 @@ impl<'a> FnLowerer<'a> {
                 ..
             } => {
                 let rhs_bb = self.new_block();
-                self.lower_cond(lhs, rhs_bb, else_bb, "logical operator requires `bool`", lhs.span);
+                self.lower_cond_with_hint(
+                    lhs,
+                    rhs_bb,
+                    else_bb,
+                    "logical operator requires `bool`",
+                    lhs.span,
+                    hint,
+                );
                 self.cur_bb = rhs_bb;
-                self.lower_cond(rhs, then_bb, else_bb, "logical operator requires `bool`", rhs.span);
+                self.lower_cond_with_hint(
+                    rhs,
+                    then_bb,
+                    else_bb,
+                    "logical operator requires `bool`",
+                    rhs.span,
+                    hint,
+                );
             }
             ExprKind::Binary {
                 op: BinOp::Or,
@@ -1786,15 +1943,40 @@ impl<'a> FnLowerer<'a> {
                 ..
             } => {
                 let rhs_bb = self.new_block();
-                self.lower_cond(lhs, then_bb, rhs_bb, "logical operator requires `bool`", lhs.span);
+                let lhs_hint = match hint {
+                    Some(BranchHint::Unlikely) => Some(BranchHint::Unlikely),
+                    _ => None,
+                };
+                self.lower_cond_with_hint(
+                    lhs,
+                    then_bb,
+                    rhs_bb,
+                    "logical operator requires `bool`",
+                    lhs.span,
+                    lhs_hint,
+                );
                 self.cur_bb = rhs_bb;
-                self.lower_cond(rhs, then_bb, else_bb, "logical operator requires `bool`", rhs.span);
+                self.lower_cond_with_hint(
+                    rhs,
+                    then_bb,
+                    else_bb,
+                    "logical operator requires `bool`",
+                    rhs.span,
+                    hint,
+                );
             }
             ExprKind::Unary {
                 op: UnaryOp::Not,
                 expr: inner,
             } => {
-                self.lower_cond(inner, else_bb, then_bb, err_msg, err_span);
+                self.lower_cond_with_hint(
+                    inner,
+                    else_bb,
+                    then_bb,
+                    err_msg,
+                    err_span,
+                    hint.map(BranchHint::inverted),
+                );
             }
             ExprKind::Binary {
                 op: op @ (BinOp::Eq | BinOp::Ne),
@@ -1819,6 +2001,10 @@ impl<'a> FnLowerer<'a> {
                         if cty != IrType::Bool {
                             self.checker.error(err_msg, err_span);
                         }
+                        if let Some(h) = hint {
+                            let cur = self.cur_bb;
+                            self.func_mut().branch_hints.insert(cur, h);
+                        }
                         self.set_term(Terminator::Branch {
                             cond: cval,
                             then_bb,
@@ -1831,6 +2017,10 @@ impl<'a> FnLowerer<'a> {
                 if let Some((cval, cty)) = self.lower_expr(expr, Some(&IrType::Bool)) {
                     if cty != IrType::Bool {
                         self.checker.error(err_msg, err_span);
+                    }
+                    if let Some(h) = hint {
+                        let cur = self.cur_bb;
+                        self.func_mut().branch_hints.insert(cur, h);
                     }
                     self.set_term(Terminator::Branch {
                         cond: cval,
@@ -1848,12 +2038,14 @@ impl<'a> FnLowerer<'a> {
     ) -> Option<(ValueId, IrType, bool, bool)> {
         if matches!(
             expr.kind,
-            ExprKind::Ident(_) | ExprKind::Field { .. } | ExprKind::Index { .. } | ExprKind::Deref(_)
+            ExprKind::Ident(_)
+                | ExprKind::Field { .. }
+                | ExprKind::Index { .. }
+                | ExprKind::Deref(_)
         ) {
             self.lower_lvalue_ext(expr)
         } else {
             None
         }
     }
-
 }

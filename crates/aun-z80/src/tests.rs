@@ -26,6 +26,8 @@ fn compile_and_link_with_external_sdasz80_ffi() {
         param_count: 0,
         is_pub: false,
         inline_hint: Default::default(),
+        is_hot: false,
+        branch_hints: Default::default(),
         locals: vec![],
         ret_ty: IrType::Unit,
         is_test: false,
@@ -116,6 +118,8 @@ fn codegen_phase1_edge_cases_assemble_cleanly() {
         param_count: 2,
         is_pub: true,
         inline_hint: Default::default(),
+        is_hot: false,
+        branch_hints: Default::default(),
         locals: vec![
             LocalSlot {
                 id: 0,
@@ -179,6 +183,8 @@ fn codegen_phase1_edge_cases_assemble_cleanly() {
         param_count: 0,
         is_pub: false,
         inline_hint: Default::default(),
+        is_hot: false,
+        branch_hints: Default::default(),
         locals: vec![],
         ret_ty: IrType::Unit,
         is_test: false,
@@ -447,11 +453,21 @@ fn e2e_phase3_pc88_target_banks_isr_and_overlays() {
 
     // Banked global sits in HighMainRam (0xC000..0xEFFF), while unbanked Uchiguri RAM sits
     // strictly below HighWindow (0xC000) and MainStack (0xBE00) so VramAlu never unmaps locals!
-    let fc = out.globals.iter().find(|g| g.name == "FRAME_COUNT").unwrap();
+    let fc = out
+        .globals
+        .iter()
+        .find(|g| g.name == "FRAME_COUNT")
+        .unwrap();
     assert!((0xC000..=0xEFFF).contains(&fc.addr));
-    assert!(out.ram_end <= 0xBE00, "Uchiguri RAM must stay below MainStack & HighWindow");
+    assert!(
+        out.ram_end <= 0xBE00,
+        "Uchiguri RAM must stay below MainStack & HighWindow"
+    );
 
-    assert!(out.asm_listing.contains("di\n    ld a, 0x80\n    out (0x35), a"));
+    assert!(
+        out.asm_listing
+            .contains("di\n    ld a, 0x80\n    out (0x35), a")
+    );
     assert!(out.asm_listing.contains("reti"));
     // Transition to overlay state invokes hal_load_overlay from resident code
     assert!(out.asm_listing.contains("call hal_load_overlay"));
@@ -461,11 +477,17 @@ fn e2e_phase3_pc88_target_banks_isr_and_overlays() {
     assert_eq!(out.overlays.len(), 2);
     assert_eq!(out.overlays[0].state_name, "Title");
     assert_eq!(out.overlays[0].origin, 0x8000);
-    assert!(out.overlays[0].bin.len() > 4, "Title overlay must contain real method code");
+    assert!(
+        out.overlays[0].bin.len() > 4,
+        "Title overlay must contain real method code"
+    );
     assert!(out.overlays[0].asm_listing.contains("App__Title__update:"));
     assert_eq!(out.overlays[1].state_name, "Stage1");
     assert_eq!(out.overlays[1].origin, 0x8000);
-    assert!(out.overlays[1].bin.len() > 4, "Stage1 overlay must contain real method code");
+    assert!(
+        out.overlays[1].bin.len() > 4,
+        "Stage1 overlay must contain real method code"
+    );
     assert!(out.overlays[1].asm_listing.contains("App__Stage1__update:"));
 }
 
@@ -547,14 +569,13 @@ fn mem_write_fixed_addr_and_extern_static_sdasz80() {
         layout.overlay_base, layout.ram_base,
         "fixed-address and extern statics must consume 0 bytes of __aun_ram globals"
     );
-    assert!(layout
-        .global_entries
-        .iter()
-        .any(|g| g.name == "G_STATE" && g.addr == 0xEC00));
-    assert!(!layout
-        .global_entries
-        .iter()
-        .any(|g| g.name == "_EXT_VAL"));
+    assert!(
+        layout
+            .global_entries
+            .iter()
+            .any(|g| g.name == "G_STATE" && g.addr == 0xEC00)
+    );
+    assert!(!layout.global_entries.iter().any(|g| g.name == "_EXT_VAL"));
 
     let (sdas, _ram_bytes, _max_stack) = compile_z80_sdasz80(
         "hw_test",
@@ -566,10 +587,22 @@ fn mem_write_fixed_addr_and_extern_static_sdasz80() {
     )
     .expect("compile_z80_sdasz80 should succeed");
 
-    assert!(sdas.contains(".globl  _EXT_VAL"), "missing .globl _EXT_VAL:\n{sdas}");
-    assert!(sdas.contains("(0xEC00)"), "expected direct access to 0xEC00:\n{sdas}");
-    assert!(sdas.contains("(0xF3C8)"), "expected direct write to 0xF3C8:\n{sdas}");
-    assert!(sdas.contains("(0xF3CA)"), "expected direct write to 0xF3CA:\n{sdas}");
+    assert!(
+        sdas.contains(".globl  _EXT_VAL"),
+        "missing .globl _EXT_VAL:\n{sdas}"
+    );
+    assert!(
+        sdas.contains("(0xEC00)"),
+        "expected direct access to 0xEC00:\n{sdas}"
+    );
+    assert!(
+        sdas.contains("(0xF3C8)"),
+        "expected direct write to 0xF3C8:\n{sdas}"
+    );
+    assert!(
+        sdas.contains("(0xF3CA)"),
+        "expected direct write to 0xF3CA:\n{sdas}"
+    );
 }
 
 #[test]
@@ -584,7 +617,10 @@ fn trims_unused_aun_ram_tail_and_omits_empty_data_area() {
     let prog0 = aun_front::compile_str(0, src_zero).unwrap();
     let (sdas0, ram0, _) = compile_z80_sdasz80("trim0", &prog0, CompileOptions::release()).unwrap();
     assert_eq!(ram0, 0, "expected 0 trimmed RAM bytes:\n{sdas0}");
-    assert!(!sdas0.contains("__aun_ram:"), "unexpected __aun_ram in:\n{sdas0}");
+    assert!(
+        !sdas0.contains("__aun_ram:"),
+        "unexpected __aun_ram in:\n{sdas0}"
+    );
 
     // 2. Global + unused scratch tail: only live offsets retained; array base Ld16Imm preserves array len
     let src_arr = r#"
@@ -594,8 +630,12 @@ fn trims_unused_aun_ram_tail_and_omits_empty_data_area() {
         }
     "#;
     let prog1 = aun_front::compile_str(0, src_arr).unwrap();
-    let (sdas1, ram1, _) = compile_z80_sdasz80("trim_arr", &prog1, CompileOptions::release()).unwrap();
-    assert!(ram1 >= 4, "array bounds must be preserved by Ld16Imm scan (got {ram1}):\n{sdas1}");
+    let (sdas1, ram1, _) =
+        compile_z80_sdasz80("trim_arr", &prog1, CompileOptions::release()).unwrap();
+    assert!(
+        ram1 >= 4,
+        "array bounds must be preserved by Ld16Imm scan (got {ram1}):\n{sdas1}"
+    );
 }
 
 #[test]
@@ -670,7 +710,10 @@ fn keeps_raw_u16_literals_distinct_from_aun_ram_in_sdasz80() {
         },
     )
     .expect("compile_z80_sdasz80 should succeed");
-    assert!(ram_bytes >= 2, "expected ACC in __aun_ram, got {ram_bytes}:\n{sdas}");
+    assert!(
+        ram_bytes >= 2,
+        "expected ACC in __aun_ram, got {ram_bytes}:\n{sdas}"
+    );
     assert!(
         sdas.contains("#0xC000"),
         "raw literal 0xC000 inside [ram_base, ram_end) must remain #0xC000:\n{sdas}"
@@ -957,7 +1000,11 @@ fn post_inline_static_ix_base_cse_with_branches_and_ref_aliases() {
         .ix_static_elem
         .as_ref()
         .expect("step_ball_post_inline must promote BALLS[bi] to IX");
-    assert_eq!(ise.hoist_param, Some(0), "must hoist bi (slot 0) to prologue");
+    assert_eq!(
+        ise.hoist_param,
+        Some(0),
+        "must hoist bi (slot 0) to prologue"
+    );
     assert!(
         fa.ix_local_slot.is_none(),
         "hoisted static IX must take priority over local __phi slot"
@@ -1007,7 +1054,9 @@ fn signed_i16_cmp_avoids_xor_0x80_in_bin_and_sdasz80() {
 
     for (label, text) in [("bin", &bin_out.asm_listing), ("sdasz80", &sdas)] {
         assert!(
-            !text.contains("xor 0x80") && !text.contains("xor #0x80") && !text.contains("xor\t0x80"),
+            !text.contains("xor 0x80")
+                && !text.contains("xor #0x80")
+                && !text.contains("xor\t0x80"),
             "signed i16 compares must not emit xor 0x80 in {label}:\n{text}"
         );
         assert!(
@@ -1064,8 +1113,8 @@ fn small_array_u8_mul_avoids_mul_hl_helper_and_respects_bounds() {
     let prog = aun_front::compile_str(0, src).expect("front compile");
 
     // Debug mode: bounds checks must still be emitted, while 8-bit inline mul handles SMALL_ARR.
-    let dbg_out = compile_z80_with_options(&prog, &[], CompileOptions::debug())
-        .expect("debug compile");
+    let dbg_out =
+        compile_z80_with_options(&prog, &[], CompileOptions::debug()).expect("debug compile");
     assert!(
         dbg_out.asm_listing.contains("__aun_panic"),
         "debug mode must keep bounds checks on small array"
@@ -1102,9 +1151,8 @@ fn small_array_u8_mul_avoids_mul_hl_helper_and_respects_bounds() {
     let small_prog = aun_front::compile_str(0, small_only_src).expect("small front");
     let rel_out = compile_z80_with_options(&small_prog, &[], CompileOptions::release())
         .expect("release compile");
-    let (rel_sdas, _, _) =
-        compile_z80_sdasz80("small_mul", &small_prog, CompileOptions::release())
-            .expect("release sdasz80");
+    let (rel_sdas, _, _) = compile_z80_sdasz80("small_mul", &small_prog, CompileOptions::release())
+        .expect("release sdasz80");
     let dbg_small = compile_z80_with_options(&small_prog, &[], CompileOptions::debug())
         .expect("debug small compile");
 
@@ -1193,9 +1241,8 @@ fn issue42_u8_rot_shifts_u16_bitpack_and_ldir_memset_codegen() {
         }
     "#;
     let prog = aun_front::compile_str(0, src).expect("front compile");
-    let (sdas, _, _) =
-        compile_z80_sdasz80("issue42_unit", &prog, CompileOptions::release())
-            .expect("compile_z80_sdasz80");
+    let (sdas, _, _) = compile_z80_sdasz80("issue42_unit", &prog, CompileOptions::release())
+        .expect("compile_z80_sdasz80");
 
     let fn_body = |name: &str| -> String {
         let mut out = String::new();
@@ -1204,7 +1251,11 @@ fn issue42_u8_rot_shifts_u16_bitpack_and_ldir_memset_codegen() {
             let t = line.trim();
             if t == format!("{name}:") {
                 in_fn = true;
-            } else if in_fn && t.ends_with(':') && !t.starts_with(&format!("{name}_")) && !t.starts_with(&format!("{name}::")) {
+            } else if in_fn
+                && t.ends_with(':')
+                && !t.starts_with(&format!("{name}_"))
+                && !t.starts_with(&format!("{name}::"))
+            {
                 break;
             }
             if in_fn {
@@ -1216,9 +1267,18 @@ fn issue42_u8_rot_shifts_u16_bitpack_and_ldir_memset_codegen() {
     };
 
     let sh_asm = fn_body("u8_shifts");
-    assert!(sh_asm.contains("rrca") && sh_asm.contains("#0xE0"), "expected rrca + #0xE0:\n{sh_asm}");
-    assert!(sh_asm.contains("rlca") && sh_asm.contains("#0x07"), "expected rlca + #0x07:\n{sh_asm}");
-    assert!(sh_asm.contains("sra\ta") || sh_asm.contains("sra a"), "expected exact sra a for i8 >> 5:\n{sh_asm}");
+    assert!(
+        sh_asm.contains("rrca") && sh_asm.contains("#0xE0"),
+        "expected rrca + #0xE0:\n{sh_asm}"
+    );
+    assert!(
+        sh_asm.contains("rlca") && sh_asm.contains("#0x07"),
+        "expected rlca + #0x07:\n{sh_asm}"
+    );
+    assert!(
+        sh_asm.contains("sra\ta") || sh_asm.contains("sra a"),
+        "expected exact sra a for i8 >> 5:\n{sh_asm}"
+    );
 
     let pack_asm = fn_body("pack_key");
     let pack_after_prologue = pack_asm
@@ -1251,8 +1311,14 @@ fn issue42_u8_rot_shifts_u16_bitpack_and_ldir_memset_codegen() {
     );
 
     let ms_asm = fn_body("memset_short_and_long");
-    assert!(ms_asm.contains("djnz"), "short 8-byte memset should keep djnz:\n{ms_asm}");
-    assert!(ms_asm.contains("ldir"), "long 44-byte memset should use overlapping ldir:\n{ms_asm}");
+    assert!(
+        ms_asm.contains("djnz"),
+        "short 8-byte memset should keep djnz:\n{ms_asm}"
+    );
+    assert!(
+        ms_asm.contains("ldir"),
+        "long 44-byte memset should use overlapping ldir:\n{ms_asm}"
+    );
 }
 
 #[test]
@@ -1448,9 +1514,8 @@ fn issue52_u16_bitpack_8bit_de_accumulators_and_soundness() {
         }
     "#;
     let prog = aun_front::compile_str(0, src).expect("front compile");
-    let (sdas, _, _) =
-        compile_z80_sdasz80("issue52_unit", &prog, CompileOptions::release())
-            .expect("compile_z80_sdasz80");
+    let (sdas, _, _) = compile_z80_sdasz80("issue52_unit", &prog, CompileOptions::release())
+        .expect("compile_z80_sdasz80");
 
     let fn_body = |name: &str| -> String {
         let mut out = String::new();
@@ -1653,7 +1718,11 @@ fn issue53_overlay_blobs_run_lir_passes_without_symbol_collisions_and_track_stac
                 r
             }}
         "#,
-            if resident_jtbl { "res_dispatch(x)" } else { "0u8" }
+            if resident_jtbl {
+                "res_dispatch(x)"
+            } else {
+                "0u8"
+            }
         )
     };
 
@@ -1748,7 +1817,6 @@ fn issue53_overlay_blobs_run_lir_passes_without_symbol_collisions_and_track_stac
         // unknowns until target sets/contracts are provided.
         assert!(out.max_stack_bytes.is_none());
         assert!(!out.stack_analysis.unknowns.is_empty());
-
     }
 }
 
@@ -1836,7 +1904,11 @@ fn issue54_ram_stack_bounds_overlay_alignment_and_auto_ram_base() {
         },
     )
     .expect("auto ram_base should converge cleanly");
-    assert_eq!(auto_out.ram_base & 0x00FF, 0, "ram_base respects #[align(256)]");
+    assert_eq!(
+        auto_out.ram_base & 0x00FF,
+        0,
+        "ram_base respects #[align(256)]"
+    );
     assert!(
         auto_out.ram_end <= 0xBF00,
         "auto ram_end 0x{:04X} must not overlap stack @ 0xBF00",

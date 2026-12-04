@@ -453,6 +453,8 @@ pub fn step_ball_fast(b: &mut Ball in HL) -> u8 in A clobbers(A, B, C, H, L, F) 
 | `#[strict_transitions]` | `mod` / `machine` | Forbids dynamic `.goto()`; requires statically narrowed transitions |
 | `#[smc]` | `machine` / `fn` | Permits self-modifying code (`JP xxxx` dispatch) when placed in RAM |
 | `#[naked]` | `fn` / `state` method | Emits a raw assembly body with declared register ABI (`p: T in REG`, `-> R in REG`, `clobbers(...)`), usable as `pub fn`, typed fn pointer target, and direct `#[smc]` state method |
+| `#[inline]` / `#[inline(always\|never)]` | `fn` | Overrides automatic inlining heuristic (`always` forces inlining up to budget; `never` keeps out-of-line) |
+| `#[hot]` / `#[cold]` | `fn` | Marks a function as speed-critical (`#[hot]`, prioritizes inlining in `speed` mode) or rarely executed (`#[cold]`, never inlined); mutually exclusive |
 | `#[reentrant]` / `#[reentrant(max_depth = N)]` | `fn` | Allows recursion / main+ISR sharing; with `max_depth = N` (`1..=255`) and a terminating entry `if !recursion_budget_ok() { return ...; }` guard, enforces a finite recursion depth counter so static stack analysis proves a finite stack bound |
 | `#[swap_boundary]` / `#[swap_boundary(Space, ...)]` | `state` | Marks an automatic tree *Uchiguri* code/const/asm swap boundary (one or more co-resident target spaces/banks) |
 | `#[overlay(SlotOrState)]` | `state` / `fn` / `extern "asm"` | Pins a `state` to a legacy `overlay_slot` or pins a `fn`/`extern "asm"` block to a state's overlay blob |

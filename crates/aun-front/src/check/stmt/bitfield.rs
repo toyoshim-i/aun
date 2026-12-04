@@ -215,10 +215,8 @@ impl<'a> FnLowerer<'a> {
                 None
             }
             other => {
-                self.checker.error(
-                    format!("field access on non-struct type `{other:?}`"),
-                    span,
-                );
+                self.checker
+                    .error(format!("field access on non-struct type `{other:?}`"), span);
                 None
             }
         }

@@ -40,8 +40,7 @@ pub(super) fn collect_global_bases(f: &IrFunction) -> HashMap<ValueId, u32> {
         for b in &f.blocks {
             for inst in &b.insts {
                 match inst {
-                    IrInst::FieldAddr { dst, base, .. }
-                    | IrInst::IndexAddr { dst, base, .. } => {
+                    IrInst::FieldAddr { dst, base, .. } | IrInst::IndexAddr { dst, base, .. } => {
                         if !bases.contains_key(dst)
                             && let Some(&g) = bases.get(base)
                         {
@@ -74,8 +73,7 @@ pub(super) fn collect_local_addrs(f: &IrFunction) -> HashSet<ValueId> {
         for b in &f.blocks {
             for inst in &b.insts {
                 match inst {
-                    IrInst::FieldAddr { dst, base, .. }
-                    | IrInst::IndexAddr { dst, base, .. } => {
+                    IrInst::FieldAddr { dst, base, .. } | IrInst::IndexAddr { dst, base, .. } => {
                         if !locals.contains(dst) && locals.contains(base) {
                             locals.insert(*dst);
                             ch = true;
@@ -92,7 +90,11 @@ pub(super) fn collect_local_addrs(f: &IrFunction) -> HashSet<ValueId> {
     locals
 }
 
-pub(super) fn callee_may_write_global(program: &IrProgram, start_cid: u32, target_gid: u32) -> bool {
+pub(super) fn callee_may_write_global(
+    program: &IrProgram,
+    start_cid: u32,
+    target_gid: u32,
+) -> bool {
     let gdef = &program.globals[target_gid as usize];
     if gdef.volatile || gdef.owned_by_irq.is_some() {
         return true;
@@ -253,7 +255,10 @@ pub(super) fn collect_remat_global_slots(
                     {
                         const_global_addrs.insert(
                             *dst,
-                            (gid, off.wrapping_add((c_idx as u16).wrapping_mul(*elem_size))),
+                            (
+                                gid,
+                                off.wrapping_add((c_idx as u16).wrapping_mul(*elem_size)),
+                            ),
                         );
                     }
                 }
@@ -305,9 +310,10 @@ pub(super) fn collect_remat_global_slots(
             || fa.iy_stepped_slot == Some(slot)
             || fa.is_ix_alias_slot(slot)
             || fa.reg_alloc.slot_reg(slot).is_some()
-            || fa.byte_copy_loops.iter().any(|bcl| {
-                bcl.src_slot == slot || bcl.dst_slot == slot || bcl.cnt_slot == slot
-            })
+            || fa
+                .byte_copy_loops
+                .iter()
+                .any(|bcl| bcl.src_slot == slot || bcl.dst_slot == slot || bcl.cnt_slot == slot)
         {
             continue;
         }
@@ -325,22 +331,21 @@ pub(super) fn collect_remat_global_slots(
         {
             continue;
         }
-        let Some((load_ii, gid, byte_off)) =
-            func.blocks[def_bi].insts[..def_ii]
-                .iter()
-                .enumerate()
-                .rev()
-                .find_map(|(ii, inst)| match inst {
-                    IrInst::LoadPtr {
-                        dst,
-                        addr,
-                        ty,
-                        volatile: false,
-                    } if *dst == val && program.type_size(ty) == slot_sz => {
-                        const_global_addrs.get(addr).map(|&(g, o)| (ii, g, o))
-                    }
-                    _ => None,
-                })
+        let Some((load_ii, gid, byte_off)) = func.blocks[def_bi].insts[..def_ii]
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(ii, inst)| match inst {
+                IrInst::LoadPtr {
+                    dst,
+                    addr,
+                    ty,
+                    volatile: false,
+                } if *dst == val && program.type_size(ty) == slot_sz => {
+                    const_global_addrs.get(addr).map(|&(g, o)| (ii, g, o))
+                }
+                _ => None,
+            })
         else {
             continue;
         };
@@ -485,9 +490,10 @@ pub(super) fn collect_entry_direct_params(
             || fa.iy_stepped_slot == Some(slot)
             || fa.is_ix_alias_slot(slot)
             || fa.escaped_locals.get(s).copied().unwrap_or(true)
-            || fa.byte_copy_loops.iter().any(|bcl| {
-                bcl.src_slot == slot || bcl.dst_slot == slot || bcl.cnt_slot == slot
-            })
+            || fa
+                .byte_copy_loops
+                .iter()
+                .any(|bcl| bcl.src_slot == slot || bcl.dst_slot == slot || bcl.cnt_slot == slot)
             || store_count[s] != 0
             || addr_count[s] != 0
             || load_sites[s].len() != 1
@@ -569,11 +575,10 @@ pub(super) fn collect_entry_direct_params(
     let mut reg_load_vals: HashSet<ValueId> = HashSet::new();
     for (ii, inst) in bb0.insts.iter().enumerate() {
         if let IrInst::LoadLocal { dst, slot, .. } = inst
-            && (fa.reg_alloc.slot_reg(*slot).is_some()
-                || eligible.contains_key(slot))
-            {
-                reg_load_vals.insert(*dst);
-            }
+            && (fa.reg_alloc.slot_reg(*slot).is_some() || eligible.contains_key(slot))
+        {
+            reg_load_vals.insert(*dst);
+        }
         let _ = ii;
     }
     let p0_load_dst = eligible.get(&0).map(|&(_, _, d, _)| d);
@@ -713,9 +718,7 @@ pub(crate) fn is_const_always_folded(
                     let sz = program.type_size(ty);
                     match op {
                         IrBinOp::Shl | IrBinOp::Shr => {
-                            sz == 4
-                                || sz == 2
-                                || (sz == 1 && (*rhs == val || *lhs == val))
+                            sz == 4 || sz == 2 || (sz == 1 && (*rhs == val || *lhs == val))
                         }
                         IrBinOp::Add
                         | IrBinOp::Sub
@@ -781,9 +784,9 @@ pub(crate) fn is_const_addr_always_folded(
                 IrInst::FieldAddr { base, .. } => *base == val,
                 IrInst::IndexAddr { base, index, .. } => *base == val && *index != val,
                 IrInst::LoadPtr { addr, .. } => *addr == val,
-                IrInst::StorePtr { addr, val: v, ty, .. } => {
-                    *addr == val || (*v == val && program.type_size(ty) == 2)
-                }
+                IrInst::StorePtr {
+                    addr, val: v, ty, ..
+                } => *addr == val || (*v == val && program.type_size(ty) == 2),
                 IrInst::Cast {
                     val: v,
                     from_ty,
@@ -795,7 +798,9 @@ pub(crate) fn is_const_addr_always_folded(
                 {
                     true
                 }
-                IrInst::MemSet { dst_addr, val: v, .. } => *dst_addr == val && *v != val,
+                IrInst::MemSet {
+                    dst_addr, val: v, ..
+                } => *dst_addr == val && *v != val,
                 IrInst::MemCopy {
                     dst_addr, src_addr, ..
                 } => *dst_addr == val || *src_addr == val,
@@ -818,12 +823,8 @@ pub(crate) fn is_const_addr_always_folded(
                 IrInst::QueueIsEmpty { queue_addr, .. } | IrInst::QueueLen { queue_addr, .. } => {
                     *queue_addr == val
                 }
-                IrInst::StoreLocal { val: v, ty, .. } => {
-                    *v == val && program.type_size(ty) == 2
-                }
-                IrInst::Call { args, .. } | IrInst::ExternCall { args, .. } => {
-                    args.contains(&val)
-                }
+                IrInst::StoreLocal { val: v, ty, .. } => *v == val && program.type_size(ty) == 2,
+                IrInst::Call { args, .. } | IrInst::ExternCall { args, .. } => args.contains(&val),
                 IrInst::StateDispatch {
                     machine_addr, args, ..
                 } => *machine_addr == val || args.contains(&val),
@@ -832,11 +833,7 @@ pub(crate) fn is_const_addr_always_folded(
                 }
                 IrInst::BinOp {
                     op:
-                        IrBinOp::Add
-                        | IrBinOp::Sub
-                        | IrBinOp::BitAnd
-                        | IrBinOp::BitOr
-                        | IrBinOp::BitXor,
+                        IrBinOp::Add | IrBinOp::Sub | IrBinOp::BitAnd | IrBinOp::BitOr | IrBinOp::BitXor,
                     ty,
                     ..
                 } if program.type_size(ty) == 2 => true,
@@ -896,6 +893,9 @@ pub(super) fn compute_fn_loop_hot(program: &IrProgram) -> Vec<bool> {
         if f.is_test || f.blocks.is_empty() {
             continue;
         }
+        if f.is_hot {
+            loop_hot[fi] = true;
+        }
         let cfg = aun_ir::cfg::Cfg::build(f);
         let loops = cfg.natural_loops();
         let mut loop_bbs: HashSet<BlockId> = HashSet::new();
@@ -925,18 +925,14 @@ pub(super) fn compute_fn_loop_hot(program: &IrProgram) -> Vec<bool> {
                         ..
                     } => {
                         if let Some(mdef) = program.machines.get(*machine_id as usize) {
-                            if let Some(enter_fn) = mdef
-                                .states
-                                .get(*to_state as usize)
-                                .and_then(|s| s.on_enter)
+                            if let Some(enter_fn) =
+                                mdef.states.get(*to_state as usize).and_then(|s| s.on_enter)
                             {
                                 record_edge(enter_fn as usize);
                             }
                             if let Some(from) = from_state
-                                && let Some(exit_fn) = mdef
-                                    .states
-                                    .get(*from as usize)
-                                    .and_then(|s| s.on_exit)
+                                && let Some(exit_fn) =
+                                    mdef.states.get(*from as usize).and_then(|s| s.on_exit)
                             {
                                 record_edge(exit_fn as usize);
                             }
@@ -995,9 +991,11 @@ pub(super) fn is_leaf_fn(func: &IrFunction) -> bool {
 }
 
 pub(super) fn fn_has_inline_asm(func: &IrFunction) -> bool {
-    func.blocks
-        .iter()
-        .any(|bb| bb.insts.iter().any(|i| matches!(i, IrInst::InlineAsm { .. })))
+    func.blocks.iter().any(|bb| {
+        bb.insts
+            .iter()
+            .any(|i| matches!(i, IrInst::InlineAsm { .. }))
+    })
 }
 
 /// Returns `true` if `func` uses the WPO-ABI 2nd-parameter register convention
@@ -1074,7 +1072,10 @@ pub(super) fn uses_reg_param2(
 /// A constant argument becomes `ld r, n` (saving 3B over `ld a, n; ld (slot), a`), but a
 /// computed one has to wait on the stack while the other arguments are placed (1B worse), and
 /// the callee pays 4B to store the register. A param is taken only when that is a net win.
-pub(super) fn extra_reg_params(program: &IrProgram, func: &IrFunction) -> Vec<(usize, regalloc::RegLoc)> {
+pub(super) fn extra_reg_params(
+    program: &IrProgram,
+    func: &IrFunction,
+) -> Vec<(usize, regalloc::RegLoc)> {
     let size = |i: usize| program.type_size(&func.locals[i].ty);
     let mut free = Vec::new();
     if size(2) == 1 {
@@ -1096,9 +1097,15 @@ pub(super) fn extra_reg_params(program: &IrProgram, func: &IrFunction) -> Vec<(u
                     .iter()
                     .flat_map(|b| &b.insts)
                     .filter_map(move |i| match i {
-                        IrInst::Call { func: cid, args, .. } if *cid == func.id => {
+                        IrInst::Call {
+                            func: cid, args, ..
+                        } if *cid == func.id => {
                             let arg = *args.get(p)?;
-                            Some(if const_value_of(caller, arg).is_some() { 3 } else { -1 })
+                            Some(if const_value_of(caller, arg).is_some() {
+                                3
+                            } else {
+                                -1
+                            })
                         }
                         _ => None,
                     })

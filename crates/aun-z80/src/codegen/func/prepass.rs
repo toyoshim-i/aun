@@ -635,10 +635,14 @@ pub(super) fn compute_bb_order(func: &IrFunction, scan_loops: &[ScanLoopInfo]) -
             Terminator::Branch {
                 then_bb, else_bb, ..
             } => {
-                if let Some(&idx) = id_to_idx.get(&then_bb) {
+                let (first, second) = match func.branch_hints.get(&func.blocks[u].id) {
+                    Some(BranchHint::Likely) => (else_bb, then_bb),
+                    _ => (then_bb, else_bb),
+                };
+                if let Some(&idx) = id_to_idx.get(&first) {
                     s.push(idx);
                 }
-                if let Some(&idx) = id_to_idx.get(&else_bb)
+                if let Some(&idx) = id_to_idx.get(&second)
                     && !s.contains(&idx)
                 {
                     s.push(idx);
@@ -652,7 +656,7 @@ pub(super) fn compute_bb_order(func: &IrFunction, scan_loops: &[ScanLoopInfo]) -
     // 1. Compute RPO from entry block 0
     let mut visited = vec![false; n];
     let mut postorder = Vec::with_capacity(n);
-pub(super)     fn dfs_po(
+    pub(super) fn dfs_po(
         u: usize,
         succs: &impl Fn(usize) -> Vec<usize>,
         visited: &mut [bool],
@@ -694,8 +698,45 @@ pub(super)     fn dfs_po(
         scan_loops.iter().map(|sl| (sl.header_bi, sl)).collect();
     let mut order = Vec::with_capacity(n);
     let mut emitted = vec![false; n];
+    let mut is_cold_bb = vec![false; n];
+    let mut hot_pred_emitted = vec![false; n];
     let mut ready: Vec<usize> = vec![0];
-    while let Some(u) = ready.pop() {
+    let mut cold_ready: Vec<usize> = Vec::new();
+    let pop_next = |ready: &mut Vec<usize>,
+                    cold_ready: &mut Vec<usize>,
+                    emitted: &[bool],
+                    is_cold_bb: &[bool],
+                    hot_pred_emitted: &[bool],
+                    postorder: &[usize]|
+     -> Option<usize> {
+        while let Some(u) = ready.pop() {
+            if !emitted[u] {
+                return Some(u);
+            }
+        }
+        // Before emitting any cold-hinted block, drain reachable non-cold join blocks whose
+        // hot predecessor has already been emitted (e.g. `if unlikely(c) { cold(); } hot();`).
+        if let Some(&v) = postorder
+            .iter()
+            .find(|&&v| !emitted[v] && !is_cold_bb[v] && hot_pred_emitted[v])
+        {
+            return Some(v);
+        }
+        while let Some(u) = cold_ready.pop() {
+            if !emitted[u] {
+                return Some(u);
+            }
+        }
+        None
+    };
+    while let Some(u) = pop_next(
+        &mut ready,
+        &mut cold_ready,
+        &emitted,
+        &is_cold_bb,
+        &hot_pred_emitted,
+        &postorder,
+    ) {
         if emitted[u] {
             continue;
         }
@@ -724,10 +765,34 @@ pub(super)     fn dfs_po(
             }
             continue;
         }
+        let cold_hint = if let Terminator::Branch {
+            then_bb, else_bb, ..
+        } = func.blocks[u].term
+        {
+            match func.branch_hints.get(&func.blocks[u].id) {
+                Some(BranchHint::Likely) => id_to_idx.get(&else_bb).copied(),
+                Some(BranchHint::Unlikely) => id_to_idx.get(&then_bb).copied(),
+                None => None,
+            }
+        } else {
+            None
+        };
+        if let Some(cv) = cold_hint {
+            is_cold_bb[cv] = true;
+        }
         for &v in &fwd_succs[u] {
             in_deg[v] = in_deg[v].saturating_sub(1);
-            if in_deg[v] == 0 && !emitted[v] {
-                ready.push(v);
+            if Some(v) == cold_hint || is_cold_bb[v] {
+                if in_deg[v] == 0 && !emitted[v] {
+                    cold_ready.push(v);
+                }
+            } else {
+                if !is_cold_bb[u] {
+                    hot_pred_emitted[v] = true;
+                }
+                if in_deg[v] == 0 && !emitted[v] {
+                    ready.push(v);
+                }
             }
         }
     }

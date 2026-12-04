@@ -248,11 +248,7 @@ pub fn verify_function(_program: &IrProgram, func: &IrFunction) -> Result<(), Ve
         }
     }
 
-    if errs.is_empty() {
-        Ok(())
-    } else {
-        Err(errs)
-    }
+    if errs.is_empty() { Ok(()) } else { Err(errs) }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -352,6 +348,8 @@ mod tests {
             name: "test".into(),
             is_pub: false,
             inline_hint: Default::default(),
+            is_hot: false,
+            branch_hints: Default::default(),
             param_count: 0,
             locals: vec![],
             ret_ty: IrType::Int(IntType::U8),

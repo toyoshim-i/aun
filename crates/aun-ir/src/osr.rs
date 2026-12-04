@@ -82,8 +82,12 @@ pub fn osr_with_config(func: &mut IrFunction, enable_u8: bool) -> bool {
         };
         processed_headers.insert(header);
 
-        let bb_map: HashMap<BlockId, usize> =
-            func.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
+        let bb_map: HashMap<BlockId, usize> = func
+            .blocks
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b.id, i))
+            .collect();
 
         // Collect constant integers and all BinOp definitions in `body` / function.
         let mut const_ints: HashMap<ValueId, (IntType, i64)> = HashMap::new();
@@ -271,8 +275,12 @@ pub fn osr_with_config(func: &mut IrFunction, enable_u8: bool) -> bool {
             continue;
         };
 
-        let bb_map: HashMap<BlockId, usize> =
-            func.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
+        let bb_map: HashMap<BlockId, usize> = func
+            .blocks
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b.id, i))
+            .collect();
 
         // Lookup each BIV's initial value from the collapsed `(pre_id, init_val)` edge.
         let mut biv_inits: HashMap<ValueId, ValueId> = HashMap::new();
@@ -367,8 +375,7 @@ pub fn osr_with_config(func: &mut IrFunction, enable_u8: bool) -> bool {
                 incoming: vec![(pre_id, sr_init), (latch, sr_next)],
             });
 
-            let step_val =
-                truncate_int((cand.biv.step as i128 * k as i128) as i64, cand.biv.ty);
+            let step_val = truncate_int((cand.biv.step as i128 * k as i128) as i64, cand.biv.ty);
             latch_insts.push(IrInst::ConstInt {
                 dst: sr_step,
                 ty: ty.clone(),
@@ -436,6 +443,8 @@ mod tests {
             name: "test".into(),
             is_pub: false,
             inline_hint: Default::default(),
+            is_hot: false,
+            branch_hints: Default::default(),
             param_count: 0,
             locals: vec![],
             ret_ty: IrType::Int(IntType::U8),
@@ -546,10 +555,13 @@ mod tests {
         verify_program(&prog).expect("OSR Mul output must verify");
 
         // No Mul remains in latch bb2; sr_iv Phi is added in bb1 and step=3 add is in bb2.
-        assert!(!prog.functions[0].blocks[2]
-            .insts
-            .iter()
-            .any(|i| matches!(i, IrInst::BinOp { op: IrBinOp::Mul, .. })));
+        assert!(!prog.functions[0].blocks[2].insts.iter().any(|i| matches!(
+            i,
+            IrInst::BinOp {
+                op: IrBinOp::Mul,
+                ..
+            }
+        )));
         assert_eq!(
             prog.functions[0].blocks[1]
                 .insts
@@ -566,14 +578,19 @@ mod tests {
         assert!(osr(&mut prog.functions[0]));
         verify_program(&prog).expect("OSR Shl output must verify");
 
-        assert!(!prog.functions[0].blocks[2]
-            .insts
-            .iter()
-            .any(|i| matches!(i, IrInst::BinOp { op: IrBinOp::Shl, .. })));
+        assert!(!prog.functions[0].blocks[2].insts.iter().any(|i| matches!(
+            i,
+            IrInst::BinOp {
+                op: IrBinOp::Shl,
+                ..
+            }
+        )));
         // Step constant for (1 << 2) * 1 == 4 added in bb2.
-        assert!(prog.functions[0].blocks[2]
-            .insts
-            .iter()
-            .any(|i| matches!(i, IrInst::ConstInt { val: 4, .. })));
+        assert!(
+            prog.functions[0].blocks[2]
+                .insts
+                .iter()
+                .any(|i| matches!(i, IrInst::ConstInt { val: 4, .. }))
+        );
     }
 }

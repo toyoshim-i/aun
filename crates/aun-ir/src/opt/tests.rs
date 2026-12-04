@@ -10,6 +10,8 @@ fn mir_opt_folds_constants_forwards_locals_and_simplifies_cfg() {
         param_count: 0,
         is_pub: true,
         inline_hint: Default::default(),
+        is_hot: false,
+        branch_hints: Default::default(),
         locals: vec![LocalSlot {
             id: 0,
             name: "x".into(),
@@ -82,7 +84,11 @@ fn mir_opt_folds_constants_forwards_locals_and_simplifies_cfg() {
     optimize_program(&mut prog);
     let f = &prog.functions[0];
     assert_eq!(f.blocks.len(), 1, "CFG should merge into 1 block");
-    assert_eq!(f.blocks[0].insts.len(), 1, "only folded ConstInt(7) remains");
+    assert_eq!(
+        f.blocks[0].insts.len(),
+        1,
+        "only folded ConstInt(7) remains"
+    );
     assert!(matches!(
         f.blocks[0].insts[0],
         IrInst::ConstInt { val: 7, .. }
@@ -98,6 +104,8 @@ fn mir_opt_forwards_tail_returns_and_drops_dead_stores_before_return() {
         param_count: 1,
         is_pub: true,
         inline_hint: Default::default(),
+        is_hot: false,
+        branch_hints: Default::default(),
         locals: vec![
             LocalSlot {
                 id: 0,
@@ -198,7 +206,11 @@ fn mir_opt_forwards_tail_returns_and_drops_dead_stores_before_return() {
 
     optimize_program(&mut prog);
     let f = &prog.functions[0];
-    assert_eq!(f.blocks.len(), 3, "unreachable tail return block should be removed");
+    assert_eq!(
+        f.blocks.len(),
+        3,
+        "unreachable tail return block should be removed"
+    );
     assert!(f.blocks.iter().all(|b| b.id != 3));
     for bi in [1usize, 2usize] {
         assert!(matches!(f.blocks[bi].term, Terminator::Return(Some(_))));
@@ -221,6 +233,8 @@ fn canonicalizes_const_lhs_binops_and_preserves_non_commutative() {
         name: "canon".into(),
         is_pub: false,
         inline_hint: Default::default(),
+        is_hot: false,
+        branch_hints: Default::default(),
         param_count: 1,
         locals: vec![LocalSlot {
             id: 0,
@@ -336,6 +350,8 @@ fn strength_reduces_unsigned_pow2_mul_div_rem() {
         name: "sr".into(),
         is_pub: false,
         inline_hint: Default::default(),
+        is_hot: false,
+        branch_hints: Default::default(),
         param_count: 1,
         locals: vec![LocalSlot {
             id: 0,
@@ -415,9 +431,27 @@ fn strength_reduces_unsigned_pow2_mul_div_rem() {
 
     optimize_program(&mut prog);
     let insts = &prog.functions[0].blocks[0].insts;
-    assert!(insts.iter().any(|i| matches!(i, IrInst::BinOp { op: IrBinOp::Shl, .. })));
-    assert!(insts.iter().any(|i| matches!(i, IrInst::BinOp { op: IrBinOp::Shr, .. })));
-    assert!(insts.iter().any(|i| matches!(i, IrInst::BinOp { op: IrBinOp::BitAnd, .. })));
+    assert!(insts.iter().any(|i| matches!(
+        i,
+        IrInst::BinOp {
+            op: IrBinOp::Shl,
+            ..
+        }
+    )));
+    assert!(insts.iter().any(|i| matches!(
+        i,
+        IrInst::BinOp {
+            op: IrBinOp::Shr,
+            ..
+        }
+    )));
+    assert!(insts.iter().any(|i| matches!(
+        i,
+        IrInst::BinOp {
+            op: IrBinOp::BitAnd,
+            ..
+        }
+    )));
     assert!(!insts.iter().any(|i| matches!(
         i,
         IrInst::BinOp {
@@ -436,6 +470,8 @@ fn inverts_not_cmp_and_branch_not_and_global_local_dse() {
         name: "inv_and_dse".into(),
         is_pub: false,
         inline_hint: Default::default(),
+        is_hot: false,
+        branch_hints: Default::default(),
         param_count: 2,
         locals: vec![
             LocalSlot {
@@ -557,8 +593,18 @@ fn inverts_not_cmp_and_branch_not_and_global_local_dse() {
     let f = &prog.functions[0];
     // No UnOp::Not should survive, and no StoreLocal to dead_cross should survive.
     for bb in &f.blocks {
-        assert!(!bb.insts.iter().any(|i| matches!(i, IrInst::UnOp { op: IrUnOp::Not, .. })));
-        assert!(!bb.insts.iter().any(|i| matches!(i, IrInst::StoreLocal { slot: 2, .. })));
+        assert!(!bb.insts.iter().any(|i| matches!(
+            i,
+            IrInst::UnOp {
+                op: IrUnOp::Not,
+                ..
+            }
+        )));
+        assert!(
+            !bb.insts
+                .iter()
+                .any(|i| matches!(i, IrInst::StoreLocal { slot: 2, .. }))
+        );
     }
 }
 
@@ -590,6 +636,8 @@ fn forwards_global_memory_loads_and_preserves_const_mmio() {
         name: "mem_fwd".into(),
         is_pub: true,
         inline_hint: Default::default(),
+        is_hot: false,
+        branch_hints: Default::default(),
         param_count: 0,
         locals: vec![],
         ret_ty: u8t.clone(),
@@ -700,6 +748,8 @@ fn optimize_program_runs_ssa_sccp_gvn_and_rematerializes_params() {
         name: "ssa_opt".into(),
         is_pub: false,
         inline_hint: Default::default(),
+        is_hot: false,
+        branch_hints: Default::default(),
         param_count: 1,
         locals: vec![
             LocalSlot {
@@ -824,10 +874,12 @@ fn optimize_program_runs_ssa_sccp_gvn_and_rematerializes_params() {
     crate::verify::verify_program(&prog).expect("optimized program must verify");
     let f = &prog.functions[0];
     assert_eq!(f.blocks.len(), 1);
-    assert!(f.blocks[0]
-        .insts
-        .iter()
-        .any(|i| matches!(i, IrInst::ConstInt { val: 10, .. })));
+    assert!(
+        f.blocks[0]
+            .insts
+            .iter()
+            .any(|i| matches!(i, IrInst::ConstInt { val: 10, .. }))
+    );
 }
 
 #[test]
@@ -854,6 +906,8 @@ fn opt_config_mcs51_preserves_u8_pow2_mul_div_and_skips_u8_osr() {
         name: "u8_math".into(),
         is_pub: true,
         inline_hint: Default::default(),
+        is_hot: false,
+        branch_hints: Default::default(),
         param_count: 2,
         locals: vec![
             LocalSlot {
@@ -1004,6 +1058,8 @@ fn opt_config_mcs51_preserves_u8_pow2_mul_div_and_skips_u8_osr() {
         name: "u8_loop".into(),
         is_pub: false,
         inline_hint: Default::default(),
+        is_hot: false,
+        branch_hints: Default::default(),
         param_count: 1,
         locals: vec![LocalSlot {
             id: 0,
@@ -1130,6 +1186,8 @@ fn narrows_16bit_bitwise_and_wrapping_arith_before_u8_cast() {
         name: "hi_nibble".into(),
         is_pub: true,
         inline_hint: Default::default(),
+        is_hot: false,
+        branch_hints: Default::default(),
         param_count: 1,
         locals: vec![LocalSlot {
             id: 0,
@@ -1200,10 +1258,14 @@ fn narrows_16bit_bitwise_and_wrapping_arith_before_u8_cast() {
     };
     optimize_function(&mut func);
     assert!(
-        func.blocks[0]
-            .insts
-            .iter()
-            .any(|i| matches!(i, IrInst::BinOp { op: IrBinOp::BitAnd, ty: IrType::Int(IntType::U8), .. })),
+        func.blocks[0].insts.iter().any(|i| matches!(
+            i,
+            IrInst::BinOp {
+                op: IrBinOp::BitAnd,
+                ty: IrType::Int(IntType::U8),
+                ..
+            }
+        )),
         "BitAnd before u8 cast must narrow to 8-bit BitAnd: {:?}",
         func.blocks[0].insts
     );
@@ -1212,30 +1274,33 @@ fn narrows_16bit_bitwise_and_wrapping_arith_before_u8_cast() {
 #[test]
 fn eliminates_unreachable_private_functions_even_when_uninlined() {
     let u8t = IrType::Int(IntType::U8);
-    let mk_fn = |id: u32, name: &str, is_pub: bool, blocks: Vec<BasicBlock>, next_val: u32| IrFunction {
-        id,
-        name: name.into(),
-        is_pub,
-        inline_hint: Default::default(),
-        param_count: 0,
-        locals: vec![],
-        ret_ty: u8t.clone(),
-        is_test: false,
-        expected_panic: None,
-        is_reentrant: false,
-        interrupt_source: None,
-        isr_using: None,
-        requires_banks: vec![],
-        requires_di: false,
-        overlay_state: None,
-        owner_state: None,
-        mock_target: None,
-        export_name: None,
-        cycle_budget: None,
-        loop_bounds: HashMap::new(),
-        blocks,
-        next_val,
-    };
+    let mk_fn =
+        |id: u32, name: &str, is_pub: bool, blocks: Vec<BasicBlock>, next_val: u32| IrFunction {
+            id,
+            name: name.into(),
+            is_pub,
+            inline_hint: Default::default(),
+            is_hot: false,
+            branch_hints: Default::default(),
+            param_count: 0,
+            locals: vec![],
+            ret_ty: u8t.clone(),
+            is_test: false,
+            expected_panic: None,
+            is_reentrant: false,
+            interrupt_source: None,
+            isr_using: None,
+            requires_banks: vec![],
+            requires_di: false,
+            overlay_state: None,
+            owner_state: None,
+            mock_target: None,
+            export_name: None,
+            cycle_budget: None,
+            loop_bounds: HashMap::new(),
+            blocks,
+            next_val,
+        };
     let dead_leaf = mk_fn(
         0,
         "dead_leaf",
@@ -1316,6 +1381,8 @@ fn eliminates_test_roots_and_test_only_helpers_in_nontest_builds() {
             name: name.into(),
             is_pub,
             inline_hint: Default::default(),
+            is_hot: false,
+            branch_hints: Default::default(),
             param_count: 0,
             locals: vec![],
             ret_ty: u8t.clone(),
@@ -1408,6 +1475,8 @@ fn whole_program_bin_dce_eliminates_unused_pub_fn_and_globals_and_remaps() {
         name: name.into(),
         is_pub: true,
         inline_hint: Default::default(),
+        is_hot: false,
+        branch_hints: Default::default(),
         param_count: 0,
         locals: vec![],
         ret_ty: u8t.clone(),
@@ -1535,8 +1604,14 @@ fn whole_program_bin_dce_eliminates_unused_pub_fn_and_globals_and_remaps() {
         prog.functions[2].blocks[0].insts[0],
         IrInst::AddrGlobal { global: 0, .. }
     ));
-    assert!(elim.iter().any(|e| e.kind == "function" && e.name == "demo_unused_pub"));
-    assert!(elim.iter().any(|e| e.kind == "const" && e.name == "DEMO_TABLE" && e.est_bytes == 64));
+    assert!(
+        elim.iter()
+            .any(|e| e.kind == "function" && e.name == "demo_unused_pub")
+    );
+    assert!(
+        elim.iter()
+            .any(|e| e.kind == "const" && e.name == "DEMO_TABLE" && e.est_bytes == 64)
+    );
 }
 
 #[test]
@@ -1547,6 +1622,8 @@ fn threads_bool_phi_directly_into_predecessor_branches() {
         name: "phi_br".into(),
         is_pub: false,
         inline_hint: Default::default(),
+        is_hot: false,
+        branch_hints: Default::default(),
         param_count: 2,
         locals: vec![
             LocalSlot {
@@ -1599,10 +1676,7 @@ fn threads_bool_phi_directly_into_predecessor_branches() {
                         rhs: 1,
                         site_id: 1,
                     },
-                    IrInst::ConstBool {
-                        dst: 3,
-                        val: false,
-                    },
+                    IrInst::ConstBool { dst: 3, val: false },
                 ],
                 term: Terminator::Branch {
                     cond: 2,
@@ -1691,6 +1765,8 @@ fn packs_multiple_bool_flag_locals_into_one_byte() {
         name: "flags".into(),
         is_pub: false,
         inline_hint: Default::default(),
+        is_hot: false,
+        branch_hints: Default::default(),
         param_count: 0,
         locals: vec![
             LocalSlot {
@@ -1760,10 +1836,11 @@ fn packs_multiple_bool_flag_locals_into_one_byte() {
         next_val: 5,
     };
     assert!(pack_bool_locals(&mut func));
-    assert!(func
-        .locals
-        .iter()
-        .any(|l| l.name == "__aun_bool_pack_0" && l.ty == IrType::Int(IntType::U8)));
+    assert!(
+        func.locals
+            .iter()
+            .any(|l| l.name == "__aun_bool_pack_0" && l.ty == IrType::Int(IntType::U8))
+    );
     assert!(!func.blocks[0].insts.iter().any(|i| matches!(
         i,
         IrInst::LoadLocal { slot: 0 | 1, .. } | IrInst::StoreLocal { slot: 0 | 1, .. }
@@ -1777,6 +1854,8 @@ fn does_not_pack_disjoint_if_else_bool_locals_issue138() {
         name: "collect_capsule_shape".into(),
         is_pub: false,
         inline_hint: Default::default(),
+        is_hot: false,
+        branch_hints: Default::default(),
         param_count: 1,
         locals: vec![
             LocalSlot {
@@ -1867,7 +1946,12 @@ fn does_not_pack_disjoint_if_else_bool_locals_issue138() {
         !pack_bool_locals(&mut func),
         "disjoint if/else bool locals must not be bit-packed together"
     );
-    assert!(!func.locals.iter().any(|l| l.name.starts_with("__aun_bool_pack_")));
+    assert!(
+        !func
+            .locals
+            .iter()
+            .any(|l| l.name.starts_with("__aun_bool_pack_"))
+    );
 }
 
 #[test]
@@ -1879,7 +1963,10 @@ fn issue107_target_arch_resolution_and_unknown_isa_rejection() {
     assert_eq!(TargetArch::parse("riscv"), None);
 
     assert_eq!(TargetArch::Z80.default_interrupt_asm(), ("di", "ei"));
-    assert_eq!(TargetArch::Mcs51.default_interrupt_asm(), ("clr EA", "setb EA"));
+    assert_eq!(
+        TargetArch::Mcs51.default_interrupt_asm(),
+        ("clr EA", "setb EA")
+    );
     assert_eq!(
         TargetArch::Z80.data_layout(),
         DataLayout {

@@ -194,7 +194,10 @@ pub fn specialize_call_contexts(program: &mut IrProgram, cfg: &OptConfig) -> usi
         }
         for (bi, bb) in caller.blocks.iter().enumerate() {
             for (ii, inst) in bb.insts.iter().enumerate() {
-                let IrInst::Call { func: cid, args, .. } = inst else {
+                let IrInst::Call {
+                    func: cid, args, ..
+                } = inst
+                else {
                     continue;
                 };
                 let callee_id = *cid as usize;
@@ -312,8 +315,7 @@ pub fn specialize_call_contexts(program: &mut IrProgram, cfg: &OptConfig) -> usi
         let new_insts: usize = clone.blocks.iter().map(|bb| bb.insts.len()).sum();
         // Accept the clone only when specialization substantially simplifies it:
         // folds an expensive mul/div/rem, or shrinks instruction count by >=25%.
-        let simplified =
-            new_expensive < orig_expensive || new_insts * 4 <= orig_insts * 3;
+        let simplified = new_expensive < orig_expensive || new_insts * 4 <= orig_insts * 3;
         if !simplified {
             continue;
         }
@@ -326,7 +328,9 @@ pub fn specialize_call_contexts(program: &mut IrProgram, cfg: &OptConfig) -> usi
         program.functions.push(clone);
 
         for (caller_fid, bi, ii) in call_sites {
-            if let IrInst::Call { func, args, .. } = &mut program.functions[caller_fid].blocks[bi].insts[ii] {
+            if let IrInst::Call { func, args, .. } =
+                &mut program.functions[caller_fid].blocks[bi].insts[ii]
+            {
                 *func = new_id;
                 let mut kept = Vec::with_capacity(args.len());
                 for (pi, &a) in args.iter().enumerate() {
@@ -358,10 +362,22 @@ mod tests {
             name: "apply_mode".into(),
             is_pub: false,
             inline_hint: InlineHint::Auto,
+            is_hot: false,
+            branch_hints: Default::default(),
             param_count: 2,
             locals: vec![
-                LocalSlot { id: 0, name: "mode".into(), ty: u8t.clone(), mutable: false },
-                LocalSlot { id: 1, name: "x".into(), ty: u8t.clone(), mutable: false },
+                LocalSlot {
+                    id: 0,
+                    name: "mode".into(),
+                    ty: u8t.clone(),
+                    mutable: false,
+                },
+                LocalSlot {
+                    id: 1,
+                    name: "x".into(),
+                    ty: u8t.clone(),
+                    mutable: false,
+                },
             ],
             ret_ty: u8t.clone(),
             is_test: false,
@@ -381,8 +397,16 @@ mod tests {
                 BasicBlock {
                     id: 0,
                     insts: vec![
-                        IrInst::LoadLocal { dst: 0, slot: 0, ty: u8t.clone() },
-                        IrInst::ConstInt { dst: 1, ty: u8t.clone(), val: 0 },
+                        IrInst::LoadLocal {
+                            dst: 0,
+                            slot: 0,
+                            ty: u8t.clone(),
+                        },
+                        IrInst::ConstInt {
+                            dst: 1,
+                            ty: u8t.clone(),
+                            val: 0,
+                        },
                         IrInst::BinOp {
                             dst: 2,
                             op: IrBinOp::Eq,
@@ -393,13 +417,25 @@ mod tests {
                             site_id: 1,
                         },
                     ],
-                    term: Terminator::Branch { cond: 2, then_bb: 1, else_bb: 2 },
+                    term: Terminator::Branch {
+                        cond: 2,
+                        then_bb: 1,
+                        else_bb: 2,
+                    },
                 },
                 BasicBlock {
                     id: 1,
                     insts: vec![
-                        IrInst::LoadLocal { dst: 3, slot: 1, ty: u8t.clone() },
-                        IrInst::ConstInt { dst: 4, ty: u8t.clone(), val: 10 },
+                        IrInst::LoadLocal {
+                            dst: 3,
+                            slot: 1,
+                            ty: u8t.clone(),
+                        },
+                        IrInst::ConstInt {
+                            dst: 4,
+                            ty: u8t.clone(),
+                            val: 10,
+                        },
                         IrInst::BinOp {
                             dst: 5,
                             op: IrBinOp::Add,
@@ -415,8 +451,16 @@ mod tests {
                 BasicBlock {
                     id: 2,
                     insts: vec![
-                        IrInst::LoadLocal { dst: 6, slot: 1, ty: u8t.clone() },
-                        IrInst::ConstInt { dst: 7, ty: u8t.clone(), val: 3 },
+                        IrInst::LoadLocal {
+                            dst: 6,
+                            slot: 1,
+                            ty: u8t.clone(),
+                        },
+                        IrInst::ConstInt {
+                            dst: 7,
+                            ty: u8t.clone(),
+                            val: 3,
+                        },
                         IrInst::BinOp {
                             dst: 8,
                             op: IrBinOp::Sub,
@@ -441,8 +485,15 @@ mod tests {
             name: "main".into(),
             is_pub: true,
             inline_hint: InlineHint::Auto,
+            is_hot: false,
+            branch_hints: Default::default(),
             param_count: 1,
-            locals: vec![LocalSlot { id: 0, name: "x".into(), ty: u8t.clone(), mutable: false }],
+            locals: vec![LocalSlot {
+                id: 0,
+                name: "x".into(),
+                ty: u8t.clone(),
+                mutable: false,
+            }],
             ret_ty: u8t.clone(),
             is_test: false,
             expected_panic: None,
@@ -460,11 +511,31 @@ mod tests {
             blocks: vec![BasicBlock {
                 id: 0,
                 insts: vec![
-                    IrInst::LoadLocal { dst: 0, slot: 0, ty: u8t.clone() },
-                    IrInst::ConstInt { dst: 1, ty: u8t.clone(), val: 0 },
-                    IrInst::Call { dst: Some(2), func: 0, args: vec![1, 0] },
-                    IrInst::ConstInt { dst: 3, ty: u8t.clone(), val: 1 },
-                    IrInst::Call { dst: Some(4), func: 0, args: vec![3, 2] },
+                    IrInst::LoadLocal {
+                        dst: 0,
+                        slot: 0,
+                        ty: u8t.clone(),
+                    },
+                    IrInst::ConstInt {
+                        dst: 1,
+                        ty: u8t.clone(),
+                        val: 0,
+                    },
+                    IrInst::Call {
+                        dst: Some(2),
+                        func: 0,
+                        args: vec![1, 0],
+                    },
+                    IrInst::ConstInt {
+                        dst: 3,
+                        ty: u8t.clone(),
+                        val: 1,
+                    },
+                    IrInst::Call {
+                        dst: Some(4),
+                        func: 0,
+                        args: vec![3, 2],
+                    },
                 ],
                 term: Terminator::Return(Some(4)),
             }],
@@ -492,6 +563,9 @@ mod tests {
             ..Default::default()
         };
         let created_size = specialize_call_contexts(&mut size_prog, &OptConfig::default());
-        assert_eq!(created_size, 0, "size mode must suppress specialization clones");
+        assert_eq!(
+            created_size, 0,
+            "size mode must suppress specialization clones"
+        );
     }
 }

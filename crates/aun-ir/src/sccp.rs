@@ -2,7 +2,9 @@
 
 use crate::opt::truncate_int;
 use crate::ssa::simplify_trivial_phis;
-use crate::{ArithMode, BlockId, IntType, IrBinOp, IrFunction, IrInst, IrType, IrUnOp, Terminator, ValueId};
+use crate::{
+    ArithMode, BlockId, IntType, IrBinOp, IrFunction, IrInst, IrType, IrUnOp, Terminator, ValueId,
+};
 use std::collections::{HashMap, HashSet, VecDeque};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -183,8 +185,12 @@ pub fn sccp(func: &mut IrFunction) -> bool {
         .iter()
         .find(|b| b.id == 0)
         .map_or(func.blocks[0].id, |b| b.id);
-    let bb_map: HashMap<BlockId, usize> =
-        func.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
+    let bb_map: HashMap<BlockId, usize> = func
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.id, i))
+        .collect();
 
     let n_vals = func.next_val as usize;
     let mut val_state = vec![Lat::Top; n_vals];
@@ -213,16 +219,14 @@ pub fn sccp(func: &mut IrFunction) -> bool {
 
     cfg_worklist.push_back((None, entry_id));
 
-    let set_lat = |dst: ValueId,
-                   new_lat: Lat,
-                   val_state: &mut [Lat],
-                   ssa_wl: &mut VecDeque<ValueId>| {
-        let idx = dst as usize;
-        if idx < val_state.len() && val_state[idx] != new_lat {
-            val_state[idx] = new_lat;
-            ssa_wl.push_back(dst);
-        }
-    };
+    let set_lat =
+        |dst: ValueId, new_lat: Lat, val_state: &mut [Lat], ssa_wl: &mut VecDeque<ValueId>| {
+            let idx = dst as usize;
+            if idx < val_state.len() && val_state[idx] != new_lat {
+                val_state[idx] = new_lat;
+                ssa_wl.push_back(dst);
+            }
+        };
 
     let eval_inst = |bb_id: BlockId,
                      inst: &IrInst,
@@ -335,23 +339,21 @@ pub fn sccp(func: &mut IrFunction) -> bool {
                 cond,
                 then_bb,
                 else_bb,
-            } => {
-                match val_state.get(cond as usize).copied().unwrap_or(Lat::Bottom) {
-                    Lat::Top => {}
-                    Lat::Const(ConstVal::Bool(true)) => {
-                        cfg_wl.push_back((Some(bb_id), then_bb));
-                    }
-                    Lat::Const(ConstVal::Bool(false)) => {
+            } => match val_state.get(cond as usize).copied().unwrap_or(Lat::Bottom) {
+                Lat::Top => {}
+                Lat::Const(ConstVal::Bool(true)) => {
+                    cfg_wl.push_back((Some(bb_id), then_bb));
+                }
+                Lat::Const(ConstVal::Bool(false)) => {
+                    cfg_wl.push_back((Some(bb_id), else_bb));
+                }
+                _ => {
+                    cfg_wl.push_back((Some(bb_id), then_bb));
+                    if else_bb != then_bb {
                         cfg_wl.push_back((Some(bb_id), else_bb));
                     }
-                    _ => {
-                        cfg_wl.push_back((Some(bb_id), then_bb));
-                        if else_bb != then_bb {
-                            cfg_wl.push_back((Some(bb_id), else_bb));
-                        }
-                    }
                 }
-            }
+            },
             Terminator::Return(_) | Terminator::Unreachable => {}
         }
     };
@@ -505,6 +507,8 @@ mod tests {
             name: "test".into(),
             is_pub: false,
             inline_hint: Default::default(),
+            is_hot: false,
+            branch_hints: Default::default(),
             param_count: 0,
             locals: vec![],
             ret_ty: IrType::Int(IntType::U8),
@@ -609,11 +613,18 @@ mod tests {
         // Dead block bb2 removed, Branch in bb0 became Goto(1), Phi in bb3 folded to ConstInt(10).
         assert_eq!(prog.functions[0].blocks.len(), 3);
         assert!(!prog.functions[0].blocks.iter().any(|b| b.id == 2));
-        assert!(matches!(prog.functions[0].blocks[0].term, Terminator::Goto(1)));
+        assert!(matches!(
+            prog.functions[0].blocks[0].term,
+            Terminator::Goto(1)
+        ));
         let bb3 = prog.functions[0].blocks.iter().find(|b| b.id == 3).unwrap();
         assert!(matches!(
             bb3.insts.as_slice(),
-            [IrInst::ConstInt { dst: 5, val: 10, .. }]
+            [IrInst::ConstInt {
+                dst: 5,
+                val: 10,
+                ..
+            }]
         ));
     }
 
@@ -702,9 +713,10 @@ mod tests {
         assert!(!prog.functions[0].blocks.iter().any(|b| b.id == 3));
         let bb1 = prog.functions[0].blocks.iter().find(|b| b.id == 1).unwrap();
         assert!(matches!(bb1.term, Terminator::Goto(2)));
-        assert!(bb1
-            .insts
-            .iter()
-            .any(|i| matches!(i, IrInst::ConstInt { dst: 3, val: 5, .. })));
+        assert!(
+            bb1.insts
+                .iter()
+                .any(|i| matches!(i, IrInst::ConstInt { dst: 3, val: 5, .. }))
+        );
     }
 }

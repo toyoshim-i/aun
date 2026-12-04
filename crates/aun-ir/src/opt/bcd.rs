@@ -14,9 +14,7 @@ pub(super) struct BcdAddr {
 }
 
 pub(super) fn bcd_addrs_disjoint(a: BcdAddr, a_len: u16, b: BcdAddr, b_len: u16) -> bool {
-    a.base != b.base
-        || a.off.saturating_add(a_len) <= b.off
-        || b.off.saturating_add(b_len) <= a.off
+    a.base != b.base || a.off.saturating_add(a_len) <= b.off || b.off.saturating_add(b_len) <= a.off
 }
 
 pub(super) fn bcd_addrs_disjoint_or_identical(a: BcdAddr, b: BcdAddr, len: u16) -> bool {
@@ -214,9 +212,7 @@ pub fn elide_bcd_operand_snapshots(program: &mut IrProgram) -> bool {
                     // Multi-use read-only snapshot (e.g. `digits_lsd()` / `digits_msd()`):
                     // if `src_ba.base` is never written anywhere in `func`, read it in place.
                     if let IrInst::Cast {
-                        dst: ptr_v,
-                        val,
-                        ..
+                        dst: ptr_v, val, ..
                     } = bb.insts[use_idx]
                         && val == dst_addr
                         && val_uses.get(&ptr_v).copied().unwrap_or(0) > 1
@@ -228,9 +224,7 @@ pub fn elide_bcd_operand_snapshots(program: &mut IrProgram) -> bool {
                     }
                     let (rewrite_idx, consumer_idx, consumer_v) =
                         if let IrInst::Cast {
-                            dst: ptr_v,
-                            val,
-                            ..
+                            dst: ptr_v, val, ..
                         } = bb.insts[use_idx]
                             && val == dst_addr
                             && val_uses.get(&ptr_v).copied().unwrap_or(0) == 1
@@ -302,10 +296,9 @@ pub fn elide_bcd_operand_snapshots(program: &mut IrProgram) -> bool {
                                 len: len2,
                                 ..
                             } => {
-                                if !val_addr
-                                    .get(d2)
-                                    .is_some_and(|&d2_ba| bcd_addrs_disjoint(d2_ba, *len2, src_ba, len))
-                                {
+                                if !val_addr.get(d2).is_some_and(|&d2_ba| {
+                                    bcd_addrs_disjoint(d2_ba, *len2, src_ba, len)
+                                }) {
                                     clobbered = true;
                                     break;
                                 }
@@ -315,10 +308,9 @@ pub fn elide_bcd_operand_snapshots(program: &mut IrProgram) -> bool {
                             | IrInst::BcdChain { out, digits, .. }
                             | IrInst::BcdChainConst { out, digits, .. } => {
                                 let dlen = u16::from(digits.div_ceil(2));
-                                if !val_addr
-                                    .get(out)
-                                    .is_some_and(|&d2_ba| bcd_addrs_disjoint(d2_ba, dlen, src_ba, len))
-                                {
+                                if !val_addr.get(out).is_some_and(|&d2_ba| {
+                                    bcd_addrs_disjoint(d2_ba, dlen, src_ba, len)
+                                }) {
                                     clobbered = true;
                                     break;
                                 }
@@ -371,7 +363,9 @@ pub fn elide_bcd_operand_snapshots(program: &mut IrProgram) -> bool {
                                     bcd_addrs_disjoint_or_identical(out_ba, src_ba, len)
                                 })
                         }
-                        IrInst::Call { func: cid, args, .. } => {
+                        IrInst::Call {
+                            func: cid, args, ..
+                        } => {
                             let cname = fn_names
                                 .get(*cid as usize)
                                 .map(String::as_str)
@@ -381,15 +375,20 @@ pub fn elide_bcd_operand_snapshots(program: &mut IrProgram) -> bool {
                             let is_bcd_to_int = cname.starts_with("__aun_bcd_to_")
                                 && !cname.starts_with("__aun_bcd_to_ascii_");
                             let is_bcd_to_ascii = cname.starts_with("__aun_bcd_to_ascii_");
-                            let is_bcd_read_only = is_bcd_to_int
-                                || cname.starts_with("__aun_bcd_digit_");
+                            let is_bcd_read_only =
+                                is_bcd_to_int || cname.starts_with("__aun_bcd_digit_");
                             (is_bcd_read_only && !args.is_empty() && args[0] == consumer_v)
                                 || (is_bcd_to_ascii
                                     && args.len() >= 2
                                     && args[0] == consumer_v
                                     && args[1] != consumer_v
                                     && val_addr.get(&args[1]).is_some_and(|&out_ba| {
-                                        bcd_addrs_disjoint(out_ba, len.saturating_mul(2), src_ba, len)
+                                        bcd_addrs_disjoint(
+                                            out_ba,
+                                            len.saturating_mul(2),
+                                            src_ba,
+                                            len,
+                                        )
                                     }))
                                 || (is_bcd_add_sub
                                     && args.len() >= 3
@@ -789,8 +788,7 @@ pub fn optimize_bcd_chains(program: &mut IrProgram) -> bool {
                             func: cid,
                             args,
                         } => {
-                            let Some(&(is_sub, digits, _, can_const_chain)) =
-                                bcd_helpers.get(cid)
+                            let Some(&(is_sub, digits, _, can_const_chain)) = bcd_helpers.get(cid)
                             else {
                                 // Unknown call could write through escaped pointers, though
                                 // single-use local literals are not escaped.

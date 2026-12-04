@@ -41,13 +41,10 @@ impl Cfg {
             idx_to_id.push(bb.id);
         }
 
-        let entry_idx = id_to_idx.get(&0).copied().or({
-            if num_blocks > 0 {
-                Some(0)
-            } else {
-                None
-            }
-        });
+        let entry_idx = id_to_idx
+            .get(&0)
+            .copied()
+            .or(if num_blocks > 0 { Some(0) } else { None });
 
         let mut succ_indices = vec![Vec::new(); num_blocks];
         let mut pred_indices = vec![Vec::new(); num_blocks];
@@ -262,15 +259,11 @@ impl Cfg {
     }
 
     pub fn succs(&self, bb: BlockId) -> &[BlockId] {
-        self.id_to_idx
-            .get(&bb)
-            .map_or(&[], |&idx| &self.succs[idx])
+        self.id_to_idx.get(&bb).map_or(&[], |&idx| &self.succs[idx])
     }
 
     pub fn preds(&self, bb: BlockId) -> &[BlockId] {
-        self.id_to_idx
-            .get(&bb)
-            .map_or(&[], |&idx| &self.preds[idx])
+        self.id_to_idx.get(&bb).map_or(&[], |&idx| &self.preds[idx])
     }
 
     pub fn reachable_preds(&self, bb: BlockId) -> Vec<BlockId> {
@@ -310,7 +303,13 @@ impl Cfg {
         let Some(&b_idx) = self.id_to_idx.get(&b) else {
             return false;
         };
-        dominates_idx(a_idx, b_idx, self.entry_idx, &self.reachable, &self.idom_idx)
+        dominates_idx(
+            a_idx,
+            b_idx,
+            self.entry_idx,
+            &self.reachable,
+            &self.idom_idx,
+        )
     }
 
     /// Returns `true` if `a != b` and `a` dominates `b`.
@@ -422,6 +421,8 @@ mod tests {
             name: "test".into(),
             is_pub: false,
             inline_hint: Default::default(),
+            is_hot: false,
+            branch_hints: Default::default(),
             param_count: 0,
             locals: vec![],
             ret_ty: IrType::Unit,

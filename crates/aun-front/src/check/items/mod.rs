@@ -151,7 +151,8 @@ impl Checker {
                 if let Some(ref td) = self.program.target {
                     let u8t = IrType::Int(IntType::U8);
                     for (idx, (sp_name, _, _, _)) in td.all_space_names().into_iter().enumerate() {
-                        self.consts.insert(format!("SPACE_{sp_name}"), (u8t.clone(), idx as i64));
+                        self.consts
+                            .insert(format!("SPACE_{sp_name}"), (u8t.clone(), idx as i64));
                     }
                 }
             }
@@ -243,7 +244,10 @@ impl Checker {
                     for (vname, explicit, vspan) in &e.variants {
                         let v = explicit.map(|x| x as i64).unwrap_or(next_val);
                         if v < repr.min_i64() || v > repr.max_i64() {
-                            self.error(format!("enum variant `{vname}` is out of range for `{repr}`"), *vspan);
+                            self.error(
+                                format!("enum variant `{vname}` is out of range for `{repr}`"),
+                                *vspan,
+                            );
                         }
                         if export_asm_layout.is_some()
                             && (v < i64::from(i16::MIN) || v > i64::from(u16::MAX))
@@ -320,7 +324,9 @@ impl Checker {
                                 match digits.parse::<u16>() {
                                     Ok(bytes) => stack = Some(bytes),
                                     Err(_) => self.error(
-                                        format!("invalid stack byte bound `{raw}` in `#[stack(...)]`"),
+                                        format!(
+                                            "invalid stack byte bound `{raw}` in `#[stack(...)]`"
+                                        ),
                                         attr.span,
                                     ),
                                 }
@@ -335,7 +341,11 @@ impl Checker {
                         ir_ty = IrType::FnPtr(self.intern_fn_ptr_sig(sig));
                     }
                 }
-                if self.type_aliases.insert(ta.name.clone(), (ir_ty, range)).is_some() {
+                if self
+                    .type_aliases
+                    .insert(ta.name.clone(), (ir_ty, range))
+                    .is_some()
+                {
                     self.error(format!("duplicate type alias `{}`", ta.name), ta.span);
                 }
             }
@@ -685,15 +695,14 @@ impl Checker {
                         let parent_qname = states[sid].name.clone();
                         let resolved = if let Some(ref ic) = init_child_names[sid] {
                             let full = format!("{parent_qname}::{ic}");
-                            if let Some(&cid) =
-                                state_name_to_id.get(&full).or_else(|| state_name_to_id.get(ic))
+                            if let Some(&cid) = state_name_to_id
+                                .get(&full)
+                                .or_else(|| state_name_to_id.get(ic))
                             {
                                 Some(cid)
                             } else {
                                 self.error(
-                                    format!(
-                                        "unknown `initial {ic}` inside state `{parent_qname}`"
-                                    ),
+                                    format!("unknown `initial {ic}` inside state `{parent_qname}`"),
                                     m.span,
                                 );
                                 None
@@ -755,7 +764,10 @@ impl Checker {
                             sid
                         } else {
                             self.error(
-                                format!("unknown initial state `{init_name}` in machine `{}`", m.name),
+                                format!(
+                                    "unknown initial state `{init_name}` in machine `{}`",
+                                    m.name
+                                ),
                                 m.span,
                             );
                             0
@@ -819,7 +831,10 @@ impl Checker {
             if let Item::Const(c) = item {
                 let ty = self.resolve_type(&c.ty, c.span, false);
                 self.const_decl_types.insert(c.name.clone(), ty.clone());
-                if !matches!(ty, IrType::Array { .. } | IrType::Struct(_) | IrType::Bcd { .. }) {
+                if !matches!(
+                    ty,
+                    IrType::Array { .. } | IrType::Struct(_) | IrType::Bcd { .. }
+                ) {
                     pending_scalar_consts.push((c, ty.clone()));
                 } else {
                     self.aggregate_consts
@@ -892,11 +907,15 @@ impl Checker {
             match item {
                 Item::Const(c) => {
                     let ty = const_tys.pop_front().unwrap();
-                    if matches!(ty, IrType::Array { .. } | IrType::Struct(_) | IrType::Bcd { .. }) {
+                    if matches!(
+                        ty,
+                        IrType::Array { .. } | IrType::Struct(_) | IrType::Bcd { .. }
+                    ) {
                         if let Some(init) = self.eval_const_bytes(&c.value, &ty) {
                             let export_name = self.parse_export_name(&c.attrs, "const");
                             let id = self.program.globals.len() as u32;
-                            self.global_ids.insert(c.name.clone(), (id, ty.clone(), false));
+                            self.global_ids
+                                .insert(c.name.clone(), (id, ty.clone(), false));
                             self.program.globals.push(IrGlobal {
                                 name: c.name.clone(),
                                 ty,
@@ -1032,10 +1051,11 @@ impl Checker {
                             owned_by_irq.clone(),
                             false,
                             st.span,
-                        ) {
-                            storage_ty = bty;
-                            storage_init = binit;
-                        }
+                        )
+                    {
+                        storage_ty = bty;
+                        storage_init = binit;
+                    }
                     self.program.globals.push(IrGlobal {
                         name: st.name.clone(),
                         ty: storage_ty,
@@ -1170,10 +1190,11 @@ impl Checker {
                                     owned_by_irq.clone(),
                                     zero_on_enter,
                                     st.span,
-                                ) {
-                                    storage_ty = bty;
-                                    storage_init = binit;
-                                }
+                                )
+                            {
+                                storage_ty = bty;
+                                storage_init = binit;
+                            }
                             self.program.globals.push(IrGlobal {
                                 name: mangled.clone(),
                                 ty: storage_ty,
@@ -1221,7 +1242,10 @@ impl Checker {
                             .map(|s| s.id);
                         let Some(sid) = state_id_opt else {
                             self.error(
-                                format!("unknown state `{}` in `on` block of `{}`", ob.state_name, m.name),
+                                format!(
+                                    "unknown state `{}` in `on` block of `{}`",
+                                    ob.state_name, m.name
+                                ),
                                 ob.span,
                             );
                             continue;
@@ -1238,7 +1262,8 @@ impl Checker {
                                         method.span,
                                     );
                                 }
-                                let eid = self.register_naked_fn_decl(&mangled, method, Some((mid, sid)));
+                                let eid =
+                                    self.register_naked_fn_decl(&mangled, method, Some((mid, sid)));
                                 self.program
                                     .naked_state_methods
                                     .entry((mid, method.name.clone()))
@@ -1274,10 +1299,10 @@ impl Checker {
                     let num_states = self.program.machines[mid as usize].states.len();
                     for sid in 0..num_states {
                         if let Some(pid) = self.program.machines[mid as usize].states[sid].parent {
-                            let p_methods =
-                                self.program.machines[mid as usize].states[pid as usize]
-                                    .methods
-                                    .clone();
+                            let p_methods = self.program.machines[mid as usize].states
+                                [pid as usize]
+                                .methods
+                                .clone();
                             let c_methods =
                                 &mut self.program.machines[mid as usize].states[sid].methods;
                             for (mname, fid) in p_methods {
@@ -1328,13 +1353,11 @@ impl Checker {
                             for &eid in &state_eids[1..] {
                                 let ef = self.program.externs[eid as usize].clone();
                                 if ef.params.len() != base.params.len()
-                                    || ef
-                                        .params
-                                        .iter()
-                                        .zip(base.params.iter())
-                                        .any(|((_, t1, r1), (_, t2, r2))| {
+                                    || ef.params.iter().zip(base.params.iter()).any(
+                                        |((_, t1, r1), (_, t2, r2))| {
                                             t1 != t2 || !r1.eq_ignore_ascii_case(r2)
-                                        })
+                                        },
+                                    )
                                     || ef.ret != base.ret
                                 {
                                     self.error(
@@ -1397,10 +1420,7 @@ impl Checker {
                             let mangled = format!("{tname}::{}", method.name);
                             if self.fn_sigs.contains_key(&mangled) {
                                 self.error(
-                                    format!(
-                                        "duplicate method `{}` in `impl {tname}`",
-                                        method.name
-                                    ),
+                                    format!("duplicate method `{}` in `impl {tname}`", method.name),
                                     method.span,
                                 );
                                 continue;
@@ -1416,10 +1436,7 @@ impl Checker {
                     for es in &block.statics {
                         let ty = self.resolve_type(&es.ty, es.span, false);
                         let in_rom = es.in_rom
-                            || es
-                                .space
-                                .as_deref()
-                                .and_then(|s| self.resolve_addr_space(s))
+                            || es.space.as_deref().and_then(|s| self.resolve_addr_space(s))
                                 == Some(IrAddrSpace::Code);
                         let id = self.program.globals.len() as u32;
                         self.global_ids
@@ -1452,8 +1469,8 @@ impl Checker {
                         .and_then(|a| a.args.first())
                         .and_then(|arg| self.resolve_overlay_owner_state(arg, block.span));
                     for ef in &block.fns {
-                        let no_callback = block_no_cb
-                            || ef.attrs.iter().any(|a| a.name == "no_callback");
+                        let no_callback =
+                            block_no_cb || ef.attrs.iter().any(|a| a.name == "no_callback");
                         let ef_owner_state = ef
                             .attrs
                             .iter()
@@ -1582,12 +1599,16 @@ impl Checker {
                                 _ => {}
                             }
                         }
-                        if ef.name.starts_with("__aun_bcd_") {self.error("extern name uses the reserved BCD helper prefix",ef.span);}
+                        if ef.name.starts_with("__aun_bcd_") {
+                            self.error("extern name uses the reserved BCD helper prefix", ef.span);
+                        }
                         let mut params = Vec::new();
                         let mut sig_params = Vec::new();
                         for p in &ef.params {
                             let pty = self.resolve_type(&p.ty, p.span, true);
-                            if matches!(pty, IrType::Bcd{..}) {self.error("extern asm BCD parameters require a reference",p.span);}
+                            if matches!(pty, IrType::Bcd { .. }) {
+                                self.error("extern asm BCD parameters require a reference", p.span);
+                            }
                             sig_params.push(pty.clone());
                             params.push((p.name.clone(), pty, p.reg.clone()));
                         }
@@ -1737,10 +1758,10 @@ impl Checker {
                 .states
                 .iter()
                 .find(|s| s.name == sname)
-            {
-                return Some((mid, st.id));
-            }
-            // Try nested `[mod::]Machine::State...` if module prefix is present
+        {
+            return Some((mid, st.id));
+        }
+        // Try nested `[mod::]Machine::State...` if module prefix is present
         let segs: Vec<&str> = arg.split("::").collect();
         for split in (1..segs.len()).rev() {
             let m_cand = segs[..split].join("::");
@@ -1765,7 +1786,10 @@ impl Checker {
         if matches.len() == 1 {
             return Some(matches[0]);
         }
-        self.error(format!("unknown state `{arg}` in `#[overlay({arg})]`"), span);
+        self.error(
+            format!("unknown state `{arg}` in `#[overlay({arg})]`"),
+            span,
+        );
         None
     }
 
@@ -1914,10 +1938,8 @@ impl Checker {
             max_iters: None,
             loop_bounds: HashMap::new(),
         });
-        self.naked_fn_extern_ids.insert(
-            sig_name.to_string(),
-            (id, f.is_exported, export_name),
-        );
+        self.naked_fn_extern_ids
+            .insert(sig_name.to_string(), (id, f.is_exported, export_name));
         id
     }
 
@@ -1927,8 +1949,7 @@ impl Checker {
         f: &FnDecl,
         state_ctx: Option<(u32, u8)>,
     ) {
-        let Some(&(ext_id, is_exported, ref export_name)) =
-            self.naked_fn_extern_ids.get(sig_name)
+        let Some(&(ext_id, is_exported, ref export_name)) = self.naked_fn_extern_ids.get(sig_name)
         else {
             return;
         };
@@ -1985,9 +2006,7 @@ impl Checker {
     }
 
     pub(super) fn register_fn_decl(&mut self, sig_name: &str, f: &FnDecl) -> u32 {
-        if f.params.iter().any(|p| p.reg.is_some())
-            || f.ret_reg.is_some()
-            || !f.clobbers.is_empty()
+        if f.params.iter().any(|p| p.reg.is_some()) || f.ret_reg.is_some() || !f.clobbers.is_empty()
         {
             self.error(
                 format!(
@@ -1996,7 +2015,9 @@ impl Checker {
                 f.span,
             );
         }
-        if sig_name.starts_with("__aun_bcd_") && f.span.file_id != u16::MAX {self.error("function name uses the reserved BCD helper prefix",f.span);}
+        if sig_name.starts_with("__aun_bcd_") && f.span.file_id != u16::MAX {
+            self.error("function name uses the reserved BCD helper prefix", f.span);
+        }
 
         let mut sig_params = Vec::new();
         let mut param_ranges = Vec::new();
@@ -2092,10 +2113,7 @@ impl Checker {
         let parse_prio = |args: &[String]| -> Option<u8> {
             args.iter().find_map(|arg| {
                 arg.strip_prefix("prio=")
-                    .or_else(|| {
-                        arg.strip_prefix("prio(")
-                            .and_then(|s| s.strip_suffix(')'))
-                    })
+                    .or_else(|| arg.strip_prefix("prio(").and_then(|s| s.strip_suffix(')')))
                     .and_then(|s| s.parse::<u8>().ok())
             })
         };
@@ -2160,7 +2178,9 @@ impl Checker {
         if let Some(ref src_name) = interrupt_source {
             if !sig_params.is_empty() || ret_ty != IrType::Unit {
                 self.error(
-                    format!("`#[interrupt({src_name})]` handler `{sig_name}` must have signature `fn()`"),
+                    format!(
+                        "`#[interrupt({src_name})]` handler `{sig_name}` must have signature `fn()`"
+                    ),
                     f.span,
                 );
             }
@@ -2192,7 +2212,14 @@ impl Checker {
             .map(|(i, (p, ty))| LocalSlot {
                 id: i as SlotId,
                 name: p.name.clone(),
-                ty: if matches!(ty, IrType::Bcd { .. }) { IrType::Ref { mutable: false, inner: Box::new(ty) } } else { ty },
+                ty: if matches!(ty, IrType::Bcd { .. }) {
+                    IrType::Ref {
+                        mutable: false,
+                        inner: Box::new(ty),
+                    }
+                } else {
+                    ty
+                },
                 mutable: false,
             })
             .collect();
@@ -2271,6 +2298,8 @@ impl Checker {
 
         let mut seen_inline_always = false;
         let mut seen_inline_never = false;
+        let mut seen_cold = false;
+        let mut seen_hot = false;
         for attr in &f.attrs {
             match attr.name.as_str() {
                 "inline" => {
@@ -2300,10 +2329,23 @@ impl Checker {
                     if !attr.args.is_empty() {
                         self.error("`#[cold]` takes no arguments", attr.span);
                     }
+                    seen_cold = true;
                     seen_inline_never = true;
+                }
+                "hot" => {
+                    if !attr.args.is_empty() {
+                        self.error("`#[hot]` takes no arguments", attr.span);
+                    }
+                    seen_hot = true;
                 }
                 _ => {}
             }
+        }
+        if seen_hot && seen_cold {
+            self.error(
+                format!("function `{sig_name}` cannot combine `#[hot]` with `#[cold]`"),
+                f.span,
+            );
         }
         if seen_inline_always && seen_inline_never {
             self.error(
@@ -2326,6 +2368,8 @@ impl Checker {
             name: sig_name.to_string(),
             is_pub: f.is_exported,
             inline_hint,
+            is_hot: seen_hot,
+            branch_hints: Default::default(),
             param_count: locals.len(),
             locals,
             ret_ty: mir_ret_ty,
@@ -2371,11 +2415,8 @@ impl Checker {
                     for method in &m.methods {
                         let mangled = format!("{}::{}", m.name, method.name);
                         if let Some(sig) = self.fn_sigs.get(&mangled).cloned() {
-                            let mut lowerer = FnLowerer::new(
-                                self,
-                                sig.id as usize,
-                                Some((mid, None, false)),
-                            );
+                            let mut lowerer =
+                                FnLowerer::new(self, sig.id as usize, Some((mid, None, false)));
                             lowerer.lower_fn(method);
                         }
                     }
@@ -2510,7 +2551,9 @@ impl Checker {
             .to_string();
         if prefix.is_empty()
             || prefix.starts_with(|c: char| c.is_ascii_digit())
-            || !prefix.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            || !prefix
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_')
         {
             self.error(
                 format!("invalid `#[export_asm_layout(\"{prefix}\")]` identifier prefix"),
@@ -2601,7 +2644,15 @@ impl Checker {
                 fields,
             },
         );
-        let _ = (pool_name, is_mut, align, space, owner_state, owned_by_irq, zero_on_enter);
+        let _ = (
+            pool_name,
+            is_mut,
+            align,
+            space,
+            owner_state,
+            owned_by_irq,
+            zero_on_enter,
+        );
         let bm_bytes = usize::from(capacity.div_ceil(8));
         Some((
             IrType::Pool {

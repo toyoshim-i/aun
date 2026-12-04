@@ -34,7 +34,11 @@ pub struct Span {
 
 impl Span {
     pub const fn new(file_id: u16, start: u32, end: u32) -> Self {
-        Self { file_id, start, end }
+        Self {
+            file_id,
+            start,
+            end,
+        }
     }
 }
 
@@ -160,22 +164,48 @@ pub enum IrType {
     Bool,
     Int(IntType),
     /// Nominal front-end enum; erased to its representation after type checking.
-    Enum { name: String, repr: IntType },
-    Fixed { base: IntType, frac_bits: u8 },
+    Enum {
+        name: String,
+        repr: IntType,
+    },
+    Fixed {
+        base: IntType,
+        frac_bits: u8,
+    },
     /// Packed, unsigned decimal; odd widths reserve the highest nibble as zero.
-    Bcd { digits: u8 },
+    Bcd {
+        digits: u8,
+    },
     Struct(u32),
     Machine(u32),
-    Array { elem: Box<IrType>, len: u16 },
-    Pool { elem: Box<IrType>, capacity: u16 },
-    Queue { elem: Box<IrType>, capacity: u16 },
+    Array {
+        elem: Box<IrType>,
+        len: u16,
+    },
+    Pool {
+        elem: Box<IrType>,
+        capacity: u16,
+    },
+    Queue {
+        elem: Box<IrType>,
+        capacity: u16,
+    },
     Handle(Box<IrType>),
-    Ref { mutable: bool, inner: Box<IrType> },
+    Ref {
+        mutable: bool,
+        inner: Box<IrType>,
+    },
     /// Storable 2-byte pointer to a volatile scalar (`&volatile T` / `&mut volatile T`).
-    VolatileRef { mutable: bool, inner: Box<IrType> },
+    VolatileRef {
+        mutable: bool,
+        inner: Box<IrType>,
+    },
     /// Storable 2-byte typed `extern "asm"` function pointer (index into `IrProgram::fn_ptr_sigs`).
     FnPtr(u32),
-    Slice { mutable: bool, elem: Box<IrType> },
+    Slice {
+        mutable: bool,
+        elem: Box<IrType>,
+    },
     ConstSlice(Box<IrType>),
 }
 
@@ -192,7 +222,10 @@ impl IrType {
             IrType::Fixed { base, .. } => base.byte_size(),
             IrType::Bcd { digits } => u16::from(*digits).div_ceil(2),
             IrType::Struct(id) => structs[*id as usize].size,
-            IrType::Machine(id) => machines.get(*id as usize).map(|m| m.total_size).unwrap_or(2),
+            IrType::Machine(id) => machines
+                .get(*id as usize)
+                .map(|m| m.total_size)
+                .unwrap_or(2),
             IrType::Array { elem, len } => elem.byte_size_with_machines(structs, machines) * len,
             IrType::Pool { elem, capacity } => {
                 // Element storage + 1-byte alive bitmap per 8 slots (rounded up)
@@ -777,6 +810,24 @@ pub enum InlineHint {
     Never,
 }
 
+/// Branch probability hint attached to a `Terminator::Branch` block (`likely` / `unlikely`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BranchHint {
+    /// `then_bb` is the expected hot fallthrough path; `else_bb` is cold.
+    Likely,
+    /// `else_bb` is the expected hot fallthrough path; `then_bb` is cold.
+    Unlikely,
+}
+
+impl BranchHint {
+    pub const fn inverted(self) -> Self {
+        match self {
+            Self::Likely => Self::Unlikely,
+            Self::Unlikely => Self::Likely,
+        }
+    }
+}
+
 /// IR function (CFG of basic blocks).
 #[derive(Debug, Clone)]
 pub struct IrFunction {
@@ -784,6 +835,8 @@ pub struct IrFunction {
     pub name: String,
     pub is_pub: bool,
     pub inline_hint: InlineHint,
+    /// Explicit `#[hot]` function attribute (mutually exclusive with `#[cold]`).
+    pub is_hot: bool,
     pub param_count: usize,
     pub locals: Vec<LocalSlot>,
     pub ret_ty: IrType,
@@ -800,6 +853,7 @@ pub struct IrFunction {
     pub export_name: Option<String>,
     pub cycle_budget: Option<(Option<String>, u32)>,
     pub loop_bounds: HashMap<BlockId, u32>,
+    pub branch_hints: HashMap<BlockId, BranchHint>,
     pub blocks: Vec<BasicBlock>,
     pub next_val: ValueId,
 }
@@ -853,17 +907,48 @@ pub enum AssertKind {
 #[derive(Debug, Clone)]
 pub enum IrInst {
     /// Lexicographic comparison of equally wide canonical packed values.
-    BcdCompare { dst: ValueId, lhs: ValueId, rhs: ValueId, digits: u8, op: IrBinOp },
+    BcdCompare {
+        dst: ValueId,
+        lhs: ValueId,
+        rhs: ValueId,
+        digits: u8,
+        op: IrBinOp,
+    },
     /// Decimal right shift into disjoint or identical packed storage.
-    BcdRight { out: ValueId, val: ValueId, digits: u8, amount: u8 },
+    BcdRight {
+        out: ValueId,
+        val: ValueId,
+        digits: u8,
+        amount: u8,
+    },
     /// Numeric integer conversion into canonical packed storage, modulo 10^digits.
-    BcdFromInt { out: ValueId, val: ValueId, int: IntType, digits: u8 },
+    BcdFromInt {
+        out: ValueId,
+        val: ValueId,
+        int: IntType,
+        digits: u8,
+    },
     /// Low-to-high packed-byte arithmetic, preserving decimal carry/borrow.
     /// Reads each input byte before writing the corresponding output byte.
     /// Frontend value semantics provide snapshotted input ranges. Returns decimal
     /// overflow/borrow; every output byte, including odd padding, is canonical.
-    BcdChain { dst: ValueId, out: ValueId, lhs: ValueId, rhs: ValueId, digits: u8, subtract: bool },
-    BcdChainConst { dst: Option<ValueId>, out: ValueId, lhs: ValueId, imm0: u8, digits: u8, subtract: bool, in_place: bool },
+    BcdChain {
+        dst: ValueId,
+        out: ValueId,
+        lhs: ValueId,
+        rhs: ValueId,
+        digits: u8,
+        subtract: bool,
+    },
+    BcdChainConst {
+        dst: Option<ValueId>,
+        out: ValueId,
+        lhs: ValueId,
+        imm0: u8,
+        digits: u8,
+        subtract: bool,
+        in_place: bool,
+    },
     /// Decimal byte addition/subtraction. Inputs are canonical packed bytes and
     /// carry/borrow 0 or 1. Result is `(carry_or_borrow << 8) | packed_byte`.
     BcdByte {
@@ -875,10 +960,20 @@ pub enum IrInst {
     },
     /// Shift one packed byte by a decimal digit, returning its outgoing digit.
     /// `left` maps to Z80 RLD; right maps to RRD. Mutates `addr`.
-    BcdShiftByte { dst: ValueId, addr: ValueId, carry: ValueId, left: bool },
+    BcdShiftByte {
+        dst: ValueId,
+        addr: ValueId,
+        carry: ValueId,
+        left: bool,
+    },
     /// Runtime check with a dynamic source site (shared compiler-generated helpers).
     /// `None` is unconditional policy, e.g. malformed packed decimal input.
-    Check { cond: ValueId, site: ValueId, code: PanicCode, kind: Option<CheckKind> },
+    Check {
+        cond: ValueId,
+        site: ValueId,
+        code: PanicCode,
+        kind: Option<CheckKind>,
+    },
     ConstInt {
         dst: ValueId,
         ty: IrType,
@@ -1265,13 +1360,38 @@ impl IrInst {
     /// Invokes `f` on every SSA `ValueId` operand read by this instruction.
     pub fn for_each_use(&self, mut f: impl FnMut(ValueId)) {
         match self {
-            IrInst::BcdCompare { lhs, rhs, .. } => { f(*lhs); f(*rhs); }
-            IrInst::BcdRight { out, val, .. } | IrInst::BcdFromInt { out, val, .. } => { f(*out); f(*val); }
-            IrInst::BcdChain { out, lhs, rhs, .. } => { f(*out); f(*lhs); f(*rhs); }
-            IrInst::BcdChainConst { out, lhs, .. } => { f(*out); f(*lhs); }
-            IrInst::BcdByte { lhs, rhs, carry, .. } => { f(*lhs); f(*rhs); f(*carry); }
-            IrInst::BcdShiftByte { addr, carry, .. } => { f(*addr); f(*carry); }
-            IrInst::Check { cond, site, .. } => { f(*cond); f(*site); }
+            IrInst::BcdCompare { lhs, rhs, .. } => {
+                f(*lhs);
+                f(*rhs);
+            }
+            IrInst::BcdRight { out, val, .. } | IrInst::BcdFromInt { out, val, .. } => {
+                f(*out);
+                f(*val);
+            }
+            IrInst::BcdChain { out, lhs, rhs, .. } => {
+                f(*out);
+                f(*lhs);
+                f(*rhs);
+            }
+            IrInst::BcdChainConst { out, lhs, .. } => {
+                f(*out);
+                f(*lhs);
+            }
+            IrInst::BcdByte {
+                lhs, rhs, carry, ..
+            } => {
+                f(*lhs);
+                f(*rhs);
+                f(*carry);
+            }
+            IrInst::BcdShiftByte { addr, carry, .. } => {
+                f(*addr);
+                f(*carry);
+            }
+            IrInst::Check { cond, site, .. } => {
+                f(*cond);
+                f(*site);
+            }
             IrInst::BinOp { lhs, rhs, .. } => {
                 f(*lhs);
                 f(*rhs);
@@ -1400,13 +1520,38 @@ impl IrInst {
     /// Invokes `f` mutably on every SSA `ValueId` operand read by this instruction.
     pub fn for_each_use_mut(&mut self, mut f: impl FnMut(&mut ValueId)) {
         match self {
-            IrInst::BcdCompare { lhs, rhs, .. } => { f(lhs); f(rhs); }
-            IrInst::BcdRight { out, val, .. } | IrInst::BcdFromInt { out, val, .. } => { f(out); f(val); }
-            IrInst::BcdChain { out, lhs, rhs, .. } => { f(out); f(lhs); f(rhs); }
-            IrInst::BcdChainConst { out, lhs, .. } => { f(out); f(lhs); }
-            IrInst::BcdByte { lhs, rhs, carry, .. } => { f(lhs); f(rhs); f(carry); }
-            IrInst::BcdShiftByte { addr, carry, .. } => { f(addr); f(carry); }
-            IrInst::Check { cond, site, .. } => { f(cond); f(site); }
+            IrInst::BcdCompare { lhs, rhs, .. } => {
+                f(lhs);
+                f(rhs);
+            }
+            IrInst::BcdRight { out, val, .. } | IrInst::BcdFromInt { out, val, .. } => {
+                f(out);
+                f(val);
+            }
+            IrInst::BcdChain { out, lhs, rhs, .. } => {
+                f(out);
+                f(lhs);
+                f(rhs);
+            }
+            IrInst::BcdChainConst { out, lhs, .. } => {
+                f(out);
+                f(lhs);
+            }
+            IrInst::BcdByte {
+                lhs, rhs, carry, ..
+            } => {
+                f(lhs);
+                f(rhs);
+                f(carry);
+            }
+            IrInst::BcdShiftByte { addr, carry, .. } => {
+                f(addr);
+                f(carry);
+            }
+            IrInst::Check { cond, site, .. } => {
+                f(cond);
+                f(site);
+            }
             IrInst::BinOp { lhs, rhs, .. } => {
                 f(lhs);
                 f(rhs);

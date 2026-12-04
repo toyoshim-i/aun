@@ -29,7 +29,12 @@ impl Checker {
         id
     }
 
-    pub(in crate::check) fn resolve_type(&mut self, ty: &TypeExpr, span: Span, allow_ref: bool) -> IrType {
+    pub(in crate::check) fn resolve_type(
+        &mut self,
+        ty: &TypeExpr,
+        span: Span,
+        allow_ref: bool,
+    ) -> IrType {
         self.resolve_type_with_range(ty, span, allow_ref).0
     }
 
@@ -58,7 +63,9 @@ impl Checker {
                 };
                 if *min > *max {
                     self.error(
-                        format!("empty integer range `{min}..={max}` (lower bound exceeds upper bound)"),
+                        format!(
+                            "empty integer range `{min}..={max}` (lower bound exceeds upper bound)"
+                        ),
                         span,
                     );
                     return (base_ty, None);
@@ -97,7 +104,9 @@ impl Checker {
                 if let Some((alias_ty, alias_range)) = self.type_aliases.get(name).cloned() {
                     if !allow_ref && matches!(alias_ty, IrType::Ref { .. }) {
                         self.error(
-                            format!("reference type alias `{name}` is not allowed in this position"),
+                            format!(
+                                "reference type alias `{name}` is not allowed in this position"
+                            ),
                             span,
                         );
                     }
@@ -152,7 +161,10 @@ impl Checker {
                     } else if let Some(&id) = self.machine_ids.get(other) {
                         IrType::Machine(id)
                     } else if let Some(&(repr, _)) = self.enums.get(other) {
-                        IrType::Enum { name: other.to_string(), repr }
+                        IrType::Enum {
+                            name: other.to_string(),
+                            repr,
+                        }
                     } else {
                         self.error(format!("unknown type `{other}`"), span);
                         IrType::Unit
@@ -271,7 +283,9 @@ impl Checker {
                 // 2-byte handles for `N >= 256` are not implemented (see the language reference).
                 if *capacity == 0 || *capacity > 255 {
                     self.error(
-                        format!("`Pool<T, {capacity}>` capacity must be in 1..=255 for 1-byte Handle<T>"),
+                        format!(
+                            "`Pool<T, {capacity}>` capacity must be in 1..=255 for 1-byte Handle<T>"
+                        ),
                         span,
                     );
                 }
@@ -295,7 +309,9 @@ impl Checker {
             TypeExpr::Queue { elem, capacity } => {
                 if !capacity.is_power_of_two() || !(2..=128).contains(capacity) {
                     self.error(
-                        format!("`Queue<T, {capacity}>` capacity must be a power of two in 2..=128"),
+                        format!(
+                            "`Queue<T, {capacity}>` capacity must be a power of two in 2..=128"
+                        ),
                         span,
                     );
                 }
@@ -322,5 +338,4 @@ impl Checker {
             }
         }
     }
-
 }

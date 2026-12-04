@@ -262,13 +262,12 @@ pub(super) fn fold_constants(func: &mut IrFunction, cfg: &OptConfig) -> bool {
                             const_ints.get(carry),
                         ) {
                             (Some((_, l)), Some((_, r)), Some((_, c))) => {
-                                crate::bcd::byte_arithmetic(*l as u8, *r as u8, *c as u8, *subtract).map(|v| {
-                                    IrInst::ConstInt {
+                                crate::bcd::byte_arithmetic(*l as u8, *r as u8, *c as u8, *subtract)
+                                    .map(|v| IrInst::ConstInt {
                                         dst: *dst,
                                         ty: IrType::Int(IntType::U16),
                                         val: i64::from(v),
-                                    }
-                                })
+                                    })
                             }
                             _ => None,
                         }
@@ -279,10 +278,9 @@ pub(super) fn fold_constants(func: &mut IrFunction, cfg: &OptConfig) -> bool {
                         ty: IrType::Bool,
                         val,
                         ..
-                    } => const_bools.get(val).map(|&b| IrInst::ConstBool {
-                        dst: *dst,
-                        val: !b,
-                    }),
+                    } => const_bools
+                        .get(val)
+                        .map(|&b| IrInst::ConstBool { dst: *dst, val: !b }),
                     IrInst::UnOp {
                         dst,
                         op: IrUnOp::Not,
@@ -400,11 +398,19 @@ pub(super) fn fold_constants(func: &mut IrFunction, cfg: &OptConfig) -> bool {
                         let l_cv = const_ints
                             .get(lhs)
                             .map(|&(it, v)| crate::sccp::ConstVal::Int(it, v))
-                            .or_else(|| const_bools.get(lhs).map(|&b| crate::sccp::ConstVal::Bool(b)));
+                            .or_else(|| {
+                                const_bools
+                                    .get(lhs)
+                                    .map(|&b| crate::sccp::ConstVal::Bool(b))
+                            });
                         let r_cv = const_ints
                             .get(rhs)
                             .map(|&(it, v)| crate::sccp::ConstVal::Int(it, v))
-                            .or_else(|| const_bools.get(rhs).map(|&b| crate::sccp::ConstVal::Bool(b)));
+                            .or_else(|| {
+                                const_bools
+                                    .get(rhs)
+                                    .map(|&b| crate::sccp::ConstVal::Bool(b))
+                            });
                         if let (Some(lc), Some(rc)) = (l_cv, r_cv) {
                             crate::sccp::eval_binop(*op, *mode, ty, lc, rc).map(|cv| match cv {
                                 crate::sccp::ConstVal::Int(it, val) => IrInst::ConstInt {
@@ -552,9 +558,10 @@ pub(super) fn fold_constants(func: &mut IrFunction, cfg: &OptConfig) -> bool {
         }
     }
     for bb in &mut func.blocks {
-        let before=bb.insts.len();
-        bb.insts.retain(|i|!matches!(i,IrInst::Check{cond,..} if const_bools.get(cond)==Some(&true)));
-        changed |= before!=bb.insts.len();
+        let before = bb.insts.len();
+        bb.insts
+            .retain(|i| !matches!(i,IrInst::Check{cond,..} if const_bools.get(cond)==Some(&true)));
+        changed |= before != bb.insts.len();
     }
     func.next_val = next_val;
     changed
@@ -869,6 +876,9 @@ pub(super) fn simplify_insts_and_branches(func: &mut IrFunction) -> bool {
         {
             *cond = inner;
             std::mem::swap(then_bb, else_bb);
+            if let Some(h) = func.branch_hints.get_mut(&bb.id) {
+                *h = h.inverted();
+            }
             changed = true;
         }
     }
@@ -1038,6 +1048,11 @@ pub(super) fn simplify_cfg(func: &mut IrFunction) -> bool {
                 func.blocks[src_idx].term = target_bb.term;
                 if let Some(bound) = func.loop_bounds.remove(&target) {
                     func.loop_bounds.entry(src_id).or_insert(bound);
+                }
+                if let Some(hint) = func.branch_hints.remove(&target) {
+                    func.branch_hints.insert(src_id, hint);
+                } else {
+                    func.branch_hints.remove(&src_id);
                 }
                 in_deg.remove(&target);
                 changed = true;
@@ -1244,10 +1259,7 @@ pub fn thread_correlated_branches(func: &mut IrFunction) -> bool {
                     return Some(pv != 0);
                 }
                 let cmp_inst = body.iter().find(|i| i.dst() == Some(cond))?;
-                let IrInst::BinOp {
-                    op, lhs, rhs, ..
-                } = cmp_inst
-                else {
+                let IrInst::BinOp { op, lhs, rhs, .. } = cmp_inst else {
                     return None;
                 };
                 let (l, r) = if *lhs == *phi_dst {

@@ -222,21 +222,22 @@ fn global_values(p: &IrProgram, excluded: &[u32]) -> HashMap<(u32, u16), Set> {
                     ty,
                     volatile,
                 } = i
-                    && let Some(&key) = addrs.get(addr) {
-                        let expected_ty = field_tys.get(&key).map(|it| IrType::Int(*it));
-                        if *volatile || expected_ty.as_ref() != Some(ty) {
-                            sets.retain(|&(gg, _), _| gg != key.0);
-                        } else if let Some(vs) = env.get(val) {
-                            if let Some(s) = sets.get_mut(&key) {
-                                s.extend(vs.iter().copied());
-                                if s.len() > LIMIT {
-                                    sets.remove(&key);
-                                }
+                    && let Some(&key) = addrs.get(addr)
+                {
+                    let expected_ty = field_tys.get(&key).map(|it| IrType::Int(*it));
+                    if *volatile || expected_ty.as_ref() != Some(ty) {
+                        sets.retain(|&(gg, _), _| gg != key.0);
+                    } else if let Some(vs) = env.get(val) {
+                        if let Some(s) = sets.get_mut(&key) {
+                            s.extend(vs.iter().copied());
+                            if s.len() > LIMIT {
+                                sets.remove(&key);
                             }
-                        } else {
-                            sets.remove(&key);
                         }
+                    } else {
+                        sets.remove(&key);
                     }
+                }
                 i.for_each_use(|v| {
                     if let Some(&(g, _)) = addrs.get(&v)
                         && !matches!(i, IrInst::LoadPtr { addr, volatile: false, .. } if *addr == v)
@@ -248,14 +249,15 @@ fn global_values(p: &IrProgram, excluded: &[u32]) -> HashMap<(u32, u16), Set> {
                 });
                 if let Some(dst) = i.dst()
                     && let Some(s) = eval(i, &env, &HashMap::new(), &addrs, &p.machines, f.next_val)
-                    {
-                        env.insert(dst, s);
-                    }
+                {
+                    env.insert(dst, s);
+                }
             }
             if let Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } = b.term
-                && let Some(&(g, _)) = addrs.get(&v) {
-                    sets.retain(|&(gg, _), _| gg != g);
-                }
+                && let Some(&(g, _)) = addrs.get(&v)
+            {
+                sets.retain(|&(gg, _), _| gg != g);
+            }
         }
     }
     sets
@@ -274,9 +276,10 @@ fn merge(old: &mut Env, incoming: &Env) -> bool {
 }
 fn edge(mut env: Env, cond: ValueId, taken: bool, defs: &HashMap<ValueId, IrInst>) -> Option<Env> {
     if let Some(s) = env.get(&cond)
-        && !s.contains(&ConstVal::Bool(taken)) {
-            return None;
-        }
+        && !s.contains(&ConstVal::Bool(taken))
+    {
+        return None;
+    }
     if let Some(IrInst::BinOp {
         op,
         mode,
@@ -300,32 +303,32 @@ fn edge(mut env: Env, cond: ValueId, taken: bool, defs: &HashMap<ValueId, IrInst
         if matches!(
             op,
             IrBinOp::Eq | IrBinOp::Ne | IrBinOp::Lt | IrBinOp::Le | IrBinOp::Gt | IrBinOp::Ge
-        )
-            && let (Some(a), Some(b)) = (env.get(lhs).cloned(), env.get(rhs).cloned()) {
-                let keep_a: Set = a
-                    .iter()
-                    .filter(|x| {
-                        b.iter().any(|y| {
-                            sccp::eval_binop(*op, *mode, ty, **x, *y) == Some(ConstVal::Bool(taken))
-                        })
+        ) && let (Some(a), Some(b)) = (env.get(lhs).cloned(), env.get(rhs).cloned())
+        {
+            let keep_a: Set = a
+                .iter()
+                .filter(|x| {
+                    b.iter().any(|y| {
+                        sccp::eval_binop(*op, *mode, ty, **x, *y) == Some(ConstVal::Bool(taken))
                     })
-                    .copied()
-                    .collect();
-                let keep_b: Set = b
-                    .iter()
-                    .filter(|y| {
-                        a.iter().any(|x| {
-                            sccp::eval_binop(*op, *mode, ty, *x, **y) == Some(ConstVal::Bool(taken))
-                        })
+                })
+                .copied()
+                .collect();
+            let keep_b: Set = b
+                .iter()
+                .filter(|y| {
+                    a.iter().any(|x| {
+                        sccp::eval_binop(*op, *mode, ty, *x, **y) == Some(ConstVal::Bool(taken))
                     })
-                    .copied()
-                    .collect();
-                if keep_a.is_empty() || keep_b.is_empty() {
-                    return None;
-                }
-                env.insert(*lhs, keep_a);
-                env.insert(*rhs, keep_b);
+                })
+                .copied()
+                .collect();
+            if keep_a.is_empty() || keep_b.is_empty() {
+                return None;
             }
+            env.insert(*lhs, keep_a);
+            env.insert(*rhs, keep_b);
+        }
     }
     env.insert(cond, singleton(ConstVal::Bool(taken)));
     Some(env)
@@ -580,7 +583,8 @@ fn param_values(
                         }
                     }
                     if let Some(dst) = i.dst() {
-                        if let Some(s) = eval(i, &env, globals, &addrs, &p.machines, caller.next_val)
+                        if let Some(s) =
+                            eval(i, &env, globals, &addrs, &p.machines, caller.next_val)
                         {
                             env.insert(dst, s);
                         } else {
@@ -595,10 +599,7 @@ fn param_values(
             if let Some(set) = set_opt
                 && !set.is_empty()
             {
-                next_params
-                    .entry(fid)
-                    .or_default()
-                    .insert(idx as u32, set);
+                next_params.entry(fid).or_default().insert(idx as u32, set);
             }
         }
         if next_params == current {
@@ -657,11 +658,12 @@ pub fn fold_proven_branches(p: &mut IrProgram, config: &crate::opt::OptConfig) -
                 else_bb,
             } = b.term
                 && let Some(s) = outputs.get(&b.id).and_then(|env| env.get(&cond))
-                    && s.len() == 1
-                        && let Some(ConstVal::Bool(t)) = s.iter().next() {
-                            b.term = Terminator::Goto(if *t { then_bb } else { else_bb });
-                            function_changed = true;
-                        }
+                && s.len() == 1
+                && let Some(ConstVal::Bool(t)) = s.iter().next()
+            {
+                b.term = Terminator::Goto(if *t { then_bb } else { else_bb });
+                function_changed = true;
+            }
         }
         if function_changed {
             crate::ssa::destruct_ssa_with_options(

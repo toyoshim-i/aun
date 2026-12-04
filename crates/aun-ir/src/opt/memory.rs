@@ -202,14 +202,14 @@ pub(super) fn forward_and_coalesce_locals(func: &mut IrFunction) -> bool {
                         if wb == rb {
                             wi > ri + 1
                                 && (dst_live_out[rb]
-                                    || read_locs
-                                        .get(dst_slot)
-                                        .is_some_and(|dl| dl.iter().any(|&(db, di)| db == rb && di > wi)))
+                                    || read_locs.get(dst_slot).is_some_and(|dl| {
+                                        dl.iter().any(|&(db, di)| db == rb && di > wi)
+                                    }))
                         } else {
                             dst_live_out[wb]
-                                || read_locs
-                                    .get(dst_slot)
-                                    .is_some_and(|dl| dl.iter().any(|&(db, di)| db == wb && di > wi))
+                                || read_locs.get(dst_slot).is_some_and(|dl| {
+                                    dl.iter().any(|&(db, di)| db == wb && di > wi)
+                                })
                         }
                     })
                 })
@@ -256,7 +256,10 @@ pub(super) fn forward_and_coalesce_locals(func: &mut IrFunction) -> bool {
         if bb.insts.len() != 1 {
             continue;
         }
-        let IrInst::LoadLocal { dst: v, slot: tmp, .. } = bb.insts[0] else {
+        let IrInst::LoadLocal {
+            dst: v, slot: tmp, ..
+        } = bb.insts[0]
+        else {
             continue;
         };
         let ts = tmp as usize;
@@ -451,8 +454,9 @@ pub(super) fn forward_memory_loads(func: &mut IrFunction) -> bool {
                     if let Some(&(b, off)) = ptr_map.get(base)
                         && let Some(&c_idx) = const_vals.get(index)
                         && (*len == 0 || (c_idx >= 0 && (c_idx as u16) < *len))
-                        && let Some(ioff) =
-                            u16::try_from(c_idx).ok().and_then(|i| i.checked_mul(*elem_size))
+                        && let Some(ioff) = u16::try_from(c_idx)
+                            .ok()
+                            .and_then(|i| i.checked_mul(*elem_size))
                         && let Some(noff) = off.checked_add(ioff)
                     {
                         ptr_map.insert(*dst, (b, noff));

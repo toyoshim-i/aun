@@ -225,9 +225,7 @@ fn inst_de_clobber_mask(
                 RegMask::DE
             }
         }
-        IrInst::Cast {
-            from_ty, to_ty, ..
-        } => {
+        IrInst::Cast { from_ty, to_ty, .. } => {
             if program.type_size(from_ty) == 1 && program.type_size(to_ty) == 1 {
                 RegMask::NONE
             } else {
@@ -252,17 +250,13 @@ fn inst_de_clobber_mask(
                 }
                 if *mode != ArithMode::Saturating
                     && matches!(op, IrBinOp::Add | IrBinOp::Sub)
-                    && const_ints
-                        .get(rhs)
-                        .is_some_and(|&c| (0..=3).contains(&c))
+                    && const_ints.get(rhs).is_some_and(|&c| (0..=3).contains(&c))
                 {
                     return RegMask::NONE;
                 }
                 if *mode != ArithMode::Saturating
                     && *op == IrBinOp::Add
-                    && const_ints
-                        .get(lhs)
-                        .is_some_and(|&c| (0..=3).contains(&c))
+                    && const_ints.get(lhs).is_some_and(|&c| (0..=3).contains(&c))
                 {
                     return RegMask::NONE;
                 }
@@ -274,10 +268,7 @@ fn inst_de_clobber_mask(
             let signed = crate::analysis::is_signed_ty(ty);
             let is_fixed = matches!(ty, IrType::Fixed { frac_bits, .. } if *frac_bits > 0);
             match op {
-                IrBinOp::Add
-                | IrBinOp::BitAnd
-                | IrBinOp::BitOr
-                | IrBinOp::BitXor => {
+                IrBinOp::Add | IrBinOp::BitAnd | IrBinOp::BitOr | IrBinOp::BitXor => {
                     if (*mode != ArithMode::Saturating
                         || (*mode == ArithMode::Saturating && *op == IrBinOp::Add))
                         && (const_ints.contains_key(rhs) || const_ints.contains_key(lhs))
@@ -326,10 +317,7 @@ fn inst_de_clobber_mask(
                 }
                 IrBinOp::Le | IrBinOp::Gt => {
                     if const_ints.contains_key(lhs)
-                        || (!signed
-                            && const_ints
-                                .get(rhs)
-                                .is_some_and(|&c| (0..255).contains(&c)))
+                        || (!signed && const_ints.get(rhs).is_some_and(|&c| (0..255).contains(&c)))
                     {
                         RegMask::NONE
                     } else {
@@ -383,7 +371,10 @@ pub(crate) fn inst_internal_clobber_mask(
                 RegMask(m)
             }
         }
-        IrInst::BcdCompare { .. } | IrInst::BcdRight { .. } | IrInst::BcdChain { .. } | IrInst::BcdFromInt { .. } => RegMask::BC,
+        IrInst::BcdCompare { .. }
+        | IrInst::BcdRight { .. }
+        | IrInst::BcdChain { .. }
+        | IrInst::BcdFromInt { .. } => RegMask::BC,
         IrInst::BcdChainConst { .. } => RegMask::NONE,
         IrInst::PoolAlloc { .. }
         | IrInst::PoolFree { .. }
@@ -427,7 +418,9 @@ pub(crate) fn inst_internal_clobber_mask(
                 RegMask::BC
             }
         }
-        IrInst::MemFill { count, elem_size, .. } => {
+        IrInst::MemFill {
+            count, elem_size, ..
+        } => {
             if *count <= 1 || *elem_size == 0 {
                 RegMask::NONE
             } else {
@@ -572,17 +565,22 @@ fn analyze_internal_reg_constraints(
                         let fsig = &program.fn_ptr_sigs[*sig_id as usize];
                         let fm = fn_ptr_clobber_mask(fsig);
                         clob = clob.union(fm);
-                        if fsig.params.iter().any(|(_, r)| {
-                            matches!(r.to_ascii_lowercase().as_str(), "c" | "bc")
-                        }) || fsig.ret.as_ref().is_some_and(|(_, r)| {
-                            matches!(r.to_ascii_lowercase().as_str(), "b" | "c" | "bc")
-                        }) {
+                        if fsig
+                            .params
+                            .iter()
+                            .any(|(_, r)| matches!(r.to_ascii_lowercase().as_str(), "c" | "bc"))
+                            || fsig.ret.as_ref().is_some_and(|(_, r)| {
+                                matches!(r.to_ascii_lowercase().as_str(), "b" | "c" | "bc")
+                            })
+                        {
                             can_use_c = false;
                             can_use_b = false;
                         }
-                        if fsig.params.iter().any(|(_, r)| {
-                            matches!(r.to_ascii_lowercase().as_str(), "b" | "bc")
-                        }) {
+                        if fsig
+                            .params
+                            .iter()
+                            .any(|(_, r)| matches!(r.to_ascii_lowercase().as_str(), "b" | "bc"))
+                        {
                             can_use_b = false;
                         }
                         if fsig.params.iter().any(|(_, r)| {
@@ -601,17 +599,22 @@ fn analyze_internal_reg_constraints(
                     let ef = &program.externs[*extern_fn as usize];
                     let em = extern_clobber_mask(ef);
                     clob = clob.union(em);
-                    if ef.params.iter().any(|(_, _, r)| {
-                        matches!(r.to_ascii_lowercase().as_str(), "c" | "bc")
-                    }) || ef.ret.as_ref().is_some_and(|(_, r)| {
-                        matches!(r.to_ascii_lowercase().as_str(), "b" | "c" | "bc")
-                    }) {
+                    if ef
+                        .params
+                        .iter()
+                        .any(|(_, _, r)| matches!(r.to_ascii_lowercase().as_str(), "c" | "bc"))
+                        || ef.ret.as_ref().is_some_and(|(_, r)| {
+                            matches!(r.to_ascii_lowercase().as_str(), "b" | "c" | "bc")
+                        })
+                    {
                         can_use_c = false;
                         can_use_b = false;
                     }
-                    if ef.params.iter().any(|(_, _, r)| {
-                        matches!(r.to_ascii_lowercase().as_str(), "b" | "bc")
-                    }) {
+                    if ef
+                        .params
+                        .iter()
+                        .any(|(_, _, r)| matches!(r.to_ascii_lowercase().as_str(), "b" | "bc"))
+                    {
                         can_use_b = false;
                     }
                     if ef.params.iter().any(|(_, _, r)| {
@@ -708,10 +711,7 @@ pub fn allocate_fn_regs_full(
             }
         }
     }
-    let bb_weight: Vec<usize> = loop_depth
-        .iter()
-        .map(|&d| 1usize << d.min(3))
-        .collect();
+    let bb_weight: Vec<usize> = loop_depth.iter().map(|&d| 1usize << d.min(3)).collect();
 
     let mut addr_taken = vec![false; n_slots];
     let mut uses = vec![0usize; n_slots];
@@ -935,7 +935,9 @@ pub fn allocate_fn_regs_full(
                         }
                     }
                 }
-                IrInst::Call { func: cid, args, .. } => {
+                IrInst::Call {
+                    func: cid, args, ..
+                } => {
                     if args.len() >= 2 {
                         // Call lowering loads arg 1 into E/DE before args 0, 2, and IX-arg.
                         for (i, &arg) in args.iter().enumerate() {
@@ -982,10 +984,7 @@ pub fn allocate_fn_regs_full(
                     }
                 }
                 IrInst::CallIndirect {
-                    addr,
-                    args,
-                    sig,
-                    ..
+                    addr, args, sig, ..
                 } => {
                     if sig.is_none() && args.len() >= 2 {
                         if let Some(&s) = val_slot.get(addr)
@@ -1254,10 +1253,22 @@ pub fn allocate_fn_regs_full(
                         best = Some(best.map_or(w, |b| b.min(w)));
                     }
                 };
-                consider(can_use_c && !blocked_c[s] && is_profitable(u, lc), w_live_c[s]);
-                consider(can_use_b && !blocked_b[s] && is_profitable(u, lb), w_live_b[s]);
-                consider(can_use_e && !blocked_e[s] && is_profitable(u, le), w_live_e[s]);
-                consider(can_use_d && !blocked_d[s] && is_profitable(u, ld), w_live_d[s]);
+                consider(
+                    can_use_c && !blocked_c[s] && is_profitable(u, lc),
+                    w_live_c[s],
+                );
+                consider(
+                    can_use_b && !blocked_b[s] && is_profitable(u, lb),
+                    w_live_b[s],
+                );
+                consider(
+                    can_use_e && !blocked_e[s] && is_profitable(u, le),
+                    w_live_e[s],
+                );
+                consider(
+                    can_use_d && !blocked_d[s] && is_profitable(u, ld),
+                    w_live_d[s],
+                );
                 best
             }
             2 => {
@@ -1268,11 +1279,19 @@ pub fn allocate_fn_regs_full(
                     }
                 };
                 consider(
-                    can_use_b && can_use_c && !blocked_b[s] && !blocked_c[s] && is_profitable(u, lbc),
+                    can_use_b
+                        && can_use_c
+                        && !blocked_b[s]
+                        && !blocked_c[s]
+                        && is_profitable(u, lbc),
                     w_live_bc[s],
                 );
                 consider(
-                    can_use_d && can_use_e && !blocked_d[s] && !blocked_e[s] && is_profitable(u, lde),
+                    can_use_d
+                        && can_use_e
+                        && !blocked_d[s]
+                        && !blocked_e[s]
+                        && is_profitable(u, lde),
                     w_live_de[s],
                 );
                 best
@@ -1393,24 +1412,16 @@ pub fn allocate_fn_regs_full(
                             let nused = neighbors_use_mask(ns, &sim_regs);
                             let can_use_reg = match reg {
                                 RegLoc::B => {
-                                    can_use_b
-                                        && !blocked_b[ns]
-                                        && is_profitable(nc.uses, nc.live_b)
+                                    can_use_b && !blocked_b[ns] && is_profitable(nc.uses, nc.live_b)
                                 }
                                 RegLoc::C => {
-                                    can_use_c
-                                        && !blocked_c[ns]
-                                        && is_profitable(nc.uses, nc.live_c)
+                                    can_use_c && !blocked_c[ns] && is_profitable(nc.uses, nc.live_c)
                                 }
                                 RegLoc::D => {
-                                    can_use_d
-                                        && !blocked_d[ns]
-                                        && is_profitable(nc.uses, nc.live_d)
+                                    can_use_d && !blocked_d[ns] && is_profitable(nc.uses, nc.live_d)
                                 }
                                 RegLoc::E => {
-                                    can_use_e
-                                        && !blocked_e[ns]
-                                        && is_profitable(nc.uses, nc.live_e)
+                                    can_use_e && !blocked_e[ns] && is_profitable(nc.uses, nc.live_e)
                                 }
                                 _ => false,
                             };
@@ -1620,8 +1631,8 @@ pub fn compute_fn_clobbers(program: &IrProgram, fns: &[FnAnalysis]) -> Vec<RegMa
         let calls_ix_in_reg = callees[i]
             .iter()
             .any(|&c| fns.get(c).is_some_and(|cf| cf.ix_in_reg));
-        let pinned_fast_only = fns[i].ix_static_only_fast
-            && fns[i].ix_inner_region.as_ref().is_none_or(|r| r.use_iy);
+        let pinned_fast_only =
+            fns[i].ix_static_only_fast && fns[i].ix_inner_region.as_ref().is_none_or(|r| r.use_iy);
         let modifies_ix = (fns[i].uses_ix() && !fns[i].ix_in_reg && !pinned_fast_only)
             || (!fns[i].uses_ix() && calls_ix_in_reg);
         if modifies_ix && !fns[i].save_ix {
@@ -1662,6 +1673,8 @@ mod tests {
             name: "f".into(),
             is_pub: false,
             inline_hint: Default::default(),
+            is_hot: false,
+            branch_hints: Default::default(),
             param_count: 0,
             locals: vec![
                 LocalSlot {
@@ -1763,6 +1776,8 @@ mod tests {
             name: "clean".into(),
             is_pub: false,
             inline_hint: Default::default(),
+            is_hot: false,
+            branch_hints: Default::default(),
             param_count: 1,
             locals: vec![LocalSlot {
                 id: 0,
@@ -1800,15 +1815,15 @@ mod tests {
             name: "uses_c".into(),
             is_pub: false,
             inline_hint: Default::default(),
+            is_hot: false,
+            branch_hints: Default::default(),
             param_count: 1,
-            locals: vec![
-                LocalSlot {
-                    id: 0,
-                    name: "p".into(),
-                    ty: u8t.clone(),
-                    mutable: true,
-                },
-            ],
+            locals: vec![LocalSlot {
+                id: 0,
+                name: "p".into(),
+                ty: u8t.clone(),
+                mutable: true,
+            }],
             ret_ty: u8t.clone(),
             is_test: false,
             expected_panic: None,
@@ -1882,10 +1897,22 @@ mod tests {
             name: "signed_shr".into(),
             is_pub: false,
             inline_hint: Default::default(),
+            is_hot: false,
+            branch_hints: Default::default(),
             param_count: 1,
             locals: vec![
-                LocalSlot { id: 0, name: "x".into(), ty: i16t.clone(), mutable: false },
-                LocalSlot { id: 1, name: "k".into(), ty: u8t.clone(), mutable: true },
+                LocalSlot {
+                    id: 0,
+                    name: "x".into(),
+                    ty: i16t.clone(),
+                    mutable: false,
+                },
+                LocalSlot {
+                    id: 1,
+                    name: "k".into(),
+                    ty: u8t.clone(),
+                    mutable: true,
+                },
             ],
             ret_ty: i16t.clone(),
             is_test: false,
@@ -1904,8 +1931,16 @@ mod tests {
             blocks: vec![BasicBlock {
                 id: 0,
                 insts: vec![
-                    IrInst::ConstInt { dst: 0, ty: u8t.clone(), val: 4 },
-                    IrInst::LoadLocal { dst: 1, slot: 0, ty: i16t.clone() },
+                    IrInst::ConstInt {
+                        dst: 0,
+                        ty: u8t.clone(),
+                        val: 4,
+                    },
+                    IrInst::LoadLocal {
+                        dst: 1,
+                        slot: 0,
+                        ty: i16t.clone(),
+                    },
                     IrInst::BinOp {
                         dst: 2,
                         op: IrBinOp::Shr,
@@ -1915,10 +1950,26 @@ mod tests {
                         rhs: 0,
                         site_id: 0,
                     },
-                    IrInst::ConstInt { dst: 3, ty: u8t.clone(), val: 1 },
-                    IrInst::StoreLocal { slot: 1, val: 3, ty: u8t.clone() },
-                    IrInst::LoadLocal { dst: 4, slot: 1, ty: u8t.clone() },
-                    IrInst::StoreLocal { slot: 1, val: 4, ty: u8t.clone() },
+                    IrInst::ConstInt {
+                        dst: 3,
+                        ty: u8t.clone(),
+                        val: 1,
+                    },
+                    IrInst::StoreLocal {
+                        slot: 1,
+                        val: 3,
+                        ty: u8t.clone(),
+                    },
+                    IrInst::LoadLocal {
+                        dst: 4,
+                        slot: 1,
+                        ty: u8t.clone(),
+                    },
+                    IrInst::StoreLocal {
+                        slot: 1,
+                        val: 4,
+                        ty: u8t.clone(),
+                    },
                 ],
                 term: Terminator::Return(Some(1)),
             }],
@@ -1930,47 +1981,15 @@ mod tests {
             name: "loop_hdr_call".into(),
             is_pub: false,
             inline_hint: Default::default(),
+            is_hot: false,
+            branch_hints: Default::default(),
             param_count: 0,
-            locals: vec![
-                LocalSlot { id: 0, name: "acc".into(), ty: u8t.clone(), mutable: true },
-            ],
-            ret_ty: u8t.clone(),
-            is_test: false,
-            expected_panic: None,
-            is_reentrant: false,
-            interrupt_source: None,
-            isr_using: None,
-            requires_banks: vec![],
-            requires_di: false,
-            overlay_state: None,
-            owner_state: None,
-            mock_target: None,
-            export_name: None,
-            cycle_budget: None,
-            loop_bounds: HashMap::new(),
-            blocks: vec![
-                BasicBlock {
-                    id: 0,
-                    insts: vec![
-                        IrInst::ExternCall { dst: None, extern_fn: 0, args: vec![] },
-                        IrInst::LoadLocal { dst: 0, slot: 0, ty: u8t.clone() },
-                        IrInst::LoadLocal { dst: 1, slot: 0, ty: u8t.clone() },
-                        IrInst::ConstInt { dst: 2, ty: u8t.clone(), val: 1 },
-                        IrInst::StoreLocal { slot: 0, val: 2, ty: u8t.clone() },
-                    ],
-                    term: Terminator::Goto(0),
-                },
-            ],
-            next_val: 3,
-        };
-        // `can_alias_reg_load` must return false when Call lies between LoadLocal and its last use.
-        let alias_fn = IrFunction {
-            id: 2,
-            name: "alias_across_call".into(),
-            is_pub: false,
-            inline_hint: Default::default(),
-            param_count: 1,
-            locals: vec![LocalSlot { id: 0, name: "p".into(), ty: u8t.clone(), mutable: true }],
+            locals: vec![LocalSlot {
+                id: 0,
+                name: "acc".into(),
+                ty: u8t.clone(),
+                mutable: true,
+            }],
             ret_ty: u8t.clone(),
             is_test: false,
             expected_panic: None,
@@ -1988,9 +2007,83 @@ mod tests {
             blocks: vec![BasicBlock {
                 id: 0,
                 insts: vec![
-                    IrInst::LoadLocal { dst: 0, slot: 0, ty: u8t.clone() },
-                    IrInst::LoadLocal { dst: 1, slot: 0, ty: u8t.clone() },
-                    IrInst::ExternCall { dst: None, extern_fn: 0, args: vec![] },
+                    IrInst::ExternCall {
+                        dst: None,
+                        extern_fn: 0,
+                        args: vec![],
+                    },
+                    IrInst::LoadLocal {
+                        dst: 0,
+                        slot: 0,
+                        ty: u8t.clone(),
+                    },
+                    IrInst::LoadLocal {
+                        dst: 1,
+                        slot: 0,
+                        ty: u8t.clone(),
+                    },
+                    IrInst::ConstInt {
+                        dst: 2,
+                        ty: u8t.clone(),
+                        val: 1,
+                    },
+                    IrInst::StoreLocal {
+                        slot: 0,
+                        val: 2,
+                        ty: u8t.clone(),
+                    },
+                ],
+                term: Terminator::Goto(0),
+            }],
+            next_val: 3,
+        };
+        // `can_alias_reg_load` must return false when Call lies between LoadLocal and its last use.
+        let alias_fn = IrFunction {
+            id: 2,
+            name: "alias_across_call".into(),
+            is_pub: false,
+            inline_hint: Default::default(),
+            is_hot: false,
+            branch_hints: Default::default(),
+            param_count: 1,
+            locals: vec![LocalSlot {
+                id: 0,
+                name: "p".into(),
+                ty: u8t.clone(),
+                mutable: true,
+            }],
+            ret_ty: u8t.clone(),
+            is_test: false,
+            expected_panic: None,
+            is_reentrant: false,
+            interrupt_source: None,
+            isr_using: None,
+            requires_banks: vec![],
+            requires_di: false,
+            overlay_state: None,
+            owner_state: None,
+            mock_target: None,
+            export_name: None,
+            cycle_budget: None,
+            loop_bounds: HashMap::new(),
+            blocks: vec![BasicBlock {
+                id: 0,
+                insts: vec![
+                    IrInst::LoadLocal {
+                        dst: 0,
+                        slot: 0,
+                        ty: u8t.clone(),
+                    },
+                    IrInst::LoadLocal {
+                        dst: 1,
+                        slot: 0,
+                        ty: u8t.clone(),
+                    },
+                    IrInst::ExternCall {
+                        dst: None,
+                        extern_fn: 0,
+                        args: vec![],
+                    },
                 ],
                 term: Terminator::Return(Some(1)),
             }],
@@ -2033,16 +2126,38 @@ mod tests {
             name: "b_point_clobber".into(),
             is_pub: false,
             inline_hint: Default::default(),
+            is_hot: false,
+            branch_hints: Default::default(),
             param_count: 1,
             locals: vec![
                 // slot 0 (x: i16, param in HL): triggers `i16 >> 9` at pos 4 (clobbers B at pos 4)
-                LocalSlot { id: 0, name: "x".into(), ty: i16t.clone(), mutable: false },
+                LocalSlot {
+                    id: 0,
+                    name: "x".into(),
+                    ty: i16t.clone(),
+                    mutable: false,
+                },
                 // slot 1 (c_hold: u8): [1, 10] gets C
-                LocalSlot { id: 1, name: "c_hold".into(), ty: u8t.clone(), mutable: true },
+                LocalSlot {
+                    id: 1,
+                    name: "c_hold".into(),
+                    ty: u8t.clone(),
+                    mutable: true,
+                },
                 // slot 2 (spans pos 4): [3, 6] overlaps C and B-clobber at 4 -> stays spilled!
-                LocalSlot { id: 2, name: "span_b".into(), ty: u8t.clone(), mutable: true },
+                LocalSlot {
+                    id: 2,
+                    name: "span_b".into(),
+                    ty: u8t.clone(),
+                    mutable: true,
+                },
                 // slot 3 (disjoint after pos 4): [7, 9] overlaps C but NOT pos 4 -> gets B!
-                LocalSlot { id: 3, name: "disjoint_b".into(), ty: u8t.clone(), mutable: true },
+                LocalSlot {
+                    id: 3,
+                    name: "disjoint_b".into(),
+                    ty: u8t.clone(),
+                    mutable: true,
+                },
             ],
             ret_ty: u8t.clone(),
             is_test: false,
@@ -2061,11 +2176,28 @@ mod tests {
             blocks: vec![BasicBlock {
                 id: 0,
                 insts: vec![
-                    IrInst::ConstInt { dst: 0, ty: u8t.clone(), val: 4 },          // 0
-                    IrInst::StoreLocal { slot: 1, val: 0, ty: u8t.clone() },       // 1 (c_hold: 4 uses)
-                    IrInst::LoadLocal { dst: 1, slot: 0, ty: i16t.clone() },       // 2
-                    IrInst::StoreLocal { slot: 2, val: 0, ty: u8t.clone() },       // 3 (span_b: 3 uses [3, 6])
-                    IrInst::BinOp {                                                // 4 (clobbers B via i8 >> 4!)
+                    IrInst::ConstInt {
+                        dst: 0,
+                        ty: u8t.clone(),
+                        val: 4,
+                    }, // 0
+                    IrInst::StoreLocal {
+                        slot: 1,
+                        val: 0,
+                        ty: u8t.clone(),
+                    }, // 1 (c_hold: 4 uses)
+                    IrInst::LoadLocal {
+                        dst: 1,
+                        slot: 0,
+                        ty: i16t.clone(),
+                    }, // 2
+                    IrInst::StoreLocal {
+                        slot: 2,
+                        val: 0,
+                        ty: u8t.clone(),
+                    }, // 3 (span_b: 3 uses [3, 6])
+                    IrInst::BinOp {
+                        // 4 (clobbers B via i8 >> 4!)
                         dst: 2,
                         op: IrBinOp::Shr,
                         ty: IrType::Int(IntType::I8),
@@ -2074,14 +2206,46 @@ mod tests {
                         rhs: 0,
                         site_id: 0,
                     },
-                    IrInst::LoadLocal { dst: 3, slot: 2, ty: u8t.clone() },        // 5
-                    IrInst::StoreLocal { slot: 2, val: 3, ty: u8t.clone() },       // 6 (span_b end)
-                    IrInst::StoreLocal { slot: 3, val: 0, ty: u8t.clone() },       // 7 (disjoint_b: 3 uses [7, 9])
-                    IrInst::LoadLocal { dst: 4, slot: 3, ty: u8t.clone() },        // 8
-                    IrInst::LoadLocal { dst: 5, slot: 3, ty: u8t.clone() },        // 9 (disjoint_b end)
-                    IrInst::LoadLocal { dst: 6, slot: 1, ty: u8t.clone() },        // 10
-                    IrInst::LoadLocal { dst: 7, slot: 1, ty: u8t.clone() },        // 11
-                    IrInst::LoadLocal { dst: 8, slot: 1, ty: u8t.clone() },        // 12 (c_hold end)
+                    IrInst::LoadLocal {
+                        dst: 3,
+                        slot: 2,
+                        ty: u8t.clone(),
+                    }, // 5
+                    IrInst::StoreLocal {
+                        slot: 2,
+                        val: 3,
+                        ty: u8t.clone(),
+                    }, // 6 (span_b end)
+                    IrInst::StoreLocal {
+                        slot: 3,
+                        val: 0,
+                        ty: u8t.clone(),
+                    }, // 7 (disjoint_b: 3 uses [7, 9])
+                    IrInst::LoadLocal {
+                        dst: 4,
+                        slot: 3,
+                        ty: u8t.clone(),
+                    }, // 8
+                    IrInst::LoadLocal {
+                        dst: 5,
+                        slot: 3,
+                        ty: u8t.clone(),
+                    }, // 9 (disjoint_b end)
+                    IrInst::LoadLocal {
+                        dst: 6,
+                        slot: 1,
+                        ty: u8t.clone(),
+                    }, // 10
+                    IrInst::LoadLocal {
+                        dst: 7,
+                        slot: 1,
+                        ty: u8t.clone(),
+                    }, // 11
+                    IrInst::LoadLocal {
+                        dst: 8,
+                        slot: 1,
+                        ty: u8t.clone(),
+                    }, // 12 (c_hold end)
                 ],
                 term: Terminator::Return(Some(8)),
             }],
@@ -2093,10 +2257,22 @@ mod tests {
             name: "alias_across_b_clobber".into(),
             is_pub: false,
             inline_hint: Default::default(),
+            is_hot: false,
+            branch_hints: Default::default(),
             param_count: 1,
             locals: vec![
-                LocalSlot { id: 0, name: "p".into(), ty: u8t.clone(), mutable: true },
-                LocalSlot { id: 1, name: "unused_i16".into(), ty: u8t.clone(), mutable: true },
+                LocalSlot {
+                    id: 0,
+                    name: "p".into(),
+                    ty: u8t.clone(),
+                    mutable: true,
+                },
+                LocalSlot {
+                    id: 1,
+                    name: "unused_i16".into(),
+                    ty: u8t.clone(),
+                    mutable: true,
+                },
             ],
             ret_ty: u8t.clone(),
             is_test: false,
@@ -2115,9 +2291,18 @@ mod tests {
             blocks: vec![BasicBlock {
                 id: 0,
                 insts: vec![
-                    IrInst::ConstInt { dst: 0, ty: u8t.clone(), val: 4 },          // 0
-                    IrInst::LoadLocal { dst: 1, slot: 0, ty: u8t.clone() },        // 1 (load B)
-                    IrInst::BinOp {                                                // 2 (clobbers B via i8 >> 4!)
+                    IrInst::ConstInt {
+                        dst: 0,
+                        ty: u8t.clone(),
+                        val: 4,
+                    }, // 0
+                    IrInst::LoadLocal {
+                        dst: 1,
+                        slot: 0,
+                        ty: u8t.clone(),
+                    }, // 1 (load B)
+                    IrInst::BinOp {
+                        // 2 (clobbers B via i8 >> 4!)
                         dst: 2,
                         op: IrBinOp::Shr,
                         ty: IrType::Int(IntType::I8),
@@ -2126,7 +2311,8 @@ mod tests {
                         rhs: 0,
                         site_id: 0,
                     },
-                    IrInst::StoreLocal {                                           // 3 (uses dst 1)
+                    IrInst::StoreLocal {
+                        // 3 (uses dst 1)
                         slot: 1,
                         val: 1,
                         ty: u8t,
@@ -2184,6 +2370,8 @@ mod tests {
             name: "opn_burst".into(),
             is_pub: false,
             inline_hint: Default::default(),
+            is_hot: false,
+            branch_hints: Default::default(),
             param_count: 1,
             locals: vec![LocalSlot {
                 id: 0,
@@ -2208,11 +2396,31 @@ mod tests {
             blocks: vec![BasicBlock {
                 id: 0,
                 insts: vec![
-                    IrInst::LoadLocal { dst: 0, slot: 0, ty: u8t.clone() },
-                    IrInst::ExternCall { dst: None, extern_fn: 0, args: vec![] },
-                    IrInst::ExternCall { dst: None, extern_fn: 0, args: vec![] },
-                    IrInst::ExternCall { dst: None, extern_fn: 0, args: vec![] },
-                    IrInst::LoadLocal { dst: 1, slot: 0, ty: u8t },
+                    IrInst::LoadLocal {
+                        dst: 0,
+                        slot: 0,
+                        ty: u8t.clone(),
+                    },
+                    IrInst::ExternCall {
+                        dst: None,
+                        extern_fn: 0,
+                        args: vec![],
+                    },
+                    IrInst::ExternCall {
+                        dst: None,
+                        extern_fn: 0,
+                        args: vec![],
+                    },
+                    IrInst::ExternCall {
+                        dst: None,
+                        extern_fn: 0,
+                        args: vec![],
+                    },
+                    IrInst::LoadLocal {
+                        dst: 1,
+                        slot: 0,
+                        ty: u8t,
+                    },
                 ],
                 term: Terminator::Return(Some(1)),
             }],
@@ -2247,9 +2455,10 @@ pub fn loop_add(n: u8) -> u8 {
         aun_ir::opt::optimize_program(&mut prog);
         let f = &prog.functions[0];
         assert!(
-            !f.blocks
+            !f.blocks.iter().any(|b| b
+                .insts
                 .iter()
-                .any(|b| b.insts.iter().any(|inst| matches!(inst, IrInst::AddrLocal { .. }))),
+                .any(|inst| matches!(inst, IrInst::AddrLocal { .. }))),
             "scalar mutable local assignments must lower to StoreLocal, not AddrLocal:\n{:?}",
             f.blocks
         );
@@ -2370,9 +2579,18 @@ pub fn two_hot_u8s(init1: u8, init2: u8, init_w: u16) -> u8 {
                 rhs: k,
                 site_id: 0,
             };
-            assert_eq!(inst_internal_clobber_mask(&prog, &shl_u8, &consts), RegMask::NONE);
-            assert_eq!(inst_internal_clobber_mask(&prog, &shr_u8, &consts), RegMask::NONE);
-            assert_eq!(inst_internal_clobber_mask(&prog, &shr_i8, &consts), RegMask::B);
+            assert_eq!(
+                inst_internal_clobber_mask(&prog, &shl_u8, &consts),
+                RegMask::NONE
+            );
+            assert_eq!(
+                inst_internal_clobber_mask(&prog, &shr_u8, &consts),
+                RegMask::NONE
+            );
+            assert_eq!(
+                inst_internal_clobber_mask(&prog, &shr_i8, &consts),
+                RegMask::B
+            );
         }
         let short_memset = IrInst::MemSet {
             dst_addr: 0,

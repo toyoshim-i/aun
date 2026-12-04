@@ -92,10 +92,12 @@ impl<'a> FnLowerer<'a> {
             | ExprKind::Deref(inner)
             | ExprKind::Field { base: inner, .. }
             | ExprKind::IsState { expr: inner, .. }
-            | ExprKind::BcdFrom { bytes: inner, .. } => {
-                Self::expr_mentions_any_ident(inner, names)
-            }
-            ExprKind::Binary { lhs, rhs, .. } | ExprKind::Index { base: lhs, index: rhs } => {
+            | ExprKind::BcdFrom { bytes: inner, .. } => Self::expr_mentions_any_ident(inner, names),
+            ExprKind::Binary { lhs, rhs, .. }
+            | ExprKind::Index {
+                base: lhs,
+                index: rhs,
+            } => {
                 Self::expr_mentions_any_ident(lhs, names)
                     || Self::expr_mentions_any_ident(rhs, names)
             }
@@ -110,14 +112,12 @@ impl<'a> FnLowerer<'a> {
                         .as_deref()
                         .is_some_and(|e| Self::expr_mentions_any_ident(e, names))
             }
-            ExprKind::Call { args, .. } => args
-                .iter()
-                .any(|a| Self::expr_mentions_any_ident(a, names)),
+            ExprKind::Call { args, .. } => {
+                args.iter().any(|a| Self::expr_mentions_any_ident(a, names))
+            }
             ExprKind::MethodCall { receiver, args, .. } => {
                 Self::expr_mentions_any_ident(receiver, names)
-                    || args
-                        .iter()
-                        .any(|a| Self::expr_mentions_any_ident(a, names))
+                    || args.iter().any(|a| Self::expr_mentions_any_ident(a, names))
             }
             ExprKind::ArrayLit(elems) => elems
                 .iter()
@@ -150,9 +150,10 @@ impl<'a> FnLowerer<'a> {
         for b in blocks {
             for inst in &b.insts {
                 if let IrInst::AddrLocal { dst, slot } = inst
-                    && *dst == dst_addr {
-                        target_slot = Some(*slot);
-                    }
+                    && *dst == dst_addr
+                {
+                    target_slot = Some(*slot);
+                }
             }
         }
         if let Some(slot) = target_slot {
@@ -349,12 +350,39 @@ impl<'a> FnLowerer<'a> {
         in_place_target: Option<&Expr>,
     ) -> Option<()> {
         match (&expr.kind, expected_ty) {
-            (ExprKind::Cast{expr:inner,ty,..},IrType::Bcd{digits})=>{
-                let target=self.checker.resolve_type(ty,expr.span,false);if target!=*expected_ty{self.checker.error("BCD initializer cast must match the destination width",expr.span);return None;}
-                if let Some(bytes)=self.checker.bcd_constant(expr,*digits){let (value,_)=self.bcd_literal(bytes,*digits);self.emit_aggregate_copy_to_addr(dst_addr,value,expected_ty);return Some(());}
-                let (value,source)=self.lower_expr(inner,None)?;
-                if let IrType::Int(int)=source{self.emit(IrInst::BcdFromInt{out:dst_addr,val:value,int,digits:*digits});Some(())}
-                else{let (value,_)=self.bcd_cast(value,source,target,expr.span)?;self.emit_aggregate_copy_to_addr(dst_addr,value,expected_ty);Some(())}
+            (
+                ExprKind::Cast {
+                    expr: inner, ty, ..
+                },
+                IrType::Bcd { digits },
+            ) => {
+                let target = self.checker.resolve_type(ty, expr.span, false);
+                if target != *expected_ty {
+                    self.checker.error(
+                        "BCD initializer cast must match the destination width",
+                        expr.span,
+                    );
+                    return None;
+                }
+                if let Some(bytes) = self.checker.bcd_constant(expr, *digits) {
+                    let (value, _) = self.bcd_literal(bytes, *digits);
+                    self.emit_aggregate_copy_to_addr(dst_addr, value, expected_ty);
+                    return Some(());
+                }
+                let (value, source) = self.lower_expr(inner, None)?;
+                if let IrType::Int(int) = source {
+                    self.emit(IrInst::BcdFromInt {
+                        out: dst_addr,
+                        val: value,
+                        int,
+                        digits: *digits,
+                    });
+                    Some(())
+                } else {
+                    let (value, _) = self.bcd_cast(value, source, target, expr.span)?;
+                    self.emit_aggregate_copy_to_addr(dst_addr, value, expected_ty);
+                    Some(())
+                }
             }
 
             (
@@ -375,7 +403,13 @@ impl<'a> FnLowerer<'a> {
                         .error("BCD operands require identical digit widths", expr.span);
                     return None;
                 }
-                self.bcd_binary_to((l, *digits), (r, rty), (*op, *mode), expr.span, Some(dst_addr))?;
+                self.bcd_binary_to(
+                    (l, *digits),
+                    (r, rty),
+                    (*op, *mode),
+                    expr.span,
+                    Some(dst_addr),
+                )?;
                 Some(())
             }
             (
@@ -648,8 +682,7 @@ impl<'a> FnLowerer<'a> {
                 let kept_self_fields: std::collections::HashSet<&str> = fields
                     .iter()
                     .filter(|(fname, fexpr)| {
-                        in_place_target
-                            .is_some_and(|t| Self::is_self_field_copy(fname, fexpr, t))
+                        in_place_target.is_some_and(|t| Self::is_self_field_copy(fname, fexpr, t))
                     })
                     .map(|(fname, _)| fname.as_str())
                     .collect();
@@ -836,8 +869,7 @@ impl<'a> FnLowerer<'a> {
                                 });
                                 a
                             };
-                            if i + 1 < fsz
-                                && (!covered_by_memset[off + i + 1] || slice[i + 1] != 0)
+                            if i + 1 < fsz && (!covered_by_memset[off + i + 1] || slice[i + 1] != 0)
                             {
                                 let w = u16::from_le_bytes([slice[i], slice[i + 1]]);
                                 let cv = self.fresh_val();
@@ -1050,13 +1082,24 @@ impl<'a> FnLowerer<'a> {
 
         let pool_ty = IrType::Ref {
             mutable: true,
-            inner: Box::new(IrType::Pool { elem: Box::new(elem.clone()), capacity }),
+            inner: Box::new(IrType::Pool {
+                elem: Box::new(elem.clone()),
+                capacity,
+            }),
         };
         let handle_ty = IrType::Handle(Box::new(elem.clone()));
         let pool_slot = self.alloc_local_slot("__free_pool".into(), pool_ty.clone(), false);
-        self.emit(IrInst::StoreLocal { slot: pool_slot, val: pool_addr, ty: pool_ty.clone() });
+        self.emit(IrInst::StoreLocal {
+            slot: pool_slot,
+            val: pool_addr,
+            ty: pool_ty.clone(),
+        });
         let handle_slot = self.alloc_local_slot("__free_handle".into(), handle_ty.clone(), false);
-        self.emit(IrInst::StoreLocal { slot: handle_slot, val: handle, ty: handle_ty.clone() });
+        self.emit(IrInst::StoreLocal {
+            slot: handle_slot,
+            val: handle,
+            ty: handle_ty.clone(),
+        });
 
         // Traps on an invalid or already freed handle in debug, before any hook runs.
         let item = self.fresh_val();
@@ -1068,12 +1111,24 @@ impl<'a> FnLowerer<'a> {
             capacity,
             site_id,
         });
-        self.emit(IrInst::Call { dst: None, func: exit_fn, args: vec![item] });
+        self.emit(IrInst::Call {
+            dst: None,
+            func: exit_fn,
+            args: vec![item],
+        });
 
         let pool_addr = self.fresh_val();
-        self.emit(IrInst::LoadLocal { dst: pool_addr, slot: pool_slot, ty: pool_ty });
+        self.emit(IrInst::LoadLocal {
+            dst: pool_addr,
+            slot: pool_slot,
+            ty: pool_ty,
+        });
         let handle = self.fresh_val();
-        self.emit(IrInst::LoadLocal { dst: handle, slot: handle_slot, ty: handle_ty });
+        self.emit(IrInst::LoadLocal {
+            dst: handle,
+            slot: handle_slot,
+            ty: handle_ty,
+        });
         (pool_addr, handle)
     }
 
@@ -1164,7 +1219,9 @@ impl<'a> FnLowerer<'a> {
         {
             let soa = self.checker.soa_pools[&pool_gid].clone();
             let Some((_, fgid, fty, _)) = soa.fields.iter().find(|(n, _, _, _)| n == field) else {
-                let sname = self.checker.program.structs[soa.struct_id as usize].name.clone();
+                let sname = self.checker.program.structs[soa.struct_id as usize]
+                    .name
+                    .clone();
                 self.checker
                     .error(format!("struct `{sname}` has no field `{field}`"), span);
                 return Some(None);
@@ -1226,7 +1283,9 @@ impl<'a> FnLowerer<'a> {
                 return Some(None);
             }
             let Some((_, fgid, fty, _)) = soa.fields.iter().find(|(n, _, _, _)| n == field) else {
-                let sname = self.checker.program.structs[soa.struct_id as usize].name.clone();
+                let sname = self.checker.program.structs[soa.struct_id as usize]
+                    .name
+                    .clone();
                 self.checker
                     .error(format!("struct `{sname}` has no field `{field}`"), span);
                 return Some(None);
@@ -1437,14 +1496,15 @@ impl Checker {
         }
         // 6. Function or extern "asm" symbol (no field access)
         if rest_fields.is_empty()
-            && let Some(sig) = self.fn_sigs.get(root) {
-                let sym = if sig.is_extern {
-                    self.program.externs[sig.id as usize].name.clone()
-                } else {
-                    self.program.functions[sig.id as usize].name.clone()
-                };
-                return Some(format!("@aun_sym({sym})"));
-            }
+            && let Some(sig) = self.fn_sigs.get(root)
+        {
+            let sym = if sig.is_extern {
+                self.program.externs[sig.id as usize].name.clone()
+            } else {
+                self.program.functions[sig.id as usize].name.clone()
+            };
+            return Some(format!("@aun_sym({sym})"));
+        }
         None
     }
 }

@@ -1,7 +1,9 @@
 //! Loop-Invariant Code Motion (LICM) with automatic loop preheader creation.
 
 use crate::cfg::Cfg;
-use crate::{ArithMode, BasicBlock, BlockId, IrBinOp, IrFunction, IrInst, IrUnOp, Terminator, ValueId};
+use crate::{
+    ArithMode, BasicBlock, BlockId, IrBinOp, IrFunction, IrInst, IrUnOp, Terminator, ValueId,
+};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// Ensures `header` has a dedicated single predecessor block outside `body` that
@@ -29,8 +31,12 @@ pub(crate) fn ensure_loop_preheader(
         return None;
     }
 
-    let bb_map: HashMap<BlockId, usize> =
-        func.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
+    let bb_map: HashMap<BlockId, usize> = func
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.id, i))
+        .collect();
 
     if outside_preds.len() == 1 {
         let p = outside_preds[0];
@@ -39,12 +45,7 @@ pub(crate) fn ensure_loop_preheader(
         }
     }
 
-    let pre_id = func
-        .blocks
-        .iter()
-        .map(|b| b.id)
-        .max()
-        .map_or(0, |m| m + 1);
+    let pre_id = func.blocks.iter().map(|b| b.id).max().map_or(0, |m| m + 1);
     let outside_set: HashSet<BlockId> = outside_preds.iter().copied().collect();
 
     // Redirect all outside predecessors' edges targeting `header` to `pre_id`.
@@ -125,11 +126,7 @@ fn is_speculatively_hoistable_compute(inst: &IrInst) -> bool {
         IrInst::BinOp { op, mode, .. } => {
             matches!(
                 op,
-                IrBinOp::BitAnd
-                    | IrBinOp::BitOr
-                    | IrBinOp::BitXor
-                    | IrBinOp::Shl
-                    | IrBinOp::Shr
+                IrBinOp::BitAnd | IrBinOp::BitOr | IrBinOp::BitXor | IrBinOp::Shl | IrBinOp::Shr
             ) || (*mode != ArithMode::Checked && !matches!(op, IrBinOp::Div | IrBinOp::Rem))
         }
         _ => false,
@@ -155,10 +152,7 @@ pub fn licm(func: &mut IrFunction) -> bool {
         // Merge back-edges sharing the same header into one natural loop body.
         let mut by_header: HashMap<BlockId, BTreeSet<BlockId>> = HashMap::new();
         for lp in cfg.natural_loops() {
-            by_header
-                .entry(lp.header)
-                .or_default()
-                .extend(&lp.body);
+            by_header.entry(lp.header).or_default().extend(&lp.body);
         }
         let mut loops: Vec<(BlockId, BTreeSet<BlockId>)> = by_header
             .into_iter()
@@ -179,8 +173,12 @@ pub fn licm(func: &mut IrFunction) -> bool {
             continue;
         }
 
-        let bb_map: HashMap<BlockId, usize> =
-            func.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
+        let bb_map: HashMap<BlockId, usize> = func
+            .blocks
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b.id, i))
+            .collect();
 
         let mut defined_in_loop: HashSet<ValueId> = HashSet::new();
         for &bb_id in &body {
@@ -204,7 +202,12 @@ pub fn licm(func: &mut IrFunction) -> bool {
         let mut readonly_slice_slots: HashSet<crate::SlotId> = func
             .locals
             .iter()
-            .filter(|l| matches!(l.ty, crate::IrType::Slice { .. } | crate::IrType::ConstSlice(_)))
+            .filter(|l| {
+                matches!(
+                    l.ty,
+                    crate::IrType::Slice { .. } | crate::IrType::ConstSlice(_)
+                )
+            })
             .map(|l| l.id)
             .collect();
         for bb in &func.blocks {
@@ -282,8 +285,12 @@ pub fn licm(func: &mut IrFunction) -> bool {
         };
 
         // Recompute bb_map since ensure_loop_preheader may have pushed a new preheader block.
-        let bb_map: HashMap<BlockId, usize> =
-            func.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
+        let bb_map: HashMap<BlockId, usize> = func
+            .blocks
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b.id, i))
+            .collect();
 
         let mut hoisted_insts = Vec::with_capacity(to_hoist.len());
         for &bb_id in &loop_rpo {
@@ -326,6 +333,8 @@ mod tests {
             name: "test".into(),
             is_pub: false,
             inline_hint: Default::default(),
+            is_hot: false,
+            branch_hints: Default::default(),
             param_count: 2,
             locals: vec![
                 LocalSlot {

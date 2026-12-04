@@ -226,8 +226,20 @@ fn est_inst_bytes(
             }
             match op {
                 IrBinOp::Mul | IrBinOp::MulFixedTrunc | IrBinOp::Div | IrBinOp::Rem => 6,
-                IrBinOp::Shl | IrBinOp::Shr => if wide { 4 } else { 3 },
-                _ => if wide { 4 } else { 2 },
+                IrBinOp::Shl | IrBinOp::Shr => {
+                    if wide {
+                        4
+                    } else {
+                        3
+                    }
+                }
+                _ => {
+                    if wide {
+                        4
+                    } else {
+                        2
+                    }
+                }
             }
         }
         IrInst::UnOp { ty, .. } => match ty {
@@ -236,7 +248,13 @@ fn est_inst_bytes(
         },
         IrInst::Cast { .. } | IrInst::FixedInt { .. } => 2,
         IrInst::AddrGlobal { .. } => 0, // folds into `(nn)` direct addressing
-        IrInst::FieldAddr { byte_offset, .. } => if *byte_offset == 0 { 0 } else { 3 },
+        IrInst::FieldAddr { byte_offset, .. } => {
+            if *byte_offset == 0 {
+                0
+            } else {
+                3
+            }
+        }
         IrInst::IndexAddr { .. } => 5,
         IrInst::LoadPtr { addr, ty, .. } | IrInst::StorePtr { addr, ty, .. } => {
             if in_helper && ref_param_vals.contains(addr) && is_wide_ty(ty) {
@@ -513,10 +531,11 @@ fn compute_hotness(program: &IrProgram) -> (Vec<bool>, Vec<HashSet<BlockId>>) {
         if (func.interrupt_source.is_some()
             || program.is_isr_root(func)
             || func.cycle_budget.is_some())
-            && !hot_fn[fid] {
-                hot_fn[fid] = true;
-                work.push_back(fid);
-            }
+            && !hot_fn[fid]
+        {
+            hot_fn[fid] = true;
+            work.push_back(fid);
+        }
         for bb in &func.blocks {
             let in_lp = loop_blocks[fid].contains(&bb.id);
             for inst in &bb.insts {
@@ -547,10 +566,11 @@ fn compute_hotness(program: &IrProgram) -> (Vec<bool>, Vec<HashSet<BlockId>>) {
 /// Outlines recurring cold semantic MIR slices into private helper functions.
 /// Returns the number of helpers created.
 pub fn outline_semantic_mir(program: &mut IrProgram) -> usize {
-    let has_overlays = program
-        .machines
-        .iter()
-        .any(|m| m.states.iter().any(|s| s.swap_boundary || s.overlay_slot.is_some()));
+    let has_overlays = program.machines.iter().any(|m| {
+        m.states
+            .iter()
+            .any(|s| s.swap_boundary || s.overlay_slot.is_some())
+    });
 
     let mut helper_count = 0usize;
     for _ in 0..MAX_HELPERS {
@@ -766,8 +786,12 @@ pub fn outline_semantic_mir(program: &mut IrProgram) -> usize {
             if count < 2 {
                 continue;
             }
-            let call_site_bytes: usize = 3 + key.param_tys.iter().map(param_setup_bytes).sum::<usize>();
-            let has_ref_param = key.param_tys.iter().any(|ty| matches!(ty, IrType::Ref { .. }));
+            let call_site_bytes: usize =
+                3 + key.param_tys.iter().map(param_setup_bytes).sum::<usize>();
+            let has_ref_param = key
+                .param_tys
+                .iter()
+                .any(|ty| matches!(ty, IrType::Ref { .. }));
             let distinct_callers: usize = if has_ref_param {
                 occs.iter().map(|o| o.fn_idx).collect::<HashSet<_>>().len()
             } else {
@@ -815,9 +839,9 @@ pub fn outline_semantic_mir(program: &mut IrProgram) -> usize {
         helper_count += 1;
 
         let first = &occs[0];
-        let template_slice =
-            program.functions[first.fn_idx].blocks[first.bb_idx].insts[first.start..first.end]
-                .to_vec();
+        let template_slice = program.functions[first.fn_idx].blocks[first.bb_idx].insts
+            [first.start..first.end]
+            .to_vec();
 
         let mut locals = Vec::with_capacity(key.param_tys.len());
         let mut body_insts = Vec::with_capacity(key.param_tys.len() + template_slice.len());
@@ -857,6 +881,8 @@ pub fn outline_semantic_mir(program: &mut IrProgram) -> usize {
             name: helper_name,
             is_pub: false,
             inline_hint: InlineHint::Never,
+            is_hot: false,
+            branch_hints: Default::default(),
             param_count: key.param_tys.len(),
             locals,
             ret_ty: key.ret_ty.clone(),
@@ -920,6 +946,8 @@ mod tests {
                 name: name.to_string(),
                 is_pub: true,
                 inline_hint: InlineHint::Auto,
+                is_hot: false,
+                branch_hints: Default::default(),
                 param_count: 2,
                 locals: vec![
                     LocalSlot {
@@ -1011,7 +1039,11 @@ mod tests {
         };
 
         let mut prog = IrProgram {
-            functions: vec![make_fn(0, "cold_a"), make_fn(1, "cold_b"), make_fn(2, "cold_c")],
+            functions: vec![
+                make_fn(0, "cold_a"),
+                make_fn(1, "cold_b"),
+                make_fn(2, "cold_c"),
+            ],
             ..Default::default()
         };
         let helpers = outline_semantic_mir(&mut prog);

@@ -79,7 +79,10 @@ fn estimate_callee_z80_bytes(callee: &IrFunction) -> usize {
             IrType::Int(it) => it.byte_size() as usize,
             IrType::Fixed { base, .. } => base.byte_size() as usize,
             IrType::Bool | IrType::Enum { .. } => 1,
-            IrType::Ref { .. } | IrType::VolatileRef { .. } | IrType::FnPtr(_) | IrType::Handle(_) => 2,
+            IrType::Ref { .. }
+            | IrType::VolatileRef { .. }
+            | IrType::FnPtr(_)
+            | IrType::Handle(_) => 2,
             _ => 4,
         }
     };
@@ -93,11 +96,7 @@ fn estimate_callee_z80_bytes(callee: &IrFunction) -> usize {
                     if ty_bytes(ty) <= 1 { 2 } else { 3 }
                 }
                 IrInst::BinOp {
-                    op,
-                    mode,
-                    ty,
-                    rhs,
-                    ..
+                    op, mode, ty, rhs, ..
                 } => {
                     let w = ty_bytes(ty);
                     let is_signed = matches!(
@@ -161,14 +160,30 @@ fn estimate_callee_z80_bytes(callee: &IrFunction) -> usize {
                 }
                 IrInst::UnOp { ty, .. } => {
                     let w = ty_bytes(ty);
-                    if w <= 1 { 2 } else if w == 2 { 5 } else { 10 }
+                    if w <= 1 {
+                        2
+                    } else if w == 2 {
+                        5
+                    } else {
+                        10
+                    }
                 }
                 IrInst::Cast { to_ty, .. } => {
-                    if ty_bytes(to_ty) <= 1 { 2 } else { 4 }
+                    if ty_bytes(to_ty) <= 1 {
+                        2
+                    } else {
+                        4
+                    }
                 }
                 IrInst::LoadPtr { ty, .. } | IrInst::StorePtr { ty, .. } => {
                     let w = ty_bytes(ty);
-                    if w <= 1 { 3 } else if w == 2 { 6 } else { 12 }
+                    if w <= 1 {
+                        3
+                    } else if w == 2 {
+                        6
+                    } else {
+                        12
+                    }
                 }
                 IrInst::AddrGlobal { .. }
                 | IrInst::AddrLocal { .. }
@@ -327,8 +342,8 @@ fn count_hot_direct_calls(program: &IrProgram, hot_info: &LoopHotInfo) -> Vec<us
             continue;
         }
         for bb in &f.blocks {
-            let is_hot = hot_info.loop_bbs[caller_idx].contains(&bb.id)
-                || hot_info.loop_hot_fns[caller_idx];
+            let is_hot =
+                hot_info.loop_bbs[caller_idx].contains(&bb.id) || hot_info.loop_hot_fns[caller_idx];
             if !is_hot {
                 continue;
             }
@@ -439,6 +454,9 @@ fn compute_loop_hot_info(program: &IrProgram) -> LoopHotInfo {
         if f.blocks.is_empty() {
             continue;
         }
+        if f.is_hot && program.fn_opt_goal(fi as u32) == OptGoal::Speed {
+            loop_hot_fns[fi] = true;
+        }
         let cfg = Cfg::build(f);
         let loops = cfg.natural_loops();
         for lp in loops {
@@ -470,10 +488,8 @@ fn compute_loop_hot_info(program: &IrProgram) -> LoopHotInfo {
                         ..
                     } => {
                         if let Some(mdef) = program.machines.get(*machine_id as usize) {
-                            if let Some(enter_fn) = mdef
-                                .states
-                                .get(*to_state as usize)
-                                .and_then(|s| s.on_enter)
+                            if let Some(enter_fn) =
+                                mdef.states.get(*to_state as usize).and_then(|s| s.on_enter)
                             {
                                 let cid = enter_fn as usize;
                                 if cid < n {
@@ -484,10 +500,8 @@ fn compute_loop_hot_info(program: &IrProgram) -> LoopHotInfo {
                                 }
                             }
                             if let Some(from) = from_state
-                                && let Some(exit_fn) = mdef
-                                    .states
-                                    .get(*from as usize)
-                                    .and_then(|s| s.on_exit)
+                                && let Some(exit_fn) =
+                                    mdef.states.get(*from as usize).and_then(|s| s.on_exit)
                             {
                                 let cid = exit_fn as usize;
                                 if cid < n {
@@ -924,12 +938,12 @@ fn should_inline_site(
     } else {
         policy.max_hot_nonleaf_total_dup_insts
     };
-    let dup_budget_ok =
-        if callee_is_leaf && callee_cost <= policy.max_small_hot_leaf_partial_insts {
-            inlined_dup_insts_so_far.saturating_add(net_dup_cost) <= total_dup_limit
-        } else {
-            callee_cost.saturating_mul(hot_dup_sites) <= total_dup_limit
-        };
+    let dup_budget_ok = if callee_is_leaf && callee_cost <= policy.max_small_hot_leaf_partial_insts
+    {
+        inlined_dup_insts_so_far.saturating_add(net_dup_cost) <= total_dup_limit
+    } else {
+        callee_cost.saturating_mul(hot_dup_sites) <= total_dup_limit
+    };
     let is_hot_small = !is_single_caller
         && is_hot_site
         && caller_goal == OptGoal::Speed
@@ -1122,10 +1136,7 @@ fn inline_one_call_site(
         Terminator::Goto(t) => [Some(t), None],
         Terminator::Branch {
             then_bb, else_bb, ..
-        } => [
-            Some(then_bb),
-            (else_bb != then_bb).then_some(else_bb),
-        ],
+        } => [Some(then_bb), (else_bb != then_bb).then_some(else_bb)],
         Terminator::Return(_) | Terminator::Unreachable => [None, None],
     };
     for target_id in orig_targets.into_iter().flatten() {
@@ -1142,7 +1153,10 @@ fn inline_one_call_site(
         }
     }
     for (p_slot, arg_val) in param_slots.into_iter().zip(args.into_iter()) {
-        let p_ty = callee.locals.iter().find(|l| Some(&l.id) == slot_map.iter().find(|&(_, &v)| v == p_slot).map(|(k, _)| k))
+        let p_ty = callee
+            .locals
+            .iter()
+            .find(|l| Some(&l.id) == slot_map.iter().find(|&(_, &v)| v == p_slot).map(|(k, _)| k))
             .map(|l| l.ty.clone())
             .unwrap_or(IrType::Unit);
         caller.blocks[bb_idx].insts.push(IrInst::StoreLocal {
@@ -1230,6 +1244,11 @@ fn inline_one_call_site(
             caller.loop_bounds.entry(new_bb).or_insert(bound);
         }
     }
+    for (&old_bb, &hint) in &callee.branch_hints {
+        if let Some(&new_bb) = bb_map.get(&old_bb) {
+            caller.branch_hints.entry(new_bb).or_insert(hint);
+        }
+    }
     added_bb_ids
 }
 
@@ -1307,8 +1326,7 @@ pub fn inline_functions(program: &mut IrProgram, cfg: &OptConfig) -> bool {
                         .get(&bb.id)
                         .copied()
                         .unwrap_or(0);
-                    let site_depth =
-                        site_bb_depth + usize::from(hot_info.loop_hot_fns[caller_idx]);
+                    let site_depth = site_bb_depth + usize::from(hot_info.loop_hot_fns[caller_idx]);
                     for (ii, inst) in bb.insts.iter().enumerate() {
                         let IrInst::Call { func, args, .. } = inst else {
                             continue;

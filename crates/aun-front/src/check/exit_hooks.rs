@@ -34,6 +34,8 @@ impl ExitFnBuilder {
                 name,
                 is_pub: false,
                 inline_hint: InlineHint::Auto,
+                is_hot: false,
+                branch_hints: Default::default(),
                 param_count: 1,
                 locals: vec![LocalSlot {
                     id: 0,
@@ -189,7 +191,12 @@ impl Checker {
         wrapped[mid as usize] = true;
 
         let payload_offset = self.program.machines[mid as usize].payload_offset;
-        type StateExitInput = (u8, Vec<(IrType, u16)>, Option<u32>, Option<(String, String)>);
+        type StateExitInput = (
+            u8,
+            Vec<(IrType, u16)>,
+            Option<u32>,
+            Option<(String, String)>,
+        );
         let state_inputs: Vec<StateExitInput> = {
             let mdef = &self.program.machines[mid as usize];
             mdef.states
@@ -416,7 +423,8 @@ impl Checker {
             inner: Box::new(elem_ty.clone()),
         };
         let fid = self.program.functions.len() as u32;
-        let mut b = ExitFnBuilder::new(fid, format!("__aun_exit_struct_{sid}"), elem_ty, None, None);
+        let mut b =
+            ExitFnBuilder::new(fid, format!("__aun_exit_struct_{sid}"), elem_ty, None, None);
         for (ffid, off) in field_exits {
             b.call_field_at(&self_ptr_ty, off, ffid);
         }

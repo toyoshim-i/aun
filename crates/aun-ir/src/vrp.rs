@@ -310,12 +310,7 @@ fn eval_inst_interval(inst: &IrInst, env: &HashMap<ValueId, Interval>) -> Option
     }
 }
 
-fn refine_cmp(
-    op: IrBinOp,
-    lhs: ValueId,
-    rhs: ValueId,
-    env: &mut HashMap<ValueId, Interval>,
-) {
+fn refine_cmp(op: IrBinOp, lhs: ValueId, rhs: ValueId, env: &mut HashMap<ValueId, Interval>) {
     let Some(l) = env.get(&lhs).copied() else {
         return;
     };
@@ -324,16 +319,20 @@ fn refine_cmp(
     };
     let (new_l, new_r) = match op {
         IrBinOp::Lt => (
-            r.hi.checked_sub(1).and_then(|hi| l.intersect(Interval { lo: l.lo, hi })),
-            l.lo.checked_add(1).and_then(|lo| r.intersect(Interval { lo, hi: r.hi })),
+            r.hi.checked_sub(1)
+                .and_then(|hi| l.intersect(Interval { lo: l.lo, hi })),
+            l.lo.checked_add(1)
+                .and_then(|lo| r.intersect(Interval { lo, hi: r.hi })),
         ),
         IrBinOp::Le => (
             l.intersect(Interval { lo: l.lo, hi: r.hi }),
             r.intersect(Interval { lo: l.lo, hi: r.hi }),
         ),
         IrBinOp::Gt => (
-            r.lo.checked_add(1).and_then(|lo| l.intersect(Interval { lo, hi: l.hi })),
-            l.hi.checked_sub(1).and_then(|hi| r.intersect(Interval { lo: r.lo, hi })),
+            r.lo.checked_add(1)
+                .and_then(|lo| l.intersect(Interval { lo, hi: l.hi })),
+            l.hi.checked_sub(1)
+                .and_then(|hi| r.intersect(Interval { lo: r.lo, hi })),
         ),
         IrBinOp::Ge => (
             l.intersect(Interval { lo: r.lo, hi: l.hi }),
@@ -346,9 +345,15 @@ fn refine_cmp(
         IrBinOp::Ne => {
             let nl = if r.lo == r.hi {
                 if l.lo == r.lo && l.lo < l.hi {
-                    Some(Interval { lo: l.lo + 1, hi: l.hi })
+                    Some(Interval {
+                        lo: l.lo + 1,
+                        hi: l.hi,
+                    })
                 } else if l.hi == r.lo && l.lo < l.hi {
-                    Some(Interval { lo: l.lo, hi: l.hi - 1 })
+                    Some(Interval {
+                        lo: l.lo,
+                        hi: l.hi - 1,
+                    })
                 } else {
                     Some(l)
                 }
@@ -357,9 +362,15 @@ fn refine_cmp(
             };
             let nr = if l.lo == l.hi {
                 if r.lo == l.lo && r.lo < r.hi {
-                    Some(Interval { lo: r.lo + 1, hi: r.hi })
+                    Some(Interval {
+                        lo: r.lo + 1,
+                        hi: r.hi,
+                    })
                 } else if r.hi == l.lo && r.lo < r.hi {
-                    Some(Interval { lo: r.lo, hi: r.hi - 1 })
+                    Some(Interval {
+                        lo: r.lo,
+                        hi: r.hi - 1,
+                    })
                 } else {
                     Some(r)
                 }
@@ -473,11 +484,7 @@ pub fn vrp_with_assertions(func: &mut IrFunction, assertions_enabled: bool) -> b
     for bb in &func.blocks {
         for inst in &bb.insts {
             if let IrInst::BinOp {
-                dst,
-                op,
-                lhs,
-                rhs,
-                ..
+                dst, op, lhs, rhs, ..
             } = inst
                 && invert_cmp(*op).is_some()
             {
@@ -811,9 +818,8 @@ pub fn vrp_with_assertions(func: &mut IrFunction, assertions_enabled: bool) -> b
                             };
                             let result_fits_u8 = match *op {
                                 IrBinOp::Add | IrBinOp::Sub | IrBinOp::Mul => {
-                                    arith_raw_bounds(*op, l, r).is_some_and(|(lo, hi)| {
-                                        lo >= 0 && hi <= 255
-                                    })
+                                    arith_raw_bounds(*op, l, r)
+                                        .is_some_and(|(lo, hi)| lo >= 0 && hi <= 255)
                                 }
                                 IrBinOp::BitAnd | IrBinOp::BitOr | IrBinOp::BitXor => true,
                                 IrBinOp::Shr => r.lo >= 0 && r.hi <= 7,
@@ -826,10 +832,8 @@ pub fn vrp_with_assertions(func: &mut IrFunction, assertions_enabled: bool) -> b
                                 _ => false,
                             };
                             let worth_narrowing = !used_in_u16_bitor.contains(dst)
-                                && (matches!(
-                                    *op,
-                                    IrBinOp::Mul | IrBinOp::Div | IrBinOp::Rem
-                                ) || is_cheap_u8(*lhs)
+                                && (matches!(*op, IrBinOp::Mul | IrBinOp::Div | IrBinOp::Rem)
+                                    || is_cheap_u8(*lhs)
                                     || is_cheap_u8(*rhs));
                             if result_fits_u8 && worth_narrowing {
                                 let orig_dst = *dst;
@@ -926,6 +930,8 @@ mod tests {
             name: "vrp_branch".into(),
             is_pub: false,
             inline_hint: Default::default(),
+            is_hot: false,
+            branch_hints: Default::default(),
             param_count: 1,
             locals: vec![LocalSlot {
                 id: 0,
@@ -1043,13 +1049,18 @@ mod tests {
         };
 
         assert!(vrp(&mut func));
-        assert!(func.blocks[1].insts.iter().any(|i| matches!(
-            i,
-            IrInst::ConstBool { dst: 4, val: true }
-        )));
+        assert!(
+            func.blocks[1]
+                .insts
+                .iter()
+                .any(|i| matches!(i, IrInst::ConstBool { dst: 4, val: true }))
+        );
         assert!(!func.blocks[1].insts.iter().any(|i| matches!(
             i,
-            IrInst::BinOp { op: IrBinOp::BitAnd, .. }
+            IrInst::BinOp {
+                op: IrBinOp::BitAnd,
+                ..
+            }
         )));
         assert!(func.blocks[1].insts.iter().any(|i| matches!(
             i,
@@ -1070,6 +1081,8 @@ mod tests {
             name: "vrp_clamp_phi".into(),
             is_pub: false,
             inline_hint: Default::default(),
+            is_hot: false,
+            branch_hints: Default::default(),
             param_count: 1,
             locals: vec![LocalSlot {
                 id: 0,
@@ -1172,7 +1185,10 @@ mod tests {
         assert!(vrp(&mut func));
         assert!(!func.blocks[2].insts.iter().any(|i| matches!(
             i,
-            IrInst::BinOp { op: IrBinOp::BitAnd, .. }
+            IrInst::BinOp {
+                op: IrBinOp::BitAnd,
+                ..
+            }
         )));
     }
 
@@ -1186,6 +1202,8 @@ mod tests {
             name: "tl_atten".into(),
             is_pub: false,
             inline_hint: Default::default(),
+            is_hot: false,
+            branch_hints: Default::default(),
             param_count: 2,
             locals: vec![
                 LocalSlot {
@@ -1295,11 +1313,19 @@ mod tests {
         assert!(vrp(&mut func));
         assert!(func.blocks[0].insts.iter().any(|i| matches!(
             i,
-            IrInst::BinOp { op: IrBinOp::Add, ty: IrType::Int(IntType::U8), .. }
+            IrInst::BinOp {
+                op: IrBinOp::Add,
+                ty: IrType::Int(IntType::U8),
+                ..
+            }
         )));
         assert!(func.blocks[0].insts.iter().any(|i| matches!(
             i,
-            IrInst::BinOp { op: IrBinOp::Gt, ty: IrType::Int(IntType::U8), .. }
+            IrInst::BinOp {
+                op: IrBinOp::Gt,
+                ty: IrType::Int(IntType::U8),
+                ..
+            }
         )));
     }
 }

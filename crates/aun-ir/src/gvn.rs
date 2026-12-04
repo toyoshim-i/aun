@@ -194,8 +194,12 @@ pub fn gvn(func: &mut IrFunction) -> bool {
     let Some(entry_id) = cfg.entry_block() else {
         return false;
     };
-    let bb_map: HashMap<BlockId, usize> =
-        func.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
+    let bb_map: HashMap<BlockId, usize> = func
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.id, i))
+        .collect();
 
     struct GvnCtx<'a> {
         func: &'a mut IrFunction,
@@ -554,6 +558,8 @@ mod tests {
             name: "test".into(),
             is_pub: false,
             inline_hint: Default::default(),
+            is_hot: false,
+            branch_hints: Default::default(),
             param_count: 1,
             locals: vec![crate::LocalSlot {
                 id: 0,
@@ -669,7 +675,11 @@ mod tests {
         assert_eq!(bb1.insts.len(), 1);
         assert!(matches!(
             bb1.insts[0],
-            IrInst::StorePtr { addr: 3, val: 4, .. }
+            IrInst::StorePtr {
+                addr: 3,
+                val: 4,
+                ..
+            }
         ));
         assert!(matches!(bb1.term, Terminator::Return(Some(4))));
     }
@@ -803,11 +813,16 @@ mod tests {
         verify_program(&prog).expect("algebraic identity output must verify");
 
         // v2 -> v0, v3 = v0 - v0 -> constant 0 -> CSE'd with v1 (ConstInt 0), v4 -> ConstBool(true).
-        assert!(matches!(prog.functions[0].blocks[0].term, Terminator::Return(Some(1))));
-        assert!(prog.functions[0].blocks[0]
-            .insts
-            .iter()
-            .any(|i| matches!(i, IrInst::ConstBool { dst: 4, val: true })));
+        assert!(matches!(
+            prog.functions[0].blocks[0].term,
+            Terminator::Return(Some(1))
+        ));
+        assert!(
+            prog.functions[0].blocks[0]
+                .insts
+                .iter()
+                .any(|i| matches!(i, IrInst::ConstBool { dst: 4, val: true }))
+        );
     }
 
     #[test]
@@ -870,10 +885,14 @@ mod tests {
                 .count(),
             1
         );
-        assert!(prog.functions[0].blocks[0]
-            .insts
-            .iter()
-            .any(|i| matches!(i, IrInst::StorePtr { addr: 2, val: 4, .. })));
+        assert!(prog.functions[0].blocks[0].insts.iter().any(|i| matches!(
+            i,
+            IrInst::StorePtr {
+                addr: 2,
+                val: 4,
+                ..
+            }
+        )));
     }
 
     #[test]
@@ -999,7 +1018,10 @@ mod tests {
             .flat_map(|b| &b.insts)
             .filter(|i| matches!(i, IrInst::IndexAddr { .. }))
             .count();
-        assert_eq!(idx_count, 1, "redundant IndexAddr across blocks must CSE to 1");
+        assert_eq!(
+            idx_count, 1,
+            "redundant IndexAddr across blocks must CSE to 1"
+        );
         assert!(matches!(
             prog.functions[0].blocks[1].insts.last(),
             Some(IrInst::StorePtr { addr: 3, .. })

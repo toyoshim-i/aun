@@ -2058,6 +2058,8 @@ mod tests {
             name: name.to_string(),
             is_pub: true,
             inline_hint: Default::default(),
+            is_hot: false,
+            branch_hints: Default::default(),
             param_count: 0,
             locals: vec![],
             ret_ty: IrType::Unit,

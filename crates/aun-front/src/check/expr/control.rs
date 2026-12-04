@@ -15,11 +15,8 @@ impl<'a> FnLowerer<'a> {
                     return None;
                 };
                 let sty = IrType::Struct(sid);
-                let tmp_slot = self.alloc_local_slot(
-                    format!("__struct_tmp_{sid}"),
-                    sty.clone(),
-                    true,
-                );
+                let tmp_slot =
+                    self.alloc_local_slot(format!("__struct_tmp_{sid}"), sty.clone(), true);
                 let base_addr = self.fresh_val();
                 self.emit(IrInst::AddrLocal {
                     dst: base_addr,
@@ -37,10 +34,21 @@ impl<'a> FnLowerer<'a> {
                 let mut lowered = Vec::with_capacity(elems.len());
                 let mut elem_ty = expected_elem.clone().unwrap_or(IrType::Int(IntType::U8));
                 for (i, e) in elems.iter().enumerate() {
-                    let (v, t) = self.lower_expr(e, if i == 0 { expected_elem.as_ref() } else { Some(&elem_ty) })?;
-                    if i == 0 { elem_ty = t; }
-                    else if t != elem_ty {
-                        self.checker.error(format!("array element type mismatch: `{elem_ty:?}` vs `{t:?}`"), e.span);
+                    let (v, t) = self.lower_expr(
+                        e,
+                        if i == 0 {
+                            expected_elem.as_ref()
+                        } else {
+                            Some(&elem_ty)
+                        },
+                    )?;
+                    if i == 0 {
+                        elem_ty = t;
+                    } else if t != elem_ty {
+                        self.checker.error(
+                            format!("array element type mismatch: `{elem_ty:?}` vs `{t:?}`"),
+                            e.span,
+                        );
                         return None;
                     }
                     lowered.push(v);
@@ -96,7 +104,9 @@ impl<'a> FnLowerer<'a> {
                 self.emit_repeat_into(base_addr, v, &elem_ty, esize, *len);
                 Some((base_addr, arr_ty))
             }
-            ExprKind::Match { scrutinee, arms } => self.lower_match(scrutinee, arms, expected, expr.span),
+            ExprKind::Match { scrutinee, arms } => {
+                self.lower_match(scrutinee, arms, expected, expr.span)
+            }
             ExprKind::If {
                 cond,
                 then_block,
@@ -106,7 +116,13 @@ impl<'a> FnLowerer<'a> {
                 let then_bb = self.new_block();
                 let else_bb = self.new_block();
                 let join_bb = self.new_block();
-                self.lower_cond(cond, then_bb, else_bb, "`if` condition must be `bool`", cond.span);
+                self.lower_cond(
+                    cond,
+                    then_bb,
+                    else_bb,
+                    "`if` condition must be `bool`",
+                    cond.span,
+                );
 
                 let saved_narrow = self.narrowed_locals.clone();
                 if let Some((slot, op, c, cur)) = narrow_cmp
@@ -118,9 +134,7 @@ impl<'a> FnLowerer<'a> {
                 let then_val = self.lower_block(then_block, expected);
                 let then_end_bb = self.cur_bb;
                 let then_falls_through = !self.is_terminated();
-                let then_range = then_val
-                    .as_ref()
-                    .and_then(|(v, t)| self.val_range(*v, t));
+                let then_range = then_val.as_ref().and_then(|(v, t)| self.val_range(*v, t));
                 self.narrowed_locals = saved_narrow.clone();
 
                 let res_ty = then_val
@@ -158,14 +172,17 @@ impl<'a> FnLowerer<'a> {
                 let else_val = else_branch
                     .as_ref()
                     .and_then(|eb| self.lower_expr(eb, Some(&res_ty)));
-                let else_range = else_val
-                    .as_ref()
-                    .and_then(|(v, t)| self.val_range(*v, t));
+                let else_range = else_val.as_ref().and_then(|(v, t)| self.val_range(*v, t));
                 self.narrowed_locals = saved_narrow;
                 if let Some((_, ty)) = &else_val
-                    && then_falls_through && *ty != res_ty && *ty != IrType::Never
+                    && then_falls_through
+                    && *ty != res_ty
+                    && *ty != IrType::Never
                 {
-                    self.checker.error(format!("if branches have incompatible types: `{res_ty:?}` vs `{ty:?}`"), expr.span);
+                    self.checker.error(
+                        format!("if branches have incompatible types: `{res_ty:?}` vs `{ty:?}`"),
+                        expr.span,
+                    );
                 }
                 if !self.is_terminated() {
                     if let (Some(slot), Some((v, _))) = (res_slot, else_val) {
@@ -305,7 +322,8 @@ impl<'a> FnLowerer<'a> {
                 let res = self.lower_block(body, expected);
 
                 self.scope_unwind_stack.pop();
-                self.active_banks.insert(group_name.clone(), prev_banks.clone());
+                self.active_banks
+                    .insert(group_name.clone(), prev_banks.clone());
                 self.irq_disabled = prev_di;
                 if !self.is_terminated() {
                     self.emit(IrInst::BankExit {
@@ -344,8 +362,15 @@ impl<'a> FnLowerer<'a> {
                 res.or(Some((0, IrType::Unit)))
             }
             ExprKind::Goto { state_name, fields } => {
-                let context = self.match_ctx.map(|(mid, sid, _, _)|
-                    (mid, Some(sid), self.machine_ctx.is_some_and(|(_, _, hook)| hook)))
+                let context = self
+                    .match_ctx
+                    .map(|(mid, sid, _, _)| {
+                        (
+                            mid,
+                            Some(sid),
+                            self.machine_ctx.is_some_and(|(_, _, hook)| hook),
+                        )
+                    })
                     .or(self.machine_ctx);
                 let Some((mid, Some(cur_sid), is_hook)) = context else {
                     self.checker.error(
@@ -362,10 +387,15 @@ impl<'a> FnLowerer<'a> {
                     return None;
                 }
                 let mdef = self.checker.program.machines[mid as usize].clone();
-                let target_name = state_name.strip_prefix(&format!("{}::", mdef.name)).unwrap_or(state_name);
+                let target_name = state_name
+                    .strip_prefix(&format!("{}::", mdef.name))
+                    .unwrap_or(state_name);
                 let Some(raw_target) = mdef.states.iter().find(|s| s.name == target_name) else {
                     self.checker.error(
-                        format!("unknown target state `{state_name}` in machine `{}`", mdef.name),
+                        format!(
+                            "unknown target state `{state_name}` in machine `{}`",
+                            mdef.name
+                        ),
                         expr.span,
                     );
                     return None;
@@ -403,17 +433,27 @@ impl<'a> FnLowerer<'a> {
                 let field_vals =
                     self.lower_state_payload(&mdef, &entered, state_name, fields, expr.span)?;
                 if self.match_ctx.is_some() && self.logical_ret_ty() != IrType::Unit {
-                    self.checker.error("static `goto` in match requires a unit-returning function", expr.span);
+                    self.checker.error(
+                        "static `goto` in match requires a unit-returning function",
+                        expr.span,
+                    );
                     return None;
                 }
                 let self_var = if let Some((mid, _, slot, mutable)) = self.match_ctx {
-                    VarInfo { slot, ty: IrType::Ref { mutable, inner: Box::new(IrType::Machine(mid)) }, mutable: false }
-                } else { self.lookup_var("self")? };
+                    VarInfo {
+                        slot,
+                        ty: IrType::Ref {
+                            mutable,
+                            inner: Box::new(IrType::Machine(mid)),
+                        },
+                        mutable: false,
+                    }
+                } else {
+                    self.lookup_var("self")?
+                };
                 if !matches!(self_var.ty, IrType::Ref { mutable: true, .. }) {
-                    self.checker.error(
-                        "`goto` requires `&mut self` receiver",
-                        expr.span,
-                    );
+                    self.checker
+                        .error("`goto` requires `&mut self` receiver", expr.span);
                     return None;
                 }
                 let self_ptr = self.fresh_val();
@@ -648,10 +688,8 @@ impl<'a> FnLowerer<'a> {
                     }
                     if let Some((addr, ty, is_mut, _is_vol)) = self.lower_lvalue_ext(&op.expr) {
                         if !is_mut {
-                            self.checker.error(
-                                "`asm!` output operand must be a mutable place",
-                                op.span,
-                            );
+                            self.checker
+                                .error("`asm!` output operand must be a mutable place", op.span);
                             continue;
                         }
                         let tsz = self.checker.program.type_size(&ty);

@@ -99,7 +99,8 @@ fn build_uchiguri_callees(program: &IrProgram) -> Vec<Vec<usize>> {
                                 let lca = mdef.lca(from, *to_state);
                                 lca.is_none_or(|l| anc != l && mdef.is_ancestor(l, anc))
                             });
-                            if below_lca && let Some(enter_fn) = mdef.states[anc as usize].on_enter {
+                            if below_lca && let Some(enter_fn) = mdef.states[anc as usize].on_enter
+                            {
                                 let c = enter_fn as usize;
                                 if c < n && seen.insert(c) {
                                     callees[i].push(c);
@@ -109,8 +110,11 @@ fn build_uchiguri_callees(program: &IrProgram) -> Vec<Vec<usize>> {
                         if let Some(from) = from_state {
                             let lca = mdef.lca(*from, *to_state);
                             for anc in mdef.ancestors(*from) {
-                                let below_lca = lca.is_none_or(|l| anc != l && mdef.is_ancestor(l, anc));
-                                if below_lca && let Some(exit_fn) = mdef.states[anc as usize].on_exit {
+                                let below_lca =
+                                    lca.is_none_or(|l| anc != l && mdef.is_ancestor(l, anc));
+                                if below_lca
+                                    && let Some(exit_fn) = mdef.states[anc as usize].on_exit
+                                {
                                     let c = exit_fn as usize;
                                     if c < n && seen.insert(c) {
                                         callees[i].push(c);
@@ -283,7 +287,10 @@ pub fn split_isr_shared_reentrant_fns(program: &mut IrProgram) {
 
 /// Allocates fixed RAM addresses for banked globals, unbanked globals, and non-overlapping
 /// call-tree function locals and SSA temporary scratch slots.
-pub fn allocate_uchiguri(program: &IrProgram, requested_ram_base: u16) -> Result<RamLayout, String> {
+pub fn allocate_uchiguri(
+    program: &IrProgram,
+    requested_ram_base: u16,
+) -> Result<RamLayout, String> {
     let analysis = crate::analysis::ProgramAnalysis::analyze(program);
     allocate_uchiguri_with_analysis(program, &analysis, requested_ram_base)
 }
@@ -313,7 +320,10 @@ pub fn allocate_uchiguri_with_analysis(
                 .max()
                 .unwrap_or(0x8000);
             let space_start = target.spaces.first().map(|s| s.start).unwrap_or(0x0100);
-            ram_base = align_up(min_above_overlays.max(space_start.saturating_add(0x2000)), 256);
+            ram_base = align_up(
+                min_above_overlays.max(space_start.saturating_add(0x2000)),
+                256,
+            );
         }
     }
 
@@ -344,9 +354,7 @@ pub fn allocate_uchiguri_with_analysis(
             && !g.is_extern
             && g.fixed_addr.is_none()
             && g.owner_state.is_none()
-            && g.space
-                .as_ref()
-                .is_none_or(|s| !banked_spaces.contains(s))
+            && g.space.as_ref().is_none_or(|s| !banked_spaces.contains(s))
             && g.init.iter().any(|&b| b != 0)
     };
     for (gid, g) in program.globals.iter().enumerate() {
@@ -435,7 +443,11 @@ pub fn allocate_uchiguri_with_analysis(
         };
         let mid = mid_u32 as usize;
         let st_idx = st_idx_u8 as usize;
-        let space_key = g.space.as_ref().filter(|s| banked_spaces.contains(*s)).cloned();
+        let space_key = g
+            .space
+            .as_ref()
+            .filter(|s| banked_spaces.contains(*s))
+            .cloned();
         let st_count = program.machines[mid].states.len();
         let entry = state_globals_by_space
             .entry((space_key, mid))
@@ -586,12 +598,9 @@ pub fn allocate_uchiguri_with_analysis(
                 .smc_self_dropped
                 .contains(&(mdef.id, (*mname).to_string()));
             let start_pidx = if self_dropped {
-                let all_reg_p1 = fids.iter().all(|&fid| {
-                    analysis
-                        .fns
-                        .get(fid)
-                        .is_some_and(|fa| fa.uses_reg_param1)
-                });
+                let all_reg_p1 = fids
+                    .iter()
+                    .all(|&fid| analysis.fns.get(fid).is_some_and(|fa| fa.uses_reg_param1));
                 if all_reg_p1 { 2 } else { 1 }
             } else {
                 1
@@ -681,7 +690,6 @@ pub fn allocate_uchiguri_with_analysis(
                         }
                     }
                     IrInst::CallIndirect { .. } => {
-
                         calls_callback_extern[i] = true;
                         for &c in &addr_taken_fns {
                             if c != i && seen.insert(c) {
@@ -701,7 +709,8 @@ pub fn allocate_uchiguri_with_analysis(
                                 let lca = mdef.lca(from, *to_state);
                                 lca.is_none_or(|l| anc != l && mdef.is_ancestor(l, anc))
                             });
-                            if below_lca && let Some(enter_fn) = mdef.states[anc as usize].on_enter {
+                            if below_lca && let Some(enter_fn) = mdef.states[anc as usize].on_enter
+                            {
                                 let c = enter_fn as usize;
                                 if seen.insert(c) {
                                     callees[i].push(c);
@@ -711,8 +720,11 @@ pub fn allocate_uchiguri_with_analysis(
                         if let Some(from) = from_state {
                             let lca = mdef.lca(*from, *to_state);
                             for anc in mdef.ancestors(*from) {
-                                let below_lca = lca.is_none_or(|l| anc != l && mdef.is_ancestor(l, anc));
-                                if below_lca && let Some(exit_fn) = mdef.states[anc as usize].on_exit {
+                                let below_lca =
+                                    lca.is_none_or(|l| anc != l && mdef.is_ancestor(l, anc));
+                                if below_lca
+                                    && let Some(exit_fn) = mdef.states[anc as usize].on_exit
+                                {
                                     let c = exit_fn as usize;
                                     if seen.insert(c) {
                                         callees[i].push(c);
@@ -720,7 +732,6 @@ pub fn allocate_uchiguri_with_analysis(
                                 }
                             }
                         } else {
-
                             for st in &mdef.states {
                                 if let Some(exit_fn) = st.on_exit {
                                     let c = exit_fn as usize;
@@ -735,7 +746,6 @@ pub fn allocate_uchiguri_with_analysis(
                             .iter()
                             .any(|s| s.swap_boundary || s.overlay_slot.is_some())
                         {
-
                             for &c in &swap_and_load_fids {
                                 if seen.insert(c) {
                                     callees[i].push(c);
@@ -746,7 +756,6 @@ pub fn allocate_uchiguri_with_analysis(
                     IrInst::StateDispatch {
                         machine_id, method, ..
                     } => {
-
                         let mdef = &program.machines[*machine_id as usize];
                         for st in &mdef.states {
                             if let Some(&fid) = st.methods.get(method) {
@@ -758,7 +767,6 @@ pub fn allocate_uchiguri_with_analysis(
                         }
                     }
                     IrInst::ExternCall { extern_fn, .. } => {
-
                         let ef = &program.externs[*extern_fn as usize];
                         if !ef.no_callback {
                             let em = crate::regalloc::extern_clobber_mask(ef);
@@ -798,22 +806,35 @@ pub fn allocate_uchiguri_with_analysis(
     // 4. Bottom-up call-tree RAM overlay offsets, retaining recursion checks.
     let mut state = vec![0u8; n];
     let mut fn_overlay_offset = vec![0u16; n];
-    fn dfs(u:usize,program:&IrProgram,callees:&[Vec<usize>],frame_sizes:&[u16],
-        state:&mut[u8],fn_overlay_offset:&mut[u16])->Result<(),String> {
-        if state[u]==2 {return Ok(())}
-        if state[u]==1 {
+    fn dfs(
+        u: usize,
+        program: &IrProgram,
+        callees: &[Vec<usize>],
+        frame_sizes: &[u16],
+        state: &mut [u8],
+        fn_overlay_offset: &mut [u16],
+    ) -> Result<(), String> {
+        if state[u] == 2 {
+            return Ok(());
+        }
+        if state[u] == 1 {
             if !program.functions[u].is_reentrant {
-                return Err(format!("recursion detected in non-#[reentrant] function `{}`",program.functions[u].name));
+                return Err(format!(
+                    "recursion detected in non-#[reentrant] function `{}`",
+                    program.functions[u].name
+                ));
             }
             return Ok(());
         }
-        state[u]=1;
-        let mut max_child_end=0u16;
+        state[u] = 1;
+        let mut max_child_end = 0u16;
         for &v in &callees[u] {
-            dfs(v,program,callees,frame_sizes,state,fn_overlay_offset)?;
-            max_child_end=max_child_end.max(fn_overlay_offset[v].saturating_add(frame_sizes[v]));
+            dfs(v, program, callees, frame_sizes, state, fn_overlay_offset)?;
+            max_child_end = max_child_end.max(fn_overlay_offset[v].saturating_add(frame_sizes[v]));
         }
-        fn_overlay_offset[u]=max_child_end;state[u]=2;Ok(())
+        fn_overlay_offset[u] = max_child_end;
+        state[u] = 2;
+        Ok(())
     }
 
     for i in 0..n {
@@ -836,9 +857,7 @@ pub fn allocate_uchiguri_with_analysis(
     loop {
         let mut changed = false;
         for u in 0..n {
-            if !trans_callback_extern[u]
-                && callees[u].iter().any(|&v| trans_callback_extern[v])
-            {
+            if !trans_callback_extern[u] && callees[u].iter().any(|&v| trans_callback_extern[v]) {
                 trans_callback_extern[u] = true;
                 changed = true;
             }
@@ -1023,7 +1042,6 @@ pub fn allocate_uchiguri_with_analysis(
         cur_isr_base = group_end;
         max_end = max_end.max(group_end);
     }
-
 
     // Verify unbanked Uchiguri RAM does not collide with any declared `stack` or `bank_group`
     if let Some(target) = &program.target
@@ -1312,12 +1330,8 @@ fn color_fn_locals(
             // directly from its entry register in `bb0`; never stored in RAM.
             continue;
         }
-        let is_reg_param =
-            s < func.param_count
-                && (s == 0
-                    || (s == 1 && reg_p1)
-                    || (s == 2 && reg_p2)
-                    || is_extra_reg_param(s));
+        let is_reg_param = s < func.param_count
+            && (s == 0 || (s == 1 && reg_p1) || (s == 2 && reg_p2) || is_extra_reg_param(s));
         if (s < func.param_count && !is_reg_param) || addr_escaped[s] {
             offsets[s] = dedicated_end;
             dedicated_end = dedicated_end.wrapping_add(sz);
@@ -1458,15 +1472,13 @@ fn color_fn_scratch(
                             &empty_skip,
                         )
                     }
-                    IrInst::ConstBool { .. } => {
-                        crate::analysis::is_const_always_folded(
-                            program,
-                            func,
-                            d,
-                            fused_cmp_dsts,
-                            &empty_skip,
-                        )
-                    }
+                    IrInst::ConstBool { .. } => crate::analysis::is_const_always_folded(
+                        program,
+                        func,
+                        d,
+                        fused_cmp_dsts,
+                        &empty_skip,
+                    ),
                     IrInst::BinOp { .. } => fused_cmp_dsts.contains(&d),
                     IrInst::AddrLocal { slot, .. } => {
                         if in_inner {
@@ -1524,21 +1536,11 @@ fn color_fn_scratch(
                             const_addr_srcs
                                 .insert(d, crate::analysis::ConstAddrSrc::Global(*global));
                         }
-                        crate::analysis::is_const_addr_always_folded(
-                            program,
-                            func,
-                            d,
-                            &empty_skip,
-                        )
+                        crate::analysis::is_const_addr_always_folded(program, func, d, &empty_skip)
                     }
                     IrInst::AddrFn { .. } => {
                         const_addr_vals.insert(d);
-                        crate::analysis::is_const_addr_always_folded(
-                            program,
-                            func,
-                            d,
-                            &empty_skip,
-                        )
+                        crate::analysis::is_const_addr_always_folded(program, func, d, &empty_skip)
                     }
                     IrInst::LoadLocal { slot, .. } => {
                         if in_inner {
@@ -1620,7 +1622,8 @@ fn color_fn_scratch(
                             }
                             aliased
                         } else {
-                            let aliased = crate::analysis::can_alias_local_load(func, bi, ii, d, *slot);
+                            let aliased =
+                                crate::analysis::can_alias_local_load(func, bi, ii, d, *slot);
                             if aliased {
                                 local_alias_slots.insert(d, *slot);
                             }
@@ -1646,13 +1649,13 @@ fn color_fn_scratch(
                             && const_int_vals.contains(len)
                             && func.blocks.iter().all(|b| {
                                 b.insts.iter().all(|u| {
-                                    !u.uses_val(d)
-                                        || matches!(u, IrInst::Call { args, .. } if args.contains(&d))
-                                        || matches!(u, IrInst::StoreLocal { val, .. } if *val == d)
-                                }) && !matches!(
-                                    b.term,
-                                    Terminator::Branch { cond: v, .. } if v == d
-                                )
+                                !u.uses_val(d)
+                                    || matches!(u, IrInst::Call { args, .. } if args.contains(&d))
+                                    || matches!(u, IrInst::StoreLocal { val, .. } if *val == d)
+                            }) && !matches!(
+                                b.term,
+                                Terminator::Branch { cond: v, .. } if v == d
+                            )
                             })
                     }
                     IrInst::IndexAddr {
@@ -1781,11 +1784,17 @@ fn color_fn_scratch(
                         }
                     }
                     IrInst::Cast {
-                        from_ty, to_ty, val, ..
+                        from_ty,
+                        to_ty,
+                        val,
+                        ..
                     } => {
                         let from_sz = program.type_size(from_ty);
                         let to_sz = program.type_size(to_ty);
-                        if from_sz == 2 && to_sz == 2 && let Some(&src) = const_addr_srcs.get(val) {
+                        if from_sz == 2
+                            && to_sz == 2
+                            && let Some(&src) = const_addr_srcs.get(val)
+                        {
                             const_addr_srcs.insert(d, src);
                         }
                         if from_sz == 2
@@ -1891,7 +1900,11 @@ fn color_fn_scratch(
     };
     for v in 0..nv {
         if cross_block[v] && !no_scratch[v] {
-            let sz = val_sizes.get(&(v as ValueId)).copied().unwrap_or(2).clamp(1, 4);
+            let sz = val_sizes
+                .get(&(v as ValueId))
+                .copied()
+                .unwrap_or(2)
+                .clamp(1, 4);
             offsets[v] = dedicated_bytes;
             dedicated_bytes = dedicated_bytes.saturating_add(sz);
         }
@@ -1909,7 +1922,11 @@ fn color_fn_scratch(
                 && dbi == bi
             {
                 let end_ii = last_use_same_bb[v].unwrap_or(dii);
-                let sz = val_sizes.get(&(v as ValueId)).copied().unwrap_or(2).clamp(1, 4);
+                let sz = val_sizes
+                    .get(&(v as ValueId))
+                    .copied()
+                    .unwrap_or(2)
+                    .clamp(1, 4);
                 intervals.push((dii, end_ii, sz, v));
             }
         }
@@ -1937,7 +1954,12 @@ fn color_fn_scratch(
         }
     }
 
-    (offsets, max_total_bytes, dedicated_bytes, outer_ix_spill_rel)
+    (
+        offsets,
+        max_total_bytes,
+        dedicated_bytes,
+        outer_ix_spill_rel,
+    )
 }
 
 fn align_up(addr: u16, align: u16) -> u16 {
@@ -1963,6 +1985,8 @@ mod tests {
             param_count: 0,
             is_pub: false,
             inline_hint: Default::default(),
+            is_hot: false,
+            branch_hints: Default::default(),
             locals: vec![LocalSlot {
                 id: 0,
                 name: "x".into(),
@@ -1993,6 +2017,8 @@ mod tests {
             param_count: 0,
             is_pub: false,
             inline_hint: Default::default(),
+            is_hot: false,
+            branch_hints: Default::default(),
             locals: vec![LocalSlot {
                 id: 0,
                 name: "y".into(),
@@ -2023,6 +2049,8 @@ mod tests {
             param_count: 0,
             is_pub: false,
             inline_hint: Default::default(),
+            is_hot: false,
+            branch_hints: Default::default(),
             locals: vec![LocalSlot {
                 id: 0,
                 name: "z".into(),
@@ -2074,7 +2102,12 @@ mod tests {
         // main sits above both at 0xC004 (total 6 bytes instead of 10 bytes!)
         assert_eq!(layout.slot_addrs[&(2, 0)], 0xC004);
         assert_eq!(layout.ram_end, 0xC006);
-        assert!(layout.fn_frames.iter().all(|frame| frame.stack_depth.is_none()));
+        assert!(
+            layout
+                .fn_frames
+                .iter()
+                .all(|frame| frame.stack_depth.is_none())
+        );
     }
 
     #[test]
@@ -2086,6 +2119,8 @@ mod tests {
             param_count: 0,
             is_pub: false,
             inline_hint: Default::default(),
+            is_hot: false,
+            branch_hints: Default::default(),
             locals: vec![],
             ret_ty: IrType::Int(IntType::U8),
             is_test: false,
@@ -2134,6 +2169,8 @@ mod tests {
             param_count: 0,
             is_pub: false,
             inline_hint: Default::default(),
+            is_hot: false,
+            branch_hints: Default::default(),
             locals: vec![],
             ret_ty: IrType::Unit,
             is_test: false,
@@ -2177,6 +2214,8 @@ mod tests {
             param_count: 0,
             is_pub: false,
             inline_hint: Default::default(),
+            is_hot: false,
+            branch_hints: Default::default(),
             locals: vec![],
             ret_ty: IrType::Unit,
             is_test: false,
@@ -2234,6 +2273,8 @@ mod tests {
             param_count: 0,
             is_pub: false,
             inline_hint: Default::default(),
+            is_hot: false,
+            branch_hints: Default::default(),
             locals: vec![
                 LocalSlot {
                     id: 0,
@@ -2356,6 +2397,8 @@ mod tests {
             name: "callback".into(),
             is_pub: true,
             inline_hint: Default::default(),
+            is_hot: false,
+            branch_hints: Default::default(),
             param_count: 0,
             locals: vec![LocalSlot {
                 id: 0,
@@ -2403,6 +2446,8 @@ mod tests {
             name: "main".into(),
             is_pub: true,
             inline_hint: Default::default(),
+            is_hot: false,
+            branch_hints: Default::default(),
             param_count: 0,
             locals: vec![LocalSlot {
                 id: 0,
@@ -2474,6 +2519,8 @@ mod tests {
             name: name.into(),
             is_pub,
             inline_hint: InlineHint::Auto,
+            is_hot: false,
+            branch_hints: Default::default(),
             param_count: 0,
             locals: vec![LocalSlot {
                 id: 0,
@@ -2542,9 +2589,15 @@ mod tests {
 
         // Non-reentrant helper shared between pub fn (lib mode, no `main`) and #[isr_entry] must error.
         let mut err_prog = IrProgram::default();
-        err_prog.functions.push(mk_fn(0, "api_fn", true, false, call_shared_blk.clone()));
-        err_prog.functions.push(mk_fn(1, "isr_cb", true, false, call_shared_blk.clone()));
-        err_prog.functions.push(mk_fn(2, "shared", false, false, write_local_blk.clone()));
+        err_prog
+            .functions
+            .push(mk_fn(0, "api_fn", true, false, call_shared_blk.clone()));
+        err_prog
+            .functions
+            .push(mk_fn(1, "isr_cb", true, false, call_shared_blk.clone()));
+        err_prog
+            .functions
+            .push(mk_fn(2, "shared", false, false, write_local_blk.clone()));
         err_prog.isr_entries.insert(1, 0);
         assert!(allocate_uchiguri(&err_prog, 0xC000).is_err());
 
@@ -2565,6 +2618,8 @@ mod tests {
             name: name.into(),
             is_pub: false,
             inline_hint: Default::default(),
+            is_hot: false,
+            branch_hints: Default::default(),
             param_count: 0,
             locals: vec![LocalSlot {
                 id: 0,
@@ -2619,6 +2674,11 @@ mod tests {
             "ISRs at distinct priority levels must not share RAM"
         );
         // Stack usage is measured only after the ISR wrappers have been emitted.
-        assert!(layout.fn_frames.iter().all(|frame| frame.stack_depth.is_none()));
+        assert!(
+            layout
+                .fn_frames
+                .iter()
+                .all(|frame| frame.stack_depth.is_none())
+        );
     }
 }

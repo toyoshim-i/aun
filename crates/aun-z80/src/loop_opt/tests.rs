@@ -10,6 +10,8 @@ fn colocates_u32_rem_and_div_across_intervening_store_ptr() {
         name: "draw".into(),
         is_pub: true,
         inline_hint: Default::default(),
+        is_hot: false,
+        branch_hints: Default::default(),
         param_count: 1,
         locals: vec![
             LocalSlot {
@@ -155,6 +157,8 @@ fn osr_replaces_grouped_loop_index_addr_with_strided_ptr() {
         name: "clear_structs".into(),
         is_pub: true,
         inline_hint: Default::default(),
+        is_hot: false,
+        branch_hints: Default::default(),
         param_count: 0,
         locals: vec![LocalSlot {
             id: 0,
@@ -321,10 +325,10 @@ fn osr_replaces_grouped_loop_index_addr_with_strided_ptr() {
     // Only ONE __osr_ptr local should have been created for both sites.
     assert_eq!(prog.functions[0].locals.len(), 2);
     assert!(
-        prog.functions[0].blocks[2].insts.iter().any(|i| matches!(
-            i,
-            IrInst::ConstInt { val: 6, .. }
-        )),
+        prog.functions[0].blocks[2]
+            .insts
+            .iter()
+            .any(|i| matches!(i, IrInst::ConstInt { val: 6, .. })),
         "pointer increment must use stride step*elem_size = 6"
     );
     aun_ir::verify::verify_program(&prog).expect("OSR output must pass MIR verifier");
@@ -362,6 +366,8 @@ fn rotate_and_convert_counted_loop_to_countdown() {
         name: "zero_buf".into(),
         is_pub: true,
         inline_hint: Default::default(),
+        is_hot: false,
+        branch_hints: Default::default(),
         param_count: 0,
         locals: vec![LocalSlot {
             id: 0,
@@ -563,6 +569,8 @@ fn lowers_constant_fill_and_copy_loops_to_memset_and_memcpy_and_skips_volatile_o
         name: "fill64".into(),
         is_pub: true,
         inline_hint: Default::default(),
+        is_hot: false,
+        branch_hints: Default::default(),
         param_count: 0,
         locals: vec![LocalSlot {
             id: 0,
@@ -588,16 +596,32 @@ fn lowers_constant_fill_and_copy_loops_to_memset_and_memcpy_and_skips_volatile_o
             BasicBlock {
                 id: 0,
                 insts: vec![
-                    IrInst::ConstInt { dst: 0, ty: u8t.clone(), val: 0 },
-                    IrInst::StoreLocal { slot: 0, val: 0, ty: u8t.clone() },
+                    IrInst::ConstInt {
+                        dst: 0,
+                        ty: u8t.clone(),
+                        val: 0,
+                    },
+                    IrInst::StoreLocal {
+                        slot: 0,
+                        val: 0,
+                        ty: u8t.clone(),
+                    },
                 ],
                 term: Terminator::Goto(1),
             },
             BasicBlock {
                 id: 1,
                 insts: vec![
-                    IrInst::LoadLocal { dst: 1, slot: 0, ty: u8t.clone() },
-                    IrInst::ConstInt { dst: 2, ty: u8t.clone(), val: 64 },
+                    IrInst::LoadLocal {
+                        dst: 1,
+                        slot: 0,
+                        ty: u8t.clone(),
+                    },
+                    IrInst::ConstInt {
+                        dst: 2,
+                        ty: u8t.clone(),
+                        val: 64,
+                    },
                     IrInst::BinOp {
                         dst: 3,
                         op: IrBinOp::Lt,
@@ -608,19 +632,56 @@ fn lowers_constant_fill_and_copy_loops_to_memset_and_memcpy_and_skips_volatile_o
                         site_id: 0,
                     },
                 ],
-                term: Terminator::Branch { cond: 3, then_bb: 2, else_bb: 3 },
+                term: Terminator::Branch {
+                    cond: 3,
+                    then_bb: 2,
+                    else_bb: 3,
+                },
             },
             BasicBlock {
                 id: 2,
                 insts: vec![
                     IrInst::AddrGlobal { dst: 4, global: 0 },
-                    IrInst::LoadLocal { dst: 5, slot: 0, ty: u8t.clone() },
-                    IrInst::Cast { dst: 6, val: 5, from_ty: u8t.clone(), to_ty: u16t.clone() },
-                    IrInst::IndexAddr { dst: 7, base: 4, index: 6, elem_size: 1, len: 64, site_id: 0 },
-                    IrInst::ConstInt { dst: 8, ty: u8t.clone(), val: 0xAA },
-                    IrInst::StorePtr { addr: 7, val: 8, ty: u8t.clone(), volatile: false },
-                    IrInst::LoadLocal { dst: 9, slot: 0, ty: u8t.clone() },
-                    IrInst::ConstInt { dst: 10, ty: u8t.clone(), val: 1 },
+                    IrInst::LoadLocal {
+                        dst: 5,
+                        slot: 0,
+                        ty: u8t.clone(),
+                    },
+                    IrInst::Cast {
+                        dst: 6,
+                        val: 5,
+                        from_ty: u8t.clone(),
+                        to_ty: u16t.clone(),
+                    },
+                    IrInst::IndexAddr {
+                        dst: 7,
+                        base: 4,
+                        index: 6,
+                        elem_size: 1,
+                        len: 64,
+                        site_id: 0,
+                    },
+                    IrInst::ConstInt {
+                        dst: 8,
+                        ty: u8t.clone(),
+                        val: 0xAA,
+                    },
+                    IrInst::StorePtr {
+                        addr: 7,
+                        val: 8,
+                        ty: u8t.clone(),
+                        volatile: false,
+                    },
+                    IrInst::LoadLocal {
+                        dst: 9,
+                        slot: 0,
+                        ty: u8t.clone(),
+                    },
+                    IrInst::ConstInt {
+                        dst: 10,
+                        ty: u8t.clone(),
+                        val: 1,
+                    },
                     IrInst::BinOp {
                         dst: 11,
                         op: IrBinOp::Add,
@@ -630,16 +691,31 @@ fn lowers_constant_fill_and_copy_loops_to_memset_and_memcpy_and_skips_volatile_o
                         rhs: 10,
                         site_id: 1,
                     },
-                    IrInst::StoreLocal { slot: 0, val: 11, ty: u8t.clone() },
+                    IrInst::StoreLocal {
+                        slot: 0,
+                        val: 11,
+                        ty: u8t.clone(),
+                    },
                 ],
                 term: Terminator::Goto(1),
             },
-            BasicBlock { id: 3, insts: vec![], term: Terminator::Return(None) },
+            BasicBlock {
+                id: 3,
+                insts: vec![],
+                term: Terminator::Return(None),
+            },
         ],
         next_val: 12,
     });
-    assert!(lower_memset_memcpy_loops(&mut fill_prog.functions[0], false));
-    assert!(fill_prog.functions[0].blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i, IrInst::MemSet { len: 64, .. }))));
+    assert!(lower_memset_memcpy_loops(
+        &mut fill_prog.functions[0],
+        false
+    ));
+    assert!(fill_prog.functions[0].blocks.iter().any(|b| {
+        b.insts
+            .iter()
+            .any(|i| matches!(i, IrInst::MemSet { len: 64, .. }))
+    }));
     aun_ir::verify::verify_program(&fill_prog).expect("MemSet lowered prog verifies");
 
     // 2. Disjoint copy loop -> MemCopy; same-global overlapping copy -> NOT lowered.
@@ -651,8 +727,15 @@ fn lowers_constant_fill_and_copy_loops_to_memset_and_memcpy_and_skips_volatile_o
         name: "copy32".into(),
         is_pub: true,
         inline_hint: Default::default(),
+        is_hot: false,
+        branch_hints: Default::default(),
         param_count: 0,
-        locals: vec![LocalSlot { id: 0, name: "i".into(), ty: u8t.clone(), mutable: true }],
+        locals: vec![LocalSlot {
+            id: 0,
+            name: "i".into(),
+            ty: u8t.clone(),
+            mutable: true,
+        }],
         ret_ty: IrType::Unit,
         is_test: false,
         expected_panic: None,
@@ -671,42 +754,125 @@ fn lowers_constant_fill_and_copy_loops_to_memset_and_memcpy_and_skips_volatile_o
             BasicBlock {
                 id: 0,
                 insts: vec![
-                    IrInst::ConstInt { dst: 0, ty: u8t.clone(), val: 0 },
-                    IrInst::StoreLocal { slot: 0, val: 0, ty: u8t.clone() },
+                    IrInst::ConstInt {
+                        dst: 0,
+                        ty: u8t.clone(),
+                        val: 0,
+                    },
+                    IrInst::StoreLocal {
+                        slot: 0,
+                        val: 0,
+                        ty: u8t.clone(),
+                    },
                 ],
                 term: Terminator::Goto(1),
             },
             BasicBlock {
                 id: 1,
                 insts: vec![
-                    IrInst::LoadLocal { dst: 1, slot: 0, ty: u8t.clone() },
-                    IrInst::ConstInt { dst: 2, ty: u8t.clone(), val: 32 },
-                    IrInst::BinOp { dst: 3, op: IrBinOp::Lt, mode: ArithMode::Wrapping, ty: u8t.clone(), lhs: 1, rhs: 2, site_id: 0 },
+                    IrInst::LoadLocal {
+                        dst: 1,
+                        slot: 0,
+                        ty: u8t.clone(),
+                    },
+                    IrInst::ConstInt {
+                        dst: 2,
+                        ty: u8t.clone(),
+                        val: 32,
+                    },
+                    IrInst::BinOp {
+                        dst: 3,
+                        op: IrBinOp::Lt,
+                        mode: ArithMode::Wrapping,
+                        ty: u8t.clone(),
+                        lhs: 1,
+                        rhs: 2,
+                        site_id: 0,
+                    },
                 ],
-                term: Terminator::Branch { cond: 3, then_bb: 2, else_bb: 3 },
+                term: Terminator::Branch {
+                    cond: 3,
+                    then_bb: 2,
+                    else_bb: 3,
+                },
             },
             BasicBlock {
                 id: 2,
                 insts: vec![
                     IrInst::AddrGlobal { dst: 4, global: 0 },
                     IrInst::AddrGlobal { dst: 5, global: 1 },
-                    IrInst::LoadLocal { dst: 6, slot: 0, ty: u8t.clone() },
-                    IrInst::IndexAddr { dst: 7, base: 4, index: 6, elem_size: 1, len: 32, site_id: 0 },
-                    IrInst::LoadPtr { dst: 8, addr: 7, ty: u8t.clone(), volatile: false },
-                    IrInst::IndexAddr { dst: 9, base: 5, index: 6, elem_size: 1, len: 32, site_id: 1 },
-                    IrInst::StorePtr { addr: 9, val: 8, ty: u8t.clone(), volatile: false },
-                    IrInst::ConstInt { dst: 10, ty: u8t.clone(), val: 1 },
-                    IrInst::BinOp { dst: 11, op: IrBinOp::Add, mode: ArithMode::Wrapping, ty: u8t.clone(), lhs: 6, rhs: 10, site_id: 2 },
-                    IrInst::StoreLocal { slot: 0, val: 11, ty: u8t.clone() },
+                    IrInst::LoadLocal {
+                        dst: 6,
+                        slot: 0,
+                        ty: u8t.clone(),
+                    },
+                    IrInst::IndexAddr {
+                        dst: 7,
+                        base: 4,
+                        index: 6,
+                        elem_size: 1,
+                        len: 32,
+                        site_id: 0,
+                    },
+                    IrInst::LoadPtr {
+                        dst: 8,
+                        addr: 7,
+                        ty: u8t.clone(),
+                        volatile: false,
+                    },
+                    IrInst::IndexAddr {
+                        dst: 9,
+                        base: 5,
+                        index: 6,
+                        elem_size: 1,
+                        len: 32,
+                        site_id: 1,
+                    },
+                    IrInst::StorePtr {
+                        addr: 9,
+                        val: 8,
+                        ty: u8t.clone(),
+                        volatile: false,
+                    },
+                    IrInst::ConstInt {
+                        dst: 10,
+                        ty: u8t.clone(),
+                        val: 1,
+                    },
+                    IrInst::BinOp {
+                        dst: 11,
+                        op: IrBinOp::Add,
+                        mode: ArithMode::Wrapping,
+                        ty: u8t.clone(),
+                        lhs: 6,
+                        rhs: 10,
+                        site_id: 2,
+                    },
+                    IrInst::StoreLocal {
+                        slot: 0,
+                        val: 11,
+                        ty: u8t.clone(),
+                    },
                 ],
                 term: Terminator::Goto(1),
             },
-            BasicBlock { id: 3, insts: vec![], term: Terminator::Return(None) },
+            BasicBlock {
+                id: 3,
+                insts: vec![],
+                term: Terminator::Return(None),
+            },
         ],
         next_val: 12,
     });
-    assert!(lower_memset_memcpy_loops(&mut copy_prog.functions[0], false));
-    assert!(copy_prog.functions[0].blocks.iter().any(|b| b.insts.iter().any(|i| matches!(i, IrInst::MemCopy { len: 32, .. }))));
+    assert!(lower_memset_memcpy_loops(
+        &mut copy_prog.functions[0],
+        false
+    ));
+    assert!(copy_prog.functions[0].blocks.iter().any(|b| {
+        b.insts
+            .iter()
+            .any(|i| matches!(i, IrInst::MemCopy { len: 32, .. }))
+    }));
     aun_ir::verify::verify_program(&copy_prog).expect("MemCopy lowered prog verifies");
 
     // Same global copy (could overlap) and volatile fill must NOT lower.
@@ -717,8 +883,15 @@ fn lowers_constant_fill_and_copy_loops_to_memset_and_memcpy_and_skips_volatile_o
         name: "overlap".into(),
         is_pub: true,
         inline_hint: Default::default(),
+        is_hot: false,
+        branch_hints: Default::default(),
         param_count: 0,
-        locals: vec![LocalSlot { id: 0, name: "i".into(), ty: u8t.clone(), mutable: true }],
+        locals: vec![LocalSlot {
+            id: 0,
+            name: "i".into(),
+            ty: u8t.clone(),
+            mutable: true,
+        }],
         ret_ty: IrType::Unit,
         is_test: false,
         expected_panic: None,
@@ -737,41 +910,124 @@ fn lowers_constant_fill_and_copy_loops_to_memset_and_memcpy_and_skips_volatile_o
             BasicBlock {
                 id: 0,
                 insts: vec![
-                    IrInst::ConstInt { dst: 0, ty: u8t.clone(), val: 0 },
-                    IrInst::StoreLocal { slot: 0, val: 0, ty: u8t.clone() },
+                    IrInst::ConstInt {
+                        dst: 0,
+                        ty: u8t.clone(),
+                        val: 0,
+                    },
+                    IrInst::StoreLocal {
+                        slot: 0,
+                        val: 0,
+                        ty: u8t.clone(),
+                    },
                 ],
                 term: Terminator::Goto(1),
             },
             BasicBlock {
                 id: 1,
                 insts: vec![
-                    IrInst::LoadLocal { dst: 1, slot: 0, ty: u8t.clone() },
-                    IrInst::ConstInt { dst: 2, ty: u8t.clone(), val: 32 },
-                    IrInst::BinOp { dst: 3, op: IrBinOp::Lt, mode: ArithMode::Wrapping, ty: u8t.clone(), lhs: 1, rhs: 2, site_id: 0 },
+                    IrInst::LoadLocal {
+                        dst: 1,
+                        slot: 0,
+                        ty: u8t.clone(),
+                    },
+                    IrInst::ConstInt {
+                        dst: 2,
+                        ty: u8t.clone(),
+                        val: 32,
+                    },
+                    IrInst::BinOp {
+                        dst: 3,
+                        op: IrBinOp::Lt,
+                        mode: ArithMode::Wrapping,
+                        ty: u8t.clone(),
+                        lhs: 1,
+                        rhs: 2,
+                        site_id: 0,
+                    },
                 ],
-                term: Terminator::Branch { cond: 3, then_bb: 2, else_bb: 3 },
+                term: Terminator::Branch {
+                    cond: 3,
+                    then_bb: 2,
+                    else_bb: 3,
+                },
             },
             BasicBlock {
                 id: 2,
                 insts: vec![
                     IrInst::AddrGlobal { dst: 4, global: 0 },
-                    IrInst::FieldAddr { dst: 5, base: 4, byte_offset: 1 },
-                    IrInst::LoadLocal { dst: 6, slot: 0, ty: u8t.clone() },
-                    IrInst::IndexAddr { dst: 7, base: 4, index: 6, elem_size: 1, len: 32, site_id: 0 },
-                    IrInst::LoadPtr { dst: 8, addr: 7, ty: u8t.clone(), volatile: false },
-                    IrInst::IndexAddr { dst: 9, base: 5, index: 6, elem_size: 1, len: 32, site_id: 1 },
-                    IrInst::StorePtr { addr: 9, val: 8, ty: u8t.clone(), volatile: false },
-                    IrInst::ConstInt { dst: 10, ty: u8t.clone(), val: 1 },
-                    IrInst::BinOp { dst: 11, op: IrBinOp::Add, mode: ArithMode::Wrapping, ty: u8t.clone(), lhs: 6, rhs: 10, site_id: 2 },
-                    IrInst::StoreLocal { slot: 0, val: 11, ty: u8t.clone() },
+                    IrInst::FieldAddr {
+                        dst: 5,
+                        base: 4,
+                        byte_offset: 1,
+                    },
+                    IrInst::LoadLocal {
+                        dst: 6,
+                        slot: 0,
+                        ty: u8t.clone(),
+                    },
+                    IrInst::IndexAddr {
+                        dst: 7,
+                        base: 4,
+                        index: 6,
+                        elem_size: 1,
+                        len: 32,
+                        site_id: 0,
+                    },
+                    IrInst::LoadPtr {
+                        dst: 8,
+                        addr: 7,
+                        ty: u8t.clone(),
+                        volatile: false,
+                    },
+                    IrInst::IndexAddr {
+                        dst: 9,
+                        base: 5,
+                        index: 6,
+                        elem_size: 1,
+                        len: 32,
+                        site_id: 1,
+                    },
+                    IrInst::StorePtr {
+                        addr: 9,
+                        val: 8,
+                        ty: u8t.clone(),
+                        volatile: false,
+                    },
+                    IrInst::ConstInt {
+                        dst: 10,
+                        ty: u8t.clone(),
+                        val: 1,
+                    },
+                    IrInst::BinOp {
+                        dst: 11,
+                        op: IrBinOp::Add,
+                        mode: ArithMode::Wrapping,
+                        ty: u8t.clone(),
+                        lhs: 6,
+                        rhs: 10,
+                        site_id: 2,
+                    },
+                    IrInst::StoreLocal {
+                        slot: 0,
+                        val: 11,
+                        ty: u8t.clone(),
+                    },
                 ],
                 term: Terminator::Goto(1),
             },
-            BasicBlock { id: 3, insts: vec![], term: Terminator::Return(None) },
+            BasicBlock {
+                id: 3,
+                insts: vec![],
+                term: Terminator::Return(None),
+            },
         ],
         next_val: 12,
     };
-    assert!(!lower_memset_memcpy_loops(&mut alias_copy.functions[0], false));
+    assert!(!lower_memset_memcpy_loops(
+        &mut alias_copy.functions[0],
+        false
+    ));
 }
 
 #[test]
@@ -784,10 +1040,22 @@ fn reduces_loop_bitmask_shifts_and_coalesces_zero_field_stores() {
         name: "mask_loop".into(),
         is_pub: true,
         inline_hint: Default::default(),
+        is_hot: false,
+        branch_hints: Default::default(),
         param_count: 1,
         locals: vec![
-            LocalSlot { id: 0, name: "acc".into(), ty: u8t.clone(), mutable: true },
-            LocalSlot { id: 1, name: "op".into(), ty: u8t.clone(), mutable: true },
+            LocalSlot {
+                id: 0,
+                name: "acc".into(),
+                ty: u8t.clone(),
+                mutable: true,
+            },
+            LocalSlot {
+                id: 1,
+                name: "op".into(),
+                ty: u8t.clone(),
+                mutable: true,
+            },
         ],
         ret_ty: u8t.clone(),
         is_test: false,
@@ -807,16 +1075,32 @@ fn reduces_loop_bitmask_shifts_and_coalesces_zero_field_stores() {
             BasicBlock {
                 id: 0,
                 insts: vec![
-                    IrInst::ConstInt { dst: 0, ty: u8t.clone(), val: 0 },
-                    IrInst::StoreLocal { slot: 1, val: 0, ty: u8t.clone() },
+                    IrInst::ConstInt {
+                        dst: 0,
+                        ty: u8t.clone(),
+                        val: 0,
+                    },
+                    IrInst::StoreLocal {
+                        slot: 1,
+                        val: 0,
+                        ty: u8t.clone(),
+                    },
                 ],
                 term: Terminator::Goto(1),
             },
             BasicBlock {
                 id: 1,
                 insts: vec![
-                    IrInst::LoadLocal { dst: 1, slot: 1, ty: u8t.clone() },
-                    IrInst::ConstInt { dst: 2, ty: u8t.clone(), val: 4 },
+                    IrInst::LoadLocal {
+                        dst: 1,
+                        slot: 1,
+                        ty: u8t.clone(),
+                    },
+                    IrInst::ConstInt {
+                        dst: 2,
+                        ty: u8t.clone(),
+                        val: 4,
+                    },
                     IrInst::BinOp {
                         dst: 3,
                         op: IrBinOp::Lt,
@@ -827,13 +1111,25 @@ fn reduces_loop_bitmask_shifts_and_coalesces_zero_field_stores() {
                         site_id: 0,
                     },
                 ],
-                term: Terminator::Branch { cond: 3, then_bb: 2, else_bb: 3 },
+                term: Terminator::Branch {
+                    cond: 3,
+                    then_bb: 2,
+                    else_bb: 3,
+                },
             },
             BasicBlock {
                 id: 2,
                 insts: vec![
-                    IrInst::ConstInt { dst: 4, ty: u8t.clone(), val: 1 },
-                    IrInst::LoadLocal { dst: 5, slot: 1, ty: u8t.clone() },
+                    IrInst::ConstInt {
+                        dst: 4,
+                        ty: u8t.clone(),
+                        val: 1,
+                    },
+                    IrInst::LoadLocal {
+                        dst: 5,
+                        slot: 1,
+                        ty: u8t.clone(),
+                    },
                     IrInst::BinOp {
                         dst: 6,
                         op: IrBinOp::Shl,
@@ -843,7 +1139,11 @@ fn reduces_loop_bitmask_shifts_and_coalesces_zero_field_stores() {
                         rhs: 5,
                         site_id: 0,
                     },
-                    IrInst::LoadLocal { dst: 7, slot: 0, ty: u8t.clone() },
+                    IrInst::LoadLocal {
+                        dst: 7,
+                        slot: 0,
+                        ty: u8t.clone(),
+                    },
                     IrInst::BinOp {
                         dst: 8,
                         op: IrBinOp::BitOr,
@@ -853,8 +1153,16 @@ fn reduces_loop_bitmask_shifts_and_coalesces_zero_field_stores() {
                         rhs: 6,
                         site_id: 1,
                     },
-                    IrInst::StoreLocal { slot: 0, val: 8, ty: u8t.clone() },
-                    IrInst::ConstInt { dst: 9, ty: u8t.clone(), val: 1 },
+                    IrInst::StoreLocal {
+                        slot: 0,
+                        val: 8,
+                        ty: u8t.clone(),
+                    },
+                    IrInst::ConstInt {
+                        dst: 9,
+                        ty: u8t.clone(),
+                        val: 1,
+                    },
                     IrInst::BinOp {
                         dst: 10,
                         op: IrBinOp::Add,
@@ -864,13 +1172,21 @@ fn reduces_loop_bitmask_shifts_and_coalesces_zero_field_stores() {
                         rhs: 9,
                         site_id: 2,
                     },
-                    IrInst::StoreLocal { slot: 1, val: 10, ty: u8t.clone() },
+                    IrInst::StoreLocal {
+                        slot: 1,
+                        val: 10,
+                        ty: u8t.clone(),
+                    },
                 ],
                 term: Terminator::Goto(1),
             },
             BasicBlock {
                 id: 3,
-                insts: vec![IrInst::LoadLocal { dst: 11, slot: 0, ty: u8t.clone() }],
+                insts: vec![IrInst::LoadLocal {
+                    dst: 11,
+                    slot: 0,
+                    ty: u8t.clone(),
+                }],
                 term: Terminator::Return(Some(11)),
             },
         ],
@@ -882,7 +1198,13 @@ fn reduces_loop_bitmask_shifts_and_coalesces_zero_field_stores() {
             .insts
             .iter()
             .take(3)
-            .any(|i| matches!(i, IrInst::BinOp { op: IrBinOp::Shl, .. })),
+            .any(|i| matches!(
+                i,
+                IrInst::BinOp {
+                    op: IrBinOp::Shl,
+                    ..
+                }
+            )),
         "body Shl by iv should be replaced with LoadLocal(_osr_mask)"
     );
     aun_ir::verify::verify_program(&mask_prog).expect("bitmask OSR prog verifies");
@@ -916,6 +1238,8 @@ fn reduces_loop_bitmask_shifts_and_coalesces_zero_field_stores() {
         name: "zero_fields".into(),
         is_pub: true,
         inline_hint: Default::default(),
+        is_hot: false,
+        branch_hints: Default::default(),
         param_count: 0,
         locals: vec![],
         ret_ty: IrType::Unit,
@@ -936,30 +1260,94 @@ fn reduces_loop_bitmask_shifts_and_coalesces_zero_field_stores() {
             id: 0,
             insts: vec![
                 IrInst::AddrGlobal { dst: 0, global: 0 },
-                IrInst::ConstInt { dst: 1, ty: u8t.clone(), val: 0 },
-                IrInst::ConstInt { dst: 2, ty: u16t.clone(), val: 0 },
-                IrInst::FieldAddr { dst: 3, base: 0, byte_offset: 13 },
-                IrInst::StorePtr { addr: 3, val: 1, ty: u8t.clone(), volatile: false },
-                IrInst::FieldAddr { dst: 4, base: 0, byte_offset: 14 },
-                IrInst::StorePtr { addr: 4, val: 1, ty: u8t.clone(), volatile: false },
-                IrInst::FieldAddr { dst: 5, base: 0, byte_offset: 15 },
-                IrInst::StorePtr { addr: 5, val: 2, ty: u16t.clone(), volatile: false },
-                IrInst::FieldAddr { dst: 6, base: 0, byte_offset: 17 },
-                IrInst::StorePtr { addr: 6, val: 2, ty: u16t, volatile: false },
-                IrInst::FieldAddr { dst: 7, base: 0, byte_offset: 19 },
-                IrInst::StorePtr { addr: 7, val: 1, ty: u8t.clone(), volatile: false },
-                IrInst::FieldAddr { dst: 8, base: 0, byte_offset: 20 },
-                IrInst::StorePtr { addr: 8, val: 1, ty: u8t, volatile: false },
+                IrInst::ConstInt {
+                    dst: 1,
+                    ty: u8t.clone(),
+                    val: 0,
+                },
+                IrInst::ConstInt {
+                    dst: 2,
+                    ty: u16t.clone(),
+                    val: 0,
+                },
+                IrInst::FieldAddr {
+                    dst: 3,
+                    base: 0,
+                    byte_offset: 13,
+                },
+                IrInst::StorePtr {
+                    addr: 3,
+                    val: 1,
+                    ty: u8t.clone(),
+                    volatile: false,
+                },
+                IrInst::FieldAddr {
+                    dst: 4,
+                    base: 0,
+                    byte_offset: 14,
+                },
+                IrInst::StorePtr {
+                    addr: 4,
+                    val: 1,
+                    ty: u8t.clone(),
+                    volatile: false,
+                },
+                IrInst::FieldAddr {
+                    dst: 5,
+                    base: 0,
+                    byte_offset: 15,
+                },
+                IrInst::StorePtr {
+                    addr: 5,
+                    val: 2,
+                    ty: u16t.clone(),
+                    volatile: false,
+                },
+                IrInst::FieldAddr {
+                    dst: 6,
+                    base: 0,
+                    byte_offset: 17,
+                },
+                IrInst::StorePtr {
+                    addr: 6,
+                    val: 2,
+                    ty: u16t,
+                    volatile: false,
+                },
+                IrInst::FieldAddr {
+                    dst: 7,
+                    base: 0,
+                    byte_offset: 19,
+                },
+                IrInst::StorePtr {
+                    addr: 7,
+                    val: 1,
+                    ty: u8t.clone(),
+                    volatile: false,
+                },
+                IrInst::FieldAddr {
+                    dst: 8,
+                    base: 0,
+                    byte_offset: 20,
+                },
+                IrInst::StorePtr {
+                    addr: 8,
+                    val: 1,
+                    ty: u8t,
+                    volatile: false,
+                },
             ],
             term: Terminator::Return(None),
         }],
         next_val: 9,
     });
     assert!(coalesce_zero_field_stores(&mut zf_prog.functions[0]));
-    assert!(zf_prog.functions[0].blocks[0]
-        .insts
-        .iter()
-        .any(|i| matches!(i, IrInst::MemSet { len: 8, .. })));
+    assert!(
+        zf_prog.functions[0].blocks[0]
+            .insts
+            .iter()
+            .any(|i| matches!(i, IrInst::MemSet { len: 8, .. }))
+    );
     aun_ir::verify::verify_program(&zf_prog).expect("coalesced zero-field prog verifies");
 }
 
@@ -1008,7 +1396,9 @@ for i in 0u8..16u8 {
         .iter_mut()
         .find(|f| f.name == "tvram_flush")
         .unwrap();
-    assert!(lower_memset_memcpy_loops_with_globals(f_flush, &globals, true));
+    assert!(lower_memset_memcpy_loops_with_globals(
+        f_flush, &globals, true
+    ));
     assert!(
         f_flush
             .blocks
@@ -1024,7 +1414,9 @@ for i in 0u8..16u8 {
         .iter_mut()
         .find(|f| f.name == "read_vram_loop")
         .unwrap();
-    assert!(lower_memset_memcpy_loops_with_globals(f_read, &globals, true));
+    assert!(lower_memset_memcpy_loops_with_globals(
+        f_read, &globals, true
+    ));
     assert!(
         f_read
             .blocks
@@ -1040,7 +1432,9 @@ for i in 0u8..16u8 {
         .iter_mut()
         .find(|f| f.name == "fill_vram_loop")
         .unwrap();
-    assert!(lower_memset_memcpy_loops_with_globals(f_fill, &globals, true));
+    assert!(lower_memset_memcpy_loops_with_globals(
+        f_fill, &globals, true
+    ));
     assert!(
         f_fill
             .blocks
@@ -1056,7 +1450,9 @@ for i in 0u8..16u8 {
         .iter_mut()
         .find(|f| f.name == "fixed_overlap_copy")
         .unwrap();
-    assert!(!lower_memset_memcpy_loops_with_globals(f_alias, &globals, true));
+    assert!(!lower_memset_memcpy_loops_with_globals(
+        f_alias, &globals, true
+    ));
     assert!(
         !f_alias
             .blocks
@@ -1117,9 +1513,21 @@ for i in 0u16..s.len() {
         );
         assert!(
             f.blocks.iter().flat_map(|b| b.insts.iter()).any(|i| {
-                matches!(i, IrInst::BinOp { op: IrBinOp::Sub, .. })
+                matches!(
+                    i,
+                    IrInst::BinOp {
+                        op: IrBinOp::Sub,
+                        ..
+                    }
+                )
             }) && f.blocks.iter().flat_map(|b| b.insts.iter()).any(|i| {
-                matches!(i, IrInst::BinOp { op: IrBinOp::Ne, .. })
+                matches!(
+                    i,
+                    IrInst::BinOp {
+                        op: IrBinOp::Ne,
+                        ..
+                    }
+                )
             }),
             "{fname} should convert u16 countup loop to countdown"
         );
@@ -1443,24 +1851,49 @@ for k in 0u8..6u8 {
     optimize_z80_program(&mut prog, true);
     aun_ir::verify::verify_program(&prog).expect("optimized MIR must pass verifier");
 
-    let f = prog.functions.iter().find(|f| f.name == "step_slots").unwrap();
+    let f = prog
+        .functions
+        .iter()
+        .find(|f| f.name == "step_slots")
+        .unwrap();
     // Loop header (branch testing `active != 0`) should NOT contain Cast(u8 -> u16) for cold indexing.
     let header_bb = f
         .blocks
         .iter()
-        .find(|b| matches!(b.term, Terminator::Branch { .. })
-            && b.insts.iter().any(|i| matches!(i, IrInst::LoadPtr { .. })))
+        .find(|b| {
+            matches!(b.term, Terminator::Branch { .. })
+                && b.insts.iter().any(|i| matches!(i, IrInst::LoadPtr { .. }))
+        })
         .expect("expected guard header block");
     assert!(
-        !header_bb.insts.iter().any(|i| matches!(i, IrInst::Cast { .. })),
+        !header_bb
+            .insts
+            .iter()
+            .any(|i| matches!(i, IrInst::Cast { .. })),
         "cold cast `k as u16` should be sunk out of hot guard header:\n{header_bb:?}"
     );
     // Loop latch should be converted to countdown (`Sub 1`, `Ne 0`) despite cold block using `k`.
     assert!(
         f.blocks.iter().any(|b| {
             matches!(b.term, Terminator::Branch { .. })
-                && b.insts.iter().any(|i| matches!(i, IrInst::BinOp { op: IrBinOp::Sub, .. }))
-                && b.insts.iter().any(|i| matches!(i, IrInst::BinOp { op: IrBinOp::Ne, .. }))
+                && b.insts.iter().any(|i| {
+                    matches!(
+                        i,
+                        IrInst::BinOp {
+                            op: IrBinOp::Sub,
+                            ..
+                        }
+                    )
+                })
+                && b.insts.iter().any(|i| {
+                    matches!(
+                        i,
+                        IrInst::BinOp {
+                            op: IrBinOp::Ne,
+                            ..
+                        }
+                    )
+                })
         }),
         "guarded use of `k` should still convert loop to countdown:\n{f:?}"
     );
@@ -1514,18 +1947,46 @@ for i in 0u16..n {
     aun_ir::verify::verify_program(&prog).expect("optimized MIR must pass verifier");
 
     // 1. `find_return` converts to countdown AND rewrites early-exit LoadLocal(iv) to `3 - rem` (never raw `rem`).
-    let f_ret = prog.functions.iter().find(|f| f.name == "find_return").unwrap();
+    let f_ret = prog
+        .functions
+        .iter()
+        .find(|f| f.name == "find_return")
+        .unwrap();
     assert!(
         f_ret.blocks.iter().any(|b| {
             matches!(b.term, Terminator::Branch { .. })
-                && b.insts.iter().any(|i| matches!(i, IrInst::BinOp { op: IrBinOp::Sub, .. }))
-                && b.insts.iter().any(|i| matches!(i, IrInst::BinOp { op: IrBinOp::Ne, .. }))
+                && b.insts.iter().any(|i| {
+                    matches!(
+                        i,
+                        IrInst::BinOp {
+                            op: IrBinOp::Sub,
+                            ..
+                        }
+                    )
+                })
+                && b.insts.iter().any(|i| {
+                    matches!(
+                        i,
+                        IrInst::BinOp {
+                            op: IrBinOp::Ne,
+                            ..
+                        }
+                    )
+                })
         }),
         "find_return should still convert to countdown:\n{f_ret:?}"
     );
     let has_3_sub = f_ret.blocks.iter().any(|b| {
         matches!(b.term, Terminator::Return(_))
-            && b.insts.iter().any(|i| matches!(i, IrInst::BinOp { op: IrBinOp::Sub, .. }))
+            && b.insts.iter().any(|i| {
+                matches!(
+                    i,
+                    IrInst::BinOp {
+                        op: IrBinOp::Sub,
+                        ..
+                    }
+                )
+            })
     });
     assert!(
         has_3_sub,
@@ -1534,22 +1995,55 @@ for i in 0u16..n {
 
     // 2. `reuse_after_break` must NOT convert loop 1 (first `i < 4u8` loop) to countdown
     // because `i` is later read & mutated by the second loop!
-    let f_reuse = prog.functions.iter().find(|f| f.name == "reuse_after_break").unwrap();
+    let f_reuse = prog
+        .functions
+        .iter()
+        .find(|f| f.name == "reuse_after_break")
+        .unwrap();
     assert!(
         !f_reuse.blocks.iter().any(|b| {
             matches!(b.term, Terminator::Branch { .. })
-                && b.insts.iter().any(|i| matches!(i, IrInst::BinOp { op: IrBinOp::Sub, .. }))
-                && b.insts.iter().any(|i| matches!(i, IrInst::BinOp { op: IrBinOp::Ne, .. }))
+                && b.insts.iter().any(|i| {
+                    matches!(
+                        i,
+                        IrInst::BinOp {
+                            op: IrBinOp::Sub,
+                            ..
+                        }
+                    )
+                })
+                && b.insts.iter().any(|i| {
+                    matches!(
+                        i,
+                        IrInst::BinOp {
+                            op: IrBinOp::Ne,
+                            ..
+                        }
+                    )
+                })
         }),
         "reuse_after_break must abort countdown conversion when `i` is live & mutated after break:\n{f_reuse:?}"
     );
 
     // 3. `find_u16_return` must NOT convert `u16` loop to countdown because early-return reads `i`.
-    let f_u16 = prog.functions.iter().find(|f| f.name == "find_u16_return").unwrap();
+    let f_u16 = prog
+        .functions
+        .iter()
+        .find(|f| f.name == "find_u16_return")
+        .unwrap();
     assert!(
         !f_u16.blocks.iter().any(|b| {
             matches!(b.term, Terminator::Branch { .. })
-                && b.insts.iter().any(|i| matches!(i, IrInst::BinOp { op: IrBinOp::Ne, ty: IrType::Int(IntType::U16), .. }))
+                && b.insts.iter().any(|i| {
+                    matches!(
+                        i,
+                        IrInst::BinOp {
+                            op: IrBinOp::Ne,
+                            ty: IrType::Int(IntType::U16),
+                            ..
+                        }
+                    )
+                })
         }),
         "find_u16_return must abort u16 countdown conversion when early return reads `i`:\n{f_u16:?}"
     );
@@ -1560,8 +2054,22 @@ fn make_ball_struct() -> StructDef {
         name: "Ball".into(),
         fields: vec![
             ("active".into(), IrType::Int(IntType::U8), 0),
-            ("x".into(), IrType::Fixed { base: IntType::I16, frac_bits: 6 }, 1),
-            ("y".into(), IrType::Fixed { base: IntType::I16, frac_bits: 6 }, 3),
+            (
+                "x".into(),
+                IrType::Fixed {
+                    base: IntType::I16,
+                    frac_bits: 6,
+                },
+                1,
+            ),
+            (
+                "y".into(),
+                IrType::Fixed {
+                    base: IntType::I16,
+                    frac_bits: 6,
+                },
+                3,
+            ),
             ("x_px".into(), IrType::Int(IntType::U8), 9),
             ("y_px".into(), IrType::Int(IntType::U8), 10),
             ("flag".into(), IrType::Int(IntType::U8), 12),
@@ -1584,6 +2092,8 @@ fn make_test_fn(
         name: name.into(),
         is_pub: true,
         inline_hint: Default::default(),
+        is_hot: false,
+        branch_hints: Default::default(),
         param_count,
         locals,
         ret_ty,
@@ -1624,23 +2134,72 @@ fn issue51_sink_cold_loads_and_guard_spills_respects_soundness_barriers() {
         "step_cold",
         1,
         vec![
-            LocalSlot { id: 0, name: "b".into(), ty: ref_ball.clone(), mutable: false },
-            LocalSlot { id: 1, name: "orig_x".into(), ty: q10_6.clone(), mutable: false },
+            LocalSlot {
+                id: 0,
+                name: "b".into(),
+                ty: ref_ball.clone(),
+                mutable: false,
+            },
+            LocalSlot {
+                id: 1,
+                name: "orig_x".into(),
+                ty: q10_6.clone(),
+                mutable: false,
+            },
         ],
         IrType::Int(IntType::I16),
         vec![
             BasicBlock {
                 id: 0,
                 insts: vec![
-                    IrInst::LoadLocal { dst: 0, slot: 0, ty: ref_ball.clone() },
-                    IrInst::FieldAddr { dst: 1, base: 0, byte_offset: 1 },
-                    IrInst::LoadPtr { dst: 2, addr: 1, ty: q10_6.clone(), volatile: false },
-                    IrInst::StoreLocal { slot: 1, val: 2, ty: q10_6.clone() },
-                    IrInst::FieldAddr { dst: 3, base: 0, byte_offset: 3 },
-                    IrInst::LoadPtr { dst: 4, addr: 3, ty: q10_6.clone(), volatile: false },
-                    IrInst::FieldAddr { dst: 5, base: 0, byte_offset: 12 },
-                    IrInst::LoadPtr { dst: 6, addr: 5, ty: u8t.clone(), volatile: false },
-                    IrInst::ConstInt { dst: 7, ty: u8t.clone(), val: 0 },
+                    IrInst::LoadLocal {
+                        dst: 0,
+                        slot: 0,
+                        ty: ref_ball.clone(),
+                    },
+                    IrInst::FieldAddr {
+                        dst: 1,
+                        base: 0,
+                        byte_offset: 1,
+                    },
+                    IrInst::LoadPtr {
+                        dst: 2,
+                        addr: 1,
+                        ty: q10_6.clone(),
+                        volatile: false,
+                    },
+                    IrInst::StoreLocal {
+                        slot: 1,
+                        val: 2,
+                        ty: q10_6.clone(),
+                    },
+                    IrInst::FieldAddr {
+                        dst: 3,
+                        base: 0,
+                        byte_offset: 3,
+                    },
+                    IrInst::LoadPtr {
+                        dst: 4,
+                        addr: 3,
+                        ty: q10_6.clone(),
+                        volatile: false,
+                    },
+                    IrInst::FieldAddr {
+                        dst: 5,
+                        base: 0,
+                        byte_offset: 12,
+                    },
+                    IrInst::LoadPtr {
+                        dst: 6,
+                        addr: 5,
+                        ty: u8t.clone(),
+                        volatile: false,
+                    },
+                    IrInst::ConstInt {
+                        dst: 7,
+                        ty: u8t.clone(),
+                        val: 0,
+                    },
                     IrInst::BinOp {
                         dst: 8,
                         op: IrBinOp::Eq,
@@ -1669,7 +2228,11 @@ fn issue51_sink_cold_loads_and_guard_spills_respects_soundness_barriers() {
             BasicBlock {
                 id: 2,
                 insts: vec![
-                    IrInst::LoadLocal { dst: 10, slot: 1, ty: q10_6.clone() },
+                    IrInst::LoadLocal {
+                        dst: 10,
+                        slot: 1,
+                        ty: q10_6.clone(),
+                    },
                     IrInst::BinOp {
                         dst: 11,
                         op: IrBinOp::Add,
@@ -1691,7 +2254,12 @@ fn issue51_sink_cold_loads_and_guard_spills_respects_soundness_barriers() {
         ],
         13,
     );
-    assert!(sink_cold_guard_spills_with_context(&mut f_pos, &structs, &[], &[]));
+    assert!(sink_cold_guard_spills_with_context(
+        &mut f_pos,
+        &structs,
+        &[],
+        &[]
+    ));
     assert_eq!(
         f_pos.blocks[0]
             .insts
@@ -1719,19 +2287,50 @@ fn issue51_sink_cold_loads_and_guard_spills_respects_soundness_barriers() {
         "lca_sink",
         2,
         vec![
-            LocalSlot { id: 0, name: "b".into(), ty: ref_ball.clone(), mutable: false },
-            LocalSlot { id: 1, name: "c".into(), ty: u8t.clone(), mutable: false },
+            LocalSlot {
+                id: 0,
+                name: "b".into(),
+                ty: ref_ball.clone(),
+                mutable: false,
+            },
+            LocalSlot {
+                id: 1,
+                name: "c".into(),
+                ty: u8t.clone(),
+                mutable: false,
+            },
         ],
         u8t.clone(),
         vec![
             BasicBlock {
                 id: 0,
                 insts: vec![
-                    IrInst::LoadLocal { dst: 0, slot: 0, ty: ref_ball.clone() },
-                    IrInst::FieldAddr { dst: 1, base: 0, byte_offset: 9 },
-                    IrInst::LoadPtr { dst: 2, addr: 1, ty: u8t.clone(), volatile: false },
-                    IrInst::LoadLocal { dst: 3, slot: 1, ty: u8t.clone() },
-                    IrInst::ConstInt { dst: 4, ty: u8t.clone(), val: 0 },
+                    IrInst::LoadLocal {
+                        dst: 0,
+                        slot: 0,
+                        ty: ref_ball.clone(),
+                    },
+                    IrInst::FieldAddr {
+                        dst: 1,
+                        base: 0,
+                        byte_offset: 9,
+                    },
+                    IrInst::LoadPtr {
+                        dst: 2,
+                        addr: 1,
+                        ty: u8t.clone(),
+                        volatile: false,
+                    },
+                    IrInst::LoadLocal {
+                        dst: 3,
+                        slot: 1,
+                        ty: u8t.clone(),
+                    },
+                    IrInst::ConstInt {
+                        dst: 4,
+                        ty: u8t.clone(),
+                        val: 0,
+                    },
                     IrInst::BinOp {
                         dst: 5,
                         op: IrBinOp::Eq,
@@ -1742,7 +2341,11 @@ fn issue51_sink_cold_loads_and_guard_spills_respects_soundness_barriers() {
                         site_id: 0,
                     },
                 ],
-                term: Terminator::Branch { cond: 5, then_bb: 1, else_bb: 2 },
+                term: Terminator::Branch {
+                    cond: 5,
+                    then_bb: 1,
+                    else_bb: 2,
+                },
             },
             BasicBlock {
                 id: 1,
@@ -1764,12 +2367,18 @@ fn issue51_sink_cold_loads_and_guard_spills_respects_soundness_barriers() {
     );
     assert!(sink_cold_loads_with_context(&mut f_lca, &structs, &[], &[]));
     assert!(
-        !f_lca.blocks[0].insts.iter().any(|i| matches!(i, IrInst::LoadPtr { .. })),
+        !f_lca.blocks[0]
+            .insts
+            .iter()
+            .any(|i| matches!(i, IrInst::LoadPtr { .. })),
         "bb0 should sink LoadPtr across diamond to bb3:\n{:?}",
         f_lca.blocks[0]
     );
     assert!(
-        f_lca.blocks[3].insts.iter().any(|i| matches!(i, IrInst::LoadPtr { dst: 2, .. })),
+        f_lca.blocks[3]
+            .insts
+            .iter()
+            .any(|i| matches!(i, IrInst::LoadPtr { dst: 2, .. })),
         "bb3 should contain sunk LoadPtr:\n{:?}",
         f_lca.blocks[3]
     );
@@ -1860,23 +2469,67 @@ fn issue51_sink_cold_loads_and_guard_spills_respects_soundness_barriers() {
             &format!("neg_{label}"),
             2,
             vec![
-                LocalSlot { id: 0, name: "b".into(), ty: ref_ball.clone(), mutable: false },
-                LocalSlot { id: 1, name: "unk".into(), ty: ptr_u8.clone(), mutable: false },
+                LocalSlot {
+                    id: 0,
+                    name: "b".into(),
+                    ty: ref_ball.clone(),
+                    mutable: false,
+                },
+                LocalSlot {
+                    id: 1,
+                    name: "unk".into(),
+                    ty: ptr_u8.clone(),
+                    mutable: false,
+                },
             ],
             u8t.clone(),
             vec![
                 BasicBlock {
                     id: 0,
                     insts: vec![
-                        IrInst::LoadLocal { dst: 0, slot: 0, ty: ref_ball.clone() },
-                        IrInst::LoadLocal { dst: 20, slot: 1, ty: ptr_u8.clone() },
-                        IrInst::ConstInt { dst: 21, ty: u8t.clone(), val: 7 },
-                        IrInst::FieldAddr { dst: 1, base: 0, byte_offset: 9 },
-                        IrInst::LoadPtr { dst: 2, addr: 1, ty: u8t.clone(), volatile: false },
+                        IrInst::LoadLocal {
+                            dst: 0,
+                            slot: 0,
+                            ty: ref_ball.clone(),
+                        },
+                        IrInst::LoadLocal {
+                            dst: 20,
+                            slot: 1,
+                            ty: ptr_u8.clone(),
+                        },
+                        IrInst::ConstInt {
+                            dst: 21,
+                            ty: u8t.clone(),
+                            val: 7,
+                        },
+                        IrInst::FieldAddr {
+                            dst: 1,
+                            base: 0,
+                            byte_offset: 9,
+                        },
+                        IrInst::LoadPtr {
+                            dst: 2,
+                            addr: 1,
+                            ty: u8t.clone(),
+                            volatile: false,
+                        },
                         barrier,
-                        IrInst::FieldAddr { dst: 3, base: 0, byte_offset: 12 },
-                        IrInst::LoadPtr { dst: 4, addr: 3, ty: u8t.clone(), volatile: false },
-                        IrInst::ConstInt { dst: 5, ty: u8t.clone(), val: 0 },
+                        IrInst::FieldAddr {
+                            dst: 3,
+                            base: 0,
+                            byte_offset: 12,
+                        },
+                        IrInst::LoadPtr {
+                            dst: 4,
+                            addr: 3,
+                            ty: u8t.clone(),
+                            volatile: false,
+                        },
+                        IrInst::ConstInt {
+                            dst: 5,
+                            ty: u8t.clone(),
+                            val: 0,
+                        },
                         IrInst::BinOp {
                             dst: 6,
                             op: IrBinOp::Eq,
@@ -1887,11 +2540,19 @@ fn issue51_sink_cold_loads_and_guard_spills_respects_soundness_barriers() {
                             site_id: 0,
                         },
                     ],
-                    term: Terminator::Branch { cond: 6, then_bb: 1, else_bb: 2 },
+                    term: Terminator::Branch {
+                        cond: 6,
+                        then_bb: 1,
+                        else_bb: 2,
+                    },
                 },
                 BasicBlock {
                     id: 1,
-                    insts: vec![IrInst::ConstInt { dst: 7, ty: u8t.clone(), val: 0 }],
+                    insts: vec![IrInst::ConstInt {
+                        dst: 7,
+                        ty: u8t.clone(),
+                        val: 0,
+                    }],
                     term: Terminator::Return(Some(7)),
                 },
                 BasicBlock {
@@ -1918,18 +2579,49 @@ fn issue51_sink_cold_loads_and_guard_spills_respects_soundness_barriers() {
     let mut f_vol = make_test_fn(
         "neg_vol_self",
         1,
-        vec![LocalSlot { id: 0, name: "b".into(), ty: ref_ball.clone(), mutable: false }],
+        vec![LocalSlot {
+            id: 0,
+            name: "b".into(),
+            ty: ref_ball.clone(),
+            mutable: false,
+        }],
         u8t.clone(),
         vec![
             BasicBlock {
                 id: 0,
                 insts: vec![
-                    IrInst::LoadLocal { dst: 0, slot: 0, ty: ref_ball.clone() },
-                    IrInst::FieldAddr { dst: 1, base: 0, byte_offset: 9 },
-                    IrInst::LoadPtr { dst: 2, addr: 1, ty: u8t.clone(), volatile: true },
-                    IrInst::FieldAddr { dst: 3, base: 0, byte_offset: 12 },
-                    IrInst::LoadPtr { dst: 4, addr: 3, ty: u8t.clone(), volatile: false },
-                    IrInst::ConstInt { dst: 5, ty: u8t.clone(), val: 0 },
+                    IrInst::LoadLocal {
+                        dst: 0,
+                        slot: 0,
+                        ty: ref_ball.clone(),
+                    },
+                    IrInst::FieldAddr {
+                        dst: 1,
+                        base: 0,
+                        byte_offset: 9,
+                    },
+                    IrInst::LoadPtr {
+                        dst: 2,
+                        addr: 1,
+                        ty: u8t.clone(),
+                        volatile: true,
+                    },
+                    IrInst::FieldAddr {
+                        dst: 3,
+                        base: 0,
+                        byte_offset: 12,
+                    },
+                    IrInst::LoadPtr {
+                        dst: 4,
+                        addr: 3,
+                        ty: u8t.clone(),
+                        volatile: false,
+                    },
+                    IrInst::ConstInt {
+                        dst: 5,
+                        ty: u8t.clone(),
+                        val: 0,
+                    },
                     IrInst::BinOp {
                         dst: 6,
                         op: IrBinOp::Eq,
@@ -1940,11 +2632,19 @@ fn issue51_sink_cold_loads_and_guard_spills_respects_soundness_barriers() {
                         site_id: 0,
                     },
                 ],
-                term: Terminator::Branch { cond: 6, then_bb: 1, else_bb: 2 },
+                term: Terminator::Branch {
+                    cond: 6,
+                    then_bb: 1,
+                    else_bb: 2,
+                },
             },
             BasicBlock {
                 id: 1,
-                insts: vec![IrInst::ConstInt { dst: 7, ty: u8t.clone(), val: 0 }],
+                insts: vec![IrInst::ConstInt {
+                    dst: 7,
+                    ty: u8t.clone(),
+                    val: 0,
+                }],
                 term: Terminator::Return(Some(7)),
             },
             BasicBlock {
@@ -1958,10 +2658,14 @@ fn issue51_sink_cold_loads_and_guard_spills_respects_soundness_barriers() {
     sink_cold_guard_spills_with_context(&mut f_vol, &structs, &[], &[]);
     sink_cold_loads_with_context(&mut f_vol, &structs, &[], &[]);
     assert!(
-        f_vol.blocks[0]
-            .insts
-            .iter()
-            .any(|i| matches!(i, IrInst::LoadPtr { dst: 2, volatile: true, .. })),
+        f_vol.blocks[0].insts.iter().any(|i| matches!(
+            i,
+            IrInst::LoadPtr {
+                dst: 2,
+                volatile: true,
+                ..
+            }
+        )),
         "volatile LoadPtr must never sink"
     );
 
@@ -1969,22 +2673,44 @@ fn issue51_sink_cold_loads_and_guard_spills_respects_soundness_barriers() {
     let mut f_loop = make_test_fn(
         "neg_into_loop",
         1,
-        vec![LocalSlot { id: 0, name: "b".into(), ty: ref_ball.clone(), mutable: false }],
+        vec![LocalSlot {
+            id: 0,
+            name: "b".into(),
+            ty: ref_ball.clone(),
+            mutable: false,
+        }],
         u8t.clone(),
         vec![
             BasicBlock {
                 id: 0,
                 insts: vec![
-                    IrInst::LoadLocal { dst: 0, slot: 0, ty: ref_ball.clone() },
-                    IrInst::FieldAddr { dst: 1, base: 0, byte_offset: 9 },
-                    IrInst::LoadPtr { dst: 2, addr: 1, ty: u8t.clone(), volatile: false },
+                    IrInst::LoadLocal {
+                        dst: 0,
+                        slot: 0,
+                        ty: ref_ball.clone(),
+                    },
+                    IrInst::FieldAddr {
+                        dst: 1,
+                        base: 0,
+                        byte_offset: 9,
+                    },
+                    IrInst::LoadPtr {
+                        dst: 2,
+                        addr: 1,
+                        ty: u8t.clone(),
+                        volatile: false,
+                    },
                 ],
                 term: Terminator::Goto(1),
             },
             BasicBlock {
                 id: 1,
                 insts: vec![
-                    IrInst::ConstInt { dst: 3, ty: u8t.clone(), val: 0 },
+                    IrInst::ConstInt {
+                        dst: 3,
+                        ty: u8t.clone(),
+                        val: 0,
+                    },
                     IrInst::BinOp {
                         dst: 4,
                         op: IrBinOp::Eq,
@@ -1995,7 +2721,11 @@ fn issue51_sink_cold_loads_and_guard_spills_respects_soundness_barriers() {
                         site_id: 0,
                     },
                 ],
-                term: Terminator::Branch { cond: 4, then_bb: 1, else_bb: 2 },
+                term: Terminator::Branch {
+                    cond: 4,
+                    then_bb: 1,
+                    else_bb: 2,
+                },
             },
             BasicBlock {
                 id: 2,
@@ -2005,7 +2735,12 @@ fn issue51_sink_cold_loads_and_guard_spills_respects_soundness_barriers() {
         ],
         5,
     );
-    assert!(!sink_cold_loads_with_context(&mut f_loop, &structs, &[], &[]));
+    assert!(!sink_cold_loads_with_context(
+        &mut f_loop,
+        &structs,
+        &[],
+        &[]
+    ));
     assert!(
         f_loop.blocks[0]
             .insts
@@ -2038,16 +2773,43 @@ fn issue51_schedule_loads_near_use_reorders_independent_and_respects_aliasing() 
     let mut f_pos = make_test_fn(
         "sync_px",
         1,
-        vec![LocalSlot { id: 0, name: "b".into(), ty: ref_ball.clone(), mutable: false }],
+        vec![LocalSlot {
+            id: 0,
+            name: "b".into(),
+            ty: ref_ball.clone(),
+            mutable: false,
+        }],
         IrType::Unit,
         vec![BasicBlock {
             id: 0,
             insts: vec![
-                IrInst::LoadLocal { dst: 0, slot: 0, ty: ref_ball.clone() },
-                IrInst::FieldAddr { dst: 1, base: 0, byte_offset: 1 },
-                IrInst::LoadPtr { dst: 2, addr: 1, ty: q10_6.clone(), volatile: false },
-                IrInst::FieldAddr { dst: 3, base: 0, byte_offset: 3 },
-                IrInst::LoadPtr { dst: 4, addr: 3, ty: q10_6.clone(), volatile: false },
+                IrInst::LoadLocal {
+                    dst: 0,
+                    slot: 0,
+                    ty: ref_ball.clone(),
+                },
+                IrInst::FieldAddr {
+                    dst: 1,
+                    base: 0,
+                    byte_offset: 1,
+                },
+                IrInst::LoadPtr {
+                    dst: 2,
+                    addr: 1,
+                    ty: q10_6.clone(),
+                    volatile: false,
+                },
+                IrInst::FieldAddr {
+                    dst: 3,
+                    base: 0,
+                    byte_offset: 3,
+                },
+                IrInst::LoadPtr {
+                    dst: 4,
+                    addr: 3,
+                    ty: q10_6.clone(),
+                    volatile: false,
+                },
                 IrInst::FixedInt {
                     dst: 5,
                     val: 2,
@@ -2060,8 +2822,17 @@ fn issue51_schedule_loads_near_use_reorders_independent_and_respects_aliasing() 
                     from_ty: IrType::Int(IntType::I16),
                     to_ty: u8t.clone(),
                 },
-                IrInst::FieldAddr { dst: 7, base: 0, byte_offset: 9 },
-                IrInst::StorePtr { addr: 7, val: 6, ty: u8t.clone(), volatile: false },
+                IrInst::FieldAddr {
+                    dst: 7,
+                    base: 0,
+                    byte_offset: 9,
+                },
+                IrInst::StorePtr {
+                    addr: 7,
+                    val: 6,
+                    ty: u8t.clone(),
+                    volatile: false,
+                },
                 IrInst::FixedInt {
                     dst: 8,
                     val: 4,
@@ -2074,14 +2845,29 @@ fn issue51_schedule_loads_near_use_reorders_independent_and_respects_aliasing() 
                     from_ty: IrType::Int(IntType::I16),
                     to_ty: u8t.clone(),
                 },
-                IrInst::FieldAddr { dst: 10, base: 0, byte_offset: 10 },
-                IrInst::StorePtr { addr: 10, val: 9, ty: u8t.clone(), volatile: false },
+                IrInst::FieldAddr {
+                    dst: 10,
+                    base: 0,
+                    byte_offset: 10,
+                },
+                IrInst::StorePtr {
+                    addr: 10,
+                    val: 9,
+                    ty: u8t.clone(),
+                    volatile: false,
+                },
             ],
             term: Terminator::Return(None),
         }],
         11,
     );
-    assert!(schedule_loads_near_use_with_context(&mut f_pos, &structs, &[], &[], &[]));
+    assert!(schedule_loads_near_use_with_context(
+        &mut f_pos,
+        &structs,
+        &[],
+        &[],
+        &[]
+    ));
     let pos_store_xpx = f_pos.blocks[0]
         .insts
         .iter()
@@ -2103,19 +2889,55 @@ fn issue51_schedule_loads_near_use_reorders_independent_and_respects_aliasing() 
         "neg_alias_sched",
         2,
         vec![
-            LocalSlot { id: 0, name: "b".into(), ty: ref_ball.clone(), mutable: false },
-            LocalSlot { id: 1, name: "unk".into(), ty: ptr_u8.clone(), mutable: false },
+            LocalSlot {
+                id: 0,
+                name: "b".into(),
+                ty: ref_ball.clone(),
+                mutable: false,
+            },
+            LocalSlot {
+                id: 1,
+                name: "unk".into(),
+                ty: ptr_u8.clone(),
+                mutable: false,
+            },
         ],
         u8t.clone(),
         vec![BasicBlock {
             id: 0,
             insts: vec![
-                IrInst::LoadLocal { dst: 0, slot: 0, ty: ref_ball.clone() },
-                IrInst::FieldAddr { dst: 1, base: 0, byte_offset: 9 },
-                IrInst::LoadPtr { dst: 2, addr: 1, ty: u8t.clone(), volatile: false },
-                IrInst::LoadLocal { dst: 3, slot: 1, ty: ptr_u8.clone() },
-                IrInst::ConstInt { dst: 4, ty: u8t.clone(), val: 99 },
-                IrInst::StorePtr { addr: 3, val: 4, ty: u8t.clone(), volatile: false },
+                IrInst::LoadLocal {
+                    dst: 0,
+                    slot: 0,
+                    ty: ref_ball.clone(),
+                },
+                IrInst::FieldAddr {
+                    dst: 1,
+                    base: 0,
+                    byte_offset: 9,
+                },
+                IrInst::LoadPtr {
+                    dst: 2,
+                    addr: 1,
+                    ty: u8t.clone(),
+                    volatile: false,
+                },
+                IrInst::LoadLocal {
+                    dst: 3,
+                    slot: 1,
+                    ty: ptr_u8.clone(),
+                },
+                IrInst::ConstInt {
+                    dst: 4,
+                    ty: u8t.clone(),
+                    val: 99,
+                },
+                IrInst::StorePtr {
+                    addr: 3,
+                    val: 4,
+                    ty: u8t.clone(),
+                    volatile: false,
+                },
             ],
             term: Terminator::Return(Some(2)),
         }],
@@ -2165,15 +2987,33 @@ fn schedule_loads_sinks_extern_in_a_arg_past_sibling_load() {
         "ext_sink",
         2,
         vec![
-            LocalSlot { id: 0, name: "off".into(), ty: u8t.clone(), mutable: false },
-            LocalSlot { id: 1, name: "vp".into(), ty: u16t.clone(), mutable: false },
+            LocalSlot {
+                id: 0,
+                name: "off".into(),
+                ty: u8t.clone(),
+                mutable: false,
+            },
+            LocalSlot {
+                id: 1,
+                name: "vp".into(),
+                ty: u16t.clone(),
+                mutable: false,
+            },
         ],
         IrType::Unit,
         vec![BasicBlock {
             id: 0,
             insts: vec![
-                IrInst::LoadLocal { dst: 0, slot: 0, ty: u8t.clone() },
-                IrInst::ConstInt { dst: 1, ty: u8t.clone(), val: 0x50 },
+                IrInst::LoadLocal {
+                    dst: 0,
+                    slot: 0,
+                    ty: u8t.clone(),
+                },
+                IrInst::ConstInt {
+                    dst: 1,
+                    ty: u8t.clone(),
+                    val: 0x50,
+                },
                 IrInst::BinOp {
                     dst: 2,
                     op: IrBinOp::Add,
@@ -2183,15 +3023,34 @@ fn schedule_loads_sinks_extern_in_a_arg_past_sibling_load() {
                     rhs: 1,
                     site_id: 0,
                 },
-                IrInst::LoadLocal { dst: 3, slot: 1, ty: u16t.clone() },
-                IrInst::LoadPtr { dst: 4, addr: 3, ty: u8t.clone(), volatile: false },
-                IrInst::ExternCall { dst: None, extern_fn: 0, args: vec![2, 4] },
+                IrInst::LoadLocal {
+                    dst: 3,
+                    slot: 1,
+                    ty: u16t.clone(),
+                },
+                IrInst::LoadPtr {
+                    dst: 4,
+                    addr: 3,
+                    ty: u8t.clone(),
+                    volatile: false,
+                },
+                IrInst::ExternCall {
+                    dst: None,
+                    extern_fn: 0,
+                    args: vec![2, 4],
+                },
             ],
             term: Terminator::Return(None),
         }],
         5,
     );
-    assert!(schedule_loads_near_use_with_context(&mut f, &[], &[], &[], &externs));
+    assert!(schedule_loads_near_use_with_context(
+        &mut f,
+        &[],
+        &[],
+        &[],
+        &externs
+    ));
     let pos_add = f.blocks[0]
         .insts
         .iter()
@@ -2277,8 +3136,19 @@ c.rep_sp = 0u8;
     optimize_z80_program(&mut prog, true);
     aun_ir::verify::verify_program(&prog).expect("ch_reset_test IR verifies");
     let f = &prog.functions[0];
-    let memsets: Vec<_> = f.blocks.iter().flat_map(|b| &b.insts).filter(|i| matches!(i, IrInst::MemSet { .. })).collect();
-    assert!(memsets.iter().any(|i| matches!(i, IrInst::MemSet { len, .. } if *len >= 30)), "blocks={:#?}", f.blocks);
+    let memsets: Vec<_> = f
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .filter(|i| matches!(i, IrInst::MemSet { .. }))
+        .collect();
+    assert!(
+        memsets
+            .iter()
+            .any(|i| matches!(i, IrInst::MemSet { len, .. } if *len >= 30)),
+        "blocks={:#?}",
+        f.blocks
+    );
 }
 
 #[test]
@@ -2329,9 +3199,21 @@ fn issue72_phi_copy_coalescing_respects_interference() {
         ty: u8t.clone(),
         mutable: true,
     };
-    let konst = |dst, val| IrInst::ConstInt { dst, ty: u8t.clone(), val };
-    let load = |dst, slot| IrInst::LoadLocal { dst, slot, ty: u8t.clone() };
-    let store = |slot, val| IrInst::StoreLocal { slot, val, ty: u8t.clone() };
+    let konst = |dst, val| IrInst::ConstInt {
+        dst,
+        ty: u8t.clone(),
+        val,
+    };
+    let load = |dst, slot| IrInst::LoadLocal {
+        dst,
+        slot,
+        ty: u8t.clone(),
+    };
+    let store = |slot, val| IrInst::StoreLocal {
+        slot,
+        val,
+        ty: u8t.clone(),
+    };
     // bb0 initialises the header slot 0; bb1 copies it to the join slot 1, which bb2
     // copies back, as destructed SSA does around a `continue`. `extra` runs in bb1
     // after the first copy.
@@ -2344,10 +3226,26 @@ fn issue72_phi_copy_coalescing_respects_interference() {
             vec![slot(0, "x"), slot(1, "__phi_9"), slot(2, "out")],
             IrType::Unit,
             vec![
-                BasicBlock { id: 0, insts: vec![konst(0, 1), store(0, 0)], term: Terminator::Goto(1) },
-                BasicBlock { id: 1, insts: body, term: Terminator::Goto(2) },
-                BasicBlock { id: 2, insts: vec![load(2, 1), store(0, 2)], term: Terminator::Goto(3) },
-                BasicBlock { id: 3, insts: vec![load(3, 0), store(2, 3)], term: Terminator::Return(None) },
+                BasicBlock {
+                    id: 0,
+                    insts: vec![konst(0, 1), store(0, 0)],
+                    term: Terminator::Goto(1),
+                },
+                BasicBlock {
+                    id: 1,
+                    insts: body,
+                    term: Terminator::Goto(2),
+                },
+                BasicBlock {
+                    id: 2,
+                    insts: vec![load(2, 1), store(0, 2)],
+                    term: Terminator::Goto(3),
+                },
+                BasicBlock {
+                    id: 3,
+                    insts: vec![load(3, 0), store(2, 3)],
+                    term: Terminator::Return(None),
+                },
             ],
             16,
         )

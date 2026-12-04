@@ -6,7 +6,7 @@
 //! transforming.
 
 use crate::analysis::z80_sym;
-use crate::lir::{AluOp8, Cond, FlagSet, LirInst, LirItem, Op8, Reg16, Reg8, RegSet, SymExpr};
+use crate::lir::{AluOp8, Cond, FlagSet, LirInst, LirItem, Op8, Reg8, Reg16, RegSet, SymExpr};
 use aun_ir::{IrProgram, IrType};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -261,7 +261,10 @@ fn check_dead_dfs(
                 idx += 1;
                 continue;
             }
-            LirItem::DataBytes(_) | LirItem::DataWords(_) | LirItem::Org(_) | LirItem::Equ(_, _) => {
+            LirItem::DataBytes(_)
+            | LirItem::DataWords(_)
+            | LirItem::Org(_)
+            | LirItem::Equ(_, _) => {
                 return false;
             }
             LirItem::Inst(inst) => match inst {
@@ -278,8 +281,14 @@ fn check_dead_dfs(
                     }
                     return false;
                 }
-                LirInst::Jp { cond: Some(_), target }
-                | LirInst::Jr { cond: Some(_), target } => {
+                LirInst::Jp {
+                    cond: Some(_),
+                    target,
+                }
+                | LirInst::Jr {
+                    cond: Some(_),
+                    target,
+                } => {
                     if k.reads_flags(inst.effects().flags_read) {
                         return false;
                     }
@@ -342,14 +351,25 @@ fn check_dead_dfs(
                 },
                 // Retain historical barriers; more precise effects must not
                 // silently enable new jump-table transformations in this step.
-                LirInst::Daa | LirInst::Rld | LirInst::Rrd
-                | LirInst::Ldir | LirInst::Lddr | LirInst::Halt
-                | LirInst::Djnz(_) | LirInst::JpInd(_)
-                | LirInst::Call { cond: Some(_), .. } | LirInst::Ret(Some(_))
-                | LirInst::Reti | LirInst::Retn
-                | LirInst::ExSpHl | LirInst::ExSpIndex(_)
-                | LirInst::InAImm(_) | LirInst::InAC
-                | LirInst::OutImmA(_) | LirInst::OutCA | LirInst::Raw(_) => return false,
+                LirInst::Daa
+                | LirInst::Rld
+                | LirInst::Rrd
+                | LirInst::Ldir
+                | LirInst::Lddr
+                | LirInst::Halt
+                | LirInst::Djnz(_)
+                | LirInst::JpInd(_)
+                | LirInst::Call { cond: Some(_), .. }
+                | LirInst::Ret(Some(_))
+                | LirInst::Reti
+                | LirInst::Retn
+                | LirInst::ExSpHl
+                | LirInst::ExSpIndex(_)
+                | LirInst::InAImm(_)
+                | LirInst::InAC
+                | LirInst::OutImmA(_)
+                | LirInst::OutCA
+                | LirInst::Raw(_) => return false,
                 _ => {
                     if !k.apply_effects(inst) {
                         return false;
@@ -571,7 +591,15 @@ pub fn compress_jump_tables_with_annots(
             // Check that all case targets have dead A, DE, HL, and flags!
             let all_targets_safe = val_map.values().all(|t| {
                 label_pos.get(t).is_some_and(|&tp| {
-                    check_dead_at(items, &label_pos, &fn_specs, tp + 1, true, false, cur_fn_ret)
+                    check_dead_at(
+                        items,
+                        &label_pos,
+                        &fn_specs,
+                        tp + 1,
+                        true,
+                        false,
+                        cur_fn_ret,
+                    )
                 })
             });
             if !all_targets_safe {
@@ -633,7 +661,8 @@ pub fn compress_jump_tables_with_annots(
 
         if let Some((_, rep_start, min_v, span, entries)) = best_slice {
             let rep_end = chain[chain.len() - 1].end_idx;
-            let (fallthrough_label, needs_fallthrough_label) = match find_next_label(items, rep_end) {
+            let (fallthrough_label, needs_fallthrough_label) = match find_next_label(items, rep_end)
+            {
                 Some(l) => (l, false),
                 None => (format!("{label_prefix}def_{table_id}"), true),
             };
@@ -812,7 +841,10 @@ fn prev_saved_a_into(items: &[LirItem], cp_start: usize, load_inst: &LirInst) ->
         k -= 1;
         match &items[k] {
             LirItem::Blank | LirItem::Comment(_) | LirItem::Region(_) => continue,
-            LirItem::Inst(LirInst::Ld8 { dst, src: Op8::Reg(Reg8::A) }) => {
+            LirItem::Inst(LirInst::Ld8 {
+                dst,
+                src: Op8::Reg(Reg8::A),
+            }) => {
                 return matches!(load_inst, LirInst::Ld8 { dst: Reg8::A, src: Op8::Reg(r) } if r == dst);
             }
             _ => return false,
@@ -831,7 +863,12 @@ fn parse_entry(
 ) -> Option<ChainEntry> {
     let start_idx = idx;
     if !is_first {
-        while idx < items.len() && matches!(items[idx], LirItem::Blank | LirItem::Comment(_) | LirItem::Region(_)) {
+        while idx < items.len()
+            && matches!(
+                items[idx],
+                LirItem::Blank | LirItem::Comment(_) | LirItem::Region(_)
+            )
+        {
             idx += 1;
         }
         if idx < items.len()
@@ -843,7 +880,12 @@ fn parse_entry(
             idx += 1;
         }
     }
-    while idx < items.len() && matches!(items[idx], LirItem::Blank | LirItem::Comment(_) | LirItem::Region(_)) {
+    while idx < items.len()
+        && matches!(
+            items[idx],
+            LirItem::Blank | LirItem::Comment(_) | LirItem::Region(_)
+        )
+    {
         idx += 1;
     }
 
@@ -875,8 +917,14 @@ fn parse_entry(
     idx += 1;
 
     let target = match items.get(idx)? {
-        LirItem::Inst(LirInst::Jp { cond: Some(Cond::Z), target }) => target.clone(),
-        LirItem::Inst(LirInst::Jr { cond: Some(Cond::Z), target }) => target.clone(),
+        LirItem::Inst(LirInst::Jp {
+            cond: Some(Cond::Z),
+            target,
+        }) => target.clone(),
+        LirItem::Inst(LirInst::Jr {
+            cond: Some(Cond::Z),
+            target,
+        }) => target.clone(),
         _ => return None,
     };
     idx += 1;
@@ -893,7 +941,7 @@ fn parse_entry(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lir::{parse_zilog_to_lir, LirItem};
+    use crate::lir::{LirItem, parse_zilog_to_lir};
 
     fn dummy_fn(name: &str, ret_ty: IrType) -> aun_ir::IrFunction {
         aun_ir::IrFunction {
@@ -901,6 +949,8 @@ mod tests {
             name: name.to_string(),
             is_pub: false,
             inline_hint: Default::default(),
+            is_hot: false,
+            branch_hints: Default::default(),
             param_count: 1,
             locals: vec![aun_ir::LocalSlot {
                 id: 0,
@@ -1000,7 +1050,11 @@ case_8:
             it,
             LirItem::Label(l) if l == "__aun_jtbl_dispatch"
         )));
-        assert!(items.iter().any(|it| matches!(it, LirItem::DataWords(w) if w.len() == 9)));
+        assert!(
+            items
+                .iter()
+                .any(|it| matches!(it, LirItem::DataWords(w) if w.len() == 9))
+        );
     }
 
     #[test]
@@ -1178,7 +1232,10 @@ c7: ld a, 8
 ";
         let mut p1 = IrProgram::default();
         p1.functions.push(dummy_fn("dispatch", u8t.clone()));
-        assert_eq!(compress_jump_tables(&p1, &mut parse_zilog_to_lir(default_ret_a)), 0);
+        assert_eq!(
+            compress_jump_tables(&p1, &mut parse_zilog_to_lir(default_ret_a)),
+            0
+        );
 
         // 2. Partial flags preserved by `bit` (C) or `add hl, de` / `scf` (Z) must block jump table!
         let partial_flags = "\
@@ -1209,7 +1266,10 @@ c1:
 ";
         let mut p2 = IrProgram::default();
         p2.functions.push(dummy_fn("dispatch", IrType::Unit));
-        assert_eq!(compress_jump_tables(&p2, &mut parse_zilog_to_lir(partial_flags)), 0);
+        assert_eq!(
+            compress_jump_tables(&p2, &mut parse_zilog_to_lir(partial_flags)),
+            0
+        );
 
         // 3. `min_v == 0` WITH a hole (`0x02` missing) where default returns `A`:
         // holes enter __aun_jtbl_dispatch and double A -> must skip!
@@ -1247,6 +1307,9 @@ c7: ld a, 17
 ";
         let mut p3 = IrProgram::default();
         p3.functions.push(dummy_fn("dispatch", u8t));
-        assert_eq!(compress_jump_tables(&p3, &mut parse_zilog_to_lir(min0_holes)), 0);
+        assert_eq!(
+            compress_jump_tables(&p3, &mut parse_zilog_to_lir(min0_holes)),
+            0
+        );
     }
 }

@@ -51,9 +51,10 @@ fn scalar_def_ty(inst: &IrInst) -> Option<IrType> {
         IrInst::FixedInt { base, .. } => IrType::Int(*base),
         IrInst::SlicePtr { ty, .. } => ty.clone(),
         IrInst::SliceLen { .. } => IrType::Int(crate::IntType::U16),
-        IrInst::StateTag { .. } | IrInst::PortIn { .. } | IrInst::PoolAlloc { .. } | IrInst::QueueLen { .. } => {
-            IrType::Int(crate::IntType::U8)
-        }
+        IrInst::StateTag { .. }
+        | IrInst::PortIn { .. }
+        | IrInst::PoolAlloc { .. }
+        | IrInst::QueueLen { .. } => IrType::Int(crate::IntType::U8),
         IrInst::QueuePush { .. } | IrInst::QueuePop { .. } | IrInst::QueueIsEmpty { .. } => {
             IrType::Bool
         }
@@ -68,8 +69,8 @@ fn alloc_or_reuse_slot(
     ty: &IrType,
     fallback_name: String,
 ) -> u32 {
-    if let Some(pos) = (func.param_count..func.locals.len())
-        .find(|&s| !used_slots[s] && func.locals[s].ty == *ty)
+    if let Some(pos) =
+        (func.param_count..func.locals.len()).find(|&s| !used_slots[s] && func.locals[s].ty == *ty)
     {
         used_slots[pos] = true;
         pos as u32
@@ -103,8 +104,12 @@ pub fn mem2reg(func: &mut IrFunction) -> bool {
         return false;
     }
     let entry_id = cfg.entry_block().unwrap_or(func.blocks[0].id);
-    let bb_map: HashMap<BlockId, usize> =
-        func.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
+    let bb_map: HashMap<BlockId, usize> = func
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.id, i))
+        .collect();
 
     let n_slots = func.locals.len();
     let escaped = func.escaped_locals();
@@ -379,9 +384,7 @@ pub fn mem2reg(func: &mut IrFunction) -> bool {
                     }
                 }
                 IrInst::LoadLocal { dst, slot, .. } => {
-                    if !ctx.materialized_param_dsts.contains(dst)
-                        && ctx.promoted.contains(slot)
-                    {
+                    if !ctx.materialized_param_dsts.contains(dst) && ctx.promoted.contains(slot) {
                         let cur = *ctx
                             .stacks
                             .get(slot)
@@ -410,11 +413,10 @@ pub fn mem2reg(func: &mut IrFunction) -> bool {
                 match inst {
                     IrInst::Phi { dst, .. } => {
                         if let Some(&slot) = ctx.phi_slot_map.get(&(succ_id, *dst)) {
-                            let cur = *ctx
-                                .stacks
-                                .get(&slot)
-                                .and_then(|s| s.last())
-                                .expect("pruned SSA guarantees definition dominates predecessor");
+                            let cur =
+                                *ctx.stacks.get(&slot).and_then(|s| s.last()).expect(
+                                    "pruned SSA guarantees definition dominates predecessor",
+                                );
                             ctx.phi_incoming_adds
                                 .entry((succ_id, *dst))
                                 .or_default()
@@ -559,12 +561,7 @@ pub fn destruct_ssa_with_options(
     changed = true;
 
     // 1. Split critical edges: Branch predecessors (with distinct targets) jumping to a Phi block.
-    let mut next_bb_id = func
-        .blocks
-        .iter()
-        .map(|b| b.id)
-        .max()
-        .map_or(0, |m| m + 1);
+    let mut next_bb_id = func.blocks.iter().map(|b| b.id).max().map_or(0, |m| m + 1);
     let orig_len = func.blocks.len();
     let phi_target_ids: HashSet<BlockId> = func
         .blocks
@@ -572,8 +569,12 @@ pub fn destruct_ssa_with_options(
         .filter(|bb| matches!(bb.insts.first(), Some(IrInst::Phi { .. })))
         .map(|bb| bb.id)
         .collect();
-    let bb_map: HashMap<BlockId, usize> =
-        func.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
+    let bb_map: HashMap<BlockId, usize> = func
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.id, i))
+        .collect();
 
     let mut trampolines: Vec<BasicBlock> = Vec::new();
     for p_idx in 0..orig_len {
@@ -640,8 +641,12 @@ pub fn destruct_ssa_with_options(
             }
         }
     }
-    let bb_map: HashMap<BlockId, usize> =
-        func.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
+    let bb_map: HashMap<BlockId, usize> = func
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.id, i))
+        .collect();
     let phi_block_indices: Vec<usize> = func
         .blocks
         .iter()
@@ -659,8 +664,7 @@ pub fn destruct_ssa_with_options(
         let mut loads = Vec::with_capacity(drained_phis.len());
 
         type PhiCopy = (SlotId, IrType, Vec<(BlockId, ValueId)>);
-        let mut phi_copies: Vec<PhiCopy> =
-            Vec::with_capacity(drained_phis.len());
+        let mut phi_copies: Vec<PhiCopy> = Vec::with_capacity(drained_phis.len());
         let mut phi_val_to_slot: HashMap<ValueId, SlotId> =
             HashMap::with_capacity(drained_phis.len());
 
@@ -668,12 +672,7 @@ pub fn destruct_ssa_with_options(
             let IrInst::Phi { dst, ty, incoming } = phi else {
                 unreachable!();
             };
-            let slot_id = alloc_or_reuse_slot(
-                func,
-                &mut used_slots,
-                &ty,
-                format!("__phi_{dst}"),
-            );
+            let slot_id = alloc_or_reuse_slot(func, &mut used_slots, &ty, format!("__phi_{dst}"));
             phi_val_to_slot.insert(dst, slot_id);
             phi_copies.push((slot_id, ty.clone(), incoming));
             loads.push(IrInst::LoadLocal {
@@ -703,12 +702,9 @@ pub fn destruct_ssa_with_options(
                 .collect();
             while !pending.is_empty() {
                 if let Some(pos) = pending.iter().enumerate().find_map(|(i, (dst_s, _, _))| {
-                    let read_by_other = pending
-                        .iter()
-                        .enumerate()
-                        .any(|(j, (_, other_v, _))| {
-                            j != i && phi_val_to_slot.get(other_v) == Some(dst_s)
-                        });
+                    let read_by_other = pending.iter().enumerate().any(|(j, (_, other_v, _))| {
+                        j != i && phi_val_to_slot.get(other_v) == Some(dst_s)
+                    });
                     (!read_by_other).then_some(i)
                 }) {
                     let (dst_s, src_v, ty) = pending.remove(pos);
@@ -841,10 +837,7 @@ pub fn rematerialize_local_loads(func: &mut IrFunction) -> bool {
                     func.blocks[ui].term,
                     Terminator::Return(Some(tv)) | Terminator::Branch { cond: tv, .. } if tv == v
                 );
-                let last_inst_use = func.blocks[ui]
-                    .insts
-                    .iter()
-                    .rposition(|i| i.uses_val(v));
+                let last_inst_use = func.blocks[ui].insts.iter().rposition(|i| i.uses_val(v));
                 let Some(last_use_pos) = (if used_in_term {
                     Some(func.blocks[ui].insts.len())
                 } else {
@@ -1045,12 +1038,7 @@ fn demote_cross_block_ssa_to_locals(func: &mut IrFunction) -> bool {
         let Some(uis) = cross_uses.get(&v) else {
             continue;
         };
-        let slot_id = alloc_or_reuse_slot(
-            func,
-            &mut used_slots,
-            &ty,
-            format!("__ssa_tmp_{v}"),
-        );
+        let slot_id = alloc_or_reuse_slot(func, &mut used_slots, &ty, format!("__ssa_tmp_{v}"));
         stores_by_block
             .entry(bi)
             .or_default()
@@ -1179,7 +1167,9 @@ pub fn rematerialize_immutable_params(func: &mut IrFunction) -> bool {
             .iter()
             .take_while(|i| matches!(i, IrInst::Phi { .. }))
             .count();
-        func.blocks[bi].insts.splice(insert_at..insert_at, new_loads);
+        func.blocks[bi]
+            .insts
+            .splice(insert_at..insert_at, new_loads);
         changed = true;
     }
 
@@ -1218,6 +1208,8 @@ mod tests {
             name: "test".into(),
             is_pub: false,
             inline_hint: Default::default(),
+            is_hot: false,
+            branch_hints: Default::default(),
             param_count: 0,
             locals,
             ret_ty: IrType::Int(IntType::U8),
@@ -1318,10 +1310,12 @@ mod tests {
 
         assert!(destruct_ssa(&mut prog.functions[0]));
         verify_program(&prog).expect("IR after destruct_ssa must verify");
-        assert!(!prog.functions[0]
-            .blocks
-            .iter()
-            .any(|b| b.insts.iter().any(|i| matches!(i, IrInst::Phi { .. }))));
+        assert!(
+            !prog.functions[0]
+                .blocks
+                .iter()
+                .any(|b| b.insts.iter().any(|i| matches!(i, IrInst::Phi { .. })))
+        );
     }
 
     #[test]

@@ -1,10 +1,7 @@
 use super::super::*;
 
 impl<'a> FnLowerer<'a> {
-    pub(super) fn lower_method_call_expr(
-        &mut self,
-        expr: &Expr,
-    ) -> Option<(ValueId, IrType)> {
+    pub(super) fn lower_method_call_expr(&mut self, expr: &Expr) -> Option<(ValueId, IrType)> {
         match &expr.kind {
             ExprKind::MethodCall {
                 receiver,
@@ -20,7 +17,10 @@ impl<'a> FnLowerer<'a> {
                 let mut value = None;
                 let place = if matches!(
                     receiver.kind,
-                    ExprKind::Ident(_) | ExprKind::Field { .. } | ExprKind::Index { .. } | ExprKind::Deref(_)
+                    ExprKind::Ident(_)
+                        | ExprKind::Field { .. }
+                        | ExprKind::Index { .. }
+                        | ExprKind::Deref(_)
                 ) {
                     self.lower_lvalue_if_place_ext(receiver)
                 } else {
@@ -64,7 +64,9 @@ impl<'a> FnLowerer<'a> {
                         rmut = mutable;
                     }
                     match rty {
-                        IrType::Bcd { digits } => return self.bcd_method(raddr, digits, method, args, expr.span),
+                        IrType::Bcd { digits } => {
+                            return self.bcd_method(raddr, digits, method, args, expr.span);
+                        }
                         IrType::Machine(mid) => {
                             if let Some(disp_eid) = self
                                 .checker
@@ -124,7 +126,10 @@ impl<'a> FnLowerer<'a> {
                             // Dynamic transition: `ball.goto(StateB { ... })` or `ball.goto(StateB)`
                             if method == "goto" {
                                 if !rmut {
-                                    self.checker.error("cannot call `.goto()` on immutable machine", expr.span);
+                                    self.checker.error(
+                                        "cannot call `.goto()` on immutable machine",
+                                        expr.span,
+                                    );
                                     return None;
                                 }
                                 if mdef.strict_transitions {
@@ -135,21 +140,33 @@ impl<'a> FnLowerer<'a> {
                                     return None;
                                 }
                                 if args.len() != 1 {
-                                    self.checker.error("`.goto()` expects 1 target state argument", expr.span);
+                                    self.checker.error(
+                                        "`.goto()` expects 1 target state argument",
+                                        expr.span,
+                                    );
                                     return None;
                                 }
                                 let (tname, tfields) = match &args[0].kind {
                                     ExprKind::Ident(n) => (n.clone(), &[][..]),
                                     ExprKind::Path(segs) => (segs.join("::"), &[][..]),
-                                    ExprKind::StructLit { name, fields, .. } => (name.clone(), fields.as_slice()),
+                                    ExprKind::StructLit { name, fields, .. } => {
+                                        (name.clone(), fields.as_slice())
+                                    }
                                     _ => {
-                                        self.checker.error("expected state initializer in `.goto(...)`", args[0].span);
+                                        self.checker.error(
+                                            "expected state initializer in `.goto(...)`",
+                                            args[0].span,
+                                        );
                                         return None;
                                     }
                                 };
-                                let Some(raw_target) = mdef.states.iter().find(|s| s.name == tname) else {
+                                let Some(raw_target) = mdef.states.iter().find(|s| s.name == tname)
+                                else {
                                     self.checker.error(
-                                        format!("unknown state `{tname}` for machine `{}`", mdef.name),
+                                        format!(
+                                            "unknown state `{tname}` for machine `{}`",
+                                            mdef.name
+                                        ),
                                         args[0].span,
                                     );
                                     return None;
@@ -234,7 +251,8 @@ impl<'a> FnLowerer<'a> {
                                     }
                                 })
                                 .unwrap_or((IrType::Unit, false));
-                            let mut disp_args = Vec::with_capacity(args.len() + usize::from(is_sret));
+                            let mut disp_args =
+                                Vec::with_capacity(args.len() + usize::from(is_sret));
                             for arg in args {
                                 let (av, _) = self.lower_expr(arg, None)?;
                                 disp_args.push(av);
@@ -279,14 +297,21 @@ impl<'a> FnLowerer<'a> {
                             match method.as_str() {
                                 "alloc" | "alloc_or_panic" => {
                                     if !rmut {
-                                        self.checker.error("cannot call `.alloc()` on immutable pool", expr.span);
+                                        self.checker.error(
+                                            "cannot call `.alloc()` on immutable pool",
+                                            expr.span,
+                                        );
                                         return None;
                                     }
                                     if args.len() != 1 {
-                                        self.checker.error("`pool.alloc(init)` expects 1 argument", expr.span);
+                                        self.checker.error(
+                                            "`pool.alloc(init)` expects 1 argument",
+                                            expr.span,
+                                        );
                                         return None;
                                     }
-                                    let (init_val, init_ty) = self.lower_expr(&args[0], Some(&elem))?;
+                                    let (init_val, init_ty) =
+                                        self.lower_expr(&args[0], Some(&elem))?;
                                     if init_ty != *elem {
                                         self.checker.error(
                                             format!(
@@ -297,8 +322,16 @@ impl<'a> FnLowerer<'a> {
                                         return None;
                                     }
                                     let init_addr = if init_ty.is_scalar() {
-                                        let tmp = self.alloc_local("__pool_init".into(), init_ty.clone(), true);
-                                        self.emit(IrInst::StoreLocal { slot: tmp, val: init_val, ty: init_ty });
+                                        let tmp = self.alloc_local(
+                                            "__pool_init".into(),
+                                            init_ty.clone(),
+                                            true,
+                                        );
+                                        self.emit(IrInst::StoreLocal {
+                                            slot: tmp,
+                                            val: init_val,
+                                            ty: init_ty,
+                                        });
                                         let a = self.fresh_val();
                                         self.emit(IrInst::AddrLocal { dst: a, slot: tmp });
                                         a
@@ -309,7 +342,8 @@ impl<'a> FnLowerer<'a> {
                                     let soa_info = self
                                         .resolve_soa_pool_gid(receiver)
                                         .and_then(|gid| self.checker.soa_pools.get(&gid).cloned());
-                                    let alloc_elem_size = if soa_info.is_some() { 0 } else { elem_size };
+                                    let alloc_elem_size =
+                                        if soa_info.is_some() { 0 } else { elem_size };
                                     self.emit(IrInst::PoolAlloc {
                                         dst,
                                         pool_addr: raddr,
@@ -320,31 +354,66 @@ impl<'a> FnLowerer<'a> {
                                     let handle_ty = IrType::Handle(elem);
                                     if method == "alloc_or_panic" {
                                         let none = self.fresh_val();
-                                        self.emit(IrInst::ConstInt { dst: none, ty: handle_ty.clone(), val: 255 });
+                                        self.emit(IrInst::ConstInt {
+                                            dst: none,
+                                            ty: handle_ty.clone(),
+                                            val: 255,
+                                        });
                                         let valid = self.fresh_val();
                                         let site_id = self.checker.program.intern_site(expr.span);
-                                        self.emit(IrInst::BinOp { dst: valid, op: IrBinOp::Ne,
-                                            mode: ArithMode::Wrapping, ty: handle_ty.clone(), lhs: dst, rhs: none, site_id });
+                                        self.emit(IrInst::BinOp {
+                                            dst: valid,
+                                            op: IrBinOp::Ne,
+                                            mode: ArithMode::Wrapping,
+                                            ty: handle_ty.clone(),
+                                            lhs: dst,
+                                            rhs: none,
+                                            site_id,
+                                        });
                                         let ok = self.new_block();
                                         let fail = self.new_block();
-                                        self.set_term(Terminator::Branch { cond: valid, then_bb: ok, else_bb: fail });
+                                        self.set_term(Terminator::Branch {
+                                            cond: valid,
+                                            then_bb: ok,
+                                            else_bb: fail,
+                                        });
                                         self.cur_bb = fail;
-                                        self.emit(IrInst::Panic { code: PanicCode::InvalidHandle, site_id });
+                                        self.emit(IrInst::Panic {
+                                            code: PanicCode::InvalidHandle,
+                                            site_id,
+                                        });
                                         self.set_term(Terminator::Unreachable);
                                         self.cur_bb = ok;
                                         if let Some(soa) = soa_info {
-                                            self.emit_soa_scatter_init(&soa, dst, init_addr, site_id);
+                                            self.emit_soa_scatter_init(
+                                                &soa, dst, init_addr, site_id,
+                                            );
                                         }
                                     } else if let Some(soa) = soa_info {
                                         let site_id = self.checker.program.intern_site(expr.span);
                                         let none = self.fresh_val();
-                                        self.emit(IrInst::ConstInt { dst: none, ty: handle_ty.clone(), val: 255 });
+                                        self.emit(IrInst::ConstInt {
+                                            dst: none,
+                                            ty: handle_ty.clone(),
+                                            val: 255,
+                                        });
                                         let valid = self.fresh_val();
-                                        self.emit(IrInst::BinOp { dst: valid, op: IrBinOp::Ne,
-                                            mode: ArithMode::Wrapping, ty: handle_ty.clone(), lhs: dst, rhs: none, site_id });
+                                        self.emit(IrInst::BinOp {
+                                            dst: valid,
+                                            op: IrBinOp::Ne,
+                                            mode: ArithMode::Wrapping,
+                                            ty: handle_ty.clone(),
+                                            lhs: dst,
+                                            rhs: none,
+                                            site_id,
+                                        });
                                         let scatter_bb = self.new_block();
                                         let done_bb = self.new_block();
-                                        self.set_term(Terminator::Branch { cond: valid, then_bb: scatter_bb, else_bb: done_bb });
+                                        self.set_term(Terminator::Branch {
+                                            cond: valid,
+                                            then_bb: scatter_bb,
+                                            else_bb: done_bb,
+                                        });
                                         self.cur_bb = scatter_bb;
                                         self.emit_soa_scatter_init(&soa, dst, init_addr, site_id);
                                         self.set_term(Terminator::Goto(done_bb));
@@ -354,15 +423,22 @@ impl<'a> FnLowerer<'a> {
                                 }
                                 "free" => {
                                     if !rmut {
-                                        self.checker.error("cannot call `.free()` on immutable pool", expr.span);
+                                        self.checker.error(
+                                            "cannot call `.free()` on immutable pool",
+                                            expr.span,
+                                        );
                                         return None;
                                     }
                                     if args.len() != 1 {
-                                        self.checker.error("`pool.free(handle)` expects 1 argument", expr.span);
+                                        self.checker.error(
+                                            "`pool.free(handle)` expects 1 argument",
+                                            expr.span,
+                                        );
                                         return None;
                                     }
                                     let expected_h = IrType::Handle(elem.clone());
-                                    let (hval, hty) = self.lower_expr(&args[0], Some(&expected_h))?;
+                                    let (hval, hty) =
+                                        self.lower_expr(&args[0], Some(&expected_h))?;
                                     if hty != expected_h {
                                         self.checker.error(
                                             format!(
@@ -407,15 +483,22 @@ impl<'a> FnLowerer<'a> {
                                     }
                                     let want_mut = method == "get_mut";
                                     if want_mut && !rmut {
-                                        self.checker.error("cannot call `.get_mut()` on immutable pool", expr.span);
+                                        self.checker.error(
+                                            "cannot call `.get_mut()` on immutable pool",
+                                            expr.span,
+                                        );
                                         return None;
                                     }
                                     if args.len() != 1 {
-                                        self.checker.error("`pool.get(handle)` expects 1 argument", expr.span);
+                                        self.checker.error(
+                                            "`pool.get(handle)` expects 1 argument",
+                                            expr.span,
+                                        );
                                         return None;
                                     }
                                     let expected_h = IrType::Handle(elem.clone());
-                                    let (hval, hty) = self.lower_expr(&args[0], Some(&expected_h))?;
+                                    let (hval, hty) =
+                                        self.lower_expr(&args[0], Some(&expected_h))?;
                                     if hty != expected_h {
                                         self.checker.error(
                                             format!(
@@ -571,10 +654,8 @@ impl<'a> FnLowerer<'a> {
                                 }
                                 "len" => {
                                     if !args.is_empty() {
-                                        self.checker.error(
-                                            "`queue.len()` expects 0 arguments",
-                                            expr.span,
-                                        );
+                                        self.checker
+                                            .error("`queue.len()` expects 0 arguments", expr.span);
                                         return None;
                                     }
                                     let dst = self.fresh_val();
@@ -626,12 +707,7 @@ impl<'a> FnLowerer<'a> {
                                     ty: IrType::FnPtr(*sig_id),
                                     volatile: rvol,
                                 });
-                                return self.lower_fn_ptr_call(
-                                    fp_val,
-                                    *sig_id,
-                                    args,
-                                    expr.span,
-                                );
+                                return self.lower_fn_ptr_call(fp_val, *sig_id, args, expr.span);
                             }
                         }
                         IrType::Enum { ref name, repr } => {
@@ -957,9 +1033,7 @@ impl<'a> FnLowerer<'a> {
                         }
                         other => {
                             self.checker.error(
-                                format!(
-                                    "cannot sub-slice reference to non-array type `{other:?}`"
-                                ),
+                                format!("cannot sub-slice reference to non-array type `{other:?}`"),
                                 span,
                             );
                             return None;
@@ -1017,9 +1091,7 @@ impl<'a> FnLowerer<'a> {
                         }
                         other => {
                             self.checker.error(
-                                format!(
-                                    "cannot sub-slice reference to non-array type `{other:?}`"
-                                ),
+                                format!("cannot sub-slice reference to non-array type `{other:?}`"),
                                 span,
                             );
                             return None;
@@ -1188,10 +1260,8 @@ impl<'a> FnLowerer<'a> {
         if let (Some(s), Some(e)) = (const_start, const_end)
             && s > e
         {
-            self.checker.error(
-                format!("sub-slice start ({s}) exceeds end ({e})"),
-                span,
-            );
+            self.checker
+                .error(format!("sub-slice start ({s}) exceeds end ({e})"), span);
             return None;
         }
         if let Some(blen) = base_const_len {
@@ -1216,19 +1286,20 @@ impl<'a> FnLowerer<'a> {
         }
 
         // Materialize runtime `start_val` / `end_val` only when needed.
-        let materialize_opt_u16 = |this: &mut Self, c: Option<u16>, v: Option<ValueId>| -> ValueId {
-            if let Some(val) = v {
-                val
-            } else {
-                let d = this.fresh_val();
-                this.emit(IrInst::ConstInt {
-                    dst: d,
-                    ty: IrType::Int(IntType::U16),
-                    val: c.unwrap() as i64,
-                });
-                d
-            }
-        };
+        let materialize_opt_u16 =
+            |this: &mut Self, c: Option<u16>, v: Option<ValueId>| -> ValueId {
+                if let Some(val) = v {
+                    val
+                } else {
+                    let d = this.fresh_val();
+                    this.emit(IrInst::ConstInt {
+                        dst: d,
+                        ty: IrType::Int(IntType::U16),
+                        val: c.unwrap() as i64,
+                    });
+                    d
+                }
+            };
 
         // Runtime bounds checks (omitted when statically proven in bounds)
         if !(const_start.is_some() && const_end.is_some()) && const_start != Some(0) {
@@ -1276,7 +1347,8 @@ impl<'a> FnLowerer<'a> {
             Some(0) => base_ptr,
             Some(s) => {
                 let Some(byte_off) = s.checked_mul(elem_size) else {
-                    self.checker.error("sub-slice byte offset overflows u16", span);
+                    self.checker
+                        .error("sub-slice byte offset overflows u16", span);
                     return None;
                 };
                 let dst = self.fresh_val();

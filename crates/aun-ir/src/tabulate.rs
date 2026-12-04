@@ -139,7 +139,11 @@ fn eval_binop(op: IrBinOp, mode: ArithMode, ty: &IrType, l: i64, r: i64) -> Opti
         IrType::Int(it) => (it.bit_width() as u32, it.is_signed()),
         _ => return None,
     };
-    let mask = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
+    let mask = if bits >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << bits) - 1
+    };
     let norm = |v: i64| -> i64 {
         let u = (v as u64) & mask;
         if signed && bits < 64 && (u & (1u64 << (bits - 1))) != 0 {
@@ -290,7 +294,9 @@ fn eval_pure_fn(func: &IrFunction, input_u8: u8) -> Option<i64> {
                     let res = eval_binop(*op, *mode, ty, *vals.get(lhs)?, *vals.get(rhs)?)?;
                     vals.insert(*dst, res);
                 }
-                IrInst::UnOp { dst, op, ty, val, .. } => {
+                IrInst::UnOp {
+                    dst, op, ty, val, ..
+                } => {
                     let v = *vals.get(val)?;
                     let res = match op {
                         IrUnOp::Not => {
@@ -304,11 +310,15 @@ fn eval_pure_fn(func: &IrFunction, input_u8: u8) -> Option<i64> {
                     };
                     vals.insert(*dst, res);
                 }
-                IrInst::Cast { dst, val, to_ty, .. } => {
+                IrInst::Cast {
+                    dst, val, to_ty, ..
+                } => {
                     let v = *vals.get(val)?;
                     let res = match to_ty {
                         IrType::Bool => i64::from(v != 0),
-                        IrType::Int(_) => eval_binop(IrBinOp::BitOr, ArithMode::Wrapping, to_ty, v, 0)?,
+                        IrType::Int(_) => {
+                            eval_binop(IrBinOp::BitOr, ArithMode::Wrapping, to_ty, v, 0)?
+                        }
                         _ => return None,
                     };
                     vals.insert(*dst, res);
@@ -505,6 +515,8 @@ mod tests {
             name: "sq_mod16".into(),
             is_pub: true,
             inline_hint: InlineHint::Auto,
+            is_hot: false,
+            branch_hints: Default::default(),
             param_count: 1,
             locals: vec![LocalSlot {
                 id: 0,
@@ -529,8 +541,16 @@ mod tests {
             blocks: vec![BasicBlock {
                 id: 0,
                 insts: vec![
-                    IrInst::LoadLocal { dst: 0, slot: 0, ty: u8t.clone() },
-                    IrInst::ConstInt { dst: 1, ty: u8t.clone(), val: 15 },
+                    IrInst::LoadLocal {
+                        dst: 0,
+                        slot: 0,
+                        ty: u8t.clone(),
+                    },
+                    IrInst::ConstInt {
+                        dst: 1,
+                        ty: u8t.clone(),
+                        val: 15,
+                    },
                     IrInst::BinOp {
                         dst: 2,
                         op: IrBinOp::BitAnd,
@@ -549,7 +569,11 @@ mod tests {
                         rhs: 2,
                         site_id: 2,
                     },
-                    IrInst::ConstInt { dst: 4, ty: u8t.clone(), val: 3 },
+                    IrInst::ConstInt {
+                        dst: 4,
+                        ty: u8t.clone(),
+                        val: 3,
+                    },
                     IrInst::BinOp {
                         dst: 5,
                         op: IrBinOp::Mul,

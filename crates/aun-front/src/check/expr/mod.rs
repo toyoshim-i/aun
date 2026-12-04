@@ -49,10 +49,9 @@ impl<'a> FnLowerer<'a> {
             ExprKind::Index { base, .. } => {
                 let elem_ty = match &base.kind {
                     ExprKind::Ident(name) => {
-                        let ty = self
-                            .lookup_var(name)
-                            .map(|v| v.ty)
-                            .or_else(|| self.checker.global_ids.get(name).map(|(_, t, _)| t.clone()))?;
+                        let ty = self.lookup_var(name).map(|v| v.ty).or_else(|| {
+                            self.checker.global_ids.get(name).map(|(_, t, _)| t.clone())
+                        })?;
                         match ty {
                             IrType::Array { elem, .. }
                             | IrType::Slice { elem, .. }
@@ -146,8 +145,7 @@ impl<'a> FnLowerer<'a> {
                 };
                 Some(self.pack_fat_slice(val, len, expected.clone(), span))
             }
-            (IrType::Ref { inner, .. }, IrType::ConstSlice(e_elem))
-                if matches!(inner.as_ref(), IrType::Array { elem, .. } if elem == e_elem) =>
+            (IrType::Ref { inner, .. }, IrType::ConstSlice(e_elem)) if matches!(inner.as_ref(), IrType::Array { elem, .. } if elem == e_elem) =>
             {
                 let IrType::Array { len, .. } = *inner else {
                     unreachable!();
@@ -225,11 +223,20 @@ impl<'a> FnLowerer<'a> {
         Some((addr, nat_ty))
     }
 
-    pub(in crate::check) fn lower_expr(&mut self, expr: &Expr, expected: Option<&IrType>) -> Option<(ValueId, IrType)> {
+    pub(in crate::check) fn lower_expr(
+        &mut self,
+        expr: &Expr,
+        expected: Option<&IrType>,
+    ) -> Option<(ValueId, IrType)> {
         let (addr, ty) = self.lower_expr_inner(expr, expected)?;
         if let IrType::Bcd { digits } = ty
-            && matches!(expr.kind, ExprKind::Ident(_) | ExprKind::Field { .. }
-                | ExprKind::Index { .. } | ExprKind::Deref(_))
+            && matches!(
+                expr.kind,
+                ExprKind::Ident(_)
+                    | ExprKind::Field { .. }
+                    | ExprKind::Index { .. }
+                    | ExprKind::Deref(_)
+            )
         {
             // Snapshot a value before evaluating a later, potentially mutating operand.
             let copy = self.bcd_snapshot(addr, digits);
@@ -238,11 +245,17 @@ impl<'a> FnLowerer<'a> {
         Some((addr, ty))
     }
 
-    fn lower_expr_inner(&mut self, expr: &Expr, expected: Option<&IrType>) -> Option<(ValueId, IrType)> {
+    fn lower_expr_inner(
+        &mut self,
+        expr: &Expr,
+        expected: Option<&IrType>,
+    ) -> Option<(ValueId, IrType)> {
         match &expr.kind {
-            ExprKind::BcdFrom{digits,bytes}=>self.bcd_from_packed(*digits,bytes,expr.span),
+            ExprKind::BcdFrom { digits, bytes } => self.bcd_from_packed(*digits, bytes, expr.span),
             ExprKind::IntLit { value, suffix } => {
-                if suffix.is_none() && let Some(IrType::Bcd { digits }) = expected {
+                if suffix.is_none()
+                    && let Some(IrType::Bcd { digits }) = expected
+                {
                     let bytes = self.checker.bcd_constant(expr, *digits)?;
                     return Some(self.bcd_literal(bytes, *digits));
                 }
@@ -255,7 +268,10 @@ impl<'a> FnLowerer<'a> {
                     IrType::Int(IntType::U8)
                 };
                 if matches!(ty, IrType::Enum { .. }) {
-                    self.checker.error("integer literals require an explicit `as Enum` cast", expr.span);
+                    self.checker.error(
+                        "integer literals require an explicit `as Enum` cast",
+                        expr.span,
+                    );
                     return None;
                 }
                 if let IrType::Int(it) = ty {
@@ -274,7 +290,8 @@ impl<'a> FnLowerer<'a> {
                     val: *value as i64,
                 });
                 if matches!(ty, IrType::Int(_)) {
-                    self.val_ranges.insert(dst, IntRange::singleton(*value as i64));
+                    self.val_ranges
+                        .insert(dst, IntRange::singleton(*value as i64));
                 }
                 Some((dst, ty))
             }
@@ -404,11 +421,18 @@ impl<'a> FnLowerer<'a> {
             ExprKind::Path(segs) => {
                 if segs.as_slice() == ["Handle", "NONE"] {
                     let Some(ty @ IrType::Handle(_)) = expected else {
-                        self.checker.error("`Handle::NONE` requires a `Handle<T>` type context", expr.span);
+                        self.checker.error(
+                            "`Handle::NONE` requires a `Handle<T>` type context",
+                            expr.span,
+                        );
                         return None;
                     };
                     let dst = self.fresh_val();
-                    self.emit(IrInst::ConstInt { dst, ty: ty.clone(), val: 255 });
+                    self.emit(IrInst::ConstInt {
+                        dst,
+                        ty: ty.clone(),
+                        val: 255,
+                    });
                     return Some((dst, ty.clone()));
                 }
                 if segs.len() == 2 {
@@ -416,7 +440,10 @@ impl<'a> FnLowerer<'a> {
                     if let Some((repr, variants)) = self.checker.enums.get(&head)
                         && let Some(&val) = variants.get(&segs[1])
                     {
-                        let ty = IrType::Enum { name: head, repr: *repr };
+                        let ty = IrType::Enum {
+                            name: head,
+                            repr: *repr,
+                        };
                         let dst = self.fresh_val();
                         self.emit(IrInst::ConstInt {
                             dst,
@@ -430,7 +457,10 @@ impl<'a> FnLowerer<'a> {
                     .error(format!("unresolved path `{}`", segs.join("::")), expr.span);
                 None
             }
-            ExprKind::Ref { mutable, expr: inner } => {
+            ExprKind::Ref {
+                mutable,
+                expr: inner,
+            } => {
                 if let ExprKind::SliceIndex {
                     base,
                     start,
@@ -462,7 +492,9 @@ impl<'a> FnLowerer<'a> {
                     )
                 {
                     self.checker.error(
-                        format!("cannot take reference to `{sname}` address-space static `{gname}`"),
+                        format!(
+                            "cannot take reference to `{sname}` address-space static `{gname}`"
+                        ),
                         expr.span,
                     );
                 }
@@ -606,11 +638,15 @@ impl<'a> FnLowerer<'a> {
             ExprKind::Unary { op, expr: inner } => {
                 let (val, ty) = self.lower_expr(inner, expected)?;
                 if matches!(ty, IrType::Enum { .. }) {
-                    self.checker.error("enum arithmetic requires an explicit integer cast", expr.span);
+                    self.checker.error(
+                        "enum arithmetic requires an explicit integer cast",
+                        expr.span,
+                    );
                     return None;
                 }
                 if matches!(ty, IrType::Bcd { .. }) {
-                    self.checker.error("BCD does not support unary operators", expr.span);
+                    self.checker
+                        .error("BCD does not support unary operators", expr.span);
                     return None;
                 }
                 let ir_op = match op {
@@ -634,7 +670,8 @@ impl<'a> FnLowerer<'a> {
                 if matches!(op, BinOp::And | BinOp::Or) {
                     let (lval, lty) = self.lower_expr(lhs, Some(&IrType::Bool))?;
                     if lty != IrType::Bool {
-                        self.checker.error("logical operator requires `bool`", lhs.span);
+                        self.checker
+                            .error("logical operator requires `bool`", lhs.span);
                     }
                     let res_slot = self.alloc_local("__logic_tmp".into(), IrType::Bool, true);
                     let short_val = self.fresh_val();
@@ -665,7 +702,8 @@ impl<'a> FnLowerer<'a> {
                     self.cur_bb = rhs_bb;
                     if let Some((rval, rty)) = self.lower_expr(rhs, Some(&IrType::Bool)) {
                         if rty != IrType::Bool {
-                            self.checker.error("logical operator requires `bool`", rhs.span);
+                            self.checker
+                                .error("logical operator requires `bool`", rhs.span);
                         }
                         self.emit(IrInst::StoreLocal {
                             slot: res_slot,
@@ -727,10 +765,8 @@ impl<'a> FnLowerer<'a> {
             } => {
                 let (to_ty, to_range) = if matches!(ty, TypeExpr::Infer) {
                     if *mode == CastMode::Plain {
-                        self.checker.error(
-                            "`_` target type requires `as|`, `as%`, or `as!`",
-                            expr.span,
-                        );
+                        self.checker
+                            .error("`_` target type requires `as|`, `as%`, or `as!`", expr.span);
                         return None;
                     }
                     let Some(exp) = expected.cloned() else {
@@ -760,7 +796,8 @@ impl<'a> FnLowerer<'a> {
                     && (!matches!(from_ty, IrType::Int(_) | IrType::Enum { .. })
                         || !matches!(to_ty, IrType::Int(_) | IrType::Enum { .. }))
                 {
-                    self.checker.error("enum casts require integer or enum types", expr.span);
+                    self.checker
+                        .error("enum casts require integer or enum types", expr.span);
                     return None;
                 }
                 let in_range = self.val_range(val, &from_ty);
@@ -822,7 +859,14 @@ impl<'a> FnLowerer<'a> {
     /// Extracts `(slot, op, const_val, current_range)` from a simple comparison
     /// `local <op> const` or `const <op> local` for `if` branch range narrowing.
     fn extract_const_cmp_narrowing(&self, cond: &Expr) -> Option<(SlotId, BinOp, i64, IntRange)> {
-        let ExprKind::Binary { op, lhs, rhs, .. } = &cond.kind else {
+        let mut inner = cond;
+        while let ExprKind::Call { callee, args } = &inner.kind
+            && args.len() == 1
+            && matches!(&callee.kind, ExprKind::Ident(n) if n == "likely" || n == "unlikely")
+        {
+            inner = &args[0];
+        }
+        let ExprKind::Binary { op, lhs, rhs, .. } = &inner.kind else {
             return None;
         };
         if !matches!(
@@ -1194,10 +1238,7 @@ impl<'a> FnLowerer<'a> {
                         && width <= 127
                     {
                         IntType::I8
-                    } else if from_it.byte_size() <= 2
-                        && to_it.byte_size() <= 2
-                        && width <= 32767
-                    {
+                    } else if from_it.byte_size() <= 2 && to_it.byte_size() <= 2 && width <= 32767 {
                         IntType::I16
                     } else if !from_it.is_signed() && tr.min >= 0 && width <= u32::MAX as u128 {
                         IntType::U32

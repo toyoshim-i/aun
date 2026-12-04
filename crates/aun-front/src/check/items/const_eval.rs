@@ -1,53 +1,92 @@
 use super::*;
 
 impl Checker {
-    pub(in crate::check) fn const_scalar_type(&mut self, expr: &Expr, expected: &IrType) -> Option<IrType> {
+    pub(in crate::check) fn const_scalar_type(
+        &mut self,
+        expr: &Expr,
+        expected: &IrType,
+    ) -> Option<IrType> {
         match &expr.kind {
             ExprKind::Path(path) if path.as_slice() == ["Handle", "NONE"] => {
                 matches!(expected, IrType::Handle(_)).then(|| expected.clone())
             }
-            ExprKind::Path(path) if path.len() == 2 => self.enums.get(&path[0])
+            ExprKind::Path(path) if path.len() == 2 => self
+                .enums
+                .get(&path[0])
                 .filter(|(_, variants)| variants.contains_key(&path[1]))
-                .map(|(repr, _)| IrType::Enum { name: path[0].clone(), repr: *repr }),
-            ExprKind::Ident(name) => self.consts.get(name).map(|(ty, _)| ty.clone())
+                .map(|(repr, _)| IrType::Enum {
+                    name: path[0].clone(),
+                    repr: *repr,
+                }),
+            ExprKind::Ident(name) => self
+                .consts
+                .get(name)
+                .map(|(ty, _)| ty.clone())
                 .or_else(|| self.const_decl_types.get(name).cloned()),
             ExprKind::Cast { ty, .. } => Some(self.resolve_type(ty, expr.span, false)),
             ExprKind::IntLit { suffix, .. } => Some(if let Some(suffix) = suffix {
                 self.resolve_type(&TypeExpr::Named(suffix.clone()), expr.span, false)
-            } else if matches!(expected, IrType::Int(_)) { expected.clone() }
-            else { IrType::Int(IntType::U8) }),
+            } else if matches!(expected, IrType::Int(_)) {
+                expected.clone()
+            } else {
+                IrType::Int(IntType::U8)
+            }),
             ExprKind::BoolLit(_) => Some(IrType::Bool),
             ExprKind::ByteLit(_) => Some(IrType::Int(IntType::U8)),
             ExprKind::FixedLit { .. } => Some(if matches!(expected, IrType::Fixed { .. }) {
                 expected.clone()
-            } else { IrType::Fixed { base: IntType::I16, frac_bits: 8 } }),
+            } else {
+                IrType::Fixed {
+                    base: IntType::I16,
+                    frac_bits: 8,
+                }
+            }),
             ExprKind::Unary { expr, .. } => self.const_scalar_type(expr, expected),
             _ => None,
         }
     }
 
-    pub(in crate::check) fn eval_const_expr(&mut self, expr: &Expr, expected_ty: &IrType) -> Option<i64> {
+    pub(in crate::check) fn eval_const_expr(
+        &mut self,
+        expr: &Expr,
+        expected_ty: &IrType,
+    ) -> Option<i64> {
         let actual = self.const_scalar_type(expr, expected_ty);
         if let Some(actual) = &actual
-            && (matches!(actual, IrType::Enum { .. } | IrType::Handle(_)) || matches!(expected_ty, IrType::Enum { .. } | IrType::Handle(_)))
+            && (matches!(actual, IrType::Enum { .. } | IrType::Handle(_))
+                || matches!(expected_ty, IrType::Enum { .. } | IrType::Handle(_)))
             && actual != expected_ty
         {
             self.error(format!("enum initializer type mismatch: `{actual:?}` vs `{expected_ty:?}` (use explicit `as` cast)"), expr.span);
             return None;
         }
-        if actual.is_none() && matches!(expected_ty, IrType::Enum { .. })
-        {
-            self.error("enum initializer requires a variant or explicit integer cast", expr.span);
+        if actual.is_none() && matches!(expected_ty, IrType::Enum { .. }) {
+            self.error(
+                "enum initializer requires a variant or explicit integer cast",
+                expr.span,
+            );
             return None;
         }
         match &expr.kind {
             ExprKind::Path(path) if path.as_slice() == ["Handle", "NONE"] => {
-                if matches!(expected_ty, IrType::Handle(_)) { Some(255) }
-                else { self.error("`Handle::NONE` requires a `Handle<T>` type context", expr.span); None }
+                if matches!(expected_ty, IrType::Handle(_)) {
+                    Some(255)
+                } else {
+                    self.error(
+                        "`Handle::NONE` requires a `Handle<T>` type context",
+                        expr.span,
+                    );
+                    None
+                }
             }
-            ExprKind::Path(path) if path.len() == 2 => self.enums.get(&path[0])
-                .and_then(|(_, variants)| variants.get(&path[1])).copied(),
-            ExprKind::Cast { expr: inner, ty, .. } => {
+            ExprKind::Path(path) if path.len() == 2 => self
+                .enums
+                .get(&path[0])
+                .and_then(|(_, variants)| variants.get(&path[1]))
+                .copied(),
+            ExprKind::Cast {
+                expr: inner, ty, ..
+            } => {
                 let target = self.resolve_type(ty, expr.span, false);
                 let source = self.const_scalar_type(inner, &target)?;
                 if (matches!(source, IrType::Enum { .. }) || matches!(target, IrType::Enum { .. }))
@@ -58,23 +97,35 @@ impl Checker {
                     return None;
                 }
                 let value = if let IrType::Bcd { digits } = source {
-                    if !matches!(target, IrType::Int(_)) {return None;}
-                    let bytes=self.eval_const_bytes(inner,&source)?;
-                    aun_ir::bcd::unpack(&bytes,digits)? as i64
-                } else {self.eval_const_expr(inner, &source)?};
+                    if !matches!(target, IrType::Int(_)) {
+                        return None;
+                    }
+                    let bytes = self.eval_const_bytes(inner, &source)?;
+                    aun_ir::bcd::unpack(&bytes, digits)? as i64
+                } else {
+                    self.eval_const_expr(inner, &source)?
+                };
                 match target {
-                    IrType::Int(it) | IrType::Enum { repr: it, .. } => Some(if it.is_signed() { (value << (64 - it.bit_width())) >> (64 - it.bit_width()) }
-                        else { value & ((1i64 << it.bit_width()) - 1) }),
+                    IrType::Int(it) | IrType::Enum { repr: it, .. } => Some(if it.is_signed() {
+                        (value << (64 - it.bit_width())) >> (64 - it.bit_width())
+                    } else {
+                        value & ((1i64 << it.bit_width()) - 1)
+                    }),
                     _ => None,
                 }
             }
 
             ExprKind::IntLit { value, .. } => {
                 if matches!(expected_ty, IrType::Enum { .. }) {
-                    self.error("integer literals require an explicit `as Enum` cast", expr.span);
+                    self.error(
+                        "integer literals require an explicit `as Enum` cast",
+                        expr.span,
+                    );
                     None
-                } else { Some(*value as i64) }
-            },
+                } else {
+                    Some(*value as i64)
+                }
+            }
             ExprKind::BoolLit(b) => Some(if *b { 1 } else { 0 }),
             ExprKind::ByteLit(b) => Some(*b as i64),
             ExprKind::FixedLit { text, .. } => {
@@ -130,11 +181,17 @@ impl Checker {
         }
     }
 
-    pub(in crate::check) fn eval_const_bytes(&mut self, expr: &Expr, expected_ty: &IrType) -> Option<Vec<u8>> {
+    pub(in crate::check) fn eval_const_bytes(
+        &mut self,
+        expr: &Expr,
+        expected_ty: &IrType,
+    ) -> Option<Vec<u8>> {
         let total_size = self.program.type_size(expected_ty) as usize;
         // A struct / array constant used by name contributes the bytes of its own initializer.
-        if matches!(expected_ty, IrType::Array { .. } | IrType::Struct(_) | IrType::Bcd { .. })
-            && let ExprKind::Ident(name) = &expr.kind
+        if matches!(
+            expected_ty,
+            IrType::Array { .. } | IrType::Struct(_) | IrType::Bcd { .. }
+        ) && let ExprKind::Ident(name) = &expr.kind
         {
             let (ty, value) = self.aggregate_consts.get(name)?.clone();
             if ty != *expected_ty || self.aggregate_const_stack.contains(name) {
@@ -147,7 +204,11 @@ impl Checker {
         }
         match expected_ty {
             IrType::Bcd { digits } => self.bcd_constant(expr, *digits),
-            IrType::Int(_) | IrType::Enum { .. } | IrType::Handle(_) | IrType::Fixed { .. } | IrType::Bool => {
+            IrType::Int(_)
+            | IrType::Enum { .. }
+            | IrType::Handle(_)
+            | IrType::Fixed { .. }
+            | IrType::Bool => {
                 let val = self.eval_const_expr(expr, expected_ty)?;
                 let mut out = vec![0u8; total_size];
                 let le = val.to_le_bytes();
@@ -284,8 +345,9 @@ impl Checker {
                 if let Some(bfields) = self.bit_structs.get(sid) {
                     let mut out = vec![0u8; total_size];
                     for bf in bfields {
-                        let fb = if let Some(decl) =
-                            self.struct_field_default_bytes.get(&(*sid, bf.name.clone()))
+                        let fb = if let Some(decl) = self
+                            .struct_field_default_bytes
+                            .get(&(*sid, bf.name.clone()))
                         {
                             decl.clone()
                         } else {
@@ -332,14 +394,15 @@ impl Checker {
         let scaled = (val * ((1u64 << frac_bits) as f64)).round() as i64;
         if scaled < base.min_i64() || scaled > base.max_i64() {
             self.error(
-                format!("fixed-point literal `{text}` out of range for `fixed<{base}, {frac_bits}>`"),
+                format!(
+                    "fixed-point literal `{text}` out of range for `fixed<{base}, {frac_bits}>`"
+                ),
                 span,
             );
             return None;
         }
         Some(scaled)
     }
-
 }
 
 fn encode_int_le(val: i64, it: IntType) -> Vec<u8> {
