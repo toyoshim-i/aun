@@ -12,6 +12,7 @@ impl<'a> Codegen<'a> {
         inst: &IrInst,
         const_vals: &HashMap<ValueId, i64>,
         const_mem_needed: &std::collections::HashSet<ValueId>,
+        addr_mem_needed: &std::collections::HashSet<ValueId>,
         const_global: &HashMap<ValueId, u32>,
         local_ptr_slot: &HashMap<ValueId, SlotId>,
     ) -> Result<(), String> {
@@ -73,6 +74,9 @@ impl<'a> Codegen<'a> {
                 self.copy_val_ptr_tag(fid, *dst, sp, None);
             }
             IrInst::AddrGlobal { dst, global } => {
+                if !addr_mem_needed.contains(dst) {
+                    return Ok(());
+                }
                 let dloc = self.val_loc(fid, *dst);
                 let ga = self.layout.global(*global);
                 if let Some(ref lbl) = ga.rom_label {
@@ -180,6 +184,15 @@ impl<'a> Codegen<'a> {
                             self.emit_store_region_byte_a(dloc, 0);
                             return Ok(());
                         }
+                        PtrSpace::Data => {
+                            let src_reg = SlotRegion::Data(ga.addr as u8);
+                            self.emit_copy_region(dloc, src_reg, sz);
+                            if sz == 2 {
+                                let sp_d = self.val_ptr_space(fid, *dst);
+                                self.copy_val_ptr_tag(fid, *dst, sp_d, None);
+                            }
+                            return Ok(());
+                        }
                         _ => {}
                     }
                 }
@@ -245,6 +258,21 @@ impl<'a> Codegen<'a> {
                             }
                             self.emit_load_region_byte_a(vloc, 0);
                             writeln!(self.asm, "    mov 0x{:02X}, a", ga.addr as u8).unwrap();
+                            return Ok(());
+                        }
+                        PtrSpace::Data => {
+                            let dst_reg = SlotRegion::Data(ga.addr as u8);
+                            if let Some(&c) = const_vals.get(val) {
+                                for b in 0..sz {
+                                    self.emit_store_region_imm_byte(
+                                        dst_reg,
+                                        b,
+                                        ((c as u64) >> (b * 8)) as u8,
+                                    );
+                                }
+                            } else {
+                                self.emit_copy_region(dst_reg, vloc, sz);
+                            }
                             return Ok(());
                         }
                         _ => {}

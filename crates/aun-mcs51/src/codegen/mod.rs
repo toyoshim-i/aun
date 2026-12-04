@@ -190,6 +190,30 @@ impl<'a> Codegen<'a> {
         if sz == 0 || dst == src {
             return;
         }
+        if let (SlotRegion::Data(da), SlotRegion::Data(sa)) = (dst, src) {
+            if da > sa && (da as u16) < (sa as u16) + sz {
+                for i in (0..sz).rev() {
+                    writeln!(
+                        self.asm,
+                        "    mov 0x{:02X}, 0x{:02X}",
+                        da.wrapping_add(i as u8),
+                        sa.wrapping_add(i as u8)
+                    )
+                    .unwrap();
+                }
+            } else {
+                for i in 0..sz {
+                    writeln!(
+                        self.asm,
+                        "    mov 0x{:02X}, 0x{:02X}",
+                        da.wrapping_add(i as u8),
+                        sa.wrapping_add(i as u8)
+                    )
+                    .unwrap();
+                }
+            }
+            return;
+        }
         if sz <= 4 {
             for i in 0..sz {
                 self.emit_load_region_byte_a(src, i);
@@ -830,53 +854,77 @@ impl<'a> Codegen<'a> {
         }
 
         // Determine which ConstInt/ConstBool values actually need to be materialized in RAM
-        // (those with at least one use not folded into an immediate operand).
+        // (those with at least one use not folded into an immediate operand), and which
+        // AddrGlobal values actually need to be materialized in RAM (#213).
         let mut const_mem_needed: std::collections::HashSet<ValueId> =
             std::collections::HashSet::new();
+        let mut addr_mem_needed: std::collections::HashSet<ValueId> =
+            std::collections::HashSet::new();
+        let is_direct_global_ptr = |v: &ValueId| -> bool {
+            const_global.get(v).is_some_and(|&gid| {
+                matches!(
+                    self.layout.global(gid).space,
+                    PtrSpace::Sfr | PtrSpace::Bit | PtrSpace::Data
+                )
+            })
+        };
         for bb in &func.blocks {
             for inst in &bb.insts {
                 match inst {
-                    IrInst::StoreLocal { .. } => {}
-                    IrInst::StorePtr { addr, val, .. } => {
-                        let is_sfr_or_bit = const_global.get(addr).is_some_and(|&gid| {
-                            matches!(self.layout.global(gid).space, PtrSpace::Sfr | PtrSpace::Bit)
-                        });
-                        if !is_sfr_or_bit {
-                            const_mem_needed.insert(*addr);
-                            const_mem_needed.insert(*val);
+                    IrInst::LoadPtr { addr, .. } => {
+                        const_mem_needed.insert(*addr);
+                        if !is_direct_global_ptr(addr) {
+                            addr_mem_needed.insert(*addr);
                         }
                     }
-                    IrInst::BinOp { op, lhs, rhs, .. } => match op {
-                        IrBinOp::Lt | IrBinOp::Le | IrBinOp::Gt | IrBinOp::Ge => {}
-                        IrBinOp::Eq
-                        | IrBinOp::Ne
-                        | IrBinOp::Add
-                        | IrBinOp::BitAnd
-                        | IrBinOp::BitOr
-                        | IrBinOp::BitXor => {
-                            if const_vals.contains_key(rhs) {
-                                if const_vals.contains_key(lhs) {
+                    IrInst::StoreLocal { val, .. } => {
+                        addr_mem_needed.insert(*val);
+                    }
+                    IrInst::StorePtr { addr, val, .. } => {
+                        let is_direct = is_direct_global_ptr(addr);
+                        if !is_direct {
+                            const_mem_needed.insert(*addr);
+                            const_mem_needed.insert(*val);
+                            addr_mem_needed.insert(*addr);
+                        }
+                        addr_mem_needed.insert(*val);
+                    }
+                    IrInst::BinOp { op, lhs, rhs, .. } => {
+                        addr_mem_needed.insert(*lhs);
+                        addr_mem_needed.insert(*rhs);
+                        match op {
+                            IrBinOp::Lt | IrBinOp::Le | IrBinOp::Gt | IrBinOp::Ge => {}
+                            IrBinOp::Eq
+                            | IrBinOp::Ne
+                            | IrBinOp::Add
+                            | IrBinOp::BitAnd
+                            | IrBinOp::BitOr
+                            | IrBinOp::BitXor => {
+                                if const_vals.contains_key(rhs) {
+                                    if const_vals.contains_key(lhs) {
+                                        const_mem_needed.insert(*lhs);
+                                    }
+                                } else if !const_vals.contains_key(lhs) {
                                     const_mem_needed.insert(*lhs);
+                                    const_mem_needed.insert(*rhs);
                                 }
-                            } else if !const_vals.contains_key(lhs) {
+                            }
+                            IrBinOp::Sub | IrBinOp::Shl | IrBinOp::Shr => {
+                                const_mem_needed.insert(*lhs);
+                                if !const_vals.contains_key(rhs) {
+                                    const_mem_needed.insert(*rhs);
+                                }
+                            }
+                            _ => {
                                 const_mem_needed.insert(*lhs);
                                 const_mem_needed.insert(*rhs);
                             }
                         }
-                        IrBinOp::Sub | IrBinOp::Shl | IrBinOp::Shr => {
-                            const_mem_needed.insert(*lhs);
-                            if !const_vals.contains_key(rhs) {
-                                const_mem_needed.insert(*rhs);
-                            }
-                        }
-                        _ => {
-                            const_mem_needed.insert(*lhs);
-                            const_mem_needed.insert(*rhs);
-                        }
-                    },
+                    }
                     _ => {
                         inst.for_each_use(|u| {
                             const_mem_needed.insert(u);
+                            addr_mem_needed.insert(u);
                         });
                     }
                 }
@@ -884,6 +932,7 @@ impl<'a> Codegen<'a> {
             match bb.term {
                 Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
                     const_mem_needed.insert(v);
+                    addr_mem_needed.insert(v);
                 }
                 _ => {}
             }
@@ -932,12 +981,17 @@ impl<'a> Codegen<'a> {
             // 1. SFR read-modify-write: `SFR |= imm` / `SFR &= imm` / `SFR ^= imm` -> `orl`/`anl`/`xrl direct, #imm`
             // 2. Bit-space branch condition: `if BIT { ... }` / `if !BIT { ... }` -> `jb`/`jnb bit, label`
             // 3. Countdown loop latch: `i = i - 1; if i != 0` (u8 in Data) -> `djnz direct, label`
+            enum DirectRmw {
+                BitOp(&'static str, u8, u8),
+                AddConst { addr: u8, sz: u16, imm: u16 },
+            }
             let mut skip_insts = vec![false; bb.insts.len()];
-            let mut sfr_rmw_at: HashMap<usize, (&'static str, u8, u8)> = HashMap::new();
+            let mut direct_rmw_at: HashMap<usize, DirectRmw> = HashMap::new();
             let mut bit_branch: Option<(u8, bool)> = None;
             let mut djnz_branch: Option<(u8, BlockId, BlockId)> = None;
 
-            // Pattern 1: SFR RMW (`orl`/`anl`/`xrl direct, #imm`)
+            // Pattern 1: Direct SFR/Data RMW (`orl`/`anl`/`xrl direct, #imm`,
+            // and 1-byte/2-byte Data `inc`/`dec`/`add` constant RMW).
             for i in 0..bb.insts.len() {
                 if let IrInst::StorePtr {
                     addr: store_addr,
@@ -945,12 +999,15 @@ impl<'a> Codegen<'a> {
                     ty,
                     ..
                 } = &bb.insts[i]
-                    && self.program.type_size(ty) == 1
+                    && let sz = self.program.type_size(ty)
+                    && (sz == 1 || sz == 2)
                     && let Some(&gid) = const_global.get(store_addr)
-                    && self.layout.global(gid).space == PtrSpace::Sfr
+                    && let ga = self.layout.global(gid)
+                    && matches!(ga.space, PtrSpace::Sfr | PtrSpace::Data)
                     && use_counts.get(store_val).copied().unwrap_or(0) == 1
                 {
-                    let sfr_addr = self.layout.global(gid).addr as u8;
+                    let direct_addr = ga.addr as u8;
+                    let target_space = ga.space;
                     let mut bin_idx = None;
                     let mut clean = true;
                     for j in (0..i).rev() {
@@ -965,19 +1022,57 @@ impl<'a> Codegen<'a> {
                     }
                     if clean
                         && let Some(bj) = bin_idx
-                        && let IrInst::BinOp {
-                            op: op @ (IrBinOp::BitOr | IrBinOp::BitAnd | IrBinOp::BitXor),
-                            lhs,
-                            rhs,
-                            ..
-                        } = &bb.insts[bj]
+                        && let IrInst::BinOp { op, lhs, rhs, .. } = &bb.insts[bj]
                     {
-                        let imm_and_src = if let Some(&c) = const_vals.get(rhs) {
-                            Some((*lhs, c as u8))
-                        } else {
-                            const_vals.get(lhs).map(|&c| (*rhs, c as u8))
+                        let matched_op: Option<(ValueId, DirectRmw)> = match op {
+                            IrBinOp::BitOr | IrBinOp::BitAnd | IrBinOp::BitXor if sz == 1 => {
+                                let imm_and_src = if let Some(&c) = const_vals.get(rhs) {
+                                    Some((*lhs, c as u8))
+                                } else {
+                                    const_vals.get(lhs).map(|&c| (*rhs, c as u8))
+                                };
+                                imm_and_src.map(|(src_v, imm8)| {
+                                    let mnem = match op {
+                                        IrBinOp::BitOr => "orl",
+                                        IrBinOp::BitAnd => "anl",
+                                        IrBinOp::BitXor => "xrl",
+                                        _ => unreachable!(),
+                                    };
+                                    (src_v, DirectRmw::BitOp(mnem, direct_addr, imm8))
+                                })
+                            }
+                            IrBinOp::Add if target_space == PtrSpace::Data => {
+                                let imm_and_src = if let Some(&c) = const_vals.get(rhs) {
+                                    Some((*lhs, c as u16))
+                                } else {
+                                    const_vals.get(lhs).map(|&c| (*rhs, c as u16))
+                                };
+                                imm_and_src.map(|(src_v, imm)| {
+                                    (
+                                        src_v,
+                                        DirectRmw::AddConst {
+                                            addr: direct_addr,
+                                            sz,
+                                            imm,
+                                        },
+                                    )
+                                })
+                            }
+                            IrBinOp::Sub if target_space == PtrSpace::Data => {
+                                const_vals.get(rhs).map(|&c| {
+                                    (
+                                        *lhs,
+                                        DirectRmw::AddConst {
+                                            addr: direct_addr,
+                                            sz,
+                                            imm: 0u16.wrapping_sub(c as u16),
+                                        },
+                                    )
+                                })
+                            }
+                            _ => None,
                         };
-                        if let Some((src_v, imm8)) = imm_and_src
+                        if let Some((src_v, rmw)) = matched_op
                             && use_counts.get(&src_v).copied().unwrap_or(0) == 1
                         {
                             let mut load_idx = None;
@@ -998,18 +1093,12 @@ impl<'a> Codegen<'a> {
                                     addr: load_addr, ..
                                 } = &bb.insts[lk]
                                 && let Some(&lgid) = const_global.get(load_addr)
-                                && self.layout.global(lgid).space == PtrSpace::Sfr
-                                && self.layout.global(lgid).addr as u8 == sfr_addr
+                                && self.layout.global(lgid).space == target_space
+                                && self.layout.global(lgid).addr as u8 == direct_addr
                             {
-                                let mnem = match op {
-                                    IrBinOp::BitOr => "orl",
-                                    IrBinOp::BitAnd => "anl",
-                                    IrBinOp::BitXor => "xrl",
-                                    _ => unreachable!(),
-                                };
                                 skip_insts[lk] = true;
                                 skip_insts[bj] = true;
-                                sfr_rmw_at.insert(i, (mnem, sfr_addr, imm8));
+                                direct_rmw_at.insert(i, rmw);
                             }
                         }
                     }
@@ -1200,8 +1289,45 @@ impl<'a> Codegen<'a> {
                 if skip_insts[idx] || skip_in_other_block.contains(&(bb.id, idx)) {
                     continue;
                 }
-                if let Some(&(mnem, sfr_addr, imm8)) = sfr_rmw_at.get(&idx) {
-                    writeln!(self.asm, "    {mnem} 0x{sfr_addr:02X}, #0x{imm8:02X}").unwrap();
+                if let Some(rmw) = direct_rmw_at.get(&idx) {
+                    match *rmw {
+                        DirectRmw::BitOp(mnem, addr, imm8) => {
+                            writeln!(self.asm, "    {mnem} 0x{addr:02X}, #0x{imm8:02X}").unwrap();
+                        }
+                        DirectRmw::AddConst { addr, sz: 1, imm } => {
+                            let imm8 = imm as u8;
+                            if imm8 == 1 {
+                                writeln!(self.asm, "    inc 0x{addr:02X}").unwrap();
+                            } else if imm8 == 0xFF {
+                                writeln!(self.asm, "    dec 0x{addr:02X}").unwrap();
+                            } else if imm8 != 0 {
+                                writeln!(self.asm, "    mov a, 0x{addr:02X}").unwrap();
+                                writeln!(self.asm, "    add a, #0x{imm8:02X}").unwrap();
+                                writeln!(self.asm, "    mov 0x{addr:02X}, a").unwrap();
+                            }
+                        }
+                        DirectRmw::AddConst { addr, sz: 2, imm } => {
+                            let hi = addr.wrapping_add(1);
+                            if imm == 1 {
+                                let done = self.fresh_lbl("inc16");
+                                writeln!(self.asm, "    inc 0x{addr:02X}").unwrap();
+                                writeln!(self.asm, "    mov a, 0x{addr:02X}").unwrap();
+                                writeln!(self.asm, "    jnz {done}").unwrap();
+                                writeln!(self.asm, "    inc 0x{hi:02X}").unwrap();
+                                writeln!(self.asm, "{done}:").unwrap();
+                            } else if imm != 0 {
+                                writeln!(self.asm, "    mov a, 0x{addr:02X}").unwrap();
+                                writeln!(self.asm, "    add a, #0x{:02X}", (imm & 0xFF) as u8)
+                                    .unwrap();
+                                writeln!(self.asm, "    mov 0x{addr:02X}, a").unwrap();
+                                writeln!(self.asm, "    mov a, 0x{hi:02X}").unwrap();
+                                writeln!(self.asm, "    addc a, #0x{:02X}", (imm >> 8) as u8)
+                                    .unwrap();
+                                writeln!(self.asm, "    mov 0x{hi:02X}, a").unwrap();
+                            }
+                        }
+                        DirectRmw::AddConst { .. } => unreachable!(),
+                    }
                     continue;
                 }
                 self.emit_inst(
@@ -1210,6 +1336,7 @@ impl<'a> Codegen<'a> {
                     inst,
                     &const_vals,
                     &const_mem_needed,
+                    &addr_mem_needed,
                     &const_global,
                     &local_ptr_slot,
                 )?;

@@ -1329,3 +1329,63 @@ fn ch559_e2e_issue212_dead_function_elimination() {
         out.asm_listing
     );
 }
+
+#[test]
+fn ch559_e2e_issue213_direct_sfr_and_data_statics() {
+    let src = r#"
+        target ch559 : mcs51 {
+            space Data  : data  @ 0x08..0x7F;
+            space IData : idata @ 0x80..0xFF;
+            space XData : xdata @ 0x0000..0x17FF;
+            space Sfr   : sfr   @ 0x80..0xFF;
+            space Bit   : bit   @ 0x80..0xFF;
+            stack IStack @ 0x80..0xFF;
+        }
+
+        static mut P1: u8 in Sfr @ 0x90;
+        static mut SAFE_MOD: u8 in Sfr @ 0xA1;
+        static mut COUNTER: u16 in Data @ 0x10;
+        static mut FLAGS: u8 in Data @ 0x12;
+        static mut OUT_X: [u8; 4] in XData @ 0x0100;
+
+        fn touch_sfr_and_data() {
+            SAFE_MOD = 0x55u8;
+            SAFE_MOD = 0xAAu8;
+            P1 = P1 & 0xDFu8;
+            COUNTER = COUNTER +% 1u16;
+            FLAGS = FLAGS | 0x04u8;
+        }
+
+        pub fn main() {
+            COUNTER = 0x00FFu16;
+            FLAGS = 0x01u8;
+            touch_sfr_and_data();
+            OUT_X[0] = (COUNTER & 0xFFu16) as u8;
+            OUT_X[1] = (COUNTER >> 8u16) as u8;
+            OUT_X[2] = FLAGS;
+        }
+    "#;
+
+    let (out, sim) = compile_and_run_ch559(src, 50_000, true);
+    assert_eq!(sim.memory.xram[0x0100], 0x00);
+    assert_eq!(sim.memory.xram[0x0101], 0x01);
+    assert_eq!(sim.memory.xram[0x0102], 0x05);
+
+    let body = &out.asm_listing;
+    assert!(
+        !body.contains("#0xA1") && !body.contains("#0x90"),
+        "expected no dead GlobalAddr IRAM stores for SFRs:\n{body}"
+    );
+    assert!(
+        !body.contains("@r0"),
+        "expected direct addressing (no @r0 indirection) for Data statics:\n{body}"
+    );
+    assert!(
+        body.contains("inc 0x10") && body.contains("inc 0x11"),
+        "expected 16-bit Data static increment via direct `inc`:\n{body}"
+    );
+    assert!(
+        body.contains("orl 0x12, #0x04"),
+        "expected 8-bit Data static RMW via direct `orl`:\n{body}"
+    );
+}
