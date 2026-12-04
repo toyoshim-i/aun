@@ -13,7 +13,8 @@ use z80_vm::*;
 
 mod abi_call_layout;
 mod arith_bit_bcd;
-mod loop_ix_iy;
+mod ix_iy_array;
+mod loop_osr;
 mod opt_misc;
 mod overlay_asm;
 
