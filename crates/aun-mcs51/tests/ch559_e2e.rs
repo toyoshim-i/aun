@@ -1614,3 +1614,58 @@ fn ch559_e2e_issue215_isr_omits_unused_reg_saves() {
         "expected `psw` save/restore preserved in timer0_isr:\n{body}"
     );
 }
+
+#[test]
+fn ch559_e2e_issue216_match_or_pattern_const_idents() {
+    let src = r#"
+        target ch559 : mcs51 {
+            space Data  : data  @ 0x08..0x7F;
+            space IData : idata @ 0x80..0xFF;
+            space XData : xdata @ 0x0000..0x17FF;
+            space Sfr   : sfr   @ 0x80..0xFF;
+            space Bit   : bit   @ 0x80..0xFF;
+            stack IStack @ 0x80..0xFF;
+        }
+
+        const USB_CLEAR_FEATURE: u8 = 0x01u8;
+        const USB_SET_FEATURE: u8   = 0x03u8;
+        const USB_SET_ADDRESS: u8   = 0x05u8;
+
+        enum Kind : u8 { A = 0, B = 1, C = 2 }
+
+        static mut OUT_X: [u8; 6] in XData @ 0x0100;
+
+        #[export_name = "handle_req"]
+        pub fn handle_req(req: u8) -> u8 {
+            match req {
+                USB_CLEAR_FEATURE | USB_SET_FEATURE | USB_SET_ADDRESS => 1u8,
+                _ => 0u8,
+            }
+        }
+
+        pub fn classify_kind(k: Kind) -> u8 {
+            match k {
+                Kind::A | Kind::C => 10u8,
+                Kind::B => 20u8,
+            }
+        }
+
+        pub fn main() {
+            OUT_X[0] = handle_req(0x01u8); // 1
+            OUT_X[1] = handle_req(0x03u8); // 1
+            OUT_X[2] = handle_req(0x05u8); // 1
+            OUT_X[3] = handle_req(0x07u8); // 0 (must NOT match bitwise OR 0x01|0x03|0x05)
+            OUT_X[4] = classify_kind(Kind::C); // 10
+            OUT_X[5] = classify_kind(Kind::B); // 20
+        }
+    "#;
+
+    for release in [false, true] {
+        let (_out, sim) = compile_and_run_ch559(src, 50_000, release);
+        assert_eq!(
+            &sim.memory.xram[0x0100..0x0106],
+            &[1, 1, 1, 0, 10, 20],
+            "match OR-pattern mismatch (release={release})"
+        );
+    }
+}

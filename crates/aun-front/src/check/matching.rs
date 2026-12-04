@@ -3,8 +3,23 @@ use super::*;
 use std::collections::HashSet;
 
 struct Case {
-    range: Option<(i64, i64)>,
+    ranges: Option<Vec<(i64, i64)>>,
     view: Option<(u32, u8, Option<String>)>,
+}
+
+fn flatten_or_pattern<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
+    if let ExprKind::Binary {
+        op: BinOp::BitOr,
+        lhs,
+        rhs,
+        ..
+    } = &expr.kind
+    {
+        flatten_or_pattern(lhs, out);
+        flatten_or_pattern(rhs, out);
+    } else {
+        out.push(expr);
+    }
 }
 
 impl FnLowerer<'_> {
@@ -123,96 +138,127 @@ impl FnLowerer<'_> {
             if matches!(&pattern.kind, ExprKind::Ident(n) if n == "_") {
                 wildcard = true;
                 cases.push(Case {
-                    range: None,
+                    ranges: None,
                     view: None,
                 });
                 continue;
             }
-            let (lo, hi, view) = if let Some((mid, _, _)) = machine {
-                let (state, binding) = match &pattern.kind {
-                    ExprKind::Call { callee, args } if args.len() == 1 => {
-                        let ExprKind::Ident(name) = &args[0].kind else {
-                            self.checker
-                                .error("state patterns bind a name or `_`", pattern.span);
-                            return None;
-                        };
-                        (callee.as_ref(), (name != "_").then(|| name.clone()))
-                    }
-                    ExprKind::Ident(_) | ExprKind::Path(_) => (pattern, None),
-                    _ => {
-                        self.checker
-                            .error("expected a machine state pattern", pattern.span);
-                        return None;
-                    }
-                };
-                let name = match &state.kind {
-                    ExprKind::Ident(n) => n.clone(),
-                    ExprKind::Path(path) => {
-                        let machine_name = &self.checker.program.machines[mid as usize].name;
-                        if path.first() == Some(machine_name) {
-                            path[1..].join("::")
-                        } else {
-                            path.join("::")
+            let mut alts = Vec::new();
+            flatten_or_pattern(pattern, &mut alts);
+            let mut arm_ranges = Vec::with_capacity(alts.len());
+            let mut arm_view = None;
+            let mut arm_new = false;
+            for alt in &alts {
+                if matches!(&alt.kind, ExprKind::Ident(n) if n == "_") {
+                    self.checker.error(
+                        "`_` cannot be combined with other patterns using `|`",
+                        alt.span,
+                    );
+                    return None;
+                }
+                let (lo, hi, view) = if let Some((mid, _, _)) = machine {
+                    let (state, binding) = match &alt.kind {
+                        ExprKind::Call { callee, args } if args.len() == 1 => {
+                            if alts.len() > 1 {
+                                self.checker
+                                    .error("OR-patterns cannot bind a state view", alt.span);
+                                return None;
+                            }
+                            let ExprKind::Ident(name) = &args[0].kind else {
+                                self.checker
+                                    .error("state patterns bind a name or `_`", alt.span);
+                                return None;
+                            };
+                            (callee.as_ref(), (name != "_").then(|| name.clone()))
                         }
-                    }
-                    _ => {
-                        self.checker
-                            .error("expected a machine state name", state.span);
+                        ExprKind::Ident(_) | ExprKind::Path(_) => (*alt, None),
+                        _ => {
+                            self.checker
+                                .error("expected a machine state pattern", alt.span);
+                            return None;
+                        }
+                    };
+                    let name = match &state.kind {
+                        ExprKind::Ident(n) => n.clone(),
+                        ExprKind::Path(path) => {
+                            let machine_name = &self.checker.program.machines[mid as usize].name;
+                            if path.first() == Some(machine_name) {
+                                path[1..].join("::")
+                            } else {
+                                path.join("::")
+                            }
+                        }
+                        _ => {
+                            self.checker
+                                .error("expected a machine state name", state.span);
+                            return None;
+                        }
+                    };
+                    let m = &self.checker.program.machines[mid as usize];
+                    let Some(st) = m.states.iter().find(|s| s.name == name) else {
+                        self.checker.error(
+                            format!("unknown state pattern `{name}` for `{}`", m.name),
+                            alt.span,
+                        );
+                        return None;
+                    };
+                    (
+                        i64::from(st.leaf_range.0),
+                        i64::from(st.leaf_range.1),
+                        if alts.len() == 1 {
+                            Some((mid, st.id, binding))
+                        } else {
+                            None
+                        },
+                    )
+                } else {
+                    let actual = self.checker.const_scalar_type(alt, &ty);
+                    if actual.as_ref().is_some_and(|actual| actual != &ty) {
+                        self.checker.error(
+                            format!("match pattern type mismatch: `{actual:?}` vs `{ty:?}`"),
+                            alt.span,
+                        );
                         return None;
                     }
+                    let Some(v) = self.checker.eval_const_expr(alt, &ty) else {
+                        self.checker
+                            .error("match patterns must be compile-time constants", alt.span);
+                        return None;
+                    };
+                    let repr = match &ty {
+                        IrType::Int(i) | IrType::Enum { repr: i, .. } => *i,
+                        _ => IntType::U8,
+                    };
+                    if v < repr.min_i64() || v > repr.max_i64() || (ty == IrType::Bool && v > 1) {
+                        self.checker
+                            .error("match pattern is out of range", alt.span);
+                        return None;
+                    }
+                    (v, v, None)
                 };
-                let m = &self.checker.program.machines[mid as usize];
-                let Some(st) = m.states.iter().find(|s| s.name == name) else {
-                    self.checker.error(
-                        format!("unknown state pattern `{name}` for `{}`", m.name),
-                        pattern.span,
-                    );
-                    return None;
-                };
-                (
-                    i64::from(st.leaf_range.0),
-                    i64::from(st.leaf_range.1),
-                    Some((mid, st.id, binding)),
-                )
-            } else {
-                let actual = self.checker.const_scalar_type(pattern, &ty);
-                if actual.as_ref().is_some_and(|actual| actual != &ty) {
-                    self.checker.error(
-                        format!("match pattern type mismatch: `{actual:?}` vs `{ty:?}`"),
-                        pattern.span,
-                    );
-                    return None;
+                let mut alt_new = false;
+                for v in lo..=hi {
+                    alt_new |= covered.insert(v);
                 }
-                let Some(v) = self.checker.eval_const_expr(pattern, &ty) else {
-                    self.checker.error(
-                        "match patterns must be compile-time constants",
-                        pattern.span,
-                    );
-                    return None;
-                };
-                let repr = match &ty {
-                    IrType::Int(i) | IrType::Enum { repr: i, .. } => *i,
-                    _ => IntType::U8,
-                };
-                if v < repr.min_i64() || v > repr.max_i64() || (ty == IrType::Bool && v > 1) {
+                if !alt_new {
                     self.checker
-                        .error("match pattern is out of range", pattern.span);
+                        .error("unreachable or duplicate match pattern", alt.span);
                     return None;
                 }
-                (v, v, None)
-            };
-            let mut new = false;
-            for v in lo..=hi {
-                new |= covered.insert(v);
+                arm_new |= alt_new;
+                arm_ranges.push((lo, hi));
+                if arm_view.is_none() {
+                    arm_view = view;
+                }
             }
-            if !new {
+            if !arm_new {
                 self.checker
                     .error("unreachable or duplicate match pattern", pattern.span);
                 return None;
             }
             cases.push(Case {
-                range: Some((lo, hi)),
-                view,
+                ranges: Some(arm_ranges),
+                view: arm_view,
             });
         }
         let exhaustive = if wildcard {
@@ -249,66 +295,76 @@ impl FnLowerer<'_> {
         for ((_, arm), case) in arms.iter().zip(cases) {
             let arm_bb = self.new_block();
             let next = self.new_block();
-            if let Some((lo, hi)) = case.range {
-                let low = self.fresh_val();
-                if ty == IrType::Bool {
-                    self.emit(IrInst::ConstBool {
-                        dst: low,
-                        val: lo != 0,
-                    });
-                } else {
-                    self.emit(IrInst::ConstInt {
-                        dst: low,
-                        ty: ty.clone(),
-                        val: lo,
-                    });
-                }
-                let cond = self.fresh_val();
-                self.emit(IrInst::BinOp {
-                    dst: cond,
-                    op: if lo == hi { IrBinOp::Eq } else { IrBinOp::Ge },
-                    mode: ArithMode::Wrapping,
-                    ty: ty.clone(),
-                    lhs: value,
-                    rhs: low,
-                    site_id,
-                });
-                let cond = if lo == hi {
-                    cond
-                } else {
-                    let upper = self.fresh_val();
-                    self.emit(IrInst::ConstInt {
-                        dst: upper,
-                        ty: ty.clone(),
-                        val: hi,
-                    });
-                    let below = self.fresh_val();
+            if let Some(ranges) = case.ranges {
+                for (r_idx, &(lo, hi)) in ranges.iter().enumerate() {
+                    let low = self.fresh_val();
+                    if ty == IrType::Bool {
+                        self.emit(IrInst::ConstBool {
+                            dst: low,
+                            val: lo != 0,
+                        });
+                    } else {
+                        self.emit(IrInst::ConstInt {
+                            dst: low,
+                            ty: ty.clone(),
+                            val: lo,
+                        });
+                    }
+                    let cond = self.fresh_val();
                     self.emit(IrInst::BinOp {
-                        dst: below,
-                        op: IrBinOp::Le,
+                        dst: cond,
+                        op: if lo == hi { IrBinOp::Eq } else { IrBinOp::Ge },
                         mode: ArithMode::Wrapping,
                         ty: ty.clone(),
                         lhs: value,
-                        rhs: upper,
+                        rhs: low,
                         site_id,
                     });
-                    let both = self.fresh_val();
-                    self.emit(IrInst::BinOp {
-                        dst: both,
-                        op: IrBinOp::BitAnd,
-                        mode: ArithMode::Wrapping,
-                        ty: IrType::Bool,
-                        lhs: cond,
-                        rhs: below,
-                        site_id,
+                    let cond = if lo == hi {
+                        cond
+                    } else {
+                        let upper = self.fresh_val();
+                        self.emit(IrInst::ConstInt {
+                            dst: upper,
+                            ty: ty.clone(),
+                            val: hi,
+                        });
+                        let below = self.fresh_val();
+                        self.emit(IrInst::BinOp {
+                            dst: below,
+                            op: IrBinOp::Le,
+                            mode: ArithMode::Wrapping,
+                            ty: ty.clone(),
+                            lhs: value,
+                            rhs: upper,
+                            site_id,
+                        });
+                        let both = self.fresh_val();
+                        self.emit(IrInst::BinOp {
+                            dst: both,
+                            op: IrBinOp::BitAnd,
+                            mode: ArithMode::Wrapping,
+                            ty: IrType::Bool,
+                            lhs: cond,
+                            rhs: below,
+                            site_id,
+                        });
+                        both
+                    };
+                    let else_bb = if r_idx + 1 < ranges.len() {
+                        self.new_block()
+                    } else {
+                        next
+                    };
+                    self.set_term(Terminator::Branch {
+                        cond,
+                        then_bb: arm_bb,
+                        else_bb,
                     });
-                    both
-                };
-                self.set_term(Terminator::Branch {
-                    cond,
-                    then_bb: arm_bb,
-                    else_bb: next,
-                });
+                    if r_idx + 1 < ranges.len() {
+                        self.cur_bb = else_bb;
+                    }
+                }
             } else {
                 self.set_term(Terminator::Goto(arm_bb));
             }
