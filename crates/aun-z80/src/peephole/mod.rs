@@ -1481,3 +1481,284 @@ fn flags_carry_dead_dfs(
     }
     false
 }
+
+/// Collapses 3-byte forwarding stubs on `#[smc]` state methods whose final lowered body is
+/// solely an unconditional `jp <target>` (whether produced by tail-call optimization of a
+/// regular state method or by a `#[naked]` forwarding method). Rewrites SMC state tables,
+/// initial `M_disp_<method>` vectors, and inline `ld hl, <stub>` patches directly to `<target>`,
+/// and omits the redundant stub when no reference to it remains (#193).
+pub(crate) fn collapse_smc_forwarding_stubs(
+    stream: LirEmission,
+    program: &aun_ir::IrProgram,
+    protected_syms: &HashSet<String>,
+) -> LirEmission {
+    use crate::lir::SymExpr;
+
+    let mut smc_candidates: HashSet<String> = HashSet::new();
+    for mdef in &program.machines {
+        if !mdef.smc {
+            continue;
+        }
+        for st in &mdef.states {
+            for &fid in st.methods.values().chain(st.on_exit.iter()) {
+                if let Some(f) = program.functions.get(fid as usize)
+                    && !f.is_pub
+                    && f.export_name.is_none()
+                {
+                    smc_candidates.insert(crate::analysis::z80_sym(&f.name));
+                }
+            }
+        }
+        for ((mid, _), st_map) in &program.naked_state_methods {
+            if *mid != mdef.id {
+                continue;
+            }
+            for &eid in st_map.values() {
+                if let Some(body) = program.naked_bodies.get(&eid)
+                    && !body.is_pub
+                    && body.export_name.is_none()
+                    && let Some(ef) = program.externs.get(eid as usize)
+                {
+                    smc_candidates.insert(crate::analysis::z80_sym(&ef.name));
+                }
+            }
+        }
+    }
+    if smc_candidates.is_empty() {
+        return stream;
+    }
+
+    let mut lines = stream.into_lines();
+    let mut raw_forwards: HashMap<String, String> = HashMap::new();
+    let mut stub_spans: HashMap<String, (usize, usize)> = HashMap::new();
+
+    let is_trivia = |l: &LirLine| {
+        matches!(
+            l.item,
+            LirItem::Blank | LirItem::Comment(_) | LirItem::Region(_)
+        )
+    };
+    let is_sym_name = |s: &str| {
+        !s.is_empty()
+            && !s.starts_with("0x")
+            && !s.starts_with("0X")
+            && !s.as_bytes()[0].is_ascii_digit()
+    };
+
+    let mut idx = 0usize;
+    while idx < lines.len() {
+        if let LirItem::Label(ref lbl) = lines[idx].item
+            && smc_candidates.contains(lbl)
+            && !protected_syms.contains(lbl)
+        {
+            // Skip if directly aliased by a preceding label.
+            let prev_is_label = (0..idx)
+                .rev()
+                .find(|&p| !is_trivia(&lines[p]))
+                .is_some_and(|p| matches!(lines[p].item, LirItem::Label(_)));
+            if !prev_is_label {
+                let mut end = idx + 1;
+                let mut inst_count = 0usize;
+                let mut jp_target: Option<String> = None;
+                while end < lines.len() {
+                    match &lines[end].item {
+                        LirItem::Blank | LirItem::Comment(_) | LirItem::Region(_) => {
+                            end += 1;
+                        }
+                        LirItem::Inst(inst) => {
+                            inst_count += 1;
+                            if inst_count == 1 {
+                                jp_target = match inst {
+                                    LirInst::Jp { cond: None, target } => Some(target.clone()),
+                                    LirInst::Raw(raw) => match crate::lir::parse_line(raw.trim()) {
+                                        LirItem::Inst(LirInst::Jp { cond: None, target }) => {
+                                            Some(target)
+                                        }
+                                        _ => None,
+                                    },
+                                    _ => None,
+                                };
+                            }
+                            end += 1;
+                        }
+                        LirItem::Label(_)
+                        | LirItem::Org(_)
+                        | LirItem::DataBytes(_)
+                        | LirItem::DataWords(_)
+                        | LirItem::Equ(..) => break,
+                    }
+                }
+                if inst_count == 1
+                    && let Some(target) = jp_target
+                    && target != *lbl
+                    && is_sym_name(&target)
+                    && !target.starts_with(&format!("{lbl}_"))
+                {
+                    raw_forwards.insert(lbl.clone(), target);
+                    stub_spans.insert(lbl.clone(), (idx, end));
+                }
+            }
+        }
+        idx += 1;
+    }
+
+    if raw_forwards.is_empty() {
+        return LirEmission::from_lines(lines);
+    }
+
+    // Resolve transitive forwarding chains while rejecting cycles.
+    let mut forwards: HashMap<String, String> = HashMap::new();
+    for src in raw_forwards.keys() {
+        let mut cur = src.as_str();
+        let mut seen = HashSet::new();
+        let mut ok = true;
+        while let Some(next) = raw_forwards.get(cur) {
+            if !seen.insert(cur) {
+                ok = false;
+                break;
+            }
+            cur = next.as_str();
+        }
+        if ok && cur != src.as_str() {
+            forwards.insert(src.clone(), cur.to_string());
+        }
+    }
+    if forwards.is_empty() {
+        return LirEmission::from_lines(lines);
+    }
+
+    // Rewrite references across the stream (SMC tables, initial dispatch JPs, inline patches, calls).
+    for line in &mut lines {
+        match &line.item {
+            LirItem::DataWords(words) => {
+                let mut changed = false;
+                let new_words: Vec<SymExpr> = words
+                    .iter()
+                    .map(|expr| match expr {
+                        SymExpr::Sym(s) => {
+                            if let Some(tgt) = forwards.get(s.as_str()) {
+                                changed = true;
+                                SymExpr::Sym(tgt.clone())
+                            } else {
+                                expr.clone()
+                            }
+                        }
+                        _ => expr.clone(),
+                    })
+                    .collect();
+                if changed {
+                    let mut em = LirEmission::new();
+                    em.emit_item(LirItem::DataWords(new_words)).unwrap();
+                    *line = em.into_lines().pop().unwrap();
+                }
+            }
+            LirItem::Inst(LirInst::Jp { cond, target }) => {
+                if let Some(tgt) = forwards.get(target.as_str()) {
+                    let ann = line.annotations.clone();
+                    let mut rewritten = line.rewrite_instruction(LirInst::Jp {
+                        cond: *cond,
+                        target: tgt.clone(),
+                    });
+                    rewritten.annotations = ann;
+                    *line = rewritten;
+                }
+            }
+            LirItem::Inst(LirInst::Call { cond, target }) => {
+                if let Some(tgt) = forwards.get(target.as_str()) {
+                    let ann = line.annotations.clone();
+                    let mut rewritten = line.rewrite_instruction(LirInst::Call {
+                        cond: *cond,
+                        target: tgt.clone(),
+                    });
+                    rewritten.annotations = ann;
+                    *line = rewritten;
+                }
+            }
+            LirItem::Inst(LirInst::Ld16Imm {
+                dst,
+                val: SymExpr::Sym(s),
+            }) => {
+                if let Some(tgt) = forwards.get(s.as_str()) {
+                    let ann = line.annotations.clone();
+                    let mut rewritten = line.rewrite_instruction(LirInst::Ld16Imm {
+                        dst: *dst,
+                        val: SymExpr::Sym(tgt.clone()),
+                    });
+                    rewritten.annotations = ann;
+                    *line = rewritten;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Collect any remaining references to forwarded stub symbols outside their own stub spans.
+    let mut in_stub = vec![false; lines.len()];
+    for (lbl, &(s, e)) in &stub_spans {
+        if forwards.contains_key(lbl) {
+            for slot in &mut in_stub[s..e] {
+                *slot = true;
+            }
+        }
+    }
+    let mut still_referenced: HashSet<String> = HashSet::new();
+    let note_expr = |expr: &SymExpr, out_ref: &mut HashSet<String>| match expr {
+        SymExpr::Sym(s) | SymExpr::SymOffset(s, _) => {
+            if forwards.contains_key(s.as_str()) {
+                out_ref.insert(s.clone());
+            }
+        }
+        _ => {}
+    };
+    for (i, line) in lines.iter().enumerate() {
+        if in_stub[i] {
+            continue;
+        }
+        match &line.item {
+            LirItem::DataWords(words) => {
+                for expr in words {
+                    note_expr(expr, &mut still_referenced);
+                }
+            }
+            LirItem::Inst(inst) => match inst {
+                LirInst::Jp { target, .. }
+                | LirInst::Jr { target, .. }
+                | LirInst::Call { target, .. }
+                | LirInst::Djnz(target) => {
+                    if forwards.contains_key(target.as_str()) {
+                        still_referenced.insert(target.clone());
+                    }
+                }
+                LirInst::Ld16Imm { val: expr, .. }
+                | LirInst::Ld16Mem { addr: expr, .. }
+                | LirInst::St16Mem { addr: expr, .. }
+                | LirInst::LdMem8 { addr: expr, .. }
+                | LirInst::StMem8 { addr: expr, .. } => note_expr(expr, &mut still_referenced),
+                LirInst::Raw(raw) => {
+                    for lbl in forwards.keys() {
+                        if raw.contains(lbl.as_str()) {
+                            still_referenced.insert(lbl.clone());
+                        }
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    let mut drop_line = vec![false; lines.len()];
+    for (lbl, &(s, e)) in &stub_spans {
+        if forwards.contains_key(lbl) && !still_referenced.contains(lbl) {
+            for slot in &mut drop_line[s..e] {
+                *slot = true;
+            }
+        }
+    }
+    let out: Vec<LirLine> = lines
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, l)| (!drop_line[i]).then_some(l))
+        .collect();
+    LirEmission::from_lines(out)
+}

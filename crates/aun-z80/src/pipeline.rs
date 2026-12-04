@@ -13,7 +13,6 @@ fn align_up_usize(val: usize, align: u16) -> usize {
     }
 }
 
-
 /// Compiles an `IrProgram` (and optional external SDASZ80 `.s` sources) into Z80 machine code.
 pub fn compile_z80(program: &IrProgram) -> Result<LinkOutput, String> {
     compile_z80_with_options(program, &[], CompileOptions::debug())
@@ -162,7 +161,8 @@ fn to_upper_snake_case(s: &str) -> String {
         if is_upper && i > 0 {
             let prev = chars[i - 1];
             let next_is_lower = chars.get(i + 1).is_some_and(|n| n.is_ascii_lowercase());
-            if prev != '_' && (prev.is_ascii_lowercase() || prev.is_ascii_digit() || next_is_lower) {
+            if prev != '_' && (prev.is_ascii_lowercase() || prev.is_ascii_digit() || next_is_lower)
+            {
                 out.push('_');
             }
         }
@@ -170,7 +170,6 @@ fn to_upper_snake_case(s: &str) -> String {
     }
     out
 }
-
 
 /// Returns the Z80 backend's MIR optimization policy supplied to `aun-ir`.
 pub const fn z80_opt_config() -> aun_ir::opt::OptConfig {
@@ -295,11 +294,18 @@ fn overlay_overflow_message(
 /// MIR optimizations can turn their raw fixed-point operands into integer idioms.
 fn validate_fixed32_arithmetic(program: &IrProgram) -> Result<(), String> {
     for f in &program.functions {
-        if f.is_test { continue; }
+        if f.is_test {
+            continue;
+        }
         for inst in f.blocks.iter().flat_map(|b| &b.insts) {
             if let aun_ir::IrInst::BinOp {
-                op: op @ (aun_ir::IrBinOp::Mul | aun_ir::IrBinOp::MulFixedTrunc | aun_ir::IrBinOp::Div),
-                ty: aun_ir::IrType::Fixed { base: aun_ir::IntType::I32 | aun_ir::IntType::U32, frac_bits },
+                op:
+                    op @ (aun_ir::IrBinOp::Mul | aun_ir::IrBinOp::MulFixedTrunc | aun_ir::IrBinOp::Div),
+                ty:
+                    aun_ir::IrType::Fixed {
+                        base: aun_ir::IntType::I32 | aun_ir::IntType::U32,
+                        frac_bits,
+                    },
                 ..
             } = inst
                 && *frac_bits != 0
@@ -312,6 +318,44 @@ fn validate_fixed32_arithmetic(program: &IrProgram) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn overlay_protected_smc_syms(
+    program: &IrProgram,
+    machine_id: u32,
+    state_id: u8,
+    stream: &lir::LirEmission,
+) -> HashSet<String> {
+    let mut protected = HashSet::new();
+    let Some(mdef) = program.machines.get(machine_id as usize) else {
+        return protected;
+    };
+    if !mdef.smc {
+        return protected;
+    }
+    let tbl_lbl = format!("{}_smc_tbl_s{}", mdef.name, state_id);
+    let blob_owns_table = stream
+        .lines()
+        .iter()
+        .any(|l| matches!(&l.item, lir::LirItem::Label(lbl) if lbl == &tbl_lbl));
+    if !blob_owns_table || state_id == mdef.initial_state {
+        if let Some(st) = mdef.states.get(state_id as usize) {
+            for &fid in st.methods.values().chain(st.on_exit.iter()) {
+                if let Some(f) = program.functions.get(fid as usize) {
+                    protected.insert(analysis::z80_sym(&f.name));
+                }
+            }
+        }
+        for ((mid, _), st_map) in &program.naked_state_methods {
+            if *mid == mdef.id
+                && let Some(&eid) = st_map.get(&state_id)
+                && let Some(ef) = program.externs.get(eid as usize)
+            {
+                protected.insert(analysis::z80_sym(&ef.name));
+            }
+        }
+    }
+    protected
 }
 
 /// Compiles an `IrProgram` into relocatable SDASZ80 `.s` assembly for linking with `sdasz80`/`sdldz80`.
@@ -329,7 +373,9 @@ pub fn compile_z80_sdasz80(
     let fn_private_ranges = build_fn_private_ranges(program, &analysis, &layout);
     let fn_sb_ranges = build_fn_sb_ranges(&analysis, &layout);
     let no_bc_fns = analysis.no_bc_fns(program);
-    let opt_asm = peephole::optimize_lir_full(raw_asm, &fn_private_ranges, &fn_sb_ranges, &no_bc_fns);
+    let opt_asm =
+        peephole::optimize_lir_full(raw_asm, &fn_private_ranges, &fn_sb_ranges, &no_bc_fns);
+    let opt_asm = peephole::collapse_smc_forwarding_stubs(opt_asm, program, &HashSet::new());
     let items = sdasz80::prepare_sdasz80_emission(opt_asm, program);
     let stack_analysis = sdasz80::analyze_stack(
         &items,
@@ -338,17 +384,23 @@ pub fn compile_z80_sdasz80(
         opts.symbol_prefix.as_deref(),
         &opts.stack_contract,
     );
-    if let Some(stack)=program.target.as_ref().and_then(|t|t.stacks.first()) {
-        let budget=stack.end.saturating_sub(stack.start).saturating_add(1);
-        if stack_analysis.known_stack_bytes>budget {
-            return Err(format!("static stack depth {} bytes exceeds stack `{}` budget ({} bytes)",
-                stack_analysis.known_stack_bytes,stack.name,budget));
+    if let Some(stack) = program.target.as_ref().and_then(|t| t.stacks.first()) {
+        let budget = stack.end.saturating_sub(stack.start).saturating_add(1);
+        if stack_analysis.known_stack_bytes > budget {
+            return Err(format!(
+                "static stack depth {} bytes exceeds stack `{}` budget ({} bytes)",
+                stack_analysis.known_stack_bytes, stack.name, budget
+            ));
         }
     }
     let wcet_res = wcet::compute_relocatable_wcet(program, &items);
     wcet::verify_cycle_budgets(program, &wcet_res)?;
     let (sdas, ram_bytes) = sdasz80::emit_sdasz80_lir_with_size(
-        module_name, &items, program, &layout, opts.symbol_prefix.as_deref(),
+        module_name,
+        &items,
+        program,
+        &layout,
+        opts.symbol_prefix.as_deref(),
     );
     Ok((sdas, ram_bytes, stack_analysis))
 }
@@ -473,8 +525,7 @@ fn effective_fn_alias_for(
         let sym = analysis::z80_sym(&f.name);
         if !sym.starts_with('_') {
             let c_alias = format!("_{sym}");
-            if ext_idents.contains(c_alias.as_str())
-                && !implicit_global_externs.contains(&c_alias)
+            if ext_idents.contains(c_alias.as_str()) && !implicit_global_externs.contains(&c_alias)
             {
                 return Some(c_alias);
             }
@@ -583,7 +634,15 @@ impl<'a> PipelineEnv<'a> {
         resolved_syms: &HashMap<String, u16>,
         resolved_spans: &[(u16, u16)],
         pass1: bool,
-    ) -> Result<(asm::AssemblyInput, asm::AsmOutput, Vec<String>, Vec<lir::LirItem>), String> {
+    ) -> Result<
+        (
+            asm::AssemblyInput,
+            asm::AsmOutput,
+            Vec<String>,
+            Vec<lir::LirItem>,
+        ),
+        String,
+    > {
         let mut ram_global_aliases: Vec<(String, u16)> = Vec::new();
         for entry in &cur_layout.global_entries {
             if let Some(g) = self.program.globals.get(entry.global_id as usize)
@@ -603,7 +662,10 @@ impl<'a> PipelineEnv<'a> {
             resolved_spans,
             pass1,
         )?;
-        let opt_asm = peephole::optimize_lir_full(raw_asm, private_ranges, sb_ranges, &self.no_bc_fns);
+        let opt_asm =
+            peephole::optimize_lir_full(raw_asm, private_ranges, sb_ranges, &self.no_bc_fns);
+        let opt_asm =
+            peephole::collapse_smc_forwarding_stubs(opt_asm, self.program, &HashSet::new());
         let (mut lir_items, mut lir_annots) = superopt::emission_parts(opt_asm);
         jumptable::compress_jump_tables_with_annots(
             self.program,
@@ -744,8 +806,10 @@ impl<'a> PipelineEnv<'a> {
                 assembly.append(&asm::initializer_rom(&cur_layout.init_bytes));
             }
             for (ei, ext) in &resident_others {
-                let mut text =
-                    format!("\n        .area _CODE\n; @aun:ext_begin {ei}\n{}", ext.source);
+                let mut text = format!(
+                    "\n        .area _CODE\n; @aun:ext_begin {ei}\n{}",
+                    ext.source
+                );
                 if !text.ends_with('\n') {
                     text.push('\n');
                 }
@@ -832,8 +896,11 @@ impl<'a> PipelineEnv<'a> {
                         "auto ram_base placement failed: RAM exceeds lower space bound 0x{sp_start:04X}"
                     ));
                 }
-                let cand_layout =
-                    uchiguri::allocate_uchiguri_with_analysis(self.program, &self.analysis, candidate)?;
+                let cand_layout = uchiguri::allocate_uchiguri_with_analysis(
+                    self.program,
+                    &self.analysis,
+                    candidate,
+                )?;
                 let cand_end_excl = (cand_layout.ram_end as u32) + ext_ram_bytes;
                 if cand_end_excl <= ram_ceiling {
                     break;
@@ -864,7 +931,8 @@ pub fn compile_z80_with_external_asms(
 
     let mut plan = overlay::partition_program(program, external_asms)?;
     if opts.auto_ram_base {
-        let probe_env = PipelineEnv::new(program, external_asms, &opts, &ext_idents, &plan, ovl_align);
+        let probe_env =
+            PipelineEnv::new(program, external_asms, &opts, &ext_idents, &plan, ovl_align);
         opts.ram_base = probe_env.resolve_auto_ram_base(&plan)?;
     }
     let env = PipelineEnv::new(program, external_asms, &opts, &ext_idents, &plan, ovl_align);
@@ -929,7 +997,12 @@ pub fn compile_z80_with_external_asms(
         .target
         .as_ref()
         .and_then(|t| t.stacks.first())
-        .map(|s| (s.name.clone(), s.end.saturating_sub(s.start).saturating_add(1)));
+        .map(|s| {
+            (
+                s.name.clone(),
+                s.end.saturating_sub(s.start).saturating_add(1),
+            )
+        });
 
     let wcet_res = wcet::compute_wcet_from_inputs(
         program,
@@ -1054,7 +1127,15 @@ fn link_overlays(
                           resolved_syms: &HashMap<String, u16>,
                           resolved_spans: &[(u16, u16)],
                           pass1: bool|
-     -> Result<(asm::AssemblyInput, asm::AsmOutput, Vec<String>, Vec<lir::LirItem>), String> {
+     -> Result<
+        (
+            asm::AssemblyInput,
+            asm::AsmOutput,
+            Vec<String>,
+            Vec<lir::LirItem>,
+        ),
+        String,
+    > {
         env.assemble_resident(
             cur_plan,
             layout,
@@ -1171,9 +1252,7 @@ fn link_overlays(
             } else if space_name == primary_space_name {
                 cur_res_end
             } else {
-                sp_start.max(
-                    space_global_hwm_for_state(space_name, mid, sid).unwrap_or(sp_start),
-                )
+                sp_start.max(space_global_hwm_for_state(space_name, mid, sid).unwrap_or(sp_start))
             };
             let mut budget_end = sp_end;
             if layout.ram_base >= origin && layout.ram_base <= sp_end {
@@ -1263,7 +1342,8 @@ fn link_overlays(
                         }
                     }
                     for &gid in &cur_plan.blobs[sbi].rom_global_ids {
-                        vis.entry(program.globals[gid].name.clone()).or_insert(0xBEEF);
+                        vis.entry(program.globals[gid].name.clone())
+                            .or_insert(0xBEEF);
                     }
                     for &ext_idx in &cur_plan.blobs[sbi].ext_asm_indices {
                         for sym in collect_ext_asm_syms(ext_idx) {
@@ -1282,12 +1362,12 @@ fn link_overlays(
                 origin,
                 &vis,
             )?;
-            let ovl_opt_asm = peephole::optimize_lir_full(
-                raw_ovl,
-                fn_private_ranges,
-                fn_sb_ranges,
-                no_bc_fns,
-            );
+            let ovl_opt_asm =
+                peephole::optimize_lir_full(raw_ovl, fn_private_ranges, fn_sb_ranges, no_bc_fns);
+            let ovl_protected =
+                overlay_protected_smc_syms(program, blob.machine_id, blob.state_id, &ovl_opt_asm);
+            let ovl_opt_asm =
+                peephole::collapse_smc_forwarding_stubs(ovl_opt_asm, program, &ovl_protected);
             let (mut ovl_lir_items, mut ovl_lir_annots) = superopt::emission_parts(ovl_opt_asm);
             let jtbl_prefix = format!("__aun_jt_ovl{}_", blob.blob_id);
             let reuse_dispatch = vis.contains_key("__aun_jtbl_dispatch");
@@ -1336,12 +1416,8 @@ fn link_overlays(
             let mut external_text = String::new();
             codegen::append_overlay_external_asms(&mut external_text, blob, external_asms);
             ovl_input.push_external_text(&external_text);
-            let ovl_assembled = asm::assemble_input(
-                &ovl_input,
-                origin,
-                0xC000,
-                implicit_global_externs,
-            )?;
+            let ovl_assembled =
+                asm::assemble_input(&ovl_input, origin, 0xC000, implicit_global_externs)?;
             Ok((ovl_assembled.bytes.len(), ovl_assembled.symbols))
         };
 
@@ -1516,8 +1592,7 @@ fn link_overlays(
                                     continue;
                                 }
                                 move_item(plan, primary_bi, sbi, item);
-                                let (actual_sec_size, _) =
-                                    probe_blob(plan, sbi, so, cur_res_syms)?;
+                                let (actual_sec_size, _) = probe_blob(plan, sbi, so, cur_res_syms)?;
                                 if align_up_usize(actual_sec_size, ovl_align) <= lim {
                                     slot.2 = actual_sec_size;
                                     cand_used[ci] = true;
@@ -1567,13 +1642,8 @@ fn link_overlays(
                         } else {
                             cur_p_size.saturating_sub(max_p_raw)
                         };
-                        if try_spill_one(
-                            &mut cur_plan,
-                            &mut sec_budgets,
-                            &mut cand_used,
-                            overflow,
-                        )?
-                        .is_none()
+                        if try_spill_one(&mut cur_plan, &mut sec_budgets, &mut cand_used, overflow)?
+                            .is_none()
                         {
                             break;
                         }
@@ -1743,6 +1813,14 @@ fn link_overlays(
                     fn_sb_ranges,
                     no_bc_fns,
                 );
+                let ovl_protected = overlay_protected_smc_syms(
+                    program,
+                    blob.machine_id,
+                    blob.state_id,
+                    &ovl_opt_asm,
+                );
+                let ovl_opt_asm =
+                    peephole::collapse_smc_forwarding_stubs(ovl_opt_asm, program, &ovl_protected);
                 let (mut ovl_lir_items, mut ovl_lir_annots) = superopt::emission_parts(ovl_opt_asm);
                 let jtbl_prefix = format!("__aun_jt_ovl{}_", blob.blob_id);
                 let reuse_dispatch = visible_syms.contains_key("__aun_jtbl_dispatch");
@@ -1798,12 +1876,8 @@ fn link_overlays(
                 blob_lir.insert(bi, ovl_input.generated_items().to_vec());
                 blob_inputs.insert(bi, ovl_input.clone());
 
-                let ovl_assembled = asm::assemble_input(
-                    &ovl_input,
-                    origin,
-                    0xC000,
-                    implicit_global_externs,
-                )?;
+                let ovl_assembled =
+                    asm::assemble_input(&ovl_input, origin, 0xC000, implicit_global_externs)?;
                 let size = ovl_assembled.bytes.len();
                 let aligned_size = align_up_usize(size, ovl_align);
                 let max_ovl_size = budget_end.saturating_sub(origin) as usize + 1;
@@ -1895,12 +1969,8 @@ fn link_overlays(
                             rom_sym_names,
                             &assembled.alignment_pads,
                         );
-                        let lca_promoted = mem_report::build_lca_promoted_resident(
-                            program,
-                            plan,
-                            &res_sizes,
-                            3,
-                        );
+                        let lca_promoted =
+                            mem_report::build_lca_promoted_resident(program, plan, &res_sizes, 3);
                         let parent_info = blob.parent_state_id.and_then(|pid| {
                             let pbi = plan.primary_blob_idx(blob.machine_id, pid)?;
                             let (_, psize) = resolved_blob_spans[pbi];
@@ -1930,7 +2000,10 @@ fn link_overlays(
                     parent_state: blob
                         .parent_state_id
                         .map(|pid| format!("{}::{}", mdef.name, mdef.states[pid as usize].name)),
-                    space_name: blob.slot_name.clone().unwrap_or_else(|| blob.space_name.clone()),
+                    space_name: blob
+                        .slot_name
+                        .clone()
+                        .unwrap_or_else(|| blob.space_name.clone()),
                     origin,
                     size,
                     aligned_size,
@@ -2076,10 +2149,7 @@ fn compute_resident_fn_tstates(
 
     let mut fn_tstates: HashMap<String, u32> = HashMap::new();
     for (idx, (start, name)) in top_syms.iter().enumerate() {
-        let end = top_syms
-            .get(idx + 1)
-            .map(|(a, _)| *a)
-            .unwrap_or(u16::MAX);
+        let end = top_syms.get(idx + 1).map(|(a, _)| *a).unwrap_or(u16::MAX);
         let ts: u32 = assembled
             .inst_tstates
             .iter()
@@ -2213,8 +2283,7 @@ fn verify_memory_budgets(
     if let Some(target) = &program.target {
         if ram_bytes > 0 {
             for st in &target.stacks {
-                if (layout.ram_base as u32) <= (st.end as u32) && ram_end_excl > (st.start as u32)
-                {
+                if (layout.ram_base as u32) <= (st.end as u32) && ram_end_excl > (st.start as u32) {
                     let msg = format!(
                         "RAM 0x{:04X}..0x{:04X} ({} bytes) overlaps stack `{}` (0x{:04X}..0x{:04X})",
                         layout.ram_base,
@@ -2365,7 +2434,8 @@ mod overlay_overflow_message_tests {
 
     #[test]
     fn shows_the_aligned_size_that_exceeds_the_budget() {
-        let msg = overlay_overflow_message("S", "MainRam", 0x8DBB, (11142, 11264, 256), (11201, 0xB97B));
+        let msg =
+            overlay_overflow_message("S", "MainRam", 0x8DBB, (11142, 11264, 256), (11201, 0xB97B));
         assert_eq!(
             msg,
             "overlay `S` exceeds `MainRam` budget (0x8DBB, 11142 bytes, aligned 11264 bytes to 256B > 11201 bytes, limit 0xB97B)"
@@ -2377,4 +2447,3 @@ mod overlay_overflow_message_tests {
         );
     }
 }
-

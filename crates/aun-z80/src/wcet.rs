@@ -1,10 +1,12 @@
 //! Path-sensitive static Worst-Case Execution Time (WCET) analysis and cycle-budget
 //! verification over lowered Z80 assembly.
 
+use crate::OverlayOutput;
 use crate::analysis::z80_sym;
 use crate::asm::{self, ParsedLine};
-use crate::lir::{is_bb_label, is_tail_label, ControlFlow, LirInst, LirItem, Op8, Reg8, Reg16, RegSet, SymExpr};
-use crate::OverlayOutput;
+use crate::lir::{
+    ControlFlow, LirInst, LirItem, Op8, Reg8, Reg16, RegSet, SymExpr, is_bb_label, is_tail_label,
+};
 use aun_ir::{IrExternFn, IrFunction, IrProgram};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
@@ -93,7 +95,11 @@ const BUILTIN_RUNTIME_LOOP_BOUNDS: &[(&str, u32)] = &[
 #[derive(Debug, Clone)]
 enum FnLine {
     Label(String),
-    Inst { mnemonic: String, operands: Vec<String>, inst: LirInst },
+    Inst {
+        mnemonic: String,
+        operands: Vec<String>,
+        inst: LirInst,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -150,8 +156,10 @@ pub fn compute_wcet(
     overlays: &[OverlayOutput],
 ) -> WcetResult {
     {
-        let modules = std::iter::once(resident_asm).chain(overlays.iter().map(|o|o.asm_listing.as_str()))
-            .filter_map(|text|asm::parse_lines(text).ok()).collect();
+        let modules = std::iter::once(resident_asm)
+            .chain(overlays.iter().map(|o| o.asm_listing.as_str()))
+            .filter_map(|text| asm::parse_lines(text).ok())
+            .collect();
         compute_wcet_impl(program, modules, resident_symbols, overlays, false)
     }
 }
@@ -159,15 +167,32 @@ pub fn compute_wcet(
 /// Relocatable modules have no external bodies: require an explicit WCET contract
 /// for external calls reachable from a budgeted function.
 pub(crate) fn compute_relocatable_wcet(program: &IrProgram, items: &[LirItem]) -> WcetResult {
-    let mut input=asm::AssemblyInput::new();input.push_items(items);
-    compute_wcet_impl(program, input.parse().into_iter().collect(), &HashMap::new(), &[], true)
+    let mut input = asm::AssemblyInput::new();
+    input.push_items(items);
+    compute_wcet_impl(
+        program,
+        input.parse().into_iter().collect(),
+        &HashMap::new(),
+        &[],
+        true,
+    )
 }
 
-pub(crate) fn compute_wcet_from_inputs(program:&IrProgram,resident:&asm::AssemblyInput,
-    resident_symbols:&HashMap<String,u16>,overlays:&[OverlayOutput],
-    overlay_inputs:&HashMap<usize,asm::AssemblyInput>)->WcetResult {
-    let modules=std::iter::once(resident).chain(overlays.iter().filter_map(|o|overlay_inputs.get(&usize::from(o.id))))
-        .filter_map(|input|input.parse().ok()).collect();
+pub(crate) fn compute_wcet_from_inputs(
+    program: &IrProgram,
+    resident: &asm::AssemblyInput,
+    resident_symbols: &HashMap<String, u16>,
+    overlays: &[OverlayOutput],
+    overlay_inputs: &HashMap<usize, asm::AssemblyInput>,
+) -> WcetResult {
+    let modules = std::iter::once(resident)
+        .chain(
+            overlays
+                .iter()
+                .filter_map(|o| overlay_inputs.get(&usize::from(o.id))),
+        )
+        .filter_map(|input| input.parse().ok())
+        .collect();
     compute_wcet_impl(program, modules, resident_symbols, overlays, false)
 }
 
@@ -260,6 +285,66 @@ fn compute_wcet_impl(
         extract_units_and_tables(lines, &mut top_syms, &mut fn_units, &mut data_tables);
     }
 
+    // Reconcile SMC dispatchers whose forwarding stubs were collapsed directly into their
+    // target symbols (#193): collect actual targets from `M_smc_tbl_s*` and `M_disp_<method>`.
+    for mdef in &program.machines {
+        if !mdef.smc {
+            continue;
+        }
+        let mut method_names: BTreeSet<String> = BTreeSet::new();
+        if mdef.states.iter().any(|s| s.on_exit.is_some()) {
+            method_names.insert("on_exit".to_string());
+        }
+        for st in &mdef.states {
+            for m in st.methods.keys() {
+                method_names.insert(m.clone());
+            }
+        }
+        for (mid, method) in program.naked_state_methods.keys() {
+            if *mid == mdef.id {
+                method_names.insert(method.clone());
+            }
+        }
+        let methods: Vec<String> = method_names.into_iter().collect();
+        for (mi, method) in methods.iter().enumerate() {
+            let disp_sym = format!("{}_disp_{method}", mdef.name);
+            let Some(spec) = dispatchers.get_mut(&disp_sym) else {
+                continue;
+            };
+            let has_missing = spec.handlers.iter().any(|h| {
+                !fn_units.contains_key(h) && !program.externs.iter().any(|e| e.name == *h)
+            });
+            if !has_missing {
+                continue;
+            }
+            let mut resolved: Vec<String> = Vec::new();
+            for st in &mdef.states {
+                let tbl_lbl = format!("{}_smc_tbl_s{}", mdef.name, st.id);
+                if let Some(entries) = data_tables.get(&tbl_lbl)
+                    && let Some(t) = entries.get(mi)
+                    && !resolved.contains(t)
+                {
+                    resolved.push(t.clone());
+                }
+            }
+            if let Some(unit) = fn_units.get(&disp_sym) {
+                for item in &unit.items {
+                    if let FnLine::Inst {
+                        inst: LirInst::Jp { cond: None, target },
+                        ..
+                    } = item
+                        && !resolved.contains(target)
+                    {
+                        resolved.push(target.clone());
+                    }
+                }
+            }
+            if !resolved.is_empty() {
+                spec.handlers = resolved;
+            }
+        }
+    }
+
     let outlined = outlined_helper_bodies(&fn_units);
     let mut cfgs: HashMap<String, FnCfg> = HashMap::new();
     for (name, unit) in &fn_units {
@@ -269,8 +354,11 @@ fn compute_wcet_impl(
         );
     }
 
-    let extern_by_sym: HashMap<String, &IrExternFn> =
-        program.externs.iter().map(|e| (e.name.clone(), e)).collect();
+    let extern_by_sym: HashMap<String, &IrExternFn> = program
+        .externs
+        .iter()
+        .map(|e| (e.name.clone(), e))
+        .collect();
 
     // Tail sharing (`outliner::merge_shared_tails`) lets one unit `jp` into a label inside
     // another unit. Evaluate such targets as the owning CFG re-rooted at that label instead of
@@ -312,10 +400,13 @@ fn compute_wcet_impl(
     if relocatable {
         for e in &program.externs {
             if e.wcet_tstates.is_none() {
-                memo.insert(e.name.clone(), WcetBound::Unbounded(format!(
-                    "external `{}` has no body in sdasz80 output; supply #[wcet(...)]",
-                    e.name
-                )));
+                memo.insert(
+                    e.name.clone(),
+                    WcetBound::Unbounded(format!(
+                        "external `{}` has no body in sdasz80 output; supply #[wcet(...)]",
+                        e.name
+                    )),
+                );
             }
         }
     }
@@ -455,9 +546,14 @@ fn collect_top_level_syms(
                         syms.insert(lbl.clone());
                     }
                 }
-                ParsedLine::TypedInst { inst: LirInst::Call {target,..}, .. } if !in_data => {
-                    let target=resolve_target_sym(target,addr_to_sym);
-                    if !target.ends_with('$') && !is_bb_label(&target) && !is_tail_label(&target) {syms.insert(target);}
+                ParsedLine::TypedInst {
+                    inst: LirInst::Call { target, .. },
+                    ..
+                } if !in_data => {
+                    let target = resolve_target_sym(target, addr_to_sym);
+                    if !target.ends_with('$') && !is_bb_label(&target) && !is_tail_label(&target) {
+                        syms.insert(target);
+                    }
                 }
                 ParsedLine::Inst {
                     mnemonic, operands, ..
@@ -544,8 +640,11 @@ fn extract_units_and_tables(
                 if let Some(ref mut u) = cur {
                     cur_has_inst = true;
                     let (mnemonic, operands) = crate::peephole::instruction_view(inst);
-                    u.items.push(FnLine::Inst { mnemonic: mnemonic.into(),
-                        operands: operands.iter().map(ToString::to_string).collect(), inst: inst.clone() });
+                    u.items.push(FnLine::Inst {
+                        mnemonic: mnemonic.into(),
+                        operands: operands.iter().map(ToString::to_string).collect(),
+                        inst: inst.clone(),
+                    });
                 }
             }
             ParsedLine::Inst {
@@ -619,7 +718,10 @@ fn reroot_cfg(cfg: &FnCfg, entry: usize) -> FnCfg {
         blocks[remap(i)] = Some(b);
     }
     FnCfg {
-        blocks: blocks.into_iter().map(|b| b.expect("permutation")).collect(),
+        blocks: blocks
+            .into_iter()
+            .map(|b| b.expect("permutation"))
+            .collect(),
     }
 }
 
@@ -644,29 +746,43 @@ fn single_reg8_char(s: &str) -> Option<char> {
     }
 }
 
-fn external_instruction(mnemonic:&str,ops:&[String])->LirInst {
-    let text=format!("{mnemonic} {}",ops.join(", "));
+fn external_instruction(mnemonic: &str, ops: &[String]) -> LirInst {
+    let text = format!("{mnemonic} {}", ops.join(", "));
     match crate::lir::parse_line(&text) {
-        LirItem::Inst(inst)=>inst,_=>LirInst::Raw(text),
+        LirItem::Inst(inst) => inst,
+        _ => LirInst::Raw(text),
     }
 }
 
-fn clobbered_regs_of_inst(inst:&LirInst)->Vec<char> {
-    let effects=inst.effects();
+fn clobbered_regs_of_inst(inst: &LirInst) -> Vec<char> {
+    let effects = inst.effects();
     // A CPU-local call description is not a callee ABI. Preserve WCET's
     // conservative nibble-operation boundary during this migration as well.
-    let all=effects.unknown || matches!(effects.flow,ControlFlow::Call{..})
-        || matches!(inst,LirInst::Rld|LirInst::Rrd);
-    [Reg8::A,Reg8::B,Reg8::C,Reg8::D,Reg8::E,Reg8::H,Reg8::L].into_iter()
-        .filter(|r|all||effects.writes.intersects(RegSet::r8(*r)))
-        .map(|r|r.as_str().chars().next().unwrap()).collect()
+    let all = effects.unknown
+        || matches!(effects.flow, ControlFlow::Call { .. })
+        || matches!(inst, LirInst::Rld | LirInst::Rrd);
+    [
+        Reg8::A,
+        Reg8::B,
+        Reg8::C,
+        Reg8::D,
+        Reg8::E,
+        Reg8::H,
+        Reg8::L,
+    ]
+    .into_iter()
+    .filter(|r| all || effects.writes.intersects(RegSet::r8(*r)))
+    .map(|r| r.as_str().chars().next().unwrap())
+    .collect()
 }
 
-fn encode_base_tstates(mnemonic: &str, ops: &[String], inst:&LirInst) -> u32 {
+fn encode_base_tstates(mnemonic: &str, ops: &[String], inst: &LirInst) -> u32 {
     let dummy_syms = HashMap::new();
-    let encoded=if matches!(inst,LirInst::Raw(_)) {
-        asm::encode_inst(mnemonic,ops,0,&dummy_syms,"",None,false)
-    } else {asm::typed::encode_lir(inst,0,&dummy_syms,"",None,false)};
+    let encoded = if matches!(inst, LirInst::Raw(_)) {
+        asm::encode_inst(mnemonic, ops, 0, &dummy_syms, "", None, false)
+    } else {
+        asm::typed::encode_lir(inst, 0, &dummy_syms, "", None, false)
+    };
     match encoded {
         Ok((_, ts)) => ts as u32,
         Err(_) => match mnemonic {
@@ -688,28 +804,55 @@ struct KnownValues {
 impl KnownValues {
     /// Updates the known values across one instruction. `keeps_counter` is set for the
     /// `dec r` / `djnz` of a countdown loop, whose counter stays tracked.
-    fn track(&mut self, inst:&LirInst, keeps_counter:bool, data_tables:&HashMap<String,Vec<String>>) {
-        let clobbered=clobbered_regs_of_inst(inst);
-        if !keeps_counter { for r in &clobbered {self.reg8.remove(r);} }
-        if clobbered.iter().any(|r|matches!(r,'b'|'c')) {self.bc=None;}
-        if clobbered.iter().any(|r|matches!(r,'h'|'l')) {self.hl_sym=None;}
+    fn track(
+        &mut self,
+        inst: &LirInst,
+        keeps_counter: bool,
+        data_tables: &HashMap<String, Vec<String>>,
+    ) {
+        let clobbered = clobbered_regs_of_inst(inst);
+        if !keeps_counter {
+            for r in &clobbered {
+                self.reg8.remove(r);
+            }
+        }
+        if clobbered.iter().any(|r| matches!(r, 'b' | 'c')) {
+            self.bc = None;
+        }
+        if clobbered.iter().any(|r| matches!(r, 'h' | 'l')) {
+            self.hl_sym = None;
+        }
         match inst {
-            LirInst::Ld16Imm{dst:Reg16::BC,val:SymExpr::Addr(n)}=>{
-                self.bc=Some(*n);self.reg8.insert('b',(n>>8) as u8);self.reg8.insert('c',*n as u8);
+            LirInst::Ld16Imm {
+                dst: Reg16::BC,
+                val: SymExpr::Addr(n),
+            } => {
+                self.bc = Some(*n);
+                self.reg8.insert('b', (n >> 8) as u8);
+                self.reg8.insert('c', *n as u8);
             }
-            LirInst::Ld16Imm{dst:Reg16::HL,val:SymExpr::Sym(s)}=>{
-                self.hl_sym=data_tables.contains_key(s).then(||s.clone());
+            LirInst::Ld16Imm {
+                dst: Reg16::HL,
+                val: SymExpr::Sym(s),
+            } => {
+                self.hl_sym = data_tables.contains_key(s).then(|| s.clone());
             }
-            LirInst::Ld8{dst,src:Op8::Imm(n)}=>{
-                let r=dst.as_str().chars().next().unwrap();self.reg8.insert(r,*n);
-                if matches!(dst,Reg8::B|Reg8::C) {self.bc=match(self.reg8.get(&'b'),self.reg8.get(&'c')){
-                    (Some(&b),Some(&c))=>Some((u16::from(b)<<8)|u16::from(c)),_=>None,
-                };}
+            LirInst::Ld8 {
+                dst,
+                src: Op8::Imm(n),
+            } => {
+                let r = dst.as_str().chars().next().unwrap();
+                self.reg8.insert(r, *n);
+                if matches!(dst, Reg8::B | Reg8::C) {
+                    self.bc = match (self.reg8.get(&'b'), self.reg8.get(&'c')) {
+                        (Some(&b), Some(&c)) => Some((u16::from(b) << 8) | u16::from(c)),
+                        _ => None,
+                    };
+                }
             }
-            _=>{}
+            _ => {}
         }
     }
-
 }
 
 /// Instructions of every `__aun_out_*` helper the outliner created.
@@ -724,9 +867,11 @@ fn outlined_helper_bodies(
                 .items
                 .iter()
                 .filter_map(|item| match item {
-                    FnLine::Inst { mnemonic, operands, inst } => {
-                        Some((mnemonic.clone(), operands.clone(), inst.clone()))
-                    }
+                    FnLine::Inst {
+                        mnemonic,
+                        operands,
+                        inst,
+                    } => Some((mnemonic.clone(), operands.clone(), inst.clone())),
                     FnLine::Label(_) => None,
                 })
                 .collect();
@@ -742,17 +887,27 @@ fn compiler_loop_bound(lbl: &str) -> Option<u32> {
     // `<fn>_<tag><n>`
     let tagged = |tag: &str| lbl.rsplit_once(tag).is_some_and(|(_, n)| is_num(n));
     // Variable shifts: codegen skips a zero count, and `B` holds at most 255.
-    if ["_sh_lp_", "_sh16_lp_", "_sh32_lp_"].into_iter().any(tagged) {
+    if ["_sh_lp_", "_sh16_lp_", "_sh32_lp_"]
+        .into_iter()
+        .any(tagged)
+    {
         return Some(255);
     }
     // Pool bitmap: shifting a mask to bit `index & 7`.
-    if ["_palloc_sl_", "_pfree_sl_", "_pget_sl_"].into_iter().any(tagged) {
+    if ["_palloc_sl_", "_pfree_sl_", "_pget_sl_"]
+        .into_iter()
+        .any(tagged)
+    {
         return Some(7);
     }
     // Pool free-slot scan: `<fn>_palloc_scan_max<capacity>_<n>`.
     let (_, rest) = lbl.rsplit_once("_palloc_scan_max")?;
     let (capacity, n) = rest.split_once('_')?;
-    if is_num(n) { capacity.parse().ok() } else { None }
+    if is_num(n) {
+        capacity.parse().ok()
+    } else {
+        None
+    }
 }
 
 type OutlinedInst = (String, Vec<String>, LirInst);
@@ -793,7 +948,11 @@ fn build_fn_cfg(
                     falls_through: true,
                 });
             }
-            FnLine::Inst { mnemonic, operands, inst } => {
+            FnLine::Inst {
+                mnemonic,
+                operands,
+                inst,
+            } => {
                 if raw_blocks.is_empty() {
                     raw_blocks.push(RawBlock {
                         labels: Vec::new(),
@@ -802,7 +961,8 @@ fn build_fn_cfg(
                     });
                 }
                 let last = raw_blocks.last_mut().unwrap();
-                last.insts.push((mnemonic.clone(), operands.clone(), inst.clone()));
+                last.insts
+                    .push((mnemonic.clone(), operands.clone(), inst.clone()));
                 let is_term = matches!(
                     mnemonic.as_str(),
                     "jp" | "jr" | "djnz" | "ret" | "reti" | "retn" | "halt"
@@ -857,9 +1017,7 @@ fn build_fn_cfg(
                 && single_reg8_char(&ops[0]).is_some()
                 && {
                     let (ref m2, ref o2, _) = rb.insts[ii + 1];
-                    (m2 == "jr" || m2 == "jp")
-                        && o2.len() == 2
-                        && o2[0].eq_ignore_ascii_case("nz")
+                    (m2 == "jr" || m2 == "jp") && o2.len() == 2 && o2[0].eq_ignore_ascii_case("nz")
                 };
             let is_countdown_term = is_last
                 && len >= 2
@@ -895,7 +1053,14 @@ fn build_fn_cfg(
                         "ret" => break,
                         // A tail jump behaves like the call it replaced.
                         "jp" | "jr" => {
-                            known.track(&LirInst::Call{cond:None,target:String::new()}, false, data_tables);
+                            known.track(
+                                &LirInst::Call {
+                                    cond: None,
+                                    target: String::new(),
+                                },
+                                false,
+                                data_tables,
+                            );
                             break;
                         }
                         _ => known.track(helper_inst, false, data_tables),
@@ -1163,7 +1328,15 @@ fn eval_fn_wcet(
         let mut max_handler: u32 = 10; // at least `__aun_noop_ret`
         let mut err_bound: Option<WcetBound> = None;
         for h in &spec.handlers {
-            match eval_fn_wcet(h, cfgs, ir_fn_by_sym, dispatchers, extern_by_sym, memo, active) {
+            match eval_fn_wcet(
+                h,
+                cfgs,
+                ir_fn_by_sym,
+                dispatchers,
+                extern_by_sym,
+                memo,
+                active,
+            ) {
                 WcetBound::Bounded(ts) => {
                     max_handler = max_handler.max(ts);
                 }
@@ -1338,7 +1511,9 @@ fn compute_cfg_wcet(
                             };
                             e.cost.saturating_add(ts)
                         }
-                        CfgTarget::Block(v) => e.cost.saturating_add(dp.get(v).copied().unwrap_or(0)),
+                        CfgTarget::Block(v) => {
+                            e.cost.saturating_add(dp.get(v).copied().unwrap_or(0))
+                        }
                     };
                     if !has_edge || edge_total > best_tail {
                         best_tail = edge_total;
@@ -1358,14 +1533,7 @@ fn compute_cfg_wcet(
             .unwrap();
 
         let bound_kind = resolve_loop_bound(
-            fn_name,
-            header,
-            &latches,
-            &body,
-            &blocks,
-            &reachable,
-            ir_fn,
-            ext_fn,
+            fn_name, header, &latches, &body, &blocks, &reachable, ir_fn, ext_fn,
         );
         let (max_iters, is_bottom_tested) = match bound_kind {
             LoopBoundKind::TopTested(n) => (n, false),
@@ -1563,8 +1731,7 @@ fn resolve_loop_bound(
         CfgTarget::Block(v) => !body.contains(&v),
         CfgTarget::Return | CfgTarget::TailCall(_) => true,
     });
-    let is_bottom_shape =
-        (latches.len() == 1 && latches[0] == header) || !header_has_direct_exit;
+    let is_bottom_shape = (latches.len() == 1 && latches[0] == header) || !header_has_direct_exit;
 
     // (a) Check `ir_fn.loop_bounds` matched against `{fname}_bb{id}` labels on `header`
     if let Some(func) = ir_fn {
@@ -1601,10 +1768,7 @@ fn resolve_loop_bound(
 
     // (a2) Built-in fixed-iteration Z80 runtime loops and per-loop external ASM contracts
     for lbl in &blocks[header].labels {
-        if let Some(&(_, iters)) = BUILTIN_RUNTIME_LOOP_BOUNDS
-            .iter()
-            .find(|&&(l, _)| l == lbl)
-        {
+        if let Some(&(_, iters)) = BUILTIN_RUNTIME_LOOP_BOUNDS.iter().find(|&&(l, _)| l == lbl) {
             return LoopBoundKind::BottomTested(iters);
         }
     }
@@ -1670,7 +1834,11 @@ fn resolve_loop_bound(
     }
 
     // Codegen loops with no constant counter to find above.
-    if let Some(bound) = blocks[header].labels.iter().find_map(|l| compiler_loop_bound(l)) {
+    if let Some(bound) = blocks[header]
+        .labels
+        .iter()
+        .find_map(|l| compiler_loop_bound(l))
+    {
         return if is_bottom_shape {
             LoopBoundKind::BottomTested(bound)
         } else {
@@ -1824,11 +1992,7 @@ fn topo_sort_subset_all(
             }
         }
     }
-    let mut q: VecDeque<usize> = nodes
-        .iter()
-        .copied()
-        .filter(|u| in_deg[u] == 0)
-        .collect();
+    let mut q: VecDeque<usize> = nodes.iter().copied().filter(|u| in_deg[u] == 0).collect();
     let mut out = Vec::with_capacity(nodes.len());
     while let Some(u) = q.pop_front() {
         out.push(u);
@@ -1863,11 +2027,7 @@ fn topo_sort_subset(
             }
         }
     }
-    let mut q: VecDeque<usize> = nodes
-        .iter()
-        .copied()
-        .filter(|u| in_deg[u] == 0)
-        .collect();
+    let mut q: VecDeque<usize> = nodes.iter().copied().filter(|u| in_deg[u] == 0).collect();
     let mut out = Vec::with_capacity(nodes.len());
     while let Some(u) = q.pop_front() {
         out.push(u);
@@ -1929,32 +2089,59 @@ mod tests {
 
     #[test]
     fn typed_wcet_matches_the_text_compatibility_entry() {
-        let mut program=IrProgram::default();
-        program.functions.push(simple_ir_fn(0,"main",None));
-        let mut input=asm::AssemblyInput::new();
+        let mut program = IrProgram::default();
+        program.functions.push(simple_ir_fn(0, "main", None));
+        let mut input = asm::AssemblyInput::new();
         input.push_items(&[
             LirItem::Label("main".into()),
-            LirItem::Inst(LirInst::Ld8{dst:Reg8::B,src:Op8::Imm(3)}),
-            LirItem::Label("main_bb1".into()),LirItem::Inst(LirInst::Nop),
+            LirItem::Inst(LirInst::Ld8 {
+                dst: Reg8::B,
+                src: Op8::Imm(3),
+            }),
+            LirItem::Label("main_bb1".into()),
+            LirItem::Inst(LirInst::Nop),
             LirItem::Inst(LirInst::Djnz("main_bb1".into())),
-            LirItem::Inst(LirInst::Call{cond:None,target:"helper".into()}),
-            LirItem::Inst(LirInst::Ret(None)),LirItem::Label("helper".into()),
-            LirItem::Inst(LirInst::Nop),LirItem::Inst(LirInst::Ret(None)),
+            LirItem::Inst(LirInst::Call {
+                cond: None,
+                target: "helper".into(),
+            }),
+            LirItem::Inst(LirInst::Ret(None)),
+            LirItem::Label("helper".into()),
+            LirItem::Inst(LirInst::Nop),
+            LirItem::Inst(LirInst::Ret(None)),
         ]);
-        let typed=compute_wcet_from_inputs(&program,&input,&HashMap::new(),&[],&HashMap::new());
-        let text=compute_wcet(&program,input.listing(),&HashMap::new(),&[]);
-        assert!(matches!(typed.fn_bounds.get("main"),Some(WcetBound::Bounded(_))));
-        assert_eq!(typed.fn_bounds,text.fn_bounds);
-        assert_eq!(typed.fn_wcet_tstates,text.fn_wcet_tstates);
+        let typed =
+            compute_wcet_from_inputs(&program, &input, &HashMap::new(), &[], &HashMap::new());
+        let text = compute_wcet(&program, input.listing(), &HashMap::new(), &[]);
+        assert!(matches!(
+            typed.fn_bounds.get("main"),
+            Some(WcetBound::Bounded(_))
+        ));
+        assert_eq!(typed.fn_bounds, text.fn_bounds);
+        assert_eq!(typed.fn_wcet_tstates, text.fn_wcet_tstates);
     }
 
     #[test]
     fn known_byte_values_are_invalidated_by_pair_writes() {
-        let mut known=KnownValues::default();
-        let tables=HashMap::new();
-        known.track(&LirInst::Ld8{dst:Reg8::D,src:Op8::Imm(7)},false,&tables);
-        assert_eq!(known.reg8.get(&'d'),Some(&7));
-        known.track(&LirInst::Ld16Imm{dst:Reg16::DE,val:SymExpr::Addr(0)},false,&tables);
+        let mut known = KnownValues::default();
+        let tables = HashMap::new();
+        known.track(
+            &LirInst::Ld8 {
+                dst: Reg8::D,
+                src: Op8::Imm(7),
+            },
+            false,
+            &tables,
+        );
+        assert_eq!(known.reg8.get(&'d'), Some(&7));
+        known.track(
+            &LirInst::Ld16Imm {
+                dst: Reg16::DE,
+                val: SymExpr::Addr(0),
+            },
+            false,
+            &tables,
+        );
         assert!(!known.reg8.contains_key(&'d'));
     }
 
@@ -2081,8 +2268,11 @@ copy_and_ext:
     #[test]
     fn wcet_budget_rejects_unbounded_and_over_limit() {
         let mut prog = IrProgram::default();
-        prog.functions
-            .push(simple_ir_fn(0, "unbounded_fn", Some((Some("vblank".into()), 500))));
+        prog.functions.push(simple_ir_fn(
+            0,
+            "unbounded_fn",
+            Some((Some("vblank".into()), 500)),
+        ));
         prog.functions
             .push(simple_ir_fn(1, "over_fn", Some((Some("sfx".into()), 20))));
 
@@ -2109,7 +2299,10 @@ over_fn:
         prog.functions[0].cycle_budget = None;
         let err2 = verify_cycle_budgets(&prog, &res).unwrap_err();
         assert!(
-            err2.contains("over_fn") && err2.contains("sfx") && err2.contains("26") && err2.contains("20"),
+            err2.contains("over_fn")
+                && err2.contains("sfx")
+                && err2.contains("26")
+                && err2.contains("20"),
             "expected budget exceeded error with label/wcet/limit, got: {err2}"
         );
     }
@@ -2255,14 +2448,18 @@ _psp_loop:
     }
 }
 
-
 #[cfg(test)]
 mod ex_clobber_tests {
     use super::clobbered_regs_of_inst;
 
     #[test]
     fn ex_clobbers_follow_its_operands() {
-        let of = |a: &str, b: &str| clobbered_regs_of_inst(&super::external_instruction("ex", &[a.to_string(), b.to_string()]));
+        let of = |a: &str, b: &str| {
+            clobbered_regs_of_inst(&super::external_instruction(
+                "ex",
+                &[a.to_string(), b.to_string()],
+            ))
+        };
         assert_eq!(of("de", "hl"), ['d', 'e', 'h', 'l']);
         assert_eq!(of("(sp)", "hl"), ['h', 'l']);
         assert!(of("(sp)", "ix").is_empty());

@@ -45,7 +45,10 @@ fn z80_e2e_aun_mdxnt_driver_matches_mock_and_hand_asm() {
                 .then(|| usize::from_str_radix(fields[3], 16).expect("CODE size"))
         })
         .expect("MDXNT CODE area");
-    assert!(code_bytes <= 5342, "MDXNT CODE regression: {code_bytes} bytes");
+    assert!(
+        code_bytes <= 5342,
+        "MDXNT CODE regression: {code_bytes} bytes"
+    );
     assert!(ram_bytes <= 481, "MDXNT RAM regression: {ram_bytes} bytes");
 
     let aun_img = link_sdldz80(
@@ -563,7 +566,10 @@ _log_u8:
     let mut hal = MockHal::default();
     cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
         .copy_from_slice(&out.resident_bin);
-    let fn_addr = *out.symbols.get("run_transition").expect("run_transition sym");
+    let fn_addr = *out
+        .symbols
+        .get("run_transition")
+        .expect("run_transition sym");
 
     // Pass u32 `0x0001_E240` (123456) in HLDE
     cpu.sp = 0xF000;
@@ -611,10 +617,19 @@ fn z80_e2e_sdasz80_nonzero_static_mut_initializers() {
     )
     .expect("compile_z80_sdasz80 failed");
 
-    assert!(sdas.contains(".area _INITIALIZED"), "missing _INITIALIZED:\n{sdas}");
-    assert!(sdas.contains(".area _INITIALIZER"), "missing _INITIALIZER:\n{sdas}");
+    assert!(
+        sdas.contains(".area _INITIALIZED"),
+        "missing _INITIALIZED:\n{sdas}"
+    );
+    assert!(
+        sdas.contains(".area _INITIALIZER"),
+        "missing _INITIALIZER:\n{sdas}"
+    );
     assert!(sdas.contains("__aun_init:"), "missing __aun_init:\n{sdas}");
-    assert!(ram_bytes >= 6, "expected >= 6 initialized bytes, got {ram_bytes}");
+    assert!(
+        ram_bytes >= 6,
+        "expected >= 6 initialized bytes, got {ram_bytes}"
+    );
 
     let tmp = TempDirGuard::new("nz_init");
     let hal_s = tmp.path.join("mock_hal.s");
@@ -868,7 +883,11 @@ ext_ingame_bonus:
     .expect("HSM auto Uchiguri overlay compile should succeed");
 
     // 1. Verify overlay tree structure, automatic addresses, and auto-partitioning
-    assert_eq!(out.overlays.len(), 3, "expected InGame, Stage1, Stage2 blobs");
+    assert_eq!(
+        out.overlays.len(),
+        3,
+        "expected InGame, Stage1, Stage2 blobs"
+    );
     let res_end = 0x0100u16 + out.resident_bin.len() as u16;
     assert_eq!(out.overlays[0].state_name, "InGame");
     assert_eq!(out.overlays[0].parent_state, None);
@@ -883,7 +902,10 @@ ext_ingame_bonus:
     assert_eq!(s2.parent_state.as_deref(), Some("App::InGame"));
     let expected_child_origin = res_end + out.overlays[0].bin.len() as u16;
     assert_eq!(s1.origin, expected_child_origin);
-    assert_eq!(s2.origin, expected_child_origin, "sibling Stage1/Stage2 share origin");
+    assert_eq!(
+        s2.origin, expected_child_origin,
+        "sibling Stage1/Stage2 share origin"
+    );
     assert!(
         s1.asm_listing.contains("BossAi__"),
         "BossAi methods should be auto-partitioned into Stage1 blob:\n{}",
@@ -893,9 +915,21 @@ ext_ingame_bonus:
     assert!(!out.symbols.contains_key("App__InGame__Stage1__update"));
 
     // 2. Verify sibling state buffers in HighMainRam share exact addresses after parent's buffer
-    let gb_ig = out.globals.iter().find(|g| g.name.ends_with("INGAME_BUF")).unwrap();
-    let gb_s1 = out.globals.iter().find(|g| g.name.ends_with("S1_BUF")).unwrap();
-    let gb_s2 = out.globals.iter().find(|g| g.name.ends_with("S2_BUF")).unwrap();
+    let gb_ig = out
+        .globals
+        .iter()
+        .find(|g| g.name.ends_with("INGAME_BUF"))
+        .unwrap();
+    let gb_s1 = out
+        .globals
+        .iter()
+        .find(|g| g.name.ends_with("S1_BUF"))
+        .unwrap();
+    let gb_s2 = out
+        .globals
+        .iter()
+        .find(|g| g.name.ends_with("S2_BUF"))
+        .unwrap();
     assert!((0xC000..=0xEFFF).contains(&gb_ig.addr));
     assert_eq!(gb_s1.addr, gb_ig.addr + 4);
     assert_eq!(gb_s2.addr, gb_ig.addr + 4);
@@ -928,9 +962,22 @@ ext_ingame_bonus:
         u16::from_le_bytes([cpu.ram[addr], cpu.ram[addr + 1]])
     };
 
-    assert_eq!(read_global_u8("SWAP_CALLS"), 2, "two boundary swaps (Title->Stage1, Stage1->Stage2)");
-    assert_eq!(read_global_u8("SWAP_TOTAL_OPS"), 3, "total 3 LoadOps ([0, 1] then [2])");
-    let op_log_addr = out.globals.iter().find(|g| g.name == "OP_LOG").unwrap().addr as usize;
+    assert_eq!(
+        read_global_u8("SWAP_CALLS"),
+        2,
+        "two boundary swaps (Title->Stage1, Stage1->Stage2)"
+    );
+    assert_eq!(
+        read_global_u8("SWAP_TOTAL_OPS"),
+        3,
+        "total 3 LoadOps ([0, 1] then [2])"
+    );
+    let op_log_addr = out
+        .globals
+        .iter()
+        .find(|g| g.name == "OP_LOG")
+        .unwrap()
+        .addr as usize;
     assert_eq!(&cpu.ram[op_log_addr..op_log_addr + 3], &[0, 1, 2]);
 
     // Trace events:
@@ -1205,7 +1252,9 @@ fn z80_e2e_static_struct_array_ix_promotion_bin_and_sdasz80() {
         .map(|(_, b)| b)
         .unwrap_or(&loop_asm);
     assert!(
-        loop_body.contains("(ix + ") && !loop_body.contains("call ") && !loop_body.contains("ld de,"),
+        loop_body.contains("(ix + ")
+            && !loop_body.contains("call ")
+            && !loop_body.contains("ld de,"),
         "expected sum_ball_in_loop loop body to use (ix + d) with IX hoisted out of the loop:\n{loop_asm}"
     );
 
@@ -1234,7 +1283,10 @@ fn z80_e2e_static_struct_array_ix_promotion_bin_and_sdasz80() {
                 assert!(cpu.steps < 50_000, "Z80 timeout in {name} ({mode_name})");
                 cpu.step(&mut hal);
             }
-            assert_eq!(cpu.ix, 0xBEEF, "{name} ({mode_name}) must preserve caller IX");
+            assert_eq!(
+                cpu.ix, 0xBEEF,
+                "{name} ({mode_name}) must preserve caller IX"
+            );
             cpu.hl() as i16
         };
 
@@ -1248,14 +1300,26 @@ fn z80_e2e_static_struct_array_ix_promotion_bin_and_sdasz80() {
         // bi = 1 in loop: x=-3, y=3, vx=-2 => (-3+3-2)*3 = -6
         assert_eq!(call_fn(&mut cpu, "sum_ball_in_loop", 1), -6, "{mode_name}");
         // mutated_idx_soundness(1): balls[1].x (-3) + balls[2].y (8) + balls[2].vx (1) + balls[2].hp (11) = 17
-        assert_eq!(call_fn(&mut cpu, "mutated_idx_soundness", 1), 17, "{mode_name}");
+        assert_eq!(
+            call_fn(&mut cpu, "mutated_idx_soundness", 1),
+            17,
+            "{mode_name}"
+        );
         // aliasing_call_soundness(): G_CUR starts at 1 (-3+3-2 = -2), clobber_cur sets G_CUR=2 (6+8+1 = 15) => 13
-        assert_eq!(call_fn(&mut cpu, "aliasing_call_soundness", 0), 13, "{mode_name}");
+        assert_eq!(
+            call_fn(&mut cpu, "aliasing_call_soundness", 0),
+            13,
+            "{mode_name}"
+        );
         // nested_ix_calls(1): balls[1] starts x=-3, y=3, flags=2 -> +10/+20 -> +1/-1, flags+2=4 -> x=8, y=22, flags=4
         // nested_other_ix(0): OTHER_BALLS[0] x=100+1=101, y=200+2=202 -> o=303 => 8+22+4+303 = 337
         assert_eq!(call_fn(&mut cpu, "nested_ix_calls", 1), 337, "{mode_name}");
         // touch_nested_twice(): tmp=(2,1,flags=8)->11, OTHER_BALLS[1] x=101, y=202 -> 303 => 314
-        assert_eq!(call_fn(&mut cpu, "touch_nested_twice", 0), 314, "{mode_name}");
+        assert_eq!(
+            call_fn(&mut cpu, "touch_nested_twice", 0),
+            314,
+            "{mode_name}"
+        );
     }
 }
 
@@ -1552,7 +1616,10 @@ fn z80_e2e_issue53_overlay_lir_outliner_jumptable_and_ext_asm() {
 
     let prog = aun_front::compile_str(0, src).expect("front");
     let mut results = Vec::new();
-    for (is_release, base_opts) in [(false, CompileOptions::debug()), (true, CompileOptions::release())] {
+    for (is_release, base_opts) in [
+        (false, CompileOptions::debug()),
+        (true, CompileOptions::release()),
+    ] {
         let out = aun_z80::compile_z80_with_external_asms(
             &prog,
             &[ext_res.clone(), ext_ovl.clone()],
@@ -1605,15 +1672,25 @@ fn z80_e2e_issue53_overlay_lir_outliner_jumptable_and_ext_asm() {
         cpu.pc = out.code_origin;
         cpu.halted = false;
         while !cpu.halted {
-            assert!(cpu.steps < 200_000, "Z80 timeout on #53 (is_release={is_release})");
+            assert!(
+                cpu.steps < 200_000,
+                "Z80 timeout on #53 (is_release={is_release})"
+            );
             cpu.step(&mut hal);
         }
         assert_eq!(cpu.sp, 0xBF80);
         results.push(cpu.hl());
     }
 
-    assert_eq!(results[0], 1062, "unexpected checksum in debug: {}", results[0]);
-    assert_eq!(results[0], results[1], "debug and release overlay execution must match");
+    assert_eq!(
+        results[0], 1062,
+        "unexpected checksum in debug: {}",
+        results[0]
+    );
+    assert_eq!(
+        results[0], results[1],
+        "debug and release overlay execution must match"
+    );
 }
 
 #[test]
@@ -1802,8 +1879,14 @@ _s2_asm_touch:
             .find(|g| g.name == "Game__Stage2__S2_STATE")
             .expect("S2_STATE global entry");
         assert_eq!(s1_g.addr, 0xED00);
-        assert_eq!(s2_g.addr, 0xED00, "sibling state buffers must overlap in HighMainRam");
-        assert!(out.asm_layout_equates.contains(&("S2_STATE".to_string(), 0xED00)));
+        assert_eq!(
+            s2_g.addr, 0xED00,
+            "sibling state buffers must overlap in HighMainRam"
+        );
+        assert!(
+            out.asm_layout_equates
+                .contains(&("S2_STATE".to_string(), 0xED00))
+        );
         assert!(
             out.asm_layout_equates
                 .contains(&("STAGE2STATE_SIZE".to_string(), 4))
@@ -1835,7 +1918,10 @@ _s2_asm_touch:
         cpu.pc = out.code_origin;
         cpu.halted = false;
         while !cpu.halted {
-            assert!(cpu.steps < 100_000, "Z80 timeout on #56 (release={is_release})");
+            assert!(
+                cpu.steps < 100_000,
+                "Z80 timeout on #56 (release={is_release})"
+            );
             cpu.step(&mut hal);
         }
         assert_eq!(cpu.sp, 0xDFF0);
@@ -1993,7 +2079,11 @@ fn z80_e2e_issue65_smc_overlay_tables_no_vtbl_and_clean_prologue() {
     disp_addrs.sort_unstable();
     assert_eq!(disp_addrs[0], base);
     for w in disp_addrs.windows(2) {
-        assert_eq!(w[1] - w[0], 3, "SMC dispatch slots must be contiguous 3B JPs");
+        assert_eq!(
+            w[1] - w[0],
+            3,
+            "SMC dispatch slots must be contiguous 3B JPs"
+        );
     }
 
     // 3. Per-state SMC tables for Stage1 & Stage2 live in their overlay blobs, NOT Resident!
@@ -2026,7 +2116,8 @@ fn z80_e2e_issue65_smc_overlay_tables_no_vtbl_and_clean_prologue() {
 
     // 4. Dynamic transition prologue without on_exit should NOT emit redundant stack shuffles!
     assert!(
-        !out.asm_listing.contains("pop de\n    pop af\n    push af\n    push de"),
+        !out.asm_listing
+            .contains("pop de\n    pop af\n    push af\n    push de"),
         "redundant old_state reload should be omitted when machine has no on_exit"
     );
 
@@ -2291,17 +2382,20 @@ fn z80_e2e_gap_backfill_works_after_a_startup_that_uses_org() {
         jp main
 "#;
 
-    let ext = vec![aun_z80::ExternalAsm {
-        name: "crt0.s".to_string(),
-        source: crt0.to_string(),
-        owner_state: None,
-        is_startup: true,
-    }, aun_z80::ExternalAsm {
-        name: "lut256.s".to_string(),
-        source: lut_src,
-        owner_state: None,
-        is_startup: false,
-    }];
+    let ext = vec![
+        aun_z80::ExternalAsm {
+            name: "crt0.s".to_string(),
+            source: crt0.to_string(),
+            owner_state: None,
+            is_startup: true,
+        },
+        aun_z80::ExternalAsm {
+            name: "lut256.s".to_string(),
+            source: lut_src,
+            owner_state: None,
+            is_startup: false,
+        },
+    ];
 
     // Compile base version and +1B / +17B / +64B versions to verify smooth growth (no +256B jump!).
     let mut sizes = Vec::new();
@@ -2337,7 +2431,10 @@ fn z80_e2e_gap_backfill_works_after_a_startup_that_uses_org() {
         cpu.pc = out.code_origin;
         cpu.halted = false;
         while !cpu.halted {
-            assert!(cpu.steps < 50_000, "Z80 timeout with org startup (extra={extra})");
+            assert!(
+                cpu.steps < 50_000,
+                "Z80 timeout with org startup (extra={extra})"
+            );
             cpu.step(&mut hal);
         }
         assert_eq!(cpu.sp, 0xF000);
@@ -2491,7 +2588,11 @@ fn z80_e2e_issue68_state_dispatch_canonical_param_slots_no_clobber() {
         cpu.step(&mut hal);
     }
     assert_eq!(cpu.sp, 0xF000);
-    assert_eq!(cpu.hl(), 4, "all 4 state dispatches must receive exact unclobbered (tidx, 0xEC00)");
+    assert_eq!(
+        cpu.hl(),
+        4,
+        "all 4 state dispatches must receive exact unclobbered (tidx, 0xEC00)"
+    );
 }
 
 #[test]
@@ -2534,19 +2635,27 @@ fn z80_e2e_issue88_sdasz80_enforces_cycle_and_stack_budgets() {
         }
     }
     // Accept sufficiently large limits as well as rejecting small ones.
-    for src in [cycles.replace("10T", "10000T"), stack.replace("0x7FFC", "0x7F00")] {
+    for src in [
+        cycles.replace("10T", "10000T"),
+        stack.replace("0x7FFC", "0x7F00"),
+    ] {
         let prog = aun_front::compile_str(0, &src).expect("front");
-        compile_z80_sdasz80("budget_ok", &prog, CompileOptions::release()).expect("adequate budget");
+        compile_z80_sdasz80("budget_ok", &prog, CompileOptions::release())
+            .expect("adequate budget");
     }
 }
 
 #[test]
 fn z80_e2e_issue88_sdasz80_requires_external_budget_contracts() {
-    let source = |attr: &str, budget: u32| format!(r#"
+    let source = |attr: &str, budget: u32| {
+        format!(
+            r#"
         extern "asm" {{ {attr} fn ext(); }}
         #[budget({budget}T)] pub fn f() {{ ext(); }}
         pub fn main() {{ f(); }}
-    "#);
+    "#
+        )
+    };
     for attr in ["", "#[max_iters(8)]"] {
         let prog = aun_front::compile_str(0, &source(attr, 10000)).expect("front");
         let err = compile_z80_sdasz80("unknown", &prog, CompileOptions::release()).unwrap_err();
@@ -2558,15 +2667,19 @@ fn z80_e2e_issue88_sdasz80_requires_external_budget_contracts() {
     let prog = aun_front::compile_str(0, &source("#[wcet(1200T)]", 2000)).expect("front");
     compile_z80_sdasz80("contract", &prog, CompileOptions::release()).expect("WCET contract");
     // An unavailable external body must not make a declared stack limit look verified.
-    let src = format!(r#"
+    let src = format!(
+        r#"
         target t : z80 {{
             space MainRam @ 0x0100..0x7FFF;
             stack MainStack @ 0x7E00..0x7FFF;
         }}
         {}
-    "#, source("#[wcet(1200T)]", 2000));
+    "#,
+        source("#[wcet(1200T)]", 2000)
+    );
     let prog = aun_front::compile_str(0, &src).expect("front");
-    let (_, _, stack) = compile_z80_sdasz80("unknown_stack", &prog, CompileOptions::release()).unwrap();
+    let (_, _, stack) =
+        compile_z80_sdasz80("unknown_stack", &prog, CompileOptions::release()).unwrap();
     assert!(stack.max_stack_bytes.is_none());
     assert!(stack.unknowns.iter().any(|unknown| unknown.symbol == "ext"));
     // Without a declared budget, external assembly remains usable without a contract.
@@ -2593,16 +2706,23 @@ fn z80_e2e_issue86_nominal_enums_keep_integer_layout_and_asm_abi() {
     let p = aun_front::compile_str(0, src).expect("front");
     for opts in [CompileOptions::debug(), CompileOptions::release()] {
         let out = aun_z80::compile_z80_with_options(&p, &["_echo:\n ret\n"], opts).expect("z80");
-        let mut cpu = Z80::new(); let mut hal = MockHal::default();
+        let mut cpu = Z80::new();
+        let mut hal = MockHal::default();
         cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
             .copy_from_slice(&out.resident_bin);
         for g in &p.globals {
             if let Some(loc) = out.globals.iter().find(|o| o.name == g.name) {
-                cpu.ram[loc.addr as usize..loc.addr as usize + g.init.len()].copy_from_slice(&g.init);
+                cpu.ram[loc.addr as usize..loc.addr as usize + g.init.len()]
+                    .copy_from_slice(&g.init);
             }
         }
         cpu.call(&mut hal, out.symbols["main"], 0, 10000);
-        let r = out.globals.iter().find(|g| g.name == "RESULT").unwrap().addr;
+        let r = out
+            .globals
+            .iter()
+            .find(|g| g.name == "RESULT")
+            .unwrap()
+            .addr;
         assert_eq!(u16::from_le_bytes([cpu.read8(r), cpu.read8(r + 1)]), 265);
     }
 }
@@ -2843,7 +2963,8 @@ fn z80_e2e_issue161_size_goal_shares_resident_memzero_across_overlays() {
     // Execute on Z80 emulator: pre-fill RAM with 0xFF and verify all 3 resets zero the padding.
     let mut cpu = Z80::new();
     let mut hal = MockHal::default();
-    cpu.ram[out_size.code_origin as usize..out_size.code_origin as usize + out_size.resident_bin.len()]
+    cpu.ram[out_size.code_origin as usize
+        ..out_size.code_origin as usize + out_size.resident_bin.len()]
         .copy_from_slice(&out_size.resident_bin);
     for sym in ["A_STATE", "B_STATE", "C_STATE"] {
         let addr = out_size.symbols[sym] as usize;
@@ -2895,7 +3016,8 @@ fn z80_e2e_issue159_cross_unit_extern_static_exports_global_in_sdasz80() {
         "owner must not emit conflicting local equate STAGE_TEXT_BUF = 0xC600:\n{owner_sdas}"
     );
     assert!(
-        owner_sdas.contains(".globl  PUB_RAM") && owner_sdas.contains("PUB_RAM == __aun_ram + 0x0000"),
+        owner_sdas.contains(".globl  PUB_RAM")
+            && owner_sdas.contains("PUB_RAM == __aun_ram + 0x0000"),
         "owner must export relocatable pub static PUB_RAM:\n{owner_sdas}"
     );
     assert!(
@@ -3090,10 +3212,19 @@ fn z80_e2e_issue177_phase_a_asm_operands_labels_and_interpolation() {
     cpu.pc = out.code_origin;
     cpu.halted = false;
     while !cpu.halted {
-        assert!(cpu.steps < 50_000, "Z80 timeout on #177 Phase A:\n{}", out.asm_listing);
+        assert!(
+            cpu.steps < 50_000,
+            "Z80 timeout on #177 Phase A:\n{}",
+            out.asm_listing
+        );
         cpu.step(&mut hal);
     }
-    assert_eq!(cpu.hl(), 0x0313, "Z80 mismatch on #177 Phase A:\n{}", out.asm_listing);
+    assert_eq!(
+        cpu.hl(),
+        0x0313,
+        "Z80 mismatch on #177 Phase A:\n{}",
+        out.asm_listing
+    );
 }
 
 #[test]
@@ -3164,7 +3295,8 @@ fn z80_e2e_issue177_phase_c_naked_state_method_direct_dispatch() {
     let prog = aun_front::compile_str(0, src).expect("front compile #177 Phase C");
     let out = compile_z80(&prog).expect("z80 compile #177 Phase C");
     assert!(
-        out.asm_listing.contains("Game_disp_step_ball_fast:\n    jp Game__Stage1__step_ball_fast"),
+        out.asm_listing
+            .contains("Game_disp_step_ball_fast:\n    jp Game__Stage1__step_ball_fast"),
         "SMC dispatch vector must jump directly to #[naked] state impl:\n{}",
         out.asm_listing
     );
@@ -3183,10 +3315,19 @@ fn z80_e2e_issue177_phase_c_naked_state_method_direct_dispatch() {
     cpu.pc = out.code_origin;
     cpu.halted = false;
     while !cpu.halted {
-        assert!(cpu.steps < 50_000, "Z80 timeout on #177 Phase C:\n{}", out.asm_listing);
+        assert!(
+            cpu.steps < 50_000,
+            "Z80 timeout on #177 Phase C:\n{}",
+            out.asm_listing
+        );
         cpu.step(&mut hal);
     }
-    assert_eq!(cpu.hl(), 0x0E16, "Z80 mismatch on #177 Phase C:\n{}", out.asm_listing);
+    assert_eq!(
+        cpu.hl(),
+        0x0E16,
+        "Z80 mismatch on #177 Phase C:\n{}",
+        out.asm_listing
+    );
 }
 
 #[test]
@@ -3458,7 +3599,113 @@ fn z80_e2e_issue179_probe_blob_emits_overlay_pub_fn_aliases() {
     )
     .expect("reopened #179: probe_blob must emit overlay pub fn and #[export_name] aliases");
     assert!(
-        out.overlays.iter().any(|ov| ov.state_name == "Play::Stage1"),
+        out.overlays
+            .iter()
+            .any(|ov| ov.state_name == "Play::Stage1"),
         "expected Play::Stage1 overlay"
     );
+}
+
+#[test]
+fn z80_e2e_issue193_smc_dispatch_binds_directly_to_tail_called_extern_asm() {
+    let src = r#"
+        extern "asm" {
+            #[stack(2)]
+            #[wcet(20T)]
+            fn _asm_step_s1(x: u8 in A) -> u8 in A clobbers(A, F);
+            #[stack(2)]
+            #[wcet(20T)]
+            fn _asm_step_s2(x: u8 in A) -> u8 in A clobbers(A, F);
+        }
+
+        #[smc]
+        machine Stage {
+            state S1;
+            state S2;
+            transitions {
+                S1 -> S2;
+                S2 -> S1;
+            }
+            on S1 {
+                fn step(&mut self, x: u8) -> u8 {
+                    _asm_step_s1(x)
+                }
+            }
+            on S2 {
+                #[naked]
+                #[stack(2)]
+                #[wcet(20T)]
+                fn step(x: u8 in A) -> u8 in A clobbers(A, F) {
+                    asm!("jp {_asm_step_s2}\n");
+                }
+            }
+        }
+
+        static mut G_STAGE: Stage;
+
+        pub fn main() -> u8 {
+            G_STAGE = Stage::new();
+            let a: u8 = G_STAGE.step(10u8); // S1: 10 + 1 = 11
+            if a != 11u8 { return 1u8; }
+            G_STAGE.goto(S2);
+            let b: u8 = G_STAGE.step(10u8); // S2: 10 + 5 = 15
+            if b != 15u8 { return 2u8; }
+            G_STAGE.goto(S1);
+            let c: u8 = G_STAGE.step(20u8); // S1: 20 + 1 = 21
+            if c != 21u8 { return 3u8; }
+            0u8
+        }
+    "#;
+    let ext = aun_z80::ExternalAsm {
+        name: "stage_ext.s".to_string(),
+        source: r#"
+            .area _CODE
+            .globl _asm_step_s1
+            .globl _asm_step_s2
+        _asm_step_s1::
+            inc a
+            ret
+        _asm_step_s2::
+            add a, #5
+            ret
+        "#
+        .to_string(),
+        owner_state: None,
+        is_startup: false,
+    };
+    let prog = aun_front::compile_str(0, src).expect("front compile #193");
+    let out = aun_z80::compile_z80_with_external_asms(&prog, &[ext], CompileOptions::release())
+        .expect("z80 compile #193");
+    assert!(
+        out.asm_listing
+            .contains("Stage_disp_step:\n    jp _asm_step_s1"),
+        "issue #193: initial SMC dispatch vector must jump directly to _asm_step_s1:\n{}",
+        out.asm_listing
+    );
+    assert!(
+        !out.asm_listing.contains("Stage__S1__step:")
+            && !out.asm_listing.contains("Stage__S2__step:"),
+        "issue #193: redundant 3-byte forwarding stubs must be omitted:\n{}",
+        out.asm_listing
+    );
+    assert!(
+        out.asm_listing.contains("_asm_step_s2"),
+        "issue #193: SMC transition/table must reference _asm_step_s2 directly:\n{}",
+        out.asm_listing
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.pc = out.code_origin;
+    cpu.sp = 0xBFFF;
+    cpu.write8(0xFFFF, 0x76);
+    cpu.push16(0xFFFF);
+    cpu.halted = false;
+    while !cpu.halted {
+        assert!(cpu.steps < 50_000, "Z80 timeout on #193");
+        cpu.step(&mut hal);
+    }
+    assert_eq!(cpu.a, 0, "issue #193 runtime failed at step {}", cpu.a);
 }
