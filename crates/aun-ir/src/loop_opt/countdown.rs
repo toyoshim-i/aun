@@ -1,6 +1,6 @@
 use super::*;
-use aun_ir::cfg::Cfg;
-use aun_ir::*;
+use crate::cfg::Cfg;
+use crate::*;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// Rotates top-tested natural loops whose header contains only pure compare instructions
@@ -221,7 +221,7 @@ pub fn rotate_counted_loops(func: &mut IrFunction) -> bool {
     any_changed
 }
 
-pub(super) fn remove_dead_unreachable_blocks(func: &mut IrFunction) {
+pub fn remove_dead_unreachable_blocks(func: &mut IrFunction) {
     if func.blocks.is_empty() {
         return;
     }
@@ -229,12 +229,7 @@ pub(super) fn remove_dead_unreachable_blocks(func: &mut IrFunction) {
     func.blocks.retain(|bb| cfg.is_reachable(bb.id));
 }
 
-pub(super) fn slot_live_out_at_exit(
-    func: &IrFunction,
-    cfg: &Cfg,
-    exit_bb: BlockId,
-    slot: SlotId,
-) -> bool {
+pub fn slot_live_out_at_exit(func: &IrFunction, cfg: &Cfg, exit_bb: BlockId, slot: SlotId) -> bool {
     let bb_idx_map: HashMap<BlockId, usize> = func
         .blocks
         .iter()
@@ -274,7 +269,7 @@ pub(super) fn slot_live_out_at_exit(
     false
 }
 
-pub(super) fn collect_loop_exit_blocks(cfg: &Cfg, body: &BTreeSet<BlockId>) -> Vec<BlockId> {
+pub fn collect_loop_exit_blocks(cfg: &Cfg, body: &BTreeSet<BlockId>) -> Vec<BlockId> {
     let mut exits = Vec::new();
     for &bid in body {
         for &succ in cfg.succs(bid) {
@@ -286,7 +281,7 @@ pub(super) fn collect_loop_exit_blocks(cfg: &Cfg, body: &BTreeSet<BlockId>) -> V
     exits
 }
 
-pub(super) fn slot_live_out_at_any_exit(
+pub fn slot_live_out_at_any_exit(
     func: &IrFunction,
     cfg: &Cfg,
     body: &BTreeSet<BlockId>,
@@ -827,7 +822,7 @@ pub fn convert_trip_counters_to_countdown(func: &mut IrFunction) -> bool {
 /// Computes a conservative unsigned `[lo, hi]` range for a `u16` SSA value using local
 /// definitions (constants, `u8 -> u16` casts, masks, remainders, right shifts, and
 /// `end - start` differences).
-pub(super) fn prove_u16_val_range(
+pub fn prove_u16_val_range(
     func: &IrFunction,
     v: ValueId,
     defs: &HashMap<ValueId, IrInst>,

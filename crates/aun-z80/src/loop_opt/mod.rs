@@ -3,24 +3,16 @@
 //! Runs after target-independent `aun-ir` optimization and before `ProgramAnalysis` /
 //! Uchiguri static RAM allocation so transformations keep exact IR semantics and scratch liveness.
 
-mod countdown;
-mod countdown_u16;
 mod local_ssa;
 mod mem_coalesce;
-mod osr_byte_copy;
-mod reassoc_shift;
 
 #[cfg(test)]
 mod tests;
 
 pub use aun_ir::loop_opt::*;
 use aun_ir::*;
-pub use countdown::*;
-pub use countdown_u16::*;
 pub use local_ssa::*;
 pub use mem_coalesce::*;
-pub use osr_byte_copy::*;
-pub use reassoc_shift::*;
 
 /// Target-independent MIR loop and SSA pre-lowering passes (Phase 1 common group,
 /// staged here before lifting into `aun-ir` one pass at a time).

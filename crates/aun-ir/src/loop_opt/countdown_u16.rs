@@ -1,6 +1,6 @@
 use super::*;
-use aun_ir::cfg::Cfg;
-use aun_ir::*;
+use crate::cfg::Cfg;
+use crate::*;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// Converts dead count-up `u16` induction variables (`i = start; i < limit; i += 1`) into

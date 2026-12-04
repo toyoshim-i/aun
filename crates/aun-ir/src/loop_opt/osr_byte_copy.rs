@@ -1,6 +1,6 @@
 use super::*;
-use aun_ir::cfg::Cfg;
-use aun_ir::*;
+use crate::cfg::Cfg;
+use crate::*;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// Lowers call-free byte-slice / byte-array copy loops with a `u8` column cap (`col < limit`,

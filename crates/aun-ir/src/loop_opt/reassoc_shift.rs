@@ -1,6 +1,6 @@
 use super::*;
-use aun_ir::cfg::Cfg;
-use aun_ir::*;
+use crate::cfg::Cfg;
+use crate::*;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// Reassociates `(root + const_k) + var_idx` into `FieldAddr(root + var_idx, const_k)` when
