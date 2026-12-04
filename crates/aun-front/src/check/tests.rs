@@ -794,6 +794,28 @@ fn ch559_mcs51_target_spaces_isr_using_extern_and_guards() {
             "expected `{expected_err}` error for `{bad_src}`, got: {errs:?}"
         );
     }
+
+    // #44: resident MCS-51 RAM spaces (Data, IData, XData) allow non-zero static mut initializers.
+    let xdata_init_src = r#"
+        target ch559 : mcs51 {
+            space Data  : data  @ 0x08..0x7F;
+            space IData : idata @ 0x80..0xFF;
+            space XData : xdata @ 0x0000..0x17FF;
+            stack IStack @ 0x80..0xFF;
+        }
+        static mut XBUF: [u8; 4] in XData = [0x11, 0x22, 0x33, 0x44];
+        static mut XVAL: u16 in XData = 0xBEEFu16;
+        pub fn main() {
+            XBUF[0] = (XVAL & 0xFFu16) as u8;
+        }
+    "#;
+    let f = Parser::parse_str(0, xdata_init_src).unwrap();
+    let prog =
+        Checker::check_and_lower(&f).expect("resident XData non-zero static mut should succeed");
+    let xbuf = prog.globals.iter().find(|g| g.name == "XBUF").unwrap();
+    assert_eq!(xbuf.init, vec![0x11, 0x22, 0x33, 0x44]);
+    let xval = prog.globals.iter().find(|g| g.name == "XVAL").unwrap();
+    assert_eq!(xval.init, vec![0xEF, 0xBE]);
 }
 
 #[test]

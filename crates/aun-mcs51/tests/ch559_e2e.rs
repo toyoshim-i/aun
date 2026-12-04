@@ -1,6 +1,6 @@
 //! End-to-end CH559 / E8051 simulator tests verifying Aun -> MCS-51 codegen on `sim559`.
 
-use aun_mcs51::{compile_mcs51, CompileOptions, Mcs51Output};
+use aun_mcs51::{CompileOptions, Mcs51Output, compile_mcs51};
 use sim559::sim::{RunConfig, Simulator, StopReason};
 
 fn compile_and_run_ch559(src: &str, max_cycles: u64, release: bool) -> (Mcs51Output, Simulator) {
@@ -414,7 +414,11 @@ fn ch559_e2e_fixed_cast_scaling() {
     for release in [false, true] {
         let (_out, sim) = compile_and_run_ch559(src, 200_000, release);
         for i in 0..12 {
-            assert_eq!(sim.memory.xram[0x0500 + i], 1, "mismatch at {i} (release={release})");
+            assert_eq!(
+                sim.memory.xram[0x0500 + i],
+                1,
+                "mismatch at {i} (release={release})"
+            );
         }
     }
 }
@@ -584,11 +588,7 @@ fn ch559_e2e_issue104_child_machine_on_exit_and_pool_free() {
         assert_eq!(
             &sim.memory.xram[0x0600..0x0600 + len],
             &[
-                21, 22, 23, 24, 90,
-                26, 92,
-                93, 25, 91,
-                28, 21, 22, 23, 90, 27,
-                24, 25, 26,
+                21, 22, 23, 24, 90, 26, 92, 93, 25, 91, 28, 21, 22, 23, 90, 27, 24, 25, 26,
             ],
             "ch559 issue104 mismatch (release={release})"
         );
@@ -727,5 +727,259 @@ fn ch559_e2e_issue83_saturating_arithmetic() {
         for (idx, &val) in x.iter().enumerate().take(27).skip(12) {
             assert_eq!(val, 1, "check OUT_X[{idx}] failed (release={release})");
         }
+    }
+}
+
+#[test]
+fn ch559_e2e_issue44_xdata_init_and_32bit_mul_div() {
+    let src = r#"
+        target ch559 : mcs51 {
+            space Data  : data  @ 0x08..0x7F;
+            space IData : idata @ 0x80..0xFF;
+            space XData : xdata @ 0x0000..0x17FF;
+            space Sfr   : sfr   @ 0x80..0xFF;
+            space Bit   : bit   @ 0x80..0xFF;
+            stack IStack @ 0x80..0xFF;
+        }
+
+        static mut XCFG: [u8; 4] in XData = [0x11, 0x22, 0x33, 0x44];
+        static mut XVAL: u16 in XData = 0xBEEFu16;
+        static mut IN_U32: [u32; 4] in XData = [48_000_000u32, 115_200u32, 0x0001_2345u32, 0x0000_0067u32];
+        static mut OUT_X: [u8; 16] in XData @ 0x0100;
+
+        pub fn main() {
+            // 1. Resident XData non-zero static mut initializers
+            OUT_X[0] = XCFG[0];
+            OUT_X[1] = XCFG[3];
+            OUT_X[2] = (XVAL & 0xFFu16) as u8;
+            OUT_X[3] = (XVAL >> 8u16) as u8;
+
+            // 2. Unsigned 32-bit div/rem (FREQ_SYS / baud)
+            let freq: u32 = IN_U32[0];
+            let baud: u32 = IN_U32[1];
+            let q_uart: u32 = freq / baud; // 416 = 0x01A0
+            let r_uart: u32 = freq % baud; // 76800 = 0x0001_2C00
+            OUT_X[4] = if q_uart == 416u32 { 1u8 } else { 0u8 };
+            OUT_X[5] = if r_uart == 76_800u32 { 1u8 } else { 0u8 };
+
+            // 3. Unsigned 32-bit mul (runtime operands so not constant-folded)
+            let prod: u32 = IN_U32[2] *% IN_U32[3]; // 0x0075_30C3
+            OUT_X[6] = if prod == 0x0075_30C3u32 { 1u8 } else { 0u8 };
+
+            // 4. Unsigned 32-bit div/rem with MSB-set divisor
+            let z_u32: u32 = (XCFG[0] -% 0x11u8) as u32;
+            let big: u32 = 0xFFFF_FFFFu32 -% z_u32;
+            let msb_div: u32 = 0x8000_0001u32 +% z_u32;
+            OUT_X[7] = if (big / msb_div) == 1u32 { 1u8 } else { 0u8 };
+            OUT_X[8] = if (big % msb_div) == 0x7FFF_FFFEu32 { 1u8 } else { 0u8 };
+
+            // 5. Signed 32-bit div/rem across all 4 sign combinations
+            let zero: i32 = (XCFG[0] -% 0x11u8) as i32;
+            let pos_n: i32 = 1_000_000i32 +% zero;
+            let neg_n: i32 = -1_000_000i32 +% zero;
+            let pos_d: i32 = 333i32 +% zero;
+            let neg_d: i32 = -333i32 +% zero;
+            OUT_X[9]  = if (neg_n / pos_d) == -3003i32 { 1u8 } else { 0u8 };
+            OUT_X[10] = if (neg_n % pos_d) == -1i32    { 1u8 } else { 0u8 };
+            OUT_X[11] = if (pos_n / neg_d) == -3003i32 { 1u8 } else { 0u8 };
+            OUT_X[12] = if (pos_n % neg_d) == 1i32     { 1u8 } else { 0u8 };
+            OUT_X[13] = if (neg_n / neg_d) == 3003i32  { 1u8 } else { 0u8 };
+            OUT_X[14] = if (neg_n % neg_d) == -1i32    { 1u8 } else { 0u8 };
+        }
+    "#;
+
+    for release in [false, true] {
+        let (_out, sim) = compile_and_run_ch559(src, 500_000, release);
+        let x = &sim.memory.xram[0x0100..0x010F];
+        assert_eq!(x[0], 0x11, "XCFG[0] (release={release})");
+        assert_eq!(x[1], 0x44, "XCFG[3] (release={release})");
+        assert_eq!(x[2], 0xEF, "XVAL lo (release={release})");
+        assert_eq!(x[3], 0xBE, "XVAL hi (release={release})");
+        for (idx, &val) in x.iter().enumerate().take(15).skip(4) {
+            assert_eq!(val, 1, "OUT_X[{idx}] failed (release={release})");
+        }
+    }
+}
+
+#[test]
+fn ch559_e2e_issue44_call_indirect_and_multi_arg_extern() {
+    let src = r#"
+        target ch559 : mcs51 {
+            space Data  : data  @ 0x08..0x7F;
+            space IData : idata @ 0x80..0xFF;
+            space XData : xdata @ 0x0000..0x17FF;
+            space Sfr   : sfr   @ 0x80..0xFF;
+            space Bit   : bit   @ 0x80..0xFF;
+            stack IStack @ 0x80..0xFF;
+        }
+
+        type CombineFn = extern "asm" fn(a_in: u8 in a, p_in: u16 in dptr, k_in: u8 in r7) -> u16 in dptr;
+
+        extern "asm" {
+            fn combine_regs(a_in: u8 in a, p_in: u16 in dptr, k_in: u8 in r7) -> u16 in dptr;
+            fn add_u32_ext(v: u32 in r2r3r4r5, inc_v: u8 in a) -> u32 in r2r3r4r5;
+        }
+
+        // Provide the asm targets via inline assembly in naked exported wrappers.
+        #[export_name = "_combine_regs"]
+        #[naked]
+        pub unsafe fn asm_combine_regs() {
+            asm!(
+                "add a, dpl",
+                "mov dpl, a",
+                "mov a, dph",
+                "addc a, #0x00",
+                "mov dph, a",
+                "mov a, dpl",
+                "add a, r7",
+                "mov dpl, a",
+                "mov a, dph",
+                "addc a, #0x00",
+                "mov dph, a",
+                "ret"
+            );
+        }
+
+        #[export_name = "_add_u32_ext"]
+        #[naked]
+        pub unsafe fn asm_add_u32_ext() {
+            asm!(
+                "add a, r2",
+                "mov r2, a",
+                "mov a, r3",
+                "addc a, #0x00",
+                "mov r3, a",
+                "mov a, r4",
+                "addc a, #0x00",
+                "mov r4, a",
+                "mov a, r5",
+                "addc a, #0x00",
+                "mov r5, a",
+                "ret"
+            );
+        }
+
+        static mut XARGS_U8: [u8; 4] in XData = [0x30, 0x05, 0x07, 0x00];
+        static mut XARG_U16: u16 in XData = 0x12F0u16;
+        static mut XARG_U32: u32 in XData = 0x0001_FFFEu32;
+        static mut OUT_X: [u8; 8] in XData @ 0x0100;
+
+        pub fn main() {
+            // 1. Direct multi-arg ExternCall: (0x30 + 0x12F0 + 0x05) = 0x1325
+            let r1: u16 = unsafe { combine_regs(XARGS_U8[0], XARG_U16, XARGS_U8[1]) };
+            OUT_X[0] = (r1 & 0xFFu16) as u8;
+            OUT_X[1] = (r1 >> 8u16) as u8;
+
+            // 2. Typed FnPtr CallIndirect to the same multi-arg routine: (0x07 + 0x12F0 + 0x05) = 0x12FC
+            let fp: CombineFn = combine_regs;
+            let r2: u16 = unsafe { fp(XARGS_U8[2], XARG_U16, XARGS_U8[1]) };
+            OUT_X[2] = (r2 & 0xFFu16) as u8;
+            OUT_X[3] = (r2 >> 8u16) as u8;
+
+            // 3. Multi-arg ExternCall with u32 in r2r3r4r5 + u8 in a: 0x0001_FFFE + 5 = 0x0002_0003
+            let r3: u32 = unsafe { add_u32_ext(XARG_U32, XARGS_U8[1]) };
+            OUT_X[4] = if r3 == 0x0002_0003u32 { 1u8 } else { 0u8 };
+        }
+    "#;
+
+    for release in [false, true] {
+        let (_out, sim) = compile_and_run_ch559(src, 200_000, release);
+        let x = &sim.memory.xram[0x0100..0x0105];
+        assert_eq!(
+            u16::from_le_bytes([x[0], x[1]]),
+            0x1325,
+            "direct extern call (release={release})"
+        );
+        assert_eq!(
+            u16::from_le_bytes([x[2], x[3]]),
+            0x12FC,
+            "indirect fn ptr call (release={release})"
+        );
+        assert_eq!(x[4], 1, "u32 extern call (release={release})");
+    }
+}
+
+#[test]
+fn ch559_e2e_issue44_reentrant_recursion_and_isr_sharing() {
+    let src = r#"
+        target ch559 : mcs51 {
+            space Data  : data  @ 0x08..0x7F;
+            space IData : idata @ 0x80..0xFF;
+            space XData : xdata @ 0x0000..0x17FF;
+            space Sfr   : sfr   @ 0x80..0xFF;
+            space Bit   : bit   @ 0x80..0xFF;
+            stack IStack @ 0x80..0xFF;
+            interrupt_controller Ch559Int {
+                disable => asm!("clr EA");
+                enable  => asm!("setb EA");
+                source Timer0 @ irq(1);
+            }
+        }
+
+        volatile static mut TMOD: u8 in Sfr @ 0x89;
+        volatile static mut TL0: u8 in Sfr @ 0x8A;
+        volatile static mut TH0: u8 in Sfr @ 0x8C;
+        volatile static mut TR0: bool in Bit @ 0x8C;
+        volatile static mut ET0: bool in Bit @ 0xA9;
+        volatile static mut EA: bool in Bit @ 0xAF;
+
+        static mut ISR_VAL: u8 in Data = 0u8;
+        static mut OUT_X: [u8; 8] in XData @ 0x0100;
+
+        #[reentrant(max_depth = 8)]
+        fn fib(n: u8) -> u16 {
+            if n <= 1u8 {
+                n as u16
+            } else {
+                fib(n -% 1u8) +% fib(n -% 2u8)
+            }
+        }
+
+        #[reentrant(max_depth = 2)]
+        fn shared_step(x: u8) -> u8 {
+            let t: u8 = x *% 3u8;
+            t +% 1u8
+        }
+
+        #[interrupt(Timer0, using(1))]
+        fn on_timer0() {
+            TR0 = false;
+            ISR_VAL = shared_step(9u8); // 28
+        }
+
+        pub fn main() {
+            // 1. Double recursion via IStack reentrant frames
+            let f6: u16 = fib(6u8); // 8
+            let f7: u16 = fib(7u8); // 13
+            OUT_X[0] = f6 as u8;
+            OUT_X[1] = f7 as u8;
+
+            // 2. Shared reentrant function between main and Timer0 ISR
+            TMOD = 0x01u8;
+            TH0 = 0xFFu8;
+            TL0 = 0xD0u8;
+            ET0 = true;
+            TR0 = true;
+            EA = true;
+
+            let mut acc: u8 = 0u8;
+            let mut i: u8 = 0u8;
+            while i < 10u8 {
+                acc = shared_step(i);
+                i = i +% 1u8;
+            }
+            EA = false;
+            OUT_X[2] = acc;     // shared_step(9) = 28
+            OUT_X[3] = ISR_VAL; // 28
+        }
+    "#;
+
+    for release in [false, true] {
+        let (_out, sim) = compile_and_run_ch559(src, 400_000, release);
+        let x = &sim.memory.xram[0x0100..0x0104];
+        assert_eq!(x[0], 8, "fib(6) (release={release})");
+        assert_eq!(x[1], 13, "fib(7) (release={release})");
+        assert_eq!(x[2], 28, "main shared_step(9) (release={release})");
+        assert_eq!(x[3], 28, "ISR shared_step(9) (release={release})");
     }
 }

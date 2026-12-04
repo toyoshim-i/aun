@@ -186,7 +186,12 @@ impl<'a> Codegen<'a> {
         }
     }
 
-    pub(super) fn emit_store_const_to_ptr_u16(&mut self, sp: PtrSpace, tl: Option<SlotRegion>, v: u16) {
+    pub(super) fn emit_store_const_to_ptr_u16(
+        &mut self,
+        sp: PtrSpace,
+        tl: Option<SlotRegion>,
+        v: u16,
+    ) {
         let sreg = SlotRegion::Data(0x06); // temporarily hold R6:R7 only inside direct stores? Better use push/store directly!
         let _ = sreg;
         writeln!(self.asm, "    mov a, #0x{:02X}", (v & 0xFF) as u8).unwrap();
@@ -712,18 +717,15 @@ impl<'a> Codegen<'a> {
                             self.emit_load_region_byte_a(rloc, i);
                             writeln!(self.asm, "    push acc").unwrap();
                         }
-                        if !signed {
-                            self.used_helpers.insert("__aun_udiv32");
-                            writeln!(self.asm, "    lcall __aun_udiv32").unwrap();
-                        } else {
-                            self.used_helpers.insert("__aun_sdiv32");
-                            writeln!(self.asm, "    lcall __aun_sdiv32").unwrap();
-                        }
-                        if is_rem {
-                            self.emit_store_region_n_from_regs(dloc, 4, R4);
-                        } else {
-                            self.emit_store_region_n_from_regs(dloc, 4, R2);
-                        }
+                        let helper = match (signed, is_rem) {
+                            (false, false) => "__aun_udiv32",
+                            (false, true) => "__aun_urem32",
+                            (true, false) => "__aun_sdiv32",
+                            (true, true) => "__aun_srem32",
+                        };
+                        self.used_helpers.insert(helper);
+                        writeln!(self.asm, "    lcall {helper}").unwrap();
+                        self.emit_store_region_n_from_regs(dloc, 4, R2);
                     }
                     _ => return Err(format!("unsupported div width {sz}")),
                 }
@@ -994,7 +996,8 @@ impl<'a> Codegen<'a> {
             )
             .unwrap();
         }
-        if self.used_helpers.contains("__aun_udiv16") || self.used_helpers.contains("__aun_sdiv16") {
+        if self.used_helpers.contains("__aun_udiv16") || self.used_helpers.contains("__aun_sdiv16")
+        {
             // R2:R3 / R4:R5 -> R2:R3 = quotient, R4:R5 = remainder
             // Uses restoring 16-iteration shift-subtract with divisor in R0:R1? No, push R4/R5 or put divisor in B/SP?
             // Safe bank-independent scratch: save dividend in R2:R3, divisor on stack (`push r4; push r5`), use B? Better:
@@ -1335,18 +1338,359 @@ impl<'a> Codegen<'a> {
             )
             .unwrap();
         }
-        // Minimal 32-bit helpers are rarely needed; support `__aun_mul32`/`udiv32`/`sdiv32` using stack cleanly if emitted.
+        // Bank-independent 32-bit multiply/divide/remainder helpers.
+        // Calling convention: lhs in R2:R3:R4:R5 (LSB..MSB), rhs pushed onto IStack (rhs0..rhs3).
+        // Callee pops the 4 rhs bytes and returns result in R2:R3:R4:R5.
         if self.used_helpers.contains("__aun_mul32") {
-            // Stub/basic shift-add 32-bit mul via stack pop of rhs0..3 if ever needed:
             writeln!(
                 self.asm,
                 "\n__aun_mul32:\n\
+                 mov a, r2\n\
+                 push acc\n\
+                 mov a, r3\n\
+                 push acc\n\
+                 mov a, r4\n\
+                 push acc\n\
+                 mov a, r5\n\
+                 push acc\n\
+                 mov r2, #0x00\n\
+                 mov r3, #0x00\n\
+                 mov r4, #0x00\n\
+                 mov r5, #0x00\n\
+                 mov r6, #0x20\n\
+                 __m32_lp:\n\
+                 mov a, sp\n\
+                 add a, #0xFA\n\
+                 mov r0, a\n\
+                 clr c\n\
+                 mov a, @r0\n\
+                 rrc a\n\
+                 mov @r0, a\n\
+                 dec r0\n\
+                 mov a, @r0\n\
+                 rrc a\n\
+                 mov @r0, a\n\
+                 dec r0\n\
+                 mov a, @r0\n\
+                 rrc a\n\
+                 mov @r0, a\n\
+                 dec r0\n\
+                 mov a, @r0\n\
+                 rrc a\n\
+                 mov @r0, a\n\
+                 jnc __m32_sk\n\
+                 mov a, sp\n\
+                 add a, #0xFD\n\
+                 mov r1, a\n\
+                 mov a, r2\n\
+                 add a, @r1\n\
+                 mov r2, a\n\
+                 inc r1\n\
+                 mov a, r3\n\
+                 addc a, @r1\n\
+                 mov r3, a\n\
+                 inc r1\n\
+                 mov a, r4\n\
+                 addc a, @r1\n\
+                 mov r4, a\n\
+                 inc r1\n\
+                 mov a, r5\n\
+                 addc a, @r1\n\
+                 mov r5, a\n\
+                 __m32_sk:\n\
+                 mov a, sp\n\
+                 add a, #0xFD\n\
+                 mov r1, a\n\
+                 clr c\n\
+                 mov a, @r1\n\
+                 rlc a\n\
+                 mov @r1, a\n\
+                 inc r1\n\
+                 mov a, @r1\n\
+                 rlc a\n\
+                 mov @r1, a\n\
+                 inc r1\n\
+                 mov a, @r1\n\
+                 rlc a\n\
+                 mov @r1, a\n\
+                 inc r1\n\
+                 mov a, @r1\n\
+                 rlc a\n\
+                 mov @r1, a\n\
+                 djnz r6, __m32_lp\n\
+                 dec sp\n\
+                 dec sp\n\
+                 dec sp\n\
+                 dec sp\n\
                  pop dph\n\
                  pop dpl\n\
+                 dec sp\n\
+                 dec sp\n\
+                 dec sp\n\
+                 dec sp\n\
+                 push dpl\n\
+                 push dph\n\
+                 ret"
+            )
+            .unwrap();
+        }
+        let need_udiv32 = self.used_helpers.contains("__aun_udiv32")
+            || self.used_helpers.contains("__aun_urem32")
+            || self.used_helpers.contains("__aun_sdiv32")
+            || self.used_helpers.contains("__aun_srem32");
+        if need_udiv32 {
+            // Unsigned 32/32 division & remainder (bank-independent).
+            // __aun_udiv32 returns quotient in R2:R3:R4:R5; __aun_urem32 returns remainder in R2:R3:R4:R5.
+            writeln!(
+                self.asm,
+                "\n__aun_udiv32:\n\
+                 mov b, #0x00\n\
+                 sjmp __aun_udiv32_common\n\
+                 __aun_urem32:\n\
+                 mov b, #0x01\n\
+                 __aun_udiv32_common:\n\
+                 clr a\n\
+                 push acc\n\
+                 push acc\n\
+                 push acc\n\
+                 push acc\n\
+                 mov r6, #0x20\n\
+                 __ud32_lp:\n\
+                 mov a, sp\n\
+                 add a, #0xFD\n\
+                 mov r0, a\n\
+                 clr c\n\
+                 mov a, r2\n\
+                 rlc a\n\
+                 mov r2, a\n\
+                 mov a, r3\n\
+                 rlc a\n\
+                 mov r3, a\n\
+                 mov a, r4\n\
+                 rlc a\n\
+                 mov r4, a\n\
+                 mov a, r5\n\
+                 rlc a\n\
+                 mov r5, a\n\
+                 mov a, @r0\n\
+                 rlc a\n\
+                 mov @r0, a\n\
+                 inc r0\n\
+                 mov a, @r0\n\
+                 rlc a\n\
+                 mov @r0, a\n\
+                 inc r0\n\
+                 mov a, @r0\n\
+                 rlc a\n\
+                 mov @r0, a\n\
+                 inc r0\n\
+                 mov a, @r0\n\
+                 rlc a\n\
+                 mov @r0, a\n\
+                 jc __ud32_sub\n\
+                 mov a, sp\n\
+                 add a, #0xFD\n\
+                 mov r0, a\n\
+                 mov a, sp\n\
+                 add a, #0xF7\n\
+                 mov r1, a\n\
+                 clr c\n\
+                 mov a, @r0\n\
+                 subb a, @r1\n\
+                 inc r0\n\
+                 inc r1\n\
+                 mov a, @r0\n\
+                 subb a, @r1\n\
+                 inc r0\n\
+                 inc r1\n\
+                 mov a, @r0\n\
+                 subb a, @r1\n\
+                 inc r0\n\
+                 inc r1\n\
+                 mov a, @r0\n\
+                 subb a, @r1\n\
+                 jc __ud32_sk\n\
+                 __ud32_sub:\n\
+                 mov a, sp\n\
+                 add a, #0xFD\n\
+                 mov r0, a\n\
+                 mov a, sp\n\
+                 add a, #0xF7\n\
+                 mov r1, a\n\
+                 clr c\n\
+                 mov a, @r0\n\
+                 subb a, @r1\n\
+                 mov @r0, a\n\
+                 inc r0\n\
+                 inc r1\n\
+                 mov a, @r0\n\
+                 subb a, @r1\n\
+                 mov @r0, a\n\
+                 inc r0\n\
+                 inc r1\n\
+                 mov a, @r0\n\
+                 subb a, @r1\n\
+                 mov @r0, a\n\
+                 inc r0\n\
+                 inc r1\n\
+                 mov a, @r0\n\
+                 subb a, @r1\n\
+                 mov @r0, a\n\
+                 inc r2\n\
+                 __ud32_sk:\n\
+                 djnz r6, __ud32_lp\n\
+                 mov a, b\n\
+                 jz __ud32_ret_q\n\
+                 pop acc\n\
+                 mov r5, a\n\
+                 pop acc\n\
+                 mov r4, a\n\
+                 pop acc\n\
+                 mov r3, a\n\
+                 pop acc\n\
+                 mov r2, a\n\
+                 sjmp __ud32_fin\n\
+                 __ud32_ret_q:\n\
+                 dec sp\n\
+                 dec sp\n\
+                 dec sp\n\
+                 dec sp\n\
+                 __ud32_fin:\n\
+                 pop dph\n\
+                 pop dpl\n\
+                 dec sp\n\
+                 dec sp\n\
+                 dec sp\n\
+                 dec sp\n\
+                 push dpl\n\
+                 push dph\n\
+                 ret"
+            )
+            .unwrap();
+        }
+        let need_sdiv32 = self.used_helpers.contains("__aun_sdiv32")
+            || self.used_helpers.contains("__aun_srem32");
+        if need_sdiv32 {
+            // Signed 32/32 division & remainder (bank-independent).
+            // Quotient sign = sign(lhs) ^ sign(rhs); remainder sign = sign(lhs).
+            writeln!(
+                self.asm,
+                "\n__aun_sdiv32:\n\
+                 mov b, #0x00\n\
+                 sjmp __aun_sdiv32_common\n\
+                 __aun_srem32:\n\
+                 mov b, #0x01\n\
+                 __aun_sdiv32_common:\n\
+                 mov a, sp\n\
+                 add a, #0xFE\n\
+                 mov r0, a\n\
+                 mov a, b\n\
+                 jnz __sd32_rem_sgn\n\
+                 mov a, r5\n\
+                 xrl a, @r0\n\
+                 sjmp __sd32_save_sgn\n\
+                 __sd32_rem_sgn:\n\
+                 mov a, r5\n\
+                 __sd32_save_sgn:\n\
+                 anl a, #0x80\n\
+                 push b\n\
+                 push acc\n\
+                 mov a, r5\n\
+                 jnb ACC.7, __sd32_p1\n\
+                 setb c\n\
+                 mov a, r2\n\
+                 cpl a\n\
+                 addc a, #0x00\n\
+                 mov r2, a\n\
+                 mov a, r3\n\
+                 cpl a\n\
+                 addc a, #0x00\n\
+                 mov r3, a\n\
+                 mov a, r4\n\
+                 cpl a\n\
+                 addc a, #0x00\n\
+                 mov r4, a\n\
+                 mov a, r5\n\
+                 cpl a\n\
+                 addc a, #0x00\n\
+                 mov r5, a\n\
+                 __sd32_p1:\n\
+                 mov a, sp\n\
+                 add a, #0xFC\n\
+                 mov r1, a\n\
+                 mov a, sp\n\
+                 add a, #0xF9\n\
+                 mov r0, a\n\
+                 mov a, @r1\n\
+                 jnb ACC.7, __sd32_push_pos\n\
+                 setb c\n\
+                 mov a, @r0\n\
+                 cpl a\n\
+                 addc a, #0x00\n\
+                 push acc\n\
+                 inc r0\n\
+                 mov a, @r0\n\
+                 cpl a\n\
+                 addc a, #0x00\n\
+                 push acc\n\
+                 inc r0\n\
+                 mov a, @r0\n\
+                 cpl a\n\
+                 addc a, #0x00\n\
+                 push acc\n\
+                 inc r0\n\
+                 mov a, @r0\n\
+                 cpl a\n\
+                 addc a, #0x00\n\
+                 push acc\n\
+                 sjmp __sd32_call\n\
+                 __sd32_push_pos:\n\
+                 mov a, @r0\n\
+                 push acc\n\
+                 inc r0\n\
+                 mov a, @r0\n\
+                 push acc\n\
+                 inc r0\n\
+                 mov a, @r0\n\
+                 push acc\n\
+                 inc r0\n\
+                 mov a, @r0\n\
+                 push acc\n\
+                 __sd32_call:\n\
+                 mov a, b\n\
+                 jnz __sd32_do_rem\n\
+                 lcall __aun_udiv32\n\
+                 sjmp __sd32_after\n\
+                 __sd32_do_rem:\n\
+                 lcall __aun_urem32\n\
+                 __sd32_after:\n\
                  pop acc\n\
                  pop b\n\
-                 pop 0x06\n\
-                 pop 0x07\n\
+                 jz __sd32_dn\n\
+                 setb c\n\
+                 mov a, r2\n\
+                 cpl a\n\
+                 addc a, #0x00\n\
+                 mov r2, a\n\
+                 mov a, r3\n\
+                 cpl a\n\
+                 addc a, #0x00\n\
+                 mov r3, a\n\
+                 mov a, r4\n\
+                 cpl a\n\
+                 addc a, #0x00\n\
+                 mov r4, a\n\
+                 mov a, r5\n\
+                 cpl a\n\
+                 addc a, #0x00\n\
+                 mov r5, a\n\
+                 __sd32_dn:\n\
+                 pop dph\n\
+                 pop dpl\n\
+                 dec sp\n\
+                 dec sp\n\
+                 dec sp\n\
+                 dec sp\n\
                  push dpl\n\
                  push dph\n\
                  ret"

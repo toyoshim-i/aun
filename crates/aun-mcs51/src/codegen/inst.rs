@@ -74,7 +74,9 @@ impl<'a> Codegen<'a> {
                 let dloc = self.val_loc(fid, *dst);
                 let lbl = match target {
                     IrFnTarget::Fn(id) => fn_label(self.program, *id),
-                    IrFnTarget::Extern(id) => format!("_{}", self.program.externs[*id as usize].name),
+                    IrFnTarget::Extern(id) => {
+                        format!("_{}", self.program.externs[*id as usize].name)
+                    }
                 };
                 writeln!(self.asm, "    mov a, #lo({lbl})").unwrap();
                 self.emit_store_region_byte_a(dloc, 0);
@@ -512,14 +514,34 @@ impl<'a> Codegen<'a> {
                 args,
             } => {
                 let callee = &self.program.functions[*cid as usize];
-                for (i, &av) in args.iter().enumerate() {
-                    let sz = self.program.type_size(&callee.locals[i].ty);
-                    let src = self.val_loc(fid, av);
-                    let ploc = self.slot_loc(*cid, i as SlotId);
-                    self.emit_copy_region(ploc, src, sz);
-                    let sp = self.val_ptr_space(fid, av);
-                    let vt = self.layout.val_ptr_tags.get(&(fid, av)).copied();
-                    self.copy_slot_ptr_tag(*cid, i as SlotId, sp, vt);
+                if callee.is_reentrant {
+                    for (i, &av) in args.iter().enumerate() {
+                        let sz = self.program.type_size(&callee.locals[i].ty);
+                        let src = self.val_loc(fid, av);
+                        for b in 0..sz {
+                            self.emit_load_region_byte_a(src, b);
+                            writeln!(self.asm, "    push acc").unwrap();
+                        }
+                        if self.layout.slot_ptr_tags.contains_key(&(*cid, i as SlotId)) {
+                            if let Some(&vt) = self.layout.val_ptr_tags.get(&(fid, av)) {
+                                self.emit_load_region_byte_a(vt, 0);
+                            } else {
+                                let sp = self.val_ptr_space(fid, av);
+                                writeln!(self.asm, "    mov a, #0x{:02X}", sp.tag_id()).unwrap();
+                            }
+                            writeln!(self.asm, "    push acc").unwrap();
+                        }
+                    }
+                } else {
+                    for (i, &av) in args.iter().enumerate() {
+                        let sz = self.program.type_size(&callee.locals[i].ty);
+                        let src = self.val_loc(fid, av);
+                        let ploc = self.slot_loc(*cid, i as SlotId);
+                        self.emit_copy_region(ploc, src, sz);
+                        let sp = self.val_ptr_space(fid, av);
+                        let vt = self.layout.val_ptr_tags.get(&(fid, av)).copied();
+                        self.copy_slot_ptr_tag(*cid, i as SlotId, sp, vt);
+                    }
                 }
                 writeln!(self.asm, "    lcall {}", fn_label(self.program, *cid)).unwrap();
                 if let Some(d) = dst {
@@ -538,47 +560,94 @@ impl<'a> Codegen<'a> {
                 args,
             } => {
                 let ef = &self.program.externs[*extern_fn as usize];
-                for (i, &av) in args.iter().enumerate() {
-                    let sz = self.program.type_size(&ef.params[i].1);
-                    let reg = ef.params[i].2.to_ascii_lowercase();
-                    let src = self.val_loc(fid, av);
-                    if sz == 1 {
-                        self.emit_load_region_byte_a(src, 0);
-                        match reg.as_str() {
-                            "a" | "acc" => {}
-                            "dpl" => writeln!(self.asm, "    mov dpl, a").unwrap(),
-                            "r0" => writeln!(self.asm, "    mov r0, a").unwrap(),
-                            "r1" => writeln!(self.asm, "    mov r1, a").unwrap(),
-                            "r7" => writeln!(self.asm, "    mov r7, a").unwrap(),
-                            "b" => writeln!(self.asm, "    mov b, a").unwrap(),
-                            _ => writeln!(self.asm, "    mov dpl, a").unwrap(),
-                        }
-                    } else if sz == 2 {
-                        self.emit_load_region_u16(src, R2, R3);
-                        if reg == "dptr" {
-                            writeln!(self.asm, "    mov dpl, r2").unwrap();
-                            writeln!(self.asm, "    mov dph, r3").unwrap();
-                        }
-                    }
-                }
+                let arg_specs: Vec<(ValueId, u16, String)> = args
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &av)| {
+                        (
+                            av,
+                            self.program.type_size(&ef.params[i].1),
+                            ef.params[i].2.to_ascii_lowercase(),
+                        )
+                    })
+                    .collect();
+                self.emit_extern_args(fid, &arg_specs);
                 writeln!(self.asm, "    lcall _{}", ef.name).unwrap();
                 if let Some(d) = dst
                     && let Some((ref rty, ref rreg)) = ef.ret
                 {
                     let sz = self.program.type_size(rty);
-                    let dloc = self.val_loc(fid, *d);
-                    if sz == 1 {
-                        if rreg.eq_ignore_ascii_case("dpl") {
-                            writeln!(self.asm, "    mov a, dpl").unwrap();
-                        }
-                        self.emit_store_region_byte_a(dloc, 0);
-                    } else if sz == 2 {
-                        if rreg.eq_ignore_ascii_case("dptr") {
-                            writeln!(self.asm, "    mov r2, dpl").unwrap();
-                            writeln!(self.asm, "    mov r3, dph").unwrap();
-                        }
-                        self.emit_store_region_u16(dloc, R2, R3);
-                    }
+                    self.emit_extern_ret(fid, *d, sz, rreg);
+                }
+            }
+            IrInst::CallIndirect {
+                dst,
+                addr,
+                args,
+                sig,
+            } => {
+                let ret_lbl = self.fresh_lbl("icall_ret");
+                let aloc = self.val_loc(fid, *addr);
+                // Push return address (lo then hi) and target address (lo then hi).
+                // Executing `ret` after loading args pops target into PC with all registers intact;
+                // callee's `ret` pops `ret_lbl` into PC.
+                writeln!(self.asm, "    mov a, #lo({ret_lbl})").unwrap();
+                writeln!(self.asm, "    push acc").unwrap();
+                writeln!(self.asm, "    mov a, #hi({ret_lbl})").unwrap();
+                writeln!(self.asm, "    push acc").unwrap();
+                self.emit_load_region_byte_a(aloc, 0);
+                writeln!(self.asm, "    push acc").unwrap();
+                self.emit_load_region_byte_a(aloc, 1);
+                writeln!(self.asm, "    push acc").unwrap();
+
+                let arg_specs: Vec<(ValueId, u16, String)> = if let Some(sig_id) = sig {
+                    let fsig = &self.program.fn_ptr_sigs[*sig_id as usize];
+                    args.iter()
+                        .zip(fsig.params.iter())
+                        .map(|(&(av, _), (pty, reg))| {
+                            (av, self.program.type_size(pty), reg.to_ascii_lowercase())
+                        })
+                        .collect()
+                } else {
+                    // Legacy `call_u16(addr, args...)` default register assignment.
+                    let mut next_r1 = 7u8;
+                    let mut next_r2 = 2u8;
+                    args.iter()
+                        .enumerate()
+                        .map(|(idx, (av, aty))| {
+                            let sz = self.program.type_size(aty);
+                            let reg = match (idx, sz) {
+                                (0, 1) => "a".to_string(),
+                                (0, 2) => "dptr".to_string(),
+                                (0, 4) => "r2r3r4r5".to_string(),
+                                (_, 1) => {
+                                    let r = format!("r{next_r1}");
+                                    next_r1 = next_r1.saturating_sub(1);
+                                    r
+                                }
+                                (_, 2) => {
+                                    let r = format!("r{}r{}", next_r2, next_r2 + 1);
+                                    next_r2 = (next_r2 + 2).min(6);
+                                    r
+                                }
+                                _ => "r2r3r4r5".to_string(),
+                            };
+                            (*av, sz, reg)
+                        })
+                        .collect()
+                };
+
+                self.emit_extern_args(fid, &arg_specs);
+                writeln!(self.asm, "    ret").unwrap();
+                writeln!(self.asm, "{ret_lbl}:").unwrap();
+
+                if let Some(d) = dst
+                    && let Some(sig_id) = sig
+                    && let Some((ref rty, ref rreg)) =
+                        self.program.fn_ptr_sigs[*sig_id as usize].ret
+                {
+                    let sz = self.program.type_size(rty);
+                    self.emit_extern_ret(fid, *d, sz, rreg);
                 }
             }
             IrInst::StateTag {
@@ -644,7 +713,9 @@ impl<'a> Codegen<'a> {
                             ancs.reverse();
                             let hooks: Vec<u32> = ancs
                                 .into_iter()
-                                .filter(|&anc| lca.is_none_or(|l| anc != l && mdef.is_ancestor(l, anc)))
+                                .filter(|&anc| {
+                                    lca.is_none_or(|l| anc != l && mdef.is_ancestor(l, anc))
+                                })
                                 .filter_map(|anc| mdef.states[anc as usize].on_exit)
                                 .collect();
                             (!hooks.is_empty()).then_some((st.id, hooks))
@@ -662,7 +733,8 @@ impl<'a> Codegen<'a> {
                                 let ploc = self.slot_loc(ex, 0);
                                 self.emit_copy_region(ploc, aloc, 2);
                                 self.copy_slot_ptr_tag(ex, 0, sp, tl);
-                                writeln!(self.asm, "    lcall {}", fn_label(self.program, ex)).unwrap();
+                                writeln!(self.asm, "    lcall {}", fn_label(self.program, ex))
+                                    .unwrap();
                             }
                             writeln!(self.asm, "    ljmp {ex_done}").unwrap();
                             writeln!(self.asm, "{skip}:").unwrap();
@@ -1031,10 +1103,8 @@ impl<'a> Codegen<'a> {
                 writeln!(self.asm, "    mov r2, a").unwrap();
                 writeln!(self.asm, "    mov r3, #0x00").unwrap();
                 if *elem_size != 1 {
-                    writeln!(self.asm, "    mov r4, #0x{:02X}", (*elem_size & 0xFF) as u8)
-                        .unwrap();
-                    writeln!(self.asm, "    mov r5, #0x{:02X}", (*elem_size >> 8) as u8)
-                        .unwrap();
+                    writeln!(self.asm, "    mov r4, #0x{:02X}", (*elem_size & 0xFF) as u8).unwrap();
+                    writeln!(self.asm, "    mov r5, #0x{:02X}", (*elem_size >> 8) as u8).unwrap();
                     self.used_helpers.insert("__aun_mul16");
                     writeln!(self.asm, "    lcall __aun_mul16").unwrap();
                 }
@@ -1072,9 +1142,10 @@ impl<'a> Codegen<'a> {
                 writeln!(self.asm, "{dn_lbl}:").unwrap();
             }
             IrInst::Check { cond, .. } => {
-                let cloc=self.val_loc(fid,*cond);let ok=self.fresh_lbl("bcd_check_ok");
-                self.emit_load_region_byte_a(cloc,0);
-                writeln!(self.asm,"    jnz {ok}\n    sjmp $\n{ok}:").unwrap();
+                let cloc = self.val_loc(fid, *cond);
+                let ok = self.fresh_lbl("bcd_check_ok");
+                self.emit_load_region_byte_a(cloc, 0);
+                writeln!(self.asm, "    jnz {ok}\n    sjmp $\n{ok}:").unwrap();
             }
             IrInst::Assert { cond, kind, .. } => {
                 let keep = match kind {
@@ -1102,4 +1173,133 @@ impl<'a> Codegen<'a> {
         Ok(())
     }
 
+    /// Safely loads `extern "asm"` / `CallIndirect` arguments into their ABI registers
+    /// without clobbering earlier registers (`A`, `DPTR`, `R0..R7`, `B`).
+    fn emit_extern_args(&mut self, fid: u32, specs: &[(ValueId, u16, String)]) {
+        // Each byte assignment is `(src_region, byte_off, target_reg_name)`.
+        // Phase 1: load `r0..r7` and `b` directly (only clobbers `A` and `DPTR`).
+        // Phase 2: stage `dpl`, `dph`, `acc` through stack (or direct if single `acc`).
+        let mut reg_moves: Vec<(SlotRegion, u16, &'static str)> = Vec::new();
+        let mut deferred: Vec<(SlotRegion, u16, &'static str)> = Vec::new();
+
+        let mut push_target = |src: SlotRegion, off: u16, dst: &'static str| {
+            if matches!(dst, "acc" | "dpl" | "dph") {
+                deferred.push((src, off, dst));
+            } else {
+                reg_moves.push((src, off, dst));
+            }
+        };
+
+        for (av, sz, reg) in specs {
+            let src = self.val_loc(fid, *av);
+            match *sz {
+                1 => {
+                    let dst = match reg.as_str() {
+                        "a" | "acc" => "acc",
+                        "b" => "b",
+                        "dpl" => "dpl",
+                        "dph" => "dph",
+                        "r0" => "r0",
+                        "r1" => "r1",
+                        "r2" => "r2",
+                        "r3" => "r3",
+                        "r4" => "r4",
+                        "r5" => "r5",
+                        "r6" => "r6",
+                        "r7" => "r7",
+                        _ => "dpl",
+                    };
+                    push_target(src, 0, dst);
+                }
+                2 => {
+                    let (lo, hi) = match reg.as_str() {
+                        "dptr" | "dpl_dph" | "dph_dpl" => ("dpl", "dph"),
+                        "r0r1" | "r1r0" => ("r0", "r1"),
+                        "r2r3" | "r3r2" => ("r2", "r3"),
+                        "r4r5" | "r5r4" => ("r4", "r5"),
+                        "r6r7" | "r7r6" => ("r6", "r7"),
+                        _ => ("r2", "r3"),
+                    };
+                    push_target(src, 0, lo);
+                    push_target(src, 1, hi);
+                }
+                4 => {
+                    let bytes: [&'static str; 4] = match reg.as_str() {
+                        "dpl_dph_b_a" | "sdcc" | "dptr_b_a" => ["dpl", "dph", "b", "acc"],
+                        "r4r5r6r7" | "r4..r7" | "r4" => ["r4", "r5", "r6", "r7"],
+                        _ => ["r2", "r3", "r4", "r5"],
+                    };
+                    for (off, dst) in bytes.into_iter().enumerate() {
+                        push_target(src, off as u16, dst);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        for (src, off, dst) in reg_moves {
+            self.emit_load_region_byte_a(src, off);
+            writeln!(self.asm, "    mov {dst}, a").unwrap();
+        }
+
+        if deferred.len() == 1 && deferred[0].2 == "acc" {
+            let (src, off, _) = deferred[0];
+            self.emit_load_region_byte_a(src, off);
+        } else if !deferred.is_empty() {
+            for &(src, off, _) in &deferred {
+                self.emit_load_region_byte_a(src, off);
+                writeln!(self.asm, "    push acc").unwrap();
+            }
+            for &(_, _, dst) in deferred.iter().rev() {
+                writeln!(self.asm, "    pop {dst}").unwrap();
+            }
+        }
+    }
+
+    fn emit_extern_ret(&mut self, fid: u32, dst: ValueId, sz: u16, rreg: &str) {
+        let dloc = self.val_loc(fid, dst);
+        let reg = rreg.to_ascii_lowercase();
+        match sz {
+            1 => {
+                match reg.as_str() {
+                    "a" | "acc" => {}
+                    "b" => writeln!(self.asm, "    mov a, b").unwrap(),
+                    "dpl" => writeln!(self.asm, "    mov a, dpl").unwrap(),
+                    "dph" => writeln!(self.asm, "    mov a, dph").unwrap(),
+                    "r0" | "r1" | "r2" | "r3" | "r4" | "r5" | "r6" | "r7" => {
+                        writeln!(self.asm, "    mov a, {reg}").unwrap();
+                    }
+                    _ => {}
+                }
+                self.emit_store_region_byte_a(dloc, 0);
+            }
+            2 => match reg.as_str() {
+                "dptr" | "dpl_dph" | "dph_dpl" => {
+                    writeln!(self.asm, "    mov r2, dpl").unwrap();
+                    writeln!(self.asm, "    mov r3, dph").unwrap();
+                    self.emit_store_region_u16(dloc, R2, R3);
+                }
+                "r0r1" | "r1r0" => self.emit_store_region_u16(dloc, 0, 1),
+                "r4r5" | "r5r4" => self.emit_store_region_u16(dloc, R4, R5),
+                "r6r7" | "r7r6" => self.emit_store_region_u16(dloc, R6, R7),
+                _ => self.emit_store_region_u16(dloc, R2, R3),
+            },
+            4 => match reg.as_str() {
+                "dpl_dph_b_a" | "sdcc" | "dptr_b_a" => {
+                    writeln!(self.asm, "    mov r5, a").unwrap();
+                    writeln!(self.asm, "    mov r4, b").unwrap();
+                    writeln!(self.asm, "    mov r3, dph").unwrap();
+                    writeln!(self.asm, "    mov r2, dpl").unwrap();
+                    self.emit_store_region_n_from_regs(dloc, 4, R2);
+                }
+                "r4r5r6r7" | "r4..r7" | "r4" => {
+                    self.emit_store_region_n_from_regs(dloc, 4, R4);
+                }
+                _ => {
+                    self.emit_store_region_n_from_regs(dloc, 4, R2);
+                }
+            },
+            _ => {}
+        }
+    }
 }

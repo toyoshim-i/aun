@@ -27,11 +27,7 @@ impl PtrSpace {
     }
 
     pub fn join(self, other: Self) -> Self {
-        if self == other {
-            self
-        } else {
-            Self::Mixed
-        }
+        if self == other { self } else { Self::Mixed }
     }
 
     pub fn tag_id(self) -> u8 {
@@ -67,6 +63,21 @@ pub struct InitSpan {
     pub bytes: Vec<u8>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct ReentrantFrame {
+    pub data_base: u8,
+    pub data_size: u16,
+    pub xdata_base: u16,
+    pub xdata_size: u16,
+    pub extra_tags: Vec<SlotRegion>,
+}
+
+impl ReentrantFrame {
+    pub fn total_bytes(&self) -> u16 {
+        self.data_size + self.xdata_size + self.extra_tags.len() as u16
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Mcs51Layout {
     pub data_start: u8,
@@ -92,6 +103,8 @@ pub struct Mcs51Layout {
     pub val_ptr_spaces: HashMap<(u32, ValueId), PtrSpace>,
     /// `(func_id, slot_id) -> static PtrSpace` (exact unless `Mixed`)
     pub slot_ptr_spaces: HashMap<(u32, SlotId), PtrSpace>,
+    /// Dedicated frame extents for `#[reentrant]` functions (saved/restored on `IStack`).
+    pub reentrant_frames: HashMap<u32, ReentrantFrame>,
     /// Call-graph reachable functions per root (`None` = main, `Some(id)` = ISR)
     pub fn_callees: Vec<Vec<usize>>,
 }
@@ -163,7 +176,8 @@ fn build_callees(program: &IrProgram) -> Vec<Vec<usize>> {
                         if let Some(from) = from_state {
                             let lca = mdef.lca(*from, *to_state);
                             for anc in mdef.ancestors(*from) {
-                                let below = lca.is_none_or(|l| anc != l && mdef.is_ancestor(l, anc));
+                                let below =
+                                    lca.is_none_or(|l| anc != l && mdef.is_ancestor(l, anc));
                                 if below && let Some(exit_fn) = mdef.states[anc as usize].on_exit {
                                     let c = exit_fn as usize;
                                     if c < n && seen.insert(c) {
@@ -219,7 +233,11 @@ fn collect_reachable(roots: &[usize], callees: &[Vec<usize>]) -> HashSet<usize> 
     visited
 }
 
-fn check_acyclic_and_topo(nodes: &HashSet<usize>, callees: &[Vec<usize>], program: &IrProgram) -> Result<Vec<usize>, String> {
+fn check_acyclic_and_topo(
+    nodes: &HashSet<usize>,
+    callees: &[Vec<usize>],
+    program: &IrProgram,
+) -> Result<Vec<usize>, String> {
     let mut state: HashMap<usize, u8> = HashMap::new(); // 0=unvisited, 1=visiting, 2=done
     let mut order = Vec::new();
     fn dfs(
@@ -283,40 +301,42 @@ fn infer_ptr_spaces(
     let mut val_sp: HashMap<(u32, ValueId), PtrSpace> = HashMap::new();
     let mut slot_sp: HashMap<(u32, SlotId), PtrSpace> = HashMap::new();
 
-    let join_val = |map: &mut HashMap<(u32, ValueId), PtrSpace>, k: (u32, ValueId), sp: PtrSpace| -> bool {
-        match map.get(&k).copied() {
-            Some(cur) => {
-                let next = cur.join(sp);
-                if next != cur {
-                    map.insert(k, next);
+    let join_val =
+        |map: &mut HashMap<(u32, ValueId), PtrSpace>, k: (u32, ValueId), sp: PtrSpace| -> bool {
+            match map.get(&k).copied() {
+                Some(cur) => {
+                    let next = cur.join(sp);
+                    if next != cur {
+                        map.insert(k, next);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                None => {
+                    map.insert(k, sp);
                     true
-                } else {
-                    false
                 }
             }
-            None => {
-                map.insert(k, sp);
-                true
-            }
-        }
-    };
-    let join_slot = |map: &mut HashMap<(u32, SlotId), PtrSpace>, k: (u32, SlotId), sp: PtrSpace| -> bool {
-        match map.get(&k).copied() {
-            Some(cur) => {
-                let next = cur.join(sp);
-                if next != cur {
-                    map.insert(k, next);
+        };
+    let join_slot =
+        |map: &mut HashMap<(u32, SlotId), PtrSpace>, k: (u32, SlotId), sp: PtrSpace| -> bool {
+            match map.get(&k).copied() {
+                Some(cur) => {
+                    let next = cur.join(sp);
+                    if next != cur {
+                        map.insert(k, next);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                None => {
+                    map.insert(k, sp);
                     true
-                } else {
-                    false
                 }
             }
-            None => {
-                map.insert(k, sp);
-                true
-            }
-        }
-    };
+        };
 
     let mut addr_of_slot: HashMap<(u32, ValueId), SlotId> = HashMap::new();
     for f in &program.functions {
@@ -349,7 +369,11 @@ fn infer_ptr_spaces(
                         }
                         IrInst::FieldAddr { dst, base, .. }
                         | IrInst::IndexAddr { dst, base, .. }
-                        | IrInst::PoolElemAddr { dst, pool_addr: base, .. } => {
+                        | IrInst::PoolElemAddr {
+                            dst,
+                            pool_addr: base,
+                            ..
+                        } => {
                             if let Some(&sp) = val_sp.get(&(f.id, *base)) {
                                 changed |= join_val(&mut val_sp, (f.id, *dst), sp);
                             }
@@ -375,7 +399,10 @@ fn infer_ptr_spaces(
                             }
                         }
                         IrInst::Cast {
-                            dst, val, from_ty, to_ty
+                            dst,
+                            val,
+                            from_ty,
+                            to_ty,
                         } if program.type_size(from_ty) == 2 && program.type_size(to_ty) == 2 => {
                             if let Some(&sp) = val_sp.get(&(f.id, *val)) {
                                 changed |= join_val(&mut val_sp, (f.id, *dst), sp);
@@ -422,7 +449,11 @@ fn infer_ptr_spaces(
                                 }
                             }
                         }
-                        IrInst::Call { dst, func: cid, args } => {
+                        IrInst::Call {
+                            dst,
+                            func: cid,
+                            args,
+                        } => {
                             for (pi, &av) in args.iter().enumerate() {
                                 if let Some(&sp) = val_sp.get(&(f.id, av)) {
                                     changed |= join_slot(&mut slot_sp, (*cid, pi as SlotId), sp);
@@ -441,7 +472,11 @@ fn infer_ptr_spaces(
                                 }
                             }
                         }
-                        IrInst::StateTransition { machine_addr, machine_id, .. } => {
+                        IrInst::StateTransition {
+                            machine_addr,
+                            machine_id,
+                            ..
+                        } => {
                             if let Some(&sp) = val_sp.get(&(f.id, *machine_addr)) {
                                 let mdef = &program.machines[*machine_id as usize];
                                 for st in &mdef.states {
@@ -469,8 +504,11 @@ fn infer_ptr_spaces(
                                     }
                                     for (ai, &av) in args.iter().enumerate() {
                                         if let Some(&sp) = val_sp.get(&(f.id, av)) {
-                                            changed |=
-                                                join_slot(&mut slot_sp, (cid, (ai + 1) as SlotId), sp);
+                                            changed |= join_slot(
+                                                &mut slot_sp,
+                                                (cid, (ai + 1) as SlotId),
+                                                sp,
+                                            );
                                         }
                                     }
                                     if let Some(d) = dst {
@@ -480,7 +518,8 @@ fn infer_ptr_spaces(
                                                 if let Terminator::Return(Some(rv)) = cbb.term
                                                     && let Some(&sp) = val_sp.get(&(cid, rv))
                                                 {
-                                                    changed |= join_val(&mut val_sp, (f.id, *d), sp);
+                                                    changed |=
+                                                        join_val(&mut val_sp, (f.id, *d), sp);
                                                 }
                                             }
                                         }
@@ -546,8 +585,15 @@ pub fn val_byte_sizes(program: &IrProgram, func: &IrFunction) -> Vec<u16> {
                 | IrInst::QueueIsEmpty { dst, .. }
                 | IrInst::QueueLen { dst, .. }
                 | IrInst::PortIn { dst, .. } => set(*dst, 1),
-                IrInst::Call { dst: Some(d), func: cid, .. } => {
-                    set(*d, program.type_size(&program.functions[*cid as usize].ret_ty));
+                IrInst::Call {
+                    dst: Some(d),
+                    func: cid,
+                    ..
+                } => {
+                    set(
+                        *d,
+                        program.type_size(&program.functions[*cid as usize].ret_ty),
+                    );
                 }
                 IrInst::ExternCall {
                     dst: Some(d),
@@ -555,6 +601,17 @@ pub fn val_byte_sizes(program: &IrProgram, func: &IrFunction) -> Vec<u16> {
                     ..
                 } => {
                     let sz = program.externs[*extern_fn as usize]
+                        .ret
+                        .as_ref()
+                        .map_or(0, |(t, _)| program.type_size(t));
+                    set(*d, sz);
+                }
+                IrInst::CallIndirect {
+                    dst: Some(d),
+                    sig: Some(sig_id),
+                    ..
+                } => {
+                    let sz = program.fn_ptr_sigs[*sig_id as usize]
                         .ret
                         .as_ref()
                         .map_or(0, |(t, _)| program.type_size(t));
@@ -571,7 +628,9 @@ pub fn val_byte_sizes(program: &IrProgram, func: &IrFunction) -> Vec<u16> {
                         .states
                         .iter()
                         .find_map(|s| s.methods.get(method))
-                        .map_or(0, |&cid| program.type_size(&program.functions[cid as usize].ret_ty));
+                        .map_or(0, |&cid| {
+                            program.type_size(&program.functions[cid as usize].ret_ty)
+                        });
                     set(*d, sz);
                 }
                 IrInst::Phi { dst, ty, .. } => set(*dst, program.type_size(ty)),
@@ -729,7 +788,10 @@ pub fn compute_layout(program: &IrProgram, code_origin: u16) -> Result<Mcs51Layo
 
         if matches!(req_space, Some(IrAddrSpace::Sfr | IrAddrSpace::Bit)) {
             let fa = g.fixed_addr.ok_or_else(|| {
-                format!("global `{}` in Sfr/Bit space requires an `@ addr` address", g.name)
+                format!(
+                    "global `{}` in Sfr/Bit space requires an `@ addr` address",
+                    g.name
+                )
             })?;
             global_allocs[gid].space = PtrSpace::from_addr_space(req_space.unwrap());
             global_allocs[gid].addr = fa;
@@ -745,7 +807,10 @@ pub fn compute_layout(program: &IrProgram, code_origin: u16) -> Result<Mcs51Layo
                     for off in 0..size {
                         let a = fa as usize + off as usize;
                         if a >= 128 {
-                            return Err(format!("Data global `{}` @ 0x{fa:02X} exceeds Data RAM", g.name));
+                            return Err(format!(
+                                "Data global `{}` @ 0x{fa:02X} exceeds Data RAM",
+                                g.name
+                            ));
                         }
                         data_used[a] = true;
                     }
@@ -837,7 +902,13 @@ pub fn compute_layout(program: &IrProgram, code_origin: u16) -> Result<Mcs51Layo
         let prefer_data = match req_space {
             Some(IrAddrSpace::Data) => true,
             Some(IrAddrSpace::XData) => false,
-            _ => size <= 4 && !matches!(g.ty, IrType::Machine(_) | IrType::Pool { .. } | IrType::Queue { .. }),
+            _ => {
+                size <= 4
+                    && !matches!(
+                        g.ty,
+                        IrType::Machine(_) | IrType::Pool { .. } | IrType::Queue { .. }
+                    )
+            }
         };
         if prefer_data && let Some(addr) = alloc_data(&mut data_used, data_range, size, g.align) {
             global_allocs[gid].space = PtrSpace::Data;
@@ -850,7 +921,10 @@ pub fn compute_layout(program: &IrProgram, code_origin: u16) -> Result<Mcs51Layo
             }
         } else {
             if req_space == Some(IrAddrSpace::Data) {
-                return Err(format!("MCS-51 Data RAM overflow for `{}` ({size} B)", g.name));
+                return Err(format!(
+                    "MCS-51 Data RAM overflow for `{}` ({size} B)",
+                    g.name
+                ));
             }
             let addr = alloc_xdata(&mut xdata_used_intervals, xdata_range, size, g.align)?;
             global_allocs[gid].space = PtrSpace::XData;
@@ -916,8 +990,10 @@ pub fn compute_layout(program: &IrProgram, code_origin: u16) -> Result<Mcs51Layo
 
     let mut fn_data_sizes = vec![0u16; program.functions.len()];
     let mut fn_xdata_sizes = vec![0u16; program.functions.len()];
-    let mut fn_slot_rel: Vec<HashMap<SlotId, RelRegion>> = vec![HashMap::new(); program.functions.len()];
-    let mut fn_val_rel: Vec<HashMap<ValueId, RelRegion>> = vec![HashMap::new(); program.functions.len()];
+    let mut fn_slot_rel: Vec<HashMap<SlotId, RelRegion>> =
+        vec![HashMap::new(); program.functions.len()];
+    let mut fn_val_rel: Vec<HashMap<ValueId, RelRegion>> =
+        vec![HashMap::new(); program.functions.len()];
 
     for f in &program.functions {
         if f.is_test {
@@ -930,7 +1006,13 @@ pub fn compute_layout(program: &IrProgram, code_origin: u16) -> Result<Mcs51Layo
         for (si, sl) in f.locals.iter().enumerate() {
             let sz = program.type_size(&sl.ty).max(1);
             let esc = escaped.get(si).copied().unwrap_or(false);
-            if !esc && sz <= 4 && !matches!(sl.ty, IrType::Machine(_) | IrType::Pool { .. } | IrType::Queue { .. }) {
+            if !esc
+                && sz <= 4
+                && !matches!(
+                    sl.ty,
+                    IrType::Machine(_) | IrType::Pool { .. } | IrType::Queue { .. }
+                )
+            {
                 fn_slot_rel[fid].insert(sl.id, RelRegion::Data(d_off));
                 d_off += sz;
             } else {
@@ -970,26 +1052,84 @@ pub fn compute_layout(program: &IrProgram, code_origin: u16) -> Result<Mcs51Layo
 
     let mut slot_locs: HashMap<(u32, SlotId), SlotRegion> = HashMap::new();
     let mut val_locs: HashMap<(u32, ValueId), SlotRegion> = HashMap::new();
+    let mut reentrant_frames: HashMap<u32, ReentrantFrame> = HashMap::new();
+
+    // Allocate dedicated contiguous backing frames for `#[reentrant]` functions once
+    // (outside Uchiguri overlay) so recursion and main+ISR sharing save/restore them on IStack.
+    let mut uchiguri_data_sizes = fn_data_sizes.clone();
+    let mut uchiguri_xdata_sizes = fn_xdata_sizes.clone();
+    for f in &program.functions {
+        if f.is_test || !f.is_reentrant {
+            continue;
+        }
+        let fid = f.id as usize;
+        let d_sz = fn_data_sizes[fid];
+        let x_sz = fn_xdata_sizes[fid];
+        let use_xdata_for_data = data_frame_cursor + d_sz + min_stack_reserve > idata_range.1 + 1
+            || data_frame_cursor + d_sz > data_range.1 + 1;
+        let (d_base, x_base, frame_d_sz, frame_x_sz) = if use_xdata_for_data {
+            let xb = xdata_frame_cursor;
+            xdata_frame_cursor += d_sz + x_sz;
+            (0u8, xb, 0u16, d_sz + x_sz)
+        } else {
+            let db = data_frame_cursor;
+            data_used[db as usize..(db + d_sz) as usize].fill(true);
+            data_frame_cursor += d_sz;
+            let xb = xdata_frame_cursor;
+            xdata_frame_cursor += x_sz;
+            (db as u8, xb, d_sz, x_sz)
+        };
+        if xdata_frame_cursor > xdata_range.1.saturating_add(1) {
+            return Err(format!(
+                "MCS-51 XData RAM overflow: {} bytes exceeds 0x{:04X}",
+                xdata_frame_cursor, xdata_range.1
+            ));
+        }
+        let materialize = |rel: RelRegion| match rel {
+            RelRegion::Data(r) if !use_xdata_for_data => SlotRegion::Data(d_base + r as u8),
+            RelRegion::Data(r) => SlotRegion::XData(x_base + r),
+            RelRegion::XData(r) if use_xdata_for_data => SlotRegion::XData(x_base + d_sz + r),
+            RelRegion::XData(r) => SlotRegion::XData(x_base + r),
+        };
+        for (&sid, &rel) in &fn_slot_rel[fid] {
+            slot_locs.insert((f.id, sid), materialize(rel));
+        }
+        for (&vid, &rel) in &fn_val_rel[fid] {
+            val_locs.insert((f.id, vid), materialize(rel));
+        }
+        reentrant_frames.insert(
+            f.id,
+            ReentrantFrame {
+                data_base: d_base,
+                data_size: frame_d_sz,
+                xdata_base: x_base,
+                xdata_size: frame_x_sz,
+                extra_tags: Vec::new(),
+            },
+        );
+        uchiguri_data_sizes[fid] = 0;
+        uchiguri_xdata_sizes[fid] = 0;
+    }
 
     for (_, reach_set, topo) in &trees {
         let tree = IrqTree {
             nodes: topo.clone(),
             callees: &fn_callees,
         };
-        let d_offsets = tree.compute_call_graph_frames(reach_set, &fn_data_sizes, program);
+        let d_offsets = tree.compute_call_graph_frames(reach_set, &uchiguri_data_sizes, program);
         let d_total = d_offsets
             .iter()
-            .map(|(&fid, &s)| s + fn_data_sizes[fid])
+            .map(|(&fid, &s)| s + uchiguri_data_sizes[fid])
             .max()
             .unwrap_or(0);
-        let use_xdata_for_data =
-            data_frame_cursor + d_total + min_stack_reserve > idata_range.1 + 1
-                || data_frame_cursor + d_total > data_range.1 + 1;
+        let use_xdata_for_data = data_frame_cursor + d_total + min_stack_reserve
+            > idata_range.1 + 1
+            || data_frame_cursor + d_total > data_range.1 + 1;
 
-        let x_offsets = tree.compute_call_graph_frames(reach_set, &fn_xdata_sizes, program);
+        let x_offsets = tree.compute_call_graph_frames(reach_set, &uchiguri_xdata_sizes, program);
         let x_total = x_offsets
             .iter()
-            .map(|(&fid, &s)| s + fn_xdata_sizes[fid])
+            .map(|(&fid, &s)| s + uchiguri_xdata_sizes[fid])
             .max()
             .unwrap_or(0);
 
@@ -1014,6 +1154,9 @@ pub fn compute_layout(program: &IrProgram, code_origin: u16) -> Result<Mcs51Layo
         }
 
         for &fid in topo {
+            if program.functions[fid].is_reentrant {
+                continue;
+            }
             let f_id = fid as u32;
             let fdb = d_base + d_offsets.get(&fid).copied().unwrap_or(0);
             let fxb = x_base + x_offsets.get(&fid).copied().unwrap_or(0);
@@ -1068,6 +1211,18 @@ pub fn compute_layout(program: &IrProgram, code_origin: u16) -> Result<Mcs51Layo
         }
     }
 
+    // Track any Mixed ptr tags belonging to `#[reentrant]` functions so they are saved/restored.
+    for (&(fid, _), &loc) in &slot_ptr_tags {
+        if let Some(rf) = reentrant_frames.get_mut(&fid) {
+            rf.extra_tags.push(loc);
+        }
+    }
+    for (&(fid, _), &loc) in &val_ptr_tags {
+        if let Some(rf) = reentrant_frames.get_mut(&fid) {
+            rf.extra_tags.push(loc);
+        }
+    }
+
     let mut highest_iram = 0;
     for (idx, &u) in data_used[..=data_range.1 as usize].iter().enumerate() {
         if u {
@@ -1078,22 +1233,31 @@ pub fn compute_layout(program: &IrProgram, code_origin: u16) -> Result<Mcs51Layo
     // SP points to highest used byte (since 8051 PUSH pre-increments SP); minimum 0x07.
     let sp_init = highest_iram.saturating_sub(1).max(0x07);
 
-    // Compute worst-case upward call stack depth (2 bytes per call + 5..13 bytes per ISR).
-    fn max_call_depth(u: usize, callees: &[Vec<usize>], vis: &mut HashSet<usize>) -> u16 {
+    // Compute worst-case upward call stack depth (2 bytes per call + 5..13 bytes per ISR
+    // + 1 frame for each `#[reentrant]` function).
+    fn max_call_depth(
+        u: usize,
+        callees: &[Vec<usize>],
+        reentrant_frames: &HashMap<u32, ReentrantFrame>,
+        vis: &mut HashSet<usize>,
+    ) -> u16 {
+        let self_frame = reentrant_frames
+            .get(&(u as u32))
+            .map_or(0, ReentrantFrame::total_bytes);
         if !vis.insert(u) {
-            return 2;
+            return 2 + self_frame;
         }
         let sub = callees[u]
             .iter()
-            .map(|&v| 2 + max_call_depth(v, callees, vis))
+            .map(|&v| 2 + max_call_depth(v, callees, reentrant_frames, vis))
             .max()
             .unwrap_or(0);
         vis.remove(&u);
-        sub
+        self_frame + sub
     }
     let main_stack = main_roots
         .iter()
-        .map(|&r| 2 + max_call_depth(r, &fn_callees, &mut HashSet::new()))
+        .map(|&r| 2 + max_call_depth(r, &fn_callees, &reentrant_frames, &mut HashSet::new()))
         .max()
         .unwrap_or(2);
     // Single-level ISR worst case (push PSW,ACC,B,DPL,DPH (+8 if no `using`) + PC + depth)
@@ -1102,7 +1266,7 @@ pub fn compute_layout(program: &IrProgram, code_origin: u16) -> Result<Mcs51Layo
         .map(|&ir| {
             let f = &program.functions[ir];
             let reg_save = if f.isr_using.is_some() { 7 } else { 15 };
-            reg_save + max_call_depth(ir, &fn_callees, &mut HashSet::new())
+            reg_save + max_call_depth(ir, &fn_callees, &reentrant_frames, &mut HashSet::new())
         })
         .max()
         .unwrap_or(0);
@@ -1132,6 +1296,7 @@ pub fn compute_layout(program: &IrProgram, code_origin: u16) -> Result<Mcs51Layo
         val_ptr_tags,
         val_ptr_spaces,
         slot_ptr_spaces,
+        reentrant_frames,
         fn_callees,
     })
 }

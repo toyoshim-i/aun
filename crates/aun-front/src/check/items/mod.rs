@@ -1015,13 +1015,20 @@ impl Checker {
                         ) => false,
                         _ => !st.is_mut && st.fixed_addr.is_none(),
                     };
-                    let is_banked_space = effective_space.as_deref().is_some_and(|sname| {
-                        if let Some(ref td) = self.program.target {
-                            td.spaces.first().is_none_or(|s| s.name != sname)
-                        } else {
-                            true
-                        }
-                    });
+                    let is_resident_mcs51_ram = matches!(
+                        effective_space
+                            .as_deref()
+                            .and_then(|s| self.resolve_addr_space(s)),
+                        Some(IrAddrSpace::Data | IrAddrSpace::IData | IrAddrSpace::XData)
+                    );
+                    let is_banked_space = !is_resident_mcs51_ram
+                        && effective_space.as_deref().is_some_and(|sname| {
+                            if let Some(ref td) = self.program.target {
+                                td.spaces.first().is_none_or(|s| s.name != sname)
+                            } else {
+                                true
+                            }
+                        });
                     if st.init.is_none()
                         && st.is_mut
                         && !in_rom

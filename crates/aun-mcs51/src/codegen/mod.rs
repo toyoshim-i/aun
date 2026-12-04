@@ -4,7 +4,7 @@ mod arith;
 mod inst;
 
 use crate::asm::assemble_mcs51;
-use crate::layout::{compute_layout, Mcs51Layout, PtrSpace, SlotRegion};
+use crate::layout::{Mcs51Layout, PtrSpace, SlotRegion, compute_layout};
 use crate::{CompileOptions, Mcs51Output};
 use aun_ir::opt::OptConfig;
 use aun_ir::*;
@@ -50,7 +50,11 @@ pub(super) struct Codegen<'a> {
 }
 
 impl<'a> Codegen<'a> {
-    pub(super) fn new(program: &'a IrProgram, layout: &'a Mcs51Layout, opts: &'a CompileOptions) -> Self {
+    pub(super) fn new(
+        program: &'a IrProgram,
+        layout: &'a Mcs51Layout,
+        opts: &'a CompileOptions,
+    ) -> Self {
         Self {
             program,
             layout,
@@ -144,8 +148,12 @@ impl<'a> Codegen<'a> {
     pub(super) fn emit_store_region_imm_byte(&mut self, reg: SlotRegion, off: u16, imm: u8) {
         match reg {
             SlotRegion::Data(a) => {
-                writeln!(self.asm, "    mov 0x{:02X}, #0x{imm:02X}", (a as u16 + off) as u8)
-                    .unwrap();
+                writeln!(
+                    self.asm,
+                    "    mov 0x{:02X}, #0x{imm:02X}",
+                    (a as u16 + off) as u8
+                )
+                .unwrap();
             }
             SlotRegion::XData(a) => {
                 writeln!(self.asm, "    mov a, #0x{imm:02X}").unwrap();
@@ -224,7 +232,13 @@ impl<'a> Codegen<'a> {
 
     /// Reads `sz` bytes from runtime pointer (`R2:R3` + optional tag in `A` if `Mixed`) into `dst`.
     /// When `sz <= 4`, can also target `regs` (`R2..`), else stores directly into `dst`.
-    pub(super) fn emit_load_from_ptr(&mut self, sp: PtrSpace, tag_loc: Option<SlotRegion>, dst: SlotRegion, sz: u16) {
+    pub(super) fn emit_load_from_ptr(
+        &mut self,
+        sp: PtrSpace,
+        tag_loc: Option<SlotRegion>,
+        dst: SlotRegion,
+        sz: u16,
+    ) {
         match sp {
             PtrSpace::Code => {
                 self.emit_copy_code_r2r3_to_region(dst, sz);
@@ -353,7 +367,13 @@ impl<'a> Codegen<'a> {
     }
 
     /// Stores `src` (`sz` bytes) through pointer in `R2:R3` (dst address space `sp`).
-    pub(super) fn emit_store_to_ptr(&mut self, sp: PtrSpace, tag_loc: Option<SlotRegion>, src: SlotRegion, sz: u16) {
+    pub(super) fn emit_store_to_ptr(
+        &mut self,
+        sp: PtrSpace,
+        tag_loc: Option<SlotRegion>,
+        src: SlotRegion,
+        sz: u16,
+    ) {
         match sp {
             PtrSpace::Data | PtrSpace::IData => {
                 if sz <= 4 {
@@ -437,7 +457,13 @@ impl<'a> Codegen<'a> {
         }
     }
 
-    pub(super) fn copy_val_ptr_tag(&mut self, fid: u32, dst_v: ValueId, src_sp: PtrSpace, src_tag: Option<SlotRegion>) {
+    pub(super) fn copy_val_ptr_tag(
+        &mut self,
+        fid: u32,
+        dst_v: ValueId,
+        src_sp: PtrSpace,
+        src_tag: Option<SlotRegion>,
+    ) {
         if let Some(&dst_tl) = self.layout.val_ptr_tags.get(&(fid, dst_v)) {
             if let Some(tl) = src_tag {
                 self.emit_copy_region(dst_tl, tl, 1);
@@ -447,7 +473,13 @@ impl<'a> Codegen<'a> {
         }
     }
 
-    pub(super) fn copy_slot_ptr_tag(&mut self, dst_fid: u32, dst_s: SlotId, src_sp: PtrSpace, src_tag: Option<SlotRegion>) {
+    pub(super) fn copy_slot_ptr_tag(
+        &mut self,
+        dst_fid: u32,
+        dst_s: SlotId,
+        src_sp: PtrSpace,
+        src_tag: Option<SlotRegion>,
+    ) {
         if let Some(&dst_tl) = self.layout.slot_ptr_tags.get(&(dst_fid, dst_s)) {
             if let Some(tl) = src_tag {
                 self.emit_copy_region(dst_tl, tl, 1);
@@ -518,8 +550,18 @@ impl<'a> Codegen<'a> {
             let n = span.bytes.len() as u16;
             writeln!(self.asm, "    mov r2, #lo({lbl})").unwrap();
             writeln!(self.asm, "    mov r3, #hi({lbl})").unwrap();
-            writeln!(self.asm, "    mov r4, #0x{:02X}", (span.dst_addr & 0xFF) as u8).unwrap();
-            writeln!(self.asm, "    mov r5, #0x{:02X}", (span.dst_addr >> 8) as u8).unwrap();
+            writeln!(
+                self.asm,
+                "    mov r4, #0x{:02X}",
+                (span.dst_addr & 0xFF) as u8
+            )
+            .unwrap();
+            writeln!(
+                self.asm,
+                "    mov r5, #0x{:02X}",
+                (span.dst_addr >> 8) as u8
+            )
+            .unwrap();
             writeln!(self.asm, "    mov r6, #0x{:02X}", (n & 0xFF) as u8).unwrap();
             writeln!(self.asm, "    mov r7, #0x{:02X}", (n >> 8) as u8).unwrap();
             self.used_helpers.insert("__aun_memcpy_cx");
@@ -527,7 +569,11 @@ impl<'a> Codegen<'a> {
             let _ = lp;
         }
 
-        let has_main = self.program.functions.iter().any(|f| !f.is_test && f.name == "main");
+        let has_main = self
+            .program
+            .functions
+            .iter()
+            .any(|f| !f.is_test && f.name == "main");
         if has_main {
             writeln!(self.asm, "    lcall main").unwrap();
         }
@@ -540,6 +586,28 @@ impl<'a> Codegen<'a> {
                 continue;
             }
             self.emit_function(f)?;
+        }
+
+        // Emit `#[naked]` inline-assembly function bodies.
+        let mut naked_ids: Vec<u32> = self.program.naked_bodies.keys().copied().collect();
+        naked_ids.sort_unstable();
+        for ext_id in naked_ids {
+            let body = &self.program.naked_bodies[&ext_id];
+            let lbl = body
+                .export_name
+                .clone()
+                .unwrap_or_else(|| format!("_{}", self.program.externs[ext_id as usize].name));
+            writeln!(self.asm, "\n{lbl}:").unwrap();
+            for line in body.template.lines() {
+                let t = line.trim();
+                if !t.is_empty() {
+                    if t.ends_with(':') {
+                        writeln!(self.asm, "{t}").unwrap();
+                    } else {
+                        writeln!(self.asm, "    {t}").unwrap();
+                    }
+                }
+            }
         }
 
         // Emit runtime helpers on demand.
@@ -581,6 +649,127 @@ impl<'a> Codegen<'a> {
         }
     }
 
+    pub(super) fn reentrant_param_bytes(&self, callee: &IrFunction) -> u16 {
+        let mut total = 0u16;
+        for i in 0..callee.param_count {
+            total += self.program.type_size(&callee.locals[i].ty);
+            if self
+                .layout
+                .slot_ptr_tags
+                .contains_key(&(callee.id, i as SlotId))
+            {
+                total += 1;
+            }
+        }
+        total
+    }
+
+    pub(super) fn emit_reentrant_prologue(&mut self, func: &IrFunction) {
+        let fid = func.id;
+        let Some(rf) = self.layout.reentrant_frames.get(&fid).cloned() else {
+            return;
+        };
+        if rf.data_size > 0 {
+            let lp = self.fresh_lbl("reent_sd");
+            writeln!(self.asm, "    mov r0, #0x{:02X}", rf.data_base).unwrap();
+            writeln!(self.asm, "    mov r7, #0x{:02X}", rf.data_size as u8).unwrap();
+            writeln!(self.asm, "{lp}:").unwrap();
+            writeln!(self.asm, "    mov a, @r0").unwrap();
+            writeln!(self.asm, "    push acc").unwrap();
+            writeln!(self.asm, "    inc r0").unwrap();
+            writeln!(self.asm, "    djnz r7, {lp}").unwrap();
+        }
+        if rf.xdata_size > 0 {
+            let lp = self.fresh_lbl("reent_sx");
+            writeln!(self.asm, "    mov dptr, #0x{:04X}", rf.xdata_base).unwrap();
+            writeln!(self.asm, "    mov r7, #0x{:02X}", rf.xdata_size as u8).unwrap();
+            writeln!(self.asm, "{lp}:").unwrap();
+            writeln!(self.asm, "    movx a, @dptr").unwrap();
+            writeln!(self.asm, "    push acc").unwrap();
+            writeln!(self.asm, "    inc dptr").unwrap();
+            writeln!(self.asm, "    djnz r7, {lp}").unwrap();
+        }
+        for &tloc in &rf.extra_tags {
+            self.emit_load_region_byte_a(tloc, 0);
+            writeln!(self.asm, "    push acc").unwrap();
+        }
+        let param_bytes = self.reentrant_param_bytes(func);
+        if param_bytes > 0 {
+            let saved = rf.total_bytes();
+            let off = ((256i32 - (saved + param_bytes + 1) as i32) & 0xFF) as u8;
+            writeln!(self.asm, "    mov a, sp").unwrap();
+            writeln!(self.asm, "    add a, #0x{off:02X}").unwrap();
+            writeln!(self.asm, "    mov r1, a").unwrap();
+            for i in 0..func.param_count {
+                let sz = self.program.type_size(&func.locals[i].ty);
+                let ploc = self.slot_loc(fid, i as SlotId);
+                for b in 0..sz {
+                    writeln!(self.asm, "    mov a, @r1").unwrap();
+                    writeln!(self.asm, "    inc r1").unwrap();
+                    self.emit_store_region_byte_a(ploc, b);
+                }
+                if let Some(&tloc) = self.layout.slot_ptr_tags.get(&(fid, i as SlotId)) {
+                    writeln!(self.asm, "    mov a, @r1").unwrap();
+                    writeln!(self.asm, "    inc r1").unwrap();
+                    self.emit_store_region_byte_a(tloc, 0);
+                }
+            }
+        }
+    }
+
+    pub(super) fn emit_reentrant_epilogue(&mut self, func: &IrFunction) {
+        let fid = func.id;
+        let Some(rf) = self.layout.reentrant_frames.get(&fid).cloned() else {
+            return;
+        };
+        // Return value is in R2..R5; only R0, R6, R7, A, DPTR are clobbered here.
+        for &tloc in rf.extra_tags.iter().rev() {
+            writeln!(self.asm, "    pop acc").unwrap();
+            self.emit_store_region_byte_a(tloc, 0);
+        }
+        if rf.xdata_size > 0 {
+            let lp = self.fresh_lbl("reent_rx");
+            let end_addr = rf.xdata_base + rf.xdata_size - 1;
+            writeln!(self.asm, "    mov r6, #0x{:02X}", (end_addr & 0xFF) as u8).unwrap();
+            writeln!(self.asm, "    mov r7, #0x{:02X}", (end_addr >> 8) as u8).unwrap();
+            writeln!(self.asm, "    mov r0, #0x{:02X}", rf.xdata_size as u8).unwrap();
+            writeln!(self.asm, "{lp}:").unwrap();
+            writeln!(self.asm, "    pop acc").unwrap();
+            writeln!(self.asm, "    mov dpl, r6").unwrap();
+            writeln!(self.asm, "    mov dph, r7").unwrap();
+            writeln!(self.asm, "    movx @dptr, a").unwrap();
+            writeln!(self.asm, "    mov a, r6").unwrap();
+            writeln!(self.asm, "    add a, #0xFF").unwrap();
+            writeln!(self.asm, "    mov r6, a").unwrap();
+            writeln!(self.asm, "    mov a, r7").unwrap();
+            writeln!(self.asm, "    addc a, #0xFF").unwrap();
+            writeln!(self.asm, "    mov r7, a").unwrap();
+            writeln!(self.asm, "    djnz r0, {lp}").unwrap();
+        }
+        if rf.data_size > 0 {
+            let lp = self.fresh_lbl("reent_rd");
+            let end_addr = rf.data_base + (rf.data_size - 1) as u8;
+            writeln!(self.asm, "    mov r0, #0x{end_addr:02X}").unwrap();
+            writeln!(self.asm, "    mov r7, #0x{:02X}", rf.data_size as u8).unwrap();
+            writeln!(self.asm, "{lp}:").unwrap();
+            writeln!(self.asm, "    pop acc").unwrap();
+            writeln!(self.asm, "    mov @r0, a").unwrap();
+            writeln!(self.asm, "    dec r0").unwrap();
+            writeln!(self.asm, "    djnz r7, {lp}").unwrap();
+        }
+        let param_bytes = self.reentrant_param_bytes(func);
+        if param_bytes > 0 {
+            let neg_p = ((256i32 - param_bytes as i32) & 0xFF) as u8;
+            writeln!(self.asm, "    pop dph").unwrap();
+            writeln!(self.asm, "    pop dpl").unwrap();
+            writeln!(self.asm, "    mov a, sp").unwrap();
+            writeln!(self.asm, "    add a, #0x{neg_p:02X}").unwrap();
+            writeln!(self.asm, "    mov sp, a").unwrap();
+            writeln!(self.asm, "    push dpl").unwrap();
+            writeln!(self.asm, "    push dph").unwrap();
+        }
+    }
+
     pub(super) fn emit_function(&mut self, func: &IrFunction) -> Result<(), String> {
         let fid = func.id;
         let fname = fn_label(self.program, fid);
@@ -601,6 +790,9 @@ impl<'a> Codegen<'a> {
                     writeln!(self.asm, "    push 0x{r:02X}").unwrap();
                 }
             }
+        }
+        if func.is_reentrant {
+            self.emit_reentrant_prologue(func);
         }
 
         // Map constants observed per-function for direct Sfr/Bit access.
@@ -635,7 +827,14 @@ impl<'a> Codegen<'a> {
             writeln!(self.asm, "{fname}_bb{}:", bb.id).unwrap();
 
             for inst in &bb.insts {
-                self.emit_inst(func, is_isr, inst, &const_vals, &const_global, &local_ptr_slot)?;
+                self.emit_inst(
+                    func,
+                    is_isr,
+                    inst,
+                    &const_vals,
+                    &const_global,
+                    &local_ptr_slot,
+                )?;
             }
 
             match bb.term {
@@ -643,15 +842,21 @@ impl<'a> Codegen<'a> {
                     writeln!(self.asm, "    sjmp $").unwrap();
                 }
                 Terminator::Return(val_opt) => {
-                    if let Some(rv) = val_opt {
+                    let ret_sz = if let Some(rv) = val_opt {
                         let sz = self.program.type_size(&func.ret_ty);
                         if sz > 0 && sz <= 4 {
                             let src = self.val_loc(fid, rv);
                             self.emit_load_region_n_to_regs(src, sz, 2);
-                            if sz == 1 {
-                                writeln!(self.asm, "    mov a, r2").unwrap();
-                            }
                         }
+                        sz
+                    } else {
+                        0
+                    };
+                    if func.is_reentrant {
+                        self.emit_reentrant_epilogue(func);
+                    }
+                    if ret_sz == 1 {
+                        writeln!(self.asm, "    mov a, r2").unwrap();
                     }
                     if is_isr {
                         if func.isr_using.is_none() {
@@ -693,9 +898,7 @@ impl<'a> Codegen<'a> {
         }
         Ok(())
     }
-
 }
-
 
 /// Returns the MCS-51 backend's MIR optimization policy supplied to `aun-ir`.
 pub const fn mcs51_opt_config() -> OptConfig {
