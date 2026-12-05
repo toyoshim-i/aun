@@ -1373,3 +1373,509 @@ pub fn schedule_loads_near_use_with_context(
     }
     any_changed
 }
+
+fn is_branch_sinkable_pure(inst: &IrInst) -> bool {
+    match inst {
+        IrInst::ConstInt { .. }
+        | IrInst::ConstBool { .. }
+        | IrInst::AddrGlobal { .. }
+        | IrInst::AddrLocal { .. }
+        | IrInst::FieldAddr { .. }
+        | IrInst::Cast { .. }
+        | IrInst::UnOp { .. } => true,
+        IrInst::BinOp { op, mode, .. } => {
+            !matches!(op, IrBinOp::Div | IrBinOp::Rem) && *mode != ArithMode::Checked
+                || matches!(
+                    op,
+                    IrBinOp::Eq
+                        | IrBinOp::Ne
+                        | IrBinOp::Lt
+                        | IrBinOp::Le
+                        | IrBinOp::Gt
+                        | IrBinOp::Ge
+                        | IrBinOp::BitAnd
+                        | IrBinOp::BitOr
+                        | IrBinOp::BitXor
+                        | IrBinOp::Shl
+                        | IrBinOp::Shr
+                )
+        }
+        _ => false,
+    }
+}
+
+fn inst_may_write_memory(inst: &IrInst) -> bool {
+    matches!(
+        inst,
+        IrInst::StorePtr { .. }
+            | IrInst::Call { .. }
+            | IrInst::ExternCall { .. }
+            | IrInst::CallIndirect { .. }
+            | IrInst::StateDispatch { .. }
+            | IrInst::StateTransition { .. }
+            | IrInst::MemSet { .. }
+            | IrInst::MemCopy { .. }
+            | IrInst::InlineAsm { .. }
+            | IrInst::PoolAlloc { .. }
+            | IrInst::PoolFree { .. }
+            | IrInst::QueuePush { .. }
+            | IrInst::QueuePop { .. }
+    )
+}
+
+/// Sinks cheap pure expressions (and non-volatile global/local loads feeding them when no
+/// intervening store/call can alias) down from dominating branch/switch headers into the
+/// specific descendant branches that actually consume them (#240).
+///
+/// - **Single-region sinking (0 duplication)**: when the domtree LCA of all uses of `v` is
+///   strictly dominated by `def_bb` (at `<=` loop depth), moves `v` into `lca`.
+/// - **Sparse multi-arm sinking (bounded duplication)**: when `v` is only used in `2..=6`
+///   mutually non-dominating arms out of a wider branch/switch (`non_using_arms >= using_arms`)
+///   and the sunk expression tree has `<= 4` non-constant instructions, clones the tree into each
+///   using arm and deletes the original dead definition from the header, eliminating live-range
+///   spills across untouched arms.
+pub fn sink_pure_exprs_into_branches(func: &mut IrFunction) -> bool {
+    if func.blocks.len() < 3 {
+        return false;
+    }
+    let cfg = Cfg::build(func);
+    let bb_idx_map: HashMap<BlockId, usize> = func
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.id, i))
+        .collect();
+
+    // Compute loop nesting depth per block so we NEVER sink into a deeper loop.
+    let mut loop_depth: HashMap<BlockId, usize> = HashMap::new();
+    for lp in cfg.natural_loops() {
+        for &bid in &lp.body {
+            *loop_depth.entry(bid).or_insert(0) += 1;
+        }
+    }
+    let depth_of = |bid: BlockId| loop_depth.get(&bid).copied().unwrap_or(0);
+
+    // Precompute per-block side effects for fast path safety checks.
+    let mut bb_writes_mem: HashSet<BlockId> = HashSet::new();
+    let mut bb_written_slots: HashMap<BlockId, HashSet<SlotId>> = HashMap::new();
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            if inst_may_write_memory(inst) {
+                bb_writes_mem.insert(bb.id);
+            }
+            if let IrInst::StoreLocal { slot, .. } = inst {
+                bb_written_slots.entry(bb.id).or_default().insert(*slot);
+            }
+        }
+    }
+
+    let mut any_changed = false;
+    // Iterate up to 3 rounds so dependent chains (e.g. `BitAnd` -> `Ne`) sink together cleanly.
+    for _round in 0..3 {
+        let mut defs: HashMap<ValueId, (BlockId, usize, usize)> = HashMap::new();
+        let mut uses: HashMap<ValueId, Vec<BlockId>> = HashMap::new();
+        let mut phi_used: HashSet<ValueId> = HashSet::new();
+        for (bi, bb) in func.blocks.iter().enumerate() {
+            for (ii, inst) in bb.insts.iter().enumerate() {
+                if let Some(d) = inst.dst() {
+                    defs.insert(d, (bb.id, bi, ii));
+                }
+                if let IrInst::Phi { incoming, .. } = inst {
+                    for &(_, v) in incoming {
+                        phi_used.insert(v);
+                        uses.entry(v).or_default().push(bb.id);
+                    }
+                } else {
+                    inst.for_each_use(|v| {
+                        uses.entry(v).or_default().push(bb.id);
+                    });
+                }
+            }
+            if let Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } = bb.term {
+                uses.entry(v).or_default().push(bb.id);
+            }
+        }
+
+        // Check if any path from `def_bb` (after `def_ii`) to `target_bb` (before its first inst)
+        // writes memory or any of `needed_slots`.
+        let path_is_safe = |def_bb: BlockId,
+                            def_bi: usize,
+                            def_ii: usize,
+                            target_bb: BlockId,
+                            reads_mem: bool,
+                            needed_slots: &HashSet<SlotId>|
+         -> bool {
+            if reads_mem || !needed_slots.is_empty() {
+                // Check tail of `def_bb` after `def_ii`.
+                for inst in &func.blocks[def_bi].insts[def_ii + 1..] {
+                    if reads_mem && inst_may_write_memory(inst) {
+                        return false;
+                    }
+                    if let IrInst::StoreLocal { slot, .. } = inst
+                        && needed_slots.contains(slot)
+                    {
+                        return false;
+                    }
+                }
+                // BFS backwards from `target_bb` predecessors to `def_bb`.
+                let mut visited: HashSet<BlockId> = HashSet::new();
+                let mut work: Vec<BlockId> = cfg.preds(target_bb).to_vec();
+                while let Some(p) = work.pop() {
+                    if p == def_bb || !visited.insert(p) {
+                        continue;
+                    }
+                    if !cfg.is_reachable(p) {
+                        continue;
+                    }
+                    if reads_mem && bb_writes_mem.contains(&p) {
+                        return false;
+                    }
+                    if !needed_slots.is_empty()
+                        && let Some(ws) = bb_written_slots.get(&p)
+                        && needed_slots.iter().any(|s| ws.contains(s))
+                    {
+                        return false;
+                    }
+                    for &pp in cfg.preds(p) {
+                        if !visited.contains(&pp) {
+                            work.push(pp);
+                        }
+                    }
+                }
+            }
+            true
+        };
+
+        // Helper: collect the small in-block expression tree rooted at `root_val` in `def_bb`
+        // (including ConstInt/ConstBool, AddrGlobal, non-volatile LoadPtr(AddrGlobal), LoadLocal,
+        // and pure ops defined in `def_bb` that only feed this tree or are cheap to duplicate).
+        let collect_tree = |root_val: ValueId,
+                            def_bb: BlockId|
+         -> Option<(Vec<ValueId>, bool, HashSet<SlotId>)> {
+            let mut order: Vec<ValueId> = Vec::new();
+            let mut seen: HashSet<ValueId> = HashSet::new();
+            let mut reads_mem = false;
+            let mut slots: HashSet<SlotId> = HashSet::new();
+            let mut non_const_count = 0usize;
+
+            #[allow(clippy::too_many_arguments)]
+            fn visit(
+                v: ValueId,
+                def_bb: BlockId,
+                func: &IrFunction,
+                defs: &HashMap<ValueId, (BlockId, usize, usize)>,
+                seen: &mut HashSet<ValueId>,
+                order: &mut Vec<ValueId>,
+                reads_mem: &mut bool,
+                slots: &mut HashSet<SlotId>,
+                non_const_count: &mut usize,
+                is_root: bool,
+            ) -> bool {
+                if !seen.insert(v) {
+                    return true;
+                }
+                let Some(&(dbb, bi, ii)) = defs.get(&v) else {
+                    return !is_root;
+                };
+                if dbb != def_bb {
+                    return !is_root;
+                }
+                let inst = &func.blocks[bi].insts[ii];
+                let ok_inst = match inst {
+                    IrInst::ConstInt { .. } | IrInst::ConstBool { .. } => true,
+                    IrInst::LoadPtr {
+                        addr,
+                        volatile: false,
+                        ..
+                    } => {
+                        let is_global_addr = defs.get(addr).is_some_and(|&(ab, abi, aii)| {
+                            ab == def_bb
+                                && matches!(func.blocks[abi].insts[aii], IrInst::AddrGlobal { .. })
+                        });
+                        if is_global_addr {
+                            *reads_mem = true;
+                            *non_const_count += 1;
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    IrInst::LoadLocal { slot, .. } => {
+                        slots.insert(*slot);
+                        *non_const_count += 1;
+                        true
+                    }
+                    _ if is_branch_sinkable_pure(inst) => {
+                        *non_const_count += 1;
+                        true
+                    }
+                    _ => false,
+                };
+                if !ok_inst || *non_const_count > 4 {
+                    return false;
+                }
+                let mut op_ok = true;
+                inst.for_each_use(|u| {
+                    if op_ok
+                        && !visit(
+                            u,
+                            def_bb,
+                            func,
+                            defs,
+                            seen,
+                            order,
+                            reads_mem,
+                            slots,
+                            non_const_count,
+                            false,
+                        )
+                    {
+                        op_ok = false;
+                    }
+                });
+                if !op_ok {
+                    return false;
+                }
+                order.push(v);
+                true
+            }
+
+            if !visit(
+                root_val,
+                def_bb,
+                func,
+                &defs,
+                &mut seen,
+                &mut order,
+                &mut reads_mem,
+                &mut slots,
+                &mut non_const_count,
+                true,
+            ) {
+                return None;
+            }
+            if non_const_count == 0 {
+                return None;
+            }
+            Some((order, reads_mem, slots))
+        };
+
+        let mut round_changed = false;
+        let mut candidates: Vec<(ValueId, BlockId, usize, usize)> = Vec::new();
+        for (bi, bb) in func.blocks.iter().enumerate() {
+            if !cfg.is_reachable(bb.id) {
+                continue;
+            }
+            for (ii, inst) in bb.insts.iter().enumerate() {
+                if let Some(d) = inst.dst()
+                    && is_branch_sinkable_pure(inst)
+                    && !matches!(
+                        inst,
+                        IrInst::ConstInt { .. }
+                            | IrInst::ConstBool { .. }
+                            | IrInst::AddrGlobal { .. }
+                            | IrInst::AddrLocal { .. }
+                    )
+                    && !phi_used.contains(&d)
+                {
+                    candidates.push((d, bb.id, bi, ii));
+                }
+            }
+        }
+
+        for (v, def_bb, def_bi, def_ii) in candidates {
+            let Some(use_bbs) = uses.get(&v) else {
+                continue;
+            };
+            if use_bbs.is_empty() || use_bbs.contains(&def_bb) {
+                continue;
+            }
+            let mut uniq_uses: Vec<BlockId> = use_bbs.clone();
+            uniq_uses.sort_unstable();
+            uniq_uses.dedup();
+
+            // Keep only maximal (highest in domtree) use roots: if u1 dominates u2, u1 covers u2.
+            let roots: Vec<BlockId> = uniq_uses
+                .iter()
+                .copied()
+                .filter(|&u| {
+                    !uniq_uses
+                        .iter()
+                        .any(|&other| other != u && cfg.dominates(other, u))
+                })
+                .collect();
+            if roots.is_empty() || roots.iter().any(|&u| !cfg.strictly_dominates(def_bb, u)) {
+                continue;
+            }
+
+            let def_depth = depth_of(def_bb);
+            let Some(lca) = cfg.dom_lca(&roots) else {
+                continue;
+            };
+
+            let target_roots: Vec<BlockId> = if lca != def_bb && cfg.strictly_dominates(def_bb, lca)
+            {
+                if depth_of(lca) > def_depth {
+                    continue;
+                }
+                vec![lca]
+            } else if roots.len() >= 2 && roots.len() <= 6 {
+                // Sparse multi-arm sinking: require all roots at `<= def_depth` and ensure the
+                // expression is NOT used on every path (at least as many non-using exits/arms).
+                if roots.iter().any(|&u| depth_of(u) > def_depth) {
+                    continue;
+                }
+                // Count reachable blocks strictly dominated by `def_bb` that terminate in Return
+                // or have no successors inside `roots` (proxy for non-using switch arms).
+                let non_using_arms = func
+                    .blocks
+                    .iter()
+                    .filter(|b| {
+                        cfg.strictly_dominates(def_bb, b.id)
+                            && matches!(b.term, Terminator::Return(_) | Terminator::Goto(_))
+                            && !roots.iter().any(|&r| cfg.dominates(r, b.id))
+                            && !roots.iter().any(|&r| cfg.dominates(b.id, r))
+                    })
+                    .count();
+                if non_using_arms < roots.len() {
+                    continue;
+                }
+                roots
+            } else {
+                continue;
+            };
+
+            let Some((tree_vals, reads_mem, needed_slots)) = collect_tree(v, def_bb) else {
+                continue;
+            };
+            // Verify every target root has a safe path from `def_bb`.
+            if !target_roots
+                .iter()
+                .all(|&tb| path_is_safe(def_bb, def_bi, def_ii, tb, reads_mem, &needed_slots))
+            {
+                continue;
+            }
+
+            // Clone `tree_vals` into the start (after Phis) of each target root, and rewrite
+            // all uses of `v` in blocks dominated by that root.
+            let mut root_new_v: Vec<(BlockId, ValueId)> = Vec::with_capacity(target_roots.len());
+            let mut next_val = func.next_val;
+            for &tb in &target_roots {
+                let Some(&tbi) = bb_idx_map.get(&tb) else {
+                    continue;
+                };
+                let mut val_map: HashMap<ValueId, ValueId> = HashMap::new();
+                let mut cloned_insts: Vec<IrInst> = Vec::with_capacity(tree_vals.len());
+                for &tv in &tree_vals {
+                    let &(_, bi, ii) = &defs[&tv];
+                    let mut inst = func.blocks[bi].insts[ii].clone();
+                    inst.for_each_use_mut(|u| {
+                        if let Some(&mapped) = val_map.get(u) {
+                            *u = mapped;
+                        }
+                    });
+                    let new_d = next_val;
+                    next_val += 1;
+                    match &mut inst {
+                        IrInst::ConstInt { dst, .. }
+                        | IrInst::ConstBool { dst, .. }
+                        | IrInst::AddrGlobal { dst, .. }
+                        | IrInst::AddrLocal { dst, .. }
+                        | IrInst::FieldAddr { dst, .. }
+                        | IrInst::LoadLocal { dst, .. }
+                        | IrInst::LoadPtr { dst, .. }
+                        | IrInst::Cast { dst, .. }
+                        | IrInst::UnOp { dst, .. }
+                        | IrInst::BinOp { dst, .. } => *dst = new_d,
+                        _ => {}
+                    }
+                    val_map.insert(tv, new_d);
+                    cloned_insts.push(inst);
+                }
+                let insert_pos = func.blocks[tbi]
+                    .insts
+                    .iter()
+                    .take_while(|i| matches!(i, IrInst::Phi { .. }))
+                    .count();
+                func.blocks[tbi]
+                    .insts
+                    .splice(insert_pos..insert_pos, cloned_insts);
+                root_new_v.push((tb, val_map[&v]));
+            }
+            func.next_val = next_val;
+
+            // Rewrite all uses of `v` in blocks dominated by each target root.
+            for bb in &mut func.blocks {
+                let Some(&(_, new_v)) = root_new_v.iter().find(|&&(r, _)| cfg.dominates(r, bb.id))
+                else {
+                    continue;
+                };
+                for inst in &mut bb.insts {
+                    inst.for_each_use_mut(|u| {
+                        if *u == v {
+                            *u = new_v;
+                        }
+                    });
+                }
+                if let Terminator::Return(Some(u)) | Terminator::Branch { cond: u, .. } =
+                    &mut bb.term
+                    && *u == v
+                {
+                    *u = new_v;
+                }
+            }
+
+            round_changed = true;
+            any_changed = true;
+            break; // Rebuild defs/uses cleanly after each sink.
+        }
+
+        if round_changed {
+            // Remove now-dead pure/load instructions from the source block.
+            loop {
+                let mut use_counts: HashMap<ValueId, usize> = HashMap::new();
+                for bb in &func.blocks {
+                    for inst in &bb.insts {
+                        inst.for_each_use(|u| *use_counts.entry(u).or_insert(0) += 1);
+                    }
+                    if let Terminator::Return(Some(u)) | Terminator::Branch { cond: u, .. } =
+                        bb.term
+                    {
+                        *use_counts.entry(u).or_insert(0) += 1;
+                    }
+                }
+                let mut dropped = false;
+                for bb in &mut func.blocks {
+                    let before = bb.insts.len();
+                    bb.insts.retain(|inst| {
+                        let removable = is_branch_sinkable_pure(inst)
+                            || matches!(
+                                inst,
+                                IrInst::LoadLocal { .. }
+                                    | IrInst::LoadPtr {
+                                        volatile: false,
+                                        ..
+                                    }
+                            );
+                        if removable
+                            && let Some(d) = inst.dst()
+                            && use_counts.get(&d).copied().unwrap_or(0) == 0
+                        {
+                            return false;
+                        }
+                        true
+                    });
+                    if bb.insts.len() != before {
+                        dropped = true;
+                    }
+                }
+                if !dropped {
+                    break;
+                }
+            }
+        } else {
+            break;
+        }
+    }
+    any_changed
+}

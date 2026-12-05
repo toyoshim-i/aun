@@ -370,3 +370,71 @@ fn ch559_e2e_issue239_u8_indexing_and_u16_for_iv_narrowing() {
         }
     }
 }
+
+#[test]
+fn ch559_e2e_issue240_code_sinking_into_sparse_switch_arms() {
+    let src = r#"
+        target ch559 : mcs51 {
+            space Data  : data  @ 0x08..0x7F;
+            space IData : idata @ 0x80..0xFF;
+            space XData : xdata @ 0x0000..0x17FF;
+            space Sfr   : sfr   @ 0x80..0xFF;
+            space Bit   : bit   @ 0x80..0xFF;
+            stack IStack @ 0x80..0xFF;
+        }
+
+        static mut HOST_STATE: u8 in Data = 0u8;
+        static mut OUT_X: [u8; 4] in XData @ 0x0100;
+
+        #[inline(never)]
+        #[export_name = "dispatch_state"]
+        pub fn dispatch_state() -> u8 {
+            let is_read: bool = (HOST_STATE & 0x80u8) != 0u8;
+            match HOST_STATE & 0x7Fu8 {
+                0u8 => 10u8,
+                1u8 => 20u8,
+                2u8 => 30u8,
+                3u8 => 40u8,
+                4u8 => if is_read { 51u8 } else { 50u8 },
+                5u8 => if is_read { 61u8 } else { 60u8 },
+                _ => 99u8,
+            }
+        }
+
+        pub fn main() {
+            HOST_STATE = 2u8;
+            OUT_X[0] = dispatch_state();
+            HOST_STATE = 0x84u8;
+            OUT_X[1] = dispatch_state();
+            HOST_STATE = 0x04u8;
+            OUT_X[2] = dispatch_state();
+            HOST_STATE = 0x85u8;
+            OUT_X[3] = dispatch_state();
+        }
+    "#;
+
+    for release in [false, true] {
+        let (out, sim) = compile_and_run_ch559(src, 100_000, release);
+        assert_eq!(
+            &sim.memory.xram[0x0100..0x0104],
+            &[30, 51, 50, 61],
+            "dispatch_state mismatch (release={release}):\n{}",
+            out.asm_listing
+        );
+        if release {
+            let bb0_start = out
+                .asm_listing
+                .find("dispatch_state_bb0:")
+                .expect("dispatch_state_bb0 label");
+            let bb0_end = out.asm_listing[bb0_start + 19..]
+                .find("dispatch_state_bb")
+                .map_or(out.asm_listing.len(), |p| bb0_start + 19 + p);
+            let bb0_asm = &out.asm_listing[bb0_start..bb0_end];
+            assert!(
+                !bb0_asm.contains("#0x80"),
+                "expected `(HOST_STATE & 0x80) != 0` to be sunk out of dispatch_state_bb0:\n{bb0_asm}\nFull:\n{}",
+                out.asm_listing
+            );
+        }
+    }
+}

@@ -1157,6 +1157,7 @@ fn prepare_mcs51_mir(program: &IrProgram, opts: &CompileOptions) -> IrProgram {
             if aun_ir::opt::narrow_zero_extended_locals(func) {
                 aun_ir::opt::dce(func);
             }
+            aun_ir::loop_opt::sink_pure_exprs_into_branches(func);
             aun_ir::loop_opt::sink_branch_cmp_to_end(func);
         }
         aun_ir::loop_opt::drop_unused_smc_self(&mut prog);
