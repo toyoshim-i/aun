@@ -35,6 +35,7 @@ impl<'a> Codegen<'a> {
         let mut const_global: HashMap<ValueId, u32> = HashMap::new();
         let mut local_ptr_slot: HashMap<ValueId, SlotId> = HashMap::new();
         let mut use_counts: HashMap<ValueId, u32> = HashMap::new();
+        let direct_call_loads = crate::layout::collect_direct_call_load_locals(self.program, func);
         for bb in &func.blocks {
             for inst in &bb.insts {
                 match inst {
@@ -1868,6 +1869,7 @@ impl<'a> Codegen<'a> {
                     &const_global,
                     &local_ptr_slot,
                     &const_slices,
+                    &direct_call_loads,
                 )?;
             }
 

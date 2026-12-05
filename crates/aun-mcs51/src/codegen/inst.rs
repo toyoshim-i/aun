@@ -17,6 +17,7 @@ impl<'a> Codegen<'a> {
         const_global: &HashMap<ValueId, u32>,
         local_ptr_slot: &HashMap<ValueId, SlotId>,
         const_slices: &HashMap<ValueId, (ValueId, ValueId)>,
+        direct_call_loads: &HashMap<ValueId, SlotId>,
     ) -> Result<(), String> {
         let fid = func.id;
         match inst {
@@ -40,6 +41,9 @@ impl<'a> Codegen<'a> {
                 self.emit_store_region_imm_byte(loc, 0, u8::from(*val));
             }
             IrInst::LoadLocal { dst, slot, ty } => {
+                if direct_call_loads.contains_key(dst) {
+                    return Ok(());
+                }
                 let sz = self.program.type_size(ty);
                 let src = self.slot_loc(fid, *slot);
                 let dloc = self.val_loc(fid, *dst);
@@ -776,6 +780,12 @@ impl<'a> Codegen<'a> {
                                 self.emit_push_imm_u16(addr);
                             }
                             self.emit_push_imm_u16(const_vals[&len_v] as u16);
+                        } else if let Some(&src_slot) = direct_call_loads.get(&av) {
+                            let src = self.slot_loc(fid, src_slot);
+                            for b in 0..sz {
+                                self.emit_load_region_byte_a(src, b);
+                                writeln!(self.asm, "    push acc").unwrap();
+                            }
                         } else {
                             let src = self.val_loc(fid, av);
                             for b in 0..sz {
@@ -784,7 +794,15 @@ impl<'a> Codegen<'a> {
                             }
                         }
                         if self.layout.slot_ptr_tags.contains_key(&(*cid, i as SlotId)) {
-                            if let Some(&vt) = self.layout.val_ptr_tags.get(&(fid, av)) {
+                            if let Some(&src_slot) = direct_call_loads.get(&av) {
+                                if let Some(&st) = self.layout.slot_ptr_tags.get(&(fid, src_slot)) {
+                                    self.emit_load_region_byte_a(st, 0);
+                                } else {
+                                    let sp = self.slot_ptr_space(fid, src_slot);
+                                    writeln!(self.asm, "    mov a, #0x{:02X}", sp.tag_id())
+                                        .unwrap();
+                                }
+                            } else if let Some(&vt) = self.layout.val_ptr_tags.get(&(fid, av)) {
                                 self.emit_load_region_byte_a(vt, 0);
                             } else {
                                 let sp = self.val_ptr_space(fid, av);
@@ -831,13 +849,22 @@ impl<'a> Codegen<'a> {
                                 let packed = (addr as u64) | ((len as u64) << 16);
                                 self.emit_store_region_imm_u64(ploc, packed, 4);
                             }
+                        } else if let Some(&src_slot) = direct_call_loads.get(&av) {
+                            let src = self.slot_loc(fid, src_slot);
+                            self.emit_copy_region(ploc, src, sz);
                         } else {
                             let src = self.val_loc(fid, av);
                             self.emit_copy_region(ploc, src, sz);
                         }
-                        let sp = self.val_ptr_space(fid, av);
-                        let vt = self.layout.val_ptr_tags.get(&(fid, av)).copied();
-                        self.copy_slot_ptr_tag(*cid, i as SlotId, sp, vt);
+                        if let Some(&src_slot) = direct_call_loads.get(&av) {
+                            let sp = self.slot_ptr_space(fid, src_slot);
+                            let st = self.layout.slot_ptr_tags.get(&(fid, src_slot)).copied();
+                            self.copy_slot_ptr_tag(*cid, i as SlotId, sp, st);
+                        } else {
+                            let sp = self.val_ptr_space(fid, av);
+                            let vt = self.layout.val_ptr_tags.get(&(fid, av)).copied();
+                            self.copy_slot_ptr_tag(*cid, i as SlotId, sp, vt);
+                        }
                     }
                 }
                 writeln!(self.asm, "    lcall {}", fn_label(self.program, *cid)).unwrap();

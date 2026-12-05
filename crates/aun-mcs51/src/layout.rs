@@ -929,6 +929,115 @@ fn color_ssa_values(
     (result, d_end, x_end)
 }
 
+/// Collects `LoadLocal { dst, slot, ty }` values whose uses are all `IrInst::Call`
+/// arguments and whose source `slot` is guaranteed unmodified between the load and
+/// its call use(s), so `Call` can copy directly from `slot` into callee parameter
+/// slots without allocating a caller temporary (#230).
+pub(crate) fn collect_direct_call_load_locals(
+    program: &IrProgram,
+    func: &IrFunction,
+) -> HashMap<ValueId, SlotId> {
+    let mut written_slots: HashSet<SlotId> = HashSet::new();
+    let mut escaped_slots: HashSet<SlotId> = HashSet::new();
+    let mut total_uses: HashMap<ValueId, u32> = HashMap::new();
+    let mut call_uses: HashMap<ValueId, Vec<(usize, usize, u16)>> = HashMap::new();
+    let mut load_defs: Vec<(ValueId, SlotId, u16, usize, usize)> = Vec::new();
+
+    for (bi, bb) in func.blocks.iter().enumerate() {
+        for (ii, inst) in bb.insts.iter().enumerate() {
+            match inst {
+                IrInst::LoadLocal { dst, slot, ty } => {
+                    load_defs.push((*dst, *slot, program.type_size(ty), bi, ii));
+                }
+                IrInst::StoreLocal { slot, .. } => {
+                    written_slots.insert(*slot);
+                }
+                IrInst::AddrLocal { slot, .. } => {
+                    escaped_slots.insert(*slot);
+                }
+                IrInst::Call {
+                    func: cid, args, ..
+                } => {
+                    let callee = &program.functions[*cid as usize];
+                    for (pi, &av) in args.iter().enumerate() {
+                        let psz = program.type_size(&callee.locals[pi].ty);
+                        call_uses.entry(av).or_default().push((bi, ii, psz));
+                    }
+                }
+                _ => {}
+            }
+            inst.for_each_use(|u| {
+                *total_uses.entry(u).or_insert(0) += 1;
+            });
+        }
+        match bb.term {
+            Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
+                *total_uses.entry(v).or_insert(0) += 1;
+            }
+            _ => {}
+        }
+    }
+
+    let is_mem_clobber = |inst: &IrInst| {
+        matches!(
+            inst,
+            IrInst::StorePtr { .. }
+                | IrInst::Call { .. }
+                | IrInst::ExternCall { .. }
+                | IrInst::CallIndirect { .. }
+                | IrInst::InlineAsm { .. }
+                | IrInst::MemSet { .. }
+                | IrInst::MemCopy { .. }
+                | IrInst::MemFill { .. }
+                | IrInst::QueuePush { .. }
+                | IrInst::QueuePop { .. }
+                | IrInst::StateTransition { .. }
+                | IrInst::StateDispatch { .. }
+        )
+    };
+
+    let mut result = HashMap::new();
+    for (dst, slot, load_sz, def_bi, def_ii) in load_defs {
+        let Some(uses) = call_uses.get(&dst) else {
+            continue;
+        };
+        if uses.len() as u32 != total_uses.get(&dst).copied().unwrap_or(0) {
+            continue;
+        }
+        if !uses.iter().all(|&(_, _, psz)| psz == load_sz) {
+            continue;
+        }
+        let is_immutable = !written_slots.contains(&slot) && !escaped_slots.contains(&slot);
+        if is_immutable {
+            result.insert(dst, slot);
+            continue;
+        }
+        if !uses
+            .iter()
+            .all(|&(ubi, uii, _)| ubi == def_bi && uii > def_ii)
+        {
+            continue;
+        }
+        let max_uii = uses.iter().map(|&(_, uii, _)| uii).max().unwrap();
+        let is_escaped = escaped_slots.contains(&slot);
+        let bb = &func.blocks[def_bi];
+        let clean = ((def_ii + 1)..max_uii).all(|k| {
+            let inst = &bb.insts[k];
+            if matches!(inst, IrInst::StoreLocal { slot: s2, .. } if *s2 == slot) {
+                return false;
+            }
+            if is_escaped && is_mem_clobber(inst) {
+                return false;
+            }
+            true
+        });
+        if clean {
+            result.insert(dst, slot);
+        }
+    }
+    result
+}
+
 pub fn val_byte_sizes(program: &IrProgram, func: &IrFunction) -> Vec<u16> {
     let mut sizes = vec![0u16; func.next_val as usize];
     let mut set = |v: ValueId, sz: u16| {
@@ -1450,6 +1559,12 @@ pub fn compute_layout(program: &IrProgram, code_origin: u16) -> Result<Mcs51Layo
             }
         }
         let mut vsizes = val_byte_sizes(program, f);
+        let direct_call_loads = collect_direct_call_load_locals(program, f);
+        for &v in direct_call_loads.keys() {
+            if (v as usize) < vsizes.len() {
+                vsizes[v as usize] = 0;
+            }
+        }
         // Zero out sizes for folded ConstInt/ConstBool, AddrGlobal/AddrLocal, and constant
         // MakeSlice values that codegen never materializes in RAM so they do not waste IRAM/XData
         // slots (#228).
