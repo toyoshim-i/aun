@@ -262,6 +262,7 @@ pub(crate) fn run_cleanup_loop(func: &mut IrFunction, cfg: &OptConfig) {
         changed |= forward_and_coalesce_locals(func);
         changed |= forward_memory_loads(func);
         changed |= dce(func);
+        changed |= eliminate_dead_local_cycles(func);
         if !changed {
             break;
         }

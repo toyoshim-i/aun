@@ -1991,3 +1991,192 @@ fn issue107_target_arch_resolution_and_unknown_isa_rejection() {
     assert!(OptConfig::try_for_target(Some(&unknown)).is_err());
     assert_eq!(OptConfig::try_for_target(None).unwrap(), OptConfig::z80());
 }
+
+#[test]
+fn issue245_adce_eliminates_dead_loop_local_cycle() {
+    let u8t = IrType::Int(IntType::U8);
+    let u16t = IrType::Int(IntType::U16);
+    // Simulate a loop with a live counter `i` (slot 0) and a dead `rem` (slot 1) that
+    // decrements itself on every iteration after bounds asserts are stripped.
+    let mut func = IrFunction {
+        id: 0,
+        name: "cursor_loop".into(),
+        is_pub: true,
+        inline_hint: InlineHint::Auto,
+        is_hot: false,
+        branch_hints: HashMap::new(),
+        param_count: 0,
+        locals: vec![
+            LocalSlot {
+                id: 0,
+                name: "i".into(),
+                ty: u8t.clone(),
+                mutable: true,
+            },
+            LocalSlot {
+                id: 1,
+                name: "rem".into(),
+                ty: u16t.clone(),
+                mutable: true,
+            },
+        ],
+        ret_ty: u8t.clone(),
+        is_test: false,
+        expected_panic: None,
+        is_reentrant: false,
+        interrupt_source: None,
+        isr_using: None,
+        requires_banks: vec![],
+        requires_di: false,
+        overlay_state: None,
+        owner_state: None,
+        mock_target: None,
+        export_name: None,
+        cycle_budget: None,
+        loop_bounds: HashMap::new(),
+        blocks: vec![
+            BasicBlock {
+                id: 0,
+                insts: vec![
+                    IrInst::ConstInt {
+                        dst: 0,
+                        ty: u8t.clone(),
+                        val: 0,
+                    },
+                    IrInst::StoreLocal {
+                        slot: 0,
+                        val: 0,
+                        ty: u8t.clone(),
+                    },
+                    IrInst::ConstInt {
+                        dst: 1,
+                        ty: u16t.clone(),
+                        val: 20,
+                    },
+                    IrInst::StoreLocal {
+                        slot: 1,
+                        val: 1,
+                        ty: u16t.clone(),
+                    },
+                ],
+                term: Terminator::Goto(1),
+            },
+            BasicBlock {
+                id: 1,
+                insts: vec![
+                    IrInst::LoadLocal {
+                        dst: 2,
+                        slot: 0,
+                        ty: u8t.clone(),
+                    },
+                    IrInst::ConstInt {
+                        dst: 3,
+                        ty: u8t.clone(),
+                        val: 10,
+                    },
+                    IrInst::BinOp {
+                        dst: 4,
+                        op: IrBinOp::Lt,
+                        mode: ArithMode::Wrapping,
+                        ty: u8t.clone(),
+                        lhs: 2,
+                        rhs: 3,
+                        site_id: 0,
+                    },
+                ],
+                term: Terminator::Branch {
+                    cond: 4,
+                    then_bb: 2,
+                    else_bb: 3,
+                },
+            },
+            BasicBlock {
+                id: 2,
+                insts: vec![
+                    IrInst::LoadLocal {
+                        dst: 5,
+                        slot: 1,
+                        ty: u16t.clone(),
+                    },
+                    IrInst::ConstInt {
+                        dst: 6,
+                        ty: u16t.clone(),
+                        val: 1,
+                    },
+                    IrInst::BinOp {
+                        dst: 7,
+                        op: IrBinOp::Sub,
+                        mode: ArithMode::Wrapping,
+                        ty: u16t.clone(),
+                        lhs: 5,
+                        rhs: 6,
+                        site_id: 0,
+                    },
+                    IrInst::StoreLocal {
+                        slot: 1,
+                        val: 7,
+                        ty: u16t.clone(),
+                    },
+                    IrInst::LoadLocal {
+                        dst: 8,
+                        slot: 0,
+                        ty: u8t.clone(),
+                    },
+                    IrInst::ConstInt {
+                        dst: 9,
+                        ty: u8t.clone(),
+                        val: 1,
+                    },
+                    IrInst::BinOp {
+                        dst: 10,
+                        op: IrBinOp::Add,
+                        mode: ArithMode::Wrapping,
+                        ty: u8t.clone(),
+                        lhs: 8,
+                        rhs: 9,
+                        site_id: 0,
+                    },
+                    IrInst::StoreLocal {
+                        slot: 0,
+                        val: 10,
+                        ty: u8t.clone(),
+                    },
+                ],
+                term: Terminator::Goto(1),
+            },
+            BasicBlock {
+                id: 3,
+                insts: vec![IrInst::LoadLocal {
+                    dst: 11,
+                    slot: 0,
+                    ty: u8t.clone(),
+                }],
+                term: Terminator::Return(Some(11)),
+            },
+        ],
+        next_val: 12,
+    };
+
+    assert!(eliminate_dead_local_cycles(&mut func));
+    let any_rem = func.blocks.iter().any(|bb| {
+        bb.insts.iter().any(|i| {
+            matches!(
+                i,
+                IrInst::LoadLocal { slot: 1, .. } | IrInst::StoreLocal { slot: 1, .. }
+            )
+        })
+    });
+    assert!(
+        !any_rem,
+        "dead self-updating loop local `rem` (slot 1) must be completely eliminated"
+    );
+    let has_live_i = func.blocks.iter().any(|bb| {
+        bb.insts
+            .iter()
+            .any(|i| matches!(i, IrInst::StoreLocal { slot: 0, .. }))
+    });
+    assert!(
+        has_live_i,
+        "live loop counter `i` (slot 0) must be preserved"
+    );
+}

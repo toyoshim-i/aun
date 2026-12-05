@@ -1138,6 +1138,93 @@ pub fn dce(func: &mut IrFunction) -> bool {
     changed
 }
 
+/// Root-seeded aggressive DCE across pure instructions and non-address-taken local slots (#245).
+/// Eliminates self-referential dead local update cycles inside loops (such as `Cursor`/`CursorMut`
+/// `rem_slot` decrements after `strip_disabled_asserts` removes bounds assertions in `--release`).
+pub fn eliminate_dead_local_cycles(func: &mut IrFunction) -> bool {
+    if func.blocks.is_empty() {
+        return false;
+    }
+    let mut addr_taken: HashSet<SlotId> = HashSet::new();
+    let mut def_map: HashMap<ValueId, (usize, usize)> = HashMap::new();
+    let mut stores_by_slot: HashMap<SlotId, Vec<(usize, usize)>> = HashMap::new();
+
+    for (bi, bb) in func.blocks.iter().enumerate() {
+        for (ii, inst) in bb.insts.iter().enumerate() {
+            if let Some(d) = inst.dst() {
+                def_map.insert(d, (bi, ii));
+            }
+            match inst {
+                IrInst::AddrLocal { slot, .. } => {
+                    addr_taken.insert(*slot);
+                }
+                IrInst::StoreLocal { slot, .. } => {
+                    stores_by_slot.entry(*slot).or_default().push((bi, ii));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut live_insts: HashSet<(usize, usize)> = HashSet::new();
+    let mut live_slots: HashSet<SlotId> = HashSet::new();
+    let mut work: Vec<(usize, usize)> = Vec::new();
+
+    // Seed roots: terminators and any instruction with observable side effects.
+    for (bi, bb) in func.blocks.iter().enumerate() {
+        if let Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } = bb.term
+            && let Some(&loc) = def_map.get(&v)
+            && live_insts.insert(loc)
+        {
+            work.push(loc);
+        }
+        for (ii, inst) in bb.insts.iter().enumerate() {
+            let is_removable = is_pure_inst(inst)
+                || matches!(inst, IrInst::StoreLocal { slot, .. } if !addr_taken.contains(slot));
+            if !is_removable && live_insts.insert((bi, ii)) {
+                work.push((bi, ii));
+            }
+        }
+    }
+
+    // Backwards reachability over SSA defs and local slot reads -> writes.
+    while let Some((bi, ii)) = work.pop() {
+        let inst = &func.blocks[bi].insts[ii];
+        inst.for_each_use(|u| {
+            if let Some(&loc) = def_map.get(&u)
+                && live_insts.insert(loc)
+            {
+                work.push(loc);
+            }
+        });
+        if let IrInst::LoadLocal { slot, .. } = inst
+            && live_slots.insert(*slot)
+            && let Some(stores) = stores_by_slot.get(slot)
+        {
+            for &st_loc in stores {
+                if live_insts.insert(st_loc) {
+                    work.push(st_loc);
+                }
+            }
+        }
+    }
+
+    let mut changed = false;
+    for (bi, bb) in func.blocks.iter_mut().enumerate() {
+        let before = bb.insts.len();
+        let mut idx = 0usize;
+        bb.insts.retain(|_| {
+            let keep = live_insts.contains(&(bi, idx));
+            idx += 1;
+            keep
+        });
+        if bb.insts.len() < before {
+            changed = true;
+        }
+    }
+    changed
+}
+
 /// B2a (#97, `OptGoal::Speed` only): correlated-branch jump threading via path
 /// duplication. When a small join block `J` (1..=6 non-Phi pure/scalar insts)
 /// has a single leading `Phi` whose incoming value from predecessor `P` is a
