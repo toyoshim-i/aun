@@ -405,7 +405,8 @@ fn e2e_phase3_pc88_target_banks_isr_and_overlays() {
             }
         }
 
-        static mut FRAME_COUNT: u8 in HighMainRam;
+        #[space(HighMainRam)]
+        static mut FRAME_COUNT: u8;
 
         extern "asm" {
             fn gfx_clear_alu(col: u8 in A) requires bank(VramAlu), di clobbers(AF);
@@ -2209,7 +2210,8 @@ fn issue137_mir_outliner_skips_fixed_addr_u16_decrements() {
             hud: u8,
             combo_n: u8,
         }
-        static mut T: Timers in HighWorkRam;
+        #[space(HighWorkRam)]
+        static mut T: Timers;
 
         pub fn tick() {
             if T.combo > 0u16 { T.combo = T.combo -% 1u16; if T.combo == 0u16 { T.combo_n = 0u8; } }

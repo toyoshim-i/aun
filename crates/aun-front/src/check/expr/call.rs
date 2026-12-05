@@ -206,15 +206,17 @@ impl<'a> FnLowerer<'a> {
                         return Some((res, IrType::Bool));
                     }
                     if name == "io_out" {
-                        if self
+                        let arch = self
                             .checker
                             .program
                             .target
                             .as_ref()
-                            .is_some_and(|t| t.resolved_arch() != Ok(TargetArch::Z80))
+                            .and_then(|t| t.resolved_arch().ok());
+                        if let Some(a) = arch
+                            && !matches!(a, TargetArch::Z80 | TargetArch::Mcs51)
                         {
                             self.checker.error(
-                                "`io_out` port instruction is only supported on `z80` targets",
+                                "`io_out` is only supported on `z80` and `mcs51` targets",
                                 expr.span,
                             );
                             return None;
@@ -226,21 +228,45 @@ impl<'a> FnLowerer<'a> {
                             );
                             return None;
                         }
-                        let (p, _) = self.lower_expr(&args[0], Some(&IrType::Int(IntType::U8)))?;
-                        let (v, _) = self.lower_expr(&args[1], Some(&IrType::Int(IntType::U8)))?;
+                        let u8t = IrType::Int(IntType::U8);
+                        if arch == Some(TargetArch::Mcs51) {
+                            match self.checker.eval_const_expr(&args[0], &u8t) {
+                                Some(v) if (0x80..=0xFF).contains(&v) => {}
+                                Some(v) => {
+                                    self.checker.error(
+                                        format!(
+                                            "on `mcs51`, `io_out` SFR address must be in `0x80..=0xFF`, got `0x{v:02X}`"
+                                        ),
+                                        args[0].span,
+                                    );
+                                    return None;
+                                }
+                                None => {
+                                    self.checker.error(
+                                        "on `mcs51`, `io_out` SFR address must be a compile-time constant in `0x80..=0xFF`",
+                                        args[0].span,
+                                    );
+                                    return None;
+                                }
+                            }
+                        }
+                        let (p, _) = self.lower_expr(&args[0], Some(&u8t))?;
+                        let (v, _) = self.lower_expr(&args[1], Some(&u8t))?;
                         self.emit(IrInst::PortOut { port: p, val: v });
                         return Some((0, IrType::Unit));
                     }
                     if name == "io_in" {
-                        if self
+                        let arch = self
                             .checker
                             .program
                             .target
                             .as_ref()
-                            .is_some_and(|t| t.resolved_arch() != Ok(TargetArch::Z80))
+                            .and_then(|t| t.resolved_arch().ok());
+                        if let Some(a) = arch
+                            && !matches!(a, TargetArch::Z80 | TargetArch::Mcs51)
                         {
                             self.checker.error(
-                                "`io_in` port instruction is only supported on `z80` targets",
+                                "`io_in` is only supported on `z80` and `mcs51` targets",
                                 expr.span,
                             );
                             return None;
@@ -250,10 +276,187 @@ impl<'a> FnLowerer<'a> {
                                 .error("`io_in` expects 1 argument (port: u8)", expr.span);
                             return None;
                         }
-                        let (p, _) = self.lower_expr(&args[0], Some(&IrType::Int(IntType::U8)))?;
+                        let u8t = IrType::Int(IntType::U8);
+                        if arch == Some(TargetArch::Mcs51) {
+                            match self.checker.eval_const_expr(&args[0], &u8t) {
+                                Some(v) if (0x80..=0xFF).contains(&v) => {}
+                                Some(v) => {
+                                    self.checker.error(
+                                        format!(
+                                            "on `mcs51`, `io_in` SFR address must be in `0x80..=0xFF`, got `0x{v:02X}`"
+                                        ),
+                                        args[0].span,
+                                    );
+                                    return None;
+                                }
+                                None => {
+                                    self.checker.error(
+                                        "on `mcs51`, `io_in` SFR address must be a compile-time constant in `0x80..=0xFF`",
+                                        args[0].span,
+                                    );
+                                    return None;
+                                }
+                            }
+                        }
+                        let (p, _) = self.lower_expr(&args[0], Some(&u8t))?;
                         let dst = self.fresh_val();
                         self.emit(IrInst::PortIn { dst, port: p });
-                        return Some((dst, IrType::Int(IntType::U8)));
+                        return Some((dst, u8t));
+                    }
+                    if name == "io_bit_out" {
+                        let arch = self
+                            .checker
+                            .program
+                            .target
+                            .as_ref()
+                            .and_then(|t| t.resolved_arch().ok());
+                        if let Some(a) = arch
+                            && a != TargetArch::Mcs51
+                        {
+                            self.checker.error(
+                                "`io_bit_out` is only supported on bit-addressable I/O targets such as `mcs51`",
+                                expr.span,
+                            );
+                            return None;
+                        }
+                        if args.len() != 3 {
+                            self.checker.error(
+                                "`io_bit_out` expects 3 arguments (addr: u8, bit: u8, val: bool)",
+                                expr.span,
+                            );
+                            return None;
+                        }
+                        let u8t = IrType::Int(IntType::U8);
+                        if arch == Some(TargetArch::Mcs51) {
+                            match self.checker.eval_const_expr(&args[0], &u8t) {
+                                Some(v) if (0x80..=0xFF).contains(&v) && v % 8 == 0 => {}
+                                Some(v) => {
+                                    self.checker.error(
+                                        format!(
+                                            "on `mcs51`, `io_bit_out` SFR address must be bit-addressable (0x80..=0xFF and divisible by 8), got `0x{v:02X}`"
+                                        ),
+                                        args[0].span,
+                                    );
+                                    return None;
+                                }
+                                None => {
+                                    self.checker.error(
+                                        "on `mcs51`, `io_bit_out` SFR address must be a compile-time constant",
+                                        args[0].span,
+                                    );
+                                    return None;
+                                }
+                            }
+                            match self.checker.eval_const_expr(&args[1], &u8t) {
+                                Some(b) if (0..=7).contains(&b) => {}
+                                Some(b) => {
+                                    self.checker.error(
+                                        format!(
+                                            "`io_bit_out` bit index must be in `0..=7`, got `{b}`"
+                                        ),
+                                        args[1].span,
+                                    );
+                                    return None;
+                                }
+                                None => {
+                                    self.checker.error(
+                                        "on `mcs51`, `io_bit_out` bit index must be a compile-time constant in `0..=7`",
+                                        args[1].span,
+                                    );
+                                    return None;
+                                }
+                            }
+                        }
+                        let (p, _) = self.lower_expr(&args[0], Some(&u8t))?;
+                        let (b, _) = self.lower_expr(&args[1], Some(&u8t))?;
+                        let (v, vty) = self.lower_expr(&args[2], Some(&IrType::Bool))?;
+                        if vty != IrType::Bool {
+                            self.checker.error(
+                                format!("`io_bit_out` value must be `bool`, found `{vty:?}`"),
+                                args[2].span,
+                            );
+                            return None;
+                        }
+                        self.emit(IrInst::PortBitOut {
+                            port: p,
+                            bit: b,
+                            val: v,
+                        });
+                        return Some((0, IrType::Unit));
+                    }
+                    if name == "io_bit_in" {
+                        let arch = self
+                            .checker
+                            .program
+                            .target
+                            .as_ref()
+                            .and_then(|t| t.resolved_arch().ok());
+                        if let Some(a) = arch
+                            && a != TargetArch::Mcs51
+                        {
+                            self.checker.error(
+                                "`io_bit_in` is only supported on bit-addressable I/O targets such as `mcs51`",
+                                expr.span,
+                            );
+                            return None;
+                        }
+                        if args.len() != 2 {
+                            self.checker.error(
+                                "`io_bit_in` expects 2 arguments (addr: u8, bit: u8)",
+                                expr.span,
+                            );
+                            return None;
+                        }
+                        let u8t = IrType::Int(IntType::U8);
+                        if arch == Some(TargetArch::Mcs51) {
+                            match self.checker.eval_const_expr(&args[0], &u8t) {
+                                Some(v) if (0x80..=0xFF).contains(&v) && v % 8 == 0 => {}
+                                Some(v) => {
+                                    self.checker.error(
+                                        format!(
+                                            "on `mcs51`, `io_bit_in` SFR address must be bit-addressable (0x80..=0xFF and divisible by 8), got `0x{v:02X}`"
+                                        ),
+                                        args[0].span,
+                                    );
+                                    return None;
+                                }
+                                None => {
+                                    self.checker.error(
+                                        "on `mcs51`, `io_bit_in` SFR address must be a compile-time constant",
+                                        args[0].span,
+                                    );
+                                    return None;
+                                }
+                            }
+                            match self.checker.eval_const_expr(&args[1], &u8t) {
+                                Some(b) if (0..=7).contains(&b) => {}
+                                Some(b) => {
+                                    self.checker.error(
+                                        format!(
+                                            "`io_bit_in` bit index must be in `0..=7`, got `{b}`"
+                                        ),
+                                        args[1].span,
+                                    );
+                                    return None;
+                                }
+                                None => {
+                                    self.checker.error(
+                                        "on `mcs51`, `io_bit_in` bit index must be a compile-time constant in `0..=7`",
+                                        args[1].span,
+                                    );
+                                    return None;
+                                }
+                            }
+                        }
+                        let (p, _) = self.lower_expr(&args[0], Some(&u8t))?;
+                        let (b, _) = self.lower_expr(&args[1], Some(&u8t))?;
+                        let dst = self.fresh_val();
+                        self.emit(IrInst::PortBitIn {
+                            dst,
+                            port: p,
+                            bit: b,
+                        });
+                        return Some((dst, IrType::Bool));
                     }
                     if matches!(
                         name.as_str(),

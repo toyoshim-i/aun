@@ -17,7 +17,12 @@ pub struct Trap {
     pub message: String,
 }
 
-fn alloc_low(cursor: &mut usize, fixed_ranges: &[(usize, usize)], size: usize, align: usize) -> usize {
+fn alloc_low(
+    cursor: &mut usize,
+    fixed_ranges: &[(usize, usize)],
+    size: usize,
+    align: usize,
+) -> usize {
     let align = align.max(1);
     let sz = size.max(1);
     let mut cand = (*cursor).div_ceil(align) * align;
@@ -243,7 +248,14 @@ impl Interpreter {
             .collect();
         self.frame_cursor = alloc_cursor;
         self.fixed_ranges = fixed_ranges;
-        self.exec_frame(program, &mut mem, &global_addrs, &extern_targets, func_id, args)
+        self.exec_frame(
+            program,
+            &mut mem,
+            &global_addrs,
+            &extern_targets,
+            func_id,
+            args,
+        )
     }
 
     fn exec_frame(
@@ -327,8 +339,6 @@ impl Interpreter {
         let mut cur_bb: BlockId = 0;
         let mut prev_bb: Option<BlockId> = None;
 
-        
-
         loop {
             let bb = &func.blocks[bb_map[&cur_bb]];
 
@@ -365,18 +375,66 @@ impl Interpreter {
 
             for inst in &bb.insts[inst_start..] {
                 match inst {
-                    IrInst::BcdCompare{dst,lhs,rhs,digits,op}=>{
-                        let n=usize::from(*digits).div_ceil(2);let l=vals[*lhs as usize] as usize;let r=vals[*rhs as usize] as usize;
-                        let ord=mem[l..l+n].iter().rev().cmp(mem[r..r+n].iter().rev());
-                        vals[*dst as usize]=i64::from(match op{IrBinOp::Eq=>ord.is_eq(),IrBinOp::Ne=>!ord.is_eq(),IrBinOp::Lt=>ord.is_lt(),IrBinOp::Le=>!ord.is_gt(),IrBinOp::Gt=>ord.is_gt(),_=>!ord.is_lt()});
+                    IrInst::BcdCompare {
+                        dst,
+                        lhs,
+                        rhs,
+                        digits,
+                        op,
+                    } => {
+                        let n = usize::from(*digits).div_ceil(2);
+                        let l = vals[*lhs as usize] as usize;
+                        let r = vals[*rhs as usize] as usize;
+                        let ord = mem[l..l + n].iter().rev().cmp(mem[r..r + n].iter().rev());
+                        vals[*dst as usize] = i64::from(match op {
+                            IrBinOp::Eq => ord.is_eq(),
+                            IrBinOp::Ne => !ord.is_eq(),
+                            IrBinOp::Lt => ord.is_lt(),
+                            IrBinOp::Le => !ord.is_gt(),
+                            IrBinOp::Gt => ord.is_gt(),
+                            _ => !ord.is_lt(),
+                        });
                     }
-                    IrInst::BcdRight{out,val,digits,amount}=>{
-                        let src=vals[*val as usize] as usize;let dst=vals[*out as usize] as usize;let n=usize::from(*digits).div_ceil(2);let bytes=mem[src..src+n].to_vec();
-                        for i in 0..n {let offset=i+usize::from(*amount)/2;mem[dst+i]=if *amount>=*digits{0}else if amount%2==0{bytes.get(offset).copied().unwrap_or(0)}else{(bytes.get(offset).copied().unwrap_or(0)>>4)|(bytes.get(offset+1).copied().unwrap_or(0)<<4)};}
+                    IrInst::BcdRight {
+                        out,
+                        val,
+                        digits,
+                        amount,
+                    } => {
+                        let src = vals[*val as usize] as usize;
+                        let dst = vals[*out as usize] as usize;
+                        let n = usize::from(*digits).div_ceil(2);
+                        let bytes = mem[src..src + n].to_vec();
+                        for i in 0..n {
+                            let offset = i + usize::from(*amount) / 2;
+                            mem[dst + i] = if *amount >= *digits {
+                                0
+                            } else if amount % 2 == 0 {
+                                bytes.get(offset).copied().unwrap_or(0)
+                            } else {
+                                (bytes.get(offset).copied().unwrap_or(0) >> 4)
+                                    | (bytes.get(offset + 1).copied().unwrap_or(0) << 4)
+                            };
+                        }
                     }
-                    IrInst::BcdFromInt{out,val,int,digits}=>{
-                        let v=vals[*val as usize];let v=match int{IntType::I8=>v as i8 as i64,IntType::U8=>v as u8 as i64,IntType::I16=>v as i16 as i64,IntType::U16=>v as u16 as i64,IntType::I32=>v as i32 as i64,IntType::U32=>v as u32 as i64};
-                        let bytes=aun_ir::bcd::pack(v,*digits);let addr=vals[*out as usize] as usize;mem[addr..addr+bytes.len()].copy_from_slice(&bytes);
+                    IrInst::BcdFromInt {
+                        out,
+                        val,
+                        int,
+                        digits,
+                    } => {
+                        let v = vals[*val as usize];
+                        let v = match int {
+                            IntType::I8 => v as i8 as i64,
+                            IntType::U8 => v as u8 as i64,
+                            IntType::I16 => v as i16 as i64,
+                            IntType::U16 => v as u16 as i64,
+                            IntType::I32 => v as i32 as i64,
+                            IntType::U32 => v as u32 as i64,
+                        };
+                        let bytes = aun_ir::bcd::pack(v, *digits);
+                        let addr = vals[*out as usize] as usize;
+                        mem[addr..addr + bytes.len()].copy_from_slice(&bytes);
                     }
                     IrInst::BcdChain {
                         dst,
@@ -393,12 +451,17 @@ impl Interpreter {
                         );
                         let mut carry = 0u8;
                         for i in 0..usize::from(*digits).div_ceil(2) {
-                            let value = aun_ir::bcd::byte_arithmetic(mem[l + i], mem[r + i], carry, *subtract)
-                                .ok_or_else(|| Trap {
-                                    code: PanicCode::InvalidBcd,
-                                    site_id: 0,
-                                    message: "invalid decimal byte in chain".into(),
-                                })?;
+                            let value = aun_ir::bcd::byte_arithmetic(
+                                mem[l + i],
+                                mem[r + i],
+                                carry,
+                                *subtract,
+                            )
+                            .ok_or_else(|| Trap {
+                                code: PanicCode::InvalidBcd,
+                                site_id: 0,
+                                message: "invalid decimal byte in chain".into(),
+                            })?;
                             let byte = value as u8;
                             carry = (value >> 8) as u8;
                             if *digits % 2 == 1 && i == usize::from(*digits) / 2 {
@@ -419,19 +482,17 @@ impl Interpreter {
                         subtract,
                         ..
                     } => {
-                        let (o, l) = (
-                            vals[*out as usize] as usize,
-                            vals[*lhs as usize] as usize,
-                        );
+                        let (o, l) = (vals[*out as usize] as usize, vals[*lhs as usize] as usize);
                         let mut carry = 0u8;
                         for i in 0..usize::from(*digits).div_ceil(2) {
                             let r_byte = if i == 0 { *imm0 } else { 0 };
-                            let value = aun_ir::bcd::byte_arithmetic(mem[l + i], r_byte, carry, *subtract)
-                                .ok_or_else(|| Trap {
-                                    code: PanicCode::InvalidBcd,
-                                    site_id: 0,
-                                    message: "invalid decimal byte in constant chain".into(),
-                                })?;
+                            let value =
+                                aun_ir::bcd::byte_arithmetic(mem[l + i], r_byte, carry, *subtract)
+                                    .ok_or_else(|| Trap {
+                                        code: PanicCode::InvalidBcd,
+                                        site_id: 0,
+                                        message: "invalid decimal byte in constant chain".into(),
+                                    })?;
                             let byte = value as u8;
                             carry = (value >> 8) as u8;
                             if *digits % 2 == 1 && i == usize::from(*digits) / 2 {
@@ -533,7 +594,13 @@ impl Interpreter {
                         let v = vals[*val as usize];
                         let res = match op {
                             IrUnOp::Not => match ty {
-                                IrType::Bool => if v == 0 { 1 } else { 0 },
+                                IrType::Bool => {
+                                    if v == 0 {
+                                        1
+                                    } else {
+                                        0
+                                    }
+                                }
                                 IrType::Int(it) => truncate_int(!v, *it),
                                 _ => !v,
                             },
@@ -651,12 +718,17 @@ impl Interpreter {
                         vals[*dst as usize] = ((vals[*slice as usize] as u64) & 0xFFFF) as i64;
                     }
                     IrInst::SliceLen { dst, slice } => {
-                        vals[*dst as usize] = (((vals[*slice as usize] as u64) >> 16) & 0xFFFF) as i64;
+                        vals[*dst as usize] =
+                            (((vals[*slice as usize] as u64) >> 16) & 0xFFFF) as i64;
                     }
                     IrInst::AddrFn { dst, target } => {
                         let ptr = match target {
-                            IrFnTarget::Fn(fid) => 0x1000u16.wrapping_add((*fid as u16).wrapping_mul(4)),
-                            IrFnTarget::Extern(eid) => 0x9000u16.wrapping_add((*eid as u16).wrapping_mul(4)),
+                            IrFnTarget::Fn(fid) => {
+                                0x1000u16.wrapping_add((*fid as u16).wrapping_mul(4))
+                            }
+                            IrFnTarget::Extern(eid) => {
+                                0x9000u16.wrapping_add((*eid as u16).wrapping_mul(4))
+                            }
                         };
                         vals[*dst as usize] = ptr as i64;
                     }
@@ -734,8 +806,17 @@ impl Interpreter {
                             .rev()
                             .collect();
                         for sid in exit_chain {
-                            if let Some(exit_fn) = mdef.states.get(sid as usize).and_then(|s| s.on_exit) {
-                                self.exec_frame(program, mem, global_addrs, extern_targets, exit_fn, &[maddr as i64])?;
+                            if let Some(exit_fn) =
+                                mdef.states.get(sid as usize).and_then(|s| s.on_exit)
+                            {
+                                self.exec_frame(
+                                    program,
+                                    mem,
+                                    global_addrs,
+                                    extern_targets,
+                                    exit_fn,
+                                    &[maddr as i64],
+                                )?;
                             }
                         }
 
@@ -806,7 +887,9 @@ impl Interpreter {
                                     }
                                 }
                             }
-                            if let Some(enter_fn) = mdef.states.get(sid as usize).and_then(|s| s.on_enter) {
+                            if let Some(enter_fn) =
+                                mdef.states.get(sid as usize).and_then(|s| s.on_enter)
+                            {
                                 self.exec_frame(
                                     program,
                                     mem,
@@ -953,7 +1036,11 @@ impl Interpreter {
                             vals[*dst as usize] = (paddr + idx * (*elem_size as usize)) as i64;
                         }
                     }
-                    IrInst::Call { dst, func: callee, args } => {
+                    IrInst::Call {
+                        dst,
+                        func: callee,
+                        args,
+                    } => {
                         let arg_vals: Vec<i64> = args.iter().map(|v| vals[*v as usize]).collect();
                         let ret = self.exec_frame(
                             program,
@@ -1008,7 +1095,8 @@ impl Interpreter {
                         extern_fn,
                         args,
                     } => {
-                        if let Some(fid) = extern_targets.get(*extern_fn as usize).copied().flatten()
+                        if let Some(fid) =
+                            extern_targets.get(*extern_fn as usize).copied().flatten()
                         {
                             let arg_vals: Vec<i64> =
                                 args.iter().map(|v| vals[*v as usize]).collect();
@@ -1046,6 +1134,24 @@ impl Interpreter {
                     IrInst::PortIn { dst, port } => {
                         let p = (vals[*port as usize] & 0xFF) as u8;
                         vals[*dst as usize] = *self.port_in_values.get(&p).unwrap_or(&0) as i64;
+                    }
+                    IrInst::PortBitOut { port, bit, val } => {
+                        let p = (vals[*port as usize] & 0xFF) as u8;
+                        let b = (vals[*bit as usize] & 0x07) as u8;
+                        let cur = *self.port_in_values.get(&p).unwrap_or(&0);
+                        let next = if vals[*val as usize] != 0 {
+                            cur | (1u8 << b)
+                        } else {
+                            cur & !(1u8 << b)
+                        };
+                        self.port_in_values.insert(p, next);
+                        self.port_out_log.push((p, next));
+                    }
+                    IrInst::PortBitIn { dst, port, bit } => {
+                        let p = (vals[*port as usize] & 0xFF) as u8;
+                        let b = (vals[*bit as usize] & 0x07) as u8;
+                        let cur = *self.port_in_values.get(&p).unwrap_or(&0);
+                        vals[*dst as usize] = ((cur >> b) & 1) as i64;
                     }
                     IrInst::Assert { cond, site_id, .. } => {
                         if vals[*cond as usize] == 0 {
@@ -1422,7 +1528,13 @@ fn eval_cast(val: i64, from_ty: &IrType, to_ty: &IrType) -> i64 {
             truncate_int(shifted, *b2)
         }
         (_, IrType::Int(to_int)) => truncate_int(val, *to_int),
-        (_, IrType::Bool) => if val != 0 { 1 } else { 0 },
+        (_, IrType::Bool) => {
+            if val != 0 {
+                1
+            } else {
+                0
+            }
+        }
         _ => val,
     }
 }

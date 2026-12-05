@@ -348,7 +348,7 @@ machine Ball {
 
 ## 6. Control Flow & Expressions
 
-- Local bindings: `let [mut] x: T = expr;` (or `let [mut] x: T in <Space> = expr;` to pin a local variable into a target-declared memory `space`, such as an external/auxiliary RAM region; see [Target & Memory Model](target-and-memory.md)).
+- Local bindings: `let [mut] x: T = expr;` (or `#[space(Name)] let [mut] x: T = expr;` to pin a local variable into a target-declared memory `space` on targets that support per-local placement; see [Target & Memory Model](target-and-memory.md)).
 - `if cond { ... } else if cond2 { ... } else { ... }` (usable as statement or expression).
 - `match expr { Pattern => expr, ... }` — exhaustive pattern matching over integers, `bool`, `enum`, and `machine` states. The scrutinee is evaluated once; patterns are single constant values, enum variants, `_`, or machine states such as `StateA(s)`. Arms must have compatible result types; duplicate/unreachable arms and missing cases are errors. Integer matches normally need `_` unless every value is covered. An explicit cast can construct an undeclared enum value; an exhaustive enum match traps with `InvalidEnum` (panic code 9) if it encounters such a value, including in release builds. An explicit `_` arm can handle undeclared values instead.
 - Enum typing alone does not establish a valid discriminant. The common IR optimizer removes the fallback only when finite-value analysis proves it unreachable (for example, selections between declared variants or an explicit value guard). It can also use the initializer and all proven writes of an unescaped private scalar global (single-byte globals remain provable when ISRs exist, while multi-byte globals do not). Volatile, fixed-address, exported, escaping or opaquely written globals are not assumed valid, and inline or linked external assembly invalidates only globals whose symbols it references (or all private globals if it references `__aun_ram`). Proof limits conservatively retain the trap.
@@ -415,11 +415,11 @@ extern "asm" {
   - Created safely via `&X` / `&mut X` on a `static volatile` global (with `&mut volatile T` coercing to `&volatile T`), or via `unsafe { Alias::from_raw(addr_u16) }`.
   - Accessed safely via `.read() -> T`, `.write(val: T)` (`&mut volatile T` only), and `.addr() -> u16` (emitting volatile loads/stores that are never cached or elided).
 
-### 8.2 Hardware Port I/O Intrinsics
-- `io_out(port: u8, val: u8)` — compiles to Z80 `OUT (n), A` (when `port` is constant) or `OUT (C), r`.
-- `io_in(port: u8) -> u8` — compiles to Z80 `IN A, (n)` or `IN r, (C)`.
-- Named symmetrically (`io_out` / `io_in`) so `in` remains unambiguous as a keyword for `for x in ...` and `in Space`.
-- Both intrinsics are intercepted cleanly by `aun-interp` during host testing via mock handlers.
+### 8.2 Hardware I/O Intrinsics
+- `io_out(addr: u8, val: u8)` — accesses the target's dedicated I/O instruction space: Z80 `OUT (n), A` / `OUT (C), r`, or MCS-51 direct SFR store (`mov dir, a` / `mov dir, #imm` for compile-time constant `addr` in `0x80..=0xFF`, with same-SFR read-modify-write fused to `orl`/`anl`/`xrl`).
+- `io_in(addr: u8) -> u8` — reads from the target's I/O instruction space: Z80 `IN A, (n)` / `IN r, (C)`, or MCS-51 direct SFR load (`mov a, dir`).
+- `io_bit_out(addr: u8, bit: u8, val: bool)` / `io_bit_in(addr: u8, bit: u8) -> bool` — single-bit I/O operations on bit-addressable I/O targets (e.g. MCS-51 bit-addressable SFRs where `addr` is a compile-time constant in `0x80..=0xFF` divisible by 8 and `bit` is in `0..=7`, lowering to `setb`/`clr` and `jb`/`jnb`). Rejected on targets without bit-addressable I/O instructions (such as Z80).
+- All I/O intrinsics are intercepted cleanly by `aun-interp` during host testing via mock handlers.
 
 ### 8.3 Inline Assembly & `#[naked]` Functions
 ```aun
@@ -467,7 +467,7 @@ pub fn step_ball_fast(b: &mut Ball in HL) -> u8 in A clobbers(A, B, C, H, L, F) 
 | `#[overlay(SlotOrState)]` | `state` / `fn` / `extern "asm"` | Pins a `state` to a legacy `overlay_slot` or pins a `fn`/`extern "asm"` block to a state's overlay blob |
 | `#[isr_entry]` | `fn` | Marks an external-C-invoked ISR root in `--format sdasz80` builds for *Uchiguri* RAM isolation |
 | `#[entry]` | `pub fn` | Pins the resident function as the first function at `code_origin` in `--format bin` builds (at most one per program; also configurable via `entry_fn = "..."` in `aun.toml` or `--entry-fn`) |
-| `#[space(Name)]` | `static` / `static mut` | Places a static global in the declared target `space` / `bank` |
+| `#[space(Name)]` | `static` / `static mut` / `let` | Places a static global or local binding in a `space` / `bank` explicitly declared in the `target` block |
 | `#[export_name = "..."]` / `#[export_name("...")]` | `fn` / `static` | Overrides the exported linker/C ABI symbol name in binary and `sdasz80` builds |
 | `#[export_asm_layout]` / `#[export_asm_layout("PREFIX")]` | `static` / `struct` / `enum` | Exports assembly equates into linked `.s` files (`--format bin`) and `<stem>.layout.inc` (`--format sdasz80`): addresses & `{PFX}_SIZE` / `{PFX}_OFF_{FIELD}` for statics/structs, and `{PFX}_{UPPER_SNAKE_VARIANT}` (16-bit range) for enums |
 | `#[owned_by(Source)]` | `static mut` | Grants direct access to the named `#[interrupt(Source)]` ISR; requires `critical { ... }` (or `di`) elsewhere |
@@ -480,7 +480,7 @@ pub fn step_ball_fast(b: &mut Ball in HL) -> u8 in A clobbers(A, B, C, H, L, F) 
 | `#[max_iters(N)]` | `while` / `loop` / `for` / `extern "asm" fn` | Provides a compile-time iteration upper bound for WCET analysis |
 | `#[checks(off)]` / `#[checks(overflow = off)]` | `mod` / `fn` | Overrides dynamic check generation locally |
 | `#[panic_handler]` | `fn` | Reserved; attribute registration is not implemented. On Z80, use the `__aun_panic` assembly hook described below. |
-| `#[interrupt(SourceName)]` / `#[interrupt(SourceName, using(N))]` | `fn` | Marks an ISR bound to an `interrupt_controller` source; optional `using(N)` selects a hardware register bank on targets that support banked ISR register files (e.g. MCS-51) |
+| `#[interrupt(SourceName)]` / `#[interrupt(SourceName, using(RegSet))]` | `fn` | Marks an ISR bound to an `interrupt_controller` source; optional `using(RegSet)` selects a hardware register set on targets that support banked ISR register files (e.g. `using(bank1)`..`using(bank3)` on MCS-51) |
 | `#[test]` | `fn` | Marks a host unit test executed by `aun test` (excluded from target builds) |
 | `#[cfg(test)]` | any item | Includes the item only under `aun test` builds |
 | `#[mock("sym")]` | `fn` (with `#[cfg(test)]`) | Overrides an `extern "asm"` symbol during `aun test` host execution |
@@ -509,7 +509,7 @@ checks does not disable explicit enum traps or BCD validity traps.
 The following features are implemented in `aun-front` / `aun-z80` for real-world Z80 module migration and mixed C/ASM builds:
 
 - **ROM Constant Aggregates**: `const TABLE: [T; N] = [...]` and `const` struct declarations lower to `IrGlobal { in_rom: true }`, emitted as `.db` bytes in `_CODE` (0 bytes of RAM). Scalar `const` items remain compile-time constants.
-- **Static RAM Globals, Fixed-Address Peripherals & Initialization**: `static` / `static mut` declarations allocate persistent globals, optionally placed in a target-declared `space` or `bank` via `#[space(Name)]` or `in Name`, and optionally bound to a fixed hardware address with `[volatile] static mut NAME: T [in Space] @ <const_addr>;` (see [Target & Memory Model](target-and-memory.md)). Unbanked non-zero `static mut` initializers are packed into ROM (`s__INITIALIZER` / `__aun_init_rom` -> `s__INITIALIZED`, with `s__DATA` starting at `init_ram_end`) and copied on startup by `crt0` `gsinit` or `--format bin`'s `__aun_startup_init`; non-zero initializers on banked or state-scoped `static mut` items are rejected at compile time.
+- **Static RAM Globals, Fixed-Address MMIO & Initialization**: `static` / `static mut` declarations allocate persistent globals, optionally placed in a target-declared `space` or `bank` via `#[space(Name)]`, and optionally bound to a fixed address with `[volatile] static mut NAME: T @ <const_addr>;` (see [Target & Memory Model](target-and-memory.md)). Unbanked non-zero `static mut` initializers are packed into ROM (`s__INITIALIZER` / `__aun_init_rom` -> `s__INITIALIZED`, with `s__DATA` starting at `init_ram_end`) and copied on startup by `crt0` `gsinit` or `--format bin`'s `__aun_startup_init`; non-zero initializers on banked or state-scoped `static mut` items are rejected at compile time.
 - **Critical Sections & SPSC `Queue<T, N>`**: `critical { ... }` evaluates a block with interrupts disabled via the target `interrupt_controller` (eliding inner `di`/`ei` when nested or already in an ISR); `Queue<T, N>` provides a lock-free single-producer / single-consumer ring buffer (`.push(val)`, `.pop(&mut out) -> bool`, `.is_empty() -> bool`, `.len() -> u8`) with compile-time SPSC ownership checks.
 - **Multi-File `aun test` & Extern Mocking**: Additional test harnesses can be listed in `aun.toml` `test_sources = [...]` or passed on the CLI; `#[cfg(test)]` items, `pub fn` implementations, and `#[mock("sym")]` overrides resolve `extern "asm"` symbols during host execution (`--strict-externs` rejects any unmocked call).
 - **Call-Site `&mut T -> &T` Coercion**: Passing `&mut T` to a parameter expecting `&T` coerces implicitly at call sites.
@@ -523,8 +523,10 @@ The following features are implemented in `aun-front` / `aun-z80` for real-world
   | `mem_write_u8` / `mem_write_u8_volatile` | `(addr: u16, val: u8)` | **Yes** | Writes byte to interpreter virtual memory (not mockable) |
   | `mem_write_u16` / `mem_write_u16_volatile` | `(addr: u16, val: u16)` | **Yes** | Writes little-endian `u16` to interpreter virtual memory (not mockable) |
   | `call_u16` | `call_u16(addr: u16, args...)` | **Yes** | Dispatches through function address table in interpreter (not mockable) |
-  | `io_in` | `io_in(port: u8) -> u8` | No | Interceptable via interpreter port I/O handler / mock |
-  | `io_out` | `io_out(port: u8, val: u8)` | No | Interceptable via interpreter port I/O handler / mock |
+  | `io_in` | `io_in(addr: u8) -> u8` | No | Interceptable via interpreter I/O handler / mock |
+  | `io_out` | `io_out(addr: u8, val: u8)` | No | Interceptable via interpreter I/O handler / mock |
+  | `io_bit_in` | `io_bit_in(addr: u8, bit: u8) -> bool` | No | Interceptable via interpreter I/O handler / mock |
+  | `io_bit_out` | `io_bit_out(addr: u8, bit: u8, val: bool)` | No | Interceptable via interpreter I/O handler / mock |
   | `assert!` | `assert!(cond: bool)` | No | Traps test on `false` (also feeds VRP) |
   | `is_state!` | `is_state!(expr, Machine::State) -> bool` | No | Evaluates current FSM state tag |
 - **State Inspection & Assertions**: `is_state!(expr, Machine::State)` and `assert!(cond)`. `assert!(cond)` traps on violation in debug builds and `aun test`, and the optimizer uses the asserted condition to refine subsequent value ranges (including across control-flow edges) in **both** debug and release builds. It does not apply facts before the assertion or to changed/reloaded values. Violating an `assert!` in a release build (where runtime traps are stripped) is undefined behavior.

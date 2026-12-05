@@ -12,7 +12,7 @@
 - **First-Class State Machines**: Built-in `machine`, `state`, and `transitions` with zero-overhead static transition verification and optional debug-only dynamic checks.
 - **Static RAM Overlay (*Uchiguri*)**: Whole-program call-graph and state-tree interference analysis assigns non-overlapping static RAM addresses without stack frames.
 - **Guaranteed Stack Bound**: With no stack frames, the stack only holds return addresses, register saves and interrupt entry, so the compiler proves the program's worst-case stack depth at compile time from the code it finally emits, including interrupt priorities that can nest, and fails the build if it exceeds the target's declared `stack` region. Recursion is rejected unless bounded via `#[reentrant(max_depth = N)]`. External assembly routines can declare explicit `#[stack(N)]` contracts.
-- **Hardware-Aware Target Definitions**: Declarative memory spaces (flat/banked Z80 spaces or Harvard MCS-51 `Data`/`IData`/`XData`/`Code`/`Sfr`/`Sbit`), bank groups, interrupt controllers, and code overlay slots checked at compile time.
+- **Hardware-Aware Target Definitions**: Declarative memory spaces (flat/banked Z80 spaces or Harvard MCS-51 `Data`/`IData`/`XData`/`Code`), bank groups, interrupt controllers, and code overlay slots checked at compile time.
 - **Integrated Toolchain**: Written in Rust with a built-in IR interpreter (`aun test`), whole-program optimizing Z80 (`aun-z80`) and MCS-51 (`aun-mcs51`) backends, and integrated assemblers/linkers (flat `.bin`, relocatable SDASZ80, and Intel HEX `.ihx`).
 
 ## Documentation

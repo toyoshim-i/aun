@@ -751,17 +751,20 @@ fn z80_e2e_hsm_auto_uchiguri_overlays_and_loadop_swap() {
             #[swap_boundary]
             state InGame {
                 score: u16,
-                static mut INGAME_BUF: [u8; 4] in HighMainRam;
+                #[space(HighMainRam)]
+                static mut INGAME_BUF: [u8; 4];
 
                 #[swap_boundary]
                 state Stage1 {
                     hp: u8,
-                    static mut S1_BUF: [u8; 4] in HighMainRam;
+                    #[space(HighMainRam)]
+                    static mut S1_BUF: [u8; 4];
                 };
                 #[swap_boundary]
                 state Stage2 {
                     wave: u8,
-                    static mut S2_BUF: [u8; 4] in HighMainRam;
+                    #[space(HighMainRam)]
+                    static mut S2_BUF: [u8; 4];
                 };
 
                 initial Stage1;
@@ -1742,14 +1745,16 @@ fn z80_e2e_issue56_state_buffers_high_space_zero_on_enter_and_asm_layout() {
             #[swap_boundary]
             state Stage1 {
                 dummy: u8,
-                static mut S1_STATE: Stage1State in HighMainRam;
+                #[space(HighMainRam)]
+                static mut S1_STATE: Stage1State;
             }
 
             #[swap_boundary]
             state Stage2 {
                 #[zero_on_enter]
                 #[export_asm_layout]
-                static mut S2_STATE: Stage2State in HighMainRam;
+                #[space(HighMainRam)]
+                static mut S2_STATE: Stage2State;
             }
 
             transitions {

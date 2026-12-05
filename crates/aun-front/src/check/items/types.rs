@@ -2,22 +2,18 @@ use super::*;
 
 impl Checker {
     pub(in crate::check) fn resolve_addr_space(&self, name: &str) -> Option<IrAddrSpace> {
-        self.program
-            .target
-            .as_ref()
-            .and_then(|t| {
-                t.spaces
-                    .iter()
-                    .find(|s| s.name == name)
-                    .map(|s| s.kind)
-                    .or_else(|| {
-                        t.bank_groups
-                            .iter()
-                            .any(|bg| bg.banks.iter().any(|b| b.name == name))
-                            .then_some(IrAddrSpace::Flat)
-                    })
-            })
-            .or_else(|| IrAddrSpace::parse_name(name))
+        self.program.target.as_ref().and_then(|t| {
+            t.spaces
+                .iter()
+                .find(|s| s.name == name)
+                .map(|s| s.kind)
+                .or_else(|| {
+                    t.bank_groups
+                        .iter()
+                        .any(|bg| bg.banks.iter().any(|b| b.name == name))
+                        .then_some(IrAddrSpace::Flat)
+                })
+        })
     }
 
     pub(in crate::check) fn intern_fn_ptr_sig(&mut self, sig: IrFnPtrSig) -> u32 {

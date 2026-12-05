@@ -116,10 +116,12 @@ fn state_buffer_zero_on_enter_and_export_asm_layout_validate() {
                 state Stage2 {
                     #[zero_on_enter]
                     #[export_asm_layout]
-                    static mut S2_STATE: Stage2State in HighMainRam;
+                    #[space(HighMainRam)]
+                    static mut S2_STATE: Stage2State;
 
                     #[export_asm_layout("CUSTOM")]
-                    static mut S2_AUX: Stage2State in HighMainRam;
+                    #[space(HighMainRam)]
+                    static mut S2_AUX: Stage2State;
                 }
                 transitions {
                     Stage1 -> Stage2;
@@ -1124,7 +1126,8 @@ fn issue159_plain_extern_static_and_pub_static_lowering() {
             space HighMainRam @ 0xC600..0xCFFF;
         }
         extern {
-            static mut STAGE_TEXT_BUF: [u8; 16] in HighMainRam;
+            #[space(HighMainRam)]
+            static mut STAGE_TEXT_BUF: [u8; 16];
             const SHARED_LUT: [u8; 4];
         }
         pub static mut PUB_COUNTER: u8 = 0u8;

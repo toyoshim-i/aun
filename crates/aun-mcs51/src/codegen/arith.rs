@@ -72,7 +72,6 @@ impl<'a> Codegen<'a> {
                 self.emit_read_u8_from_ptr_to_a(PtrSpace::Code, None);
                 writeln!(self.asm, "{l_dn}:").unwrap();
             }
-            _ => unreachable!(),
         }
     }
 
@@ -104,7 +103,7 @@ impl<'a> Codegen<'a> {
                 self.emit_write_a_to_ptr(PtrSpace::XData, None);
                 writeln!(self.asm, "{l_dn}:").unwrap();
             }
-            _ => unreachable!(),
+            PtrSpace::Code => unreachable!("cannot write to Code space"),
         }
     }
 

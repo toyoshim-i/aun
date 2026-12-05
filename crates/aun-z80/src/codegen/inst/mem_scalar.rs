@@ -2112,6 +2112,9 @@ impl<'a> EmitCtx<'a> {
                 }
                 self.emit_store_dst_a(*dst);
             }
+            IrInst::PortBitIn { .. } | IrInst::PortBitOut { .. } => {
+                return Err("io_bit_in/io_bit_out is not supported on Z80 targets".to_string());
+            }
             IrInst::Assert {
                 cond,
                 site_id,

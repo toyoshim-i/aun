@@ -36,12 +36,10 @@ fn ch559_e2e_arithmetic_control_flow_and_loops() {
             space Data  : data  @ 0x08..0x7F;
             space IData : idata @ 0x80..0xFF;
             space XData : xdata @ 0x0000..0x17FF;
-            space Sfr   : sfr   @ 0x80..0xFF;
-            space Bit   : bit   @ 0x80..0xFF;
             stack IStack @ 0x80..0xFF;
         }
 
-        static mut OUT_X: [u8; 16] in XData @ 0x0100;
+        #[space(XData)] static mut OUT_X: [u8; 16] @ 0x0100;
 
         fn add_mul_acc(a: u16, b: u16) -> u16 {
             (a *% b) +% 7u16
@@ -127,8 +125,6 @@ fn ch559_e2e_sfr_bit_timer0_isr_using_bank1_and_spsc_queue() {
             space Data  : data  @ 0x08..0x7F;
             space IData : idata @ 0x80..0xFF;
             space XData : xdata @ 0x0000..0x17FF;
-            space Sfr   : sfr   @ 0x80..0xFF;
-            space Bit   : bit   @ 0x80..0xFF;
             stack IStack @ 0x80..0xFF;
 
             interrupt_controller Ch559Int {
@@ -138,13 +134,12 @@ fn ch559_e2e_sfr_bit_timer0_isr_using_bank1_and_spsc_queue() {
             }
         }
 
-        volatile static mut TMOD: u8 in Sfr @ 0x89;
-        volatile static mut TL0: u8  in Sfr @ 0x8A;
-        volatile static mut TH0: u8  in Sfr @ 0x8C;
-        volatile static mut P1: u8   in Sfr @ 0x90;
-        volatile static mut TR0: bool in Bit @ 0x8C;
-        volatile static mut ET0: bool in Bit @ 0xA9;
-        volatile static mut EA: bool  in Bit @ 0xAF;
+        const TMOD: u8 = 0x89u8;
+        const TL0: u8  = 0x8Au8;
+        const TH0: u8  = 0x8Cu8;
+        const P1: u8   = 0x90u8;
+        const TCON: u8 = 0x88u8;
+        const IE: u8   = 0xA8u8;
 
         const LUT: [u8; 4] = [0x11u8, 0x22u8, 0x33u8, 0x44u8];
 
@@ -152,24 +147,25 @@ fn ch559_e2e_sfr_bit_timer0_isr_using_bank1_and_spsc_queue() {
         static mut IRQ_SEQ: u8 = 0u8;
 
         static mut EV_Q: Queue<u8, 4>;
-        static mut OUT_BUF: [u8; 8] in XData @ 0x0200;
+        #[space(XData)]
+        static mut OUT_BUF: [u8; 8] @ 0x0200;
 
-        #[interrupt(Timer0, using(1))]
+        #[interrupt(Timer0, using(bank1))]
         fn timer0_isr() {
             let val: u8 = LUT[(IRQ_SEQ & 3u8) as u16];
             let _ok: bool = EV_Q.push(val);
             IRQ_SEQ = IRQ_SEQ +% 1u8;
-            P1 = IRQ_SEQ;
+            io_out(P1, IRQ_SEQ);
         }
 
         pub fn main() {
             // Configure Timer0 Mode 2 (8-bit auto-reload every 32 cycles)
-            TMOD = 0x02u8;
-            TH0 = 0xE0u8;
-            TL0 = 0xE0u8;
-            ET0 = true;
-            EA = true;
-            TR0 = true;
+            io_out(TMOD, 0x02u8);
+            io_out(TH0, 0xE0u8);
+            io_out(TL0, 0xE0u8);
+            io_bit_out(IE, 1u8, true);
+            io_bit_out(IE, 7u8, true);
+            io_bit_out(TCON, 4u8, true);
 
             let mut received: u8 = 0u8;
             let mut sum: u8 = 0u8;
@@ -182,8 +178,8 @@ fn ch559_e2e_sfr_bit_timer0_isr_using_bank1_and_spsc_queue() {
                 }
             }
 
-            TR0 = false;
-            EA = false;
+            io_bit_out(TCON, 4u8, false);
+            io_bit_out(IE, 7u8, false);
 
             let snap: u8 = critical { IRQ_SEQ };
             OUT_BUF[3] = sum;
@@ -207,8 +203,6 @@ fn ch559_e2e_machine_pool_nonzero_init_and_mixed_slices() {
             space Data  : data  @ 0x08..0x7F;
             space IData : idata @ 0x80..0xFF;
             space XData : xdata @ 0x0000..0x17FF;
-            space Sfr   : sfr   @ 0x80..0xFF;
-            space Bit   : bit   @ 0x80..0xFF;
             stack IStack @ 0x80..0xFF;
         }
 
@@ -242,11 +236,11 @@ fn ch559_e2e_machine_pool_nonzero_init_and_mixed_slices() {
             }
         }
 
-        static mut G_SEED: u8 in Data = 40u8;
+        #[space(Data)] static mut G_SEED: u8 = 40u8;
         static mut G_LOG: [u8; 5] = [5u8, 0u8, 0u8, 0u8, 0u8];
         static mut G_APP: App;
         static mut G_POOL: Pool<Bullet, 4>;
-        static mut OUT_R: [u8; 8] in XData @ 0x0300;
+        #[space(XData)] static mut OUT_R: [u8; 8] @ 0x0300;
 
         fn sum_bytes(s: &const [u8]) -> u8 {
             let mut acc: u8 = 0u8;
@@ -303,8 +297,6 @@ fn ch559_e2e_issue47_aggregate_by_value_returns() {
             space Data  : data  @ 0x08..0x7F;
             space IData : idata @ 0x80..0xFF;
             space XData : xdata @ 0x0000..0x17FF;
-            space Sfr   : sfr   @ 0x80..0xFF;
-            space Bit   : bit   @ 0x80..0xFF;
             stack IStack @ 0x80..0xFF;
         }
 
@@ -315,7 +307,7 @@ fn ch559_e2e_issue47_aggregate_by_value_returns() {
             count: u16,
         }
 
-        static mut OUT_R: [u8; 16] in XData @ 0x0400;
+        #[space(XData)] static mut OUT_R: [u8; 16] @ 0x0400;
 
         pub fn make_op(drv: u8, lba: u16) -> DiskOp {
             if drv == 0u8 {
@@ -372,12 +364,10 @@ fn ch559_e2e_fixed_cast_scaling() {
             space Data  : data  @ 0x08..0x7F;
             space IData : idata @ 0x80..0xFF;
             space XData : xdata @ 0x0000..0x17FF;
-            space Sfr   : sfr   @ 0x80..0xFF;
-            space Bit   : bit   @ 0x80..0xFF;
             stack IStack @ 0x80..0xFF;
         }
 
-        static mut OUT_X: [u8; 16] in XData @ 0x0500;
+        #[space(XData)] static mut OUT_X: [u8; 16] @ 0x0500;
 
         fn mul_q8(a: q8_8, b: q8_8) -> q8_8 { a *% b }
         fn mul_q10(a: q10_6, b: q10_6) -> q10_6 { a *% b }
@@ -428,12 +418,11 @@ fn ch559_e2e_bcd_portable_arithmetic_and_display() {
     let src = r#"
         target ch559:mcs51 {
             space Data:data @ 0x08..0x7F;space IData:idata @ 0x80..0xFF;
-            space XData:xdata @ 0x0000..0x17FF;space Sfr:sfr @ 0x80..0xFF;
-            space Bit:bit @ 0x80..0xFF;stack IStack @ 0x80..0xFF;
+            space XData:xdata @ 0x0000..0x17FF;stack IStack @ 0x80..0xFF;
         }
-        static mut OUT:[u8;16] in XData @ 0x0100;
-        static mut A:bcd<3> in XData @ 0x0110;
-        static mut B:bcd<3> in XData @ 0x0112;static mut PTS:u16 in XData @ 0x0114;
+        #[space(XData)] static mut OUT:[u8;16] @ 0x0100;
+        #[space(XData)] static mut A:bcd<3> @ 0x0110;
+        #[space(XData)] static mut B:bcd<3> @ 0x0112;#[space(XData)] static mut PTS:u16 @ 0x0114;
         pub fn main(){
             A=999;B=1;let sum:bcd<3>=A+%B;let diff:bcd<3>=B-%A;
             OUT[0u8]=sum as u8;OUT[1u8]=diff as u8;
@@ -462,13 +451,11 @@ fn ch559_e2e_issue104_child_machine_on_exit_and_pool_free() {
             space Data  : data  @ 0x08..0x7F;
             space IData : idata @ 0x80..0xFF;
             space XData : xdata @ 0x0000..0x17FF;
-            space Sfr   : sfr   @ 0x80..0xFF;
-            space Bit   : bit   @ 0x80..0xFF;
             stack IStack @ 0x80..0xFF;
         }
 
-        static mut OUT: [u8; 24] in XData @ 0x0600;
-        static mut OUT_LEN: u8 in XData @ 0x0620;
+        #[space(XData)] static mut OUT: [u8; 24] @ 0x0600;
+        #[space(XData)] static mut OUT_LEN: u8 @ 0x0620;
 
         fn log(code: u8) {
             let i: u8 = OUT_LEN;
@@ -537,8 +524,8 @@ fn ch559_e2e_issue104_child_machine_on_exit_and_pool_free() {
             }
         }
 
-        static mut P_PARENT: Pool<Parent, 2> in XData;
-        static mut P_WRAP: Pool<Wrap, 2> in XData;
+        #[space(XData)] static mut P_PARENT: Pool<Parent, 2>;
+        #[space(XData)] static mut P_WRAP: Pool<Wrap, 2>;
 
         pub fn main() {
             OUT_LEN = 0u8;
@@ -602,12 +589,10 @@ fn ch559_e2e_issue83_saturating_arithmetic() {
             space Data  : data  @ 0x08..0x7F;
             space IData : idata @ 0x80..0xFF;
             space XData : xdata @ 0x0000..0x17FF;
-            space Sfr   : sfr   @ 0x80..0xFF;
-            space Bit   : bit   @ 0x80..0xFF;
             stack IStack @ 0x80..0xFF;
         }
-        static mut IN_X: [u8; 16] in XData @ 0x0200;
-        static mut OUT_X: [u8; 32] in XData @ 0x0100;
+        #[space(XData)] static mut IN_X: [u8; 16] @ 0x0200;
+        #[space(XData)] static mut OUT_X: [u8; 32] @ 0x0100;
 
         pub fn main() {
             // Runtime inputs loaded from XData so constant folding cannot hide bugs.
@@ -737,15 +722,13 @@ fn ch559_e2e_issue44_xdata_init_and_32bit_mul_div() {
             space Data  : data  @ 0x08..0x7F;
             space IData : idata @ 0x80..0xFF;
             space XData : xdata @ 0x0000..0x17FF;
-            space Sfr   : sfr   @ 0x80..0xFF;
-            space Bit   : bit   @ 0x80..0xFF;
             stack IStack @ 0x80..0xFF;
         }
 
-        static mut XCFG: [u8; 4] in XData = [0x11, 0x22, 0x33, 0x44];
-        static mut XVAL: u16 in XData = 0xBEEFu16;
-        static mut IN_U32: [u32; 4] in XData = [48_000_000u32, 115_200u32, 0x0001_2345u32, 0x0000_0067u32];
-        static mut OUT_X: [u8; 16] in XData @ 0x0100;
+        #[space(XData)] static mut XCFG: [u8; 4] = [0x11, 0x22, 0x33, 0x44];
+        #[space(XData)] static mut XVAL: u16 = 0xBEEFu16;
+        #[space(XData)] static mut IN_U32: [u32; 4] = [48_000_000u32, 115_200u32, 0x0001_2345u32, 0x0000_0067u32];
+        #[space(XData)] static mut OUT_X: [u8; 16] @ 0x0100;
 
         pub fn main() {
             // 1. Resident XData non-zero static mut initializers
@@ -808,8 +791,6 @@ fn ch559_e2e_issue44_call_indirect_and_multi_arg_extern() {
             space Data  : data  @ 0x08..0x7F;
             space IData : idata @ 0x80..0xFF;
             space XData : xdata @ 0x0000..0x17FF;
-            space Sfr   : sfr   @ 0x80..0xFF;
-            space Bit   : bit   @ 0x80..0xFF;
             stack IStack @ 0x80..0xFF;
         }
 
@@ -859,10 +840,10 @@ fn ch559_e2e_issue44_call_indirect_and_multi_arg_extern() {
             );
         }
 
-        static mut XARGS_U8: [u8; 4] in XData = [0x30, 0x05, 0x07, 0x00];
-        static mut XARG_U16: u16 in XData = 0x12F0u16;
-        static mut XARG_U32: u32 in XData = 0x0001_FFFEu32;
-        static mut OUT_X: [u8; 8] in XData @ 0x0100;
+        #[space(XData)] static mut XARGS_U8: [u8; 4] = [0x30, 0x05, 0x07, 0x00];
+        #[space(XData)] static mut XARG_U16: u16 = 0x12F0u16;
+        #[space(XData)] static mut XARG_U32: u32 = 0x0001_FFFEu32;
+        #[space(XData)] static mut OUT_X: [u8; 8] @ 0x0100;
 
         pub fn main() {
             // 1. Direct multi-arg ExternCall: (0x30 + 0x12F0 + 0x05) = 0x1325
@@ -906,8 +887,6 @@ fn ch559_e2e_issue44_reentrant_recursion_and_isr_sharing() {
             space Data  : data  @ 0x08..0x7F;
             space IData : idata @ 0x80..0xFF;
             space XData : xdata @ 0x0000..0x17FF;
-            space Sfr   : sfr   @ 0x80..0xFF;
-            space Bit   : bit   @ 0x80..0xFF;
             stack IStack @ 0x80..0xFF;
             interrupt_controller Ch559Int {
                 disable => asm!("clr EA");
@@ -916,15 +895,16 @@ fn ch559_e2e_issue44_reentrant_recursion_and_isr_sharing() {
             }
         }
 
-        volatile static mut TMOD: u8 in Sfr @ 0x89;
-        volatile static mut TL0: u8 in Sfr @ 0x8A;
-        volatile static mut TH0: u8 in Sfr @ 0x8C;
-        volatile static mut TR0: bool in Bit @ 0x8C;
-        volatile static mut ET0: bool in Bit @ 0xA9;
-        volatile static mut EA: bool in Bit @ 0xAF;
+        const TMOD: u8 = 0x89u8;
+        const TL0: u8 = 0x8Au8;
+        const TH0: u8 = 0x8Cu8;
+        const TCON: u8 = 0x88u8;
+        const IE: u8 = 0xA8u8;
 
-        static mut ISR_VAL: u8 in Data = 0u8;
-        static mut OUT_X: [u8; 8] in XData @ 0x0100;
+        #[space(Data)]
+        static mut ISR_VAL: u8 = 0u8;
+        #[space(XData)]
+        static mut OUT_X: [u8; 8] @ 0x0100;
 
         #[reentrant(max_depth = 8)]
         fn fib(n: u8) -> u16 {
@@ -941,9 +921,9 @@ fn ch559_e2e_issue44_reentrant_recursion_and_isr_sharing() {
             t +% 1u8
         }
 
-        #[interrupt(Timer0, using(1))]
+        #[interrupt(Timer0, using(bank1))]
         fn on_timer0() {
-            TR0 = false;
+            io_bit_out(TCON, 4u8, false);
             ISR_VAL = shared_step(9u8); // 28
         }
 
@@ -955,12 +935,12 @@ fn ch559_e2e_issue44_reentrant_recursion_and_isr_sharing() {
             OUT_X[1] = f7 as u8;
 
             // 2. Shared reentrant function between main and Timer0 ISR
-            TMOD = 0x01u8;
-            TH0 = 0xFFu8;
-            TL0 = 0xD0u8;
-            ET0 = true;
-            TR0 = true;
-            EA = true;
+            io_out(TMOD, 0x01u8);
+            io_out(TH0, 0xFFu8);
+            io_out(TL0, 0xD0u8);
+            io_bit_out(IE, 1u8, true);
+            io_bit_out(TCON, 4u8, true);
+            io_bit_out(IE, 7u8, true);
 
             let mut acc: u8 = 0u8;
             let mut i: u8 = 0u8;
@@ -968,7 +948,7 @@ fn ch559_e2e_issue44_reentrant_recursion_and_isr_sharing() {
                 acc = shared_step(i);
                 i = i +% 1u8;
             }
-            EA = false;
+            io_bit_out(IE, 7u8, false);
             OUT_X[2] = acc;     // shared_step(9) = 28
             OUT_X[3] = ISR_VAL; // 28
         }
@@ -991,31 +971,30 @@ fn ch559_e2e_issue45_slot_coloring_imm_folding_and_native_bit_sfr_djnz() {
             space Data  : data  @ 0x08..0x7F;
             space IData : idata @ 0x80..0xFF;
             space XData : xdata @ 0x0000..0x17FF;
-            space Sfr   : sfr   @ 0x80..0xFF;
-            space Bit   : bit   @ 0x80..0xFF;
             stack IStack @ 0x80..0xFF;
         }
 
-        volatile static mut TL0: u8 in Sfr @ 0x8A;
-        volatile static mut TR0: bool in Bit @ 0x8C;
-        static mut OUT_X: [u8; 8] in XData @ 0x0100;
+        const TL0: u8 = 0x8Au8;
+        const TCON: u8 = 0x88u8;
+        #[space(XData)]
+        static mut OUT_X: [u8; 8] @ 0x0100;
 
         pub fn main() {
             // 1. Direct SFR immediate store + RMW (`orl`/`anl`/`xrl direct, #imm`)
-            TL0 = 0x10u8;
-            TL0 = TL0 | 0x05u8; // 0x15
-            TL0 = TL0 & 0xFEu8; // 0x14
-            TL0 = TL0 ^ 0x02u8; // 0x16
-            OUT_X[0] = TL0;
+            io_out(TL0, 0x10u8);
+            io_out(TL0, io_in(TL0) | 0x05u8); // 0x15
+            io_out(TL0, io_in(TL0) & 0xFEu8); // 0x14
+            io_out(TL0, io_in(TL0) ^ 0x02u8); // 0x16
+            OUT_X[0] = io_in(TL0);
 
             // 2. Direct Bit `setb`/`clr` + native `jb`/`jnb` branches
-            TR0 = true;
+            io_bit_out(TCON, 4u8, true);
             let mut bres: u8 = 0u8;
-            if TR0 {
+            if io_bit_in(TCON, 4u8) {
                 bres = bres | 1u8;
             }
-            TR0 = false;
-            if !TR0 {
+            io_bit_out(TCON, 4u8, false);
+            if !io_bit_in(TCON, 4u8) {
                 bres = bres | 2u8;
             }
             OUT_X[1] = bres; // 3
@@ -1091,17 +1070,15 @@ fn ch559_e2e_issue46_lir_peephole_relaxation_dual_dptr_and_timing() {
             space Data  : data  @ 0x08..0x7F;
             space IData : idata @ 0x80..0xFF;
             space XData : xdata @ 0x0000..0x17FF;
-            space Sfr   : sfr   @ 0x80..0xFF;
-            space Bit   : bit   @ 0x80..0xFF;
             stack IStack @ 0x80..0xFF;
         }
 
-        static mut SRC_X: [u8; 32] in XData = [
+        #[space(XData)] static mut SRC_X: [u8; 32] = [
             1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
             17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32
         ];
-        static mut DST_X: [u8; 32] in XData @ 0x0140;
-        static mut OUT_X: [u8; 8] in XData @ 0x0100;
+        #[space(XData)] static mut DST_X: [u8; 32] @ 0x0140;
+        #[space(XData)] static mut OUT_X: [u8; 8] @ 0x0100;
 
         fn leaf_mix(a: u8, b: u8) -> u8 {
             (a +% b) ^ 0x5Au8
@@ -1177,13 +1154,11 @@ fn ch559_e2e_issue108_mir_policy_preserves_native_mul_div_and_compact_frames() {
             space Data  : data  @ 0x08..0x7F;
             space IData : idata @ 0x80..0xFF;
             space XData : xdata @ 0x0000..0x17FF;
-            space Sfr   : sfr   @ 0x80..0xFF;
-            space Bit   : bit   @ 0x80..0xFF;
             stack IStack @ 0x80..0xFF;
         }
 
-        static mut IN_X: [u8; 4] in XData = [19u8, 72u8, 4u8, 8u8];
-        static mut OUT_X: [u8; 4] in XData @ 0x0100;
+        #[space(XData)] static mut IN_X: [u8; 4] = [19u8, 72u8, 4u8, 8u8];
+        #[space(XData)] static mut OUT_X: [u8; 4] @ 0x0100;
 
         pub fn main() {
             // Power-of-two u8 mul/div must keep hardware `mul ab` / `div ab` on MCS-51 (#108).
@@ -1223,13 +1198,11 @@ fn ch559_e2e_issue189_byte_stream_cursor_read_and_write() {
             space Data  : data  @ 0x08..0x7F;
             space IData : idata @ 0x80..0xFF;
             space XData : xdata @ 0x0000..0x17FF;
-            space Sfr   : sfr   @ 0x80..0xFF;
-            space Bit   : bit   @ 0x80..0xFF;
             stack IStack @ 0x80..0xFF;
         }
 
         const MML_STREAM: [u8; 8] = [0x11u8, 0x22u8, 0x99u8, 0xAAu8, 0x33u8, 0x44u8, 0x55u8, 0x66u8];
-        static mut OUT_X: [u8; 8] in XData @ 0x0100;
+        #[space(XData)] static mut OUT_X: [u8; 8] @ 0x0100;
 
         pub fn main() {
             let mut r: Cursor = Cursor::new(&MML_STREAM);
@@ -1270,12 +1243,10 @@ fn ch559_e2e_issue212_dead_function_elimination() {
             space Data  : data  @ 0x08..0x7F;
             space IData : idata @ 0x80..0xFF;
             space XData : xdata @ 0x0000..0x17FF;
-            space Sfr   : sfr   @ 0x80..0xFF;
-            space Bit   : bit   @ 0x80..0xFF;
             stack IStack @ 0x80..0xFF;
         }
 
-        static mut OUT_X: [u8; 4] in XData @ 0x0100;
+        #[space(XData)] static mut OUT_X: [u8; 4] @ 0x0100;
 
         // Dead pub fn that pulls in __aun_udiv16 if not eliminated.
         pub fn unused_div_helper(a: u16, b: u16) -> u16 {
@@ -1337,21 +1308,22 @@ fn ch559_e2e_issue213_direct_sfr_and_data_statics() {
             space Data  : data  @ 0x08..0x7F;
             space IData : idata @ 0x80..0xFF;
             space XData : xdata @ 0x0000..0x17FF;
-            space Sfr   : sfr   @ 0x80..0xFF;
-            space Bit   : bit   @ 0x80..0xFF;
             stack IStack @ 0x80..0xFF;
         }
 
-        static mut P1: u8 in Sfr @ 0x90;
-        static mut SAFE_MOD: u8 in Sfr @ 0xA1;
-        static mut COUNTER: u16 in Data @ 0x10;
-        static mut FLAGS: u8 in Data @ 0x12;
-        static mut OUT_X: [u8; 4] in XData @ 0x0100;
+        const P1: u8 = 0x90u8;
+        const SAFE_MOD: u8 = 0xA1u8;
+        #[space(Data)]
+        static mut COUNTER: u16 @ 0x10;
+        #[space(Data)]
+        static mut FLAGS: u8 @ 0x12;
+        #[space(XData)]
+        static mut OUT_X: [u8; 4] @ 0x0100;
 
         fn touch_sfr_and_data() {
-            SAFE_MOD = 0x55u8;
-            SAFE_MOD = 0xAAu8;
-            P1 = P1 & 0xDFu8;
+            io_out(SAFE_MOD, 0x55u8);
+            io_out(SAFE_MOD, 0xAAu8);
+            io_out(P1, io_in(P1) & 0xDFu8);
             COUNTER = COUNTER +% 1u16;
             FLAGS = FLAGS | 0x04u8;
         }
@@ -1397,8 +1369,6 @@ fn ch559_e2e_issue211_slice_indexing_direct_dptr() {
             space Data  : data  @ 0x08..0x7F;
             space IData : idata @ 0x80..0xFF;
             space XData : xdata @ 0x0000..0x17FF;
-            space Sfr   : sfr   @ 0x80..0xFF;
-            space Bit   : bit   @ 0x80..0xFF;
             stack IStack @ 0x80..0xFF;
         }
 
@@ -1406,7 +1376,7 @@ fn ch559_e2e_issue211_slice_indexing_direct_dptr() {
             0x63u8, 0x7Cu8, 0x77u8, 0x7Bu8, 0xF2u8, 0x6Bu8, 0x6Fu8, 0xC5u8,
             0x30u8, 0x01u8, 0x67u8, 0x2Bu8, 0xFEu8, 0xD7u8, 0xABu8, 0x76u8,
         ];
-        static mut STATE: [u8; 16] in XData @ 0x0100;
+        #[space(XData)] static mut STATE: [u8; 16] @ 0x0100;
 
         #[export_name = "shift_and_sub"]
         pub fn shift_and_sub(s: &mut [u8]) {
@@ -1474,12 +1444,10 @@ fn ch559_e2e_issue214_fused_cjne_branch() {
             space Data  : data  @ 0x08..0x7F;
             space IData : idata @ 0x80..0xFF;
             space XData : xdata @ 0x0000..0x17FF;
-            space Sfr   : sfr   @ 0x80..0xFF;
-            space Bit   : bit   @ 0x80..0xFF;
             stack IStack @ 0x80..0xFF;
         }
 
-        static mut OUT_X: [u8; 4] in XData @ 0x0100;
+        #[space(XData)] static mut OUT_X: [u8; 4] @ 0x0100;
 
         #[export_name = "classify_level"]
         pub fn classify_level(v: u8, cmp: u8) -> u8 {
@@ -1538,8 +1506,6 @@ fn ch559_e2e_issue215_isr_omits_unused_reg_saves() {
             space Data  : data  @ 0x08..0x7F;
             space IData : idata @ 0x80..0xFF;
             space XData : xdata @ 0x0000..0x17FF;
-            space Sfr   : sfr   @ 0x80..0xFF;
-            space Bit   : bit   @ 0x80..0xFF;
             stack IStack @ 0x80..0xFF;
 
             interrupt_controller Ch559Int {
@@ -1549,34 +1515,35 @@ fn ch559_e2e_issue215_isr_omits_unused_reg_saves() {
             }
         }
 
-        volatile static mut TMOD: u8 in Sfr @ 0x89;
-        volatile static mut TL0: u8 in Sfr @ 0x8A;
-        volatile static mut TH0: u8 in Sfr @ 0x8C;
-        volatile static mut TR0: bool in Bit @ 0x8C;
-        volatile static mut ET0: bool in Bit @ 0xA9;
-        volatile static mut EA: bool in Bit @ 0xAF;
+        const TMOD: u8 = 0x89u8;
+        const TL0: u8 = 0x8Au8;
+        const TH0: u8 = 0x8Cu8;
+        const TCON: u8 = 0x88u8;
+        const IE: u8 = 0xA8u8;
 
-        volatile static mut TICKS: u16 in Data @ 0x10;
-        static mut OUT_X: [u8; 4] in XData @ 0x0100;
+        #[space(Data)]
+        volatile static mut TICKS: u16 @ 0x10;
+        #[space(XData)]
+        static mut OUT_X: [u8; 4] @ 0x0100;
 
-        #[interrupt(Timer0, using(1))]
+        #[interrupt(Timer0, using(bank1))]
         fn timer0_isr() {
             TICKS = TICKS +% 1u16;
         }
 
         pub fn main() {
             TICKS = 0u16;
-            TMOD = 0x02u8;
-            TH0 = 0xF0u8;
-            TL0 = 0xF0u8;
-            ET0 = true;
-            EA = true;
-            TR0 = true;
+            io_out(TMOD, 0x02u8);
+            io_out(TH0, 0xF0u8);
+            io_out(TL0, 0xF0u8);
+            io_bit_out(IE, 1u8, true);
+            io_bit_out(IE, 7u8, true);
+            io_bit_out(TCON, 4u8, true);
 
             while TICKS < 5u16 {}
 
-            TR0 = false;
-            EA = false;
+            io_bit_out(TCON, 4u8, false);
+            io_bit_out(IE, 7u8, false);
             OUT_X[0] = (TICKS & 0xFFu16) as u8;
             OUT_X[1] = (TICKS >> 8u16) as u8;
         }
@@ -1622,8 +1589,6 @@ fn ch559_e2e_issue216_match_or_pattern_const_idents() {
             space Data  : data  @ 0x08..0x7F;
             space IData : idata @ 0x80..0xFF;
             space XData : xdata @ 0x0000..0x17FF;
-            space Sfr   : sfr   @ 0x80..0xFF;
-            space Bit   : bit   @ 0x80..0xFF;
             stack IStack @ 0x80..0xFF;
         }
 
@@ -1633,7 +1598,7 @@ fn ch559_e2e_issue216_match_or_pattern_const_idents() {
 
         enum Kind : u8 { A = 0, B = 1, C = 2 }
 
-        static mut OUT_X: [u8; 6] in XData @ 0x0100;
+        #[space(XData)] static mut OUT_X: [u8; 6] @ 0x0100;
 
         #[export_name = "handle_req"]
         pub fn handle_req(req: u8) -> u8 {
@@ -1679,14 +1644,12 @@ fn ch559_e2e_issue217_multi_xdata_spaces_and_fixed_mmio() {
             space IData : idata @ 0x80..0xFF;
             space XData : xdata @ 0x0000..0x17FF;
             space XMmio : xdata @ 0x2440..0x24FF;
-            space Sfr   : sfr   @ 0x80..0xFF;
-            space Bit   : bit   @ 0x80..0xFF;
             stack IStack @ 0x80..0xFF;
         }
 
         // Larger than XMmio (192 B), so this overflows if XMmio overwrote XData's range.
-        static mut BIG_BUF: [u8; 256] in XData;
-        volatile static mut UEP4_1_MOD: u8 in XMmio @ 0x2446;
+        #[space(XData)] static mut BIG_BUF: [u8; 256];
+        #[space(XMmio)] volatile static mut UEP4_1_MOD: u8 @ 0x2446;
 
         pub fn main() {
             BIG_BUF[0] = 0x5Au8;
@@ -1708,13 +1671,11 @@ fn ch559_e2e_issue217_multi_xdata_spaces_and_fixed_mmio() {
             space Data  : data  @ 0x08..0x7F;
             space IData : idata @ 0x80..0xFF;
             space XData : xdata @ 0x0000..0x24FF;
-            space Sfr   : sfr   @ 0x80..0xFF;
-            space Bit   : bit   @ 0x80..0xFF;
             stack IStack @ 0x80..0xFF;
         }
 
-        static mut SMALL_BUF: [u8; 32] in XData;
-        volatile static mut UEP4_1_MOD: u8 in XData @ 0x2446;
+        #[space(XData)] static mut SMALL_BUF: [u8; 32];
+        #[space(XData)] volatile static mut UEP4_1_MOD: u8 @ 0x2446;
 
         pub fn main() {
             SMALL_BUF[0] = 0x11u8;
@@ -1737,8 +1698,6 @@ fn ch559_e2e_issue218_reentrant_inline_always_and_empty_frame() {
             space Data  : data  @ 0x08..0x7F;
             space IData : idata @ 0x80..0xFF;
             space XData : xdata @ 0x0000..0x17FF;
-            space Sfr   : sfr   @ 0x80..0xFF;
-            space Bit   : bit   @ 0x80..0xFF;
             stack IStack @ 0x80..0xFF;
 
             interrupt_controller Ch559Int {
@@ -1748,28 +1707,28 @@ fn ch559_e2e_issue218_reentrant_inline_always_and_empty_frame() {
             }
         }
 
-        volatile static mut P1_DIR: u8 in Sfr @ 0xBA;
+        const P1_DIR: u8 = 0xBAu8;
 
         #[reentrant]
         #[inline(always)]
         fn sda_dir_in() {
-            P1_DIR = P1_DIR & 0xFEu8;
+            io_out(P1_DIR, io_in(P1_DIR) & 0xFEu8);
         }
 
         #[reentrant]
         #[inline(never)]
         fn scl_dir_in() {
-            P1_DIR = P1_DIR & 0xFBu8;
+            io_out(P1_DIR, io_in(P1_DIR) & 0xFBu8);
         }
 
-        #[interrupt(Timer0, using(1))]
+        #[interrupt(Timer0, using(bank1))]
         fn t0_isr() {
             sda_dir_in();
             scl_dir_in();
         }
 
         pub fn main() {
-            P1_DIR = 0xFFu8;
+            io_out(P1_DIR, 0xFFu8);
             sda_dir_in();
             scl_dir_in();
         }
@@ -1800,12 +1759,10 @@ fn ch559_e2e_issue219_dense_u8_match_jump_table() {
             space Data  : data  @ 0x08..0x7F;
             space IData : idata @ 0x80..0xFF;
             space XData : xdata @ 0x0000..0x17FF;
-            space Sfr   : sfr   @ 0x80..0xFF;
-            space Bit   : bit   @ 0x80..0xFF;
             stack IStack @ 0x80..0xFF;
         }
 
-        static mut OUT_X: [u8; 18] in XData @ 0x0100;
+        #[space(XData)] static mut OUT_X: [u8; 18] @ 0x0100;
 
         #[export_name = "dispatch_phase"]
         pub fn dispatch_phase(p: u8) -> u8 {
@@ -1867,15 +1824,13 @@ fn ch559_e2e_issue221_spilled_xdata_slice_codegen_compact() {
             space Data  : data  @ 0x08..0x7F;
             space IData : idata @ 0x80..0xFF;
             space XData : xdata @ 0x0000..0x17FF;
-            space Sfr   : sfr   @ 0x80..0xFF;
-            space Bit   : bit   @ 0x80..0xFF;
             stack IStack @ 0x80..0xFF;
         }
 
         // Fill Data IRAM so helper frames spill completely into XData.
-        static mut IRAM_FILL: [u8; 118] in Data;
-        static mut BUF: [u8; 8] in XData @ 0x0100;
-        static mut OUT_X: [u8; 4] in XData @ 0x0110;
+        #[space(Data)] static mut IRAM_FILL: [u8; 118];
+        #[space(XData)] static mut BUF: [u8; 8] @ 0x0100;
+        #[space(XData)] static mut OUT_X: [u8; 4] @ 0x0110;
 
         #[export_name = "read_u16_le"]
         pub fn read_u16_le(buf: &[u8], off: u8) -> u16 {
@@ -1940,13 +1895,11 @@ fn ch559_e2e_issue222_spare_idata_spill_and_leaf_first_priority() {
             space Data  : data  @ 0x08..0x7F;
             space IData : idata @ 0x80..0xFF;
             space XData : xdata @ 0x0000..0x17FF;
-            space Sfr   : sfr   @ 0x80..0xFF;
-            space Bit   : bit   @ 0x80..0xFF;
             stack IStack @ 0x80..0xFF;
         }
 
-        static mut IRAM_FILL: [u8; 118] in Data;
-        static mut OUT_X: [u8; 4] in XData @ 0x0100;
+        #[space(Data)] static mut IRAM_FILL: [u8; 118];
+        #[space(XData)] static mut OUT_X: [u8; 4] @ 0x0100;
 
         #[export_name = "leaf_sum"]
         pub fn leaf_sum(a: u8, b: u8, c: u8) -> u8 {
@@ -1990,13 +1943,11 @@ fn ch559_e2e_issue224_fused_lt_ge_and_idata_eq_branch() {
             space Data  : data  @ 0x08..0x7F;
             space IData : idata @ 0x80..0xFF;
             space XData : xdata @ 0x0000..0x17FF;
-            space Sfr   : sfr   @ 0x80..0xFF;
-            space Bit   : bit   @ 0x80..0xFF;
             stack IStack @ 0x80..0xFF;
         }
 
-        static mut IRAM_FILL: [u8; 118] in Data;
-        static mut OUT_X: [u8; 6] in XData @ 0x0100;
+        #[space(Data)] static mut IRAM_FILL: [u8; 118];
+        #[space(XData)] static mut OUT_X: [u8; 6] @ 0x0100;
 
         #[export_name = "check_bounds"]
         pub fn check_bounds(a: u8, b: u8) -> u8 {
@@ -2056,8 +2007,6 @@ fn ch559_e2e_issue225_pow2_stride_shift_no_mul16() {
             space Data  : data  @ 0x08..0x7F;
             space IData : idata @ 0x80..0xFF;
             space XData : xdata @ 0x0000..0x17FF;
-            space Sfr   : sfr   @ 0x80..0xFF;
-            space Bit   : bit   @ 0x80..0xFF;
             stack IStack @ 0x80..0xFF;
         }
 
@@ -2067,9 +2016,9 @@ fn ch559_e2e_issue225_pow2_stride_shift_no_mul16() {
             c: u32,
         }
 
-        static mut WORDS: [u16; 8] in XData @ 0x0100;
-        static mut ATTRS: [Attr; 4] in XData @ 0x0120;
-        static mut OUT_X: [u8; 4] in XData @ 0x0160;
+        #[space(XData)] static mut WORDS: [u16; 8] @ 0x0100;
+        #[space(XData)] static mut ATTRS: [Attr; 4] @ 0x0120;
+        #[space(XData)] static mut OUT_X: [u8; 4] @ 0x0160;
 
         #[export_name = "sum_strides"]
         pub fn sum_strides(i: u8) -> u16 {
@@ -2114,8 +2063,6 @@ fn ch559_e2e_issue226_shared_isr_epilogue() {
             space Data  : data  @ 0x08..0x7F;
             space IData : idata @ 0x80..0xFF;
             space XData : xdata @ 0x0000..0x17FF;
-            space Sfr   : sfr   @ 0x80..0xFF;
-            space Bit   : bit   @ 0x80..0xFF;
             stack IStack @ 0x80..0xFF;
 
             interrupt_controller Ch559Int {
@@ -2125,17 +2072,19 @@ fn ch559_e2e_issue226_shared_isr_epilogue() {
             }
         }
 
-        volatile static mut TMOD: u8 in Sfr @ 0x89;
-        volatile static mut TL0: u8 in Sfr @ 0x8A;
-        volatile static mut TH0: u8 in Sfr @ 0x8C;
-        volatile static mut TR0: bool in Bit @ 0x8C;
-        volatile static mut ET0: bool in Bit @ 0xA9;
-        volatile static mut EA: bool in Bit @ 0xAF;
-        volatile static mut STATE: u8 in Data @ 0x10;
-        volatile static mut ACC_OUT: u8 in Data @ 0x11;
-        static mut OUT_X: [u8; 2] in XData @ 0x0100;
+        const TMOD: u8 = 0x89u8;
+        const TL0: u8 = 0x8Au8;
+        const TH0: u8 = 0x8Cu8;
+        const TCON: u8 = 0x88u8;
+        const IE: u8 = 0xA8u8;
+        #[space(Data)]
+        volatile static mut STATE: u8 @ 0x10;
+        #[space(Data)]
+        volatile static mut ACC_OUT: u8 @ 0x11;
+        #[space(XData)]
+        static mut OUT_X: [u8; 2] @ 0x0100;
 
-        #[interrupt(Timer0, using(1))]
+        #[interrupt(Timer0, using(bank1))]
         fn t0_multi_ret_isr() {
             let s: u8 = STATE;
             STATE = s +% 1u8;
@@ -2157,15 +2106,15 @@ fn ch559_e2e_issue226_shared_isr_epilogue() {
         pub fn main() {
             STATE = 0u8;
             ACC_OUT = 0u8;
-            TMOD = 0x02u8;
-            TH0 = 0xF0u8;
-            TL0 = 0xF0u8;
-            ET0 = true;
-            EA = true;
-            TR0 = true;
+            io_out(TMOD, 0x02u8);
+            io_out(TH0, 0xF0u8);
+            io_out(TL0, 0xF0u8);
+            io_bit_out(IE, 1u8, true);
+            io_bit_out(IE, 7u8, true);
+            io_bit_out(TCON, 4u8, true);
             while STATE < 4u8 {}
-            TR0 = false;
-            EA = false;
+            io_bit_out(TCON, 4u8, false);
+            io_bit_out(IE, 7u8, false);
             OUT_X[0] = ACC_OUT;
         }
     "#;
@@ -2191,14 +2140,12 @@ fn ch559_e2e_issue227_outlined_queue_push_pop() {
             space Data  : data  @ 0x08..0x7F;
             space IData : idata @ 0x80..0xFF;
             space XData : xdata @ 0x0000..0x17FF;
-            space Sfr   : sfr   @ 0x80..0xFF;
-            space Bit   : bit   @ 0x80..0xFF;
             stack IStack @ 0x80..0xFF;
         }
 
-        static mut Q_X: Queue<u16, 4> in XData @ 0x0080;
-        static mut Q_D: Queue<u8, 4> in Data;
-        static mut OUT_X: [u8; 16] in XData @ 0x0100;
+        #[space(XData)] static mut Q_X: Queue<u16, 4> @ 0x0080;
+        #[space(Data)] static mut Q_D: Queue<u8, 4>;
+        #[space(XData)] static mut OUT_X: [u8; 16] @ 0x0100;
 
         pub fn main() {
             // Multiple XData Queue<u16, 4>::push sites (capacity 4 -> max 3 items).
@@ -2283,14 +2230,12 @@ fn ch559_e2e_issue228_direct_const_and_slice_call_args() {
             space Data  : data  @ 0x08..0x7F;
             space IData : idata @ 0x80..0xFF;
             space XData : xdata @ 0x0000..0x17FF;
-            space Sfr   : sfr   @ 0x80..0xFF;
-            space Bit   : bit   @ 0x80..0xFF;
             stack IStack @ 0x80..0xFF;
         }
 
         const V_GAP: [u8; 2] = [0x00u8, 0x18u8];
         const V_GATT: [u8; 2] = [0x01u8, 0x18u8];
-        static mut ACC: [u8; 8] in XData @ 0x0100;
+        #[space(XData)] static mut ACC: [u8; 8] @ 0x0100;
 
         #[export_name = "add_attr"]
         pub fn add_attr(handle: u16, uuid: u16, data: &[u8], flags: u8) {
@@ -2346,14 +2291,12 @@ fn ch559_e2e_issue229_xdata_global_array_base_imm_fold() {
             space Data  : data  @ 0x08..0x7F;
             space IData : idata @ 0x80..0xFF;
             space XData : xdata @ 0x0000..0x17FF;
-            space Sfr   : sfr   @ 0x80..0xFF;
-            space Bit   : bit   @ 0x80..0xFF;
             stack IStack @ 0x80..0xFF;
         }
 
-        static mut HUB_ST: [u8; 8] in XData @ 0x046E;
-        static mut HUB_U16: [u16; 8] in XData @ 0x0480;
-        static mut OUT_X: [u8; 4] in XData @ 0x0100;
+        #[space(XData)] static mut HUB_ST: [u8; 8] @ 0x046E;
+        #[space(XData)] static mut HUB_U16: [u16; 8] @ 0x0480;
+        #[space(XData)] static mut OUT_X: [u8; 4] @ 0x0100;
 
         #[export_name = "step_hub_read"]
         pub fn step_hub_read(hub: u8) -> u8 {

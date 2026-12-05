@@ -93,10 +93,7 @@ impl<'a> Codegen<'a> {
             let ga = self.layout.global(gid);
             if ga.rom_label.is_none() {
                 numeric_addr_vals.insert(v);
-                if matches!(
-                    ga.space,
-                    PtrSpace::Sfr | PtrSpace::Bit | PtrSpace::Data | PtrSpace::XData
-                ) {
+                if matches!(ga.space, PtrSpace::Data | PtrSpace::XData) {
                     direct_ptr_vals.insert(v);
                 }
             }
@@ -108,6 +105,10 @@ impl<'a> Codegen<'a> {
         for bb in &func.blocks {
             for inst in &bb.insts {
                 match inst {
+                    IrInst::PortIn { .. }
+                    | IrInst::PortOut { .. }
+                    | IrInst::PortBitIn { .. }
+                    | IrInst::PortBitOut { .. } => {}
                     IrInst::LoadPtr { addr, .. } => {
                         const_mem_needed.insert(*addr);
                         slice_mem_needed.insert(*addr);
@@ -560,7 +561,74 @@ impl<'a> Codegen<'a> {
             // Pattern 1: Direct SFR/Data RMW (`orl`/`anl`/`xrl direct, #imm`,
             // and 1-byte/2-byte Data `inc`/`dec`/`add` constant RMW).
             for i in 0..bb.insts.len() {
-                if let IrInst::StorePtr {
+                if let IrInst::PortOut {
+                    port: out_port,
+                    val: store_val,
+                } = &bb.insts[i]
+                    && let Some(&sfr_raw) = const_vals.get(out_port)
+                    && (0x80..=0xFF).contains(&sfr_raw)
+                    && use_counts.get(store_val).copied().unwrap_or(0) == 1
+                {
+                    let direct_addr = sfr_raw as u8;
+                    let mut bin_idx = None;
+                    let mut clean = true;
+                    for j in (0..i).rev() {
+                        if bb.insts[j].dst() == Some(*store_val) {
+                            bin_idx = Some(j);
+                            break;
+                        }
+                        if is_side_effect(&bb.insts[j]) {
+                            clean = false;
+                            break;
+                        }
+                    }
+                    if clean
+                        && let Some(bj) = bin_idx
+                        && let IrInst::BinOp {
+                            op: op @ (IrBinOp::BitOr | IrBinOp::BitAnd | IrBinOp::BitXor),
+                            lhs,
+                            rhs,
+                            ..
+                        } = &bb.insts[bj]
+                    {
+                        let imm_and_src = if let Some(&c) = const_vals.get(rhs) {
+                            Some((*lhs, c as u8))
+                        } else {
+                            const_vals.get(lhs).map(|&c| (*rhs, c as u8))
+                        };
+                        if let Some((src_v, imm8)) = imm_and_src
+                            && use_counts.get(&src_v).copied().unwrap_or(0) == 1
+                        {
+                            let mut in_idx = None;
+                            let mut clean2 = true;
+                            for k in (0..bj).rev() {
+                                if bb.insts[k].dst() == Some(src_v) {
+                                    in_idx = Some(k);
+                                    break;
+                                }
+                                if is_side_effect(&bb.insts[k]) {
+                                    clean2 = false;
+                                    break;
+                                }
+                            }
+                            if clean2
+                                && let Some(lk) = in_idx
+                                && let IrInst::PortIn { port: in_port, .. } = &bb.insts[lk]
+                                && const_vals.get(in_port) == Some(&sfr_raw)
+                            {
+                                let mnem = match op {
+                                    IrBinOp::BitOr => "orl",
+                                    IrBinOp::BitAnd => "anl",
+                                    IrBinOp::BitXor => "xrl",
+                                    _ => unreachable!(),
+                                };
+                                skip_insts[lk] = true;
+                                skip_insts[bj] = true;
+                                direct_rmw_at.insert(i, DirectRmw::BitOp(mnem, direct_addr, imm8));
+                            }
+                        }
+                    }
+                } else if let IrInst::StorePtr {
                     addr: store_addr,
                     val: store_val,
                     ty,
@@ -570,7 +638,7 @@ impl<'a> Codegen<'a> {
                     && (sz == 1 || sz == 2)
                     && let Some(&gid) = const_global.get(store_addr)
                     && let ga = self.layout.global(gid)
-                    && matches!(ga.space, PtrSpace::Sfr | PtrSpace::Data)
+                    && ga.space == PtrSpace::Data
                     && use_counts.get(store_val).copied().unwrap_or(0) == 1
                 {
                     let direct_addr = ga.addr as u8;
@@ -694,12 +762,15 @@ impl<'a> Codegen<'a> {
                     }
                 }
                 if clean && let Some(ci) = cond_idx {
-                    if let IrInst::LoadPtr { addr, .. } = &bb.insts[ci]
-                        && let Some(&gid) = const_global.get(addr)
-                        && self.layout.global(gid).space == PtrSpace::Bit
+                    if let IrInst::PortBitIn { port, bit, .. } = &bb.insts[ci]
+                        && let Some(&sfr_raw) = const_vals.get(port)
+                        && let Some(&bit_idx) = const_vals.get(bit)
+                        && (0x80..=0xFF).contains(&sfr_raw)
+                        && sfr_raw % 8 == 0
+                        && (0..=7).contains(&bit_idx)
                     {
                         skip_insts[ci] = true;
-                        bit_branch = Some((self.layout.global(gid).addr as u8, false));
+                        bit_branch = Some(((sfr_raw + bit_idx) as u8, false));
                     } else if let IrInst::UnOp {
                         op: IrUnOp::Not,
                         val: inner,
@@ -721,13 +792,16 @@ impl<'a> Codegen<'a> {
                         }
                         if clean2
                             && let Some(lj) = load_idx
-                            && let IrInst::LoadPtr { addr, .. } = &bb.insts[lj]
-                            && let Some(&gid) = const_global.get(addr)
-                            && self.layout.global(gid).space == PtrSpace::Bit
+                            && let IrInst::PortBitIn { port, bit, .. } = &bb.insts[lj]
+                            && let Some(&sfr_raw) = const_vals.get(port)
+                            && let Some(&bit_idx) = const_vals.get(bit)
+                            && (0x80..=0xFF).contains(&sfr_raw)
+                            && sfr_raw % 8 == 0
+                            && (0..=7).contains(&bit_idx)
                         {
                             skip_insts[lj] = true;
                             skip_insts[ci] = true;
-                            bit_branch = Some((self.layout.global(gid).addr as u8, true));
+                            bit_branch = Some(((sfr_raw + bit_idx) as u8, true));
                         }
                     } else if let IrInst::BinOp {
                         op: cmp_op @ (IrBinOp::Ne | IrBinOp::Gt | IrBinOp::Eq),

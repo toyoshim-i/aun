@@ -589,21 +589,6 @@ impl<'a> FnLowerer<'a> {
                 while let ExprKind::Field { base, .. } | ExprKind::Index { base, .. } = &cur.kind {
                     cur = base.as_ref();
                 }
-                if let ExprKind::Ident(gname) = &cur.kind
-                    && let Some(&(gid, _, _)) = self.checker.global_ids.get(gname)
-                    && let Some(sname) = &self.checker.program.globals[gid as usize].space
-                    && matches!(
-                        self.checker.resolve_addr_space(sname),
-                        Some(IrAddrSpace::Sfr | IrAddrSpace::Bit)
-                    )
-                {
-                    self.checker.error(
-                        format!(
-                            "cannot take reference to `{sname}` address-space static `{gname}`"
-                        ),
-                        expr.span,
-                    );
-                }
                 if place_vol {
                     if matches!(
                         ty,

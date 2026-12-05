@@ -428,8 +428,6 @@ pub enum IrAddrSpace {
     Data,
     IData,
     XData,
-    Sfr,
-    Bit,
 }
 
 impl IrAddrSpace {
@@ -440,8 +438,6 @@ impl IrAddrSpace {
             "data" => Some(Self::Data),
             "idata" => Some(Self::IData),
             "xdata" | "xram" => Some(Self::XData),
-            "sfr" => Some(Self::Sfr),
-            "bit" | "sbit" => Some(Self::Bit),
             _ => None,
         }
     }
@@ -1172,6 +1168,16 @@ pub enum IrInst {
         dst: ValueId,
         port: ValueId,
     },
+    PortBitOut {
+        port: ValueId,
+        bit: ValueId,
+        val: ValueId,
+    },
+    PortBitIn {
+        dst: ValueId,
+        port: ValueId,
+        bit: ValueId,
+    },
     Assert {
         cond: ValueId,
         site_id: u16,
@@ -1311,6 +1317,7 @@ impl IrInst {
             | IrInst::QueueIsEmpty { dst, .. }
             | IrInst::QueueLen { dst, .. }
             | IrInst::PortIn { dst, .. }
+            | IrInst::PortBitIn { dst, .. }
             | IrInst::Phi { dst, .. } => Some(*dst),
             IrInst::Call { dst, .. }
             | IrInst::CallIndirect { dst, .. }
@@ -1352,6 +1359,7 @@ impl IrInst {
             | IrInst::QueueIsEmpty { dst, .. }
             | IrInst::QueueLen { dst, .. }
             | IrInst::PortIn { dst, .. }
+            | IrInst::PortBitIn { dst, .. }
             | IrInst::Phi { dst, .. } => Some(dst),
             IrInst::Call { dst, .. }
             | IrInst::CallIndirect { dst, .. }
@@ -1438,6 +1446,15 @@ impl IrInst {
             IrInst::SlicePtr { slice, .. } | IrInst::SliceLen { slice, .. } => f(*slice),
             IrInst::PortOut { port, val } => {
                 f(*port);
+                f(*val);
+            }
+            IrInst::PortBitIn { port, bit, .. } => {
+                f(*port);
+                f(*bit);
+            }
+            IrInst::PortBitOut { port, bit, val } => {
+                f(*port);
+                f(*bit);
                 f(*val);
             }
             IrInst::Call { args, .. } | IrInst::ExternCall { args, .. } => {
@@ -1598,6 +1615,15 @@ impl IrInst {
             IrInst::SlicePtr { slice, .. } | IrInst::SliceLen { slice, .. } => f(slice),
             IrInst::PortOut { port, val } => {
                 f(port);
+                f(val);
+            }
+            IrInst::PortBitIn { port, bit, .. } => {
+                f(port);
+                f(bit);
+            }
+            IrInst::PortBitOut { port, bit, val } => {
+                f(port);
+                f(bit);
                 f(val);
             }
             IrInst::Call { args, .. } | IrInst::ExternCall { args, .. } => {

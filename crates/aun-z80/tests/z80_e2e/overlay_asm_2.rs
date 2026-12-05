@@ -931,11 +931,13 @@ fn z80_e2e_issue152_secondary_overlay_origin_excludes_sibling_state_buffers() {
             state Play {
                 #[swap_boundary]
                 state Stage1 {
-                    static mut ANIM_PACK: [u8; 6656] in HighMainRam;
+                    #[space(HighMainRam)]
+                    static mut ANIM_PACK: [u8; 6656];
                 }
                 #[swap_boundary(MainRam, HighMainRam)]
                 state Stage5A {
-                    static mut ANIM_PACK: [u8; 2560] in HighMainRam;
+                    #[space(HighMainRam)]
+                    static mut ANIM_PACK: [u8; 2560];
                 }
                 initial Stage1;
             }
@@ -1060,7 +1062,8 @@ fn z80_e2e_issue159_cross_unit_extern_static_exports_global_in_sdasz80() {
             space HighMainRam @ 0xC600..0xCFFF;
         }
         #[export_asm_layout]
-        static mut STAGE_TEXT_BUF: [u8; 16] in HighMainRam;
+        #[space(HighMainRam)]
+        static mut STAGE_TEXT_BUF: [u8; 16];
         pub static mut PUB_RAM: u8 = 0u8;
         pub const PUB_LUT: [u8; 4] = [10u8, 20u8, 30u8, 40u8];
 
@@ -1105,7 +1108,8 @@ fn z80_e2e_issue159_cross_unit_extern_static_exports_global_in_sdasz80() {
             space HighMainRam @ 0xC600..0xCFFF;
         }
         extern {
-            static mut STAGE_TEXT_BUF: [u8; 16] in HighMainRam;
+            #[space(HighMainRam)]
+        static mut STAGE_TEXT_BUF: [u8; 16];
             static mut PUB_RAM: u8;
             const PUB_LUT: [u8; 4];
         }

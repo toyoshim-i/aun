@@ -83,7 +83,8 @@ machine App {
     }
 }
 
-static mut VRTC_TICKS: u8 in HighMainRam;
+#[space(HighMainRam)]
+static mut VRTC_TICKS: u8;
 
 // TODO(#103): restore `#[layout(soa, align(256))]` once SoA pools are implemented.
 #[layout(align(256))]

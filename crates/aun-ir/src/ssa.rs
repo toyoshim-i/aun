@@ -55,9 +55,10 @@ fn scalar_def_ty(inst: &IrInst) -> Option<IrType> {
         | IrInst::PortIn { .. }
         | IrInst::PoolAlloc { .. }
         | IrInst::QueueLen { .. } => IrType::Int(crate::IntType::U8),
-        IrInst::QueuePush { .. } | IrInst::QueuePop { .. } | IrInst::QueueIsEmpty { .. } => {
-            IrType::Bool
-        }
+        IrInst::QueuePush { .. }
+        | IrInst::QueuePop { .. }
+        | IrInst::QueueIsEmpty { .. }
+        | IrInst::PortBitIn { .. } => IrType::Bool,
         _ => return None,
     };
     is_scalar_1_or_2_byte(&ty).then_some(ty)

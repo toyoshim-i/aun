@@ -180,6 +180,7 @@ pub fn is_fn_spillable_to_secondary_space(program: &IrProgram, fid: usize) -> bo
             match inst {
                 IrInst::InlineAsm { .. }
                 | IrInst::PortOut { .. }
+                | IrInst::PortBitOut { .. }
                 | IrInst::BankEnter { .. }
                 | IrInst::BankExit { .. } => return false,
                 IrInst::Call { func: cid, .. } => {
@@ -262,7 +263,9 @@ pub fn resolve_state_name(program: &IrProgram, raw: &str) -> Result<(u32, u8), S
             "ambiguous overlay state `{raw}` (qualify as `Machine::{raw}`)"
         ));
     }
-    Err(format!("unknown state `{raw}` for external assembly assignment"))
+    Err(format!(
+        "unknown state `{raw}` for external assembly assignment"
+    ))
 }
 
 fn to_boundary_owner(program: &IrProgram, raw: Option<(u32, u8)>) -> OverlayOwner {
@@ -516,9 +519,7 @@ pub fn partition_program(
                             }
                         }
                         IrInst::StateDispatch {
-                            machine_id,
-                            method,
-                            ..
+                            machine_id, method, ..
                         } if !machine_has_boundaries[*machine_id as usize] => {
                             let mdef = &program.machines[*machine_id as usize];
                             for st in &mdef.states {
@@ -779,10 +780,8 @@ pub fn partition_program(
                 .collect::<Vec<_>>()
                 .join(", ");
             if f.is_pub && callers.len() == 1 {
-                fn_resident_reasons.insert(
-                    i,
-                    format!("pinned by `pub`; only called from [{list}]"),
-                );
+                fn_resident_reasons
+                    .insert(i, format!("pinned by `pub`; only called from [{list}]"));
             } else if callers.len() >= 2 {
                 fn_resident_reasons.insert(i, format!("LCA of [{list}]"));
             }

@@ -18,12 +18,12 @@ While `aun-z80` targets a flat 64 KB Von Neumann address space (optionally with 
 
 | Dimension | Z80 / PC-88 (`aun-z80`) | WCH CH559 / E8051 (`aun-mcs51`) |
 | --- | --- | --- |
-| **Address spaces** | Flat 64 KB + SW/HW banks, `io_in`/`io_out` ports | 6 Harvard spaces: `Data` (128B IRAM), `IData` (128B upper RAM + `IStack`), `XData` (6 KB ERAM), `Code` (ROM), `Sfr`, `Sbit` |
+| **Address spaces** | Flat 64 KB + SW/HW banks, `io_in`/`io_out` ports | 4 Harvard memory spaces: `Data` (128B IRAM), `IData` (128B upper RAM + `IStack`), `XData` (6 KB ERAM), `Code` (ROM); SFR & bit-addressable SFRs via `io_in`/`io_out`/`io_bit_in`/`io_bit_out` |
 | **Working registers** | `A`, `B`, `C`, `D`, `E`, `H`, `L`, `IX`, `IY` | `A`, `B`, `DPTR` (CH559 dual `DPTR0`/`DPTR1`), plus 4 hardware register banks (`R0`..`R7` at IRAM `0x00`..`0x1F`) |
 | **Register transfers** | `LD r, r'` directly between any pair | **No `mov rX, rY`**: register-to-register transfers must route through `A` |
 | **Hardware math** | No `MUL`/`DIV`; relies on helper/constant shifts | 1T `MUL AB` and `DIV AB` hardware 8-bit multiply/divide (`OptConfig::mcs51()` preserves `u8` pow2 mul/div) |
 | **Pointer width & indirection** | Uniform 16-bit `HL`/`IX` | Tagged by memory space (`Data` `@r0/@r1` `mov`, `XData` `@dptr` `movx`, `Code` `@a+dptr` `movc`, or 1-byte `Mixed` tag) |
-| **Special restrictions** | `#[dispatch(patchable)]` self-modifying code allowed in RAM | `#[dispatch(patchable)]` forbidden (Harvard ROM), port I/O (`io_in`/`io_out`) forbidden, `&Sfr`/`&Sbit` references forbidden |
+| **Special restrictions** | `#[dispatch(patchable)]` self-modifying code allowed in RAM | `#[dispatch(patchable)]` forbidden (Harvard ROM); SFR addresses in `io_in`/`io_out`/`io_bit_*` must be compile-time constants in `0x80..=0xFF` |
 | **Stack growth** | Downward `PUSH`/`POP` in arbitrary RAM | Upward `PUSH`/`POP` (`SP` pre-increments) inside internal `Data`/`IData` (`sp_init..=0xFF`) |
 
 ---
@@ -32,21 +32,23 @@ While `aun-z80` targets a flat 64 KB Von Neumann address space (optionally with 
 
 ### 2.1 Memory Spaces and `Mixed` Pointers
 `crates/aun-mcs51/src/layout.rs` assigns every global, parameter/local slot, and pointer value one of `PtrSpace`:
-- **`Data` (`0x08..=0x7F`)**: Direct internal RAM (register bank 0 reserves `0x00..=0x07`; any `#[interrupt(..., using(N))]` bank reserves `N*8 .. N*8+7`). Zero-init or non-zero initialized via `data_inits` ROM tables.
+- **`Data` (`0x08..=0x7F`)**: Direct internal RAM (register bank 0 reserves `0x00..=0x07`; any `#[interrupt(..., using(bankN))]` reserves `N*8 .. N*8+7`). Zero-init or non-zero initialized via `data_inits` ROM tables.
 - **`IData` (`0x80..=0xFF`)**: Indirect-only upper IRAM holding the hardware `IStack`. `sp_init` is placed immediately above allocated `Data` variables and checked statically against worst-case call depth plus ISR register/PSW/PC saves.
-- **`XData` (`0x0000..=0x17FF`)**: CH559 6 KB external/on-chip ERAM for larger buffers, state machines, pools, queues, escaped locals, locals explicitly pinned with `let [mut] buf: [u8; N] in XData = ...;`, and overflowed call frames.
+- **`XData` (`0x0000..=0x17FF`)**: CH559 6 KB external/on-chip ERAM for larger buffers, state machines, pools, queues, escaped locals, locals explicitly pinned with `#[space(XData)] let [mut] buf: [u8; N] = ...;`, and overflowed call frames.
 - **`Code`**: ROM constants and `__aun_rom_g*` tables read via `movc a, @a+dptr`.
-- **`Sfr` / `Sbit`**: Fixed `@ addr` volatile memory-mapped Special Function Registers and bit-addressable flags:
+- **SFR & Bit-Addressable SFRs (`io_in` / `io_out` / `io_bit_in` / `io_bit_out`)**: 8051 Special Function Registers (`0x80..=0xFF`) are accessed through the target I/O intrinsics rather than memory-space statics:
   ```aun
-  pub volatile static mut P0: u8 in Sfr @ 0x80;
-  pub volatile static mut P1_5: bool in Sbit @ 0x95;
+  const P1: u8 = 0x90u8;
+  io_out(P1, io_in(P1) | 0x04u8); // fused to `orl 0x90, #0x04`
+  io_bit_out(P1, 5u8, true);      // `setb 0x95`
+  if io_bit_in(P1, 5u8) { ... }   // `jb 0x95, ...`
   ```
 - **`Mixed`**: Result of joining pointers/slices across distinct static spaces (e.g. passing `&const [u8]` from both a ROM byte-string literal `Code` and a local RAM buffer `XData`/`Data`). Fixpoint `infer_ptr_spaces` tracks flows through `AddrGlobal`, `AddrLocal` (including `LoadPtr`/`StorePtr` across slice slots), `FieldAddr`, `IndexAddr`, `MakeSlice`/`SlicePtr`, `Cast`, `Phi`, `Call`, `StateTransition`, and `StateDispatch`, allocating 1-byte runtime space tags (`tag_id`: `1=Data/IData`, `2=XData`, `3=Code`) in IRAM/XData.
 
 ### 2.2 Call-Graph *Uchiguri* Coloring & Startup Initialization
 - Call trees are partitioned into the main execution tree and separate ISR trees (sharing without `#[reentrant]` is rejected).
 - Functions in an acyclic call tree reuse IRAM/XData offsets across non-concurrent sibling subtrees via `IrqTree::compute_call_graph_frames`.
-- When a call tree's `Data` frame demand approaches the `IStack` headroom floor, non-scalar and 4-byte locals are preferentially demoted to `XData` before spilling hot 1–2 byte scalar locals, and locals annotated with `in XData` are placed directly in `XData` from the start. Any remaining overflow spills cleanly into `XData` (with `RelRegion::Data(u16)` preventing `u8` offset wrap-around when frames exceed 255 bytes).
+- When a call tree's `Data` frame demand approaches the `IStack` headroom floor, non-scalar and 4-byte locals are preferentially demoted to `XData` before spilling hot 1–2 byte scalar locals, and locals annotated with `#[space(XData)]` are placed directly in `XData` from the start. Any remaining overflow spills cleanly into `XData` (with `RelRegion::Data(u16)` preventing `u8` offset wrap-around when frames exceed 255 bytes).
 - Startup (`__aun_start` at `code_origin.max(0x0080)` after the interrupt vector table `0x0000..=0x007F`) sets `SP`, copies `data_inits` and `xdata_inits`, calls `main`, and halts in `__aun_halt: sjmp __aun_halt`.
 
 ---
@@ -54,7 +56,7 @@ While `aun-z80` targets a flat 64 KB Von Neumann address space (optionally with 
 ## 3. Calling Convention, Interrupts, and FFI
 
 - **Internal WPO-ABI**: Parameters and *Uchiguri* slots reside in static function frames (`slot_locs`); 8-bit returns pass in `A`, 16-bit returns in `R2:R3` (`lo:hi`), and 32-bit returns in `R2..R5`.
-- **Interrupt Handlers (`#[interrupt(Source, using(N))]`)**: Vector table entries at `0x0003 + irq * 8` emit `ljmp <isr_label>`. Entry pushes `PSW`, `ACC`, `B`, `DPL`, `DPH`, sets `PSW` RS1:RS0 if `using(N)` is present (or saves `0x00..=0x07` on `IStack`), and exits with `reti`.
+- **Interrupt Handlers (`#[interrupt(Source, using(bank1..bank3))]`)**: Vector table entries at `0x0003 + irq * 8` emit `ljmp <isr_label>`. Entry pushes `PSW`, `ACC`, `B`, `DPL`, `DPH`, sets `PSW` RS1:RS0 if `using(bankN)` is present (or saves `0x00..=0x07` on `IStack`), and exits with `reti`.
 - **External ASM FFI (`extern "asm"`)**: Direct calls bind single 1B/2B arguments into `A`, `DPL`, `R0`, `R1`, `R7`, `B`, or `DPTR` and call `_<name>`.
 
 ---
@@ -77,8 +79,8 @@ All three planned bring-up phases are implemented in `aun-mcs51`:
 - **Indirect calls, `#[reentrant]`, and multi-arg `ExternCall`**: `CallIndirect`, `#[reentrant]` IRAM `IStack` frame spilling, and conflict-free multi-argument `extern "asm"` staging.
 
 ### IRAM Pressure & 8051-Native Instruction Selection
-- **Intra-function liveness coloring & `Data` prioritization (`layout.rs`)**: Dead temporary slots are reused, short-lived temporaries use register bank `R2..R7`, explicit `let ... in XData` pins buffers out of IRAM, and overflow demotion moves non-scalar / 4-byte locals to `XData` before touching hot 1–2 byte scalars.
-- **Immediate folding & native 8051 lowering**: Known `ConstInt` values fold directly into `#imm` operands; `Sbit` branches lower to `jb`/`jnb`; `Sfr` read-modify-write lowers to single-instruction `orl`/`anl`/`xrl direct, #imm`; bounded countdown loops use `djnz`; and MIR passes narrow `u16` induction/countdown variables to `u8`, fuse `DPTR` slice/struct GEP steps, and sink sparse-branch computations.
+- **Intra-function liveness coloring & `Data` prioritization (`layout.rs`)**: Dead temporary slots are reused, short-lived temporaries use register bank `R2..R7`, explicit `#[space(XData)] let ...` pins buffers out of IRAM, and overflow demotion moves non-scalar / 4-byte locals to `XData` before touching hot 1–2 byte scalars.
+- **Immediate folding & native 8051 lowering**: Known `ConstInt` values fold directly into `#imm` operands; `io_bit_in` branches lower to `jb`/`jnb`; `io_bit_out` lowers to `setb`/`clr`; same-SFR `io_out(addr, io_in(addr) op #imm)` read-modify-write lowers to single-instruction `orl`/`anl`/`xrl direct, #imm`; bounded countdown loops use `djnz`; and MIR passes narrow `u16` induction/countdown variables to `u8`, fuse `DPTR` slice/struct GEP steps, and sink sparse-branch computations.
 
 ### Typed MCS-51 LIR, Peepholes & CH559 Hardware Features
 - **LIR & Peephole Pass**: Tracks `A`/`DPTR`/`R0..R7` across instructions to eliminate redundant `mov dptr` and store-then-reload sequences, removes dead stores, and relaxes `ljmp`/`lcall` to `sjmp`/`ajmp`/`acall`.

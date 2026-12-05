@@ -345,6 +345,9 @@ fn collect_value_types(program: &IrProgram, func: &IrFunction) -> HashMap<ValueI
                 IrInst::PortIn { dst, .. } | IrInst::StateTag { dst, .. } => {
                     tys.insert(*dst, IrType::Int(IntType::U8));
                 }
+                IrInst::PortBitIn { dst, .. } => {
+                    tys.insert(*dst, IrType::Bool);
+                }
                 _ => {}
             }
         }

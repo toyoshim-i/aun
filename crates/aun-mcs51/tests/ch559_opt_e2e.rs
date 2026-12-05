@@ -36,13 +36,13 @@ fn ch559_e2e_issue230_direct_load_local_call_args() {
             space Data  : data  @ 0x08..0x7F;
             space IData : idata @ 0x80..0xFF;
             space XData : xdata @ 0x0000..0x17FF;
-            space Sfr   : sfr   @ 0x80..0xFF;
-            space Bit   : bit   @ 0x80..0xFF;
             stack IStack @ 0x80..0xFF;
         }
 
-        static mut REQ: [u8; 8] in XData @ 0x0080;
-        static mut OUT_X: [u8; 8] in XData @ 0x0100;
+        #[space(XData)]
+        static mut REQ: [u8; 8] @ 0x0080;
+        #[space(XData)]
+        static mut OUT_X: [u8; 8] @ 0x0100;
 
         #[inline(never)]
         #[export_name = "read_u16_le"]
@@ -109,8 +109,6 @@ fn ch559_e2e_issue231_struct_array_slice_gep_cse() {
             space Data  : data  @ 0x08..0x7F;
             space IData : idata @ 0x80..0xFF;
             space XData : xdata @ 0x0000..0x17FF;
-            space Sfr   : sfr   @ 0x80..0xFF;
-            space Bit   : bit   @ 0x80..0xFF;
             stack IStack @ 0x80..0xFF;
         }
 
@@ -122,8 +120,10 @@ fn ch559_e2e_issue231_struct_array_slice_gep_cse() {
             flags: u8,
         }
 
-        static mut DB: [BleAttr; 4] in XData @ 0x0080;
-        static mut OUT_X: [u8; 8] in XData @ 0x0100;
+        #[space(XData)]
+        static mut DB: [BleAttr; 4] @ 0x0080;
+        #[space(XData)]
+        static mut OUT_X: [u8; 8] @ 0x0100;
 
         #[inline(never)]
         #[export_name = "sum_attr_fields"]
@@ -188,13 +188,13 @@ fn ch559_e2e_issue232_cse_slice_ptr_dptr_fusion() {
             space Data  : data  @ 0x08..0x7F;
             space IData : idata @ 0x80..0xFF;
             space XData : xdata @ 0x0000..0x17FF;
-            space Sfr   : sfr   @ 0x80..0xFF;
-            space Bit   : bit   @ 0x80..0xFF;
             stack IStack @ 0x80..0xFF;
         }
 
-        static mut STATE: [u8; 16] in XData @ 0x0080;
-        static mut OUT_X: [u8; 16] in XData @ 0x0100;
+        #[space(XData)]
+        static mut STATE: [u8; 16] @ 0x0080;
+        #[space(XData)]
+        static mut OUT_X: [u8; 16] @ 0x0100;
 
         #[inline(never)]
         #[export_name = "shift_rows"]
@@ -253,17 +253,18 @@ fn ch559_e2e_issue241_local_in_xdata_and_scalar_data_priority() {
             space Data  : data  @ 0x08..0x7F;
             space IData : idata @ 0x80..0xFF;
             space XData : xdata @ 0x0000..0x17FF;
-            space Sfr   : sfr   @ 0x80..0xFF;
-            space Bit   : bit   @ 0x80..0xFF;
             stack IStack @ 0x80..0xFF;
         }
 
-        static mut OUT_X: [u8; 4] in XData @ 0x0100;
+        #[space(XData)]
+        static mut OUT_X: [u8; 4] @ 0x0100;
 
         #[inline(never)]
         fn fill_and_sum(seed: u8) -> u8 {
-            let mut tmp: [u8; 16] in XData = [0u8; 16];
-            let mut tag: u8 in XData = seed +% 1u8;
+            #[space(XData)]
+            let mut tmp: [u8; 16] = [0u8; 16];
+            #[space(XData)]
+            let mut tag: u8 = seed +% 1u8;
             let mut i: u8 = 0u8;
             while i < 16u8 {
                 tmp[i] = seed +% i;
@@ -294,7 +295,8 @@ fn ch559_e2e_issue241_local_in_xdata_and_scalar_data_priority() {
             stack IStack @ 0x80..0xFF;
         }
         pub fn main() {
-            let x: u8 in Bogus = 1u8;
+            #[space(Bogus)]
+            let x: u8 = 1u8;
             let _ = x;
         }
     "#;
@@ -313,14 +315,15 @@ fn ch559_e2e_issue239_u8_indexing_and_u16_for_iv_narrowing() {
             space Data  : data  @ 0x08..0x7F;
             space IData : idata @ 0x80..0xFF;
             space XData : xdata @ 0x0000..0x17FF;
-            space Sfr   : sfr   @ 0x80..0xFF;
-            space Bit   : bit   @ 0x80..0xFF;
             stack IStack @ 0x80..0xFF;
         }
 
-        static mut IN_BUF: [u8; 16] in XData @ 0x0080;
-        static mut OUT_U8: [u8; 16] in XData @ 0x0100;
-        static mut OUT_U16: [u8; 16] in XData @ 0x0110;
+        #[space(XData)]
+        static mut IN_BUF: [u8; 16] @ 0x0080;
+        #[space(XData)]
+        static mut OUT_U8: [u8; 16] @ 0x0100;
+        #[space(XData)]
+        static mut OUT_U16: [u8; 16] @ 0x0110;
 
         #[inline(never)]
         #[export_name = "xor_u8_idx"]
@@ -378,13 +381,13 @@ fn ch559_e2e_issue240_code_sinking_into_sparse_switch_arms() {
             space Data  : data  @ 0x08..0x7F;
             space IData : idata @ 0x80..0xFF;
             space XData : xdata @ 0x0000..0x17FF;
-            space Sfr   : sfr   @ 0x80..0xFF;
-            space Bit   : bit   @ 0x80..0xFF;
             stack IStack @ 0x80..0xFF;
         }
 
-        static mut HOST_STATE: u8 in Data = 0u8;
-        static mut OUT_X: [u8; 4] in XData @ 0x0100;
+        #[space(Data)]
+        static mut HOST_STATE: u8 = 0u8;
+        #[space(XData)]
+        static mut OUT_X: [u8; 4] @ 0x0100;
 
         #[inline(never)]
         #[export_name = "dispatch_state"]
@@ -446,8 +449,6 @@ fn ch559_e2e_issue242_enum_from_u8_and_bits_struct_enum_queue() {
             space Data  : data  @ 0x08..0x7F;
             space IData : idata @ 0x80..0xFF;
             space XData : xdata @ 0x0000..0x17FF;
-            space Sfr   : sfr   @ 0x80..0xFF;
-            space Bit   : bit   @ 0x80..0xFF;
             stack IStack @ 0x80..0xFF;
         }
 
@@ -463,7 +464,8 @@ fn ch559_e2e_issue242_enum_from_u8_and_bits_struct_enum_queue() {
             kind: I2cEventKind,
         }
 
-        static mut OUT_X: [u8; 4] in XData @ 0x0100;
+        #[space(XData)]
+        static mut OUT_X: [u8; 4] @ 0x0100;
 
         pub fn main() {
             let k0: I2cEventKind = I2cEventKind::from_u8(1u8);
@@ -497,8 +499,6 @@ fn ch559_e2e_issue237_machine_dispatch_const_fold_singleton_and_inline_switch() 
             space Data  : data  @ 0x08..0x7F;
             space IData : idata @ 0x80..0xFF;
             space XData : xdata @ 0x0000..0x17FF;
-            space Sfr   : sfr   @ 0x80..0xFF;
-            space Bit   : bit   @ 0x80..0xFF;
             stack IStack @ 0x80..0xFF;
         }
 
@@ -558,8 +558,10 @@ fn ch559_e2e_issue237_machine_dispatch_const_fold_singleton_and_inline_switch() 
             }
         }
 
-        static mut BLE_TX: BleTransport in Data;
-        static mut OUT_X: [u8; 6] in XData @ 0x0100;
+        #[space(Data)]
+        static mut BLE_TX: BleTransport;
+        #[space(XData)]
+        static mut OUT_X: [u8; 6] @ 0x0100;
 
         #[inline(never)]
         #[export_name = "poll_once"]

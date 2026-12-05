@@ -9,8 +9,6 @@ pub enum PtrSpace {
     IData,
     XData,
     Code,
-    Sfr,
-    Bit,
     Mixed,
 }
 
@@ -21,8 +19,6 @@ impl PtrSpace {
             IrAddrSpace::IData => Self::IData,
             IrAddrSpace::XData | IrAddrSpace::Flat => Self::XData,
             IrAddrSpace::Code => Self::Code,
-            IrAddrSpace::Sfr => Self::Sfr,
-            IrAddrSpace::Bit => Self::Bit,
         }
     }
 
@@ -35,8 +31,6 @@ impl PtrSpace {
             Self::Data | Self::IData => 1,
             Self::XData => 2,
             Self::Code => 3,
-            Self::Sfr => 4,
-            Self::Bit => 5,
             Self::Mixed => 0,
         }
     }
@@ -580,7 +574,13 @@ fn color_data_locals(
         let explicit_xdata = program
             .local_spaces
             .get(&(func.id, sl.id))
-            .is_some_and(|s| s.eq_ignore_ascii_case("xdata"));
+            .is_some_and(|sp_name| {
+                program.target.as_ref().is_some_and(|t| {
+                    t.spaces
+                        .iter()
+                        .any(|sd| sd.name == *sp_name && sd.kind == IrAddrSpace::XData)
+                })
+            });
         let demoted = demote_non_scalars
             && (matches!(sl.ty, IrType::Array { .. } | IrType::Struct(_))
                 || (sz >= 4 && si >= func.param_count));
@@ -1093,7 +1093,8 @@ pub fn val_byte_sizes(program: &IrProgram, func: &IrFunction) -> Vec<u16> {
                 | IrInst::QueuePop { dst, .. }
                 | IrInst::QueueIsEmpty { dst, .. }
                 | IrInst::QueueLen { dst, .. }
-                | IrInst::PortIn { dst, .. } => set(*dst, 1),
+                | IrInst::PortIn { dst, .. }
+                | IrInst::PortBitIn { dst, .. } => set(*dst, 1),
                 IrInst::Call {
                     dst: Some(d),
                     func: cid,
@@ -1322,18 +1323,6 @@ pub fn compute_layout(program: &IrProgram, code_origin: u16) -> Result<Mcs51Layo
             if let Some(fa) = g.fixed_addr {
                 global_allocs[gid].addr = fa;
             }
-            continue;
-        }
-
-        if matches!(req_space, Some(IrAddrSpace::Sfr | IrAddrSpace::Bit)) {
-            let fa = g.fixed_addr.ok_or_else(|| {
-                format!(
-                    "global `{}` in Sfr/Bit space requires an `@ addr` address",
-                    g.name
-                )
-            })?;
-            global_allocs[gid].space = PtrSpace::from_addr_space(req_space.unwrap());
-            global_allocs[gid].addr = fa;
             continue;
         }
 
@@ -1596,13 +1585,7 @@ pub fn compute_layout(program: &IrProgram, code_origin: u16) -> Result<Mcs51Layo
                             let ga = &global_allocs[*global as usize];
                             if ga.rom_label.is_none() {
                                 numeric_addr_vals.insert(*dst);
-                                if matches!(
-                                    ga.space,
-                                    PtrSpace::Sfr
-                                        | PtrSpace::Bit
-                                        | PtrSpace::Data
-                                        | PtrSpace::XData
-                                ) {
+                                if matches!(ga.space, PtrSpace::Data | PtrSpace::XData) {
                                     direct_ptr_vals.insert(*dst);
                                 }
                             }

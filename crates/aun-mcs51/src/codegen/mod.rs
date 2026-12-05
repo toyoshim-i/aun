@@ -563,12 +563,6 @@ impl<'a> Codegen<'a> {
                     }
                 }
             }
-            PtrSpace::Sfr => {
-                let is_end = self.fresh_lbl("sfr_end");
-                let _ = is_end;
-                unreachable!("SFR load handled directly via constant SFR addr");
-            }
-            PtrSpace::Bit => unreachable!("Bit load handled directly via constant Bit addr"),
             PtrSpace::Mixed => {
                 let lbl_xdata = self.fresh_lbl("mix_xd");
                 let lbl_code = self.fresh_lbl("mix_cd");

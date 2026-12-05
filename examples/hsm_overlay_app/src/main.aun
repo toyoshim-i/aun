@@ -68,19 +68,22 @@ machine App {
     #[swap_boundary]
     state InGame {
         score: u16,
-        static mut STAGE_SHARED: [u8; 32] in HighMainRam;
+        #[space(HighMainRam)]
+        static mut STAGE_SHARED: [u8; 32];
 
         #[swap_boundary]
         state Stage1 {
             hp: u8,
-            static mut SCRATCH: [u8; 64] in HighMainRam;
+            #[space(HighMainRam)]
+            static mut SCRATCH: [u8; 64];
         };
 
         #[swap_boundary]
         state Stage2 {
             wave: u8,
             // Mutually exclusive with Stage1; shares the exact same HighMainRam range!
-            static mut SCRATCH: [u8; 64] in HighMainRam;
+            #[space(HighMainRam)]
+            static mut SCRATCH: [u8; 64];
         };
 
         initial Stage1;

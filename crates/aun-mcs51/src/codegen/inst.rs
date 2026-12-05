@@ -267,18 +267,6 @@ impl<'a> Codegen<'a> {
                 if let Some(&gid) = const_global.get(addr) {
                     let ga = self.layout.global(gid);
                     match ga.space {
-                        PtrSpace::Bit => {
-                            writeln!(self.asm, "    mov c, 0x{:02X}", ga.addr as u8).unwrap();
-                            writeln!(self.asm, "    clr a").unwrap();
-                            writeln!(self.asm, "    rlc a").unwrap();
-                            self.emit_store_region_byte_a(dloc, 0);
-                            return Ok(());
-                        }
-                        PtrSpace::Sfr => {
-                            writeln!(self.asm, "    mov a, 0x{:02X}", ga.addr as u8).unwrap();
-                            self.emit_store_region_byte_a(dloc, 0);
-                            return Ok(());
-                        }
                         PtrSpace::Data | PtrSpace::XData if ga.rom_label.is_none() => {
                             let src_reg = if ga.space == PtrSpace::Data {
                                 SlotRegion::Data(ga.addr as u8)
@@ -362,40 +350,6 @@ impl<'a> Codegen<'a> {
                 if let Some(&gid) = const_global.get(addr) {
                     let ga = self.layout.global(gid);
                     match ga.space {
-                        PtrSpace::Bit => {
-                            if let Some(&c) = const_vals.get(val) {
-                                if c != 0 {
-                                    writeln!(self.asm, "    setb 0x{:02X}", ga.addr as u8).unwrap();
-                                } else {
-                                    writeln!(self.asm, "    clr 0x{:02X}", ga.addr as u8).unwrap();
-                                }
-                                return Ok(());
-                            }
-                            let s0 = self.fresh_lbl("bit_clr");
-                            let s1 = self.fresh_lbl("bit_dn");
-                            self.emit_load_region_byte_a(vloc, 0);
-                            writeln!(self.asm, "    jz {s0}").unwrap();
-                            writeln!(self.asm, "    setb 0x{:02X}", ga.addr as u8).unwrap();
-                            writeln!(self.asm, "    sjmp {s1}").unwrap();
-                            writeln!(self.asm, "{s0}:").unwrap();
-                            writeln!(self.asm, "    clr 0x{:02X}", ga.addr as u8).unwrap();
-                            writeln!(self.asm, "{s1}:").unwrap();
-                            return Ok(());
-                        }
-                        PtrSpace::Sfr => {
-                            if let Some(&c) = const_vals.get(val) {
-                                writeln!(
-                                    self.asm,
-                                    "    mov 0x{:02X}, #0x{:02X}",
-                                    ga.addr as u8, c as u8
-                                )
-                                .unwrap();
-                                return Ok(());
-                            }
-                            self.emit_load_region_byte_a(vloc, 0);
-                            writeln!(self.asm, "    mov 0x{:02X}, a", ga.addr as u8).unwrap();
-                            return Ok(());
-                        }
                         PtrSpace::Data | PtrSpace::XData if ga.rom_label.is_none() => {
                             let dst_reg = if ga.space == PtrSpace::Data {
                                 SlotRegion::Data(ga.addr as u8)
@@ -1542,6 +1496,99 @@ impl<'a> Codegen<'a> {
                     writeln!(self.asm, "    jnz {ok}").unwrap();
                     writeln!(self.asm, "    sjmp $").unwrap();
                     writeln!(self.asm, "{ok}:").unwrap();
+                }
+            }
+            IrInst::PortIn { dst, port } => {
+                let sfr_addr = const_vals.get(port).copied().ok_or_else(|| {
+                    "on MCS-51, `io_in` SFR address must be a compile-time constant".to_string()
+                })?;
+                if !(0x80..=0xFF).contains(&sfr_addr) {
+                    return Err(format!(
+                        "on MCS-51, `io_in` SFR address must be in 0x80..=0xFF (got 0x{sfr_addr:02X})"
+                    ));
+                }
+                let dloc = self.val_loc(fid, *dst);
+                writeln!(self.asm, "    mov a, 0x{:02X}", sfr_addr as u8).unwrap();
+                self.emit_store_region_byte_a(dloc, 0);
+            }
+            IrInst::PortOut { port, val } => {
+                let sfr_addr = const_vals.get(port).copied().ok_or_else(|| {
+                    "on MCS-51, `io_out` SFR address must be a compile-time constant".to_string()
+                })?;
+                if !(0x80..=0xFF).contains(&sfr_addr) {
+                    return Err(format!(
+                        "on MCS-51, `io_out` SFR address must be in 0x80..=0xFF (got 0x{sfr_addr:02X})"
+                    ));
+                }
+                if let Some(&c) = const_vals.get(val) {
+                    writeln!(
+                        self.asm,
+                        "    mov 0x{:02X}, #0x{:02X}",
+                        sfr_addr as u8, c as u8
+                    )
+                    .unwrap();
+                } else {
+                    let vloc = self.val_loc(fid, *val);
+                    self.emit_load_region_byte_a(vloc, 0);
+                    writeln!(self.asm, "    mov 0x{:02X}, a", sfr_addr as u8).unwrap();
+                }
+            }
+            IrInst::PortBitIn { dst, port, bit } => {
+                let sfr_addr = const_vals.get(port).copied().ok_or_else(|| {
+                    "on MCS-51, `io_bit_in` SFR address must be a compile-time constant".to_string()
+                })?;
+                let bit_idx = const_vals.get(bit).copied().ok_or_else(|| {
+                    "on MCS-51, `io_bit_in` bit index must be a compile-time constant".to_string()
+                })?;
+                if !(0x80..=0xFF).contains(&sfr_addr)
+                    || sfr_addr % 8 != 0
+                    || !(0..=7).contains(&bit_idx)
+                {
+                    return Err(format!(
+                        "on MCS-51, invalid bit-addressable SFR (0x{sfr_addr:02X}, bit {bit_idx})"
+                    ));
+                }
+                let bit_addr = (sfr_addr + bit_idx) as u8;
+                let dloc = self.val_loc(fid, *dst);
+                writeln!(self.asm, "    mov c, 0x{bit_addr:02X}").unwrap();
+                writeln!(self.asm, "    clr a").unwrap();
+                writeln!(self.asm, "    rlc a").unwrap();
+                self.emit_store_region_byte_a(dloc, 0);
+            }
+            IrInst::PortBitOut { port, bit, val } => {
+                let sfr_addr = const_vals.get(port).copied().ok_or_else(|| {
+                    "on MCS-51, `io_bit_out` SFR address must be a compile-time constant"
+                        .to_string()
+                })?;
+                let bit_idx = const_vals.get(bit).copied().ok_or_else(|| {
+                    "on MCS-51, `io_bit_out` bit index must be a compile-time constant".to_string()
+                })?;
+                if !(0x80..=0xFF).contains(&sfr_addr)
+                    || sfr_addr % 8 != 0
+                    || !(0..=7).contains(&bit_idx)
+                {
+                    return Err(format!(
+                        "on MCS-51, invalid bit-addressable SFR (0x{sfr_addr:02X}, bit {bit_idx})"
+                    ));
+                }
+                let bit_addr = (sfr_addr + bit_idx) as u8;
+                if let Some(&c) = const_vals.get(val) {
+                    if c != 0 {
+                        writeln!(self.asm, "    setb 0x{bit_addr:02X}").unwrap();
+                    } else {
+                        writeln!(self.asm, "    clr 0x{bit_addr:02X}").unwrap();
+                    }
+                } else {
+                    let s0 = self.fresh_lbl("bit_clr");
+                    let s1 = self.fresh_lbl("bit_dn");
+                    let vloc = self.val_loc(fid, *val);
+                    self.emit_load_region_byte_a(vloc, 0);
+                    writeln!(self.asm, "    jz {s0}").unwrap();
+                    writeln!(self.asm, "    setb 0x{bit_addr:02X}").unwrap();
+                    writeln!(self.asm, "    sjmp {s1}").unwrap();
+                    writeln!(self.asm, "{s0}:").unwrap();
+                    writeln!(self.asm, "    clr 0x{bit_addr:02X}").unwrap();
+                    writeln!(self.asm, "{s1}:").unwrap();
                 }
             }
             IrInst::Panic { .. } => {

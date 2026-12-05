@@ -24,17 +24,18 @@ target pc88sr : z80 {
 ```
 - `space <Name> @ <start>..<end>` defines a contiguous inclusive address range (`u16` on Z80).
 - `stack <Name> @ <start>..<end>` reserves hardware stack space. The linker initializes `SP = end + 1` (or `end` per target convention) and statically verifies that worst-case stack depth fits within `end - start + 1`.
-- Variables and functions default to the primary resident RAM/code space unless annotated with `in <SpaceOrBank>`:
-  - Persistent globals: `static mut SCORE: u32 in HighMainRam;`
-  - Fixed-address hardware peripherals: `[pub] volatile static mut NAME: T in <Space> @ <const_addr>;`
-  - Local bindings: `let [mut] buf: [u8; 31] in <Space> = [0u8; 31];` (pins a local *Uchiguri* slot to a specific target space rather than the default fast RAM space).
-- **Harvard targets (e.g. MCS-51 / WCH CH559)**: Declare target-specific spaces such as `Data`, `IData`, `XData`, `Code`, `Sfr`, and `Sbit`:
+- Variables and functions default to the primary resident RAM/code space unless annotated with `#[space(Name)]` (where `Name` must be explicitly declared as a `space` or `bank` in the `target` block):
+  - Persistent globals: `#[space(HighMainRam)] static mut SCORE: u32;`
+  - Fixed-address memory-mapped peripherals: `#[space(XData)] volatile static mut UEP4_1_MOD: u8 @ 0x2446;`
+  - Local bindings (on targets supporting per-local space placement): `#[space(XData)] let mut buf: [u8; 31] = [0u8; 31];`
+- **Harvard targets (e.g. MCS-51 / WCH CH559)**: Declare target-specific memory spaces such as `Data`, `IData`, `XData`, and `Code` (dedicated CPU I/O and bit-addressable registers such as 8051 SFRs are accessed via `io_in` / `io_out` / `io_bit_in` / `io_bit_out` rather than `#[space]`):
   ```aun
-  pub volatile static mut P0: u8 in Sfr @ 0x80;
-  pub volatile static mut P1_5: bool in Sbit @ 0x95;
+  #[space(XData)]
+  static mut EP0_BUF: [u8; 64];
 
   fn build_packet() {
-      let mut buf: [u8; 31] in XData = [0u8; 31];
+      #[space(XData)]
+      let mut buf: [u8; 31] = [0u8; 31];
       ...
   }
   ```
@@ -89,7 +90,7 @@ interrupt_controller Pc88Int {
 }
 ```
 - An ISR is bound via `#[interrupt(Vrtc)] fn on_vrtc() { ... }`.
-- On targets with hardware register banks (such as MCS-51 / 8051), `#[interrupt(Source, using(N))]` switches to hardware register bank `N` (`1..=3`) on ISR entry instead of saving bank-0 registers on the stack, and reserves the bank's IRAM bytes (`N*8 .. N*8+7`) from *Uchiguri* `Data` allocation.
+- On targets with hardware register banks (such as MCS-51 / 8051), `#[interrupt(Source, using(bank1))]` (through `bank3`) switches to the named hardware register bank on ISR entry instead of saving bank-0 registers on the stack, and reserves that bank's IRAM bytes (`N*8 .. N*8+7`) from *Uchiguri* `Data` allocation.
 - The compiler automatically wraps the ISR with:
   1. Minimal register save/restore (only registers actually clobbered by the ISR call tree, determined via WPO!).
   2. `rearm` code before `EI; RETI` (or `RETI` per controller config).

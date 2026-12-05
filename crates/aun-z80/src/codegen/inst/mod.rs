@@ -458,6 +458,8 @@ impl<'a> EmitCtx<'a> {
             | IrInst::BinOp { .. }
             | IrInst::PortOut { .. }
             | IrInst::PortIn { .. }
+            | IrInst::PortBitOut { .. }
+            | IrInst::PortBitIn { .. }
             | IrInst::Assert { .. }
             | IrInst::Panic { .. } => self.emit_inst_mem_scalar(bb_idx, inst_idx, inst)?,
             IrInst::Call { .. } | IrInst::CallIndirect { .. } | IrInst::ExternCall { .. } => {

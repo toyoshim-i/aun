@@ -340,6 +340,8 @@ pub fn is_hard_mem_barrier_for_load_sink(inst: &IrInst) -> bool {
             | IrInst::InlineAsm { .. }
             | IrInst::PortIn { .. }
             | IrInst::PortOut { .. }
+            | IrInst::PortBitIn { .. }
+            | IrInst::PortBitOut { .. }
             | IrInst::Assert { .. }
             | IrInst::Panic { .. }
     )

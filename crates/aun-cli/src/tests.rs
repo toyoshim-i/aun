@@ -2,9 +2,9 @@ use crate::cmd::{build::cmd_build, test::cmd_test};
 use crate::config::{OptTomlConfig, apply_opt_config};
 use crate::diag::{compile_file, compile_files};
 use aun_interp::{Interpreter, TestOutcome};
-use std::{env, fs};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::{env, fs};
 
 #[test]
 fn cli_build_bin_links_external_s_and_aun_toml() {
@@ -148,7 +148,8 @@ fn cli_build_overlay_asm_and_full_manifest_json() {
                 state Title { cursor: u8 };
                 #[swap_boundary]
                 state InGame {
-                    static mut BUF: [u8; 8] in HighMainRam;
+                    #[space(HighMainRam)]
+                    static mut BUF: [u8; 8];
                     #[swap_boundary]
                     state Stage1 { wave: u8 };
                     initial Stage1;
@@ -201,12 +202,24 @@ ram_base = 0x8000
     assert!(manifest.contains("\"spaces\": ["), "{manifest}");
     assert!(manifest.contains("\"name\": \"HighMainRam\""), "{manifest}");
     assert!(manifest.contains("\"blobs\": ["), "{manifest}");
-    assert!(manifest.contains("\"file\": \"ovl_ingame.bin\""), "{manifest}");
-    assert!(manifest.contains("\"asm_files\": [\"ingame.s\"]"), "{manifest}");
-    assert!(manifest.contains("\"file\": \"ovl_ingame__stage1.bin\""), "{manifest}");
+    assert!(
+        manifest.contains("\"file\": \"ovl_ingame.bin\""),
+        "{manifest}"
+    );
+    assert!(
+        manifest.contains("\"asm_files\": [\"ingame.s\"]"),
+        "{manifest}"
+    );
+    assert!(
+        manifest.contains("\"file\": \"ovl_ingame__stage1.bin\""),
+        "{manifest}"
+    );
     assert!(manifest.contains("\"states\": ["), "{manifest}");
     assert!(manifest.contains("\"state_buffers\": ["), "{manifest}");
-    assert!(manifest.contains("\"owner_state\": \"App::InGame\""), "{manifest}");
+    assert!(
+        manifest.contains("\"owner_state\": \"App::InGame\""),
+        "{manifest}"
+    );
 
     // Also test `--asm StatePath=file.s` directly
     let out_cli = tmp.join("out_cli");
@@ -222,10 +235,7 @@ ram_base = 0x8000
     .into_iter()
     .map(String::from)
     .collect();
-    assert_eq!(
-        cmd_build(&args_cli),
-        ExitCode::SUCCESS
-    );
+    assert_eq!(cmd_build(&args_cli), ExitCode::SUCCESS);
     assert!(out_cli.join("ovl_ingame.bin").is_file());
     assert!(out_cli.join("ovl_ingame__stage1.bin").is_file());
 
@@ -341,7 +351,9 @@ fn cli_test_multi_file_aun_toml_test_sources_and_strict_externs() {
     assert_eq!(
         cmd_test(&[
             "--strict-externs".into(),
-            tmp.join("harness_unmocked.aun").to_string_lossy().into_owned(),
+            tmp.join("harness_unmocked.aun")
+                .to_string_lossy()
+                .into_owned(),
             tmp.join("physics.aun").to_string_lossy().into_owned(),
             tmp.join("stage1.aun").to_string_lossy().into_owned(),
         ]),
@@ -349,7 +361,9 @@ fn cli_test_multi_file_aun_toml_test_sources_and_strict_externs() {
     );
     assert_eq!(
         cmd_test(&[
-            tmp.join("harness_unmocked.aun").to_string_lossy().into_owned(),
+            tmp.join("harness_unmocked.aun")
+                .to_string_lossy()
+                .into_owned(),
             tmp.join("physics.aun").to_string_lossy().into_owned(),
             tmp.join("stage1.aun").to_string_lossy().into_owned(),
         ]),
@@ -475,12 +489,20 @@ fn examples_and_bench_suite_build_and_test_cleanly() {
     assert!(hsm_out.join("ovl_ingame__stage2.bin").is_file());
     let hsm_manifest = fs::read_to_string(hsm_out.join("main.manifest.json")).unwrap();
     assert!(hsm_manifest.contains("\"blobs\": ["), "{hsm_manifest}");
-    assert!(hsm_manifest.contains("\"state_buffers\": ["), "{hsm_manifest}");
+    assert!(
+        hsm_manifest.contains("\"state_buffers\": ["),
+        "{hsm_manifest}"
+    );
 
     // 3. bench/suite/entity_pool.aun: host tests + sdasz80 build
     let entity_pool = root.join("bench/suite/entity_pool.aun");
     run_host_tests(&entity_pool);
-    for name in ["entity_pool.aun", "mdxnt_drv.aun", "game_tally.aun", "sfx_dispatch.aun"] {
+    for name in [
+        "entity_pool.aun",
+        "mdxnt_drv.aun",
+        "game_tally.aun",
+        "sfx_dispatch.aun",
+    ] {
         let p = root.join("bench/suite").join(name);
         let out_dir = tmp.join(name);
         assert_eq!(
@@ -597,7 +619,11 @@ ram_base = 0xC000
             .lines()
             .find(|l| l.split_whitespace().nth(1) == Some(name))
             .unwrap_or_else(|| panic!("missing symbol `{name}` in:\n{sym}"));
-        let hex = line.split_whitespace().next().unwrap().trim_start_matches("0x");
+        let hex = line
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .trim_start_matches("0x");
         u16::from_str_radix(hex, 16).unwrap()
     };
     let entry_addr = parse_sym("_crt0_entry");
@@ -608,8 +634,15 @@ ram_base = 0xC000
     let l_data = parse_sym("l__DATA");
     assert_eq!(entry_addr, 0x0100);
     assert_eq!(vec_addr, 0x0200);
-    assert!(main_addr >= 0x0302, "main must follow crt0 (got 0x{main_addr:04X})");
-    assert_eq!(lut_addr & 0x00FF, 0, "_lut256 must be 256-byte aligned (0x{lut_addr:04X})");
+    assert!(
+        main_addr >= 0x0302,
+        "main must follow crt0 (got 0x{main_addr:04X})"
+    );
+    assert_eq!(
+        lut_addr & 0x00FF,
+        0,
+        "_lut256 must be 256-byte aligned (0x{lut_addr:04X})"
+    );
     assert_eq!(s_data, 0xC000);
     assert!(l_data >= 1);
     // First instruction at 0x0100 is `di` (0xF3)
@@ -708,7 +741,8 @@ COUNTER = COUNTER + (UNPREFIXED_OK as u16);
     assert_eq!(cmd_build(&args_toml), ExitCode::SUCCESS);
     let sym_toml = fs::read_to_string(out_toml.join("main.sym")).unwrap();
     let has_sym = |sym: &str, name: &str| {
-        sym.lines().any(|l| l.split_whitespace().nth(1) == Some(name))
+        sym.lines()
+            .any(|l| l.split_whitespace().nth(1) == Some(name))
     };
     assert!(has_sym(&sym_toml, "_main"), "missing _main in:\n{sym_toml}");
     assert!(has_sym(&sym_toml, "main"), "missing main in:\n{sym_toml}");
@@ -754,7 +788,10 @@ ret
     .collect();
     assert_eq!(cmd_build(&args_cli), ExitCode::SUCCESS);
     let sym_cli = fs::read_to_string(out_cli.join("main.sym")).unwrap();
-    assert!(has_sym(&sym_cli, "sym_main"), "missing sym_main in:\n{sym_cli}");
+    assert!(
+        has_sym(&sym_cli, "sym_main"),
+        "missing sym_main in:\n{sym_cli}"
+    );
     assert!(
         has_sym(&sym_cli, "sym_UNPREFIXED_OK"),
         "missing sym_UNPREFIXED_OK in:\n{sym_cli}"
@@ -798,7 +835,8 @@ state Stage1 { dummy: u8 }
 state Stage2 {
     #[zero_on_enter]
     #[export_asm_layout]
-    static mut S2_STATE: Stage2State in HighMainRam;
+    #[space(HighMainRam)]
+    static mut S2_STATE: Stage2State;
 }
 transitions {
     Stage1 -> Stage2;
@@ -838,9 +876,18 @@ G.bump()
     assert!(inc_bin.contains("S2_STATE = 0xED00"), "{inc_bin}");
     assert!(inc_bin.contains("S2_STATE_SIZE = 0x0004"), "{inc_bin}");
     assert!(inc_bin.contains("STAGE2STATE_SIZE = 0x0004"), "{inc_bin}");
-    assert!(inc_bin.contains("STAGE2STATE_OFF_BOSS_HP = 0x0000"), "{inc_bin}");
-    assert!(inc_bin.contains("STAGE2STATE_OFF_TIMER = 0x0001"), "{inc_bin}");
-    assert!(inc_bin.contains("STAGE2STATE_OFF_FLAGS = 0x0003"), "{inc_bin}");
+    assert!(
+        inc_bin.contains("STAGE2STATE_OFF_BOSS_HP = 0x0000"),
+        "{inc_bin}"
+    );
+    assert!(
+        inc_bin.contains("STAGE2STATE_OFF_TIMER = 0x0001"),
+        "{inc_bin}"
+    );
+    assert!(
+        inc_bin.contains("STAGE2STATE_OFF_FLAGS = 0x0003"),
+        "{inc_bin}"
+    );
 
     let out_sdas = tmp.join("out_sdas");
     let args_sdas: Vec<String> = [
@@ -858,9 +905,15 @@ G.bump()
     let sdas_s = fs::read_to_string(out_sdas.join("game.s")).unwrap();
     let inc_sdas = fs::read_to_string(out_sdas.join("game.layout.inc")).unwrap();
     assert!(sdas_s.contains("S2_STATE = 0xED00"), "{sdas_s}");
-    assert!(sdas_s.contains("STAGE2STATE_OFF_TIMER = 0x0001"), "{sdas_s}");
+    assert!(
+        sdas_s.contains("STAGE2STATE_OFF_TIMER = 0x0001"),
+        "{sdas_s}"
+    );
     assert!(inc_sdas.contains("S2_STATE = 0xED00"), "{inc_sdas}");
-    assert!(inc_sdas.contains("STAGE2STATE_OFF_FLAGS = 0x0003"), "{inc_sdas}");
+    assert!(
+        inc_sdas.contains("STAGE2STATE_OFF_FLAGS = 0x0003"),
+        "{inc_sdas}"
+    );
 
     let _ = fs::remove_dir_all(&tmp);
 }
@@ -874,12 +927,21 @@ fn cli_opt_goal_toml_validation_and_propagation() {
     let main_aun = tmp.join("main.aun");
     let cold_aun = tmp.join("cold.aun");
     let extra_aun = tmp.join("extra.aun");
-    fs::write(&main_aun, "mod cold;\npub fn main() -> u8 { cold::menu() }\n").unwrap();
+    fs::write(
+        &main_aun,
+        "mod cold;\npub fn main() -> u8 { cold::menu() }\n",
+    )
+    .unwrap();
     fs::write(&cold_aun, "pub fn menu() -> u8 { 7u8 }\n").unwrap();
     fs::write(&extra_aun, "pub fn unused() -> u8 { 1u8 }\n").unwrap();
 
     let (_, base_prog) = compile_files(&[main_aun.to_string_lossy().into_owned()]).unwrap();
-    let main_id = base_prog.functions.iter().find(|f| f.name == "main").unwrap().id;
+    let main_id = base_prog
+        .functions
+        .iter()
+        .find(|f| f.name == "main")
+        .unwrap()
+        .id;
     let menu_id = base_prog
         .functions
         .iter()
@@ -901,7 +963,10 @@ fn cli_opt_goal_toml_validation_and_propagation() {
     // 2. CLI --opt=size forces whole build and returns a warning when per-file list exists
     let mut p2 = base_prog.clone();
     let warn = apply_opt_config(&mut p2, &cfg1, Some(aun_ir::OptGoal::Size)).unwrap();
-    assert!(warn.is_some(), "expected warning when --opt ignores per-file list");
+    assert!(
+        warn.is_some(),
+        "expected warning when --opt ignores per-file list"
+    );
     assert_eq!(p2.fn_opt_goal(main_id), aun_ir::OptGoal::Size);
     assert_eq!(p2.fn_opt_goal(menu_id), aun_ir::OptGoal::Size);
 
@@ -1098,10 +1163,7 @@ fn cli_issue133_stack_contracts_external_asm_and_manifest_assumptions() {
 
 #[test]
 fn cli_issue171_entry_fn_in_toml_pins_code_origin_and_rejects_missing() {
-    let tmp = std::env::temp_dir().join(format!(
-        "aun_cli_issue171_{}",
-        std::process::id()
-    ));
+    let tmp = std::env::temp_dir().join(format!("aun_cli_issue171_{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(&tmp).unwrap();
 
@@ -1135,7 +1197,9 @@ fn cli_issue171_entry_fn_in_toml_pins_code_origin_and_rejects_missing() {
     assert_eq!(cmd_build(&args), ExitCode::SUCCESS);
     let sym_txt = fs::read_to_string(out_dir.join("scene.sym")).unwrap();
     assert!(
-        sym_txt.lines().any(|l| l.trim() == "0xC000 clear_tally_run"),
+        sym_txt
+            .lines()
+            .any(|l| l.trim() == "0xC000 clear_tally_run"),
         "expected clear_tally_run pinned at 0xC000 in scene.sym:\n{sym_txt}"
     );
 

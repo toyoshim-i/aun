@@ -421,14 +421,49 @@ impl Checker {
                 self.program.entry_fn = Some(id);
             }
         }
-        let isr_using = interrupt_attr.and_then(|a| {
-            a.args.iter().skip(1).find_map(|arg| {
-                arg.strip_prefix("using(")
+        let mut isr_using: Option<u8> = None;
+        if let Some(ia) = interrupt_attr {
+            for arg in ia.args.iter().skip(1) {
+                if let Some(raw) = arg
+                    .strip_prefix("using(")
                     .and_then(|s| s.strip_suffix(')'))
                     .or_else(|| arg.strip_prefix("using="))
-                    .and_then(|s| s.parse::<u8>().ok())
-            })
-        });
+                {
+                    let target_arch = self
+                        .program
+                        .target
+                        .as_ref()
+                        .and_then(|t| t.resolved_arch().ok());
+                    match raw {
+                        "bank1" | "bank2" | "bank3" => {
+                            if target_arch.is_some_and(|a| a != TargetArch::Mcs51) {
+                                self.error(
+                                    format!(
+                                        "`using({raw})` register bank selection is only supported on `mcs51` targets"
+                                    ),
+                                    ia.span,
+                                );
+                            } else {
+                                isr_using = Some(match raw {
+                                    "bank1" => 1,
+                                    "bank2" => 2,
+                                    "bank3" => 3,
+                                    _ => unreachable!(),
+                                });
+                            }
+                        }
+                        _ => {
+                            self.error(
+                                format!(
+                                    "invalid register set `{raw}` in `#[interrupt(..., using(...))]`; expected `bank1`, `bank2`, or `bank3`"
+                                ),
+                                ia.span,
+                            );
+                        }
+                    }
+                }
+            }
+        }
         if let Some(ref src_name) = interrupt_source {
             if !sig_params.is_empty() || ret_ty != IrType::Unit {
                 self.error(

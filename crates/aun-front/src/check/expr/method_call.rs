@@ -1005,17 +1005,6 @@ impl<'a> FnLowerer<'a> {
         {
             let g = &self.checker.program.globals[gid as usize];
             is_rom_global = g.in_rom;
-            if let Some(sname) = &g.space
-                && matches!(
-                    self.checker.resolve_addr_space(sname),
-                    Some(IrAddrSpace::Sfr | IrAddrSpace::Bit)
-                )
-            {
-                self.checker.error(
-                    format!("cannot take sub-slice of `{sname}` address-space static `{gname}`"),
-                    span,
-                );
-            }
         }
 
         let (base_ptr, elem_ty, base_const_len, base_len_val, base_mut, is_const_src) =

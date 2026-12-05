@@ -34,6 +34,28 @@ impl Parser {
         max_iters
     }
 
+    fn parse_let_space(&mut self, attrs: &[Attr]) -> Option<String> {
+        let mut space = None;
+        for attr in attrs {
+            if attr.name == "space" {
+                if attr.args.len() != 1 {
+                    self.diagnostics.push(Diagnostic::error(
+                        "`#[space(Name)]` expects a single memory space name",
+                        attr.span,
+                    ));
+                    continue;
+                }
+                space = Some(attr.args[0].clone());
+            } else {
+                self.diagnostics.push(Diagnostic::error(
+                    format!("unsupported attribute `#[{}]` on `let` binding", attr.name),
+                    attr.span,
+                ));
+            }
+        }
+        space
+    }
+
     pub(super) fn parse_block(&mut self) -> Option<Block> {
         let start = self.expect(&TokenKind::LBrace, "expected `{`")?.span;
         let mut stmts = Vec::new();
@@ -44,25 +66,30 @@ impl Parser {
             } else {
                 Vec::new()
             };
-            if !stmt_attrs.is_empty()
-                && !matches!(
-                    self.peek_kind(),
-                    TokenKind::While | TokenKind::Loop | TokenKind::For
-                )
-            {
+            let is_let = matches!(self.peek_kind(), TokenKind::Let);
+            let is_loop = matches!(
+                self.peek_kind(),
+                TokenKind::While | TokenKind::Loop | TokenKind::For
+            );
+            if !stmt_attrs.is_empty() && !is_let && !is_loop {
                 self.diagnostics.push(Diagnostic::error(
-                    "statement attributes are only supported before `while`, `loop`, or `for`",
+                    "statement attributes are only supported before `let`, `while`, `loop`, or `for`",
                     stmt_attrs[0].span,
                 ));
             }
-            let max_iters = if stmt_attrs.is_empty() {
-                None
+            let let_space = if !stmt_attrs.is_empty() && is_let {
+                self.parse_let_space(&stmt_attrs)
             } else {
+                None
+            };
+            let max_iters = if !stmt_attrs.is_empty() && is_loop {
                 self.parse_loop_max_iters(&stmt_attrs)
+            } else {
+                None
             };
             match self.peek_kind() {
                 TokenKind::Let => {
-                    if let Some(s) = self.parse_let() {
+                    if let Some(s) = self.parse_let(let_space) {
                         stmts.push(s);
                     }
                 }
@@ -263,7 +290,7 @@ impl Parser {
         })
     }
 
-    fn parse_let(&mut self) -> Option<Stmt> {
+    fn parse_let(&mut self, space: Option<String>) -> Option<Stmt> {
         let start = self.bump().span; // let
         let mutable = self.eat(&TokenKind::Mut);
         let (name, _) = self.expect_ident("expected variable name")?;
@@ -272,12 +299,15 @@ impl Parser {
         } else {
             None
         };
-        let space = if self.eat(&TokenKind::In) {
-            let (sp, _) = self.expect_ident("expected memory space name after `in`")?;
-            Some(sp)
-        } else {
-            None
-        };
+        if self.check(&TokenKind::In) {
+            let sp = self.peek().span;
+            self.diagnostics.push(Diagnostic::error(
+                "local memory space placement uses `#[space(Name)] let ...;` instead of `in Name`",
+                sp,
+            ));
+            self.bump();
+            let _ = self.expect_ident("expected memory space name after `in`");
+        }
         self.expect(&TokenKind::Eq, "expected `=` in `let` binding")?;
         let init = self.parse_expr(0)?;
         let end = self

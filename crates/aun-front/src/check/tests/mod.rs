@@ -111,7 +111,8 @@ fn static_bank_conflict_and_di_checking() {
                     }
                 }
             }
-            static mut SCORE: u8 in HighMainRam;
+            #[space(HighMainRam)]
+            static mut SCORE: u8;
             extern "asm" {
                 fn gfx_fill(c: u8 in A) requires bank(VramAlu), di clobbers(AF);
             }
@@ -661,8 +662,6 @@ fn ch559_mcs51_target_spaces_isr_using_extern_and_guards() {
             target ch559 : mcs51 {
                 space Data  : data  @ 0x0000..0x007F;
                 space XData : xdata @ 0x0000..0x17FF;
-                space Sfr   : sfr   @ 0x0080..0x00FF;
-                space Bit   : bit   @ 0x0080..0x00FF;
                 stack IStack @ 0x0080..0x00FF;
 
                 interrupt_controller Ch559Int {
@@ -672,26 +671,28 @@ fn ch559_mcs51_target_spaces_isr_using_extern_and_guards() {
                 }
             }
 
-            volatile static mut EA: bool in Bit @ 0xAF;
-            volatile static mut UEP0_CTRL: u8 in Sfr @ 0xDC;
+            const IE: u8 = 0xA8u8;
+            const UEP0_CTRL: u8 = 0xDCu8;
             #[align(64)]
-            static mut EP0_BUF: [u8; 64] in XData;
+            #[space(XData)]
+            static mut EP0_BUF: [u8; 64];
             static DESCRIPTOR: [u8; 4] = [0x12u8, 0x01u8, 0x00u8, 0x02u8];
             const TABLE_C: [u8; 2] = [1u8, 2u8];
 
             extern "asm" {
-                static mut _USB_DMA: u16 in XData;
+                #[space(XData)]
+                static mut _USB_DMA: u16;
                 fn _ch_delay(ms: u8 in dpl);
             }
 
-            #[interrupt(Usb, using(1))]
+            #[interrupt(Usb, using(bank1))]
             fn usb_isr() {
-                EA = false;
-                UEP0_CTRL = 0x02u8;
+                io_bit_out(IE, 7u8, false);
+                io_out(UEP0_CTRL, 0x02u8);
                 EP0_BUF[0] = DESCRIPTOR[0] +% TABLE_C[0];
                 _USB_DMA = 0u16;
                 _ch_delay(1u8);
-                EA = true;
+                io_bit_out(IE, 7u8, true);
             }
         "#;
     let file = Parser::parse_str(0, good_src).expect("CH559 target should parse");
@@ -700,8 +701,6 @@ fn ch559_mcs51_target_spaces_isr_using_extern_and_guards() {
     assert_eq!(target.arch, "mcs51");
     assert_eq!(target.spaces[0].kind, IrAddrSpace::Data);
     assert_eq!(target.spaces[1].kind, IrAddrSpace::XData);
-    assert_eq!(target.spaces[2].kind, IrAddrSpace::Sfr);
-    assert_eq!(target.spaces[3].kind, IrAddrSpace::Bit);
     assert_eq!(target.interrupt_controllers[0].sources[0].mode, "irq");
 
     let isr = prog.functions.iter().find(|f| f.name == "usb_isr").unwrap();
@@ -762,19 +761,13 @@ fn ch559_mcs51_target_spaces_isr_using_extern_and_guards() {
         "array repeat should use MemFill instead of overlapping MemCopy"
     );
 
-    // Verify guards: &volatile -> non-volatile &T, &Sfr, &Bit, #[smc] on mcs51, io_out on mcs51, unknown space
+    // Verify guards: &volatile -> non-volatile &T, #[dispatch(patchable)] on mcs51,
+    // out-of-range SFR io_out, non-bit-addressable io_bit_out, unknown space, numeric using(1),
+    // and undeclared space without fallback.
     for (bad_src, expected_err) in [
         (
             "volatile static mut IO: u8 @ 0xF000; fn f() { let p: &u8 = &IO; }",
             "VolatileRef",
-        ),
-        (
-            "target ch : mcs51 { space Sfr : sfr @ 0x80..0xFF; } volatile static mut P1: u8 in Sfr @ 0x90; fn f() { let p = &P1; }",
-            "address-space static",
-        ),
-        (
-            "target ch : mcs51 { space Sfr : sfr @ 0x80..0xFF; } static mut P1: u8 in Sfr @ 0x90; fn f() { let p = &P1; }",
-            "address-space static",
         ),
         (
             "target ch : mcs51 { } #[dispatch(patchable)] machine M { state A; } fn f() {}",
@@ -782,11 +775,31 @@ fn ch559_mcs51_target_spaces_isr_using_extern_and_guards() {
         ),
         (
             "target ch : mcs51 { } fn f() { io_out(0x10u8, 1u8); }",
-            "io_out",
+            "0x80..=0xFF",
         ),
         (
-            "target ch : mcs51 { space XData : xdata @ 0..0xFF; } static mut V: u8 in Bogus; fn f() {}",
+            "target ch : mcs51 { } fn f() { io_bit_out(0x89u8, 0u8, true); }",
+            "divisible by 8",
+        ),
+        (
+            "target ch : z80 { } fn f() { io_bit_out(0x90u8, 0u8, true); }",
+            "bit-addressable I/O",
+        ),
+        (
+            "target ch : mcs51 { space XData : xdata @ 0..0xFF; } #[space(Bogus)] static mut V: u8; fn f() {}",
             "unknown target address space",
+        ),
+        (
+            "target ch : z80 { space MainRam @ 0x0100..0x7FFF; } #[space(XData)] static mut V: u8; fn f() {}",
+            "unknown target address space",
+        ),
+        (
+            "target ch : mcs51 { interrupt_controller C { source T0 @ irq(1); } } #[interrupt(T0, using(1))] fn isr() {}",
+            "bank1",
+        ),
+        (
+            "target ch : z80 { space MainRam @ 0x0100..0x7FFF; } fn f() { #[space(MainRam)] let x: u8 = 0u8; }",
+            "not supported on this target",
         ),
     ] {
         let f = Parser::parse_str(0, bad_src).unwrap();
@@ -805,8 +818,10 @@ fn ch559_mcs51_target_spaces_isr_using_extern_and_guards() {
             space XData : xdata @ 0x0000..0x17FF;
             stack IStack @ 0x80..0xFF;
         }
-        static mut XBUF: [u8; 4] in XData = [0x11, 0x22, 0x33, 0x44];
-        static mut XVAL: u16 in XData = 0xBEEFu16;
+        #[space(XData)]
+        static mut XBUF: [u8; 4] = [0x11, 0x22, 0x33, 0x44];
+        #[space(XData)]
+        static mut XVAL: u16 = 0xBEEFu16;
         pub fn main() {
             XBUF[0] = (XVAL & 0xFFu16) as u8;
         }
@@ -1032,18 +1047,21 @@ fn nested_hsm_tree_state_buffers_and_boundary_checks() {
                 #[swap_boundary]
                 state InGame {
                     lives: u8,
-                    static mut ITEM_BUF: [u8; 64] in HighMainRam;
+                    #[space(HighMainRam)]
+                    static mut ITEM_BUF: [u8; 64];
 
                     #[swap_boundary]
                     state Stage1 {
                         wave: u8,
-                        static mut STAGE_BUF: [u8; 32] in HighMainRam;
+                        #[space(HighMainRam)]
+                        static mut STAGE_BUF: [u8; 32];
                     };
 
                     #[swap_boundary]
                     state Stage2 {
                         boss_hp: u8,
-                        static mut STAGE_BUF: [u8; 48] in HighMainRam;
+                        #[space(HighMainRam)]
+                        static mut STAGE_BUF: [u8; 48];
                     };
 
                     initial Stage1;
@@ -1561,7 +1579,8 @@ fn non_zero_static_mut_rejected_on_banked_and_state_scoped() {
                     switch(to) { B0 => {} }
                 }
             }
-            static mut X: u8 in B0 = 1u8;
+            #[space(B0)]
+            static mut X: u8 = 1u8;
             fn main() {}
             "#,
         r#"
@@ -1603,7 +1622,8 @@ fn non_zero_static_mut_rejected_on_banked_and_state_scoped() {
                     switch(to) { B0 => {} }
                 }
             }
-            static mut B_ZERO: u8 in B0 = 0u8;
+            #[space(B0)]
+            static mut B_ZERO: u8 = 0u8;
             #[space(B0)]
             static mut B_ARR: [u8; 4] = [0u8; 4];
             machine Game {

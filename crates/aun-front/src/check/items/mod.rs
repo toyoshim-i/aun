@@ -1020,13 +1020,7 @@ impl Checker {
                         .and_then(|s| self.resolve_addr_space(s))
                     {
                         Some(IrAddrSpace::Code) => true,
-                        Some(
-                            IrAddrSpace::Data
-                            | IrAddrSpace::IData
-                            | IrAddrSpace::XData
-                            | IrAddrSpace::Sfr
-                            | IrAddrSpace::Bit,
-                        ) => false,
+                        Some(IrAddrSpace::Data | IrAddrSpace::IData | IrAddrSpace::XData) => false,
                         _ => !st.is_mut && st.fixed_addr.is_none(),
                     };
                     let is_resident_mcs51_ram = matches!(

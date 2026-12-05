@@ -1139,11 +1139,17 @@ impl Parser {
         let (name, _) = self.expect_ident("expected static variable name")?;
         self.expect(&TokenKind::Colon, "expected `:`")?;
         let ty = self.parse_type()?;
-        let mut space = None;
+        let space = None;
         let mut fixed_addr = None;
         loop {
-            if self.eat(&TokenKind::In) {
-                space = Some(self.expect_ident("expected memory space or bank name")?.0);
+            if self.check(&TokenKind::In) {
+                let sp = self.peek().span;
+                self.diagnostics.push(Diagnostic::error(
+                    "memory space placement uses `#[space(Name)] static ...;` instead of `in Name`",
+                    sp,
+                ));
+                self.bump();
+                let _ = self.expect_ident("expected memory space or bank name");
             } else if self.eat(&TokenKind::At) {
                 fixed_addr = Some(self.parse_expr(0)?);
             } else {
@@ -1224,11 +1230,16 @@ impl Parser {
                 self.bump();
             }
             if self.check(&TokenKind::Static) {
-                if let Some(attr) = item_attrs.first() {
-                    self.diagnostics.push(Diagnostic::error(
-                        "attributes are only supported on `fn` inside `extern \"asm\"`",
-                        attr.span,
-                    ));
+                let mut space = None;
+                for attr in &item_attrs {
+                    if attr.name == "space" && attr.args.len() == 1 {
+                        space = Some(attr.args[0].clone());
+                    } else {
+                        self.diagnostics.push(Diagnostic::error(
+                            "only `#[space(Name)]` is supported on `static` inside `extern`",
+                            attr.span,
+                        ));
+                    }
                 }
                 let sstart = self.bump().span;
                 let is_volatile = ext_pre_vol || self.eat_volatile();
@@ -1236,11 +1247,15 @@ impl Parser {
                 let (name, _) = self.expect_ident("expected extern static name")?;
                 self.expect(&TokenKind::Colon, "expected `:`")?;
                 let ty = self.parse_type()?;
-                let space = if self.eat(&TokenKind::In) {
-                    Some(self.expect_ident("expected address space name")?.0)
-                } else {
-                    None
-                };
+                if self.check(&TokenKind::In) {
+                    let sp = self.peek().span;
+                    self.diagnostics.push(Diagnostic::error(
+                        "memory space placement uses `#[space(Name)] static ...;` instead of `in Name`",
+                        sp,
+                    ));
+                    self.bump();
+                    let _ = self.expect_ident("expected address space name");
+                }
                 let send = self
                     .expect(&TokenKind::Semi, "expected `;` after extern static")?
                     .span;
@@ -1256,21 +1271,30 @@ impl Parser {
                 continue;
             }
             if self.check(&TokenKind::Const) {
-                if let Some(attr) = item_attrs.first() {
-                    self.diagnostics.push(Diagnostic::error(
-                        "attributes are only supported on `fn` inside `extern \"asm\"`",
-                        attr.span,
-                    ));
+                let mut space = None;
+                for attr in &item_attrs {
+                    if attr.name == "space" && attr.args.len() == 1 {
+                        space = Some(attr.args[0].clone());
+                    } else {
+                        self.diagnostics.push(Diagnostic::error(
+                            "only `#[space(Name)]` is supported on `const` inside `extern`",
+                            attr.span,
+                        ));
+                    }
                 }
                 let cstart = self.bump().span;
                 let (name, _) = self.expect_ident("expected extern const name")?;
                 self.expect(&TokenKind::Colon, "expected `:`")?;
                 let ty = self.parse_type()?;
-                let space = if self.eat(&TokenKind::In) {
-                    Some(self.expect_ident("expected address space name")?.0)
-                } else {
-                    None
-                };
+                if self.check(&TokenKind::In) {
+                    let sp = self.peek().span;
+                    self.diagnostics.push(Diagnostic::error(
+                        "memory space placement uses `#[space(Name)] const ...;` instead of `in Name`",
+                        sp,
+                    ));
+                    self.bump();
+                    let _ = self.expect_ident("expected address space name");
+                }
                 let cend = self
                     .expect(&TokenKind::Semi, "expected `;` after extern const")?
                     .span;

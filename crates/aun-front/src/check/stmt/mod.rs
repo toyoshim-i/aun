@@ -653,14 +653,46 @@ impl<'a> FnLowerer<'a> {
                 init,
                 span,
             } => {
-                if let Some(sp) = space.as_deref()
-                    && self.checker.program.target.is_some()
-                    && self.checker.resolve_addr_space(sp).is_none()
-                {
-                    self.checker.error(
-                        format!("unknown target space `{sp}` on local `{name}`"),
-                        *span,
-                    );
+                if let Some(sp) = space.as_deref() {
+                    if self.checker.program.target.is_none() {
+                        self.checker.error(
+                            format!(
+                                "`#[space({sp})]` on local `{name}` requires a `target` declaration"
+                            ),
+                            *span,
+                        );
+                    } else {
+                        match self.checker.resolve_addr_space(sp) {
+                            None => {
+                                self.checker.error(
+                                    format!("unknown target space `{sp}` on local `{name}`"),
+                                    *span,
+                                );
+                            }
+                            Some(IrAddrSpace::Code) => {
+                                self.checker.error(
+                                    format!(
+                                        "cannot place local `{name}` in read-only code space `{sp}`"
+                                    ),
+                                    *span,
+                                );
+                            }
+                            Some(_) => {
+                                let is_mcs51 =
+                                    self.checker.program.target.as_ref().is_some_and(|t| {
+                                        t.resolved_arch() == Ok(TargetArch::Mcs51)
+                                    });
+                                if !is_mcs51 {
+                                    self.checker.error(
+                                        format!(
+                                            "`#[space({sp})]` on local `{name}` is not supported on this target architecture"
+                                        ),
+                                        *span,
+                                    );
+                                }
+                            }
+                        }
+                    }
                 }
                 // Built-in sequential byte-stream cursors: `Cursor::new(buf)` / `CursorMut::new(buf)` (#189).
                 if let ExprKind::Call { callee, args } = &init.kind
