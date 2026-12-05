@@ -382,6 +382,38 @@ struct LoopHotInfo {
     callees: Vec<HashSet<usize>>,
 }
 
+fn is_diverging_exit(
+    start: BlockId,
+    body: &std::collections::BTreeSet<BlockId>,
+    cfg: &Cfg,
+    block_map: &HashMap<BlockId, &crate::BasicBlock>,
+    memo: &mut HashMap<BlockId, Option<bool>>,
+) -> bool {
+    if body.contains(&start) {
+        return false;
+    }
+    if let Some(&cached) = memo.get(&start) {
+        return cached.unwrap_or(false);
+    }
+    memo.insert(start, None);
+    let res = match block_map.get(&start) {
+        Some(bb) => match bb.term {
+            Terminator::Unreachable => true,
+            Terminator::Return(_) => false,
+            _ => {
+                let succs = cfg.succs(start);
+                !succs.is_empty()
+                    && succs
+                        .iter()
+                        .all(|&s| is_diverging_exit(s, body, cfg, block_map, memo))
+            }
+        },
+        None => false,
+    };
+    memo.insert(start, Some(res));
+    res
+}
+
 fn is_main_event_loop(
     f: &IrFunction,
     cfg: &Cfg,
@@ -400,13 +432,19 @@ fn is_main_event_loop(
     if !is_outermost {
         return false;
     }
+    let block_map: HashMap<BlockId, &crate::BasicBlock> =
+        f.blocks.iter().map(|bb| (bb.id, bb)).collect();
+    let mut diverging_memo: HashMap<BlockId, Option<bool>> = HashMap::new();
+    let mut is_real_exit = |s: BlockId| {
+        !body.contains(&s) && !is_diverging_exit(s, body, cfg, &block_map, &mut diverging_memo)
+    };
     // A trip test at entry or at a latch denotes a computation loop. In
     // particular, merely doing an external write in a bounded loop is not a
     // reason to classify it as an event loop.
     let header_tests_exit = f.blocks.iter().any(|bb| {
         bb.id == lp.header
             && matches!(bb.term, Terminator::Branch { .. })
-            && cfg.succs(bb.id).iter().any(|s| !body.contains(s))
+            && cfg.succs(bb.id).iter().any(|&s| is_real_exit(s))
             && !bb.insts.iter().any(|i| {
                 matches!(
                     i,
@@ -420,13 +458,13 @@ fn is_main_event_loop(
     let latch_tests_exit = loops
         .iter()
         .filter(|other| other.header == lp.header)
-        .any(|other| cfg.succs(other.latch).iter().any(|s| !body.contains(s)));
+        .any(|other| cfg.succs(other.latch).iter().any(|&s| is_real_exit(s)));
     if header_tests_exit || latch_tests_exit || f.loop_bounds.contains_key(&lp.header) {
         return false;
     }
     let has_exit_edge = body
         .iter()
-        .any(|&bb| cfg.succs(bb).iter().any(|s| !body.contains(s)));
+        .any(|&bb| cfg.succs(bb).iter().any(|&s| is_real_exit(s)));
     if !has_exit_edge {
         return true;
     }

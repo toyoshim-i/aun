@@ -1524,3 +1524,117 @@ fn issue146_size_goal_inlines_small_two_site_leaf_helper() {
         "OptGoal::Size must inline small 2-site private leaf helper"
     );
 }
+
+#[test]
+fn main_event_loop_ignores_unreachable_switch_default_exit() {
+    let u8t = IrType::Int(IntType::U8);
+
+    let make_program = |default_term: Terminator| {
+        let helper = make_test_fn(
+            0,
+            "handle_cmd",
+            false,
+            0,
+            vec![],
+            IrType::Unit,
+            vec![BasicBlock {
+                id: 0,
+                insts: vec![],
+                term: Terminator::Return(None),
+            }],
+            0,
+        );
+        // main:
+        // bb0 -> Goto(bb1)
+        // bb1 (header): cond = ConstInt(1); Branch { cond, then_bb: bb2, else_bb: bb3 }
+        // bb2: Call(helper); Goto(bb1)
+        // bb3: Branch { cond, then_bb: bb4, else_bb: bb5 }
+        // bb4: Call(helper); Goto(bb1)
+        // bb5: default_term (Unreachable or Return)
+        let main_fn = make_test_fn(
+            1,
+            "main",
+            true,
+            0,
+            vec![],
+            IrType::Unit,
+            vec![
+                BasicBlock {
+                    id: 0,
+                    insts: vec![],
+                    term: Terminator::Goto(1),
+                },
+                BasicBlock {
+                    id: 1,
+                    insts: vec![IrInst::ConstInt {
+                        dst: 0,
+                        ty: u8t.clone(),
+                        val: 1,
+                    }],
+                    term: Terminator::Branch {
+                        cond: 0,
+                        then_bb: 2,
+                        else_bb: 3,
+                    },
+                },
+                BasicBlock {
+                    id: 2,
+                    insts: vec![IrInst::Call {
+                        dst: None,
+                        func: 0,
+                        args: vec![],
+                    }],
+                    term: Terminator::Goto(1),
+                },
+                BasicBlock {
+                    id: 3,
+                    insts: vec![],
+                    term: Terminator::Branch {
+                        cond: 0,
+                        then_bb: 4,
+                        else_bb: 5,
+                    },
+                },
+                BasicBlock {
+                    id: 4,
+                    insts: vec![IrInst::Call {
+                        dst: None,
+                        func: 0,
+                        args: vec![],
+                    }],
+                    term: Terminator::Goto(1),
+                },
+                BasicBlock {
+                    id: 5,
+                    insts: vec![],
+                    term: default_term,
+                },
+            ],
+            1,
+        );
+        IrProgram {
+            functions: vec![helper, main_fn],
+            ..Default::default()
+        }
+    };
+
+    // Exhaustive enum match: default is Terminator::Unreachable -> still an event loop.
+    let prog_unreach = make_program(Terminator::Unreachable);
+    let info_unreach = compute_loop_hot_info(&prog_unreach);
+    assert!(
+        info_unreach.loop_bbs[1].is_empty(),
+        "main event loop with Switch default -> Unreachable must not be treated as a hot computation loop"
+    );
+    assert!(
+        !info_unreach.loop_hot_fns[0],
+        "callees of main event loop with Switch default -> Unreachable must not be marked hot"
+    );
+
+    // Real exit: default is Terminator::Return(None) -> computation loop, marks callee hot.
+    let prog_ret = make_program(Terminator::Return(None));
+    let info_ret = compute_loop_hot_info(&prog_ret);
+    assert!(
+        info_ret.loop_hot_fns[0],
+        "loop with a real Return exit and no ExternCall/StateDispatch must still mark callees hot"
+    );
+}
