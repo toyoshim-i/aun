@@ -1670,6 +1670,14 @@ fn z80_e2e_issue69_multi_space_swap_boundary_bidirectional_and_bank_safe() {
             if k == 13u8 { acc = acc +% (STAGE3_LUT[13u16] as u16); }
             if k == 14u8 { acc = acc +% (STAGE3_LUT[14u16] as u16); }
             if k == 15u8 { acc = acc +% (STAGE3_LUT[15u16] as u16); }
+            if k == 16u8 { acc = acc +% (STAGE3_LUT[16u16] as u16); }
+            if k == 17u8 { acc = acc +% (STAGE3_LUT[17u16] as u16); }
+            if k == 18u8 { acc = acc +% (STAGE3_LUT[18u16] as u16); }
+            if k == 19u8 { acc = acc +% (STAGE3_LUT[19u16] as u16); }
+            if k == 20u8 { acc = acc +% (STAGE3_LUT[20u16] as u16); }
+            if k == 21u8 { acc = acc +% (STAGE3_LUT[21u16] as u16); }
+            if k == 22u8 { acc = acc +% (STAGE3_LUT[22u16] as u16); }
+            if k == 23u8 { acc = acc +% (STAGE3_LUT[23u16] as u16); }
             let lut_v: u8 = STAGE3_LUT[k as u16];
             let blitted: u8 = stage3_blit_bridge(lut_v);
             acc +% (blitted as u16)

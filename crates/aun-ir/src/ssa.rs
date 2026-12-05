@@ -578,6 +578,7 @@ pub fn destruct_ssa_with_options(
         .collect();
 
     let mut trampolines: Vec<BasicBlock> = Vec::new();
+    let mut created_trampolines: HashSet<BlockId> = HashSet::new();
     for p_idx in 0..orig_len {
         let p_id = func.blocks[p_idx].id;
         let Terminator::Branch {
@@ -598,6 +599,7 @@ pub fn destruct_ssa_with_options(
             let split_id = next_bb_id;
             next_bb_id += 1;
             then_bb = split_id;
+            created_trampolines.insert(split_id);
             trampolines.push(BasicBlock {
                 id: split_id,
                 insts: Vec::new(),
@@ -611,6 +613,7 @@ pub fn destruct_ssa_with_options(
             let split_id = next_bb_id;
             next_bb_id += 1;
             else_bb = split_id;
+            created_trampolines.insert(split_id);
             trampolines.push(BasicBlock {
                 id: split_id,
                 insts: Vec::new(),
@@ -629,7 +632,8 @@ pub fn destruct_ssa_with_options(
     }
     func.blocks.extend(trampolines);
 
-    // 2. Lower every Phi into a reused unused non-param LocalSlot or a fresh `__phi_*` slot.
+    // 2. Lower every Phi into a coalesced non-interfering LocalSlot (reusing unused non-param
+    //    slots or allocating fresh `__phi_*` slots).
     let mut used_slots = vec![false; func.locals.len()];
     for bb in &func.blocks {
         for inst in &bb.insts {
@@ -655,7 +659,10 @@ pub fn destruct_ssa_with_options(
         .filter_map(|(idx, bb)| matches!(bb.insts.first(), Some(IrInst::Phi { .. })).then_some(idx))
         .collect();
 
-    for b_idx in phi_block_indices {
+    let phi_val_to_slot = coalesce_phi_slots(func, &bb_map, &phi_block_indices, &mut used_slots);
+    let mut inserted_phi_loads: Vec<(usize, ValueId)> = Vec::new();
+
+    for &b_idx in &phi_block_indices {
         let phi_count = func.blocks[b_idx]
             .insts
             .iter()
@@ -666,16 +673,14 @@ pub fn destruct_ssa_with_options(
 
         type PhiCopy = (SlotId, IrType, Vec<(BlockId, ValueId)>);
         let mut phi_copies: Vec<PhiCopy> = Vec::with_capacity(drained_phis.len());
-        let mut phi_val_to_slot: HashMap<ValueId, SlotId> =
-            HashMap::with_capacity(drained_phis.len());
 
         for phi in drained_phis {
             let IrInst::Phi { dst, ty, incoming } = phi else {
                 unreachable!();
             };
-            let slot_id = alloc_or_reuse_slot(func, &mut used_slots, &ty, format!("__phi_{dst}"));
-            phi_val_to_slot.insert(dst, slot_id);
+            let slot_id = phi_val_to_slot[&dst];
             phi_copies.push((slot_id, ty.clone(), incoming));
+            inserted_phi_loads.push((b_idx, dst));
             loads.push(IrInst::LoadLocal {
                 dst,
                 slot: slot_id,
@@ -736,6 +741,77 @@ pub fn destruct_ssa_with_options(
         func.blocks[b_idx].insts.splice(0..0, loads);
     }
 
+    // 3. Drop dead Phi `LoadLocal`s whose only uses were self-copies eliminated by coalescing.
+    if !inserted_phi_loads.is_empty() {
+        let mut used_vals: HashSet<ValueId> = HashSet::new();
+        for bb in &func.blocks {
+            for inst in &bb.insts {
+                inst.for_each_use(|v| {
+                    used_vals.insert(v);
+                });
+            }
+            match bb.term {
+                Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
+                    used_vals.insert(v);
+                }
+                Terminator::Return(None) | Terminator::Goto(_) | Terminator::Unreachable => {}
+            }
+        }
+        let dead_phi_vals: HashSet<ValueId> = inserted_phi_loads
+            .into_iter()
+            .filter_map(|(_, v)| (!used_vals.contains(&v)).then_some(v))
+            .collect();
+        if !dead_phi_vals.is_empty() {
+            for &b_idx in &phi_block_indices {
+                func.blocks[b_idx].insts.retain(|inst| {
+                    !matches!(inst, IrInst::LoadLocal { dst, .. } if dead_phi_vals.contains(dst))
+                });
+            }
+        }
+    }
+
+    // 4. Clean up critical-edge trampoline blocks that ended up empty after self-copy elimination.
+    if !created_trampolines.is_empty() {
+        let empty_trampolines: HashMap<BlockId, BlockId> = func
+            .blocks
+            .iter()
+            .filter_map(|bb| {
+                if created_trampolines.contains(&bb.id)
+                    && bb.insts.is_empty()
+                    && let Terminator::Goto(target) = bb.term
+                {
+                    Some((bb.id, target))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if !empty_trampolines.is_empty() {
+            for bb in &mut func.blocks {
+                match &mut bb.term {
+                    Terminator::Goto(t) => {
+                        if let Some(&new_t) = empty_trampolines.get(t) {
+                            *t = new_t;
+                        }
+                    }
+                    Terminator::Branch {
+                        then_bb, else_bb, ..
+                    } => {
+                        if let Some(&new_t) = empty_trampolines.get(then_bb) {
+                            *then_bb = new_t;
+                        }
+                        if let Some(&new_e) = empty_trampolines.get(else_bb) {
+                            *else_bb = new_e;
+                        }
+                    }
+                    Terminator::Return(_) | Terminator::Unreachable => {}
+                }
+            }
+            func.blocks
+                .retain(|bb| !empty_trampolines.contains_key(&bb.id));
+        }
+    }
+
     if remat_loads && rematerialize_local_loads(func) {
         changed = true;
     }
@@ -744,6 +820,232 @@ pub fn destruct_ssa_with_options(
     }
 
     changed
+}
+
+/// Coalesces non-interfering `Phi` nodes connected by Phi-to-Phi copy edges onto shared
+/// `LocalSlot`s before SSA destruction emits predecessor copies.
+///
+/// This eliminates redundant round-trip copies such as loop-carried variables updated inside
+/// inner `if` branches (where the inner merge Phi feeds the loop header Phi and vice versa),
+/// allowing self-copies and empty critical-edge trampolines to be removed in an ISA-independent
+/// manner.
+fn coalesce_phi_slots(
+    func: &mut IrFunction,
+    bb_map: &HashMap<BlockId, usize>,
+    phi_block_indices: &[usize],
+    used_slots: &mut Vec<bool>,
+) -> HashMap<ValueId, SlotId> {
+    struct PhiInfo {
+        dst: ValueId,
+        ty: IrType,
+        block: usize,
+        incoming: Vec<(usize, ValueId)>,
+    }
+
+    let mut phis: Vec<PhiInfo> = Vec::new();
+    let mut val_to_phi_idx: HashMap<ValueId, usize> = HashMap::new();
+    for &b_idx in phi_block_indices {
+        for inst in &func.blocks[b_idx].insts {
+            let IrInst::Phi { dst, ty, incoming } = inst else {
+                break;
+            };
+            let idx = phis.len();
+            val_to_phi_idx.insert(*dst, idx);
+            let mapped_incoming: Vec<(usize, ValueId)> = incoming
+                .iter()
+                .filter_map(|&(pred_bb, v)| bb_map.get(&pred_bb).map(|&p_idx| (p_idx, v)))
+                .collect();
+            phis.push(PhiInfo {
+                dst: *dst,
+                ty: ty.clone(),
+                block: b_idx,
+                incoming: mapped_incoming,
+            });
+        }
+    }
+
+    if phis.is_empty() {
+        return HashMap::new();
+    }
+
+    let n_blocks = func.blocks.len();
+    // Collect per-block CFG successors, Phi definitions, edge Phi uses, and non-Phi uses/defs
+    // restricted to Phi values (only Phi values can participate in Phi-slot interference).
+    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n_blocks];
+    for (bi, bb) in func.blocks.iter().enumerate() {
+        match bb.term {
+            Terminator::Goto(t) => {
+                if let Some(&ti) = bb_map.get(&t) {
+                    succs[bi].push(ti);
+                }
+            }
+            Terminator::Branch {
+                then_bb, else_bb, ..
+            } => {
+                if let Some(&ti) = bb_map.get(&then_bb) {
+                    succs[bi].push(ti);
+                }
+                if let Some(&ei) = bb_map.get(&else_bb)
+                    && !succs[bi].contains(&ei)
+                {
+                    succs[bi].push(ei);
+                }
+            }
+            Terminator::Return(_) | Terminator::Unreachable => {}
+        }
+    }
+
+    let mut phi_defs_in_bb: Vec<HashSet<usize>> = vec![HashSet::new(); n_blocks];
+    // For each predecessor block `p_idx`, the set of Phi indices used as incoming operands
+    // along edges leaving `p_idx` (note: after critical-edge splitting, a predecessor of a Phi
+    // block only targets that single Phi block).
+    let mut phi_edge_uses_by_pred: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n_blocks];
+    for (pi, phi) in phis.iter().enumerate() {
+        phi_defs_in_bb[phi.block].insert(pi);
+        for &(p_idx, v) in &phi.incoming {
+            if let Some(&src_pi) = val_to_phi_idx.get(&v) {
+                phi_edge_uses_by_pred[p_idx].push((phi.block, src_pi));
+            }
+        }
+    }
+
+    // Per-block non-Phi uses of Phi values (and terminator uses).
+    let mut block_body_uses: Vec<HashSet<usize>> = vec![HashSet::new(); n_blocks];
+    let mut block_term_uses: Vec<HashSet<usize>> = vec![HashSet::new(); n_blocks];
+    for (bi, bb) in func.blocks.iter().enumerate() {
+        for inst in &bb.insts {
+            if matches!(inst, IrInst::Phi { .. }) {
+                continue;
+            }
+            inst.for_each_use(|v| {
+                if let Some(&pi) = val_to_phi_idx.get(&v) {
+                    block_body_uses[bi].insert(pi);
+                }
+            });
+        }
+        match bb.term {
+            Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
+                if let Some(&pi) = val_to_phi_idx.get(&v) {
+                    block_term_uses[bi].insert(pi);
+                }
+            }
+            Terminator::Return(None) | Terminator::Goto(_) | Terminator::Unreachable => {}
+        }
+    }
+
+    // Backward liveness over Phi values only.
+    // `live_in[b]`: Phi values live immediately after `b`'s Phi instructions (at first non-Phi).
+    // `live_out[b]`: Phi values live on exit from `b` (including incoming operands to succ Phis).
+    let mut live_in: Vec<HashSet<usize>> = vec![HashSet::new(); n_blocks];
+    let mut live_out: Vec<HashSet<usize>> = vec![HashSet::new(); n_blocks];
+    loop {
+        let mut changed = false;
+        for bi in (0..n_blocks).rev() {
+            let mut new_out: HashSet<usize> = HashSet::new();
+            for &si in &succs[bi] {
+                for &pi in &live_in[si] {
+                    if !phi_defs_in_bb[si].contains(&pi) {
+                        new_out.insert(pi);
+                    }
+                }
+            }
+            for &(target_b, src_pi) in &phi_edge_uses_by_pred[bi] {
+                if succs[bi].contains(&target_b) {
+                    new_out.insert(src_pi);
+                }
+            }
+            // In SSA, non-Phi instructions never redefine a Phi value, so `live_in` is simply
+            // `new_out ∪ term_uses ∪ body_uses`.
+            let mut new_in = new_out.clone();
+            new_in.extend(block_term_uses[bi].iter().copied());
+            new_in.extend(block_body_uses[bi].iter().copied());
+            if new_out != live_out[bi] || new_in != live_in[bi] {
+                live_out[bi] = new_out;
+                live_in[bi] = new_in;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let interferes = |a: usize, b: usize| -> bool {
+        if a == b {
+            return false;
+        }
+        let pa = &phis[a];
+        let pb = &phis[b];
+        if pa.block == pb.block {
+            return true;
+        }
+        if live_in[pa.block].contains(&b) || live_in[pb.block].contains(&a) {
+            return true;
+        }
+        for &(p_idx, v) in &pa.incoming {
+            if v != pb.dst && (live_out[p_idx].contains(&b) || block_term_uses[p_idx].contains(&b))
+            {
+                return true;
+            }
+        }
+        for &(p_idx, v) in &pb.incoming {
+            if v != pa.dst && (live_out[p_idx].contains(&a) || block_term_uses[p_idx].contains(&a))
+            {
+                return true;
+            }
+        }
+        false
+    };
+
+    // Union-Find over Phi indices, coalescing only pairs connected by a Phi-to-Phi copy edge
+    // of the same type when all members of the two classes are pairwise non-interfering.
+    let n_phis = phis.len();
+    let mut parent: Vec<usize> = (0..n_phis).collect();
+    let mut members: Vec<Vec<usize>> = (0..n_phis).map(|i| vec![i]).collect();
+
+    fn find_root(parent: &mut [usize], mut x: usize) -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    }
+
+    for dst_pi in 0..n_phis {
+        let incoming = phis[dst_pi].incoming.clone();
+        for (_, v) in incoming {
+            let Some(&src_pi) = val_to_phi_idx.get(&v) else {
+                continue;
+            };
+            if phis[dst_pi].ty != phis[src_pi].ty {
+                continue;
+            }
+            let ra = find_root(&mut parent, dst_pi);
+            let rb = find_root(&mut parent, src_pi);
+            if ra == rb {
+                continue;
+            }
+            let conflict = members[ra]
+                .iter()
+                .any(|&ma| members[rb].iter().any(|&mb| interferes(ma, mb)));
+            if !conflict {
+                parent[rb] = ra;
+                let moved = std::mem::take(&mut members[rb]);
+                members[ra].extend(moved);
+            }
+        }
+    }
+
+    let mut root_to_slot: HashMap<usize, SlotId> = HashMap::new();
+    let mut phi_val_to_slot: HashMap<ValueId, SlotId> = HashMap::with_capacity(n_phis);
+    for (pi, phi) in phis.iter().enumerate() {
+        let root = find_root(&mut parent, pi);
+        let slot_id = *root_to_slot.entry(root).or_insert_with(|| {
+            alloc_or_reuse_slot(func, used_slots, &phi.ty, format!("__phi_{}", phi.dst))
+        });
+        phi_val_to_slot.insert(phi.dst, slot_id);
+    }
+    phi_val_to_slot
 }
 
 /// Rematerializes non-address-taken `LoadLocal(slot)` values into each downstream using block
@@ -1568,5 +1870,138 @@ mod tests {
         let mut prog = make_program(func);
         assert!(!mem2reg(&mut prog.functions[0]));
         verify_program(&prog).expect("unpromoted IR must still verify");
+    }
+
+    #[test]
+    fn issue250_destruct_ssa_coalesces_loop_if_phi_and_removes_empty_trampoline() {
+        let u8t = IrType::Int(IntType::U8);
+        // Loop with a conditional update to `mask`:
+        //   bb0: mask = 0; Goto(bb1)
+        //   bb1 (header): cond = (mask == 0); Branch(cond, then=bb2, else=bb3)
+        //   bb2 (then): mask = mask | 1; Goto(bb3)
+        //   bb3 (merge/latch): Branch(cond, then=bb1, else=bb4)
+        //   bb4: return mask
+        //
+        // After mem2reg, bb1 has a loop-header Phi for `mask` and bb3 has an inner-if merge
+        // Phi whose else-edge (`bb1 -> bb3`) is a critical edge carrying the loop-header Phi.
+        // `destruct_ssa` must coalesce both Phis onto one LocalSlot, drop the self-copy on
+        // `bb1 -> bb3` and `bb3 -> bb1`, and remove the resulting empty trampoline block.
+        let func = base_fn(
+            vec![u8_local(0, "mask")],
+            vec![
+                BasicBlock {
+                    id: 0,
+                    insts: vec![
+                        IrInst::ConstInt {
+                            dst: 0,
+                            ty: u8t.clone(),
+                            val: 0,
+                        },
+                        IrInst::StoreLocal {
+                            slot: 0,
+                            val: 0,
+                            ty: u8t.clone(),
+                        },
+                    ],
+                    term: Terminator::Goto(1),
+                },
+                BasicBlock {
+                    id: 1,
+                    insts: vec![
+                        IrInst::LoadLocal {
+                            dst: 1,
+                            slot: 0,
+                            ty: u8t.clone(),
+                        },
+                        IrInst::ConstBool { dst: 2, val: true },
+                    ],
+                    term: Terminator::Branch {
+                        cond: 2,
+                        then_bb: 2,
+                        else_bb: 3,
+                    },
+                },
+                BasicBlock {
+                    id: 2,
+                    insts: vec![
+                        IrInst::ConstInt {
+                            dst: 3,
+                            ty: u8t.clone(),
+                            val: 1,
+                        },
+                        IrInst::BinOp {
+                            dst: 4,
+                            op: IrBinOp::BitOr,
+                            mode: ArithMode::Wrapping,
+                            ty: u8t.clone(),
+                            lhs: 1,
+                            rhs: 3,
+                            site_id: 0,
+                        },
+                        IrInst::StoreLocal {
+                            slot: 0,
+                            val: 4,
+                            ty: u8t.clone(),
+                        },
+                    ],
+                    term: Terminator::Goto(3),
+                },
+                BasicBlock {
+                    id: 3,
+                    insts: vec![IrInst::ConstBool { dst: 5, val: false }],
+                    term: Terminator::Branch {
+                        cond: 5,
+                        then_bb: 1,
+                        else_bb: 4,
+                    },
+                },
+                BasicBlock {
+                    id: 4,
+                    insts: vec![IrInst::LoadLocal {
+                        dst: 6,
+                        slot: 0,
+                        ty: u8t,
+                    }],
+                    term: Terminator::Return(Some(6)),
+                },
+            ],
+            7,
+        );
+
+        let mut prog = make_program(func);
+        assert!(mem2reg(&mut prog.functions[0]));
+        verify_program(&prog).expect("loop-if SSA must verify");
+        let orig_blocks = prog.functions[0].blocks.len();
+
+        assert!(destruct_ssa(&mut prog.functions[0]));
+        verify_program(&prog).expect("destructed loop-if IR must verify");
+
+        // No extra empty trampoline block should remain for the critical edge bb1 -> bb3.
+        assert_eq!(
+            prog.functions[0].blocks.len(),
+            orig_blocks,
+            "coalesced loop-if Phi must not leave an empty critical-edge trampoline"
+        );
+        // Both Phis share one slot: only the initial store (bb0) and the conditional update (bb2)
+        // should store to a local slot (no round-trip copy in bb3 or a trampoline).
+        let store_slots: Vec<SlotId> = prog.functions[0]
+            .blocks
+            .iter()
+            .flat_map(|bb| bb.insts.iter())
+            .filter_map(|inst| match inst {
+                IrInst::StoreLocal { slot, .. } => Some(*slot),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            store_slots.len(),
+            2,
+            "expected only init + conditional-update stores, got slots {:?}",
+            store_slots
+        );
+        assert_eq!(
+            store_slots[0], store_slots[1],
+            "coalesced Phis must share a single LocalSlot"
+        );
     }
 }

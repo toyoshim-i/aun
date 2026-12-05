@@ -622,8 +622,21 @@ fn z80_e2e_issue68_state_dispatch_canonical_param_slots_no_clobber() {
         .find("dispatch_hit:")
         .expect("missing dispatch_hit");
     let rest = &out.asm_listing[start..];
-    let end = rest.find("\nmain:").unwrap_or(rest.len());
-    let body = &rest[..end];
+    // Stop at the next top-level label (another function or outlined helper) rather than
+    // assuming `main:` immediately follows `dispatch_hit:`.
+    let body: String = rest
+        .lines()
+        .enumerate()
+        .take_while(|&(i, l)| {
+            i == 0
+                || !(!l.starts_with(' ')
+                    && !l.starts_with('\t')
+                    && l.trim_end().ends_with(':')
+                    && !l.starts_with("dispatch_hit_"))
+        })
+        .map(|(_, l)| l)
+        .collect::<Vec<_>>()
+        .join("\n");
     let store_a_cnt = body
         .lines()
         .filter(|l| l.trim().starts_with("ld (") && l.trim().ends_with(", a"))
