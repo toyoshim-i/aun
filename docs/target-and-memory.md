@@ -24,7 +24,21 @@ target pc88sr : z80 {
 ```
 - `space <Name> @ <start>..<end>` defines a contiguous inclusive address range (`u16` on Z80).
 - `stack <Name> @ <start>..<end>` reserves hardware stack space. The linker initializes `SP = end + 1` (or `end` per target convention) and statically verifies that worst-case stack depth fits within `end - start + 1`.
-- Variables and functions default to the primary resident RAM/code space unless annotated with `in <SpaceOrBank>` (e.g., `static mut SCORE: u32 in HighMainRam;`).
+- Variables and functions default to the primary resident RAM/code space unless annotated with `in <SpaceOrBank>`:
+  - Persistent globals: `static mut SCORE: u32 in HighMainRam;`
+  - Fixed-address hardware peripherals: `[pub] volatile static mut NAME: T in <Space> @ <const_addr>;`
+  - Local bindings: `let [mut] buf: [u8; 31] in <Space> = [0u8; 31];` (pins a local *Uchiguri* slot to a specific target space rather than the default fast RAM space).
+- **Harvard targets (e.g. MCS-51 / WCH CH559)**: Declare target-specific spaces such as `Data`, `IData`, `XData`, `Code`, `Sfr`, and `Sbit`:
+  ```aun
+  pub volatile static mut P0: u8 in Sfr @ 0x80;
+  pub volatile static mut P1_5: bool in Sbit @ 0x95;
+
+  fn build_packet() {
+      let mut buf: [u8; 31] in XData = [0u8; 31];
+      ...
+  }
+  ```
+  See [MCS-51 Backend](mcs51-backend.md) for Harvard pointer-space inference and IRAM/XData *Uchiguri* layout rules.
 
 ### 1.1b Register Reservations and Opt-In Registers (`reserved_regs` / `allow_regs`)
 ```aun
@@ -75,6 +89,7 @@ interrupt_controller Pc88Int {
 }
 ```
 - An ISR is bound via `#[interrupt(Vrtc)] fn on_vrtc() { ... }`.
+- On targets with hardware register banks (such as MCS-51 / 8051), `#[interrupt(Source, using(N))]` switches to hardware register bank `N` (`1..=3`) on ISR entry instead of saving bank-0 registers on the stack, and reserves the bank's IRAM bytes (`N*8 .. N*8+7`) from *Uchiguri* `Data` allocation.
 - The compiler automatically wraps the ISR with:
   1. Minimal register save/restore (only registers actually clobbered by the ISR call tree, determined via WPO!).
   2. `rearm` code before `EI; RETI` (or `RETI` per controller config).

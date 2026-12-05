@@ -4,16 +4,16 @@
 
 # Aun
 
-**Aun** is a systems programming language and integrated toolchain designed for the Z80 (with future support for 8086 and 68000), centered on **first-class state machines** and **static memory layout**.
+**Aun** is a systems programming language and integrated toolchain designed for 8-bit retro/embedded targets — **Z80** and **MCS-51 (WCH CH559 / E8051)** (with future support for 8086 and 68000) — centered on **first-class state machines** and **static memory layout**.
 
 ## Overview
 
-- **Z80-First Type System**: Strict integer widths (`u8`, `i8`, `u16`, `i16`, `u32`, `i32`, `bool`) with no implicit 16-bit promotion, first-class fixed-point types (`q8_8`, `q10_6`, `fixed<Base, FracBits>`), second-class references (`&T` / `&mut T`), ROM slices (`&const [T]`), and SoA-capable `Pool<T, N>` with 1-byte `Handle<T>`.
+- **8-Bit-First Type System**: Strict integer widths (`u8`, `i8`, `u16`, `i16`, `u32`, `i32`, `bool`) with no implicit 16-bit promotion, first-class fixed-point types (`q8_8`, `q10_6`, `fixed<Base, FracBits>`), packed `bcd<N>`, second-class references (`&T` / `&mut T`), ROM slices (`&const [T]`), and SoA-capable `Pool<T, N>` with 1-byte `Handle<T>`.
 - **First-Class State Machines**: Built-in `machine`, `state`, and `transitions` with zero-overhead static transition verification and optional debug-only dynamic checks.
 - **Static RAM Overlay (*Uchiguri*)**: Whole-program call-graph and state-tree interference analysis assigns non-overlapping static RAM addresses without stack frames.
-- **Guaranteed Stack Bound**: With no stack frames, the stack only holds return addresses, register saves and interrupt entry, so the compiler proves the program's worst-case stack depth at compile time from the code it finally emits, including interrupt priorities that can nest, and fails the build if it exceeds the target's declared `stack` region. Recursion is rejected. External assembly routines carry no stack contract yet: a call into one counts only its return address, and `--format sdasz80` output with a declared stack budget rejects them.
-- **Hardware-Aware Target Definitions**: Declarative memory spaces, bank groups, interrupt controllers, and code overlay slots checked at compile time.
-- **Integrated Toolchain**: Written in Rust with a built-in IR interpreter (`aun test`), whole-program optimizing Z80 backend, and integrated assembler/linker.
+- **Guaranteed Stack Bound**: With no stack frames, the stack only holds return addresses, register saves and interrupt entry, so the compiler proves the program's worst-case stack depth at compile time from the code it finally emits, including interrupt priorities that can nest, and fails the build if it exceeds the target's declared `stack` region. Recursion is rejected unless bounded via `#[reentrant(max_depth = N)]`. External assembly routines can declare explicit `#[stack(N)]` contracts.
+- **Hardware-Aware Target Definitions**: Declarative memory spaces (flat/banked Z80 spaces or Harvard MCS-51 `Data`/`IData`/`XData`/`Code`/`Sfr`/`Sbit`), bank groups, interrupt controllers, and code overlay slots checked at compile time.
+- **Integrated Toolchain**: Written in Rust with a built-in IR interpreter (`aun test`), whole-program optimizing Z80 (`aun-z80`) and MCS-51 (`aun-mcs51`) backends, and integrated assemblers/linkers (flat `.bin`, relocatable SDASZ80, and Intel HEX `.ihx`).
 
 ## Documentation
 
@@ -24,6 +24,7 @@
 - [Target & Memory Specification v0.1](docs/target-and-memory.md) — Target DSL, *Uchiguri* static RAM overlay, bank/interrupt safety, and code overlays
 - [IR & Interpreter Specification v0.1](docs/ir-and-interpreter.md) — `aun-ir`, optimization passes, and `aun test` host interpreter
 - [Z80 Backend & Assembler Specification v0.1](docs/z80-backend.md) — WPO-ABI, Z80 codegen, built-in SDASZ80-compatible assembler, linker, and T-state estimator
+- [MCS-51 / WCH CH559 Backend Specification v0.1](docs/mcs51-backend.md) — E8051 1T codegen, Harvard pointer-space inference, *Uchiguri* IRAM/XData layout, and built-in Intel HEX assembler
 
 ## Examples & Benchmarks
 
@@ -44,4 +45,4 @@ are no longer part of the tracking runner.
 
 ## Status
 
-Phases 1–3, Layer 2 MIR optimization (`aun-ir::opt`), *Uchiguri* static RAM overlay + `IX`/`C` register promotion, and relocatable `--format sdasz80` output (SDCC `--sdcccall(1)` C ABI compatible) are implemented and verified on real PC-8801 software (`bbb88` and the 939-line `mdxnt` YM2203 OPN sound driver). See [Compiler Internals](docs/internals.md) for the current architecture.
+Phases 1–3, Layer 2 MIR optimization (`aun-ir::opt`), *Uchiguri* static RAM overlay + register promotion, relocatable `--format sdasz80` output (SDCC `--sdcccall(1)` C ABI compatible), and the MCS-51 / WCH CH559 backend (`aun-mcs51` with built-in Intel HEX assembler) are implemented and verified on real PC-8801 software (`bbb88` and the `mdxnt` YM2203 OPN sound driver) as well as CH559 firmware validated on `sim559`. See [Compiler Internals](docs/internals.md) and [MCS-51 Backend](docs/mcs51-backend.md) for the current architecture.
