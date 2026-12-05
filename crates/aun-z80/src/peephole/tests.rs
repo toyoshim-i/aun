@@ -2308,3 +2308,62 @@ sub_step:
         "issue #250: 8-bit scratch spill should promote to H/L when D/E are live:\n{got_spill}"
     );
 }
+
+#[test]
+fn issue250_eliminates_redundant_push_iy_pop_ix_copy() {
+    // Positive: `push iy; pop ix` followed by indexed `(ix + d)` checks and conditional branches
+    // into a join that overwrites `ix` (`ld ix, ...`) or pops `ix` without modifying `iy`.
+    let src = "\
+step_ball:
+    push ix
+    push iy
+step_ball_bb44:
+    push iy
+    pop ix
+    ld a, (ix + 0)
+    or a
+    jr z, step_ball_bb65
+    ld a, (ix + 12)
+    or a
+    jr nz, step_ball_bb65
+    ld a, (ix + 32)
+    and 0x80
+    jr nz, step_ball_bb65
+step_ball_bb49:
+    ld a, (iy + 9)
+    ld ix, 0xEFAB
+    ld (ix + 0), a
+step_ball_bb65:
+    pop iy
+    pop ix
+    ret ; @live=
+";
+    let got = optimize_asm(src);
+    assert!(
+        !got.contains("push iy\n    pop ix")
+            && got.contains("ld a, (iy + 0)")
+            && got.contains("ld a, (iy + 12)")
+            && (got.contains("ld a, (iy + 32)") || got.contains("bit 7, (iy + 32)")),
+        "issue #250: redundant `push iy; pop ix` must fold to `(iy + d)`:\n{got}"
+    );
+
+    // Negative: `inc iy` modifies `iy` before `ix` is overwritten -> must keep `push iy; pop ix`.
+    let neg = "\
+keep_copy:
+    push ix
+    push iy
+    push iy
+    pop ix
+    inc iy
+    ld a, (ix + 0)
+    ld (iy + 0), a
+    pop iy
+    pop ix
+    ret ; @live=
+";
+    let got_neg = optimize_asm(neg);
+    assert!(
+        got_neg.contains("push iy\n    pop ix") && got_neg.contains("ld a, (ix + 0)"),
+        "issue #250: `push iy; pop ix` must be preserved when `iy` is modified before `(ix + d)`:\n{got_neg}"
+    );
+}

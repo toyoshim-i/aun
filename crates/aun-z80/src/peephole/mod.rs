@@ -13,6 +13,7 @@ mod cfg;
 mod view;
 pub(crate) use view::instruction_view;
 use view::{Operand, OperandValue};
+mod index_copy;
 mod local;
 mod reg_cache;
 mod spill;
@@ -20,6 +21,7 @@ mod spill;
 mod tests;
 
 use cfg::optimize_cfg;
+use index_copy::eliminate_redundant_index_reg_copies;
 use local::run_pass;
 use reg_cache::eliminate_redundant_reg_reloads;
 use spill::{
@@ -90,6 +92,7 @@ fn optimize_lines(
     let mut converged = false;
     for _ in 0..24 {
         let (next, changed1) = run_pass(&lines);
+        let (next, changed1a) = eliminate_redundant_index_reg_copies(&next);
         let (next1b, changed1b) =
             eliminate_redundant_reg_reloads(&next, fn_private_ranges, fn_sb_ranges);
         let (next1c, changed1c) = if fn_sb_ranges.is_empty() {
@@ -141,6 +144,7 @@ fn optimize_lines(
         let (next4, changed4) = optimize_cfg(&next3b);
         lines = next4;
         if !changed1
+            && !changed1a
             && !changed1b
             && !changed1c
             && !changed1d
