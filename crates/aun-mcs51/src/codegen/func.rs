@@ -1171,21 +1171,14 @@ impl<'a> Codegen<'a> {
                     continue;
                 }
                 let mut def_idx = None;
-                let mut clean = true;
                 for j in (0..i).rev() {
                     if bb.insts[j].dst() == Some(addr_v) {
                         def_idx = Some(j);
                         break;
                     }
-                    if is_side_effect(&bb.insts[j])
-                        || matches!(bb.insts[j], IrInst::StoreLocal { .. })
-                    {
-                        clean = false;
-                        break;
-                    }
                 }
                 let Some(dj) = def_idx else { continue };
-                if !clean || skip_insts[dj] {
+                if skip_insts[dj] {
                     continue;
                 }
                 let region_range_clobbered =
@@ -1427,6 +1420,138 @@ impl<'a> Codegen<'a> {
                                 volatile: is_vol,
                             },
                         );
+                    }
+                }
+            }
+
+            // Fuse 2-use same-block constant-offset FieldAddr/IndexAddr (e.g. `s[1] = s[5]; s[5] = s[9]`
+            // after GVN CSEs SlicePtr) directly into both LoadPtr/StorePtr DPTR ops (#232).
+            for dj in 0..bb.insts.len() {
+                if skip_insts[dj] {
+                    continue;
+                }
+                let (addr_v, base, offset) = match &bb.insts[dj] {
+                    IrInst::FieldAddr {
+                        dst,
+                        base,
+                        byte_offset,
+                    } => (*dst, *base, *byte_offset),
+                    IrInst::IndexAddr {
+                        dst,
+                        base,
+                        index,
+                        elem_size,
+                        len,
+                        ..
+                    } if !(self.opts.check_bounds && *len > 0)
+                        && const_vals.contains_key(index) =>
+                    {
+                        let off = (const_vals[index] as u16).wrapping_mul(*elem_size);
+                        (*dst, *base, off)
+                    }
+                    _ => continue,
+                };
+                if use_counts.get(&addr_v).copied().unwrap_or(0) != 2
+                    || self.layout.val_ptr_tags.contains_key(&(fid, addr_v))
+                    || self.val_ptr_space(fid, addr_v) != PtrSpace::XData
+                {
+                    continue;
+                }
+                let spec_opt = if let Some(base_addr) = resolve_const_addr(base) {
+                    Some((
+                        None,
+                        DptrAddrSpec::ConstAddr(base_addr.wrapping_add(offset)),
+                    ))
+                } else if let Some(&breg @ SlotRegion::Data(_)) =
+                    self.layout.val_locs.get(&(fid, base))
+                {
+                    Some((
+                        Some(breg),
+                        DptrAddrSpec::Field {
+                            base_reg: breg,
+                            offset,
+                        },
+                    ))
+                } else {
+                    None
+                };
+                let Some((breg_opt, spec)) = spec_opt else {
+                    continue;
+                };
+                let mut uses: Vec<usize> = Vec::new();
+                for (k, &skipped) in skip_insts.iter().enumerate().skip(dj + 1) {
+                    if skipped || fused_dptr_at.contains_key(&k) || direct_rmw_at.contains_key(&k) {
+                        continue;
+                    }
+                    let is_ok = matches!(
+                        &bb.insts[k],
+                        IrInst::LoadPtr { addr, ty, .. } | IrInst::StorePtr { addr, ty, .. }
+                            if *addr == addr_v && self.program.type_size(ty) == 1
+                    );
+                    if is_ok {
+                        uses.push(k);
+                    }
+                }
+                if uses.len() != 2 {
+                    continue;
+                }
+                let last_u = uses[1];
+                if let Some(SlotRegion::Data(ba)) = breg_opt {
+                    let clobbered = ((dj + 1)..last_u).any(|k| {
+                        !skip_insts[k]
+                            && bb.insts[k].dst().is_some_and(|d| {
+                                self.layout.val_locs.get(&(fid, d)).is_some_and(|&dloc| {
+                                    if let SlotRegion::Data(da) = dloc {
+                                        let dsz = self.val_size_or(fid, d, 1);
+                                        (ba as u16) < (da as u16) + dsz
+                                            && (da as u16) < (ba as u16) + 2
+                                    } else {
+                                        false
+                                    }
+                                })
+                            })
+                    });
+                    if clobbered {
+                        continue;
+                    }
+                }
+                skip_insts[dj] = true;
+                for ui in uses {
+                    match &bb.insts[ui] {
+                        IrInst::LoadPtr { dst, volatile, .. } => {
+                            fused_dptr_at.insert(
+                                ui,
+                                FusedDptrOp::Load {
+                                    spec: spec.clone(),
+                                    sp: PtrSpace::XData,
+                                    dst: self.val_loc(fid, *dst),
+                                    sz: 1,
+                                    volatile: *volatile,
+                                },
+                            );
+                        }
+                        IrInst::StorePtr { val, .. } => {
+                            let val_imm = const_vals.get(val).map(|&c| c as u64);
+                            let val_loc = if val_imm.is_some() {
+                                self.layout
+                                    .val_locs
+                                    .get(&(fid, *val))
+                                    .copied()
+                                    .unwrap_or(SlotRegion::Data(0))
+                            } else {
+                                self.val_loc(fid, *val)
+                            };
+                            fused_dptr_at.insert(
+                                ui,
+                                FusedDptrOp::Store {
+                                    spec: spec.clone(),
+                                    val_imm,
+                                    val_loc,
+                                    sz: 1,
+                                },
+                            );
+                        }
+                        _ => unreachable!(),
                     }
                 }
             }

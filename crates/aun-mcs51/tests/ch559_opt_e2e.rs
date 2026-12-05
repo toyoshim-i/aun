@@ -180,3 +180,68 @@ fn ch559_e2e_issue231_struct_array_slice_gep_cse() {
         }
     }
 }
+
+#[test]
+fn ch559_e2e_issue232_cse_slice_ptr_dptr_fusion() {
+    let src = r#"
+        target ch559 : mcs51 {
+            space Data  : data  @ 0x08..0x7F;
+            space IData : idata @ 0x80..0xFF;
+            space XData : xdata @ 0x0000..0x17FF;
+            space Sfr   : sfr   @ 0x80..0xFF;
+            space Bit   : bit   @ 0x80..0xFF;
+            stack IStack @ 0x80..0xFF;
+        }
+
+        static mut STATE: [u8; 16] in XData @ 0x0080;
+        static mut OUT_X: [u8; 16] in XData @ 0x0100;
+
+        #[inline(never)]
+        #[export_name = "shift_rows"]
+        pub fn shift_rows(s: &mut [u8]) {
+            let t1: u8 = s[1];
+            s[1] = s[5];
+            s[5] = s[9];
+            s[9] = s[13];
+            s[13] = t1;
+        }
+
+        pub fn main() {
+            let mut i: u8 = 0u8;
+            while i < 16u8 {
+                STATE[i] = i;
+                i = i +% 1u8;
+            }
+            shift_rows(&mut STATE);
+            let mut j: u8 = 0u8;
+            while j < 16u8 {
+                OUT_X[j] = STATE[j];
+                j = j +% 1u8;
+            }
+        }
+    "#;
+
+    for release in [false, true] {
+        let (out, sim) = compile_and_run_ch559(src, 100_000, release);
+        assert_eq!(
+            &sim.memory.xram[0x0100..0x0110],
+            &[0, 5, 2, 3, 4, 9, 6, 7, 8, 13, 10, 11, 12, 1, 14, 15],
+            "shift_rows DPTR fusion mismatch (release={release}):\n{}",
+            out.asm_listing
+        );
+        if release {
+            let fn_start = out
+                .asm_listing
+                .find("shift_rows:")
+                .expect("shift_rows label");
+            let fn_end = out.asm_listing[fn_start + 11..]
+                .find("\nmain:")
+                .map_or(out.asm_listing.len(), |p| fn_start + 11 + p);
+            let fn_asm = &out.asm_listing[fn_start..fn_end];
+            assert!(
+                !fn_asm.contains("mov r2,"),
+                "expected shift_rows to fuse slice offsets directly into DPTR without r2:r3 spills:\n{fn_asm}"
+            );
+        }
+    }
+}

@@ -139,9 +139,28 @@ impl<'a> Codegen<'a> {
                     self.emit_store_region_imm_u64(dloc, eff as u64, 2);
                 } else {
                     let bloc = self.val_loc(fid, *base);
-                    self.emit_load_region_u16(bloc, R2, R3);
-                    self.emit_add_r2r3_const(*byte_offset);
-                    self.emit_store_region_u16(dloc, R2, R3);
+                    if *byte_offset == 0 {
+                        self.emit_copy_region(dloc, bloc, 2);
+                    } else if let (SlotRegion::Data(ba), SlotRegion::Data(da)) = (bloc, dloc)
+                        && da != ba.wrapping_add(1)
+                    {
+                        writeln!(self.asm, "    mov a, 0x{ba:02X}").unwrap();
+                        writeln!(
+                            self.asm,
+                            "    add a, #0x{:02X}",
+                            (*byte_offset & 0xFF) as u8
+                        )
+                        .unwrap();
+                        writeln!(self.asm, "    mov 0x{da:02X}, a").unwrap();
+                        writeln!(self.asm, "    mov a, 0x{:02X}", ba.wrapping_add(1)).unwrap();
+                        writeln!(self.asm, "    addc a, #0x{:02X}", (*byte_offset >> 8) as u8)
+                            .unwrap();
+                        writeln!(self.asm, "    mov 0x{:02X}, a", da.wrapping_add(1)).unwrap();
+                    } else {
+                        self.emit_load_region_u16(bloc, R2, R3);
+                        self.emit_add_r2r3_const(*byte_offset);
+                        self.emit_store_region_u16(dloc, R2, R3);
+                    }
                 }
                 let bsp = self.val_ptr_space(fid, *base);
                 let bt = self.layout.val_ptr_tags.get(&(fid, *base)).copied();
@@ -171,7 +190,26 @@ impl<'a> Codegen<'a> {
                                 SlotRegion::XData(a) => a,
                             })
                     });
-                if let Some(base_addr) = const_base
+                let dloc = self.val_loc(fid, *dst);
+                if const_base.is_none()
+                    && *elem_size == 1
+                    && !(self.opts.check_bounds && *len > 0)
+                    && let (SlotRegion::Data(ba), SlotRegion::Data(ia), SlotRegion::Data(da)) =
+                        (self.val_loc(fid, *base), iloc, dloc)
+                    && da != ba.wrapping_add(1)
+                    && (isz == 1 || da != ia.wrapping_add(1))
+                {
+                    writeln!(self.asm, "    mov a, 0x{ba:02X}").unwrap();
+                    writeln!(self.asm, "    add a, 0x{ia:02X}").unwrap();
+                    writeln!(self.asm, "    mov 0x{da:02X}, a").unwrap();
+                    writeln!(self.asm, "    mov a, 0x{:02X}", ba.wrapping_add(1)).unwrap();
+                    if isz >= 2 {
+                        writeln!(self.asm, "    addc a, 0x{:02X}", ia.wrapping_add(1)).unwrap();
+                    } else {
+                        writeln!(self.asm, "    addc a, #0x00").unwrap();
+                    }
+                    writeln!(self.asm, "    mov 0x{:02X}, a", da.wrapping_add(1)).unwrap();
+                } else if let Some(base_addr) = const_base
                     && *elem_size == 1
                     && isz == 1
                     && !(self.opts.check_bounds && *len > 0)
@@ -182,6 +220,7 @@ impl<'a> Codegen<'a> {
                     writeln!(self.asm, "    clr a").unwrap();
                     writeln!(self.asm, "    addc a, #0x{:02X}", (base_addr >> 8) as u8).unwrap();
                     writeln!(self.asm, "    mov r3, a").unwrap();
+                    self.emit_store_region_u16(dloc, R2, R3);
                 } else {
                     self.emit_load_region_byte_rn(iloc, 0, R2);
                     if isz >= 2 {
@@ -211,9 +250,8 @@ impl<'a> Codegen<'a> {
                         writeln!(self.asm, "    addc a, r5").unwrap();
                         writeln!(self.asm, "    mov r3, a").unwrap();
                     }
+                    self.emit_store_region_u16(dloc, R2, R3);
                 }
-                let dloc = self.val_loc(fid, *dst);
-                self.emit_store_region_u16(dloc, R2, R3);
                 let bsp = self.val_ptr_space(fid, *base);
                 let bt = self.layout.val_ptr_tags.get(&(fid, *base)).copied();
                 self.copy_val_ptr_tag(fid, *dst, bsp, bt);
