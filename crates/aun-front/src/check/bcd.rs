@@ -38,7 +38,10 @@ fn mask_top(body: &mut String, digits: u8) {
 
 impl Checker {
     pub(super) fn bcd_constant(&mut self, expr: &Expr, digits: u8) -> Option<Vec<u8>> {
-        let inner = if let ExprKind::Cast { expr: inner, ty, .. } = &expr.kind {
+        let inner = if let ExprKind::Cast {
+            expr: inner, ty, ..
+        } = &expr.kind
+        {
             if self.resolve_type(ty, expr.span, false) != (IrType::Bcd { digits }) {
                 return None;
             }
@@ -517,8 +520,21 @@ impl FnLowerer<'_> {
                 Some((self.bcd_invoke(id, vec![ptr, site], to.clone()), to))
             }
             (IrType::Bcd { digits }, IrType::Bcd { digits: dest }) => {
-                if dest>=digits && dest.div_ceil(2)==digits.div_ceil(2) {
-                    let dst=self.fresh_val();self.emit(IrInst::Cast{dst,val,from_ty:IrType::Ref{mutable:false,inner:Box::new(from.clone())},to_ty:IrType::Ref{mutable:false,inner:Box::new(to.clone())}});return Some((dst,to));
+                if dest >= digits && dest.div_ceil(2) == digits.div_ceil(2) {
+                    let dst = self.fresh_val();
+                    self.emit(IrInst::Cast {
+                        dst,
+                        val,
+                        from_ty: IrType::Ref {
+                            mutable: false,
+                            inner: Box::new(from.clone()),
+                        },
+                        to_ty: IrType::Ref {
+                            mutable: false,
+                            inner: Box::new(to.clone()),
+                        },
+                    });
+                    return Some((dst, to));
                 }
 
                 read_bytes(&mut body, "l", "lhs", *digits);
@@ -1170,7 +1186,9 @@ pub(super) fn expr_has_control_flow(expr: &Expr) -> bool {
         ExprKind::Index { base, index } => {
             expr_has_control_flow(base) || expr_has_control_flow(index)
         }
-        ExprKind::SliceIndex { base, start, end, .. } => {
+        ExprKind::SliceIndex {
+            base, start, end, ..
+        } => {
             expr_has_control_flow(base)
                 || start.as_deref().is_some_and(expr_has_control_flow)
                 || end.as_deref().is_some_and(expr_has_control_flow)
@@ -1235,9 +1253,5 @@ fn should_unroll_for_bcd(digits: u8, body: &Block) -> bool {
         }
         cost += 1;
     }
-    if digits == 2 {
-        cost <= 4
-    } else {
-        cost <= 2
-    }
+    if digits == 2 { cost <= 4 } else { cost <= 2 }
 }

@@ -64,7 +64,13 @@ impl IntRange {
     }
 
     /// Fixed frontend range inference for binary operations on integer type `it`.
-    pub fn eval_binop(op: BinOp, mode: ArithMode, it: IntType, a: IntRange, b: IntRange) -> IntRange {
+    pub fn eval_binop(
+        op: BinOp,
+        mode: ArithMode,
+        it: IntType,
+        a: IntRange,
+        b: IntRange,
+    ) -> IntRange {
         let full = Self::full(it);
         match op {
             BinOp::Add => {

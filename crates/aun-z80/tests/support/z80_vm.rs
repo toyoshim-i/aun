@@ -584,14 +584,14 @@ impl Z80 {
     pub fn rot_shift(&mut self, op: u8, v: u8) -> u8 {
         let cin = if (self.f & FLAG_C) != 0 { 1u8 } else { 0u8 };
         let (res, cout) = match op & 7 {
-            0 => (v.rotate_left(1), (v & 0x80) != 0),           // RLC
-            1 => (v.rotate_right(1), (v & 0x01) != 0),          // RRC
-            2 => ((v << 1) | cin, (v & 0x80) != 0),             // RL
-            3 => ((v >> 1) | (cin << 7), (v & 0x01) != 0),      // RR
-            4 => (v << 1, (v & 0x80) != 0),                     // SLA
-            5 => ((v >> 1) | (v & 0x80), (v & 0x01) != 0),      // SRA
-            6 => ((v << 1) | 1, (v & 0x80) != 0),               // SLL
-            7 => (v >> 1, (v & 0x01) != 0),                     // SRL
+            0 => (v.rotate_left(1), (v & 0x80) != 0),      // RLC
+            1 => (v.rotate_right(1), (v & 0x01) != 0),     // RRC
+            2 => ((v << 1) | cin, (v & 0x80) != 0),        // RL
+            3 => ((v >> 1) | (cin << 7), (v & 0x01) != 0), // RR
+            4 => (v << 1, (v & 0x80) != 0),                // SLA
+            5 => ((v >> 1) | (v & 0x80), (v & 0x01) != 0), // SRA
+            6 => ((v << 1) | 1, (v & 0x80) != 0),          // SLL
+            7 => (v >> 1, (v & 0x01) != 0),                // SRL
             _ => unreachable!(),
         };
         self.f = self.sz_xy(res)
@@ -782,7 +782,11 @@ impl Z80 {
                         let v = self.read8(addr);
                         let res = self.inc8(v);
                         self.write8(addr, res);
-                        self.tstates += if matches!(mode, IndexMode::Hl) { 11 } else { 19 };
+                        self.tstates += if matches!(mode, IndexMode::Hl) {
+                            11
+                        } else {
+                            19
+                        };
                     } else {
                         let v = self.get_r8_direct(y, mode);
                         let res = self.inc8(v);
@@ -796,7 +800,11 @@ impl Z80 {
                         let v = self.read8(addr);
                         let res = self.dec8(v);
                         self.write8(addr, res);
-                        self.tstates += if matches!(mode, IndexMode::Hl) { 11 } else { 19 };
+                        self.tstates += if matches!(mode, IndexMode::Hl) {
+                            11
+                        } else {
+                            19
+                        };
                     } else {
                         let v = self.get_r8_direct(y, mode);
                         let res = self.dec8(v);
@@ -809,7 +817,11 @@ impl Z80 {
                         let addr = self.eff_addr(mode);
                         let n = self.fetch8();
                         self.write8(addr, n);
-                        self.tstates += if matches!(mode, IndexMode::Hl) { 10 } else { 15 };
+                        self.tstates += if matches!(mode, IndexMode::Hl) {
+                            10
+                        } else {
+                            15
+                        };
                     } else {
                         let n = self.fetch8();
                         self.set_r8_direct(y, mode, n);
@@ -1001,7 +1013,9 @@ impl Z80 {
                         self.iff2 = true;
                         self.tstates += 4;
                     }
-                    other => panic!("unsupported Z80 opcode 0x{op:02X} (y={other}) at PC=0x{start_pc:04X}"),
+                    other => panic!(
+                        "unsupported Z80 opcode 0x{op:02X} (y={other}) at PC=0x{start_pc:04X}"
+                    ),
                 },
                 4 => {
                     let nn = self.fetch16();
@@ -1165,7 +1179,9 @@ impl Z80 {
                     if y != 6 {
                         self.set_r8_direct(y, IndexMode::Hl, v);
                     }
-                    self.f = (self.f & FLAG_C) | self.sz_xy(v) | if parity_even(v) { FLAG_PV } else { 0 };
+                    self.f = (self.f & FLAG_C)
+                        | self.sz_xy(v)
+                        | if parity_even(v) { FLAG_PV } else { 0 };
                     self.tstates += 12;
                 }
                 1 => {
@@ -1231,12 +1247,16 @@ impl Z80 {
                         }
                         2 => {
                             self.a = self.i;
-                            self.f = (self.f & FLAG_C) | self.sz_xy(self.a) | if self.iff2 { FLAG_PV } else { 0 };
+                            self.f = (self.f & FLAG_C)
+                                | self.sz_xy(self.a)
+                                | if self.iff2 { FLAG_PV } else { 0 };
                             self.tstates += 9;
                         }
                         3 => {
                             self.a = self.r;
-                            self.f = (self.f & FLAG_C) | self.sz_xy(self.a) | if self.iff2 { FLAG_PV } else { 0 };
+                            self.f = (self.f & FLAG_C)
+                                | self.sz_xy(self.a)
+                                | if self.iff2 { FLAG_PV } else { 0 };
                             self.tstates += 9;
                         }
                         4 => {
@@ -1245,7 +1265,9 @@ impl Z80 {
                             let new_m = (m >> 4) | (self.a << 4);
                             self.a = (self.a & 0xF0) | (m & 0x0F);
                             self.write8(self.hl(), new_m);
-                            self.f = (self.f & FLAG_C) | self.sz_xy(self.a) | if parity_even(self.a) { FLAG_PV } else { 0 };
+                            self.f = (self.f & FLAG_C)
+                                | self.sz_xy(self.a)
+                                | if parity_even(self.a) { FLAG_PV } else { 0 };
                             self.tstates += 18;
                         }
                         5 => {
@@ -1254,7 +1276,9 @@ impl Z80 {
                             let new_m = (m << 4) | (self.a & 0x0F);
                             self.a = (self.a & 0xF0) | (m >> 4);
                             self.write8(self.hl(), new_m);
-                            self.f = (self.f & FLAG_C) | self.sz_xy(self.a) | if parity_even(self.a) { FLAG_PV } else { 0 };
+                            self.f = (self.f & FLAG_C)
+                                | self.sz_xy(self.a)
+                                | if parity_even(self.a) { FLAG_PV } else { 0 };
                             self.tstates += 18;
                         }
                         _ => self.tstates += 8,
@@ -1278,7 +1302,8 @@ impl Z80 {
                     }
                     let bc = self.bc().wrapping_sub(1);
                     self.set_bc(bc);
-                    self.f = (self.f & (FLAG_S | FLAG_Z | FLAG_C)) | if bc != 0 { FLAG_PV } else { 0 };
+                    self.f =
+                        (self.f & (FLAG_S | FLAG_Z | FLAG_C)) | if bc != 0 { FLAG_PV } else { 0 };
                     if rep && bc != 0 {
                         self.pc = self.pc.wrapping_sub(2);
                         self.tstates += 21;
@@ -1314,7 +1339,9 @@ impl Z80 {
                         self.tstates += 16;
                     }
                 }
-                other => panic!("unsupported Z80 ED opcode 0xED 0x{other:02X} at PC=0x{start_pc:04X}"),
+                other => {
+                    panic!("unsupported Z80 ED opcode 0xED 0x{other:02X} at PC=0x{start_pc:04X}")
+                }
             },
             _ => panic!("unsupported Z80 ED opcode 0xED 0x{op:02X} at PC=0x{start_pc:04X}"),
         }
@@ -1349,7 +1376,8 @@ impl Z80 {
             self.min_sp = self.min_sp.min(self.sp);
         }
         assert_eq!(
-            self.pc, 0x0000, // fetched 0x76 at 0xFFFF -> PC wrapped to 0x0000
+            self.pc,
+            0x0000, // fetched 0x76 at 0xFFFF -> PC wrapped to 0x0000
             "expected HALT at 0xFFFF, halted at PC=0x{:04X}",
             self.pc.wrapping_sub(1)
         );
@@ -1497,7 +1525,10 @@ pub fn parse_map_initializer(map: &str) -> Option<(u16, u16, u16)> {
         let cols: Vec<&str> = line.split_whitespace().collect();
         if cols.len() >= 3 {
             if cols[0] == "_INITIALIZER"
-                && let (Ok(a), Ok(s)) = (u16::from_str_radix(cols[1], 16), u16::from_str_radix(cols[2], 16))
+                && let (Ok(a), Ok(s)) = (
+                    u16::from_str_radix(cols[1], 16),
+                    u16::from_str_radix(cols[2], 16),
+                )
             {
                 initer_addr = Some(a);
                 initer_size = Some(s);
@@ -1717,7 +1748,11 @@ pub fn run_both_scenarios(vm: &mut DriverVm) -> ScenarioSnapshot {
     ticks_ssg_regs.push(vm.hal.regs);
 
     vm.call_void("_mdxnt_tick_isr"); // Tick 8: SE ends -> BGM restores (TP=71, vol=12)
-    assert_eq!(vm.call_ret_u8("_mdxnt_se_busy"), 0, "SE should have finished");
+    assert_eq!(
+        vm.call_ret_u8("_mdxnt_se_busy"),
+        0,
+        "SE should have finished"
+    );
     let tp_restored = (vm.hal.regs[2] as u16) | ((vm.hal.regs[3] as u16) << 8);
     assert_eq!(tp_restored, 71, "BGM restore SSG TP expected 71");
     assert_eq!(vm.hal.regs[9], 12, "BGM restore SSG vol expected 12");
@@ -1739,7 +1774,6 @@ pub fn run_both_scenarios(vm: &mut DriverVm) -> ScenarioSnapshot {
         total_cycles: fm_cycles + vm.total_cycles,
     }
 }
-
 
 /// Compiles `src` and returns its sdasz80 text and the `u16` that `pub fn run(seed: u8)` yields
 /// for each seed.
@@ -1787,7 +1821,13 @@ pub fn run_seeds(tag: &str, src: &str, opts: CompileOptions, seeds: &[u8]) -> (S
             assert_eq!(vm.cpu.sp, 0xF000);
             // The static bound is a guarantee for a caller entering the exported `_run`.
             let used = 0xF000 - min_sp;
-            assert!(used <= *stack_bound.function_bounds.get("_run").expect("complete final-code bound for the tested entry"), "{tag}: used {used} B of stack, bound {stack_bound} B");
+            assert!(
+                used <= *stack_bound
+                    .function_bounds
+                    .get("_run")
+                    .expect("complete final-code bound for the tested entry"),
+                "{tag}: used {used} B of stack, bound {stack_bound} B"
+            );
             vm.cpu.de()
         })
         .collect();
