@@ -659,15 +659,43 @@ pub fn allocate_fn_regs_full(
     for (bi, bb) in func.blocks.iter().enumerate() {
         id_to_idx.insert(bb.id, bi);
     }
+    let nat_loops = cfg.natural_loops();
     let mut loop_depth = vec![0u32; func.blocks.len()];
-    for lp in cfg.natural_loops() {
+    let mut innermost_loop: Vec<Option<(usize, BlockId, BlockId)>> = vec![None; func.blocks.len()];
+    for lp in nat_loops {
+        let len = lp.body.len();
         for &b in &lp.body {
             if let Some(&bi) = id_to_idx.get(&b) {
                 loop_depth[bi] += 1;
+                if innermost_loop[bi].is_none_or(|(best_len, _, _)| len < best_len) {
+                    innermost_loop[bi] = Some((len, lp.header, lp.latch));
+                }
             }
         }
     }
-    let bb_weight: Vec<usize> = loop_depth.iter().map(|&d| 1usize << d.min(3)).collect();
+    let base_weight: Vec<usize> = loop_depth
+        .iter()
+        .map(|&d| 1usize << (d + 1).min(4))
+        .collect();
+    // Blocks inside conditional arms of a loop (neither the loop header nor dominating the
+    // loop latch) execute on a subset of iterations; discount both their uses and call-clobber
+    // weights relative to unconditional loop-body / latch blocks (#250).
+    let bb_weight: Vec<usize> = func
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(bi, bb)| {
+            let bw = base_weight[bi];
+            if let Some((_, hdr, latch)) = innermost_loop[bi]
+                && bb.id != hdr
+                && !cfg.dominates(bb.id, latch)
+            {
+                (bw / 2).max(1)
+            } else {
+                bw
+            }
+        })
+        .collect();
 
     let mut addr_taken = vec![false; n_slots];
     let mut uses = vec![0usize; n_slots];
@@ -886,7 +914,7 @@ pub fn allocate_fn_regs_full(
 
     for &bi in cfg.rpo_indices() {
         let bb = &func.blocks[bi];
-        let bw = bb_weight[bi];
+        let call_bw = bb_weight[bi];
         let mut live = live_out[bi].clone();
         if let Some(&bm) = bcl_bb_clobbers.get(&bi) {
             for &s in &live {
@@ -951,27 +979,27 @@ pub fn allocate_fn_regs_full(
                     for &s in &live {
                         if cm.intersects(RegMask::C) {
                             live_c[s] += 1;
-                            w_live_c[s] += bw;
+                            w_live_c[s] += call_bw;
                         }
                         if cm.intersects(RegMask::B) {
                             live_b[s] += 1;
-                            w_live_b[s] += bw;
+                            w_live_b[s] += call_bw;
                         }
                         if cm.intersects(RegMask::BC) {
                             live_bc[s] += 1;
-                            w_live_bc[s] += bw;
+                            w_live_bc[s] += call_bw;
                         }
                         if cm.intersects(RegMask::D) {
                             live_d[s] += 1;
-                            w_live_d[s] += bw;
+                            w_live_d[s] += call_bw;
                         }
                         if cm.intersects(RegMask::E) {
                             live_e[s] += 1;
-                            w_live_e[s] += bw;
+                            w_live_e[s] += call_bw;
                         }
                         if cm.intersects(RegMask::DE) {
                             live_de[s] += 1;
-                            w_live_de[s] += bw;
+                            w_live_de[s] += call_bw;
                         }
                     }
                     if !live.is_empty() {
@@ -1049,27 +1077,27 @@ pub fn allocate_fn_regs_full(
                     for &s in &live {
                         if cm.intersects(RegMask::C) {
                             live_c[s] += 1;
-                            w_live_c[s] += bw;
+                            w_live_c[s] += call_bw;
                         }
                         if cm.intersects(RegMask::B) {
                             live_b[s] += 1;
-                            w_live_b[s] += bw;
+                            w_live_b[s] += call_bw;
                         }
                         if cm.intersects(RegMask::BC) {
                             live_bc[s] += 1;
-                            w_live_bc[s] += bw;
+                            w_live_bc[s] += call_bw;
                         }
                         if cm.intersects(RegMask::D) {
                             live_d[s] += 1;
-                            w_live_d[s] += bw;
+                            w_live_d[s] += call_bw;
                         }
                         if cm.intersects(RegMask::E) {
                             live_e[s] += 1;
-                            w_live_e[s] += bw;
+                            w_live_e[s] += call_bw;
                         }
                         if cm.intersects(RegMask::DE) {
                             live_de[s] += 1;
-                            w_live_de[s] += bw;
+                            w_live_de[s] += call_bw;
                         }
                     }
                     if !live.is_empty() {
@@ -1123,27 +1151,27 @@ pub fn allocate_fn_regs_full(
                     for &s in &live {
                         if em.intersects(RegMask::C) {
                             live_c[s] += 1;
-                            w_live_c[s] += bw;
+                            w_live_c[s] += call_bw;
                         }
                         if em.intersects(RegMask::B) {
                             live_b[s] += 1;
-                            w_live_b[s] += bw;
+                            w_live_b[s] += call_bw;
                         }
                         if em.intersects(RegMask::BC) {
                             live_bc[s] += 1;
-                            w_live_bc[s] += bw;
+                            w_live_bc[s] += call_bw;
                         }
                         if em.intersects(RegMask::D) {
                             live_d[s] += 1;
-                            w_live_d[s] += bw;
+                            w_live_d[s] += call_bw;
                         }
                         if em.intersects(RegMask::E) {
                             live_e[s] += 1;
-                            w_live_e[s] += bw;
+                            w_live_e[s] += call_bw;
                         }
                         if em.intersects(RegMask::DE) {
                             live_de[s] += 1;
-                            w_live_de[s] += bw;
+                            w_live_de[s] += call_bw;
                         }
                     }
                     if !live.is_empty() {
@@ -1325,7 +1353,23 @@ pub fn allocate_fn_regs_full(
         live_de: usize,
         score: isize,
     }
-    let is_profitable = |u: usize, lc: usize| if lc == 0 { u >= 2 } else { u > lc + 1 };
+    let speed_goal = program.fn_opt_goal(func.id) == OptGoal::Speed;
+    let is_profitable = |s: usize, u: usize, lc: usize, wlc: usize| {
+        if lc == 0 {
+            u >= 2
+        } else if u > lc + 1 {
+            true
+        } else if speed_goal && u >= 2 {
+            let wu = w_uses[s];
+            if countdown_slots.contains(&(s as SlotId)) {
+                wu > wlc
+            } else {
+                wu >= wlc + 4
+            }
+        } else {
+            false
+        }
+    };
     let mut cands: Vec<Cand> = Vec::new();
     for (s, local) in func.locals.iter().enumerate() {
         let sid = s as SlotId;
@@ -1360,19 +1404,19 @@ pub fn allocate_fn_regs_full(
                     }
                 };
                 consider(
-                    can_use_c && !blocked_c[s] && is_profitable(u, lc),
+                    can_use_c && !blocked_c[s] && is_profitable(s, u, lc, w_live_c[s]),
                     w_live_c[s],
                 );
                 consider(
-                    can_use_b && !blocked_b[s] && is_profitable(u, lb),
+                    can_use_b && !blocked_b[s] && is_profitable(s, u, lb, w_live_b[s]),
                     w_live_b[s],
                 );
                 consider(
-                    can_use_e && !blocked_e[s] && is_profitable(u, le),
+                    can_use_e && !blocked_e[s] && is_profitable(s, u, le, w_live_e[s]),
                     w_live_e[s],
                 );
                 consider(
-                    can_use_d && !blocked_d[s] && is_profitable(u, ld),
+                    can_use_d && !blocked_d[s] && is_profitable(s, u, ld, w_live_d[s]),
                     w_live_d[s],
                 );
                 best
@@ -1389,7 +1433,7 @@ pub fn allocate_fn_regs_full(
                         && can_use_c
                         && !blocked_b[s]
                         && !blocked_c[s]
-                        && is_profitable(u, lbc),
+                        && is_profitable(s, u, lbc, w_live_bc[s]),
                     w_live_bc[s],
                 );
                 consider(
@@ -1397,7 +1441,7 @@ pub fn allocate_fn_regs_full(
                         && can_use_e
                         && !blocked_d[s]
                         && !blocked_e[s]
-                        && is_profitable(u, lde),
+                        && is_profitable(s, u, lde, w_live_de[s]),
                     w_live_de[s],
                 );
                 best
@@ -1409,7 +1453,7 @@ pub fn allocate_fn_regs_full(
             if countdown_slots.contains(&sid) {
                 // Countdown latch counters (`djnz` / `dec r; jp nz` / `dec bc`) save instructions
                 // and cycles on every loop back-edge and should beat generic RAM-slot spills.
-                score += 6;
+                score += 12;
             }
             cands.push(Cand {
                 slot: sid,
@@ -1454,36 +1498,36 @@ pub fn allocate_fn_regs_full(
                 RegLoc::B,
                 can_use_b
                     && !blocked_b[s]
-                    && is_profitable(c.uses, c.live_b)
+                    && is_profitable(s, c.uses, c.live_b, w_live_b[s])
                     && !used.intersects(RegMask::B),
-                c.live_b,
+                w_live_b[s],
                 if is_countdown { 0 } else { 2 },
             ),
             (
                 RegLoc::C,
                 can_use_c
                     && !blocked_c[s]
-                    && is_profitable(c.uses, c.live_c)
+                    && is_profitable(s, c.uses, c.live_c, w_live_c[s])
                     && !used.intersects(RegMask::C),
-                c.live_c,
+                w_live_c[s],
                 1,
             ),
             (
                 RegLoc::E,
                 can_use_e
                     && !blocked_e[s]
-                    && is_profitable(c.uses, c.live_e)
+                    && is_profitable(s, c.uses, c.live_e, w_live_e[s])
                     && !used.intersects(RegMask::E),
-                c.live_e,
+                w_live_e[s],
                 if is_p1 { 0 } else { 3 },
             ),
             (
                 RegLoc::D,
                 can_use_d
                     && !blocked_d[s]
-                    && is_profitable(c.uses, c.live_d)
+                    && is_profitable(s, c.uses, c.live_d, w_live_d[s])
                     && !used.intersects(RegMask::D),
-                c.live_d,
+                w_live_d[s],
                 4,
             ),
         ];
@@ -1518,16 +1562,24 @@ pub fn allocate_fn_regs_full(
                             let nused = neighbors_use_mask(ns, &sim_regs);
                             let can_use_reg = match reg {
                                 RegLoc::B => {
-                                    can_use_b && !blocked_b[ns] && is_profitable(nc.uses, nc.live_b)
+                                    can_use_b
+                                        && !blocked_b[ns]
+                                        && is_profitable(ns, nc.uses, nc.live_b, w_live_b[ns])
                                 }
                                 RegLoc::C => {
-                                    can_use_c && !blocked_c[ns] && is_profitable(nc.uses, nc.live_c)
+                                    can_use_c
+                                        && !blocked_c[ns]
+                                        && is_profitable(ns, nc.uses, nc.live_c, w_live_c[ns])
                                 }
                                 RegLoc::D => {
-                                    can_use_d && !blocked_d[ns] && is_profitable(nc.uses, nc.live_d)
+                                    can_use_d
+                                        && !blocked_d[ns]
+                                        && is_profitable(ns, nc.uses, nc.live_d, w_live_d[ns])
                                 }
                                 RegLoc::E => {
-                                    can_use_e && !blocked_e[ns] && is_profitable(nc.uses, nc.live_e)
+                                    can_use_e
+                                        && !blocked_e[ns]
+                                        && is_profitable(ns, nc.uses, nc.live_e, w_live_e[ns])
                                 }
                                 _ => false,
                             };
@@ -1559,13 +1611,13 @@ pub fn allocate_fn_regs_full(
                     && can_use_c
                     && !blocked_b[s]
                     && !blocked_c[s]
-                    && is_profitable(c.uses, c.live_bc)
+                    && is_profitable(s, c.uses, c.live_bc, w_live_bc[s])
                     && !used.intersects(RegMask::BC);
                 let ok_de = can_use_d
                     && can_use_e
                     && !blocked_d[s]
                     && !blocked_e[s]
-                    && is_profitable(c.uses, c.live_de)
+                    && is_profitable(s, c.uses, c.live_de, w_live_de[s])
                     && !used.intersects(RegMask::DE);
                 // Prefer `DE` for param 1 (arrives in `DE` with zero entry copy) or when `BC` is
                 // unavailable / has more call clobbers.
@@ -1588,11 +1640,11 @@ pub fn allocate_fn_regs_full(
                         let nused = neighbors_use_mask(ns, &sim_regs);
                         let ok_e = can_use_e
                             && !blocked_e[ns]
-                            && is_profitable(nc.uses, nc.live_e)
+                            && is_profitable(ns, nc.uses, nc.live_e, w_live_e[ns])
                             && !nused.intersects(RegMask::E);
                         let ok_d = can_use_d
                             && !blocked_d[ns]
-                            && is_profitable(nc.uses, nc.live_d)
+                            && is_profitable(ns, nc.uses, nc.live_d, w_live_d[ns])
                             && !nused.intersects(RegMask::D);
                         let npick = match (ok_e, ok_d) {
                             (true, true) => {
@@ -1634,11 +1686,11 @@ pub fn allocate_fn_regs_full(
                         let nused = neighbors_use_mask(ns, &sim_regs);
                         let ok_c = can_use_c
                             && !blocked_c[ns]
-                            && is_profitable(nc.uses, nc.live_c)
+                            && is_profitable(ns, nc.uses, nc.live_c, w_live_c[ns])
                             && !nused.intersects(RegMask::C);
                         let ok_b = can_use_b
                             && !blocked_b[ns]
-                            && is_profitable(nc.uses, nc.live_b)
+                            && is_profitable(ns, nc.uses, nc.live_b, w_live_b[ns])
                             && !nused.intersects(RegMask::B);
                         let npick = match (ok_c, ok_b) {
                             (true, true) => {

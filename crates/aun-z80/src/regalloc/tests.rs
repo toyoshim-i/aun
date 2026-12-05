@@ -1140,3 +1140,38 @@ pub fn multi_loop_ext(a0: u8, b0: u8, c0: u8) -> u8 {
         fa.reg_alloc.slot_regs
     );
 }
+
+#[test]
+fn issue250_allocates_hot_loop_scalars_across_cold_conditional_calls() {
+    let src = r#"
+        extern "asm" {
+            #[clobbers(af, bc, de, hl)]
+            fn cold_drag(v: u8 in a) -> u8 in a @ 0x4000;
+        }
+        struct Item { x: u8, y: u8, z: u8 }
+        static mut A: [Item; 8] = [Item { x: 1u8, y: 2u8, z: 3u8 }; 8];
+
+        pub fn inner_with_cold_calls(flag: u8) -> u8 {
+            let mut mask: u8 = 1u8;
+            let mut acc: u8 = 0u8;
+            for i in 0u8..8u8 {
+                let v: u8 = A[i].x;
+                if v == flag {
+                    acc = acc +% cold_drag(v);
+                } else if v > 200u8 {
+                    acc = acc +% cold_drag(mask);
+                }
+                mask = mask +% mask;
+            }
+            acc +% mask
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("should compile");
+    let out = crate::compile_z80_with_options(&prog, &[], crate::CompileOptions::release())
+        .expect("release compile should succeed");
+    assert!(
+        out.asm_listing.contains("djnz ") || out.asm_listing.contains("dec b"),
+        "expected loop countdown counter to stay in B (djnz/dec b) across cold conditional calls:\n{}",
+        out.asm_listing
+    );
+}
