@@ -721,14 +721,12 @@ fn compute_fn_placements(
             pinned[i] = true;
             continue;
         }
-        let is_root = f.name == "main"
-            || f.is_pub
+        let is_fixed_resident = f.name == "main"
             || f.export_name.is_some()
             || f.interrupt_source.is_some()
             || isr_roots.contains(&f.id)
-            || swap_and_load_fns.contains(f.name.as_str())
-            || addr_taken.contains(&f.id);
-        if is_root {
+            || swap_and_load_fns.contains(f.name.as_str());
+        if is_fixed_resident {
             owner_opt[i] = Some(FnPlacement::Resident);
             pinned[i] = true;
             continue;
@@ -755,6 +753,9 @@ fn compute_fn_placements(
             if found != FnPlacement::Resident {
                 pinned[i] = true;
             }
+        } else if f.is_pub || addr_taken.contains(&f.id) {
+            owner_opt[i] = Some(FnPlacement::Resident);
+            pinned[i] = true;
         }
     }
 
@@ -836,8 +837,6 @@ fn is_callee_basically_inlineable(
         || callee.interrupt_source.is_some()
         || isr_roots.contains(&callee.id)
         || callee.isr_using.is_some()
-        || callee.overlay_state.is_some()
-        || callee.owner_state.is_some()
         || (callee.is_reentrant && callee.inline_hint != InlineHint::Always)
         || !callee.requires_banks.is_empty()
         || callee.requires_di
@@ -922,6 +921,13 @@ fn should_inline_site(
     let _ = caller_bb_id;
 
     if callee_placement != FnPlacement::Resident && callee_placement != caller_placement {
+        return false;
+    }
+    if callee_placement == FnPlacement::Resident
+        && (callee.overlay_state.is_some() || callee.owner_state.is_some())
+        && (caller.overlay_state != callee.overlay_state
+            || caller.owner_state != callee.owner_state)
+    {
         return false;
     }
 
@@ -1488,8 +1494,6 @@ pub fn inline_functions(program: &mut IrProgram, cfg: &OptConfig) -> bool {
                 && !f.is_test
                 && f.interrupt_source.is_none()
                 && !isr_roots.contains(&f.id)
-                && f.overlay_state.is_none()
-                && f.owner_state.is_none()
                 && !addr_taken.contains(&f.id)
                 && !machine_fns.contains(&f.id)
                 && remaining_calls[f.id as usize] == 0

@@ -1638,3 +1638,249 @@ fn main_event_loop_ignores_unreachable_switch_default_exit() {
         "loop with a real Return exit and no ExternCall/StateDispatch must still mark callees hot"
     );
 }
+
+#[test]
+fn issue249_inlines_same_overlay_always_and_blocks_cross_overlay() {
+    let mut prog = IrProgram {
+        machines: vec![crate::MachineDef {
+            id: 0,
+            name: "Game".into(),
+            strict_transitions: false,
+            smc: false,
+            shared_fields: vec![],
+            initial_state: 0,
+            transitions: vec![0, 0, 0],
+            tag_offset: 0,
+            payload_offset: 2,
+            total_size: 2,
+            states: vec![
+                crate::StateDef {
+                    id: 0,
+                    name: "Boot".into(),
+                    parent: None,
+                    is_leaf: true,
+                    initial_child: None,
+                    leaf_range: (0, 0),
+                    fields: vec![],
+                    size: 0,
+                    on_enter: None,
+                    on_exit: None,
+                    methods: HashMap::new(),
+                    overlay_slot: None,
+                    swap_boundary: false,
+                    code_space: None,
+                    extra_code_spaces: vec![],
+                },
+                crate::StateDef {
+                    id: 1,
+                    name: "Stage1".into(),
+                    parent: Some(0),
+                    is_leaf: true,
+                    initial_child: None,
+                    leaf_range: (1, 1),
+                    fields: vec![],
+                    size: 0,
+                    on_enter: None,
+                    on_exit: None,
+                    methods: HashMap::new(),
+                    overlay_slot: Some("ovl".into()),
+                    swap_boundary: true,
+                    code_space: None,
+                    extra_code_spaces: vec![],
+                },
+                crate::StateDef {
+                    id: 2,
+                    name: "Stage2".into(),
+                    parent: Some(0),
+                    is_leaf: true,
+                    initial_child: None,
+                    leaf_range: (2, 2),
+                    fields: vec![],
+                    size: 0,
+                    on_enter: None,
+                    on_exit: None,
+                    methods: HashMap::new(),
+                    overlay_slot: Some("ovl".into()),
+                    swap_boundary: true,
+                    code_space: None,
+                    extra_code_spaces: vec![],
+                },
+            ],
+        }],
+        ..Default::default()
+    };
+
+    let u8t = IrType::Int(IntType::U8);
+
+    // 0: #[inline(always)] #[overlay(Game::Stage1)] fn always_s1(x: u8) -> u8 { x }
+    let mut always_s1 = make_test_fn(
+        0,
+        "always_s1",
+        false,
+        1,
+        vec![LocalSlot {
+            id: 0,
+            name: "x".into(),
+            ty: u8t.clone(),
+            mutable: false,
+        }],
+        u8t.clone(),
+        vec![BasicBlock {
+            id: 0,
+            insts: vec![IrInst::LoadLocal {
+                dst: 0,
+                slot: 0,
+                ty: u8t.clone(),
+            }],
+            term: Terminator::Return(Some(0)),
+        }],
+        1,
+    );
+    always_s1.inline_hint = InlineHint::Always;
+    always_s1.owner_state = Some((0, 1));
+    always_s1.overlay_state = Some(("ovl".into(), "Stage1".into()));
+
+    // 1: #[overlay(Game::Stage1)] fn tiny_s1(x: u8) -> u8 { x }
+    let mut tiny_s1 = make_test_fn(
+        1,
+        "tiny_s1",
+        false,
+        1,
+        vec![LocalSlot {
+            id: 0,
+            name: "x".into(),
+            ty: u8t.clone(),
+            mutable: false,
+        }],
+        u8t.clone(),
+        vec![BasicBlock {
+            id: 0,
+            insts: vec![IrInst::LoadLocal {
+                dst: 0,
+                slot: 0,
+                ty: u8t.clone(),
+            }],
+            term: Terminator::Return(Some(0)),
+        }],
+        1,
+    );
+    tiny_s1.owner_state = Some((0, 1));
+    tiny_s1.overlay_state = Some(("ovl".into(), "Stage1".into()));
+
+    // 2: pub #[overlay(Game::Stage1)] fn caller_s1(x: u8) -> u8
+    let mut caller_s1 = make_test_fn(
+        2,
+        "caller_s1",
+        true,
+        1,
+        vec![LocalSlot {
+            id: 0,
+            name: "x".into(),
+            ty: u8t.clone(),
+            mutable: false,
+        }],
+        u8t.clone(),
+        vec![BasicBlock {
+            id: 0,
+            insts: vec![
+                IrInst::LoadLocal {
+                    dst: 0,
+                    slot: 0,
+                    ty: u8t.clone(),
+                },
+                IrInst::Call {
+                    dst: Some(1),
+                    func: 0,
+                    args: vec![0],
+                },
+                IrInst::Call {
+                    dst: Some(2),
+                    func: 1,
+                    args: vec![1],
+                },
+            ],
+            term: Terminator::Return(Some(2)),
+        }],
+        3,
+    );
+    caller_s1.owner_state = Some((0, 1));
+    caller_s1.overlay_state = Some(("ovl".into(), "Stage1".into()));
+
+    // 3: pub #[overlay(Game::Stage2)] fn caller_s2(x: u8) -> u8 (calls always_s1 across overlay)
+    let mut caller_s2 = make_test_fn(
+        3,
+        "caller_s2",
+        true,
+        1,
+        vec![LocalSlot {
+            id: 0,
+            name: "x".into(),
+            ty: u8t.clone(),
+            mutable: false,
+        }],
+        u8t.clone(),
+        vec![BasicBlock {
+            id: 0,
+            insts: vec![
+                IrInst::LoadLocal {
+                    dst: 0,
+                    slot: 0,
+                    ty: u8t.clone(),
+                },
+                IrInst::Call {
+                    dst: Some(1),
+                    func: 0,
+                    args: vec![0],
+                },
+            ],
+            term: Terminator::Return(Some(1)),
+        }],
+        2,
+    );
+    caller_s2.owner_state = Some((0, 2));
+    caller_s2.overlay_state = Some(("ovl".into(), "Stage2".into()));
+
+    prog.functions = vec![always_s1, tiny_s1, caller_s1, caller_s2];
+
+    let changed = inline_functions(&mut prog, &OptConfig::default());
+    assert!(changed, "same-overlay functions should inline");
+
+    let s1_calls: Vec<u32> = prog.functions[2]
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .filter_map(|i| match i {
+            IrInst::Call { func, .. } => Some(*func),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        s1_calls.is_empty(),
+        "caller_s1 should inline both always_s1 and tiny_s1, remaining calls: {s1_calls:?}"
+    );
+
+    let s2_calls: Vec<u32> = prog.functions[3]
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .filter_map(|i| match i {
+            IrInst::Call { func, .. } => Some(*func),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        s2_calls,
+        vec![0],
+        "caller_s2 must not inline cross-overlay always_s1"
+    );
+
+    assert!(
+        prog.functions[1].blocks.is_empty(),
+        "tiny_s1 had all call sites inlined and should be cleared"
+    );
+    assert!(
+        !prog.functions[0].blocks.is_empty(),
+        "always_s1 still has a cross-overlay caller and must be kept"
+    );
+    verify::verify_program(&prog).expect("MIR must verify");
+}
