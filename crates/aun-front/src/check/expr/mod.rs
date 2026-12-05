@@ -1231,6 +1231,147 @@ impl<'a> FnLowerer<'a> {
         out
     }
 
+    pub(super) fn emit_enum_from_int(
+        &mut self,
+        val: ValueId,
+        from_it: IntType,
+        enum_name: &str,
+        repr: IntType,
+        mode: CastMode,
+        span: Span,
+    ) -> Option<(ValueId, IrType)> {
+        let Some((_, variants)) = self.checker.enums.get(enum_name).cloned() else {
+            self.checker
+                .error(format!("unknown enum `{enum_name}`"), span);
+            return None;
+        };
+        let to_ty = IrType::Enum {
+            name: enum_name.to_string(),
+            repr,
+        };
+        let mut discrs: Vec<i64> = variants.values().copied().collect();
+        discrs.sort_unstable();
+        discrs.dedup();
+        if discrs.is_empty() {
+            self.checker.error(
+                format!("cannot convert integer to empty enum `{enum_name}`"),
+                span,
+            );
+            return None;
+        }
+        let min_v = *discrs.first().unwrap();
+        let max_v = *discrs.last().unwrap();
+        let is_contiguous = (max_v as i128 - min_v as i128 + 1) == (discrs.len() as i128);
+        let tr = IntRange::new(min_v, max_v);
+        let from_ty = IrType::Int(from_it);
+        let from_range = self
+            .val_range(val, &from_ty)
+            .unwrap_or_else(|| IntRange::full(from_it));
+        let cmp_it = if IntRange::full(from_it).contains(tr) {
+            from_it
+        } else if IntRange::full(repr).contains(from_range) {
+            repr
+        } else {
+            IntType::I32
+        };
+
+        let raw_repr = match mode {
+            CastMode::Checked | CastMode::Plain => {
+                let v = self.emit_cast_if_needed(val, from_it, cmp_it);
+                if is_contiguous {
+                    self.emit_range_assert(v, cmp_it, tr, Some(from_range), span);
+                } else {
+                    let site_id = self.checker.program.intern_site(span);
+                    let mut any_match: Option<ValueId> = None;
+                    for &d in &discrs {
+                        let dc = self.fresh_val();
+                        self.emit(IrInst::ConstInt {
+                            dst: dc,
+                            ty: IrType::Int(cmp_it),
+                            val: d,
+                        });
+                        let eq = self.fresh_val();
+                        self.emit(IrInst::BinOp {
+                            dst: eq,
+                            op: IrBinOp::Eq,
+                            mode: ArithMode::Wrapping,
+                            ty: IrType::Int(cmp_it),
+                            lhs: v,
+                            rhs: dc,
+                            site_id,
+                        });
+                        any_match = Some(match any_match {
+                            None => eq,
+                            Some(prev) => {
+                                let or_v = self.fresh_val();
+                                self.emit(IrInst::BinOp {
+                                    dst: or_v,
+                                    op: IrBinOp::BitOr,
+                                    mode: ArithMode::Wrapping,
+                                    ty: IrType::Bool,
+                                    lhs: prev,
+                                    rhs: eq,
+                                    site_id,
+                                });
+                                or_v
+                            }
+                        });
+                    }
+                    if let Some(cond) = any_match {
+                        self.emit(IrInst::Assert {
+                            cond,
+                            kind: AssertKind::Range,
+                            site_id,
+                        });
+                    }
+                }
+                self.emit_cast_if_needed(v, cmp_it, repr)
+            }
+            CastMode::Saturating => {
+                if !is_contiguous {
+                    self.checker.error(
+                        format!(
+                            "`as|` saturating conversion to `{enum_name}` requires contiguous enum discriminants"
+                        ),
+                        span,
+                    );
+                    return None;
+                }
+                let v = self.emit_cast_if_needed(val, from_it, cmp_it);
+                let need_lo = from_range.min < tr.min;
+                let need_hi = from_range.max > tr.max;
+                if need_lo && need_hi {
+                    self.emit_clamp_both(v, cmp_it, repr, tr.min, tr.max, span)
+                } else if need_lo {
+                    self.emit_clamp_bound(v, cmp_it, repr, IrBinOp::Lt, tr.min, span)
+                } else if need_hi {
+                    self.emit_clamp_bound(v, cmp_it, repr, IrBinOp::Gt, tr.max, span)
+                } else {
+                    self.emit_cast_if_needed(v, cmp_it, repr)
+                }
+            }
+            CastMode::Wrapping => {
+                self.checker.error(
+                    format!(
+                        "`as%` wrapping conversion is not supported for enum `{enum_name}` (use `as!`, `as|`, or `{enum_name}::from_u8(...)`)"
+                    ),
+                    span,
+                );
+                return None;
+            }
+        };
+
+        let dst = self.fresh_val();
+        self.emit(IrInst::Cast {
+            dst,
+            val: raw_repr,
+            from_ty: IrType::Int(repr),
+            to_ty: to_ty.clone(),
+        });
+        self.val_ranges.insert(dst, tr);
+        Some((dst, to_ty))
+    }
+
     fn lower_ranged_cast(
         &mut self,
         inner: &Expr,
@@ -1239,9 +1380,20 @@ impl<'a> FnLowerer<'a> {
         mode: CastMode,
         span: Span,
     ) -> Option<(ValueId, IrType)> {
+        if let IrType::Enum { ref name, repr } = to_ty {
+            let (val, from_ty) = self.lower_expr(inner, None)?;
+            let IrType::Int(from_it) = from_ty else {
+                self.checker.error(
+                    "`as|`, `as%`, and `as!` conversions require an integer source expression",
+                    span,
+                );
+                return None;
+            };
+            return self.emit_enum_from_int(val, from_it, name, repr, mode, span);
+        }
         let IrType::Int(to_it) = to_ty else {
             self.checker.error(
-                "`as|`, `as%`, and `as!` conversions require an integer target type",
+                "`as|`, `as%`, and `as!` conversions require an integer or enum target type",
                 span,
             );
             return None;

@@ -497,6 +497,34 @@ impl<'a> FnLowerer<'a> {
                             expr.span,
                         );
                     }
+                    if segs[1] == "from_u8"
+                        && let Some(&(repr, _)) = self.checker.enums.get(&head)
+                    {
+                        if args.len() != 1 {
+                            self.checker.error(
+                                format!("`{head}::from_u8` expects 1 `u8` argument"),
+                                expr.span,
+                            );
+                            return None;
+                        }
+                        let u8t = IrType::Int(IntType::U8);
+                        let (val, ty) = self.lower_expr(&args[0], Some(&u8t))?;
+                        if ty != u8t {
+                            self.checker.error(
+                                format!("`{head}::from_u8` expects `u8`, found `{ty:?}`"),
+                                args[0].span,
+                            );
+                            return None;
+                        }
+                        return self.emit_enum_from_int(
+                            val,
+                            IntType::U8,
+                            &head,
+                            repr,
+                            CastMode::Checked,
+                            expr.span,
+                        );
+                    }
                     if segs[1] == "from_raw" {
                         let target_ty = self.checker.resolve_type(
                             &TypeExpr::Named(segs[0].clone()),

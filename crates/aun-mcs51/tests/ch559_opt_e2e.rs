@@ -438,3 +438,54 @@ fn ch559_e2e_issue240_code_sinking_into_sparse_switch_arms() {
         }
     }
 }
+
+#[test]
+fn ch559_e2e_issue242_enum_from_u8_and_bits_struct_enum_queue() {
+    let src = r#"
+        target ch559 : mcs51 {
+            space Data  : data  @ 0x08..0x7F;
+            space IData : idata @ 0x80..0xFF;
+            space XData : xdata @ 0x0000..0x17FF;
+            space Sfr   : sfr   @ 0x80..0xFF;
+            space Bit   : bit   @ 0x80..0xFF;
+            stack IStack @ 0x80..0xFF;
+        }
+
+        enum I2cEventKind : u8 {
+            Start = 0,
+            Data = 1,
+            Stop = 2,
+        }
+
+        #[bits]
+        struct I2cEvent {
+            payload: u8,
+            kind: I2cEventKind,
+        }
+
+        static mut OUT_X: [u8; 4] in XData @ 0x0100;
+
+        pub fn main() {
+            let k0: I2cEventKind = I2cEventKind::from_u8(1u8);
+            let k1: I2cEventKind = 99u8 as| I2cEventKind; // saturates to Stop (2)
+            let ev = I2cEvent { payload: 0x34u8, kind: k0 };
+            OUT_X[0] = ev.payload;
+            OUT_X[1] = ev.kind as u8;
+            OUT_X[2] = k1 as u8;
+            OUT_X[3] = match ev.kind {
+                I2cEventKind::Start => 10u8,
+                I2cEventKind::Data => 20u8,
+                I2cEventKind::Stop => 30u8,
+            };
+        }
+    "#;
+
+    for release in [false, true] {
+        let (_out, sim) = compile_and_run_ch559(src, 100_000, release);
+        assert_eq!(
+            &sim.memory.xram[0x0100..0x0104],
+            &[0x34, 1, 2, 20],
+            "enum from_u8 / bits struct mismatch (release={release})"
+        );
+    }
+}

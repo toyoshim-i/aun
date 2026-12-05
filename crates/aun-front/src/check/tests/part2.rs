@@ -1831,3 +1831,47 @@ fn issue243_multi_state_or_pattern_and_wildcard_on_blocks() {
         );
     }
 }
+
+#[test]
+fn issue242_enum_from_u8_checked_saturating_casts_and_bits_struct_enum_fields() {
+    let ok = r#"
+        enum I2cEventKind : u8 {
+            Start = 0,
+            Data = 1,
+            Stop = 2,
+        }
+        enum SparseCode : u8 {
+            Ack = 1,
+            Nack = 4,
+            Err = 9,
+        }
+        #[bits]
+        struct I2cEvent {
+            payload: u8,
+            kind: I2cEventKind,
+        }
+        pub fn test_conversions(raw: u8) -> u8 {
+            let k1: I2cEventKind = I2cEventKind::from_u8(raw);
+            let k2: I2cEventKind = raw as! I2cEventKind;
+            let k3: I2cEventKind = raw as| I2cEventKind;
+            let s1: SparseCode = SparseCode::from_u8(raw);
+            let mut ev = I2cEvent { payload: 0x5Au8, kind: k1 };
+            ev.kind = k2;
+            (ev.payload +% (ev.kind as u8) +% (k3 as u8) +% (s1 as u8))
+        }
+    "#;
+    crate::compile_str(0, ok)
+        .expect("Enum::from_u8, as!/as| enum casts, and #[bits] enum fields must compile");
+
+    // Reject `as|` on non-contiguous enum.
+    let bad_sat = r#"
+        enum SparseCode : u8 { Ack = 1, Nack = 4 }
+        pub fn bad(x: u8) -> SparseCode { x as| SparseCode }
+    "#;
+    let errs = crate::compile_str(0, bad_sat).expect_err("as| on sparse enum must fail");
+    assert!(
+        errs.iter()
+            .any(|d| d.message.contains("contiguous enum discriminants")),
+        "unexpected diagnostics: {errs:?}"
+    );
+}
