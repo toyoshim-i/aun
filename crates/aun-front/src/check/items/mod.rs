@@ -1272,8 +1272,11 @@ impl Checker {
                         let mangled = format!("{}::{}", m.name, method.name);
                         self.register_fn_decl(&mangled, method);
                     }
-                    // Register per-state `on <State>` methods
+                    // Register per-state `on <State>` methods (explicit states first; `on _` wildcard after inheritance)
                     for ob in &m.on_blocks {
+                        if ob.state_name == "_" {
+                            continue;
+                        }
                         let state_id_opt = self.program.machines[mid as usize]
                             .states
                             .iter()
@@ -1346,6 +1349,89 @@ impl Checker {
                                 &mut self.program.machines[mid as usize].states[sid].methods;
                             for (mname, fid) in p_methods {
                                 c_methods.entry(mname).or_insert(fid);
+                            }
+                        }
+                    }
+                    // Register wildcard `on _ { ... }` fallback methods for leaf states that do not
+                    // already define the method explicitly or via parent inheritance (#243).
+                    let leaf_states: Vec<(u8, String)> = self.program.machines[mid as usize]
+                        .states
+                        .iter()
+                        .filter(|s| s.is_leaf)
+                        .map(|s| (s.id, s.name.clone()))
+                        .collect();
+                    for ob in &m.on_blocks {
+                        if ob.state_name != "_" {
+                            continue;
+                        }
+                        for (sid, sname) in &leaf_states {
+                            let sid = *sid;
+                            for method in &ob.methods {
+                                let already_defined = {
+                                    let st =
+                                        &self.program.machines[mid as usize].states[sid as usize];
+                                    if method.name == "on_enter" {
+                                        st.on_enter.is_some()
+                                    } else if method.name == "on_exit" {
+                                        st.on_exit.is_some()
+                                    } else {
+                                        st.methods.contains_key(&method.name)
+                                            || self
+                                                .program
+                                                .naked_state_methods
+                                                .get(&(mid, method.name.clone()))
+                                                .is_some_and(|m| m.contains_key(&sid))
+                                    }
+                                };
+                                if already_defined {
+                                    continue;
+                                }
+                                let mangled = format!("{}::{}::{}", m.name, sname, method.name);
+                                if method.attrs.iter().any(|a| a.name == "naked") {
+                                    if !self.program.machines[mid as usize].smc {
+                                        self.error(
+                                            format!(
+                                                "`#[naked]` state method `{}` on `{}` requires `#[dispatch(patchable)]` on `machine {}`",
+                                                method.name, m.name, m.name
+                                            ),
+                                            method.span,
+                                        );
+                                    }
+                                    let eid = self.register_naked_fn_decl(
+                                        &mangled,
+                                        method,
+                                        Some((mid, sid)),
+                                    );
+                                    self.program
+                                        .naked_state_methods
+                                        .entry((mid, method.name.clone()))
+                                        .or_default()
+                                        .insert(sid, eid);
+                                    continue;
+                                }
+                                let fid = self.register_fn_decl(&mangled, method);
+                                self.program.functions[fid as usize].owner_state = Some((mid, sid));
+                                let bnd_overlay = {
+                                    let mdef = &self.program.machines[mid as usize];
+                                    mdef.enclosing_boundary(sid).and_then(|bsid| {
+                                        mdef.states[bsid as usize]
+                                            .overlay_slot
+                                            .clone()
+                                            .map(|sl| (sl, mdef.states[bsid as usize].name.clone()))
+                                    })
+                                };
+                                if let Some(ovl) = bnd_overlay {
+                                    self.program.functions[fid as usize].overlay_state = Some(ovl);
+                                }
+                                let st =
+                                    &mut self.program.machines[mid as usize].states[sid as usize];
+                                if method.name == "on_enter" {
+                                    st.on_enter = Some(fid);
+                                } else if method.name == "on_exit" {
+                                    st.on_exit = Some(fid);
+                                } else {
+                                    st.methods.insert(method.name.clone(), fid);
+                                }
                             }
                         }
                     }

@@ -755,6 +755,9 @@ impl Checker {
                         }
                     }
                     for ob in &m.on_blocks {
+                        if ob.state_name == "_" {
+                            continue;
+                        }
                         let state_id_opt = self.program.machines[mid as usize]
                             .states
                             .iter()
@@ -777,6 +780,49 @@ impl Checker {
                                     Some((mid, Some(sid), is_hook)),
                                 );
                                 lowerer.lower_fn(method);
+                            }
+                        }
+                    }
+                    // Lower wildcard `on _ { ... }` fallback bodies for leaf states whose slot was
+                    // filled by the wildcard (#243).
+                    let leaf_states: Vec<(u8, String)> = self.program.machines[mid as usize]
+                        .states
+                        .iter()
+                        .filter(|s| s.is_leaf)
+                        .map(|s| (s.id, s.name.clone()))
+                        .collect();
+                    for ob in &m.on_blocks {
+                        if ob.state_name != "_" {
+                            continue;
+                        }
+                        for (sid, sname) in &leaf_states {
+                            let sid = *sid;
+                            for method in &ob.methods {
+                                let mangled = format!("{}::{}::{}", m.name, sname, method.name);
+                                if method.attrs.iter().any(|a| a.name == "naked") {
+                                    if let Some(&(eid, _, _)) =
+                                        self.naked_fn_extern_ids.get(&mangled)
+                                        && !self.program.naked_bodies.contains_key(&eid)
+                                    {
+                                        self.lower_naked_fn_body(
+                                            &mangled,
+                                            method,
+                                            Some((mid, sid)),
+                                        );
+                                    }
+                                    continue;
+                                }
+                                let is_hook = method.name == "on_enter" || method.name == "on_exit";
+                                if let Some(sig) = self.fn_sigs.get(&mangled).cloned()
+                                    && self.program.functions[sig.id as usize].blocks.is_empty()
+                                {
+                                    let mut lowerer = FnLowerer::new(
+                                        self,
+                                        sig.id as usize,
+                                        Some((mid, Some(sid), is_hook)),
+                                    );
+                                    lowerer.lower_fn(method);
+                                }
                             }
                         }
                     }

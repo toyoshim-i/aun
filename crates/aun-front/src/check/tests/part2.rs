@@ -1779,3 +1779,55 @@ fn issue238_preserves_ranged_type_bounds_on_machine_and_struct_field_reads() {
         "unexpected diagnostics: {errs:?}"
     );
 }
+
+#[test]
+fn issue243_multi_state_or_pattern_and_wildcard_on_blocks() {
+    let ok = r#"
+        machine BleTransport {
+            state Disconnected;
+            state Detected;
+            state SendHci;
+            state SendAcl;
+            state PollEvent;
+            state PollAcl;
+
+            on PollEvent | PollAcl {
+                fn can_stage(&self) -> bool { true }
+            }
+            on Disconnected | Detected | SendHci | SendAcl {
+                fn can_stage(&self) -> bool { false }
+            }
+            on PollEvent {
+                fn tag_val(&self) -> u8 { 10u8 }
+            }
+            on _ {
+                fn tag_val(&self) -> u8 { 1u8 }
+            }
+        }
+
+        pub fn main() -> u8 {
+            let mut m: BleTransport = BleTransport::new();
+            let a = if m.can_stage() { 100u8 } else { 0u8 };
+            let b = m.tag_val();
+            m.goto(PollEvent {});
+            let c = if m.can_stage() { 20u8 } else { 0u8 };
+            let d = m.tag_val();
+            a +% b +% c +% d
+        }
+    "#;
+    let prog = crate::compile_str(0, ok).expect("on StateA | StateB and on _ must compile");
+    let mdef = &prog.machines[0];
+    assert_eq!(mdef.states.len(), 6);
+    for st in &mdef.states {
+        assert!(
+            st.methods.contains_key("can_stage"),
+            "state `{}` missing `can_stage`",
+            st.name
+        );
+        assert!(
+            st.methods.contains_key("tag_val"),
+            "state `{}` missing `tag_val`",
+            st.name
+        );
+    }
+}

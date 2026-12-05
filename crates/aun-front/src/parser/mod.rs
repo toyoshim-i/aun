@@ -112,7 +112,10 @@ impl Parser {
         let mut attrs = Vec::new();
         while self.check(&TokenKind::Hash) {
             let start = self.bump().span;
-            if self.expect(&TokenKind::LBracket, "expected `[` after `#`").is_none() {
+            if self
+                .expect(&TokenKind::LBracket, "expected `[` after `#`")
+                .is_none()
+            {
                 break;
             }
             let name = match self.peek_kind().clone() {
@@ -165,7 +168,9 @@ impl Parser {
                     let mut arg = String::new();
                     let mut depth = 0usize;
                     while !self.check(&TokenKind::Eof) {
-                        if depth == 0 && matches!(self.peek_kind(), TokenKind::Comma | TokenKind::RParen) {
+                        if depth == 0
+                            && matches!(self.peek_kind(), TokenKind::Comma | TokenKind::RParen)
+                        {
                             break;
                         }
                         let t = self.bump();
@@ -249,18 +254,24 @@ impl Parser {
             self.bump();
         }
         match self.peek_kind() {
-            TokenKind::Fn => self.parse_fn(attrs, is_pub, is_exported, false).map(Item::Fn),
+            TokenKind::Fn => self
+                .parse_fn(attrs, is_pub, is_exported, false)
+                .map(Item::Fn),
             TokenKind::Unsafe => {
                 self.bump();
                 if !self.check(&TokenKind::Fn) {
                     let span = self.peek().span;
                     self.diagnostics.push(Diagnostic::error(
-                        format!("expected `fn` after `unsafe`, found `{:?}`", self.peek_kind()),
+                        format!(
+                            "expected `fn` after `unsafe`, found `{:?}`",
+                            self.peek_kind()
+                        ),
                         span,
                     ));
                     return None;
                 }
-                self.parse_fn(attrs, is_pub, is_exported, true).map(Item::Fn)
+                self.parse_fn(attrs, is_pub, is_exported, true)
+                    .map(Item::Fn)
             }
             TokenKind::Struct => self.parse_struct(attrs, is_pub).map(Item::Struct),
             TokenKind::Enum => self.parse_enum(attrs, is_pub).map(Item::Enum),
@@ -279,7 +290,9 @@ impl Parser {
             TokenKind::Static => self
                 .parse_static(attrs, is_pub, is_exported, pre_volatile)
                 .map(Item::Static),
-            TokenKind::Const => self.parse_const(attrs, is_pub, is_exported).map(Item::Const),
+            TokenKind::Const => self
+                .parse_const(attrs, is_pub, is_exported)
+                .map(Item::Const),
             TokenKind::Extern => self.parse_extern_asm(attrs).map(Item::ExternAsm),
             TokenKind::Mod => self.parse_mod(attrs, is_pub),
             TokenKind::Use => self.parse_use(attrs, is_pub),
@@ -368,7 +381,10 @@ impl Parser {
         let (ret_ty, ret_reg) = if self.eat(&TokenKind::Arrow) {
             let ty = self.parse_type()?;
             let rreg = if self.eat(&TokenKind::In) {
-                Some(self.expect_ident("expected return register name after `in`")?.0)
+                Some(
+                    self.expect_ident("expected return register name after `in`")?
+                        .0,
+                )
             } else {
                 None
             };
@@ -430,13 +446,18 @@ impl Parser {
             } else {
                 let span = self.peek().span;
                 self.diagnostics.push(Diagnostic::error(
-                    format!("expected `fn` inside `impl` block, found `{:?}`", self.peek_kind()),
+                    format!(
+                        "expected `fn` inside `impl` block, found `{:?}`",
+                        self.peek_kind()
+                    ),
                     span,
                 ));
                 self.bump();
             }
         }
-        let end = self.expect(&TokenKind::RBrace, "expected `}` after `impl` block")?.span;
+        let end = self
+            .expect(&TokenKind::RBrace, "expected `}` after `impl` block")?
+            .span;
         Some(ImplDecl {
             attrs,
             target,
@@ -496,7 +517,10 @@ impl Parser {
                     let sp = self.bump().span;
                     let (sname, _) = self.expect_ident("expected space name")?;
                     let kind = if self.eat(&TokenKind::Colon) {
-                        Some(self.expect_ident("expected space kind (e.g. `xdata`, `sfr`, `bit`)")?.0)
+                        Some(
+                            self.expect_ident("expected space kind (e.g. `xdata`, `sfr`, `bit`)")?
+                                .0,
+                        )
                     } else {
                         None
                     };
@@ -978,7 +1002,13 @@ impl Parser {
                 }
                 TokenKind::On => {
                     self.bump();
-                    let (sname, _) = self.parse_state_path()?;
+                    let mut state_names = Vec::new();
+                    let (first_name, _) = self.parse_state_path()?;
+                    state_names.push(first_name);
+                    while self.eat(&TokenKind::Pipe) {
+                        let (next_name, _) = self.parse_state_path()?;
+                        state_names.push(next_name);
+                    }
                     self.expect(&TokenKind::LBrace, "expected `{`")?;
                     let mut smethods = Vec::new();
                     while !self.check(&TokenKind::RBrace) && !self.check(&TokenKind::Eof) {
@@ -992,11 +1022,13 @@ impl Parser {
                         }
                     }
                     self.expect(&TokenKind::RBrace, "expected `}`")?;
-                    on_blocks.push(OnStateBlock {
-                        state_name: sname,
-                        methods: smethods,
-                        span: start,
-                    });
+                    for sname in state_names {
+                        on_blocks.push(OnStateBlock {
+                            state_name: sname,
+                            methods: smethods.clone(),
+                            span: start,
+                        });
+                    }
                 }
                 TokenKind::Fn | TokenKind::Pub | TokenKind::Unsafe => {
                     let (mpub, mexp) = self.eat_visibility();
@@ -1139,7 +1171,12 @@ impl Parser {
         })
     }
 
-    fn parse_const(&mut self, attrs: Vec<Attr>, is_pub: bool, is_exported: bool) -> Option<ConstDecl> {
+    fn parse_const(
+        &mut self,
+        attrs: Vec<Attr>,
+        is_pub: bool,
+        is_exported: bool,
+    ) -> Option<ConstDecl> {
         let start = self.bump().span; // const
         let (name, _) = self.expect_ident("expected const name")?;
         self.expect(&TokenKind::Colon, "expected `:`")?;
@@ -1204,7 +1241,9 @@ impl Parser {
                 } else {
                     None
                 };
-                let send = self.expect(&TokenKind::Semi, "expected `;` after extern static")?.span;
+                let send = self
+                    .expect(&TokenKind::Semi, "expected `;` after extern static")?
+                    .span;
                 statics.push(ExternStaticDecl {
                     name,
                     is_volatile,
@@ -1232,7 +1271,9 @@ impl Parser {
                 } else {
                     None
                 };
-                let cend = self.expect(&TokenKind::Semi, "expected `;` after extern const")?.span;
+                let cend = self
+                    .expect(&TokenKind::Semi, "expected `;` after extern const")?
+                    .span;
                 statics.push(ExternStaticDecl {
                     name,
                     is_volatile: false,
@@ -1253,7 +1294,10 @@ impl Parser {
                 return None;
             }
             let fstart = self
-                .expect(&TokenKind::Fn, "expected `fn`, `static`, or `const` in `extern \"asm\"`")?
+                .expect(
+                    &TokenKind::Fn,
+                    "expected `fn`, `static`, or `const` in `extern \"asm\"`",
+                )?
                 .span;
             let (name, _) = self.expect_ident("expected extern function name")?;
             self.expect(&TokenKind::LParen, "expected `(`")?;
@@ -1314,8 +1358,7 @@ impl Parser {
                     self.bump();
                     self.expect(&TokenKind::LParen, "expected `(` after `clobbers`")?;
                     while !self.check(&TokenKind::RParen) && !self.check(&TokenKind::Eof) {
-                        let (reg, _) =
-                            self.expect_ident("expected register name in `clobbers`")?;
+                        let (reg, _) = self.expect_ident("expected register name in `clobbers`")?;
                         clobbers.push(reg);
                         if !self.eat(&TokenKind::Comma) {
                             break;
@@ -1329,7 +1372,9 @@ impl Parser {
                 }
             }
             let clobbers = if has_clobbers { Some(clobbers) } else { None };
-            let fend = self.expect(&TokenKind::Semi, "expected `;` after extern fn")?.span;
+            let fend = self
+                .expect(&TokenKind::Semi, "expected `;` after extern fn")?
+                .span;
             fns.push(ExternFnDecl {
                 attrs: item_attrs,
                 name,
@@ -1367,7 +1412,9 @@ impl Parser {
             }
         };
         self.expect(&TokenKind::RParen, "expected `)` after include path")?;
-        let end = self.expect(&TokenKind::Semi, "expected `;` after `include!(...)`")?.span;
+        let end = self
+            .expect(&TokenKind::Semi, "expected `;` after `include!(...)`")?
+            .span;
         Some(Item::Include {
             path,
             span: Span::new(start.file_id, start.start, end.end),
@@ -1429,7 +1476,9 @@ impl Parser {
     fn parse_use(&mut self, attrs: Vec<Attr>, is_pub: bool) -> Option<Item> {
         let start = self.bump().span; // use
         let tree = self.parse_use_tree()?;
-        let end = self.expect(&TokenKind::Semi, "expected `;` after `use`")?.span;
+        let end = self
+            .expect(&TokenKind::Semi, "expected `;` after `use`")?
+            .span;
         Some(Item::Use(UseDecl {
             attrs,
             is_pub,
@@ -1535,10 +1584,7 @@ impl Parser {
         // Parse optional range annotation: `T in a..=b` or `T in a..b`
         // (Only when `in` is followed by an integer literal or `-`, so `extern "asm"` `u8 in A` is untouched.)
         if self.check(&TokenKind::In)
-            && matches!(
-                self.peek_at(1),
-                TokenKind::IntLit { .. } | TokenKind::Minus
-            )
+            && matches!(self.peek_at(1), TokenKind::IntLit { .. } | TokenKind::Minus)
         {
             self.bump(); // `in`
             let min = self.parse_signed_int_lit("expected range lower bound")?;
@@ -1661,7 +1707,10 @@ impl Parser {
                         self.bump(); // :
                     }
                     let ty = self.parse_type()?;
-                    self.expect(&TokenKind::In, "expected `in <REG>` for extern fn ptr parameter")?;
+                    self.expect(
+                        &TokenKind::In,
+                        "expected `in <REG>` for extern fn ptr parameter",
+                    )?;
                     let reg = if self.eat(&TokenKind::Stack) {
                         "stack".to_string()
                     } else {
@@ -1675,7 +1724,10 @@ impl Parser {
                 self.expect(&TokenKind::RParen, "expected `)` in function pointer type")?;
                 let ret = if self.eat(&TokenKind::Arrow) {
                     let rty = self.parse_type()?;
-                    self.expect(&TokenKind::In, "expected `in <REG>` for extern fn ptr return")?;
+                    self.expect(
+                        &TokenKind::In,
+                        "expected `in <REG>` for extern fn ptr return",
+                    )?;
                     let (rreg, _) = self.expect_ident("expected return register")?;
                     Some((Box::new(rty), rreg))
                 } else {
@@ -1745,18 +1797,28 @@ impl Parser {
                 if name == "bcd" && self.eat(&TokenKind::Lt) {
                     let token = self.bump();
                     let TokenKind::IntLit { value, .. } = token.kind else {
-                        self.diagnostics.push(Diagnostic::error("expected decimal digit count in bcd<N>", token.span));
+                        self.diagnostics.push(Diagnostic::error(
+                            "expected decimal digit count in bcd<N>",
+                            token.span,
+                        ));
                         return None;
                     };
                     if !(1..=16).contains(&value) {
-                        self.diagnostics.push(Diagnostic::error("bcd<N> requires 1..=16 decimal digits", token.span));
+                        self.diagnostics.push(Diagnostic::error(
+                            "bcd<N> requires 1..=16 decimal digits",
+                            token.span,
+                        ));
                         return None;
                     }
                     if self.check(&TokenKind::GtEq) {
-                        self.tokens[self.pos].kind=TokenKind::Eq;
-                        self.tokens[self.pos].span.start+=1;
-                    } else { self.expect(&TokenKind::Gt, "expected `>`")?; }
-                    Some(TypeExpr::Bcd { digits: value as u8 })
+                        self.tokens[self.pos].kind = TokenKind::Eq;
+                        self.tokens[self.pos].span.start += 1;
+                    } else {
+                        self.expect(&TokenKind::Gt, "expected `>`")?;
+                    }
+                    Some(TypeExpr::Bcd {
+                        digits: value as u8,
+                    })
                 } else if name == "fixed" && self.eat(&TokenKind::Lt) {
                     let base = self.parse_type()?;
                     self.expect(&TokenKind::Comma, "expected `,` in `fixed<Base, Frac>`")?;
@@ -1809,7 +1871,10 @@ impl Parser {
                         } => u16::try_from(value).unwrap_or(u16::MAX),
                         other => {
                             self.diagnostics.push(Diagnostic::error(
-                                format!("expected Queue capacity integer, found `{:?}`", other.kind),
+                                format!(
+                                    "expected Queue capacity integer, found `{:?}`",
+                                    other.kind
+                                ),
                                 other.span,
                             ));
                             return None;
@@ -1866,5 +1931,4 @@ impl Parser {
             }
         }
     }
-
 }
