@@ -1467,3 +1467,462 @@ pub fn narrow_live_u8_ranged_u16_ivs(func: &mut IrFunction) -> bool {
     }
     any_changed
 }
+
+/// Narrows unrotated `u16` count-up loop induction variables (`for i in 0u16..16u16`) directly
+/// in-place to `u8` when every value `iv_slot` can hold is statically proven in `0..=255` (#239).
+///
+/// Works on unrotated loops (including loops with calls or inner loops, as on MCS-51) without
+/// introducing a second countdown slot. `IndexAddr` uses accept the narrowed `u8` directly; any
+/// remaining `u16` use receives a local `Cast(U8 -> U16)`.
+pub fn narrow_u16_countup_ivs(func: &mut IrFunction) -> bool {
+    if func.blocks.is_empty() {
+        return false;
+    }
+    let u8t = IrType::Int(IntType::U8);
+    let u16t = IrType::Int(IntType::U16);
+    let mut any_changed = false;
+    let mut processed_headers: HashSet<BlockId> = HashSet::new();
+
+    loop {
+        let cfg = Cfg::build(func);
+        let Some(entry_id) = cfg.entry_block() else {
+            break;
+        };
+        let mut by_header: HashMap<BlockId, (Vec<BlockId>, BTreeSet<BlockId>)> = HashMap::new();
+        for lp in cfg.natural_loops() {
+            let entry = by_header
+                .entry(lp.header)
+                .or_insert_with(|| (Vec::new(), BTreeSet::new()));
+            entry.0.push(lp.latch);
+            entry.1.extend(&lp.body);
+        }
+        let mut loops: Vec<(BlockId, BTreeSet<BlockId>)> = by_header
+            .into_iter()
+            .filter_map(|(h, (_, body))| {
+                (h != entry_id && !processed_headers.contains(&h)).then_some((h, body))
+            })
+            .collect();
+        loops.sort_by_key(|(h, body)| (body.len(), *h));
+
+        let Some((header, body)) = loops.into_iter().next() else {
+            break;
+        };
+        processed_headers.insert(header);
+
+        let outside_preds: Vec<BlockId> = cfg
+            .preds(header)
+            .iter()
+            .copied()
+            .filter(|p| !body.contains(p))
+            .collect();
+        if outside_preds.len() != 1 {
+            continue;
+        }
+        let preheader = outside_preds[0];
+        let bb_idx_map: HashMap<BlockId, usize> = func
+            .blocks
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b.id, i))
+            .collect();
+        let (Some(&hdr_idx), Some(&pre_idx)) =
+            (bb_idx_map.get(&header), bb_idx_map.get(&preheader))
+        else {
+            continue;
+        };
+        if !matches!(func.blocks[pre_idx].term, Terminator::Goto(t) if t == header) {
+            continue;
+        }
+        let Terminator::Branch {
+            cond,
+            then_bb,
+            else_bb,
+        } = func.blocks[hdr_idx].term
+        else {
+            continue;
+        };
+        if !body.contains(&then_bb) || body.contains(&else_bb) {
+            continue;
+        }
+
+        let mut defs: HashMap<ValueId, (usize, usize)> = HashMap::new();
+        for (bi, bb) in func.blocks.iter().enumerate() {
+            for (ii, inst) in bb.insts.iter().enumerate() {
+                if let Some(d) = inst.dst() {
+                    defs.insert(d, (bi, ii));
+                }
+            }
+        }
+
+        // Header condition must be `iv < lim` or `iv <= lim` (u16).
+        let Some(&(cmp_bi, cmp_ii)) = defs.get(&cond) else {
+            continue;
+        };
+        if cmp_bi != hdr_idx {
+            continue;
+        }
+        let (cmp_op, cmp_lhs, cmp_rhs) = match &func.blocks[cmp_bi].insts[cmp_ii] {
+            IrInst::BinOp {
+                op: op @ (IrBinOp::Lt | IrBinOp::Le),
+                ty,
+                lhs,
+                rhs,
+                ..
+            } if *ty == u16t => (*op, *lhs, *rhs),
+            _ => continue,
+        };
+        let Some(&(lhs_bi, lhs_ii)) = defs.get(&cmp_lhs) else {
+            continue;
+        };
+        if lhs_bi != hdr_idx {
+            continue;
+        }
+        let IrInst::LoadLocal {
+            slot: iv_slot,
+            ty: lhs_ty,
+            ..
+        } = &func.blocks[lhs_bi].insts[lhs_ii]
+        else {
+            continue;
+        };
+        if *lhs_ty != u16t {
+            continue;
+        }
+        let iv_slot = *iv_slot;
+        let escaped = func.escaped_locals();
+        let Some(slot_idx) = func.locals.iter().position(|l| l.id == iv_slot) else {
+            continue;
+        };
+        if slot_idx < func.param_count || escaped.get(slot_idx).copied().unwrap_or(true) {
+            continue;
+        }
+
+        // Upper bound on `iv` inside the loop body.
+        enum LimSource {
+            Const(i64),
+            ZextU8(ValueId),
+        }
+        let (lim_src, max_in_body): (LimSource, i64) = match defs.get(&cmp_rhs) {
+            Some(&(rbi, rii)) => match &func.blocks[rbi].insts[rii] {
+                IrInst::ConstInt { val, ty, .. } if *ty == u16t && *val >= 0 => {
+                    let max_b = if cmp_op == IrBinOp::Lt {
+                        *val - 1
+                    } else {
+                        *val
+                    };
+                    if max_b > 254 {
+                        continue;
+                    }
+                    (LimSource::Const(*val), max_b.max(0))
+                }
+                IrInst::Cast {
+                    val,
+                    from_ty,
+                    to_ty,
+                    ..
+                } if *from_ty == u8t && *to_ty == u16t && cmp_op == IrBinOp::Lt => {
+                    (LimSource::ZextU8(*val), 254)
+                }
+                _ => continue,
+            },
+            None => continue,
+        };
+
+        // Collect every StoreLocal to `iv_slot` across the entire function.
+        // Require exactly 2: init in `preheader`, and step `iv + step_c` in `body`.
+        let mut all_stores: Vec<(usize, usize, ValueId)> = Vec::new();
+        for (bi, bb) in func.blocks.iter().enumerate() {
+            for (ii, inst) in bb.insts.iter().enumerate() {
+                if let IrInst::StoreLocal { slot, val, .. } = inst
+                    && *slot == iv_slot
+                {
+                    all_stores.push((bi, ii, *val));
+                }
+            }
+        }
+        if all_stores.len() != 2 {
+            continue;
+        }
+        let (init_store, step_store) = if all_stores[0].0 == pre_idx
+            && body.contains(&func.blocks[all_stores[1].0].id)
+        {
+            (all_stores[0], all_stores[1])
+        } else if all_stores[1].0 == pre_idx && body.contains(&func.blocks[all_stores[0].0].id) {
+            (all_stores[1], all_stores[0])
+        } else {
+            continue;
+        };
+
+        // Verify init value is in 0..=255.
+        let init_src: LimSource = match defs.get(&init_store.2) {
+            Some(&(ibi, iii)) => match &func.blocks[ibi].insts[iii] {
+                IrInst::ConstInt { val, ty, .. } if *ty == u16t && (0..=255).contains(val) => {
+                    LimSource::Const(*val)
+                }
+                IrInst::Cast {
+                    val,
+                    from_ty,
+                    to_ty,
+                    ..
+                } if *from_ty == u8t && *to_ty == u16t => LimSource::ZextU8(*val),
+                _ => continue,
+            },
+            None => continue,
+        };
+
+        // Verify step is `LoadLocal(iv_slot) + step_c` with `max_in_body + step_c <= 255`.
+        let Some(&(add_bi, add_ii)) = defs.get(&step_store.2) else {
+            continue;
+        };
+        if add_bi != step_store.0 {
+            continue;
+        }
+        let (step_load_val, step_c) = match &func.blocks[add_bi].insts[add_ii] {
+            IrInst::BinOp {
+                op: IrBinOp::Add,
+                ty,
+                lhs,
+                rhs,
+                ..
+            } if *ty == u16t => {
+                let is_iv_load = |v: &ValueId| {
+                    *v == cmp_lhs
+                        || defs.get(v).is_some_and(|&(bi, ii)| {
+                            (bi == add_bi || bi == hdr_idx)
+                                && matches!(
+                                    func.blocks[bi].insts[ii],
+                                    IrInst::LoadLocal { slot, .. } if slot == iv_slot
+                                )
+                        })
+                };
+                let lhs_is_iv = is_iv_load(lhs);
+                let rhs_is_iv = is_iv_load(rhs);
+                if lhs_is_iv
+                    && let Some(&(cbi, cii)) = defs.get(rhs)
+                    && let IrInst::ConstInt { val, .. } = func.blocks[cbi].insts[cii]
+                    && val >= 1
+                {
+                    (*lhs, val)
+                } else if rhs_is_iv
+                    && let Some(&(cbi, cii)) = defs.get(lhs)
+                    && let IrInst::ConstInt { val, .. } = func.blocks[cbi].insts[cii]
+                    && val >= 1
+                {
+                    (*rhs, val)
+                } else {
+                    continue;
+                }
+            }
+            _ => continue,
+        };
+        if max_in_body + step_c > 255 {
+            continue;
+        }
+
+        // All soundness checks passed! Narrow `iv_slot` from u16 to u8 in-place.
+        func.locals[slot_idx].ty = u8t.clone();
+        let mut next_val = func.next_val;
+        let mut fresh = || {
+            let v = next_val;
+            next_val += 1;
+            v
+        };
+
+        // 1. Rewrite init StoreLocal in preheader.
+        let init_val8 = match init_src {
+            LimSource::Const(c) => {
+                let v = fresh();
+                func.blocks[init_store.0].insts.insert(
+                    init_store.1,
+                    IrInst::ConstInt {
+                        dst: v,
+                        ty: u8t.clone(),
+                        val: c,
+                    },
+                );
+                v
+            }
+            LimSource::ZextU8(v) => v,
+        };
+        let init_store_pos = if matches!(init_src, LimSource::Const(_)) {
+            init_store.1 + 1
+        } else {
+            init_store.1
+        };
+        if let IrInst::StoreLocal { val, ty, .. } =
+            &mut func.blocks[init_store.0].insts[init_store_pos]
+        {
+            *val = init_val8;
+            *ty = u8t.clone();
+        }
+
+        // 2. Rewrite header comparison (`cmp_bi == hdr_idx`).
+        let lim_val8 = match lim_src {
+            LimSource::Const(c) => {
+                let v = fresh();
+                func.blocks[cmp_bi].insts.insert(
+                    cmp_ii,
+                    IrInst::ConstInt {
+                        dst: v,
+                        ty: u8t.clone(),
+                        val: c,
+                    },
+                );
+                v
+            }
+            LimSource::ZextU8(v) => v,
+        };
+        let cmp_pos = if matches!(lim_src, LimSource::Const(_)) {
+            cmp_ii + 1
+        } else {
+            cmp_ii
+        };
+        if let IrInst::BinOp { ty, rhs, .. } = &mut func.blocks[cmp_bi].insts[cmp_pos] {
+            *ty = u8t.clone();
+            *rhs = lim_val8;
+        }
+
+        // 3. Rewrite step add + StoreLocal in `step_store.0`.
+        let step_c8 = fresh();
+        let add_pos = func.blocks[add_bi]
+            .insts
+            .iter()
+            .position(|i| i.dst() == Some(step_store.2))
+            .unwrap();
+        func.blocks[add_bi].insts.insert(
+            add_pos,
+            IrInst::ConstInt {
+                dst: step_c8,
+                ty: u8t.clone(),
+                val: step_c,
+            },
+        );
+        if let IrInst::BinOp { ty, lhs, rhs, .. } = &mut func.blocks[add_bi].insts[add_pos + 1] {
+            *ty = u8t.clone();
+            *lhs = step_load_val;
+            *rhs = step_c8;
+        }
+        for inst in &mut func.blocks[step_store.0].insts {
+            if let IrInst::StoreLocal { slot, val, ty } = inst
+                && *slot == iv_slot
+                && *val == step_store.2
+            {
+                *ty = u8t.clone();
+            }
+        }
+
+        // 4. Rewrite all `LoadLocal { slot: iv_slot }` to `u8`, inserting `Cast(U8 -> U16)` only
+        //    for non-`IndexAddr` uses that still expect `u16` (excluding the narrowed header cmp
+        //    and step add).
+        let mut narrow_loads: HashSet<ValueId> = HashSet::new();
+        for bb in &mut func.blocks {
+            for inst in &mut bb.insts {
+                if let IrInst::LoadLocal { dst, slot, ty } = inst
+                    && *slot == iv_slot
+                {
+                    *ty = u8t.clone();
+                    narrow_loads.insert(*dst);
+                }
+            }
+        }
+        let narrowed_binops: HashSet<ValueId> = HashSet::from([cond, step_store.2]);
+        let mut needs_wide: HashSet<ValueId> = HashSet::new();
+        for bb in &func.blocks {
+            for inst in &bb.insts {
+                if inst.dst().is_some_and(|d| narrowed_binops.contains(&d)) {
+                    continue;
+                }
+                match inst {
+                    IrInst::IndexAddr { base, index, .. } => {
+                        if narrow_loads.contains(base) {
+                            needs_wide.insert(*base);
+                        }
+                        let _ = index; // IndexAddr natively accepts u8!
+                    }
+                    _ => {
+                        inst.for_each_use(|v| {
+                            if narrow_loads.contains(&v) {
+                                needs_wide.insert(v);
+                            }
+                        });
+                    }
+                }
+            }
+            if let Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } = bb.term
+                && narrow_loads.contains(&v)
+            {
+                needs_wide.insert(v);
+            }
+        }
+        if !needs_wide.is_empty() {
+            let mut wide_map: HashMap<ValueId, ValueId> = HashMap::new();
+            for bb in &mut func.blocks {
+                let mut i = 0;
+                while i < bb.insts.len() {
+                    if let IrInst::LoadLocal { dst, slot, .. } = bb.insts[i]
+                        && slot == iv_slot
+                        && needs_wide.contains(&dst)
+                    {
+                        let w = fresh();
+                        wide_map.insert(dst, w);
+                        bb.insts.insert(
+                            i + 1,
+                            IrInst::Cast {
+                                dst: w,
+                                val: dst,
+                                from_ty: u8t.clone(),
+                                to_ty: u16t.clone(),
+                            },
+                        );
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                }
+            }
+            for bb in &mut func.blocks {
+                for inst in &mut bb.insts {
+                    if inst.dst().is_some_and(|d| narrowed_binops.contains(&d)) {
+                        continue;
+                    }
+                    match inst {
+                        IrInst::Cast {
+                            val,
+                            from_ty,
+                            to_ty,
+                            ..
+                        } if *from_ty == u8t && *to_ty == u16t && wide_map.contains_key(val) => {}
+                        IrInst::IndexAddr { base, .. } => {
+                            if let Some(&w) = wide_map.get(base) {
+                                *base = w;
+                            }
+                        }
+                        _ => {
+                            inst.for_each_use_mut(|v| {
+                                if let Some(&w) = wide_map.get(v) {
+                                    *v = w;
+                                }
+                            });
+                        }
+                    }
+                }
+                match &mut bb.term {
+                    Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
+                        if let Some(&w) = wide_map.get(v) {
+                            *v = w;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        func.next_val = next_val;
+        any_changed = true;
+    }
+
+    if any_changed {
+        remove_dead_pure_insts(func);
+    }
+    any_changed
+}

@@ -305,3 +305,68 @@ fn ch559_e2e_issue241_local_in_xdata_and_scalar_data_priority() {
         "unexpected diagnostics: {errs:?}"
     );
 }
+
+#[test]
+fn ch559_e2e_issue239_u8_indexing_and_u16_for_iv_narrowing() {
+    let src = r#"
+        target ch559 : mcs51 {
+            space Data  : data  @ 0x08..0x7F;
+            space IData : idata @ 0x80..0xFF;
+            space XData : xdata @ 0x0000..0x17FF;
+            space Sfr   : sfr   @ 0x80..0xFF;
+            space Bit   : bit   @ 0x80..0xFF;
+            stack IStack @ 0x80..0xFF;
+        }
+
+        static mut IN_BUF: [u8; 16] in XData @ 0x0080;
+        static mut OUT_U8: [u8; 16] in XData @ 0x0100;
+        static mut OUT_U16: [u8; 16] in XData @ 0x0110;
+
+        #[inline(never)]
+        #[export_name = "xor_u8_idx"]
+        pub fn xor_u8_idx(dst: &mut [u8], src: &[u8]) {
+            for i in 0u8..16u8 {
+                dst[i] = src[i] ^ 0x5Au8;
+            }
+        }
+
+        #[inline(never)]
+        #[export_name = "xor_u16_loop"]
+        pub fn xor_u16_loop(dst: &mut [u8], src: &[u8]) {
+            for i in 0u16..16u16 {
+                dst[i] = src[i] ^ 0xA5u8;
+            }
+        }
+
+        pub fn main() {
+            for i in 0u8..16u8 {
+                IN_BUF[i] = i +% 1u8;
+            }
+            xor_u8_idx(&mut OUT_U8, &IN_BUF);
+            xor_u16_loop(&mut OUT_U16, &IN_BUF);
+        }
+    "#;
+
+    for release in [false, true] {
+        let (out, sim) = compile_and_run_ch559(src, 100_000, release);
+        for i in 0..16usize {
+            let v = (i as u8).wrapping_add(1);
+            assert_eq!(sim.memory.xram[0x0100 + i], v ^ 0x5A);
+            assert_eq!(sim.memory.xram[0x0110 + i], v ^ 0xA5);
+        }
+        if release {
+            let fn_start = out
+                .asm_listing
+                .find("xor_u16_loop:")
+                .expect("xor_u16_loop label");
+            let fn_end = out.asm_listing[fn_start + 13..]
+                .find("\nmain:")
+                .map_or(out.asm_listing.len(), |p| fn_start + 13 + p);
+            let fn_asm = &out.asm_listing[fn_start..fn_end];
+            assert!(
+                !fn_asm.contains("subb a, #0x00") && fn_asm.contains("jc xor_u16_loop_bb"),
+                "expected xor_u16_loop to narrow u16 IV to u8 (8-bit fused jc, no 16-bit high-byte subb):\n{fn_asm}"
+            );
+        }
+    }
+}

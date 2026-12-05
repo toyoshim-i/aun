@@ -45,6 +45,7 @@ pub fn optimize_common_mir_loops(program: &mut IrProgram, is_release: bool) {
         sink_cold_guard_spills_with_context(func, structs, machines, globals);
         sink_cold_loads_with_context(func, structs, machines, globals);
         rotate_counted_loops(func);
+        narrow_u16_countup_ivs(func);
         convert_trip_counters_to_countdown(func);
         convert_u16_countup_to_countdown(func);
         narrow_constant_countdowns(func);
