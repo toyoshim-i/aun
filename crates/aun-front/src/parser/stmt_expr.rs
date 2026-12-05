@@ -272,6 +272,12 @@ impl Parser {
         } else {
             None
         };
+        let space = if self.eat(&TokenKind::In) {
+            let (sp, _) = self.expect_ident("expected memory space name after `in`")?;
+            Some(sp)
+        } else {
+            None
+        };
         self.expect(&TokenKind::Eq, "expected `=` in `let` binding")?;
         let init = self.parse_expr(0)?;
         let end = self
@@ -281,6 +287,7 @@ impl Parser {
             mutable,
             name,
             ty,
+            space,
             init,
             span: Span::new(start.file_id, start.start, end.end),
         })

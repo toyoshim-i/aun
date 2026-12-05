@@ -649,9 +649,19 @@ impl<'a> FnLowerer<'a> {
                 mutable,
                 name,
                 ty,
+                space,
                 init,
                 span,
             } => {
+                if let Some(sp) = space.as_deref()
+                    && self.checker.program.target.is_some()
+                    && self.checker.resolve_addr_space(sp).is_none()
+                {
+                    self.checker.error(
+                        format!("unknown target space `{sp}` on local `{name}`"),
+                        *span,
+                    );
+                }
                 // Built-in sequential byte-stream cursors: `Cursor::new(buf)` / `CursorMut::new(buf)` (#189).
                 if let ExprKind::Call { callee, args } = &init.kind
                     && let ExprKind::Path(segs) = &callee.kind
@@ -830,6 +840,13 @@ impl<'a> FnLowerer<'a> {
                 };
                 if let Some(agg_ty) = direct_agg_ty {
                     let slot = self.alloc_local_slot(name.clone(), agg_ty.clone(), *mutable);
+                    if let Some(sp) = space {
+                        let fid = self.func().id;
+                        self.checker
+                            .program
+                            .local_spaces
+                            .insert((fid, slot), sp.clone());
+                    }
                     let dst_addr = self.fresh_val();
                     self.emit(IrInst::AddrLocal {
                         dst: dst_addr,
@@ -868,6 +885,13 @@ impl<'a> FnLowerer<'a> {
                     (raw_val, init_ty)
                 };
                 let slot = self.alloc_local(name.clone(), final_ty.clone(), *mutable);
+                if let Some(sp) = space {
+                    let fid = self.func().id;
+                    self.checker
+                        .program
+                        .local_spaces
+                        .insert((fid, slot), sp.clone());
+                }
                 if let Some(r) = declared_range {
                     self.local_ranges.insert(slot, r);
                 } else if !*mutable && let Some(&r) = self.val_ranges.get(&val) {

@@ -552,6 +552,7 @@ fn color_data_locals(
     program: &IrProgram,
     func: &IrFunction,
     escaped: &[bool],
+    demote_non_scalars: bool,
 ) -> (HashMap<SlotId, (bool, u16)>, u16, u16) {
     let n_locals = func.locals.len();
     let n_blocks = func.blocks.len();
@@ -576,7 +577,16 @@ fn color_data_locals(
     for (si, sl) in func.locals.iter().enumerate() {
         let sz = program.type_size(&sl.ty).max(1);
         let esc = escaped.get(si).copied().unwrap_or(false);
-        let is_data_eligible = !esc
+        let explicit_xdata = program
+            .local_spaces
+            .get(&(func.id, sl.id))
+            .is_some_and(|s| s.eq_ignore_ascii_case("xdata"));
+        let demoted = demote_non_scalars
+            && (matches!(sl.ty, IrType::Array { .. } | IrType::Struct(_))
+                || (sz >= 4 && si >= func.param_count));
+        let is_data_eligible = !explicit_xdata
+            && !demoted
+            && !esc
             && sz <= 4
             && !matches!(
                 sl.ty,
@@ -1535,13 +1545,14 @@ pub fn compute_layout(program: &IrProgram, code_origin: u16) -> Result<Mcs51Layo
     let mut fn_val_rel: Vec<HashMap<ValueId, (RelRegion, u16)>> =
         vec![HashMap::new(); program.functions.len()];
 
+    let mut fn_vsizes: Vec<Vec<u16>> = vec![Vec::new(); program.functions.len()];
     for f in &program.functions {
         if f.is_test || f.blocks.is_empty() {
             continue;
         }
         let fid = f.id as usize;
         let escaped = f.escaped_locals();
-        let (local_colored, d_off, x_off) = color_data_locals(program, f, &escaped);
+        let (local_colored, d_off, x_off) = color_data_locals(program, f, &escaped, false);
         for sl in &f.locals {
             let sz = program.type_size(&sl.ty).max(1);
             if let Some(&(is_data, off)) = local_colored.get(&sl.id) {
@@ -1761,8 +1772,9 @@ pub fn compute_layout(program: &IrProgram, code_origin: u16) -> Result<Mcs51Layo
             }
         }
         let (colored, next_d, next_x) = color_ssa_values(f, &vsizes, d_off, x_off);
+        fn_vsizes[fid] = vsizes;
         for (vid, (is_data, off)) in colored {
-            let vsz = vsizes[vid as usize];
+            let vsz = fn_vsizes[fid][vid as usize];
             fn_val_rel[fid].insert(
                 vid,
                 (
@@ -1901,8 +1913,9 @@ pub fn compute_layout(program: &IrProgram, code_origin: u16) -> Result<Mcs51Layo
             nodes: topo.clone(),
             callees: &fn_callees,
         };
-        let d_offsets = tree.compute_call_graph_frames(reach_set, &uchiguri_data_sizes, program);
-        let d_total = d_offsets
+        let mut d_offsets =
+            tree.compute_call_graph_frames(reach_set, &uchiguri_data_sizes, program);
+        let mut d_total = d_offsets
             .iter()
             .map(|(&fid, &s)| s + uchiguri_data_sizes[fid])
             .max()
@@ -1912,10 +1925,66 @@ pub fn compute_layout(program: &IrProgram, code_origin: u16) -> Result<Mcs51Layo
         // only spill remaining bytes into XData (#222).
         let data_budget_end = (data_range.1 + 1).min(idata_budget_end);
         let data_avail = data_budget_end.saturating_sub(data_frame_cursor);
+        let idata_avail = idata_budget_end.saturating_sub(idata_frame_cursor);
+
+        // If Data+IData would overflow into XData, demote non-scalar locals (arrays/structs) and
+        // 4-byte non-parameter locals to the Uchiguri XData overlay frame first so hot 1-2 byte
+        // scalar locals remain in Data/IData (#241).
+        if d_total > data_avail + idata_avail {
+            for &fid in topo {
+                let f = &program.functions[fid];
+                if f.is_test || f.blocks.is_empty() || f.is_reentrant {
+                    continue;
+                }
+                let escaped = f.escaped_locals();
+                let (local_colored, d_off, x_off) = color_data_locals(program, f, &escaped, true);
+                fn_slot_rel[fid].clear();
+                for sl in &f.locals {
+                    let sz = program.type_size(&sl.ty).max(1);
+                    if let Some(&(is_data, off)) = local_colored.get(&sl.id) {
+                        fn_slot_rel[fid].insert(
+                            sl.id,
+                            (
+                                if is_data {
+                                    RelRegion::Data(off)
+                                } else {
+                                    RelRegion::XData(off)
+                                },
+                                sz,
+                            ),
+                        );
+                    }
+                }
+                let (colored, next_d, next_x) = color_ssa_values(f, &fn_vsizes[fid], d_off, x_off);
+                fn_val_rel[fid].clear();
+                for (vid, (is_data, off)) in colored {
+                    let vsz = fn_vsizes[fid][vid as usize];
+                    fn_val_rel[fid].insert(
+                        vid,
+                        (
+                            if is_data {
+                                RelRegion::Data(off)
+                            } else {
+                                RelRegion::XData(off)
+                            },
+                            vsz,
+                        ),
+                    );
+                }
+                uchiguri_data_sizes[fid] = next_d;
+                uchiguri_xdata_sizes[fid] = next_x;
+            }
+            d_offsets = tree.compute_call_graph_frames(reach_set, &uchiguri_data_sizes, program);
+            d_total = d_offsets
+                .iter()
+                .map(|(&fid, &s)| s + uchiguri_data_sizes[fid])
+                .max()
+                .unwrap_or(0);
+        }
+
         let data_in_iram = d_total.min(data_avail);
         let rem_after_data = d_total.saturating_sub(data_in_iram);
 
-        let idata_avail = idata_budget_end.saturating_sub(idata_frame_cursor);
         let data_in_idata = rem_after_data.min(idata_avail);
         let data_overflow = rem_after_data.saturating_sub(data_in_idata);
 

@@ -708,6 +708,8 @@ pub struct IrProgram {
     pub fn_opt_goals: HashMap<u32, OptGoal>,
     /// Explicit `#[specialize(param, ...)]` parameter slot indices per function (#191).
     pub specialize_params: HashMap<u32, Vec<usize>>,
+    /// Explicit local memory-space annotations (`let x: T in Space = ...`): `(fn_id, slot_id) -> space_name` (#241).
+    pub local_spaces: HashMap<(u32, SlotId), String>,
     /// Optional binary-image entry function pinned at `code_origin` (`#[entry]` or `aun.toml` `entry_fn`).
     pub entry_fn: Option<u32>,
 }

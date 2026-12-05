@@ -26,7 +26,10 @@ pub enum Item {
     Static(StaticDecl),
     Const(ConstDecl),
     ExternAsm(ExternAsmBlock),
-    Include { path: String, span: Span },
+    Include {
+        path: String,
+        span: Span,
+    },
     Mod {
         attrs: Vec<Attr>,
         is_pub: bool,
@@ -291,10 +294,21 @@ pub enum TypeExpr {
     Unit,
     Never,
     Named(String),
-    Fixed { base: Box<TypeExpr>, frac_bits: u8 },
-    Bcd { digits: u8 },
-    Ref { mutable: bool, inner: Box<TypeExpr> },
-    VolatileRef { mutable: bool, inner: Box<TypeExpr> },
+    Fixed {
+        base: Box<TypeExpr>,
+        frac_bits: u8,
+    },
+    Bcd {
+        digits: u8,
+    },
+    Ref {
+        mutable: bool,
+        inner: Box<TypeExpr>,
+    },
+    VolatileRef {
+        mutable: bool,
+        inner: Box<TypeExpr>,
+    },
     FnPtr {
         params: Vec<(TypeExpr, String)>,
         ret: Option<(Box<TypeExpr>, String)>,
@@ -303,10 +317,22 @@ pub enum TypeExpr {
         clobbers: Option<Vec<String>>,
     },
     ConstSlice(Box<TypeExpr>),
-    Slice { mutable: bool, inner: Box<TypeExpr> },
-    Array { elem: Box<TypeExpr>, len: u16 },
-    Pool { elem: Box<TypeExpr>, capacity: u16 },
-    Queue { elem: Box<TypeExpr>, capacity: u16 },
+    Slice {
+        mutable: bool,
+        inner: Box<TypeExpr>,
+    },
+    Array {
+        elem: Box<TypeExpr>,
+        len: u16,
+    },
+    Pool {
+        elem: Box<TypeExpr>,
+        capacity: u16,
+    },
+    Queue {
+        elem: Box<TypeExpr>,
+        capacity: u16,
+    },
     Handle(Box<TypeExpr>),
     Infer,
     Ranged {
@@ -329,6 +355,7 @@ pub enum Stmt {
         mutable: bool,
         name: String,
         ty: Option<TypeExpr>,
+        space: Option<String>,
         init: Expr,
         span: Span,
     },
@@ -429,26 +456,56 @@ pub enum StructLitRest {
 
 #[derive(Debug, Clone)]
 pub enum ExprKind {
-    IntLit { value: u64, suffix: Option<String> },
-    FixedLit { text: String, suffix: Option<String> },
+    IntLit {
+        value: u64,
+        suffix: Option<String>,
+    },
+    FixedLit {
+        text: String,
+        suffix: Option<String>,
+    },
     BoolLit(bool),
     ByteLit(u8),
     StrLit(String),
     ByteStrLit(Vec<u8>),
     Ident(String),
     Path(Vec<String>),
-    BcdFrom { digits: u8, bytes: Box<Expr> },
-    Unary { op: UnaryOp, expr: Box<Expr> },
-    Binary { op: BinOp, mode: ArithMode, lhs: Box<Expr>, rhs: Box<Expr> },
+    BcdFrom {
+        digits: u8,
+        bytes: Box<Expr>,
+    },
+    Unary {
+        op: UnaryOp,
+        expr: Box<Expr>,
+    },
+    Binary {
+        op: BinOp,
+        mode: ArithMode,
+        lhs: Box<Expr>,
+        rhs: Box<Expr>,
+    },
     Cast {
         expr: Box<Expr>,
         ty: TypeExpr,
         mode: CastMode,
     },
-    Call { callee: Box<Expr>, args: Vec<Expr> },
-    MethodCall { receiver: Box<Expr>, method: String, args: Vec<Expr> },
-    Field { base: Box<Expr>, field: String },
-    Index { base: Box<Expr>, index: Box<Expr> },
+    Call {
+        callee: Box<Expr>,
+        args: Vec<Expr>,
+    },
+    MethodCall {
+        receiver: Box<Expr>,
+        method: String,
+        args: Vec<Expr>,
+    },
+    Field {
+        base: Box<Expr>,
+        field: String,
+    },
+    Index {
+        base: Box<Expr>,
+        index: Box<Expr>,
+    },
     SliceIndex {
         base: Box<Expr>,
         start: Option<Box<Expr>>,
@@ -461,10 +518,19 @@ pub enum ExprKind {
         rest: StructLitRest,
     },
     ArrayLit(Vec<Expr>),
-    ArrayRepeat { val: Box<Expr>, len: u16 },
-    Ref { mutable: bool, expr: Box<Expr> },
+    ArrayRepeat {
+        val: Box<Expr>,
+        len: u16,
+    },
+    Ref {
+        mutable: bool,
+        expr: Box<Expr>,
+    },
     Deref(Box<Expr>),
-    Match { scrutinee: Box<Expr>, arms: Vec<(Expr, Expr)> },
+    Match {
+        scrutinee: Box<Expr>,
+        arms: Vec<(Expr, Expr)>,
+    },
     If {
         cond: Box<Expr>,
         then_block: Block,
@@ -489,7 +555,9 @@ pub enum ExprKind {
         expr: Box<Expr>,
         segments: Vec<String>,
     },
-    Assert { cond: Box<Expr> },
+    Assert {
+        cond: Box<Expr>,
+    },
     InlineAsm {
         template: String,
         inputs: Vec<AsmOperand>,

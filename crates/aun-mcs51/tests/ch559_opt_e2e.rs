@@ -245,3 +245,63 @@ fn ch559_e2e_issue232_cse_slice_ptr_dptr_fusion() {
         }
     }
 }
+
+#[test]
+fn ch559_e2e_issue241_local_in_xdata_and_scalar_data_priority() {
+    let src = r#"
+        target ch559 : mcs51 {
+            space Data  : data  @ 0x08..0x7F;
+            space IData : idata @ 0x80..0xFF;
+            space XData : xdata @ 0x0000..0x17FF;
+            space Sfr   : sfr   @ 0x80..0xFF;
+            space Bit   : bit   @ 0x80..0xFF;
+            stack IStack @ 0x80..0xFF;
+        }
+
+        static mut OUT_X: [u8; 4] in XData @ 0x0100;
+
+        #[inline(never)]
+        fn fill_and_sum(seed: u8) -> u8 {
+            let mut tmp: [u8; 16] in XData = [0u8; 16];
+            let mut tag: u8 in XData = seed +% 1u8;
+            let mut i: u8 = 0u8;
+            while i < 16u8 {
+                tmp[i] = seed +% i;
+                i = i +% 1u8;
+            }
+            tmp[0] +% tmp[15] +% tag
+        }
+
+        pub fn main() {
+            OUT_X[0] = fill_and_sum(10u8);
+        }
+    "#;
+
+    for release in [false, true] {
+        let (_out, sim) = compile_and_run_ch559(src, 100_000, release);
+        // 10 + 25 + 11 = 46
+        assert_eq!(
+            sim.memory.xram[0x0100], 46,
+            "local in XData mismatch (release={release})"
+        );
+    }
+
+    // Reject unknown space on local binding.
+    let bad = r#"
+        target ch559 : mcs51 {
+            space Data  : data  @ 0x08..0x7F;
+            space XData : xdata @ 0x0000..0x17FF;
+            stack IStack @ 0x80..0xFF;
+        }
+        pub fn main() {
+            let x: u8 in Bogus = 1u8;
+            let _ = x;
+        }
+    "#;
+    let errs = aun_front::compile_str(0, bad).expect_err("unknown local space must fail");
+    assert!(
+        errs.iter()
+            .any(|d| d.message.contains("unknown target space `Bogus`")),
+        "unexpected diagnostics: {errs:?}"
+    );
+}
