@@ -161,7 +161,6 @@ pub fn specialize_call_contexts(program: &mut IrProgram, cfg: &OptConfig) -> usi
             || f.interrupt_source.is_some()
             || program.is_isr_root(f)
             || f.owner_state.is_some()
-            || f.overlay_state.is_some()
             || f.param_count == 0
             || (!is_explicit && program.fn_opt_goal(f.id) != OptGoal::Speed)
             || fn_inst_count(program, fid)
@@ -619,5 +618,26 @@ mod tests {
             created_size, 0,
             "size mode must suppress specialization clones"
         );
+    }
+
+    #[test]
+    fn specializes_overlay_function_preserving_overlay_state() {
+        let mut callee = make_branching_callee();
+        callee.overlay_state = Some(("Stage3".into(), "Game::Play::Stage3".into()));
+        let mut prog = IrProgram {
+            functions: vec![callee, make_caller()],
+            opt_goal: OptGoal::Size,
+            ..Default::default()
+        };
+        prog.specialize_params.insert(0, vec![0]);
+        let created = specialize_call_contexts(&mut prog, &OptConfig::default());
+        assert_eq!(
+            created, 2,
+            "explicit #[specialize] on #[overlay] fn must create 2 specialized clones"
+        );
+        let expected_ovl = Some(("Stage3".to_string(), "Game::Play::Stage3".to_string()));
+        assert_eq!(prog.functions[2].overlay_state, expected_ovl);
+        assert_eq!(prog.functions[3].overlay_state, expected_ovl);
+        verify_program(&prog).expect("specialized overlay program must verify");
     }
 }

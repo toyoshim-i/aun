@@ -1314,6 +1314,15 @@ impl Checker {
                                 continue;
                             }
                             let fid = self.register_fn_decl(&mangled, method);
+                            if self.program.specialize_params.contains_key(&fid) {
+                                self.error(
+                                    format!(
+                                        "state method `{}` on `{}` cannot use `#[specialize(...)]`",
+                                        method.name, m.name
+                                    ),
+                                    method.span,
+                                );
+                            }
                             self.program.functions[fid as usize].owner_state = Some((mid, sid));
                             let bnd_overlay = {
                                 let mdef = &self.program.machines[mid as usize];
@@ -1410,6 +1419,15 @@ impl Checker {
                                     continue;
                                 }
                                 let fid = self.register_fn_decl(&mangled, method);
+                                if self.program.specialize_params.contains_key(&fid) {
+                                    self.error(
+                                        format!(
+                                            "state method `{}` on `{}` cannot use `#[specialize(...)]`",
+                                            method.name, m.name
+                                        ),
+                                        method.span,
+                                    );
+                                }
                                 self.program.functions[fid as usize].owner_state = Some((mid, sid));
                                 let bnd_overlay = {
                                     let mdef = &self.program.machines[mid as usize];

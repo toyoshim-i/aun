@@ -1875,3 +1875,28 @@ fn issue242_enum_from_u8_checked_saturating_casts_and_bits_struct_enum_fields() 
         "unexpected diagnostics: {errs:?}"
     );
 }
+
+#[test]
+fn issue244_rejects_specialize_on_state_method() {
+    let bad = r#"
+        machine M {
+            state A;
+            on A {
+                #[specialize(flag)]
+                fn tick(&self, flag: bool) -> u8 {
+                    if flag { 1u8 } else { 0u8 }
+                }
+            }
+        }
+        pub fn main() -> u8 {
+            let m: M = M::new();
+            m.tick(true)
+        }
+    "#;
+    let errs = crate::compile_str(0, bad).expect_err("#[specialize] on state method must error");
+    assert!(
+        errs.iter()
+            .any(|d| d.message.contains("cannot use `#[specialize(...)]`")),
+        "unexpected diagnostics: {errs:?}"
+    );
+}
