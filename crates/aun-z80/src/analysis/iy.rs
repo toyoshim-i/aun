@@ -41,7 +41,7 @@ pub(super) fn can_use_iy_in_fn(program: &IrProgram, func: &IrFunction) -> bool {
 pub(super) fn detect_iy_local_slot(
     program: &IrProgram,
     func: &IrFunction,
-    ix_slot: Option<SlotId>,
+    ix_slots: &HashSet<SlotId>,
     ix_param_alias_slots: &HashMap<SlotId, i8>,
     ix_static_elem: Option<&IxStaticElem>,
 ) -> Option<(SlotId, ValueId)> {
@@ -99,7 +99,7 @@ pub(super) fn detect_iy_local_slot(
         if s_idx < func.param_count
             || escaped.get(s_idx).copied().unwrap_or(false)
             || program.type_size(&local.ty) != 2
-            || ix_slot == Some(slot)
+            || ix_slots.contains(&slot)
             || ix_param_alias_slots.contains_key(&slot)
             || ix_static_elem.is_some_and(|ise| ise.alias_slots.contains_key(&slot))
             || store_counts.get(&slot).copied() != Some(1)
@@ -291,7 +291,7 @@ pub(super) fn detect_iy_stepped_slot(
     program: &IrProgram,
     func: &IrFunction,
     byte_copy_loops: &[ByteCopyLoop],
-    ix_slot: Option<SlotId>,
+    ix_slots: &HashSet<SlotId>,
     ix_param_alias_slots: &HashMap<SlotId, i8>,
     ix_static_elem: Option<&IxStaticElem>,
 ) -> Option<SlotId> {
@@ -319,7 +319,7 @@ pub(super) fn detect_iy_stepped_slot(
         let local = &func.locals[s];
         let cslot = s as SlotId;
         if escaped.get(s).copied().unwrap_or(false)
-            || ix_slot == Some(cslot)
+            || ix_slots.contains(&cslot)
             || ix_param_alias_slots.contains_key(&cslot)
             || ix_static_elem.is_some_and(|ise| ise.alias_slots.contains_key(&cslot))
             || byte_copy_loops
@@ -755,7 +755,7 @@ pub(super) fn detect_iy_fn_ptr(
 pub(super) fn detect_iy_bb_ptrs(
     program: &IrProgram,
     func: &IrFunction,
-    ix_slot: Option<SlotId>,
+    ix_slots: &HashSet<SlotId>,
     ix_param_alias_slots: &HashMap<SlotId, i8>,
     ix_static_elem: Option<&IxStaticElem>,
     ix_inner_region: Option<&IxInnerRegion>,
@@ -789,7 +789,7 @@ pub(super) fn detect_iy_bb_ptrs(
                     }
                     IrInst::AddrLocal { dst, slot } => {
                         changed |= fn_const_addr_vals.insert(*dst);
-                        if ix_slot == Some(*slot) || ix_param_alias_slots.contains_key(slot) {
+                        if ix_slots.contains(slot) || ix_param_alias_slots.contains_key(slot) {
                             changed |= fn_ix_param_addr_vals.insert(*dst);
                         }
                     }
@@ -805,7 +805,7 @@ pub(super) fn detect_iy_bb_ptrs(
                         }
                     }
                     IrInst::LoadLocal { dst, slot, .. }
-                        if ix_slot == Some(*slot) || ix_param_alias_slots.contains_key(slot) =>
+                        if ix_slots.contains(slot) || ix_param_alias_slots.contains_key(slot) =>
                     {
                         changed |= fn_ix_vals.insert(*dst);
                     }

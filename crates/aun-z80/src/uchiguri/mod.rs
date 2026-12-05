@@ -1234,7 +1234,6 @@ fn color_fn_locals(
         }
     }
 
-    let ix_slot = fa.ix_slot();
     let reg_p1 = fa.uses_reg_param1;
     let reg_p2 = fa.uses_reg_param2;
     let is_extra_reg_param = |s: usize| fa.extra_reg_params.iter().any(|&(p, _)| p == s);
@@ -1245,7 +1244,7 @@ fn color_fn_locals(
             s == 0 || (s == 1 && reg_p1) || (s == 2 && reg_p2) || is_extra_reg_param(s);
         if is_reg_param
             && !addr_escaped[s]
-            && ix_slot != Some(s as SlotId)
+            && !fa.is_ix_slot(s as SlotId)
             && fa.reg_alloc.slot_reg(s as SlotId).is_none()
         {
             min_pos[s] = Some(0);
@@ -1318,7 +1317,7 @@ fn color_fn_locals(
 
     for (s, local) in func.locals.iter().enumerate() {
         let sz = program.type_size(&local.ty).max(1);
-        if ix_slot == Some(s as SlotId)
+        if fa.is_ix_slot(s as SlotId)
             || fa.iy_local_slot.is_some_and(|(is, _)| is == s as SlotId)
             || fa.iy_stepped_slot == Some(s as SlotId)
             || fa.is_ix_alias_slot(s as SlotId)
@@ -1402,10 +1401,12 @@ fn color_fn_scratch(
     let mut last_use_same_bb: Vec<Option<usize>> = vec![None; nv];
     let mut cross_block: Vec<bool> = vec![false; nv];
 
-    let ix_slot = if fa.uses_iy_inner_region() {
-        fa.ix_param_slot
-    } else {
-        fa.ix_slot()
+    let is_ix_slot_here = |slot: SlotId| -> bool {
+        if fa.uses_iy_inner_region() {
+            fa.ix_param_slot == Some(slot)
+        } else {
+            fa.is_ix_slot(slot)
+        }
     };
     let mut ix_vals: HashMap<ValueId, i8> = HashMap::new();
     let mut inner_ix_vals: HashMap<ValueId, i8> = HashMap::new();
@@ -1509,7 +1510,7 @@ fn color_fn_scratch(
                                     &empty_skip,
                                 )
                             }
-                        } else if ix_slot == Some(*slot) {
+                        } else if is_ix_slot_here(*slot) {
                             ix_param_addr_vals.insert(d, 0);
                             true
                         } else if let Some(disp) = fa.ix_alias_slot_disp(*slot) {
@@ -1590,7 +1591,7 @@ fn color_fn_scratch(
                                 }
                                 aliased
                             }
-                        } else if ix_slot == Some(*slot) {
+                        } else if is_ix_slot_here(*slot) {
                             ix_vals.insert(d, 0);
                             true
                         } else if let Some(disp) = fa.ix_alias_slot_disp(*slot) {
@@ -1764,7 +1765,7 @@ fn color_fn_scratch(
                                 ii,
                                 d,
                                 fused_cmp_dsts,
-                                fa.ix_local_slot,
+                                fa,
                             )
                         {
                             ix_loaded_vals.insert(d);
@@ -1838,7 +1839,7 @@ fn color_fn_scratch(
                                 ii,
                                 d,
                                 fused_cmp_dsts,
-                                fa.ix_local_slot,
+                                fa,
                             )
                         {
                             ix_loaded_vals.insert(d);

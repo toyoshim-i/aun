@@ -234,7 +234,7 @@ pub(super) fn detect_scan_loops(
         {
             continue;
         }
-        let ptr_is_ix = fa.ix_local_slot == Some(ptr_slot);
+        let ptr_is_ix = fa.is_ix_local_slot(ptr_slot);
         let ptr_addr = if ptr_is_ix {
             0
         } else {
@@ -1285,9 +1285,7 @@ pub(super) fn inst_preserves_de(
         | IrInst::AddrFn { .. } => true,
         IrInst::LoadLocal { ty, .. } => program.type_size(ty) <= 2,
         IrInst::StoreLocal { slot, ty, .. } => {
-            program.type_size(ty) <= 2
-                && fa.ix_local_slot != Some(*slot)
-                && !fa.is_ix_alias_slot(*slot)
+            program.type_size(ty) <= 2 && !fa.is_ix_local_slot(*slot) && !fa.is_ix_alias_slot(*slot)
         }
         IrInst::FieldAddr {
             base, byte_offset, ..
@@ -1363,7 +1361,6 @@ pub(super) fn collect_bb_bitpack_plans(
     program: &IrProgram,
     func: &IrFunction,
     fa: &crate::analysis::FnAnalysis,
-    ix_slot: Option<SlotId>,
     val_offsets: &[u16],
     fn_consts: &HashMap<ValueId, i64>,
     fused_cmp_dsts: &BTreeSet<ValueId>,
@@ -1394,7 +1391,7 @@ pub(super) fn collect_bb_bitpack_plans(
         }
         match inst {
             IrInst::AddrLocal { dst, slot } => {
-                if !in_inner && ix_slot == Some(*slot) {
+                if !in_inner && fa.is_ix_slot(*slot) {
                     ix_param_addr_vals.insert(*dst, 0);
                 } else if !in_inner && let Some(disp) = fa.ix_alias_slot_disp(*slot) {
                     ix_param_addr_vals.insert(*dst, disp);
@@ -1405,7 +1402,7 @@ pub(super) fn collect_bb_bitpack_plans(
             IrInst::AddrGlobal { dst, .. } | IrInst::AddrFn { dst, .. } => {
                 known_const_or_rom.insert(*dst);
             }
-            IrInst::LoadLocal { dst, slot, .. } if !in_inner && ix_slot == Some(*slot) => {
+            IrInst::LoadLocal { dst, slot, .. } if !in_inner && fa.is_ix_slot(*slot) => {
                 known_ix_disp.insert(*dst, 0);
             }
             IrInst::LoadLocal { dst, slot, .. }

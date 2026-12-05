@@ -358,7 +358,7 @@ pub(crate) fn can_alias_ix_load(
     inst_idx: usize,
     dst: ValueId,
     fused_cmp_dsts: &BTreeSet<ValueId>,
-    ix_local_slot: Option<SlotId>,
+    fa: &FnAnalysis,
 ) -> bool {
     for (i, bb) in func.blocks.iter().enumerate() {
         if i != bb_idx && bb_uses_val(bb, dst) {
@@ -476,7 +476,7 @@ pub(crate) fn can_alias_ix_load(
     };
     for inst in &bb.insts[inst_idx + 1..end_idx] {
         match inst {
-            IrInst::StoreLocal { slot, .. } if ix_local_slot == Some(*slot) => return false,
+            IrInst::StoreLocal { slot, .. } if fa.is_ix_local_slot(*slot) => return false,
             IrInst::StorePtr { .. }
             | IrInst::MemSet { .. }
             | IrInst::MemCopy { .. }

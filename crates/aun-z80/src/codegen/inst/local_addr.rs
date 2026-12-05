@@ -20,7 +20,6 @@ impl<'a> EmitCtx<'a> {
         inst_idx: usize,
         inst: &IrInst,
     ) -> Result<(), String> {
-        let ix_slot = self.fa.ix_slot();
         let fused_cmp_dsts = &self.fa.fused_cmp_dsts;
         let val_sizes = &self.fa.val_sizes;
         match inst {
@@ -438,7 +437,7 @@ impl<'a> EmitCtx<'a> {
                         self.record_outer_ix_addr(*dst, disp);
                         return Ok(());
                     }
-                } else if ix_slot == Some(*slot) {
+                } else if self.fa.is_ix_slot(*slot) {
                     self.record_ix_addr(bb_idx, inst_idx, *dst, 0);
                     return Ok(());
                 } else if let Some(disp) = self.fa.ix_alias_slot_disp(*slot) {
@@ -613,7 +612,7 @@ impl<'a> EmitCtx<'a> {
                 {
                     return Ok(());
                 }
-                if self.fa.ix_local_slot == Some(*slot) || self.fa.iy_stepped_slot == Some(*slot) {
+                if self.fa.is_ix_local_slot(*slot) || self.fa.iy_stepped_slot == Some(*slot) {
                     let use_iy =
                         self.fa.iy_stepped_slot == Some(*slot) || self.fa.uses_iy_inner_region();
                     if !use_iy
@@ -933,7 +932,7 @@ impl<'a> EmitCtx<'a> {
                         self.outer_ix_param_addr_vals.insert(*dst, disp);
                         return Ok(());
                     }
-                } else if ix_slot == Some(*slot) {
+                } else if self.fa.is_ix_slot(*slot) {
                     self.ix_param_addr_vals.insert(*dst, 0);
                     return Ok(());
                 } else if let Some(disp) = self.fa.ix_alias_slot_disp(*slot) {
@@ -1242,7 +1241,7 @@ impl<'a> EmitCtx<'a> {
                             .checked_add(byte_off as i32)
                             .filter(|&d| (-128..=125).contains(&d))
                     {
-                        let same_ix_epoch = if let Some(cslot) = self.fa.ix_local_slot {
+                        let same_ix_epoch = if self.fa.ix_local_slot.is_some() {
                             let mut epoch_ok = true;
                             let mut seen_store = false;
                             for (bi, b) in self.func.blocks.iter().enumerate() {
@@ -1265,7 +1264,7 @@ impl<'a> EmitCtx<'a> {
                                         epoch_ok = false;
                                         break;
                                     }
-                                    if matches!(u, IrInst::StoreLocal { slot, .. } if *slot == cslot)
+                                    if matches!(u, IrInst::StoreLocal { slot, .. } if self.fa.is_ix_local_slot(*slot))
                                     {
                                         seen_store = true;
                                     }
@@ -1435,7 +1434,7 @@ impl<'a> EmitCtx<'a> {
                         &self.val_in_reg,
                         &self.val_from_local,
                         &self.ix_val_loads,
-                        self.fa.ix_local_slot,
+                        self.fa,
                         &self.fa.reg_alloc,
                         &self.analysis.fn_clobbers,
                         &self.fa.escaped_locals,

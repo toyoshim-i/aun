@@ -305,7 +305,7 @@ pub(super) fn collect_remat_global_slots(
         let slot = s as SlotId;
         if addr_taken[s]
             || fa.escaped_locals.get(s).copied().unwrap_or(true)
-            || fa.ix_slot() == Some(slot)
+            || fa.is_ix_slot(slot)
             || fa.iy_local_slot.is_some_and(|(is, _)| is == slot)
             || fa.iy_stepped_slot == Some(slot)
             || fa.is_ix_alias_slot(slot)
@@ -485,7 +485,7 @@ pub(super) fn collect_entry_direct_params(
     for (slot, ep_reg) in raw_cands {
         let s = slot as usize;
         if fa.reg_alloc.slot_reg(slot).is_some()
-            || fa.ix_slot() == Some(slot)
+            || fa.is_ix_slot(slot)
             || fa.iy_local_slot.is_some_and(|(is, _)| is == slot)
             || fa.iy_stepped_slot == Some(slot)
             || fa.is_ix_alias_slot(slot)

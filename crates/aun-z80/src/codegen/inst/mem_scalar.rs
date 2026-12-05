@@ -91,7 +91,7 @@ impl<'a> EmitCtx<'a> {
                         inst_idx,
                         *dst,
                         fused_cmp_dsts,
-                        self.fa.ix_local_slot,
+                        self.fa,
                     )
                 {
                     let sz = self.program.type_size(ty);
@@ -1810,7 +1810,7 @@ impl<'a> EmitCtx<'a> {
                         inst_idx,
                         *dst,
                         fused_cmp_dsts,
-                        self.fa.ix_local_slot,
+                        self.fa,
                     )
                 {
                     self.ix_val_loads.insert(*dst, (disp, to_sz));

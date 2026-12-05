@@ -140,3 +140,56 @@ fn target_reserved_regs_iy_disables_iy_promotion() {
     "#;
     assert!(aun_front::compile_str(0, conflict).is_err());
 }
+
+#[test]
+fn issue250_disjoint_loops_reuse_ix_local_slots() {
+    let src = r#"
+        struct Pet { x: u8, y: u8, vx: u8, vy: u8, phase: u8 }
+        struct Ball { active: u8, x: u8, y: u8, vx: u8, vy: u8, flags: u8 }
+        static mut PETS: [Pet; 4] = [Pet { x: 1u8, y: 2u8, vx: 1u8, vy: 1u8, phase: 0u8 }; 4];
+        static mut BALLS: [Ball; 3] = [Ball { active: 1u8, x: 10u8, y: 20u8, vx: 2u8, vy: 3u8, flags: 0u8 }; 3];
+
+        pub fn step_both() -> u8 {
+            let mut sum: u8 = 0u8;
+            for i in 0u8..4u8 {
+                let p = &mut PETS[i];
+                p.x = p.x +% p.vx;
+                p.y = p.y +% p.vy;
+                p.phase = p.phase +% 1u8;
+                sum = sum +% p.x +% p.y;
+            }
+            for bi in 0u8..3u8 {
+                let b = &mut BALLS[bi];
+                if b.active != 0u8 {
+                    b.x = b.x +% b.vx;
+                    b.y = b.y +% b.vy;
+                    b.flags = b.flags ^ 1u8;
+                    sum = sum +% b.x +% b.y;
+                }
+            }
+            sum
+        }
+    "#;
+    let mut prog = aun_front::compile_str(0, src).expect("should compile");
+    aun_ir::opt::optimize_program(&mut prog);
+    crate::loop_opt::optimize_z80_program(&mut prog, true);
+    let an = ProgramAnalysis::analyze(&prog);
+    let idx = prog
+        .functions
+        .iter()
+        .position(|f| f.name == "step_both")
+        .unwrap();
+    assert!(
+        an.fns[idx].ix_local_slot.is_some() && !an.fns[idx].ix_extra_local_slots.is_empty(),
+        "expected disjoint loops to reuse IX via ix_extra_local_slots: primary={:?}, extras={:?}",
+        an.fns[idx].ix_local_slot,
+        an.fns[idx].ix_extra_local_slots
+    );
+    let out = crate::compile_z80_with_options(&prog, &[], crate::CompileOptions::release())
+        .expect("release compile should succeed");
+    assert!(
+        out.asm_listing.matches("ld ix,").count() >= 2,
+        "expected both loops to initialize IX:\n{}",
+        out.asm_listing
+    );
+}

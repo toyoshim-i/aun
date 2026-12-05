@@ -1251,7 +1251,7 @@ pub(in crate::analysis) fn call_site_matches_callee_ix(
             && (bb_id != def_bb || inst_idx > def_ii)
         {
             let clobbers = |i: &IrInst| {
-                matches!(i, IrInst::StoreLocal { slot, .. } if *slot == iv_slot || caller_fa.ix_local_slot == Some(*slot))
+                matches!(i, IrInst::StoreLocal { slot, .. } if *slot == iv_slot || caller_fa.is_ix_local_slot(*slot))
                     || matches!(i, IrInst::IndexAddr { dst, .. } if c_ise.index_vals.contains(dst))
             };
             if bb_id == def_bb {

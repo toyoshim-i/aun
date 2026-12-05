@@ -676,6 +676,9 @@ pub fn allocate_fn_regs_full(
     // Values proven to alias `IX + disp` (`disp <= 127`) so `FieldAddr` and 2-byte `LoadPtr`/`StorePtr`
     // on them are folded into `(ix + disp)` without clobbering `DE`.
     let mut ix_vals: HashMap<ValueId, i16> = HashMap::new();
+    // `IX`/`IY` step values (`ix_val + k` with `k in -2..=2`) that lower to `inc/dec ix/iy`
+    // without clobbering `DE` (`k == 3` lowers to `ld de, 3; add ix, de` and clobbers `DE`).
+    let mut ix_step_de_clean: HashSet<ValueId> = HashSet::new();
     // Values proven to be compile-time constant RAM addresses (`AddrLocal`/`AddrGlobal` + const
     // `FieldAddr`) so `FieldAddr` and <=2-byte non-volatile `LoadPtr`/`StorePtr` emit no `DE` clobber.
     let mut const_addr_vals: HashSet<ValueId> = HashSet::new();
@@ -728,6 +731,23 @@ pub fn allocate_fn_regs_full(
                     }
                     if const_addr_vals.contains(base) {
                         const_addr_vals.insert(*dst);
+                    }
+                }
+                IrInst::BinOp {
+                    dst,
+                    op: IrBinOp::Add,
+                    mode,
+                    ty,
+                    lhs,
+                    rhs,
+                    ..
+                } if *mode != ArithMode::Saturating && program.type_size(ty) == 2 => {
+                    let small_step = (ix_vals.get(lhs) == Some(&0)
+                        && const_ints.get(rhs).is_some_and(|&c| (-2..=2).contains(&c)))
+                        || (ix_vals.get(rhs) == Some(&0)
+                            && const_ints.get(lhs).is_some_and(|&c| (-2..=2).contains(&c)));
+                    if small_step {
+                        ix_step_de_clean.insert(*dst);
                     }
                 }
                 IrInst::StoreLocal { slot, .. } => {
@@ -886,7 +906,7 @@ pub fn allocate_fn_regs_full(
         }
         for (ii, inst) in bb.insts.iter().enumerate().rev() {
             match inst {
-                IrInst::StoreLocal { slot, ty, .. } => {
+                IrInst::StoreLocal { slot, val, ty } => {
                     let s = *slot as usize;
                     if s < n_slots {
                         for &other in &live {
@@ -897,7 +917,13 @@ pub fn allocate_fn_regs_full(
                         }
                         live.remove(&s);
                     }
-                    if program.type_size(ty) > 2 {
+                    let ix_iy_clobbers_de = (ix_excluded_slots.contains(slot)
+                        || iy_stepped_slot == Some(*slot))
+                        && !ix_step_de_clean.contains(val)
+                        && !const_addr_vals.contains(val)
+                        && !const_ints.contains_key(val)
+                        && !ix_vals.get(val).is_some_and(|&d| (-2..=2).contains(&d));
+                    if program.type_size(ty) > 2 || ix_iy_clobbers_de {
                         for &other in &live {
                             blocked_d[other] = true;
                             blocked_e[other] = true;

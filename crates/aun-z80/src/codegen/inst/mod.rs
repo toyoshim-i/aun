@@ -364,7 +364,7 @@ impl<'a> EmitCtx<'a> {
         // Invalidate same-block shift CSE, index CSE, and non-negative IX tracking on memory/local mutations
         match inst {
             IrInst::StoreLocal { slot, ty, .. } => {
-                if self.fa.ix_local_slot == Some(*slot) {
+                if self.fa.is_ix_local_slot(*slot) {
                     self.index_cse.retain(|(b, _, _), _| !b.starts_with("ix:"));
                 } else if let Some(reg) = self.fa.reg_alloc.slot_reg(*slot) {
                     self.index_cse.retain(|(_, ik, _), _| match *ik {
@@ -642,7 +642,7 @@ fn can_defer_aligned256(
     val_in_reg: &HashMap<ValueId, RegLoc>,
     val_from_local: &HashMap<ValueId, SlotId>,
     ix_val_loads: &HashMap<ValueId, (i8, u16)>,
-    ix_local_slot: Option<SlotId>,
+    fa: &crate::analysis::FnAnalysis,
     reg_alloc: &FnRegAlloc,
     fn_clobbers: &[RegMask],
     escaped_locals: &[bool],
@@ -760,7 +760,7 @@ fn can_defer_aligned256(
     if ix_val_loads.contains_key(&eff_index) {
         for inst in &bb.insts[inst_idx + 1..lu] {
             match inst {
-                IrInst::StoreLocal { slot, .. } if ix_local_slot == Some(*slot) => return false,
+                IrInst::StoreLocal { slot, .. } if fa.is_ix_local_slot(*slot) => return false,
                 IrInst::StorePtr { .. }
                 | IrInst::MemSet { .. }
                 | IrInst::MemCopy { .. }

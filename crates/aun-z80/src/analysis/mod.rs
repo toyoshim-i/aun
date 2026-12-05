@@ -137,6 +137,8 @@ pub struct FnAnalysis {
     /// (e.g. `destruct_ssa` spills of `c` or `FieldAddr(c, disp)`).
     pub ix_param_alias_slots: HashMap<SlotId, i8>,
     pub ix_local_slot: Option<SlotId>,
+    /// Additional non-overlapping local pointer slots (e.g. in disjoint loops) reusing `IX` (#250).
+    pub ix_extra_local_slots: Vec<SlotId>,
     /// `(val, disp)` entries from `ix_local_slot` that remain valid at entry to each block
     /// (no `StoreLocal(ix_local_slot)` on any path from def to block entry, #186).
     pub ix_local_entry_addrs: HashMap<BlockId, Vec<(ValueId, i8)>>,
@@ -184,9 +186,26 @@ pub struct FnAnalysis {
 }
 
 impl FnAnalysis {
-    /// Returns the parameter or local slot promoted to `IX`, if any.
+    /// Returns the primary parameter or local slot promoted to `IX`, if any.
     pub fn ix_slot(&self) -> Option<SlotId> {
         self.ix_param_slot.or(self.ix_local_slot)
+    }
+
+    /// Returns `true` when `slot` is any local pointer slot promoted to `IX` (primary or extra).
+    pub fn is_ix_local_slot(&self, slot: SlotId) -> bool {
+        self.ix_local_slot == Some(slot) || self.ix_extra_local_slots.contains(&slot)
+    }
+
+    /// Returns `true` when `slot` is promoted to `IX` (parameter, primary local, or extra local).
+    pub fn is_ix_slot(&self, slot: SlotId) -> bool {
+        self.ix_param_slot == Some(slot) || self.is_ix_local_slot(slot)
+    }
+
+    /// Iterates over all local pointer slots promoted to `IX` (primary followed by extras).
+    pub fn ix_local_slots(&self) -> impl Iterator<Item = SlotId> + '_ {
+        self.ix_local_slot
+            .into_iter()
+            .chain(self.ix_extra_local_slots.iter().copied())
     }
 
     /// Returns `true` when this function uses `IX` (parameter, local, or static element pointer).
@@ -226,6 +245,7 @@ impl FnAnalysis {
         if let Some(slot) = self.ix_slot() {
             s.insert(slot);
         }
+        s.extend(self.ix_extra_local_slots.iter().copied());
         s.extend(self.ix_param_alias_slots.keys().copied());
         if let Some(ref ise) = self.ix_static_elem {
             s.extend(ise.alias_slots.keys().copied());
@@ -563,7 +583,7 @@ impl ProgramAnalysis {
                 let pstats = ix_param_stats(program, func, pslot, &ix_param_alias_slots);
                 let (local_score, local_in_loop) = cand_ix_local
                     .as_ref()
-                    .map(|(_, sc, il, _)| (*sc, *il))
+                    .map(|(_, _, sc, il, _)| (*sc, *il))
                     .unwrap_or((0, false));
                 let (ise_score, ise_in_loop) = strict_ise
                     .as_ref()
@@ -593,15 +613,22 @@ impl ProgramAnalysis {
                     ix_param_alias_slots.clear();
                 }
             }
-            let (mut ix_local_slot, local_score, local_in_loop, mut ix_local_entry_addrs) =
-                if ix_param_slot.is_none() {
-                    match cand_ix_local {
-                        Some((s, sc, il, entry_addrs)) => (Some(s), sc, il, entry_addrs),
-                        None => (None, 0, false, HashMap::new()),
+            let (
+                mut ix_local_slot,
+                mut ix_extra_local_slots,
+                local_score,
+                local_in_loop,
+                mut ix_local_entry_addrs,
+            ) = if ix_param_slot.is_none() {
+                match cand_ix_local {
+                    Some((s, extras, sc, il, entry_addrs)) => {
+                        (Some(s), extras, sc, il, entry_addrs)
                     }
-                } else {
-                    (None, 0, false, HashMap::new())
-                };
+                    None => (None, Vec::new(), 0, false, HashMap::new()),
+                }
+            } else {
+                (None, Vec::new(), 0, false, HashMap::new())
+            };
             let mut ix_inner_region = None;
             let ix_static_elem = if ix_param_slot.is_none() {
                 if let Some(lslot) = ix_local_slot {
@@ -612,6 +639,7 @@ impl ProgramAnalysis {
                         && ise.alias_slots.contains_key(&lslot)
                     {
                         ix_local_slot = None;
+                        ix_extra_local_slots.clear();
                         ix_local_entry_addrs.clear();
                         strict_ise.clone()
                     } else if let Some(ref ise) = strict_ise
@@ -620,6 +648,7 @@ impl ProgramAnalysis {
                             detect_ix_inner_region_local(program, func, lslot, ise)
                     {
                         ix_inner_region = Some(region);
+                        ix_extra_local_slots.clear();
                         strict_ise.clone()
                     } else if let Some(ref ise) = strict_ise
                         && !local_in_loop
@@ -675,6 +704,7 @@ impl ProgramAnalysis {
                         }
                     {
                         ix_local_slot = None;
+                        ix_extra_local_slots.clear();
                         ix_local_entry_addrs.clear();
                         strict_ise.clone()
                     } else {
@@ -704,12 +734,16 @@ impl ProgramAnalysis {
                 && func.owner_state.is_none()
                 && !addr_taken_fns.contains(&i)
                 && !machine_method_fns.contains(&i);
-            let ix_slot = ix_param_slot.or(ix_local_slot);
+            let ix_slots_set: HashSet<SlotId> = ix_param_slot
+                .into_iter()
+                .chain(ix_local_slot)
+                .chain(ix_extra_local_slots.iter().copied())
+                .collect();
             let iy_bb_ptrs = if can_use_iy[i] {
                 detect_iy_bb_ptrs(
                     program,
                     func,
-                    ix_slot,
+                    &ix_slots_set,
                     &ix_param_alias_slots,
                     ix_static_elem.as_ref(),
                     ix_inner_region.as_ref(),
@@ -737,6 +771,7 @@ impl ProgramAnalysis {
                 ix_param_slot,
                 ix_param_alias_slots,
                 ix_local_slot,
+                ix_extra_local_slots,
                 ix_local_entry_addrs,
                 ix_static_elem,
                 ix_inner_region,
@@ -985,6 +1020,7 @@ impl ProgramAnalysis {
                     if let Some(lslot) = fns[cidx].ix_local_slot {
                         if cand.alias_slots.contains_key(&lslot) {
                             fns[cidx].ix_local_slot = None;
+                            fns[cidx].ix_extra_local_slots.clear();
                             fns[cidx].ix_local_entry_addrs.clear();
                             fns[cidx].ix_loop_lockstep = None;
                             fns[cidx].ix_static_elem = Some(cand.clone());
@@ -994,6 +1030,7 @@ impl ProgramAnalysis {
                             detect_ix_inner_region_local(program, callee, lslot, cand)
                         {
                             fns[cidx].ix_inner_region = Some(region);
+                            fns[cidx].ix_extra_local_slots.clear();
                             fns[cidx].ix_loop_lockstep = None;
                             fns[cidx].ix_static_elem = Some(cand.clone());
                             changed = true;
@@ -1053,13 +1090,17 @@ impl ProgramAnalysis {
                 fns[i].iy_stepped_slot = None;
                 continue;
             }
-            let ix_slot = fns[i].ix_slot();
+            let ix_slots_set: HashSet<SlotId> = fns[i]
+                .ix_param_slot
+                .into_iter()
+                .chain(fns[i].ix_local_slots())
+                .collect();
             if fns[i].uses_ix()
                 && let Some(stepped) = detect_iy_stepped_slot(
                     program,
                     func,
                     &fns[i].byte_copy_loops,
-                    ix_slot,
+                    &ix_slots_set,
                     &fns[i].ix_param_alias_slots,
                     fns[i].ix_static_elem.as_ref(),
                 )
@@ -1072,7 +1113,7 @@ impl ProgramAnalysis {
             let bb_ptrs = detect_iy_bb_ptrs(
                 program,
                 func,
-                ix_slot,
+                &ix_slots_set,
                 &fns[i].ix_param_alias_slots,
                 fns[i].ix_static_elem.as_ref(),
                 fns[i].ix_inner_region.as_ref(),
@@ -1081,7 +1122,7 @@ impl ProgramAnalysis {
                 if let Some(pair) = detect_iy_local_slot(
                     program,
                     func,
-                    ix_slot,
+                    &ix_slots_set,
                     &fns[i].ix_param_alias_slots,
                     fns[i].ix_static_elem.as_ref(),
                 ) {
