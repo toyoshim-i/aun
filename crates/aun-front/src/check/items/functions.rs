@@ -754,6 +754,7 @@ impl Checker {
                             lowerer.lower_fn(method);
                         }
                     }
+                    let mut lowered_fids: HashSet<u32> = HashSet::new();
                     for ob in &m.on_blocks {
                         if ob.state_name == "_" {
                             continue;
@@ -774,6 +775,7 @@ impl Checker {
                             }
                             let is_hook = method.name == "on_enter" || method.name == "on_exit";
                             if let Some(sig) = self.fn_sigs.get(&mangled).cloned() {
+                                lowered_fids.insert(sig.id);
                                 let mut lowerer = FnLowerer::new(
                                     self,
                                     sig.id as usize,
@@ -814,7 +816,7 @@ impl Checker {
                                 }
                                 let is_hook = method.name == "on_enter" || method.name == "on_exit";
                                 if let Some(sig) = self.fn_sigs.get(&mangled).cloned()
-                                    && self.program.functions[sig.id as usize].blocks.is_empty()
+                                    && lowered_fids.insert(sig.id)
                                 {
                                     let mut lowerer = FnLowerer::new(
                                         self,
