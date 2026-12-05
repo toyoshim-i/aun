@@ -180,12 +180,24 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                 // - After `and`/`or`/`xor` (unless `daa` reads H): `Z/S/P/V/N/C` are already identical to `or a`.
                 // - After `sub`/`add a`/`inc a`/`dec a`/`srl a`/`sla a`/`sra a`: drop `or a` when
                 //   the immediately next instruction only reads Z/NZ (or flags are dead).
-                if let Some(ni) = next_non_comment(&kinds, i + 1)
-                    && let RuleKind::Inst {
-                        mnemonic: nm,
-                        ops: nops,
-                        ..
-                    } = &kinds[ni]
+                // Allow intervening A- and flag-preserving instructions (e.g., `ld (nn), a`).
+                if let Some(ni) = {
+                    let mut scan = i + 1;
+                    loop {
+                        let Some(cand) = next_non_comment(&kinds, scan) else {
+                            break None;
+                        };
+                        if is_a_and_flags_preserving_inst(&kinds[cand]) {
+                            scan = cand + 1;
+                            continue;
+                        }
+                        break Some(cand);
+                    }
+                } && let RuleKind::Inst {
+                    mnemonic: nm,
+                    ops: nops,
+                    ..
+                } = &kinds[ni]
                     && nm == "or"
                     && nops.len() == 1
                     && nops[0].eq_ignore_ascii_case("a")
@@ -209,6 +221,7 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
                     }) || flags_dead_after(&kinds, ni + 1);
                     if (is_bitwise_a && !next_is_daa) || (sets_z_from_a && only_z_after) {
                         out.push(lines[i].clone());
+                        out.extend(lines[i + 1..ni].iter().cloned());
                         a_is_zero = next_a_is_zero;
                         changed = true;
                         i = ni + 1;
@@ -2138,4 +2151,23 @@ pub(super) fn run_pass(lines: &[LirLine]) -> (LineBuffer, bool) {
     }
 
     (out, changed)
+}
+
+fn is_a_and_flags_preserving_inst(kind: &RuleKind) -> bool {
+    let RuleKind::Inst { mnemonic, ops, .. } = kind else {
+        return false;
+    };
+    match mnemonic.as_str() {
+        "nop" | "push" => true,
+        "pop" => ops.first().is_some_and(|op| !op.eq_ignore_ascii_case("af")),
+        "ld" if ops.len() == 2 => {
+            let dst = ops[0].trim();
+            let src = ops[1].trim();
+            !dst.eq_ignore_ascii_case("a")
+                && !dst.eq_ignore_ascii_case("af")
+                && !src.eq_ignore_ascii_case("i")
+                && !src.eq_ignore_ascii_case("r")
+        }
+        _ => false,
+    }
 }

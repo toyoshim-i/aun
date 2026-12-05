@@ -384,6 +384,12 @@ fn aliased_load_local_extends_slot_liveness_across_subsequent_store() {
                     extern_fn: 0,
                     args: vec![0],
                 },
+                IrInst::InlineAsm {
+                    template: "nop".into(),
+                    inputs: vec![],
+                    outputs: vec![],
+                    clobbers: vec![],
+                },
             ],
             term: Terminator::Return(Some(4)),
         }],

@@ -192,6 +192,9 @@ fn inst_de_clobber_mask(
     match inst {
         IrInst::ConstInt { .. }
         | IrInst::ConstBool { .. }
+        | IrInst::AddrLocal { .. }
+        | IrInst::AddrGlobal { .. }
+        | IrInst::AddrFn { .. }
         | IrInst::Call { .. }
         | IrInst::CallIndirect { .. }
         | IrInst::ExternCall { .. } => RegMask::NONE,
@@ -226,7 +229,16 @@ fn inst_de_clobber_mask(
             }
         }
         IrInst::Cast { from_ty, to_ty, .. } => {
-            if program.type_size(from_ty) == 1 && program.type_size(to_ty) == 1 {
+            let fixed_shift: i8 = match (from_ty, to_ty) {
+                (IrType::Int(_), IrType::Fixed { frac_bits, .. }) => *frac_bits as i8,
+                (IrType::Fixed { frac_bits, .. }, IrType::Int(_)) => -(*frac_bits as i8),
+                (IrType::Fixed { frac_bits: f1, .. }, IrType::Fixed { frac_bits: f2, .. }) => {
+                    (*f2 as i8) - (*f1 as i8)
+                }
+                _ => 0,
+            };
+            if fixed_shift == 0 && program.type_size(from_ty) <= 2 && program.type_size(to_ty) <= 2
+            {
                 RegMask::NONE
             } else {
                 RegMask::DE
@@ -549,12 +561,7 @@ fn analyze_internal_reg_constraints(
             }
             clob = clob.union(inst_internal_clobber_mask(program, inst, &const_ints));
             match inst {
-                IrInst::InlineAsm { .. }
-                | IrInst::PoolAlloc { .. }
-                | IrInst::PoolFree { .. }
-                | IrInst::PoolElemAddr { .. }
-                | IrInst::StateTransition { .. }
-                | IrInst::StateDispatch { .. } => {
+                IrInst::InlineAsm { .. } => {
                     can_use_c = false;
                     can_use_b = false;
                     can_use_e = false;
@@ -565,32 +572,6 @@ fn analyze_internal_reg_constraints(
                         let fsig = &program.fn_ptr_sigs[*sig_id as usize];
                         let fm = fn_ptr_clobber_mask(fsig);
                         clob = clob.union(fm);
-                        if fsig
-                            .params
-                            .iter()
-                            .any(|(_, r)| matches!(r.to_ascii_lowercase().as_str(), "c" | "bc"))
-                            || fsig.ret.as_ref().is_some_and(|(_, r)| {
-                                matches!(r.to_ascii_lowercase().as_str(), "b" | "c" | "bc")
-                            })
-                        {
-                            can_use_c = false;
-                            can_use_b = false;
-                        }
-                        if fsig
-                            .params
-                            .iter()
-                            .any(|(_, r)| matches!(r.to_ascii_lowercase().as_str(), "b" | "bc"))
-                        {
-                            can_use_b = false;
-                        }
-                        if fsig.params.iter().any(|(_, r)| {
-                            matches!(r.to_ascii_lowercase().as_str(), "d" | "e" | "de")
-                        }) || fsig.ret.as_ref().is_some_and(|(_, r)| {
-                            matches!(r.to_ascii_lowercase().as_str(), "d" | "e" | "de")
-                        }) {
-                            can_use_d = false;
-                            can_use_e = false;
-                        }
                     } else {
                         clob = clob.union(RegMask::BC).union(RegMask::DE);
                     }
@@ -599,32 +580,6 @@ fn analyze_internal_reg_constraints(
                     let ef = &program.externs[*extern_fn as usize];
                     let em = extern_clobber_mask(ef);
                     clob = clob.union(em);
-                    if ef
-                        .params
-                        .iter()
-                        .any(|(_, _, r)| matches!(r.to_ascii_lowercase().as_str(), "c" | "bc"))
-                        || ef.ret.as_ref().is_some_and(|(_, r)| {
-                            matches!(r.to_ascii_lowercase().as_str(), "b" | "c" | "bc")
-                        })
-                    {
-                        can_use_c = false;
-                        can_use_b = false;
-                    }
-                    if ef
-                        .params
-                        .iter()
-                        .any(|(_, _, r)| matches!(r.to_ascii_lowercase().as_str(), "b" | "bc"))
-                    {
-                        can_use_b = false;
-                    }
-                    if ef.params.iter().any(|(_, _, r)| {
-                        matches!(r.to_ascii_lowercase().as_str(), "d" | "e" | "de")
-                    }) || ef.ret.as_ref().is_some_and(|(_, r)| {
-                        matches!(r.to_ascii_lowercase().as_str(), "d" | "e" | "de")
-                    }) {
-                        can_use_e = false;
-                        can_use_d = false;
-                    }
                 }
                 _ => {}
             }
@@ -721,6 +676,9 @@ pub fn allocate_fn_regs_full(
     // Values proven to alias `IX + disp` (`disp <= 127`) so `FieldAddr` and 2-byte `LoadPtr`/`StorePtr`
     // on them are folded into `(ix + disp)` without clobbering `DE`.
     let mut ix_vals: HashMap<ValueId, i16> = HashMap::new();
+    // Values proven to be compile-time constant RAM addresses (`AddrLocal`/`AddrGlobal` + const
+    // `FieldAddr`) so `FieldAddr` and <=2-byte non-volatile `LoadPtr`/`StorePtr` emit no `DE` clobber.
+    let mut const_addr_vals: HashSet<ValueId> = HashSet::new();
     let mut use_sets: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); func.blocks.len()];
     let mut def_sets: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); func.blocks.len()];
 
@@ -732,9 +690,16 @@ pub fn allocate_fn_regs_full(
                 IrInst::ConstInt { dst, val, .. } => {
                     const_ints.insert(*dst, *val);
                 }
-                IrInst::AddrLocal { slot, .. } => {
+                IrInst::AddrLocal { dst, slot } => {
                     if let Some(f) = addr_taken.get_mut(*slot as usize) {
                         *f = true;
+                    }
+                    const_addr_vals.insert(*dst);
+                }
+                IrInst::AddrGlobal { dst, global } => {
+                    let g = &program.globals[*global as usize];
+                    if !g.in_rom && !g.is_extern {
+                        const_addr_vals.insert(*dst);
                     }
                 }
                 IrInst::LoadLocal { dst, slot, .. } => {
@@ -760,6 +725,9 @@ pub fn allocate_fn_regs_full(
                         if (0..=125).contains(&nd) {
                             ix_vals.insert(*dst, nd);
                         }
+                    }
+                    if const_addr_vals.contains(base) {
+                        const_addr_vals.insert(*dst);
                     }
                 }
                 IrInst::StoreLocal { slot, .. } => {
@@ -987,7 +955,51 @@ pub fn allocate_fn_regs_full(
                 IrInst::CallIndirect {
                     addr, args, sig, ..
                 } => {
-                    if sig.is_none() && args.len() >= 2 {
+                    if let Some(sig_id) = sig {
+                        let fsig = &program.fn_ptr_sigs[*sig_id as usize];
+                        let block_c =
+                            fsig.params.iter().any(|(_, r)| {
+                                matches!(r.to_ascii_lowercase().as_str(), "c" | "bc")
+                            }) || fsig.ret.as_ref().is_some_and(|(_, r)| {
+                                matches!(r.to_ascii_lowercase().as_str(), "b" | "c" | "bc")
+                            });
+                        let block_b = block_c
+                            || fsig.params.iter().any(|(_, r)| {
+                                matches!(r.to_ascii_lowercase().as_str(), "b" | "bc")
+                            });
+                        let block_de = fsig.params.iter().any(|(_, r)| {
+                            matches!(r.to_ascii_lowercase().as_str(), "d" | "e" | "de")
+                        }) || fsig.ret.as_ref().is_some_and(|(_, r)| {
+                            matches!(r.to_ascii_lowercase().as_str(), "d" | "e" | "de")
+                        });
+                        if block_c || block_b || block_de {
+                            let mut affected: Vec<usize> = live.iter().copied().collect();
+                            if let Some(&s) = val_slot.get(addr)
+                                && s < n_slots
+                            {
+                                affected.push(s);
+                            }
+                            for &(arg, _) in args {
+                                if let Some(&s) = val_slot.get(&arg)
+                                    && s < n_slots
+                                {
+                                    affected.push(s);
+                                }
+                            }
+                            for s in affected {
+                                if block_c {
+                                    blocked_c[s] = true;
+                                }
+                                if block_b {
+                                    blocked_b[s] = true;
+                                }
+                                if block_de {
+                                    blocked_d[s] = true;
+                                    blocked_e[s] = true;
+                                }
+                            }
+                        }
+                    } else if args.len() >= 2 {
                         if let Some(&s) = val_slot.get(addr)
                             && s < n_slots
                         {
@@ -1038,8 +1050,50 @@ pub fn allocate_fn_regs_full(
                         call_live_slots.push(((bi, ii), live.clone()));
                     }
                 }
-                IrInst::ExternCall { extern_fn, .. } => {
-                    let em = extern_clobber_mask(&program.externs[*extern_fn as usize]);
+                IrInst::ExternCall {
+                    extern_fn, args, ..
+                } => {
+                    let ef = &program.externs[*extern_fn as usize];
+                    let block_c = ef
+                        .params
+                        .iter()
+                        .any(|(_, _, r)| matches!(r.to_ascii_lowercase().as_str(), "c" | "bc"))
+                        || ef.ret.as_ref().is_some_and(|(_, r)| {
+                            matches!(r.to_ascii_lowercase().as_str(), "b" | "c" | "bc")
+                        });
+                    let block_b = block_c
+                        || ef
+                            .params
+                            .iter()
+                            .any(|(_, _, r)| matches!(r.to_ascii_lowercase().as_str(), "b" | "bc"));
+                    let block_de = ef.params.iter().any(|(_, _, r)| {
+                        matches!(r.to_ascii_lowercase().as_str(), "d" | "e" | "de")
+                    }) || ef.ret.as_ref().is_some_and(|(_, r)| {
+                        matches!(r.to_ascii_lowercase().as_str(), "d" | "e" | "de")
+                    });
+                    if block_c || block_b || block_de {
+                        let mut affected: Vec<usize> = live.iter().copied().collect();
+                        for arg in args {
+                            if let Some(&s) = val_slot.get(arg)
+                                && s < n_slots
+                            {
+                                affected.push(s);
+                            }
+                        }
+                        for s in affected {
+                            if block_c {
+                                blocked_c[s] = true;
+                            }
+                            if block_b {
+                                blocked_b[s] = true;
+                            }
+                            if block_de {
+                                blocked_d[s] = true;
+                                blocked_e[s] = true;
+                            }
+                        }
+                    }
+                    let em = extern_clobber_mask(ef);
                     for &s in &live {
                         if em.intersects(RegMask::C) {
                             live_c[s] += 1;
@@ -1083,13 +1137,35 @@ pub fn allocate_fn_regs_full(
                         live.insert(s);
                     }
                 }
+                IrInst::PoolAlloc { .. }
+                | IrInst::PoolFree { .. }
+                | IrInst::PoolElemAddr { .. }
+                | IrInst::StateTransition { .. }
+                | IrInst::StateDispatch { .. } => {
+                    let mut affected: Vec<usize> = live.iter().copied().collect();
+                    inst.for_each_use(|v| {
+                        if let Some(&s) = val_slot.get(&v)
+                            && s < n_slots
+                        {
+                            affected.push(s);
+                        }
+                    });
+                    for s in affected {
+                        blocked_b[s] = true;
+                        blocked_c[s] = true;
+                        blocked_d[s] = true;
+                        blocked_e[s] = true;
+                    }
+                }
                 other => {
                     let mut ic = inst_internal_clobber_mask(program, other, &const_ints);
                     // `FieldAddr` / 2-byte `LoadPtr` / 2-byte `StorePtr` directly on `IX + disp`,
                     // and `IY + const` pointer additions folded into `(iy + d)` emit no `DE` clobber.
                     let iy_base = iy_bb_ptrs.get(&bi).copied();
                     let ix_or_iy_de_clean = match other {
-                        IrInst::FieldAddr { dst, .. } => ix_vals.contains_key(dst),
+                        IrInst::FieldAddr { dst, .. } => {
+                            ix_vals.contains_key(dst) || const_addr_vals.contains(dst)
+                        }
                         IrInst::LoadPtr {
                             addr,
                             ty,
@@ -1101,7 +1177,10 @@ pub fn allocate_fn_regs_full(
                             ty,
                             volatile: false,
                             ..
-                        } => program.type_size(ty) <= 2 && ix_vals.contains_key(addr),
+                        } => {
+                            program.type_size(ty) <= 2
+                                && (ix_vals.contains_key(addr) || const_addr_vals.contains(addr))
+                        }
                         IrInst::BinOp {
                             op: IrBinOp::Add,
                             ty,
@@ -1430,7 +1509,8 @@ pub fn allocate_fn_regs_full(
                                 continue;
                             }
                             // Only count neighbors that would actually be spilled without `reg`.
-                            if pick_u8_reg(&nc, nused.union(reg.mask())).is_some() {
+                            if let Some(alt_reg) = pick_u8_reg(&nc, nused.union(reg.mask())) {
+                                sim_regs.insert(nc.slot, alt_reg);
                                 continue;
                             }
                             sim_regs.insert(nc.slot, reg);

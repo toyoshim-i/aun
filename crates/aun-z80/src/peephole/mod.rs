@@ -25,7 +25,7 @@ use reg_cache::eliminate_redundant_reg_reloads;
 use spill::{
     coalesce_duplicate_private_spills, coalesce_forward_store_copies,
     eliminate_dead_bb_scratch_stores, eliminate_dead_scratch_stores, hoist_zero_reg_b,
-    promote_single_block_spills_to_bc, promote_single_block_spills_to_de,
+    promote_single_block_spills_to_bc, promote_single_block_spills_to_regs,
     promote_single_block_spills_to_stack, rematerialize_indexed_spills,
 };
 
@@ -120,7 +120,13 @@ fn optimize_lines(
         let (next2c, changed2c) = if fn_sb_ranges.is_empty() && fn_private_ranges.is_empty() {
             (next2b, false)
         } else {
-            promote_single_block_spills_to_de(&next2b, fn_private_ranges, fn_sb_ranges)
+            promote_single_block_spills_to_regs(
+                &next2b,
+                fn_private_ranges,
+                fn_sb_ranges,
+                &['h', 'l', 'b', 'c'],
+                Some(no_bc_fns),
+            )
         };
         let (next3, changed3) = if fn_private_ranges.is_empty() {
             (next2c, false)

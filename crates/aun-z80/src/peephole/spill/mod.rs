@@ -172,10 +172,21 @@ fn hl_overwritten_before_read(lines: &[LirLine], start: usize, end: usize) -> bo
 /// `ld (addr), a` -> `ld r, (addr)`) in `fn_sb_ranges` (or function-unique private slots
 /// in `fn_private_ranges`) to `DE`, `E`, or `D` when the target register(s) are untouched
 /// in between and safe afterward.
+#[cfg(test)]
 pub(super) fn promote_single_block_spills_to_de(
     lines: &[LirLine],
     fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
     fn_sb_ranges: &HashMap<String, (u16, u16)>,
+) -> (LineBuffer, bool) {
+    promote_single_block_spills_to_regs(lines, fn_private_ranges, fn_sb_ranges, &[], None)
+}
+
+pub(super) fn promote_single_block_spills_to_regs(
+    lines: &[LirLine],
+    fn_private_ranges: &HashMap<String, Vec<(u16, u16)>>,
+    fn_sb_ranges: &HashMap<String, (u16, u16)>,
+    extra_8bit_regs: &[char],
+    no_bc_fns: Option<&HashSet<String>>,
 ) -> (LineBuffer, bool) {
     let uchiguri_base = detect_uchiguri_base(lines);
     let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
@@ -204,6 +215,8 @@ pub(super) fn promote_single_block_spills_to_de(
             out.extend_from_slice(&lines[start..end]);
             continue;
         }
+        let is_no_bc =
+            no_bc_fns.is_some_and(|s| matches!(&kinds[start], RuleKind::Label(l) if s.contains(l)));
 
         let mut ref_count: HashMap<MemAddr, usize> = HashMap::new();
         let mut span_label_refs: HashMap<String, (usize, usize)> = HashMap::new();
@@ -529,11 +542,23 @@ pub(super) fn promote_single_block_spills_to_de(
                         && (is_priv8_unique
                             || sb_slot_dead_after_load(&kinds, &label_pos, load_idx, end, addr, 1))
                     {
-                        let reg_order = if dst_char == 'd' {
-                            ['d', 'e']
+                        let mut reg_order: Vec<char> = if dst_char == 'd' {
+                            vec!['d', 'e']
                         } else {
-                            ['e', 'd']
+                            vec!['e', 'd']
                         };
+                        if extra_8bit_regs.contains(&dst_char)
+                            && (!matches!(dst_char, 'b' | 'c') || !is_no_bc)
+                            && !reg_order.contains(&dst_char)
+                        {
+                            reg_order.insert(0, dst_char);
+                        }
+                        for &er in extra_8bit_regs {
+                            if (matches!(er, 'b' | 'c') && is_no_bc) || reg_order.contains(&er) {
+                                continue;
+                            }
+                            reg_order.push(er);
+                        }
                         let mut promoted = false;
                         for r in reg_order {
                             let untouched = ((i + 1)..load_idx)

@@ -1092,3 +1092,51 @@ pub fn ct_put_str(pos: u8, s: &const [u8]) {
         out.asm_listing
     );
 }
+
+#[test]
+fn issue250_allocates_de_across_global_cast_and_disjoint_extern_call() {
+    let src = "\
+extern \"asm\" {
+    #[clobbers(af, de)]
+    fn ext_take_de(x: u8 in d, y: u8 in e);
+}
+
+static mut G_ACC: u16 = 0u16;
+static mut G_ACC2: u16 = 0u16;
+static mut G_LIM: u8 = 8u8;
+
+pub fn multi_loop_ext(a0: u8, b0: u8, c0: u8) -> u8 {
+    // Loop 1: uses 3 live u8 locals + AddrGlobal + u8->u16 Cast + 2-byte StorePtr.
+    // Even though the function later calls `ext_take_de(in d, in e)`, Loop 1 must still allocate E/D!
+    let mut i: u8 = a0;
+    let mut j: u8 = b0;
+    let mut k: u8 = c0;
+    while i < G_LIM {
+        G_ACC = j as u16;
+        G_ACC2 = k as u16;
+        j = j +% 1u8;
+        k = k +% 2u8;
+        i = i +% 1u8;
+    }
+    let res: u8 = j +% k;
+    // Disjoint call site using D/E params
+    ext_take_de(res, a0);
+    res
+}
+";
+    let mut prog = aun_front::compile_str(0, src).expect("should compile");
+    aun_ir::opt::optimize_program(&mut prog);
+    crate::loop_opt::optimize_z80_program(&mut prog, true);
+    let analysis = ProgramAnalysis::analyze(&prog);
+    let fa = &analysis.fns[0];
+    let has_d_or_e = fa
+        .reg_alloc
+        .slot_regs
+        .values()
+        .any(|r| r.mask().intersects(RegMask::DE));
+    assert!(
+        has_d_or_e,
+        "Loop 1 should allocate D/E despite AddrGlobal, u8->u16 Cast, and disjoint ExternCall(in d, in e): {:?}",
+        fa.reg_alloc.slot_regs
+    );
+}

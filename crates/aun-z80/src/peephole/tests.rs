@@ -2250,3 +2250,61 @@ store_ix_live:
         "issue #203: live HL copy must be preserved:\n{got_live}"
     );
 }
+
+#[test]
+fn issue250_drops_redundant_or_a_after_dec_store_and_promotes_8bit_spill_to_hl() {
+    // 1. `dec a; ld (__aun_ram + 30), a; or a; jp nz, ...` must drop `or a`
+    let loop_dec = "\
+__aun_ram = 0xC000
+step_loop:
+    ld a, (__aun_ram + 30)
+    dec a
+    ld (__aun_ram + 30), a
+    or a
+    jp nz, step_loop
+    ret ; @live=
+";
+    let got_dec = optimize_asm(loop_dec);
+    assert!(
+        !got_dec.contains("or a"),
+        "issue #250: redundant `or a` after `dec a; ld (nn), a` before `jp nz` must be dropped:\n{got_dec}"
+    );
+
+    // Negative: `ld a, (0xD000)` between `dec a` and `or a` overwrites A, so `or a` must stay.
+    let neg_dec = "\
+step_neg:
+    dec a
+    ld (0xC010), a
+    ld a, (0xD000)
+    or a
+    jp nz, step_neg
+    ret ; @live=
+";
+    let got_neg = optimize_asm(neg_dec);
+    assert!(
+        got_neg.contains("or a"),
+        "issue #250: `or a` after A-clobbering load must be preserved:\n{got_neg}"
+    );
+
+    // 2. 8-bit scratch spill when E/D are live after `sub d` should still promote to free H/L.
+    let spill_src = "\
+__aun_ram = 0xC000
+sub_step:
+    ld a, (iy + 8)
+    ld (__aun_ram + 31), a
+    ld a, (__aun_ram + 27)
+    ld d, a
+    ld a, (__aun_ram + 31)
+    sub d
+    add a, e
+    add a, d
+    ret ; @live=a
+";
+    let mut sb = HashMap::new();
+    sb.insert("sub_step".to_string(), (0xC000u16, 0xC040u16));
+    let got_spill = optimize_asm_with_sb(spill_src, &HashMap::new(), &sb);
+    assert!(
+        !got_spill.contains("__aun_ram + 31"),
+        "issue #250: 8-bit scratch spill should promote to H/L when D/E are live:\n{got_spill}"
+    );
+}
