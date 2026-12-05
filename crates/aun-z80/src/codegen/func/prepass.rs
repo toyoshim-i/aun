@@ -613,7 +613,11 @@ pub(super) fn detect_scan_loops(
 /// Computes a dominance-preserving greedy fallthrough basic-block emission order:
 /// uses RPO to identify back-edges, then emits blocks in topological DFS trace order
 /// preferring `else_bb` / `Goto` fallthrough to eliminate redundant unconditional jumps.
-pub(super) fn compute_bb_order(func: &IrFunction, scan_loops: &[ScanLoopInfo]) -> Vec<usize> {
+pub(super) fn compute_bb_order(
+    func: &IrFunction,
+    scan_loops: &[ScanLoopInfo],
+    opt_goal: OptGoal,
+) -> Vec<usize> {
     let n = func.blocks.len();
     if n <= 2 {
         return (0..n).collect();
@@ -624,6 +628,61 @@ pub(super) fn compute_bb_order(func: &IrFunction, scan_loops: &[ScanLoopInfo]) -
         .enumerate()
         .map(|(i, b)| (b.id, i))
         .collect();
+    let effective_branch_hint = |u: usize| -> Option<BranchHint> {
+        let Terminator::Branch {
+            then_bb, else_bb, ..
+        } = func.blocks[u].term
+        else {
+            return None;
+        };
+        let hint = *func.branch_hints.get(&func.blocks[u].id)?;
+        let (hot_bi, cold_bi) = match hint {
+            BranchHint::Likely => {
+                let t_bi = id_to_idx.get(&then_bb).copied();
+                let e_bi = id_to_idx.get(&else_bb).copied();
+                // Preserve 1-byte conditional `ret cc` folding on `if likely(c) { return; }`:
+                // do not force a trivial early-return `then_bb` ahead of `else_bb` (#236).
+                let trivial_early_ret = t_bi.is_some_and(|bi| {
+                    matches!(func.blocks[bi].term, Terminator::Return(_))
+                        && func.blocks[bi].insts.iter().all(|i| {
+                            matches!(i, IrInst::ConstInt { .. } | IrInst::ConstBool { .. })
+                        })
+                });
+                if trivial_early_ret {
+                    return None;
+                }
+                (t_bi, e_bi)
+            }
+            BranchHint::Unlikely => (
+                id_to_idx.get(&else_bb).copied(),
+                id_to_idx.get(&then_bb).copied(),
+            ),
+        };
+        // Under OptGoal::Size, do not sink tiny cold fallthrough blocks (<= 3 pure/simple insts
+        // that jump directly to the hot join) to the function tail, because sinking adds an
+        // unconditional `jr`/`jp` back to the join (+2..4 B) (#236).
+        if opt_goal == OptGoal::Size
+            && let (Some(h_bi), Some(c_bi)) = (hot_bi, cold_bi)
+            && func.blocks[c_bi].insts.len() <= 3
+            && matches!(
+                func.blocks[c_bi].term,
+                Terminator::Goto(t) if id_to_idx.get(&t).copied() == Some(h_bi)
+            )
+            && !func.blocks[c_bi].insts.iter().any(|i| {
+                matches!(
+                    i,
+                    IrInst::Call { .. }
+                        | IrInst::ExternCall { .. }
+                        | IrInst::CallIndirect { .. }
+                        | IrInst::StateDispatch { .. }
+                        | IrInst::StateTransition { .. }
+                )
+            })
+        {
+            return None;
+        }
+        Some(hint)
+    };
     let succs = |u: usize| -> Vec<usize> {
         let mut s = Vec::new();
         match func.blocks[u].term {
@@ -635,7 +694,7 @@ pub(super) fn compute_bb_order(func: &IrFunction, scan_loops: &[ScanLoopInfo]) -
             Terminator::Branch {
                 then_bb, else_bb, ..
             } => {
-                let (first, second) = match func.branch_hints.get(&func.blocks[u].id) {
+                let (first, second) = match effective_branch_hint(u) {
                     Some(BranchHint::Likely) => (else_bb, then_bb),
                     _ => (then_bb, else_bb),
                 };
@@ -765,21 +824,28 @@ pub(super) fn compute_bb_order(func: &IrFunction, scan_loops: &[ScanLoopInfo]) -
             }
             continue;
         }
-        let cold_hint = if let Terminator::Branch {
+        let (hot_hint, cold_hint) = if let Terminator::Branch {
             then_bb, else_bb, ..
         } = func.blocks[u].term
         {
-            match func.branch_hints.get(&func.blocks[u].id) {
-                Some(BranchHint::Likely) => id_to_idx.get(&else_bb).copied(),
-                Some(BranchHint::Unlikely) => id_to_idx.get(&then_bb).copied(),
-                None => None,
+            match effective_branch_hint(u) {
+                Some(BranchHint::Likely) => (
+                    id_to_idx.get(&then_bb).copied(),
+                    id_to_idx.get(&else_bb).copied(),
+                ),
+                Some(BranchHint::Unlikely) => (
+                    id_to_idx.get(&else_bb).copied(),
+                    id_to_idx.get(&then_bb).copied(),
+                ),
+                None => (None, None),
             }
         } else {
-            None
+            (None, None)
         };
         if let Some(cv) = cold_hint {
             is_cold_bb[cv] = true;
         }
+        let mut deferred_hot: Option<usize> = None;
         for &v in &fwd_succs[u] {
             in_deg[v] = in_deg[v].saturating_sub(1);
             if Some(v) == cold_hint || is_cold_bb[v] {
@@ -790,10 +856,18 @@ pub(super) fn compute_bb_order(func: &IrFunction, scan_loops: &[ScanLoopInfo]) -
                 if !is_cold_bb[u] {
                     hot_pred_emitted[v] = true;
                 }
-                if in_deg[v] == 0 && !emitted[v] {
+                if Some(v) == hot_hint && !is_cold_bb[u] && !emitted[v] {
+                    // Push `u`'s immediate hot successor last (top of LIFO `ready`) so it
+                    // emits immediately after `u` without unrelated `ready` or earlier-RPO
+                    // blocks splicing into hot fallthroughs or loop latches (#236).
+                    deferred_hot = Some(v);
+                } else if in_deg[v] == 0 && !emitted[v] {
                     ready.push(v);
                 }
             }
+        }
+        if let Some(hv) = deferred_hot {
+            ready.push(hv);
         }
     }
     // Append any remaining blocks (unreachable or irreducible cycles) in original order
@@ -1842,4 +1916,187 @@ pub(super) fn p0_read_once_at_entry(func: &IrFunction) -> bool {
     };
     let entry = func.blocks.first().map_or(0, |b| reads(&b.insts));
     entry == 1 && func.blocks.iter().map(|b| reads(&b.insts)).sum::<usize>() == 1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_fn(blocks: Vec<BasicBlock>, branch_hints: HashMap<BlockId, BranchHint>) -> IrFunction {
+        IrFunction {
+            id: 0,
+            name: "test_fn".into(),
+            is_pub: true,
+            inline_hint: InlineHint::Auto,
+            is_hot: false,
+            branch_hints,
+            param_count: 0,
+            locals: vec![],
+            ret_ty: IrType::Unit,
+            is_test: false,
+            expected_panic: None,
+            is_reentrant: false,
+            interrupt_source: None,
+            isr_using: None,
+            requires_banks: vec![],
+            requires_di: false,
+            overlay_state: None,
+            owner_state: None,
+            mock_target: None,
+            export_name: None,
+            cycle_budget: None,
+            loop_bounds: HashMap::new(),
+            blocks,
+            next_val: 4,
+        }
+    }
+
+    #[test]
+    fn issue236_branch_hint_layout_keeps_hot_fallthrough_contiguous_and_preserves_ret_cc() {
+        // 1. Unrelated sibling `bb1` on `ready` must NOT splice between hinted `bb2` and its hot
+        //    join `bb4` (Speed mode).
+        //    bb0: branch(cond, then=bb1 [unrelated], else=bb2 [hot path])
+        //    bb1: return (unrelated sibling)
+        //    bb2: unlikely branch(cond, then=bb3 [cold], else=bb4 [hot join])
+        //    bb3: call + goto bb4
+        //    bb4: return
+        let f1 = make_fn(
+            vec![
+                BasicBlock {
+                    id: 0,
+                    insts: vec![],
+                    term: Terminator::Branch {
+                        cond: 0,
+                        then_bb: 1,
+                        else_bb: 2,
+                    },
+                },
+                BasicBlock {
+                    id: 1,
+                    insts: vec![],
+                    term: Terminator::Return(None),
+                },
+                BasicBlock {
+                    id: 2,
+                    insts: vec![],
+                    term: Terminator::Branch {
+                        cond: 0,
+                        then_bb: 3,
+                        else_bb: 4,
+                    },
+                },
+                BasicBlock {
+                    id: 3,
+                    insts: vec![IrInst::Call {
+                        dst: None,
+                        func: 1,
+                        args: vec![],
+                    }],
+                    term: Terminator::Goto(4),
+                },
+                BasicBlock {
+                    id: 4,
+                    insts: vec![],
+                    term: Terminator::Return(None),
+                },
+            ],
+            HashMap::from([(2, BranchHint::Unlikely)]),
+        );
+        let order1 = compute_bb_order(&f1, &[], OptGoal::Speed);
+        let pos2 = order1.iter().position(|&b| b == 2).unwrap();
+        assert_eq!(
+            order1.get(pos2 + 1).copied(),
+            Some(4),
+            "hot fallthrough bb4 must immediately follow bb2 (no bb1 splice): {order1:?}"
+        );
+
+        // 2. `if likely(c) { return; } body();` preserves `ret cc` by keeping `body` (bb2) right
+        //    after `bb0` instead of forcing trivial early-return `bb1` ahead of it.
+        let f2 = make_fn(
+            vec![
+                BasicBlock {
+                    id: 0,
+                    insts: vec![],
+                    term: Terminator::Branch {
+                        cond: 0,
+                        then_bb: 1,
+                        else_bb: 2,
+                    },
+                },
+                BasicBlock {
+                    id: 1,
+                    insts: vec![],
+                    term: Terminator::Return(None),
+                },
+                BasicBlock {
+                    id: 2,
+                    insts: vec![IrInst::Call {
+                        dst: None,
+                        func: 1,
+                        args: vec![],
+                    }],
+                    term: Terminator::Return(None),
+                },
+            ],
+            HashMap::from([(0, BranchHint::Likely)]),
+        );
+        let order2 = compute_bb_order(&f2, &[], OptGoal::Size);
+        assert_eq!(
+            order2[1], 2,
+            "trivial early return under likely() must not displace body fallthrough: {order2:?}"
+        );
+
+        // 3. Under OptGoal::Size, tiny cold fallthrough block (<= 3 pure insts -> Goto(join))
+        //    stays inline rather than sinking behind unrelated blocks.
+        let f3 = make_fn(
+            vec![
+                BasicBlock {
+                    id: 0,
+                    insts: vec![],
+                    term: Terminator::Branch {
+                        cond: 0,
+                        then_bb: 1,
+                        else_bb: 2,
+                    },
+                },
+                BasicBlock {
+                    id: 1,
+                    insts: vec![],
+                    term: Terminator::Return(None),
+                },
+                BasicBlock {
+                    id: 2,
+                    insts: vec![],
+                    term: Terminator::Branch {
+                        cond: 0,
+                        then_bb: 3,
+                        else_bb: 4,
+                    },
+                },
+                BasicBlock {
+                    id: 3,
+                    insts: vec![IrInst::ConstInt {
+                        dst: 1,
+                        ty: IrType::Int(IntType::U8),
+                        val: 0,
+                    }],
+                    term: Terminator::Goto(4),
+                },
+                BasicBlock {
+                    id: 4,
+                    insts: vec![],
+                    term: Terminator::Return(None),
+                },
+            ],
+            HashMap::from([(2, BranchHint::Unlikely)]),
+        );
+        let order3 = compute_bb_order(&f3, &[], OptGoal::Size);
+        let pos3 = order3.iter().position(|&b| b == 3).unwrap();
+        let pos4 = order3.iter().position(|&b| b == 4).unwrap();
+        assert_eq!(
+            pos3 + 1,
+            pos4,
+            "tiny cold block bb3 in OptGoal::Size must fall straight through into bb4: {order3:?}"
+        );
+    }
 }

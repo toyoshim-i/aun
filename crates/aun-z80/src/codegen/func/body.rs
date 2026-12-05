@@ -65,7 +65,7 @@ impl<'a> EmitCtx<'a> {
             }
         }
 
-        let mut bb_order = compute_bb_order(func, &scan_loops);
+        let mut bb_order = compute_bb_order(func, &scan_loops, self.program.fn_opt_goal(func.id));
         bb_order.retain(|&idx| !bcl_skip_steps.contains(&func.blocks[idx].id));
         // Find the last block in `bb_order` belonging to each scan loop's `cold_region` so `__scan_reenter`
         // is emitted right after it (allowing fall-through when it ends in `Goto(latch_id)`).
