@@ -15,6 +15,10 @@ pub use z80_passes::*;
 
 /// Z80-specific MIR pre-codegen passes.
 fn optimize_z80_specific_mir(program: &mut IrProgram) {
+    let structs = &program.structs;
+    let machines = &program.machines;
+    let globals = &program.globals;
+    let externs = &program.externs;
     let fn_ret_tys: Vec<IrType> = program.functions.iter().map(|f| f.ret_ty.clone()).collect();
     let ext_ret_tys: Vec<Option<IrType>> = program
         .externs
@@ -25,7 +29,11 @@ fn optimize_z80_specific_mir(program: &mut IrProgram) {
         if func.blocks.is_empty() {
             continue;
         }
-        coalesce_sibling_static_index_addrs(func);
+        if coalesce_sibling_static_index_addrs(func) {
+            aun_ir::loop_opt::schedule_loads_near_use_with_context(
+                func, structs, machines, globals, externs,
+            );
+        }
         colocate_div_rem(func);
         promote_multi_use_ssa_to_slots(func, &fn_ret_tys, &ext_ret_tys);
         rematerialize_cross_block_local_loads(func);

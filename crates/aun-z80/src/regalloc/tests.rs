@@ -1010,3 +1010,47 @@ pub fn two_ptrs(a: u16, b: u16) -> u16 {
         ra.slot_regs
     );
 }
+
+#[test]
+fn issue233_excludes_ix_alias_slots_from_regalloc() {
+    let src = "\
+extern \"asm\" {
+    fn helper_a(x: u8 in A) -> u8 in A clobbers(A, F, B, C, D, E, H, L);
+}
+
+struct State {
+    x: [u16; 8],
+    y: [u16; 8],
+    vx: [u16; 8],
+    vy: [u16; 8],
+}
+
+static mut ST: State;
+
+pub fn step_one(si: u8, flag: u8) -> u16 {
+    let mut acc: u16 = ST.x[si] +% ST.y[si] +% ST.vx[si] +% ST.vy[si];
+    if flag != 0u8 {
+        let a: u8 = helper_a(flag);
+        ST.x[si] = ST.x[si] +% (a as u16);
+        ST.y[si] = ST.y[si] +% ST.vx[si];
+        ST.vx[si] = ST.vx[si] +% ST.vy[si];
+        ST.vy[si] = ST.vy[si] +% acc;
+        acc = acc +% ST.x[si] +% ST.y[si] +% ST.vx[si] +% ST.vy[si];
+    }
+    acc
+}
+";
+    let mut prog = aun_front::compile_str(0, src).expect("should compile");
+    aun_ir::opt::optimize_program(&mut prog);
+    crate::loop_opt::optimize_z80_program(&mut prog, true);
+    let analysis = ProgramAnalysis::analyze(&prog);
+    let fa = &analysis.fns[0];
+    let excluded = fa.ix_excluded_slots();
+    for &slot in &excluded {
+        assert!(
+            !fa.reg_alloc.slot_regs.contains_key(&slot),
+            "IX-promoted slot {slot} must not be phantom-allocated in reg_alloc: {:?}",
+            fa.reg_alloc.slot_regs
+        );
+    }
+}

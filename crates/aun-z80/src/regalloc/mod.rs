@@ -3,7 +3,7 @@
 
 use crate::analysis::FnAnalysis;
 use aun_ir::*;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// Bitmask of Z80 registers tracked for local allocation and IPRA.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -658,13 +658,14 @@ pub fn allocate_fn_regs_with_clobbers(
     fn_clobbers: Option<&[RegMask]>,
 ) -> FnRegAlloc {
     let empty_iy = HashMap::new();
+    let ix_excluded: HashSet<SlotId> = ix_param_slot.into_iter().collect();
     allocate_fn_regs_full(
         program,
         func,
         reg_p1,
         false,
         &[],
-        ix_param_slot,
+        &ix_excluded,
         None,
         fn_clobbers,
         &[],
@@ -681,7 +682,7 @@ pub fn allocate_fn_regs_full(
     reg_p1: bool,
     reg_p2: bool,
     extra_reg_params: &[(usize, RegLoc)],
-    ix_param_slot: Option<SlotId>,
+    ix_excluded_slots: &HashSet<SlotId>,
     iy_stepped_slot: Option<SlotId>,
     fn_clobbers: Option<&[RegMask]>,
     byte_copy_loops: &[crate::analysis::ByteCopyLoop],
@@ -737,7 +738,7 @@ pub fn allocate_fn_regs_full(
                     }
                 }
                 IrInst::LoadLocal { dst, slot, .. } => {
-                    if ix_param_slot == Some(*slot) || iy_stepped_slot == Some(*slot) {
+                    if ix_excluded_slots.contains(slot) || iy_stepped_slot == Some(*slot) {
                         ix_vals.insert(*dst, 0);
                     }
                     let s = *slot as usize;
@@ -1171,7 +1172,7 @@ pub fn allocate_fn_regs_full(
         let entry_bw = bb_weight[entry_bi];
         let mut reg_params: Vec<usize> = Vec::new();
         for s in 0..func.param_count {
-            if is_reg_param(s) && !addr_taken[s] && ix_param_slot != Some(s as SlotId) {
+            if is_reg_param(s) && !addr_taken[s] && !ix_excluded_slots.contains(&(s as SlotId)) {
                 // Only add the implicit entry-store cost for params used 2+ times in the body;
                 // single-use params stay in A/E/HL or RAM so leaf callees keep clean IPRA masks.
                 if uses[s] >= 2 {
@@ -1224,7 +1225,7 @@ pub fn allocate_fn_regs_full(
     for (s, local) in func.locals.iter().enumerate() {
         let sid = s as SlotId;
         if addr_taken[s]
-            || ix_param_slot == Some(sid)
+            || ix_excluded_slots.contains(&sid)
             || iy_stepped_slot == Some(sid)
             || bcl_slots.contains(&sid)
             || uses[s] == 0

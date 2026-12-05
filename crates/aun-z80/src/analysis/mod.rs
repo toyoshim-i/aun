@@ -219,6 +219,25 @@ impl FnAnalysis {
         self.ix_alias_slot_disp(slot).is_some()
     }
 
+    /// Returns all local/parameter slots promoted to `IX` (primary slot plus outer/inner alias
+    /// slots) so Z80 register allocation never phantom-allocates them to `BC`/`DE` (#233).
+    pub fn ix_excluded_slots(&self) -> HashSet<SlotId> {
+        let mut s = HashSet::new();
+        if let Some(slot) = self.ix_slot() {
+            s.insert(slot);
+        }
+        s.extend(self.ix_param_alias_slots.keys().copied());
+        if let Some(ref ise) = self.ix_static_elem {
+            s.extend(ise.alias_slots.keys().copied());
+        }
+        if let Some(ref r) = self.ix_inner_region
+            && let IxInnerKind::StaticElem(inner) = &r.kind
+        {
+            s.extend(inner.alias_slots.keys().copied());
+        }
+        s
+    }
+
     /// Returns the displacement if `slot` aliases the outer `ix_static_elem` specifically.
     pub fn outer_ix_alias_slot_disp(&self, slot: SlotId) -> Option<i8> {
         self.ix_static_elem
@@ -1245,13 +1264,14 @@ impl ProgramAnalysis {
             if fns[i].is_abs_i16_leaf {
                 continue;
             }
+            let ix_excluded = fns[i].ix_excluded_slots();
             fns[i].reg_alloc = regalloc::allocate_fn_regs_full(
                 program,
                 func,
                 fns[i].uses_reg_param1,
                 fns[i].uses_reg_param2,
                 &fns[i].extra_reg_params,
-                fns[i].ix_slot(),
+                &ix_excluded,
                 fns[i].iy_stepped_slot,
                 None,
                 &fns[i].byte_copy_loops,
@@ -1267,13 +1287,14 @@ impl ProgramAnalysis {
                 if fns[i].is_abs_i16_leaf {
                     continue;
                 }
+                let ix_excluded = fns[i].ix_excluded_slots();
                 fns[i].reg_alloc = regalloc::allocate_fn_regs_full(
                     program,
                     func,
                     fns[i].uses_reg_param1,
                     fns[i].uses_reg_param2,
                     &fns[i].extra_reg_params,
-                    fns[i].ix_slot(),
+                    &ix_excluded,
                     fns[i].iy_stepped_slot,
                     Some(&fn_clobbers),
                     &fns[i].byte_copy_loops,
