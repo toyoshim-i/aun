@@ -39,6 +39,11 @@ enum ExprKey {
     AddrLocal(u32),
     AddrGlobal(u32),
     LoadLocal(u32),
+    SlicePtr {
+        slice: ValueId,
+        ty: IrType,
+    },
+    SliceLen(ValueId),
     FieldAddr {
         base: ValueId,
         byte_offset: u16,
@@ -206,6 +211,7 @@ pub fn gvn(func: &mut IrFunction) -> bool {
         cfg: &'a Cfg,
         bb_map: &'a HashMap<BlockId, usize>,
         immutable_param_slots: &'a HashSet<u32>,
+        readonly_param_addr_vals: &'a HashMap<ValueId, u32>,
         table: HashMap<ExprKey, ValueId>,
         consts: HashMap<ValueId, ConstVal>,
         cast_unwraps: HashMap<ValueId, (ValueId, IrType, IrType)>,
@@ -321,6 +327,27 @@ pub fn gvn(func: &mut IrFunction) -> bool {
                 }
                 IrInst::LoadLocal { dst, slot, .. } if ctx.immutable_param_slots.contains(slot) => {
                     maybe_key = Some((*dst, ExprKey::LoadLocal(*slot)));
+                }
+                IrInst::LoadPtr {
+                    dst,
+                    addr,
+                    volatile: false,
+                    ..
+                } if ctx.readonly_param_addr_vals.contains_key(addr) => {
+                    let slot = ctx.readonly_param_addr_vals[addr];
+                    maybe_key = Some((*dst, ExprKey::LoadLocal(slot)));
+                }
+                IrInst::SlicePtr { dst, slice, ty } => {
+                    maybe_key = Some((
+                        *dst,
+                        ExprKey::SlicePtr {
+                            slice: *slice,
+                            ty: ty.clone(),
+                        },
+                    ));
+                }
+                IrInst::SliceLen { dst, slice } => {
+                    maybe_key = Some((*dst, ExprKey::SliceLen(*slice)));
                 }
                 IrInst::FieldAddr {
                     dst,
@@ -487,19 +514,79 @@ pub fn gvn(func: &mut IrFunction) -> bool {
     }
 
     let n_slots = func.locals.len();
-    let mut has_store_or_addr = vec![false; n_slots];
+    let mut has_store = vec![false; n_slots];
+    let mut has_addr = vec![false; n_slots];
+    let mut addr_val_slot: HashMap<ValueId, u32> = HashMap::new();
     for bb in &func.blocks {
         for inst in &bb.insts {
-            if let IrInst::StoreLocal { slot, .. } | IrInst::AddrLocal { slot, .. } = inst
-                && let Some(flag) = has_store_or_addr.get_mut(*slot as usize)
-            {
-                *flag = true;
+            match inst {
+                IrInst::StoreLocal { slot, .. } => {
+                    if let Some(flag) = has_store.get_mut(*slot as usize) {
+                        *flag = true;
+                    }
+                }
+                IrInst::AddrLocal { dst, slot } => {
+                    if let Some(flag) = has_addr.get_mut(*slot as usize) {
+                        *flag = true;
+                    }
+                    addr_val_slot.insert(*dst, *slot);
+                }
+                _ => {}
             }
         }
     }
+    // Parameter slots whose address is taken ONLY for non-volatile whole-slot `LoadPtr`
+    // (such as `&[T]` slice parameters lowered via `LoadPtr(AddrLocal(slot))`) are also
+    // immutable across the function (#231).
+    let mut addr_escapes = vec![false; n_slots];
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            let safe_load_addr = match inst {
+                IrInst::LoadPtr {
+                    addr,
+                    ty,
+                    volatile: false,
+                    ..
+                } => addr_val_slot
+                    .get(addr)
+                    .copied()
+                    .filter(|&s| {
+                        (s as usize) < func.param_count
+                            && !has_store[s as usize]
+                            && func.locals.get(s as usize).is_some_and(|l| &l.ty == ty)
+                    })
+                    .map(|_| *addr),
+                _ => None,
+            };
+            inst.for_each_use(|u| {
+                if Some(u) != safe_load_addr
+                    && let Some(&s) = addr_val_slot.get(&u)
+                    && let Some(flag) = addr_escapes.get_mut(s as usize)
+                {
+                    *flag = true;
+                }
+            });
+        }
+        match bb.term {
+            crate::Terminator::Return(Some(v)) | crate::Terminator::Branch { cond: v, .. } => {
+                if let Some(&s) = addr_val_slot.get(&v)
+                    && let Some(flag) = addr_escapes.get_mut(s as usize)
+                {
+                    *flag = true;
+                }
+            }
+            _ => {}
+        }
+    }
     let immutable_param_slots: HashSet<u32> = (0..func.param_count.min(n_slots))
-        .filter(|&s| !has_store_or_addr[s])
+        .filter(|&s| !has_store[s] && !has_addr[s])
         .map(|s| s as u32)
+        .collect();
+    let readonly_param_addr_vals: HashMap<ValueId, u32> = addr_val_slot
+        .into_iter()
+        .filter(|&(_, s)| {
+            (s as usize) < func.param_count && !has_store[s as usize] && !addr_escapes[s as usize]
+        })
         .collect();
 
     let mut ctx = GvnCtx {
@@ -507,6 +594,7 @@ pub fn gvn(func: &mut IrFunction) -> bool {
         cfg: &cfg,
         bb_map: &bb_map,
         immutable_param_slots: &immutable_param_slots,
+        readonly_param_addr_vals: &readonly_param_addr_vals,
         table: HashMap::new(),
         consts: HashMap::new(),
         cast_unwraps: HashMap::new(),

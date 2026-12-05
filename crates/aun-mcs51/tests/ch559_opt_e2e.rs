@@ -101,3 +101,82 @@ fn ch559_e2e_issue230_direct_load_local_call_args() {
         }
     }
 }
+
+#[test]
+fn ch559_e2e_issue231_struct_array_slice_gep_cse() {
+    let src = r#"
+        target ch559 : mcs51 {
+            space Data  : data  @ 0x08..0x7F;
+            space IData : idata @ 0x80..0xFF;
+            space XData : xdata @ 0x0000..0x17FF;
+            space Sfr   : sfr   @ 0x80..0xFF;
+            space Bit   : bit   @ 0x80..0xFF;
+            stack IStack @ 0x80..0xFF;
+        }
+
+        struct BleAttr {
+            handle: u16,
+            type_uuid: u16,
+            val_off: u16,
+            val_len: u8,
+            flags: u8,
+        }
+
+        static mut DB: [BleAttr; 4] in XData @ 0x0080;
+        static mut OUT_X: [u8; 8] in XData @ 0x0100;
+
+        #[inline(never)]
+        #[export_name = "sum_attr_fields"]
+        pub fn sum_attr_fields(db: &[BleAttr], count: u8, want_uuid: u16) -> u16 {
+            let mut acc: u16 = 0u16;
+            let mut i: u8 = 0u8;
+            while i < count {
+                if db[i as u16].type_uuid == want_uuid {
+                    acc = acc +% db[i as u16].handle;
+                    acc = acc +% db[i as u16].val_off;
+                    acc = acc +% (db[i as u16].val_len as u16);
+                    acc = acc +% (db[i as u16].flags as u16);
+                }
+                i = i +% 1u8;
+            }
+            acc
+        }
+
+        pub fn main() {
+            DB[0] = BleAttr { handle: 1u16, type_uuid: 0x2800u16, val_off: 10u16, val_len: 2u8, flags: 1u8 };
+            DB[1] = BleAttr { handle: 2u16, type_uuid: 0x2803u16, val_off: 20u16, val_len: 3u8, flags: 2u8 };
+            DB[2] = BleAttr { handle: 3u16, type_uuid: 0x2800u16, val_off: 30u16, val_len: 4u8, flags: 3u8 };
+            let s: u16 = sum_attr_fields(&DB, 3u8, 0x2800u16);
+            OUT_X[0] = (s & 0xFFu16) as u8;
+            OUT_X[1] = (s >> 8u16) as u8;
+        }
+    "#;
+
+    for release in [false, true] {
+        let (out, sim) = compile_and_run_ch559(src, 100_000, release);
+        // Matches DB[0] (1+10+2+1=14) and DB[2] (3+30+4+3=40) -> 54 = 0x0036.
+        assert_eq!(
+            &sim.memory.xram[0x0100..0x0102],
+            &[54, 0],
+            "struct-array slice GEP CSE mismatch (release={release}):\n{}",
+            out.asm_listing
+        );
+        if release {
+            let fn_start = out
+                .asm_listing
+                .find("sum_attr_fields:")
+                .expect("sum_attr_fields label");
+            let fn_end = out.asm_listing[fn_start + 16..]
+                .find("\nmain:")
+                .map_or(out.asm_listing.len(), |p| fn_start + 16 + p);
+            let fn_asm = &out.asm_listing[fn_start..fn_end];
+            // 5 field accesses on db[i as u16] should share a single `i << 3` (3 `rlc a` shifts),
+            // not 5 * 3 = 15 shifts.
+            let rlc_count = fn_asm.matches("    rlc a").count();
+            assert!(
+                rlc_count <= 4,
+                "expected db[i] element address CSE (<= 4 rlc shifts, not 15), got {rlc_count}:\n{fn_asm}"
+            );
+        }
+    }
+}
