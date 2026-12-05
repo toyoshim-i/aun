@@ -1614,7 +1614,11 @@ pub fn compute_fn_clobbers(program: &IrProgram, fns: &[FnAnalysis]) -> Vec<RegMa
                 RegMask::BC.union(RegMask::DE)
             });
         }
-        if !func.is_pub && func.name.starts_with("__aun_bcd_to_ascii_") {
+        if !func.is_pub
+            && (func.name.starts_with("__aun_bcd_to_ascii_")
+                || func.name.starts_with("__aun_bcd_add_")
+                || func.name.starts_with("__aun_bcd_sub_"))
+        {
             mask = mask.union(RegMask::BC).union(RegMask::DE);
         } else if !func.is_pub && func.name.starts_with("__aun_bcd_digit_count_") {
             mask = mask.union(RegMask::BC);

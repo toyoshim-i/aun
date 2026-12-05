@@ -425,6 +425,135 @@ pub(super) fn emit_bcd_digit_count_fast(asm: &mut LirEmission, fname: &str, digi
     emit_inst!(asm, Ret).unwrap();
 }
 
+/// Fast register-only Z80 implementation of `__aun_bcd_{add,sub}_<digits>_{sat,wrap,checked}`
+/// in release mode (`!check_overflow`) (#247).
+/// Entry: `HL` = `out`, `DE` = `lhs` (or loaded from `load_de_from`), `BC` = `rhs` (or `load_bc_from`).
+/// Clobbers: `AF`, `BC`, `DE`, `HL`. Preserves: `IX`, `IY`. Zero RAM / zero stack usage.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_bcd_add_sub_fast(
+    asm: &mut LirEmission,
+    fname: &str,
+    digits: u8,
+    subtract: bool,
+    saturating: bool,
+    load_de_from: Option<b::Arg>,
+    load_bc_from: Option<b::Arg>,
+) {
+    if let Some(m1) = load_de_from {
+        emit_inst!(asm, Ld, b::r16(Reg16::DE), b::arg(&m1)).unwrap();
+    }
+    if let Some(m2) = load_bc_from {
+        emit_inst!(asm, Ld, b::r16(Reg16::BC), b::arg(&m2)).unwrap();
+    }
+    // Entry: HL = out, DE = lhs, BC = rhs.
+    // `ex de, hl` -> DE = out, HL = lhs, BC = rhs.
+    emit_inst!(asm, Ex, b::r16(Reg16::DE), b::r16(Reg16::HL)).unwrap();
+    if subtract {
+        // Need BC = lhs, HL = rhs for `ld a, (bc); sbc a, (hl)`.
+        emit_inst!(asm, Ld, b::r8(Reg8::A), b::r8(Reg8::H)).unwrap();
+        emit_inst!(asm, Ld, b::r8(Reg8::H), b::r8(Reg8::B)).unwrap();
+        emit_inst!(asm, Ld, b::r8(Reg8::B), b::r8(Reg8::A)).unwrap();
+        emit_inst!(asm, Ld, b::r8(Reg8::A), b::r8(Reg8::L)).unwrap();
+        emit_inst!(asm, Ld, b::r8(Reg8::L), b::r8(Reg8::C)).unwrap();
+        emit_inst!(asm, Ld, b::r8(Reg8::C), b::r8(Reg8::A)).unwrap();
+    }
+    emit_inst!(asm, Or, b::r8(Reg8::A)).unwrap();
+    let bytes = digits.div_ceil(2);
+    let odd = digits % 2 == 1;
+    let sat_lbl = format!("{fname}_sat");
+    let sat_lp = format!("{fname}_slp");
+
+    for i in 0..bytes {
+        emit_inst!(asm, Ld, b::r8(Reg8::A), b::mem(b::r16(Reg16::BC))).unwrap();
+        asm.emit_instruction(b::build(
+            if subtract {
+                b::Opcode::Sbc
+            } else {
+                b::Opcode::Adc
+            },
+            vec![b::r8(Reg8::A), b::mem(b::r16(Reg16::HL))],
+        ))
+        .unwrap();
+        emit_inst!(asm, Daa).unwrap();
+        if i + 1 == bytes && odd {
+            if saturating {
+                emit_inst!(asm, Jr, b::symbol("c".to_string()), b::arg(&sat_lbl)).unwrap();
+                emit_inst!(asm, Cp, b::imm(0x10)).unwrap();
+                emit_inst!(asm, Jr, b::symbol("nc".to_string()), b::arg(&sat_lbl)).unwrap();
+                emit_inst!(asm, Ld, b::mem(b::r16(Reg16::DE)), b::r8(Reg8::A)).unwrap();
+                emit_inst!(asm, Ret).unwrap();
+            } else {
+                emit_inst!(asm, And, b::imm(0x0F)).unwrap();
+                emit_inst!(asm, Ld, b::mem(b::r16(Reg16::DE)), b::r8(Reg8::A)).unwrap();
+                emit_inst!(asm, Ret).unwrap();
+            }
+        } else {
+            emit_inst!(asm, Ld, b::mem(b::r16(Reg16::DE)), b::r8(Reg8::A)).unwrap();
+            if i + 1 < bytes {
+                emit_inst!(asm, Inc, b::r16(Reg16::BC)).unwrap();
+                emit_inst!(asm, Inc, b::r16(Reg16::HL)).unwrap();
+                emit_inst!(asm, Inc, b::r16(Reg16::DE)).unwrap();
+            }
+        }
+    }
+
+    if !saturating {
+        if !odd {
+            emit_inst!(asm, Ret).unwrap();
+        }
+        return;
+    }
+
+    if odd {
+        asm.emit_item(crate::lir::LirItem::Label(sat_lbl)).unwrap();
+        if subtract {
+            emit_inst!(asm, Xor, b::r8(Reg8::A)).unwrap();
+            emit_bcd_fill_backwards(asm, bytes, &sat_lp);
+        } else {
+            emit_inst!(asm, Ld, b::r8(Reg8::A), b::imm(0x09)).unwrap();
+            emit_inst!(asm, Ld, b::mem(b::r16(Reg16::DE)), b::r8(Reg8::A)).unwrap();
+            if bytes > 1 {
+                emit_inst!(asm, Dec, b::r16(Reg16::DE)).unwrap();
+                emit_inst!(asm, Ld, b::r8(Reg8::A), b::imm(0x99)).unwrap();
+                emit_bcd_fill_backwards(asm, bytes - 1, &sat_lp);
+            }
+        }
+        emit_inst!(asm, Ret).unwrap();
+    } else {
+        // Even digits: carry flag from final `daa` is preserved across `ld (de), a`.
+        emit_inst!(asm, Ret, b::symbol("nc".to_string())).unwrap();
+        if subtract {
+            emit_inst!(asm, Xor, b::r8(Reg8::A)).unwrap();
+        } else {
+            emit_inst!(asm, Ld, b::r8(Reg8::A), b::imm(0x99)).unwrap();
+        }
+        emit_bcd_fill_backwards(asm, bytes, &sat_lp);
+        emit_inst!(asm, Ret).unwrap();
+    }
+}
+
+fn emit_bcd_fill_backwards(asm: &mut LirEmission, count: u8, lp_label: &str) {
+    match count {
+        0 => {}
+        1 => {
+            emit_inst!(asm, Ld, b::mem(b::r16(Reg16::DE)), b::r8(Reg8::A)).unwrap();
+        }
+        2 => {
+            emit_inst!(asm, Ld, b::mem(b::r16(Reg16::DE)), b::r8(Reg8::A)).unwrap();
+            emit_inst!(asm, Dec, b::r16(Reg16::DE)).unwrap();
+            emit_inst!(asm, Ld, b::mem(b::r16(Reg16::DE)), b::r8(Reg8::A)).unwrap();
+        }
+        n => {
+            emit_inst!(asm, Ld, b::r8(Reg8::B), b::imm(u16::from(n))).unwrap();
+            asm.emit_item(crate::lir::LirItem::Label(lp_label.to_string()))
+                .unwrap();
+            emit_inst!(asm, Ld, b::mem(b::r16(Reg16::DE)), b::r8(Reg8::A)).unwrap();
+            emit_inst!(asm, Dec, b::r16(Reg16::DE)).unwrap();
+            emit_inst!(asm, Djnz, b::arg(lp_label)).unwrap();
+        }
+    }
+}
+
 impl EmitCtx<'_> {
     pub(super) fn emit_bcd_compare(
         &mut self,

@@ -2062,3 +2062,145 @@ fn z80_e2e_issue202_narrow_byte_product_multiplies() {
     }
     assert_eq!(cpu.a, 0, "issue #202 runtime failed at step {}", cpu.a);
 }
+
+#[test]
+fn issue247_bcd8_digits_msd_padded_elides_snapshot_and_add_sat_fast() {
+    let src = r#"
+        static mut OUT: [u8; 48] = [0u8; 48];
+        static mut S_SCORE: bcd<8> = 0;
+        static mut S_DELTA: bcd<8> = 0;
+        static mut S_ODD_A: bcd<5> = 0;
+        static mut S_ODD_B: bcd<5> = 0;
+
+        #[noinline]
+        fn append_bcd8(pos_in: u8, val: bcd<8>) -> u8 {
+            let mut pos: u8 = pos_in;
+            if pos >= 48u8 {
+                return pos;
+            }
+            for d in val.digits_msd_padded() {
+                if pos < 48u8 {
+                    OUT[pos] = d +% 48u8;
+                    pos = pos +% 1u8;
+                }
+            }
+            pos
+        }
+
+        #[noinline]
+        fn add_score(d: bcd<8>) {
+            S_SCORE = S_SCORE +| d;
+        }
+
+        #[noinline]
+        fn sub_score(d: bcd<8>) {
+            S_SCORE = S_SCORE -| d;
+        }
+
+        #[noinline]
+        fn add_odd() {
+            S_ODD_A = S_ODD_A +| S_ODD_B;
+        }
+
+        #[noinline]
+        fn sub_odd() {
+            S_ODD_A = S_ODD_A -| S_ODD_B;
+        }
+
+        pub fn main() -> u8 {
+            S_SCORE = 12345678;
+            S_DELTA = 1000000;
+            add_score(S_DELTA);
+            let p: u8 = append_bcd8(0u8, S_SCORE);
+            if p != 8u8 { return 1u8; }
+            if OUT[0] != 49u8 || OUT[1] != 51u8 || OUT[7] != 56u8 { return 2u8; }
+
+            // Saturate add to 99999999
+            S_DELTA = 99000000;
+            add_score(S_DELTA);
+            let _p2: u8 = append_bcd8(8u8, S_SCORE);
+            if OUT[8] != 57u8 || OUT[15] != 57u8 { return 3u8; }
+
+            // Normal sub: 99999999 - 12345678 = 87654321
+            S_DELTA = 12345678;
+            sub_score(S_DELTA);
+            let _p3: u8 = append_bcd8(16u8, S_SCORE);
+            if OUT[16] != 56u8 || OUT[17] != 55u8 || OUT[23] != 49u8 { return 4u8; }
+
+            // Saturate sub to 00000000
+            S_DELTA = 90000000;
+            sub_score(S_DELTA);
+            let _p4: u8 = append_bcd8(24u8, S_SCORE);
+            if OUT[24] != 48u8 || OUT[31] != 48u8 { return 5u8; }
+
+            // Odd-digit bcd<5> saturate add and sub
+            S_ODD_A = 95000;
+            S_ODD_B = 10000;
+            add_odd();
+            if (S_ODD_A as u32) != 99999u32 { return 6u8; }
+            S_ODD_B = 50000;
+            sub_odd();
+            if (S_ODD_A as u32) != 49999u32 { return 7u8; }
+            S_ODD_B = 60000;
+            sub_odd();
+            if (S_ODD_A as u32) != 0u32 { return 8u8; }
+
+            0u8
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).unwrap();
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release()).unwrap();
+
+    // 1. append_bcd8 must NOT emit a second `ldir` snapshot copy for `digits_msd_padded()`.
+    let append_start = out
+        .asm_listing
+        .find("append_bcd8:")
+        .expect("append_bcd8 label");
+    let append_tail = &out.asm_listing[append_start..];
+    let append_end = append_tail[1..]
+        .find("\n__aun_")
+        .or_else(|| append_tail[1..].find("\nadd_score:"))
+        .map(|i| i + 1)
+        .unwrap_or(append_tail.len());
+    let append_body = &append_tail[..append_end];
+    let ldir_count = append_body.matches("ldir").count();
+    assert!(
+        ldir_count <= 1,
+        "issue #247: append_bcd8 should elide redundant digits_msd_padded() snapshot ldir (got {ldir_count}):\n{append_body}"
+    );
+
+    // 2. __aun_bcd_add_8_sat must use `ret nc` with no `rl a` and no `push`/`pop` shuffling.
+    let add8_start = out
+        .asm_listing
+        .find("__aun_bcd_add_8_sat:")
+        .expect("__aun_bcd_add_8_sat label");
+    let add8_tail = &out.asm_listing[add8_start..];
+    let add8_end = add8_tail[1..]
+        .find("\n__aun_")
+        .map(|i| i + 1)
+        .unwrap_or(add8_tail.len());
+    let add8_body = &add8_tail[..add8_end];
+    assert!(
+        add8_body.contains("ret nc"),
+        "issue #247: __aun_bcd_add_8_sat must use 1-byte `ret nc`:\n{add8_body}"
+    );
+    assert!(
+        !add8_body.contains("rl a") && !add8_body.contains("push "),
+        "issue #247: __aun_bcd_add_8_sat must not emit `rl a` or stack push/pop shuffling:\n{add8_body}"
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.pc = out.code_origin;
+    cpu.sp = 0xBFFF;
+    cpu.write8(0xFFFF, 0x76);
+    cpu.push16(0xFFFF);
+    cpu.halted = false;
+    while !cpu.halted {
+        assert!(cpu.steps < 200_000, "Z80 timeout on #247");
+        cpu.step(&mut hal);
+    }
+    assert_eq!(cpu.a, 0, "issue #247 runtime failed at step {}", cpu.a);
+}

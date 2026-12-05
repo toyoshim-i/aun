@@ -21,6 +21,121 @@ pub(super) fn bcd_addrs_disjoint_or_identical(a: BcdAddr, b: BcdAddr, len: u16) 
     a == b || bcd_addrs_disjoint(a, len, b, len)
 }
 
+fn is_readonly_ptr_tree(
+    blocks: &[BasicBlock],
+    fn_names: &[String],
+    root_v: ValueId,
+    ignore_memcopy: Option<(usize, usize)>,
+) -> bool {
+    let mut tainted_vals: HashSet<ValueId> = HashSet::from([root_v]);
+    let mut tainted_slots: HashSet<SlotId> = HashSet::new();
+    loop {
+        let mut grew = false;
+        for bb in blocks {
+            for inst in &bb.insts {
+                match inst {
+                    IrInst::Cast { dst, val, .. }
+                    | IrInst::FieldAddr { dst, base: val, .. }
+                    | IrInst::IndexAddr { dst, base: val, .. } => {
+                        if tainted_vals.contains(val) && tainted_vals.insert(*dst) {
+                            grew = true;
+                        }
+                    }
+                    IrInst::BinOp {
+                        dst,
+                        op: IrBinOp::Add | IrBinOp::Sub,
+                        lhs,
+                        rhs,
+                        ..
+                    } => {
+                        if (tainted_vals.contains(lhs) || tainted_vals.contains(rhs))
+                            && tainted_vals.insert(*dst)
+                        {
+                            grew = true;
+                        }
+                    }
+                    IrInst::StoreLocal { slot, val, .. } => {
+                        if tainted_vals.contains(val) && tainted_slots.insert(*slot) {
+                            grew = true;
+                        }
+                    }
+                    IrInst::LoadLocal { dst, slot, .. } => {
+                        if tainted_slots.contains(slot) && tainted_vals.insert(*dst) {
+                            grew = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+
+    for (bi, bb) in blocks.iter().enumerate() {
+        for (ii, inst) in bb.insts.iter().enumerate() {
+            if ignore_memcopy == Some((bi, ii)) {
+                continue;
+            }
+            if let IrInst::AddrLocal { slot, .. } = inst
+                && tainted_slots.contains(slot)
+            {
+                return false;
+            }
+            let mut uses_tainted = false;
+            inst.for_each_use(|v| {
+                if tainted_vals.contains(&v) {
+                    uses_tainted = true;
+                }
+            });
+            if !uses_tainted {
+                continue;
+            }
+            let ok = match inst {
+                IrInst::LoadPtr { .. }
+                | IrInst::Cast { .. }
+                | IrInst::FieldAddr { .. }
+                | IrInst::IndexAddr { .. }
+                | IrInst::StoreLocal { .. }
+                | IrInst::BcdCompare { .. } => true,
+                IrInst::BinOp {
+                    op:
+                        IrBinOp::Add
+                        | IrBinOp::Sub
+                        | IrBinOp::Eq
+                        | IrBinOp::Ne
+                        | IrBinOp::Lt
+                        | IrBinOp::Le
+                        | IrBinOp::Gt
+                        | IrBinOp::Ge,
+                    ..
+                } => true,
+                IrInst::MemCopy { dst_addr, .. } => !tainted_vals.contains(dst_addr),
+                IrInst::Call { func: cid, .. } => {
+                    let cname = fn_names
+                        .get(*cid as usize)
+                        .map(String::as_str)
+                        .unwrap_or("");
+                    cname.starts_with("__aun_bcd_digit_")
+                        || (cname.starts_with("__aun_bcd_to_")
+                            && !cname.starts_with("__aun_bcd_to_ascii_"))
+                }
+                _ => false,
+            };
+            if !ok {
+                return false;
+            }
+        }
+        if let Terminator::Return(Some(v)) = bb.term
+            && tainted_vals.contains(&v)
+        {
+            return false;
+        }
+    }
+    true
+}
+
 /// Elides single-use `MemCopy` operand snapshots into temporary local slots (`__bcd_result`)
 /// when the source address cannot be modified before the consuming BCD operation and the
 /// operation's destination is proven either disjoint from or identical to the source (#126).
@@ -164,254 +279,296 @@ pub fn elide_bcd_operand_snapshots(program: &mut IrProgram) -> bool {
             }
 
             let mut changed_round = false;
-            for bb in &mut func.blocks {
+            for bi in 0..func.blocks.len() {
+                let mut rewrite_all: Option<(usize, ValueId, ValueId)> = None;
                 let mut rewrite: Option<(usize, usize, ValueId, ValueId)> = None;
-                for i in 0..bb.insts.len() {
-                    let IrInst::MemCopy {
-                        dst_addr,
-                        src_addr,
-                        len,
-                    } = bb.insts[i]
-                    else {
-                        continue;
-                    };
-                    let Some(&BcdAddr {
-                        base: BcdBase::Local(tmp_slot),
-                        off: 0,
-                    }) = val_addr.get(&dst_addr)
-                    else {
-                        continue;
-                    };
-                    if (tmp_slot as usize) < func.param_count
-                        || slot_scalar_access.contains(&tmp_slot)
-                        || slot_addr_cnt.get(&tmp_slot).copied().unwrap_or(0) != 1
-                        || val_uses.get(&dst_addr).copied().unwrap_or(0) != 2
-                    {
-                        continue;
-                    }
-                    let Some(&src_ba) = val_addr.get(&src_addr) else {
-                        continue;
-                    };
-                    // Find the single remaining use of `dst_addr` in this block (directly or via 1 Cast).
-                    let mut direct_use: Option<usize> = None;
-                    for j in (i + 1)..bb.insts.len() {
-                        let mut uses_dst = false;
-                        bb.insts[j].for_each_use(|v| {
-                            if v == dst_addr {
-                                uses_dst = true;
-                            }
+                {
+                    let bb = &func.blocks[bi];
+                    for i in 0..bb.insts.len() {
+                        let IrInst::MemCopy {
+                            dst_addr,
+                            src_addr,
+                            len,
+                        } = bb.insts[i]
+                        else {
+                            continue;
+                        };
+                        let Some(&BcdAddr {
+                            base: BcdBase::Local(tmp_slot),
+                            off: 0,
+                        }) = val_addr.get(&dst_addr)
+                        else {
+                            continue;
+                        };
+                        let dst_use_cnt = val_uses.get(&dst_addr).copied().unwrap_or(0);
+                        if (tmp_slot as usize) < func.param_count
+                            || slot_scalar_access.contains(&tmp_slot)
+                            || slot_addr_cnt.get(&tmp_slot).copied().unwrap_or(0) != 1
+                            || dst_use_cnt < 2
+                        {
+                            continue;
+                        }
+                        let Some(&src_ba) = val_addr.get(&src_addr) else {
+                            continue;
+                        };
+                        // Read-only snapshot elision (e.g. `digits_msd_padded()`, `digits_lsd()`,
+                        // `digits_msd()`): if `src_ba.base` cannot be modified anywhere in `func`
+                        // and every other use of `dst_addr` is provably read-only, read `src_addr`
+                        // directly in place (#247).
+                        let src_immutable = !written_bases.contains(&src_ba.base)
+                            && match src_ba.base {
+                                BcdBase::Global(_) => !has_unknown_write,
+                                BcdBase::Local(src_slot) => {
+                                    !has_unknown_write
+                                        || (slot_addr_cnt.get(&src_slot).copied().unwrap_or(0) == 1
+                                            && val_uses.get(&src_addr).copied().unwrap_or(0) == 1)
+                                }
+                            };
+                        let used_before_copy = bb.insts[..i].iter().any(|inst| {
+                            let mut found = false;
+                            inst.for_each_use(|v| {
+                                if v == dst_addr {
+                                    found = true;
+                                }
+                            });
+                            found
                         });
-                        if uses_dst {
-                            direct_use = Some(j);
+                        if src_immutable
+                            && !used_before_copy
+                            && is_readonly_ptr_tree(
+                                &func.blocks,
+                                &fn_names,
+                                dst_addr,
+                                Some((bi, i)),
+                            )
+                        {
+                            rewrite_all = Some((i, dst_addr, src_addr));
                             break;
                         }
-                    }
-                    let Some(use_idx) = direct_use else {
-                        continue;
-                    };
-                    // Multi-use read-only snapshot (e.g. `digits_lsd()` / `digits_msd()`):
-                    // if `src_ba.base` is never written anywhere in `func`, read it in place.
-                    if let IrInst::Cast {
-                        dst: ptr_v, val, ..
-                    } = bb.insts[use_idx]
-                        && val == dst_addr
-                        && val_uses.get(&ptr_v).copied().unwrap_or(0) > 1
-                        && !has_unknown_write
-                        && !written_bases.contains(&src_ba.base)
-                    {
-                        rewrite = Some((i, use_idx, dst_addr, src_addr));
-                        break;
-                    }
-                    let (rewrite_idx, consumer_idx, consumer_v) =
-                        if let IrInst::Cast {
-                            dst: ptr_v, val, ..
-                        } = bb.insts[use_idx]
-                            && val == dst_addr
-                            && val_uses.get(&ptr_v).copied().unwrap_or(0) == 1
-                        {
-                            let mut ptr_use: Option<usize> = None;
-                            for j in (use_idx + 1)..bb.insts.len() {
-                                let mut uses_ptr = false;
-                                bb.insts[j].for_each_use(|v| {
-                                    if v == ptr_v {
-                                        uses_ptr = true;
-                                    }
-                                });
-                                if uses_ptr {
-                                    ptr_use = Some(j);
-                                    break;
+                        if dst_use_cnt != 2 {
+                            continue;
+                        }
+                        // Find the single remaining use of `dst_addr` in this block (directly or via 1 Cast).
+                        let mut direct_use: Option<usize> = None;
+                        for j in (i + 1)..bb.insts.len() {
+                            let mut uses_dst = false;
+                            bb.insts[j].for_each_use(|v| {
+                                if v == dst_addr {
+                                    uses_dst = true;
                                 }
-                            }
-                            let Some(ci) = ptr_use else {
-                                continue;
-                            };
-                            (use_idx, ci, ptr_v)
-                        } else {
-                            (use_idx, use_idx, dst_addr)
-                        };
-
-                    // Ensure nothing in `(i + 1)..consumer_idx` can modify `src_ba`.
-                    let mut clobbered = false;
-                    for inst in &bb.insts[(i + 1)..consumer_idx] {
-                        match inst {
-                            IrInst::ConstInt { .. }
-                            | IrInst::ConstBool { .. }
-                            | IrInst::AddrLocal { .. }
-                            | IrInst::AddrGlobal { .. }
-                            | IrInst::FieldAddr { .. }
-                            | IrInst::IndexAddr { .. }
-                            | IrInst::Cast { .. }
-                            | IrInst::FixedInt { .. }
-                            | IrInst::LoadLocal { .. }
-                            | IrInst::LoadPtr { .. }
-                            | IrInst::BinOp { .. }
-                            | IrInst::UnOp { .. }
-                            | IrInst::BcdCompare { .. }
-                            | IrInst::Assert { .. }
-                            | IrInst::Check { .. } => {}
-                            IrInst::StoreLocal { slot, .. } => {
-                                if src_ba.base == BcdBase::Local(*slot) {
-                                    clobbered = true;
-                                    break;
-                                }
-                            }
-                            IrInst::StorePtr { addr, ty, .. } => {
-                                let wlen = match ty {
-                                    IrType::Bool | IrType::Int(IntType::U8 | IntType::I8) => 1,
-                                    IrType::Int(IntType::U16 | IntType::I16) => 2,
-                                    IrType::Int(IntType::U32 | IntType::I32) => 4,
-                                    _ => u16::MAX,
-                                };
-                                if wlen == u16::MAX
-                                    || !val_addr.get(addr).is_some_and(|&d2_ba| {
-                                        bcd_addrs_disjoint(d2_ba, wlen, src_ba, len)
-                                    })
-                                {
-                                    clobbered = true;
-                                    break;
-                                }
-                            }
-                            IrInst::MemCopy {
-                                dst_addr: d2,
-                                len: len2,
-                                ..
-                            } => {
-                                if !val_addr.get(d2).is_some_and(|&d2_ba| {
-                                    bcd_addrs_disjoint(d2_ba, *len2, src_ba, len)
-                                }) {
-                                    clobbered = true;
-                                    break;
-                                }
-                            }
-                            IrInst::BcdFromInt { out, digits, .. }
-                            | IrInst::BcdRight { out, digits, .. }
-                            | IrInst::BcdChain { out, digits, .. }
-                            | IrInst::BcdChainConst { out, digits, .. } => {
-                                let dlen = u16::from(digits.div_ceil(2));
-                                if !val_addr.get(out).is_some_and(|&d2_ba| {
-                                    bcd_addrs_disjoint(d2_ba, dlen, src_ba, len)
-                                }) {
-                                    clobbered = true;
-                                    break;
-                                }
-                            }
-                            _ => {
-                                clobbered = true;
+                            });
+                            if uses_dst {
+                                direct_use = Some(j);
                                 break;
                             }
                         }
-                    }
-                    if clobbered {
-                        continue;
-                    }
+                        let Some(use_idx) = direct_use else {
+                            continue;
+                        };
+                        let (rewrite_idx, consumer_idx, consumer_v) =
+                            if let IrInst::Cast {
+                                dst: ptr_v, val, ..
+                            } = bb.insts[use_idx]
+                                && val == dst_addr
+                                && val_uses.get(&ptr_v).copied().unwrap_or(0) == 1
+                            {
+                                let mut ptr_use: Option<usize> = None;
+                                for j in (use_idx + 1)..bb.insts.len() {
+                                    let mut uses_ptr = false;
+                                    bb.insts[j].for_each_use(|v| {
+                                        if v == ptr_v {
+                                            uses_ptr = true;
+                                        }
+                                    });
+                                    if uses_ptr {
+                                        ptr_use = Some(j);
+                                        break;
+                                    }
+                                }
+                                let Some(ci) = ptr_use else {
+                                    continue;
+                                };
+                                (use_idx, ci, ptr_v)
+                            } else {
+                                (use_idx, use_idx, dst_addr)
+                            };
 
-                    // Verify the consuming operation can safely read `src_ba` in place.
-                    let safe_consumer = match &bb.insts[consumer_idx] {
-                        IrInst::MemCopy {
-                            dst_addr: c_dst,
-                            src_addr: c_src,
-                            len: c_len,
-                        } => {
-                            *c_src == consumer_v
-                                && *c_dst != consumer_v
-                                && *c_len == len
-                                && val_addr.get(c_dst).is_some_and(|&out_ba| {
-                                    bcd_addrs_disjoint(out_ba, *c_len, src_ba, len)
-                                })
+                        // Ensure nothing in `(i + 1)..consumer_idx` can modify `src_ba`.
+                        let mut clobbered = false;
+                        for inst in &bb.insts[(i + 1)..consumer_idx] {
+                            match inst {
+                                IrInst::ConstInt { .. }
+                                | IrInst::ConstBool { .. }
+                                | IrInst::AddrLocal { .. }
+                                | IrInst::AddrGlobal { .. }
+                                | IrInst::FieldAddr { .. }
+                                | IrInst::IndexAddr { .. }
+                                | IrInst::Cast { .. }
+                                | IrInst::FixedInt { .. }
+                                | IrInst::LoadLocal { .. }
+                                | IrInst::LoadPtr { .. }
+                                | IrInst::BinOp { .. }
+                                | IrInst::UnOp { .. }
+                                | IrInst::BcdCompare { .. }
+                                | IrInst::Assert { .. }
+                                | IrInst::Check { .. } => {}
+                                IrInst::StoreLocal { slot, .. } => {
+                                    if src_ba.base == BcdBase::Local(*slot) {
+                                        clobbered = true;
+                                        break;
+                                    }
+                                }
+                                IrInst::StorePtr { addr, ty, .. } => {
+                                    let wlen = match ty {
+                                        IrType::Bool | IrType::Int(IntType::U8 | IntType::I8) => 1,
+                                        IrType::Int(IntType::U16 | IntType::I16) => 2,
+                                        IrType::Int(IntType::U32 | IntType::I32) => 4,
+                                        _ => u16::MAX,
+                                    };
+                                    if wlen == u16::MAX
+                                        || !val_addr.get(addr).is_some_and(|&d2_ba| {
+                                            bcd_addrs_disjoint(d2_ba, wlen, src_ba, len)
+                                        })
+                                    {
+                                        clobbered = true;
+                                        break;
+                                    }
+                                }
+                                IrInst::MemCopy {
+                                    dst_addr: d2,
+                                    len: len2,
+                                    ..
+                                } => {
+                                    if !val_addr.get(d2).is_some_and(|&d2_ba| {
+                                        bcd_addrs_disjoint(d2_ba, *len2, src_ba, len)
+                                    }) {
+                                        clobbered = true;
+                                        break;
+                                    }
+                                }
+                                IrInst::BcdFromInt { out, digits, .. }
+                                | IrInst::BcdRight { out, digits, .. }
+                                | IrInst::BcdChain { out, digits, .. }
+                                | IrInst::BcdChainConst { out, digits, .. } => {
+                                    let dlen = u16::from(digits.div_ceil(2));
+                                    if !val_addr.get(out).is_some_and(|&d2_ba| {
+                                        bcd_addrs_disjoint(d2_ba, dlen, src_ba, len)
+                                    }) {
+                                        clobbered = true;
+                                        break;
+                                    }
+                                }
+                                _ => {
+                                    clobbered = true;
+                                    break;
+                                }
+                            }
                         }
-                        IrInst::BcdCompare { lhs, rhs, .. } => {
-                            *lhs == consumer_v || *rhs == consumer_v
+                        if clobbered {
+                            continue;
                         }
-                        IrInst::BcdRight { out, val, .. } => {
-                            *val == consumer_v
-                                && *out != consumer_v
-                                && val_addr.get(out).is_some_and(|&out_ba| {
-                                    bcd_addrs_disjoint_or_identical(out_ba, src_ba, len)
-                                })
-                        }
-                        IrInst::BcdChain { out, lhs, rhs, .. } => {
-                            (*lhs == consumer_v || *rhs == consumer_v)
-                                && *out != consumer_v
-                                && val_addr.get(out).is_some_and(|&out_ba| {
-                                    bcd_addrs_disjoint_or_identical(out_ba, src_ba, len)
-                                })
-                        }
-                        IrInst::BcdChainConst { out, lhs, .. } => {
-                            *lhs == consumer_v
-                                && *out != consumer_v
-                                && val_addr.get(out).is_some_and(|&out_ba| {
-                                    bcd_addrs_disjoint_or_identical(out_ba, src_ba, len)
-                                })
-                        }
-                        IrInst::Call {
-                            func: cid, args, ..
-                        } => {
-                            let cname = fn_names
-                                .get(*cid as usize)
-                                .map(String::as_str)
-                                .unwrap_or("");
-                            let is_bcd_add_sub = cname.starts_with("__aun_bcd_add_")
-                                || cname.starts_with("__aun_bcd_sub_");
-                            let is_bcd_to_int = cname.starts_with("__aun_bcd_to_")
-                                && !cname.starts_with("__aun_bcd_to_ascii_");
-                            let is_bcd_to_ascii = cname.starts_with("__aun_bcd_to_ascii_");
-                            let is_bcd_read_only =
-                                is_bcd_to_int || cname.starts_with("__aun_bcd_digit_");
-                            (is_bcd_read_only && !args.is_empty() && args[0] == consumer_v)
-                                || (is_bcd_to_ascii
-                                    && args.len() >= 2
-                                    && args[0] == consumer_v
-                                    && args[1] != consumer_v
-                                    && val_addr.get(&args[1]).is_some_and(|&out_ba| {
-                                        bcd_addrs_disjoint(
-                                            out_ba,
-                                            len.saturating_mul(2),
-                                            src_ba,
-                                            len,
-                                        )
-                                    }))
-                                || (is_bcd_add_sub
-                                    && args.len() >= 3
-                                    && args[0] != consumer_v
-                                    && args[1..].contains(&consumer_v)
-                                    && val_addr.get(&args[0]).is_some_and(|&out_ba| {
+
+                        // Verify the consuming operation can safely read `src_ba` in place.
+                        let safe_consumer = match &bb.insts[consumer_idx] {
+                            IrInst::MemCopy {
+                                dst_addr: c_dst,
+                                src_addr: c_src,
+                                len: c_len,
+                            } => {
+                                *c_src == consumer_v
+                                    && *c_dst != consumer_v
+                                    && *c_len == len
+                                    && val_addr.get(c_dst).is_some_and(|&out_ba| {
+                                        bcd_addrs_disjoint(out_ba, *c_len, src_ba, len)
+                                    })
+                            }
+                            IrInst::BcdCompare { lhs, rhs, .. } => {
+                                *lhs == consumer_v || *rhs == consumer_v
+                            }
+                            IrInst::BcdRight { out, val, .. } => {
+                                *val == consumer_v
+                                    && *out != consumer_v
+                                    && val_addr.get(out).is_some_and(|&out_ba| {
                                         bcd_addrs_disjoint_or_identical(out_ba, src_ba, len)
-                                    }))
+                                    })
+                            }
+                            IrInst::BcdChain { out, lhs, rhs, .. } => {
+                                (*lhs == consumer_v || *rhs == consumer_v)
+                                    && *out != consumer_v
+                                    && val_addr.get(out).is_some_and(|&out_ba| {
+                                        bcd_addrs_disjoint_or_identical(out_ba, src_ba, len)
+                                    })
+                            }
+                            IrInst::BcdChainConst { out, lhs, .. } => {
+                                *lhs == consumer_v
+                                    && *out != consumer_v
+                                    && val_addr.get(out).is_some_and(|&out_ba| {
+                                        bcd_addrs_disjoint_or_identical(out_ba, src_ba, len)
+                                    })
+                            }
+                            IrInst::Call {
+                                func: cid, args, ..
+                            } => {
+                                let cname = fn_names
+                                    .get(*cid as usize)
+                                    .map(String::as_str)
+                                    .unwrap_or("");
+                                let is_bcd_add_sub = cname.starts_with("__aun_bcd_add_")
+                                    || cname.starts_with("__aun_bcd_sub_");
+                                let is_bcd_to_int = cname.starts_with("__aun_bcd_to_")
+                                    && !cname.starts_with("__aun_bcd_to_ascii_");
+                                let is_bcd_to_ascii = cname.starts_with("__aun_bcd_to_ascii_");
+                                let is_bcd_read_only =
+                                    is_bcd_to_int || cname.starts_with("__aun_bcd_digit_");
+                                (is_bcd_read_only && !args.is_empty() && args[0] == consumer_v)
+                                    || (is_bcd_to_ascii
+                                        && args.len() >= 2
+                                        && args[0] == consumer_v
+                                        && args[1] != consumer_v
+                                        && val_addr.get(&args[1]).is_some_and(|&out_ba| {
+                                            bcd_addrs_disjoint(
+                                                out_ba,
+                                                len.saturating_mul(2),
+                                                src_ba,
+                                                len,
+                                            )
+                                        }))
+                                    || (is_bcd_add_sub
+                                        && args.len() >= 3
+                                        && args[0] != consumer_v
+                                        && args[1..].contains(&consumer_v)
+                                        && val_addr.get(&args[0]).is_some_and(|&out_ba| {
+                                            bcd_addrs_disjoint_or_identical(out_ba, src_ba, len)
+                                        }))
+                            }
+                            _ => false,
+                        };
+                        if safe_consumer {
+                            rewrite = Some((i, rewrite_idx, dst_addr, src_addr));
+                            break;
                         }
-                        _ => false,
-                    };
-                    if safe_consumer {
-                        rewrite = Some((i, rewrite_idx, dst_addr, src_addr));
-                        break;
                     }
                 }
-                if let Some((mc_idx, rw_idx, old_v, new_v)) = rewrite {
-                    bb.insts[rw_idx].for_each_use_mut(|v| {
+                if let Some((mc_idx, old_v, new_v)) = rewrite_all {
+                    func.blocks[bi].insts.remove(mc_idx);
+                    for blk in &mut func.blocks {
+                        for inst in &mut blk.insts {
+                            inst.for_each_use_mut(|v| {
+                                if *v == old_v {
+                                    *v = new_v;
+                                }
+                            });
+                        }
+                    }
+                    changed_round = true;
+                    any_changed = true;
+                } else if let Some((mc_idx, rw_idx, old_v, new_v)) = rewrite {
+                    func.blocks[bi].insts[rw_idx].for_each_use_mut(|v| {
                         if *v == old_v {
                             *v = new_v;
                         }
                     });
-                    bb.insts.remove(mc_idx);
+                    func.blocks[bi].insts.remove(mc_idx);
                     changed_round = true;
                     any_changed = true;
                 }

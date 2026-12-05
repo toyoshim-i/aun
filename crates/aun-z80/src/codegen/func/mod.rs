@@ -90,6 +90,44 @@ pub(super) fn emit_function(
             super::bcd::emit_bcd_digit_count_fast(asm, &fname, digits);
             return Ok(());
         }
+        if let Some((subtract, rest)) = func
+            .name
+            .strip_prefix("__aun_bcd_add_")
+            .map(|r| (false, r))
+            .or_else(|| func.name.strip_prefix("__aun_bcd_sub_").map(|r| (true, r)))
+            && let Some((d_str, mode_str)) = rest.split_once('_')
+            && let Ok(digits) = d_str.parse::<u8>()
+            && (1..=16).contains(&digits)
+            && matches!(mode_str, "sat" | "wrap" | "checked")
+            && func.param_count == 4
+            && fa.ix_param_slot.is_none()
+            && func.locals[..3]
+                .iter()
+                .all(|l| l.ty == IrType::Int(IntType::U16))
+        {
+            let load_de_from = if fa.uses_reg_param1 {
+                None
+            } else {
+                let p1_addr = layout.slot_addrs[&(func.id, func.locals[1].id)];
+                Some(fmt_uchiguri_mem(layout.ram_base, p1_addr))
+            };
+            let load_bc_from = if fa.uses_reg_param2 {
+                None
+            } else {
+                let p2_addr = layout.slot_addrs[&(func.id, func.locals[2].id)];
+                Some(fmt_uchiguri_mem(layout.ram_base, p2_addr))
+            };
+            super::bcd::emit_bcd_add_sub_fast(
+                asm,
+                &fname,
+                digits,
+                subtract,
+                mode_str == "sat",
+                load_de_from,
+                load_bc_from,
+            );
+            return Ok(());
+        }
     }
     let ix_param_slot = fa.ix_param_slot;
     let save_ix = fa.save_ix;
