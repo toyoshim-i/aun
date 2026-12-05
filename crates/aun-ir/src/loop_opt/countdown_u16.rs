@@ -1926,3 +1926,412 @@ pub fn narrow_u16_countup_ivs(func: &mut IrFunction) -> bool {
     }
     any_changed
 }
+
+/// Narrows `u16` countdown locals (such as `Cursor`/`CursorMut` `rem_slot` on `<= 255`-byte
+/// buffers) directly in-place to `u8` when initialized to a value statically proven in `0..=255`
+/// (`ConstInt(0..=255)`, `Cast(U8 -> U16)`, or non-underflowing `ConstInt(<= 255) - Cast(U8 -> U16)`)
+/// and only decremented by small constants (`1..=4`) inside loops (#246).
+pub fn narrow_u16_countdown_locals(func: &mut IrFunction) -> bool {
+    if func.blocks.is_empty() {
+        return false;
+    }
+    let u8t = IrType::Int(IntType::U8);
+    let u16t = IrType::Int(IntType::U16);
+    let escaped = func.escaped_locals();
+    let mut any_changed = false;
+
+    let n_locals = func.locals.len();
+    for slot_idx in func.param_count..n_locals {
+        if func.locals[slot_idx].ty != u16t || escaped.get(slot_idx).copied().unwrap_or(true) {
+            continue;
+        }
+        let slot_id = func.locals[slot_idx].id;
+
+        let mut defs: HashMap<ValueId, (usize, usize)> = HashMap::new();
+        let mut stores: Vec<(usize, usize, ValueId)> = Vec::new();
+        for (bi, bb) in func.blocks.iter().enumerate() {
+            for (ii, inst) in bb.insts.iter().enumerate() {
+                if let Some(d) = inst.dst() {
+                    defs.insert(d, (bi, ii));
+                }
+                if let IrInst::StoreLocal { slot, val, .. } = inst
+                    && *slot == slot_id
+                {
+                    stores.push((bi, ii, *val));
+                }
+            }
+        }
+        if stores.len() < 2 {
+            continue;
+        }
+
+        enum CountdownInit {
+            Const(i64),
+            ZextU8(ValueId),
+            SubFromConst {
+                c: i64,
+                rhs_u8: ValueId,
+                mode: ArithMode,
+            },
+        }
+        // Partition stores into: 1 init store (value in 0..=255) and >=1 decrement stores
+        // (`LoadLocal(slot_id) - k` with `1 <= k <= 4`).
+        let mut init_store: Option<(usize, usize, ValueId, CountdownInit)> = None;
+        let mut dec_stores: Vec<(usize, usize, ValueId, ValueId, i64)> = Vec::new(); // (sbi, sii, add_dst, load_v, k)
+        let mut ok = true;
+        for &(sbi, sii, sval) in &stores {
+            let Some(&(dbi, dii)) = defs.get(&sval) else {
+                ok = false;
+                break;
+            };
+            match &func.blocks[dbi].insts[dii] {
+                IrInst::ConstInt { val, ty, .. } if *ty == u16t && (0..=255).contains(val) => {
+                    if init_store.is_some() {
+                        ok = false;
+                        break;
+                    }
+                    init_store = Some((sbi, sii, sval, CountdownInit::Const(*val)));
+                }
+                IrInst::Cast {
+                    val,
+                    from_ty,
+                    to_ty,
+                    ..
+                } if *from_ty == u8t && *to_ty == u16t => {
+                    if init_store.is_some() {
+                        ok = false;
+                        break;
+                    }
+                    init_store = Some((sbi, sii, sval, CountdownInit::ZextU8(*val)));
+                }
+                IrInst::BinOp {
+                    op: IrBinOp::Sub,
+                    mode,
+                    ty,
+                    lhs,
+                    rhs,
+                    ..
+                } if *ty == u16t => {
+                    // Check if this is a decrement: `LoadLocal(slot_id) - k` (`1 <= k <= 4`).
+                    let lhs_is_self = defs.get(lhs).is_some_and(|&(bi, ii)| {
+                        matches!(
+                            func.blocks[bi].insts[ii],
+                            IrInst::LoadLocal { slot, .. } if slot == slot_id
+                        )
+                    });
+                    if lhs_is_self
+                        && let Some(&(rbi, rii)) = defs.get(rhs)
+                        && let IrInst::ConstInt { val: k, .. } = func.blocks[rbi].insts[rii]
+                        && (1..=4).contains(&k)
+                    {
+                        dec_stores.push((sbi, sii, sval, *lhs, k));
+                    } else if *mode != ArithMode::Wrapping
+                        && let Some(&(lbi, lii)) = defs.get(lhs)
+                        && let IrInst::ConstInt { val: c, .. } = func.blocks[lbi].insts[lii]
+                        && (0..=255).contains(&c)
+                        && let Some(&(rbi, rii)) = defs.get(rhs)
+                        && let IrInst::Cast {
+                            val: rhs_u8,
+                            from_ty,
+                            to_ty,
+                            ..
+                        } = &func.blocks[rbi].insts[rii]
+                        && *from_ty == u8t
+                        && *to_ty == u16t
+                    {
+                        if init_store.is_some() {
+                            ok = false;
+                            break;
+                        }
+                        init_store = Some((
+                            sbi,
+                            sii,
+                            sval,
+                            CountdownInit::SubFromConst {
+                                c,
+                                rhs_u8: *rhs_u8,
+                                mode: *mode,
+                            },
+                        ));
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        let Some((init_bi, init_ii, _init_val, init_kind)) = init_store else {
+            continue;
+        };
+        if !ok || dec_stores.is_empty() {
+            continue;
+        }
+
+        // Narrow `slot_id` to `u8`!
+        func.locals[slot_idx].ty = u8t.clone();
+        let mut next_val = func.next_val;
+        let mut fresh = || {
+            let v = next_val;
+            next_val += 1;
+            v
+        };
+
+        // 1. Rewrite init store.
+        let init_v8 = match init_kind {
+            CountdownInit::Const(c) => {
+                let v = fresh();
+                func.blocks[init_bi].insts.insert(
+                    init_ii,
+                    IrInst::ConstInt {
+                        dst: v,
+                        ty: u8t.clone(),
+                        val: c,
+                    },
+                );
+                v
+            }
+            CountdownInit::ZextU8(v) => v,
+            CountdownInit::SubFromConst { c, rhs_u8, mode } => {
+                let cv = fresh();
+                let sub_v = fresh();
+                func.blocks[init_bi].insts.splice(
+                    init_ii..init_ii,
+                    [
+                        IrInst::ConstInt {
+                            dst: cv,
+                            ty: u8t.clone(),
+                            val: c,
+                        },
+                        IrInst::BinOp {
+                            dst: sub_v,
+                            op: IrBinOp::Sub,
+                            mode,
+                            ty: u8t.clone(),
+                            lhs: cv,
+                            rhs: rhs_u8,
+                            site_id: 0,
+                        },
+                    ],
+                );
+                sub_v
+            }
+        };
+        let init_shift = match init_kind {
+            CountdownInit::Const(_) => 1,
+            CountdownInit::ZextU8(_) => 0,
+            CountdownInit::SubFromConst { .. } => 2,
+        };
+        if let IrInst::StoreLocal { val, ty, .. } =
+            &mut func.blocks[init_bi].insts[init_ii + init_shift]
+        {
+            *val = init_v8;
+            *ty = u8t.clone();
+        }
+
+        // 2. Rewrite each decrement `Sub` and its `StoreLocal`.
+        let mut narrowed_insts: HashSet<ValueId> = HashSet::new();
+        for &(sbi, _, sub_dst, load_v, k) in &dec_stores {
+            narrowed_insts.insert(sub_dst);
+            if let Some(sub_pos) = func.blocks[sbi]
+                .insts
+                .iter()
+                .position(|i| i.dst() == Some(sub_dst))
+            {
+                let kc = fresh();
+                func.blocks[sbi].insts.insert(
+                    sub_pos,
+                    IrInst::ConstInt {
+                        dst: kc,
+                        ty: u8t.clone(),
+                        val: k,
+                    },
+                );
+                if let IrInst::BinOp { ty, lhs, rhs, .. } = &mut func.blocks[sbi].insts[sub_pos + 1]
+                {
+                    *ty = u8t.clone();
+                    *lhs = load_v;
+                    *rhs = kc;
+                }
+            }
+            for inst in &mut func.blocks[sbi].insts {
+                if let IrInst::StoreLocal { slot, val, ty } = inst
+                    && *slot == slot_id
+                    && *val == sub_dst
+                {
+                    *ty = u8t.clone();
+                }
+            }
+        }
+
+        // 3. Rewrite all `LoadLocal(slot_id)` to `u8`, narrow comparisons against `0..=255`
+        //    constants directly to `u8`, and insert `Cast(U8 -> U16)` only for any other use.
+        let mut load_vals: HashSet<ValueId> = HashSet::new();
+        for bb in &mut func.blocks {
+            for inst in &mut bb.insts {
+                if let IrInst::LoadLocal { dst, slot, ty } = inst
+                    && *slot == slot_id
+                {
+                    *ty = u8t.clone();
+                    load_vals.insert(*dst);
+                }
+            }
+        }
+        // Narrow `BinOp(Eq/Ne/Lt/Le/Gt/Ge, load_v, ConstInt(0..=255))` to `u8`.
+        let mut consts: HashMap<ValueId, i64> = HashMap::new();
+        for bb in &func.blocks {
+            for inst in &bb.insts {
+                if let IrInst::ConstInt { dst, val, .. } = inst {
+                    consts.insert(*dst, *val);
+                }
+            }
+        }
+        for bb in &mut func.blocks {
+            let mut i = 0;
+            while i < bb.insts.len() {
+                let cmp_rewrite = match &bb.insts[i] {
+                    IrInst::BinOp {
+                        dst,
+                        op:
+                            IrBinOp::Eq
+                            | IrBinOp::Ne
+                            | IrBinOp::Lt
+                            | IrBinOp::Le
+                            | IrBinOp::Gt
+                            | IrBinOp::Ge,
+                        ty,
+                        lhs,
+                        rhs,
+                        ..
+                    } if *ty == u16t => {
+                        if load_vals.contains(lhs)
+                            && let Some(&c) = consts.get(rhs)
+                            && (0..=255).contains(&c)
+                        {
+                            Some((*dst, true, c))
+                        } else if load_vals.contains(rhs)
+                            && let Some(&c) = consts.get(lhs)
+                            && (0..=255).contains(&c)
+                        {
+                            Some((*dst, false, c))
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some((cdst, is_rhs_const, c)) = cmp_rewrite {
+                    let cv = fresh();
+                    bb.insts.insert(
+                        i,
+                        IrInst::ConstInt {
+                            dst: cv,
+                            ty: u8t.clone(),
+                            val: c,
+                        },
+                    );
+                    if let IrInst::BinOp { ty, lhs, rhs, .. } = &mut bb.insts[i + 1] {
+                        *ty = u8t.clone();
+                        if is_rhs_const {
+                            *rhs = cv;
+                        } else {
+                            *lhs = cv;
+                        }
+                    }
+                    narrowed_insts.insert(cdst);
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+            }
+        }
+
+        // Insert `Cast(U8 -> U16)` only for `load_vals` that still have a non-narrowed use.
+        let mut needs_wide: HashSet<ValueId> = HashSet::new();
+        for bb in &func.blocks {
+            for inst in &bb.insts {
+                if inst.dst().is_some_and(|d| narrowed_insts.contains(&d)) {
+                    continue;
+                }
+                inst.for_each_use(|v| {
+                    if load_vals.contains(&v) {
+                        needs_wide.insert(v);
+                    }
+                });
+            }
+            if let Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } = bb.term
+                && load_vals.contains(&v)
+            {
+                needs_wide.insert(v);
+            }
+        }
+        if !needs_wide.is_empty() {
+            let mut wide_map: HashMap<ValueId, ValueId> = HashMap::new();
+            for bb in &mut func.blocks {
+                let mut i = 0;
+                while i < bb.insts.len() {
+                    if let IrInst::LoadLocal { dst, slot, .. } = bb.insts[i]
+                        && slot == slot_id
+                        && needs_wide.contains(&dst)
+                    {
+                        let w = fresh();
+                        wide_map.insert(dst, w);
+                        bb.insts.insert(
+                            i + 1,
+                            IrInst::Cast {
+                                dst: w,
+                                val: dst,
+                                from_ty: u8t.clone(),
+                                to_ty: u16t.clone(),
+                            },
+                        );
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                }
+            }
+            for bb in &mut func.blocks {
+                for inst in &mut bb.insts {
+                    if inst.dst().is_some_and(|d| narrowed_insts.contains(&d)) {
+                        continue;
+                    }
+                    if let IrInst::Cast {
+                        val,
+                        from_ty,
+                        to_ty,
+                        ..
+                    } = inst
+                        && *from_ty == u8t
+                        && *to_ty == u16t
+                        && wide_map.contains_key(val)
+                    {
+                        continue;
+                    }
+                    inst.for_each_use_mut(|v| {
+                        if let Some(&w) = wide_map.get(v) {
+                            *v = w;
+                        }
+                    });
+                }
+                if let Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } =
+                    &mut bb.term
+                    && let Some(&w) = wide_map.get(v)
+                {
+                    *v = w;
+                }
+            }
+        }
+
+        func.next_val = next_val;
+        any_changed = true;
+    }
+
+    if any_changed {
+        remove_dead_pure_insts(func);
+    }
+    any_changed
+}

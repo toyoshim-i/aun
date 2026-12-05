@@ -1157,6 +1157,7 @@ fn prepare_mcs51_mir(program: &IrProgram, opts: &CompileOptions) -> IrProgram {
             aun_ir::loop_opt::lower_memset_memcpy_loops_with_globals(func, globals, true);
             aun_ir::loop_opt::coalesce_zero_field_stores(func);
             aun_ir::loop_opt::narrow_u16_countup_ivs(func);
+            aun_ir::loop_opt::narrow_u16_countdown_locals(func);
             aun_ir::loop_opt::convert_trip_counters_to_countdown(func);
             aun_ir::loop_opt::narrow_constant_countdowns(func);
             aun_ir::loop_opt::narrow_live_u8_ranged_u16_ivs(func);

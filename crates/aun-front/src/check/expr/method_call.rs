@@ -1402,19 +1402,96 @@ impl<'a> FnLowerer<'a> {
             }
             (Some(0), None) => end_val_opt.unwrap(),
             _ => {
-                let sv = materialize_opt_u16(self, const_start, start_val_opt);
-                let ev = materialize_opt_u16(self, const_end, end_val_opt);
-                let d = self.fresh_val();
-                self.emit(IrInst::BinOp {
-                    dst: d,
-                    op: IrBinOp::Sub,
-                    mode: ArithMode::Wrapping,
-                    ty: u16t,
-                    lhs: ev,
-                    rhs: sv,
-                    site_id,
-                });
-                d
+                // When both bounds fit in `u8` (e.g. `&mut buf[pos..]` on a <=255-byte
+                // array with `pos: u8`), `sv <= ev <= 255` is already checked above, so
+                // computing `ev - sv` in `u8` and zero-extending avoids a 16-bit subtract
+                // and lets downstream passes narrow `Cursor`/`CursorMut` `rem` to `u8` (#246).
+                let u8_of = |func: &IrFunction,
+                             c: Option<u16>,
+                             v: Option<ValueId>|
+                 -> Option<Result<u8, ValueId>> {
+                    if let Some(cv) = c {
+                        return u8::try_from(cv).ok().map(Ok);
+                    }
+                    let val = v?;
+                    for bb in &func.blocks {
+                        for inst in &bb.insts {
+                            if let IrInst::Cast {
+                                dst,
+                                val: src,
+                                from_ty: IrType::Int(IntType::U8),
+                                to_ty: IrType::Int(IntType::U16),
+                            } = inst
+                                && *dst == val
+                            {
+                                return Some(Err(*src));
+                            }
+                        }
+                    }
+                    None
+                };
+                if let (Some(s8), Some(e8)) = (
+                    u8_of(self.func(), const_start, start_val_opt),
+                    u8_of(self.func(), const_end, end_val_opt),
+                ) {
+                    let u8t = IrType::Int(IntType::U8);
+                    let sv8 = match s8 {
+                        Ok(c) => {
+                            let d = self.fresh_val();
+                            self.emit(IrInst::ConstInt {
+                                dst: d,
+                                ty: u8t.clone(),
+                                val: c as i64,
+                            });
+                            d
+                        }
+                        Err(v) => v,
+                    };
+                    let ev8 = match e8 {
+                        Ok(c) => {
+                            let d = self.fresh_val();
+                            self.emit(IrInst::ConstInt {
+                                dst: d,
+                                ty: u8t.clone(),
+                                val: c as i64,
+                            });
+                            d
+                        }
+                        Err(v) => v,
+                    };
+                    let d8 = self.fresh_val();
+                    self.emit(IrInst::BinOp {
+                        dst: d8,
+                        op: IrBinOp::Sub,
+                        mode: ArithMode::Wrapping,
+                        ty: u8t.clone(),
+                        lhs: ev8,
+                        rhs: sv8,
+                        site_id,
+                    });
+                    let d = self.fresh_val();
+                    self.emit(IrInst::Cast {
+                        dst: d,
+                        val: d8,
+                        from_ty: u8t,
+                        to_ty: u16t,
+                    });
+                    d
+                } else {
+                    let sv = materialize_opt_u16(self, const_start, start_val_opt);
+                    let ev = materialize_opt_u16(self, const_end, end_val_opt);
+                    let d = self.fresh_val();
+                    self.emit(IrInst::BinOp {
+                        dst: d,
+                        op: IrBinOp::Sub,
+                        mode: ArithMode::Wrapping,
+                        ty: u16t,
+                        lhs: ev,
+                        rhs: sv,
+                        site_id,
+                    });
+                    d
+                }
             }
         };
 

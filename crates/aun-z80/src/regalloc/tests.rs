@@ -1054,3 +1054,41 @@ pub fn step_one(si: u8, flag: u8) -> u16 {
         );
     }
 }
+
+#[test]
+fn issue246_cursor_loop_narrows_u8_rem_and_allocates_de() {
+    let src = "\
+static mut CT_LINE: [u8; 44];
+
+pub fn ct_put_str(pos: u8, s: &const [u8]) {
+    if pos >= 44u8 {
+        return;
+    }
+    let mut w: CursorMut = CursorMut::new(&mut CT_LINE[pos..]);
+    let mut r: Cursor = Cursor::new(s);
+    while !r.is_empty() && !w.is_empty() {
+        w.write_u8(r.next_u8());
+    }
+}
+";
+    let prog = aun_front::compile_str(0, src).expect("should compile");
+    let out = crate::compile_z80_with_options(&prog, &[], crate::CompileOptions::release())
+        .expect("Z80 release compile should succeed");
+    assert!(
+        !out.asm_listing.contains("sbc hl, de"),
+        "expected <=255-byte CursorMut rem to narrow to u8 (no 16-bit sbc hl, de):\n{}",
+        out.asm_listing
+    );
+    // Verify DE or D/E is utilized inside the cursor copy loop rather than spilling both ptr & rem.
+    let uses_de = out.asm_listing.contains("ld d,")
+        || out.asm_listing.contains("ld e,")
+        || out.asm_listing.contains("dec d")
+        || out.asm_listing.contains("dec e")
+        || out.asm_listing.contains("dec de")
+        || out.asm_listing.contains("inc de");
+    assert!(
+        uses_de,
+        "expected Cursor/CursorMut loop to allocate D/E/DE rather than spilling to RAM:\n{}",
+        out.asm_listing
+    );
+}

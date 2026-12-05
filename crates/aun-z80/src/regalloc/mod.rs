@@ -327,7 +327,7 @@ fn inst_de_clobber_mask(
                 _ => RegMask::DE,
             }
         }
-        IrInst::FieldAddr { byte_offset, .. } if *byte_offset == 0 => RegMask::NONE,
+        IrInst::FieldAddr { byte_offset, .. } if *byte_offset <= 3 => RegMask::NONE,
         _ => RegMask::DE,
     }
 }
