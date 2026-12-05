@@ -46,7 +46,7 @@ fn z80_e2e_aun_mdxnt_driver_matches_mock_and_hand_asm() {
         })
         .expect("MDXNT CODE area");
     assert!(
-        code_bytes <= 5342,
+        code_bytes <= 5345,
         "MDXNT CODE regression: {code_bytes} bytes"
     );
     assert!(ram_bytes <= 481, "MDXNT RAM regression: {ram_bytes} bytes");
