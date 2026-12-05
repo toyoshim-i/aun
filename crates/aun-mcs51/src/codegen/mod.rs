@@ -1125,7 +1125,14 @@ fn prepare_mcs51_mir(program: &IrProgram, opts: &CompileOptions) -> IrProgram {
     aun_ir::bcd::lower_portable(&mut prog);
     let mut opt_config = mcs51_opt_config();
     opt_config.assertions_enabled = true;
-    if !opts.release {
+    if opts.release {
+        // Fold constant-returning machine methods, specialize singleton machine `self` to direct
+        // globals, and lower single-caller `StateDispatch` into MIR tag switches BEFORE the main
+        // MIR pipeline so `inline_functions` + `sccp` + `gvn` + `dce` inline and simplify them (#237).
+        aun_ir::loop_opt::specialize_smc_singleton_methods(&mut prog);
+        aun_ir::loop_opt::fold_const_return_state_dispatches(&mut prog);
+        aun_ir::loop_opt::lower_single_caller_state_dispatches(&mut prog);
+    } else {
         // Keep debug builds faithful to source function boundaries and fast to compile.
         opt_config.inline_policy.max_inline_rounds = 0;
     }

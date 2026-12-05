@@ -489,3 +489,115 @@ fn ch559_e2e_issue242_enum_from_u8_and_bits_struct_enum_queue() {
         );
     }
 }
+
+#[test]
+fn ch559_e2e_issue237_machine_dispatch_const_fold_singleton_and_inline_switch() {
+    let src = r#"
+        target ch559 : mcs51 {
+            space Data  : data  @ 0x08..0x7F;
+            space IData : idata @ 0x80..0xFF;
+            space XData : xdata @ 0x0000..0x17FF;
+            space Sfr   : sfr   @ 0x80..0xFF;
+            space Bit   : bit   @ 0x80..0xFF;
+            stack IStack @ 0x80..0xFF;
+        }
+
+        machine BleTransport {
+            ticks: u8,
+            state Disconnected;
+            state Detected;
+            state SendHci;
+            state SendAcl;
+            state PollEvent;
+            state PollAcl;
+            transitions {
+                Disconnected -> Detected;
+                Detected -> PollEvent;
+                PollEvent -> PollAcl;
+            }
+
+            on PollEvent | PollAcl {
+                fn can_stage(&self) -> bool { true }
+            }
+            on _ {
+                fn can_stage(&self) -> bool { false }
+            }
+
+            on Disconnected {
+                fn step_idle(&mut self) -> u8 {
+                    self.ticks = self.ticks +% 1u8;
+                    self.goto(Detected {});
+                    1u8
+                }
+            }
+            on Detected {
+                fn step_idle(&mut self) -> u8 {
+                    self.ticks = self.ticks +% 2u8;
+                    self.goto(PollEvent {});
+                    2u8
+                }
+            }
+            on SendHci {
+                fn step_idle(&mut self) -> u8 { 3u8 }
+            }
+            on SendAcl {
+                fn step_idle(&mut self) -> u8 { 4u8 }
+            }
+            on PollEvent {
+                fn step_idle(&mut self) -> u8 {
+                    self.ticks = self.ticks +% 4u8;
+                    self.goto(PollAcl {});
+                    5u8
+                }
+            }
+            on PollAcl {
+                fn step_idle(&mut self) -> u8 {
+                    self.ticks = self.ticks +% 8u8;
+                    6u8
+                }
+            }
+        }
+
+        static mut BLE_TX: BleTransport in Data;
+        static mut OUT_X: [u8; 6] in XData @ 0x0100;
+
+        #[inline(never)]
+        #[export_name = "poll_once"]
+        pub fn poll_once() -> u8 {
+            let c: u8 = if BLE_TX.can_stage() { 0x80u8 } else { 0u8 };
+            c | BLE_TX.step_idle()
+        }
+
+        pub fn main() {
+            BLE_TX = BleTransport::new();
+            OUT_X[0] = poll_once(); // Disconnected -> Detected: 0x00 | 1
+            OUT_X[1] = poll_once(); // Detected -> PollEvent:   0x00 | 2
+            OUT_X[2] = poll_once(); // PollEvent -> PollAcl:    0x80 | 5
+            OUT_X[3] = poll_once(); // PollAcl -> PollAcl:      0x80 | 6
+            OUT_X[4] = BLE_TX.ticks; // 1 + 2 + 4 + 8 = 15
+            OUT_X[5] = if BLE_TX.can_stage() { 1u8 } else { 0u8 }; // 1
+        }
+    "#;
+
+    for release in [false, true] {
+        let (out, sim) = compile_and_run_ch559(src, 100_000, release);
+        assert_eq!(
+            &sim.memory.xram[0x0100..0x0106],
+            &[1, 2, 0x85, 0x86, 15, 1],
+            "BleTransport machine dispatch mismatch (release={release}):\n{}",
+            out.asm_listing
+        );
+        if release {
+            assert!(
+                !out.asm_listing.contains("can_stage:"),
+                "expected all const-return `can_stage` handlers to be folded and eliminated:\n{}",
+                out.asm_listing
+            );
+            assert!(
+                !out.asm_listing.contains("step_idle:"),
+                "expected single-caller `step_idle` handlers to be inlined into switch and eliminated:\n{}",
+                out.asm_listing
+            );
+        }
+    }
+}
