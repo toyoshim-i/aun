@@ -531,7 +531,11 @@ impl Checker {
                     let mut offset = 0u16;
                     let mut shared_fields = Vec::new();
                     for (fname, fty, fspan) in &m.shared_fields {
-                        let ir_ty = self.resolve_type(fty, *fspan, false);
+                        let (ir_ty, frange) = self.resolve_type_with_range(fty, *fspan, false);
+                        if let Some(r) = frange {
+                            self.machine_shared_field_ranges
+                                .insert((id, fname.clone()), r);
+                        }
                         let fsize = self.program.type_size(&ir_ty);
                         shared_fields.push((fname.clone(), ir_ty, offset));
                         offset += fsize;
@@ -548,6 +552,7 @@ impl Checker {
                     #[allow(clippy::too_many_arguments)]
                     fn flatten_state(
                         checker: &mut Checker,
+                        machine_id: u32,
                         st: &StateDecl,
                         parent_id: Option<u8>,
                         prefix: &str,
@@ -580,7 +585,13 @@ impl Checker {
                         let mut soff = base_off;
                         let mut sfields = Vec::new();
                         for (fname, fty, fspan) in &st.fields {
-                            let ir_ty = checker.resolve_type(fty, *fspan, false);
+                            let (ir_ty, frange) =
+                                checker.resolve_type_with_range(fty, *fspan, false);
+                            if let Some(r) = frange {
+                                checker
+                                    .machine_state_field_ranges
+                                    .insert((machine_id, sid, fname.clone()), r);
+                            }
                             let fsize = checker.program.type_size(&ir_ty);
                             sfields.push((fname.clone(), ir_ty, soff));
                             soff += fsize;
@@ -670,6 +681,7 @@ impl Checker {
                         for child in &st.children {
                             let csz = flatten_state(
                                 checker,
+                                machine_id,
                                 child,
                                 Some(sid),
                                 &qname,
@@ -692,6 +704,7 @@ impl Checker {
                     for st in &m.states {
                         let sub_sz = flatten_state(
                             self,
+                            id,
                             st,
                             None,
                             "",

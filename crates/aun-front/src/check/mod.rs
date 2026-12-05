@@ -83,6 +83,8 @@ pub struct Checker {
     pub(super) diagnostics: Vec<Diagnostic>,
     pub(super) struct_ids: HashMap<String, u32>,
     pub(super) struct_field_ranges: HashMap<(u32, String), IntRange>,
+    pub(super) machine_shared_field_ranges: HashMap<(u32, String), IntRange>,
+    pub(super) machine_state_field_ranges: HashMap<(u32, u8, String), IntRange>,
     /// Declared constant default expressions for struct fields (`struct S { a: u8 = 1u8 }`).
     pub(super) struct_field_defaults: Vec<(u32, String, IrType, Option<IntRange>, Expr, Span)>,
     /// Evaluated constant default bytes for struct fields with explicit initializers.
@@ -131,6 +133,8 @@ impl Checker {
             diagnostics: Vec::new(),
             struct_ids: HashMap::new(),
             struct_field_ranges: HashMap::new(),
+            machine_shared_field_ranges: HashMap::new(),
+            machine_state_field_ranges: HashMap::new(),
             struct_field_defaults: Vec::new(),
             struct_field_default_bytes: HashMap::new(),
             bit_structs: HashMap::new(),

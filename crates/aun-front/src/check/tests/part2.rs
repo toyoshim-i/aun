@@ -1716,3 +1716,66 @@ fn issue188_dispatch_patchable_and_obsolete_smc_diagnostic() {
         );
     }
 }
+
+#[test]
+fn issue238_preserves_ranged_type_bounds_on_machine_and_struct_field_reads() {
+    let ok = r#"
+        fn digital_write(port: u8 in 0..=4, pin: u8 in 0..=7, duty: u8 in 0..=100) -> u8 {
+            port +% pin +% duty
+        }
+        struct PinCfg {
+            port: u8 in 0..=4,
+            pin: u8 in 0..=7,
+        }
+        machine LedCtrl {
+            port: u8 in 0..=4,
+            pin: u8 in 0..=7,
+            state Off;
+            state On {
+                duty: u8 in 0..=100,
+            }
+            on Off {
+                fn drive(&self) -> u8 {
+                    digital_write(self.port, self.pin, 0u8)
+                }
+            }
+            on On {
+                fn drive(&self) -> u8 {
+                    digital_write(self.port, self.pin, self.duty)
+                }
+            }
+        }
+        pub fn main() -> u8 {
+            let mut led: LedCtrl = LedCtrl::new();
+            let a = led.drive();
+            let b = digital_write(led.port, led.pin, 50u8);
+            let cfg = PinCfg { port: 2u8, pin: 5u8 };
+            let c = digital_write(cfg.port, cfg.pin, 100u8);
+            a +% b +% c
+        }
+    "#;
+    crate::compile_str(0, ok).expect("ranged machine/struct field reads must preserve bounds");
+
+    // Negative check: `self.pin` (0..=7) must still be rejected where `0..=4` is required.
+    let bad = r#"
+        fn needs_port(p: u8 in 0..=4) -> u8 { p }
+        machine LedCtrl {
+            pin: u8 in 0..=7,
+            state Off;
+            on Off {
+                fn bad(&self) -> u8 { needs_port(self.pin) }
+            }
+        }
+        pub fn main() -> u8 {
+            let led: LedCtrl = LedCtrl::new();
+            led.bad()
+        }
+    "#;
+    let errs = crate::compile_str(0, bad).expect_err("0..=7 must not satisfy 0..=4");
+    assert!(
+        errs.iter().any(|d| d
+            .message
+            .contains("is not proven within required range 0..=4")),
+        "unexpected diagnostics: {errs:?}"
+    );
+}

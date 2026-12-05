@@ -6,17 +6,123 @@ mod struct_init;
 use super::*;
 
 impl<'a> FnLowerer<'a> {
-    /// If `expr` is a struct field access `base.field` whose struct has a declared
-    /// range on `field`, returns that `IntRange`.
+    /// If `expr` is a struct or machine field access `base.field` whose declaration
+    /// carries a range `T in a..=b`, returns that `IntRange`.
     pub(in crate::check) fn struct_field_range_of_expr(&self, expr: &Expr) -> Option<IntRange> {
         let ExprKind::Field { base, field } = &expr.kind else {
             return None;
         };
-        let sid = self.infer_struct_id(base)?;
-        self.checker
-            .struct_field_ranges
-            .get(&(sid, field.clone()))
-            .copied()
+        if let Some(sid) = self.infer_struct_id(base) {
+            return self
+                .checker
+                .struct_field_ranges
+                .get(&(sid, field.clone()))
+                .copied();
+        }
+        if let Some(mid) = self.infer_machine_id(base) {
+            return self.field_range_for_base_ty(base, &IrType::Machine(mid), field);
+        }
+        None
+    }
+
+    pub(in crate::check) fn field_range_for_base_ty(
+        &self,
+        base: &Expr,
+        base_ty: &IrType,
+        field: &str,
+    ) -> Option<IntRange> {
+        let inner = match base_ty {
+            IrType::Ref { inner, .. } => inner.as_ref(),
+            other => other,
+        };
+        match inner {
+            IrType::Struct(sid) => self
+                .checker
+                .struct_field_ranges
+                .get(&(*sid, field.to_string()))
+                .copied(),
+            IrType::Machine(mid) => {
+                if let Some(&r) = self
+                    .checker
+                    .machine_shared_field_ranges
+                    .get(&(*mid, field.to_string()))
+                {
+                    return Some(r);
+                }
+                let state_ctx = self
+                    .match_view_for_expr(base)
+                    .map(|(m, sid, _, _)| (m, Some(sid), false))
+                    .or(self.machine_ctx);
+                if let Some((ctx_mid, Some(sid), _)) = state_ctx
+                    && ctx_mid == *mid
+                    && let Some(mdef) = self.checker.program.machines.get(*mid as usize)
+                {
+                    for anc_id in mdef.ancestors(sid).into_iter().rev() {
+                        if let Some(&r) = self.checker.machine_state_field_ranges.get(&(
+                            *mid,
+                            anc_id,
+                            field.to_string(),
+                        )) {
+                            return Some(r);
+                        }
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn infer_machine_id(&self, expr: &Expr) -> Option<u32> {
+        let peel = |ty: &IrType| -> Option<u32> {
+            match ty {
+                IrType::Machine(mid) => Some(*mid),
+                IrType::Ref { inner, .. } => match inner.as_ref() {
+                    IrType::Machine(mid) => Some(*mid),
+                    _ => None,
+                },
+                _ => None,
+            }
+        };
+        match &expr.kind {
+            ExprKind::Ident(name) => {
+                if let Some(v) = self.lookup_var(name) {
+                    return peel(&v.ty);
+                }
+                if let Some((_, gty, _)) = self.checker.global_ids.get(name) {
+                    return peel(gty);
+                }
+                None
+            }
+            ExprKind::Field { base, field } => {
+                let psid = self.infer_struct_id(base)?;
+                let sdef = self.checker.program.structs.get(psid as usize)?;
+                let (_, fty, _) = sdef.fields.iter().find(|(n, _, _)| n == field)?;
+                peel(fty)
+            }
+            ExprKind::Index { base, .. } => {
+                let elem_ty = match &base.kind {
+                    ExprKind::Ident(name) => {
+                        let ty = self.lookup_var(name).map(|v| v.ty).or_else(|| {
+                            self.checker.global_ids.get(name).map(|(_, t, _)| t.clone())
+                        })?;
+                        match ty {
+                            IrType::Array { elem, .. }
+                            | IrType::Slice { elem, .. }
+                            | IrType::ConstSlice(elem) => *elem,
+                            IrType::Ref { inner, .. } => match *inner {
+                                IrType::Array { elem, .. } => *elem,
+                                _ => return None,
+                            },
+                            _ => return None,
+                        }
+                    }
+                    _ => return None,
+                };
+                peel(&elem_ty)
+            }
+            _ => None,
+        }
     }
 
     fn infer_struct_id(&self, expr: &Expr) -> Option<u32> {
@@ -575,8 +681,10 @@ impl<'a> FnLowerer<'a> {
                     }
                     return Some((addr, ty));
                 }
-                let field_range = self.struct_field_range_of_expr(expr);
                 let (base_addr, base_ty, is_mut, is_vol) = self.lower_field_base(base)?;
+                let field_range = self
+                    .field_range_for_base_ty(base, &base_ty, field)
+                    .or_else(|| self.struct_field_range_of_expr(expr));
                 if let IrType::Struct(sid) = base_ty
                     && let Some(bfields) = self.checker.bit_structs.get(&sid).cloned()
                 {
