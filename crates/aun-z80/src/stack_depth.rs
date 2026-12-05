@@ -96,6 +96,8 @@ pub struct StackDepths<'a> {
     in_progress: HashSet<String>,
     /// External routine -> bytes of stacked arguments it removes before returning.
     externs: HashMap<String, u16>,
+    /// Callee-cleanup externs (SDCC `--sdcccall 1` `in stack` params) -> arg bytes removed on return.
+    callee_cleanup_bytes: HashMap<String, u16>,
     /// User-declared external stack contracts: normalized target -> (max_bytes, assumption detail).
     extern_contracts: HashMap<String, (u16, String)>,
     /// User-declared indirect dispatch max bytes per entry symbol.
@@ -187,6 +189,7 @@ impl<'a> StackDepths<'a> {
             memo: HashMap::new(),
             in_progress: HashSet::new(),
             externs: HashMap::new(),
+            callee_cleanup_bytes: HashMap::new(),
             extern_contracts: HashMap::new(),
             indirect_site_max_bytes: HashMap::new(),
             indirect_site_targets: HashMap::new(),
@@ -224,6 +227,14 @@ impl<'a> StackDepths<'a> {
         self
     }
 
+    /// Records the number of stacked argument bytes cleaned up by callee-cleanup externs
+    /// (SDCC `--sdcccall 1` `in stack` parameters) on return, without implying a zero-depth body.
+    pub fn with_callee_cleanup_bytes(mut self, cleanup: HashMap<String, u16>) -> Self {
+        self.callee_cleanup_bytes = cleanup;
+        self.memo.clear();
+        self
+    }
+
     pub fn with_indirect_site_contracts(
         mut self,
         max_bytes: HashMap<String, (u16, String)>,
@@ -250,6 +261,23 @@ impl<'a> StackDepths<'a> {
             return Some((prefixed, *b, detail.clone()));
         }
         None
+    }
+
+    fn lookup_callee_cleanup(&self, target: &str) -> u16 {
+        let norm = normalize_stack_target(target);
+        if let Some(&b) = self.callee_cleanup_bytes.get(&norm) {
+            return b;
+        }
+        if let Some(stripped) = norm.strip_prefix('_')
+            && let Some(&b) = self.callee_cleanup_bytes.get(stripped)
+        {
+            return b;
+        }
+        let prefixed = format!("_{norm}");
+        if let Some(&b) = self.callee_cleanup_bytes.get(&prefixed) {
+            return b;
+        }
+        0
     }
 
     fn is_extern(&self, target: &str) -> bool {
@@ -295,7 +323,7 @@ impl<'a> StackDepths<'a> {
         }
         let targets = if let Some(k) = lookup_key(&self.indirect_site_targets, entry) {
             let (ts, detail) = self.indirect_site_targets[&k].clone();
-            if !ts.is_empty() {
+            if !ts.is_empty() && !detail.is_empty() {
                 self.used_assumptions.insert(entry.to_string(), detail);
             }
             Some(ts)
@@ -644,6 +672,7 @@ impl<'a> StackDepths<'a> {
                             rec_backedges.push((anc, step_sum));
                         }
                         max_depth = max_depth.max(d + call_ret + i32::from(callee.bytes));
+                        d -= i32::from(self.lookup_callee_cleanup(target));
                     }
                     ControlFlow::Branch {
                         conditional,
@@ -872,6 +901,200 @@ pub fn analyze_program(
     analyze_program_with_contract(items, program, extra_roots, &StackContract::default())
 }
 
+fn collect_patchable_dispatch_targets(
+    items: &[LirItem],
+    program: &IrProgram,
+) -> HashMap<String, Vec<String>> {
+    use crate::lir::{Reg16, RegSet};
+    let mut out: HashMap<String, Vec<String>> = HashMap::new();
+    let has_smc = program.machines.iter().any(|m| m.smc);
+    if !has_smc {
+        return out;
+    }
+
+    let mut label_indices: HashMap<&str, usize> = HashMap::new();
+    let mut data_tables: HashMap<&str, Vec<String>> = HashMap::new();
+    let mut cur_tbl: Option<&str> = None;
+    for (idx, item) in items.iter().enumerate() {
+        match item {
+            LirItem::Label(l) => {
+                label_indices.entry(l.as_str()).or_insert(idx);
+                cur_tbl = Some(l.as_str());
+            }
+            LirItem::DataWords(words) => {
+                if let Some(lbl) = cur_tbl {
+                    let entry = data_tables.entry(lbl).or_default();
+                    for w in words {
+                        match w {
+                            SymExpr::Sym(s) | SymExpr::SymOffset(s, 0) => entry.push(s.clone()),
+                            SymExpr::Addr(a) => entry.push(format!("0x{a:04X}")),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            LirItem::Blank | LirItem::Comment(_) | LirItem::Region(_) | LirItem::Equ(..) => {}
+            LirItem::Inst(_) | LirItem::Org(_) | LirItem::DataBytes(_) => {
+                cur_tbl = None;
+            }
+        }
+    }
+
+    // Track direct single-method SMC patches: `ld rr, <sym>; ...; ld (<disp>+1), rr`.
+    let reg_slot = |r: Reg16| -> Option<usize> {
+        match r {
+            Reg16::BC => Some(0),
+            Reg16::DE => Some(1),
+            Reg16::HL => Some(2),
+            _ => None,
+        }
+    };
+    let mut direct_patches: HashMap<String, Vec<String>> = HashMap::new();
+    let mut loaded_sym: [Option<String>; 3] = [None, None, None];
+    for item in items {
+        match item {
+            LirItem::Label(_) => {
+                loaded_sym = [None, None, None];
+            }
+            LirItem::Inst(LirInst::Ld16Imm { dst, val }) => {
+                if let Some(slot) = reg_slot(*dst) {
+                    loaded_sym[slot] = match val {
+                        SymExpr::Sym(s) | SymExpr::SymOffset(s, 0) => Some(s.clone()),
+                        SymExpr::Addr(a) => Some(format!("0x{a:04X}")),
+                        _ => None,
+                    };
+                }
+            }
+            LirItem::Inst(LirInst::St16Mem {
+                addr: SymExpr::SymOffset(lbl, 1),
+                src,
+            }) => {
+                if let Some(slot) = reg_slot(*src)
+                    && let Some(sym) = &loaded_sym[slot]
+                {
+                    let list = direct_patches.entry(lbl.clone()).or_default();
+                    if !list.contains(sym) {
+                        list.push(sym.clone());
+                    }
+                }
+            }
+            LirItem::Inst(inst) => {
+                let eff = inst.effects();
+                if eff.flow != ControlFlow::Next {
+                    loaded_sym = [None, None, None];
+                } else {
+                    if eff.writes.intersects(RegSet::r16(Reg16::BC)) {
+                        loaded_sym[0] = None;
+                    }
+                    if eff.writes.intersects(RegSet::r16(Reg16::DE)) {
+                        loaded_sym[1] = None;
+                    }
+                    if eff.writes.intersects(RegSet::r16(Reg16::HL)) {
+                        loaded_sym[2] = None;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let push_unique = |vec: &mut Vec<String>, sym: String| {
+        if !vec.contains(&sym) {
+            vec.push(sym);
+        }
+    };
+
+    for mdef in &program.machines {
+        if !mdef.smc {
+            continue;
+        }
+        let mut method_names: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
+        for st in &mdef.states {
+            for m in st.methods.keys() {
+                method_names.insert(m.clone());
+            }
+        }
+        for (mid, mname) in program.naked_state_methods.keys() {
+            if *mid == mdef.id {
+                method_names.insert(mname.clone());
+            }
+        }
+        let methods: Vec<String> = method_names.into_iter().collect();
+        for (mi, method) in methods.iter().enumerate() {
+            let disp_sym = format!("{}_disp_{method}", mdef.name);
+            let Some(&disp_idx) = label_indices.get(disp_sym.as_str()) else {
+                continue;
+            };
+            let mut targets: Vec<String> = Vec::new();
+            // 1. Initial `jp <target>` at the dispatch stub.
+            for it in items.iter().skip(disp_idx + 1) {
+                match it {
+                    LirItem::Label(_)
+                    | LirItem::Blank
+                    | LirItem::Comment(_)
+                    | LirItem::Region(_) => {}
+                    LirItem::Inst(LirInst::Jp { cond: None, target }) => {
+                        push_unique(&mut targets, target.clone());
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+            // 2. Direct single-method `ld (M_disp_<method>+1), rr` patches.
+            let has_direct_patches = direct_patches.contains_key(&disp_sym);
+            if let Some(patched_targets) = direct_patches.get(&disp_sym) {
+                for t in patched_targets {
+                    push_unique(&mut targets, t.clone());
+                }
+            }
+            // 3. Per-state `M_smc_tbl_s*` table entries (with fallback for states without a table in `items`).
+            for st in &mdef.states {
+                let tbl_lbl = format!("{}_smc_tbl_s{}", mdef.name, st.id);
+                if let Some(entries) = data_tables.get(tbl_lbl.as_str())
+                    && let Some(t) = entries.get(mi)
+                {
+                    push_unique(&mut targets, t.clone());
+                    continue;
+                }
+                if st.id == mdef.initial_state {
+                    continue;
+                }
+                if let Some(&fid) = st.methods.get(method)
+                    && let Some(f) = program.functions.get(fid as usize)
+                {
+                    let hsym = z80_sym(&f.name);
+                    if label_indices.contains_key(hsym.as_str()) || f.overlay_state.is_some() {
+                        push_unique(&mut targets, hsym);
+                    }
+                } else if !has_direct_patches && label_indices.contains_key("__aun_noop_ret") {
+                    push_unique(&mut targets, "__aun_noop_ret".to_string());
+                }
+            }
+            if !targets.is_empty() {
+                out.insert(disp_sym, targets);
+            }
+        }
+        // `on_exit` uses a vtable stub even on `#[dispatch(patchable)]` machines.
+        if mdef.states.iter().any(|s| s.on_exit.is_some()) {
+            let on_exit_disp = format!("{}_disp_on_exit", mdef.name);
+            let on_exit_vtbl = format!("{}_vtbl_on_exit", mdef.name);
+            if label_indices.contains_key(on_exit_disp.as_str())
+                && let Some(entries) = data_tables.get(on_exit_vtbl.as_str())
+            {
+                let mut targets = Vec::new();
+                for t in entries {
+                    push_unique(&mut targets, t.clone());
+                }
+                if !targets.is_empty() {
+                    out.insert(on_exit_disp, targets);
+                }
+            }
+        }
+    }
+    out
+}
+
 pub fn analyze_program_with_contract(
     items: &[LirItem],
     program: &IrProgram,
@@ -882,7 +1105,24 @@ pub fn analyze_program_with_contract(
     // explicit user contracts from `#[stack(N)]` or `aun.toml [stack]` are tracked
     // as user assumptions.
     let mut extern_contracts: HashMap<String, (u16, String)> = HashMap::new();
+    let mut callee_cleanup_bytes: HashMap<String, u16> = HashMap::new();
     for ef in &program.externs {
+        let mut cleanup = 0u16;
+        for (_, pty, reg) in &ef.params {
+            if reg.eq_ignore_ascii_case("stack") {
+                let sz = program.type_size(pty);
+                if matches!(sz, 1 | 2 | 4) {
+                    cleanup = cleanup.saturating_add(sz);
+                }
+            }
+        }
+        if cleanup > 0 {
+            callee_cleanup_bytes.insert(ef.name.clone(), cleanup);
+            callee_cleanup_bytes.insert(z80_sym(&ef.name), cleanup);
+            if let Some(addr) = ef.fixed_addr {
+                callee_cleanup_bytes.insert(format!("0x{addr:04X}"), cleanup);
+            }
+        }
         if let Some(bytes) = ef.stack_bytes {
             let detail = format!("declared #[stack({bytes})] on extern \"asm\" `{}`", ef.name);
             extern_contracts.insert(ef.name.clone(), (bytes, detail.clone()));
@@ -950,6 +1190,15 @@ pub fn analyze_program_with_contract(
             ),
         );
     }
+    // Auto-bind compiler-generated `#[dispatch(patchable)]` `*_disp_*` stubs unless
+    // explicitly overridden in `aun.toml [stack.indirect]`.
+    for (disp_sym, targets) in collect_patchable_dispatch_targets(items, program) {
+        if !indirect_site_max_bytes.contains_key(&disp_sym)
+            && !indirect_site_targets.contains_key(&disp_sym)
+        {
+            indirect_site_targets.insert(disp_sym, (targets, String::new()));
+        }
+    }
 
     let mut enforced_max_depths: HashMap<String, u16> = HashMap::new();
     let mut unenforced_max_depths: HashMap<String, u16> = HashMap::new();
@@ -966,6 +1215,7 @@ pub fn analyze_program_with_contract(
 
     let mut sd = StackDepths::new(items)
         .with_extern_contracts(extern_contracts)
+        .with_callee_cleanup_bytes(callee_cleanup_bytes)
         .with_indirect_site_contracts(indirect_site_max_bytes, indirect_site_targets)
         .with_enforced_recursions(enforced_max_depths, unenforced_max_depths);
     let mut main = 0u16;
@@ -1792,5 +2042,126 @@ mod report_tests {
                 "case `{name}` should remain unknown"
             );
         }
+    }
+
+    #[test]
+    fn issue234_callee_cleanup_extern_stack_args_on_linked_and_contracted_externs() {
+        let src = r#"
+            extern "asm" {
+                #[stack(6)]
+                fn ext_contracted(a: u8 in a, b: u8 in stack, c: u16 in stack) clobbers(af, bc, de, hl);
+                fn ext_linked(a: u8 in a, b: u8 in stack, c: u16 in stack) clobbers(af, bc, de, hl);
+            }
+            pub fn main() {
+                ext_contracted(1u8, 2u8, 3u16);
+                ext_linked(4u8, 5u8, 6u16);
+            }
+        "#;
+        let program = aun_front::compile_str(0, src).unwrap();
+        // Both extern labels are present in the analyzed LIR (linked `.s`), so `is_extern()` is false.
+        // Caller pushes 2B (`push hl`) + 1B (`push af; inc sp`) = 3B before each call and relies on
+        // callee cleanup (SDCC `--sdcccall 1`).
+        let asm = "\
+main:
+ push hl
+ push af
+ inc sp
+ call ext_contracted
+ push hl
+ push af
+ inc sp
+ call ext_linked
+ ret
+ext_contracted:
+ pop iy
+ inc sp
+ inc sp
+ inc sp
+ push iy
+ ret
+ext_linked:
+ pop iy
+ inc sp
+ inc sp
+ inc sp
+ push iy
+ push bc
+ pop bc
+ ret
+";
+        let items = parse_zilog_to_lir(asm);
+        let report = analyze_program(&items, &program, &[]);
+        assert!(
+            report.unknowns.is_empty(),
+            "linked callee-cleanup externs must not cause false unknowns: {:?}",
+            report.unknowns
+        );
+        // main: entry(2) + max(args(3)+call(2)+contract(6)=11, args(3)+call(2)+linked(2)=7) = 13 B
+        assert_eq!(report.max_stack_bytes, Some(13));
+    }
+
+    #[test]
+    fn issue234_patchable_dispatch_auto_binds_stubs_without_manual_contract() {
+        let src = r#"
+            target pc88 : z80 {
+                space Ram @ 0x0100..0xBFFF;
+                stack MainStack @ 0xBF80..0xBFFF;
+            }
+            #[dispatch(patchable)]
+            machine Multi {
+                state A;
+                state B;
+                on A {
+                    fn step(&mut self, v: u8) -> u8 { v +% 1u8 }
+                    fn aux(&mut self, v: u8) -> u8 { v +% 2u8 }
+                }
+                on B {
+                    fn step(&mut self, v: u8) -> u8 { v +% 3u8 }
+                    fn aux(&mut self, v: u8) -> u8 { v +% 4u8 }
+                }
+            }
+            #[dispatch(patchable)]
+            machine Single {
+                state X;
+                state Y;
+                on X {
+                    fn tick(&mut self, v: u8) -> u8 { v +% 10u8 }
+                }
+                on Y {
+                    fn tick(&mut self, v: u8) -> u8 { v +% 20u8 }
+                }
+            }
+            pub fn main() -> u8 {
+                let mut m: Multi = Multi::new();
+                let a = m.step(1u8);
+                m.goto(B {});
+                let b = m.aux(a);
+                let mut s: Single = Single::new();
+                let c = s.tick(b);
+                s.goto(Y {});
+                s.tick(c)
+            }
+        "#;
+        let program = aun_front::compile_str(0, src).unwrap();
+        let (_sdas, _ram, analysis) = crate::compile_z80_sdasz80(
+            "patchable_stack",
+            &program,
+            crate::CompileOptions::release(),
+        )
+        .unwrap();
+        assert!(
+            analysis.unknowns.is_empty(),
+            "patchable dispatch stubs must auto-bind without manual [stack.indirect]: {:?}",
+            analysis.unknowns
+        );
+        assert!(
+            analysis.max_stack_bytes.is_some(),
+            "expected proven max_stack_bytes"
+        );
+        assert!(
+            analysis.assumptions.is_empty(),
+            "compiler-proven patchable dispatch must not be reported as user assumptions: {:?}",
+            analysis.assumptions
+        );
     }
 }
