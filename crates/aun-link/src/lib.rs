@@ -7,8 +7,8 @@ pub mod obj;
 
 pub use elf::{read_exec_elf, read_reloc_elf, write_exec_elf, write_reloc_elf};
 pub use format::{
-    NesHeaderConfig, NesMirroring, SfcHeaderConfig, to_flat_bin, to_intel_hex, to_nes_rom,
-    to_sfc_rom, to_sym_file,
+    NesHeaderConfig, NesMirroring, SfcHeaderConfig, SpcHeaderConfig, to_flat_bin, to_intel_hex,
+    to_nes_rom, to_sfc_rom, to_spc_file, to_sym_file,
 };
 pub use link::{LinkConfig, MemoryRegion, link_objects};
 pub use obj::{

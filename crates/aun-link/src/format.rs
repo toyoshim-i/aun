@@ -297,6 +297,78 @@ pub fn to_sfc_rom(img: &LinkedImage, cfg: &SfcHeaderConfig) -> Result<Vec<u8>, S
     Ok(rom)
 }
 
+/// Configuration for `.spc` (SNES-SPC700 Sound File Data v0.30) packaging.
+#[derive(Debug, Clone)]
+pub struct SpcHeaderConfig {
+    pub title: String,
+    pub game: String,
+    pub artist: String,
+    pub entry_pc: u16,
+}
+
+impl SpcHeaderConfig {
+    pub fn new(title: impl Into<String>, entry_pc: u16) -> Self {
+        Self {
+            title: title.into(),
+            game: "Aun SPC700".to_string(),
+            artist: "Aun".to_string(),
+            entry_pc,
+        }
+    }
+}
+
+/// Packages a [`LinkedImage`] into a standard 66,048-byte `.spc` audio file
+/// (`SNES-SPC700 Sound File Data v0.30`): 256-byte header + 64 KiB ARAM + 128-byte DSP + 128-byte extra.
+pub fn to_spc_file(img: &LinkedImage, cfg: &SpcHeaderConfig) -> Result<Vec<u8>, String> {
+    let mut out = vec![0u8; 256 + 65536 + 128 + 128];
+    out[0..33].copy_from_slice(b"SNES-SPC700 Sound File Data v0.30");
+    out[33] = 26;
+    out[34] = 26;
+    out[35] = 26; // ID666 tag present
+    out[36] = 30; // Version minor = 30
+
+    let pc = img.entry.unwrap_or(cfg.entry_pc as u32) as u16;
+    out[37] = (pc & 0xFF) as u8;
+    out[38] = (pc >> 8) as u8;
+    out[39] = 0x00; // A
+    out[40] = 0x00; // X
+    out[41] = 0x00; // Y
+    out[42] = 0x02; // PSW (Z=1, P=0)
+    out[43] = 0xEF; // SP
+
+    // ID666 text fields (song title @ 0x2E, game title @ 0x4E, artist @ 0xB1)
+    for (dst_off, text, max_len) in [
+        (0x2Eusize, cfg.title.as_str(), 32usize),
+        (0x4Eusize, cfg.game.as_str(), 32usize),
+        (0xB1usize, cfg.artist.as_str(), 32usize),
+    ] {
+        let bytes = text.as_bytes();
+        let n = bytes.len().min(max_len);
+        out[dst_off..dst_off + n].copy_from_slice(&bytes[..n]);
+    }
+    // Play length: "180" seconds @ 0xA9, fade: "5000" ms @ 0xAC
+    out[0xA9..0xAC].copy_from_slice(b"180");
+    out[0xAC..0xB0].copy_from_slice(b"5000");
+
+    // Populate 64 KiB ARAM at offset 256..256+65536.
+    for sec in &img.sections {
+        if sec.kind != SectionKind::ProgBits || sec.data.is_empty() {
+            continue;
+        }
+        let start = sec.lma as usize;
+        if start + sec.data.len() > 65536 {
+            return Err(format!(
+                "SPC700 section `{}` (0x{start:04X}..0x{:04X}) exceeds 64 KiB ARAM",
+                sec.name,
+                start + sec.data.len()
+            ));
+        }
+        out[256 + start..256 + start + sec.data.len()].copy_from_slice(&sec.data);
+    }
+
+    Ok(out)
+}
+
 /// Formats a sorted symbol table (`.sym`) from a [`LinkedImage`].
 pub fn to_sym_file(img: &LinkedImage) -> String {
     let mut syms: Vec<(&String, &u32)> = img.symbols.iter().collect();

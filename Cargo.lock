@@ -93,6 +93,7 @@ dependencies = [
  "aun-ir",
  "aun-link",
  "aun-mcs51",
+ "aun-spc700",
  "aun-z80",
 ]
 
@@ -127,6 +128,15 @@ dependencies = [
  "aun-ir",
  "aun-link",
  "sim559",
+]
+
+[[package]]
+name = "aun-spc700"
+version = "0.9.0"
+dependencies = [
+ "aun-front",
+ "aun-ir",
+ "aun-link",
 ]
 
 [[package]]

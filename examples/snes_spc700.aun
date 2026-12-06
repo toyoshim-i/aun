@@ -1,0 +1,145 @@
+// Sony SPC700 (SNES S-SMP / S-DSP) playable `.spc` melody demo in Aun.
+//
+// Initializes S-DSP with a 9-byte looping BRR square-wave sample at $3100 (directory at $3000),
+// configures Voice 0 with an ADSR pluck envelope, and sequences an 8-note C-major arpeggio
+// using S-SMP Timer 0 ($FA / $FD) and an Aun `machine`.
+//
+// Build `.spc` + `.elf`:  aun build --release examples/snes_spc700.aun
+// Run host unit tests:    aun test examples/snes_spc700.aun
+
+target snes_apu : spc700 {
+    space DirectPage @ 0x0000..0x00EF;
+    stack HwStack    @ 0x0100..0x01FF;
+    space Code       @ 0x0200..0x2FFF;
+    space ARam       @ 0x4000..0xFFBF;
+}
+
+// S-SMP hardware registers ($00F1..$00FF)
+volatile static mut CONTROL:  u8 @ 0x00F1;
+volatile static mut DSPADDR:  u8 @ 0x00F2;
+volatile static mut DSPDATA:  u8 @ 0x00F3;
+volatile static mut T0TARGET: u8 @ 0x00FA;
+volatile static mut T0OUT:    u8 @ 0x00FD;
+
+// S-DSP sample directory at $3000 (DIR = 0x30) and 9-byte looping BRR waveform at $3100
+static mut BRR_DIR: [u8; 4] @ 0x3000;
+static mut BRR_WAVE: [u8; 9] @ 0x3100;
+
+// 8-note C-major arpeggio pitch table (14-bit S-DSP VxPITCH values: C4 E4 G4 B4 C5 B4 G4 E4)
+const NOTE_PITCH_LO: [u8; 8] = [0x40u8, 0xA0u8, 0x00u8, 0x80u8, 0x80u8, 0x80u8, 0x00u8, 0xA0u8];
+const NOTE_PITCH_HI: [u8; 8] = [0x04u8, 0x05u8, 0x06u8, 0x07u8, 0x08u8, 0x07u8, 0x06u8, 0x05u8];
+
+fn dsp_write(reg: u8, val: u8) {
+    DSPADDR = reg;
+    DSPDATA = val;
+}
+
+fn init_dsp_and_brr() {
+    // Point sample 0 start & loop address to $3100
+    BRR_DIR[0] = 0x00u8;
+    BRR_DIR[1] = 0x31u8;
+    BRR_DIR[2] = 0x00u8;
+    BRR_DIR[3] = 0x31u8;
+
+    // 9-byte looping BRR block: header = 0xB3 (shift=11, filter=0, loop=1, end=1),
+    // 4 bytes positive (+7) + 4 bytes negative (-7) => clean 50% duty square wave!
+    BRR_WAVE[0] = 0xB3u8;
+    BRR_WAVE[1] = 0x77u8;
+    BRR_WAVE[2] = 0x77u8;
+    BRR_WAVE[3] = 0x77u8;
+    BRR_WAVE[4] = 0x77u8;
+    BRR_WAVE[5] = 0x99u8;
+    BRR_WAVE[6] = 0x99u8;
+    BRR_WAVE[7] = 0x99u8;
+    BRR_WAVE[8] = 0x99u8;
+
+    // S-DSP global init
+    dsp_write(0x6Cu8, 0x20u8); // FLG: unmute, echo disabled
+    dsp_write(0x0Cu8, 0x7Fu8); // MVOLL
+    dsp_write(0x1Cu8, 0x7Fu8); // MVOLR
+    dsp_write(0x2Cu8, 0x00u8); // EVOLL
+    dsp_write(0x3Cu8, 0x00u8); // EVOLR
+    dsp_write(0x5Cu8, 0xFFu8); // KOFF all voices
+    dsp_write(0x5Du8, 0x30u8); // DIR = $3000
+    dsp_write(0x2Du8, 0x00u8); // PMON off
+    dsp_write(0x3Du8, 0x00u8); // NON off
+    dsp_write(0x4Du8, 0x00u8); // EON off
+
+    // Voice 0 setup: stereo volume, sample 0, crisp ADSR pluck
+    dsp_write(0x00u8, 0x60u8); // V0VOLL
+    dsp_write(0x01u8, 0x60u8); // V0VOLR
+    dsp_write(0x04u8, 0x00u8); // V0SRCN = 0
+    dsp_write(0x05u8, 0xFFu8); // V0ADSR1: ADSR on, fast attack
+    dsp_write(0x06u8, 0xE0u8); // V0ADSR2: sustain level 7, gentle release
+    dsp_write(0x5Cu8, 0x00u8); // Clear KOFF
+}
+
+machine Sequencer {
+    state Boot;
+    state Playing { step: u8, ticks: u8 }
+
+    transitions {
+        Boot -> Playing;
+    }
+
+    on Boot {
+        fn tick(&mut self) -> u8 {
+            goto Playing { step: 0u8, ticks: 0u8 };
+        }
+    }
+
+    on Playing {
+        fn tick(&mut self) -> u8 {
+            if self.ticks == 0u8 {
+                let idx: u8 = self.step & 7u8;
+                dsp_write(0x02u8, NOTE_PITCH_LO[idx as u16]); // V0PITCHL
+                dsp_write(0x03u8, NOTE_PITCH_HI[idx as u16]); // V0PITCHH
+                dsp_write(0x4Cu8, 0x01u8);                    // KON voice 0
+                self.step = (self.step +% 1u8) & 7u8;
+            }
+            self.ticks = self.ticks +% 1u8;
+            if self.ticks >= 16u8 {
+                self.ticks = 0u8;
+            }
+            self.step
+        }
+    }
+}
+
+static mut SEQ: Sequencer = Sequencer::Boot;
+
+pub fn step_driver() -> u8 {
+    SEQ.tick()
+}
+
+pub fn main() {
+    init_dsp_and_brr();
+    let _boot: u8 = step_driver(); // Boot -> Playing
+
+    // Enable S-SMP Timer 0 (~8kHz / 16 = 500Hz -> 16 ticks ~ 32ms per note step)
+    CONTROL = 0x00u8;
+    T0TARGET = 0x80u8;
+    CONTROL = 0x01u8;
+
+    loop {
+        let mut t: u8 = T0OUT;
+        while t == 0u8 {
+            t = T0OUT;
+        }
+        let _s: u8 = step_driver();
+    }
+}
+
+#[test]
+fn spc700_sequencer_advances_notes() {
+    let _boot: u8 = step_driver();
+    let s1: u8 = step_driver();
+    assert!(s1 == 1u8);
+    let mut i: u8 = 0u8;
+    while i < 15u8 {
+        let _ = step_driver();
+        i = i +% 1u8;
+    }
+    let s2: u8 = step_driver();
+    assert!(s2 == 2u8);
+}

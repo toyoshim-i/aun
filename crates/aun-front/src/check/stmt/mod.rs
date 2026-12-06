@@ -684,7 +684,8 @@ impl<'a> FnLowerer<'a> {
                                             t.resolved_arch(),
                                             Ok(TargetArch::Mcs51
                                                 | TargetArch::Mos6502
-                                                | TargetArch::Wdc65816)
+                                                | TargetArch::Wdc65816
+                                                | TargetArch::Spc700)
                                         )
                                     });
                                 if !supports_local_space {

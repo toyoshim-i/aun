@@ -648,6 +648,91 @@ fn build_wdc65816(
     ExitCode::SUCCESS
 }
 
+fn build_spc700(
+    program: &aun_ir::IrProgram,
+    opts: &aun_z80::CompileOptions,
+    release: bool,
+    code_origin_override: Option<u16>,
+    out_dir: &Path,
+    stem: &str,
+) -> ExitCode {
+    let mut spc_opts = if release {
+        aun_spc700::CompileOptions::release()
+    } else {
+        aun_spc700::CompileOptions::debug()
+    };
+    spc_opts.check_bounds = opts.check_bounds;
+    spc_opts.check_transitions = opts.check_transitions;
+    spc_opts.check_overflow = opts.check_overflow;
+    spc_opts.check_bank = opts.check_bank;
+    spc_opts.check_asserts = opts.check_asserts;
+    spc_opts.check_range = opts.check_range;
+    if let Some(addr) = code_origin_override {
+        spc_opts.code_origin = addr;
+    }
+    spc_opts.spc_header = Some(aun_link::SpcHeaderConfig::new(
+        stem.to_ascii_uppercase(),
+        spc_opts.code_origin,
+    ));
+    let out = match aun_spc700::compile_spc700(program, spc_opts) {
+        Ok(o) => o,
+        Err(err) => {
+            docs::print_backend_error(&err);
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Err(e) = ensure_out_dir(out_dir) {
+        eprintln!("error: {e}");
+        return ExitCode::FAILURE;
+    }
+    let bin_path = out_dir.join(format!("{stem}.bin"));
+    let elf_path = out_dir.join(format!("{stem}.elf"));
+    let asm_path = out_dir.join(format!("{stem}.asm"));
+    let sym_path = out_dir.join(format!("{stem}.sym"));
+    let mut sym_txt = String::new();
+    let mut syms: Vec<(&String, &u16)> = out.symbols.iter().collect();
+    syms.sort_by(|a, b| a.1.cmp(b.1).then_with(|| a.0.cmp(b.0)));
+    for (name, addr) in syms {
+        sym_txt.push_str(&format!("{addr:04X} {name}\n"));
+    }
+    for (file_path, bytes) in [
+        (&bin_path, out.resident_bin.as_slice()),
+        (&elf_path, out.elf_bytes.as_slice()),
+        (&asm_path, out.asm_listing.as_bytes()),
+        (&sym_path, sym_txt.as_bytes()),
+    ] {
+        if let Err(e) = write_output_file(file_path, bytes) {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    }
+    let spc_path = if let Some(ref spc) = out.spc_file {
+        let p = out_dir.join(format!("{stem}.spc"));
+        if let Err(e) = write_output_file(&p, spc) {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+        Some(p)
+    } else {
+        None
+    };
+    println!(
+        "aun build (spc700): {} bytes (DP {} B, ARAM {} B, max stack {} B)",
+        out.resident_bin.len(),
+        out.dp_bytes,
+        out.aram_bytes,
+        out.max_stack_bytes
+    );
+    if let Some(p) = spc_path {
+        println!("  spc: {}", p.display());
+    }
+    println!("  bin: {}", bin_path.display());
+    println!("  elf: {}", elf_path.display());
+    println!("  asm: {}", asm_path.display());
+    println!("  sym: {}", sym_path.display());
+    ExitCode::SUCCESS
+}
+
 fn build_sdasz80(
     program: &aun_ir::IrProgram,
     opts: &aun_z80::CompileOptions,
@@ -924,6 +1009,16 @@ pub(crate) fn cmd_build(args: &[String]) -> ExitCode {
     }
     if target_arch == aun_ir::TargetArch::Wdc65816 {
         return build_wdc65816(
+            &program,
+            &parsed.opts,
+            parsed.release,
+            parsed.code_origin_override,
+            &parsed.out_dir,
+            stem,
+        );
+    }
+    if target_arch == aun_ir::TargetArch::Spc700 {
+        return build_spc700(
             &program,
             &parsed.opts,
             parsed.release,

@@ -4,7 +4,7 @@
 
 # Aun
 
-**Aun** is a systems programming language and integrated toolchain designed for 8/16-bit retro/embedded targets — **Z80**, **MCS-51 (WCH CH559 / E8051)**, **MOS 6502 / Ricoh RP2A03 (Famicom / NES)**, and **WDC 65C816 / Ricoh 5A22 (Super Famicom / SNES)** (with future support for 8086 and 68000) — centered on **first-class state machines** and **static memory layout**.
+**Aun** is a systems programming language and integrated toolchain designed for 8/16-bit retro/embedded targets — **Z80**, **MCS-51 (WCH CH559 / E8051)**, **MOS 6502 / Ricoh RP2A03 (Famicom / NES)**, **WDC 65C816 / Ricoh 5A22 (Super Famicom / SNES)**, and **Sony SPC700 (SNES S-SMP)** (with future support for 8086 and 68000) — centered on **first-class state machines** and **static memory layout**.
 
 ## Overview
 
@@ -13,7 +13,7 @@
 - **Static RAM Overlay (*Uchiguri*)**: Whole-program call-graph and state-tree interference analysis assigns non-overlapping static RAM addresses without stack frames.
 - **Guaranteed Stack Bound**: With no stack frames, the stack only holds return addresses, register saves and interrupt entry, so the compiler proves the program's worst-case stack depth at compile time from the code it finally emits, including interrupt priorities that can nest, and fails the build if it exceeds the target's declared `stack` region. Recursion is rejected unless bounded via `#[reentrant(max_depth = N)]`. External assembly routines can declare explicit `#[stack(N)]` contracts.
 - **Hardware-Aware Target Definitions**: Declarative CPU variants (`target <name> : <arch>(<variant>)`), memory spaces (flat/banked Z80 spaces, Harvard MCS-51 `Data`/`IData`/`XData`/`Code`, or MOS 6502 `ZeroPage`/`Ram`/`PrgRom`), bank groups, interrupt controllers, and code overlay slots checked at compile time.
-- **Integrated Toolchain**: Written in Rust with a built-in IR interpreter (`aun test`), whole-program optimizing Z80 (`aun-z80`), MCS-51 (`aun-mcs51`), MOS 6502 / RP2A03 (`aun-6502`), and WDC 65C816 / 5A22 (`aun-65816`) backends, shared ELF32 linker & image converters (`aun-link`: `.elf`, flat `.bin`, relocatable SDASZ80, Intel HEX `.ihx`, iNES / NES 2.0 `.nes`, and SNES LoROM `.sfc`), and built-in lightweight test VMs for all four ISAs.
+- **Integrated Toolchain**: Written in Rust with a built-in IR interpreter (`aun test`), whole-program optimizing Z80 (`aun-z80`), MCS-51 (`aun-mcs51`), MOS 6502 / RP2A03 (`aun-6502`), WDC 65C816 / 5A22 (`aun-65816`), and Sony SPC700 (`aun-spc700`) backends, shared ELF32 linker & image converters (`aun-link`: `.elf`, flat `.bin`, relocatable SDASZ80, Intel HEX `.ihx`, iNES / NES 2.0 `.nes`, SNES LoROM `.sfc`, and `.spc`), and built-in lightweight test VMs for all five ISAs.
 
 ## Documentation
 
@@ -28,6 +28,7 @@
 - [MCS-51 / WCH CH559 Backend Specification v0.1](docs/mcs51-backend.md) — E8051 1T codegen, Harvard pointer-space inference, *Uchiguri* IRAM/XData layout, and built-in Intel HEX assembler
 - [MOS 6502 / Famicom (RP2A03) Backend Specification v0.1](docs/mos6502-backend.md) — MOS 6502 / RP2A03 codegen, unified Zero Page / RAM *Uchiguri* layout, built-in assembler, and Famicom NROM/mapper `.nes` packaging
 - [WDC 65C816 / Super Famicom (Ricoh 5A22) Backend Specification v0.1](docs/wdc65816-backend.md) — Native-mode 65C816 codegen, Direct Page / WRAM *Uchiguri* layout, built-in assembler, and SNES LoROM `.sfc` packaging
+- [Sony SPC700 / SNES S-SMP Backend Specification v0.1](docs/spc700-backend.md) — SPC700 codegen with hardware `MUL YA` / `DIV YA, X`, Direct Page / ARAM *Uchiguri* layout, built-in assembler, and `.spc` audio output
 
 ## Examples & Benchmarks
 
@@ -40,6 +41,7 @@ Dual-purpose benchmarks/samples under [bench/suite/](bench/suite/) and applicati
 - [examples/hsm_overlay_app/aun.toml](examples/hsm_overlay_app/aun.toml) — Multi-file 2-level nested HSM with `#[swap_boundary]`, `on_swap(ops: &const [LoadOp])`, state-scoped bank buffers, and `[overlay_asm]` (`aun build examples/hsm_overlay_app/aun.toml`)
 - [examples/famicom_nrom.aun](examples/famicom_nrom.aun) — Playable Famicom / NES (`mos6502(rp2a03)`, NROM Mapper 0, CHR-RAM) demo with PPU/OAM DMA, `#[interrupt(Nmi)]`, `machine` (`Boot -> Attract -> Play`), joypad input, and live `bcd<4>` HUD score (`aun build --release examples/famicom_nrom.aun`)
 - [examples/sfc_lorom.aun](examples/sfc_lorom.aun) — Playable Super Famicom / SNES (`wdc65816(5a22)`, LoROM 32 KB) demo in native 65C816 mode with S-PPU Mode 0 BG1 + OBJ sprites, BGR555 CGRAM palettes, `#[interrupt(Nmi)]`, Auto-Joypad, and live `bcd<4>` HUD score (`aun build --release examples/sfc_lorom.aun`)
+- [examples/snes_spc700.aun](examples/snes_spc700.aun) — Playable Sony SPC700 (`spc700`) audio driver emitting a 66,048-byte `.spc` file with looping BRR square-wave sample, S-DSP ADSR envelope, Timer 0 sequencing, and `machine` state control (`aun build --release examples/snes_spc700.aun`)
 
 Performance history is tracked separately with `./bench/run_bench.sh`: eight
 workload families each have plain and idiomatic Aun variants, checked runtime

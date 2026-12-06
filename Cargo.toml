@@ -9,6 +9,7 @@ members = [
     "crates/aun-mcs51",
     "crates/aun-6502",
     "crates/aun-65816",
+    "crates/aun-spc700",
     "crates/aun-cli",
 ]
 
@@ -16,7 +17,7 @@ members = [
 version = "0.9.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-description = "Aun systems programming language and multi-ISA compiler toolchain (Z80, MCS-51, MOS 6502 / RP2A03, WDC 65C816 / 5A22)"
+description = "Aun systems programming language and multi-ISA compiler toolchain (Z80, MCS-51, MOS 6502 / RP2A03, WDC 65C816 / 5A22, Sony SPC700)"
 
 [workspace.dependencies]
 aun-front = { path = "crates/aun-front" }
@@ -27,3 +28,4 @@ aun-z80 = { path = "crates/aun-z80" }
 aun-mcs51 = { path = "crates/aun-mcs51" }
 aun-6502 = { path = "crates/aun-6502" }
 aun-65816 = { path = "crates/aun-65816" }
+aun-spc700 = { path = "crates/aun-spc700" }

@@ -525,6 +525,7 @@ pub enum TargetArch {
     Mcs51,
     Mos6502,
     Wdc65816,
+    Spc700,
 }
 
 /// Z80 CPU variants.
@@ -558,6 +559,13 @@ pub enum Wdc65816Variant {
     Ricoh5a22,
 }
 
+/// Sony SPC700 (SNES S-SMP) CPU variants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Spc700Variant {
+    /// Sony SPC700 / S-SMP audio CPU.
+    Spc700,
+}
+
 /// Fully resolved target architecture and CPU variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TargetCpu {
@@ -565,6 +573,7 @@ pub enum TargetCpu {
     Mcs51(Mcs51Variant),
     Mos6502(Mos6502Variant),
     Wdc65816(Wdc65816Variant),
+    Spc700(Spc700Variant),
 }
 
 impl TargetCpu {
@@ -574,6 +583,7 @@ impl TargetCpu {
             Self::Mcs51(_) => TargetArch::Mcs51,
             Self::Mos6502(_) => TargetArch::Mos6502,
             Self::Wdc65816(_) => TargetArch::Wdc65816,
+            Self::Spc700(_) => TargetArch::Spc700,
         }
     }
 
@@ -586,6 +596,7 @@ impl TargetCpu {
             Self::Mos6502(Mos6502Variant::Rp2a03) => "rp2a03",
             Self::Wdc65816(Wdc65816Variant::W65c816) => "65c816",
             Self::Wdc65816(Wdc65816Variant::Ricoh5a22) => "5a22",
+            Self::Spc700(Spc700Variant::Spc700) => "spc700",
         }
     }
 
@@ -624,6 +635,12 @@ impl TargetCpu {
             (TargetArch::Wdc65816, Some(v)) => Err(format!(
                 "unknown wdc65816 variant `{v}` (supported: 65c816, 5a22)"
             )),
+            (TargetArch::Spc700, None | Some("spc700") | Some("s_smp") | Some("smp")) => {
+                Ok(Self::Spc700(Spc700Variant::Spc700))
+            }
+            (TargetArch::Spc700, Some(v)) => {
+                Err(format!("unknown spc700 variant `{v}` (supported: spc700)"))
+            }
         }
     }
 }
@@ -649,6 +666,7 @@ impl TargetArch {
             "mcs51" => Some(Self::Mcs51),
             "mos6502" | "6502" => Some(Self::Mos6502),
             "wdc65816" | "65816" | "65c816" => Some(Self::Wdc65816),
+            "spc700" => Some(Self::Spc700),
             _ => None,
         }
     }
@@ -661,6 +679,7 @@ impl TargetArch {
             "mcs51" => Ok(Self::Mcs51),
             "mos6502" | "6502" => Ok(Self::Mos6502),
             "wdc65816" | "65816" | "65c816" => Ok(Self::Wdc65816),
+            "spc700" => Ok(Self::Spc700),
             "ch559" => Err(
                 "target architecture `ch559` is deprecated; use `mcs51(ch559)` instead".to_string(),
             ),
@@ -668,7 +687,7 @@ impl TargetArch {
                 Err("target architecture `8051` is deprecated; use `mcs51` instead".to_string())
             }
             other => Err(format!(
-                "unknown target architecture `{other}` (supported: z80, mcs51, mos6502, wdc65816)"
+                "unknown target architecture `{other}` (supported: z80, mcs51, mos6502, wdc65816, spc700)"
             )),
         }
     }
@@ -679,13 +698,14 @@ impl TargetArch {
             Self::Mcs51 => "mcs51",
             Self::Mos6502 => "mos6502",
             Self::Wdc65816 => "wdc65816",
+            Self::Spc700 => "spc700",
         }
     }
 
     /// Default `(disable, enable)` inline assembly instructions for critical sections.
     pub const fn default_interrupt_asm(self) -> (&'static str, &'static str) {
         match self {
-            Self::Z80 => ("di", "ei"),
+            Self::Z80 | Self::Spc700 => ("di", "ei"),
             Self::Mcs51 => ("clr EA", "setb EA"),
             Self::Mos6502 | Self::Wdc65816 => ("sei", "cli"),
         }
@@ -693,7 +713,7 @@ impl TargetArch {
 
     pub const fn data_layout(self) -> DataLayout {
         match self {
-            Self::Z80 | Self::Mcs51 | Self::Mos6502 | Self::Wdc65816 => DataLayout {
+            Self::Z80 | Self::Mcs51 | Self::Mos6502 | Self::Wdc65816 | Self::Spc700 => DataLayout {
                 pointer_bytes: 2,
                 slice_bytes: 4,
             },

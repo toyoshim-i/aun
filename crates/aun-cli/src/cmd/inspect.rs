@@ -109,6 +109,29 @@ pub(crate) fn cmd_inspect(args: &[String]) -> ExitCode {
         }
         None => aun_ir::TargetArch::Z80,
     };
+    if target_arch == aun_ir::TargetArch::Spc700 {
+        let spc_opts = if opts.release {
+            aun_spc700::CompileOptions::release()
+        } else {
+            aun_spc700::CompileOptions::debug()
+        };
+        let out = match aun_spc700::compile_spc700(&program, spc_opts) {
+            Ok(o) => o,
+            Err(err) => {
+                docs::print_backend_error(&err);
+                return ExitCode::FAILURE;
+            }
+        };
+        println!(
+            "Target: spc700 ({:?})\n  Code size: {} bytes\n  DirectPg:  {} bytes\n  ARAM:      {} bytes\n  MaxStack:  {} bytes",
+            out.variant,
+            out.resident_bin.len(),
+            out.dp_bytes,
+            out.aram_bytes,
+            out.max_stack_bytes
+        );
+        return ExitCode::SUCCESS;
+    }
     if target_arch == aun_ir::TargetArch::Wdc65816 {
         let s_opts = if opts.release {
             aun_65816::CompileOptions::release()
