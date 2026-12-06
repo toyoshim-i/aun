@@ -24,13 +24,13 @@ Package the extension and install it into VS Code:
 cd editors/vscode
 npm install
 npx --yes @vscode/vsce package
-code --install-extension aun-lang-0.1.0.vsix
+code --install-extension aun-lang-*.vsix
 ```
 
 To install only for a specific VS Code profile:
 
 ```bash
-code --profile "<ProfileName>" --install-extension aun-lang-0.1.0.vsix
+code --profile "<ProfileName>" --install-extension aun-lang-*.vsix
 ```
 
 To uninstall:

@@ -86,13 +86,13 @@ Any LSP-capable editor (Neovim, Helix, Zed, etc.) can launch `aun lsp` over stdi
 cd editors/vscode
 npm install
 npx --yes @vscode/vsce package
-code --install-extension aun-lang-0.1.0.vsix
+code --install-extension aun-lang-*.vsix
 ```
 
 To install into a specific VS Code profile only:
 
 ```bash
-code --profile "<ProfileName>" --install-extension aun-lang-0.1.0.vsix
+code --profile "<ProfileName>" --install-extension aun-lang-*.vsix
 ```
 
 If `aun` is not on your `PATH`, set `aun.server.path` in VS Code settings to the path of the `aun` binary. See [editors/vscode/README.md](editors/vscode/README.md) for development and uninstall instructions.

@@ -1,4 +1,6 @@
 src/**
 tsconfig.json
 .gitignore
-node_modules/.cache/**
+node_modules/**
+package-lock.json
+*.vsix

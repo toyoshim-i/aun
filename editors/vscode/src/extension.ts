@@ -85,8 +85,49 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     })
   );
 
+  let terminal: vscode.Terminal | undefined;
+  const runInAunTerminal = (cmdLine: string): void => {
+    if (!terminal || terminal.exitStatus !== undefined) {
+      terminal = vscode.window.createTerminal("Aun");
+    }
+    terminal.show(true);
+    terminal.sendText(cmdLine);
+  };
+
+  context.subscriptions.push(
+    vscode.commands.registerCommand("aun.runTest", async (targetPath?: string) => {
+      const file = targetPath ?? vscode.window.activeTextEditor?.document.uri.fsPath;
+      if (!file) {
+        vscode.window.showWarningMessage("No Aun file selected for `aun test`.");
+        return;
+      }
+      const serverPath = vscode.workspace
+        .getConfiguration("aun")
+        .get<string>("server.path", "aun");
+      runInAunTerminal(`${quoteShell(serverPath)} test ${quoteShell(file)}`);
+    })
+  );
+
+  context.subscriptions.push(
+    vscode.commands.registerCommand("aun.runInspect", async (targetPath?: string) => {
+      const file = targetPath ?? vscode.window.activeTextEditor?.document.uri.fsPath;
+      if (!file) {
+        vscode.window.showWarningMessage("No Aun file selected for `aun inspect`.");
+        return;
+      }
+      const serverPath = vscode.workspace
+        .getConfiguration("aun")
+        .get<string>("server.path", "aun");
+      runInAunTerminal(`${quoteShell(serverPath)} inspect ${quoteShell(file)}`);
+    })
+  );
+
   client = createClient();
   await client.start();
+}
+
+function quoteShell(arg: string): string {
+  return `'${arg.replace(/'/g, "'\\''")}'`;
 }
 
 export async function deactivate(): Promise<void> {

@@ -2,7 +2,7 @@
   "name": "aun-lang",
   "displayName": "Aun Language Support",
   "description": "Syntax highlighting and Language Server (LSP) support for the Aun retro & embedded systems programming language",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "publisher": "aun-lang",
   "license": "MIT OR Apache-2.0",
   "repository": {
@@ -48,6 +48,14 @@
       {
         "command": "aun.showRule",
         "title": "Aun: Show Diagnostic Guide"
+      },
+      {
+        "command": "aun.runTest",
+        "title": "Aun: Run Tests (aun test)"
+      },
+      {
+        "command": "aun.runInspect",
+        "title": "Aun: Inspect RAM & T-states (aun inspect)"
       }
     ],
     "configuration": {
@@ -80,9 +88,10 @@
     }
   },
   "scripts": {
-    "compile": "tsc -p ./",
-    "watch": "tsc -watch -p ./",
-    "vscode:prepublish": "npm run compile"
+    "typecheck": "tsc --noEmit -p ./",
+    "compile": "esbuild src/extension.ts --bundle --outfile=out/extension.js --external:vscode --format=cjs --platform=node --sourcemap",
+    "watch": "esbuild src/extension.ts --bundle --outfile=out/extension.js --external:vscode --format=cjs --platform=node --sourcemap --watch",
+    "vscode:prepublish": "npm run typecheck && npm run compile"
   },
   "dependencies": {
     "vscode-languageclient": "^9.0.1"
@@ -90,6 +99,7 @@
   "devDependencies": {
     "@types/node": "^20.11.0",
     "@types/vscode": "^1.85.0",
+    "esbuild": "^0.24.0",
     "typescript": "^5.6.0"
   }
 }
