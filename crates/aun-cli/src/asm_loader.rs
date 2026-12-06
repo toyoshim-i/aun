@@ -22,7 +22,10 @@ pub(crate) fn load_external_asm_recursive(
 ) -> Result<String, String> {
     let canon = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     if stack.contains(&canon) {
-        return Err(format!("cyclic `.include` in assembly: `{}`", path.display()));
+        return Err(format!(
+            "cyclic `.include` in assembly: `{}`",
+            path.display()
+        ));
     }
     let src = fs::read_to_string(path)
         .map_err(|e| format!("failed to read assembly `{}`: {e}", path.display()))?;
@@ -42,7 +45,10 @@ pub(crate) fn load_external_asm_recursive(
             let rel = tail.trim().trim_matches(|c| c == '"' || c == '\'');
             if rel.is_empty() {
                 stack.pop();
-                return Err(format!("invalid `.include` directive in `{}`: `{raw}`", path.display()));
+                return Err(format!(
+                    "invalid `.include` directive in `{}`: `{raw}`",
+                    path.display()
+                ));
             }
             let inc_path = resolve_asm_include(base_dir, include_dirs, rel);
             let inc_text = load_external_asm_recursive(&inc_path, include_dirs, stack)?;

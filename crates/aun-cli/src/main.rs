@@ -1,4 +1,4 @@
-//! `aun` command-line driver (`aun build`, `aun test`, `aun inspect`, `aun guide`, `aun explain`, `aun mcp`).
+//! `aun` command-line driver (`aun build`, `aun test`, `aun inspect`, `aun guide`, `aun explain`, `aun mcp`, `aun lsp`).
 
 mod asm_loader;
 mod cmd;
@@ -23,11 +23,11 @@ fn print_usage() {
            aun guide [topic] [--agent|--terminal|--json]       (list or read built-in guides)\n  \
            aun explain [code] [--agent|--terminal|--json]      (list or explain diagnostic rules, e.g. E001..E009)\n  \
            aun mcp\n  \
+           aun lsp\n  \
            aun --version",
         env!("CARGO_PKG_VERSION")
     );
 }
-
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -53,6 +53,14 @@ fn main() -> ExitCode {
                 ExitCode::SUCCESS
             }
         }
+        Some("lsp") => {
+            if let Err(err) = aun_lsp::run_stdio(Box::new(docs::LspDocProvider::new())) {
+                eprintln!("error: LSP server failed: {err}");
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            }
+        }
         Some(other) => {
             eprintln!("error: unknown subcommand `{other}`");
             print_usage();
@@ -60,4 +68,3 @@ fn main() -> ExitCode {
         }
     }
 }
-

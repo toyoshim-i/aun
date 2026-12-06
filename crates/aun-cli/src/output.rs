@@ -21,7 +21,12 @@ pub(crate) fn json_escape(s: &str) -> String {
     out
 }
 
-pub(crate) fn format_sym_file(path: &str, src: &str, program: &IrProgram, out: &LinkOutput) -> String {
+pub(crate) fn format_sym_file(
+    path: &str,
+    src: &str,
+    program: &IrProgram,
+    out: &LinkOutput,
+) -> String {
     let mut buf = String::new();
     let _ = writeln!(buf, "; Aun symbol table for {path}");
     let _ = writeln!(buf, "; Code symbols");
@@ -53,7 +58,10 @@ pub(crate) fn format_sym_file(path: &str, src: &str, program: &IrProgram, out: &
     buf
 }
 
-pub(crate) fn overlay_file_stem(ovl: &aun_z80::OverlayOutput, all: &[aun_z80::OverlayOutput]) -> String {
+pub(crate) fn overlay_file_stem(
+    ovl: &aun_z80::OverlayOutput,
+    all: &[aun_z80::OverlayOutput],
+) -> String {
     let san = ovl.state_name.replace("::", "__").to_ascii_lowercase();
     let is_first = all
         .iter()
@@ -67,18 +75,29 @@ pub(crate) fn overlay_file_stem(ovl: &aun_z80::OverlayOutput, all: &[aun_z80::Ov
     }
 }
 
-pub(crate) fn stack_json(value:Option<u16>)->String {
-    value.map_or_else(||"null".into(),|n|n.to_string())
+pub(crate) fn stack_json(value: Option<u16>) -> String {
+    value.map_or_else(|| "null".into(), |n| n.to_string())
 }
-pub(crate) fn stack_text(value:Option<u16>)->String {aun_z80::stack_depth::format_bound(value)}
+pub(crate) fn stack_text(value: Option<u16>) -> String {
+    aun_z80::stack_depth::format_bound(value)
+}
 
-pub(crate) fn format_manifest_json(path: &str, src: &str, program: &IrProgram, out: &LinkOutput) -> String {
+pub(crate) fn format_manifest_json(
+    path: &str,
+    src: &str,
+    program: &IrProgram,
+    out: &LinkOutput,
+) -> String {
     let mut buf = String::new();
     let _ = writeln!(buf, "{{");
     let _ = writeln!(buf, "  \"source\": \"{}\",", json_escape(path));
     let _ = writeln!(buf, "  \"code_origin\": \"0x{:04X}\",", out.code_origin);
     let _ = writeln!(buf, "  \"binary_size\": {},", out.resident_bin.len());
-    let _ = writeln!(buf, "  \"max_stack_bytes\": {},", stack_json(out.max_stack_bytes));
+    let _ = writeln!(
+        buf,
+        "  \"max_stack_bytes\": {},",
+        stack_json(out.max_stack_bytes)
+    );
     let _ = writeln!(buf, "  \"total_tstates\": {},", out.total_tstates);
 
     let mut res_sym_sizes: Vec<(&str, usize)> = out
@@ -90,24 +109,40 @@ pub(crate) fn format_manifest_json(path: &str, src: &str, program: &IrProgram, o
     res_sym_sizes.sort_by_key(|&(n, _)| n);
     let _ = writeln!(buf, "  \"resident_symbol_sizes\": {{");
     for (i, (name, bytes)) in res_sym_sizes.iter().enumerate() {
-        let comma = if i + 1 == res_sym_sizes.len() { "" } else { "," };
+        let comma = if i + 1 == res_sym_sizes.len() {
+            ""
+        } else {
+            ","
+        };
         let _ = writeln!(buf, "    \"{}\": {bytes}{comma}", json_escape(name));
     }
     let _ = writeln!(buf, "  }},");
 
-    let _=writeln!(buf,"  \"known_stack_bytes\": {},",out.stack_analysis.known_stack_bytes);
-    let _=writeln!(buf,"  \"stack_function_bounds\": {{");
-    for (i,(symbol,bytes)) in out.stack_analysis.function_bounds.iter().enumerate() {
-        let comma=if i+1==out.stack_analysis.function_bounds.len(){""}else{","};
-        let _=writeln!(buf,"    \"{}\": {}{comma}",json_escape(symbol),bytes);
+    let _ = writeln!(
+        buf,
+        "  \"known_stack_bytes\": {},",
+        out.stack_analysis.known_stack_bytes
+    );
+    let _ = writeln!(buf, "  \"stack_function_bounds\": {{");
+    for (i, (symbol, bytes)) in out.stack_analysis.function_bounds.iter().enumerate() {
+        let comma = if i + 1 == out.stack_analysis.function_bounds.len() {
+            ""
+        } else {
+            ","
+        };
+        let _ = writeln!(buf, "    \"{}\": {}{comma}", json_escape(symbol), bytes);
     }
-    let _=writeln!(buf,"  }},");
-    let _=writeln!(buf,"  \"stack_function_local_bounds\": {{");
-    for (i,(symbol,bytes)) in out.stack_analysis.function_local_bounds.iter().enumerate() {
-        let comma=if i+1==out.stack_analysis.function_local_bounds.len(){""}else{","};
-        let _=writeln!(buf,"    \"{}\": {}{comma}",json_escape(symbol),bytes);
+    let _ = writeln!(buf, "  }},");
+    let _ = writeln!(buf, "  \"stack_function_local_bounds\": {{");
+    for (i, (symbol, bytes)) in out.stack_analysis.function_local_bounds.iter().enumerate() {
+        let comma = if i + 1 == out.stack_analysis.function_local_bounds.len() {
+            ""
+        } else {
+            ","
+        };
+        let _ = writeln!(buf, "    \"{}\": {}{comma}", json_escape(symbol), bytes);
     }
-    let _=writeln!(buf,"  }},");
+    let _ = writeln!(buf, "  }},");
     let _ = writeln!(buf, "  \"stack_enforced_recursions\": [");
     for (i, r) in out.stack_analysis.enforced_recursions.iter().enumerate() {
         let comma = if i + 1 == out.stack_analysis.enforced_recursions.len() {
@@ -125,12 +160,21 @@ pub(crate) fn format_manifest_json(path: &str, src: &str, program: &IrProgram, o
         );
     }
     let _ = writeln!(buf, "  ],");
-    let _=writeln!(buf,"  \"stack_unknowns\": [");
-    for (i,unknown) in out.stack_analysis.unknowns.iter().enumerate() {
-        let comma=if i+1==out.stack_analysis.unknowns.len(){""}else{","};
-        let _=writeln!(buf,"    {{ \"symbol\": \"{}\", \"reason\": \"{}\" }}{comma}",json_escape(&unknown.symbol),json_escape(&unknown.reason));
+    let _ = writeln!(buf, "  \"stack_unknowns\": [");
+    for (i, unknown) in out.stack_analysis.unknowns.iter().enumerate() {
+        let comma = if i + 1 == out.stack_analysis.unknowns.len() {
+            ""
+        } else {
+            ","
+        };
+        let _ = writeln!(
+            buf,
+            "    {{ \"symbol\": \"{}\", \"reason\": \"{}\" }}{comma}",
+            json_escape(&unknown.symbol),
+            json_escape(&unknown.reason)
+        );
     }
-    let _=writeln!(buf,"  ],");
+    let _ = writeln!(buf, "  ],");
     let _ = writeln!(buf, "  \"stack_assumptions\": [");
     for (i, assumption) in out.stack_analysis.assumptions.iter().enumerate() {
         let comma = if i + 1 == out.stack_analysis.assumptions.len() {
@@ -212,7 +256,9 @@ pub(crate) fn format_manifest_json(path: &str, src: &str, program: &IrProgram, o
     // Memory spaces and switchable banks
     let mut space_items = Vec::new();
     if let Some(ref td) = program.target {
-        for (idx, (sp_name, sp_start, sp_end, is_bank)) in td.all_space_names().into_iter().enumerate() {
+        for (idx, (sp_name, sp_start, sp_end, is_bank)) in
+            td.all_space_names().into_iter().enumerate()
+        {
             let kind = if is_bank {
                 "bank".to_string()
             } else {
@@ -361,4 +407,3 @@ pub(crate) fn format_layout_inc(equates: &[(String, u16)]) -> String {
     }
     out
 }
-

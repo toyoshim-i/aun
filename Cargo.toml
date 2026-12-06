@@ -11,6 +11,7 @@ members = [
     "crates/aun-65816",
     "crates/aun-spc700",
     "crates/aun-m68k",
+    "crates/aun-lsp",
     "crates/aun-cli",
 ]
 
@@ -31,3 +32,4 @@ aun-6502 = { path = "crates/aun-6502" }
 aun-65816 = { path = "crates/aun-65816" }
 aun-spc700 = { path = "crates/aun-spc700" }
 aun-m68k = { path = "crates/aun-m68k" }
+aun-lsp = { path = "crates/aun-lsp" }

@@ -55,7 +55,10 @@ pub(crate) fn compile_file(path: &str) -> Result<(String, IrProgram), ExitCode> 
     compile_file_with_fmt(path, MessageFormat::Human)
 }
 
-pub(crate) fn compile_file_with_fmt(path: &str, fmt: MessageFormat) -> Result<(String, IrProgram), ExitCode> {
+pub(crate) fn compile_file_with_fmt(
+    path: &str,
+    fmt: MessageFormat,
+) -> Result<(String, IrProgram), ExitCode> {
     match aun_front::compile_file_with_map(Path::new(path)) {
         Ok(res) => Ok(res),
         Err(err) => {
@@ -109,4 +112,3 @@ pub(crate) fn offset_to_line_col(src: &str, byte_offset: u32) -> (usize, usize) 
         .unwrap_or(clamped + 1);
     (line, col)
 }
-

@@ -39,10 +39,7 @@ pub(crate) fn parse_u16_addr(raw: &str) -> Option<u16> {
     }
 }
 
-pub(crate) fn collect_asm_arg(
-    raw: &str,
-    asm_specs: &mut Vec<AsmInput>,
-) -> Result<(), String> {
+pub(crate) fn collect_asm_arg(raw: &str, asm_specs: &mut Vec<AsmInput>) -> Result<(), String> {
     if let Some((state, path_str)) = raw.split_once('=')
         && !state.trim().is_empty()
         && !path_str.trim().is_empty()
@@ -353,7 +350,12 @@ pub(crate) fn parse_aun_toml(
         match section {
             TomlSection::OverlayAsm => {
                 for rel in extract_toml_string_list(val) {
-                    collect_asm_with_owner(&base_dir.join(rel), Some(key.to_string()), false, asm_paths)?;
+                    collect_asm_with_owner(
+                        &base_dir.join(rel),
+                        Some(key.to_string()),
+                        false,
+                        asm_paths,
+                    )?;
                 }
             }
             TomlSection::Test => {
@@ -368,7 +370,10 @@ pub(crate) fn parse_aun_toml(
             TomlSection::Opt => match key {
                 "goal" => {
                     let s = extract_toml_string(val).ok_or_else(|| {
-                        format!("invalid `[opt] goal` value `{val}` in `{}`", manifest_path.display())
+                        format!(
+                            "invalid `[opt] goal` value `{val}` in `{}`",
+                            manifest_path.display()
+                        )
                     })?;
                     opt_cfg.goal = Some(parse_opt_goal_str(&s)?);
                 }
@@ -509,4 +514,3 @@ pub(crate) fn parse_aun_toml(
     }
     Ok(())
 }
-

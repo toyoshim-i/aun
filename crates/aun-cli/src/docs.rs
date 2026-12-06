@@ -93,6 +93,65 @@ pub fn diagnostic_hint(engine: &DocEngine, msg: &str, mode: RenderMode) -> Optio
     engine.hint(code, mode)
 }
 
+/// Bridges the embedded `agent-man` `DocEngine` to `aun-lsp`'s `DocProvider`.
+pub struct LspDocProvider {
+    engine: DocEngine,
+}
+
+impl LspDocProvider {
+    pub fn new() -> Self {
+        Self {
+            engine: create_doc_engine(),
+        }
+    }
+}
+
+impl aun_lsp::DocProvider for LspDocProvider {
+    fn classify_error(&self, message: &str) -> Option<String> {
+        classify_error_code(message).map(str::to_string)
+    }
+
+    fn rule_doc(&self, code: &str) -> Option<aun_lsp::RuleDoc> {
+        let markdown = self.engine.explain(code, RenderMode::Agent).ok()?;
+        let (title, summary) = extract_title_and_summary(&markdown);
+        Some(aun_lsp::RuleDoc {
+            code: code.to_string(),
+            title,
+            summary,
+            markdown,
+        })
+    }
+
+    fn guide_doc(&self, topic: &str) -> Option<String> {
+        self.engine.guide(Some(topic), RenderMode::Agent).ok()
+    }
+}
+
+fn extract_title_and_summary(markdown: &str) -> (String, String) {
+    let mut title = String::new();
+    let mut summary = String::new();
+    let mut in_code_fence = false;
+    for line in markdown.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            in_code_fence = !in_code_fence;
+            continue;
+        }
+        if in_code_fence || trimmed.is_empty() {
+            continue;
+        }
+        if title.is_empty() && trimmed.starts_with('#') {
+            title = trimmed.trim_start_matches('#').trim().to_string();
+            continue;
+        }
+        if !trimmed.starts_with('#') && !trimmed.starts_with("---") {
+            summary = trimmed.to_string();
+            break;
+        }
+    }
+    (title, summary)
+}
+
 /// Prints a backend/linker error with its `error[E00x]:` code (if classified) and
 /// actionable CLI/MCP guidance (including `--memory-report` for E006/E007 overflows).
 pub fn print_backend_error(msg: &str) {
