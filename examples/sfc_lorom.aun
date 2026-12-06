@@ -1,0 +1,421 @@
+// Super Famicom / SNES (Ricoh 5A22 / WDC 65C816, LoROM 32KB) playable demo in Aun.
+//
+// Features:
+// - Native 65C816 mode (CLC; XCE, 16-bit SP at $1FFF), S-PPU Mode 0 (BG1 2bpp + OBJ 4bpp)
+// - CGRAM 15-bit BGR555 palettes, VRAM tile & tilemap upload, OAM sprite updates in NMI
+// - Auto-joypad reading ($4218/$4219), `machine` (Boot -> Attract -> Play), live `bcd<4>` HUD score
+//
+// Build `.sfc` + `.elf`:  aun build --release examples/sfc_lorom.aun
+// Run host unit tests:    aun test examples/sfc_lorom.aun
+
+target sfc : wdc65816(5a22) {
+    space DirectPage @ 0x0000..0x00FF;
+    space WRam       @ 0x0200..0x1DFF;
+    stack HwStack    @ 0x1E00..0x1FFF;
+    space LoRom      @ 0x8000..0xFFFF;
+
+    interrupt_controller SnesInt {
+        disable => asm!("sei");
+        enable  => asm!("cli");
+        source Nmi @ vector(0xFFEA);
+    }
+}
+
+// S-PPU memory-mapped registers ($2100..$2133)
+volatile static mut INIDISP:  u8 @ 0x2100;
+volatile static mut OBSEL:    u8 @ 0x2101;
+volatile static mut OAMADDL:  u8 @ 0x2102;
+volatile static mut OAMADDH:  u8 @ 0x2103;
+volatile static mut OAMDATA:  u8 @ 0x2104;
+volatile static mut BGMODE:   u8 @ 0x2105;
+volatile static mut BG1SC:    u8 @ 0x2107;
+volatile static mut BG12NBA:  u8 @ 0x210B;
+volatile static mut BG1HOFS:  u8 @ 0x210D;
+volatile static mut BG1VOFS:  u8 @ 0x210E;
+volatile static mut VMAIN:    u8 @ 0x2115;
+volatile static mut VMADDL:   u8 @ 0x2116;
+volatile static mut VMADDH:   u8 @ 0x2117;
+volatile static mut VMDATAL:  u8 @ 0x2118;
+volatile static mut VMDATAH:  u8 @ 0x2119;
+volatile static mut CGADD:    u8 @ 0x2121;
+volatile static mut CGDATA:   u8 @ 0x2122;
+volatile static mut TM:       u8 @ 0x212C;
+
+// Ricoh 5A22 CPU registers ($4200..$421F)
+volatile static mut NMITIMEN: u8 @ 0x4200;
+volatile static mut RDNMI:    u8 @ 0x4210;
+volatile static mut JOY1L:    u8 @ 0x4218;
+volatile static mut JOY1H:    u8 @ 0x4219;
+
+// Hot DirectPage state
+#[space(DirectPage)] static mut NMI_READY: u8 = 0u8;
+#[space(DirectPage)] static mut FRAME: u8 = 0u8;
+#[space(DirectPage)] static mut HERO_X: u8 = 80u8;
+#[space(DirectPage)] static mut HERO_Y: u8 = 112u8;
+#[space(DirectPage)] static mut STAR_X: u8 = 160u8;
+#[space(DirectPage)] static mut STAR_Y: u8 = 112u8;
+#[space(DirectPage)] static mut RNG_STATE: u8 = 0x5Au8;
+#[space(DirectPage)] static mut PAD_HI: u8 = 0u8;
+
+static mut SCORE: bcd<4> = 0;
+static mut HUD_TILES: [u8; 4] = [0x10u8, 0x10u8, 0x10u8, 0x10u8];
+
+// Tile 1: 2bpp brick border (16 bytes interleaved: row0_p0, row0_p1, ...)
+const TILE_BRICK: [u8; 16] = [
+    0xFFu8, 0x00u8, 0x81u8, 0x7Eu8, 0x81u8, 0x7Eu8, 0xFFu8, 0x00u8,
+    0xFFu8, 0x00u8, 0x18u8, 0xE7u8, 0x18u8, 0xE7u8, 0xFFu8, 0x00u8,
+];
+
+// Tile 2: Hero smiley sprite (planes 0/1 interleaved; planes 2/3 uploaded as 0)
+const TILE_HERO: [u8; 16] = [
+    0x3Cu8, 0x3Cu8, 0x7Eu8, 0x42u8, 0xDBu8, 0xA5u8, 0xFFu8, 0x81u8,
+    0xFFu8, 0x81u8, 0xDBu8, 0xA5u8, 0x66u8, 0x42u8, 0x3Cu8, 0x3Cu8,
+];
+
+// Tile 3: Collectible star sprite
+const TILE_STAR: [u8; 16] = [
+    0x18u8, 0x00u8, 0x18u8, 0x18u8, 0x7Eu8, 0x3Cu8, 0xFFu8, 0x7Eu8,
+    0x7Eu8, 0x3Cu8, 0x3Cu8, 0x18u8, 0x66u8, 0x00u8, 0x42u8, 0x00u8,
+];
+
+// 8x8 1bpp digit glyphs '0'..'9' (80 bytes -> tiles 0x10..0x19)
+const FONT_DIGITS: [u8; 80] = [
+    0x3Cu8, 0x66u8, 0x6Eu8, 0x76u8, 0x66u8, 0x66u8, 0x3Cu8, 0x00u8, // 0
+    0x18u8, 0x38u8, 0x18u8, 0x18u8, 0x18u8, 0x18u8, 0x7Eu8, 0x00u8, // 1
+    0x3Cu8, 0x66u8, 0x06u8, 0x1Cu8, 0x30u8, 0x60u8, 0x7Eu8, 0x00u8, // 2
+    0x3Cu8, 0x66u8, 0x06u8, 0x1Cu8, 0x06u8, 0x66u8, 0x3Cu8, 0x00u8, // 3
+    0x0Cu8, 0x1Cu8, 0x3Cu8, 0x6Cu8, 0x7Eu8, 0x0Cu8, 0x0Cu8, 0x00u8, // 4
+    0x7Eu8, 0x60u8, 0x7Cu8, 0x06u8, 0x06u8, 0x66u8, 0x3Cu8, 0x00u8, // 5
+    0x3Cu8, 0x60u8, 0x7Cu8, 0x66u8, 0x66u8, 0x66u8, 0x3Cu8, 0x00u8, // 6
+    0x7Eu8, 0x06u8, 0x0Cu8, 0x18u8, 0x30u8, 0x30u8, 0x30u8, 0x00u8, // 7
+    0x3Cu8, 0x66u8, 0x66u8, 0x3Cu8, 0x66u8, 0x66u8, 0x3Cu8, 0x00u8, // 8
+    0x3Cu8, 0x66u8, 0x66u8, 0x3Eu8, 0x06u8, 0x0Cu8, 0x38u8, 0x00u8, // 9
+];
+
+fn next_rng() -> u8 {
+    let mut x: u8 = RNG_STATE;
+    let lsb: u8 = x & 1u8;
+    x = x >> 1u8;
+    if lsb != 0u8 {
+        x = x ^ 0xB8u8;
+    }
+    if x == 0u8 {
+        x = 0x5Au8;
+    }
+    RNG_STATE = x;
+    x
+}
+
+fn respawn_star() {
+    let rx: u8 = next_rng();
+    let ry: u8 = next_rng();
+    STAR_X = 24u8 +% (rx % 200u8);
+    STAR_Y = 48u8 +% (ry % 136u8);
+}
+
+fn abs_diff(a: u8, b: u8) -> u8 {
+    if a >= b { a -% b } else { b -% a }
+}
+
+fn update_hud_tiles() {
+    HUD_TILES[0] = 0x10u8 +% SCORE.digit(3u8);
+    HUD_TILES[1] = 0x10u8 +% SCORE.digit(2u8);
+    HUD_TILES[2] = 0x10u8 +% SCORE.digit(1u8);
+    HUD_TILES[3] = 0x10u8 +% SCORE.digit(0u8);
+}
+
+fn check_star_collect(hx: u8, hy: u8) {
+    if abs_diff(hx, STAR_X) < 10u8 && abs_diff(hy, STAR_Y) < 10u8 {
+        SCORE = SCORE +% (10 as bcd<4>);
+        update_hud_tiles();
+        respawn_star();
+    }
+}
+
+machine Game {
+    state Boot;
+    state Attract { px: u8, py: u8, vx: i8, vy: i8 }
+    state Play    { px: u8, py: u8 }
+
+    transitions {
+        Boot -> Attract;
+        Attract -> Play;
+    }
+
+    on Boot {
+        fn tick(&mut self, _pad: u8) -> u8 {
+            goto Attract { px: 80u8, py: 112u8, vx: 1i8, vy: 1i8 };
+        }
+    }
+
+    on Attract {
+        fn tick(&mut self, pad: u8) -> u8 {
+            if pad != 0u8 {
+                let cx: u8 = self.px;
+                let cy: u8 = self.py;
+                goto Play { px: cx, py: cy };
+            }
+            let mut nx: u8 = (self.px as i16 +% (self.vx as i16)) as u8;
+            let mut ny: u8 = (self.py as i16 +% (self.vy as i16)) as u8;
+            if nx <= 16u8 || nx >= 232u8 {
+                self.vx = -self.vx;
+                nx = (self.px as i16 +% (self.vx as i16)) as u8;
+            }
+            if ny <= 40u8 || ny >= 192u8 {
+                self.vy = -self.vy;
+                ny = (self.py as i16 +% (self.vy as i16)) as u8;
+            }
+            self.px = nx;
+            self.py = ny;
+            HERO_X = nx;
+            HERO_Y = ny;
+            check_star_collect(nx, ny);
+            nx
+        }
+    }
+
+    on Play {
+        fn tick(&mut self, pad: u8) -> u8 {
+            let mut nx: u8 = self.px;
+            let mut ny: u8 = self.py;
+            // SNES JOY1H bits: Up=0x08, Down=0x04, Left=0x02, Right=0x01
+            if (pad & 0x01u8) != 0u8 && nx < 232u8 {
+                nx = nx +% 2u8;
+            }
+            if (pad & 0x02u8) != 0u8 && nx > 16u8 {
+                nx = nx -% 2u8;
+            }
+            if (pad & 0x04u8) != 0u8 && ny < 192u8 {
+                ny = ny +% 2u8;
+            }
+            if (pad & 0x08u8) != 0u8 && ny > 40u8 {
+                ny = ny -% 2u8;
+            }
+            self.px = nx;
+            self.py = ny;
+            HERO_X = nx;
+            HERO_Y = ny;
+            check_star_collect(nx, ny);
+            nx
+        }
+    }
+}
+
+static mut GAME: Game = Game::Boot;
+
+fn set_vram_word_addr(word_addr: u16) {
+    VMADDL = (word_addr & 0xFFu16) as u8;
+    VMADDH = (word_addr >> 8u16) as u8;
+}
+
+fn write_cgram_color(idx: u8, bgr15: u16) {
+    CGADD = idx;
+    CGDATA = (bgr15 & 0xFFu16) as u8;
+    CGDATA = (bgr15 >> 8u16) as u8;
+}
+
+fn upload_bg_tile2bpp(tile_idx: u8, data: &const [u8]) {
+    set_vram_word_addr((tile_idx as u16) << 3u16);
+    let mut i: u8 = 0u8;
+    while i < 16u8 {
+        VMDATAL = data[i as u16];
+        VMDATAH = data[(i +% 1u8) as u16];
+        i = i +% 2u8;
+    }
+}
+
+fn upload_obj_tile4bpp(tile_idx: u8, data: &const [u8]) {
+    // OBJ CHR base = VRAM word $2000; each 4bpp tile is 16 words (32 bytes).
+    set_vram_word_addr(0x2000u16 +% ((tile_idx as u16) << 4u16));
+    let mut i: u8 = 0u8;
+    while i < 16u8 {
+        VMDATAL = data[i as u16];
+        VMDATAH = data[(i +% 1u8) as u16];
+        i = i +% 2u8;
+    }
+    let mut z: u8 = 0u8;
+    while z < 8u8 {
+        VMDATAL = 0x00u8;
+        VMDATAH = 0x00u8;
+        z = z +% 1u8;
+    }
+}
+
+fn init_snes_ppu() {
+    INIDISP = 0x80u8; // Forced blank
+    BGMODE = 0x00u8;  // Mode 0 (2bpp BG1)
+    BG1SC = 0x10u8;   // BG1 tilemap at VRAM word $1000, 32x32
+    BG12NBA = 0x00u8; // BG1 CHR at VRAM word $0000
+    OBSEL = 0x01u8;   // OBJ CHR at VRAM word $2000, 8x8 / 16x16
+    VMAIN = 0x80u8;   // Increment VRAM addr after VMDATAH write
+
+    // Reset BG1 scroll to (0, 0)
+    BG1HOFS = 0x00u8;
+    BG1HOFS = 0x00u8;
+    BG1VOFS = 0x00u8;
+    BG1VOFS = 0x00u8;
+
+    // Upload CGRAM palettes (15-bit BGR555)
+    write_cgram_color(0u8, 0x2800u16);   // Deep navy backdrop
+    write_cgram_color(1u8, 0x7FFFu16);   // BG1 color 1: crisp white
+    write_cgram_color(2u8, 0x7F08u16);   // BG1 color 2: bright cyan
+    write_cgram_color(3u8, 0x58C0u16);   // BG1 color 3: royal blue
+
+    // OBJ Palette 0 (CGRAM 128..131): Hero
+    write_cgram_color(129u8, 0x18DFu16); // Warm coral red
+    write_cgram_color(130u8, 0x5B7Fu16); // Cream
+    write_cgram_color(131u8, 0x037Fu16); // Gold
+
+    // OBJ Palette 1 (CGRAM 144..147): Star
+    write_cgram_color(145u8, 0x03FFu16); // Bright yellow
+    write_cgram_color(146u8, 0x7FFFu16); // Pure white
+    write_cgram_color(147u8, 0x021Fu16); // Orange
+
+    // Clear BG tile 0
+    set_vram_word_addr(0x0000u16);
+    let mut z: u8 = 0u8;
+    while z < 8u8 {
+        VMDATAL = 0x00u8;
+        VMDATAH = 0x00u8;
+        z = z +% 1u8;
+    }
+
+    // Upload BG brick (tile 1) and OBJ hero (tile 2) / star (tile 3)
+    upload_bg_tile2bpp(0x01u8, &TILE_BRICK);
+    upload_obj_tile4bpp(0x02u8, &TILE_HERO);
+    upload_obj_tile4bpp(0x03u8, &TILE_STAR);
+
+    // Upload 0-9 digit font to BG tiles 0x10..0x19
+    let mut d: u8 = 0u8;
+    while d < 10u8 {
+        set_vram_word_addr((0x10u16 +% (d as u16)) << 3u16);
+        let base: u16 = (d as u16) << 3u16;
+        let mut r: u8 = 0u8;
+        while r < 8u8 {
+            VMDATAL = FONT_DIGITS[base +% (r as u16)];
+            VMDATAH = 0x00u8;
+            r = r +% 1u8;
+        }
+        d = d +% 1u8;
+    }
+
+    // Clear BG1 tilemap ($1000..$13FF = 1024 words)
+    set_vram_word_addr(0x1000u16);
+    let mut pg: u8 = 0u8;
+    while pg < 4u8 {
+        let mut b: u8 = 0u8;
+        while b < 255u8 {
+            VMDATAL = 0x00u8;
+            VMDATAH = 0x00u8;
+            b = b +% 1u8;
+        }
+        VMDATAL = 0x00u8;
+        VMDATAH = 0x00u8;
+        pg = pg +% 1u8;
+    }
+
+    // Draw top brick bar (row 3: $1060) and floor (row 25..26: $1320)
+    set_vram_word_addr(0x1060u16);
+    let mut c0: u8 = 0u8;
+    while c0 < 32u8 {
+        VMDATAL = 0x01u8;
+        VMDATAH = 0x00u8;
+        c0 = c0 +% 1u8;
+    }
+    set_vram_word_addr(0x1320u16);
+    let mut c1: u8 = 0u8;
+    while c1 < 64u8 {
+        VMDATAL = 0x01u8;
+        VMDATAH = 0x00u8;
+        c1 = c1 +% 1u8;
+    }
+
+    // Hide all 128 OAM sprites off-screen (Y = 240) and clear 32-byte OAM high table
+    OAMADDL = 0x00u8;
+    OAMADDH = 0x00u8;
+    let mut s: u8 = 0u8;
+    while s < 128u8 {
+        OAMDATA = 0x00u8;
+        OAMDATA = 0xF0u8;
+        OAMDATA = 0x00u8;
+        OAMDATA = 0x00u8;
+        s = s +% 1u8;
+    }
+    let mut h: u8 = 0u8;
+    while h < 32u8 {
+        OAMDATA = 0x00u8;
+        h = h +% 1u8;
+    }
+}
+
+#[interrupt(Nmi)]
+fn on_vblank() {
+    let _ack: u8 = RDNMI;
+
+    // Update OAM sprites 0 (Hero) and 1 (Star)
+    OAMADDL = 0x00u8;
+    OAMADDH = 0x00u8;
+    OAMDATA = HERO_X;
+    OAMDATA = HERO_Y;
+    OAMDATA = 0x02u8;
+    OAMDATA = 0x20u8; // Priority 2, OBJ palette 0
+
+    let bob: u8 = if (FRAME & 0x10u8) != 0u8 { 1u8 } else { 0u8 };
+    OAMDATA = STAR_X;
+    OAMDATA = STAR_Y +% bob;
+    OAMDATA = 0x03u8;
+    OAMDATA = 0x22u8; // Priority 2, OBJ palette 1
+
+    // Update 4-digit BCD score on BG1 row 2 ($1042..$1045)
+    set_vram_word_addr(0x1042u16);
+    VMDATAL = HUD_TILES[0];
+    VMDATAH = 0x00u8;
+    VMDATAL = HUD_TILES[1];
+    VMDATAH = 0x00u8;
+    VMDATAL = HUD_TILES[2];
+    VMDATAH = 0x00u8;
+    VMDATAL = HUD_TILES[3];
+    VMDATAH = 0x00u8;
+
+    FRAME = FRAME +% 1u8;
+    NMI_READY = 1u8;
+}
+
+pub fn step_frame(pad: u8) -> u8 {
+    GAME.tick(pad)
+}
+
+pub fn main() {
+    init_snes_ppu();
+    update_hud_tiles();
+    let _boot: u8 = step_frame(0u8); // Boot -> Attract
+
+    // Enable BG1 + OBJ on main screen, full brightness, NMI + Auto-Joypad
+    TM = 0x11u8;
+    INIDISP = 0x0Fu8;
+    NMITIMEN = 0x81u8;
+
+    loop {
+        while NMI_READY == 0u8 {}
+        NMI_READY = 0u8;
+        let _lo: u8 = JOY1L;
+        PAD_HI = JOY1H;
+        let _x: u8 = step_frame(PAD_HI);
+    }
+}
+
+#[test]
+fn snes_attract_play_and_star_collect() {
+    let _boot: u8 = step_frame(0u8);
+    let x1: u8 = step_frame(0u8);
+    assert!(x1 == 81u8);
+
+    STAR_X = 83u8;
+    STAR_Y = 113u8;
+    let _enter_play: u8 = step_frame(0x01u8);
+    let x2: u8 = step_frame(0x01u8);
+    assert!(x2 == 83u8);
+    assert!((SCORE as u16) == 10u16);
+    assert!(HUD_TILES[2] == 0x11u8);
+    assert!(HUD_TILES[3] == 0x10u8);
+}

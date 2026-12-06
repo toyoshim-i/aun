@@ -200,6 +200,103 @@ pub fn to_nes_rom(img: &LinkedImage, cfg: &NesHeaderConfig) -> Result<Vec<u8>, S
     Ok(rom)
 }
 
+/// Configuration for headerless Super Famicom / SNES LoROM (`.sfc`) packaging.
+#[derive(Debug, Clone)]
+pub struct SfcHeaderConfig {
+    /// Up to 21-character ASCII internal ROM title (padded with spaces).
+    pub title: String,
+    /// Total ROM size in KiB (power of two, >= 32; e.g. 32, 64, 128, 256).
+    pub rom_size_kb: u32,
+    /// Map mode byte at `$FFD5` (`0x20` = LoROM SlowROM, `0x30` = LoROM FastROM).
+    pub map_mode: u8,
+    /// Cartridge hardware type at `$FFD6` (`0x00` = ROM only).
+    pub rom_type: u8,
+    /// Region code at `$FFD9` (`0x00` = Japan, `0x01` = North America).
+    pub region: u8,
+    /// Base LMA of LoROM bank 0 (default `0x8000`).
+    pub rom_base_lma: u32,
+}
+
+impl SfcHeaderConfig {
+    pub fn lorom_32k(title: impl Into<String>) -> Self {
+        Self {
+            title: title.into(),
+            rom_size_kb: 32,
+            map_mode: 0x20,
+            rom_type: 0x00,
+            region: 0x00,
+            rom_base_lma: 0x8000,
+        }
+    }
+}
+
+/// Packages a [`LinkedImage`] into a headerless Super Famicom / SNES LoROM `.sfc` image,
+/// populating the internal header at `$FFC0..=$FFDF` (file offset `0x7FC0..=0x7FDF`) and
+/// computing the 16-bit ROM checksum and complement at `$FFDC..=$FFDF`.
+pub fn to_sfc_rom(img: &LinkedImage, cfg: &SfcHeaderConfig) -> Result<Vec<u8>, String> {
+    if cfg.rom_size_kb < 32 || !cfg.rom_size_kb.is_power_of_two() {
+        return Err(format!(
+            "SFC LoROM size must be a power-of-two >= 32 KiB (got {} KiB)",
+            cfg.rom_size_kb
+        ));
+    }
+    let rom_size = (cfg.rom_size_kb as usize) * 1024;
+    let mut rom = vec![0x00u8; rom_size];
+
+    for sec in &img.sections {
+        if sec.kind != SectionKind::ProgBits || sec.data.is_empty() {
+            continue;
+        }
+        if sec.lma < cfg.rom_base_lma {
+            return Err(format!(
+                "SFC ROM section `{}` at LMA 0x{:04X} is below rom_base_lma 0x{:04X}",
+                sec.name, sec.lma, cfg.rom_base_lma
+            ));
+        }
+        let start = (sec.lma - cfg.rom_base_lma) as usize;
+        if start + sec.data.len() > rom_size {
+            return Err(format!(
+                "SFC ROM section `{}` (0x{start:X}..0x{:X}) exceeds ROM size ({rom_size} bytes)",
+                sec.name,
+                start + sec.data.len()
+            ));
+        }
+        rom[start..start + sec.data.len()].copy_from_slice(&sec.data);
+    }
+
+    // Internal SNES LoROM header at file offset 0x7FC0..=0x7FDF ($FFC0..=$FFDF).
+    let hdr = 0x7FC0usize;
+    let title_bytes = cfg.title.as_bytes();
+    for i in 0..21 {
+        rom[hdr + i] = title_bytes.get(i).copied().unwrap_or(b' ');
+    }
+    rom[hdr + 21] = cfg.map_mode;
+    rom[hdr + 22] = cfg.rom_type;
+    rom[hdr + 23] = cfg.rom_size_kb.trailing_zeros() as u8; // log2(KB): 32KB -> 5, 64KB -> 6
+    rom[hdr + 24] = 0x00; // SRAM size = 0
+    rom[hdr + 25] = cfg.region;
+    rom[hdr + 26] = 0x00; // developer ID
+    rom[hdr + 27] = 0x00; // version
+
+    // Pre-fill checksum & complement bytes so (complement + checksum) contributes 0x01FE.
+    rom[hdr + 28] = 0xFF;
+    rom[hdr + 29] = 0xFF;
+    rom[hdr + 30] = 0x00;
+    rom[hdr + 31] = 0x00;
+
+    let mut sum: u16 = 0;
+    for &b in &rom {
+        sum = sum.wrapping_add(b as u16);
+    }
+    let comp = sum ^ 0xFFFF;
+    rom[hdr + 28] = (comp & 0xFF) as u8;
+    rom[hdr + 29] = (comp >> 8) as u8;
+    rom[hdr + 30] = (sum & 0xFF) as u8;
+    rom[hdr + 31] = (sum >> 8) as u8;
+
+    Ok(rom)
+}
+
 /// Formats a sorted symbol table (`.sym`) from a [`LinkedImage`].
 pub fn to_sym_file(img: &LinkedImage) -> String {
     let mut syms: Vec<(&String, &u32)> = img.symbols.iter().collect();

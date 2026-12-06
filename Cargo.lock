@@ -73,11 +73,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "aun-65816"
+version = "0.9.0"
+dependencies = [
+ "aun-front",
+ "aun-ir",
+ "aun-link",
+]
+
+[[package]]
 name = "aun-cli"
 version = "0.9.0"
 dependencies = [
  "agent-man",
  "aun-6502",
+ "aun-65816",
  "aun-front",
  "aun-interp",
  "aun-ir",

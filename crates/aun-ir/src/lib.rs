@@ -524,6 +524,7 @@ pub enum TargetArch {
     Z80,
     Mcs51,
     Mos6502,
+    Wdc65816,
 }
 
 /// Z80 CPU variants.
@@ -548,12 +549,22 @@ pub enum Mos6502Variant {
     Rp2a03,
 }
 
+/// WDC 65C816 CPU variants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Wdc65816Variant {
+    /// Generic WDC 65C816.
+    W65c816,
+    /// Ricoh 5A22 (Super Famicom / SNES): 65C816 core + DMA + hardware mul/div MMIO.
+    Ricoh5a22,
+}
+
 /// Fully resolved target architecture and CPU variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TargetCpu {
     Z80(Z80Variant),
     Mcs51(Mcs51Variant),
     Mos6502(Mos6502Variant),
+    Wdc65816(Wdc65816Variant),
 }
 
 impl TargetCpu {
@@ -562,6 +573,7 @@ impl TargetCpu {
             Self::Z80(_) => TargetArch::Z80,
             Self::Mcs51(_) => TargetArch::Mcs51,
             Self::Mos6502(_) => TargetArch::Mos6502,
+            Self::Wdc65816(_) => TargetArch::Wdc65816,
         }
     }
 
@@ -572,6 +584,8 @@ impl TargetCpu {
             Self::Mcs51(Mcs51Variant::Ch559) => "ch559",
             Self::Mos6502(Mos6502Variant::Nmos6502) => "nmos6502",
             Self::Mos6502(Mos6502Variant::Rp2a03) => "rp2a03",
+            Self::Wdc65816(Wdc65816Variant::W65c816) => "65c816",
+            Self::Wdc65816(Wdc65816Variant::Ricoh5a22) => "5a22",
         }
     }
 
@@ -600,6 +614,16 @@ impl TargetCpu {
             (TargetArch::Mos6502, Some(v)) => Err(format!(
                 "unknown mos6502 variant `{v}` (supported: nmos6502, rp2a03)"
             )),
+            (TargetArch::Wdc65816, None | Some("65c816") | Some("wdc65816") | Some("65816")) => {
+                Ok(Self::Wdc65816(Wdc65816Variant::W65c816))
+            }
+            (
+                TargetArch::Wdc65816,
+                Some("5a22") | Some("ricoh5a22") | Some("snes") | Some("sfc"),
+            ) => Ok(Self::Wdc65816(Wdc65816Variant::Ricoh5a22)),
+            (TargetArch::Wdc65816, Some(v)) => Err(format!(
+                "unknown wdc65816 variant `{v}` (supported: 65c816, 5a22)"
+            )),
         }
     }
 }
@@ -616,7 +640,7 @@ pub struct DataLayout {
 }
 
 impl TargetArch {
-    /// Parses a canonical target architecture name (`"z80"`, `"mcs51"`, `"mos6502"`, `"6502"`).
+    /// Parses a canonical target architecture name (`"z80"`, `"mcs51"`, `"mos6502"`, `"wdc65816"`).
     /// Deprecated aliases (`"ch559"`, `"8051"`) return `None`; use [`Self::parse_checked`]
     /// to obtain migration diagnostics.
     pub fn parse(name: &str) -> Option<Self> {
@@ -624,6 +648,7 @@ impl TargetArch {
             "z80" => Some(Self::Z80),
             "mcs51" => Some(Self::Mcs51),
             "mos6502" | "6502" => Some(Self::Mos6502),
+            "wdc65816" | "65816" | "65c816" => Some(Self::Wdc65816),
             _ => None,
         }
     }
@@ -635,6 +660,7 @@ impl TargetArch {
             "z80" => Ok(Self::Z80),
             "mcs51" => Ok(Self::Mcs51),
             "mos6502" | "6502" => Ok(Self::Mos6502),
+            "wdc65816" | "65816" | "65c816" => Ok(Self::Wdc65816),
             "ch559" => Err(
                 "target architecture `ch559` is deprecated; use `mcs51(ch559)` instead".to_string(),
             ),
@@ -642,7 +668,7 @@ impl TargetArch {
                 Err("target architecture `8051` is deprecated; use `mcs51` instead".to_string())
             }
             other => Err(format!(
-                "unknown target architecture `{other}` (supported: z80, mcs51, mos6502)"
+                "unknown target architecture `{other}` (supported: z80, mcs51, mos6502, wdc65816)"
             )),
         }
     }
@@ -652,6 +678,7 @@ impl TargetArch {
             Self::Z80 => "z80",
             Self::Mcs51 => "mcs51",
             Self::Mos6502 => "mos6502",
+            Self::Wdc65816 => "wdc65816",
         }
     }
 
@@ -660,13 +687,13 @@ impl TargetArch {
         match self {
             Self::Z80 => ("di", "ei"),
             Self::Mcs51 => ("clr EA", "setb EA"),
-            Self::Mos6502 => ("sei", "cli"),
+            Self::Mos6502 | Self::Wdc65816 => ("sei", "cli"),
         }
     }
 
     pub const fn data_layout(self) -> DataLayout {
         match self {
-            Self::Z80 | Self::Mcs51 | Self::Mos6502 => DataLayout {
+            Self::Z80 | Self::Mcs51 | Self::Mos6502 | Self::Wdc65816 => DataLayout {
                 pointer_bytes: 2,
                 slice_bytes: 4,
             },

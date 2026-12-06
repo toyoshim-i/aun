@@ -1,0 +1,13 @@
+[package]
+name = "aun-65816"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "WDC 65C816 / Ricoh 5A22 (Super Famicom / SNES) backend and built-in assembler for Aun"
+
+[dependencies]
+aun-ir = { workspace = true }
+aun-link = { workspace = true }
+
+[dev-dependencies]
+aun-front = { workspace = true }

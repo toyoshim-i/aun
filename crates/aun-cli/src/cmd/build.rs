@@ -556,6 +556,98 @@ fn build_mos6502(
     ExitCode::SUCCESS
 }
 
+fn build_wdc65816(
+    program: &aun_ir::IrProgram,
+    opts: &aun_z80::CompileOptions,
+    release: bool,
+    code_origin_override: Option<u16>,
+    out_dir: &Path,
+    stem: &str,
+) -> ExitCode {
+    let mut s_opts = if release {
+        aun_65816::CompileOptions::release()
+    } else {
+        aun_65816::CompileOptions::debug()
+    };
+    s_opts.check_bounds = opts.check_bounds;
+    s_opts.check_transitions = opts.check_transitions;
+    s_opts.check_overflow = opts.check_overflow;
+    s_opts.check_bank = opts.check_bank;
+    s_opts.check_asserts = opts.check_asserts;
+    s_opts.check_range = opts.check_range;
+    if let Some(addr) = code_origin_override {
+        s_opts.code_origin = addr;
+    }
+    if matches!(
+        program.target.as_ref().and_then(|t| t.resolved_cpu().ok()),
+        Some(aun_ir::TargetCpu::Wdc65816(
+            aun_ir::Wdc65816Variant::Ricoh5a22
+        ))
+    ) {
+        s_opts.sfc_header = Some(aun_link::SfcHeaderConfig::lorom_32k(
+            stem.to_ascii_uppercase(),
+        ));
+    }
+    let out = match aun_65816::compile_wdc65816(program, s_opts) {
+        Ok(o) => o,
+        Err(err) => {
+            docs::print_backend_error(&err);
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Err(e) = ensure_out_dir(out_dir) {
+        eprintln!("error: {e}");
+        return ExitCode::FAILURE;
+    }
+    let bin_path = out_dir.join(format!("{stem}.bin"));
+    let elf_path = out_dir.join(format!("{stem}.elf"));
+    let asm_path = out_dir.join(format!("{stem}.asm"));
+    let sym_path = out_dir.join(format!("{stem}.sym"));
+    let mut sym_txt = String::new();
+    let mut syms: Vec<(&String, &u16)> = out.symbols.iter().collect();
+    syms.sort_by(|a, b| a.1.cmp(b.1).then_with(|| a.0.cmp(b.0)));
+    for (name, addr) in syms {
+        sym_txt.push_str(&format!("{addr:04X} {name}\n"));
+    }
+    for (file_path, bytes) in [
+        (&bin_path, out.resident_bin.as_slice()),
+        (&elf_path, out.elf_bytes.as_slice()),
+        (&asm_path, out.asm_listing.as_bytes()),
+        (&sym_path, sym_txt.as_bytes()),
+    ] {
+        if let Err(e) = write_output_file(file_path, bytes) {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    }
+    let sfc_path = if let Some(ref sfc) = out.sfc_rom {
+        let p = out_dir.join(format!("{stem}.sfc"));
+        if let Err(e) = write_output_file(&p, sfc) {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+        Some(p)
+    } else {
+        None
+    };
+    println!(
+        "aun build (wdc65816/{:?}): {} bytes (DP {} B, WRAM {} B, max stack {} B)",
+        out.variant,
+        out.resident_bin.len(),
+        out.dp_bytes,
+        out.ram_bytes,
+        out.max_stack_bytes
+    );
+    if let Some(p) = sfc_path {
+        println!("  sfc: {}", p.display());
+    }
+    println!("  bin: {}", bin_path.display());
+    println!("  elf: {}", elf_path.display());
+    println!("  asm: {}", asm_path.display());
+    println!("  sym: {}", sym_path.display());
+    ExitCode::SUCCESS
+}
+
 fn build_sdasz80(
     program: &aun_ir::IrProgram,
     opts: &aun_z80::CompileOptions,
@@ -822,6 +914,16 @@ pub(crate) fn cmd_build(args: &[String]) -> ExitCode {
     }
     if target_arch == aun_ir::TargetArch::Mos6502 {
         return build_mos6502(
+            &program,
+            &parsed.opts,
+            parsed.release,
+            parsed.code_origin_override,
+            &parsed.out_dir,
+            stem,
+        );
+    }
+    if target_arch == aun_ir::TargetArch::Wdc65816 {
+        return build_wdc65816(
             &program,
             &parsed.opts,
             parsed.release,

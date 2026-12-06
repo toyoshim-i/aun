@@ -682,7 +682,9 @@ impl<'a> FnLowerer<'a> {
                                     self.checker.program.target.as_ref().is_some_and(|t| {
                                         matches!(
                                             t.resolved_arch(),
-                                            Ok(TargetArch::Mcs51 | TargetArch::Mos6502)
+                                            Ok(TargetArch::Mcs51
+                                                | TargetArch::Mos6502
+                                                | TargetArch::Wdc65816)
                                         )
                                     });
                                 if !supports_local_space {

@@ -109,6 +109,29 @@ pub(crate) fn cmd_inspect(args: &[String]) -> ExitCode {
         }
         None => aun_ir::TargetArch::Z80,
     };
+    if target_arch == aun_ir::TargetArch::Wdc65816 {
+        let s_opts = if opts.release {
+            aun_65816::CompileOptions::release()
+        } else {
+            aun_65816::CompileOptions::debug()
+        };
+        let out = match aun_65816::compile_wdc65816(&program, s_opts) {
+            Ok(o) => o,
+            Err(err) => {
+                docs::print_backend_error(&err);
+                return ExitCode::FAILURE;
+            }
+        };
+        println!(
+            "Target: wdc65816 ({:?})\n  ROM size: {} bytes\n  DirectPg: {} bytes\n  WRAM:     {} bytes\n  MaxStack: {} bytes",
+            out.variant,
+            out.resident_bin.len(),
+            out.dp_bytes,
+            out.ram_bytes,
+            out.max_stack_bytes
+        );
+        return ExitCode::SUCCESS;
+    }
     if target_arch == aun_ir::TargetArch::Mos6502 {
         let m65_opts = if opts.release {
             aun_6502::CompileOptions::release()

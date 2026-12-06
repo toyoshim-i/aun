@@ -156,7 +156,7 @@ impl OptConfig {
         match arch {
             TargetArch::Z80 => Self::z80(),
             TargetArch::Mcs51 => Self::mcs51(),
-            TargetArch::Mos6502 => Self::mos6502(),
+            TargetArch::Mos6502 | TargetArch::Wdc65816 => Self::mos6502(),
         }
     }
 
