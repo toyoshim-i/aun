@@ -1,0 +1,193 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Aun",
+  "scopeName": "source.aun",
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#attributes" },
+    { "include": "#strings" },
+    { "include": "#numbers" },
+    { "include": "#keywords" },
+    { "include": "#types" },
+    { "include": "#macros" },
+    { "include": "#functions" },
+    { "include": "#operators" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.documentation.aun",
+          "match": "///.*$"
+        },
+        {
+          "name": "comment.line.double-slash.aun",
+          "match": "//.*$"
+        },
+        {
+          "name": "comment.block.aun",
+          "begin": "/\\*",
+          "end": "\\*/",
+          "patterns": [
+            { "include": "#comments" }
+          ]
+        }
+      ]
+    },
+    "attributes": {
+      "name": "meta.attribute.aun",
+      "begin": "#\\[",
+      "end": "\\]",
+      "beginCaptures": {
+        "0": { "name": "punctuation.definition.attribute.aun" }
+      },
+      "endCaptures": {
+        "0": { "name": "punctuation.definition.attribute.aun" }
+      },
+      "patterns": [
+        { "include": "#strings" },
+        { "include": "#numbers" },
+        {
+          "name": "entity.name.function.attribute.aun",
+          "match": "\\b[A-Za-z_][A-Za-z0-9_]*\\b"
+        }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.double.byte.aun",
+          "begin": "b\"",
+          "end": "\"",
+          "patterns": [
+            { "name": "constant.character.escape.aun", "match": "\\\\." }
+          ]
+        },
+        {
+          "name": "string.quoted.double.aun",
+          "begin": "\"",
+          "end": "\"",
+          "patterns": [
+            { "name": "constant.character.escape.aun", "match": "\\\\." }
+          ]
+        },
+        {
+          "name": "constant.character.byte.aun",
+          "match": "b'(?:\\\\.|[^'\\\\])'"
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "name": "constant.numeric.hex.aun",
+          "match": "\\b0[xX][0-9a-fA-F_]+(?:u8|i8|u16|i16|u32|i32)?\\b"
+        },
+        {
+          "name": "constant.numeric.binary.aun",
+          "match": "\\b0[bB][01_]+(?:u8|i8|u16|i16|u32|i32)?\\b"
+        },
+        {
+          "name": "constant.numeric.fixed.aun",
+          "match": "\\b[0-9][0-9_]*\\.[0-9][0-9_]*(?:q8_8|q10_6|q[0-9]+_[0-9]+)?\\b"
+        },
+        {
+          "name": "constant.numeric.integer.aun",
+          "match": "\\b[0-9][0-9_]*(?:u8|i8|u16|i16|u32|i32|q8_8|q10_6)?\\b"
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.aun",
+          "match": "\\b(?:if|else|match|while|for|loop|break|continue|return|goto|switch|in|with|on)\\b"
+        },
+        {
+          "name": "keyword.declaration.aun",
+          "match": "\\b(?:fn|struct|enum|type|impl|mod|use|let|const|static|extern|machine|state|transitions|target|space|stack|bank_group|bank|interrupt_controller|overlay_slot)\\b"
+        },
+        {
+          "name": "storage.modifier.aun",
+          "match": "\\b(?:pub|mut|unsafe|volatile|default|requires|di|ei|clobbers|using|as)\\b"
+        },
+        {
+          "name": "constant.language.boolean.aun",
+          "match": "\\b(?:true|false)\\b"
+        },
+        {
+          "name": "variable.language.self.aun",
+          "match": "\\b(?:self|Self)\\b"
+        }
+      ]
+    },
+    "types": {
+      "patterns": [
+        {
+          "name": "storage.type.primitive.aun",
+          "match": "\\b(?:u8|i8|u16|i16|u32|i32|bool|q8_8|q10_6|fixed|bcd)\\b"
+        },
+        {
+          "name": "support.type.builtin.aun",
+          "match": "\\b(?:Pool|Handle|Queue|Cursor|CursorMut|LoadOp|PanicCode)\\b"
+        },
+        {
+          "name": "entity.name.type.aun",
+          "match": "\\b[A-Z][A-Za-z0-9_]*\\b"
+        }
+      ]
+    },
+    "macros": {
+      "patterns": [
+        {
+          "name": "support.function.macro.aun",
+          "match": "\\b(?:asm|assert|include)!"
+        }
+      ]
+    },
+    "functions": {
+      "patterns": [
+        {
+          "name": "entity.name.function.aun",
+          "match": "\\b([a-z_][A-Za-z0-9_]*)\\s*(?=\\()"
+        }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        {
+          "name": "keyword.operator.saturating.aun",
+          "match": "\\+\\||-\\||\\*\\||as\\|"
+        },
+        {
+          "name": "keyword.operator.wrapping.aun",
+          "match": "\\+%|-%|\\*%|as%|as!"
+        },
+        {
+          "name": "keyword.operator.range.aun",
+          "match": "\\.\\.=|\\.\\."
+        },
+        {
+          "name": "keyword.operator.arrow.aun",
+          "match": "->|=>"
+        },
+        {
+          "name": "keyword.operator.comparison.aun",
+          "match": "==|!=|<=|>="
+        },
+        {
+          "name": "keyword.operator.logical.aun",
+          "match": "&&|\\|\\|"
+        },
+        {
+          "name": "keyword.operator.assignment.aun",
+          "match": "<<=|>>=|\\+=|-=|\\*=|/=|&=|\\|=|\\^=|="
+        },
+        {
+          "name": "keyword.operator.arithmetic.aun",
+          "match": "<<|>>|[+\\-*/%&|^!<>@]"
+        }
+      ]
+    }
+  }
+}

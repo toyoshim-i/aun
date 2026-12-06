@@ -68,6 +68,35 @@ reference as a separate long-term target. See [Benchmark tracking](bench/README.
 for baselines, regression checks, and measurement definitions. SDCC comparisons
 are no longer part of the tracking runner.
 
+## Editor Support (LSP & VS Code)
+
+Aun includes a built-in Language Server (`aun lsp`) and a VS Code extension under [editors/vscode/](editors/vscode/) providing syntax highlighting, real-time diagnostics with embedded rule guides (`E001`–`E009`, `O001`, `W001`), Quick Fixes, Document Symbols, Go to Definition, and Hover.
+
+### Install the `aun` CLI & Language Server
+
+```bash
+cargo install --path crates/aun-cli
+```
+
+Any LSP-capable editor (Neovim, Helix, Zed, etc.) can launch `aun lsp` over stdio.
+
+### Install the VS Code Extension
+
+```bash
+cd editors/vscode
+npm install
+npx --yes @vscode/vsce package
+code --install-extension aun-lang-0.1.0.vsix
+```
+
+To install into a specific VS Code profile only:
+
+```bash
+code --profile "<ProfileName>" --install-extension aun-lang-0.1.0.vsix
+```
+
+If `aun` is not on your `PATH`, set `aun.server.path` in VS Code settings to the path of the `aun` binary. See [editors/vscode/README.md](editors/vscode/README.md) for development and uninstall instructions.
+
 ## Status
 
 Phases 1–3, Layer 2 MIR optimization (`aun-ir::opt`), *Uchiguri* static RAM overlay + register promotion, relocatable `--format sdasz80` output (SDCC `--sdcccall(1)` C ABI compatible), the shared ELF32 linker & image converter crate (`aun-link`), and all six ISA backends (`aun-z80`, `aun-mcs51`, `aun-6502` with RP2A03 & HuC6280, `aun-65816`, `aun-spc700`, and `aun-m68k`) are implemented with built-in test VMs and end-to-end tests. See [Compiler Internals](docs/internals.md), [Common Linker & ELF32](docs/linker-and-elf.md), and the per-architecture backend guides above for details.
