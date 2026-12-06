@@ -10,10 +10,11 @@ pub enum Arch {
     Mos6502,
     Wdc65816,
     Spc700,
+    M68k,
 }
 
 impl Arch {
-    /// ELF32 `e_machine` value (`EM_Z80 = 220`, `EM_8051 = 165`, `EM_6502 = 257`, `EM_65816 = 258`, `EM_SPC700 = 259`).
+    /// ELF32 `e_machine` value (`EM_Z80 = 220`, `EM_8051 = 165`, `EM_6502 = 257`, `EM_65816 = 258`, `EM_SPC700 = 259`, `EM_68K = 4`).
     pub const fn elf_machine(self) -> u16 {
         match self {
             Self::Z80 => 220,
@@ -21,6 +22,7 @@ impl Arch {
             Self::Mos6502 => 257,
             Self::Wdc65816 => 258,
             Self::Spc700 => 259,
+            Self::M68k => 4,
         }
     }
 
@@ -31,6 +33,7 @@ impl Arch {
             257 => Some(Self::Mos6502),
             258 => Some(Self::Wdc65816),
             259 => Some(Self::Spc700),
+            4 => Some(Self::M68k),
             _ => None,
         }
     }

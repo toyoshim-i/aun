@@ -1,0 +1,13 @@
+[package]
+name = "aun-m68k"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Motorola 68000 backend, big-endian assembler, and built-in test VM for Aun"
+
+[dependencies]
+aun-ir.workspace = true
+aun-link.workspace = true
+
+[dev-dependencies]
+aun-front.workspace = true

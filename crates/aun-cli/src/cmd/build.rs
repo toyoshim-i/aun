@@ -11,6 +11,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutputFormat {
+    Bin,
+    Sdasz80,
+    Md,
+}
+
 struct BuildArgs {
     out_dir: PathBuf,
     source_paths: Vec<String>,
@@ -22,7 +29,7 @@ struct BuildArgs {
     entry_fn: Option<String>,
     msg_format: MessageFormat,
     release: bool,
-    sdasz80_format: bool,
+    output_format: OutputFormat,
     memory_report: bool,
     memory_report_full: bool,
     opts: aun_z80::CompileOptions,
@@ -66,12 +73,13 @@ fn apply_checks_list(opts: &mut aun_z80::CompileOptions, list: &str) -> Result<(
     Ok(())
 }
 
-fn parse_format_value(fmt: &str) -> Result<bool, String> {
+fn parse_format_value(fmt: &str) -> Result<OutputFormat, String> {
     match fmt {
-        "sdasz80" => Ok(true),
-        "bin" => Ok(false),
+        "sdasz80" => Ok(OutputFormat::Sdasz80),
+        "bin" => Ok(OutputFormat::Bin),
+        "md" | "megadrive" | "genesis" => Ok(OutputFormat::Md),
         other => Err(format!(
-            "unknown format `{other}` (expected `bin` or `sdasz80`)"
+            "unknown format `{other}` (expected `bin`, `sdasz80`, or `md`)"
         )),
     }
 }
@@ -94,7 +102,7 @@ fn parse_build_args(args: &[String]) -> Result<BuildArgs, String> {
     let mut toml_stack_contract = aun_z80::stack_depth::StackContract::default();
     let mut release = false;
     let mut explicit_checks: Option<String> = None;
-    let mut sdasz80_format = false;
+    let mut output_format = OutputFormat::Bin;
     let mut memory_report = false;
     let mut memory_report_full = false;
 
@@ -242,14 +250,14 @@ fn parse_build_args(args: &[String]) -> Result<BuildArgs, String> {
                 i += 1;
             }
             "--format" => {
-                sdasz80_format = parse_format_value(next_flag_val(
+                output_format = parse_format_value(next_flag_val(
                     args,
                     &mut i,
-                    "a format name (`bin` or `sdasz80`)",
+                    "a format name (`bin`, `sdasz80`, or `md`)",
                 )?)?;
             }
             a if a.starts_with("--format=") => {
-                sdasz80_format = parse_format_value(&a["--format=".len()..])?;
+                output_format = parse_format_value(&a["--format=".len()..])?;
                 i += 1;
             }
             "--memory-report" => {
@@ -334,7 +342,7 @@ fn parse_build_args(args: &[String]) -> Result<BuildArgs, String> {
     if source_paths.is_empty() {
         return Err("`aun build` requires at least one `.aun` source file".to_string());
     }
-    if sdasz80_format && !asm_paths.is_empty() {
+    if output_format == OutputFormat::Sdasz80 && !asm_paths.is_empty() {
         return Err(
             "external .s inputs are only supported with --format bin (for --format sdasz80, link .rel files with sdldz80)".to_string(),
         );
@@ -351,7 +359,7 @@ fn parse_build_args(args: &[String]) -> Result<BuildArgs, String> {
         entry_fn: cli_entry_fn.or(toml_entry_fn).filter(|s| !s.is_empty()),
         msg_format,
         release,
-        sdasz80_format,
+        output_format,
         memory_report,
         memory_report_full,
         opts,
@@ -749,6 +757,91 @@ fn build_spc700(
     ExitCode::SUCCESS
 }
 
+fn build_m68k(
+    program: &aun_ir::IrProgram,
+    opts: &aun_z80::CompileOptions,
+    release: bool,
+    code_origin_override: Option<u32>,
+    output_format: OutputFormat,
+    out_dir: &Path,
+    stem: &str,
+) -> ExitCode {
+    let mut m68_opts = if release {
+        aun_m68k::CompileOptions::release()
+    } else {
+        aun_m68k::CompileOptions::debug()
+    };
+    m68_opts.check_bounds = opts.check_bounds;
+    m68_opts.check_transitions = opts.check_transitions;
+    m68_opts.check_overflow = opts.check_overflow;
+    m68_opts.check_bank = opts.check_bank;
+    m68_opts.check_asserts = opts.check_asserts;
+    m68_opts.check_range = opts.check_range;
+    if let Some(addr) = code_origin_override {
+        m68_opts.code_origin = addr;
+    }
+    if output_format == OutputFormat::Md {
+        m68_opts.md_header = Some(aun_link::MdHeaderConfig::new(stem.to_ascii_uppercase()));
+    }
+    let out = match aun_m68k::compile_m68k(program, m68_opts) {
+        Ok(o) => o,
+        Err(err) => {
+            docs::print_backend_error(&err);
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Err(e) = ensure_out_dir(out_dir) {
+        eprintln!("error: {e}");
+        return ExitCode::FAILURE;
+    }
+    let bin_path = out_dir.join(format!("{stem}.bin"));
+    let elf_path = out_dir.join(format!("{stem}.elf"));
+    let asm_path = out_dir.join(format!("{stem}.asm"));
+    let sym_path = out_dir.join(format!("{stem}.sym"));
+    let mut sym_txt = String::new();
+    let mut syms: Vec<(&String, &u32)> = out.symbols.iter().collect();
+    syms.sort_by(|a, b| a.1.cmp(b.1).then_with(|| a.0.cmp(b.0)));
+    for (name, addr) in syms {
+        sym_txt.push_str(&format!("{addr:06X} {name}\n"));
+    }
+    for (file_path, bytes) in [
+        (&bin_path, out.resident_bin.as_slice()),
+        (&elf_path, out.elf_bytes.as_slice()),
+        (&asm_path, out.asm_listing.as_bytes()),
+        (&sym_path, sym_txt.as_bytes()),
+    ] {
+        if let Err(e) = write_output_file(file_path, bytes) {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    }
+    let md_path = if let Some(ref md) = out.md_rom {
+        let p = out_dir.join(format!("{stem}.md"));
+        if let Err(e) = write_output_file(&p, md) {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+        Some(p)
+    } else {
+        None
+    };
+    println!(
+        "aun build (m68k/{:?}): {} bytes (RAM {} B, max stack {} B)",
+        out.variant,
+        out.resident_bin.len(),
+        out.ram_bytes,
+        out.max_stack_bytes
+    );
+    if let Some(p) = md_path {
+        println!("  md:  {}", p.display());
+    }
+    println!("  bin: {}", bin_path.display());
+    println!("  elf: {}", elf_path.display());
+    println!("  asm: {}", asm_path.display());
+    println!("  sym: {}", sym_path.display());
+    ExitCode::SUCCESS
+}
+
 fn build_sdasz80(
     program: &aun_ir::IrProgram,
     opts: &aun_z80::CompileOptions,
@@ -1043,7 +1136,18 @@ pub(crate) fn cmd_build(args: &[String]) -> ExitCode {
             stem,
         );
     }
-    if parsed.sdasz80_format {
+    if target_arch == aun_ir::TargetArch::M68k {
+        return build_m68k(
+            &program,
+            &parsed.opts,
+            parsed.release,
+            parsed.code_origin_override.map(u32::from),
+            parsed.output_format,
+            &parsed.out_dir,
+            stem,
+        );
+    }
+    if parsed.output_format == OutputFormat::Sdasz80 {
         return build_sdasz80(&program, &parsed.opts, &parsed.out_dir, stem);
     }
     build_z80_bin(

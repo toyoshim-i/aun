@@ -1,0 +1,181 @@
+// Sega Mega Drive / Genesis (Motorola 68000) playable `.md` ROM demo in Aun.
+//
+// Uses plain `target megadrive : m68k` (board-specific memory map + MMIO) and
+// packages as a Mega Drive ROM via `aun build --release --format md examples/megadrive.aun`.
+//
+// Features:
+// - TMSS unlock ($A10001 / $A14000 "SEGA") for real hardware & strict emulators
+// - VDP Mode 5 (320x224) setup, CRAM palette, 4bpp tile upload, Plane A fill, HScroll
+// - SN76489 PSG ($C00011) 8-note C-major arpeggio
+// - Level 6 VBlank autovector IRQ (`#[interrupt(VBlank)]`) + Aun `machine`
+
+target megadrive : m68k {
+    space Rom @ 0x000000..0x03FFFF;
+    space Ram @ 0xFF0000..0xFFF7FF;
+    stack Ssp @ 0xFFF800..0xFFFFFE;
+
+    interrupt_controller MdInt {
+        disable => asm!("ori.w #$0700, sr");
+        enable  => asm!("andi.w #$F8FF, sr");
+        source VBlank @ vector(0x0078);
+    }
+}
+
+// Mega Drive hardware MMIO registers
+volatile static mut HW_VER:     u8  @ 0xA10001;
+volatile static mut TMSS:       u32 @ 0xA14000;
+volatile static mut VDP_DATA:   u16 @ 0xC00000;
+volatile static mut VDP_CTRL:   u16 @ 0xC00004;
+volatile static mut VDP_CTRL32: u32 @ 0xC00004;
+volatile static mut PSG:        u8  @ 0xC00011;
+
+volatile static mut VBLANK_FLAG: u8;
+
+// Standard Mode 5 VDP register init values (Reg 0..18: H40 320x224, Plane A=$C000, HScroll=$FC00)
+const VDP_INIT_REGS: [u16; 19] = [
+    0x8004u16, 0x8164u16, 0x8230u16, 0x832Cu16,
+    0x8407u16, 0x857Cu16, 0x8600u16, 0x8700u16,
+    0x8800u16, 0x8900u16, 0x8AFFu16, 0x8B00u16,
+    0x8C81u16, 0x8D3Fu16, 0x8E00u16, 0x8F02u16,
+    0x9001u16, 0x9100u16, 0x9200u16,
+];
+
+// CRAM 9-bit BGR palette cycle for color 1 (0000 BBB0 GGG0 RRR0)
+const PAL_CYCLE: [u16; 4] = [0x0EE0u16, 0x00EEu16, 0x0E0Eu16, 0x0EEEu16];
+
+// SN76489 PSG 10-bit tone periods for C4 E4 G4 B4 C5 B4 G4 E4 (3.58 MHz / (32 * f))
+const PSG_TONE: [u16; 8] = [427u16, 339u16, 285u16, 226u16, 214u16, 226u16, 285u16, 339u16];
+
+#[interrupt(VBlank)]
+fn on_vblank() {
+    VBLANK_FLAG = 1u8;
+}
+
+fn init_hardware() {
+    // 1. Unlock TMSS on Model 1 VA6+ / Model 2 hardware
+    let ver: u8 = HW_VER & 0x0Fu8;
+    if ver != 0u8 {
+        TMSS = 0x53454741u32; // "SEGA"
+    }
+
+    // 2. Initialize VDP registers (clear pending latch by reading VDP_CTRL)
+    let _latch: u16 = VDP_CTRL;
+    let mut r: u16 = 0u16;
+    while r < 19u16 {
+        VDP_CTRL = VDP_INIT_REGS[r];
+        r = r +% 1u16;
+    }
+
+    // 3. Upload CRAM palette (colors 0..3)
+    VDP_CTRL32 = 0xC0000000u32; // CRAM write at $0000
+    VDP_DATA = 0x0600u16;       // Color 0: deep midnight blue
+    VDP_DATA = 0x0EE0u16;       // Color 1: bright cyan
+    VDP_DATA = 0x00EEu16;       // Color 2: warm gold
+    VDP_DATA = 0x0E0Eu16;       // Color 3: magenta
+
+    // 4. Upload Tile #1 at VRAM $0020 (16 words = 32 bytes, 4bpp 8x8 diamond/border tile)
+    VDP_CTRL32 = 0x40200000u32; // VRAM write at $0020
+    let mut row: u16 = 0u16;
+    while row < 8u16 {
+        let w: u16 = if row == 0u16 || row == 7u16 {
+            0x2222u16
+        } else if (row & 1u16) == 0u16 {
+            0x2112u16
+        } else {
+            0x2332u16
+        };
+        VDP_DATA = w;
+        VDP_DATA = w;
+        row = row +% 1u16;
+    }
+
+    // 5. Fill Plane A ($C000, 64x32 = 2048 tiles) with Tile #1
+    VDP_CTRL32 = 0x40000003u32; // VRAM write at $C000
+    let mut i: u16 = 0u16;
+    while i < 2048u16 {
+        VDP_DATA = 0x0001u16;
+        i = i +% 1u16;
+    }
+
+    // 6. Initialize SN76489 PSG (mute ch 1..3, set ch 0 volume)
+    PSG = 0xBFu8;
+    PSG = 0xDFu8;
+    PSG = 0xFFu8;
+    PSG = 0x92u8; // Ch 0 attenuation = 2 (loud)
+}
+
+fn psg_set_ch0(period: u16) {
+    let lo4: u8 = (period & 0x000Fu16) as u8;
+    let hi6: u8 = ((period >> 4u16) & 0x003Fu16) as u8;
+    PSG = 0x80u8 | lo4;
+    PSG = hi6;
+}
+
+machine Demo {
+    state Boot;
+    state Running { scroll_x: u16, frame: u8, note: u8 }
+
+    transitions {
+        Boot -> Running;
+    }
+
+    on Boot {
+        fn step(&mut self) -> u16 {
+            goto Running { scroll_x: 0u16, frame: 0u8, note: 0u8 };
+        }
+    }
+
+    on Running {
+        fn step(&mut self) -> u16 {
+            self.scroll_x = self.scroll_x +% 1u16;
+            // Write Plane A HScroll at VRAM $FC00
+            VDP_CTRL32 = 0x7C000003u32;
+            VDP_DATA = self.scroll_x;
+
+            if (self.frame & 15u8) == 0u8 {
+                let idx: u16 = (self.note & 7u8) as u16;
+                psg_set_ch0(PSG_TONE[idx]);
+                let pidx: u16 = (self.note & 3u8) as u16;
+                VDP_CTRL32 = 0xC0020000u32; // CRAM color 1
+                VDP_DATA = PAL_CYCLE[pidx];
+                self.note = (self.note +% 1u8) & 7u8;
+            }
+            self.frame = self.frame +% 1u8;
+            self.scroll_x
+        }
+    }
+}
+
+static mut DEMO: Demo = Demo::Boot;
+
+pub fn tick_frame() -> u16 {
+    DEMO.step()
+}
+
+pub fn main() {
+    init_hardware();
+    let _boot: u16 = tick_frame(); // Boot -> Running
+
+    // Enable Level 6 VBlank IRQ
+    unsafe {
+        asm!("andi.w #$F8FF, sr");
+    }
+
+    loop {
+        let mut f: u8 = VBLANK_FLAG;
+        while f == 0u8 {
+            f = VBLANK_FLAG;
+        }
+        VBLANK_FLAG = 0u8;
+        let _x: u16 = tick_frame();
+    }
+}
+
+#[test]
+fn megadrive_demo_advances_scroll() {
+    let _boot: u16 = tick_frame();
+    let x1: u16 = tick_frame();
+    let x2: u16 = tick_frame();
+    assert!(x1 == 1u16);
+    assert!(x2 == 2u16);
+}

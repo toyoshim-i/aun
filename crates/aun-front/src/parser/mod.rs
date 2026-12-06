@@ -653,12 +653,12 @@ impl Parser {
         })
     }
 
-    fn parse_addr_range(&mut self) -> Option<(u16, u16)> {
+    fn parse_addr_range(&mut self) -> Option<(u32, u32)> {
         let lo = match self.bump() {
             Token {
                 kind: TokenKind::IntLit { value, .. },
                 ..
-            } => value as u16,
+            } => value as u32,
             other => {
                 self.diagnostics.push(Diagnostic::error(
                     format!("expected start address, found `{:?}`", other.kind),
@@ -672,7 +672,7 @@ impl Parser {
             Token {
                 kind: TokenKind::IntLit { value, .. },
                 ..
-            } => value as u16,
+            } => value as u32,
             other => {
                 self.diagnostics.push(Diagnostic::error(
                     format!("expected end address, found `{:?}`", other.kind),
@@ -741,6 +741,7 @@ impl Parser {
         let (name, _) = self.expect_ident("expected bank_group name")?;
         self.expect(&TokenKind::At, "expected `@`")?;
         let (lo, hi) = self.parse_addr_range()?;
+        let (lo, hi) = (lo as u16, hi as u16);
         self.expect(&TokenKind::LBrace, "expected `{`")?;
 
         let mut banks = Vec::new();
@@ -760,7 +761,7 @@ impl Parser {
                         false
                     };
                     self.expect(&TokenKind::Semi, "expected `;`")?;
-                    banks.push((bname, blo, bhi, requires_di, bsp));
+                    banks.push((bname, blo as u16, bhi as u16, requires_di, bsp));
                 }
                 TokenKind::Default => {
                     self.bump();
@@ -879,6 +880,7 @@ impl Parser {
         let (name, _) = self.expect_ident("expected overlay_slot name")?;
         self.expect(&TokenKind::At, "expected `@`")?;
         let (lo, hi) = self.parse_addr_range()?;
+        let (lo, hi) = (lo as u16, hi as u16);
         let space = if self.eat(&TokenKind::In) {
             Some(self.expect_ident("expected space or bank name")?.0)
         } else {

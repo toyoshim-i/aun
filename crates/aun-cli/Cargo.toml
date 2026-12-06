@@ -18,6 +18,7 @@ aun-mcs51.workspace = true
 aun-6502.workspace = true
 aun-65816.workspace = true
 aun-spc700.workspace = true
+aun-m68k.workspace = true
 agent-man = { version = "0.6", features = ["mcp-stdio"] }
 
 [build-dependencies]

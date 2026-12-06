@@ -161,17 +161,33 @@ impl Checker {
         }
     }
 
-    pub(super) fn eval_fixed_addr(&mut self, expr: &Expr, what: &str) -> Option<u16> {
-        let u16t = IrType::Int(IntType::U16);
-        let Some(v) = self.eval_const_expr(expr, &u16t) else {
+    pub(super) fn eval_fixed_addr(&mut self, expr: &Expr, what: &str) -> Option<u32> {
+        let is_32bit = self
+            .program
+            .target
+            .as_ref()
+            .and_then(|t| t.resolved_arch().ok())
+            .is_some_and(|a| a.data_layout().pointer_bytes >= 4);
+        let addr_ty = IrType::Int(if is_32bit { IntType::U32 } else { IntType::U16 });
+        let Some(v) = self.eval_const_expr(expr, &addr_ty) else {
             self.error(
                 format!("expected compile-time constant integer address after `@` for {what}"),
                 expr.span,
             );
             return None;
         };
-        if let Ok(addr) = u16::try_from(v) {
-            Some(addr)
+        if is_32bit {
+            if let Ok(addr) = u32::try_from(v) {
+                Some(addr)
+            } else {
+                self.error(
+                    format!("fixed {what} address `{v}` out of 32-bit range (0..=0xFFFFFFFF)"),
+                    expr.span,
+                );
+                None
+            }
+        } else if let Ok(addr) = u16::try_from(v) {
+            Some(addr as u32)
         } else {
             self.error(
                 format!("fixed {what} address `{v}` out of 16-bit range (0..=0xFFFF)"),

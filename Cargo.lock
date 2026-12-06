@@ -92,6 +92,7 @@ dependencies = [
  "aun-interp",
  "aun-ir",
  "aun-link",
+ "aun-m68k",
  "aun-mcs51",
  "aun-spc700",
  "aun-z80",
@@ -119,6 +120,15 @@ version = "0.9.0"
 [[package]]
 name = "aun-link"
 version = "0.9.0"
+
+[[package]]
+name = "aun-m68k"
+version = "0.9.0"
+dependencies = [
+ "aun-front",
+ "aun-ir",
+ "aun-link",
+]
 
 [[package]]
 name = "aun-mcs51"

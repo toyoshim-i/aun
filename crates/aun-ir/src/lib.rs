@@ -448,8 +448,8 @@ impl IrAddrSpace {
 pub struct SpaceDef {
     pub name: String,
     pub kind: IrAddrSpace,
-    pub start: u16,
-    pub end: u16,
+    pub start: u32,
+    pub end: u32,
 }
 
 /// Single bank within a `bank_group`.
@@ -526,6 +526,7 @@ pub enum TargetArch {
     Mos6502,
     Wdc65816,
     Spc700,
+    M68k,
 }
 
 /// Z80 CPU variants.
@@ -568,6 +569,13 @@ pub enum Spc700Variant {
     Spc700,
 }
 
+/// Motorola 68000 family CPU variants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum M68kVariant {
+    /// Plain Motorola 68000 (Mega Drive, Neo Geo MVS, X68000, Amiga, etc.).
+    M68000,
+}
+
 /// Fully resolved target architecture and CPU variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TargetCpu {
@@ -576,6 +584,7 @@ pub enum TargetCpu {
     Mos6502(Mos6502Variant),
     Wdc65816(Wdc65816Variant),
     Spc700(Spc700Variant),
+    M68k(M68kVariant),
 }
 
 impl TargetCpu {
@@ -586,6 +595,7 @@ impl TargetCpu {
             Self::Mos6502(_) => TargetArch::Mos6502,
             Self::Wdc65816(_) => TargetArch::Wdc65816,
             Self::Spc700(_) => TargetArch::Spc700,
+            Self::M68k(_) => TargetArch::M68k,
         }
     }
 
@@ -600,6 +610,7 @@ impl TargetCpu {
             Self::Wdc65816(Wdc65816Variant::W65c816) => "65c816",
             Self::Wdc65816(Wdc65816Variant::Ricoh5a22) => "5a22",
             Self::Spc700(Spc700Variant::Spc700) => "spc700",
+            Self::M68k(M68kVariant::M68000) => "68000",
         }
     }
 
@@ -647,15 +658,18 @@ impl TargetCpu {
             (TargetArch::Spc700, Some(v)) => {
                 Err(format!("unknown spc700 variant `{v}` (supported: spc700)"))
             }
+            (
+                TargetArch::M68k,
+                None | Some("68000") | Some("m68000") | Some("mc68000") | Some("m68k"),
+            ) => Ok(Self::M68k(M68kVariant::M68000)),
+            (TargetArch::M68k, Some(v)) => {
+                Err(format!("unknown m68k variant `{v}` (supported: 68000)"))
+            }
         }
     }
 }
 
 /// Target address-model and layout constants.
-///
-/// Currently all supported Aun targets use a 16-bit address space (`pointer_bytes = 2`,
-/// `slice_bytes = 4`). Centralizing these here makes the 16-bit limitation explicit
-/// before any wider-address ISA is introduced.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DataLayout {
     pub pointer_bytes: u16,
@@ -663,9 +677,7 @@ pub struct DataLayout {
 }
 
 impl TargetArch {
-    /// Parses a canonical target architecture name (`"z80"`, `"mcs51"`, `"mos6502"`, `"wdc65816"`).
-    /// Deprecated aliases (`"ch559"`, `"8051"`) return `None`; use [`Self::parse_checked`]
-    /// to obtain migration diagnostics.
+    /// Parses a canonical target architecture name.
     pub fn parse(name: &str) -> Option<Self> {
         match name {
             "z80" => Some(Self::Z80),
@@ -673,6 +685,7 @@ impl TargetArch {
             "mos6502" | "6502" => Some(Self::Mos6502),
             "wdc65816" | "65816" | "65c816" => Some(Self::Wdc65816),
             "spc700" => Some(Self::Spc700),
+            "m68k" | "68k" | "68000" | "mc68000" => Some(Self::M68k),
             _ => None,
         }
     }
@@ -686,6 +699,7 @@ impl TargetArch {
             "mos6502" | "6502" => Ok(Self::Mos6502),
             "wdc65816" | "65816" | "65c816" => Ok(Self::Wdc65816),
             "spc700" => Ok(Self::Spc700),
+            "m68k" | "68k" | "68000" | "mc68000" => Ok(Self::M68k),
             "ch559" => Err(
                 "target architecture `ch559` is deprecated; use `mcs51(ch559)` instead".to_string(),
             ),
@@ -693,7 +707,7 @@ impl TargetArch {
                 Err("target architecture `8051` is deprecated; use `mcs51` instead".to_string())
             }
             other => Err(format!(
-                "unknown target architecture `{other}` (supported: z80, mcs51, mos6502, wdc65816, spc700)"
+                "unknown target architecture `{other}` (supported: z80, mcs51, mos6502, wdc65816, spc700, m68k)"
             )),
         }
     }
@@ -705,6 +719,7 @@ impl TargetArch {
             Self::Mos6502 => "mos6502",
             Self::Wdc65816 => "wdc65816",
             Self::Spc700 => "spc700",
+            Self::M68k => "m68k",
         }
     }
 
@@ -714,6 +729,7 @@ impl TargetArch {
             Self::Z80 | Self::Spc700 => ("di", "ei"),
             Self::Mcs51 => ("clr EA", "setb EA"),
             Self::Mos6502 | Self::Wdc65816 => ("sei", "cli"),
+            Self::M68k => ("ori.w #$0700, sr", "andi.w #$F8FF, sr"),
         }
     }
 
@@ -722,6 +738,10 @@ impl TargetArch {
             Self::Z80 | Self::Mcs51 | Self::Mos6502 | Self::Wdc65816 | Self::Spc700 => DataLayout {
                 pointer_bytes: 2,
                 slice_bytes: 4,
+            },
+            Self::M68k => DataLayout {
+                pointer_bytes: 4,
+                slice_bytes: 8,
             },
         }
     }
@@ -765,14 +785,14 @@ impl TargetDef {
 impl TargetDef {
     /// Returns all spaces and banked windows in deterministic 0-based ID order:
     /// `(name, start, end, is_bank)`.
-    pub fn all_space_names(&self) -> Vec<(String, u16, u16, bool)> {
+    pub fn all_space_names(&self) -> Vec<(String, u32, u32, bool)> {
         let mut out = Vec::new();
         for s in &self.spaces {
             out.push((s.name.clone(), s.start, s.end, false));
         }
         for bg in &self.bank_groups {
             for b in &bg.banks {
-                out.push((b.name.clone(), b.start, b.end, true));
+                out.push((b.name.clone(), b.start as u32, b.end as u32, true));
             }
         }
         out
@@ -917,7 +937,7 @@ pub struct IrGlobal {
     pub mutable: bool,
     pub in_rom: bool,
     pub volatile: bool,
-    pub fixed_addr: Option<u16>,
+    pub fixed_addr: Option<u32>,
     pub is_extern: bool,
     pub align: u16,
     pub soa: bool,
@@ -939,7 +959,7 @@ pub struct IrExternFn {
     pub clobbers: Option<Vec<String>>,
     pub requires_di: bool,
     pub requires_banks: Vec<String>,
-    pub fixed_addr: Option<u16>,
+    pub fixed_addr: Option<u32>,
     pub no_callback: bool,
     pub owner_state: Option<(u32, u8)>,
     pub wcet_tstates: Option<u32>,

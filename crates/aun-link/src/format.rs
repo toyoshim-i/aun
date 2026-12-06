@@ -441,6 +441,89 @@ pub fn to_pce_rom(img: &LinkedImage, cfg: &PceHeaderConfig) -> Result<Vec<u8>, S
     Ok(rom)
 }
 
+/// Configuration for Sega Mega Drive / Genesis (`.md`) ROM packaging.
+#[derive(Debug, Clone)]
+pub struct MdHeaderConfig {
+    pub title: String,
+    pub product_code: String,
+    pub regions: String,
+}
+
+impl MdHeaderConfig {
+    pub fn new(title: impl Into<String>) -> Self {
+        Self {
+            title: title.into(),
+            product_code: "GM 00000000-00".to_string(),
+            regions: "JUE".to_string(),
+        }
+    }
+}
+
+/// Packages a [`LinkedImage`] into a Sega Mega Drive / Genesis `.md` ROM image:
+/// - Places all ProgBits sections starting at `$000000` (68000 vector table at `$000000..$0000FF`,
+///   code/data at `$000200..`).
+/// - Populates the standard SEGA ROM header at `$000100..=$0001FF`.
+/// - Pads ROM size to a 64 KiB boundary (minimum 64 KiB) and writes the big-endian
+///   16-bit ROM checksum over `$000200..EOF` at `$00018E..=$00018F`.
+pub fn to_md_rom(img: &LinkedImage, cfg: &MdHeaderConfig) -> Result<Vec<u8>, String> {
+    let mut max_end: usize = 0x10000; // minimum 64 KiB
+    for sec in &img.sections {
+        if sec.kind == SectionKind::ProgBits && !sec.data.is_empty() {
+            let end = sec.lma as usize + sec.data.len();
+            if end > max_end {
+                max_end = end;
+            }
+        }
+    }
+    let rom_size = (max_end + 0xFFFF) & !0xFFFF;
+    let mut rom = vec![0x00u8; rom_size];
+
+    for sec in &img.sections {
+        if sec.kind != SectionKind::ProgBits || sec.data.is_empty() {
+            continue;
+        }
+        let start = sec.lma as usize;
+        rom[start..start + sec.data.len()].copy_from_slice(&sec.data);
+    }
+
+    // Populate SEGA Mega Drive header at $000100..=$0001FF.
+    let write_padded = |buf: &mut [u8], off: usize, len: usize, text: &str| {
+        let bytes = text.as_bytes();
+        for i in 0..len {
+            buf[off + i] = bytes.get(i).copied().unwrap_or(b' ');
+        }
+    };
+    write_padded(&mut rom, 0x100, 16, "SEGA MEGA DRIVE ");
+    write_padded(&mut rom, 0x110, 16, "(C)AUN  2026.DEC");
+    write_padded(&mut rom, 0x120, 48, &cfg.title);
+    write_padded(&mut rom, 0x150, 48, &cfg.title);
+    write_padded(&mut rom, 0x180, 14, &cfg.product_code);
+    write_padded(&mut rom, 0x190, 16, "J               ");
+    // ROM start ($00000000) and ROM end (rom_size - 1), big-endian u32.
+    let rom_end = (rom_size - 1) as u32;
+    rom[0x1A0..0x1A4].copy_from_slice(&0u32.to_be_bytes());
+    rom[0x1A4..0x1A8].copy_from_slice(&rom_end.to_be_bytes());
+    // RAM start ($00FF0000) and RAM end ($00FFFFFF), big-endian u32.
+    rom[0x1A8..0x1AC].copy_from_slice(&0x00FF_0000u32.to_be_bytes());
+    rom[0x1AC..0x1B0].copy_from_slice(&0x00FF_FFFFu32.to_be_bytes());
+    write_padded(&mut rom, 0x1B0, 12, "");
+    write_padded(&mut rom, 0x1BC, 12, "");
+    write_padded(&mut rom, 0x1C8, 40, "BUILT WITH AUN M68K");
+    write_padded(&mut rom, 0x1F0, 16, &cfg.regions);
+
+    // Big-endian 16-bit word sum over $000200..EOF -> $00018E..=$00018F.
+    let mut sum: u16 = 0;
+    let mut i = 0x200usize;
+    while i + 1 < rom.len() {
+        let w = u16::from_be_bytes([rom[i], rom[i + 1]]);
+        sum = sum.wrapping_add(w);
+        i += 2;
+    }
+    rom[0x18E..0x190].copy_from_slice(&sum.to_be_bytes());
+
+    Ok(rom)
+}
+
 /// Formats a sorted symbol table (`.sym`) from a [`LinkedImage`].
 pub fn to_sym_file(img: &LinkedImage) -> String {
     let mut syms: Vec<(&String, &u32)> = img.symbols.iter().collect();

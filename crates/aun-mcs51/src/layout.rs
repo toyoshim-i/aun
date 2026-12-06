@@ -1224,29 +1224,30 @@ pub fn compute_layout(program: &IrProgram, code_origin: u16) -> Result<Mcs51Layo
 
     if let Some(t) = &program.target {
         for sp in &t.spaces {
+            let (s, e) = (sp.start as u16, sp.end as u16);
             match sp.kind {
                 IrAddrSpace::Data => {
                     if !seen_data || sp.name == "Data" {
-                        data_range = (sp.start.max(0x08), sp.end.min(0x7F));
+                        data_range = (s.max(0x08), e.min(0x7F));
                         seen_data = true;
                     }
                 }
                 IrAddrSpace::IData => {
                     if !seen_idata || sp.name == "IData" {
-                        idata_range = (sp.start.max(0x80), sp.end.min(0xFF));
+                        idata_range = (s.max(0x80), e.min(0xFF));
                         seen_idata = true;
                     }
                 }
                 IrAddrSpace::XData => {
-                    named_xdata_ranges.insert(sp.name.as_str(), (sp.start, sp.end));
+                    named_xdata_ranges.insert(sp.name.as_str(), (s, e));
                     if !seen_xdata || sp.name == "XData" {
-                        xdata_range = (sp.start, sp.end);
+                        xdata_range = (s, e);
                         seen_xdata = true;
                     }
                 }
                 IrAddrSpace::Code => {
                     if !seen_code || sp.name == "Code" {
-                        code_range = (sp.start.max(code_origin), sp.end);
+                        code_range = (s.max(code_origin), e);
                         seen_code = true;
                     }
                 }
@@ -1312,7 +1313,7 @@ pub fn compute_layout(program: &IrProgram, code_origin: u16) -> Result<Mcs51Layo
             if let Some(fa) = g.fixed_addr {
                 let sp = req_space.map_or(PtrSpace::XData, PtrSpace::from_addr_space);
                 global_allocs[gid].space = sp;
-                global_allocs[gid].addr = fa;
+                global_allocs[gid].addr = fa as u16;
             }
             continue;
         }
@@ -1321,12 +1322,13 @@ pub fn compute_layout(program: &IrProgram, code_origin: u16) -> Result<Mcs51Layo
             global_allocs[gid].space = PtrSpace::Code;
             global_allocs[gid].rom_label = Some(format!("__aun_rom_g{gid}"));
             if let Some(fa) = g.fixed_addr {
-                global_allocs[gid].addr = fa;
+                global_allocs[gid].addr = fa as u16;
             }
             continue;
         }
 
         if let Some(fa) = g.fixed_addr {
+            let fa = fa as u16;
             let sp = req_space.map_or(PtrSpace::XData, PtrSpace::from_addr_space);
             global_allocs[gid].space = sp;
             global_allocs[gid].addr = fa;

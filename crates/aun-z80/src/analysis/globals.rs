@@ -18,9 +18,9 @@ pub(super) fn globals_disjoint(program: &IrProgram, g1: u32, g2: u32) -> bool {
     if let (Some(a1), Some(a2)) = (d1.fixed_addr, d2.fixed_addr) {
         let s1 = program.type_size(&d1.ty);
         let s2 = program.type_size(&d2.ty);
-        let e1 = u32::from(a1) + u32::from(s1);
-        let e2 = u32::from(a2) + u32::from(s2);
-        return e1 <= u32::from(a2) || e2 <= u32::from(a1);
+        let e1 = a1 + u32::from(s1);
+        let e2 = a2 + u32::from(s2);
+        return e1 <= a2 || e2 <= a1;
     }
     // Two non-overlapping globals (at least one Uchiguri-allocated) are disjoint.
     true

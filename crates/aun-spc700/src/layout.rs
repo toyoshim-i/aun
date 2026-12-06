@@ -99,25 +99,28 @@ pub fn compute_layout(
 
     if let Some(t) = &program.target {
         for sp in &t.spaces {
-            named_spaces.insert(sp.name.clone(), (sp.start, sp.end));
+            let (s, e) = (sp.start as u16, sp.end as u16);
+            named_spaces.insert(sp.name.clone(), (s, e));
             match sp.name.as_str() {
                 "DirectPage" | "ZeroPage" | "DP" | "ZP" => {
-                    dp_start = sp.start.max(DP_USER_MIN as u16);
-                    dp_limit = sp.end.min(DP_USER_MAX as u16);
+                    dp_start = s.max(DP_USER_MIN as u16);
+                    dp_limit = e.min(DP_USER_MAX as u16);
                 }
                 "Code" | "CodeRam" => {
-                    code_origin = sp.start;
-                    code_end = sp.end;
+                    code_origin = s;
+                    code_end = e;
                 }
                 "ARam" | "Ram" | "WorkRam" | "DataRam" => {
-                    ram_start = sp.start;
-                    ram_limit = sp.end;
+                    ram_start = s;
+                    ram_limit = e;
                 }
                 _ => {}
             }
         }
         if let Some(stk) = t.stacks.first() {
-            stack_budget = stk.end.saturating_sub(stk.start).saturating_add(1);
+            stack_budget = (stk.end as u16)
+                .saturating_sub(stk.start as u16)
+                .saturating_add(1);
         }
     }
 
@@ -133,7 +136,7 @@ pub fn compute_layout(
 
     for (idx, g) in program.globals.iter().enumerate() {
         if let Some(fixed) = g.fixed_addr {
-            global_locs.insert(idx, GlobalLoc::Ram(fixed));
+            global_locs.insert(idx, GlobalLoc::Ram(fixed as u16));
             continue;
         }
         if g.in_rom {

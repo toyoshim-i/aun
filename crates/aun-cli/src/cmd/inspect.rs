@@ -109,6 +109,28 @@ pub(crate) fn cmd_inspect(args: &[String]) -> ExitCode {
         }
         None => aun_ir::TargetArch::Z80,
     };
+    if target_arch == aun_ir::TargetArch::M68k {
+        let m68_opts = if opts.release {
+            aun_m68k::CompileOptions::release()
+        } else {
+            aun_m68k::CompileOptions::debug()
+        };
+        let out = match aun_m68k::compile_m68k(&program, m68_opts) {
+            Ok(o) => o,
+            Err(err) => {
+                docs::print_backend_error(&err);
+                return ExitCode::FAILURE;
+            }
+        };
+        println!(
+            "Target: m68k ({:?})\n  Code size: {} bytes\n  RAM:       {} bytes\n  MaxStack:  {} bytes",
+            out.variant,
+            out.resident_bin.len(),
+            out.ram_bytes,
+            out.max_stack_bytes,
+        );
+        return ExitCode::SUCCESS;
+    }
     if target_arch == aun_ir::TargetArch::Spc700 {
         let spc_opts = if opts.release {
             aun_spc700::CompileOptions::release()

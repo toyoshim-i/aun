@@ -319,7 +319,11 @@ pub fn allocate_uchiguri_with_analysis(
                 .map(|s| s.end.saturating_add(1))
                 .max()
                 .unwrap_or(0x8000);
-            let space_start = target.spaces.first().map(|s| s.start).unwrap_or(0x0100);
+            let space_start = target
+                .spaces
+                .first()
+                .map(|s| s.start as u16)
+                .unwrap_or(0x0100);
             ram_base = align_up(
                 min_above_overlays.max(space_start.saturating_add(0x2000)),
                 256,
@@ -331,7 +335,7 @@ pub fn allocate_uchiguri_with_analysis(
     let mut bank_cursors: HashMap<String, (u16, u16)> = HashMap::new();
     if let Some(target) = &program.target {
         for sp in target.spaces.iter().skip(1) {
-            bank_cursors.insert(sp.name.clone(), (sp.start, sp.end));
+            bank_cursors.insert(sp.name.clone(), (sp.start as u16, sp.end as u16));
         }
         for bg in &target.bank_groups {
             for b in &bg.banks {
@@ -395,7 +399,7 @@ pub fn allocate_uchiguri_with_analysis(
         let align = g.align.max(1);
         let size = program.type_size(&g.ty).max(1);
         let addr = if let Some(fa) = g.fixed_addr {
-            fa
+            fa as u16
         } else if let Some(ref space_name) = g.space
             && let Some((bcur, bend)) = bank_cursors.get_mut(space_name)
         {
@@ -1049,7 +1053,7 @@ pub fn allocate_uchiguri_with_analysis(
     {
         let ram_last = max_end.saturating_sub(1);
         for st in &target.stacks {
-            if ram_base <= st.end && st.start <= ram_last {
+            if ram_base <= st.end as u16 && (st.start as u16) <= ram_last {
                 return Err(format!(
                     "Uchiguri RAM (0x{ram_base:04X}..0x{max_end:04X}) overlaps stack `{}` (0x{:04X}..0x{:04X})",
                     st.name, st.start, st.end

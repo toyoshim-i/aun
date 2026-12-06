@@ -631,7 +631,7 @@ pub fn resolve_base_root(
                     return BaseRoot::RomGlobal(*global, off);
                 }
                 if let Some(fa) = globals.get(*global as usize).and_then(|g| g.fixed_addr) {
-                    return BaseRoot::Fixed((fa as u32).saturating_add(off));
+                    return BaseRoot::Fixed(fa.saturating_add(off));
                 }
                 return BaseRoot::Global(*global, off);
             }

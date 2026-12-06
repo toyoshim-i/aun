@@ -443,7 +443,7 @@ fn resolve_aligned256_dst(
             Some(IrInst::AddrGlobal { global, .. }) => {
                 let g = globals.get(*global as usize)?;
                 if let Some(fa) = g.fixed_addr {
-                    let addr = (fa as u32).checked_add(off)?;
+                    let addr = fa.checked_add(off)?;
                     return (addr <= 0xFFFF && (addr & 0xFF) == 0).then_some("fixed");
                 }
                 if !g.in_rom

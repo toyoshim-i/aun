@@ -65,7 +65,7 @@ pub fn collect_asm_layout_equates(
             .iter()
             .find(|e| e.global_id == gid as u32)
             .map(|e| e.addr)
-            .or(g.fixed_addr);
+            .or(g.fixed_addr.map(|a| a as u16));
         if let Some(addr) = addr_opt
             && (include_uchiguri_addrs || g.fixed_addr.is_some() || g.space.is_some())
         {
@@ -385,7 +385,9 @@ pub fn compile_z80_sdasz80(
         &opts.stack_contract,
     );
     if let Some(stack) = program.target.as_ref().and_then(|t| t.stacks.first()) {
-        let budget = stack.end.saturating_sub(stack.start).saturating_add(1);
+        let budget = (stack.end as u16)
+            .saturating_sub(stack.start as u16)
+            .saturating_add(1);
         if stack_analysis.known_stack_bytes > budget {
             return Err(format!(
                 "static stack depth {} bytes exceeds stack `{}` budget ({} bytes)",
@@ -830,13 +832,13 @@ impl<'a> PipelineEnv<'a> {
     fn resolve_auto_ram_base(&self, plan: &overlay::OverlayPlan) -> Result<u16, String> {
         let primary_space = self.program.target.as_ref().and_then(|t| t.spaces.first());
         let (sp_start, sp_end) = primary_space
-            .map(|s| (s.start, s.end))
+            .map(|s| (s.start as u16, s.end as u16))
             .unwrap_or((0x0000, 0xFFFF));
         let mut ram_ceiling: u32 = (sp_end as u32) + 1;
         if let Some(target) = &self.program.target {
             for st in &target.stacks {
-                if st.start >= sp_start && st.start <= sp_end {
-                    ram_ceiling = ram_ceiling.min(st.start as u32);
+                if (st.start as u16) >= sp_start && (st.start as u16) <= sp_end {
+                    ram_ceiling = ram_ceiling.min(st.start);
                 }
             }
             for bg in &target.bank_groups {
@@ -1000,7 +1002,9 @@ pub fn compile_z80_with_external_asms(
         .map(|s| {
             (
                 s.name.clone(),
-                s.end.saturating_sub(s.start).saturating_add(1),
+                (s.end as u16)
+                    .saturating_sub(s.start as u16)
+                    .saturating_add(1),
             )
         });
 
@@ -1232,7 +1236,7 @@ fn link_overlays(
         let space_bounds = |space_name: &str| -> (u16, u16) {
             if let Some(target) = &program.target {
                 if let Some(sp) = target.spaces.iter().find(|s| s.name == space_name) {
-                    return (sp.start, sp.end);
+                    return (sp.start as u16, sp.end as u16);
                 }
                 for bg in &target.bank_groups {
                     if let Some(bk) = bg.banks.iter().find(|b| b.name == space_name) {
@@ -1294,8 +1298,8 @@ fn link_overlays(
             }
             if let Some(target) = &program.target {
                 for st in &target.stacks {
-                    if st.start >= origin && st.start <= sp_end {
-                        budget_end = budget_end.min(st.start.saturating_sub(1));
+                    if (st.start as u16) >= origin && (st.start as u16) <= sp_end {
+                        budget_end = budget_end.min((st.start as u16).saturating_sub(1));
                     }
                 }
                 for bg in &target.bank_groups {
@@ -1757,8 +1761,8 @@ fn link_overlays(
                     }
                     if let Some(target) = &program.target {
                         for st in &target.stacks {
-                            if st.start >= origin && st.start <= sp_end {
-                                budget_end = budget_end.min(st.start.saturating_sub(1));
+                            if (st.start as u16) >= origin && (st.start as u16) <= sp_end {
+                                budget_end = budget_end.min((st.start as u16).saturating_sub(1));
                             }
                         }
                         for bg in &target.bank_groups {
@@ -2014,7 +2018,7 @@ fn link_overlays(
                             .target
                             .as_ref()
                             .and_then(|t| t.spaces.iter().find(|s| s.name == blob.space_name))
-                            .map(|s| (s.start, s.end));
+                            .map(|s| (s.start as u16, s.end as u16));
                         let summary = mem_report::format_overlay_overflow_summary(
                             blob.slot_name.as_deref().unwrap_or(&blob.space_name),
                             sp_span,
@@ -2297,7 +2301,9 @@ fn verify_memory_budgets(
     if let Some(target) = &program.target
         && let Some(stack) = target.stacks.first()
     {
-        let budget = stack.end.saturating_sub(stack.start).saturating_add(1);
+        let budget = (stack.end as u16)
+            .saturating_sub(stack.start as u16)
+            .saturating_add(1);
         if stack_analysis.known_stack_bytes > budget {
             let msg = format!(
                 "static stack depth {} bytes exceeds stack `{}` budget ({} bytes)",
@@ -2317,7 +2323,7 @@ fn verify_memory_budgets(
     if let Some(target) = &program.target {
         if ram_bytes > 0 {
             for st in &target.stacks {
-                if (layout.ram_base as u32) <= (st.end as u32) && ram_end_excl > (st.start as u32) {
+                if (layout.ram_base as u32) <= st.end && ram_end_excl > st.start {
                     let msg = format!(
                         "RAM 0x{:04X}..0x{:04X} ({} bytes) overlaps stack `{}` (0x{:04X}..0x{:04X})",
                         layout.ram_base,
@@ -2342,8 +2348,8 @@ fn verify_memory_budgets(
             if let Some(sp) = target
                 .spaces
                 .iter()
-                .find(|s| s.start <= layout.ram_base && layout.ram_base <= s.end)
-                && ram_end_excl > (sp.end as u32) + 1
+                .find(|s| (s.start as u16) <= layout.ram_base && layout.ram_base <= (s.end as u16))
+                && ram_end_excl > sp.end + 1
             {
                 let msg = format!(
                     "RAM 0x{:04X}..0x{:04X} ({} bytes) exceeds space `{}` upper bound 0x{:04X}",
@@ -2367,13 +2373,11 @@ fn verify_memory_budgets(
         }
         if !assembled.bytes.is_empty() {
             let res_end_excl = (assembled.origin as u32) + (assembled.bytes.len() as u32);
-            if let Some(sp) = target
-                .spaces
-                .iter()
-                .find(|s| s.start <= assembled.origin && assembled.origin <= s.end)
-            {
+            if let Some(sp) = target.spaces.iter().find(|s| {
+                (s.start as u16) <= assembled.origin && assembled.origin <= (s.end as u16)
+            }) {
                 if ram_bytes > 0
-                    && (layout.ram_base >= sp.start && layout.ram_base <= sp.end)
+                    && (layout.ram_base >= (sp.start as u16) && layout.ram_base <= (sp.end as u16))
                     && (assembled.origin as u32) < ram_end_excl
                     && res_end_excl > (layout.ram_base as u32)
                 {
@@ -2392,8 +2396,8 @@ fn verify_memory_budgets(
                 }
                 for st in &target.stacks {
                     if (st.start >= sp.start && st.end <= sp.end)
-                        && (assembled.origin as u32) <= (st.end as u32)
-                        && res_end_excl > (st.start as u32)
+                        && (assembled.origin as u32) <= st.end
+                        && res_end_excl > st.start
                     {
                         let msg = format!(
                             "resident code 0x{:04X}..0x{:04X} ({} bytes) overlaps stack `{}` (0x{:04X}..0x{:04X})",
@@ -2411,7 +2415,7 @@ fn verify_memory_budgets(
                         }
                     }
                 }
-                if res_end_excl > (sp.end as u32) + 1 {
+                if res_end_excl > sp.end + 1 {
                     let msg = format!(
                         "resident code 0x{:04X}..0x{:04X} ({} bytes) exceeds space `{}` upper bound 0x{:04X}",
                         assembled.origin,

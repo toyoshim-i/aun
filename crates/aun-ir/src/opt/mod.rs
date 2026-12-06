@@ -155,7 +155,7 @@ impl OptConfig {
     pub const fn for_arch(arch: TargetArch) -> Self {
         match arch {
             TargetArch::Z80 => Self::z80(),
-            TargetArch::Mcs51 | TargetArch::Spc700 => Self::mcs51(),
+            TargetArch::Mcs51 | TargetArch::Spc700 | TargetArch::M68k => Self::mcs51(),
             TargetArch::Mos6502 | TargetArch::Wdc65816 => Self::mos6502(),
         }
     }

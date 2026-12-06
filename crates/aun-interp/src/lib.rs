@@ -123,7 +123,7 @@ impl Interpreter {
                 if g.init.len() == sz {
                     mem[start..start + sz].copy_from_slice(&g.init);
                 }
-                global_addrs[gid] = fa as u32;
+                global_addrs[gid] = fa;
                 fixed_ranges.push((start, end));
             }
         }
