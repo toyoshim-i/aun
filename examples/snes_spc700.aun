@@ -54,7 +54,9 @@ fn init_dsp_and_brr() {
     BRR_WAVE[8] = 0x99u8;
 
     // S-DSP global init
-    dsp_write(0x6Cu8, 0x20u8); // FLG: unmute, echo disabled
+    dsp_write(0x6Cu8, 0x60u8); // FLG: mute + echo write disabled while configuring
+    dsp_write(0x6Du8, 0xF0u8); // ESA = $F000 (safe echo area, away from Direct Page)
+    dsp_write(0x7Du8, 0x00u8); // EDL = 0 (minimum echo delay)
     dsp_write(0x0Cu8, 0x7Fu8); // MVOLL
     dsp_write(0x1Cu8, 0x7Fu8); // MVOLR
     dsp_write(0x2Cu8, 0x00u8); // EVOLL
@@ -70,8 +72,9 @@ fn init_dsp_and_brr() {
     dsp_write(0x01u8, 0x60u8); // V0VOLR
     dsp_write(0x04u8, 0x00u8); // V0SRCN = 0
     dsp_write(0x05u8, 0xFFu8); // V0ADSR1: ADSR on, fast attack
-    dsp_write(0x06u8, 0xE0u8); // V0ADSR2: sustain level 7, gentle release
+    dsp_write(0x06u8, 0xEAu8); // V0ADSR2: sustain level 7, gentle pluck decay
     dsp_write(0x5Cu8, 0x00u8); // Clear KOFF
+    dsp_write(0x6Cu8, 0x20u8); // FLG: unmute, echo write disabled
 }
 
 machine Sequencer {
@@ -96,6 +99,8 @@ machine Sequencer {
                 dsp_write(0x03u8, NOTE_PITCH_HI[idx as u16]); // V0PITCHH
                 dsp_write(0x4Cu8, 0x01u8);                    // KON voice 0
                 self.step = (self.step +% 1u8) & 7u8;
+            } else if self.ticks == 1u8 {
+                dsp_write(0x4Cu8, 0x00u8);                    // Clear KON strobe
             }
             self.ticks = self.ticks +% 1u8;
             if self.ticks >= 16u8 {

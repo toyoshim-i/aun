@@ -87,6 +87,12 @@ fn spc700_e2e_example_snes_spc700_initializes_brr_and_keys_on_notes() {
     opts.spc_header = Some(aun_link::SpcHeaderConfig::new("SNES_SPC700", 0x0200));
     let out = compile_spc700(&prog, opts).expect("spc700 compile snes_spc700.aun");
     let spc = out.spc_file.as_ref().expect("spc_file");
+    assert_eq!(spc[256 + 0x00F0], 0x0A, "TEST ($00F0) must default to 0x0A");
+    assert_eq!(
+        spc[256 + 65536 + 0x6C],
+        0x60,
+        "initial DSP FLG ($6C) must disable echo writes"
+    );
 
     let mut vm = Spc700Vm::new();
     vm.load_spc(spc).expect("load snes_spc700.spc");

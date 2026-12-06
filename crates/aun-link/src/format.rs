@@ -350,6 +350,16 @@ pub fn to_spc_file(img: &LinkedImage, cfg: &SpcHeaderConfig) -> Result<Vec<u8>, 
     out[0xA9..0xAC].copy_from_slice(b"180");
     out[0xAC..0xB0].copy_from_slice(b"5000");
 
+    // Initialize S-SMP hardware registers in the 64 KiB RAM image:
+    // $00F0 (TEST) power-on default is 0x0A (RAM writes enabled + timers enabled).
+    // Strict SPC players load $00F0 from the RAM dump; leaving it 0x00 disables
+    // all RAM writes and timers!
+    out[256 + 0x00F0] = 0x0A;
+    // Initialize S-DSP FLG ($6C) in the 128-byte DSP register dump to 0x60
+    // (mute + echo buffer writes disabled) so S-DSP cannot clobber $0000 Direct
+    // Page before user code configures ESA/EDL/FLG.
+    out[256 + 65536 + 0x6C] = 0x60;
+
     // Populate 64 KiB ARAM at offset 256..256+65536.
     for sec in &img.sections {
         if sec.kind != SectionKind::ProgBits || sec.data.is_empty() {
