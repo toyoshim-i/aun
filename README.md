@@ -4,7 +4,21 @@
 
 # Aun
 
-**Aun** is a systems programming language and integrated toolchain designed for 8/16-bit retro/embedded targets — **Z80**, **MCS-51 (WCH CH559 / E8051)**, **MOS 6502 / Ricoh RP2A03 (Famicom / NES)**, **WDC 65C816 / Ricoh 5A22 (Super Famicom / SNES)**, and **Sony SPC700 (SNES S-SMP)** (with future support for 8086 and 68000) — centered on **first-class state machines** and **static memory layout**.
+**Aun** is a systems programming language and integrated toolchain designed for 8/16-bit retro and embedded CPUs, centered on **first-class state machines** and **static memory layout** (with future support planned for 8086 and 68000).
+
+## Supported Targets
+
+| Architecture | Target Syntax / Variants | Example Platforms | Outputs | Status |
+| --- | --- | --- | --- | :---: |
+| **Z80** | `z80` | PC-8801, MSX, generic Z80 | `.bin`, `.elf`, SDASZ80 `.s` | ◎ |
+| **MCS-51** | `mcs51`, `mcs51(ch559)` | WCH CH559, E8051 1T | `.ihx`, `.bin`, `.elf` | ○ |
+| **MOS 6502** | `mos6502`, `mos6502(rp2a03)`, `mos6502(huc6280)` | Famicom / NES, PC Engine / TG-16 | `.nes`, `.pce`, `.bin`, `.elf` | △ |
+| **WDC 65C816** | `wdc65816`, `wdc65816(5a22)` | Super Famicom / SNES | `.sfc`, `.bin`, `.elf` | △ |
+| **Sony SPC700** | `spc700` | SNES S-SMP Audio CPU | `.spc`, `.bin`, `.elf` | △ |
+
+- **◎ Production-proven**: Refined end-to-end through developing a complete original title (`bbb88`) and a real-world YM2203 sound driver (`mdxnt`).
+- **○ Library-verified**: Validated by porting real firmware libraries ([toyoshim/chlib](https://github.com/toyoshim/chlib)), consistently generating smaller and faster code than SDCC.
+- **△ Experimental**: Playable sample demos build and run on emulators/players and built-in test VMs, though broader real-world verification and deeper codegen optimization are still in progress.
 
 ## Overview
 
@@ -53,4 +67,4 @@ are no longer part of the tracking runner.
 
 ## Status
 
-Phases 1–3, Layer 2 MIR optimization (`aun-ir::opt`), *Uchiguri* static RAM overlay + register promotion, relocatable `--format sdasz80` output (SDCC `--sdcccall(1)` C ABI compatible), the shared ELF32 linker & image converter crate (`aun-link`), the MCS-51 / WCH CH559 backend (`aun-mcs51`), and the MOS 6502 / Famicom RP2A03 backend (`aun-6502` with iNES `.nes` output) are implemented and verified on real PC-8801 software (`bbb88` and the `mdxnt` YM2203 OPN sound driver), CH559 firmware (`sim559` + built-in `mcs51_vm`), and Famicom NROM / UxROM E2E tests (built-in `mos6502_vm`). See [Compiler Internals](docs/internals.md), [Common Linker & ELF32](docs/linker-and-elf.md), [MCS-51 Backend](docs/mcs51-backend.md), and [MOS 6502 Backend](docs/mos6502-backend.md) for the current architecture.
+Phases 1–3, Layer 2 MIR optimization (`aun-ir::opt`), *Uchiguri* static RAM overlay + register promotion, relocatable `--format sdasz80` output (SDCC `--sdcccall(1)` C ABI compatible), the shared ELF32 linker & image converter crate (`aun-link`), and all five ISA backends (`aun-z80`, `aun-mcs51`, `aun-6502` with RP2A03 & HuC6280, `aun-65816`, and `aun-spc700`) are implemented with built-in test VMs and end-to-end tests. See [Compiler Internals](docs/internals.md), [Common Linker & ELF32](docs/linker-and-elf.md), and the per-architecture backend guides above for details.
