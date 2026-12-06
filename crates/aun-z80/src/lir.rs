@@ -9,9 +9,9 @@
 use std::collections::HashMap;
 use std::fmt::Write;
 
+pub(crate) mod builder;
 mod effects;
 mod emission;
-pub(crate) mod builder;
 pub use effects::{
     ControlFlow, FlagSet, InstEffects, MemoryAccess, MemoryAddress, MemoryKind, MemorySize, RegSet,
     StackEffect,
@@ -351,29 +351,75 @@ impl ShiftOp {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum LirInst {
-    Ld8 { dst: Reg8, src: Op8 },
+    Ld8 {
+        dst: Reg8,
+        src: Op8,
+    },
     LdAInd16(Reg16),
     StInd16A(Reg16),
-    LdMem8 { dst: Reg8, addr: SymExpr },
-    StMem8 { addr: SymExpr, src: Reg8 },
-    LdInd8 { reg: IndexReg, disp: i8, src: Op8 },
-    StHlInd8 { src: Op8 },
-    Ld16Imm { dst: Reg16, val: SymExpr },
-    Ld16Mem { dst: Reg16, addr: SymExpr },
-    St16Mem { addr: SymExpr, src: Reg16 },
+    LdMem8 {
+        dst: Reg8,
+        addr: SymExpr,
+    },
+    StMem8 {
+        addr: SymExpr,
+        src: Reg8,
+    },
+    LdInd8 {
+        reg: IndexReg,
+        disp: i8,
+        src: Op8,
+    },
+    StHlInd8 {
+        src: Op8,
+    },
+    Ld16Imm {
+        dst: Reg16,
+        val: SymExpr,
+    },
+    Ld16Mem {
+        dst: Reg16,
+        addr: SymExpr,
+    },
+    St16Mem {
+        addr: SymExpr,
+        src: Reg16,
+    },
     LdSp(Reg16),
-    Alu8 { op: AluOp8, src: Op8 },
-    Add16 { dst: Reg16, src: Reg16 },
-    SbcHl { src: Reg16 },
-    AdcHl { src: Reg16 },
+    Alu8 {
+        op: AluOp8,
+        src: Op8,
+    },
+    Add16 {
+        dst: Reg16,
+        src: Reg16,
+    },
+    SbcHl {
+        src: Reg16,
+    },
+    AdcHl {
+        src: Reg16,
+    },
     Inc8(Op8),
     Dec8(Op8),
     Inc16(Reg16),
     Dec16(Reg16),
-    Shift8 { op: ShiftOp, target: Op8 },
-    Bit { bit: u8, target: Op8 },
-    Set { bit: u8, target: Op8 },
-    Res { bit: u8, target: Op8 },
+    Shift8 {
+        op: ShiftOp,
+        target: Op8,
+    },
+    Bit {
+        bit: u8,
+        target: Op8,
+    },
+    Set {
+        bit: u8,
+        target: Op8,
+    },
+    Res {
+        bit: u8,
+        target: Op8,
+    },
     Neg,
     Cpl,
     Daa,
@@ -398,11 +444,20 @@ pub enum LirInst {
     ExSpHl,
     Push(Reg16),
     Pop(Reg16),
-    Jp { cond: Option<Cond>, target: String },
+    Jp {
+        cond: Option<Cond>,
+        target: String,
+    },
     JpInd(Reg16),
-    Jr { cond: Option<Cond>, target: String },
+    Jr {
+        cond: Option<Cond>,
+        target: String,
+    },
     Djnz(String),
-    Call { cond: Option<Cond>, target: String },
+    Call {
+        cond: Option<Cond>,
+        target: String,
+    },
     Ret(Option<Cond>),
     Reti,
     Retn,
@@ -422,25 +477,65 @@ impl LirInst {
             LirInst::LdMem8 { .. } | LirInst::StMem8 { .. } => 3,
             LirInst::LdInd8 { src, .. } => 3 + usize::from(matches!(src, Op8::Imm(_))),
             LirInst::StHlInd8 { src } => 1 + usize::from(matches!(src, Op8::Imm(_))),
-            LirInst::Ld16Imm { dst, .. } => if dst.is_index() { 4 } else { 3 },
+            LirInst::Ld16Imm { dst, .. } => {
+                if dst.is_index() {
+                    4
+                } else {
+                    3
+                }
+            }
             LirInst::Ld16Mem { dst, .. } | LirInst::St16Mem { src: dst, .. } => {
                 if *dst == Reg16::HL { 3 } else { 4 }
             }
-            LirInst::LdSp(r) => if r.is_index() { 2 } else { 1 },
+            LirInst::LdSp(r) => {
+                if r.is_index() {
+                    2
+                } else {
+                    1
+                }
+            }
             LirInst::Alu8 { src, .. } => 1 + src.extra_bytes(),
-            LirInst::Add16 { dst, .. } => if dst.is_index() { 2 } else { 1 },
+            LirInst::Add16 { dst, .. } => {
+                if dst.is_index() {
+                    2
+                } else {
+                    1
+                }
+            }
             LirInst::SbcHl { .. } | LirInst::AdcHl { .. } => 2,
             LirInst::Inc8(op) | LirInst::Dec8(op) => 1 + op.extra_bytes(),
-            LirInst::Inc16(r) | LirInst::Dec16(r) => if r.is_index() { 2 } else { 1 },
+            LirInst::Inc16(r) | LirInst::Dec16(r) => {
+                if r.is_index() {
+                    2
+                } else {
+                    1
+                }
+            }
             LirInst::Shift8 { target, .. }
             | LirInst::Bit { target, .. }
             | LirInst::Set { target, .. }
             | LirInst::Res { target, .. } => {
-                if matches!(target, Op8::Indexed(_, _)) { 4 } else { 2 }
+                if matches!(target, Op8::Indexed(_, _)) {
+                    4
+                } else {
+                    2
+                }
             }
-            LirInst::Push(r) | LirInst::Pop(r) => if r.is_index() { 2 } else { 1 },
+            LirInst::Push(r) | LirInst::Pop(r) => {
+                if r.is_index() {
+                    2
+                } else {
+                    1
+                }
+            }
             LirInst::Jp { .. } | LirInst::Call { .. } => 3,
-            LirInst::JpInd(r) => if r.is_index() { 2 } else { 1 },
+            LirInst::JpInd(r) => {
+                if r.is_index() {
+                    2
+                } else {
+                    1
+                }
+            }
             LirInst::Ret(_) => 1,
             LirInst::Jr { .. } | LirInst::Djnz(_) => 2,
             LirInst::Reti | LirInst::Retn => 2,
@@ -452,7 +547,8 @@ impl LirInst {
             | LirInst::InAC
             | LirInst::OutImmA(_)
             | LirInst::OutCA => 2,
-            LirInst::Daa | LirInst::Cpl
+            LirInst::Daa
+            | LirInst::Cpl
             | LirInst::Rla
             | LirInst::Rra
             | LirInst::Rlca
@@ -482,7 +578,11 @@ impl LirInst {
                 format!("ld ({}), {}", addr.format_zilog(), src.as_str())
             }
             LirInst::LdInd8 { reg, disp, src } => {
-                format!("ld {}, {}", format_indexed_zilog(*reg, *disp), src.format_zilog())
+                format!(
+                    "ld {}, {}",
+                    format_indexed_zilog(*reg, *disp),
+                    src.format_zilog()
+                )
             }
             LirInst::StHlInd8 { src } => format!("ld (hl), {}", src.format_zilog()),
             LirInst::Ld16Imm { dst, val } => {
@@ -869,7 +969,9 @@ pub(super) fn parse_line(raw: &str) -> LirItem {
     if trimmed.is_empty() {
         return LirItem::Blank;
     }
-    if let Some(region) = LirRegion::from_comment(trimmed) { return LirItem::Region(region); }
+    if let Some(region) = LirRegion::from_comment(trimmed) {
+        return LirItem::Region(region);
+    }
     if trimmed.starts_with(';') {
         return LirItem::Comment(raw.to_string());
     }
@@ -956,9 +1058,7 @@ fn parse_inst(code: &str) -> LirInst {
                 LirInst::Raw(code.to_string())
             }
         }
-        ("ex", [a, b])
-            if a.eq_ignore_ascii_case("de") && b.eq_ignore_ascii_case("hl") =>
-        {
+        ("ex", [a, b]) if a.eq_ignore_ascii_case("de") && b.eq_ignore_ascii_case("hl") => {
             LirInst::ExDeHl
         }
         ("ex", [a, b]) if a.eq_ignore_ascii_case("(sp)") && b.eq_ignore_ascii_case("hl") => {
@@ -1192,11 +1292,7 @@ fn parse_ld(dst: &str, src: &str, raw_code: &str) -> LirInst {
     if let Some((reg, disp)) = parse_indexed(dst)
         && let Some(op) = parse_op8_reg_or_imm(src)
     {
-        return LirInst::LdInd8 {
-            reg,
-            disp,
-            src: op,
-        };
+        return LirInst::LdInd8 { reg, disp, src: op };
     }
 
     // 3. `(hl)` indirect store: `ld (hl), op`
@@ -1461,8 +1557,20 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert!(matches!(insts[0], LirInst::Jr { cond: Some(Cond::NZ), .. }));
-        assert!(matches!(insts[1], LirInst::Jp { cond: Some(Cond::PO), .. }));
+        assert!(matches!(
+            insts[0],
+            LirInst::Jr {
+                cond: Some(Cond::NZ),
+                ..
+            }
+        ));
+        assert!(matches!(
+            insts[1],
+            LirInst::Jp {
+                cond: Some(Cond::PO),
+                ..
+            }
+        ));
         assert!(matches!(insts[2], LirInst::Jp { cond: None, .. }));
     }
 

@@ -166,10 +166,7 @@ fn sinkable_store_spec(inst: &LirInst) -> Option<(u16, u16, bool)> {
 /// Returns `(hoist_offsets, sink_offsets, normalized_key, used_extended)`.
 type ParamWindowKey = (Vec<usize>, Vec<usize>, Vec<LirInst>, bool);
 
-fn param_window_key_mode(
-    slice: &[LirInst],
-    imm_only: bool,
-) -> Option<ParamWindowKey> {
+fn param_window_key_mode(slice: &[LirInst], imm_only: bool) -> Option<ParamWindowKey> {
     let mut hoist: Vec<usize> = Vec::new();
     let mut prefix_fp = 0u16;
     let mut prefix_defs = 0u16;
@@ -766,9 +763,7 @@ pub fn outline_lir_with_options_and_annots(
                     if let Some((hoist, sink, key, used_extended)) =
                         param_window_key_mode(slice, false)
                     {
-                        let entry = pocc
-                            .entry(key)
-                            .or_insert_with(|| (hoist, sink, Vec::new()));
+                        let entry = pocc.entry(key).or_insert_with(|| (hoist, sink, Vec::new()));
                         if entry.2.last().is_none_or(|&prev| prev + w <= item_pos) {
                             entry.2.push(item_pos);
                         }
@@ -832,9 +827,8 @@ pub fn outline_lir_with_options_and_annots(
                     let mut later_hoist_defs = 0u16;
                     for &o in hoist.iter().rev() {
                         let first_item = &items[positions[0] + o];
-                        let is_invariant = positions[1..]
-                            .iter()
-                            .all(|&p| &items[p + o] == first_item);
+                        let is_invariant =
+                            positions[1..].iter().all(|&p| &items[p + o] == first_item);
                         let can_unhoist = if is_invariant {
                             if let LirItem::Inst(inst) = first_item {
                                 let (_, use_fp, _) =
@@ -867,13 +861,12 @@ pub fn outline_lir_with_options_and_annots(
                     let mut earlier_sunk_writes_mem = false;
                     for &o in &sink {
                         let first_item = &items[positions[0] + o];
-                        let is_invariant = positions[1..]
-                            .iter()
-                            .all(|&p| &items[p + o] == first_item);
+                        let is_invariant =
+                            positions[1..].iter().all(|&p| &items[p + o] == first_item);
                         let can_unsink = if is_invariant {
                             if let LirItem::Inst(inst) = first_item {
-                                let (dst_fp, use_fp, writes_mem) = sinkable_store_spec(inst)
-                                    .unwrap_or((u16::MAX, u16::MAX, true));
+                                let (dst_fp, use_fp, writes_mem) =
+                                    sinkable_store_spec(inst).unwrap_or((u16::MAX, u16::MAX, true));
                                 !(writes_mem && earlier_sunk_writes_mem)
                                     && (earlier_sunk_uses & dst_fp) == 0
                                     && (earlier_sunk_defs & dst_fp) == 0
@@ -985,9 +978,8 @@ pub fn outline_lir_with_options_and_annots(
         // Replace non-overlapping occurrences in `items`, keeping hoisted loads in front of the
         // call and sunk stores after the call (each occurrence retaining its own values).
         let mut next_items: Vec<LirItem> = Vec::with_capacity(items.len());
-        let mut next_annots: Option<Vec<crate::superopt::Annot>> = annots
-            .as_deref()
-            .map(|_| Vec::with_capacity(items.len()));
+        let mut next_annots: Option<Vec<crate::superopt::Annot>> =
+            annots.as_deref().map(|_| Vec::with_capacity(items.len()));
         let mut cur = 0usize;
         for pos in chosen.positions {
             next_items.extend_from_slice(&items[cur..pos]);
@@ -1027,11 +1019,7 @@ pub fn outline_lir_with_options_and_annots(
         // Emit outlined helper body.
         helpers.push(LirItem::Blank);
         helpers.push(LirItem::Label(helper_name));
-        if let Some(LirInst::Call {
-            cond: None,
-            target,
-        }) = chosen.seq.last()
-        {
+        if let Some(LirInst::Call { cond: None, target }) = chosen.seq.last() {
             for inst in &chosen.seq[..(chosen.seq.len() - 1)] {
                 helpers.push(LirItem::Inst(inst.clone()));
             }
@@ -1240,10 +1228,7 @@ fn layout_fallthrough_units(
     let tail_jp_target = |u: &Unit| -> Option<&str> {
         let li = u.last_inst_idx?;
         match &items[li] {
-            LirItem::Inst(LirInst::Jp {
-                cond: None,
-                target,
-            }) => Some(target.as_str()),
+            LirItem::Inst(LirInst::Jp { cond: None, target }) => Some(target.as_str()),
             _ => None,
         }
     };
@@ -1352,9 +1337,7 @@ fn layout_fallthrough_units(
     }
 
     let mut next_items = Vec::with_capacity(items.len());
-    let mut next_annots = annots
-        .as_deref()
-        .map(|_| Vec::with_capacity(items.len()));
+    let mut next_annots = annots.as_deref().map(|_| Vec::with_capacity(items.len()));
     for u_idx in order {
         let u = &units[u_idx];
         let skip_idx = if drop_tail[u_idx] {
@@ -1547,7 +1530,9 @@ fn merge_shared_tails(
             Some(l) => (l, false),
             None => {
                 let fid = hot.item_fn[k_start].expect("tail run has an owning function");
-                let base = hot.fn_names[fid].strip_suffix("__ix").unwrap_or(&hot.fn_names[fid]);
+                let base = hot.fn_names[fid]
+                    .strip_suffix("__ix")
+                    .unwrap_or(&hot.fn_names[fid]);
                 let mut n = 9500u32;
                 let lbl = loop {
                     let cand = format!("{base}_tail{n}");
@@ -1662,10 +1647,7 @@ fn collapse_tail_calls_lir(
             LirItem::Inst(_) => {}
         }
         if !in_inline_asm
-            && let LirItem::Inst(LirInst::Call {
-                cond: None,
-                target,
-            }) = &items[i]
+            && let LirItem::Inst(LirInst::Call { cond: None, target }) = &items[i]
             && !forbidden_calls.contains(target.as_str())
             && ((!sp_unknown && sp_depth == 0) || target.starts_with("__aun_out_"))
         {
@@ -1689,10 +1671,7 @@ fn collapse_tail_calls_lir(
                 && j < items.len()
                 && matches!(items[j], LirItem::Inst(LirInst::Ret(None)))
             {
-                items[i] = LirItem::Inst(LirInst::Jp {
-                    cond: None,
-                    target,
-                });
+                items[i] = LirItem::Inst(LirInst::Jp { cond: None, target });
                 if let Some(a) = annots.as_deref_mut() {
                     a[i] = crate::superopt::Annot {
                         uses: a[i].uses,
@@ -1707,10 +1686,7 @@ fn collapse_tail_calls_lir(
             // A callee-cleanup stack-argument extern (`forbidden_calls`) pops its own pushed
             // stack arguments on return, restoring SP balance for subsequent tail calls (#201).
             if !in_inline_asm
-                && let LirInst::Call {
-                    cond: None,
-                    target,
-                } = inst
+                && let LirInst::Call { cond: None, target } = inst
                 && forbidden_calls.contains(target.as_str())
             {
                 sp_depth = 0;

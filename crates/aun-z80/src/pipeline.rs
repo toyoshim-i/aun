@@ -1065,8 +1065,42 @@ pub fn compile_z80_with_external_asms(
 
     verify_pinned_entry(program, external_asms, &assembled)?;
 
+    let mut linked_img = aun_link::LinkedImage::new(aun_link::Arch::Z80);
+    linked_img.entry = Some(assembled.origin as u32);
+    linked_img.sections.push(aun_link::PlacedSection {
+        name: ".text".to_string(),
+        kind: aun_link::SectionKind::ProgBits,
+        space: Some("MainRam".to_string()),
+        bank: None,
+        overlay: None,
+        vma: assembled.origin as u32,
+        lma: assembled.origin as u32,
+        align: 1,
+        data: assembled.bytes.clone(),
+        nobits_size: 0,
+    });
+    for ovl in &overlays {
+        linked_img.sections.push(aun_link::PlacedSection {
+            name: format!(".ovl.{}", ovl.state_name),
+            kind: aun_link::SectionKind::ProgBits,
+            space: Some(ovl.space_name.clone()),
+            bank: None,
+            overlay: Some(ovl.state_name.clone()),
+            vma: ovl.origin as u32,
+            lma: ovl.origin as u32,
+            align: 1,
+            data: ovl.bin.clone(),
+            nobits_size: 0,
+        });
+    }
+    for (name, &addr) in &assembled.symbols {
+        linked_img.symbols.insert(name.clone(), addr as u32);
+    }
+    let elf_bytes = aun_link::write_exec_elf(&linked_img);
+
     Ok(LinkOutput {
         resident_bin: assembled.bytes,
+        elf_bytes,
         overlays,
         asm_listing: full_asm.listing().to_string(),
         symbols: assembled.symbols,

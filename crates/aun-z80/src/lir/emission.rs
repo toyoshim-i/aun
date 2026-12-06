@@ -17,14 +17,18 @@ pub enum LirRegion {
 impl LirRegion {
     pub fn as_comment(self) -> &'static str {
         match self {
-            Self::AsmBegin => "; @aun:asm_begin", Self::AsmEnd => "; @aun:asm_end",
-            Self::VolatileBegin => "; @aun:volatile_begin", Self::VolatileEnd => "; @aun:volatile_end",
+            Self::AsmBegin => "; @aun:asm_begin",
+            Self::AsmEnd => "; @aun:asm_end",
+            Self::VolatileBegin => "; @aun:volatile_begin",
+            Self::VolatileEnd => "; @aun:volatile_end",
         }
     }
     pub(crate) fn from_comment(comment: &str) -> Option<Self> {
         match comment.trim() {
-            "; @aun:asm_begin" => Some(Self::AsmBegin), "; @aun:asm_end" => Some(Self::AsmEnd),
-            "; @aun:volatile_begin" => Some(Self::VolatileBegin), "; @aun:volatile_end" => Some(Self::VolatileEnd),
+            "; @aun:asm_begin" => Some(Self::AsmBegin),
+            "; @aun:asm_end" => Some(Self::AsmEnd),
+            "; @aun:volatile_begin" => Some(Self::VolatileBegin),
+            "; @aun:volatile_end" => Some(Self::VolatileEnd),
             _ => None,
         }
     }
@@ -113,7 +117,11 @@ impl LirLine {
             .collect()
     }
 
-    pub(crate) fn annotated_instruction(inst: LirInst, uses: Option<Vec<Reg8>>, live: Option<Vec<Reg8>>) -> Self {
+    pub(crate) fn annotated_instruction(
+        inst: LirInst,
+        uses: Option<Vec<Reg8>>,
+        live: Option<Vec<Reg8>>,
+    ) -> Self {
         let mut emission = LirEmission::new();
         emission.emit_annotated(inst, uses, live).unwrap();
         emission.into_lines().pop().unwrap()
@@ -172,8 +180,12 @@ impl std::borrow::Borrow<str> for LirLine {
 }
 impl From<LirInst> for LirLine {
     fn from(inst: LirInst) -> Self {
-        Self { spelling: format!("    {}", inst.format_zilog()),
-            item: LirItem::Inst(inst), annotations: LirAnnotations::default(), inline_asm: false }
+        Self {
+            spelling: format!("    {}", inst.format_zilog()),
+            item: LirItem::Inst(inst),
+            annotations: LirAnnotations::default(),
+            inline_asm: false,
+        }
     }
 }
 #[cfg(test)]
@@ -426,9 +438,16 @@ mod typed_region_tests {
         stream.emit_region(LirRegion::VolatileBegin).unwrap();
         stream.emit_region(LirRegion::VolatileEnd).unwrap();
         let (items, _) = crate::superopt::emission_parts(stream);
-        assert_eq!(items, vec![LirItem::Region(LirRegion::AsmBegin),
-            LirItem::Inst(LirInst::Nop), LirItem::Region(LirRegion::AsmEnd),
-            LirItem::Region(LirRegion::VolatileBegin), LirItem::Region(LirRegion::VolatileEnd)]);
+        assert_eq!(
+            items,
+            vec![
+                LirItem::Region(LirRegion::AsmBegin),
+                LirItem::Inst(LirInst::Nop),
+                LirItem::Region(LirRegion::AsmEnd),
+                LirItem::Region(LirRegion::VolatileBegin),
+                LirItem::Region(LirRegion::VolatileEnd)
+            ]
+        );
         let text = super::super::format_zilog_lir(&items);
         assert_eq!(super::super::parse_zilog_to_lir(&text), items);
     }

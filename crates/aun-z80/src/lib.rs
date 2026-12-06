@@ -3,19 +3,19 @@
 
 pub mod analysis;
 pub mod asm;
-pub mod codegen;
 mod checks;
+pub mod codegen;
 pub mod jumptable;
 pub mod lir;
 pub mod loop_opt;
 pub mod mem_report;
 pub mod outliner;
-pub mod stack_depth;
 pub mod overlay;
 mod packer;
 pub mod peephole;
 pub mod regalloc;
 pub mod sdasz80;
+pub mod stack_depth;
 pub mod superopt;
 pub mod uchiguri;
 pub mod wcet;
@@ -52,15 +52,15 @@ pub struct OverlayOutput {
 }
 
 pub use pipeline::{
-    collect_asm_layout_equates, collect_sdasz80_layout_equates, compile_z80,
-    compile_z80_sdasz80, compile_z80_with_asm, compile_z80_with_external_asms,
-    compile_z80_with_options,
+    collect_asm_layout_equates, collect_sdasz80_layout_equates, compile_z80, compile_z80_sdasz80,
+    compile_z80_with_asm, compile_z80_with_external_asms, compile_z80_with_options,
 };
 
 /// Result of assembling and linking a Z80 program.
 #[derive(Debug, Default)]
 pub struct LinkOutput {
     pub resident_bin: Vec<u8>,
+    pub elf_bytes: Vec<u8>,
     pub overlays: Vec<OverlayOutput>,
     pub asm_listing: String,
     pub symbols: HashMap<String, u16>,
@@ -152,7 +152,10 @@ impl CompileOptions {
     }
 }
 
-pub(crate) fn fn_export_alias(f: &aun_ir::IrFunction, symbol_prefix: Option<&str>) -> Option<String> {
+pub(crate) fn fn_export_alias(
+    f: &aun_ir::IrFunction,
+    symbol_prefix: Option<&str>,
+) -> Option<String> {
     let sym = analysis::z80_sym(&f.name);
     if let Some(ref exp) = f.export_name {
         return (exp != &sym).then(|| exp.clone());
@@ -167,7 +170,10 @@ pub(crate) fn fn_export_alias(f: &aun_ir::IrFunction, symbol_prefix: Option<&str
     None
 }
 
-pub(crate) fn global_export_alias(g: &aun_ir::IrGlobal, symbol_prefix: Option<&str>) -> Option<String> {
+pub(crate) fn global_export_alias(
+    g: &aun_ir::IrGlobal,
+    symbol_prefix: Option<&str>,
+) -> Option<String> {
     if g.is_extern {
         return None;
     }
@@ -184,4 +190,3 @@ pub(crate) fn global_export_alias(g: &aun_ir::IrGlobal, symbol_prefix: Option<&s
     }
     None
 }
-

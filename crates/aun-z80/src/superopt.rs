@@ -14,7 +14,9 @@
 //! Liveness is a whole-program backward dataflow over the LIR, conservative at every boundary it
 //! cannot see through (`call`, `ret`, indirect or unknown jumps, data, inline asm).
 
-use crate::lir::{AluOp8, ControlFlow, LirInst, LirItem, Op8, Reg8, Reg16, RegSet, ShiftOp, SymExpr};
+use crate::lir::{
+    AluOp8, ControlFlow, LirInst, LirItem, Op8, Reg8, Reg16, RegSet, ShiftOp, SymExpr,
+};
 use std::collections::HashMap;
 
 /// Longest window searched.
@@ -57,8 +59,14 @@ pub(crate) fn emission_parts(stream: crate::lir::LirEmission) -> (Vec<LirItem>, 
     let mut items = Vec::new();
     let mut annots = Vec::new();
     for line in stream.into_lines() {
-        let mask = |regs: Vec<Reg8>| regs.into_iter().fold(0, |bits, reg| bits | RegSet::r8(reg).bits());
-        annots.push(Annot { uses: line.annotations.uses.map(mask), live: line.annotations.live.map(mask) });
+        let mask = |regs: Vec<Reg8>| {
+            regs.into_iter()
+                .fold(0, |bits, reg| bits | RegSet::r8(reg).bits())
+        };
+        annots.push(Annot {
+            uses: line.annotations.uses.map(mask),
+            live: line.annotations.live.map(mask),
+        });
         items.push(line.item);
     }
     (items, annots)
@@ -80,7 +88,10 @@ pub fn merge_annot(a: Annot, b: Annot) -> Annot {
 
 fn parse_annot_regs(comment: &str, key: &str) -> Option<u16> {
     let pos = comment.find(key)?;
-    let list = comment[pos + key.len()..].split_whitespace().next().unwrap_or("");
+    let list = comment[pos + key.len()..]
+        .split_whitespace()
+        .next()
+        .unwrap_or("");
     let mut mask = 0u16;
     for r in list.split(',') {
         match r.trim().to_ascii_lowercase().as_str() {
@@ -218,10 +229,14 @@ pub fn is_supported(inst: &LirInst) -> bool {
     match inst {
         LirInst::Ld8 { src, .. } | LirInst::Alu8 { src, .. } => is_reg_op(src),
         LirInst::Inc8(op) | LirInst::Dec8(op) => matches!(op, Op8::Reg(_)),
-        LirInst::Shift8 { target, .. } | LirInst::Set { target, .. } | LirInst::Res { target, .. } => {
+        LirInst::Shift8 { target, .. }
+        | LirInst::Set { target, .. }
+        | LirInst::Res { target, .. } => {
             matches!(target, Op8::Reg(_))
         }
-        LirInst::Ld16Imm { dst, val } => pair_idx(*dst).is_some() && matches!(val, SymExpr::Addr(_)),
+        LirInst::Ld16Imm { dst, val } => {
+            pair_idx(*dst).is_some() && matches!(val, SymExpr::Addr(_))
+        }
         LirInst::Add16 { dst, src } => *dst == Reg16::HL && pair_idx(*src).is_some(),
         LirInst::SbcHl { src } | LirInst::AdcHl { src } => pair_idx(*src).is_some(),
         LirInst::Inc16(r) | LirInst::Dec16(r) => pair_idx(*r).is_some(),
@@ -492,10 +507,13 @@ fn compute_live_after(items: &[LirItem], annots: &[Annot]) -> Vec<u16> {
         for i in (0..n).rev() {
             let next_in = if i + 1 < n { live_in[i + 1] } else { LV_ALL };
             let (out, inp) = match &items[i] {
-                LirItem::Blank | LirItem::Comment(_) | LirItem::Region(_) | LirItem::Label(_) => (next_in, next_in),
-                LirItem::Org(_) | LirItem::Equ(_, _) | LirItem::DataBytes(_) | LirItem::DataWords(_) => {
-                    (LV_ALL, LV_ALL)
+                LirItem::Blank | LirItem::Comment(_) | LirItem::Region(_) | LirItem::Label(_) => {
+                    (next_in, next_in)
                 }
+                LirItem::Org(_)
+                | LirItem::Equ(_, _)
+                | LirItem::DataBytes(_)
+                | LirItem::DataWords(_) => (LV_ALL, LV_ALL),
                 LirItem::Inst(_) if in_asm[i] => (LV_ALL, LV_ALL),
                 LirItem::Inst(inst) => {
                     let annot = annots.get(i).copied().unwrap_or_default();
@@ -537,10 +555,20 @@ fn compute_live_after(items: &[LirItem], annots: &[Annot]) -> Vec<u16> {
                         LirInst::Jp { cond: None, target } | LirInst::Jr { cond: None, target } => {
                             target_in(target)
                         }
-                        LirInst::Jp { cond: Some(_), target }
-                        | LirInst::Jr { cond: Some(_), target }
+                        LirInst::Jp {
+                            cond: Some(_),
+                            target,
+                        }
+                        | LirInst::Jr {
+                            cond: Some(_),
+                            target,
+                        }
                         | LirInst::Djnz(target) => target_in(target) | next_in,
-                        LirInst::Ret(None) | LirInst::Reti | LirInst::Retn | LirInst::JpInd(_) | LirInst::Halt => LV_ALL,
+                        LirInst::Ret(None)
+                        | LirInst::Reti
+                        | LirInst::Retn
+                        | LirInst::JpInd(_)
+                        | LirInst::Halt => LV_ALL,
                         LirInst::Ret(Some(_)) => LV_ALL,
                         _ => next_in,
                     };
@@ -684,7 +712,12 @@ fn build_pool(window: &[LirInst]) -> Vec<LirInst> {
             }
         }
         match inst {
-            LirInst::Ld8 { src: Op8::Imm(v), .. } | LirInst::Alu8 { src: Op8::Imm(v), .. } => {
+            LirInst::Ld8 {
+                src: Op8::Imm(v), ..
+            }
+            | LirInst::Alu8 {
+                src: Op8::Imm(v), ..
+            } => {
                 if !imms.contains(v) {
                     imms.push(*v);
                 }
@@ -705,16 +738,31 @@ fn build_pool(window: &[LirInst]) -> Vec<LirInst> {
     for &d in &regs {
         for &s in &regs {
             if d != s {
-                pool.push(LirInst::Ld8 { dst: d, src: Op8::Reg(s) });
+                pool.push(LirInst::Ld8 {
+                    dst: d,
+                    src: Op8::Reg(s),
+                });
             }
         }
         for &v in &imms {
-            pool.push(LirInst::Ld8 { dst: d, src: Op8::Imm(v) });
+            pool.push(LirInst::Ld8 {
+                dst: d,
+                src: Op8::Imm(v),
+            });
         }
         pool.push(LirInst::Inc8(Op8::Reg(d)));
         pool.push(LirInst::Dec8(Op8::Reg(d)));
-        for op in [ShiftOp::Sla, ShiftOp::Sra, ShiftOp::Srl, ShiftOp::Rl, ShiftOp::Rr] {
-            pool.push(LirInst::Shift8 { op, target: Op8::Reg(d) });
+        for op in [
+            ShiftOp::Sla,
+            ShiftOp::Sra,
+            ShiftOp::Srl,
+            ShiftOp::Rl,
+            ShiftOp::Rr,
+        ] {
+            pool.push(LirInst::Shift8 {
+                op,
+                target: Op8::Reg(d),
+            });
         }
     }
     for op in [
@@ -728,10 +776,16 @@ fn build_pool(window: &[LirInst]) -> Vec<LirInst> {
         AluOp8::Cp,
     ] {
         for &s in &regs {
-            pool.push(LirInst::Alu8 { op, src: Op8::Reg(s) });
+            pool.push(LirInst::Alu8 {
+                op,
+                src: Op8::Reg(s),
+            });
         }
         for &v in &imms {
-            pool.push(LirInst::Alu8 { op, src: Op8::Imm(v) });
+            pool.push(LirInst::Alu8 {
+                op,
+                src: Op8::Imm(v),
+            });
         }
     }
     pool.extend([
@@ -746,7 +800,10 @@ fn build_pool(window: &[LirInst]) -> Vec<LirInst> {
     ]);
     let has = |r: Reg8| regs.contains(&r);
     if has(Reg8::H) && has(Reg8::L) {
-        pool.push(LirInst::Add16 { dst: Reg16::HL, src: Reg16::HL });
+        pool.push(LirInst::Add16 {
+            dst: Reg16::HL,
+            src: Reg16::HL,
+        });
         pool.push(LirInst::Inc16(Reg16::HL));
         pool.push(LirInst::Dec16(Reg16::HL));
         if has(Reg8::D) && has(Reg8::E) {
@@ -754,7 +811,10 @@ fn build_pool(window: &[LirInst]) -> Vec<LirInst> {
         }
         for &p in &pairs {
             if p != Reg16::HL {
-                pool.push(LirInst::Add16 { dst: Reg16::HL, src: p });
+                pool.push(LirInst::Add16 {
+                    dst: Reg16::HL,
+                    src: p,
+                });
                 pool.push(LirInst::SbcHl { src: p });
                 pool.push(LirInst::AdcHl { src: p });
             }
@@ -957,7 +1017,10 @@ mod tests {
         let before = format_zilog_lir(&items);
         optimize_lir(&mut items, &mut parse_annotations(src));
         let text = format_zilog_lir(&items);
-        assert!(text.contains("ld d, c"), "D is read later:\n{before}\n=>\n{text}");
+        assert!(
+            text.contains("ld d, c"),
+            "D is read later:\n{before}\n=>\n{text}"
+        );
     }
 
     #[test]

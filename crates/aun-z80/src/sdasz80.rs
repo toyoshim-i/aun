@@ -55,12 +55,19 @@ pub(crate) fn prepare_sdasz80_lir(zilog_asm: &str, program: &IrProgram) -> Vec<L
     prepare_items(items, annots, program)
 }
 
-pub(crate) fn prepare_sdasz80_emission(stream: crate::lir::LirEmission, program: &IrProgram) -> Vec<LirItem> {
+pub(crate) fn prepare_sdasz80_emission(
+    stream: crate::lir::LirEmission,
+    program: &IrProgram,
+) -> Vec<LirItem> {
     let (items, annots) = crate::superopt::emission_parts(stream);
     prepare_items(items, annots, program)
 }
 
-fn prepare_items(mut items: Vec<LirItem>, mut annots: Vec<crate::superopt::Annot>, program: &IrProgram) -> Vec<LirItem> {
+fn prepare_items(
+    mut items: Vec<LirItem>,
+    mut annots: Vec<crate::superopt::Annot>,
+    program: &IrProgram,
+) -> Vec<LirItem> {
     crate::jumptable::compress_jump_tables_with_annots(
         program,
         &mut items,
@@ -88,10 +95,12 @@ pub(crate) fn analyze_stack(
     prefix: Option<&str>,
     contract: &crate::stack_depth::StackContract,
 ) -> crate::stack_depth::StackAnalysis {
-    let mut final_items=Vec::new();let mut entries=Vec::new();
-    for (name,_,code) in pub_trampolines(program,layout,prefix) {
+    let mut final_items = Vec::new();
+    let mut entries = Vec::new();
+    for (name, _, code) in pub_trampolines(program, layout, prefix) {
         final_items.push(LirItem::Label(name.clone()));
-        final_items.extend(code.into_iter().map(LirItem::Inst));entries.push(name);
+        final_items.extend(code.into_iter().map(LirItem::Inst));
+        entries.push(name);
     }
     final_items.extend_from_slice(items);
     crate::stack_depth::analyze_program_with_contract(&final_items, program, &entries, contract)
@@ -125,10 +134,7 @@ fn collect_pub_trampoline_stack_slots(
     let stack_start = if param_count >= 2 {
         let p0_sz = program.type_size(&func.locals[0].ty);
         let p1_sz = program.type_size(&func.locals[1].ty);
-        if matches!(p0_sz, 1 | 2)
-            && matches!(p1_sz, 1 | 2)
-            && !(p0_sz == 2 && p1_sz == 1)
-        {
+        if matches!(p0_sz, 1 | 2) && matches!(p1_sz, 1 | 2) && !(p0_sz == 2 && p1_sz == 1) {
             2
         } else {
             1
@@ -212,9 +218,14 @@ fn compute_used_ram_bytes(
     };
 
     for &(_name, &(fid, _ret_sz, param_count, _)) in sorted_pubs {
-        if let Some(slots) =
-            collect_pub_trampoline_stack_slots(program, layout, fid, param_count, data_base, ram_end)
-        {
+        if let Some(slots) = collect_pub_trampoline_stack_slots(
+            program,
+            layout,
+            fid,
+            param_count,
+            data_base,
+            ram_end,
+        ) {
             for (off, sz) in slots {
                 used = used.max(off.saturating_add(sz));
             }
@@ -224,9 +235,7 @@ fn compute_used_ram_bytes(
     let aun_ram_offset = |expr: &SymExpr| -> Option<u16> {
         match expr {
             SymExpr::Sym(s) if s == "__aun_ram" => Some(0),
-            SymExpr::SymOffset(s, off) if s == "__aun_ram" && *off >= 0 => {
-                u16::try_from(*off).ok()
-            }
+            SymExpr::SymOffset(s, off) if s == "__aun_ram" && *off >= 0 => u16::try_from(*off).ok(),
             _ => None,
         }
     };
@@ -335,7 +344,10 @@ fn c_exports(
             } else {
                 format!("{pfx}{sym}")
             };
-            pub_fns.insert(sym, (f.id, program.type_size(&f.ret_ty), f.param_count, c_sym));
+            pub_fns.insert(
+                sym,
+                (f.id, program.type_size(&f.ret_ty), f.param_count, c_sym),
+            );
         }
     }
     pub_fns
@@ -363,23 +375,37 @@ pub(crate) fn pub_trampolines(
             continue;
         }
         let call_and_return = |code: &mut Vec<LirInst>| {
-            code.push(LirInst::Call { cond: None, target: name.clone() });
+            code.push(LirInst::Call {
+                cond: None,
+                target: name.clone(),
+            });
             code.push(LirInst::ExDeHl);
             code.push(LirInst::Ret(None));
         };
         let mut code = Vec::new();
-        if let Some(stack_slots) =
-            collect_pub_trampoline_stack_slots(program, layout, fid, param_count, data_base, ram_end)
-        {
+        if let Some(stack_slots) = collect_pub_trampoline_stack_slots(
+            program,
+            layout,
+            fid,
+            param_count,
+            data_base,
+            ram_end,
+        ) {
             code.push(LirInst::Pop(Reg16::IY));
             let mut si = 0usize;
             while si < stack_slots.len() {
                 let (off, sz) = stack_slots[si];
                 if sz == 4 {
                     code.push(LirInst::Pop(Reg16::BC));
-                    code.push(LirInst::St16Mem { addr: ram(off), src: Reg16::BC });
+                    code.push(LirInst::St16Mem {
+                        addr: ram(off),
+                        src: Reg16::BC,
+                    });
                     code.push(LirInst::Pop(Reg16::BC));
-                    code.push(LirInst::St16Mem { addr: ram(off + 2), src: Reg16::BC });
+                    code.push(LirInst::St16Mem {
+                        addr: ram(off + 2),
+                        src: Reg16::BC,
+                    });
                     si += 1;
                 } else if sz == 2
                     || (si + 1 < stack_slots.len()
@@ -388,15 +414,24 @@ pub(crate) fn pub_trampolines(
                 {
                     // A word, or two adjacent 1-byte slots popped and stored together.
                     code.push(LirInst::Pop(Reg16::BC));
-                    code.push(LirInst::St16Mem { addr: ram(off), src: Reg16::BC });
+                    code.push(LirInst::St16Mem {
+                        addr: ram(off),
+                        src: Reg16::BC,
+                    });
                     si += if sz == 2 { 1 } else { 2 };
                 } else {
                     // Single 1-byte stack arg: pop 2 bytes, restore 1 byte on SP, preserve A.
                     code.push(LirInst::Pop(Reg16::BC));
                     code.push(LirInst::Dec16(Reg16::SP));
                     code.push(LirInst::Push(Reg16::AF));
-                    code.push(LirInst::Ld8 { dst: Reg8::A, src: Op8::Reg(Reg8::C) });
-                    code.push(LirInst::StMem8 { addr: ram(off), src: Reg8::A });
+                    code.push(LirInst::Ld8 {
+                        dst: Reg8::A,
+                        src: Op8::Reg(Reg8::C),
+                    });
+                    code.push(LirInst::StMem8 {
+                        addr: ram(off),
+                        src: Reg8::A,
+                    });
                     code.push(LirInst::Pop(Reg16::AF));
                     si += 1;
                 }
@@ -405,7 +440,10 @@ pub(crate) fn pub_trampolines(
             if ret_sz == 2 {
                 call_and_return(&mut code);
             } else {
-                code.push(LirInst::Jp { cond: None, target: name.clone() });
+                code.push(LirInst::Jp {
+                    cond: None,
+                    target: name.clone(),
+                });
             }
         } else if ret_sz == 2 {
             call_and_return(&mut code);
@@ -486,9 +524,10 @@ pub(crate) fn emit_sdasz80_lir_with_size(
         }
         let alias = crate::global_export_alias(g, symbol_prefix);
         if let Some(ref a) = alias
-            && emitted_globl.insert(a.clone()) {
-                writeln!(out, "        .globl  {a}").unwrap();
-            }
+            && emitted_globl.insert(a.clone())
+        {
+            writeln!(out, "        .globl  {a}").unwrap();
+        }
         pub_rom_globals.insert(g.name.clone(), alias);
     }
     for entry in &layout.global_entries {
@@ -504,7 +543,10 @@ pub(crate) fn emit_sdasz80_lir_with_size(
         let rhs = if g.fixed_addr.is_some() || g.space.is_some() {
             format!("0x{:04X}", entry.addr)
         } else if entry.addr < layout.init_ram_end {
-            format!("__aun_init + 0x{:04X}", entry.addr.saturating_sub(layout.ram_base))
+            format!(
+                "__aun_init + 0x{:04X}",
+                entry.addr.saturating_sub(layout.ram_base)
+            )
         } else {
             format!(
                 "__aun_ram + 0x{:04X}",
@@ -571,8 +613,10 @@ pub(crate) fn emit_sdasz80_lir_with_size(
 
     // C-compatible `_name::` entries for `pub fn`s whose internal ABI differs.
     let trampolines = pub_trampolines(program, layout, symbol_prefix);
-    let trampoline_fns: HashSet<String> =
-        trampolines.iter().map(|(_, target, _)| target.clone()).collect();
+    let trampoline_fns: HashSet<String> = trampolines
+        .iter()
+        .map(|(_, target, _)| target.clone())
+        .collect();
     for (c_sym, _, insts) in &trampolines {
         writeln!(out, "{c_sym}::").unwrap();
         for inst in insts {
@@ -621,15 +665,16 @@ pub(crate) fn emit_sdasz80_lir_with_size(
     (out, used_ram_bytes)
 }
 
-
 #[cfg(test)]
 mod stack_order_tests {
     #[test]
     fn panic_at_module_end_does_not_fall_through_to_c_entry_wrappers() {
-        let source="const TABLE: [u8; 2] = [1u8, 2u8]; pub fn run(index: u8) -> u16 { TABLE[index as u16] as u16 }";
-        let program=aun_front::compile_str(0,source).unwrap();
-        let (text,_,stack)=crate::compile_z80_sdasz80("stack_order",&program,crate::CompileOptions::debug()).unwrap();
-        assert!(text.find("_run::").unwrap()<text.find("\nrun:").unwrap());
-        assert!(stack.max_stack_bytes.is_some(),"{:?}",stack.unknowns);
+        let source = "const TABLE: [u8; 2] = [1u8, 2u8]; pub fn run(index: u8) -> u16 { TABLE[index as u16] as u16 }";
+        let program = aun_front::compile_str(0, source).unwrap();
+        let (text, _, stack) =
+            crate::compile_z80_sdasz80("stack_order", &program, crate::CompileOptions::debug())
+                .unwrap();
+        assert!(text.find("_run::").unwrap() < text.find("\nrun:").unwrap());
+        assert!(stack.max_stack_bytes.is_some(), "{:?}", stack.unknowns);
     }
 }

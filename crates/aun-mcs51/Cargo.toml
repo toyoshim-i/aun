@@ -7,6 +7,7 @@ description = "MCS-51 / WCH CH559 (E8051) backend and built-in assembler/linker 
 
 [dependencies]
 aun-ir = { workspace = true }
+aun-link = { workspace = true }
 
 [dev-dependencies]
 aun-front = { workspace = true }

@@ -1,5 +1,5 @@
 use super::*;
-use crate::lir::{parse_zilog_to_lir, LirItem};
+use crate::lir::{LirItem, parse_zilog_to_lir};
 
 #[test]
 fn outlines_repeated_sequences_and_tail_calls_helpers() {
@@ -25,7 +25,11 @@ fn_b:
     let mut items = parse_zilog_to_lir(asm);
     let helpers = outline_lir(&mut items);
     assert!(helpers >= 1);
-    assert!(items.iter().any(|it| matches!(it, LirItem::Label(l) if l == "__aun_out_0")));
+    assert!(
+        items
+            .iter()
+            .any(|it| matches!(it, LirItem::Label(l) if l == "__aun_out_0"))
+    );
     // fn_a's trailing `call __aun_out_0; ret` collapses into `jp __aun_out_0`, which
     // fallthrough layout then eliminates by placing `fn_a:` right before `__aun_out_0:`!
     let text = crate::lir::format_zilog_lir(&items);
@@ -99,7 +103,10 @@ fn_c:
 ";
     let mut items = parse_zilog_to_lir(balanced);
     let helpers = outline_lir(&mut items);
-    assert!(helpers >= 1, "balanced push/pop sequence should outline:\n{items:?}");
+    assert!(
+        helpers >= 1,
+        "balanced push/pop sequence should outline:\n{items:?}"
+    );
 
     let unbalanced = "\
 fn_a:
@@ -117,7 +124,10 @@ fn_b:
 ";
     let mut items_u = parse_zilog_to_lir(unbalanced);
     let helpers_u = outline_lir(&mut items_u);
-    assert_eq!(helpers_u, 0, "unbalanced push/pop run must not outline:\n{items_u:?}");
+    assert_eq!(
+        helpers_u, 0,
+        "unbalanced push/pop run must not outline:\n{items_u:?}"
+    );
 }
 
 #[test]
@@ -149,9 +159,18 @@ f_ok:
         })
         .collect();
     let joined = formatted.join("\n");
-    assert!(joined.contains("call _callee\n"), "unbalanced call preserved:\n{joined}");
-    assert!(joined.contains("call _callee2\n"), "inline asm call preserved:\n{joined}");
-    assert!(joined.contains("jp _callee3\n") || joined.ends_with("jp _callee3"), "normal call folded:\n{joined}");
+    assert!(
+        joined.contains("call _callee\n"),
+        "unbalanced call preserved:\n{joined}"
+    );
+    assert!(
+        joined.contains("call _callee2\n"),
+        "inline asm call preserved:\n{joined}"
+    );
+    assert!(
+        joined.contains("jp _callee3\n") || joined.ends_with("jp _callee3"),
+        "normal call folded:\n{joined}"
+    );
 }
 
 #[test]
@@ -518,17 +537,15 @@ tail_caller:
         !in_helper,
         "outlined helpers must not contain call/jp to stack-arg callee:\n{items:?}"
     );
-    let tail_preserved = items
-        .windows(2)
-        .any(|w| {
-            matches!(
-                (&w[0], &w[1]),
-                (
-                    LirItem::Inst(LirInst::Call { target, .. }),
-                    LirItem::Inst(LirInst::Ret(None))
-                ) if target == "_stack_callee"
-            )
-        });
+    let tail_preserved = items.windows(2).any(|w| {
+        matches!(
+            (&w[0], &w[1]),
+            (
+                LirItem::Inst(LirInst::Call { target, .. }),
+                LirItem::Inst(LirInst::Ret(None))
+            ) if target == "_stack_callee"
+        )
+    });
     assert!(
         tail_preserved,
         "stack-arg call followed by ret must not tail-collapse to jp:\n{items:?}"
@@ -577,7 +594,10 @@ ui_screen_b:
 ";
     let mut items = parse_zilog_to_lir(asm);
     let helpers = outline_lir(&mut items);
-    assert_eq!(helpers, 1, "cold ui handlers must outline even from main event loop");
+    assert_eq!(
+        helpers, 1,
+        "cold ui handlers must outline even from main event loop"
+    );
     let text = crate::lir::format_zilog_lir(&items);
     let outlined_calls: usize = items
         .iter()
@@ -689,7 +709,8 @@ cold_fn:
     assert!(text.contains("jp hot_fn_tail9500"), "{text}");
 
     // With both copies hot, nothing is rewritten.
-    let asm_hot = asm.replace("    ret\ncold_fn:", "    call cold_fn\n    ret\ncold_fn:")
+    let asm_hot = asm
+        .replace("    ret\ncold_fn:", "    call cold_fn\n    ret\ncold_fn:")
         .replace("    call hot_fn\n", "    call hot_fn\n    call cold_fn\n");
     let mut items = parse_zilog_to_lir(&asm_hot);
     assert_eq!(merge_shared_tails(&mut items, None), 0, "{items:?}");
@@ -826,7 +847,10 @@ scene:
     let hot = analyze_hotness(&items);
     for name in ["tick", "reset", "scene"] {
         let f = hot.fn_names.iter().position(|n| n == name).unwrap();
-        assert!(!hot.loop_hot[f], "{name}: continue arms belong to one event loop");
+        assert!(
+            !hot.loop_hot[f],
+            "{name}: continue arms belong to one event loop"
+        );
     }
 }
 
@@ -861,7 +885,10 @@ step:
     let items = parse_zilog_to_lir(asm);
     let hot = analyze_hotness(&items);
     let step = hot.fn_names.iter().position(|n| n == "step").unwrap();
-    assert!(hot.loop_hot[step], "callee of out-of-line loop stub must be loop-hot");
+    assert!(
+        hot.loop_hot[step],
+        "callee of out-of-line loop stub must be loop-hot"
+    );
 }
 
 #[test]
@@ -884,7 +911,10 @@ fn parameterized_outlining_hoists_differing_immediate_loads() {
     assert_eq!(outline_lir(&mut items), 1);
     let text = crate::lir::format_zilog_lir(&items);
     for imm in ["0x11", "0x22", "0x33"] {
-        assert!(text.contains(&format!("ld a, {imm}")), "{imm} must stay at its call site:\n{text}");
+        assert!(
+            text.contains(&format!("ld a, {imm}")),
+            "{imm} must stay at its call site:\n{text}"
+        );
     }
     let helper = text
         .split("__aun_out_0:")
@@ -893,8 +923,14 @@ fn parameterized_outlining_hoists_differing_immediate_loads() {
         .split("ret\n")
         .next()
         .unwrap();
-    assert!(!helper.contains("ld a,"), "hoisted loads must not be in the helper:\n{text}");
-    assert!(helper.contains("ld e, (hl)") && helper.contains("add a, e"), "{text}");
+    assert!(
+        !helper.contains("ld a,"),
+        "hoisted loads must not be in the helper:\n{text}"
+    );
+    assert!(
+        helper.contains("ld e, (hl)") && helper.contains("add a, e"),
+        "{text}"
+    );
     let now: usize = items.iter().map(LirItem::byte_len).sum();
     assert!(now < orig, "expected a size win ({orig} -> {now}):\n{text}");
 }
@@ -965,7 +1001,10 @@ fn_b:
     crate::superopt::optimize_lir(&mut items_after, &mut annots_after);
 
     assert_eq!(helpers_before, 0, "superopt-first diverges the two sites");
-    assert_eq!(helpers_after, 1, "outliner-first preserves cross-site outlining");
+    assert_eq!(
+        helpers_after, 1,
+        "outliner-first preserves cross-site outlining"
+    );
     let bytes_before: usize = items_before.iter().map(LirItem::byte_len).sum();
     let bytes_after: usize = items_after.iter().map(LirItem::byte_len).sum();
     assert!(
@@ -1005,7 +1044,10 @@ fn_b:
         rewrites, 0,
         "superopt must not clobber D live in fn_b across shared tail:\n{text}"
     );
-    assert!(text.contains("ld d, c"), "ld d, c must be preserved:\n{text}");
+    assert!(
+        text.contains("ld d, c"),
+        "ld d, c must be preserved:\n{text}"
+    );
 }
 
 #[test]
@@ -1041,7 +1083,10 @@ fn_c:
     let mut items = parse_zilog_to_lir(asm);
     let helpers = outline_lir(&mut items);
     let text = crate::lir::format_zilog_lir(&items);
-    assert_eq!(helpers, 1, "expected 1 shared helper across imm/(ix+d)/reg loads:\n{text}");
+    assert_eq!(
+        helpers, 1,
+        "expected 1 shared helper across imm/(ix+d)/reg loads:\n{text}"
+    );
     assert!(
         text.contains("ld a, 0x11\n    jp __aun_out_0")
             || text.contains("ld a, 0x11\n__aun_out_0:"),
@@ -1053,8 +1098,7 @@ fn_c:
         "{text}"
     );
     assert!(
-        text.contains("ld a, b\n    jp __aun_out_0")
-            || text.contains("ld a, b\n__aun_out_0:"),
+        text.contains("ld a, b\n    jp __aun_out_0") || text.contains("ld a, b\n__aun_out_0:"),
         "{text}"
     );
 }
@@ -1098,9 +1142,18 @@ fn_c:
     let mut items = parse_zilog_to_lir(asm);
     let helpers = outline_lir(&mut items);
     let text = crate::lir::format_zilog_lir(&items);
-    assert_eq!(helpers, 1, "expected 1 shared helper with sunk stores/copies:\n{text}");
-    assert!(text.contains("call __aun_out_0\n    ld (0xC010), a"), "{text}");
-    assert!(text.contains("call __aun_out_0\n    ld (ix + 6), a"), "{text}");
+    assert_eq!(
+        helpers, 1,
+        "expected 1 shared helper with sunk stores/copies:\n{text}"
+    );
+    assert!(
+        text.contains("call __aun_out_0\n    ld (0xC010), a"),
+        "{text}"
+    );
+    assert!(
+        text.contains("call __aun_out_0\n    ld (ix + 6), a"),
+        "{text}"
+    );
     assert!(text.contains("call __aun_out_0\n    ld c, a"), "{text}");
 }
 

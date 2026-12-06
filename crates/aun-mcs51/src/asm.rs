@@ -7,6 +7,7 @@ use std::fmt::Write;
 pub struct AssembledOutput {
     pub bin: Vec<u8>,
     pub intel_hex: String,
+    pub elf_bytes: Vec<u8>,
     pub symbols: HashMap<String, u16>,
 }
 
@@ -220,7 +221,12 @@ fn eval_expr(expr: &str, pc: u16, syms: &HashMap<String, u16>) -> Result<i64, St
     parse_int_lit(s).map_err(|_| format!("undefined symbol or bad expr `{s}`"))
 }
 
-fn parse_imm(op: &str, pc: u16, syms: &HashMap<String, u16>, resolve: bool) -> Result<Option<i64>, String> {
+fn parse_imm(
+    op: &str,
+    pc: u16,
+    syms: &HashMap<String, u16>,
+    resolve: bool,
+) -> Result<Option<i64>, String> {
     let t = op.trim();
     let Some(rest) = t.strip_prefix('#') else {
         return Ok(None);
@@ -228,7 +234,8 @@ fn parse_imm(op: &str, pc: u16, syms: &HashMap<String, u16>, resolve: bool) -> R
     if !resolve {
         return Ok(Some(0));
     }
-    let (kind, inner) = if let Some(x) = rest.strip_prefix("lo(").and_then(|s| s.strip_suffix(')')) {
+    let (kind, inner) = if let Some(x) = rest.strip_prefix("lo(").and_then(|s| s.strip_suffix(')'))
+    {
         (ExprKind::Low, x)
     } else if let Some(x) = rest.strip_prefix("hi(").and_then(|s| s.strip_suffix(')')) {
         (ExprKind::High, x)
@@ -269,7 +276,12 @@ fn indirect_reg_code(op: &str) -> Option<u8> {
     }
 }
 
-fn parse_direct(op: &str, pc: u16, syms: &HashMap<String, u16>, resolve: bool) -> Result<u8, String> {
+fn parse_direct(
+    op: &str,
+    pc: u16,
+    syms: &HashMap<String, u16>,
+    resolve: bool,
+) -> Result<u8, String> {
     if !resolve {
         return Ok(0);
     }
@@ -281,7 +293,12 @@ fn parse_direct(op: &str, pc: u16, syms: &HashMap<String, u16>, resolve: bool) -
     }
 }
 
-fn parse_bit(op: &str, pc: u16, syms: &HashMap<String, u16>, resolve: bool) -> Result<(bool, u8), String> {
+fn parse_bit(
+    op: &str,
+    pc: u16,
+    syms: &HashMap<String, u16>,
+    resolve: bool,
+) -> Result<(bool, u8), String> {
     let t = op.trim();
     let (neg, inner) = if let Some(rest) = t.strip_prefix('/') {
         (true, rest.trim())
@@ -302,7 +319,12 @@ fn parse_bit(op: &str, pc: u16, syms: &HashMap<String, u16>, resolve: bool) -> R
     }
 }
 
-fn rel_offset(target_str: &str, inst_end_pc: u16, syms: &HashMap<String, u16>, resolve: bool) -> Result<u8, String> {
+fn rel_offset(
+    target_str: &str,
+    inst_end_pc: u16,
+    syms: &HashMap<String, u16>,
+    resolve: bool,
+) -> Result<u8, String> {
     if !resolve {
         return Ok(0);
     }
@@ -325,7 +347,8 @@ fn parse_statements(src: &str) -> Result<Vec<Stmt>, String> {
         }
         while let Some(idx) = line.find(':') {
             let before = line[..idx].trim();
-            if before.is_empty() || before.contains(char::is_whitespace) || before.starts_with('.') {
+            if before.is_empty() || before.contains(char::is_whitespace) || before.starts_with('.')
+            {
                 break;
             }
             stmts.push(Stmt::Label(before.to_string()));
@@ -337,7 +360,10 @@ fn parse_statements(src: &str) -> Result<Vec<Stmt>, String> {
         if line.is_empty() {
             continue;
         }
-        if let Some(rest) = line.strip_prefix(".org").or_else(|| line.strip_prefix(".ORG")) {
+        if let Some(rest) = line
+            .strip_prefix(".org")
+            .or_else(|| line.strip_prefix(".ORG"))
+        {
             let v = parse_int_lit(rest.trim())?;
             stmts.push(Stmt::Org(v as u16));
             continue;
@@ -382,11 +408,15 @@ fn encode_inst(
     resolve: bool,
 ) -> Result<Vec<u8>, String> {
     let op_up = |idx: usize| -> String {
-        ops.get(idx).map(|s| s.trim().to_ascii_uppercase()).unwrap_or_default()
+        ops.get(idx)
+            .map(|s| s.trim().to_ascii_uppercase())
+            .unwrap_or_default()
     };
     let need = |n: usize| -> Result<(), String> {
         if ops.len() != n {
-            Err(format!("instruction `{mnem}` expected {n} operand(s), got {ops:?}"))
+            Err(format!(
+                "instruction `{mnem}` expected {n} operand(s), got {ops:?}"
+            ))
         } else {
             Ok(())
         }
@@ -528,7 +558,9 @@ fn encode_inst(
             };
             let next_pc = pc.wrapping_add(2);
             if resolve && (target & 0xF800) != (next_pc & 0xF800) {
-                return Err(format!("{mnem} target 0x{target:04X} crosses 2KB page boundary from 0x{next_pc:04X}"));
+                return Err(format!(
+                    "{mnem} target 0x{target:04X} crosses 2KB page boundary from 0x{next_pc:04X}"
+                ));
             }
             let base = if mnem == "ajmp" { 0x01 } else { 0x11 };
             let hi = (((target >> 8) & 0x07) as u8) << 5;
@@ -768,7 +800,11 @@ fn encode_inst(
                 }
             }
         }
-        other => return Err(format!("unsupported MCS-51 instruction `{other}` ({ops:?})")),
+        other => {
+            return Err(format!(
+                "unsupported MCS-51 instruction `{other}` ({ops:?})"
+            ));
+        }
     };
     Ok(bytes)
 }
@@ -899,15 +935,38 @@ pub fn assemble_mcs51(src: &str, code_limit: u16) -> Result<AssembledOutput, Str
         ));
     }
 
-    let mut bin = vec![0xFFu8; max_end as usize];
-    for (addr, data) in &segments {
-        let start = *addr as usize;
-        bin[start..start + data.len()].copy_from_slice(data);
+    let mut obj = aun_link::RelocObject::new("mcs51.o", aun_link::Arch::Mcs51);
+    for (idx, (addr, data)) in segments.into_iter().enumerate() {
+        let mut sec = aun_link::Section::progbits(format!(".text.{idx}"), data);
+        sec.space = Some("Code".to_string());
+        sec.fixed_addr = Some(addr as u32);
+        obj.sections.push(sec);
     }
-    let intel_hex = format_intel_hex(&segments);
+    for (name, &addr) in &syms {
+        obj.symbols.push(aun_link::Symbol {
+            name: name.clone(),
+            binding: aun_link::SymbolBinding::Global,
+            location: aun_link::SymbolLocation::Absolute(addr as u32),
+            size: 0,
+        });
+    }
+
+    let link_cfg = aun_link::LinkConfig {
+        arch: aun_link::Arch::Mcs51,
+        regions: vec![aun_link::MemoryRegion::new("Code", 0, code_limit as u32)],
+        default_region: "Code".to_string(),
+        entry_symbol: syms
+            .contains_key("__aun_start")
+            .then(|| "__aun_start".to_string()),
+    };
+    let linked = aun_link::link_objects(&[obj], &link_cfg)?;
+    let bin = aun_link::to_flat_bin(&linked, 0, 0xFF);
+    let intel_hex = aun_link::to_intel_hex(&linked);
+    let elf_bytes = aun_link::write_exec_elf(&linked);
     Ok(AssembledOutput {
         bin,
         intel_hex,
+        elf_bytes,
         symbols: syms,
     })
 }
@@ -935,7 +994,10 @@ mod tests {
         let out = assemble_mcs51(asm, 0xEFFF).expect("assemble");
         // Verify `mov 0x31, 0x30` encodes `[0x85, 0x30, 0x31]`.
         let m_pos = out.symbols["main"] as usize;
-        assert_eq!(&out.bin[m_pos..m_pos + 6], &[0x75, 0x30, 0x12, 0x85, 0x30, 0x31]);
+        assert_eq!(
+            &out.bin[m_pos..m_pos + 6],
+            &[0x75, 0x30, 0x12, 0x85, 0x30, 0x31]
+        );
         assert!(out.intel_hex.ends_with(":00000001FF\n"));
     }
 }

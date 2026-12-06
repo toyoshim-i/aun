@@ -119,9 +119,8 @@ fn split_lir_into_chunks(body_items: &[LirItem]) -> Vec<(bool, usize, Vec<LirIte
     for (ci, chunk) in raw_chunks.iter().enumerate() {
         for item in chunk {
             let target = match item {
-                LirItem::Inst(LirInst::Jr { target, .. }) | LirItem::Inst(LirInst::Djnz(target)) => {
-                    Some(target.as_str())
-                }
+                LirItem::Inst(LirInst::Jr { target, .. })
+                | LirItem::Inst(LirInst::Djnz(target)) => Some(target.as_str()),
                 _ => None,
             };
             if let Some(tgt) = target
@@ -360,7 +359,9 @@ fn pack_listing(
                 is_external: false,
             });
         } else {
-            let mut block = AssemblyInput::new();block.push_code_area();block.append(&formatted);
+            let mut block = AssemblyInput::new();
+            block.push_code_area();
+            block.append(&formatted);
             unmeasured_tail.push(block);
         }
     }
@@ -368,7 +369,7 @@ fn pack_listing(
     // Add `__aun_startup_init` and `__aun_init_rom` to the relocatable pool.
     {
         let init_fn = asm::startup_initializer(!init_bytes.is_empty());
-        let init_fn_size = if init_bytes.is_empty() {1} else {12};
+        let init_fn_size = if init_bytes.is_empty() { 1 } else { 12 };
         reloc_pool.push(RelocBlock {
             asm: init_fn,
             size: init_fn_size,
@@ -459,20 +460,53 @@ mod tests {
     #[test]
     fn reports_why_an_aligned_module_gets_no_backfill() {
         let body = lir::parse_zilog_to_lir("main:\n    ret\n");
-        let lut = ext("lut.s", "    .area _CODE\n    .bndry 256\n_lut:\n    .ds 16\n");
-        let packed = pack_resident_sections(0x0100, &AssemblyInput::external("    jp main\n"), &body, &[], &[(0, &lut)]);
-        assert!(packed.listing.is_some() && packed.warnings.is_empty(), "{packed:?}");
+        let lut = ext(
+            "lut.s",
+            "    .area _CODE\n    .bndry 256\n_lut:\n    .ds 16\n",
+        );
+        let packed = pack_resident_sections(
+            0x0100,
+            &AssemblyInput::external("    jp main\n"),
+            &body,
+            &[],
+            &[(0, &lut)],
+        );
+        assert!(
+            packed.listing.is_some() && packed.warnings.is_empty(),
+            "{packed:?}"
+        );
 
         // The aligned module itself is placed absolutely.
-        let fixed = ext("fixed.s", "    .org 0x4000\n    .bndry 256\n_t:\n    .ds 4\n");
-        let packed = pack_resident_sections(0x0100, &AssemblyInput::external("    jp main\n"), &body, &[], &[(0, &fixed)]);
+        let fixed = ext(
+            "fixed.s",
+            "    .org 0x4000\n    .bndry 256\n_t:\n    .ds 4\n",
+        );
+        let packed = pack_resident_sections(
+            0x0100,
+            &AssemblyInput::external("    jp main\n"),
+            &body,
+            &[],
+            &[(0, &fixed)],
+        );
         assert!(packed.listing.is_none());
-        assert!(packed.warnings.iter().any(|w| w.contains("fixed.s")), "{packed:?}");
+        assert!(
+            packed.warnings.iter().any(|w| w.contains("fixed.s")),
+            "{packed:?}"
+        );
 
         // The startup ends at an address nothing here can evaluate.
-        let packed = pack_resident_sections(0x0100, &AssemblyInput::external("    .org ELSEWHERE\n"), &body, &[], &[(0, &lut)]);
+        let packed = pack_resident_sections(
+            0x0100,
+            &AssemblyInput::external("    .org ELSEWHERE\n"),
+            &body,
+            &[],
+            &[(0, &lut)],
+        );
         assert!(packed.listing.is_none());
-        assert!(packed.warnings.iter().any(|w| w.contains("startup")), "{packed:?}");
+        assert!(
+            packed.warnings.iter().any(|w| w.contains("startup")),
+            "{packed:?}"
+        );
     }
 
     #[test]

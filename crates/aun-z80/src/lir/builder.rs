@@ -214,13 +214,14 @@ pub(crate) fn build(op: Opcode, mut args: Vec<Arg>) -> LirInst {
                 };
             }
             if !matches!(dst,Arg::R16(r) if r!=Reg16::SP)
-                && let Arg::Name(s) = &src {
-                    if let Some(r) = Reg8::parse(s) {
-                        src = Arg::R8(r);
-                    } else if let Some(r) = Reg16::parse(s) {
-                        src = Arg::R16(r);
-                    }
+                && let Arg::Name(s) = &src
+            {
+                if let Some(r) = Reg8::parse(s) {
+                    src = Arg::R8(r);
+                } else if let Some(r) = Reg16::parse(s) {
+                    src = Arg::R16(r);
                 }
+            }
             match (dst, src) {
                 (Arg::R8(dst), Arg::Mem(addr)) => LirInst::LdMem8 { dst, addr },
                 (Arg::R8(Reg8::A), Arg::Ind(r @ (Reg16::BC | Reg16::DE))) => LirInst::LdAInd16(r),
@@ -411,7 +412,9 @@ pub(crate) fn r16(reg: Reg16) -> Arg {
 }
 
 impl ToArg for char {
-    fn arg(&self) -> Arg { Arg::R8(Reg8::parse(&self.to_string()).expect("ABI byte register")) }
+    fn arg(&self) -> Arg {
+        Arg::R8(Reg8::parse(&self.to_string()).expect("ABI byte register"))
+    }
 }
 
 #[cfg(test)]

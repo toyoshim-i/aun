@@ -57,6 +57,7 @@ impl CompileOptions {
 pub struct Mcs51Output {
     pub resident_bin: Vec<u8>,
     pub intel_hex: String,
+    pub elf_bytes: Vec<u8>,
     pub asm_listing: String,
     pub symbols: HashMap<String, u16>,
     pub data_bytes: u16,

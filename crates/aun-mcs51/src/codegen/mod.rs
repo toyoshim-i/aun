@@ -1197,6 +1197,7 @@ pub fn compile(program: &IrProgram, opts: CompileOptions) -> Result<Mcs51Output,
     Ok(Mcs51Output {
         resident_bin: assembled.bin,
         intel_hex: assembled.intel_hex,
+        elf_bytes: assembled.elf_bytes,
         asm_listing: final_asm,
         symbols: assembled.symbols,
         data_bytes: layout.data_end.saturating_sub(layout.data_start) as u16,
