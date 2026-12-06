@@ -12,8 +12,10 @@ path = "src/main.rs"
 aun-front.workspace = true
 aun-ir.workspace = true
 aun-interp.workspace = true
+aun-link.workspace = true
 aun-z80.workspace = true
 aun-mcs51.workspace = true
+aun-6502.workspace = true
 agent-man = { version = "0.6", features = ["mcp-stdio"] }
 
 [build-dependencies]

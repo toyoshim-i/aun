@@ -78,4 +78,3 @@ pub(crate) fn cmd_explain(args: &[String]) -> ExitCode {
         }
     }
 }
-

@@ -64,27 +64,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "aun-6502"
+version = "0.9.0"
+dependencies = [
+ "aun-front",
+ "aun-ir",
+ "aun-link",
+]
+
+[[package]]
 name = "aun-cli"
-version = "0.1.0"
+version = "0.9.0"
 dependencies = [
  "agent-man",
+ "aun-6502",
  "aun-front",
  "aun-interp",
  "aun-ir",
+ "aun-link",
  "aun-mcs51",
  "aun-z80",
 ]
 
 [[package]]
 name = "aun-front"
-version = "0.1.0"
+version = "0.9.0"
 dependencies = [
  "aun-ir",
 ]
 
 [[package]]
 name = "aun-interp"
-version = "0.1.0"
+version = "0.9.0"
 dependencies = [
  "aun-front",
  "aun-ir",
@@ -92,23 +103,29 @@ dependencies = [
 
 [[package]]
 name = "aun-ir"
-version = "0.1.0"
+version = "0.9.0"
+
+[[package]]
+name = "aun-link"
+version = "0.9.0"
 
 [[package]]
 name = "aun-mcs51"
-version = "0.1.0"
+version = "0.9.0"
 dependencies = [
  "aun-front",
  "aun-ir",
+ "aun-link",
  "sim559",
 ]
 
 [[package]]
 name = "aun-z80"
-version = "0.1.0"
+version = "0.9.0"
 dependencies = [
  "aun-front",
  "aun-ir",
+ "aun-link",
 ]
 
 [[package]]

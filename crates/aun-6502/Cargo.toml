@@ -1,0 +1,13 @@
+[package]
+name = "aun-6502"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "MOS 6502 / Ricoh RP2A03 (Famicom / NES) backend and built-in assembler for Aun"
+
+[dependencies]
+aun-ir = { workspace = true }
+aun-link = { workspace = true }
+
+[dev-dependencies]
+aun-front = { workspace = true }

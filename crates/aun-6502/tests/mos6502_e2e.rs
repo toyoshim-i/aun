@@ -1,0 +1,316 @@
+//! End-to-end MOS 6502 / Ricoh RP2A03 (Famicom) tests running on the built-in `mos6502_vm`.
+
+#[path = "support/mos6502_vm.rs"]
+mod mos6502_vm;
+
+use aun_6502::{CompileOptions, Mos6502Output, compile_mos6502};
+use aun_ir::Mos6502Variant;
+use mos6502_vm::{Mos6502Vm, StopReason};
+
+fn compile_and_run_nes(src: &str, release: bool) -> (Mos6502Output, Mos6502Vm) {
+    let prog = aun_front::compile_str(0, src).expect("front-end compile");
+    let mut opts = if release {
+        CompileOptions::release()
+    } else {
+        CompileOptions::debug()
+    };
+    opts.nes_header = Some(aun_link::NesHeaderConfig::nrom_32k(0));
+    let out = compile_mos6502(&prog, opts).expect("mos6502 compile");
+    let mut vm = Mos6502Vm::new(out.variant);
+    let nes = out.nes_rom.as_ref().expect("nes_rom emitted");
+    vm.load_nes(nes).expect("load .nes into mos6502_vm");
+    let stop = vm.run(300_000);
+    assert!(
+        matches!(stop, StopReason::HaltLoop(_)),
+        "expected HaltLoop on mos6502_vm, got {stop:?}\nasm:\n{}",
+        out.asm_listing
+    );
+    (out, vm)
+}
+
+#[test]
+fn rp2a03_e2e_arithmetic_loops_signed_cmp_and_zero_page_uchiguri() {
+    let src = r#"
+        target famicom : mos6502(rp2a03) {
+            space ZeroPage @ 0x0000..0x00FF;
+            stack HwStack  @ 0x0100..0x01FF;
+            space Ram      @ 0x0300..0x07FF;
+            space PrgRom   @ 0x8000..0xFFFF;
+        }
+
+        static mut OUT: [u8; 12] @ 0x0400;
+
+        fn sum_loop(n: u8) -> u16 {
+            #[space(ZeroPage)]
+            let mut acc: u16 = 0u16;
+            #[space(ZeroPage)]
+            let mut i: u8 = 1u8;
+            while i <= n {
+                acc = acc +% (i as u16);
+                i = i +% 1u8;
+            }
+            acc
+        }
+
+        pub fn main() {
+            let m: u8 = 13u8 *% 17u8; // 221
+            let q: u8 = m / 10u8;     // 22
+            let r: u8 = m % 10u8;     // 1
+            let s: u16 = sum_loop(10u8); // 55
+
+            OUT[0] = m;
+            OUT[1] = q;
+            OUT[2] = r;
+            OUT[3] = (s & 0xFFu16) as u8;
+            OUT[4] = (s >> 8u16) as u8;
+
+            // Signed i8 comparisons across overflow boundary
+            let a: i8 = (-127i8) -% 1i8;
+            let b: i8 = 127i8;
+            let c: i8 = -1i8;
+            let cmp_bits: u8 = (if a < b { 1u8 } else { 0u8 })
+                | (if b > c { 2u8 } else { 0u8 })
+                | (if c >= a { 4u8 } else { 0u8 })
+                | (if b <= c { 8u8 } else { 0u8 });
+            OUT[5] = cmp_bits; // 7
+
+            // u32 add/eq
+            let u0: u32 = 0x0001_00FFu32;
+            let u1: u32 = u0 +% 5u32;
+            OUT[6] = if u1 == 0x0001_0104u32 { 1u8 } else { 0u8 };
+        }
+    "#;
+    for release in [false, true] {
+        let (out, vm) = compile_and_run_nes(src, release);
+        assert_eq!(out.variant, Mos6502Variant::Rp2a03);
+        assert!(
+            !out.asm_listing.to_ascii_lowercase().contains("sed"),
+            "RP2A03 must never emit SED"
+        );
+        assert_eq!(vm.ram[0x0400], 221, "release={release}");
+        assert_eq!(vm.ram[0x0401], 22, "release={release}");
+        assert_eq!(vm.ram[0x0402], 1, "release={release}");
+        assert_eq!(vm.ram[0x0403], 55, "release={release}");
+        assert_eq!(vm.ram[0x0404], 0, "release={release}");
+        assert_eq!(vm.ram[0x0405], 7, "release={release}");
+        assert_eq!(vm.ram[0x0406], 1, "release={release}");
+    }
+}
+
+#[test]
+fn rp2a03_e2e_bcd_works_without_hardware_decimal_mode() {
+    let src = r#"
+        target famicom : mos6502(rp2a03) {
+            space ZeroPage @ 0x0000..0x00FF;
+            stack HwStack  @ 0x0100..0x01FF;
+            space Ram      @ 0x0300..0x07FF;
+            space PrgRom   @ 0x8000..0xFFFF;
+        }
+
+        static mut SCORE_OUT: [u8; 4] @ 0x0420;
+
+        pub fn main() {
+            let mut score: bcd<4> = 995;
+            score = score +% (17 as bcd<4>);
+            let raw: u16 = score as u16;
+            SCORE_OUT[0] = (raw & 0xFFu16) as u8;
+            SCORE_OUT[1] = (raw >> 8u16) as u8;
+        }
+    "#;
+    let (out, vm) = compile_and_run_nes(src, true);
+    assert!(
+        !out.asm_listing.to_ascii_lowercase().contains("sed"),
+        "RP2A03 BCD must not use SED"
+    );
+    let score = (vm.ram[0x0420] as u16) | ((vm.ram[0x0421] as u16) << 8);
+    assert_eq!(score, 1012);
+}
+
+#[test]
+fn rp2a03_e2e_ppu_oam_mmio_nmi_and_state_machine() {
+    let src = r#"
+        target famicom : mos6502(rp2a03) {
+            space ZeroPage @ 0x0000..0x00FF;
+            stack HwStack  @ 0x0100..0x01FF;
+            space OamRam   @ 0x0200..0x02FF;
+            space Ram      @ 0x0300..0x07FF;
+            space PrgRom   @ 0x8000..0xFFFF;
+
+            interrupt_controller NesInt {
+                disable => asm!("sei");
+                enable  => asm!("cli");
+                source Nmi @ vector(0xFFFA);
+            }
+        }
+
+        volatile static mut PPUCTRL: u8 @ 0x2000;
+        volatile static mut OAMDMA:  u8 @ 0x4014;
+        #[space(OamRam)] static mut OAM_BUF: [u8; 4] @ 0x0200;
+        static mut NMI_COUNT: u8 @ 0x0440;
+        static mut RESULT: u8 @ 0x0441;
+
+        machine Phase {
+            state Title { ticks: u8 }
+            state Play  { score: u8 }
+
+            transitions {
+                Title -> Play;
+            }
+
+            on Title {
+                fn step(&mut self) -> u8 {
+                    self.ticks = self.ticks +% 1u8;
+                    if self.ticks >= 2u8 {
+                        goto Play { score: 42u8 };
+                    }
+                    self.ticks
+                }
+            }
+
+            on Play {
+                fn step(&mut self) -> u8 {
+                    self.score = self.score +% 1u8;
+                    self.score
+                }
+            }
+        }
+
+        static mut GAME: Phase = Phase::Title { ticks: 0u8 };
+
+        #[interrupt(Nmi)]
+        fn on_nmi() {
+            NMI_COUNT = NMI_COUNT +% 1u8;
+            OAMDMA = 0x02u8;
+        }
+
+        pub fn main() {
+            OAM_BUF[0] = 0x55u8;
+            OAM_BUF[1] = 0xAAu8;
+            PPUCTRL = 0x80u8;
+            let _a: u8 = GAME.step();
+            let _b: u8 = GAME.step();
+            RESULT = GAME.step(); // Play.score -> 43
+        }
+    "#;
+    let (out, mut vm) = compile_and_run_nes(src, true);
+    assert_eq!(vm.ram[0x0441], 43);
+    assert_eq!(vm.ppu_writes, vec![(0x2000, 0x80)]);
+
+    // Trigger an NMI on the VM and run until RTI returns back to halt loop.
+    vm.trigger_nmi();
+    let stop = vm.run(10_000);
+    assert!(matches!(stop, StopReason::HaltLoop(_)));
+    assert_eq!(vm.ram[0x0440], 1, "NMI handler must increment NMI_COUNT");
+    assert_eq!(vm.oam[0], 0x55, "OAM DMA must copy OAM_BUF[0]");
+    assert_eq!(vm.oam[1], 0xAA, "OAM DMA must copy OAM_BUF[1]");
+    assert!(out.max_stack_bytes <= 256);
+}
+
+#[test]
+fn rp2a03_e2e_uxrom_mapper2_bank_switching_via_aun_link_vma_lma() {
+    // Build a 3-bank UxROM (Mapper 2, 48KB -> 4x16KB = 64KB PRG) image via aun-link:
+    // - Bank 0 (VMA $8000, LMA 0x0000): data byte 0x11
+    // - Bank 1 (VMA $8000, LMA 0x4000): data byte 0x22
+    // - Fixed Bank 3 (VMA $C000, LMA 0xC000): switches bank 0 -> reads $8000 -> stores $0300,
+    //   switches bank 1 -> reads $8000 -> stores $0301, then halts.
+    let mut bank0 = aun_link::RelocObject::new("bank0.o", aun_link::Arch::Mos6502);
+    let mut b0_sec = aun_link::Section::progbits(".bank0", vec![0x11]);
+    b0_sec.bank = Some("PrgBank0".into());
+    b0_sec.fixed_addr = Some(0x8000);
+    bank0.sections.push(b0_sec);
+
+    let mut bank1 = aun_link::RelocObject::new("bank1.o", aun_link::Arch::Mos6502);
+    let mut b1_sec = aun_link::Section::progbits(".bank1", vec![0x22]);
+    b1_sec.bank = Some("PrgBank1".into());
+    b1_sec.fixed_addr = Some(0x8000);
+    bank1.sections.push(b1_sec);
+
+    // Fixed bank code at $C000:
+    //   LDA #$00; STA $8000; LDA $8000; STA $0300
+    //   LDA #$01; STA $8000; LDA $8000; STA $0301
+    //   halt: JMP halt ($C014)
+    let fixed_code = vec![
+        0xA9, 0x00, 0x8D, 0x00, 0x80, 0xAD, 0x00, 0x80, 0x8D, 0x00, 0x03, // bank 0 -> $0300
+        0xA9, 0x01, 0x8D, 0x00, 0x80, 0xAD, 0x00, 0x80, 0x8D, 0x01, 0x03, // bank 1 -> $0301
+        0x4C, 0x16, 0xC0, // JMP $C016 (self)
+    ];
+    let mut fixed = aun_link::RelocObject::new("fixed.o", aun_link::Arch::Mos6502);
+    let mut fx_sec = aun_link::Section::progbits(".text", fixed_code);
+    fx_sec.bank = Some("PrgFixed".into());
+    fx_sec.fixed_addr = Some(0xC000);
+    fixed.sections.push(fx_sec);
+
+    let mut vecs =
+        aun_link::Section::progbits(".vectors", vec![0x16, 0xC0, 0x00, 0xC0, 0x16, 0xC0]);
+    vecs.bank = Some("PrgFixed".into());
+    vecs.fixed_addr = Some(0xFFFA);
+    fixed.sections.push(vecs);
+
+    let mut r_b0 = aun_link::MemoryRegion::new("PrgBank0", 0x8000, 0xBFFF);
+    r_b0.lma_base = Some(0x0000);
+    let mut r_b1 = aun_link::MemoryRegion::new("PrgBank1", 0x8000, 0xBFFF);
+    r_b1.lma_base = Some(0x4000);
+    let mut r_fx = aun_link::MemoryRegion::new("PrgFixed", 0xC000, 0xFFFF);
+    r_fx.lma_base = Some(0xC000);
+
+    let cfg = aun_link::LinkConfig {
+        arch: aun_link::Arch::Mos6502,
+        regions: vec![r_b0, r_b1, r_fx],
+        default_region: "PrgFixed".into(),
+        entry_symbol: None,
+    };
+    let linked = aun_link::link_objects(&[bank0, bank1, fixed], &cfg).expect("link UxROM");
+    let hdr = aun_link::NesHeaderConfig {
+        mapper: 2, // UxROM
+        prg_rom_16k_banks: 4,
+        chr_rom_8k_banks: 0,
+        mirroring: aun_link::NesMirroring::Horizontal,
+        battery: false,
+        nes2: false,
+        prg_base_lma: 0x0000,
+    };
+    let nes = aun_link::to_nes_rom(&linked, &hdr).expect("pack UxROM .nes");
+    assert_eq!(nes.len(), 16 + 4 * 16384);
+
+    let mut vm = Mos6502Vm::new(Mos6502Variant::Rp2a03);
+    vm.load_nes(&nes).expect("load UxROM .nes");
+    let stop = vm.run(10_000);
+    assert!(matches!(stop, StopReason::HaltLoop(_)));
+    assert_eq!(vm.ram[0x0300], 0x11, "read from UxROM PRG bank 0");
+    assert_eq!(vm.ram[0x0301], 0x22, "read from UxROM PRG bank 1");
+}
+
+#[test]
+fn rp2a03_e2e_example_famicom_nrom_boots_uploads_ppu_and_animates_over_nmi() {
+    let src = include_str!("../../../examples/famicom_nrom.aun");
+    let prog = aun_front::compile_str(0, src).expect("front-end compile famicom_nrom.aun");
+    let mut opts = CompileOptions::release();
+    opts.nes_header = Some(aun_link::NesHeaderConfig::nrom_32k(0));
+    let out = compile_mos6502(&prog, opts).expect("mos6502 compile famicom_nrom.aun");
+    let nes = out.nes_rom.as_ref().expect("nes_rom");
+
+    let mut vm = Mos6502Vm::new(Mos6502Variant::Rp2a03);
+    vm.load_nes(nes).expect("load famicom_nrom.nes");
+
+    // Boot through PPU init into main loop (waiting for NMI_READY).
+    let _ = vm.run(1_000_000);
+    assert!(
+        vm.ppu_writes.len() > 1000,
+        "expected CHR-RAM + palette + nametable PPU uploads, got {}",
+        vm.ppu_writes.len()
+    );
+
+    // Run 5 VBlank NMI frames and verify OAM DMA updates the hero sprite position.
+    let mut hero_xs = Vec::new();
+    for _ in 0..5 {
+        vm.trigger_nmi();
+        let _ = vm.run(30_000);
+        hero_xs.push(vm.oam[3]); // Sprite 0 X
+    }
+    assert_eq!(vm.oam[1], 0x02, "Hero sprite tile should be 0x02");
+    assert_eq!(vm.oam[5], 0x03, "Star sprite tile should be 0x03");
+    assert!(
+        hero_xs.last().unwrap() > hero_xs.first().unwrap(),
+        "Hero X should advance across NMI frames: {hero_xs:?}"
+    );
+}

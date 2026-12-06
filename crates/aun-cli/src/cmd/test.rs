@@ -147,4 +147,3 @@ pub(crate) fn cmd_test(args: &[String]) -> ExitCode {
         ExitCode::FAILURE
     }
 }
-

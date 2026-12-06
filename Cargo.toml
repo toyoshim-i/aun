@@ -4,20 +4,24 @@ members = [
     "crates/aun-front",
     "crates/aun-ir",
     "crates/aun-interp",
+    "crates/aun-link",
     "crates/aun-z80",
     "crates/aun-mcs51",
+    "crates/aun-6502",
     "crates/aun-cli",
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.9.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-description = "Aun systems programming language and Z80 compiler toolchain"
+description = "Aun systems programming language and multi-ISA 8-bit compiler toolchain (Z80, MCS-51, MOS 6502 / RP2A03)"
 
 [workspace.dependencies]
 aun-front = { path = "crates/aun-front" }
 aun-ir = { path = "crates/aun-ir" }
 aun-interp = { path = "crates/aun-interp" }
+aun-link = { path = "crates/aun-link" }
 aun-z80 = { path = "crates/aun-z80" }
 aun-mcs51 = { path = "crates/aun-mcs51" }
+aun-6502 = { path = "crates/aun-6502" }

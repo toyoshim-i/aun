@@ -6,9 +6,7 @@ use crate::config::{
 };
 use crate::diag::{MessageFormat, compile_files_with_fmt, parse_message_format};
 use crate::docs;
-use crate::output::{
-    format_layout_inc, format_manifest_json, format_sym_file, overlay_file_stem,
-};
+use crate::output::{format_layout_inc, format_manifest_json, format_sym_file, overlay_file_stem};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -365,8 +363,7 @@ fn resolve_entry_fn(program: &mut aun_ir::IrProgram, entry_name: &str) -> Result
         .functions
         .iter()
         .find(|f| {
-            !f.is_test
-                && (f.name == entry_name || f.export_name.as_deref() == Some(entry_name))
+            !f.is_test && (f.name == entry_name || f.export_name.as_deref() == Some(entry_name))
         })
         .ok_or_else(|| format!("entry_fn `{entry_name}` not found in program"))?;
     if let Some(prev_id) = program.entry_fn
@@ -433,6 +430,7 @@ fn build_mcs51(
     }
     let bin_path = out_dir.join(format!("{stem}.bin"));
     let ihx_path = out_dir.join(format!("{stem}.ihx"));
+    let elf_path = out_dir.join(format!("{stem}.elf"));
     let asm_path = out_dir.join(format!("{stem}.asm"));
     let sym_path = out_dir.join(format!("{stem}.sym"));
     let mut sym_txt = String::new();
@@ -444,6 +442,7 @@ fn build_mcs51(
     for (file_path, bytes) in [
         (&bin_path, out.resident_bin.as_slice()),
         (&ihx_path, out.intel_hex.as_bytes()),
+        (&elf_path, out.elf_bytes.as_slice()),
         (&asm_path, out.asm_listing.as_bytes()),
         (&sym_path, sym_txt.as_bytes()),
     ] {
@@ -462,6 +461,96 @@ fn build_mcs51(
     );
     println!("  ihx: {}", ihx_path.display());
     println!("  bin: {}", bin_path.display());
+    println!("  elf: {}", elf_path.display());
+    println!("  asm: {}", asm_path.display());
+    println!("  sym: {}", sym_path.display());
+    ExitCode::SUCCESS
+}
+
+fn build_mos6502(
+    program: &aun_ir::IrProgram,
+    opts: &aun_z80::CompileOptions,
+    release: bool,
+    code_origin_override: Option<u16>,
+    out_dir: &Path,
+    stem: &str,
+) -> ExitCode {
+    let mut m65_opts = if release {
+        aun_6502::CompileOptions::release()
+    } else {
+        aun_6502::CompileOptions::debug()
+    };
+    m65_opts.check_bounds = opts.check_bounds;
+    m65_opts.check_transitions = opts.check_transitions;
+    m65_opts.check_overflow = opts.check_overflow;
+    m65_opts.check_bank = opts.check_bank;
+    m65_opts.check_asserts = opts.check_asserts;
+    m65_opts.check_range = opts.check_range;
+    if let Some(addr) = code_origin_override {
+        m65_opts.code_origin = addr;
+    }
+    // Emit an iNES NROM `.nes` image automatically when targeting `mos6502(rp2a03)`.
+    if matches!(
+        program.target.as_ref().and_then(|t| t.resolved_cpu().ok()),
+        Some(aun_ir::TargetCpu::Mos6502(aun_ir::Mos6502Variant::Rp2a03))
+    ) {
+        m65_opts.nes_header = Some(aun_link::NesHeaderConfig::nrom_32k(0));
+    }
+    let out = match aun_6502::compile_mos6502(program, m65_opts) {
+        Ok(o) => o,
+        Err(err) => {
+            docs::print_backend_error(&err);
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Err(e) = ensure_out_dir(out_dir) {
+        eprintln!("error: {e}");
+        return ExitCode::FAILURE;
+    }
+    let bin_path = out_dir.join(format!("{stem}.bin"));
+    let elf_path = out_dir.join(format!("{stem}.elf"));
+    let asm_path = out_dir.join(format!("{stem}.asm"));
+    let sym_path = out_dir.join(format!("{stem}.sym"));
+    let mut sym_txt = String::new();
+    let mut syms: Vec<(&String, &u16)> = out.symbols.iter().collect();
+    syms.sort_by(|a, b| a.1.cmp(b.1).then_with(|| a.0.cmp(b.0)));
+    for (name, addr) in syms {
+        sym_txt.push_str(&format!("{addr:04X} {name}\n"));
+    }
+    for (file_path, bytes) in [
+        (&bin_path, out.resident_bin.as_slice()),
+        (&elf_path, out.elf_bytes.as_slice()),
+        (&asm_path, out.asm_listing.as_bytes()),
+        (&sym_path, sym_txt.as_bytes()),
+    ] {
+        if let Err(e) = write_output_file(file_path, bytes) {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    }
+    let nes_path = if let Some(ref nes) = out.nes_rom {
+        let p = out_dir.join(format!("{stem}.nes"));
+        if let Err(e) = write_output_file(&p, nes) {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+        Some(p)
+    } else {
+        None
+    };
+    println!(
+        "aun build (mos6502/{:?}): {} bytes (ZP {} B, RAM {} B, max stack {} B)",
+        out.variant,
+        out.resident_bin.len(),
+        out.zp_bytes,
+        out.ram_bytes,
+        out.max_stack_bytes
+    );
+    if let Some(p) = nes_path {
+        println!("  nes: {}", p.display());
+    }
+    println!("  bin: {}", bin_path.display());
+    println!("  elf: {}", elf_path.display());
     println!("  asm: {}", asm_path.display());
     println!("  sym: {}", sym_path.display());
     ExitCode::SUCCESS
@@ -618,6 +707,7 @@ fn build_z80_bin(
     }
 
     let bin_path = parsed.out_dir.join(format!("{stem}.bin"));
+    let elf_path = parsed.out_dir.join(format!("{stem}.elf"));
     let asm_path = parsed.out_dir.join(format!("{stem}.asm"));
     let sym_path = parsed.out_dir.join(format!("{stem}.sym"));
     let manifest_path = parsed.out_dir.join(format!("{stem}.manifest.json"));
@@ -627,6 +717,7 @@ fn build_z80_bin(
 
     for (file_path, bytes) in [
         (&bin_path, out.resident_bin.as_slice()),
+        (&elf_path, out.elf_bytes.as_slice()),
         (&asm_path, out.asm_listing.as_bytes()),
         (&sym_path, sym_content.as_bytes()),
         (&manifest_path, manifest_content.as_bytes()),
@@ -649,7 +740,8 @@ fn build_z80_bin(
     }
     let inc_path = if !out.asm_layout_equates.is_empty() {
         let p = parsed.out_dir.join(format!("{stem}.layout.inc"));
-        if let Err(e) = write_output_file(&p, format_layout_inc(&out.asm_layout_equates).as_bytes()) {
+        if let Err(e) = write_output_file(&p, format_layout_inc(&out.asm_layout_equates).as_bytes())
+        {
             eprintln!("error: {e}");
             return ExitCode::FAILURE;
         }
@@ -728,8 +820,25 @@ pub(crate) fn cmd_build(args: &[String]) -> ExitCode {
             stem,
         );
     }
+    if target_arch == aun_ir::TargetArch::Mos6502 {
+        return build_mos6502(
+            &program,
+            &parsed.opts,
+            parsed.release,
+            parsed.code_origin_override,
+            &parsed.out_dir,
+            stem,
+        );
+    }
     if parsed.sdasz80_format {
         return build_sdasz80(&program, &parsed.opts, &parsed.out_dir, stem);
     }
-    build_z80_bin(&src, &path, &mut program, &parsed, parsed.opts.clone(), stem)
+    build_z80_bin(
+        &src,
+        &path,
+        &mut program,
+        &parsed,
+        parsed.opts.clone(),
+        stem,
+    )
 }
