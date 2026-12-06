@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/assets/aun-icon.png" alt="Aun — Z80 Systems Programming Language" width="160" />
+  <img src="docs/assets/aun-icon.png" alt="Aun — Retro & Embedded Systems Programming Language" width="160" />
 </p>
 
 # Aun
@@ -28,7 +28,7 @@
 - **Static RAM Overlay (*Uchiguri*)**: Whole-program call-graph and state-tree interference analysis assigns non-overlapping static RAM addresses without stack frames.
 - **Guaranteed Stack Bound**: With no stack frames, the stack only holds return addresses, register saves and interrupt entry, so the compiler proves the program's worst-case stack depth at compile time from the code it finally emits, including interrupt priorities that can nest, and fails the build if it exceeds the target's declared `stack` region. Recursion is rejected unless bounded via `#[reentrant(max_depth = N)]`. External assembly routines can declare explicit `#[stack(N)]` contracts.
 - **Hardware-Aware Target Definitions**: Declarative CPU variants (`target <name> : <arch>(<variant>)`), memory spaces (flat/banked Z80 spaces, Harvard MCS-51 `Data`/`IData`/`XData`/`Code`, or MOS 6502 `ZeroPage`/`Ram`/`PrgRom`), bank groups, interrupt controllers, and code overlay slots checked at compile time.
-- **Integrated Toolchain**: Written in Rust with a built-in IR interpreter (`aun test`), whole-program optimizing Z80 (`aun-z80`), MCS-51 (`aun-mcs51`), MOS 6502 / RP2A03 / HuC6280 (`aun-6502`), WDC 65C816 / 5A22 (`aun-65816`), and Sony SPC700 (`aun-spc700`) backends, shared ELF32 linker & image converters (`aun-link`: `.elf`, flat `.bin`, relocatable SDASZ80, Intel HEX `.ihx`, iNES / NES 2.0 `.nes`, PC Engine HuCard `.pce`, SNES LoROM `.sfc`, and `.spc`), and built-in lightweight test VMs for all five ISAs.
+- **Integrated Toolchain**: Written in Rust with a built-in IR interpreter (`aun test`), whole-program optimizing Z80 (`aun-z80`), MCS-51 (`aun-mcs51`), MOS 6502 / RP2A03 / HuC6280 (`aun-6502`), WDC 65C816 / 5A22 (`aun-65816`), Sony SPC700 (`aun-spc700`), and Motorola 68000 (`aun-m68k`) backends, shared ELF32 linker & image converters (`aun-link`: `.elf`, flat `.bin`, relocatable SDASZ80, Intel HEX `.ihx`, iNES / NES 2.0 `.nes`, PC Engine HuCard `.pce`, SNES LoROM `.sfc`, `.spc`, and Mega Drive `.md`), and built-in lightweight test VMs for all six ISAs.
 
 ## Documentation
 
@@ -41,7 +41,7 @@
 - [Common Linker & ELF32 Interchange](docs/linker-and-elf.md) — Post-WPO compile/link separation (`aun-link`), ELF32 `ET_REL`/`ET_EXEC`, and `.bin`/`.ihx`/`.nes` converters
 - [Z80 Backend & Assembler Specification v0.1](docs/z80-backend.md) — WPO-ABI, Z80 codegen, built-in SDASZ80-compatible assembler, linker, and T-state estimator
 - [MCS-51 / WCH CH559 Backend Specification v0.1](docs/mcs51-backend.md) — E8051 1T codegen, Harvard pointer-space inference, *Uchiguri* IRAM/XData layout, and built-in Intel HEX assembler
-- [MOS 6502 / Famicom (RP2A03) Backend Specification v0.1](docs/mos6502-backend.md) — MOS 6502 / RP2A03 codegen, unified Zero Page / RAM *Uchiguri* layout, built-in assembler, and Famicom NROM/mapper `.nes` packaging
+- [MOS 6502 / Famicom (RP2A03) / PC Engine (HuC6280) Backend Specification v0.1](docs/mos6502-backend.md) — MOS 6502 / RP2A03 / HuC6280 codegen, unified Zero Page / RAM *Uchiguri* layout, built-in assembler, and `.nes` / `.pce` packaging
 - [WDC 65C816 / Super Famicom (Ricoh 5A22) Backend Specification v0.1](docs/wdc65816-backend.md) — Native-mode 65C816 codegen, Direct Page / WRAM *Uchiguri* layout, built-in assembler, and SNES LoROM `.sfc` packaging
 - [Sony SPC700 / SNES S-SMP Backend Specification v0.1](docs/spc700-backend.md) — SPC700 codegen with hardware `MUL YA` / `DIV YA, X`, Direct Page / ARAM *Uchiguri* layout, built-in assembler, and `.spc` audio output
 - [Motorola 68000 Backend Specification v0.1](docs/m68k-backend.md) — Big-endian 68000 codegen, 32-bit address space, even-aligned *Uchiguri* RAM layout, built-in assembler, and `--format md` Mega Drive ROM packaging
