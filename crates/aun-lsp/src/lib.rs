@@ -13,11 +13,13 @@
 // (including `lsp_types::WorkspaceEdit::changes`).
 #![allow(clippy::mutable_key_type)]
 
+pub mod codelens;
 pub mod completion;
 pub mod diagnostics;
 pub mod hints;
 pub mod position;
 pub mod project;
+pub mod refactor;
 pub mod semantic_tokens;
 pub mod symbols;
 
@@ -30,16 +32,17 @@ use lsp_types::notification::{
     Notification as _, PublishDiagnostics,
 };
 use lsp_types::request::{
-    CodeActionRequest, Completion, DocumentSymbolRequest, GotoDefinition, HoverRequest,
-    SemanticTokensFullRequest, SignatureHelpRequest,
+    CodeActionRequest, CodeLensRequest, Completion, DocumentSymbolRequest, GotoDefinition,
+    HoverRequest, InlayHintRequest, References, Rename, SemanticTokensFullRequest,
+    SignatureHelpRequest,
 };
 use lsp_types::{
-    CodeActionKind, CodeActionOptions, CodeActionProviderCapability, CompletionOptions,
-    CompletionResponse, DocumentSymbolResponse, GotoDefinitionResponse, Hover, HoverContents,
-    HoverProviderCapability, InitializeParams, Location, MarkupContent, MarkupKind, OneOf,
-    PublishDiagnosticsParams, SemanticTokensFullOptions, SemanticTokensOptions,
+    CodeActionKind, CodeActionOptions, CodeActionProviderCapability, CodeLens, CodeLensOptions,
+    CompletionOptions, CompletionResponse, DocumentSymbolResponse, GotoDefinitionResponse, Hover,
+    HoverContents, HoverProviderCapability, InitializeParams, InlayHint, Location, MarkupContent,
+    MarkupKind, OneOf, PublishDiagnosticsParams, SemanticTokensFullOptions, SemanticTokensOptions,
     SemanticTokensResult, SemanticTokensServerCapabilities, ServerCapabilities, SignatureHelp,
-    SignatureHelpOptions, TextDocumentSyncCapability, TextDocumentSyncKind, Uri,
+    SignatureHelpOptions, TextDocumentSyncCapability, TextDocumentSyncKind, Uri, WorkspaceEdit,
 };
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
@@ -315,6 +318,71 @@ impl ServerState {
         let tokens = semantic_tokens::compute_semantic_tokens(file_id, src, &snap.symbols);
         Some(SemanticTokensResult::Tokens(tokens))
     }
+
+    pub fn references(
+        &self,
+        uri: &Uri,
+        pos: lsp_types::Position,
+        include_declaration: bool,
+    ) -> Option<Vec<Location>> {
+        let (snap, path) = self.snapshot_for_uri(uri)?;
+        let (file_id, src) = self.find_file_id_and_src(snap, &path)?;
+        let offset = position::position_to_byte_offset(src, pos);
+        let (ident, _, _) = position::ident_at_offset(src, offset)?;
+        let locs = refactor::find_references(
+            &snap.analyzed.parsed_files,
+            &snap.analyzed.source_map,
+            uri,
+            file_id,
+            offset,
+            ident,
+            include_declaration,
+        );
+        (!locs.is_empty()).then_some(locs)
+    }
+
+    pub fn rename(
+        &self,
+        uri: &Uri,
+        pos: lsp_types::Position,
+        new_name: &str,
+    ) -> Option<WorkspaceEdit> {
+        let (snap, path) = self.snapshot_for_uri(uri)?;
+        let (file_id, src) = self.find_file_id_and_src(snap, &path)?;
+        let offset = position::position_to_byte_offset(src, pos);
+        let (ident, _, _) = position::ident_at_offset(src, offset)?;
+        refactor::rename_symbol(
+            &snap.analyzed.parsed_files,
+            &snap.analyzed.source_map,
+            uri,
+            file_id,
+            offset,
+            ident,
+            new_name,
+        )
+    }
+
+    pub fn inlay_hints(&self, uri: &Uri, range: lsp_types::Range) -> Option<Vec<InlayHint>> {
+        let (snap, path) = self.snapshot_for_uri(uri)?;
+        let (file_id, src) = self.find_file_id_and_src(snap, &path)?;
+        Some(refactor::inlay_hints(
+            &snap.analyzed.parsed_files,
+            file_id,
+            src,
+            range,
+        ))
+    }
+
+    pub fn code_lens(&self, uri: &Uri) -> Option<Vec<CodeLens>> {
+        let (snap, path) = self.snapshot_for_uri(uri)?;
+        let (file_id, src) = self.find_file_id_and_src(snap, &path)?;
+        Some(codelens::code_lenses(
+            &snap.analyzed.parsed_files,
+            file_id,
+            src,
+            &path,
+        ))
+    }
 }
 
 /// Start the Aun LSP server over stdio and run until client shutdown.
@@ -347,6 +415,12 @@ pub fn run_stdio(docs: Box<dyn DocProvider>) -> Result<(), Box<dyn Error + Sync 
                 work_done_progress_options: Default::default(),
             },
         )),
+        references_provider: Some(OneOf::Left(true)),
+        rename_provider: Some(OneOf::Left(true)),
+        inlay_hint_provider: Some(OneOf::Left(true)),
+        code_lens_provider: Some(CodeLensOptions {
+            resolve_provider: Some(false),
+        }),
         ..Default::default()
     })?;
 
@@ -457,6 +531,50 @@ fn handle_request(
     let req = match cast_req::<SemanticTokensFullRequest>(req) {
         Ok((id, params)) => {
             let result = state.semantic_tokens_full(&params.text_document.uri);
+            send_ok(connection, id, result)?;
+            return Ok(());
+        }
+        Err(ExtractError::MethodMismatch(req)) => req,
+        Err(err @ ExtractError::JsonError { .. }) => return Err(err.into()),
+    };
+
+    let req = match cast_req::<References>(req) {
+        Ok((id, params)) => {
+            let uri = &params.text_document_position.text_document.uri;
+            let pos = params.text_document_position.position;
+            let result = state.references(uri, pos, params.context.include_declaration);
+            send_ok(connection, id, result)?;
+            return Ok(());
+        }
+        Err(ExtractError::MethodMismatch(req)) => req,
+        Err(err @ ExtractError::JsonError { .. }) => return Err(err.into()),
+    };
+
+    let req = match cast_req::<Rename>(req) {
+        Ok((id, params)) => {
+            let uri = &params.text_document_position.text_document.uri;
+            let pos = params.text_document_position.position;
+            let result = state.rename(uri, pos, &params.new_name);
+            send_ok(connection, id, result)?;
+            return Ok(());
+        }
+        Err(ExtractError::MethodMismatch(req)) => req,
+        Err(err @ ExtractError::JsonError { .. }) => return Err(err.into()),
+    };
+
+    let req = match cast_req::<InlayHintRequest>(req) {
+        Ok((id, params)) => {
+            let result = state.inlay_hints(&params.text_document.uri, params.range);
+            send_ok(connection, id, result)?;
+            return Ok(());
+        }
+        Err(ExtractError::MethodMismatch(req)) => req,
+        Err(err @ ExtractError::JsonError { .. }) => return Err(err.into()),
+    };
+
+    let req = match cast_req::<CodeLensRequest>(req) {
+        Ok((id, params)) => {
+            let result = state.code_lens(&params.text_document.uri);
             send_ok(connection, id, result)?;
             return Ok(());
         }
@@ -762,5 +880,69 @@ pub fn main() {
             panic!("expected semantic tokens");
         };
         assert!(!sem.data.is_empty());
+    }
+
+    #[test]
+    fn references_rename_inlay_hints_and_codelens() {
+        let uri = Uri::from_str("file:///tmp/aun_lsp_test_stage4.aun").unwrap();
+        let src = "\
+extern \"asm\" {
+    fn putc(ch: u8 in A) clobbers(AF);
+}
+
+fn foo(val: u8) -> u8 {
+    let doubled = val +% val;
+    unsafe { putc(doubled); }
+    doubled
+}
+
+#[test]
+fn test_foo() {
+    let val: u8 = foo(3u8);
+    assert!(val == 6u8);
+}
+";
+        let mut state = ServerState::new(Box::new(MockDocs));
+        let _ = state.open_document(uri.clone(), src.to_string());
+
+        // Local references for `val` inside `foo` (line 5) must NOT include `val` in `test_foo`.
+        let refs = state
+            .references(&uri, Position::new(5, 19), true)
+            .expect("references for local `val`");
+        assert_eq!(refs.len(), 3, "refs: {refs:?}");
+        assert!(refs.iter().all(|loc| loc.range.start.line <= 7));
+
+        // Rename `foo` across both functions.
+        let edit = state
+            .rename(&uri, Position::new(4, 4), "bar")
+            .expect("rename edit");
+        let edits = edit.changes.unwrap().remove(&uri).unwrap();
+        assert_eq!(edits.len(), 2, "edits: {edits:?}");
+        assert!(edits.iter().all(|e| e.new_text == "bar"));
+
+        // Inlay hints should include `ch[A]:` for `putc(doubled)`.
+        let hints = state
+            .inlay_hints(
+                &uri,
+                lsp_types::Range::new(Position::new(0, 0), Position::new(20, 0)),
+            )
+            .expect("inlay hints");
+        assert!(
+            hints.iter().any(|h| matches!(
+                &h.label,
+                lsp_types::InlayHintLabel::String(s) if s == "ch[A]:"
+            )),
+            "expected register inlay hint, got: {hints:?}"
+        );
+
+        // CodeLens should include `▶ Run aun test` on `test_foo`.
+        let lenses = state.code_lens(&uri).expect("code lenses");
+        assert!(
+            lenses.iter().any(|l| l
+                .command
+                .as_ref()
+                .is_some_and(|c| c.command == "aun.runTest")),
+            "expected aun.runTest codelens, got: {lenses:?}"
+        );
     }
 }
