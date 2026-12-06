@@ -13,9 +13,12 @@
 // (including `lsp_types::WorkspaceEdit::changes`).
 #![allow(clippy::mutable_key_type)]
 
+pub mod completion;
 pub mod diagnostics;
+pub mod hints;
 pub mod position;
 pub mod project;
+pub mod semantic_tokens;
 pub mod symbols;
 
 pub use diagnostics::{DocProvider, NullDocProvider, RuleDoc};
@@ -26,12 +29,17 @@ use lsp_types::notification::{
     DidChangeTextDocument, DidCloseTextDocument, DidOpenTextDocument, DidSaveTextDocument,
     Notification as _, PublishDiagnostics,
 };
-use lsp_types::request::{CodeActionRequest, DocumentSymbolRequest, GotoDefinition, HoverRequest};
+use lsp_types::request::{
+    CodeActionRequest, Completion, DocumentSymbolRequest, GotoDefinition, HoverRequest,
+    SemanticTokensFullRequest, SignatureHelpRequest,
+};
 use lsp_types::{
-    CodeActionKind, CodeActionOptions, CodeActionProviderCapability, DocumentSymbolResponse,
-    GotoDefinitionResponse, HoverProviderCapability, InitializeParams, OneOf,
-    PublishDiagnosticsParams, ServerCapabilities, TextDocumentSyncCapability, TextDocumentSyncKind,
-    Uri,
+    CodeActionKind, CodeActionOptions, CodeActionProviderCapability, CompletionOptions,
+    CompletionResponse, DocumentSymbolResponse, GotoDefinitionResponse, Hover, HoverContents,
+    HoverProviderCapability, InitializeParams, Location, MarkupContent, MarkupKind, OneOf,
+    PublishDiagnosticsParams, SemanticTokensFullOptions, SemanticTokensOptions,
+    SemanticTokensResult, SemanticTokensServerCapabilities, ServerCapabilities, SignatureHelp,
+    SignatureHelpOptions, TextDocumentSyncCapability, TextDocumentSyncKind, Uri,
 };
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
@@ -118,12 +126,17 @@ impl ServerState {
         // Analyze with `include_cfg_test = true` so `#[test]` and `#[cfg(test)]`
         // blocks also receive full diagnostics and navigation in the editor.
         let analyzed = analyze_files_with_overrides(&path_refs, &self.open_docs, true);
-        let grouped = diagnostics::to_lsp_diagnostics(
+        let mut grouped = diagnostics::to_lsp_diagnostics(
             &analyzed.diagnostics,
             &analyzed.source_map,
             uri,
             self.docs.as_ref(),
         );
+        for (hint_uri, hint_diags) in
+            hints::collect_best_practice_hints(&analyzed.parsed_files, &analyzed.source_map, uri)
+        {
+            grouped.entry(hint_uri).or_default().extend(hint_diags);
+        }
 
         let symbols = symbols::SymbolIndex::build(&analyzed.parsed_files);
         self.snapshots
@@ -207,9 +220,21 @@ impl ServerState {
         pos: lsp_types::Position,
     ) -> Option<GotoDefinitionResponse> {
         let (snap, path) = self.snapshot_for_uri(uri)?;
-        let (_, src) = self.find_file_id_and_src(snap, &path)?;
+        let (file_id, src) = self.find_file_id_and_src(snap, &path)?;
         let offset = position::position_to_byte_offset(src, pos);
         let (ident, _, _) = position::ident_at_offset(src, offset)?;
+
+        // Prefer enclosing local variable / parameter binding when present.
+        if let Some(local) =
+            symbols::find_local_binding(&snap.analyzed.parsed_files, file_id, offset, ident)
+        {
+            let range = position::span_to_range(src, local.span);
+            return Some(GotoDefinitionResponse::Scalar(Location::new(
+                uri.clone(),
+                range,
+            )));
+        }
+
         let locs = snap
             .symbols
             .definitions(ident, &snap.analyzed.source_map, uri);
@@ -220,11 +245,25 @@ impl ServerState {
         }
     }
 
-    pub fn hover(&self, uri: &Uri, pos: lsp_types::Position) -> Option<lsp_types::Hover> {
+    pub fn hover(&self, uri: &Uri, pos: lsp_types::Position) -> Option<Hover> {
         let (snap, path) = self.snapshot_for_uri(uri)?;
-        let (_, src) = self.find_file_id_and_src(snap, &path)?;
+        let (file_id, src) = self.find_file_id_and_src(snap, &path)?;
         let offset = position::position_to_byte_offset(src, pos);
         let (ident, _, _) = position::ident_at_offset(src, offset)?;
+
+        if let Some(local) =
+            symbols::find_local_binding(&snap.analyzed.parsed_files, file_id, offset, ident)
+        {
+            let md = format!("```aun\n{}\n```\n\n({})", local.signature, local.kind_label);
+            return Some(Hover {
+                contents: HoverContents::Markup(MarkupContent {
+                    kind: MarkupKind::Markdown,
+                    value: md,
+                }),
+                range: None,
+            });
+        }
+
         snap.symbols.hover(ident)
     }
 
@@ -249,6 +288,33 @@ impl ServerState {
             self.docs.as_ref(),
         )
     }
+
+    pub fn completion(&self, uri: &Uri, pos: lsp_types::Position) -> Option<CompletionResponse> {
+        let (snap, path) = self.snapshot_for_uri(uri)?;
+        let (file_id, src) = self.find_file_id_and_src(snap, &path)?;
+        let offset = position::position_to_byte_offset(src, pos);
+        Some(completion::complete(
+            &snap.analyzed.parsed_files,
+            &snap.symbols,
+            file_id,
+            src,
+            offset,
+        ))
+    }
+
+    pub fn signature_help(&self, uri: &Uri, pos: lsp_types::Position) -> Option<SignatureHelp> {
+        let (snap, path) = self.snapshot_for_uri(uri)?;
+        let (_, src) = self.find_file_id_and_src(snap, &path)?;
+        let offset = position::position_to_byte_offset(src, pos);
+        completion::signature_help(&snap.analyzed.parsed_files, src, offset)
+    }
+
+    pub fn semantic_tokens_full(&self, uri: &Uri) -> Option<SemanticTokensResult> {
+        let (snap, path) = self.snapshot_for_uri(uri)?;
+        let (file_id, src) = self.find_file_id_and_src(snap, &path)?;
+        let tokens = semantic_tokens::compute_semantic_tokens(file_id, src, &snap.symbols);
+        Some(SemanticTokensResult::Tokens(tokens))
+    }
 }
 
 /// Start the Aun LSP server over stdio and run until client shutdown.
@@ -264,6 +330,23 @@ pub fn run_stdio(docs: Box<dyn DocProvider>) -> Result<(), Box<dyn Error + Sync 
             code_action_kinds: Some(vec![CodeActionKind::QUICKFIX]),
             ..Default::default()
         })),
+        completion_provider: Some(CompletionOptions {
+            trigger_characters: Some(vec![".".to_string(), ":".to_string(), "#".to_string()]),
+            ..Default::default()
+        }),
+        signature_help_provider: Some(SignatureHelpOptions {
+            trigger_characters: Some(vec!["(".to_string(), ",".to_string()]),
+            retrigger_characters: None,
+            work_done_progress_options: Default::default(),
+        }),
+        semantic_tokens_provider: Some(SemanticTokensServerCapabilities::SemanticTokensOptions(
+            SemanticTokensOptions {
+                legend: semantic_tokens::legend(),
+                full: Some(SemanticTokensFullOptions::Bool(true)),
+                range: None,
+                work_done_progress_options: Default::default(),
+            },
+        )),
         ..Default::default()
     })?;
 
@@ -341,6 +424,40 @@ fn handle_request(
             let actions =
                 state.code_actions(&params.text_document.uri, &params.context.diagnostics);
             send_ok(connection, id, actions)?;
+            return Ok(());
+        }
+        Err(ExtractError::MethodMismatch(req)) => req,
+        Err(err @ ExtractError::JsonError { .. }) => return Err(err.into()),
+    };
+
+    let req = match cast_req::<Completion>(req) {
+        Ok((id, params)) => {
+            let uri = &params.text_document_position.text_document.uri;
+            let pos = params.text_document_position.position;
+            let result = state.completion(uri, pos);
+            send_ok(connection, id, result)?;
+            return Ok(());
+        }
+        Err(ExtractError::MethodMismatch(req)) => req,
+        Err(err @ ExtractError::JsonError { .. }) => return Err(err.into()),
+    };
+
+    let req = match cast_req::<SignatureHelpRequest>(req) {
+        Ok((id, params)) => {
+            let uri = &params.text_document_position_params.text_document.uri;
+            let pos = params.text_document_position_params.position;
+            let result = state.signature_help(uri, pos);
+            send_ok(connection, id, result)?;
+            return Ok(());
+        }
+        Err(ExtractError::MethodMismatch(req)) => req,
+        Err(err @ ExtractError::JsonError { .. }) => return Err(err.into()),
+    };
+
+    let req = match cast_req::<SemanticTokensFullRequest>(req) {
+        Ok((id, params)) => {
+            let result = state.semantic_tokens_full(&params.text_document.uri);
+            send_ok(connection, id, result)?;
             return Ok(());
         }
         Err(ExtractError::MethodMismatch(req)) => req,
@@ -469,8 +586,8 @@ mod tests {
                 markdown: format!("# {code}\nDetailed guide."),
             })
         }
-        fn guide_doc(&self, _topic: &str) -> Option<String> {
-            None
+        fn guide_doc(&self, topic: &str) -> Option<String> {
+            Some(format!("# Guide: {topic}\nBest practices for {topic}."))
         }
     }
 
@@ -536,7 +653,8 @@ pub fn main() {
         assert!(diags[0].message.contains("hint [E001]: Summary for E001"));
 
         let actions = state.code_actions(&uri, diags);
-        assert_eq!(actions.len(), 1);
+        // Should include both the E001 rule guide and the related long-form guide.
+        assert!(actions.len() >= 2, "actions: {actions:?}");
         let lsp_types::CodeActionOrCommand::CodeAction(ca) = &actions[0] else {
             panic!("expected CodeAction");
         };
@@ -547,5 +665,102 @@ pub fn main() {
         let cleared = state.change_document(uri.clone(), good_src.to_string());
         assert_eq!(cleared.len(), 1);
         assert!(cleared[0].diagnostics.is_empty());
+    }
+
+    #[test]
+    fn completion_signature_help_hints_local_nav_and_semantic_tokens() {
+        let uri = Uri::from_str("file:///tmp/aun_lsp_test_stage3.aun").unwrap();
+        let src = "\
+enum Mode { Idle, Active }
+
+struct Actor {
+    x: u8,
+    y: u8,
+}
+
+static mut ACTORS: [Actor; 8] = [Actor { x: 0u8, y: 0u8 }; 8];
+
+fn move_actor(a: &mut Actor, dx: u8) -> u8 {
+    let next_x: u8 = a.x +% dx;
+    next_x
+}
+
+pub fn main() {
+    let mut hero: Actor = Actor { x: 1u8, y: 2u8 };
+    let _r: u8 = move_actor(&mut hero, 3u8);
+    let _m: Mode = Mode::Idle;
+}
+";
+        let mut state = ServerState::new(Box::new(MockDocs));
+        let updates = state.open_document(uri.clone(), src.to_string());
+        let diags = &updates[0].diagnostics;
+
+        // Best-practice hint H001 should fire on `static mut ACTORS: [Actor; 8]`.
+        let h001 = diags
+            .iter()
+            .find(|d| d.code == Some(lsp_types::NumberOrString::String("H001".to_string())))
+            .expect("expected H001 hint for static mut struct array");
+        assert_eq!(h001.severity, Some(lsp_types::DiagnosticSeverity::HINT));
+        let hint_actions = state.code_actions(&uri, std::slice::from_ref(h001));
+        assert!(
+            hint_actions.iter().any(|a| match a {
+                lsp_types::CodeActionOrCommand::CodeAction(ca) =>
+                    ca.title.contains("idiomatic-aun"),
+                _ => false,
+            }),
+            "expected idiomatic-aun guide action, got: {hint_actions:?}"
+        );
+
+        // Dot completion on `a.` inside `move_actor` (line 10, right after `a.`).
+        let Some(CompletionResponse::Array(dot_items)) =
+            state.completion(&uri, Position::new(10, 23))
+        else {
+            panic!("expected completion array");
+        };
+        let dot_labels: Vec<&str> = dot_items.iter().map(|i| i.label.as_str()).collect();
+        assert!(dot_labels.contains(&"x"), "dot_labels: {dot_labels:?}");
+        assert!(dot_labels.contains(&"y"), "dot_labels: {dot_labels:?}");
+
+        // Path completion on `Mode::` (line 17, right after `Mode::`).
+        let Some(CompletionResponse::Array(path_items)) =
+            state.completion(&uri, Position::new(17, 25))
+        else {
+            panic!("expected path completion array");
+        };
+        let path_labels: Vec<&str> = path_items.iter().map(|i| i.label.as_str()).collect();
+        assert!(
+            path_labels.contains(&"Idle") && path_labels.contains(&"Active"),
+            "path_labels: {path_labels:?}"
+        );
+
+        // Signature help inside `move_actor(&mut hero, 3u8)` at 2nd argument (line 16, col 40).
+        let sig = state
+            .signature_help(&uri, Position::new(16, 40))
+            .expect("expected signature help");
+        assert_eq!(sig.active_parameter, Some(1));
+        assert!(sig.signatures[0].label.contains("fn move_actor"));
+
+        // Local variable Go to Definition & Hover on `next_x` (line 11, col 6).
+        let local_def = state
+            .goto_definition(&uri, Position::new(11, 6))
+            .expect("expected local definition for `next_x`");
+        let GotoDefinitionResponse::Scalar(loc) = local_def else {
+            panic!("expected scalar location");
+        };
+        assert_eq!(loc.range.start.line, 10);
+
+        let local_hover = state
+            .hover(&uri, Position::new(11, 6))
+            .expect("expected local hover for `next_x`");
+        let HoverContents::Markup(m) = local_hover.contents else {
+            panic!("expected markdown hover");
+        };
+        assert!(m.value.contains("let next_x: u8"), "hover: {}", m.value);
+
+        // Semantic tokens should be non-empty.
+        let Some(SemanticTokensResult::Tokens(sem)) = state.semantic_tokens_full(&uri) else {
+            panic!("expected semantic tokens");
+        };
+        assert!(!sem.data.is_empty());
     }
 }

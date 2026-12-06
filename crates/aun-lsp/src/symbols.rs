@@ -743,7 +743,7 @@ fn format_attrs(attrs: &[ast::Attr]) -> Option<String> {
     Some(format!("Attributes: {rendered}"))
 }
 
-fn format_fn_sig(f: &ast::FnDecl) -> String {
+pub fn format_fn_sig(f: &ast::FnDecl) -> String {
     let pub_kw = if f.is_pub { "pub " } else { "" };
     let unsafe_kw = if f.is_unsafe { "unsafe " } else { "" };
     let params = f
@@ -893,4 +893,155 @@ fn builtin_hover_doc(ident: &str) -> Option<&'static str> {
         }
         _ => return None,
     })
+}
+
+/// A local variable or function parameter visible at a given cursor offset.
+#[derive(Debug, Clone)]
+pub struct LocalBinding {
+    pub name: String,
+    pub kind_label: &'static str,
+    pub signature: String,
+    pub span: Span,
+}
+
+/// Find the innermost local variable or parameter matching `ident` visible at
+/// `(file_id, byte_offset)`.
+pub fn find_local_binding(
+    files: &[ast::File],
+    file_id: u16,
+    byte_offset: usize,
+    ident: &str,
+) -> Option<LocalBinding> {
+    for file in files {
+        if let Some(b) = find_local_in_items(&file.items, file_id, byte_offset, ident) {
+            return Some(b);
+        }
+    }
+    None
+}
+
+fn find_local_in_items(
+    items: &[ast::Item],
+    file_id: u16,
+    byte_offset: usize,
+    ident: &str,
+) -> Option<LocalBinding> {
+    for item in items {
+        match item {
+            ast::Item::Fn(f) => {
+                if let Some(b) = find_local_in_fn(f, file_id, byte_offset, ident) {
+                    return Some(b);
+                }
+            }
+            ast::Item::Impl(im) => {
+                for m in &im.methods {
+                    if let Some(b) = find_local_in_fn(m, file_id, byte_offset, ident) {
+                        return Some(b);
+                    }
+                }
+            }
+            ast::Item::Machine(m) => {
+                for meth in &m.methods {
+                    if let Some(b) = find_local_in_fn(meth, file_id, byte_offset, ident) {
+                        return Some(b);
+                    }
+                }
+                for on_blk in &m.on_blocks {
+                    for meth in &on_blk.methods {
+                        if let Some(b) = find_local_in_fn(meth, file_id, byte_offset, ident) {
+                            return Some(b);
+                        }
+                    }
+                }
+            }
+            ast::Item::Mod {
+                items: Some(inner), ..
+            } => {
+                if let Some(b) = find_local_in_items(inner, file_id, byte_offset, ident) {
+                    return Some(b);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn find_local_in_fn(
+    f: &ast::FnDecl,
+    file_id: u16,
+    byte_offset: usize,
+    ident: &str,
+) -> Option<LocalBinding> {
+    if f.span.file_id != file_id
+        || (f.span.start as usize) > byte_offset
+        || byte_offset > (f.span.end as usize)
+    {
+        return None;
+    }
+
+    // Prefer later `let`/loop bindings shadowing earlier parameters.
+    let mut found: Option<LocalBinding> = None;
+    for p in &f.params {
+        if p.name == ident {
+            found = Some(LocalBinding {
+                name: p.name.clone(),
+                kind_label: "parameter",
+                signature: format!("{}: {}", p.name, format_type(&p.ty)),
+                span: p.span,
+            });
+        }
+    }
+    search_block_local(&f.body, byte_offset, ident, &mut found);
+    found
+}
+
+fn search_block_local(
+    block: &ast::Block,
+    byte_offset: usize,
+    ident: &str,
+    found: &mut Option<LocalBinding>,
+) {
+    for stmt in &block.stmts {
+        match stmt {
+            ast::Stmt::Let {
+                mutable,
+                name,
+                ty,
+                span,
+                ..
+            } if (span.start as usize) <= byte_offset && name == ident => {
+                let mut_kw = if *mutable { "mut " } else { "" };
+                let ty_s = ty
+                    .as_ref()
+                    .map(|t| format!(": {}", format_type(t)))
+                    .unwrap_or_default();
+                *found = Some(LocalBinding {
+                    name: name.clone(),
+                    kind_label: "local variable",
+                    signature: format!("let {mut_kw}{name}{ty_s}"),
+                    span: *span,
+                });
+            }
+            ast::Stmt::While { body, span, .. } | ast::Stmt::Loop { body, span, .. }
+                if (span.start as usize) <= byte_offset && byte_offset <= (span.end as usize) =>
+            {
+                search_block_local(body, byte_offset, ident, found);
+            }
+            ast::Stmt::For {
+                var, body, span, ..
+            } if (span.start as usize) <= byte_offset && byte_offset <= (span.end as usize) => {
+                if var == ident {
+                    *found = Some(LocalBinding {
+                        name: var.clone(),
+                        kind_label: "loop variable",
+                        signature: format!("for {var} in ..."),
+                        span: *span,
+                    });
+                }
+                search_block_local(body, byte_offset, ident, found);
+            }
+            _ => {}
+        }
+    }
 }

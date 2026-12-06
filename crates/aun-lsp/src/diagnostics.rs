@@ -45,6 +45,19 @@ impl DocProvider for NullDocProvider {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiagnosticData {
     pub rule_code: String,
+    #[serde(default)]
+    pub guide_topic: Option<String>,
+}
+
+/// Map a diagnostic rule code to the most relevant built-in Aun guide topic.
+pub fn related_guide_for_rule(code: &str) -> Option<&'static str> {
+    match code {
+        "E001" | "E002" | "E009" => Some("language-reference"),
+        "E003" | "E008" | "O001" => Some("optimization-guide"),
+        "E004" | "E005" => Some("idiomatic-aun"),
+        "E006" | "E007" => Some("memory-optimization"),
+        _ => None,
+    }
 }
 
 /// Convert Aun front-end diagnostics into per-URI LSP diagnostics.
@@ -82,6 +95,7 @@ pub fn to_lsp_diagnostics(
         let data = rule_code.as_ref().and_then(|c| {
             serde_json::to_value(DiagnosticData {
                 rule_code: c.clone(),
+                guide_topic: related_guide_for_rule(c).map(str::to_string),
             })
             .ok()
         });
@@ -115,51 +129,88 @@ pub fn code_actions_for_diagnostics(
 ) -> Vec<CodeActionOrCommand> {
     let mut actions = Vec::new();
     let mut seen_codes = std::collections::HashSet::new();
+    let mut seen_guides = std::collections::HashSet::new();
 
     for diag in context_diagnostics {
+        let diag_data = diag
+            .data
+            .as_ref()
+            .and_then(|v| serde_json::from_value::<DiagnosticData>(v.clone()).ok());
         let code = match &diag.code {
             Some(NumberOrString::String(s)) => Some(s.clone()),
-            _ => diag
-                .data
-                .as_ref()
-                .and_then(|v| serde_json::from_value::<DiagnosticData>(v.clone()).ok())
-                .map(|d| d.rule_code),
-        };
-        let Some(code) = code else {
-            continue;
+            _ => diag_data.as_ref().map(|d| d.rule_code.clone()),
         };
 
-        // Quick Fix for O001: replace `#[smc]` with `#[dispatch(patchable)]`.
-        if code == "O001"
-            && let Some(edit) = build_smc_quickfix(uri, src, diag.range)
-        {
-            actions.push(CodeActionOrCommand::CodeAction(CodeAction {
-                title: "Replace `#[smc]` with `#[dispatch(patchable)]`".to_string(),
-                kind: Some(CodeActionKind::QUICKFIX),
-                diagnostics: Some(vec![diag.clone()]),
-                edit: Some(edit),
-                command: None,
-                is_preferred: Some(true),
-                disabled: None,
-                data: None,
-            }));
+        if let Some(code) = code {
+            // Quick Fix for O001: replace `#[smc]` with `#[dispatch(patchable)]`.
+            if code == "O001"
+                && let Some(edit) = build_smc_quickfix(uri, src, diag.range)
+            {
+                actions.push(CodeActionOrCommand::CodeAction(CodeAction {
+                    title: "Replace `#[smc]` with `#[dispatch(patchable)]`".to_string(),
+                    kind: Some(CodeActionKind::QUICKFIX),
+                    diagnostics: Some(vec![diag.clone()]),
+                    edit: Some(edit),
+                    command: None,
+                    is_preferred: Some(true),
+                    disabled: None,
+                    data: None,
+                }));
+            }
+
+            if seen_codes.insert(code.clone())
+                && let Some(rule) = docs.rule_doc(&code)
+            {
+                let title = if rule.title.is_empty() {
+                    format!("Aun: Show guide for {code}")
+                } else {
+                    format!("Aun: Show guide for {code} ({})", rule.title)
+                };
+                let cmd = Command {
+                    title: title.clone(),
+                    command: "aun.showRule".to_string(),
+                    arguments: Some(vec![
+                        serde_json::Value::String(rule.code),
+                        serde_json::Value::String(rule.title),
+                        serde_json::Value::String(rule.markdown),
+                    ]),
+                };
+                actions.push(CodeActionOrCommand::CodeAction(CodeAction {
+                    title,
+                    kind: Some(CodeActionKind::QUICKFIX),
+                    diagnostics: Some(vec![diag.clone()]),
+                    edit: None,
+                    command: Some(cmd),
+                    is_preferred: Some(false),
+                    disabled: None,
+                    data: None,
+                }));
+            }
         }
 
-        if seen_codes.insert(code.clone())
-            && let Some(rule) = docs.rule_doc(&code)
+        // Attach related long-form guide action (for both error rules and H00x hints).
+        let guide_topic = diag_data
+            .as_ref()
+            .and_then(|d| d.guide_topic.clone())
+            .or_else(|| {
+                if let Some(NumberOrString::String(c)) = &diag.code {
+                    related_guide_for_rule(c).map(str::to_string)
+                } else {
+                    None
+                }
+            });
+        if let Some(topic) = guide_topic
+            && seen_guides.insert(topic.clone())
+            && let Some(md) = docs.guide_doc(&topic)
         {
-            let title = if rule.title.is_empty() {
-                format!("Aun: Show guide for {code}")
-            } else {
-                format!("Aun: Show guide for {code} ({})", rule.title)
-            };
+            let title = format!("Aun: Read guide `{topic}`");
             let cmd = Command {
                 title: title.clone(),
                 command: "aun.showRule".to_string(),
                 arguments: Some(vec![
-                    serde_json::Value::String(rule.code),
-                    serde_json::Value::String(rule.title),
-                    serde_json::Value::String(rule.markdown),
+                    serde_json::Value::String(topic.clone()),
+                    serde_json::Value::String(topic),
+                    serde_json::Value::String(md),
                 ]),
             };
             actions.push(CodeActionOrCommand::CodeAction(CodeAction {
