@@ -31,6 +31,8 @@ pub struct Layout6502 {
     pub variant: Mos6502Variant,
     pub code_origin: u16,
     pub code_end: u16,
+    /// Logical base address of Zero Page (`0x0000` on 6502/RP2A03, `0x2000` on HuC6280).
+    pub zp_base: u16,
     pub zp_start: u8,
     pub zp_end: u8,
     pub ram_start: u16,
@@ -47,9 +49,11 @@ pub struct Layout6502 {
     pub val_addrs: HashMap<(u32, ValueId), u16>,
     /// Per-function SSA value byte sizes: `(fn_idx, value_id) -> size`.
     pub val_sizes: HashMap<(u32, ValueId), u16>,
-    /// Interrupt vector handlers: `(nmi_fn_idx, irq_fn_idx)`.
+    /// Interrupt vector handlers (`NMI`, `IRQ`/`IRQ1`, HuC6280 `IRQ2`, HuC6280 `TIMER`).
     pub nmi_fn: Option<usize>,
     pub irq_fn: Option<usize>,
+    pub irq2_fn: Option<usize>,
+    pub timer_fn: Option<usize>,
 }
 
 pub fn type_size(program: &IrProgram, ty: &IrType) -> u16 {
@@ -93,10 +97,23 @@ pub fn compute_layout(program: &IrProgram, default_code_origin: u16) -> Result<L
         None => Mos6502Variant::Rp2a03,
     };
 
-    let mut zp_start: u16 = ZP_USER_MIN as u16;
-    let mut zp_limit: u16 = 0x00FF;
-    let mut ram_start: u16 = 0x0200;
-    let mut ram_limit: u16 = 0x07FF;
+    let zp_base: u16 = if variant == Mos6502Variant::HuC6280 {
+        0x2000
+    } else {
+        0x0000
+    };
+    let mut zp_start: u16 = zp_base + ZP_USER_MIN as u16;
+    let mut zp_limit: u16 = zp_base + 0x00FF;
+    let mut ram_start: u16 = if variant == Mos6502Variant::HuC6280 {
+        0x2200
+    } else {
+        0x0200
+    };
+    let mut ram_limit: u16 = if variant == Mos6502Variant::HuC6280 {
+        0x3FFF
+    } else {
+        0x07FF
+    };
     let mut code_origin: u16 = default_code_origin;
     let mut code_end: u16 = 0xFFFF;
     let mut stack_budget: u16 = 256;
@@ -107,8 +124,8 @@ pub fn compute_layout(program: &IrProgram, default_code_origin: u16) -> Result<L
             named_spaces.insert(sp.name.clone(), (sp.start, sp.end));
             match sp.name.as_str() {
                 "ZeroPage" | "ZP" => {
-                    zp_start = sp.start.max(ZP_USER_MIN as u16);
-                    zp_limit = sp.end.min(0x00FF);
+                    zp_start = sp.start.max(zp_base + ZP_USER_MIN as u16);
+                    zp_limit = sp.end.min(zp_base + 0x00FF);
                 }
                 "Ram" | "WorkRam" | "MainRam" => {
                     ram_start = sp.start;
@@ -213,6 +230,8 @@ pub fn compute_layout(program: &IrProgram, default_code_origin: u16) -> Result<L
     // 2. Discover call graph, interrupt roots, and stack depth.
     let mut nmi_fn = None;
     let mut irq_fn = None;
+    let mut irq2_fn = None;
+    let mut timer_fn = None;
     let mut main_fn = None;
     for (idx, f) in program.functions.iter().enumerate() {
         if f.name == "main" {
@@ -222,6 +241,10 @@ pub fn compute_layout(program: &IrProgram, default_code_origin: u16) -> Result<L
             let src_up = src.to_ascii_uppercase();
             if src_up.contains("NMI") {
                 nmi_fn = Some(idx);
+            } else if src_up.contains("TIMER") {
+                timer_fn = Some(idx);
+            } else if src_up.contains("IRQ2") {
+                irq2_fn = Some(idx);
             } else {
                 irq_fn = Some(idx);
             }
@@ -408,9 +431,9 @@ pub fn compute_layout(program: &IrProgram, default_code_origin: u16) -> Result<L
         )?;
     }
 
-    // Disjoint Uchiguri partitions for NMI / IRQ trees.
+    // Disjoint Uchiguri partitions for NMI / IRQ / IRQ2 / TIMER trees.
     let mut isr_stack = 0u16;
-    for isr_root in [nmi_fn, irq_fn].into_iter().flatten() {
+    for isr_root in [nmi_fn, irq_fn, irq2_fn, timer_fn].into_iter().flatten() {
         let isr_zp_start = zp_peak;
         let isr_ram_start = ram_peak;
         let mut visiting = HashSet::new();
@@ -490,11 +513,12 @@ pub fn compute_layout(program: &IrProgram, default_code_origin: u16) -> Result<L
         variant,
         code_origin,
         code_end,
-        zp_start: zp_start as u8,
-        zp_end: zp_limit as u8,
+        zp_base,
+        zp_start: (zp_start - zp_base) as u8,
+        zp_end: (zp_limit - zp_base) as u8,
         ram_start,
         ram_end: ram_limit,
-        zp_used_end: zp_peak,
+        zp_used_end: zp_peak.saturating_sub(zp_base),
         ram_used_end: ram_peak,
         stack_budget,
         max_stack_bytes,
@@ -505,6 +529,8 @@ pub fn compute_layout(program: &IrProgram, default_code_origin: u16) -> Result<L
         val_sizes,
         nmi_fn,
         irq_fn,
+        irq2_fn,
+        timer_fn,
     })
 }
 

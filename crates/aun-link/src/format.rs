@@ -379,6 +379,68 @@ pub fn to_spc_file(img: &LinkedImage, cfg: &SpcHeaderConfig) -> Result<Vec<u8>, 
     Ok(out)
 }
 
+/// Configuration for headerless PC Engine / TurboGrafx-16 HuCard (`.pce`) packaging.
+#[derive(Debug, Clone)]
+pub struct PceHeaderConfig {
+    /// Total HuCard ROM size in KiB (multiple of 8, default 32).
+    pub rom_size_kb: u16,
+}
+
+impl Default for PceHeaderConfig {
+    fn default() -> Self {
+        Self { rom_size_kb: 32 }
+    }
+}
+
+/// Packages a [`LinkedImage`] into a headerless PC Engine HuCard `.pce` ROM.
+///
+/// On HuC6280 reset, MPR7 (`$E000..=$FFFF`) maps to ROM bank `$00` (file offset `0x0000..0x1FFF`).
+/// The boot trampoline maps MPR4..6 (`$8000..=$DFFF`) to ROM banks `$01..=$03`, so logical addresses
+/// map into the 32 KiB HuCard image as:
+/// - `$E000..=$FFFF` -> bank 0 (`0x0000..0x1FFF`)
+/// - `$8000..=$9FFF` -> bank 1 (`0x2000..0x3FFF`)
+/// - `$A000..=$BFFF` -> bank 2 (`0x4000..0x5FFF`)
+/// - `$C000..=$DFFF` -> bank 3 (`0x6000..0x7FFF`)
+pub fn to_pce_rom(img: &LinkedImage, cfg: &PceHeaderConfig) -> Result<Vec<u8>, String> {
+    if cfg.rom_size_kb < 8 || !cfg.rom_size_kb.is_multiple_of(8) {
+        return Err(format!(
+            "PCE HuCard size must be a multiple of 8 KiB (got {} KiB)",
+            cfg.rom_size_kb
+        ));
+    }
+    let rom_size = (cfg.rom_size_kb as usize) * 1024;
+    let mut rom = vec![0xFFu8; rom_size];
+
+    for sec in &img.sections {
+        if sec.kind != SectionKind::ProgBits || sec.data.is_empty() {
+            continue;
+        }
+        for (i, &b) in sec.data.iter().enumerate() {
+            let addr = sec.lma as usize + i;
+            if !(0x8000..=0xFFFF).contains(&addr) {
+                return Err(format!(
+                    "PCE ROM section `{}` byte at 0x{addr:04X} is outside $8000..=$FFFF",
+                    sec.name
+                ));
+            }
+            let file_off = if addr >= 0xE000 {
+                addr - 0xE000
+            } else {
+                0x2000 + (addr - 0x8000)
+            };
+            if file_off >= rom_size {
+                return Err(format!(
+                    "PCE ROM section `{}` offset 0x{file_off:X} exceeds ROM size ({rom_size} bytes)",
+                    sec.name
+                ));
+            }
+            rom[file_off] = b;
+        }
+    }
+
+    Ok(rom)
+}
+
 /// Formats a sorted symbol table (`.sym`) from a [`LinkedImage`].
 pub fn to_sym_file(img: &LinkedImage) -> String {
     let mut syms: Vec<(&String, &u32)> = img.symbols.iter().collect();

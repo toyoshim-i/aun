@@ -314,3 +314,81 @@ fn rp2a03_e2e_example_famicom_nrom_boots_uploads_ppu_and_animates_over_nmi() {
         "Hero X should advance across NMI frames: {hero_xs:?}"
     );
 }
+
+#[test]
+fn huc6280_e2e_zp_at_2000_tii_init_and_io_writes() {
+    let src = r#"
+        target pce : mos6502(huc6280) {
+            space ZeroPage @ 0x2000..0x20FF;
+            stack HwStack  @ 0x2100..0x21FF;
+            space Ram      @ 0x2200..0x3FFF;
+            space PrgRom   @ 0x8000..0xFFCF;
+        }
+
+        volatile static mut VDC_REG: u8 @ 0x0000;
+        volatile static mut VCE_CTRL: u8 @ 0x0400;
+        static mut INIT_ARR: [u8; 4] = [10u8, 20u8, 30u8, 40u8];
+        static mut OUT: [u8; 4] @ 0x2500;
+
+        pub fn main() {
+            VDC_REG = 0x05u8;
+            VCE_CTRL = 0x00u8;
+            OUT[0] = INIT_ARR[0] +% INIT_ARR[3]; // 50
+            OUT[1] = INIT_ARR[1] +% INIT_ARR[2]; // 50
+            let mut sc: bcd<4> = 995;
+            sc = sc +% (17 as bcd<4>);
+            let raw: u16 = sc as u16;
+            OUT[2] = (raw & 0xFFu16) as u8;
+            OUT[3] = (raw >> 8u16) as u8;
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front-end compile huc6280");
+    let mut opts = CompileOptions::release();
+    opts.pce_header = Some(aun_link::PceHeaderConfig::default());
+    let out = compile_mos6502(&prog, opts).expect("mos6502(huc6280) compile");
+    let pce = out.pce_rom.as_ref().expect("pce_rom");
+    assert_eq!(pce.len(), 32768);
+
+    let mut vm = Mos6502Vm::new(Mos6502Variant::HuC6280);
+    vm.load_pce(pce).expect("load .pce ROM");
+    let stop = vm.run(200_000);
+    assert!(matches!(stop, StopReason::HaltLoop(_)));
+    assert!(vm.high_speed, "boot trampoline must enable 7.16 MHz (CSH)");
+    assert_eq!(vm.mpr[0], 0xFF);
+    assert_eq!(vm.mpr[1], 0xF8);
+    assert_eq!(vm.pce_ram[0x0500], 50);
+    assert_eq!(vm.pce_ram[0x0501], 50);
+    let sc = (vm.pce_ram[0x0502] as u16) | ((vm.pce_ram[0x0503] as u16) << 8);
+    assert_eq!(sc, 1012);
+    assert!(
+        vm.pce_io_writes
+            .iter()
+            .any(|&(a, v)| a == 0x0000 && v == 0x05),
+        "expected VDC_REG ($0000) write via forced absolute addressing"
+    );
+}
+
+#[test]
+fn huc6280_e2e_example_pce_hucard_boots_inits_vdc_vce_psg() {
+    let src = include_str!("../../../examples/pce_hucard.aun");
+    let prog = aun_front::compile_str(0, src).expect("front-end compile pce_hucard.aun");
+    let mut opts = CompileOptions::release();
+    opts.pce_header = Some(aun_link::PceHeaderConfig::default());
+    let out = compile_mos6502(&prog, opts).expect("mos6502(huc6280) compile pce_hucard.aun");
+    let pce = out.pce_rom.as_ref().expect("pce_rom");
+    assert_eq!(pce.len(), 32768);
+
+    let mut vm = Mos6502Vm::new(Mos6502Variant::HuC6280);
+    vm.load_pce(pce).expect("load pce_hucard.pce");
+    let _ = vm.run(500_000);
+
+    assert!(vm.high_speed);
+    // Verify VCE palette writes ($0404), VDC VRAM uploads ($0002/$0003), and PSG enable ($0804).
+    assert!(vm.pce_io_writes.iter().any(|&(a, _)| a == 0x0404));
+    assert!(vm.pce_io_writes.iter().any(|&(a, _)| a == 0x0002));
+    assert!(
+        vm.pce_io_writes
+            .iter()
+            .any(|&(a, v)| a == 0x0804 && v == 0x9A)
+    );
+}

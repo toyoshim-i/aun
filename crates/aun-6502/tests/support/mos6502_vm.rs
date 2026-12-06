@@ -30,12 +30,16 @@ pub struct Mos6502Vm {
     pub p: u8,
     pub pc: u16,
     pub ram: [u8; 2048],
+    pub pce_ram: [u8; 8192],
+    pub mpr: [u8; 8],
+    pub high_speed: bool,
     pub prg_rom: Vec<u8>,
     pub chr_rom: Vec<u8>,
     pub mapper: u16,
     pub active_prg_bank: usize,
     pub oam: [u8; 256],
     pub ppu_writes: Vec<(u16, u8)>,
+    pub pce_io_writes: Vec<(u16, u8)>,
     pub cycles: u64,
 }
 
@@ -50,12 +54,16 @@ impl Mos6502Vm {
             p: FLAG_I | FLAG_U,
             pc: 0,
             ram: [0; 2048],
+            pce_ram: [0; 8192],
+            mpr: [0xFF, 0xF8, 0, 0, 0, 0, 0, 0x00],
+            high_speed: false,
             prg_rom: vec![0xFF; 32768],
             chr_rom: Vec::new(),
             mapper: 0,
             active_prg_bank: 0,
             oam: [0; 256],
             ppu_writes: Vec::new(),
+            pce_io_writes: Vec::new(),
             cycles: 0,
         }
     }
@@ -103,12 +111,37 @@ impl Mos6502Vm {
         Ok(())
     }
 
+    /// Loads a headerless PC Engine HuCard `.pce` ROM image (bank 0 mapped at MPR7 `$E000..=$FFFF` on reset).
+    pub fn load_pce(&mut self, rom: &[u8]) -> Result<(), String> {
+        if rom.len() < 8192 || !rom.len().is_multiple_of(8192) {
+            return Err(format!("invalid .pce ROM size ({} bytes)", rom.len()));
+        }
+        self.prg_rom = rom.to_vec();
+        self.mpr = [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+        self.high_speed = false;
+        self.reset();
+        Ok(())
+    }
+
     pub fn reset(&mut self) {
         self.sp = 0xFD;
         self.p = FLAG_I | FLAG_U;
-        let lo = self.read(0xFFFC) as u16;
-        let hi = self.read(0xFFFD) as u16;
+        let vec_addr = if self.variant == Mos6502Variant::HuC6280 {
+            0xFFFE
+        } else {
+            0xFFFC
+        };
+        let lo = self.read(vec_addr) as u16;
+        let hi = self.read(vec_addr + 1) as u16;
         self.pc = (hi << 8) | lo;
+    }
+
+    fn zp_base(&self) -> u16 {
+        if self.variant == Mos6502Variant::HuC6280 {
+            0x2000
+        } else {
+            0x0000
+        }
     }
 
     pub fn trigger_nmi(&mut self) {
@@ -133,6 +166,21 @@ impl Mos6502Vm {
     }
 
     pub fn read(&self, addr: u16) -> u8 {
+        if self.variant == Mos6502Variant::HuC6280 {
+            let bank = self.mpr[(addr >> 13) as usize];
+            let off = (addr & 0x1FFF) as usize;
+            return match bank {
+                0xF8 => self.pce_ram[off],
+                0xFF => {
+                    // VDC status ($0000): report VBlank bit 5 set for polling.
+                    if (off & 0x1FFF) == 0x0000 { 0x20 } else { 0 }
+                }
+                b => {
+                    let phys = (b as usize) * 8192 + off;
+                    self.prg_rom[phys % self.prg_rom.len()]
+                }
+            };
+        }
         match addr {
             0x0000..=0x1FFF => self.ram[(addr & 0x07FF) as usize],
             0x2000..=0x3FFF => 0x80, // PPUSTATUS VBlank bit set for simple polling
@@ -157,6 +205,16 @@ impl Mos6502Vm {
     }
 
     pub fn write(&mut self, addr: u16, val: u8) {
+        if self.variant == Mos6502Variant::HuC6280 {
+            let bank = self.mpr[(addr >> 13) as usize];
+            let off = (addr & 0x1FFF) as usize;
+            match bank {
+                0xF8 => self.pce_ram[off] = val,
+                0xFF => self.pce_io_writes.push((off as u16, val)),
+                _ => {}
+            }
+            return;
+        }
         match addr {
             0x0000..=0x1FFF => self.ram[(addr & 0x07FF) as usize] = val,
             0x2000..=0x3FFF => {
@@ -186,8 +244,9 @@ impl Mos6502Vm {
     }
 
     fn read16_zp(&self, zp: u8) -> u16 {
-        let lo = self.read(zp as u16) as u16;
-        let hi = self.read(zp.wrapping_add(1) as u16) as u16;
+        let base = self.zp_base();
+        let lo = self.read(base + zp as u16) as u16;
+        let hi = self.read(base + zp.wrapping_add(1) as u16) as u16;
         (hi << 8) | lo
     }
 
@@ -204,13 +263,21 @@ impl Mos6502Vm {
     }
 
     fn push8(&mut self, v: u8) {
-        self.ram[0x0100 + self.sp as usize] = v;
+        if self.variant == Mos6502Variant::HuC6280 {
+            self.write(0x2100 + self.sp as u16, v);
+        } else {
+            self.ram[0x0100 + self.sp as usize] = v;
+        }
         self.sp = self.sp.wrapping_sub(1);
     }
 
     fn pop8(&mut self) -> u8 {
         self.sp = self.sp.wrapping_add(1);
-        self.ram[0x0100 + self.sp as usize]
+        if self.variant == Mos6502Variant::HuC6280 {
+            self.read(0x2100 + self.sp as u16)
+        } else {
+            self.ram[0x0100 + self.sp as usize]
+        }
     }
 
     fn push_u16(&mut self, v: u16) {
@@ -296,13 +363,13 @@ impl Mos6502Vm {
     }
 
     fn addr_zp(&mut self) -> u16 {
-        self.fetch8() as u16
+        self.zp_base() + self.fetch8() as u16
     }
     fn addr_zpx(&mut self) -> u16 {
-        self.fetch8().wrapping_add(self.x) as u16
+        self.zp_base() + self.fetch8().wrapping_add(self.x) as u16
     }
     fn addr_zpy(&mut self) -> u16 {
-        self.fetch8().wrapping_add(self.y) as u16
+        self.zp_base() + self.fetch8().wrapping_add(self.y) as u16
     }
     fn addr_abs(&mut self) -> u16 {
         self.fetch16()
@@ -930,6 +997,119 @@ impl Mos6502Vm {
                 0xB8 => self.set_flag(FLAG_V, false),
                 0xD8 => self.set_flag(FLAG_D, false),
                 0xF8 => self.set_flag(FLAG_D, true),
+
+                // 65C02 / HuC6280 extensions
+                0x80 => self.branch(true),  // BRA
+                0xDA => self.push8(self.x), // PHX
+                0x5A => self.push8(self.y), // PHY
+                0xFA => {
+                    let v = self.pop8();
+                    self.x = self.set_zn(v);
+                }
+                0x7A => {
+                    let v = self.pop8();
+                    self.y = self.set_zn(v);
+                }
+                0x1A => self.a = self.set_zn(self.a.wrapping_add(1)), // INC A
+                0x3A => self.a = self.set_zn(self.a.wrapping_sub(1)), // DEC A
+                0x64 => {
+                    let a = self.addr_zp();
+                    self.write(a, 0);
+                }
+                0x74 => {
+                    let a = self.addr_zpx();
+                    self.write(a, 0);
+                }
+                0x9C => {
+                    let a = self.addr_abs();
+                    self.write(a, 0);
+                }
+                0x9E => {
+                    let a = self.addr_absx();
+                    self.write(a, 0);
+                }
+                0x54 => self.high_speed = false, // CSL
+                0xD4 => self.high_speed = true,  // CSH
+                0x53 => {
+                    // TAM #mask
+                    let mask = self.fetch8();
+                    for i in 0..8 {
+                        if (mask & (1 << i)) != 0 {
+                            self.mpr[i] = self.a;
+                        }
+                    }
+                }
+                0x43 => {
+                    // TMA #mask
+                    let mask = self.fetch8();
+                    for i in 0..8 {
+                        if (mask & (1 << i)) != 0 {
+                            self.a = self.mpr[i];
+                        }
+                    }
+                }
+                0x03 => {
+                    // ST0 #imm -> VDC reg select ($0000 in I/O bank)
+                    let v = self.fetch8();
+                    self.pce_io_writes.push((0x0000, v));
+                }
+                0x13 => {
+                    // ST1 #imm -> VDC data lo ($0002 in I/O bank)
+                    let v = self.fetch8();
+                    self.pce_io_writes.push((0x0002, v));
+                }
+                0x23 => {
+                    // ST2 #imm -> VDC data hi ($0003 in I/O bank)
+                    let v = self.fetch8();
+                    self.pce_io_writes.push((0x0003, v));
+                }
+                0x62 => self.a = 0,                               // CLA
+                0x82 => self.x = 0,                               // CLX
+                0xC2 => self.y = 0,                               // CLY
+                0x02 => std::mem::swap(&mut self.x, &mut self.y), // SXY
+                0x22 => std::mem::swap(&mut self.a, &mut self.x), // SAX
+                0x42 => std::mem::swap(&mut self.a, &mut self.y), // SAY
+                0x73 | 0xC3 | 0xD3 | 0xE3 | 0xF3 => {
+                    // HuC6280 block transfers: TII / TDD / TIN / TIA / TAI
+                    let mut src = self.fetch16();
+                    let mut dst = self.fetch16();
+                    let raw_len = self.fetch16();
+                    let count: u32 = if raw_len == 0 { 65536 } else { raw_len as u32 };
+                    let mut alt = 0u16;
+                    for _ in 0..count {
+                        let b = self.read(src);
+                        self.write(dst, b);
+                        match op {
+                            0x73 => {
+                                src = src.wrapping_add(1);
+                                dst = dst.wrapping_add(1);
+                            }
+                            0xC3 => {
+                                src = src.wrapping_sub(1);
+                                dst = dst.wrapping_sub(1);
+                            }
+                            0xD3 => src = src.wrapping_add(1),
+                            0xE3 => {
+                                src = src.wrapping_add(1);
+                                dst = if alt == 0 {
+                                    dst.wrapping_add(1)
+                                } else {
+                                    dst.wrapping_sub(1)
+                                };
+                                alt ^= 1;
+                            }
+                            _ => {
+                                src = if alt == 0 {
+                                    src.wrapping_add(1)
+                                } else {
+                                    src.wrapping_sub(1)
+                                };
+                                dst = dst.wrapping_add(1);
+                                alt ^= 1;
+                            }
+                        }
+                    }
+                }
 
                 other => panic!("unsupported 6502 opcode 0x{other:02X} at 0x{start_pc:04X}"),
             }

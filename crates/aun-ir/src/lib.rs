@@ -548,6 +548,8 @@ pub enum Mos6502Variant {
     Nmos6502,
     /// Ricoh RP2A03 / RP2A07 (Famicom / NES): hardware BCD decimal mode disabled.
     Rp2a03,
+    /// Hudson HuC6280 (PC Engine / TurboGrafx-16): 65C02 superset, ZP at `$2000`, MPR banking.
+    HuC6280,
 }
 
 /// WDC 65C816 CPU variants.
@@ -594,6 +596,7 @@ impl TargetCpu {
             Self::Mcs51(Mcs51Variant::Ch559) => "ch559",
             Self::Mos6502(Mos6502Variant::Nmos6502) => "nmos6502",
             Self::Mos6502(Mos6502Variant::Rp2a03) => "rp2a03",
+            Self::Mos6502(Mos6502Variant::HuC6280) => "huc6280",
             Self::Wdc65816(Wdc65816Variant::W65c816) => "65c816",
             Self::Wdc65816(Wdc65816Variant::Ricoh5a22) => "5a22",
             Self::Spc700(Spc700Variant::Spc700) => "spc700",
@@ -622,8 +625,11 @@ impl TargetCpu {
             (TargetArch::Mos6502, Some("rp2a03") | Some("2a03")) => {
                 Ok(Self::Mos6502(Mos6502Variant::Rp2a03))
             }
+            (TargetArch::Mos6502, Some("huc6280") | Some("pce") | Some("tg16")) => {
+                Ok(Self::Mos6502(Mos6502Variant::HuC6280))
+            }
             (TargetArch::Mos6502, Some(v)) => Err(format!(
-                "unknown mos6502 variant `{v}` (supported: nmos6502, rp2a03)"
+                "unknown mos6502 variant `{v}` (supported: nmos6502, rp2a03, huc6280)"
             )),
             (TargetArch::Wdc65816, None | Some("65c816") | Some("wdc65816") | Some("65816")) => {
                 Ok(Self::Wdc65816(Wdc65816Variant::W65c816))

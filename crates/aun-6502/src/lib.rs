@@ -1,4 +1,4 @@
-//! MOS 6502 / Ricoh RP2A03 (Famicom / NES) backend for Aun.
+//! MOS 6502 / Ricoh RP2A03 (Famicom / NES) / Hudson HuC6280 (PC Engine) backend for Aun.
 
 pub mod asm;
 pub mod codegen;
@@ -21,6 +21,8 @@ pub struct CompileOptions {
     pub chr_rom: Option<Vec<u8>>,
     /// Optional iNES / NES 2.0 header config; when `Some`, emits `Mos6502Output::nes_rom`.
     pub nes_header: Option<aun_link::NesHeaderConfig>,
+    /// Optional PC Engine HuCard config; when `Some`, emits `Mos6502Output::pce_rom`.
+    pub pce_header: Option<aun_link::PceHeaderConfig>,
 }
 
 impl Default for CompileOptions {
@@ -42,6 +44,7 @@ impl CompileOptions {
             code_origin: 0x8000,
             chr_rom: None,
             nes_header: None,
+            pce_header: None,
         }
     }
 
@@ -57,6 +60,7 @@ impl CompileOptions {
             code_origin: 0x8000,
             chr_rom: None,
             nes_header: None,
+            pce_header: None,
         }
     }
 }
@@ -67,6 +71,7 @@ pub struct Mos6502Output {
     pub resident_bin: Vec<u8>,
     pub elf_bytes: Vec<u8>,
     pub nes_rom: Option<Vec<u8>>,
+    pub pce_rom: Option<Vec<u8>>,
     pub asm_listing: String,
     pub symbols: HashMap<String, u16>,
     pub zp_bytes: u16,

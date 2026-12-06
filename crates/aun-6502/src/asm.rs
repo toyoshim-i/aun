@@ -7,6 +7,7 @@ pub struct AssembledOutput {
     pub bin: Vec<u8>,
     pub elf_bytes: Vec<u8>,
     pub nes_rom: Option<Vec<u8>>,
+    pub pce_rom: Option<Vec<u8>>,
     pub symbols: HashMap<String, u16>,
 }
 
@@ -25,6 +26,8 @@ enum AddrMode {
     IndX,
     IndY,
     Rel,
+    /// HuC6280 7-byte block transfer: `op src_lo src_hi dst_lo dst_hi len_lo len_hi`.
+    Block3,
 }
 
 #[derive(Debug, Clone)]
@@ -161,8 +164,12 @@ fn eval_expr(expr: &str, pc: u16, syms: &HashMap<String, u16>) -> Result<i32, St
 fn is_branch(mnem: &str) -> bool {
     matches!(
         mnem,
-        "BCC" | "BCS" | "BEQ" | "BMI" | "BNE" | "BPL" | "BVC" | "BVS"
+        "BCC" | "BCS" | "BEQ" | "BMI" | "BNE" | "BPL" | "BVC" | "BVS" | "BRA"
     )
+}
+
+fn is_block3(mnem: &str) -> bool {
+    matches!(mnem, "TII" | "TDD" | "TIN" | "TIA" | "TAI")
 }
 
 fn opcode_for(mnem: &str, mode: AddrMode) -> Option<u8> {
@@ -355,6 +362,40 @@ fn opcode_for(mnem: &str, mode: AddrMode) -> Option<u8> {
         ("SED", Imp) => 0xF8,
         ("SEI", Imp) => 0x78,
 
+        // 65C02 / HuC6280 extensions
+        ("BRA", Rel) => 0x80,
+        ("PHX", Imp) => 0xDA,
+        ("PHY", Imp) => 0x5A,
+        ("PLX", Imp) => 0xFA,
+        ("PLY", Imp) => 0x7A,
+        ("INC", Acc) | ("INC", Imp) => 0x1A,
+        ("DEC", Acc) | ("DEC", Imp) => 0x3A,
+        ("STZ", Zp) => 0x64,
+        ("STZ", ZpX) => 0x74,
+        ("STZ", Abs) => 0x9C,
+        ("STZ", AbsX) => 0x9E,
+
+        // HuC6280 (PC Engine) specific instructions
+        ("SXY", Imp) => 0x02,
+        ("SAX", Imp) => 0x22,
+        ("SAY", Imp) => 0x42,
+        ("CLA", Imp) => 0x62,
+        ("CLX", Imp) => 0x82,
+        ("CLY", Imp) => 0xC2,
+        ("CSL", Imp) => 0x54,
+        ("CSH", Imp) => 0xD4,
+        ("SET", Imp) => 0xF4,
+        ("TMA", Imm) => 0x43,
+        ("TAM", Imm) => 0x53,
+        ("ST0", Imm) => 0x03,
+        ("ST1", Imm) => 0x13,
+        ("ST2", Imm) => 0x23,
+        ("TII", Block3) => 0x73,
+        ("TDD", Block3) => 0xC3,
+        ("TIN", Block3) => 0xD3,
+        ("TIA", Block3) => 0xE3,
+        ("TAI", Block3) => 0xF3,
+
         _ => return None,
     })
 }
@@ -370,6 +411,7 @@ fn mode_size(mode: AddrMode) -> u16 {
         | AddrMode::IndY
         | AddrMode::Rel => 2,
         AddrMode::Abs | AddrMode::AbsX | AddrMode::AbsY | AddrMode::Ind => 3,
+        AddrMode::Block3 => 7,
     }
 }
 
@@ -389,9 +431,18 @@ fn parse_operand<'a>(
     if is_branch(mnem) {
         return Ok((AddrMode::Rel, Some(raw)));
     }
+    if is_block3(mnem) {
+        return Ok((AddrMode::Block3, Some(raw)));
+    }
     if let Some(imm) = raw.strip_prefix('#') {
         return Ok((AddrMode::Imm, Some(imm.trim())));
     }
+    // Forced 16-bit absolute prefix (`!$0000`, `!$0000,X`, `!$0000,Y`) for HuC6280 I/O `$0000..=$00FF`.
+    let (raw, force_abs) = match raw.strip_prefix('!') {
+        Some(rest) => (rest.trim(), true),
+        None => (raw, false),
+    };
+    let effective_zp = known_zp && !force_abs;
     // Indirect modes: `(expr,X)`, `(expr),Y`, `(expr)`.
     if raw.starts_with('(') {
         let up = raw.to_ascii_uppercase();
@@ -413,7 +464,7 @@ fn parse_operand<'a>(
         let idx = rhs.trim().to_ascii_uppercase();
         let expr = lhs.trim();
         if idx == "X" {
-            let mode = if known_zp && opcode_for(mnem, AddrMode::ZpX).is_some() {
+            let mode = if effective_zp && opcode_for(mnem, AddrMode::ZpX).is_some() {
                 AddrMode::ZpX
             } else {
                 AddrMode::AbsX
@@ -421,7 +472,7 @@ fn parse_operand<'a>(
             return Ok((mode, Some(expr)));
         }
         if idx == "Y" {
-            let mode = if known_zp && opcode_for(mnem, AddrMode::ZpY).is_some() {
+            let mode = if effective_zp && opcode_for(mnem, AddrMode::ZpY).is_some() {
                 AddrMode::ZpY
             } else {
                 AddrMode::AbsY
@@ -430,7 +481,7 @@ fn parse_operand<'a>(
         }
     }
     // Direct Zp vs Abs.
-    let mode = if known_zp && opcode_for(mnem, AddrMode::Zp).is_some() {
+    let mode = if effective_zp && opcode_for(mnem, AddrMode::Zp).is_some() {
         AddrMode::Zp
     } else {
         AddrMode::Abs
@@ -454,9 +505,10 @@ fn operand_expr_str(operand: Option<&str>) -> Option<&str> {
 pub fn assemble_mos6502(
     src: &str,
     code_origin: u16,
-    code_limit: u16,
+    _code_limit: u16,
     chr_rom: Option<&[u8]>,
     nes_header: Option<&aun_link::NesHeaderConfig>,
+    pce_header: Option<&aun_link::PceHeaderConfig>,
 ) -> Result<AssembledOutput, String> {
     let mut stmts: Vec<Stmt> = Vec::new();
     let mut syms: HashMap<String, u16> = HashMap::new();
@@ -658,6 +710,20 @@ pub fn assemble_mos6502(
                         }
                         cur_bytes.push((disp as i8) as u8);
                     }
+                    AddrMode::Block3 => {
+                        let parts = split_csv(expr_opt.unwrap());
+                        if parts.len() != 3 {
+                            return Err(format!(
+                                "HuC6280 `{mnem}` requires 3 operands `src, dst, len` (got `{}`)",
+                                expr_opt.unwrap()
+                            ));
+                        }
+                        for p in &parts {
+                            let v = eval_expr(p, pc, &syms)? as u16;
+                            cur_bytes.push((v & 0xFF) as u8);
+                            cur_bytes.push((v >> 8) as u8);
+                        }
+                    }
                 }
                 pc = pc.wrapping_add(sz);
             }
@@ -691,7 +757,7 @@ pub fn assemble_mos6502(
     let mut regions = vec![aun_link::MemoryRegion::new(
         "PrgRom",
         code_origin as u32,
-        code_limit as u32,
+        0xFFFF,
     )];
     if let Some(chr) = chr_rom
         && !chr.is_empty()
@@ -718,11 +784,16 @@ pub fn assemble_mos6502(
         Some(hdr) => Some(aun_link::to_nes_rom(&linked, hdr)?),
         None => None,
     };
+    let pce_rom = match pce_header {
+        Some(hdr) => Some(aun_link::to_pce_rom(&linked, hdr)?),
+        None => None,
+    };
 
     Ok(AssembledOutput {
         bin,
         elf_bytes,
         nes_rom,
+        pce_rom,
         symbols: syms,
     })
 }
@@ -752,7 +823,8 @@ mod tests {
             .word halt
         ";
         let hdr = aun_link::NesHeaderConfig::nrom_32k(0);
-        let out = assemble_mos6502(asm, 0x8000, 0xFFFF, None, Some(&hdr)).expect("assemble 6502");
+        let out =
+            assemble_mos6502(asm, 0x8000, 0xFFFF, None, Some(&hdr), None).expect("assemble 6502");
         assert_eq!(out.symbols["__aun_reset"], 0x8000);
         // `sta $0010` should assemble as ZP `85 10`, `sta $0300` as Abs `8D 00 03`.
         assert_eq!(&out.bin[0..6], &[0x78, 0xD8, 0xA2, 0xFF, 0x9A, 0xA9]);

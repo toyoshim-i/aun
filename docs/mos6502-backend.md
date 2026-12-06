@@ -16,14 +16,15 @@ Declared via the unified Target DSL variant syntax:
 
 ```aun
 target famicom : mos6502(rp2a03) { ... }
+target pce : mos6502(huc6280) { ... }
 target generic6502 : mos6502 { ... } // default: nmos6502
 ```
 
-| Variant | Decimal Mode (`SED`/`CLD`) | Illegal Opcodes | Primary Target |
+| Variant | Decimal Mode (`SED`/`CLD`) | Zero Page / Stack | Primary Target |
 | --- | --- | --- | --- |
-| `nmos6502` (default) | Supported (hardware BCD) | Not emitted | Generic 6502 systems (C64, Apple II, etc.) |
-| `rp2a03` | **Disabled in hardware** (`SED` never emitted) | Not emitted | Famicom / NES (Ricoh RP2A03 / RP2A07) |
-| *(Future)* `65c02` | Supported | N/A (adds `BRA`, `PHX`/`PHY`, `STZ`, `(zp)`) | PC Engine / Apple IIc / modern 65C02 |
+| `nmos6502` (default) | Supported (hardware BCD) | `$0000` / `$0100` | Generic 6502 systems (C64, Apple II, etc.) |
+| `rp2a03` | **Disabled in hardware** (`SED` never emitted) | `$0000` / `$0100` | Famicom / NES (Ricoh RP2A03 / RP2A07) |
+| `huc6280` | Supported (65C02 superset + `CSH`/`TAM`/`TII`/`TIA`/`ST0..2`) | `$2000` / `$2100` (MPR1 = `$F8`) | PC Engine / TurboGrafx-16 (Hudson HuC6280, `.pce` HuCard) |
 
 ### Packed BCD (`bcd<N>`) on RP2A03
 
@@ -134,3 +135,14 @@ Aun's existing `bank_group` and hierarchical state-machine swap mechanism (`#[sw
 
 - **UxROM (Mapper 2)**: Fixed upper bank (`$C000–$FFFF`) + switchable 16 KB lower bank (`$8000–$BFFF`), switched in `bank_group::switch(to)` or `on_swap` via a PRG-ROM bus-conflict-safe write.
 - **MMC1 (Mapper 1) / MMC3 (Mapper 4)**: Multiple PRG/CHR bank windows with `requires di` safety checks if an NMI handler accesses a bankable window, and automatic bank-ID assignment by `aun-link` into the `.nes` PRG-ROM image.
+
+---
+
+## 6. PC Engine / TurboGrafx-16 (`mos6502(huc6280)`) & `.pce` HuCard Output
+
+When targeting `mos6502(huc6280)` (aliases: `pce`, `tg16`):
+
+- **Memory Map**: Zero Page is placed at `$2000..=$20FF` and the hardware stack at `$2100..=$21FF` inside the 8 KiB Work RAM bank (`MPR1 = $F8`, `$2000..=$3FFF`). Hardware I/O (`VDC` `$0000`, `VCE` `$0400`, `PSG` `$0800`, `IRQ` `$1400`) lives in `MPR0 = $FF` (`$0000..=$1FFF`); accesses to `$0000..=$00FF` automatically emit forced 16-bit absolute instructions (`!$00xx`).
+- **Boot Trampoline & Vectors**: On HuC6280 reset, `MPR7` (`$E000..=$FFFF`) maps to ROM bank `$00` (file offset `0x0000..0x1FFF`). `aun-6502` emits a compact `__aun_boot` trampoline at `$FFD0` that enables 7.16 MHz (`CSH`), maps `MPR0=$FF`, `MPR1=$F8`, and `MPR4..6=$01..$03`, and jumps to `__aun_reset`, followed by the 5 hardware vectors at `$FFF6..=$FFFF` (`IRQ2`, `IRQ1`, `TIMER`, `NMI`, `RESET`).
+- **HuC6280 Extensions**: Static non-zero RAM initializers use hardware block transfer (`TII`), and the built-in assembler supports 65C02 + HuC6280 instructions (`BRA`, `STZ`, `PHX/PHY/PLX/PLY`, `CSH`/`CSL`, `TAM`/`TMA`, `ST0`/`ST1`/`ST2`, `TII`/`TDD`/`TIN`/`TIA`/`TAI`).
+- **Packaging**: `aun-link::to_pce_rom` outputs a headerless 32 KiB `.pce` HuCard ROM (see `examples/pce_hucard.aun`).

@@ -1,0 +1,198 @@
+// PC Engine / TurboGrafx-16 (Hudson HuC6280) playable 32 KiB HuCard `.pce` demo in Aun.
+//
+// Initializes HuC6260 VCE 9-bit GRB palette, HuC6270 VDC 256x224 background tilemap,
+// and HuC6280 PSG Channel 0 waveform synthesizer, then scrolls the background and
+// sequences a PSG arpeggio synced to VBlank (VDC status polling).
+//
+// Build `.pce` + `.elf`:  aun build --release examples/pce_hucard.aun
+// Run host unit tests:    aun test examples/pce_hucard.aun
+
+target pce : mos6502(huc6280) {
+    space ZeroPage @ 0x2000..0x20FF;
+    stack HwStack  @ 0x2100..0x21FF;
+    space Ram      @ 0x2200..0x3FFF;
+    space PrgRom   @ 0x8000..0xFFCF;
+}
+
+// HuC6270 VDC registers (MPR0 = $FF -> $0000..$03FF)
+volatile static mut VDC_STAT: u8 @ 0x0000;
+volatile static mut VDC_REG:  u8 @ 0x0000;
+volatile static mut VDC_LO:   u8 @ 0x0002;
+volatile static mut VDC_HI:   u8 @ 0x0003;
+
+// HuC6260 VCE registers ($0400..$07FF)
+volatile static mut VCE_CTRL:   u8 @ 0x0400;
+volatile static mut VCE_CTA_LO: u8 @ 0x0402;
+volatile static mut VCE_CTA_HI: u8 @ 0x0403;
+volatile static mut VCE_CTW_LO: u8 @ 0x0404;
+volatile static mut VCE_CTW_HI: u8 @ 0x0405;
+
+// HuC6280 PSG registers ($0800..$0BFF)
+volatile static mut PSG_CHAN:     u8 @ 0x0800;
+volatile static mut PSG_MVOL:     u8 @ 0x0801;
+volatile static mut PSG_FREQ_LO:  u8 @ 0x0802;
+volatile static mut PSG_FREQ_HI:  u8 @ 0x0803;
+volatile static mut PSG_CTRL:     u8 @ 0x0804;
+volatile static mut PSG_BAL:      u8 @ 0x0805;
+volatile static mut PSG_WAVE:     u8 @ 0x0806;
+
+// IRQ controller ($1402 mask)
+volatile static mut IRQ_MASK: u8 @ 0x1402;
+
+// 8-note C-major arpeggio PSG 12-bit period table (3.58 MHz / (32 * f))
+const PSG_PERIOD_LO: [u8; 8] = [0xABu8, 0x54u8, 0x1Cu8, 0xE2u8, 0xD5u8, 0xE2u8, 0x1Cu8, 0x54u8];
+const PSG_PERIOD_HI: [u8; 8] = [0x01u8, 0x01u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x01u8];
+
+// 9-bit GRB palette cycle for tile color 1 (G2..0 R2..0 B2..0)
+const PAL_LO: [u8; 4] = [0x3Fu8, 0xF8u8, 0xC7u8, 0xFFu8];
+const PAL_HI: [u8; 4] = [0x01u8, 0x01u8, 0x00u8, 0x01u8];
+
+fn vdc_write(reg: u8, lo: u8, hi: u8) {
+    VDC_REG = reg;
+    VDC_LO = lo;
+    VDC_HI = hi;
+}
+
+fn vce_set_color(idx: u8, lo: u8, hi: u8) {
+    VCE_CTA_LO = idx;
+    VCE_CTA_HI = 0x00u8;
+    VCE_CTW_LO = lo;
+    VCE_CTW_HI = hi;
+}
+
+fn init_vce_and_vdc() {
+    // Mask all hardware IRQs (we poll VDC VBlank status directly)
+    IRQ_MASK = 0x07u8;
+
+    // VCE: 5 MHz dot clock (256px), color burst enabled
+    VCE_CTRL = 0x00u8;
+    vce_set_color(0u8, 0x03u8, 0x00u8); // Color 0: deep blue background
+    vce_set_color(1u8, 0x3Fu8, 0x01u8); // Color 1: bright cyan/white highlight
+    vce_set_color(2u8, 0xF0u8, 0x01u8); // Color 2: bright green/yellow
+    vce_set_color(3u8, 0x38u8, 0x00u8); // Color 3: warm red
+
+    // VDC timing for 256x224 display
+    vdc_write(0x05u8, 0x00u8, 0x00u8); // CR: display off during VRAM upload
+    vdc_write(0x09u8, 0x00u8, 0x00u8); // MWR: 32x32 virtual screen
+    vdc_write(0x0Au8, 0x02u8, 0x02u8); // HSR
+    vdc_write(0x0Bu8, 0x1Fu8, 0x04u8); // HDR (32 tiles wide)
+    vdc_write(0x0Cu8, 0x02u8, 0x0Fu8); // VPR
+    vdc_write(0x0Du8, 0xDFu8, 0x00u8); // VDW (224 lines)
+    vdc_write(0x0Eu8, 0x0Cu8, 0x00u8); // VCR
+    vdc_write(0x07u8, 0x00u8, 0x00u8); // BXR = 0
+    vdc_write(0x08u8, 0x00u8, 0x00u8); // BYR = 0
+
+    // Upload Tile #256 at VRAM $1000 (16 words = 32 bytes, 4bpp 8x8 diamond/checker tile)
+    vdc_write(0x00u8, 0x00u8, 0x10u8); // MAWR = $1000
+    VDC_REG = 0x02u8; // VWR
+    let mut row: u8 = 0u8;
+    while row < 8u8 {
+        let p0: u8 = if (row & 1u8) == 0u8 { 0xAAu8 } else { 0x55u8 };
+        let p1: u8 = if row == 0u8 || row == 7u8 { 0xFFu8 } else { 0x81u8 };
+        VDC_LO = p0;
+        VDC_HI = p1;
+        row = row +% 1u8;
+    }
+    row = 0u8;
+    while row < 8u8 {
+        VDC_LO = 0x00u8;
+        VDC_HI = 0x00u8;
+        row = row +% 1u8;
+    }
+
+    // Fill 32x32 BAT at VRAM $0000 with Tile #256 ($0100)
+    vdc_write(0x00u8, 0x00u8, 0x00u8); // MAWR = $0000
+    VDC_REG = 0x02u8;
+    let mut i: u16 = 0u16;
+    while i < 1024u16 {
+        VDC_LO = 0x00u8;
+        VDC_HI = 0x01u8; // Tile $0100, palette 0
+        i = i +% 1u16;
+    }
+
+    // Enable BG display ($80) + VBlank status/IRQ flag ($08) so VDC_STAT bit 5 latches each VBlank
+    vdc_write(0x05u8, 0x88u8, 0x00u8);
+}
+
+fn init_psg() {
+    PSG_MVOL = 0xFFu8; // Global L/R max
+    PSG_CHAN = 0x00u8; // Select channel 0
+    PSG_CTRL = 0x40u8; // Reset wave write index
+    PSG_CTRL = 0x00u8; // Wave write mode
+
+    // Load 32-sample 5-bit square wave (16 samples high = 28, 16 samples low = 4)
+    let mut i: u8 = 0u8;
+    while i < 32u8 {
+        let s: u8 = if i < 16u8 { 28u8 } else { 4u8 };
+        PSG_WAVE = s;
+        i = i +% 1u8;
+    }
+
+    PSG_BAL = 0xFFu8;  // Full stereo balance
+    PSG_CTRL = 0x9Au8; // Channel on ($80) + volume 26 ($1A)
+}
+
+machine Demo {
+    state Boot;
+    state Running { frame: u8, note: u8, scroll_x: u8 }
+
+    transitions {
+        Boot -> Running;
+    }
+
+    on Boot {
+        fn step(&mut self) -> u8 {
+            goto Running { frame: 0u8, note: 0u8, scroll_x: 0u8 };
+        }
+    }
+
+    on Running {
+        fn step(&mut self) -> u8 {
+            self.scroll_x = self.scroll_x +% 1u8;
+            vdc_write(0x07u8, self.scroll_x, 0x00u8); // Smooth horizontal BG scroll
+
+            if (self.frame & 15u8) == 0u8 {
+                let idx: u8 = self.note & 7u8;
+                PSG_CHAN = 0x00u8;
+                PSG_FREQ_LO = PSG_PERIOD_LO[idx as u16];
+                PSG_FREQ_HI = PSG_PERIOD_HI[idx as u16];
+
+                let pidx: u8 = self.note & 3u8;
+                vce_set_color(1u8, PAL_LO[pidx as u16], PAL_HI[pidx as u16]);
+                self.note = (self.note +% 1u8) & 7u8;
+            }
+            self.frame = self.frame +% 1u8;
+            self.scroll_x
+        }
+    }
+}
+
+static mut DEMO: Demo = Demo::Boot;
+
+pub fn tick_frame() -> u8 {
+    DEMO.step()
+}
+
+pub fn main() {
+    init_vce_and_vdc();
+    init_psg();
+    let _boot: u8 = tick_frame(); // Boot -> Running
+
+    loop {
+        // Wait for VDC VBlank status bit 5 ($20)
+        let mut st: u8 = VDC_STAT;
+        while (st & 0x20u8) == 0u8 {
+            st = VDC_STAT;
+        }
+        let _x: u8 = tick_frame();
+    }
+}
+
+#[test]
+fn pce_demo_advances_scroll_and_notes() {
+    let _boot: u8 = tick_frame();
+    let x1: u8 = tick_frame();
+    let x2: u8 = tick_frame();
+    assert!(x1 == 1u8);
+    assert!(x2 == 2u8);
+}

@@ -489,12 +489,15 @@ fn build_mos6502(
     if let Some(addr) = code_origin_override {
         m65_opts.code_origin = addr;
     }
-    // Emit an iNES NROM `.nes` image automatically when targeting `mos6502(rp2a03)`.
-    if matches!(
-        program.target.as_ref().and_then(|t| t.resolved_cpu().ok()),
-        Some(aun_ir::TargetCpu::Mos6502(aun_ir::Mos6502Variant::Rp2a03))
-    ) {
-        m65_opts.nes_header = Some(aun_link::NesHeaderConfig::nrom_32k(0));
+    // Emit `.nes` for `mos6502(rp2a03)` or `.pce` for `mos6502(huc6280)`.
+    match program.target.as_ref().and_then(|t| t.resolved_cpu().ok()) {
+        Some(aun_ir::TargetCpu::Mos6502(aun_ir::Mos6502Variant::Rp2a03)) => {
+            m65_opts.nes_header = Some(aun_link::NesHeaderConfig::nrom_32k(0));
+        }
+        Some(aun_ir::TargetCpu::Mos6502(aun_ir::Mos6502Variant::HuC6280)) => {
+            m65_opts.pce_header = Some(aun_link::PceHeaderConfig::default());
+        }
+        _ => {}
     }
     let out = match aun_6502::compile_mos6502(program, m65_opts) {
         Ok(o) => o,
@@ -538,6 +541,16 @@ fn build_mos6502(
     } else {
         None
     };
+    let pce_path = if let Some(ref pce) = out.pce_rom {
+        let p = out_dir.join(format!("{stem}.pce"));
+        if let Err(e) = write_output_file(&p, pce) {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+        Some(p)
+    } else {
+        None
+    };
     println!(
         "aun build (mos6502/{:?}): {} bytes (ZP {} B, RAM {} B, max stack {} B)",
         out.variant,
@@ -548,6 +561,9 @@ fn build_mos6502(
     );
     if let Some(p) = nes_path {
         println!("  nes: {}", p.display());
+    }
+    if let Some(p) = pce_path {
+        println!("  pce: {}", p.display());
     }
     println!("  bin: {}", bin_path.display());
     println!("  elf: {}", elf_path.display());

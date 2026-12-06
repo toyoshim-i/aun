@@ -33,9 +33,12 @@ fn is_signed_ty(ty: &IrType) -> bool {
     )
 }
 
-fn addr_fmt(addr: u16) -> String {
-    if addr <= 0xFF {
-        format!("${addr:02X}")
+fn addr_fmt_for(addr: u16, zp_base: u16) -> String {
+    if addr >= zp_base && addr <= zp_base.saturating_add(0xFF) {
+        format!("${:02X}", (addr - zp_base) as u8)
+    } else if addr <= 0xFF {
+        // HuC6280 hardware I/O in $0000..=$00FF must use forced 16-bit absolute addressing.
+        format!("!${addr:04X}")
     } else {
         format!("${addr:04X}")
     }
@@ -76,13 +79,21 @@ impl<'a> Codegen<'a> {
         self.layout.slot_addrs[fid as usize][slot as usize]
     }
 
+    fn addr_fmt(&self, addr: u16) -> String {
+        addr_fmt_for(addr, self.layout.zp_base)
+    }
+
+    fn zp(&self, off: u8) -> u16 {
+        self.layout.zp_base + off as u16
+    }
+
     fn emit_copy_bytes(&mut self, dst: u16, src: u16, n: u16) {
         if dst == src {
             return;
         }
         for i in 0..n {
-            let _ = writeln!(self.asm, "    lda {}", addr_fmt(src + i));
-            let _ = writeln!(self.asm, "    sta {}", addr_fmt(dst + i));
+            let _ = writeln!(self.asm, "    lda {}", self.addr_fmt(src + i));
+            let _ = writeln!(self.asm, "    sta {}", self.addr_fmt(dst + i));
         }
     }
 
@@ -139,6 +150,10 @@ impl<'a> Codegen<'a> {
         for (idx, init) in self.layout.ram_inits.iter().enumerate() {
             let lbl = format!("__aun_init_{idx}");
             let len = init.bytes.len() as u16;
+            if self.layout.variant == Mos6502Variant::HuC6280 && len > 0 {
+                let _ = writeln!(self.asm, "    tii {lbl}, ${:04X}, ${len:04X}", init.addr);
+                continue;
+            }
             let _ = writeln!(
                 self.asm,
                 "    lda #<{lbl}\n    sta ${:02X}\n    lda #>{lbl}\n    sta ${:02X}",
@@ -179,9 +194,13 @@ impl<'a> Codegen<'a> {
             self.emit_function(fid as u32)?;
         }
 
-        // Emit NMI / IRQ vector wrappers.
+        // Emit NMI / IRQ vector wrappers (plus IRQ2 / TIMER for HuC6280).
         self.emit_isr_wrapper("__aun_nmi", self.layout.nmi_fn);
         self.emit_isr_wrapper("__aun_irq", self.layout.irq_fn);
+        if self.layout.variant == Mos6502Variant::HuC6280 {
+            self.emit_isr_wrapper("__aun_irq2", self.layout.irq2_fn);
+            self.emit_isr_wrapper("__aun_timer", self.layout.timer_fn);
+        }
 
         // Emit runtime helpers.
         self.emit_runtime_helpers();
@@ -198,11 +217,37 @@ impl<'a> Codegen<'a> {
             self.emit_byte_table(&init.bytes);
         }
 
-        // Emit 6502 hardware vector table at $FFFA..=$FFFF.
-        let _ = writeln!(self.asm, "    .org $FFFA");
-        let _ = writeln!(self.asm, "    .word __aun_nmi");
-        let _ = writeln!(self.asm, "    .word __aun_reset");
-        let _ = writeln!(self.asm, "    .word __aun_irq");
+        // Emit hardware vector table (HuC6280: boot trampoline at $FFD0 + 5 vectors at $FFF6;
+        // 6502/RP2A03: 3 vectors at $FFFA).
+        if self.layout.variant == Mos6502Variant::HuC6280 {
+            let _ = writeln!(self.asm, "    .org $FFD0");
+            let _ = writeln!(self.asm, "__aun_boot:");
+            let _ = writeln!(self.asm, "    sei");
+            let _ = writeln!(self.asm, "    csh");
+            let _ = writeln!(self.asm, "    cld");
+            let _ = writeln!(self.asm, "    lda #$FF");
+            let _ = writeln!(self.asm, "    tam #$01");
+            let _ = writeln!(self.asm, "    lda #$F8");
+            let _ = writeln!(self.asm, "    tam #$02");
+            let _ = writeln!(self.asm, "    lda #$01");
+            let _ = writeln!(self.asm, "    tam #$10");
+            let _ = writeln!(self.asm, "    lda #$02");
+            let _ = writeln!(self.asm, "    tam #$20");
+            let _ = writeln!(self.asm, "    lda #$03");
+            let _ = writeln!(self.asm, "    tam #$40");
+            let _ = writeln!(self.asm, "    jmp __aun_reset");
+            let _ = writeln!(self.asm, "    .org $FFF6");
+            let _ = writeln!(self.asm, "    .word __aun_irq2");
+            let _ = writeln!(self.asm, "    .word __aun_irq");
+            let _ = writeln!(self.asm, "    .word __aun_timer");
+            let _ = writeln!(self.asm, "    .word __aun_nmi");
+            let _ = writeln!(self.asm, "    .word __aun_boot");
+        } else {
+            let _ = writeln!(self.asm, "    .org $FFFA");
+            let _ = writeln!(self.asm, "    .word __aun_nmi");
+            let _ = writeln!(self.asm, "    .word __aun_reset");
+            let _ = writeln!(self.asm, "    .word __aun_irq");
+        }
 
         Ok(())
     }
@@ -281,7 +326,7 @@ impl<'a> Codegen<'a> {
             } => {
                 let c_addr = self.val_addr(fid, *cond);
                 let skip = self.fresh_lbl("br");
-                let _ = writeln!(self.asm, "    lda {}", addr_fmt(c_addr));
+                let _ = writeln!(self.asm, "    lda {}", self.addr_fmt(c_addr));
                 let _ = writeln!(self.asm, "    beq {skip}");
                 let _ = writeln!(self.asm, "    jmp {fn_lbl}_bb{then_bb}");
                 let _ = writeln!(self.asm, "{skip}:");
@@ -292,7 +337,7 @@ impl<'a> Codegen<'a> {
                     let f = &self.program.functions[fid as usize];
                     let ret_sz = type_size(self.program, &f.ret_ty).max(1);
                     let src = self.val_addr(fid, *v);
-                    self.emit_copy_bytes(ZP_RET0 as u16, src, ret_sz);
+                    self.emit_copy_bytes(self.zp(ZP_RET0), src, ret_sz);
                 }
                 let _ = writeln!(self.asm, "    rts");
             }
@@ -312,13 +357,13 @@ impl<'a> Codegen<'a> {
                 for i in 0..sz {
                     let b = ((bits >> (i * 8)) & 0xFF) as u8;
                     let _ = writeln!(self.asm, "    lda #${b:02X}");
-                    let _ = writeln!(self.asm, "    sta {}", addr_fmt(d + i));
+                    let _ = writeln!(self.asm, "    sta {}", self.addr_fmt(d + i));
                 }
             }
             IrInst::ConstBool { dst, val } => {
                 let d = self.val_addr(fid, *dst);
                 let _ = writeln!(self.asm, "    lda #${:02X}", u8::from(*val));
-                let _ = writeln!(self.asm, "    sta {}", addr_fmt(d));
+                let _ = writeln!(self.asm, "    sta {}", self.addr_fmt(d));
             }
             IrInst::LoadLocal { dst, slot, ty } => {
                 let d = self.val_addr(fid, *dst);
@@ -336,24 +381,24 @@ impl<'a> Codegen<'a> {
                 let d = self.val_addr(fid, *dst);
                 let a = self.slot_addr(fid, *slot);
                 let _ = writeln!(self.asm, "    lda #${:02X}", (a & 0xFF) as u8);
-                let _ = writeln!(self.asm, "    sta {}", addr_fmt(d));
+                let _ = writeln!(self.asm, "    sta {}", self.addr_fmt(d));
                 let _ = writeln!(self.asm, "    lda #${:02X}", (a >> 8) as u8);
-                let _ = writeln!(self.asm, "    sta {}", addr_fmt(d + 1));
+                let _ = writeln!(self.asm, "    sta {}", self.addr_fmt(d + 1));
             }
             IrInst::AddrGlobal { dst, global } => {
                 let d = self.val_addr(fid, *dst);
                 match self.layout.global_locs[&(*global as usize)] {
                     GlobalLoc::Ram(a) => {
                         let _ = writeln!(self.asm, "    lda #${:02X}", (a & 0xFF) as u8);
-                        let _ = writeln!(self.asm, "    sta {}", addr_fmt(d));
+                        let _ = writeln!(self.asm, "    sta {}", self.addr_fmt(d));
                         let _ = writeln!(self.asm, "    lda #${:02X}", (a >> 8) as u8);
-                        let _ = writeln!(self.asm, "    sta {}", addr_fmt(d + 1));
+                        let _ = writeln!(self.asm, "    sta {}", self.addr_fmt(d + 1));
                     }
                     GlobalLoc::Rom(idx) => {
                         let _ = writeln!(self.asm, "    lda #<__aun_rom_g{idx}");
-                        let _ = writeln!(self.asm, "    sta {}", addr_fmt(d));
+                        let _ = writeln!(self.asm, "    sta {}", self.addr_fmt(d));
                         let _ = writeln!(self.asm, "    lda #>__aun_rom_g{idx}");
-                        let _ = writeln!(self.asm, "    sta {}", addr_fmt(d + 1));
+                        let _ = writeln!(self.asm, "    sta {}", self.addr_fmt(d + 1));
                     }
                 }
             }
@@ -368,12 +413,12 @@ impl<'a> Codegen<'a> {
                     self.emit_copy_bytes(d, b, 2);
                 } else {
                     let _ = writeln!(self.asm, "    clc");
-                    let _ = writeln!(self.asm, "    lda {}", addr_fmt(b));
+                    let _ = writeln!(self.asm, "    lda {}", self.addr_fmt(b));
                     let _ = writeln!(self.asm, "    adc #${:02X}", (*byte_offset & 0xFF) as u8);
-                    let _ = writeln!(self.asm, "    sta {}", addr_fmt(d));
-                    let _ = writeln!(self.asm, "    lda {}", addr_fmt(b + 1));
+                    let _ = writeln!(self.asm, "    sta {}", self.addr_fmt(d));
+                    let _ = writeln!(self.asm, "    lda {}", self.addr_fmt(b + 1));
                     let _ = writeln!(self.asm, "    adc #${:02X}", (*byte_offset >> 8) as u8);
-                    let _ = writeln!(self.asm, "    sta {}", addr_fmt(d + 1));
+                    let _ = writeln!(self.asm, "    sta {}", self.addr_fmt(d + 1));
                 }
             }
             IrInst::IndexAddr {
@@ -393,7 +438,7 @@ impl<'a> Codegen<'a> {
                     .copied()
                     .unwrap_or(2);
                 // Compute 16-bit offset = zero_extend(index) * elem_size into ZP_TMP0..1.
-                self.emit_load_ext16(ZP_TMP0 as u16, idx_a, idx_sz, false);
+                self.emit_load_ext16(self.zp(ZP_TMP0), idx_a, idx_sz, false);
                 if *elem_size != 1 {
                     if elem_size.is_power_of_two() {
                         let shifts = elem_size.trailing_zeros();
@@ -408,36 +453,36 @@ impl<'a> Codegen<'a> {
                         let _ = writeln!(self.asm, "    sta ${:02X}", ZP_TMP4 + 1);
                         self.used_helpers.insert("mul16");
                         let _ = writeln!(self.asm, "    jsr __aun_mul16");
-                        self.emit_copy_bytes(ZP_TMP0 as u16, ZP_RET0 as u16, 2);
+                        self.emit_copy_bytes(self.zp(ZP_TMP0), self.zp(ZP_RET0), 2);
                     }
                 }
                 let _ = writeln!(self.asm, "    clc");
-                let _ = writeln!(self.asm, "    lda {}", addr_fmt(b));
+                let _ = writeln!(self.asm, "    lda {}", self.addr_fmt(b));
                 let _ = writeln!(self.asm, "    adc ${:02X}", ZP_TMP0);
-                let _ = writeln!(self.asm, "    sta {}", addr_fmt(d));
-                let _ = writeln!(self.asm, "    lda {}", addr_fmt(b + 1));
+                let _ = writeln!(self.asm, "    sta {}", self.addr_fmt(d));
+                let _ = writeln!(self.asm, "    lda {}", self.addr_fmt(b + 1));
                 let _ = writeln!(self.asm, "    adc ${:02X}", ZP_TMP0 + 1);
-                let _ = writeln!(self.asm, "    sta {}", addr_fmt(d + 1));
+                let _ = writeln!(self.asm, "    sta {}", self.addr_fmt(d + 1));
             }
             IrInst::LoadPtr { dst, addr, ty, .. } => {
                 let d = self.val_addr(fid, *dst);
                 let p = self.val_addr(fid, *addr);
                 let sz = type_size(self.program, ty);
-                self.emit_copy_bytes(ZP_PTR0 as u16, p, 2);
+                self.emit_copy_bytes(self.zp(ZP_PTR0), p, 2);
                 for i in 0..sz {
                     let _ = writeln!(self.asm, "    ldy #${:02X}", i as u8);
                     let _ = writeln!(self.asm, "    lda (${:02X}),y", ZP_PTR0);
-                    let _ = writeln!(self.asm, "    sta {}", addr_fmt(d + i));
+                    let _ = writeln!(self.asm, "    sta {}", self.addr_fmt(d + i));
                 }
             }
             IrInst::StorePtr { addr, val, ty, .. } => {
                 let p = self.val_addr(fid, *addr);
                 let v = self.val_addr(fid, *val);
                 let sz = type_size(self.program, ty);
-                self.emit_copy_bytes(ZP_PTR0 as u16, p, 2);
+                self.emit_copy_bytes(self.zp(ZP_PTR0), p, 2);
                 for i in 0..sz {
                     let _ = writeln!(self.asm, "    ldy #${:02X}", i as u8);
-                    let _ = writeln!(self.asm, "    lda {}", addr_fmt(v + i));
+                    let _ = writeln!(self.asm, "    lda {}", self.addr_fmt(v + i));
                     let _ = writeln!(self.asm, "    sta (${:02X}),y", ZP_PTR0);
                 }
             }
@@ -461,7 +506,7 @@ impl<'a> Codegen<'a> {
             IrInst::MemSet { dst_addr, val, len } => {
                 let p = self.val_addr(fid, *dst_addr);
                 let v = self.val_addr(fid, *val);
-                self.emit_copy_bytes(ZP_PTR0 as u16, p, 2);
+                self.emit_copy_bytes(self.zp(ZP_PTR0), p, 2);
                 let _ = writeln!(
                     self.asm,
                     "    lda #${:02X}\n    sta ${:02X}",
@@ -474,7 +519,7 @@ impl<'a> Codegen<'a> {
                     (*len >> 8) as u8,
                     ZP_TMP0 + 1
                 );
-                let _ = writeln!(self.asm, "    lda {}", addr_fmt(v));
+                let _ = writeln!(self.asm, "    lda {}", self.addr_fmt(v));
                 self.used_helpers.insert("memset");
                 let _ = writeln!(self.asm, "    jsr __aun_memset");
             }
@@ -485,8 +530,8 @@ impl<'a> Codegen<'a> {
             } => {
                 let dp = self.val_addr(fid, *dst_addr);
                 let sp = self.val_addr(fid, *src_addr);
-                self.emit_copy_bytes(ZP_PTR0 as u16, dp, 2);
-                self.emit_copy_bytes(ZP_PTR1 as u16, sp, 2);
+                self.emit_copy_bytes(self.zp(ZP_PTR0), dp, 2);
+                self.emit_copy_bytes(self.zp(ZP_PTR1), sp, 2);
                 let _ = writeln!(
                     self.asm,
                     "    lda #${:02X}\n    sta ${:02X}",
@@ -511,12 +556,12 @@ impl<'a> Codegen<'a> {
                     let dp = self.val_addr(fid, *dst_addr);
                     let total = (*count - 1) * *elem_size;
                     // Copy elem 0 repeatedly: src = dst, dst = dst + elem_size, len = total.
-                    self.emit_copy_bytes(ZP_PTR1 as u16, dp, 2);
+                    self.emit_copy_bytes(self.zp(ZP_PTR1), dp, 2);
                     let _ = writeln!(self.asm, "    clc");
-                    let _ = writeln!(self.asm, "    lda {}", addr_fmt(dp));
+                    let _ = writeln!(self.asm, "    lda {}", self.addr_fmt(dp));
                     let _ = writeln!(self.asm, "    adc #${:02X}", (*elem_size & 0xFF) as u8);
                     let _ = writeln!(self.asm, "    sta ${:02X}", ZP_PTR0);
-                    let _ = writeln!(self.asm, "    lda {}", addr_fmt(dp + 1));
+                    let _ = writeln!(self.asm, "    lda {}", self.addr_fmt(dp + 1));
                     let _ = writeln!(self.asm, "    adc #${:02X}", (*elem_size >> 8) as u8);
                     let _ = writeln!(self.asm, "    sta ${:02X}", ZP_PTR0 + 1);
                     let _ = writeln!(
@@ -544,14 +589,14 @@ impl<'a> Codegen<'a> {
                 match op {
                     IrUnOp::Not => {
                         if matches!(ty, IrType::Bool) {
-                            let _ = writeln!(self.asm, "    lda {}", addr_fmt(s));
+                            let _ = writeln!(self.asm, "    lda {}", self.addr_fmt(s));
                             let _ = writeln!(self.asm, "    eor #$01");
-                            let _ = writeln!(self.asm, "    sta {}", addr_fmt(d));
+                            let _ = writeln!(self.asm, "    sta {}", self.addr_fmt(d));
                         } else {
                             for i in 0..sz {
-                                let _ = writeln!(self.asm, "    lda {}", addr_fmt(s + i));
+                                let _ = writeln!(self.asm, "    lda {}", self.addr_fmt(s + i));
                                 let _ = writeln!(self.asm, "    eor #$FF");
-                                let _ = writeln!(self.asm, "    sta {}", addr_fmt(d + i));
+                                let _ = writeln!(self.asm, "    sta {}", self.addr_fmt(d + i));
                             }
                         }
                     }
@@ -559,8 +604,8 @@ impl<'a> Codegen<'a> {
                         let _ = writeln!(self.asm, "    sec");
                         for i in 0..sz {
                             let _ = writeln!(self.asm, "    lda #$00");
-                            let _ = writeln!(self.asm, "    sbc {}", addr_fmt(s + i));
-                            let _ = writeln!(self.asm, "    sta {}", addr_fmt(d + i));
+                            let _ = writeln!(self.asm, "    sbc {}", self.addr_fmt(s + i));
+                            let _ = writeln!(self.asm, "    sta {}", self.addr_fmt(d + i));
                         }
                     }
                 }
@@ -581,18 +626,18 @@ impl<'a> Codegen<'a> {
                     if is_signed_ty(from_ty) {
                         let pos_lbl = self.fresh_lbl("sext_pos");
                         let done_lbl = self.fresh_lbl("sext_done");
-                        let _ = writeln!(self.asm, "    lda {}", addr_fmt(s + from_sz - 1));
+                        let _ = writeln!(self.asm, "    lda {}", self.addr_fmt(s + from_sz - 1));
                         let _ = writeln!(self.asm, "    bpl {pos_lbl}");
                         let _ = writeln!(self.asm, "    lda #$FF\n    jmp {done_lbl}");
                         let _ = writeln!(self.asm, "{pos_lbl}:\n    lda #$00");
                         let _ = writeln!(self.asm, "{done_lbl}:");
                         for i in from_sz..to_sz {
-                            let _ = writeln!(self.asm, "    sta {}", addr_fmt(d + i));
+                            let _ = writeln!(self.asm, "    sta {}", self.addr_fmt(d + i));
                         }
                     } else {
                         let _ = writeln!(self.asm, "    lda #$00");
                         for i in from_sz..to_sz {
-                            let _ = writeln!(self.asm, "    sta {}", addr_fmt(d + i));
+                            let _ = writeln!(self.asm, "    sta {}", self.addr_fmt(d + i));
                         }
                     }
                 }
@@ -609,15 +654,15 @@ impl<'a> Codegen<'a> {
                 self.emit_copy_bytes(d, s, sz);
                 for _ in 0..*frac_bits {
                     if base.is_signed() {
-                        let _ = writeln!(self.asm, "    lda {}", addr_fmt(d + sz - 1));
+                        let _ = writeln!(self.asm, "    lda {}", self.addr_fmt(d + sz - 1));
                         let _ = writeln!(self.asm, "    asl a");
                         for i in (0..sz).rev() {
-                            let _ = writeln!(self.asm, "    ror {}", addr_fmt(d + i));
+                            let _ = writeln!(self.asm, "    ror {}", self.addr_fmt(d + i));
                         }
                     } else {
                         let _ = writeln!(self.asm, "    clc");
                         for i in (0..sz).rev() {
-                            let _ = writeln!(self.asm, "    ror {}", addr_fmt(d + i));
+                            let _ = writeln!(self.asm, "    ror {}", self.addr_fmt(d + i));
                         }
                     }
                 }
@@ -646,7 +691,7 @@ impl<'a> Codegen<'a> {
                 if let Some(d_val) = dst {
                     let ret_sz = type_size(self.program, &callee.ret_ty).max(1);
                     let d_addr = self.val_addr(fid, *d_val);
-                    self.emit_copy_bytes(d_addr, ZP_RET0 as u16, ret_sz);
+                    self.emit_copy_bytes(d_addr, self.zp(ZP_RET0), ret_sz);
                 }
             }
             IrInst::StateTag {
@@ -657,10 +702,10 @@ impl<'a> Codegen<'a> {
                 let mdef = &self.program.machines[*machine_id as usize];
                 let d = self.val_addr(fid, *dst);
                 let p = self.val_addr(fid, *machine_addr);
-                self.emit_copy_bytes(ZP_PTR0 as u16, p, 2);
+                self.emit_copy_bytes(self.zp(ZP_PTR0), p, 2);
                 let _ = writeln!(self.asm, "    ldy #${:02X}", mdef.tag_offset as u8);
                 let _ = writeln!(self.asm, "    lda (${:02X}),y", ZP_PTR0);
-                let _ = writeln!(self.asm, "    sta {}", addr_fmt(d));
+                let _ = writeln!(self.asm, "    sta {}", self.addr_fmt(d));
             }
             IrInst::StateTransition {
                 machine_addr,
@@ -673,7 +718,7 @@ impl<'a> Codegen<'a> {
                 let target_leaf = mdef.resolve_to_leaf(*to_state);
                 let p = self.val_addr(fid, *machine_addr);
                 // Store 2-byte state tag (leaf_id, 0) at mdef.tag_offset.
-                self.emit_copy_bytes(ZP_PTR0 as u16, p, 2);
+                self.emit_copy_bytes(self.zp(ZP_PTR0), p, 2);
                 let _ = writeln!(self.asm, "    ldy #${:02X}", mdef.tag_offset as u8);
                 let _ = writeln!(self.asm, "    lda #${:02X}", target_leaf);
                 let _ = writeln!(self.asm, "    sta (${:02X}),y", ZP_PTR0);
@@ -689,7 +734,7 @@ impl<'a> Codegen<'a> {
                     let payload_off = mdef.payload_offset + *rel_off;
                     for i in 0..fsz {
                         let _ = writeln!(self.asm, "    ldy #${:02X}", (payload_off + i) as u8);
-                        let _ = writeln!(self.asm, "    lda {}", addr_fmt(fv_addr + i));
+                        let _ = writeln!(self.asm, "    lda {}", self.addr_fmt(fv_addr + i));
                         let _ = writeln!(self.asm, "    sta (${:02X}),y", ZP_PTR0);
                     }
                 }
@@ -704,7 +749,7 @@ impl<'a> Codegen<'a> {
                 let m = &self.program.machines[*machine_id as usize];
                 let p = self.val_addr(fid, *machine_addr);
                 let done_lbl = self.fresh_lbl("sdisp_done");
-                self.emit_copy_bytes(ZP_PTR0 as u16, p, 2);
+                self.emit_copy_bytes(self.zp(ZP_PTR0), p, 2);
                 let _ = writeln!(self.asm, "    ldy #${:02X}", m.tag_offset as u8);
                 let _ = writeln!(self.asm, "    lda (${:02X}),y", ZP_PTR0);
                 let _ = writeln!(self.asm, "    sta ${:02X}", ZP_TMP4);
@@ -737,7 +782,7 @@ impl<'a> Codegen<'a> {
                     if let Some(d_val) = dst {
                         let ret_sz = type_size(self.program, &callee.ret_ty).max(1);
                         let d_addr = self.val_addr(fid, *d_val);
-                        self.emit_copy_bytes(d_addr, ZP_RET0 as u16, ret_sz);
+                        self.emit_copy_bytes(d_addr, self.zp(ZP_RET0), ret_sz);
                     }
                     let _ = writeln!(self.asm, "    jmp {done_lbl}");
                     let _ = writeln!(self.asm, "{next_lbl}:");
@@ -782,7 +827,7 @@ impl<'a> Codegen<'a> {
                 if !self.opts.release {
                     let c = self.val_addr(fid, *cond);
                     let ok_lbl = self.fresh_lbl("chk_ok");
-                    let _ = writeln!(self.asm, "    lda {}", addr_fmt(c));
+                    let _ = writeln!(self.asm, "    lda {}", self.addr_fmt(c));
                     let _ = writeln!(self.asm, "    bne {ok_lbl}");
                     let _ = writeln!(self.asm, "    jmp __aun_halt");
                     let _ = writeln!(self.asm, "{ok_lbl}:");
@@ -848,50 +893,50 @@ impl<'a> Codegen<'a> {
             IrBinOp::Add => {
                 let _ = writeln!(self.asm, "    clc");
                 for i in 0..sz {
-                    let _ = writeln!(self.asm, "    lda {}", addr_fmt(l + i));
-                    let _ = writeln!(self.asm, "    adc {}", addr_fmt(r + i));
-                    let _ = writeln!(self.asm, "    sta {}", addr_fmt(d + i));
+                    let _ = writeln!(self.asm, "    lda {}", self.addr_fmt(l + i));
+                    let _ = writeln!(self.asm, "    adc {}", self.addr_fmt(r + i));
+                    let _ = writeln!(self.asm, "    sta {}", self.addr_fmt(d + i));
                 }
             }
             IrBinOp::Sub => {
                 let _ = writeln!(self.asm, "    sec");
                 for i in 0..sz {
-                    let _ = writeln!(self.asm, "    lda {}", addr_fmt(l + i));
-                    let _ = writeln!(self.asm, "    sbc {}", addr_fmt(r + i));
-                    let _ = writeln!(self.asm, "    sta {}", addr_fmt(d + i));
+                    let _ = writeln!(self.asm, "    lda {}", self.addr_fmt(l + i));
+                    let _ = writeln!(self.asm, "    sbc {}", self.addr_fmt(r + i));
+                    let _ = writeln!(self.asm, "    sta {}", self.addr_fmt(d + i));
                 }
             }
             IrBinOp::BitAnd => {
                 for i in 0..sz {
-                    let _ = writeln!(self.asm, "    lda {}", addr_fmt(l + i));
-                    let _ = writeln!(self.asm, "    and {}", addr_fmt(r + i));
-                    let _ = writeln!(self.asm, "    sta {}", addr_fmt(d + i));
+                    let _ = writeln!(self.asm, "    lda {}", self.addr_fmt(l + i));
+                    let _ = writeln!(self.asm, "    and {}", self.addr_fmt(r + i));
+                    let _ = writeln!(self.asm, "    sta {}", self.addr_fmt(d + i));
                 }
             }
             IrBinOp::BitOr => {
                 for i in 0..sz {
-                    let _ = writeln!(self.asm, "    lda {}", addr_fmt(l + i));
-                    let _ = writeln!(self.asm, "    ora {}", addr_fmt(r + i));
-                    let _ = writeln!(self.asm, "    sta {}", addr_fmt(d + i));
+                    let _ = writeln!(self.asm, "    lda {}", self.addr_fmt(l + i));
+                    let _ = writeln!(self.asm, "    ora {}", self.addr_fmt(r + i));
+                    let _ = writeln!(self.asm, "    sta {}", self.addr_fmt(d + i));
                 }
             }
             IrBinOp::BitXor => {
                 for i in 0..sz {
-                    let _ = writeln!(self.asm, "    lda {}", addr_fmt(l + i));
-                    let _ = writeln!(self.asm, "    eor {}", addr_fmt(r + i));
-                    let _ = writeln!(self.asm, "    sta {}", addr_fmt(d + i));
+                    let _ = writeln!(self.asm, "    lda {}", self.addr_fmt(l + i));
+                    let _ = writeln!(self.asm, "    eor {}", self.addr_fmt(r + i));
+                    let _ = writeln!(self.asm, "    sta {}", self.addr_fmt(d + i));
                 }
             }
             IrBinOp::Shl => {
                 self.emit_copy_bytes(d, l, sz);
                 let loop_lbl = self.fresh_lbl("shl");
                 let done_lbl = self.fresh_lbl("shl_done");
-                let _ = writeln!(self.asm, "    ldx {}", addr_fmt(r));
+                let _ = writeln!(self.asm, "    ldx {}", self.addr_fmt(r));
                 let _ = writeln!(self.asm, "    beq {done_lbl}");
                 let _ = writeln!(self.asm, "{loop_lbl}:");
-                let _ = writeln!(self.asm, "    asl {}", addr_fmt(d));
+                let _ = writeln!(self.asm, "    asl {}", self.addr_fmt(d));
                 for i in 1..sz {
-                    let _ = writeln!(self.asm, "    rol {}", addr_fmt(d + i));
+                    let _ = writeln!(self.asm, "    rol {}", self.addr_fmt(d + i));
                 }
                 let _ = writeln!(self.asm, "    dex\n    bne {loop_lbl}");
                 let _ = writeln!(self.asm, "{done_lbl}:");
@@ -900,19 +945,19 @@ impl<'a> Codegen<'a> {
                 self.emit_copy_bytes(d, l, sz);
                 let loop_lbl = self.fresh_lbl("shr");
                 let done_lbl = self.fresh_lbl("shr_done");
-                let _ = writeln!(self.asm, "    ldx {}", addr_fmt(r));
+                let _ = writeln!(self.asm, "    ldx {}", self.addr_fmt(r));
                 let _ = writeln!(self.asm, "    beq {done_lbl}");
                 let _ = writeln!(self.asm, "{loop_lbl}:");
                 if signed {
-                    let _ = writeln!(self.asm, "    lda {}", addr_fmt(d + sz - 1));
+                    let _ = writeln!(self.asm, "    lda {}", self.addr_fmt(d + sz - 1));
                     let _ = writeln!(self.asm, "    asl a");
                     for i in (0..sz).rev() {
-                        let _ = writeln!(self.asm, "    ror {}", addr_fmt(d + i));
+                        let _ = writeln!(self.asm, "    ror {}", self.addr_fmt(d + i));
                     }
                 } else {
-                    let _ = writeln!(self.asm, "    lsr {}", addr_fmt(d + sz - 1));
+                    let _ = writeln!(self.asm, "    lsr {}", self.addr_fmt(d + sz - 1));
                     for i in (0..sz - 1).rev() {
-                        let _ = writeln!(self.asm, "    ror {}", addr_fmt(d + i));
+                        let _ = writeln!(self.asm, "    ror {}", self.addr_fmt(d + i));
                     }
                 }
                 let _ = writeln!(self.asm, "    dex\n    bne {loop_lbl}");
@@ -920,29 +965,29 @@ impl<'a> Codegen<'a> {
             }
             IrBinOp::Mul => {
                 if sz <= 2 {
-                    self.emit_load_ext16(ZP_TMP0 as u16, l, sz, false);
-                    self.emit_load_ext16(ZP_TMP4 as u16, r, sz, false);
+                    self.emit_load_ext16(self.zp(ZP_TMP0), l, sz, false);
+                    self.emit_load_ext16(self.zp(ZP_TMP4), r, sz, false);
                     self.used_helpers.insert("mul16");
                     let _ = writeln!(self.asm, "    jsr __aun_mul16");
-                    self.emit_copy_bytes(d, ZP_RET0 as u16, sz);
+                    self.emit_copy_bytes(d, self.zp(ZP_RET0), sz);
                 } else {
-                    self.emit_copy_bytes(ZP_TMP0 as u16, l, 4);
-                    self.emit_copy_bytes(ZP_TMP4 as u16, r, 4);
+                    self.emit_copy_bytes(self.zp(ZP_TMP0), l, 4);
+                    self.emit_copy_bytes(self.zp(ZP_TMP4), r, 4);
                     self.used_helpers.insert("mul32");
                     let _ = writeln!(self.asm, "    jsr __aun_mul32");
-                    self.emit_copy_bytes(d, ZP_RET0 as u16, 4);
+                    self.emit_copy_bytes(d, self.zp(ZP_RET0), 4);
                 }
             }
             IrBinOp::Div | IrBinOp::Rem => {
                 if sz <= 2 && !signed {
-                    self.emit_load_ext16(ZP_TMP0 as u16, l, sz, false);
-                    self.emit_load_ext16(ZP_TMP4 as u16, r, sz, false);
+                    self.emit_load_ext16(self.zp(ZP_TMP0), l, sz, false);
+                    self.emit_load_ext16(self.zp(ZP_TMP4), r, sz, false);
                     self.used_helpers.insert("udiv16");
                     let _ = writeln!(self.asm, "    jsr __aun_udiv16");
                     if op == IrBinOp::Div {
-                        self.emit_copy_bytes(d, ZP_RET0 as u16, sz);
+                        self.emit_copy_bytes(d, self.zp(ZP_RET0), sz);
                     } else {
-                        self.emit_copy_bytes(d, (ZP_RET0 + 2) as u16, sz);
+                        self.emit_copy_bytes(d, self.zp(ZP_RET0 + 2), sz);
                     }
                 } else {
                     return Err(format!(
@@ -955,15 +1000,15 @@ impl<'a> Codegen<'a> {
                 let ne_lbl = self.fresh_lbl("cmp_ne");
                 let done_lbl = self.fresh_lbl("cmp_done");
                 for i in 0..sz {
-                    let _ = writeln!(self.asm, "    lda {}", addr_fmt(l + i));
-                    let _ = writeln!(self.asm, "    cmp {}", addr_fmt(r + i));
+                    let _ = writeln!(self.asm, "    lda {}", self.addr_fmt(l + i));
+                    let _ = writeln!(self.asm, "    cmp {}", self.addr_fmt(r + i));
                     let _ = writeln!(self.asm, "    bne {ne_lbl}");
                 }
                 let eq_val = u8::from(op == IrBinOp::Eq);
                 let ne_val = 1 - eq_val;
                 let _ = writeln!(self.asm, "    lda #${eq_val:02X}\n    jmp {done_lbl}");
                 let _ = writeln!(self.asm, "{ne_lbl}:\n    lda #${ne_val:02X}");
-                let _ = writeln!(self.asm, "{done_lbl}:\n    sta {}", addr_fmt(d));
+                let _ = writeln!(self.asm, "{done_lbl}:\n    sta {}", self.addr_fmt(d));
             }
             IrBinOp::Lt | IrBinOp::Ge => {
                 self.emit_cmp_lt(d, l, r, sz, signed, op == IrBinOp::Ge);
@@ -983,7 +1028,7 @@ impl<'a> Codegen<'a> {
         self.emit_copy_bytes(dst, src, sz.min(2));
         if sz == 1 {
             let _ = writeln!(self.asm, "    lda #$00");
-            let _ = writeln!(self.asm, "    sta {}", addr_fmt(dst + 1));
+            let _ = writeln!(self.asm, "    sta {}", self.addr_fmt(dst + 1));
         }
     }
 
@@ -992,8 +1037,8 @@ impl<'a> Codegen<'a> {
         let done_lbl = self.fresh_lbl("lt_d");
         let _ = writeln!(self.asm, "    sec");
         for i in 0..sz {
-            let _ = writeln!(self.asm, "    lda {}", addr_fmt(l + i));
-            let _ = writeln!(self.asm, "    sbc {}", addr_fmt(r + i));
+            let _ = writeln!(self.asm, "    lda {}", self.addr_fmt(l + i));
+            let _ = writeln!(self.asm, "    sbc {}", self.addr_fmt(r + i));
         }
         if signed {
             let no_ov = self.fresh_lbl("lt_nv");
@@ -1008,7 +1053,7 @@ impl<'a> Codegen<'a> {
         let true_val = 1 - false_val;
         let _ = writeln!(self.asm, "    lda #${false_val:02X}\n    jmp {done_lbl}");
         let _ = writeln!(self.asm, "{true_lbl}:\n    lda #${true_val:02X}");
-        let _ = writeln!(self.asm, "{done_lbl}:\n    sta {}", addr_fmt(dst));
+        let _ = writeln!(self.asm, "{done_lbl}:\n    sta {}", self.addr_fmt(dst));
     }
 
     fn emit_runtime_helpers(&mut self) {
@@ -1257,12 +1302,14 @@ pub fn compile(program: &IrProgram, opts: CompileOptions) -> Result<Mos6502Outpu
         layout.code_end,
         opts.chr_rom.as_deref(),
         opts.nes_header.as_ref(),
+        opts.pce_header.as_ref(),
     )?;
     Ok(Mos6502Output {
         variant: layout.variant,
         resident_bin: assembled.bin,
         elf_bytes: assembled.elf_bytes,
         nes_rom: assembled.nes_rom,
+        pce_rom: assembled.pce_rom,
         asm_listing: cg.asm,
         symbols: assembled.symbols,
         zp_bytes: layout.zp_used_end,
