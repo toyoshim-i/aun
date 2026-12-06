@@ -495,11 +495,43 @@ impl Parser {
         })
     }
 
+    fn expect_target_tag(&mut self, msg: &str) -> Option<(String, Span)> {
+        match self.peek_kind().clone() {
+            TokenKind::Ident(s) => {
+                let sp = self.bump().span;
+                Some((s, sp))
+            }
+            TokenKind::IntLit { value, suffix } => {
+                let sp = self.bump().span;
+                let s = match suffix {
+                    Some(suf) => format!("{value}{suf}"),
+                    None => value.to_string(),
+                };
+                Some((s, sp))
+            }
+            _ => {
+                let sp = self.peek().span;
+                self.diagnostics.push(Diagnostic::error(msg, sp));
+                None
+            }
+        }
+    }
+
     fn parse_target(&mut self) -> Option<TargetDecl> {
         let start = self.bump().span; // target
         let (name, _) = self.expect_ident("expected target name")?;
         self.expect(&TokenKind::Colon, "expected `:` after target name")?;
-        let (arch, _) = self.expect_ident("expected target architecture (e.g. `z80`)")?;
+        let (arch, _) = self
+            .expect_target_tag("expected target architecture (e.g. `z80`, `mcs51`, `mos6502`)")?;
+        let variant = if self.eat(&TokenKind::LParen) {
+            let (v, _) = self.expect_target_tag(
+                "expected CPU variant name inside `(...)` (e.g. `ch559`, `rp2a03`)",
+            )?;
+            self.expect(&TokenKind::RParen, "expected `)` after CPU variant")?;
+            Some(v)
+        } else {
+            None
+        };
         self.expect(&TokenKind::LBrace, "expected `{`")?;
 
         let mut spaces = Vec::new();
@@ -608,6 +640,7 @@ impl Parser {
         Some(TargetDecl {
             name,
             arch,
+            variant,
             spaces,
             stacks,
             bank_groups,

@@ -32,16 +32,10 @@ impl Checker {
                         end: *e,
                     });
                 }
-                let resolved_arch = match TargetArch::parse(&t.arch) {
-                    Some(arch) => arch,
-                    None => {
-                        self.error(
-                            format!(
-                                "unknown target architecture `{}` (supported: z80, mcs51, ch559, 8051)",
-                                t.arch
-                            ),
-                            t.span,
-                        );
+                let resolved_arch = match aun_ir::TargetCpu::parse(&t.arch, t.variant.as_deref()) {
+                    Ok(cpu) => cpu.arch(),
+                    Err(msg) => {
+                        self.error(msg, t.span);
                         TargetArch::Z80
                     }
                 };
@@ -49,6 +43,7 @@ impl Checker {
                 self.program.target = Some(TargetDef {
                     name: t.name.clone(),
                     arch: t.arch.clone(),
+                    variant: t.variant.clone(),
                     spaces,
                     stacks: t
                         .stacks

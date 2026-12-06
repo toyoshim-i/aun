@@ -152,7 +152,8 @@ impl Resolver {
                     };
                     // Propagate `#[fixed_rounding(...)]` from enclosing `mod` to inner `fn`/`mod`
                     // items that do not override it.
-                    if let Some(fr_attr) = attrs.iter().find(|a| a.name == "fixed_rounding").cloned()
+                    if let Some(fr_attr) =
+                        attrs.iter().find(|a| a.name == "fixed_rounding").cloned()
                     {
                         for it in &mut inner {
                             match it {
@@ -161,9 +162,9 @@ impl Resolver {
                                 {
                                     f.attrs.push(fr_attr.clone());
                                 }
-                                Item::Mod {
-                                    attrs: mattrs, ..
-                                } if !mattrs.iter().any(|a| a.name == "fixed_rounding") => {
+                                Item::Mod { attrs: mattrs, .. }
+                                    if !mattrs.iter().any(|a| a.name == "fixed_rounding") =>
+                                {
                                     mattrs.push(fr_attr.clone());
                                 }
                                 _ => {}
@@ -476,7 +477,14 @@ impl Resolver {
             for mid in 0..self.nodes.len() {
                 let mut bindings = Vec::new();
                 for u in &self.nodes[mid].uses {
-                    self.resolve_use_tree((mid, u.is_pub), &[], &u.tree, &mut bindings, &mut errs, u.span);
+                    self.resolve_use_tree(
+                        (mid, u.is_pub),
+                        &[],
+                        &u.tree,
+                        &mut bindings,
+                        &mut errs,
+                        u.span,
+                    );
                 }
                 updates.push((mid, bindings));
             }
@@ -518,7 +526,16 @@ impl Resolver {
             TypeExpr::Named(name) => {
                 if matches!(
                     name.as_str(),
-                    "bool" | "u8" | "i8" | "u16" | "i16" | "u32" | "i32" | "q8_8" | "q10_6" | "Self"
+                    "bool"
+                        | "u8"
+                        | "i8"
+                        | "u16"
+                        | "i16"
+                        | "u32"
+                        | "i32"
+                        | "q8_8"
+                        | "q10_6"
+                        | "Self"
                 ) {
                     return;
                 }
@@ -619,8 +636,10 @@ impl Resolver {
                 self.rewrite_expr(mod_id, lhs, locals);
                 self.rewrite_expr(mod_id, rhs, locals);
             }
-            ExprKind::BcdFrom { bytes, .. } => self.rewrite_expr(mod_id,bytes,locals),
-            ExprKind::Cast { expr: inner, ty, .. } => {
+            ExprKind::BcdFrom { bytes, .. } => self.rewrite_expr(mod_id, bytes, locals),
+            ExprKind::Cast {
+                expr: inner, ty, ..
+            } => {
                 self.rewrite_expr(mod_id, inner, locals);
                 self.rewrite_type(mod_id, ty, span);
             }
@@ -643,7 +662,9 @@ impl Resolver {
                 self.rewrite_expr(mod_id, base, locals);
                 self.rewrite_expr(mod_id, index, locals);
             }
-            ExprKind::SliceIndex { base, start, end, .. } => {
+            ExprKind::SliceIndex {
+                base, start, end, ..
+            } => {
                 self.rewrite_expr(mod_id, base, locals);
                 if let Some(s) = start {
                     self.rewrite_expr(mod_id, s, locals);
@@ -689,7 +710,13 @@ impl Resolver {
                     if let ExprKind::Call { callee, args } = &mut pattern.kind {
                         // Machine state patterns bind a view, rather than calling a function.
                         self.rewrite_expr(mod_id, callee, locals);
-                        if let [Expr { kind: ExprKind::Ident(name), .. }] = args.as_slice() {
+                        if let [
+                            Expr {
+                                kind: ExprKind::Ident(name),
+                                ..
+                            },
+                        ] = args.as_slice()
+                        {
                             sub.push(HashSet::from([name.clone()]));
                         }
                     } else if !matches!(&pattern.kind, ExprKind::Ident(n) if n == "_") {
@@ -817,7 +844,15 @@ impl Resolver {
                     self.rewrite_block(mod_id, body, locals);
                     locals.pop();
                 }
-                Stmt::ForBcd { var, value: pool, body, .. } | Stmt::ForPool { var, pool, body, .. } => {
+                Stmt::ForBcd {
+                    var,
+                    value: pool,
+                    body,
+                    ..
+                }
+                | Stmt::ForPool {
+                    var, pool, body, ..
+                } => {
                     self.rewrite_expr(mod_id, pool, locals);
                     locals.push(HashSet::from([var.clone()]));
                     self.rewrite_block(mod_id, body, locals);
@@ -956,8 +991,12 @@ impl Resolver {
                             self.rewrite_type(mod_id, rty, ef.span);
                         }
                     }
-                    block.statics.retain(|es| seen_extern_statics.insert(es.name.clone()));
-                    block.fns.retain(|ef| seen_extern_fns.insert(ef.name.clone()));
+                    block
+                        .statics
+                        .retain(|es| seen_extern_statics.insert(es.name.clone()));
+                    block
+                        .fns
+                        .retain(|ef| seen_extern_fns.insert(ef.name.clone()));
                 }
                 Item::Target(_) | Item::Include { .. } | Item::Mod { .. } | Item::Use(_) => {}
             }

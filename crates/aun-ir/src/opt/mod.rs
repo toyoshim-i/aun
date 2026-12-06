@@ -137,10 +137,26 @@ impl OptConfig {
         }
     }
 
+    pub const fn mos6502() -> Self {
+        Self {
+            rematerialize_local_loads: false,
+            demote_cross_block_ssa: false,
+            reduce_u8_pow2_mul_div: true,
+            enable_osr_u8: true,
+            inline_policy: InlinePolicy::mcs51(),
+            keep_test_roots: false,
+            prove_private_globals: true,
+            excluded_private_globals: Vec::new(),
+            excluded_private_fns: Vec::new(),
+            assertions_enabled: true,
+        }
+    }
+
     pub const fn for_arch(arch: TargetArch) -> Self {
         match arch {
             TargetArch::Z80 => Self::z80(),
             TargetArch::Mcs51 => Self::mcs51(),
+            TargetArch::Mos6502 => Self::mos6502(),
         }
     }
 

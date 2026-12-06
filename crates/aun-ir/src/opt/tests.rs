@@ -890,6 +890,7 @@ fn opt_config_mcs51_preserves_u8_pow2_mul_div_and_skips_u8_osr() {
         target: Some(TargetDef {
             name: "ch559".into(),
             arch: "mcs51".into(),
+            variant: Some("ch559".into()),
             spaces: Vec::new(),
             stacks: Vec::new(),
             bank_groups: Vec::new(),
@@ -1958,15 +1959,46 @@ fn does_not_pack_disjoint_if_else_bool_locals_issue138() {
 fn issue107_target_arch_resolution_and_unknown_isa_rejection() {
     assert_eq!(TargetArch::parse("z80"), Some(TargetArch::Z80));
     assert_eq!(TargetArch::parse("mcs51"), Some(TargetArch::Mcs51));
-    assert_eq!(TargetArch::parse("ch559"), Some(TargetArch::Mcs51));
-    assert_eq!(TargetArch::parse("8051"), Some(TargetArch::Mcs51));
+    assert_eq!(TargetArch::parse("mos6502"), Some(TargetArch::Mos6502));
+    assert_eq!(TargetArch::parse("6502"), Some(TargetArch::Mos6502));
+    assert_eq!(TargetArch::parse("ch559"), None);
+    assert_eq!(TargetArch::parse("8051"), None);
     assert_eq!(TargetArch::parse("riscv"), None);
+
+    assert_eq!(
+        TargetCpu::parse("mcs51", Some("ch559")),
+        Ok(TargetCpu::Mcs51(Mcs51Variant::Ch559))
+    );
+    assert_eq!(
+        TargetCpu::parse("mcs51", None),
+        Ok(TargetCpu::Mcs51(Mcs51Variant::Standard8051))
+    );
+    assert_eq!(
+        TargetCpu::parse("mos6502", Some("rp2a03")),
+        Ok(TargetCpu::Mos6502(Mos6502Variant::Rp2a03))
+    );
+    assert_eq!(
+        TargetCpu::parse("mos6502", None),
+        Ok(TargetCpu::Mos6502(Mos6502Variant::Nmos6502))
+    );
+    assert!(
+        TargetCpu::parse("ch559", None)
+            .unwrap_err()
+            .contains("mcs51(ch559)")
+    );
+    assert!(
+        TargetCpu::parse("8051", None)
+            .unwrap_err()
+            .contains("mcs51")
+    );
+    assert!(TargetCpu::parse("mos6502", Some("bogus")).is_err());
 
     assert_eq!(TargetArch::Z80.default_interrupt_asm(), ("di", "ei"));
     assert_eq!(
         TargetArch::Mcs51.default_interrupt_asm(),
         ("clr EA", "setb EA")
     );
+    assert_eq!(TargetArch::Mos6502.default_interrupt_asm(), ("sei", "cli"));
     assert_eq!(
         TargetArch::Z80.data_layout(),
         DataLayout {
@@ -1978,6 +2010,7 @@ fn issue107_target_arch_resolution_and_unknown_isa_rejection() {
     let unknown = TargetDef {
         name: "bad".into(),
         arch: "riscv".into(),
+        variant: None,
         spaces: vec![],
         stacks: vec![],
         bank_groups: vec![],

@@ -36,7 +36,9 @@ fn compile_str_with_options(
 /// Read, recursively expand `include!("...")` and `mod foo;` directives relative to each file,
 /// resolve modules, type/borrow-check, and lower a source file to `(root_source, IrProgram)`.
 /// `#[cfg(test)]` items are stripped.
-pub fn compile_file(path: &std::path::Path) -> Result<(String, aun_ir::IrProgram), Vec<Diagnostic>> {
+pub fn compile_file(
+    path: &std::path::Path,
+) -> Result<(String, aun_ir::IrProgram), Vec<Diagnostic>> {
     compile_file_with_options_map(path, false).map_err(|e| e.diagnostics)
 }
 
@@ -259,7 +261,11 @@ fn load_and_expand_file(
     })
 }
 
-fn resolve_mod_candidates(cur_path: &std::path::Path, is_root: bool, name: &str) -> Vec<std::path::PathBuf> {
+fn resolve_mod_candidates(
+    cur_path: &std::path::Path,
+    is_root: bool,
+    name: &str,
+) -> Vec<std::path::PathBuf> {
     let base_dir = cur_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -332,16 +338,23 @@ fn expand_items(
             } => {
                 let cands = resolve_mod_candidates(cur_path, is_root, &name);
                 let Some(mod_path) = cands.iter().find(|p| p.is_file()).cloned() else {
-                    let tried: Vec<String> = cands.iter().map(|p| p.display().to_string()).collect();
+                    let tried: Vec<String> =
+                        cands.iter().map(|p| p.display().to_string()).collect();
                     return Err(vec![Diagnostic::error(
-                        format!("file not found for module `{name}` (tried: {})", tried.join(", ")),
+                        format!(
+                            "file not found for module `{name}` (tried: {})",
+                            tried.join(", ")
+                        ),
                         span,
                     )]);
                 };
                 let canon = std::fs::canonicalize(&mod_path).unwrap_or_else(|_| mod_path.clone());
                 if stack.contains(&canon) {
                     return Err(vec![Diagnostic::error(
-                        format!("cyclic module dependency detected: `{}`", mod_path.display()),
+                        format!(
+                            "cyclic module dependency detected: `{}`",
+                            mod_path.display()
+                        ),
                         span,
                     )]);
                 }
@@ -407,7 +420,12 @@ mod const_reference_tests {
     use super::compile_str;
 
     fn init_of(prog: &aun_ir::IrProgram, name: &str) -> Vec<u8> {
-        prog.globals.iter().find(|g| g.name == name).unwrap().init.clone()
+        prog.globals
+            .iter()
+            .find(|g| g.name == name)
+            .unwrap()
+            .init
+            .clone()
     }
 
     #[test]

@@ -516,12 +516,92 @@ pub struct OverlaySlotDef {
 
 /// Supported target instruction-set architectures.
 ///
-/// All ISA name/alias resolution goes through [`TargetArch::parse`] so front-end,
-/// IR, CLI, and backend code share one canonical mapping and reject unknown ISAs.
+/// All ISA name/alias resolution goes through [`TargetArch::parse`] / [`TargetCpu::parse`]
+/// so front-end, IR, CLI, and backend code share one canonical mapping and reject unknown
+/// or deprecated ISAs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TargetArch {
     Z80,
     Mcs51,
+    Mos6502,
+}
+
+/// Z80 CPU variants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Z80Variant {
+    Z80,
+}
+
+/// MCS-51 CPU variants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Mcs51Variant {
+    Standard8051,
+    Ch559,
+}
+
+/// MOS 6502 CPU variants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Mos6502Variant {
+    /// Standard NMOS 6502 with hardware BCD decimal mode.
+    Nmos6502,
+    /// Ricoh RP2A03 / RP2A07 (Famicom / NES): hardware BCD decimal mode disabled.
+    Rp2a03,
+}
+
+/// Fully resolved target architecture and CPU variant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TargetCpu {
+    Z80(Z80Variant),
+    Mcs51(Mcs51Variant),
+    Mos6502(Mos6502Variant),
+}
+
+impl TargetCpu {
+    pub const fn arch(self) -> TargetArch {
+        match self {
+            Self::Z80(_) => TargetArch::Z80,
+            Self::Mcs51(_) => TargetArch::Mcs51,
+            Self::Mos6502(_) => TargetArch::Mos6502,
+        }
+    }
+
+    pub const fn canonical_variant(self) -> &'static str {
+        match self {
+            Self::Z80(Z80Variant::Z80) => "z80",
+            Self::Mcs51(Mcs51Variant::Standard8051) => "8051",
+            Self::Mcs51(Mcs51Variant::Ch559) => "ch559",
+            Self::Mos6502(Mos6502Variant::Nmos6502) => "nmos6502",
+            Self::Mos6502(Mos6502Variant::Rp2a03) => "rp2a03",
+        }
+    }
+
+    /// Parses `<arch>` and optional `<variant>` into a [`TargetCpu`], rejecting deprecated
+    /// top-level arch aliases (`ch559`, `8051`) and unknown architectures or variants.
+    pub fn parse(arch: &str, variant: Option<&str>) -> Result<Self, String> {
+        let parsed_arch = TargetArch::parse_checked(arch)?;
+        match (parsed_arch, variant) {
+            (TargetArch::Z80, None | Some("z80")) => Ok(Self::Z80(Z80Variant::Z80)),
+            (TargetArch::Z80, Some(v)) => {
+                Err(format!("unknown z80 variant `{v}` (supported: z80)"))
+            }
+            (TargetArch::Mcs51, None | Some("8051") | Some("mcs51")) => {
+                Ok(Self::Mcs51(Mcs51Variant::Standard8051))
+            }
+            (TargetArch::Mcs51, Some("ch559")) => Ok(Self::Mcs51(Mcs51Variant::Ch559)),
+            (TargetArch::Mcs51, Some(v)) => Err(format!(
+                "unknown mcs51 variant `{v}` (supported: 8051, ch559)"
+            )),
+            (TargetArch::Mos6502, None | Some("nmos6502") | Some("6502")) => {
+                Ok(Self::Mos6502(Mos6502Variant::Nmos6502))
+            }
+            (TargetArch::Mos6502, Some("rp2a03") | Some("2a03")) => {
+                Ok(Self::Mos6502(Mos6502Variant::Rp2a03))
+            }
+            (TargetArch::Mos6502, Some(v)) => Err(format!(
+                "unknown mos6502 variant `{v}` (supported: nmos6502, rp2a03)"
+            )),
+        }
+    }
 }
 
 /// Target address-model and layout constants.
@@ -536,12 +616,34 @@ pub struct DataLayout {
 }
 
 impl TargetArch {
-    /// Parses a target architecture name or alias (`"z80"`, `"mcs51"`, `"ch559"`, `"8051"`).
+    /// Parses a canonical target architecture name (`"z80"`, `"mcs51"`, `"mos6502"`, `"6502"`).
+    /// Deprecated aliases (`"ch559"`, `"8051"`) return `None`; use [`Self::parse_checked`]
+    /// to obtain migration diagnostics.
     pub fn parse(name: &str) -> Option<Self> {
         match name {
             "z80" => Some(Self::Z80),
-            "mcs51" | "ch559" | "8051" => Some(Self::Mcs51),
+            "mcs51" => Some(Self::Mcs51),
+            "mos6502" | "6502" => Some(Self::Mos6502),
             _ => None,
+        }
+    }
+
+    /// Parses a target architecture name, returning an explicit deprecation diagnostic
+    /// for removed legacy aliases (`"ch559"`, `"8051"`).
+    pub fn parse_checked(name: &str) -> Result<Self, String> {
+        match name {
+            "z80" => Ok(Self::Z80),
+            "mcs51" => Ok(Self::Mcs51),
+            "mos6502" | "6502" => Ok(Self::Mos6502),
+            "ch559" => Err(
+                "target architecture `ch559` is deprecated; use `mcs51(ch559)` instead".to_string(),
+            ),
+            "8051" => {
+                Err("target architecture `8051` is deprecated; use `mcs51` instead".to_string())
+            }
+            other => Err(format!(
+                "unknown target architecture `{other}` (supported: z80, mcs51, mos6502)"
+            )),
         }
     }
 
@@ -549,6 +651,7 @@ impl TargetArch {
         match self {
             Self::Z80 => "z80",
             Self::Mcs51 => "mcs51",
+            Self::Mos6502 => "mos6502",
         }
     }
 
@@ -557,12 +660,13 @@ impl TargetArch {
         match self {
             Self::Z80 => ("di", "ei"),
             Self::Mcs51 => ("clr EA", "setb EA"),
+            Self::Mos6502 => ("sei", "cli"),
         }
     }
 
     pub const fn data_layout(self) -> DataLayout {
         match self {
-            Self::Z80 | Self::Mcs51 => DataLayout {
+            Self::Z80 | Self::Mcs51 | Self::Mos6502 => DataLayout {
                 pointer_bytes: 2,
                 slice_bytes: 4,
             },
@@ -570,11 +674,12 @@ impl TargetArch {
     }
 }
 
-/// Complete hardware target specification (`target <name> : <arch> { ... }`).
+/// Complete hardware target specification (`target <name> : <arch>[(<variant>)] { ... }`).
 #[derive(Debug, Clone)]
 pub struct TargetDef {
     pub name: String,
     pub arch: String,
+    pub variant: Option<String>,
     pub spaces: Vec<SpaceDef>,
     pub stacks: Vec<SpaceDef>,
     pub bank_groups: Vec<BankGroupDef>,
@@ -586,14 +691,15 @@ pub struct TargetDef {
 }
 
 impl TargetDef {
-    /// Resolves `self.arch` via [`TargetArch::parse`], returning an error for unknown ISAs.
+    /// Resolves `self.arch` and `self.variant` via [`TargetCpu::parse`], returning an error
+    /// for deprecated aliases, unknown ISAs, or unknown variants.
+    pub fn resolved_cpu(&self) -> Result<TargetCpu, String> {
+        TargetCpu::parse(&self.arch, self.variant.as_deref())
+    }
+
+    /// Resolves `self.arch` (and validates `self.variant`), returning the [`TargetArch`].
     pub fn resolved_arch(&self) -> Result<TargetArch, String> {
-        TargetArch::parse(&self.arch).ok_or_else(|| {
-            format!(
-                "unknown target architecture `{}` (supported: z80, mcs51, ch559, 8051)",
-                self.arch
-            )
-        })
+        self.resolved_cpu().map(TargetCpu::arch)
     }
 
     pub fn data_layout(&self) -> DataLayout {

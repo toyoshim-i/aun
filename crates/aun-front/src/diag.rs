@@ -114,9 +114,7 @@ impl SourceMap {
         let (line, col) = offset_to_line_col_utf8(src, start);
         let (end_line, end_col) = offset_to_line_col_utf8(src, end);
         let line_start = src[..start].rfind('\n').map_or(0, |nl| nl + 1);
-        let raw_line_end = src[start..]
-            .find('\n')
-            .map_or(src.len(), |rel| start + rel);
+        let raw_line_end = src[start..].find('\n').map_or(src.len(), |rel| start + rel);
         let line_text = src[line_start..raw_line_end].trim_end_matches('\r');
         let line_prefix = &src[line_start..start.min(line_start + line_text.len())];
         let span_end_in_line = end.min(line_start + line_text.len());
@@ -315,8 +313,7 @@ mod tests {
             short_all[0]
         );
         assert!(
-            json_all[0].contains("\"line\":3,\"col\":5")
-                && json_all[0].contains("raw_inc.aun"),
+            json_all[0].contains("\"line\":3,\"col\":5") && json_all[0].contains("raw_inc.aun"),
             "unexpected json[0]: {}",
             json_all[0]
         );

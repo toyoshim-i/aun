@@ -678,11 +678,14 @@ impl<'a> FnLowerer<'a> {
                                 );
                             }
                             Some(_) => {
-                                let is_mcs51 =
+                                let supports_local_space =
                                     self.checker.program.target.as_ref().is_some_and(|t| {
-                                        t.resolved_arch() == Ok(TargetArch::Mcs51)
+                                        matches!(
+                                            t.resolved_arch(),
+                                            Ok(TargetArch::Mcs51 | TargetArch::Mos6502)
+                                        )
                                     });
-                                if !is_mcs51 {
+                                if !supports_local_space {
                                     self.checker.error(
                                         format!(
                                             "`#[space({sp})]` on local `{name}` is not supported on this target architecture"

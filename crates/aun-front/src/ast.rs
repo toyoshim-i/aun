@@ -102,6 +102,7 @@ pub enum UseTree {
 pub struct TargetDecl {
     pub name: String,
     pub arch: String,
+    pub variant: Option<String>,
     pub spaces: Vec<(String, Option<String>, u16, u16, Span)>,
     pub stacks: Vec<(String, u16, u16, Span)>,
     pub bank_groups: Vec<BankGroupDecl>,

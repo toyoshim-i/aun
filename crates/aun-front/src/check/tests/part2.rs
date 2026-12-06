@@ -1641,6 +1641,79 @@ fn issue107_unknown_target_arch_is_rejected() {
 }
 
 #[test]
+fn target_cpu_variant_syntax_and_deprecated_aliases() {
+    let nes = r#"
+        target famicom : mos6502(rp2a03) {
+            space ZeroPage @ 0x0000..0x00FF;
+            stack HwStack  @ 0x0100..0x01FF;
+            space Ram      @ 0x0200..0x07FF;
+        }
+        pub fn main() {
+            #[space(ZeroPage)]
+            let mut x: u8 = 1u8;
+            x = x +% 1u8;
+        }
+    "#;
+    let prog = crate::compile_str(0, nes).expect("mos6502(rp2a03) must compile");
+    let cpu = prog.target.as_ref().unwrap().resolved_cpu().unwrap();
+    assert_eq!(
+        cpu,
+        aun_ir::TargetCpu::Mos6502(aun_ir::Mos6502Variant::Rp2a03)
+    );
+
+    let ch559_new = r#"
+        target board : mcs51(ch559) {
+            space Data @ 0x0000..0x007F;
+        }
+        pub fn main() {}
+    "#;
+    let prog = crate::compile_str(0, ch559_new).expect("mcs51(ch559) must compile");
+    assert_eq!(
+        prog.target.as_ref().unwrap().resolved_cpu().unwrap(),
+        aun_ir::TargetCpu::Mcs51(aun_ir::Mcs51Variant::Ch559)
+    );
+
+    let ch559_old = r#"
+        target board : ch559 {
+            space Data @ 0x0000..0x007F;
+        }
+        pub fn main() {}
+    "#;
+    let errs = crate::compile_str(0, ch559_old).expect_err("deprecated ch559 must error");
+    assert!(
+        errs.iter()
+            .any(|d| d.message.contains("deprecated") && d.message.contains("mcs51(ch559)")),
+        "unexpected diagnostics: {errs:?}"
+    );
+
+    let old_8051 = r#"
+        target board : 8051 {
+            space Data @ 0x0000..0x007F;
+        }
+        pub fn main() {}
+    "#;
+    let errs = crate::compile_str(0, old_8051).expect_err("deprecated 8051 must error");
+    assert!(
+        errs.iter()
+            .any(|d| d.message.contains("deprecated") && d.message.contains("mcs51")),
+        "unexpected diagnostics: {errs:?}"
+    );
+
+    let bad_var = r#"
+        target board : mos6502(unknown_cpu) {
+            space Ram @ 0x0200..0x07FF;
+        }
+        pub fn main() {}
+    "#;
+    let errs = crate::compile_str(0, bad_var).expect_err("unknown variant must error");
+    assert!(
+        errs.iter()
+            .any(|d| d.message.contains("unknown mos6502 variant")),
+        "unexpected diagnostics: {errs:?}"
+    );
+}
+
+#[test]
 fn issue190_hot_attribute_and_likely_unlikely_branch_hints() {
     let src = r#"
         #[hot]

@@ -7,8 +7,14 @@ use aun_ir::Span;
 pub enum TokenKind {
     // Identifiers & literals
     Ident(String),
-    IntLit { value: u64, suffix: Option<String> },
-    FixedLit { text: String, suffix: Option<String> },
+    IntLit {
+        value: u64,
+        suffix: Option<String>,
+    },
+    FixedLit {
+        text: String,
+        suffix: Option<String>,
+    },
     ByteLit(u8),
     StrLit(String),
     ByteStrLit(Vec<u8>),
@@ -65,61 +71,61 @@ pub enum TokenKind {
     With,
 
     // Operators
-    Plus,          // +
-    Minus,         // -
-    Star,          // *
-    Slash,         // /
-    Percent,       // %
-    PlusPipe,      // +|
-    MinusPipe,     // -|
-    StarPipe,      // *|
-    PlusPercent,   // +%
-    MinusPercent,  // -%
-    StarPercent,   // *%
-    Eq,            // =
-    PlusEq,        // +=
-    MinusEq,       // -=
-    StarEq,        // *=
-    SlashEq,       // /=
-    AmpEq,         // &=
-    PipeEq,        // |=
-    CaretEq,       // ^=
-    ShlEq,         // <<=
-    ShrEq,         // >>=
-    EqEq,          // ==
-    BangEq,        // !=
-    Lt,            // <
-    LtEq,          // <=
-    Gt,            // >
-    GtEq,          // >=
-    AmpAmp,        // &&
-    PipePipe,      // ||
-    Bang,          // !
-    Amp,           // &
-    Pipe,          // |
-    Caret,         // ^
-    Shl,           // <<
-    Shr,           // >>
+    Plus,         // +
+    Minus,        // -
+    Star,         // *
+    Slash,        // /
+    Percent,      // %
+    PlusPipe,     // +|
+    MinusPipe,    // -|
+    StarPipe,     // *|
+    PlusPercent,  // +%
+    MinusPercent, // -%
+    StarPercent,  // *%
+    Eq,           // =
+    PlusEq,       // +=
+    MinusEq,      // -=
+    StarEq,       // *=
+    SlashEq,      // /=
+    AmpEq,        // &=
+    PipeEq,       // |=
+    CaretEq,      // ^=
+    ShlEq,        // <<=
+    ShrEq,        // >>=
+    EqEq,         // ==
+    BangEq,       // !=
+    Lt,           // <
+    LtEq,         // <=
+    Gt,           // >
+    GtEq,         // >=
+    AmpAmp,       // &&
+    PipePipe,     // ||
+    Bang,         // !
+    Amp,          // &
+    Pipe,         // |
+    Caret,        // ^
+    Shl,          // <<
+    Shr,          // >>
 
     // Punctuation
-    LParen,        // (
-    RParen,        // )
-    LBrace,        // {
-    RBrace,        // }
-    LBracket,      // [
-    RBracket,      // ]
-    Comma,         // ,
-    Semi,          // ;
-    Colon,         // :
-    ColonColon,    // ::
-    Dot,           // .
-    DotDot,        // ..
-    DotDotEq,      // ..=
-    Arrow,         // ->
-    FatArrow,      // =>
-    Hash,          // #
-    At,            // @
-    Prime,         // '
+    LParen,     // (
+    RParen,     // )
+    LBrace,     // {
+    RBrace,     // }
+    LBracket,   // [
+    RBracket,   // ]
+    Comma,      // ,
+    Semi,       // ;
+    Colon,      // :
+    ColonColon, // ::
+    Dot,        // .
+    DotDot,     // ..
+    DotDotEq,   // ..=
+    Arrow,      // ->
+    FatArrow,   // =>
+    Hash,       // #
+    At,         // @
+    Prime,      // '
 
     Eof,
 }
@@ -340,7 +346,8 @@ impl<'a> Lexer<'a> {
         }
 
         // Fixed-point literal: decimal digits followed by '.' and a digit (not '..').
-        if radix == 10 && self.peek() == Some(b'.') && matches!(self.peek_at(1), Some(b'0'..=b'9')) {
+        if radix == 10 && self.peek() == Some(b'.') && matches!(self.peek_at(1), Some(b'0'..=b'9'))
+        {
             self.pos += 1; // consume '.'
             while matches!(self.peek(), Some(b'0'..=b'9' | b'_')) {
                 self.pos += 1;
@@ -388,7 +395,11 @@ impl<'a> Lexer<'a> {
             ) {
                 self.pos += 1;
             }
-            Some(std::str::from_utf8(&self.src[s..self.pos]).unwrap().to_string())
+            Some(
+                std::str::from_utf8(&self.src[s..self.pos])
+                    .unwrap()
+                    .to_string(),
+            )
         } else {
             None
         }
