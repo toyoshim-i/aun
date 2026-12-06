@@ -4,7 +4,7 @@ title: Target Definitions, Uchiguri RAM, Banks, and Overlays
 summary: Hardware target blocks, static call-graph RAM overlay allocation, bank/DI safety, and overlays.
 category: guide
 ---
-# Aun Target Definitions, Static Memory (*Uchiguri*), Banks, and Overlays v0.1
+# Aun Target Definitions, Static Memory (*Uchiguri*), Banks, and Overlays
 
 This document specifies how hardware targets are described in Aun, how the compiler performs static RAM overlay allocation (*Uchiguri*), how bank and interrupt safety are verified statically, and how multi-binary code overlays are linked and emitted.
 
@@ -23,7 +23,7 @@ target pc88sr  : z80 {
 }
 
 // Optional CPU variant syntax: target <name> : <arch>(<variant>)
-// Supported ISAs & variants: z80, mcs51 / mcs51(ch559), mos6502 / mos6502(rp2a03)
+// Supported ISAs & variants: z80, mcs51 / mcs51(ch559), mos6502 / mos6502(rp2a03) / mos6502(huc6280), wdc65816 / wdc65816(5a22), spc700, m68k
 target famicom : mos6502(rp2a03) {
     space ZeroPage @ 0x0000..0x00FF;
     stack HwStack  @ 0x0100..0x01FF;
@@ -31,7 +31,7 @@ target famicom : mos6502(rp2a03) {
     space PrgRom   @ 0x8000..0xFFFF;
 }
 ```
-- `space <Name> @ <start>..<end>` defines a contiguous inclusive address range (`u16` on Z80).
+- `space <Name> @ <start>..<end>` defines a contiguous inclusive address range (`u16` on 16-bit address targets, `u32` on `m68k`).
 - `stack <Name> @ <start>..<end>` reserves hardware stack space. The linker initializes `SP = end + 1` (or `end` per target convention) and statically verifies that worst-case stack depth fits within `end - start + 1`.
 - Variables and functions default to the primary resident RAM/code space unless annotated with `#[space(Name)]` (where `Name` must be explicitly declared as a `space` or `bank` in the `target` block):
   - Persistent globals: `#[space(HighMainRam)] static mut SCORE: u32;`
@@ -163,7 +163,7 @@ The *Uchiguri* allocator constructs a weighted interference graph $G = (V, E)$:
 - **`#[reentrant]` Status**: Non-`#[reentrant]` recursion and main/ISR function sharing are rejected at compile time today; compiler-managed hardware stack frames and main/ISR auto-cloning for shared functions are planned (`#21`).
 
 ### 2.3 Static Stack Depth Verification
-Even with static locals, Z80 uses the hardware stack for `CALL`/`RET` return addresses (2 bytes per call), `PUSH`/`POP` register saves, `#[reentrant]` frames, and ISR entry/saves.
+Even with static locals, targets use the hardware stack for call return addresses, register saves, `#[reentrant]` frames, and ISR entry/saves.
 - At link time, the compiler computes:
   $$\text{MaxStack} = \max_{\text{path from main}} \text{stack\_bytes}(\text{path}) + \sum_{\text{nestable ISRs}} \text{isr\_stack\_bytes}$$
 - If `MaxStack > size(stack_region)`, the build fails with the exact worst-case call chain.
@@ -256,7 +256,7 @@ machine App {
 A successful `aun build` produces:
 - `<stem>.bin`: Resident binary image linked at its target base address.
 - `ovl_<sanitized_state>.bin` / `ovl_<sanitized_state>.asm`: One binary and assembly image per `#[swap_boundary]` / `#[overlay]` blob (`::` sanitized to `__`).
-- `<stem>.asm`: Complete human-readable Z80 assembly listing with source line comments and T-state annotations.
+- `<stem>.asm`: Complete human-readable target assembly listing (with source line comments and backend-specific annotations such as Z80 T-states).
 - `<stem>.sym`: Symbol table mapping every function, static variable, state handler, and panic `site_id` to its address, bank/overlay ID, and source location (`file:line:col`).
 - `<stem>.manifest.json`: Machine-readable build report containing:
   - `spaces`: All target spaces and banks with IDs, kinds, and hardware ranges

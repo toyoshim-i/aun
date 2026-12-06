@@ -4,7 +4,7 @@ title: Sony SPC700 (SNES S-SMP) Audio CPU Backend
 summary: Sony SPC700 codegen with hardware MUL YA / DIV YA,X, Direct Page and ARAM Uchiguri layout, built-in assembler, lightweight SPC700/S-DSP VM, and .spc output.
 category: guide
 ---
-# Aun Sony SPC700 / SNES S-SMP Backend (`aun-spc700`) v0.1
+# Aun Sony SPC700 / SNES S-SMP Backend (`aun-spc700`)
 
 This document specifies `aun-spc700`, the Sony SPC700 (Super Famicom / SNES S-SMP audio CPU) backend built on Aun's unified CPU variant syntax and `aun-link` ELF32 foundation (see [Common Linker & ELF32 Design](linker-and-elf.md)).
 

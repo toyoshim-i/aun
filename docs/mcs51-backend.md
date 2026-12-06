@@ -4,7 +4,7 @@ title: MCS-51 / WCH CH559 Backend and Built-in Assembler
 summary: MCS-51 / E8051 1T codegen, Harvard memory spaces, pointer-space inference, Uchiguri IRAM/XData layout, and implemented optimizations.
 category: guide
 ---
-# Aun MCS-51 / WCH CH559 Backend (`aun-mcs51`) v0.1
+# Aun MCS-51 / WCH CH559 Backend (`aun-mcs51`)
 
 This document specifies how `aun-mcs51` lowers `aun-ir` to MCS-51 / WCH CH559 (`E8051` 1T) machine code, partitions Harvard memory spaces via pointer-space inference and *Uchiguri* call-graph coloring, assembles Intel HEX binaries with its built-in assembler, and summarizes the implemented optimization passes and hardware verification status.
 

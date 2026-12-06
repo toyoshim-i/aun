@@ -4,7 +4,7 @@ title: Aun Language Reference
 summary: Lexical structure, grammar, types, second-class references, state machines, modules, and FFI.
 category: guide
 ---
-# Aun Language Reference v0.1
+# Aun Language Reference
 
 This document specifies the lexical structure, grammar, type system, borrow rules, first-class state machines, and FFI semantics of **Aun** (`.aun`).
 
@@ -44,7 +44,7 @@ This document specifies the lexical structure, grammar, type system, borrow rule
 ### 2.1 Primitive Types
 | Type | Size | Representation | Notes |
 | :--- | :---: | :--- | :--- |
-| `u8` / `i8` | 1 B | Unsigned / two's-complement signed 8-bit | Native Z80 register width |
+| `u8` / `i8` | 1 B | Unsigned / two's-complement signed 8-bit | Native 8-bit scalar width |
 | `u16` / `i16` | 2 B | Little-endian 16-bit | Register pair (`HL`, `DE`, `BC`) |
 | `u32` / `i32` | 4 B | Little-endian 32-bit | Software / paired ops |
 | `bool` | 1 B | `0` (`false`) or `1` (`true`) | |
@@ -61,7 +61,7 @@ This document specifies the lexical structure, grammar, type system, borrow rule
 - Built-in methods:
   - `v.raw() -> Base`: returns the underlying scaled integer.
   - `Type::from_raw(raw: Base) -> Self`: constructs from a scaled integer.
-  - `v.int() -> Base` (or narrowed integer via `v.int_i8()` / `v.int_i16()`): arithmetic right shift by `FracBits` (floor towards $-\infty$). On Z80, `q8_8::int()` directly reads the high byte `H` (0T shift).
+  - `v.int() -> Base` (or narrowed integer via `v.int_i8()` / `v.int_i16()`): arithmetic right shift by `FracBits` (floor towards $-\infty$). On 8-bit targets, `q8_8::int()` directly reads the high byte with zero shift cost.
   - `v.frac_raw() -> u8` / `u16`: extracts the low `FracBits` bits.
 - Arithmetic:
   - `a + b`, `a - b`: same `fixed<Base, FracBits>` type; direct integer add/sub.
@@ -92,7 +92,7 @@ All integer and fixed-point arithmetic operators follow three explicit modes:
 Bitwise operators (`&`, `|`, `^`, `!`, `<<`, `>>`) operate on integers. Shift amounts `>= bit_width` trap in Debug (`PanicCode::Overflow`).
 
 ### 2.4 Compound Types
-- **Structs**: `struct Vec2 { x: q8_8, y: q8_8 }`. Layout is packed in declaration order by default (no hidden padding on Z80 unless `#[align(N)]` is specified).
+- **Structs**: `struct Vec2 { x: q8_8, y: q8_8 }`. Layout is packed in declaration order by default (no hidden padding unless `#[align(N)]` is specified; note that word-aligned targets such as `m68k` require even addresses for multi-byte accesses).
 - **Enums (C-like / fieldless)**: `enum Dir : u8 { Up = 0, Down = 1, Left = 2, Right = 3 }`. Backing integer defaults to `u8`. Each enum is a distinct type: conversions to/from integers or another enum require an explicit `as` cast. The backing representation determines its layout and register ABI; it does not permit implicit conversions.
   - **Safe integer-to-enum conversions**: `Enum::from_u8(x)` (for `u8`-backed enums) and `x as! Enum` validate that `x` matches a declared variant discriminant and trap with `InvalidEnum` otherwise (retained even in release builds). `x as| Enum` saturates out-of-range values to the nearest declared variant bound (clamping to the minimum/maximum variant). Plain `x as Enum` performs an unchecked bit-preserving conversion.
 - **Fixed-size arrays**: `[T; N]`. Indexing `arr[i]` checks `i < N` in Debug (`PanicCode::Bounds`) and is unchecked in Release. Two arrays of the same type `[T; N]` support value equality (`==` / `!=`) whenever `T` is a comparable scalar (`bool`, integer, `enum`, fixed-point, `Handle<T>`) or recursively a comparable fixed-size array; comparison is short-circuiting element-by-element (small arrays unroll directly without materializing pure literal arrays in RAM; larger arrays lower to a loop). Ordering (`<`, `<=`, `>`, `>=`) and arithmetic operators are not supported on arrays, and binary operators (including `==` / `!=`) are rejected on structs, slices, and other non-scalar compound types.
@@ -247,7 +247,7 @@ static mut BALLS: Pool<Ball, 16>;
 
 - Transforms `Pool<Struct, N>` (for non-`#[bits]` structs) into a bitmap global plus one contiguous array per struct field, each aligned to `align(N)` (e.g. a 256-byte boundary `0xXX00`).
 - Individual fields are accessed via `pool.get(h).field`, `pool.get_mut(h).field`, or `for b in pool.iter_mut() { b.field ... }`. Because fields are stored in separate arrays, taking a whole-struct `&Struct` / `&mut Struct` reference to an SoA pool element is rejected at compile time.
-- On Z80, accessing `pool[h].field` compiles to:
+- Example (Z80): accessing `pool[h].field` compiles to:
   ```z80
   LD H, hi(POOL_FIELD_BASE)
   LD L, A          ; A = 1-byte Handle<T>
@@ -316,7 +316,7 @@ machine Ball {
 - Special lifecycle hooks:
   - `fn on_enter(&mut self)`: runs after the state tag and state-local fields are initialized.
   - `fn on_exit(&mut self)`: runs before the state tag changes and while old state-local fields are still valid.
-  - Neither `on_enter` nor `on_exit` may trigger another `goto` directly in v0.1 (prevents re-entrant transition loops; compile-time error).
+  - Neither `on_enter` nor `on_exit` may trigger another `goto` directly (prevents re-entrant transition loops; compile-time error).
 
 ### 5.3 `goto` Control Flow Semantics
 - `goto TargetState { field: expr, ... }` is a **diverging expression of type `!` (never)**.
@@ -390,7 +390,7 @@ extern "asm" {
     static mut VRAM_BUF: [u8; 256] in VramAlu;
 }
 ```
-- Valid Z80 register bindings: `A`, `B`, `C`, `D`, `E`, `H`, `L` (8-bit); `BC`, `DE`, `HL`, `IX`, `IY` (16-bit); `DEHL` (32-bit); `F` / `AF` in `clobbers`.
+- Register bindings are target-specific (for example, on Z80: `A`, `B`, `C`, `D`, `E`, `H`, `L` (8-bit); `BC`, `DE`, `HL`, `IX`, `IY` (16-bit); `DEHL` (32-bit); `F` / `AF` in `clobbers`; see each backend guide for its register set).
 - `requires bank(...), di` attaches compile-time hardware preconditions checked at every call site.
 - **`extern` / `extern "asm"` statics (`static` / `static mut` / `const`)**: declare typed globals whose storage and linker symbol are defined by another translation unit — either external assembly or another separately compiled Aun unit that exports the symbol via `pub static` / `pub const`, `#[export_asm_layout]`, or `#[export_name]` (optionally annotated with `in Space` for bank checking). Plain `extern { ... }` accepts `static` and `const` declarations; register-bound `fn` declarations require `extern "asm" { ... }`. During host `aun test` runs, an unresolved `extern` static is backed by a zero-initialized host buffer of `sizeof(T)` (or aliases a matching non-`extern` definition if present in the test sources). See [Z80 Backend](z80-backend.md) for cross-unit linking details.
 - **Typed `extern "asm"` Function Pointers** (2-byte scalar, storable in `struct` / `state` / arrays / `static`):
@@ -485,7 +485,7 @@ pub fn step_ball_fast(b: &mut Ball in HL) -> u8 in A clobbers(A, B, C, H, L, F) 
 | `#[cfg(test)]` | any item | Includes the item only under `aun test` builds |
 | `#[mock("sym")]` | `fn` (with `#[cfg(test)]`) | Overrides an `extern "asm"` symbol during `aun test` host execution |
 
-On Z80, a user-provided `__aun_panic` assembly symbol replaces the default
+A user-provided `__aun_panic` assembly symbol replaces the default
 `di; halt` stub. Declare the symbol in Aun and provide its implementation in a
 linked `.s` file:
 
@@ -506,7 +506,7 @@ checks does not disable explicit enum traps or BCD validity traps.
 
 ## 10. Implemented Low-Level Extensions & C Interop
 
-The following features are implemented in `aun-front` / `aun-z80` for real-world Z80 module migration and mixed C/ASM builds:
+The following features are implemented in the toolchain for real-world module migration and mixed C/ASM builds:
 
 - **ROM Constant Aggregates**: `const TABLE: [T; N] = [...]` and `const` struct declarations lower to `IrGlobal { in_rom: true }`, emitted as `.db` bytes in `_CODE` (0 bytes of RAM). Scalar `const` items remain compile-time constants.
 - **Static RAM Globals, Fixed-Address MMIO & Initialization**: `static` / `static mut` declarations allocate persistent globals, optionally placed in a target-declared `space` or `bank` via `#[space(Name)]`, and optionally bound to a fixed address with `[volatile] static mut NAME: T @ <const_addr>;` (see [Target & Memory Model](target-and-memory.md)). Unbanked non-zero `static mut` initializers are packed into ROM (`s__INITIALIZER` / `__aun_init_rom` -> `s__INITIALIZED`, with `s__DATA` starting at `init_ram_end`) and copied on startup by `crt0` `gsinit` or `--format bin`'s `__aun_startup_init`; non-zero initializers on banked or state-scoped `static mut` items are rejected at compile time.

@@ -4,7 +4,7 @@ title: Common Linker, ELF32 Object Interchange, and CPU Variant Design
 summary: Phase-separated compile/link architecture (aun-link), ELF32 object and executable interchange, target image converters, and unified CPU variant syntax.
 category: guide
 ---
-# Common Linker (`aun-link`), ELF32 Interchange, and CPU Variant Design v0.1
+# Common Linker (`aun-link`), ELF32 Interchange, and CPU Variant Design
 
 This document specifies the target architecture cleanup that precedes the MOS 6502 / Famicom backend:
 

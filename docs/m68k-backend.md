@@ -4,7 +4,7 @@ title: Motorola 68000 (m68k) Backend Design
 summary: Motorola 68000 big-endian codegen, 32-bit address space, even-aligned Uchiguri RAM layout, built-in assembler, lightweight 68000 VM, and --format md packaging.
 category: guide
 ---
-# Aun Motorola 68000 Backend (`aun-m68k`) v0.1
+# Aun Motorola 68000 Backend (`aun-m68k`)
 
 `aun-m68k` targets the plain **Motorola 68000** CPU (`target <board> : m68k`). Board-specific differences (Mega Drive / Genesis, Neo Geo MVS, Sharp X68000, Amiga, etc.) are expressed purely through target memory spaces, `volatile static mut` MMIO addresses, and output packaging formats (such as `--format md`).
 

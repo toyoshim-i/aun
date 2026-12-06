@@ -4,12 +4,12 @@ title: Aun Language and Compiler Design Specification
 summary: High-level design principles, architectural decisions, and target goals for Aun.
 category: guide
 ---
-# Aun Language and Compiler Design Specification v1.0
+# Aun Language and Compiler Design Specification
 
 > [!NOTE]
-> **Aun** (Japanese: 阿吽) is a systems programming language and integrated development toolchain designed for the Z80 (and future 8086 / 68000 targets), centered on **first-class state machines** and **static memory layout**.
+> **Aun** (Japanese: 阿吽) is a systems programming language and integrated development toolchain designed for 8/16/32-bit retro and embedded CPUs (**Z80**, **MCS-51**, **MOS 6502 / RP2A03 / HuC6280**, **WDC 65C816 / 5A22**, **Sony SPC700**, **Motorola 68000**, and future **8086** targets), centered on **first-class state machines** and **static memory layout**.
 >
-> The name draws from three ideas: the Buddhist sculptor's tradition of *ichiboku-zukuri* (carving a statue directly out of a single tree trunk, hollowing out the interior via *uchiguri*), the paired *Kongōrikishi* temple guardians (*Agyō* and *Ungyō*) standing watch against invalid state (representing static and dynamic checks), and *A-Un*—the beginning and the end—expressing state machines operating in seamless harmony with the Z80.
+> The name draws from three ideas: the Buddhist sculptor's tradition of *ichiboku-zukuri* (carving a statue directly out of a single tree trunk, hollowing out the interior via *uchiguri*), the paired *Kongōrikishi* temple guardians (*Agyō* and *Ungyō*) standing watch against invalid state (representing static and dynamic checks), and *A-Un*—the beginning and the end—expressing state machines operating in seamless harmony with the hardware.
 
 ---
 
@@ -21,7 +21,7 @@ category: guide
 | **AD-2** | Compiler Implementation Language | **Rust** (multi-crate workspace) |
 | **AD-3** | Static Memory Safety (Borrow Model) | **Second-Class References** (`&T` / `&mut T` allowed only in function parameters and local scopes; prohibited in `struct` or `state` fields) + **static constant slices (`&const [T]`)** + **1-byte `Handle<T>` for `Pool`**. Statically prevents dangling references and aliasing with zero lifetime annotations |
 | **AD-4** | FFI with Existing Assets | **Register-explicit FFI** (declaring arguments, return registers, and `clobbers`) supported from the start to allow incremental migration alongside existing assembly such as `bbb88`'s `hal_pc88.s` and `mdxnt` |
-| **AD-5** | Code Generation & Linking | **Built-in Z80 assembler and whole-program linker** (full control over WPO, static RAM overlays, multi-overlay binaries, and T-state calculation). Emits `.asm` dumps, symbol tables, and manifests for inspection |
+| **AD-5** | Code Generation & Linking | **Built-in per-ISA assemblers and shared ELF32 linker (`aun-link`)** (full control over WPO, static RAM overlays, multi-overlay binaries, and target image packaging). Emits `.asm` dumps, `.elf`, symbol tables, and manifests for inspection |
 | **AD-6** | Dynamic Check Traps & Granularity | **User-defined panic handler** (defaults to emulator trap port output / `RST` + halt loop). Checks can be toggled **build-wide as well as per module or function** |
 | **AD-7** | Host Test Execution | Executed via a **built-in IR interpreter** (no external C compiler required; provides rich diagnostics for state transition history and check violations) |
 | **AD-8** | First MVP Goal | **Rewrite part of `bbb88`'s `physics` / `stage1`** and benchmark code size and T-states on QUASI88 against the SDCC and hand-written ASM versions |
@@ -65,7 +65,7 @@ flowchart TD
 
 ## 3. Core Language Specification (Syntax and Semantics)
 
-### 3.1 Type System (Z80-First)
+### 3.1 Type System (8-Bit-First)
 
 * **Strict integer types (no implicit 16-bit promotion)**: `u8`, `i8`, `u16`, `i16`, `u32`, `i32`, `bool`. Mixed-width operations require explicit `as` casts.
 * **First-class fixed-point types**: `q8_8` (signed 16-bit, 8 fractional bits), `q10_6` (signed 16-bit, 6 fractional bits), and generic `fixed<Base, FracBits>`.
@@ -137,7 +137,7 @@ machine Ball {
      - **Release builds**: Eliminates the check completely, emitting only the fastest `on_exit` -> state pointer update -> `on_enter` sequence.
    - Adding `#[strict_transitions]` to a module or `machine` forbids dynamic transitions altogether, requiring every transition to occur in a statically narrowed (`on` / `match`) context.
 
-#### Z80 Code Generation
+#### Target Code Generation Example (Z80)
 * Instead of an integer tag ID, the state tag directly stores the **dispatch table or handler address** for that state and dispatches via `JP (HL)` (when running from RAM with `#[dispatch(patchable)]` enabled, self-modifying `JP xxxx` dispatch is also selectable).
 
 ---

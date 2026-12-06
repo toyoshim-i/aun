@@ -32,19 +32,19 @@
 
 ## Documentation
 
-- [Design Specification v1.0](docs/design-spec.md) — Architectural decisions, overview, and roadmap
+- [Design Specification](docs/design-spec.md) — Architectural decisions, overview, and roadmap
 - [Compiler Internals](docs/internals.md) — 5-layer compiler pipeline, MIR optimizer, *Uchiguri* RAM overlay, register promotion, peephole, and relocatable SDASZ80 emitter
-- [Language Reference v0.1](docs/language-reference.md) — Grammar, types, fixed-point, borrow rules, `Pool`/`Handle`, state machines, and FFI
+- [Language Reference](docs/language-reference.md) — Grammar, types, fixed-point, borrow rules, `Pool`/`Handle`, state machines, and FFI
 - [Idiomatic Aun & Practical Cookbook](docs/idiomatic-aun.md) — Patterns for hierarchical state machines, `#[swap_boundary]` / `on_swap` overlays, `Pool`/`Handle` data modeling, banking/ISRs, and C/ASM migration
-- [Target & Memory Specification v0.1](docs/target-and-memory.md) — Target DSL, CPU variants, *Uchiguri* static RAM overlay, bank/interrupt safety, and code overlays
-- [IR & Interpreter Specification v0.1](docs/ir-and-interpreter.md) — `aun-ir`, optimization passes, and `aun test` host interpreter
-- [Common Linker & ELF32 Interchange](docs/linker-and-elf.md) — Post-WPO compile/link separation (`aun-link`), ELF32 `ET_REL`/`ET_EXEC`, and `.bin`/`.ihx`/`.nes` converters
-- [Z80 Backend & Assembler Specification v0.1](docs/z80-backend.md) — WPO-ABI, Z80 codegen, built-in SDASZ80-compatible assembler, linker, and T-state estimator
-- [MCS-51 / WCH CH559 Backend Specification v0.1](docs/mcs51-backend.md) — E8051 1T codegen, Harvard pointer-space inference, *Uchiguri* IRAM/XData layout, and built-in Intel HEX assembler
-- [MOS 6502 / Famicom (RP2A03) / PC Engine (HuC6280) Backend Specification v0.1](docs/mos6502-backend.md) — MOS 6502 / RP2A03 / HuC6280 codegen, unified Zero Page / RAM *Uchiguri* layout, built-in assembler, and `.nes` / `.pce` packaging
-- [WDC 65C816 / Super Famicom (Ricoh 5A22) Backend Specification v0.1](docs/wdc65816-backend.md) — Native-mode 65C816 codegen, Direct Page / WRAM *Uchiguri* layout, built-in assembler, and SNES LoROM `.sfc` packaging
-- [Sony SPC700 / SNES S-SMP Backend Specification v0.1](docs/spc700-backend.md) — SPC700 codegen with hardware `MUL YA` / `DIV YA, X`, Direct Page / ARAM *Uchiguri* layout, built-in assembler, and `.spc` audio output
-- [Motorola 68000 Backend Specification v0.1](docs/m68k-backend.md) — Big-endian 68000 codegen, 32-bit address space, even-aligned *Uchiguri* RAM layout, built-in assembler, and `--format md` Mega Drive ROM packaging
+- [Target & Memory Specification](docs/target-and-memory.md) — Target DSL, CPU variants, *Uchiguri* static RAM overlay, bank/interrupt safety, and code overlays
+- [IR & Interpreter Specification](docs/ir-and-interpreter.md) — `aun-ir`, optimization passes, and `aun test` host interpreter
+- [Common Linker & ELF32 Interchange](docs/linker-and-elf.md) — Post-WPO compile/link separation (`aun-link`), ELF32 `ET_REL`/`ET_EXEC`, and target image converters
+- [Z80 Backend & Assembler Specification](docs/z80-backend.md) — WPO-ABI, Z80 codegen, built-in SDASZ80-compatible assembler, linker, and T-state estimator
+- [MCS-51 / WCH CH559 Backend Specification](docs/mcs51-backend.md) — E8051 1T codegen, Harvard pointer-space inference, *Uchiguri* IRAM/XData layout, and built-in Intel HEX assembler
+- [MOS 6502 / Famicom (RP2A03) / PC Engine (HuC6280) Backend Specification](docs/mos6502-backend.md) — MOS 6502 / RP2A03 / HuC6280 codegen, unified Zero Page / RAM *Uchiguri* layout, built-in assembler, and `.nes` / `.pce` packaging
+- [WDC 65C816 / Super Famicom (Ricoh 5A22) Backend Specification](docs/wdc65816-backend.md) — Native-mode 65C816 codegen, Direct Page / WRAM *Uchiguri* layout, built-in assembler, and SNES LoROM `.sfc` packaging
+- [Sony SPC700 / SNES S-SMP Backend Specification](docs/spc700-backend.md) — SPC700 codegen with hardware `MUL YA` / `DIV YA, X`, Direct Page / ARAM *Uchiguri* layout, built-in assembler, and `.spc` audio output
+- [Motorola 68000 Backend Specification](docs/m68k-backend.md) — Big-endian 68000 codegen, 32-bit address space, even-aligned *Uchiguri* RAM layout, built-in assembler, and `--format md` Mega Drive ROM packaging
 
 ## Examples & Benchmarks
 

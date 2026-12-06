@@ -6,7 +6,7 @@ category: guide
 ---
 # Aun Compiler Internals
 
-This document describes the internal architecture of the **Aun** (`aun`) compiler toolchain: its workspace crate graph, its 5-layer compilation and optimization pipeline, its static RAM overlay allocator (*Uchiguri*), its Z80 code generator and peephole optimizer, its relocatable SDASZ80 emitter, and its host IR interpreter.
+This document describes the internal architecture of the **Aun** (`aun`) compiler toolchain: its 5-layer compilation and optimization pipeline, its target-independent frontend (`aun-front`), MIR optimizer (`aun-ir`), host interpreter (`aun-interp`), shared ELF32 linker (`aun-link`), and detailed backend walkthrough (using `aun-z80` as the reference backend; see the individual backend guides for `aun-mcs51`, `aun-6502`, `aun-65816`, `aun-spc700`, and `aun-m68k`).
 
 ---
 

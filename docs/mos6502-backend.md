@@ -4,7 +4,7 @@ title: MOS 6502 and Famicom (RP2A03) Backend Design
 summary: MOS 6502 / RP2A03 codegen, unified Zero Page and RAM Uchiguri model, built-in assembler, lightweight 6502 VM, and Famicom NROM/mapper support.
 category: guide
 ---
-# Aun MOS 6502 / Famicom (RP2A03) Backend (`aun-6502`) v0.1
+# Aun MOS 6502 / Famicom (RP2A03) / PC Engine (HuC6280) Backend (`aun-6502`)
 
 This document specifies `aun-6502`, the third backend built on top of the unified CPU variant syntax and `aun-link` ELF32 linker foundation (see [Common Linker & ELF32 Design](linker-and-elf.md)).
 

@@ -4,7 +4,7 @@ title: WDC 65C816 and Super Famicom (Ricoh 5A22) Backend
 summary: WDC 65C816 / Ricoh 5A22 native-mode codegen, Direct Page and WRAM Uchiguri layout, built-in assembler, lightweight 65C816 VM, and SNES LoROM .sfc packaging.
 category: guide
 ---
-# Aun WDC 65C816 / Super Famicom (Ricoh 5A22) Backend (`aun-65816`) v0.1
+# Aun WDC 65C816 / Super Famicom (Ricoh 5A22) Backend (`aun-65816`)
 
 This document specifies `aun-65816`, the independent WDC 65C816 / Ricoh 5A22 (Super Famicom / SNES) backend built on top of Aun's unified CPU variant syntax and `aun-link` ELF32 linker foundation (see [Common Linker & ELF32 Design](linker-and-elf.md)).
 

@@ -9,7 +9,7 @@ category: guide
 When a build fails with `E006` (code/overlay budget overflow) or `E007` (RAM/stack overflow), follow this decision tree **in order**.
 
 > **Anti-pattern: Do NOT jump to rewriting `.aun` into `.s` assembly first.**
-> Most overflows on Z80/retro targets come from architectural placement (functions/data accidentally pinned in Resident or a parent FSM, unused/demo data, or unshared RAM buffers), not instruction-level code density. Inspecting `.asm` before checking structural placement wastes time and introduces brittle assembly.
+> Most overflows on retro/embedded targets come from architectural placement (functions/data accidentally pinned in Resident or a parent FSM, unused/demo data, or unshared RAM buffers), not instruction-level code density. Inspecting `.asm` before checking structural placement wastes time and introduces brittle assembly.
 
 ## Step 1: Run `--memory-report` (Works Even When Over Budget)
 

@@ -4,7 +4,7 @@ title: Middle-End IR and Host Interpreter
 summary: Target-independent MIR/SSA representation, optimization pipeline, and aun test interpreter.
 category: guide
 ---
-# Aun Intermediate Representation (`aun-ir`) and Host Interpreter (`aun-interp`) v0.1
+# Aun Intermediate Representation (`aun-ir`) and Host Interpreter (`aun-interp`)
 
 This document specifies the target-independent middle-end IR (`aun-ir`), its optimization pipeline, and the built-in host interpreter (`aun-interp`) powering `aun test`.
 
@@ -12,7 +12,7 @@ This document specifies the target-independent middle-end IR (`aun-ir`), its opt
 
 ## 1. Design Goals of `aun-ir`
 
-1. **Target-independent**: Represents Z80, 8086, and 68000 programs without hard-coding CPU registers (except inside `ExternCall` / `InlineAsm` nodes).
+1. **Target-independent**: Represents programs across all supported architectures (Z80, MCS-51, MOS 6502 / HuC6280, WDC 65C816, Sony SPC700, Motorola 68000, and future targets) without hard-coding CPU registers (except inside `ExternCall` / `InlineAsm` nodes).
 2. **Typed SSA with Explicit Memory Places**: Uses SSA virtual registers for values and explicit static memory places (`GlobalId`, `LocalSlotId`, `StateField`) so *Uchiguri* RAM overlay allocation and SoA lowering operate cleanly before instruction selection.
 3. **First-Class Domain Ops**: Retains high-level semantics for state transitions, bank scopes, and dynamic checks through middle-end passes so they can be optimized or eliminated before lowering to machine code.
 
@@ -102,7 +102,7 @@ Passes execute in a deterministic order:
 
 ## 4. Host Interpreter (`aun-interp`) & `aun test`
 
-`aun-interp` executes `aun-ir` directly on the host machine (before target-specific Z80 lowering, or optionally after `lower_machines` / `lower_pool_soa` to test lowered semantics) with zero external dependencies.
+`aun-interp` executes `aun-ir` directly on the host machine (before target-specific backend lowering, or optionally after `lower_machines` / `lower_pool_soa` to test lowered semantics) with zero external dependencies.
 
 ### 4.1 Test Syntax
 ```aun
