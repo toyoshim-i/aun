@@ -16,6 +16,7 @@ enum OutputFormat {
     Bin,
     Sdasz80,
     Md,
+    Com,
 }
 
 struct BuildArgs {
@@ -78,8 +79,9 @@ fn parse_format_value(fmt: &str) -> Result<OutputFormat, String> {
         "sdasz80" => Ok(OutputFormat::Sdasz80),
         "bin" => Ok(OutputFormat::Bin),
         "md" | "megadrive" | "genesis" => Ok(OutputFormat::Md),
+        "com" | "dos" => Ok(OutputFormat::Com),
         other => Err(format!(
-            "unknown format `{other}` (expected `bin`, `sdasz80`, or `md`)"
+            "unknown format `{other}` (expected `bin`, `sdasz80`, `md`, or `com`)"
         )),
     }
 }
@@ -842,6 +844,91 @@ fn build_m68k(
     ExitCode::SUCCESS
 }
 
+fn build_i8086(
+    program: &aun_ir::IrProgram,
+    opts: &aun_z80::CompileOptions,
+    release: bool,
+    code_origin_override: Option<u16>,
+    output_format: OutputFormat,
+    out_dir: &Path,
+    stem: &str,
+) -> ExitCode {
+    let mut x86_opts = if release {
+        aun_i8086::CompileOptions::release()
+    } else {
+        aun_i8086::CompileOptions::debug()
+    };
+    x86_opts.check_bounds = opts.check_bounds;
+    x86_opts.check_transitions = opts.check_transitions;
+    x86_opts.check_overflow = opts.check_overflow;
+    x86_opts.check_bank = opts.check_bank;
+    x86_opts.check_asserts = opts.check_asserts;
+    x86_opts.check_range = opts.check_range;
+    if let Some(addr) = code_origin_override {
+        x86_opts.code_origin = addr;
+    }
+    if output_format == OutputFormat::Com {
+        x86_opts.emit_dos_com = true;
+    }
+    let out = match aun_i8086::compile_i8086(program, x86_opts) {
+        Ok(o) => o,
+        Err(err) => {
+            docs::print_backend_error(&err);
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Err(e) = ensure_out_dir(out_dir) {
+        eprintln!("error: {e}");
+        return ExitCode::FAILURE;
+    }
+    let bin_path = out_dir.join(format!("{stem}.bin"));
+    let elf_path = out_dir.join(format!("{stem}.elf"));
+    let asm_path = out_dir.join(format!("{stem}.asm"));
+    let sym_path = out_dir.join(format!("{stem}.sym"));
+    let mut sym_txt = String::new();
+    let mut syms: Vec<(&String, &u16)> = out.symbols.iter().collect();
+    syms.sort_by(|a, b| a.1.cmp(b.1).then_with(|| a.0.cmp(b.0)));
+    for (name, addr) in syms {
+        sym_txt.push_str(&format!("{addr:04X} {name}\n"));
+    }
+    for (file_path, bytes) in [
+        (&bin_path, out.resident_bin.as_slice()),
+        (&elf_path, out.elf_bytes.as_slice()),
+        (&asm_path, out.asm_listing.as_bytes()),
+        (&sym_path, sym_txt.as_bytes()),
+    ] {
+        if let Err(e) = write_output_file(file_path, bytes) {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    }
+    let com_path = if let Some(ref com) = out.dos_com {
+        let p = out_dir.join(format!("{stem}.com"));
+        if let Err(e) = write_output_file(&p, com) {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+        Some(p)
+    } else {
+        None
+    };
+    println!(
+        "aun build (i8086/{:?}): {} bytes (RAM {} B, max stack {} B)",
+        out.variant,
+        out.resident_bin.len(),
+        out.ram_bytes,
+        out.max_stack_bytes
+    );
+    if let Some(p) = com_path {
+        println!("  com: {}", p.display());
+    }
+    println!("  bin: {}", bin_path.display());
+    println!("  elf: {}", elf_path.display());
+    println!("  asm: {}", asm_path.display());
+    println!("  sym: {}", sym_path.display());
+    ExitCode::SUCCESS
+}
+
 fn build_sdasz80(
     program: &aun_ir::IrProgram,
     opts: &aun_z80::CompileOptions,
@@ -1142,6 +1229,17 @@ pub(crate) fn cmd_build(args: &[String]) -> ExitCode {
             &parsed.opts,
             parsed.release,
             parsed.code_origin_override.map(u32::from),
+            parsed.output_format,
+            &parsed.out_dir,
+            stem,
+        );
+    }
+    if target_arch == aun_ir::TargetArch::I8086 {
+        return build_i8086(
+            &program,
+            &parsed.opts,
+            parsed.release,
+            parsed.code_origin_override,
             parsed.output_format,
             &parsed.out_dir,
             stem,

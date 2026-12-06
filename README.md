@@ -4,7 +4,7 @@
 
 # Aun
 
-**Aun** is a systems programming language and integrated toolchain designed for 8/16/32-bit retro and embedded CPUs, centered on **first-class state machines** and **static memory layout** (with future support planned for 8086).
+**Aun** is a systems programming language and integrated toolchain designed for 8/16/32-bit retro and embedded CPUs, centered on **first-class state machines** and **static memory layout**.
 
 ## Supported Targets
 
@@ -16,6 +16,7 @@
 | **WDC 65C816** | `wdc65816`, `wdc65816(5a22)` | Super Famicom / SNES | `.sfc`, `.bin`, `.elf` | △ |
 | **Sony SPC700** | `spc700` | SNES S-SMP Audio CPU | `.spc`, `.bin`, `.elf` | △ |
 | **Motorola 68000** | `m68k` | Mega Drive / Genesis, MVS, X68000 | `.bin`, `.elf`, `.md` (`--format md`) | △ |
+| **Intel 8086** | `i8086` | IBM PC / MS-DOS (`.COM`) | `.bin`, `.elf`, `.com` (`--format com`) | △ |
 
 - **◎ Production-proven**: Refined end-to-end through developing a complete original title (`bbb88`) and a real-world YM2203 sound driver (`mdxnt`).
 - **○ Library-verified**: Validated by porting real firmware libraries ([toyoshim/chlib](https://github.com/toyoshim/chlib)), consistently generating smaller and faster code than SDCC.
@@ -28,7 +29,7 @@
 - **Static RAM Overlay (*Uchiguri*)**: Whole-program call-graph and state-tree interference analysis assigns non-overlapping static RAM addresses without stack frames.
 - **Guaranteed Stack Bound**: With no stack frames, the stack only holds return addresses, register saves and interrupt entry, so the compiler proves the program's worst-case stack depth at compile time from the code it finally emits, including interrupt priorities that can nest, and fails the build if it exceeds the target's declared `stack` region. Recursion is rejected unless bounded via `#[reentrant(max_depth = N)]`. External assembly routines can declare explicit `#[stack(N)]` contracts.
 - **Hardware-Aware Target Definitions**: Declarative CPU variants (`target <name> : <arch>(<variant>)`), memory spaces (flat/banked Z80 spaces, Harvard MCS-51 `Data`/`IData`/`XData`/`Code`, or MOS 6502 `ZeroPage`/`Ram`/`PrgRom`), bank groups, interrupt controllers, and code overlay slots checked at compile time.
-- **Integrated Toolchain**: Written in Rust with a built-in IR interpreter (`aun test`), whole-program optimizing Z80 (`aun-z80`), MCS-51 (`aun-mcs51`), MOS 6502 / RP2A03 / HuC6280 (`aun-6502`), WDC 65C816 / 5A22 (`aun-65816`), Sony SPC700 (`aun-spc700`), and Motorola 68000 (`aun-m68k`) backends, shared ELF32 linker & image converters (`aun-link`: `.elf`, flat `.bin`, relocatable SDASZ80, Intel HEX `.ihx`, iNES / NES 2.0 `.nes`, PC Engine HuCard `.pce`, SNES LoROM `.sfc`, `.spc`, and Mega Drive `.md`), and built-in lightweight test VMs for all six ISAs.
+- **Integrated Toolchain**: Written in Rust with a built-in IR interpreter (`aun test`), whole-program optimizing Z80 (`aun-z80`), MCS-51 (`aun-mcs51`), MOS 6502 / RP2A03 / HuC6280 (`aun-6502`), WDC 65C816 / 5A22 (`aun-65816`), Sony SPC700 (`aun-spc700`), Motorola 68000 (`aun-m68k`), and Intel 8086 (`aun-i8086`) backends, shared ELF32 linker & image converters (`aun-link`: `.elf`, flat `.bin`, relocatable SDASZ80, Intel HEX `.ihx`, iNES / NES 2.0 `.nes`, PC Engine HuCard `.pce`, SNES LoROM `.sfc`, `.spc`, Mega Drive `.md`, and MS-DOS `.com`), and built-in lightweight test VMs for all seven ISAs.
 
 ## Documentation
 
@@ -45,6 +46,7 @@
 - [WDC 65C816 / Super Famicom (Ricoh 5A22) Backend Specification](docs/wdc65816-backend.md) — Native-mode 65C816 codegen, Direct Page / WRAM *Uchiguri* layout, built-in assembler, and SNES LoROM `.sfc` packaging
 - [Sony SPC700 / SNES S-SMP Backend Specification](docs/spc700-backend.md) — SPC700 codegen with hardware `MUL YA` / `DIV YA, X`, Direct Page / ARAM *Uchiguri* layout, built-in assembler, and `.spc` audio output
 - [Motorola 68000 Backend Specification](docs/m68k-backend.md) — Big-endian 68000 codegen, 32-bit address space, even-aligned *Uchiguri* RAM layout, built-in assembler, and `--format md` Mega Drive ROM packaging
+- [Intel 8086 Backend Specification](docs/i8086-backend.md) — Real-mode Tiny-model 8086 codegen, automatic `ES` far-segment inference for 20-bit physical addresses, built-in assembler, and `--format com` MS-DOS `.COM` packaging
 
 ## Examples & Benchmarks
 
@@ -60,6 +62,7 @@ Dual-purpose benchmarks/samples under [bench/suite/](bench/suite/) and applicati
 - [examples/snes_spc700.aun](examples/snes_spc700.aun) — Playable Sony SPC700 (`spc700`) audio driver emitting a 66,048-byte `.spc` file with looping BRR square-wave sample, S-DSP ADSR envelope, Timer 0 sequencing, and `machine` state control (`aun build --release examples/snes_spc700.aun`)
 - [examples/pce_hucard.aun](examples/pce_hucard.aun) — Playable PC Engine / TurboGrafx-16 (`mos6502(huc6280)`, 32 KiB HuCard `.pce`) demo with 7.16 MHz `CSH` boot, MPR banking, VCE 9-bit GRB palette, VDC 256×224 BG tilemap scrolling, and PSG waveform arpeggio (`aun build --release examples/pce_hucard.aun`)
 - [examples/megadrive.aun](examples/megadrive.aun) — Playable Sega Mega Drive / Genesis (`m68k`, `--format md`) demo with TMSS unlock, VDP Mode 5 Plane A scrolling, CRAM palette cycling, SN76489 PSG arpeggio, and Level 6 `#[interrupt(VBlank)]` (`aun build --release --format md examples/megadrive.aun`)
+- [examples/dos_vga.aun](examples/dos_vga.aun) — Playable MS-DOS VGA Mode 13h (`i8086`, `--format com`) demo with automatic `ES = 0xA000` far-segment framebuffer rendering, `INT 10h` mode switching, `INT 16h` key wait, and clean `INT 21h` exit (`aun build --release --format com examples/dos_vga.aun`)
 
 Performance history is tracked separately with `./bench/run_bench.sh`: eight
 workload families each have plain and idiomatic Aun variants, checked runtime
@@ -99,4 +102,4 @@ If `aun` is not on your `PATH`, set `aun.server.path` in VS Code settings to the
 
 ## Status
 
-Phases 1–3, Layer 2 MIR optimization (`aun-ir::opt`), *Uchiguri* static RAM overlay + register promotion, relocatable `--format sdasz80` output (SDCC `--sdcccall(1)` C ABI compatible), the shared ELF32 linker & image converter crate (`aun-link`), and all six ISA backends (`aun-z80`, `aun-mcs51`, `aun-6502` with RP2A03 & HuC6280, `aun-65816`, `aun-spc700`, and `aun-m68k`) are implemented with built-in test VMs and end-to-end tests. See [Compiler Internals](docs/internals.md), [Common Linker & ELF32](docs/linker-and-elf.md), and the per-architecture backend guides above for details.
+Phases 1–3, Layer 2 MIR optimization (`aun-ir::opt`), *Uchiguri* static RAM overlay + register promotion, relocatable `--format sdasz80` output (SDCC `--sdcccall(1)` C ABI compatible), the shared ELF32 linker & image converter crate (`aun-link`), and all seven ISA backends (`aun-z80`, `aun-mcs51`, `aun-6502` with RP2A03 & HuC6280, `aun-65816`, `aun-spc700`, `aun-m68k`, and `aun-i8086`) are implemented with built-in test VMs and end-to-end tests. See [Compiler Internals](docs/internals.md), [Common Linker & ELF32](docs/linker-and-elf.md), and the per-architecture backend guides above for details.

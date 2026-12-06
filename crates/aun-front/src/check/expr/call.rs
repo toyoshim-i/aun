@@ -213,22 +213,25 @@ impl<'a> FnLowerer<'a> {
                             .as_ref()
                             .and_then(|t| t.resolved_arch().ok());
                         if let Some(a) = arch
-                            && !matches!(a, TargetArch::Z80 | TargetArch::Mcs51)
+                            && !matches!(a, TargetArch::Z80 | TargetArch::Mcs51 | TargetArch::I8086)
                         {
                             self.checker.error(
-                                "`io_out` is only supported on `z80` and `mcs51` targets",
+                                "`io_out` is only supported on `z80`, `mcs51`, and `i8086` targets",
                                 expr.span,
                             );
                             return None;
                         }
                         if args.len() != 2 {
-                            self.checker.error(
-                                "`io_out` expects 2 arguments (port: u8, val: u8)",
-                                expr.span,
-                            );
+                            self.checker
+                                .error("`io_out` expects 2 arguments (port, val: u8)", expr.span);
                             return None;
                         }
                         let u8t = IrType::Int(IntType::U8);
+                        let port_ty = if arch == Some(TargetArch::I8086) {
+                            IrType::Int(IntType::U16)
+                        } else {
+                            u8t.clone()
+                        };
                         if arch == Some(TargetArch::Mcs51) {
                             match self.checker.eval_const_expr(&args[0], &u8t) {
                                 Some(v) if (0x80..=0xFF).contains(&v) => {}
@@ -250,7 +253,7 @@ impl<'a> FnLowerer<'a> {
                                 }
                             }
                         }
-                        let (p, _) = self.lower_expr(&args[0], Some(&u8t))?;
+                        let (p, _) = self.lower_expr(&args[0], Some(&port_ty))?;
                         let (v, _) = self.lower_expr(&args[1], Some(&u8t))?;
                         self.emit(IrInst::PortOut { port: p, val: v });
                         return Some((0, IrType::Unit));
@@ -263,20 +266,25 @@ impl<'a> FnLowerer<'a> {
                             .as_ref()
                             .and_then(|t| t.resolved_arch().ok());
                         if let Some(a) = arch
-                            && !matches!(a, TargetArch::Z80 | TargetArch::Mcs51)
+                            && !matches!(a, TargetArch::Z80 | TargetArch::Mcs51 | TargetArch::I8086)
                         {
                             self.checker.error(
-                                "`io_in` is only supported on `z80` and `mcs51` targets",
+                                "`io_in` is only supported on `z80`, `mcs51`, and `i8086` targets",
                                 expr.span,
                             );
                             return None;
                         }
                         if args.len() != 1 {
                             self.checker
-                                .error("`io_in` expects 1 argument (port: u8)", expr.span);
+                                .error("`io_in` expects 1 argument (port)", expr.span);
                             return None;
                         }
                         let u8t = IrType::Int(IntType::U8);
+                        let port_ty = if arch == Some(TargetArch::I8086) {
+                            IrType::Int(IntType::U16)
+                        } else {
+                            u8t.clone()
+                        };
                         if arch == Some(TargetArch::Mcs51) {
                             match self.checker.eval_const_expr(&args[0], &u8t) {
                                 Some(v) if (0x80..=0xFF).contains(&v) => {}
@@ -298,7 +306,7 @@ impl<'a> FnLowerer<'a> {
                                 }
                             }
                         }
-                        let (p, _) = self.lower_expr(&args[0], Some(&u8t))?;
+                        let (p, _) = self.lower_expr(&args[0], Some(&port_ty))?;
                         let dst = self.fresh_val();
                         self.emit(IrInst::PortIn { dst, port: p });
                         return Some((dst, u8t));

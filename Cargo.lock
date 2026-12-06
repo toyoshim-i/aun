@@ -89,6 +89,7 @@ dependencies = [
  "aun-6502",
  "aun-65816",
  "aun-front",
+ "aun-i8086",
  "aun-interp",
  "aun-ir",
  "aun-link",
@@ -104,6 +105,15 @@ name = "aun-front"
 version = "0.9.0"
 dependencies = [
  "aun-ir",
+]
+
+[[package]]
+name = "aun-i8086"
+version = "0.9.0"
+dependencies = [
+ "aun-front",
+ "aun-ir",
+ "aun-link",
 ]
 
 [[package]]

@@ -162,13 +162,13 @@ impl Checker {
     }
 
     pub(super) fn eval_fixed_addr(&mut self, expr: &Expr, what: &str) -> Option<u32> {
-        let is_32bit = self
+        let arch = self
             .program
             .target
             .as_ref()
-            .and_then(|t| t.resolved_arch().ok())
-            .is_some_and(|a| a.data_layout().pointer_bytes >= 4);
-        let addr_ty = IrType::Int(if is_32bit { IntType::U32 } else { IntType::U16 });
+            .and_then(|t| t.resolved_arch().ok());
+        let is_wide = matches!(arch, Some(TargetArch::M68k | TargetArch::I8086));
+        let addr_ty = IrType::Int(if is_wide { IntType::U32 } else { IntType::U16 });
         let Some(v) = self.eval_const_expr(expr, &addr_ty) else {
             self.error(
                 format!("expected compile-time constant integer address after `@` for {what}"),
@@ -176,12 +176,26 @@ impl Checker {
             );
             return None;
         };
-        if is_32bit {
+        if matches!(arch, Some(TargetArch::M68k)) {
             if let Ok(addr) = u32::try_from(v) {
                 Some(addr)
             } else {
                 self.error(
                     format!("fixed {what} address `{v}` out of 32-bit range (0..=0xFFFFFFFF)"),
+                    expr.span,
+                );
+                None
+            }
+        } else if matches!(arch, Some(TargetArch::I8086)) {
+            if let Ok(addr) = u32::try_from(v)
+                && addr <= 0x000F_FFFF
+            {
+                Some(addr)
+            } else {
+                self.error(
+                    format!(
+                        "fixed {what} address `{v}` out of 20-bit 8086 physical range (0..=0xFFFFF)"
+                    ),
                     expr.span,
                 );
                 None

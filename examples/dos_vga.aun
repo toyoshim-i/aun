@@ -1,0 +1,69 @@
+// IBM PC / MS-DOS VGA Mode 13h (320x200, 256-color) demo for Intel 8086 (`i8086`).
+//
+// Build a runnable DOS `.COM` executable:
+//   aun build --release --format com examples/dos_vga.aun
+//
+// Run in DOSBox / DOSBox-X / FreeDOS:
+//   target/aun/dos_vga.com
+
+target dos : i8086 {
+    space Code @ 0x0100..0x7FFF;
+    space Ram  @ 0x8000..0xEFFF;
+    stack Main @ 0xF000..0xFFFE;
+}
+
+// 20-bit physical VGA Mode 13h linear framebuffer at 0xA0000 (`A000:0000`).
+// `aun-i8086` automatically infers `ES = 0xA000` segment overrides for accesses to `VGA`.
+volatile static mut VGA: [u8; 64000] @ 0xA0000;
+
+fn set_video_mode_13h() {
+    asm!("mov ax, 0x0013\nint 0x10");
+}
+
+fn set_video_mode_text() {
+    asm!("mov ax, 0x0003\nint 0x10");
+}
+
+fn wait_key() {
+    asm!("xor ax, ax\nint 0x16");
+}
+
+// Computes an aesthetic VGA palette index (using the standard 256-color rainbow ramp 32..63).
+fn pattern_color(x: u16, y: u16) -> u8 {
+    let bx: bool = x < 8u16 || x >= 312u16;
+    let by: bool = y < 8u16 || y >= 192u16;
+    if bx || by {
+        return 15u8; // bright white border
+    }
+    let pat: u16 = ((x >> 2u16) ^ (y >> 2u16)) & 31u16;
+    return (32u16 +% pat) as u8;
+}
+
+fn draw_frame() {
+    let mut y: u16 = 0u16;
+    while y < 200u16 {
+        let row: u16 = y *% 320u16;
+        let mut x: u16 = 0u16;
+        while x < 320u16 {
+            let idx: u16 = row +% x;
+            VGA[idx] = pattern_color(x, y);
+            x = x +% 1u16;
+        }
+        y = y +% 1u16;
+    }
+}
+
+fn main() {
+    set_video_mode_13h();
+    draw_frame();
+    wait_key();
+    set_video_mode_text();
+}
+
+#[test]
+fn test_pattern_color_border_and_interior() {
+    assert!(pattern_color(0u16, 0u16) == 15u8);
+    assert!(pattern_color(319u16, 199u16) == 15u8);
+    assert!(pattern_color(16u16, 16u16) == 32u8);
+    assert!(pattern_color(20u16, 16u16) == 33u8);
+}

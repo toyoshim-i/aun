@@ -524,6 +524,19 @@ pub fn to_md_rom(img: &LinkedImage, cfg: &MdHeaderConfig) -> Result<Vec<u8>, Str
     Ok(rom)
 }
 
+/// Packages a [`LinkedImage`] into a headerless DOS `.COM` image loaded at `ORG 0x0100`
+/// (Tiny model: `CS = DS = ES = SS`, maximum 65,280 bytes).
+pub fn to_dos_com(img: &LinkedImage) -> Result<Vec<u8>, String> {
+    let bin = to_flat_bin(img, 0x0100, 0x00);
+    if bin.len() > 65280 {
+        return Err(format!(
+            "DOS .COM image ({} bytes) exceeds 65,280-byte Tiny model limit",
+            bin.len()
+        ));
+    }
+    Ok(bin)
+}
+
 /// Formats a sorted symbol table (`.sym`) from a [`LinkedImage`].
 pub fn to_sym_file(img: &LinkedImage) -> String {
     let mut syms: Vec<(&String, &u32)> = img.symbols.iter().collect();

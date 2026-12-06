@@ -527,6 +527,7 @@ pub enum TargetArch {
     Wdc65816,
     Spc700,
     M68k,
+    I8086,
 }
 
 /// Z80 CPU variants.
@@ -576,6 +577,13 @@ pub enum M68kVariant {
     M68000,
 }
 
+/// Intel 8086 / x86 real-mode CPU variants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum I8086Variant {
+    /// Standard Intel 8086 / 8088 (16-bit real mode).
+    I8086,
+}
+
 /// Fully resolved target architecture and CPU variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TargetCpu {
@@ -585,6 +593,7 @@ pub enum TargetCpu {
     Wdc65816(Wdc65816Variant),
     Spc700(Spc700Variant),
     M68k(M68kVariant),
+    I8086(I8086Variant),
 }
 
 impl TargetCpu {
@@ -596,6 +605,7 @@ impl TargetCpu {
             Self::Wdc65816(_) => TargetArch::Wdc65816,
             Self::Spc700(_) => TargetArch::Spc700,
             Self::M68k(_) => TargetArch::M68k,
+            Self::I8086(_) => TargetArch::I8086,
         }
     }
 
@@ -611,6 +621,7 @@ impl TargetCpu {
             Self::Wdc65816(Wdc65816Variant::Ricoh5a22) => "5a22",
             Self::Spc700(Spc700Variant::Spc700) => "spc700",
             Self::M68k(M68kVariant::M68000) => "68000",
+            Self::I8086(I8086Variant::I8086) => "8086",
         }
     }
 
@@ -665,6 +676,12 @@ impl TargetCpu {
             (TargetArch::M68k, Some(v)) => {
                 Err(format!("unknown m68k variant `{v}` (supported: 68000)"))
             }
+            (TargetArch::I8086, None | Some("8086") | Some("i8086") | Some("8088")) => {
+                Ok(Self::I8086(I8086Variant::I8086))
+            }
+            (TargetArch::I8086, Some(v)) => {
+                Err(format!("unknown i8086 variant `{v}` (supported: 8086)"))
+            }
         }
     }
 }
@@ -686,6 +703,7 @@ impl TargetArch {
             "wdc65816" | "65816" | "65c816" => Some(Self::Wdc65816),
             "spc700" => Some(Self::Spc700),
             "m68k" | "68k" | "68000" | "mc68000" => Some(Self::M68k),
+            "i8086" | "8086" | "x86_16" => Some(Self::I8086),
             _ => None,
         }
     }
@@ -700,6 +718,7 @@ impl TargetArch {
             "wdc65816" | "65816" | "65c816" => Ok(Self::Wdc65816),
             "spc700" => Ok(Self::Spc700),
             "m68k" | "68k" | "68000" | "mc68000" => Ok(Self::M68k),
+            "i8086" | "8086" | "x86_16" => Ok(Self::I8086),
             "ch559" => Err(
                 "target architecture `ch559` is deprecated; use `mcs51(ch559)` instead".to_string(),
             ),
@@ -707,7 +726,7 @@ impl TargetArch {
                 Err("target architecture `8051` is deprecated; use `mcs51` instead".to_string())
             }
             other => Err(format!(
-                "unknown target architecture `{other}` (supported: z80, mcs51, mos6502, wdc65816, spc700, m68k)"
+                "unknown target architecture `{other}` (supported: z80, mcs51, mos6502, wdc65816, spc700, m68k, i8086)"
             )),
         }
     }
@@ -720,6 +739,7 @@ impl TargetArch {
             Self::Wdc65816 => "wdc65816",
             Self::Spc700 => "spc700",
             Self::M68k => "m68k",
+            Self::I8086 => "i8086",
         }
     }
 
@@ -730,12 +750,18 @@ impl TargetArch {
             Self::Mcs51 => ("clr EA", "setb EA"),
             Self::Mos6502 | Self::Wdc65816 => ("sei", "cli"),
             Self::M68k => ("ori.w #$0700, sr", "andi.w #$F8FF, sr"),
+            Self::I8086 => ("cli", "sti"),
         }
     }
 
     pub const fn data_layout(self) -> DataLayout {
         match self {
-            Self::Z80 | Self::Mcs51 | Self::Mos6502 | Self::Wdc65816 | Self::Spc700 => DataLayout {
+            Self::Z80
+            | Self::Mcs51
+            | Self::Mos6502
+            | Self::Wdc65816
+            | Self::Spc700
+            | Self::I8086 => DataLayout {
                 pointer_bytes: 2,
                 slice_bytes: 4,
             },
