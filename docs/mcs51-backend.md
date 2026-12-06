@@ -63,9 +63,9 @@ While `aun-z80` targets a flat 64 KB Von Neumann address space (optionally with 
 
 ## 4. Built-in 2-Pass Assembler and `sim559` Verification
 
-- `crates/aun-mcs51/src/asm.rs` implements a built-in 2-pass MCS-51 assembler supporting standard 8051 mnemonics, symbolic labels, `lo(...)` / `hi(...)` byte selectors, `.org` / `.db` / `.equ` directives, named CH559 SFR/Bit registers (`ACC`, `B`, `PSW`, `SP`, `DPL`, `DPH`, `EA`, `TR0`, `ET0`, etc.), and both raw flat `.bin` + **Intel HEX (`.ihx`)** output.
-- CLI commands `aun build` and `aun inspect` dispatch automatically to `aun-mcs51` when the file declares `target <name> : mcs51` (or `ch559` / `8051`).
-- End-to-end tests in `crates/aun-mcs51/tests/ch559_e2e.rs` compile `.aun` sources directly to `.ihx`, load them into the cycle-accurate WCH CH559 simulator ([`sim559`](https://github.com/toyoshim-i/sim559)), and assert real hardware Timer0 IRQs, GPIO port latches, `XRAM`, `Machine`, `Pool`, and `Mixed` slice behavior.
+- `crates/aun-mcs51/src/asm.rs` implements a built-in 2-pass MCS-51 assembler supporting standard 8051 mnemonics, symbolic labels, `lo(...)` / `hi(...)` byte selectors, `.org` / `.db` / `.equ` directives, named CH559 SFR/Bit registers (`ACC`, `B`, `PSW`, `SP`, `DPL`, `DPH`, `EA`, `TR0`, `ET0`, etc.), linking through `aun-link` to emit **ELF32 (`.elf`)**, raw flat `.bin`, and **Intel HEX (`.ihx`)** outputs.
+- CLI commands `aun build` and `aun inspect` dispatch automatically to `aun-mcs51` when the file declares `target <name> : mcs51` or `target <name> : mcs51(ch559)` (deprecated top-level aliases `ch559` and `8051` are rejected with a migration diagnostic).
+- End-to-end tests run on both the built-in lightweight 8051/CH559 VM (`crates/aun-mcs51/tests/support/mcs51_vm.rs`, loading `.elf` directly) and the cycle-accurate WCH CH559 simulator ([`sim559`](https://github.com/toyoshim-i/sim559)), asserting real hardware Timer0 IRQs, GPIO port latches, `XRAM`, `Machine`, `Pool`, and `Mixed` slice behavior.
 
 ---
 

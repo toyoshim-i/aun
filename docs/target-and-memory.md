@@ -14,12 +14,21 @@ This document specifies how hardware targets are described in Aun, how the compi
 
 A target file defines the physical address map, banking hardware, interrupt controller, and code overlay slots for a specific machine (e.g., `board/pc88sr.aun`).
 
-### 1.1 Address Spaces and Stack Budget
+### 1.1 Address Spaces, CPU Variants, and Stack Budget
 ```aun
-target pc88sr : z80 {
+target pc88sr  : z80 {
     space MainRam   @ 0x0100..0xBFFF;
     space WorkRam   @ 0xC000..0xEFFF; // optional non-banked or default view
     stack MainStack @ 0xBE00..0xBFFF; // 512 bytes reserved for hardware SP
+}
+
+// Optional CPU variant syntax: target <name> : <arch>(<variant>)
+// Supported ISAs & variants: z80, mcs51 / mcs51(ch559), mos6502 / mos6502(rp2a03)
+target famicom : mos6502(rp2a03) {
+    space ZeroPage @ 0x0000..0x00FF;
+    stack HwStack  @ 0x0100..0x01FF;
+    space Ram      @ 0x0200..0x07FF;
+    space PrgRom   @ 0x8000..0xFFFF;
 }
 ```
 - `space <Name> @ <start>..<end>` defines a contiguous inclusive address range (`u16` on Z80).

@@ -54,7 +54,8 @@ flowchart LR
 
 ### IR Representation (`crates/aun-ir/src/lib.rs`)
 - `IrProgram` holds `target`, `structs`, `machines`, `globals` (`in_rom`, `soa`, `align`, `space`, `init`), `externs`, `functions`, and interned source `sites: Vec<Span>`.
-- Target architecture resolution (`TargetArch::parse` / `TargetDef::resolved_arch`) and the 16-bit address-model `DataLayout` (`pointer_bytes = 2`, `slice_bytes = 4`) are centralized in `aun-ir`; unknown explicit target ISAs are rejected.
+- Target architecture and CPU variant resolution (`TargetCpu::parse` / `TargetDef::resolved_cpu`, supporting `z80`, `mcs51` / `mcs51(ch559)`, and `mos6502` / `mos6502(rp2a03)`) and the 16-bit address-model `DataLayout` (`pointer_bytes = 2`, `slice_bytes = 4`) are centralized in `aun-ir`; unknown or deprecated target ISAs are rejected.
+- Post-WPO linking and ELF32 (`ET_REL`/`ET_EXEC`) interchange live in `crates/aun-link`, which also provides the `.bin`, `.ihx`, `.nes`, and `.sym` format converters shared by `aun-z80`, `aun-mcs51`, and `aun-6502`.
 - `IrFunction` is a CFG of `BasicBlock`s (`Vec<IrInst>` + `Terminator::{Unreachable, Return, Goto, Branch}`).
 - Safety metadata (`ArithMode::{Checked, Wrapping, Saturating}`, `AssertKind::{User, Range, Bounds}`, `site_id`, array `len`, pool `capacity`) is embedded directly on instructions so debug/release check elimination is a clean codegen switch.
 

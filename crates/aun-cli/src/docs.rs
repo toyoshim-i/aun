@@ -134,7 +134,7 @@ mod tests {
         assert!(broken.is_empty(), "broken doc links: {broken:?}");
 
         let guides = engine.list_topics(Some("guide"));
-        assert_eq!(guides.len(), 11, "expected 11 guide pages: {guides:?}");
+        assert_eq!(guides.len(), 13, "expected 13 guide pages: {guides:?}");
         let rules = engine.list_topics(Some("rule"));
         assert_eq!(rules.len(), 11, "expected 11 rule pages: {rules:?}");
 
@@ -143,7 +143,9 @@ mod tests {
             .expect("guide index should render");
         assert!(overview.contains("language-reference"));
         assert!(overview.contains("idiomatic-aun"));
+        assert!(overview.contains("linker-and-elf"));
         assert!(overview.contains("mcs51-backend"));
+        assert!(overview.contains("mos6502-backend"));
         assert!(overview.contains("memory-optimization"));
         assert!(overview.contains("bcd"));
 
