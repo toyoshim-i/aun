@@ -46,7 +46,6 @@ fn addr_fmt_for(addr: u16, zp_base: u16) -> String {
 struct Codegen<'a> {
     program: &'a IrProgram,
     layout: &'a Layout6502,
-    opts: &'a CompileOptions,
     asm: String,
     lbl_counter: u32,
     used_helpers: BTreeSet<&'static str>,
@@ -56,12 +55,11 @@ impl<'a> Codegen<'a> {
     fn new(
         program: &'a aun_ir::pipeline::PreparedIr,
         layout: &'a Layout6502,
-        opts: &'a CompileOptions,
+        _opts: &'a CompileOptions,
     ) -> Self {
         Self {
             program: program.as_program(),
             layout,
-            opts,
             asm: String::new(),
             lbl_counter: 0,
             used_helpers: BTreeSet::new(),
@@ -340,7 +338,12 @@ impl<'a> Codegen<'a> {
                     let f = &self.program.functions[fid as usize];
                     let ret_sz = type_size(self.program, &f.ret_ty).max(1);
                     let src = self.val_addr(fid, *v);
-                    self.emit_copy_bytes(self.zp(ZP_RET0), src, ret_sz);
+                    let dst = if ret_sz <= 4 {
+                        self.zp(ZP_RET0)
+                    } else {
+                        self.layout.ret_buf_addr
+                    };
+                    self.emit_copy_bytes(dst, src, ret_sz);
                 }
                 let _ = writeln!(self.asm, "    rts");
             }
@@ -694,7 +697,12 @@ impl<'a> Codegen<'a> {
                 if let Some(d_val) = dst {
                     let ret_sz = type_size(self.program, &callee.ret_ty).max(1);
                     let d_addr = self.val_addr(fid, *d_val);
-                    self.emit_copy_bytes(d_addr, self.zp(ZP_RET0), ret_sz);
+                    let src_a = if ret_sz <= 4 {
+                        self.zp(ZP_RET0)
+                    } else {
+                        self.layout.ret_buf_addr
+                    };
+                    self.emit_copy_bytes(d_addr, src_a, ret_sz);
                 }
             }
             IrInst::StateTag {
@@ -785,7 +793,12 @@ impl<'a> Codegen<'a> {
                     if let Some(d_val) = dst {
                         let ret_sz = type_size(self.program, &callee.ret_ty).max(1);
                         let d_addr = self.val_addr(fid, *d_val);
-                        self.emit_copy_bytes(d_addr, self.zp(ZP_RET0), ret_sz);
+                        let src_a = if ret_sz <= 4 {
+                            self.zp(ZP_RET0)
+                        } else {
+                            self.layout.ret_buf_addr
+                        };
+                        self.emit_copy_bytes(d_addr, src_a, ret_sz);
                     }
                     let _ = writeln!(self.asm, "    jmp {done_lbl}");
                     let _ = writeln!(self.asm, "{next_lbl}:");
@@ -818,7 +831,18 @@ impl<'a> Codegen<'a> {
                     let _ = writeln!(self.asm, "    cli");
                 }
             }
-            IrInst::InlineAsm { template, .. } => {
+            IrInst::InlineAsm {
+                template,
+                inputs,
+                outputs,
+                ..
+            } => {
+                if !inputs.is_empty() || !outputs.is_empty() {
+                    return Err(
+                        "aun-6502: InlineAsm register inputs/outputs are not yet supported"
+                            .to_string(),
+                    );
+                }
                 for line in template.lines() {
                     let t = line.trim();
                     if !t.is_empty() {
@@ -827,14 +851,12 @@ impl<'a> Codegen<'a> {
                 }
             }
             IrInst::Assert { cond, .. } | IrInst::Check { cond, .. } => {
-                if !self.opts.release {
-                    let c = self.val_addr(fid, *cond);
-                    let ok_lbl = self.fresh_lbl("chk_ok");
-                    let _ = writeln!(self.asm, "    lda {}", self.addr_fmt(c));
-                    let _ = writeln!(self.asm, "    bne {ok_lbl}");
-                    let _ = writeln!(self.asm, "    jmp __aun_halt");
-                    let _ = writeln!(self.asm, "{ok_lbl}:");
-                }
+                let c = self.val_addr(fid, *cond);
+                let ok_lbl = self.fresh_lbl("chk_ok");
+                let _ = writeln!(self.asm, "    lda {}", self.addr_fmt(c));
+                let _ = writeln!(self.asm, "    bne {ok_lbl}");
+                let _ = writeln!(self.asm, "    jmp __aun_halt");
+                let _ = writeln!(self.asm, "{ok_lbl}:");
             }
             IrInst::Panic { .. } => {
                 let _ = writeln!(self.asm, "    jmp __aun_halt");

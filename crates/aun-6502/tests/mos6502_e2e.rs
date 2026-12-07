@@ -392,3 +392,62 @@ fn huc6280_e2e_example_pce_hucard_boots_inits_vdc_vce_psg() {
             .any(|&(a, v)| a == 0x0804 && v == 0x9A)
     );
 }
+
+#[test]
+fn rp2a03_e2e_saturating_arith_large_return_and_check() {
+    let src = r#"
+        target famicom : mos6502(rp2a03) {
+            space ZeroPage @ 0x0000..0x00FF;
+            stack HwStack  @ 0x0100..0x01FF;
+            space Ram      @ 0x0300..0x07FF;
+            space PrgRom   @ 0x8000..0xFFFF;
+        }
+
+        struct Big6 { a: u16, b: u16, c: u16 }
+
+        static mut OUT: [u8; 16] @ 0x0450;
+
+        fn make_big(x: u16) -> Big6 {
+            Big6 { a: x, b: x +% 0x0100u16, c: x +% 0x0200u16 }
+        }
+
+        pub fn main() {
+            let s1: u8 = 250u8 +| 20u8;      // 255
+            let s2: u8 = 5u8 -| 20u8;        // 0
+            let s3: u8 = 20u8 *| 20u8;       // 255
+            let s4: i8 = 100i8 +| 50i8;      // 127
+            let s5: i8 = -100i8 -| 50i8;     // -128
+            OUT[0] = s1;
+            OUT[1] = s2;
+            OUT[2] = s3;
+            OUT[3] = s4 as u8;
+            OUT[4] = s5 as u8;
+
+            let b: Big6 = make_big(0x1234u16);
+            OUT[5] = (b.a & 0xFFu16) as u8;
+            OUT[6] = (b.a >> 8u16) as u8;
+            OUT[7] = (b.b & 0xFFu16) as u8;
+            OUT[8] = (b.b >> 8u16) as u8;
+            OUT[9] = (b.c & 0xFFu16) as u8;
+            OUT[10] = (b.c >> 8u16) as u8;
+
+            assert!(s1 == 255u8);
+            OUT[11] = 0x77u8;
+        }
+    "#;
+    for release in [false, true] {
+        let (_out, vm) = compile_and_run_nes(src, release);
+        assert_eq!(vm.ram[0x0450], 255, "release={release}");
+        assert_eq!(vm.ram[0x0451], 0, "release={release}");
+        assert_eq!(vm.ram[0x0452], 255, "release={release}");
+        assert_eq!(vm.ram[0x0453], 127, "release={release}");
+        assert_eq!(vm.ram[0x0454], 0x80, "release={release}");
+        assert_eq!(vm.ram[0x0455], 0x34, "release={release}");
+        assert_eq!(vm.ram[0x0456], 0x12, "release={release}");
+        assert_eq!(vm.ram[0x0457], 0x34, "release={release}");
+        assert_eq!(vm.ram[0x0458], 0x13, "release={release}");
+        assert_eq!(vm.ram[0x0459], 0x34, "release={release}");
+        assert_eq!(vm.ram[0x045A], 0x14, "release={release}");
+        assert_eq!(vm.ram[0x045B], 0x77, "release={release}");
+    }
+}

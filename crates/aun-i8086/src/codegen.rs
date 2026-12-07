@@ -35,7 +35,6 @@ type PhiCopyMap = HashMap<(BlockId, BlockId), Vec<(u16, u16, u16)>>;
 struct Codegen<'a> {
     program: &'a IrProgram,
     layout: &'a LayoutI8086,
-    opts: &'a CompileOptions,
     asm: String,
     lbl_counter: u32,
 }
@@ -44,12 +43,11 @@ impl<'a> Codegen<'a> {
     fn new(
         program: &'a aun_ir::pipeline::PreparedIr,
         layout: &'a LayoutI8086,
-        opts: &'a CompileOptions,
+        _opts: &'a CompileOptions,
     ) -> Self {
         Self {
             program: program.as_program(),
             layout,
-            opts,
             asm: String::new(),
             lbl_counter: 0,
         }
@@ -346,8 +344,10 @@ impl<'a> Codegen<'a> {
                 if let Some(v) = val {
                     let sz = self.val_size(fid, *v);
                     let addr = self.val_addr(fid, *v);
-                    if sz <= 4 {
+                    if sz == 1 || sz == 2 || sz == 4 {
                         self.emit_load_ax(addr, sz, false);
+                    } else if sz > 0 {
+                        self.emit_copy_bytes(self.layout.ret_buf_addr, addr, sz);
                     }
                 }
                 let _ = writeln!(self.asm, "    ret");
@@ -726,8 +726,10 @@ impl<'a> Codegen<'a> {
                 if let Some(d_vid) = dst {
                     let ret_sz = type_size(self.program, &callee.ret_ty);
                     let d_addr = self.val_addr(fid, *d_vid);
-                    if ret_sz <= 4 {
+                    if ret_sz == 1 || ret_sz == 2 || ret_sz == 4 {
                         self.emit_store_ax(d_addr, ret_sz);
+                    } else if ret_sz > 0 {
+                        self.emit_copy_bytes(d_addr, self.layout.ret_buf_addr, ret_sz);
                     }
                 }
             }
@@ -798,8 +800,10 @@ impl<'a> Codegen<'a> {
                         if let Some(d_vid) = dst {
                             let ret_sz = type_size(self.program, &callee.ret_ty);
                             let d_addr = self.val_addr(fid, *d_vid);
-                            if ret_sz <= 4 {
+                            if ret_sz == 1 || ret_sz == 2 || ret_sz == 4 {
                                 self.emit_store_ax(d_addr, ret_sz);
+                            } else if ret_sz > 0 {
+                                self.emit_copy_bytes(d_addr, self.layout.ret_buf_addr, ret_sz);
                             }
                         }
                         let _ = writeln!(self.asm, "    jmp {done_lbl}\n{next_lbl}:");
@@ -833,7 +837,18 @@ impl<'a> Codegen<'a> {
             IrInst::CriticalExit => {
                 let _ = writeln!(self.asm, "    sti");
             }
-            IrInst::InlineAsm { template, .. } => {
+            IrInst::InlineAsm {
+                template,
+                inputs,
+                outputs,
+                ..
+            } => {
+                if !inputs.is_empty() || !outputs.is_empty() {
+                    return Err(
+                        "aun-i8086: InlineAsm register inputs/outputs are not yet supported"
+                            .to_string(),
+                    );
+                }
                 for line in template.lines() {
                     let t = line.trim();
                     if !t.is_empty() {
@@ -841,14 +856,12 @@ impl<'a> Codegen<'a> {
                     }
                 }
             }
-            IrInst::Assert { cond, .. } => {
-                if !self.opts.release {
-                    let c = self.val_addr(fid, *cond);
-                    let ok = self.fresh_lbl("assert_ok");
-                    let _ = writeln!(self.asm, "    mov al, [0x{c:04X}]\n    cmp al, 0x00");
-                    self.emit_jcc_near("jne", &ok);
-                    let _ = writeln!(self.asm, "    jmp __aun_halt\n{ok}:");
-                }
+            IrInst::Assert { cond, .. } | IrInst::Check { cond, .. } => {
+                let c = self.val_addr(fid, *cond);
+                let ok = self.fresh_lbl("assert_ok");
+                let _ = writeln!(self.asm, "    mov al, [0x{c:04X}]\n    cmp al, 0x00");
+                self.emit_jcc_near("je", &ok);
+                let _ = writeln!(self.asm, "    jmp __aun_halt\n{ok}:");
             }
             IrInst::Panic { .. } => {
                 let _ = writeln!(self.asm, "    jmp __aun_halt");

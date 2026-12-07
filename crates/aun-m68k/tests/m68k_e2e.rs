@@ -111,3 +111,111 @@ fn m68k_e2e_example_megadrive_boots_inits_vdp_psg_and_scrolls_over_vblank() {
         vm.psg_writes,
     );
 }
+
+#[test]
+fn m68k_e2e_saturating_arith_large_and_3byte_returns_and_check() {
+    let src = r#"
+        target md_board : m68k {
+            space Rom @ 0x000000..0x03FFFF;
+            space Ram @ 0xFF0000..0xFFF7FF;
+            stack Ssp @ 0xFFF800..0xFFFFFE;
+        }
+
+        struct Tri { a: u8, b: u8, c: u8 }
+        struct Big6 { a: u16, b: u16, c: u16 }
+
+        static mut OUT: [u8; 16] @ 0xFF0600;
+
+        fn make_tri(x: u8) -> Tri {
+            Tri { a: x, b: x +% 1u8, c: x +% 2u8 }
+        }
+
+        fn make_big(x: u16) -> Big6 {
+            Big6 { a: x, b: x +% 0x0100u16, c: x +% 0x0200u16 }
+        }
+
+        pub fn main() {
+            let s1: u8 = 250u8 +| 20u8;      // 255
+            let s2: u8 = 5u8 -| 20u8;        // 0
+            let s3: u8 = 20u8 *| 20u8;       // 255
+            let s4: i8 = 100i8 +| 50i8;      // 127
+            let s5: i8 = -100i8 -| 50i8;     // -128
+            OUT[0] = s1;
+            OUT[1] = s2;
+            OUT[2] = s3;
+            OUT[3] = s4 as u8;
+            OUT[4] = s5 as u8;
+
+            let t: Tri = make_tri(0x30u8);
+            OUT[5] = t.a;
+            OUT[6] = t.b;
+            OUT[7] = t.c;
+
+            let b: Big6 = make_big(0x1234u16);
+            OUT[8] = (b.a >> 8u16) as u8;
+            OUT[9] = (b.a & 0xFFu16) as u8;
+            OUT[10] = (b.b >> 8u16) as u8;
+            OUT[11] = (b.b & 0xFFu16) as u8;
+            OUT[12] = (b.c >> 8u16) as u8;
+            OUT[13] = (b.c & 0xFFu16) as u8;
+
+            assert!(s1 == 255u8);
+            OUT[14] = 0xAAu8;
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front-end compile m68k");
+    for release in [false, true] {
+        let mut opts = if release {
+            CompileOptions::release()
+        } else {
+            CompileOptions::debug()
+        };
+        opts.md_header = Some(aun_link::MdHeaderConfig::new("AUN M68K P3A"));
+        let out = compile_m68k(&prog, opts).expect("compile m68k");
+        let md = out.md_rom.as_ref().expect("md_rom");
+        let mut vm = M68kVm::new();
+        vm.load_rom(md).expect("load md rom");
+        let stop = vm.run(100_000);
+        assert!(matches!(stop, StopReason::HaltLoop(_)), "release={release}");
+        assert_eq!(vm.read8(0xFF0600), 255, "release={release}");
+        assert_eq!(vm.read8(0xFF0601), 0, "release={release}");
+        assert_eq!(vm.read8(0xFF0602), 255, "release={release}");
+        assert_eq!(vm.read8(0xFF0603), 127, "release={release}");
+        assert_eq!(vm.read8(0xFF0604), 0x80, "release={release}");
+        assert_eq!(vm.read8(0xFF0605), 0x30, "release={release}");
+        assert_eq!(vm.read8(0xFF0606), 0x31, "release={release}");
+        assert_eq!(vm.read8(0xFF0607), 0x32, "release={release}");
+        assert_eq!(vm.read8(0xFF0608), 0x12, "release={release}");
+        assert_eq!(vm.read8(0xFF0609), 0x34, "release={release}");
+        assert_eq!(vm.read8(0xFF060A), 0x13, "release={release}");
+        assert_eq!(vm.read8(0xFF060B), 0x34, "release={release}");
+        assert_eq!(vm.read8(0xFF060C), 0x14, "release={release}");
+        assert_eq!(vm.read8(0xFF060D), 0x34, "release={release}");
+        assert_eq!(vm.read8(0xFF060E), 0xAA, "release={release}");
+    }
+}
+
+#[test]
+fn m68k_rejects_isr_shared_helper_frame() {
+    let src = r#"
+        target md_board : m68k {
+            space Rom @ 0x000000..0x03FFFF;
+            space Ram @ 0xFF0000..0xFFF7FF;
+            stack Ssp @ 0xFFF800..0xFFFFFE;
+            interrupt_controller MdInt {
+                disable => asm!("ori.w #$0700, sr");
+                enable  => asm!("andi.w #$F8FF, sr");
+                source VBlank @ vector(0x0078);
+            }
+        }
+        static mut G: u8 @ 0xFF0400;
+        fn shared(x: u8) -> u8 { x +% 1u8 }
+        #[interrupt(VBlank)]
+        fn on_vblank() { G = shared(G); }
+        pub fn main() { G = shared(G); }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front-end compile");
+    let err = compile_m68k(&prog, CompileOptions::debug())
+        .expect_err("shared main+ISR helper must be rejected");
+    assert!(err.contains("shared"), "unexpected error: {err}");
+}

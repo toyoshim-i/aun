@@ -113,3 +113,79 @@ fn i8086_e2e_example_dos_vga_sets_mode13h_draws_pixels_and_exits() {
         "interior pixel (20, 16)"
     );
 }
+
+#[test]
+fn i8086_e2e_saturating_arith_large_and_3byte_returns_and_check() {
+    let src = r#"
+target dos : i8086 {
+    space Code @ 0x0100..0x7FFF;
+    space Ram  @ 0x8000..0xEFFF;
+    stack Main @ 0xF000..0xFFFE;
+}
+
+struct Tri { a: u8, b: u8, c: u8 }
+struct Big6 { a: u16, b: u16, c: u16 }
+
+static mut OUT: [u8; 16] @ 0x8100;
+
+fn make_tri(x: u8) -> Tri {
+    Tri { a: x, b: x +% 1u8, c: x +% 2u8 }
+}
+
+fn make_big(x: u16) -> Big6 {
+    Big6 { a: x, b: x +% 0x0100u16, c: x +% 0x0200u16 }
+}
+
+fn main() {
+    let s1: u8 = 250u8 +| 20u8;      // 255
+    let s2: u8 = 5u8 -| 20u8;        // 0
+    let s3: u8 = 20u8 *| 20u8;       // 255
+    let s4: i8 = 100i8 +| 50i8;      // 127
+    let s5: i8 = -100i8 -| 50i8;     // -128
+    OUT[0] = s1;
+    OUT[1] = s2;
+    OUT[2] = s3;
+    OUT[3] = s4 as u8;
+    OUT[4] = s5 as u8;
+
+    let t: Tri = make_tri(0x40u8);
+    OUT[5] = t.a;
+    OUT[6] = t.b;
+    OUT[7] = t.c;
+
+    let b: Big6 = make_big(0x1234u16);
+    OUT[8] = (b.a & 0xFFu16) as u8;
+    OUT[9] = (b.a >> 8u16) as u8;
+    OUT[10] = (b.b & 0xFFu16) as u8;
+    OUT[11] = (b.b >> 8u16) as u8;
+    OUT[12] = (b.c & 0xFFu16) as u8;
+    OUT[13] = (b.c >> 8u16) as u8;
+
+    assert!(s1 == 255u8);
+    OUT[14] = 0x55u8;
+}
+"#;
+    for release in [false, true] {
+        let out = compile_src(src, release);
+        let com = out.dos_com.as_ref().expect("expected DOS .COM output");
+        let mut vm = I8086Vm::new_dos_com(com);
+        vm.run(200_000).expect("VM execution failed");
+        assert_eq!(vm.dos_exit_code, Some(0), "release={release}");
+        let base = 0x10000 + 0x8100;
+        assert_eq!(vm.ram[base], 255, "release={release}");
+        assert_eq!(vm.ram[base + 1], 0, "release={release}");
+        assert_eq!(vm.ram[base + 2], 255, "release={release}");
+        assert_eq!(vm.ram[base + 3], 127, "release={release}");
+        assert_eq!(vm.ram[base + 4], 0x80, "release={release}");
+        assert_eq!(vm.ram[base + 5], 0x40, "release={release}");
+        assert_eq!(vm.ram[base + 6], 0x41, "release={release}");
+        assert_eq!(vm.ram[base + 7], 0x42, "release={release}");
+        assert_eq!(vm.ram[base + 8], 0x34, "release={release}");
+        assert_eq!(vm.ram[base + 9], 0x12, "release={release}");
+        assert_eq!(vm.ram[base + 10], 0x34, "release={release}");
+        assert_eq!(vm.ram[base + 11], 0x13, "release={release}");
+        assert_eq!(vm.ram[base + 12], 0x34, "release={release}");
+        assert_eq!(vm.ram[base + 13], 0x14, "release={release}");
+        assert_eq!(vm.ram[base + 14], 0x55, "release={release}");
+    }
+}
