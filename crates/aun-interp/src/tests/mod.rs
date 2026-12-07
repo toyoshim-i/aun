@@ -1822,3 +1822,104 @@ fn pipeline_prepare_preserves_semantics_across_all_target_arches() {
         }
     }
 }
+
+#[test]
+fn saturating_mir_lowering_matches_interpreter_semantics_all_widths() {
+    let src = r#"
+        fn add_u8(a: u8, b: u8) -> u8 { return a +| b; }
+        fn sub_u8(a: u8, b: u8) -> u8 { return a -| b; }
+        fn mul_u8(a: u8, b: u8) -> u8 { return a *| b; }
+        fn add_i8(a: i8, b: i8) -> i8 { return a +| b; }
+        fn sub_i8(a: i8, b: i8) -> i8 { return a -| b; }
+        fn mul_i8(a: i8, b: i8) -> i8 { return a *| b; }
+        fn add_u16(a: u16, b: u16) -> u16 { return a +| b; }
+        fn sub_u16(a: u16, b: u16) -> u16 { return a -| b; }
+        fn mul_u16(a: u16, b: u16) -> u16 { return a *| b; }
+        fn add_i16(a: i16, b: i16) -> i16 { return a +| b; }
+        fn sub_i16(a: i16, b: i16) -> i16 { return a -| b; }
+        fn mul_i16(a: i16, b: i16) -> i16 { return a *| b; }
+        fn add_u32(a: u32, b: u32) -> u32 { return a +| b; }
+        fn sub_u32(a: u32, b: u32) -> u32 { return a -| b; }
+        fn mul_u32(a: u32, b: u32) -> u32 { return a *| b; }
+        fn add_i32(a: i32, b: i32) -> i32 { return a +| b; }
+        fn sub_i32(a: i32, b: i32) -> i32 { return a -| b; }
+        fn mul_i32(a: i32, b: i32) -> i32 { return a *| b; }
+
+        #[test]
+        fn verify_saturating_lowering() {
+            assert!(add_u8(200u8, 100u8) == 255u8);
+            assert!(add_u8(10u8, 20u8) == 30u8);
+            assert!(sub_u8(5u8, 10u8) == 0u8);
+            assert!(sub_u8(25u8, 10u8) == 15u8);
+            assert!(mul_u8(20u8, 20u8) == 255u8);
+            assert!(mul_u8(12u8, 10u8) == 120u8);
+
+            let i8_min: i8 = -127i8 -% 1i8;
+            let i16_min: i16 = -32767i16 -% 1i16;
+            let i32_min: i32 = -2147483647i32 -% 1i32;
+
+            assert!(add_i8(100i8, 50i8) == 127i8);
+            assert!(add_i8(-100i8, -50i8) == i8_min);
+            assert!(sub_i8(100i8, -50i8) == 127i8);
+            assert!(sub_i8(-100i8, 50i8) == i8_min);
+            assert!(mul_i8(20i8, 20i8) == 127i8);
+            assert!(mul_i8(-20i8, 20i8) == i8_min);
+            assert!(mul_i8(i8_min, -1i8) == 127i8);
+
+            assert!(add_u16(60000u16, 10000u16) == 65535u16);
+            assert!(sub_u16(10u16, 20u16) == 0u16);
+            assert!(mul_u16(1000u16, 100u16) == 65535u16);
+            assert!(add_i16(30000i16, 10000i16) == 32767i16);
+            assert!(sub_i16(-30000i16, 10000i16) == i16_min);
+            assert!(mul_i16(i16_min, -1i16) == 32767i16);
+
+            assert!(add_u32(4000000000u32, 1000000000u32) == 4294967295u32);
+            assert!(sub_u32(10u32, 20u32) == 0u32);
+            assert!(mul_u32(100000u32, 100000u32) == 4294967295u32);
+            assert!(mul_u32(100000u32, 0u32) == 0u32);
+            assert!(add_i32(2000000000i32, 1000000000i32) == 2147483647i32);
+            assert!(sub_i32(-2000000000i32, 1000000000i32) == i32_min);
+            assert!(mul_i32(100000i32, 100000i32) == 2147483647i32);
+            assert!(mul_i32(-100000i32, 100000i32) == i32_min);
+            assert!(mul_i32(i32_min, -1i32) == 2147483647i32);
+            assert!(mul_i32(-12345i32, 0i32) == 0i32);
+        }
+    "#;
+    let base = aun_front::compile_str(0, src).expect("front");
+    let mut lowered = base.clone();
+    aun_ir::saturating::lower_saturating_ops(&mut lowered);
+    aun_ir::verify::verify_program(&lowered).expect("verify lowered");
+
+    // Ensure no saturating BinOp remains in non-test helper functions.
+    for f in &lowered.functions {
+        if f.is_test {
+            continue;
+        }
+        for bb in &f.blocks {
+            for inst in &bb.insts {
+                assert!(
+                    !matches!(
+                        inst,
+                        aun_ir::IrInst::BinOp {
+                            mode: aun_ir::ArithMode::Saturating,
+                            ..
+                        }
+                    ),
+                    "saturating BinOp survived lowering in `{}`",
+                    f.name
+                );
+            }
+        }
+    }
+
+    for prog in [&base, &lowered] {
+        let mut interp = Interpreter::new();
+        let outcomes = interp.run_tests(prog);
+        assert_eq!(outcomes.len(), 1);
+        assert!(
+            matches!(outcomes[0].1, TestOutcome::Passed),
+            "{:?}",
+            outcomes[0].1
+        );
+    }
+}

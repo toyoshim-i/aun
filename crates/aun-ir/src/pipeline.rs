@@ -23,6 +23,9 @@ pub struct TargetOptProfile {
     /// `true` if the backend lowers packed BCD ops directly to hardware BCD instructions
     /// (e.g. Z80 `DAA`/`RLD`/`RRD`). When `false`, [`prepare`] runs `bcd::lower_portable`.
     pub has_hw_bcd: bool,
+    /// `true` if the backend natively lowers `ArithMode::Saturating` ops in codegen.
+    /// When `false`, [`prepare`] runs `saturating::lower_saturating_ops` before MIR opt.
+    pub has_native_saturating: bool,
     /// When `!has_hw_bcd`, lower portable BCD before `optimize_program_with_config` (preserves
     /// MCS-51's existing inlining/XData folding behavior). Otherwise lowers after MIR opt + cleanup.
     pub lower_bcd_before_opt: bool,
@@ -49,6 +52,7 @@ impl TargetArch {
                 opt_config: OptConfig::z80(),
                 loop_opt: LoopOptPolicy::full_8bit(),
                 has_hw_bcd: true,
+                has_native_saturating: true,
                 lower_bcd_before_opt: false,
                 split_slice_params: true,
                 uses_uchiguri_static_frames: true,
@@ -59,6 +63,7 @@ impl TargetArch {
                 opt_config: OptConfig::mcs51(),
                 loop_opt: LoopOptPolicy::mcs51(),
                 has_hw_bcd: false,
+                has_native_saturating: true,
                 lower_bcd_before_opt: true,
                 split_slice_params: false,
                 uses_uchiguri_static_frames: true,
@@ -69,6 +74,7 @@ impl TargetArch {
                 opt_config: OptConfig::mos6502(),
                 loop_opt: LoopOptPolicy::accumulator_8bit(),
                 has_hw_bcd: false,
+                has_native_saturating: false,
                 lower_bcd_before_opt: false,
                 split_slice_params: false,
                 uses_uchiguri_static_frames: true,
@@ -79,6 +85,7 @@ impl TargetArch {
                 opt_config: OptConfig::wdc65816(),
                 loop_opt: LoopOptPolicy::accumulator_8bit(),
                 has_hw_bcd: false,
+                has_native_saturating: false,
                 lower_bcd_before_opt: false,
                 split_slice_params: false,
                 uses_uchiguri_static_frames: true,
@@ -89,6 +96,7 @@ impl TargetArch {
                 opt_config: OptConfig::spc700(),
                 loop_opt: LoopOptPolicy::accumulator_8bit(),
                 has_hw_bcd: false,
+                has_native_saturating: false,
                 lower_bcd_before_opt: false,
                 split_slice_params: false,
                 uses_uchiguri_static_frames: true,
@@ -100,6 +108,7 @@ impl TargetArch {
                 // M68k does not yet lower `IrInst::MemSet`; flip to `true` once implemented.
                 loop_opt: LoopOptPolicy::wide_16_32bit(false),
                 has_hw_bcd: false,
+                has_native_saturating: false,
                 lower_bcd_before_opt: false,
                 split_slice_params: false,
                 uses_uchiguri_static_frames: true,
@@ -111,6 +120,7 @@ impl TargetArch {
                 // i8086 does not yet lower `IrInst::MemSet`; flip to `true` once implemented.
                 loop_opt: LoopOptPolicy::wide_16_32bit(false),
                 has_hw_bcd: false,
+                has_native_saturating: false,
                 lower_bcd_before_opt: false,
                 split_slice_params: false,
                 uses_uchiguri_static_frames: true,
@@ -232,6 +242,10 @@ where
 
     if opts.check_overflow {
         crate::checks::lower_arithmetic_checks(&mut prog);
+    }
+
+    if !profile.has_native_saturating {
+        crate::saturating::lower_saturating_ops(&mut prog);
     }
 
     if !profile.has_hw_bcd && profile.lower_bcd_before_opt {
