@@ -579,7 +579,7 @@ pub fn peephole_optimize(items: &mut Vec<Mcs51Item>) {
                             if *da < 0x20 || *da == 0xD0 {
                                 known_r0 = None;
                                 a_matches_r0 = false;
-                            } else if known_r0 == Some(*da) {
+                            } else if *da < 0x80 && (known_r0.is_none() || known_r0 == Some(*da)) {
                                 a_matches_r0 = false;
                             }
                             out.push(item.clone());
@@ -672,7 +672,7 @@ pub fn peephole_optimize(items: &mut Vec<Mcs51Item>) {
                             if *da < 0x20 || *da == 0xD0 {
                                 known_r0 = None;
                                 a_matches_r0 = false;
-                            } else if known_r0 == Some(*da) {
+                            } else if *da < 0x80 && (known_r0.is_none() || known_r0 == Some(*da)) {
                                 a_matches_r0 = false;
                             }
                             out.push(item.clone());
@@ -737,7 +737,9 @@ pub fn peephole_optimize(items: &mut Vec<Mcs51Item>) {
                                 if *direct < 0x20 {
                                     known_r0 = None;
                                     a_matches_r0 = false;
-                                } else if known_r0 == Some(*direct) {
+                                } else if *direct < 0x80
+                                    && (known_r0.is_none() || known_r0 == Some(*direct))
+                                {
                                     a_matches_r0 = false;
                                 }
                             }
@@ -842,6 +844,8 @@ pub fn peephole_optimize(items: &mut Vec<Mcs51Item>) {
                                     | "rr"
                                     | "rrc"
                                     | "cpl"
+                                    | "clr"
+                                    | "setb"
                                     | "swap"
                                     | "inc"
                                     | "dec"
@@ -1648,6 +1652,15 @@ pub fn prune_unused_isr_saves(program: &aun_ir::IrProgram, items: &mut Vec<Mcs51
                     clobbers.entry(l.clone()).or_default();
                 } else if l.starts_with("__g_") {
                     cur_fn = None;
+                } else if l.contains("icall_ret")
+                    && let Some(ref fname) = cur_fn
+                {
+                    // Indirect call (`push` + `ret` returning to `__icall_ret_*`): conservatively
+                    // assume the target may clobber all caller-saved registers.
+                    clobbers
+                        .entry(fname.clone())
+                        .or_default()
+                        .merge(RegClobbers::ALL);
                 }
             }
             Mcs51Item::Inst(inst) => {
@@ -1790,6 +1803,104 @@ main:
         assert!(
             out.contains("inc r0") && out.contains("dec r0"),
             "expected sequential mov r0, #0x90 / #0x8F folded to inc/dec r0:\n{out}"
+        );
+    }
+
+    #[test]
+    fn peephole_invalidates_dynamic_r0_on_direct_write_and_bit_ops() {
+        // When r0 is unknown (e.g. dynamic pointer), writing to direct IRAM 0x30 may alias @r0,
+        // so the subsequent `mov a, @r0` must NOT be elided. Similarly, `setb 0x00` mutates
+        // bit-addressable IRAM 0x20, so reloading `mov a, 0x20` must NOT be elided.
+        let asm = "\
+main:
+    mov a, @r0
+    mov 0x30, #0x55
+    mov a, @r0
+    mov 0x20, a
+    setb 0x00
+    mov a, 0x20
+    ret
+";
+        let mut items = parse_lir(asm);
+        peephole_optimize(&mut items);
+        let out = format_lir(&items);
+        assert_eq!(
+            out.matches("mov a, @r0").count(),
+            2,
+            "expected dynamic @r0 reload preserved after direct IRAM write:\n{out}"
+        );
+        assert_eq!(
+            out.matches("mov a, 0x20").count(),
+            1,
+            "expected mov a, 0x20 preserved after setb 0x00:\n{out}"
+        );
+    }
+
+    #[test]
+    fn prune_unused_isr_saves_keeps_all_regs_across_call_indirect() {
+        let mut prog = aun_ir::IrProgram::default();
+        prog.functions.push(aun_ir::IrFunction {
+            id: 0,
+            name: "on_t0".to_string(),
+            is_pub: false,
+            inline_hint: aun_ir::InlineHint::Auto,
+            is_hot: false,
+            param_count: 0,
+            locals: Vec::new(),
+            ret_ty: aun_ir::IrType::Unit,
+            is_test: false,
+            expected_panic: None,
+            is_reentrant: false,
+            interrupt_source: Some("Timer0".to_string()),
+            isr_using: None,
+            requires_banks: Vec::new(),
+            requires_di: false,
+            overlay_state: None,
+            owner_state: None,
+            mock_target: None,
+            export_name: None,
+            cycle_budget: None,
+            loop_bounds: std::collections::HashMap::new(),
+            branch_hints: std::collections::HashMap::new(),
+            blocks: vec![aun_ir::BasicBlock::default()],
+            next_val: 0,
+        });
+        let asm = "\
+_on_t0:
+    push psw
+    push acc
+    push b
+    push dpl
+    push dph
+    mov a, #lo(__icall_ret_0)
+    push acc
+    mov a, #hi(__icall_ret_0)
+    push acc
+    push 0x30
+    push 0x31
+    ret
+__icall_ret_0:
+    pop dph
+    pop dpl
+    pop b
+    pop acc
+    pop psw
+    reti
+";
+        let mut items = parse_lir(asm);
+        prune_unused_isr_saves(&prog, &mut items);
+        let out = format_lir(&items);
+        assert!(
+            out.contains("push b") && out.contains("pop b"),
+            "b save pruned:\n{out}"
+        );
+        assert!(
+            out.contains("push dpl") && out.contains("pop dpl"),
+            "dpl save pruned:\n{out}"
+        );
+        assert!(
+            out.contains("push acc") && out.contains("pop acc"),
+            "acc save pruned:\n{out}"
         );
     }
 }

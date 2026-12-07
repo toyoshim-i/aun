@@ -446,13 +446,16 @@ impl<'a> Codegen<'a> {
                 self.emit_store_region_byte_a(dloc, 1);
             }
             IrInst::MemSet { dst_addr, val, len } => {
+                if *len == 0 {
+                    return Ok(());
+                }
                 let aloc = self.val_loc(fid, *dst_addr);
                 let vloc = self.val_loc(fid, *val);
                 let sp = self.val_ptr_space(fid, *dst_addr);
                 self.emit_load_region_u16(aloc, R2, R3);
                 self.emit_load_region_byte_rn(vloc, 0, R4);
                 match sp {
-                    PtrSpace::Data | PtrSpace::IData => {
+                    PtrSpace::Data | PtrSpace::IData if *len <= 256 => {
                         let lp = self.fresh_lbl("mset_d");
                         writeln!(self.asm, "    mov a, r2").unwrap();
                         writeln!(self.asm, "    mov r0, a").unwrap();
@@ -476,24 +479,16 @@ impl<'a> Codegen<'a> {
                 src_addr,
                 len,
             } => {
+                if *len == 0 {
+                    return Ok(());
+                }
                 let sloc = self.val_loc(fid, *src_addr);
                 let dloc = self.val_loc(fid, *dst_addr);
                 let ssp = self.val_ptr_space(fid, *src_addr);
                 let dsp = self.val_ptr_space(fid, *dst_addr);
                 self.emit_load_region_u16(sloc, R2, R3);
                 self.emit_load_region_u16(dloc, R4, R5);
-                writeln!(self.asm, "    mov r6, #0x{:02X}", (*len & 0xFF) as u8).unwrap();
-                writeln!(self.asm, "    mov r7, #0x{:02X}", (*len >> 8) as u8).unwrap();
-                match (ssp, dsp) {
-                    (PtrSpace::Code, PtrSpace::XData) => {
-                        self.used_helpers.insert("__aun_memcpy_cx");
-                        writeln!(self.asm, "    lcall __aun_memcpy_cx").unwrap();
-                    }
-                    _ => {
-                        self.used_helpers.insert("__aun_memcpy_xx");
-                        writeln!(self.asm, "    lcall __aun_memcpy_xx").unwrap();
-                    }
-                }
+                self.emit_space_memcpy(ssp, dsp, *len);
             }
             IrInst::MemFill {
                 dst_addr,
@@ -1197,15 +1192,7 @@ impl<'a> Codegen<'a> {
                         writeln!(self.asm, "    addc a, #0x{:02X}", (off >> 8) as u8).unwrap();
                         writeln!(self.asm, "    mov r5, a").unwrap();
                     }
-                    writeln!(self.asm, "    mov r6, #0x{:02X}", (*elem_size & 0xFF) as u8).unwrap();
-                    writeln!(self.asm, "    mov r7, #0x{:02X}", (*elem_size >> 8) as u8).unwrap();
-                    let helper = if isp == PtrSpace::Code && psp == PtrSpace::XData {
-                        "__aun_memcpy_cx"
-                    } else {
-                        "__aun_memcpy_xx"
-                    };
-                    self.used_helpers.insert(helper);
-                    writeln!(self.asm, "    lcall {helper}").unwrap();
+                    self.emit_space_memcpy(isp, psp, *elem_size);
                     self.emit_store_region_imm_byte(dloc, 0, i as u8);
                     writeln!(self.asm, "    ljmp {done_lbl}").unwrap();
                     writeln!(self.asm, "{next_lbl}:").unwrap();
@@ -1451,18 +1438,7 @@ impl<'a> Codegen<'a> {
                     writeln!(self.asm, "    addc a, r5").unwrap();
                     writeln!(self.asm, "    mov r3, a").unwrap();
                     self.emit_load_region_u16(oloc, R4, R5);
-                    writeln!(self.asm, "    mov r6, #0x{:02X}", (*elem_size & 0xFF) as u8).unwrap();
-                    writeln!(self.asm, "    mov r7, #0x{:02X}", (*elem_size >> 8) as u8).unwrap();
-                    match (qsp, osp) {
-                        (PtrSpace::Code, PtrSpace::XData) => {
-                            self.used_helpers.insert("__aun_memcpy_cx");
-                            writeln!(self.asm, "    lcall __aun_memcpy_cx").unwrap();
-                        }
-                        _ => {
-                            self.used_helpers.insert("__aun_memcpy_xx");
-                            writeln!(self.asm, "    lcall __aun_memcpy_xx").unwrap();
-                        }
-                    }
+                    self.emit_space_memcpy(qsp, osp, *elem_size);
                     // Advance head
                     self.emit_load_region_u16(qloc, R2, R3);
                     self.emit_add_r2r3_const(head_off);
@@ -1612,7 +1588,9 @@ impl<'a> Codegen<'a> {
         let mut deferred: Vec<(SlotRegion, u16, &'static str)> = Vec::new();
 
         let mut push_target = |src: SlotRegion, off: u16, dst: &'static str| {
-            if matches!(dst, "acc" | "dpl" | "dph") {
+            // Defer `acc`, `dpl`, `dph`, `r0`, and `r1` because loading `IData`/`XData`
+            // arguments may clobber `acc`, `dptr`, and `r0`.
+            if matches!(dst, "acc" | "dpl" | "dph" | "r0" | "r1") {
                 deferred.push((src, off, dst));
             } else {
                 reg_moves.push((src, off, dst));
@@ -1675,12 +1653,98 @@ impl<'a> Codegen<'a> {
             let (src, off, _) = deferred[0];
             self.emit_load_region_byte_a(src, off);
         } else if !deferred.is_empty() {
+            // Ensure `"acc"` (if present) is pushed first so it is popped last, allowing
+            // `"r0"`/`"r1"` to safely use `pop acc; mov r0/r1, a` in any register bank.
+            deferred.sort_by_key(|&(_, _, dst)| if dst == "acc" { 0u8 } else { 1u8 });
             for &(src, off, _) in &deferred {
                 self.emit_load_region_byte_a(src, off);
                 writeln!(self.asm, "    push acc").unwrap();
             }
             for &(_, _, dst) in deferred.iter().rev() {
-                writeln!(self.asm, "    pop {dst}").unwrap();
+                if matches!(dst, "r0" | "r1") {
+                    writeln!(self.asm, "    pop acc").unwrap();
+                    writeln!(self.asm, "    mov {dst}, a").unwrap();
+                } else {
+                    writeln!(self.asm, "    pop {dst}").unwrap();
+                }
+            }
+        }
+    }
+
+    /// Space-aware byte copy from `r2:r3` (`ssp`) to `r4:r5` (`dsp`) of `len` bytes.
+    fn emit_space_memcpy(&mut self, ssp: PtrSpace, dsp: PtrSpace, len: u16) {
+        if len == 0 {
+            return;
+        }
+        match (ssp, dsp) {
+            (PtrSpace::Data | PtrSpace::IData, PtrSpace::Data | PtrSpace::IData) if len <= 256 => {
+                let lp = self.fresh_lbl("mcpy_dd");
+                writeln!(self.asm, "    mov a, r2").unwrap();
+                writeln!(self.asm, "    mov r0, a").unwrap();
+                writeln!(self.asm, "    mov a, r4").unwrap();
+                writeln!(self.asm, "    mov r1, a").unwrap();
+                writeln!(self.asm, "    mov r7, #0x{:02X}", len as u8).unwrap();
+                writeln!(self.asm, "{lp}:").unwrap();
+                writeln!(self.asm, "    mov a, @r0").unwrap();
+                writeln!(self.asm, "    mov @r1, a").unwrap();
+                writeln!(self.asm, "    inc r0").unwrap();
+                writeln!(self.asm, "    inc r1").unwrap();
+                writeln!(self.asm, "    djnz r7, {lp}").unwrap();
+            }
+            (PtrSpace::Data | PtrSpace::IData, PtrSpace::XData) if len <= 256 => {
+                let lp = self.fresh_lbl("mcpy_dx");
+                writeln!(self.asm, "    mov a, r2").unwrap();
+                writeln!(self.asm, "    mov r0, a").unwrap();
+                writeln!(self.asm, "    mov dpl, r4").unwrap();
+                writeln!(self.asm, "    mov dph, r5").unwrap();
+                writeln!(self.asm, "    mov r7, #0x{:02X}", len as u8).unwrap();
+                writeln!(self.asm, "{lp}:").unwrap();
+                writeln!(self.asm, "    mov a, @r0").unwrap();
+                writeln!(self.asm, "    movx @dptr, a").unwrap();
+                writeln!(self.asm, "    inc r0").unwrap();
+                writeln!(self.asm, "    inc dptr").unwrap();
+                writeln!(self.asm, "    djnz r7, {lp}").unwrap();
+            }
+            (PtrSpace::XData, PtrSpace::Data | PtrSpace::IData) if len <= 256 => {
+                let lp = self.fresh_lbl("mcpy_xd");
+                writeln!(self.asm, "    mov dpl, r2").unwrap();
+                writeln!(self.asm, "    mov dph, r3").unwrap();
+                writeln!(self.asm, "    mov a, r4").unwrap();
+                writeln!(self.asm, "    mov r0, a").unwrap();
+                writeln!(self.asm, "    mov r7, #0x{:02X}", len as u8).unwrap();
+                writeln!(self.asm, "{lp}:").unwrap();
+                writeln!(self.asm, "    movx a, @dptr").unwrap();
+                writeln!(self.asm, "    mov @r0, a").unwrap();
+                writeln!(self.asm, "    inc dptr").unwrap();
+                writeln!(self.asm, "    inc r0").unwrap();
+                writeln!(self.asm, "    djnz r7, {lp}").unwrap();
+            }
+            (PtrSpace::Code, PtrSpace::Data | PtrSpace::IData) if len <= 256 => {
+                let lp = self.fresh_lbl("mcpy_cd");
+                writeln!(self.asm, "    mov dpl, r2").unwrap();
+                writeln!(self.asm, "    mov dph, r3").unwrap();
+                writeln!(self.asm, "    mov a, r4").unwrap();
+                writeln!(self.asm, "    mov r0, a").unwrap();
+                writeln!(self.asm, "    mov r7, #0x{:02X}", len as u8).unwrap();
+                writeln!(self.asm, "{lp}:").unwrap();
+                writeln!(self.asm, "    clr a").unwrap();
+                writeln!(self.asm, "    movc a, @a+dptr").unwrap();
+                writeln!(self.asm, "    mov @r0, a").unwrap();
+                writeln!(self.asm, "    inc dptr").unwrap();
+                writeln!(self.asm, "    inc r0").unwrap();
+                writeln!(self.asm, "    djnz r7, {lp}").unwrap();
+            }
+            (PtrSpace::Code, PtrSpace::XData) => {
+                self.used_helpers.insert("__aun_memcpy_cx");
+                writeln!(self.asm, "    mov r6, #0x{:02X}", (len & 0xFF) as u8).unwrap();
+                writeln!(self.asm, "    mov r7, #0x{:02X}", (len >> 8) as u8).unwrap();
+                writeln!(self.asm, "    lcall __aun_memcpy_cx").unwrap();
+            }
+            _ => {
+                self.used_helpers.insert("__aun_memcpy_xx");
+                writeln!(self.asm, "    mov r6, #0x{:02X}", (len & 0xFF) as u8).unwrap();
+                writeln!(self.asm, "    mov r7, #0x{:02X}", (len >> 8) as u8).unwrap();
+                writeln!(self.asm, "    lcall __aun_memcpy_xx").unwrap();
             }
         }
     }
@@ -1708,7 +1772,15 @@ impl<'a> Codegen<'a> {
                     writeln!(self.asm, "    mov r3, dph").unwrap();
                     self.emit_store_region_u16(dloc, R2, R3);
                 }
-                "r0r1" | "r1r0" => self.emit_store_region_u16(dloc, 0, 1),
+                "r0r1" | "r1r0" => {
+                    // Copy out of r0/r1 first so `IData` destination stores (which clobber r0)
+                    // do not overwrite the return value.
+                    writeln!(self.asm, "    mov a, r0").unwrap();
+                    writeln!(self.asm, "    mov r2, a").unwrap();
+                    writeln!(self.asm, "    mov a, r1").unwrap();
+                    writeln!(self.asm, "    mov r3, a").unwrap();
+                    self.emit_store_region_u16(dloc, R2, R3);
+                }
                 "r4r5" | "r5r4" => self.emit_store_region_u16(dloc, R4, R5),
                 "r6r7" | "r7r6" => self.emit_store_region_u16(dloc, R6, R7),
                 _ => self.emit_store_region_u16(dloc, R2, R3),
