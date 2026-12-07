@@ -43,6 +43,8 @@ pub struct LayoutSpc700 {
     pub slot_addrs: Vec<Vec<u16>>,
     pub val_addrs: HashMap<(u32, ValueId), u16>,
     pub val_sizes: HashMap<(u32, ValueId), u16>,
+    /// Static ARAM return buffer for functions returning > 4 bytes (0 if unused).
+    pub ret_buf_addr: u16,
 }
 
 pub fn type_size(program: &IrProgram, ty: &IrType) -> u16 {
@@ -201,20 +203,27 @@ pub fn compute_layout(
     }
 
     let main_fn = program.functions.iter().position(|f| f.name == "main");
-    let mut callees: Vec<Vec<usize>> = vec![Vec::new(); program.functions.len()];
-    for (idx, f) in program.functions.iter().enumerate() {
-        let mut set = HashSet::new();
-        for bb in &f.blocks {
-            for inst in &bb.insts {
-                if let IrInst::Call { func, .. } = inst {
-                    let cid = *func as usize;
-                    if cid < program.functions.len() && set.insert(cid) {
-                        callees[idx].push(cid);
-                    }
-                }
-            }
+    let callees = aun_ir::call_graph::build_call_graph(program);
+
+    let max_ret_sz = program
+        .functions
+        .iter()
+        .map(|f| type_size(program, &f.ret_ty))
+        .max()
+        .unwrap_or(0);
+    let ret_buf_addr = if max_ret_sz > 4 {
+        let end = u32::from(ram_cur) + u32::from(max_ret_sz);
+        if end > u32::from(ram_limit) + 1 {
+            return Err(format!(
+                "ARAM overflow allocating {max_ret_sz}-byte return buffer"
+            ));
         }
-    }
+        let addr = ram_cur;
+        ram_cur = end as u16;
+        addr
+    } else {
+        0
+    };
 
     #[derive(Clone, Copy)]
     enum SlotRegion {
@@ -281,87 +290,11 @@ pub fn compute_layout(
     let mut dp_peak = dp_cur;
     let mut ram_peak = ram_cur;
 
-    #[allow(clippy::too_many_arguments)]
-    fn place_tree(
-        fn_idx: usize,
-        callees: &[Vec<usize>],
-        fn_dp_size: &[u16],
-        fn_ram_size: &[u16],
-        dp_base: u16,
-        ram_base: u16,
-        dp_limit: u16,
-        ram_limit: u16,
-        fn_dp_base: &mut [Option<u16>],
-        fn_ram_base: &mut [Option<u16>],
-        dp_peak: &mut u16,
-        ram_peak: &mut u16,
-        visiting: &mut HashSet<usize>,
-    ) -> Result<u16, String> {
-        if !visiting.insert(fn_idx) {
-            return Err("unbounded recursion detected on SPC700 target".to_string());
-        }
-        let my_dp_end = dp_base + fn_dp_size[fn_idx];
-        let my_ram_end = ram_base + fn_ram_size[fn_idx];
-        let (actual_dp_base, next_dp, actual_ram_base, next_ram) = if my_dp_end <= dp_limit + 1 {
-            (dp_base, my_dp_end, ram_base, my_ram_end)
-        } else {
-            let spilled_ram_end = ram_base + fn_dp_size[fn_idx] + fn_ram_size[fn_idx];
-            if spilled_ram_end > ram_limit + 1 {
-                return Err(format!(
-                    "ARAM overflow during Uchiguri frame placement (need 0x{spilled_ram_end:04X}, limit 0x{ram_limit:04X})"
-                ));
-            }
-            (
-                ram_base,
-                dp_base,
-                ram_base + fn_dp_size[fn_idx],
-                spilled_ram_end,
-            )
-        };
-        if next_ram > ram_limit + 1 {
-            return Err(format!(
-                "ARAM overflow during Uchiguri frame placement (need 0x{next_ram:04X}, limit 0x{ram_limit:04X})"
-            ));
-        }
-
-        let eff_dp = fn_dp_base[fn_idx].map_or(actual_dp_base, |prev| prev.max(actual_dp_base));
-        let eff_ram = fn_ram_base[fn_idx].map_or(actual_ram_base, |prev| prev.max(actual_ram_base));
-        fn_dp_base[fn_idx] = Some(eff_dp);
-        fn_ram_base[fn_idx] = Some(eff_ram);
-        if next_dp > *dp_peak {
-            *dp_peak = next_dp;
-        }
-        if next_ram > *ram_peak {
-            *ram_peak = next_ram;
-        }
-
-        let mut max_child_stack = 0u16;
-        for &child in &callees[fn_idx] {
-            let child_stk = place_tree(
-                child,
-                callees,
-                fn_dp_size,
-                fn_ram_size,
-                next_dp,
-                next_ram,
-                dp_limit,
-                ram_limit,
-                fn_dp_base,
-                fn_ram_base,
-                dp_peak,
-                ram_peak,
-                visiting,
-            )?;
-            max_child_stack = max_child_stack.max(child_stk + 2);
-        }
-        visiting.remove(&fn_idx);
-        Ok(max_child_stack)
-    }
-
+    let mut fn_dp_spilled: Vec<bool> = vec![false; program.functions.len()];
     let mut max_main_stack = 0u16;
     if let Some(m) = main_fn {
         let mut visiting = HashSet::new();
-        max_main_stack = 2 + place_tree(
+        max_main_stack = 2 + aun_ir::call_graph::place_dual_space_tree(
             m,
             &callees,
             &fn_dp_size,
@@ -370,8 +303,11 @@ pub fn compute_layout(
             ram_cur,
             dp_limit,
             ram_limit,
+            2,
+            "SPC700",
             &mut fn_dp_base,
             &mut fn_ram_base,
+            &mut fn_dp_spilled,
             &mut dp_peak,
             &mut ram_peak,
             &mut visiting,
@@ -380,7 +316,7 @@ pub fn compute_layout(
     for idx in 0..program.functions.len() {
         if fn_dp_base[idx].is_none() {
             let mut visiting = HashSet::new();
-            let _ = place_tree(
+            let _ = aun_ir::call_graph::place_dual_space_tree(
                 idx,
                 &callees,
                 &fn_dp_size,
@@ -389,8 +325,11 @@ pub fn compute_layout(
                 ram_peak,
                 dp_limit,
                 ram_limit,
+                2,
+                "SPC700",
                 &mut fn_dp_base,
                 &mut fn_ram_base,
+                &mut fn_dp_spilled,
                 &mut dp_peak,
                 &mut ram_peak,
                 &mut visiting,
@@ -446,6 +385,7 @@ pub fn compute_layout(
         slot_addrs,
         val_addrs,
         val_sizes,
+        ret_buf_addr,
     })
 }
 

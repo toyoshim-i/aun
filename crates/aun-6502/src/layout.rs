@@ -54,6 +54,8 @@ pub struct Layout6502 {
     pub irq_fn: Option<usize>,
     pub irq2_fn: Option<usize>,
     pub timer_fn: Option<usize>,
+    /// Static RAM return buffer for functions returning > 4 bytes (0 if unused).
+    pub ret_buf_addr: u16,
 }
 
 pub fn type_size(program: &IrProgram, ty: &IrType) -> u16 {
@@ -257,20 +259,40 @@ pub fn compute_layout(
         }
     }
 
-    let mut callees: Vec<Vec<usize>> = vec![Vec::new(); program.functions.len()];
-    for (idx, f) in program.functions.iter().enumerate() {
-        let mut set = HashSet::new();
-        for bb in &f.blocks {
-            for inst in &bb.insts {
-                if let IrInst::Call { func, .. } = inst {
-                    let cid = *func as usize;
-                    if cid < program.functions.len() && set.insert(cid) {
-                        callees[idx].push(cid);
-                    }
-                }
-            }
+    let callees = aun_ir::call_graph::build_call_graph(program);
+    let main_roots: Vec<usize> = main_fn.into_iter().collect();
+    let isr_roots: Vec<usize> = [nmi_fn, irq_fn, irq2_fn, timer_fn]
+        .into_iter()
+        .flatten()
+        .collect();
+    aun_ir::call_graph::validate_disjoint_isr_reachability(
+        program,
+        &callees,
+        &main_roots,
+        &isr_roots,
+    )?;
+
+    // Reserve a static RAM return buffer if any function returns more than 4 bytes
+    // (avoiding overflow past the 4-byte ZP_RET0 scratch area `$0C..=$0F`).
+    let max_ret_sz = program
+        .functions
+        .iter()
+        .map(|f| type_size(program, &f.ret_ty))
+        .max()
+        .unwrap_or(0);
+    let ret_buf_addr = if max_ret_sz > 4 {
+        let end = u32::from(ram_cur) + u32::from(max_ret_sz);
+        if end > u32::from(ram_limit) + 1 {
+            return Err(format!(
+                "RAM overflow allocating {max_ret_sz}-byte return buffer"
+            ));
         }
-    }
+        let addr = ram_cur;
+        ram_cur = end as u16;
+        addr
+    } else {
+        0
+    };
 
     // Compute per-function frame demands: (zp_bytes, ram_bytes) and per-slot relative offsets.
     #[derive(Clone, Copy)]
@@ -335,92 +357,14 @@ pub fn compute_layout(
     // Call-graph Uchiguri coloring per root tree (main, nmi, irq).
     let mut fn_zp_base: Vec<Option<u16>> = vec![None; program.functions.len()];
     let mut fn_ram_base: Vec<Option<u16>> = vec![None; program.functions.len()];
+    let mut fn_zp_spilled: Vec<bool> = vec![false; program.functions.len()];
     let mut zp_peak = zp_cur;
     let mut ram_peak = ram_cur;
-
-    #[allow(clippy::too_many_arguments)]
-    fn place_tree(
-        fn_idx: usize,
-        callees: &[Vec<usize>],
-        fn_zp_size: &[u16],
-        fn_ram_size: &[u16],
-        zp_base: u16,
-        ram_base: u16,
-        zp_limit: u16,
-        ram_limit: u16,
-        fn_zp_base: &mut [Option<u16>],
-        fn_ram_base: &mut [Option<u16>],
-        zp_peak: &mut u16,
-        ram_peak: &mut u16,
-        visiting: &mut HashSet<usize>,
-    ) -> Result<u16, String> {
-        if !visiting.insert(fn_idx) {
-            return Err("unbounded recursion detected on 6502 target".to_string());
-        }
-        let my_zp_end = zp_base + fn_zp_size[fn_idx];
-        let my_ram_end = ram_base + fn_ram_size[fn_idx];
-        // Spill this function's ZP demand to RAM if ZP would overflow.
-        let (actual_zp_base, next_zp, actual_ram_base, next_ram) = if my_zp_end <= zp_limit + 1 {
-            (zp_base, my_zp_end, ram_base, my_ram_end)
-        } else {
-            let spilled_ram_end = ram_base + fn_zp_size[fn_idx] + fn_ram_size[fn_idx];
-            if spilled_ram_end > ram_limit + 1 {
-                return Err(format!(
-                    "RAM overflow during Uchiguri frame placement (need 0x{spilled_ram_end:04X}, limit 0x{ram_limit:04X})"
-                ));
-            }
-            (
-                ram_base,
-                zp_base,
-                ram_base + fn_zp_size[fn_idx],
-                spilled_ram_end,
-            )
-        };
-        if next_ram > ram_limit + 1 {
-            return Err(format!(
-                "RAM overflow during Uchiguri frame placement (need 0x{next_ram:04X}, limit 0x{ram_limit:04X})"
-            ));
-        }
-
-        // Record max base across all call paths to fn_idx so it never overlaps any ancestor.
-        let eff_zp = fn_zp_base[fn_idx].map_or(actual_zp_base, |prev| prev.max(actual_zp_base));
-        let eff_ram = fn_ram_base[fn_idx].map_or(actual_ram_base, |prev| prev.max(actual_ram_base));
-        fn_zp_base[fn_idx] = Some(eff_zp);
-        fn_ram_base[fn_idx] = Some(eff_ram);
-        if next_zp > *zp_peak {
-            *zp_peak = next_zp;
-        }
-        if next_ram > *ram_peak {
-            *ram_peak = next_ram;
-        }
-
-        let mut max_child_stack = 0u16;
-        for &child in &callees[fn_idx] {
-            let child_stk = place_tree(
-                child,
-                callees,
-                fn_zp_size,
-                fn_ram_size,
-                next_zp,
-                next_ram,
-                zp_limit,
-                ram_limit,
-                fn_zp_base,
-                fn_ram_base,
-                zp_peak,
-                ram_peak,
-                visiting,
-            )?;
-            max_child_stack = max_child_stack.max(child_stk + 2); // 2 bytes for JSR return address
-        }
-        visiting.remove(&fn_idx);
-        Ok(max_child_stack)
-    }
 
     let mut max_main_stack = 0u16;
     if let Some(m) = main_fn {
         let mut visiting = HashSet::new();
-        max_main_stack = 2 + place_tree(
+        max_main_stack = 2 + aun_ir::call_graph::place_dual_space_tree(
             m,
             &callees,
             &fn_zp_size,
@@ -429,8 +373,11 @@ pub fn compute_layout(
             ram_cur,
             zp_limit,
             ram_limit,
+            2,
+            "6502",
             &mut fn_zp_base,
             &mut fn_ram_base,
+            &mut fn_zp_spilled,
             &mut zp_peak,
             &mut ram_peak,
             &mut visiting,
@@ -439,11 +386,11 @@ pub fn compute_layout(
 
     // Disjoint Uchiguri partitions for NMI / IRQ / IRQ2 / TIMER trees.
     let mut isr_stack = 0u16;
-    for isr_root in [nmi_fn, irq_fn, irq2_fn, timer_fn].into_iter().flatten() {
+    for isr_root in isr_roots {
         let isr_zp_start = zp_peak;
         let isr_ram_start = ram_peak;
         let mut visiting = HashSet::new();
-        let depth = place_tree(
+        let depth = aun_ir::call_graph::place_dual_space_tree(
             isr_root,
             &callees,
             &fn_zp_size,
@@ -452,21 +399,24 @@ pub fn compute_layout(
             isr_ram_start,
             zp_limit,
             ram_limit,
+            2,
+            "6502",
             &mut fn_zp_base,
             &mut fn_ram_base,
+            &mut fn_zp_spilled,
             &mut zp_peak,
             &mut ram_peak,
             &mut visiting,
         )?;
-        // Hardware pushes PC (2) + P (1) + ISR saves A/X/Y (3) + ZP scratch (16) = 22 bytes.
-        isr_stack += 22 + depth;
+        // Hardware pushes PC (2) + P (1) + ISR saves A/X/Y (3) + ZP scratch (16) + JSR target (2) = 24 bytes.
+        isr_stack += 24 + depth;
     }
 
     // Place any unreached public/test functions.
     for idx in 0..program.functions.len() {
         if fn_zp_base[idx].is_none() {
             let mut visiting = HashSet::new();
-            let _ = place_tree(
+            let _ = aun_ir::call_graph::place_dual_space_tree(
                 idx,
                 &callees,
                 &fn_zp_size,
@@ -475,8 +425,11 @@ pub fn compute_layout(
                 ram_peak,
                 zp_limit,
                 ram_limit,
+                2,
+                "6502",
                 &mut fn_zp_base,
                 &mut fn_ram_base,
+                &mut fn_zp_spilled,
                 &mut zp_peak,
                 &mut ram_peak,
                 &mut visiting,
@@ -537,6 +490,7 @@ pub fn compute_layout(
         irq_fn,
         irq2_fn,
         timer_fn,
+        ret_buf_addr,
     })
 }
 

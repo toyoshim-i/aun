@@ -40,6 +40,8 @@ pub struct LayoutI8086 {
     pub val_sizes: HashMap<(u32, ValueId), u16>,
     /// Whole-program inferred far segment (`Some(seg)`) for pointer SSA values targeting `fixed_addr >= 0x10000`.
     pub val_segs: HashMap<(u32, ValueId), u16>,
+    /// Static `DS` return buffer for functions returning 3 bytes or > 4 bytes (0 if unused).
+    pub ret_buf_addr: u16,
 }
 
 pub fn type_size(program: &IrProgram, ty: &IrType) -> u16 {
@@ -152,41 +154,28 @@ pub fn compute_layout(
         }
     }
 
-    // Call graph (including StateDispatch targets).
-    let mut main_fn = None;
-    let mut callees: Vec<Vec<usize>> = vec![Vec::new(); program.functions.len()];
-    for (idx, f) in program.functions.iter().enumerate() {
-        if f.name == "main" {
-            main_fn = Some(idx);
+    let main_fn = program.functions.iter().position(|f| f.name == "main");
+    let callees = aun_ir::call_graph::build_call_graph(program);
+
+    let max_ret_sz = program
+        .functions
+        .iter()
+        .map(|f| type_size(program, &f.ret_ty))
+        .max()
+        .unwrap_or(0);
+    let ret_buf_addr = if max_ret_sz == 3 || max_ret_sz > 4 {
+        let end = u32::from(ram_cur) + u32::from(max_ret_sz);
+        if end > u32::from(ram_limit) + 1 {
+            return Err(format!(
+                "RAM overflow allocating {max_ret_sz}-byte i8086 return buffer"
+            ));
         }
-        let mut set = HashSet::new();
-        for bb in &f.blocks {
-            for inst in &bb.insts {
-                match inst {
-                    IrInst::Call { func, .. } => {
-                        let cid = *func as usize;
-                        if cid < program.functions.len() && set.insert(cid) {
-                            callees[idx].push(cid);
-                        }
-                    }
-                    IrInst::StateDispatch {
-                        machine_id, method, ..
-                    } => {
-                        if let Some(m) = program.machines.get(*machine_id as usize) {
-                            for st in &m.states {
-                                if let Some(&cid) = st.methods.get(method)
-                                    && set.insert(cid as usize)
-                                {
-                                    callees[idx].push(cid as usize);
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
+        let addr = ram_cur;
+        ram_cur = end as u16;
+        addr
+    } else {
+        0
+    };
 
     // Compute per-function RAM frame demands.
     let mut fn_slot_rel: Vec<Vec<u16>> = vec![Vec::new(); program.functions.len()];
@@ -215,84 +204,52 @@ pub fn compute_layout(
         fn_ram_size[idx] = f_ram;
     }
 
-    let mut fn_ram_base: Vec<Option<u16>> = vec![None; program.functions.len()];
-    let mut ram_peak = ram_cur;
-
-    #[allow(clippy::too_many_arguments)]
-    fn place_tree(
-        fn_idx: usize,
-        callees: &[Vec<usize>],
-        fn_ram_size: &[u16],
-        cur_ram: u16,
-        ram_limit: u16,
-        fn_ram_base: &mut [Option<u16>],
-        ram_peak: &mut u16,
-        visiting: &mut HashSet<usize>,
-    ) -> Result<u16, String> {
-        if !visiting.insert(fn_idx) {
-            return Err("recursive call detected without #[reentrant] on i8086".to_string());
-        }
-        let next_ram = (cur_ram as u32) + (fn_ram_size[fn_idx] as u32);
-        if next_ram > (ram_limit as u32) + 1 {
-            return Err(format!(
-                "RAM overflow during i8086 Uchiguri placement (need 0x{next_ram:04X}, limit 0x{ram_limit:04X})"
-            ));
-        }
-        let next_ram = next_ram as u16;
-        let eff = fn_ram_base[fn_idx].map_or(cur_ram, |p| p.max(cur_ram));
-        fn_ram_base[fn_idx] = Some(eff);
-        if next_ram > *ram_peak {
-            *ram_peak = next_ram;
-        }
-        let mut max_child_stack = 0u16;
-        for &child in &callees[fn_idx] {
-            let child_stk = place_tree(
-                child,
-                callees,
-                fn_ram_size,
-                next_ram,
-                ram_limit,
-                fn_ram_base,
-                ram_peak,
-                visiting,
-            )?;
-            // Near CALL pushes 2-byte IP on 8086.
-            max_child_stack = max_child_stack.max(child_stk + 2);
-        }
-        visiting.remove(&fn_idx);
-        Ok(max_child_stack)
-    }
+    let fn_ram_size_u32: Vec<u32> = fn_ram_size.iter().map(|&s| u32::from(s)).collect();
+    let mut fn_ram_base_u32: Vec<Option<u32>> = vec![None; program.functions.len()];
+    let mut ram_peak_u32 = u32::from(ram_cur);
 
     let mut max_main_stack = 0u16;
     if let Some(m) = main_fn {
         let mut visiting = HashSet::new();
-        max_main_stack = 2 + place_tree(
+        let depth = aun_ir::call_graph::place_single_space_tree(
             m,
             &callees,
-            &fn_ram_size,
-            ram_peak,
-            ram_limit,
-            &mut fn_ram_base,
-            &mut ram_peak,
+            &fn_ram_size_u32,
+            ram_peak_u32,
+            u32::from(ram_limit),
+            1,
+            2,
+            "i8086",
+            &mut fn_ram_base_u32,
+            &mut ram_peak_u32,
             &mut visiting,
         )?;
+        max_main_stack = (2 + depth).min(u32::from(u16::MAX)) as u16;
     }
 
     for idx in 0..program.functions.len() {
-        if fn_ram_base[idx].is_none() {
+        if fn_ram_base_u32[idx].is_none() {
             let mut visiting = HashSet::new();
-            let _ = place_tree(
+            let _ = aun_ir::call_graph::place_single_space_tree(
                 idx,
                 &callees,
-                &fn_ram_size,
-                ram_peak,
-                ram_limit,
-                &mut fn_ram_base,
-                &mut ram_peak,
+                &fn_ram_size_u32,
+                ram_peak_u32,
+                u32::from(ram_limit),
+                1,
+                2,
+                "i8086",
+                &mut fn_ram_base_u32,
+                &mut ram_peak_u32,
                 &mut visiting,
             )?;
         }
     }
+    let fn_ram_base: Vec<Option<u16>> = fn_ram_base_u32
+        .into_iter()
+        .map(|o| o.map(|v| v as u16))
+        .collect();
+    let ram_peak = ram_peak_u32 as u16;
 
     let max_stack_bytes = max_main_stack + 16;
     if max_stack_bytes > stack_budget {
@@ -392,6 +349,7 @@ pub fn compute_layout(
         val_addrs,
         val_sizes,
         val_segs,
+        ret_buf_addr,
     })
 }
 

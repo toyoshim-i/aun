@@ -40,15 +40,12 @@ pub struct LayoutM68k {
     pub val_sizes: HashMap<(u32, ValueId), u16>,
     /// Hardware autovector IRQ handlers: index 0..=6 corresponds to Level 1..=7 (vectors 25..=31).
     pub irq_levels: [Option<usize>; 7],
+    /// Static RAM return buffer for functions returning 3 bytes or > 4 bytes (0 if unused).
+    pub ret_buf_addr: u32,
 }
 
 pub fn type_size(program: &IrProgram, ty: &IrType) -> u16 {
-    match ty {
-        IrType::Ref { .. } | IrType::VolatileRef { .. } | IrType::FnPtr(_) => 4,
-        IrType::Slice { .. } | IrType::ConstSlice(_) => 8,
-        IrType::Array { elem, len } => type_size(program, elem) * len,
-        _ => program.type_size(ty),
-    }
+    program.type_size(ty)
 }
 
 /// Converts little-endian scalar initializer bytes produced by `aun-front` into
@@ -257,20 +254,36 @@ pub fn compute_layout(
         }
     }
 
-    let mut callees: Vec<Vec<usize>> = vec![Vec::new(); program.functions.len()];
-    for (idx, f) in program.functions.iter().enumerate() {
-        let mut set = HashSet::new();
-        for bb in &f.blocks {
-            for inst in &bb.insts {
-                if let IrInst::Call { func, .. } = inst {
-                    let cid = *func as usize;
-                    if cid < program.functions.len() && set.insert(cid) {
-                        callees[idx].push(cid);
-                    }
-                }
-            }
+    let callees = aun_ir::call_graph::build_call_graph(program);
+    let main_roots: Vec<usize> = main_fn.into_iter().collect();
+    let isr_roots: Vec<usize> = irq_levels.into_iter().flatten().collect();
+    aun_ir::call_graph::validate_disjoint_isr_reachability(
+        program,
+        &callees,
+        &main_roots,
+        &isr_roots,
+    )?;
+
+    let max_ret_sz = program
+        .functions
+        .iter()
+        .map(|f| type_size(program, &f.ret_ty))
+        .max()
+        .unwrap_or(0);
+    let ret_buf_addr = if max_ret_sz == 3 || max_ret_sz > 4 {
+        ram_cur = align_up(ram_cur, 2);
+        let end = u64::from(ram_cur) + u64::from(align_up(u32::from(max_ret_sz), 2));
+        if end > u64::from(ram_limit) + 1 {
+            return Err(format!(
+                "RAM overflow allocating {max_ret_sz}-byte m68k return buffer"
+            ));
         }
-    }
+        let addr = ram_cur;
+        ram_cur = end as u32;
+        addr
+    } else {
+        0
+    };
 
     // Compute per-function RAM frame demands (all >= 2B values even-aligned).
     let mut fn_slot_rel: Vec<Vec<u32>> = vec![Vec::new(); program.functions.len()];
@@ -306,60 +319,18 @@ pub fn compute_layout(
     let mut fn_ram_base: Vec<Option<u32>> = vec![None; program.functions.len()];
     let mut ram_peak = align_up(ram_cur, 2);
 
-    #[allow(clippy::too_many_arguments)]
-    fn place_tree(
-        fn_idx: usize,
-        callees: &[Vec<usize>],
-        fn_ram_size: &[u32],
-        cur_ram: u32,
-        ram_limit: u32,
-        fn_ram_base: &mut [Option<u32>],
-        ram_peak: &mut u32,
-        visiting: &mut HashSet<usize>,
-    ) -> Result<u32, String> {
-        if !visiting.insert(fn_idx) {
-            return Err("recursive call detected without #[reentrant] on m68k".to_string());
-        }
-        let actual_base = align_up(cur_ram, 2);
-        let next_ram = actual_base + fn_ram_size[fn_idx];
-        if next_ram > ram_limit + 1 {
-            return Err(format!(
-                "RAM overflow during m68k Uchiguri placement (need 0x{next_ram:06X}, limit 0x{ram_limit:06X})"
-            ));
-        }
-        let eff = fn_ram_base[fn_idx].map_or(actual_base, |p| p.max(actual_base));
-        fn_ram_base[fn_idx] = Some(eff);
-        if next_ram > *ram_peak {
-            *ram_peak = next_ram;
-        }
-        let mut max_child_stack = 0u32;
-        for &child in &callees[fn_idx] {
-            let child_stk = place_tree(
-                child,
-                callees,
-                fn_ram_size,
-                next_ram,
-                ram_limit,
-                fn_ram_base,
-                ram_peak,
-                visiting,
-            )?;
-            // JSR pushes 4-byte return address on 68000.
-            max_child_stack = max_child_stack.max(child_stk + 4);
-        }
-        visiting.remove(&fn_idx);
-        Ok(max_child_stack)
-    }
-
     let mut max_main_stack = 0u32;
     if let Some(m) = main_fn {
         let mut visiting = HashSet::new();
-        max_main_stack = 4 + place_tree(
+        max_main_stack = 4 + aun_ir::call_graph::place_single_space_tree(
             m,
             &callees,
             &fn_ram_size,
             ram_peak,
             ram_limit,
+            2,
+            4,
+            "m68k",
             &mut fn_ram_base,
             &mut ram_peak,
             &mut visiting,
@@ -368,14 +339,17 @@ pub fn compute_layout(
 
     // Disjoint Uchiguri partitions for IRQ levels 1..=7.
     let mut isr_stack = 0u32;
-    for isr_root in irq_levels.into_iter().flatten() {
+    for isr_root in isr_roots {
         let mut visiting = HashSet::new();
-        let depth = place_tree(
+        let depth = aun_ir::call_graph::place_single_space_tree(
             isr_root,
             &callees,
             &fn_ram_size,
             ram_peak,
             ram_limit,
+            2,
+            4,
+            "m68k",
             &mut fn_ram_base,
             &mut ram_peak,
             &mut visiting,
@@ -387,12 +361,15 @@ pub fn compute_layout(
     for idx in 0..program.functions.len() {
         if fn_ram_base[idx].is_none() {
             let mut visiting = HashSet::new();
-            let _ = place_tree(
+            let _ = aun_ir::call_graph::place_single_space_tree(
                 idx,
                 &callees,
                 &fn_ram_size,
                 ram_peak,
                 ram_limit,
+                2,
+                4,
+                "m68k",
                 &mut fn_ram_base,
                 &mut ram_peak,
                 &mut visiting,
@@ -436,6 +413,7 @@ pub fn compute_layout(
         val_addrs,
         val_sizes,
         irq_levels,
+        ret_buf_addr,
     })
 }
 

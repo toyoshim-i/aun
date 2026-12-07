@@ -203,6 +203,7 @@ machine Game {
 
 static mut GAME: Game = Game::Boot;
 
+#[reentrant]
 fn set_vram_word_addr(word_addr: u16) {
     VMADDL = (word_addr & 0xFFu16) as u8;
     VMADDH = (word_addr >> 8u16) as u8;
