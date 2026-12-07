@@ -153,13 +153,13 @@ fn eval_atom(tok: &str, pc: u32, syms: &HashMap<String, u32>) -> Option<i64> {
         return Some(pc as i64);
     }
     if let Some(hex) = t.strip_prefix('$') {
-        return i64::from_str_radix(hex, 16).ok();
+        return u64::from_str_radix(hex, 16).ok().map(|v| v as i64);
     }
     if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
-        return i64::from_str_radix(hex, 16).ok();
+        return u64::from_str_radix(hex, 16).ok().map(|v| v as i64);
     }
     if let Some(bin) = t.strip_prefix('%') {
-        return i64::from_str_radix(bin, 2).ok();
+        return u64::from_str_radix(bin, 2).ok().map(|v| v as i64);
     }
     if let Ok(n) = t.parse::<i64>() {
         return Some(n);

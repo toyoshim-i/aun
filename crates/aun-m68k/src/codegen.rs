@@ -357,18 +357,40 @@ impl<'a> Codegen<'a> {
                 let sz = type_size(self.program, ty);
                 let d = self.val_addr(fid, *dst);
                 let s = sz_suf(sz);
-                let _ = writeln!(self.asm, "    move.{s} #${:08X}, ${d:08X}.L", *val);
+                let masked = (*val as u32)
+                    & match sz {
+                        1 => 0xFF,
+                        2 => 0xFFFF,
+                        _ => 0xFFFF_FFFF,
+                    };
+                let _ = writeln!(self.asm, "    move.{s} #${masked:08X}, ${d:08X}.L");
             }
             IrInst::ConstBool { dst, val } => {
                 let d = self.val_addr(fid, *dst);
                 let v = u8::from(*val);
                 let _ = writeln!(self.asm, "    move.b #${v:02X}, ${d:08X}.L");
             }
-            IrInst::FixedInt { dst, val, base, .. } => {
+            IrInst::FixedInt {
+                dst,
+                val,
+                base,
+                frac_bits,
+            } => {
                 let sz = base.byte_size();
-                let d = self.val_addr(fid, *dst);
                 let s = sz_suf(sz);
-                let _ = writeln!(self.asm, "    move.{s} #${:08X}, ${d:08X}.L", *val);
+                let d = self.val_addr(fid, *dst);
+                let v = self.val_addr(fid, *val);
+                let v_sz = self.val_size(fid, *val);
+                self.emit_load_reg("d0", v, v_sz, base.is_signed());
+                if *frac_bits > 0 {
+                    if *frac_bits <= 8 {
+                        let _ = writeln!(self.asm, "    lsl.{s} #{frac_bits}, d0");
+                    } else {
+                        let _ = writeln!(self.asm, "    move.l #${:08X}, d1", *frac_bits as u32);
+                        let _ = writeln!(self.asm, "    lsl.{s} d1, d0");
+                    }
+                }
+                let _ = writeln!(self.asm, "    move.{s} d0, ${d:08X}.L");
             }
             IrInst::LoadLocal { dst, slot, ty } => {
                 let sz = type_size(self.program, ty);
@@ -447,28 +469,44 @@ impl<'a> Codegen<'a> {
                 let s = self.val_addr(fid, *slice);
                 let _ = writeln!(self.asm, "    move.w ${:08X}.L, ${d:08X}.L", s + 4);
             }
-            IrInst::LoadPtr { dst, addr, ty, .. } => {
+            IrInst::LoadPtr {
+                dst,
+                addr,
+                ty,
+                volatile,
+                ..
+            } => {
                 let sz = type_size(self.program, ty);
                 let d = self.val_addr(fid, *dst);
                 self.emit_load_ptr("a0", fid, *addr);
-                if sz == 1 || sz == 2 || sz == 4 {
+                if sz == 1 || (*volatile && (sz == 2 || sz == 4)) {
                     let s = sz_suf(sz);
                     let _ = writeln!(self.asm, "    move.{s} (a0), ${d:08X}.L");
                 } else {
+                    // Use byte-by-byte copy for non-volatile multi-byte loads so odd-aligned
+                    // packed struct / machine fields never trigger a 68000 Address Error trap.
                     let _ = writeln!(self.asm, "    lea ${d:08X}.L, a1");
                     for _ in 0..sz {
                         let _ = writeln!(self.asm, "    move.b (a0)+, (a1)+");
                     }
                 }
             }
-            IrInst::StorePtr { addr, val, ty, .. } => {
+            IrInst::StorePtr {
+                addr,
+                val,
+                ty,
+                volatile,
+                ..
+            } => {
                 let sz = type_size(self.program, ty);
                 let v = self.val_addr(fid, *val);
                 self.emit_load_ptr("a0", fid, *addr);
-                if sz == 1 || sz == 2 || sz == 4 {
+                if sz == 1 || (*volatile && (sz == 2 || sz == 4)) {
                     let s = sz_suf(sz);
                     let _ = writeln!(self.asm, "    move.{s} ${v:08X}.L, (a0)");
                 } else {
+                    // Use byte-by-byte copy for non-volatile multi-byte stores to avoid
+                    // 68000 odd-address word/long Address Error traps.
                     let _ = writeln!(self.asm, "    lea ${v:08X}.L, a1");
                     for _ in 0..sz {
                         let _ = writeln!(self.asm, "    move.b (a1)+, (a0)+");
@@ -565,14 +603,18 @@ impl<'a> Codegen<'a> {
                 }
             }
             IrInst::StateTag {
-                dst, machine_addr, ..
+                dst,
+                machine_addr,
+                machine_id,
             } => {
+                let tag_off = self.program.machines[*machine_id as usize].tag_offset as u32;
                 let p = self.val_addr(fid, *machine_addr);
                 let d = self.val_addr(fid, *dst);
-                let _ = writeln!(
-                    self.asm,
-                    "    movea.l ${p:08X}.L, a0\n    move.b (a0), ${d:08X}.L"
-                );
+                let _ = writeln!(self.asm, "    movea.l ${p:08X}.L, a0");
+                if tag_off != 0 {
+                    let _ = writeln!(self.asm, "    adda.l #${tag_off:08X}, a0");
+                }
+                let _ = writeln!(self.asm, "    move.b (a0), ${d:08X}.L");
             }
             IrInst::StateTransition {
                 machine_id,
@@ -581,12 +623,15 @@ impl<'a> Codegen<'a> {
                 field_vals,
                 ..
             } => {
-                let payload_off = self.program.machines[*machine_id as usize].payload_offset;
+                let m = &self.program.machines[*machine_id as usize];
+                let tag_off = m.tag_offset as u32;
+                let payload_off = m.payload_offset;
                 let p = self.val_addr(fid, *machine_addr);
-                let _ = writeln!(
-                    self.asm,
-                    "    movea.l ${p:08X}.L, a0\n    move.b #${to_state:02X}, (a0)"
-                );
+                let _ = writeln!(self.asm, "    movea.l ${p:08X}.L, a0");
+                if tag_off != 0 {
+                    let _ = writeln!(self.asm, "    adda.l #${tag_off:08X}, a0");
+                }
+                let _ = writeln!(self.asm, "    move.b #${to_state:02X}, (a0)");
                 for &(off, fv, ref fty) in field_vals {
                     let fsz = type_size(self.program, fty);
                     let fva = self.val_addr(fid, fv);
@@ -595,10 +640,10 @@ impl<'a> Codegen<'a> {
                         self.asm,
                         "    movea.l ${p:08X}.L, a0\n    adda.l #${total_off:08X}, a0"
                     );
-                    if fsz == 1 || fsz == 2 || fsz == 4 {
-                        let sf = sz_suf(fsz);
-                        let _ = writeln!(self.asm, "    move.{sf} ${fva:08X}.L, (a0)");
+                    if fsz == 1 {
+                        let _ = writeln!(self.asm, "    move.b ${fva:08X}.L, (a0)");
                     } else {
+                        // Byte-by-byte copy avoids 68000 Address Error traps when payload_off+off is odd.
                         let _ = writeln!(self.asm, "    lea ${fva:08X}.L, a1");
                         for _ in 0..fsz {
                             let _ = writeln!(self.asm, "    move.b (a1)+, (a0)+");
@@ -614,9 +659,14 @@ impl<'a> Codegen<'a> {
                 args,
             } => {
                 let m = &self.program.machines[*machine_id as usize];
+                let tag_off = m.tag_offset as u32;
                 let p = self.val_addr(fid, *machine_addr);
                 let done_lbl = self.fresh_lbl("sdisp_done");
-                let _ = writeln!(self.asm, "    movea.l ${p:08X}.L, a0\n    move.b (a0), d7");
+                let _ = writeln!(self.asm, "    movea.l ${p:08X}.L, a0");
+                if tag_off != 0 {
+                    let _ = writeln!(self.asm, "    adda.l #${tag_off:08X}, a0");
+                }
+                let _ = writeln!(self.asm, "    move.b (a0), d7");
                 for st in &m.states {
                     if let Some(&callee_id) = st.methods.get(method) {
                         let next_lbl = self.fresh_lbl("sdisp_next");
@@ -750,17 +800,61 @@ impl<'a> Codegen<'a> {
             IrBinOp::Mul | IrBinOp::MulFixedTrunc => {
                 self.emit_load_reg("d0", l, sz, signed);
                 self.emit_load_reg("d1", r, sz, signed);
-                let mn = if signed { "muls.w" } else { "mulu.w" };
-                let _ = writeln!(self.asm, "    {mn} d1, d0");
+                if sz == 4 {
+                    // Full 32x32->32 wrapping multiply:
+                    // (A_lo*B_lo) + (((A_hi*B_lo) + (A_lo*B_hi)) << 16)
+                    let _ = writeln!(
+                        self.asm,
+                        "    move.l d0, d2\n    move.l d1, d3\n    move.l d0, d4\n    mulu.w d1, d0\n    swap d2\n    mulu.w d1, d2\n    swap d3\n    mulu.w d4, d3\n    add.w d3, d2\n    swap d2\n    clr.w d2\n    add.l d2, d0"
+                    );
+                } else {
+                    let mn = if signed { "muls.w" } else { "mulu.w" };
+                    let _ = writeln!(self.asm, "    {mn} d1, d0");
+                }
                 self.emit_store_reg("d0", d, sz);
             }
             IrBinOp::Div | IrBinOp::Rem => {
                 self.emit_load_reg("d0", l, sz, signed);
                 self.emit_load_reg("d1", r, sz, signed);
-                let mn = if signed { "divs.w" } else { "divu.w" };
-                let _ = writeln!(self.asm, "    {mn} d1, d0");
-                if op == IrBinOp::Rem {
-                    let _ = writeln!(self.asm, "    swap d0");
+                if sz == 4 {
+                    // Full 32/32 software restoring division (68000 DIVU.W/DIVS.W is 32/16->16).
+                    let loop_lbl = self.fresh_lbl("div32_lp");
+                    let no_msb_lbl = self.fresh_lbl("div32_nomsb");
+                    let skip_sub_lbl = self.fresh_lbl("div32_nosub");
+                    if signed {
+                        let d0_pos = self.fresh_lbl("div32_p0");
+                        let d1_pos = self.fresh_lbl("div32_p1");
+                        let _ = writeln!(
+                            self.asm,
+                            "    move.l d0, d4\n    move.l d0, d5\n    eor.l d1, d5\n    tst.l d0\n    bge.w {d0_pos}\n    neg.l d0\n{d0_pos}:\n    tst.l d1\n    bge.w {d1_pos}\n    neg.l d1\n{d1_pos}:"
+                        );
+                    }
+                    let _ = writeln!(
+                        self.asm,
+                        "    clr.l d2\n    move.l #$00000020, d3\n{loop_lbl}:\n    lsl.l #1, d2\n    tst.l d0\n    bge.w {no_msb_lbl}\n    addq.l #1, d2\n{no_msb_lbl}:\n    lsl.l #1, d0\n    cmp.l d1, d2\n    bcs.w {skip_sub_lbl}\n    sub.l d1, d2\n    addq.l #1, d0\n{skip_sub_lbl}:\n    subq.l #1, d3\n    bne.w {loop_lbl}"
+                    );
+                    if op == IrBinOp::Rem {
+                        let _ = writeln!(self.asm, "    move.l d2, d0");
+                        if signed {
+                            let rem_pos = self.fresh_lbl("div32_rpos");
+                            let _ = writeln!(
+                                self.asm,
+                                "    tst.l d4\n    bge.w {rem_pos}\n    neg.l d0\n{rem_pos}:"
+                            );
+                        }
+                    } else if signed {
+                        let q_pos = self.fresh_lbl("div32_qpos");
+                        let _ = writeln!(
+                            self.asm,
+                            "    tst.l d5\n    bge.w {q_pos}\n    neg.l d0\n{q_pos}:"
+                        );
+                    }
+                } else {
+                    let mn = if signed { "divs.w" } else { "divu.w" };
+                    let _ = writeln!(self.asm, "    {mn} d1, d0");
+                    if op == IrBinOp::Rem {
+                        let _ = writeln!(self.asm, "    swap d0");
+                    }
                 }
                 self.emit_store_reg("d0", d, sz);
             }

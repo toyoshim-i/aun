@@ -84,6 +84,22 @@ pub fn to_be_init_bytes(program: &IrProgram, ty: &IrType, le_bytes: &[u8]) -> Ve
             }
             out
         }
+        IrType::Struct(sid) => {
+            if let Some(sdef) = program.structs.get(*sid as usize) {
+                let mut out = raw.clone();
+                for (_, fty, foff) in &sdef.fields {
+                    let off = *foff as usize;
+                    let fsz = type_size(program, fty) as usize;
+                    if off + fsz <= raw.len() {
+                        let converted = to_be_init_bytes(program, fty, &raw[off..off + fsz]);
+                        out[off..off + fsz].copy_from_slice(&converted);
+                    }
+                }
+                out
+            } else {
+                raw
+            }
+        }
         _ => raw,
     }
 }

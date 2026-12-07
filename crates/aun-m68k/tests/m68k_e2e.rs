@@ -219,3 +219,75 @@ fn m68k_rejects_isr_shared_helper_frame() {
         .expect_err("shared main+ISR helper must be rejected");
     assert!(err.contains("shared"), "unexpected error: {err}");
 }
+
+#[test]
+fn m68k_e2e_negative_const_32bit_mul_div_be_struct_and_odd_field() {
+    let src = r#"
+        target md_board : m68k {
+            space Rom @ 0x000000..0x03FFFF;
+            space Ram @ 0xFF0000..0xFFF7FF;
+            stack Ssp @ 0xFFF800..0xFFFFFE;
+        }
+
+        struct OddPair { tag: u8, val: u16 }
+        const PAIR: OddPair = OddPair { tag: 0x5Au8, val: 0x1234u16 };
+
+        static mut OUT32: [u32; 6] @ 0xFF0700;
+        static mut OUT16: [u16; 2] @ 0xFF0720;
+
+        pub fn main() {
+            // Negative constants (previously overflowed M68k asm hex parser)
+            let neg_s: i32 = -123456i32;
+            OUT32[0] = neg_s as u32;
+
+            // Full 32-bit unsigned mul / div / rem (> 16-bit operands)
+            let a: u32 = 70000u32;
+            let b: u32 = 3u32;
+            let prod: u32 = a *% b;            // 210000
+            let q: u32 = (prod +% 7u32) / 1000u32; // 210
+            let r: u32 = (prod +% 7u32) % 1000u32; // 7
+            OUT32[1] = prod;
+            OUT32[2] = q;
+            OUT32[3] = r;
+
+            // Full 32-bit signed div / rem
+            let sn: i32 = -210007i32;
+            OUT32[4] = (sn / 1000i32) as u32;  // -210
+            OUT32[5] = (sn % 1000i32) as u32;  // -7
+
+            // Big-endian const struct + odd-offset u16 field read
+            OUT16[0] = PAIR.tag as u16;
+            OUT16[1] = PAIR.val;
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front-end compile m68k");
+    for release in [false, true] {
+        let mut opts = if release {
+            CompileOptions::release()
+        } else {
+            CompileOptions::debug()
+        };
+        opts.md_header = Some(aun_link::MdHeaderConfig::new("AUN M68K P3C"));
+        let out = compile_m68k(&prog, opts).expect("compile m68k");
+        let md = out.md_rom.as_ref().expect("md_rom");
+        let mut vm = M68kVm::new();
+        vm.load_rom(md).expect("load md rom");
+        let stop = vm.run(200_000);
+        assert!(matches!(stop, StopReason::HaltLoop(_)), "release={release}");
+        let read32 = |vm: &M68kVm, addr: u32| -> u32 {
+            ((vm.read16(addr) as u32) << 16) | (vm.read16(addr + 2) as u32)
+        };
+        assert_eq!(
+            read32(&vm, 0xFF0700),
+            (-123456i32) as u32,
+            "release={release}"
+        );
+        assert_eq!(read32(&vm, 0xFF0704), 210_000, "release={release}");
+        assert_eq!(read32(&vm, 0xFF0708), 210, "release={release}");
+        assert_eq!(read32(&vm, 0xFF070C), 7, "release={release}");
+        assert_eq!(read32(&vm, 0xFF0710), (-210i32) as u32, "release={release}");
+        assert_eq!(read32(&vm, 0xFF0714), (-7i32) as u32, "release={release}");
+        assert_eq!(vm.read16(0xFF0720), 0x005A, "release={release}");
+        assert_eq!(vm.read16(0xFF0722), 0x1234, "release={release}");
+    }
+}
