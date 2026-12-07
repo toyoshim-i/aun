@@ -296,6 +296,31 @@ fn infer_ptr_spaces(
     let mut val_sp: HashMap<(u32, ValueId), PtrSpace> = HashMap::new();
     let mut slot_sp: HashMap<(u32, SlotId), PtrSpace> = HashMap::new();
 
+    // Pre-collect address-taken functions for `CallIndirect` pointer-space propagation.
+    let mut addr_taken_fns: Vec<u32> = Vec::new();
+    let mut has_addr_taken_extern = false;
+    for f in &program.functions {
+        if f.is_test || f.blocks.is_empty() {
+            continue;
+        }
+        for bb in &f.blocks {
+            for inst in &bb.insts {
+                if let IrInst::AddrFn { target, .. } = inst {
+                    match *target {
+                        aun_ir::IrFnTarget::Fn(cid) => {
+                            if !addr_taken_fns.contains(&cid) {
+                                addr_taken_fns.push(cid);
+                            }
+                        }
+                        aun_ir::IrFnTarget::Extern(_) => {
+                            has_addr_taken_extern = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let join_val =
         |map: &mut HashMap<(u32, ValueId), PtrSpace>, k: (u32, ValueId), sp: PtrSpace| -> bool {
             match map.get(&k).copied() {
@@ -521,6 +546,41 @@ fn infer_ptr_spaces(
                                         }
                                     }
                                 }
+                            }
+                        }
+                        IrInst::CallIndirect { dst, args, sig, .. } => {
+                            for &cid in &addr_taken_fns {
+                                let callee = &program.functions[cid as usize];
+                                if callee.param_count != args.len() {
+                                    continue;
+                                }
+                                for (ai, &(av, _)) in args.iter().enumerate() {
+                                    if let Some(&sp) = val_sp.get(&(f.id, av)) {
+                                        changed |= join_slot(&mut slot_sp, (cid, ai as SlotId), sp);
+                                    }
+                                }
+                                if let Some(d) = dst
+                                    && is_ptr_like_ty(&callee.ret_ty)
+                                {
+                                    for cbb in &callee.blocks {
+                                        if let Terminator::Return(Some(rv)) = cbb.term
+                                            && let Some(&sp) = val_sp.get(&(cid, rv))
+                                        {
+                                            changed |= join_val(&mut val_sp, (f.id, *d), sp);
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(d) = dst
+                                && has_addr_taken_extern
+                                && sig.is_some_and(|sid| {
+                                    program.fn_ptr_sigs[sid as usize]
+                                        .ret
+                                        .as_ref()
+                                        .is_some_and(|(rty, _)| is_ptr_like_ty(rty))
+                                })
+                            {
+                                changed |= join_val(&mut val_sp, (f.id, *d), PtrSpace::Mixed);
                             }
                         }
                         _ => {}
@@ -1509,9 +1569,8 @@ pub fn compute_layout(
         let topo = check_acyclic_and_topo(&main_reach, &fn_callees, program)?;
         trees.push((None, main_reach.clone(), topo));
     }
+    let mut seen_isr_reach: HashMap<usize, usize> = HashMap::new();
     for &ir in &isr_roots {
-        let mut rset = HashSet::new();
-        rset.insert(ir);
         let reach = collect_reachable(&[ir], &fn_callees);
         for &fn_id in &reach {
             if main_reach.contains(&fn_id) && !program.functions[fn_id].is_reentrant {
@@ -1520,6 +1579,18 @@ pub fn compute_layout(
                     program.functions[fn_id].name, program.functions[ir].name
                 ));
             }
+            if let Some(&prev_isr) = seen_isr_reach.get(&fn_id)
+                && prev_isr != ir
+                && !program.functions[fn_id].is_reentrant
+            {
+                return Err(format!(
+                    "function `{}` is called by multiple ISRs (`{}` and `{}`) without `#[reentrant]`",
+                    program.functions[fn_id].name,
+                    program.functions[prev_isr].name,
+                    program.functions[ir].name
+                ));
+            }
+            seen_isr_reach.entry(fn_id).or_insert(ir);
         }
         let topo = check_acyclic_and_topo(&reach, &fn_callees, program)?;
         trees.push((Some(ir), reach, topo));
@@ -1574,187 +1645,19 @@ pub fn compute_layout(
         // MakeSlice values that codegen never materializes in RAM so they do not waste IRAM/XData
         // slots (#228).
         {
-            let mut const_vals: HashSet<ValueId> = HashSet::new();
-            let mut const_globals: HashSet<ValueId> = HashSet::new();
-            let mut local_ptrs: HashSet<ValueId> = HashSet::new();
-            let mut direct_ptr_vals: HashSet<ValueId> = HashSet::new();
-            let mut numeric_addr_vals: HashSet<ValueId> = HashSet::new();
-            for bb in &f.blocks {
-                for inst in &bb.insts {
-                    match inst {
-                        IrInst::ConstInt { dst, .. } | IrInst::ConstBool { dst, .. } => {
-                            const_vals.insert(*dst);
-                        }
-                        IrInst::AddrGlobal { dst, global } => {
-                            const_globals.insert(*dst);
-                            let ga = &global_allocs[*global as usize];
-                            if ga.rom_label.is_none() {
-                                numeric_addr_vals.insert(*dst);
-                                if matches!(ga.space, PtrSpace::Data | PtrSpace::XData) {
-                                    direct_ptr_vals.insert(*dst);
-                                }
-                            }
-                        }
-                        IrInst::AddrLocal { dst, .. } => {
-                            local_ptrs.insert(*dst);
-                            direct_ptr_vals.insert(*dst);
-                            numeric_addr_vals.insert(*dst);
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            let mut const_slices: HashMap<ValueId, (ValueId, ValueId)> = HashMap::new();
-            for bb in &f.blocks {
-                for inst in &bb.insts {
-                    if let IrInst::MakeSlice { dst, ptr, len, ty } = inst
-                        && program.type_size(ty) == 4
-                        && (const_globals.contains(ptr) || local_ptrs.contains(ptr))
-                        && const_vals.contains(len)
-                    {
-                        const_slices.insert(*dst, (*ptr, *len));
-                    }
-                }
-            }
-            let mut const_mem_needed: HashSet<ValueId> = HashSet::new();
-            let mut addr_mem_needed: HashSet<ValueId> = HashSet::new();
-            let mut slice_mem_needed: HashSet<ValueId> = HashSet::new();
-            for bb in &f.blocks {
-                for inst in &bb.insts {
-                    match inst {
-                        IrInst::LoadPtr { addr, .. } => {
-                            const_mem_needed.insert(*addr);
-                            slice_mem_needed.insert(*addr);
-                            if !direct_ptr_vals.contains(addr) {
-                                addr_mem_needed.insert(*addr);
-                            }
-                        }
-                        IrInst::FieldAddr { base, .. } => {
-                            const_mem_needed.insert(*base);
-                            slice_mem_needed.insert(*base);
-                            if !numeric_addr_vals.contains(base) {
-                                addr_mem_needed.insert(*base);
-                            }
-                        }
-                        IrInst::IndexAddr { base, index, .. } => {
-                            const_mem_needed.insert(*base);
-                            const_mem_needed.insert(*index);
-                            slice_mem_needed.insert(*base);
-                            slice_mem_needed.insert(*index);
-                            addr_mem_needed.insert(*index);
-                            if !numeric_addr_vals.contains(base) {
-                                addr_mem_needed.insert(*base);
-                            }
-                        }
-                        IrInst::StoreLocal { val, .. } => {
-                            addr_mem_needed.insert(*val);
-                            slice_mem_needed.insert(*val);
-                        }
-                        IrInst::StorePtr { addr, val, .. } => {
-                            if !direct_ptr_vals.contains(addr) {
-                                const_mem_needed.insert(*addr);
-                                const_mem_needed.insert(*val);
-                                addr_mem_needed.insert(*addr);
-                            }
-                            addr_mem_needed.insert(*val);
-                            slice_mem_needed.insert(*addr);
-                            slice_mem_needed.insert(*val);
-                        }
-                        IrInst::MakeSlice { dst, ptr, len, .. } => {
-                            if !const_slices.contains_key(dst) {
-                                const_mem_needed.insert(*ptr);
-                                const_mem_needed.insert(*len);
-                                addr_mem_needed.insert(*ptr);
-                                addr_mem_needed.insert(*len);
-                                slice_mem_needed.insert(*ptr);
-                                slice_mem_needed.insert(*len);
-                            }
-                        }
-                        IrInst::Call {
-                            func: cid, args, ..
-                        } => {
-                            let callee = &program.functions[*cid as usize];
-                            for (i, &av) in args.iter().enumerate() {
-                                let sz = program.type_size(&callee.locals[i].ty);
-                                let direct_arg = const_vals.contains(&av)
-                                    || (sz == 2
-                                        && (const_globals.contains(&av)
-                                            || local_ptrs.contains(&av)))
-                                    || (sz == 4 && const_slices.contains_key(&av));
-                                if !direct_arg {
-                                    const_mem_needed.insert(av);
-                                    addr_mem_needed.insert(av);
-                                    slice_mem_needed.insert(av);
-                                }
-                            }
-                        }
-                        IrInst::BinOp { op, lhs, rhs, .. } => {
-                            addr_mem_needed.insert(*lhs);
-                            addr_mem_needed.insert(*rhs);
-                            slice_mem_needed.insert(*lhs);
-                            slice_mem_needed.insert(*rhs);
-                            match op {
-                                IrBinOp::Lt | IrBinOp::Le | IrBinOp::Gt | IrBinOp::Ge => {}
-                                IrBinOp::Eq
-                                | IrBinOp::Ne
-                                | IrBinOp::Add
-                                | IrBinOp::BitAnd
-                                | IrBinOp::BitOr
-                                | IrBinOp::BitXor => {
-                                    if const_vals.contains(rhs) {
-                                        if const_vals.contains(lhs) {
-                                            const_mem_needed.insert(*lhs);
-                                        }
-                                    } else if !const_vals.contains(lhs) {
-                                        const_mem_needed.insert(*lhs);
-                                        const_mem_needed.insert(*rhs);
-                                    }
-                                }
-                                IrBinOp::Sub | IrBinOp::Shl | IrBinOp::Shr => {
-                                    const_mem_needed.insert(*lhs);
-                                    if !const_vals.contains(rhs) {
-                                        const_mem_needed.insert(*rhs);
-                                    }
-                                }
-                                _ => {
-                                    const_mem_needed.insert(*lhs);
-                                    const_mem_needed.insert(*rhs);
-                                }
-                            }
-                        }
-                        _ => {
-                            inst.for_each_use(|u| {
-                                const_mem_needed.insert(u);
-                                addr_mem_needed.insert(u);
-                                slice_mem_needed.insert(u);
-                            });
-                        }
-                    }
-                }
-                match bb.term {
-                    Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
-                        const_mem_needed.insert(v);
-                        addr_mem_needed.insert(v);
-                        slice_mem_needed.insert(v);
-                    }
-                    _ => {}
-                }
-            }
-            for (&sdst, &(ptr_v, len_v)) in &const_slices {
-                if slice_mem_needed.contains(&sdst) {
-                    addr_mem_needed.insert(ptr_v);
-                    const_mem_needed.insert(len_v);
-                } else if (sdst as usize) < vsizes.len() {
+            let mat = analyze_materialization(program, f, &global_allocs);
+            for &sdst in mat.const_slices.keys() {
+                if !mat.slice_mem_needed.contains(&sdst) && (sdst as usize) < vsizes.len() {
                     vsizes[sdst as usize] = 0;
                 }
             }
-            for v in const_vals {
-                if !const_mem_needed.contains(&v) && (v as usize) < vsizes.len() {
+            for v in mat.const_vals {
+                if !mat.const_mem_needed.contains(&v) && (v as usize) < vsizes.len() {
                     vsizes[v as usize] = 0;
                 }
             }
-            for v in const_globals.into_iter().chain(local_ptrs) {
-                if !addr_mem_needed.contains(&v) && (v as usize) < vsizes.len() {
+            for v in mat.const_globals.into_iter().chain(mat.local_ptrs) {
+                if !mat.addr_mem_needed.contains(&v) && (v as usize) < vsizes.len() {
                     vsizes[v as usize] = 0;
                 }
             }
@@ -1821,7 +1724,7 @@ pub fn compute_layout(
             xdata_frame_cursor += x_sz;
             (db as u8, xb, d_sz, x_sz)
         };
-        if xdata_frame_cursor > xdata_range.1.saturating_add(1) {
+        if u32::from(xdata_frame_cursor) > u32::from(xdata_range.1) + 1 {
             return Err(format!(
                 "MCS-51 XData RAM overflow: {} bytes exceeds 0x{:04X}",
                 xdata_frame_cursor, xdata_range.1
@@ -1997,7 +1900,7 @@ pub fn compute_layout(
         let x_base = xdata_frame_cursor;
         xdata_frame_cursor += x_total;
 
-        if xdata_frame_cursor > xdata_range.1.saturating_add(1) {
+        if u32::from(xdata_frame_cursor) > u32::from(xdata_range.1) + 1 {
             return Err(format!(
                 "MCS-51 XData RAM overflow: {} bytes exceeds 0x{:04X}",
                 xdata_frame_cursor, xdata_range.1
@@ -2083,6 +1986,12 @@ pub fn compute_layout(
     }
 
     // Track any Mixed ptr tags belonging to `#[reentrant]` functions so they are saved/restored.
+    if u32::from(xdata_frame_cursor) > u32::from(xdata_range.1) + 1 {
+        return Err(format!(
+            "MCS-51 XData RAM overflow: {} bytes exceeds 0x{:04X}",
+            xdata_frame_cursor, xdata_range.1
+        ));
+    }
     for (&(fid, _), &loc) in &slot_ptr_tags {
         if let Some(rf) = reentrant_frames.get_mut(&fid) {
             rf.extra_tags.push(loc);
@@ -2139,4 +2048,210 @@ pub fn compute_layout(
         reentrant_frames,
         fn_callees,
     })
+}
+
+/// Shared analysis determining which `ConstInt`/`ConstBool`, `AddrGlobal`/`AddrLocal`, and
+/// constant `MakeSlice` values must be materialized in RAM (used by both layout and codegen so
+/// their assumptions can never drift).
+pub(crate) struct MaterializationPlan {
+    pub const_vals: HashSet<ValueId>,
+    pub const_globals: HashSet<ValueId>,
+    pub local_ptrs: HashSet<ValueId>,
+    pub direct_ptr_vals: HashSet<ValueId>,
+    pub const_slices: HashMap<ValueId, (ValueId, ValueId)>,
+    pub const_mem_needed: HashSet<ValueId>,
+    pub addr_mem_needed: HashSet<ValueId>,
+    pub slice_mem_needed: HashSet<ValueId>,
+}
+
+pub(crate) fn analyze_materialization(
+    program: &IrProgram,
+    f: &IrFunction,
+    global_allocs: &[GlobalAlloc],
+) -> MaterializationPlan {
+    let mut const_vals: HashSet<ValueId> = HashSet::new();
+    let mut const_globals: HashSet<ValueId> = HashSet::new();
+    let mut local_ptrs: HashSet<ValueId> = HashSet::new();
+    let mut direct_ptr_vals: HashSet<ValueId> = HashSet::new();
+    let mut numeric_addr_vals: HashSet<ValueId> = HashSet::new();
+    for bb in &f.blocks {
+        for inst in &bb.insts {
+            match inst {
+                IrInst::ConstInt { dst, .. } | IrInst::ConstBool { dst, .. } => {
+                    const_vals.insert(*dst);
+                }
+                IrInst::AddrGlobal { dst, global } => {
+                    const_globals.insert(*dst);
+                    let ga = &global_allocs[*global as usize];
+                    if ga.rom_label.is_none() {
+                        numeric_addr_vals.insert(*dst);
+                        if matches!(ga.space, PtrSpace::Data | PtrSpace::XData) {
+                            direct_ptr_vals.insert(*dst);
+                        }
+                    }
+                }
+                IrInst::AddrLocal { dst, .. } => {
+                    local_ptrs.insert(*dst);
+                    direct_ptr_vals.insert(*dst);
+                    numeric_addr_vals.insert(*dst);
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut const_slices: HashMap<ValueId, (ValueId, ValueId)> = HashMap::new();
+    for bb in &f.blocks {
+        for inst in &bb.insts {
+            if let IrInst::MakeSlice { dst, ptr, len, ty } = inst
+                && program.type_size(ty) == 4
+                && (const_globals.contains(ptr) || local_ptrs.contains(ptr))
+                && const_vals.contains(len)
+            {
+                const_slices.insert(*dst, (*ptr, *len));
+            }
+        }
+    }
+    let mut const_mem_needed: HashSet<ValueId> = HashSet::new();
+    let mut addr_mem_needed: HashSet<ValueId> = HashSet::new();
+    let mut slice_mem_needed: HashSet<ValueId> = HashSet::new();
+    for bb in &f.blocks {
+        for inst in &bb.insts {
+            match inst {
+                IrInst::PortIn { .. }
+                | IrInst::PortOut { .. }
+                | IrInst::PortBitIn { .. }
+                | IrInst::PortBitOut { .. } => {}
+                IrInst::LoadPtr { addr, .. } => {
+                    const_mem_needed.insert(*addr);
+                    slice_mem_needed.insert(*addr);
+                    if !direct_ptr_vals.contains(addr) {
+                        addr_mem_needed.insert(*addr);
+                    }
+                }
+                IrInst::FieldAddr { base, .. } => {
+                    const_mem_needed.insert(*base);
+                    slice_mem_needed.insert(*base);
+                    if !numeric_addr_vals.contains(base) {
+                        addr_mem_needed.insert(*base);
+                    }
+                }
+                IrInst::IndexAddr { base, index, .. } => {
+                    const_mem_needed.insert(*base);
+                    const_mem_needed.insert(*index);
+                    slice_mem_needed.insert(*base);
+                    slice_mem_needed.insert(*index);
+                    addr_mem_needed.insert(*index);
+                    if !numeric_addr_vals.contains(base) {
+                        addr_mem_needed.insert(*base);
+                    }
+                }
+                IrInst::StoreLocal { val, .. } => {
+                    addr_mem_needed.insert(*val);
+                    slice_mem_needed.insert(*val);
+                }
+                IrInst::StorePtr { addr, val, .. } => {
+                    if !direct_ptr_vals.contains(addr) {
+                        const_mem_needed.insert(*addr);
+                        const_mem_needed.insert(*val);
+                        addr_mem_needed.insert(*addr);
+                    }
+                    addr_mem_needed.insert(*val);
+                    slice_mem_needed.insert(*addr);
+                    slice_mem_needed.insert(*val);
+                }
+                IrInst::MakeSlice { dst, ptr, len, .. } => {
+                    if !const_slices.contains_key(dst) {
+                        const_mem_needed.insert(*ptr);
+                        const_mem_needed.insert(*len);
+                        addr_mem_needed.insert(*ptr);
+                        addr_mem_needed.insert(*len);
+                        slice_mem_needed.insert(*ptr);
+                        slice_mem_needed.insert(*len);
+                    }
+                }
+                IrInst::Call {
+                    func: cid, args, ..
+                } => {
+                    let callee = &program.functions[*cid as usize];
+                    for (i, &av) in args.iter().enumerate() {
+                        let sz = program.type_size(&callee.locals[i].ty);
+                        let direct_arg = const_vals.contains(&av)
+                            || (sz == 2
+                                && (const_globals.contains(&av) || local_ptrs.contains(&av)))
+                            || (sz == 4 && const_slices.contains_key(&av));
+                        if !direct_arg {
+                            const_mem_needed.insert(av);
+                            addr_mem_needed.insert(av);
+                            slice_mem_needed.insert(av);
+                        }
+                    }
+                }
+                IrInst::BinOp { op, lhs, rhs, .. } => {
+                    addr_mem_needed.insert(*lhs);
+                    addr_mem_needed.insert(*rhs);
+                    slice_mem_needed.insert(*lhs);
+                    slice_mem_needed.insert(*rhs);
+                    match op {
+                        IrBinOp::Lt | IrBinOp::Le | IrBinOp::Gt | IrBinOp::Ge => {}
+                        IrBinOp::Eq
+                        | IrBinOp::Ne
+                        | IrBinOp::Add
+                        | IrBinOp::BitAnd
+                        | IrBinOp::BitOr
+                        | IrBinOp::BitXor => {
+                            if const_vals.contains(rhs) {
+                                if const_vals.contains(lhs) {
+                                    const_mem_needed.insert(*lhs);
+                                }
+                            } else if !const_vals.contains(lhs) {
+                                const_mem_needed.insert(*lhs);
+                                const_mem_needed.insert(*rhs);
+                            }
+                        }
+                        IrBinOp::Sub | IrBinOp::Shl | IrBinOp::Shr => {
+                            const_mem_needed.insert(*lhs);
+                            if !const_vals.contains(rhs) {
+                                const_mem_needed.insert(*rhs);
+                            }
+                        }
+                        _ => {
+                            const_mem_needed.insert(*lhs);
+                            const_mem_needed.insert(*rhs);
+                        }
+                    }
+                }
+                _ => {
+                    inst.for_each_use(|u| {
+                        const_mem_needed.insert(u);
+                        addr_mem_needed.insert(u);
+                        slice_mem_needed.insert(u);
+                    });
+                }
+            }
+        }
+        match bb.term {
+            Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
+                const_mem_needed.insert(v);
+                addr_mem_needed.insert(v);
+                slice_mem_needed.insert(v);
+            }
+            _ => {}
+        }
+    }
+    for (&sdst, &(ptr_v, len_v)) in &const_slices {
+        if slice_mem_needed.contains(&sdst) {
+            addr_mem_needed.insert(ptr_v);
+            const_mem_needed.insert(len_v);
+        }
+    }
+    MaterializationPlan {
+        const_vals,
+        const_globals,
+        local_ptrs,
+        direct_ptr_vals,
+        const_slices,
+        const_mem_needed,
+        addr_mem_needed,
+        slice_mem_needed,
+    }
 }

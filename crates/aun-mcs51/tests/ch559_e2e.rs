@@ -2350,3 +2350,34 @@ fn ch559_e2e_issue229_xdata_global_array_base_imm_fold() {
         }
     }
 }
+
+#[test]
+fn ch559_rejects_non_reentrant_helper_shared_across_multiple_isrs() {
+    let src = r#"
+        target ch559 : mcs51 {
+            space Code  @ 0x0000..0xEFFF;
+            space Data  @ 0x00..0x7F;
+            space IData @ 0x80..0xFF;
+            space XData @ 0x0000..0x17FF;
+            stack IStack @ 0x80..0xFF;
+            interrupt_controller IntCtrl {
+                disable => asm!("clr ea");
+                enable  => asm!("setb ea");
+                source Timer0 @ vector(0x000B);
+                source Timer1 @ vector(0x001B);
+            }
+        }
+        #[space(Data)]
+        static mut COUNT: u8 = 0u8;
+        fn bump(x: u8) -> u8 { x +% 1u8 }
+        #[interrupt(Timer0)]
+        fn on_t0() { COUNT = bump(COUNT); }
+        #[interrupt(Timer1)]
+        fn on_t1() { COUNT = bump(COUNT); }
+        pub fn main() {}
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front-end compile");
+    let err = aun_mcs51::compile_mcs51(&prog, aun_mcs51::CompileOptions::debug())
+        .expect_err("multi-ISR non-reentrant sharing must be rejected");
+    assert!(err.contains("bump"), "unexpected error: {err}");
+}
