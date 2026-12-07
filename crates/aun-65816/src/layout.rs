@@ -371,8 +371,8 @@ pub fn compute_layout(
             &mut ram_peak,
             &mut visiting,
         )?;
-        // Native 65816 pushes PBR (1) + PC (2) + P (1) + A/X/Y (3) + DP scratch (16) + JSR target (2) = 25 bytes.
-        isr_stack += 25 + depth;
+        // Native 65816 pushes PBR (1) + PC (2) + P (1) + 16-bit A/X/Y (6) + DP scratch (16) + JSR target (2) = 28 bytes.
+        isr_stack += 28 + depth;
     }
 
     for idx in 0..program.functions.len() {

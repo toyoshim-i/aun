@@ -476,6 +476,9 @@ impl<'a> Codegen<'a> {
                 let sz = type_size(self.program, ty);
                 self.emit_copy_bytes(self.zp(ZP_PTR0), p, 2);
                 for i in 0..sz {
+                    if i > 0 && (i & 0xFF) == 0 {
+                        let _ = writeln!(self.asm, "    inc ${:02X}", ZP_PTR0 + 1);
+                    }
                     let _ = writeln!(self.asm, "    ldy #${:02X}", i as u8);
                     let _ = writeln!(self.asm, "    lda (${:02X}),y", ZP_PTR0);
                     let _ = writeln!(self.asm, "    sta {}", self.addr_fmt(d + i));
@@ -487,6 +490,9 @@ impl<'a> Codegen<'a> {
                 let sz = type_size(self.program, ty);
                 self.emit_copy_bytes(self.zp(ZP_PTR0), p, 2);
                 for i in 0..sz {
+                    if i > 0 && (i & 0xFF) == 0 {
+                        let _ = writeln!(self.asm, "    inc ${:02X}", ZP_PTR0 + 1);
+                    }
                     let _ = writeln!(self.asm, "    ldy #${:02X}", i as u8);
                     let _ = writeln!(self.asm, "    lda {}", self.addr_fmt(v + i));
                     let _ = writeln!(self.asm, "    sta (${:02X}),y", ZP_PTR0);
@@ -773,10 +779,13 @@ impl<'a> Codegen<'a> {
                     else {
                         continue;
                     };
+                    let match_lbl = self.fresh_lbl("sdisp_hit");
                     let next_lbl = self.fresh_lbl("sdisp_next");
                     let _ = writeln!(self.asm, "    lda ${:02X}", ZP_TMP4);
                     let _ = writeln!(self.asm, "    cmp #${:02X}", st.id);
-                    let _ = writeln!(self.asm, "    bne {next_lbl}");
+                    let _ = writeln!(self.asm, "    beq {match_lbl}");
+                    let _ = writeln!(self.asm, "    jmp {next_lbl}");
+                    let _ = writeln!(self.asm, "{match_lbl}:");
                     // Pass self (machine_addr) as arg 0, then remaining args.
                     let callee = &self.program.functions[*target_fid as usize];
                     let self_dst = self.slot_addr(*target_fid, 0);

@@ -248,8 +248,12 @@ impl<'a> Codegen<'a> {
             let _ = writeln!(self.asm, "    rti");
             return;
         };
-        // Native 65C816 uses PHX/PHY/PLX/PLY directly!
-        let _ = writeln!(self.asm, "    pha\n    phx\n    phy");
+        // Save full 16-bit A/X/Y in native mode, then force 8-bit M/X for Aun codegen.
+        // `rti` restores P (including original M/X flags) automatically.
+        let _ = writeln!(
+            self.asm,
+            "    rep #$30\n    pha\n    phx\n    phy\n    sep #$30"
+        );
         let save_lbl = self.fresh_lbl("isr_save");
         let _ = writeln!(self.asm, "    ldx #$00");
         let _ = writeln!(self.asm, "{save_lbl}:");
@@ -266,7 +270,7 @@ impl<'a> Codegen<'a> {
             self.asm,
             "    pla\n    sta $00,x\n    dex\n    bpl {rest_lbl}"
         );
-        let _ = writeln!(self.asm, "    ply\n    plx\n    pla\n    rti");
+        let _ = writeln!(self.asm, "    rep #$30\n    ply\n    plx\n    pla\n    rti");
     }
 
     fn emit_function(&mut self, fid: u32) -> Result<(), String> {
@@ -481,6 +485,9 @@ impl<'a> Codegen<'a> {
                 let sz = type_size(self.program, ty);
                 self.emit_copy_bytes(DP_PTR0 as u16, p, 2);
                 for i in 0..sz {
+                    if i > 0 && (i & 0xFF) == 0 {
+                        let _ = writeln!(self.asm, "    inc ${:02X}", DP_PTR0 + 1);
+                    }
                     let _ = writeln!(self.asm, "    ldy #${:02X}", i as u8);
                     let _ = writeln!(self.asm, "    lda (${:02X}),y", DP_PTR0);
                     let _ = writeln!(self.asm, "    sta {}", addr_fmt(d + i));
@@ -492,6 +499,9 @@ impl<'a> Codegen<'a> {
                 let sz = type_size(self.program, ty);
                 self.emit_copy_bytes(DP_PTR0 as u16, p, 2);
                 for i in 0..sz {
+                    if i > 0 && (i & 0xFF) == 0 {
+                        let _ = writeln!(self.asm, "    inc ${:02X}", DP_PTR0 + 1);
+                    }
                     let _ = writeln!(self.asm, "    ldy #${:02X}", i as u8);
                     let _ = writeln!(self.asm, "    lda {}", addr_fmt(v + i));
                     let _ = writeln!(self.asm, "    sta (${:02X}),y", DP_PTR0);
@@ -802,10 +812,11 @@ impl<'a> Codegen<'a> {
                     else {
                         continue;
                     };
+                    let match_lbl = self.fresh_lbl("sdisp_hit");
                     let next_lbl = self.fresh_lbl("sdisp_next");
                     let _ = writeln!(
                         self.asm,
-                        "    lda ${:02X}\n    cmp #${:02X}\n    bne {next_lbl}",
+                        "    lda ${:02X}\n    cmp #${:02X}\n    beq {match_lbl}\n    jmp {next_lbl}\n{match_lbl}:",
                         DP_TMP4, st.id
                     );
                     let callee = &self.program.functions[*target_fid as usize];

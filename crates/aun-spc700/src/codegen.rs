@@ -410,6 +410,9 @@ impl<'a> Codegen<'a> {
                 let sz = type_size(self.program, ty);
                 self.emit_copy_bytes(DP_PTR0 as u16, p, 2);
                 for i in 0..sz {
+                    if i > 0 && (i & 0xFF) == 0 {
+                        let _ = writeln!(self.asm, "    inc ${:02X}", DP_PTR0 + 1);
+                    }
                     let _ = writeln!(
                         self.asm,
                         "    mov y, #${:02X}\n    mov a, (${:02X})+y\n    mov {}, a",
@@ -425,6 +428,9 @@ impl<'a> Codegen<'a> {
                 let sz = type_size(self.program, ty);
                 self.emit_copy_bytes(DP_PTR0 as u16, p, 2);
                 for i in 0..sz {
+                    if i > 0 && (i & 0xFF) == 0 {
+                        let _ = writeln!(self.asm, "    inc ${:02X}", DP_PTR0 + 1);
+                    }
                     let _ = writeln!(
                         self.asm,
                         "    mov y, #${:02X}\n    mov a, {}\n    mov (${:02X})+y, a",
@@ -651,10 +657,11 @@ impl<'a> Codegen<'a> {
                     else {
                         continue;
                     };
+                    let match_lbl = self.fresh_lbl("sdisp_hit");
                     let next_lbl = self.fresh_lbl("sdisp_next");
                     let _ = writeln!(
                         self.asm,
-                        "    mov a, ${:02X}\n    cmp a, #${:02X}\n    bne {next_lbl}",
+                        "    mov a, ${:02X}\n    cmp a, #${:02X}\n    beq {match_lbl}\n    jmp !{next_lbl}\n{match_lbl}:",
                         DP_TMP4, st.id
                     );
                     let callee = &self.program.functions[*target_fid as usize];
