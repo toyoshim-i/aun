@@ -1,4 +1,4 @@
-//! Standard ELF32 little-endian (`ELFCLASS32`, `ELFDATA2LSB`) reader and writer
+//! Standard ELF32 (`ELFCLASS32`, `ELFDATA2LSB` / `ELFDATA2MSB`) reader and writer
 //! for relocatable objects (`ET_REL`) and linked executables (`ET_EXEC`).
 
 use crate::obj::{
@@ -10,7 +10,81 @@ use std::collections::{BTreeMap, HashMap};
 const ELF_MAGIC: [u8; 4] = [0x7F, b'E', b'L', b'F'];
 const ELFCLASS32: u8 = 1;
 const ELFDATA2LSB: u8 = 1;
+const ELFDATA2MSB: u8 = 2;
 const EV_CURRENT: u8 = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ElfEndian {
+    Little,
+    Big,
+}
+
+impl ElfEndian {
+    fn for_arch(arch: Arch) -> Self {
+        match arch {
+            Arch::M68k => Self::Big,
+            _ => Self::Little,
+        }
+    }
+
+    fn ei_data(self) -> u8 {
+        match self {
+            Self::Little => ELFDATA2LSB,
+            Self::Big => ELFDATA2MSB,
+        }
+    }
+
+    fn push_u16(self, buf: &mut Vec<u8>, v: u16) {
+        match self {
+            Self::Little => buf.extend_from_slice(&v.to_le_bytes()),
+            Self::Big => buf.extend_from_slice(&v.to_be_bytes()),
+        }
+    }
+
+    fn push_u32(self, buf: &mut Vec<u8>, v: u32) {
+        match self {
+            Self::Little => buf.extend_from_slice(&v.to_le_bytes()),
+            Self::Big => buf.extend_from_slice(&v.to_be_bytes()),
+        }
+    }
+
+    fn push_i32(self, buf: &mut Vec<u8>, v: i32) {
+        match self {
+            Self::Little => buf.extend_from_slice(&v.to_le_bytes()),
+            Self::Big => buf.extend_from_slice(&v.to_be_bytes()),
+        }
+    }
+
+    fn read_u16(self, buf: &[u8], off: usize) -> Result<u16, String> {
+        let slice = buf
+            .get(off..off + 2)
+            .ok_or_else(|| format!("ELF truncated reading u16 at 0x{off:x}"))?;
+        Ok(match self {
+            Self::Little => u16::from_le_bytes([slice[0], slice[1]]),
+            Self::Big => u16::from_be_bytes([slice[0], slice[1]]),
+        })
+    }
+
+    fn read_u32(self, buf: &[u8], off: usize) -> Result<u32, String> {
+        let slice = buf
+            .get(off..off + 4)
+            .ok_or_else(|| format!("ELF truncated reading u32 at 0x{off:x}"))?;
+        Ok(match self {
+            Self::Little => u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]),
+            Self::Big => u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]),
+        })
+    }
+
+    fn read_i32(self, buf: &[u8], off: usize) -> Result<i32, String> {
+        let slice = buf
+            .get(off..off + 4)
+            .ok_or_else(|| format!("ELF truncated reading i32 at 0x{off:x}"))?;
+        Ok(match self {
+            Self::Little => i32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]),
+            Self::Big => i32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]),
+        })
+    }
+}
 
 const ET_REL: u16 = 1;
 const ET_EXEC: u16 = 2;
@@ -75,23 +149,8 @@ impl StrTab {
     }
 }
 
-fn push_u16(buf: &mut Vec<u8>, v: u16) {
-    buf.extend_from_slice(&v.to_le_bytes());
-}
-
 fn push_u32(buf: &mut Vec<u8>, v: u32) {
     buf.extend_from_slice(&v.to_le_bytes());
-}
-
-fn push_i32(buf: &mut Vec<u8>, v: i32) {
-    buf.extend_from_slice(&v.to_le_bytes());
-}
-
-fn read_u16(buf: &[u8], off: usize) -> Result<u16, String> {
-    let slice = buf
-        .get(off..off + 2)
-        .ok_or_else(|| format!("ELF truncated reading u16 at 0x{off:x}"))?;
-    Ok(u16::from_le_bytes([slice[0], slice[1]]))
 }
 
 fn read_u32(buf: &[u8], off: usize) -> Result<u32, String> {
@@ -99,13 +158,6 @@ fn read_u32(buf: &[u8], off: usize) -> Result<u32, String> {
         .get(off..off + 4)
         .ok_or_else(|| format!("ELF truncated reading u32 at 0x{off:x}"))?;
     Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
-}
-
-fn read_i32(buf: &[u8], off: usize) -> Result<i32, String> {
-    let slice = buf
-        .get(off..off + 4)
-        .ok_or_else(|| format!("ELF truncated reading i32 at 0x{off:x}"))?;
-    Ok(i32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
 fn read_cstr(table: &[u8], off: usize) -> Result<String, String> {
@@ -271,31 +323,31 @@ impl RawShdr {
         }
     }
 
-    fn write_to(&self, buf: &mut Vec<u8>) {
-        push_u32(buf, self.sh_name);
-        push_u32(buf, self.sh_type);
-        push_u32(buf, self.sh_flags);
-        push_u32(buf, self.sh_addr);
-        push_u32(buf, self.sh_offset);
-        push_u32(buf, self.sh_size);
-        push_u32(buf, self.sh_link);
-        push_u32(buf, self.sh_info);
-        push_u32(buf, self.sh_addralign);
-        push_u32(buf, self.sh_entsize);
+    fn write_to(&self, buf: &mut Vec<u8>, endian: ElfEndian) {
+        endian.push_u32(buf, self.sh_name);
+        endian.push_u32(buf, self.sh_type);
+        endian.push_u32(buf, self.sh_flags);
+        endian.push_u32(buf, self.sh_addr);
+        endian.push_u32(buf, self.sh_offset);
+        endian.push_u32(buf, self.sh_size);
+        endian.push_u32(buf, self.sh_link);
+        endian.push_u32(buf, self.sh_info);
+        endian.push_u32(buf, self.sh_addralign);
+        endian.push_u32(buf, self.sh_entsize);
     }
 
-    fn read_from(buf: &[u8], off: usize) -> Result<Self, String> {
+    fn read_from(buf: &[u8], off: usize, endian: ElfEndian) -> Result<Self, String> {
         Ok(Self {
-            sh_name: read_u32(buf, off)?,
-            sh_type: read_u32(buf, off + 4)?,
-            sh_flags: read_u32(buf, off + 8)?,
-            sh_addr: read_u32(buf, off + 12)?,
-            sh_offset: read_u32(buf, off + 16)?,
-            sh_size: read_u32(buf, off + 20)?,
-            sh_link: read_u32(buf, off + 24)?,
-            sh_info: read_u32(buf, off + 28)?,
-            sh_addralign: read_u32(buf, off + 32)?,
-            sh_entsize: read_u32(buf, off + 36)?,
+            sh_name: endian.read_u32(buf, off)?,
+            sh_type: endian.read_u32(buf, off + 4)?,
+            sh_flags: endian.read_u32(buf, off + 8)?,
+            sh_addr: endian.read_u32(buf, off + 12)?,
+            sh_offset: endian.read_u32(buf, off + 16)?,
+            sh_size: endian.read_u32(buf, off + 20)?,
+            sh_link: endian.read_u32(buf, off + 24)?,
+            sh_info: endian.read_u32(buf, off + 28)?,
+            sh_addralign: endian.read_u32(buf, off + 32)?,
+            sh_entsize: endian.read_u32(buf, off + 36)?,
         })
     }
 }
@@ -312,20 +364,21 @@ fn write_ehdr(
     e_shnum: u16,
     e_shstrndx: u16,
 ) {
+    let endian = ElfEndian::for_arch(arch);
     buf.extend_from_slice(&ELF_MAGIC);
     buf.push(ELFCLASS32);
-    buf.push(ELFDATA2LSB);
+    buf.push(endian.ei_data());
     buf.push(EV_CURRENT);
     buf.extend_from_slice(&[0u8; 9]); // OSABI + padding
-    push_u16(buf, e_type);
-    push_u16(buf, arch.elf_machine());
-    push_u32(buf, 1); // e_version
-    push_u32(buf, e_entry);
-    push_u32(buf, e_phoff);
-    push_u32(buf, e_shoff);
-    push_u32(buf, 0); // e_flags
-    push_u16(buf, ELF32_EHDR_SIZE as u16);
-    push_u16(
+    endian.push_u16(buf, e_type);
+    endian.push_u16(buf, arch.elf_machine());
+    endian.push_u32(buf, 1); // e_version
+    endian.push_u32(buf, e_entry);
+    endian.push_u32(buf, e_phoff);
+    endian.push_u32(buf, e_shoff);
+    endian.push_u32(buf, 0); // e_flags
+    endian.push_u16(buf, ELF32_EHDR_SIZE as u16);
+    endian.push_u16(
         buf,
         if e_phnum > 0 {
             ELF32_PHDR_SIZE as u16
@@ -333,40 +386,49 @@ fn write_ehdr(
             0
         },
     );
-    push_u16(buf, e_phnum);
-    push_u16(buf, ELF32_SHDR_SIZE as u16);
-    push_u16(buf, e_shnum);
-    push_u16(buf, e_shstrndx);
+    endian.push_u16(buf, e_phnum);
+    endian.push_u16(buf, ELF32_SHDR_SIZE as u16);
+    endian.push_u16(buf, e_shnum);
+    endian.push_u16(buf, e_shstrndx);
 }
 
-fn parse_ehdr(bytes: &[u8], expected_type: u16) -> Result<(Arch, u32, usize, u16, u16), String> {
+fn parse_ehdr(
+    bytes: &[u8],
+    expected_type: u16,
+) -> Result<(Arch, ElfEndian, u32, usize, u16, u16), String> {
     if bytes.len() < ELF32_EHDR_SIZE {
         return Err("ELF file smaller than 52-byte header".to_string());
     }
     if bytes[0..4] != ELF_MAGIC {
         return Err("invalid ELF magic".to_string());
     }
-    if bytes[4] != ELFCLASS32 || bytes[5] != ELFDATA2LSB {
-        return Err("only ELF32 little-endian is supported".to_string());
+    if bytes[4] != ELFCLASS32 {
+        return Err("only ELF32 is supported".to_string());
     }
-    let e_type = read_u16(bytes, 16)?;
+    let endian = match bytes[5] {
+        ELFDATA2LSB => ElfEndian::Little,
+        ELFDATA2MSB => ElfEndian::Big,
+        other => return Err(format!("unsupported ELF data encoding {other}")),
+    };
+    let e_type = endian.read_u16(bytes, 16)?;
     if e_type != expected_type {
         return Err(format!(
             "unexpected ELF e_type {e_type} (expected {expected_type})"
         ));
     }
-    let e_machine = read_u16(bytes, 18)?;
+    let e_machine = endian.read_u16(bytes, 18)?;
     let arch = Arch::from_elf_machine(e_machine)
         .ok_or_else(|| format!("unsupported ELF e_machine {e_machine}"))?;
-    let e_entry = read_u32(bytes, 24)?;
-    let e_shoff = read_u32(bytes, 32)? as usize;
-    let e_shnum = read_u16(bytes, 48)?;
-    let e_shstrndx = read_u16(bytes, 50)?;
-    Ok((arch, e_entry, e_shoff, e_shnum, e_shstrndx))
+    let e_entry = endian.read_u32(bytes, 24)?;
+    let e_shoff = endian.read_u32(bytes, 32)? as usize;
+    let e_shnum = endian.read_u16(bytes, 48)?;
+    let e_shstrndx = endian.read_u16(bytes, 50)?;
+    Ok((arch, endian, e_entry, e_shoff, e_shnum, e_shstrndx))
 }
 
 /// Serializes a [`RelocObject`] into a standard ELF32 `ET_REL` byte buffer.
 pub fn write_reloc_elf(obj: &RelocObject) -> Vec<u8> {
+    let endian = ElfEndian::for_arch(obj.arch);
     let mut shstrtab = StrTab::new();
     let mut strtab = StrTab::new();
 
@@ -405,12 +467,12 @@ pub fn write_reloc_elf(obj: &RelocObject) -> Vec<u8> {
             SymbolBinding::Global => STB_GLOBAL,
             SymbolBinding::Weak => STB_WEAK,
         };
-        push_u32(&mut symtab_bytes, st_name);
-        push_u32(&mut symtab_bytes, st_value);
-        push_u32(&mut symtab_bytes, sym.size);
+        endian.push_u32(&mut symtab_bytes, st_name);
+        endian.push_u32(&mut symtab_bytes, st_value);
+        endian.push_u32(&mut symtab_bytes, sym.size);
         symtab_bytes.push(bind << 4); // st_info
         symtab_bytes.push(0); // st_other
-        push_u16(&mut symtab_bytes, st_shndx);
+        endian.push_u16(&mut symtab_bytes, st_shndx);
     }
 
     // Add any relocation symbols missing from obj.symbols as Undefined Globals.
@@ -420,12 +482,12 @@ pub fn write_reloc_elf(obj: &RelocObject) -> Vec<u8> {
                 let idx = (symtab_bytes.len() / ELF32_SYM_SIZE) as u32;
                 sym_name_to_idx.insert(rel.symbol.clone(), idx);
                 let st_name = strtab.intern(&rel.symbol);
-                push_u32(&mut symtab_bytes, st_name);
-                push_u32(&mut symtab_bytes, 0);
-                push_u32(&mut symtab_bytes, 0);
+                endian.push_u32(&mut symtab_bytes, st_name);
+                endian.push_u32(&mut symtab_bytes, 0);
+                endian.push_u32(&mut symtab_bytes, 0);
                 symtab_bytes.push(STB_GLOBAL << 4);
                 symtab_bytes.push(0);
-                push_u16(&mut symtab_bytes, SHN_UNDEF);
+                endian.push_u16(&mut symtab_bytes, SHN_UNDEF);
             }
         }
     }
@@ -523,9 +585,9 @@ pub fn write_reloc_elf(obj: &RelocObject) -> Vec<u8> {
         for rel in &sec.relocs {
             let sym_idx = sym_name_to_idx[&rel.symbol];
             let r_info = (sym_idx << 8) | (rel.kind.to_elf_type() & 0xFF);
-            push_u32(&mut payload, rel.offset);
-            push_u32(&mut payload, r_info);
-            push_i32(&mut payload, rel.addend);
+            endian.push_u32(&mut payload, rel.offset);
+            endian.push_u32(&mut payload, r_info);
+            endian.push_i32(&mut payload, rel.addend);
         }
         shdrs.push(RawShdr {
             sh_name,
@@ -607,17 +669,21 @@ pub fn write_reloc_elf(obj: &RelocObject) -> Vec<u8> {
     );
     out.extend_from_slice(&payload);
     for sh in &shdrs {
-        sh.write_to(&mut out);
+        sh.write_to(&mut out, endian);
     }
     out
 }
 
 /// Parses an ELF32 `ET_REL` byte buffer back into a [`RelocObject`].
 pub fn read_reloc_elf(name: impl Into<String>, bytes: &[u8]) -> Result<RelocObject, String> {
-    let (arch, _, shoff, shnum, shstrndx) = parse_ehdr(bytes, ET_REL)?;
+    let (arch, endian, _, shoff, shnum, shstrndx) = parse_ehdr(bytes, ET_REL)?;
     let mut raw_shdrs = Vec::with_capacity(shnum as usize);
     for i in 0..shnum as usize {
-        raw_shdrs.push(RawShdr::read_from(bytes, shoff + i * ELF32_SHDR_SIZE)?);
+        raw_shdrs.push(RawShdr::read_from(
+            bytes,
+            shoff + i * ELF32_SHDR_SIZE,
+            endian,
+        )?);
     }
     let shstr_sh = raw_shdrs
         .get(shstrndx as usize)
@@ -701,11 +767,11 @@ pub fn read_reloc_elf(name: impl Into<String>, bytes: &[u8]) -> Result<RelocObje
         let count = st_sh.sh_size as usize / ELF32_SYM_SIZE;
         for i in 0..count {
             let off = st_sh.sh_offset as usize + i * ELF32_SYM_SIZE;
-            let st_name = read_u32(bytes, off)?;
-            let st_value = read_u32(bytes, off + 4)?;
-            let st_size = read_u32(bytes, off + 8)?;
+            let st_name = endian.read_u32(bytes, off)?;
+            let st_value = endian.read_u32(bytes, off + 4)?;
+            let st_size = endian.read_u32(bytes, off + 8)?;
             let st_info = bytes[off + 12];
-            let st_shndx = read_u16(bytes, off + 14)?;
+            let st_shndx = endian.read_u16(bytes, off + 14)?;
             let sym_name = read_cstr(strtab, st_name as usize)?;
             elf_sym_names.push(sym_name.clone());
             if i == 0 {
@@ -749,9 +815,9 @@ pub fn read_reloc_elf(name: impl Into<String>, bytes: &[u8]) -> Result<RelocObje
         let count = sh.sh_size as usize / ELF32_RELA_SIZE;
         for i in 0..count {
             let off = sh.sh_offset as usize + i * ELF32_RELA_SIZE;
-            let r_offset = read_u32(bytes, off)?;
-            let r_info = read_u32(bytes, off + 4)?;
-            let r_addend = read_i32(bytes, off + 8)?;
+            let r_offset = endian.read_u32(bytes, off)?;
+            let r_info = endian.read_u32(bytes, off + 4)?;
+            let r_addend = endian.read_i32(bytes, off + 8)?;
             let sym_idx = (r_info >> 8) as usize;
             let r_type = r_info & 0xFF;
             let kind = RelocKind::from_elf_type(r_type)
@@ -779,6 +845,7 @@ pub fn read_reloc_elf(name: impl Into<String>, bytes: &[u8]) -> Result<RelocObje
 
 /// Serializes a [`LinkedImage`] into a standard ELF32 `ET_EXEC` byte buffer.
 pub fn write_exec_elf(img: &LinkedImage) -> Vec<u8> {
+    let endian = ElfEndian::for_arch(img.arch);
     let mut shstrtab = StrTab::new();
     let mut strtab = StrTab::new();
 
@@ -879,12 +946,12 @@ pub fn write_exec_elf(img: &LinkedImage) -> Vec<u8> {
     let mut symtab_bytes = vec![0u8; ELF32_SYM_SIZE];
     for (name, &addr) in &img.symbols {
         let st_name = strtab.intern(name);
-        push_u32(&mut symtab_bytes, st_name);
-        push_u32(&mut symtab_bytes, addr);
-        push_u32(&mut symtab_bytes, 0);
+        endian.push_u32(&mut symtab_bytes, st_name);
+        endian.push_u32(&mut symtab_bytes, addr);
+        endian.push_u32(&mut symtab_bytes, 0);
         symtab_bytes.push(STB_GLOBAL << 4);
         symtab_bytes.push(0);
-        push_u16(&mut symtab_bytes, SHN_ABS);
+        endian.push_u16(&mut symtab_bytes, SHN_ABS);
     }
 
     let symtab_shndx = shdrs.len() as u32;
@@ -953,28 +1020,32 @@ pub fn write_exec_elf(img: &LinkedImage) -> Vec<u8> {
         shstrtab_shndx as u16,
     );
     for (p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_align) in phdrs {
-        push_u32(&mut out, PT_LOAD);
-        push_u32(&mut out, p_offset);
-        push_u32(&mut out, p_vaddr);
-        push_u32(&mut out, p_paddr);
-        push_u32(&mut out, p_filesz);
-        push_u32(&mut out, p_memsz);
-        push_u32(&mut out, PF_R | PF_W | PF_X);
-        push_u32(&mut out, p_align);
+        endian.push_u32(&mut out, PT_LOAD);
+        endian.push_u32(&mut out, p_offset);
+        endian.push_u32(&mut out, p_vaddr);
+        endian.push_u32(&mut out, p_paddr);
+        endian.push_u32(&mut out, p_filesz);
+        endian.push_u32(&mut out, p_memsz);
+        endian.push_u32(&mut out, PF_R | PF_W | PF_X);
+        endian.push_u32(&mut out, p_align);
     }
     out.extend_from_slice(&payload);
     for sh in &shdrs {
-        sh.write_to(&mut out);
+        sh.write_to(&mut out, endian);
     }
     out
 }
 
 /// Parses an ELF32 `ET_EXEC` byte buffer back into a [`LinkedImage`].
 pub fn read_exec_elf(bytes: &[u8]) -> Result<LinkedImage, String> {
-    let (arch, e_entry, shoff, shnum, shstrndx) = parse_ehdr(bytes, ET_EXEC)?;
+    let (arch, endian, e_entry, shoff, shnum, shstrndx) = parse_ehdr(bytes, ET_EXEC)?;
     let mut raw_shdrs = Vec::with_capacity(shnum as usize);
     for i in 0..shnum as usize {
-        raw_shdrs.push(RawShdr::read_from(bytes, shoff + i * ELF32_SHDR_SIZE)?);
+        raw_shdrs.push(RawShdr::read_from(
+            bytes,
+            shoff + i * ELF32_SHDR_SIZE,
+            endian,
+        )?);
     }
     let shstr_sh = raw_shdrs
         .get(shstrndx as usize)
@@ -1051,8 +1122,8 @@ pub fn read_exec_elf(bytes: &[u8]) -> Result<LinkedImage, String> {
         let count = st_sh.sh_size as usize / ELF32_SYM_SIZE;
         for i in 1..count {
             let off = st_sh.sh_offset as usize + i * ELF32_SYM_SIZE;
-            let st_name = read_u32(bytes, off)?;
-            let st_value = read_u32(bytes, off + 4)?;
+            let st_name = endian.read_u32(bytes, off)?;
+            let st_value = endian.read_u32(bytes, off + 4)?;
             let sym_name = read_cstr(strtab, st_name as usize)?;
             if !sym_name.is_empty() {
                 symbols.insert(sym_name, st_value);
@@ -1070,4 +1141,58 @@ pub fn read_exec_elf(bytes: &[u8]) -> Result<LinkedImage, String> {
         sections,
         symbols,
     })
+}
+
+#[cfg(test)]
+mod endian_tests {
+    use super::*;
+
+    #[test]
+    fn m68k_elf_uses_elfdata2msb_and_roundtrips() {
+        let mut obj = RelocObject::new("m68k_test.o", Arch::M68k);
+        obj.sections
+            .push(Section::progbits(".text", vec![0x4E, 0x75]));
+        obj.symbols.push(Symbol {
+            name: "main".to_string(),
+            binding: SymbolBinding::Global,
+            location: SymbolLocation::Section {
+                section_idx: 0,
+                offset: 0,
+            },
+            size: 2,
+        });
+        let rel_bytes = write_reloc_elf(&obj);
+        assert_eq!(rel_bytes[5], ELFDATA2MSB, "M68k ET_REL must be ELFDATA2MSB");
+        assert_eq!(&rel_bytes[18..20], &Arch::M68k.elf_machine().to_be_bytes());
+        let parsed = read_reloc_elf("m68k_test.o", &rel_bytes).expect("read_reloc_elf");
+        assert_eq!(parsed.arch, Arch::M68k);
+        assert_eq!(parsed.symbols.len(), 1);
+
+        let img = LinkedImage {
+            arch: Arch::M68k,
+            entry: Some(0x0000_0200),
+            sections: vec![PlacedSection {
+                name: ".text".to_string(),
+                kind: SectionKind::ProgBits,
+                space: Some("Rom".to_string()),
+                bank: None,
+                overlay: None,
+                vma: 0x0000_0200,
+                lma: 0x0000_0200,
+                align: 2,
+                data: vec![0x4E, 0x75],
+                nobits_size: 0,
+            }],
+            symbols: BTreeMap::from([("main".to_string(), 0x0000_0200)]),
+        };
+        let exec_bytes = write_exec_elf(&img);
+        assert_eq!(
+            exec_bytes[5], ELFDATA2MSB,
+            "M68k ET_EXEC must be ELFDATA2MSB"
+        );
+        let parsed_img = read_exec_elf(&exec_bytes).expect("read_exec_elf");
+        assert_eq!(parsed_img.arch, Arch::M68k);
+        assert_eq!(parsed_img.entry, Some(0x0000_0200));
+        assert_eq!(parsed_img.symbols.get("main"), Some(&0x0000_0200));
+    }
 }
