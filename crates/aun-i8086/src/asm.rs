@@ -718,7 +718,7 @@ pub fn assemble_i8086(
         regions: vec![aun_link::MemoryRegion::new(
             "Code",
             code_origin as u32,
-            (code_limit as u32).max(0xFFFF),
+            code_limit as u32,
         )],
         default_region: "Code".to_string(),
         entry_symbol: syms

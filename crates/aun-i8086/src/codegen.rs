@@ -271,9 +271,16 @@ impl<'a> Codegen<'a> {
 
     fn emit_function(&mut self, fid: u32) -> Result<(), String> {
         let func = &self.program.functions[fid as usize];
+        let is_isr = self.program.is_isr_root(func);
         let label = fn_label(self.program, fid);
         let _ = writeln!(self.asm, "\n; fn {}", func.name);
         let _ = writeln!(self.asm, "{label}:");
+        if is_isr {
+            let _ = writeln!(
+                self.asm,
+                "    push ax\n    push bx\n    push cx\n    push dx\n    push si\n    push di\n    push ds\n    push es\n    mov ax, cs\n    mov ds, ax"
+            );
+        }
 
         // Precompute phi edge copies: (pred_block, succ_block) -> Vec<(dst_addr, src_addr, size)>.
         let mut phi_copies: PhiCopyMap = HashMap::new();
@@ -341,6 +348,9 @@ impl<'a> Codegen<'a> {
                 let _ = writeln!(self.asm, "    jmp {fn_lbl}__bb{else_bb}");
             }
             Terminator::Return(val) => {
+                let is_isr = self
+                    .program
+                    .is_isr_root(&self.program.functions[fid as usize]);
                 if let Some(v) = val {
                     let sz = self.val_size(fid, *v);
                     let addr = self.val_addr(fid, *v);
@@ -350,7 +360,14 @@ impl<'a> Codegen<'a> {
                         self.emit_copy_bytes(self.layout.ret_buf_addr, addr, sz);
                     }
                 }
-                let _ = writeln!(self.asm, "    ret");
+                if is_isr {
+                    let _ = writeln!(
+                        self.asm,
+                        "    pop es\n    pop ds\n    pop di\n    pop si\n    pop dx\n    pop cx\n    pop bx\n    pop ax\n    iret"
+                    );
+                } else {
+                    let _ = writeln!(self.asm, "    ret");
+                }
             }
             Terminator::Unreachable => {
                 let _ = writeln!(self.asm, "    jmp __aun_halt");
@@ -388,27 +405,44 @@ impl<'a> Codegen<'a> {
                 let b = u8::from(*val);
                 let _ = writeln!(self.asm, "    mov byte [0x{d:04X}], 0x{b:02X}");
             }
-            IrInst::FixedInt { dst, val, base, .. } => {
+            IrInst::FixedInt {
+                dst,
+                val,
+                base,
+                frac_bits,
+            } => {
                 let sz = base.byte_size();
                 let d = self.val_addr(fid, *dst);
-                let v = *val as u64;
-                match sz {
-                    1 => {
-                        let _ = writeln!(self.asm, "    mov byte [0x{d:04X}], 0x{:02X}", v as u8);
-                    }
-                    2 => {
-                        let _ = writeln!(self.asm, "    mov word [0x{d:04X}], 0x{:04X}", v as u16);
-                    }
-                    _ => {
-                        let lo = (v & 0xFFFF) as u16;
-                        let hi = ((v >> 16) & 0xFFFF) as u16;
-                        let _ = writeln!(
-                            self.asm,
-                            "    mov word [0x{d:04X}], 0x{lo:04X}\n    mov word [0x{:04X}], 0x{hi:04X}",
-                            d.wrapping_add(2)
-                        );
+                let v = self.val_addr(fid, *val);
+                let v_sz = self.val_size(fid, *val);
+                self.emit_load_ax(v, v_sz, base.is_signed());
+                if *frac_bits > 0 {
+                    match sz {
+                        1 => {
+                            let _ = writeln!(
+                                self.asm,
+                                "    mov cl, 0x{:02X}\n    shl al, cl",
+                                *frac_bits
+                            );
+                        }
+                        2 => {
+                            let _ = writeln!(
+                                self.asm,
+                                "    mov cl, 0x{:02X}\n    shl ax, cl",
+                                *frac_bits
+                            );
+                        }
+                        _ => {
+                            let lp = self.fresh_lbl("fix32_shl");
+                            let _ = writeln!(
+                                self.asm,
+                                "    mov cl, 0x{:02X}\n{lp}:\n    shl ax, 1\n    adc dx, dx\n    dec cl\n    jnz {lp}",
+                                *frac_bits
+                            );
+                        }
                     }
                 }
+                self.emit_store_ax(d, sz);
             }
             IrInst::LoadLocal { dst, slot, ty } => {
                 let sz = type_size(self.program, ty);
@@ -936,22 +970,22 @@ impl<'a> Codegen<'a> {
                     1 => {
                         let _ = writeln!(
                             self.asm,
-                            "    mov al, [0x{l:04X}]\n    mov cl, [0x{r:04X}]\n    {mn} al, cl\n    mov [0x{d:04X}], al"
+                            "    mov al, [0x{l:04X}]\n    mov cl, [0x{r:04X}]\n    and cl, 0x07\n    {mn} al, cl\n    mov [0x{d:04X}], al"
                         );
                     }
                     2 => {
                         let _ = writeln!(
                             self.asm,
-                            "    mov ax, [0x{l:04X}]\n    mov cl, [0x{r:04X}]\n    {mn} ax, cl\n    mov [0x{d:04X}], ax"
+                            "    mov ax, [0x{l:04X}]\n    mov cl, [0x{r:04X}]\n    and cl, 0x0F\n    {mn} ax, cl\n    mov [0x{d:04X}], ax"
                         );
                     }
                     _ => {
-                        // 32-bit shift loop by CL.
+                        // 32-bit shift loop by CL (masked to 0..31 for 8086).
                         let lp = self.fresh_lbl("sh32_lp");
                         let done = self.fresh_lbl("sh32_done");
                         let _ = writeln!(
                             self.asm,
-                            "    mov ax, [0x{l:04X}]\n    mov dx, [0x{:04X}]\n    mov cl, [0x{r:04X}]\n    cmp cl, 0x00\n    je {done}\n{lp}:",
+                            "    mov ax, [0x{l:04X}]\n    mov dx, [0x{:04X}]\n    mov cl, [0x{r:04X}]\n    and cl, 0x1F\n    cmp cl, 0x00\n    je {done}\n{lp}:",
                             l.wrapping_add(2)
                         );
                         if op == IrBinOp::Shl {

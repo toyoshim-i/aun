@@ -272,8 +272,23 @@ pub fn compute_layout(
 
     // Whole-program far-segment inference (`val_segs`): propagates `FarSeg { seg, .. }`
     // from `AddrGlobal` through `FieldAddr`, `IndexAddr`, `Cast`, `Phi`, and `StoreLocal`/`LoadLocal`.
-    let mut val_segs: HashMap<(u32, ValueId), u16> = HashMap::new();
-    let mut slot_segs: HashMap<(u32, u32), u16> = HashMap::new();
+    // Monotonic lattice far-segment (`ES`) inference so conflicting segments terminate cleanly
+    // and cross-function `Call` arguments/returns propagate their far segment.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum SegState {
+        Seg(u16),
+        Conflict,
+    }
+    let join_seg = |cur: Option<SegState>, incoming: SegState| -> SegState {
+        match (cur, incoming) {
+            (None, s) => s,
+            (Some(SegState::Conflict), _) | (_, SegState::Conflict) => SegState::Conflict,
+            (Some(SegState::Seg(a)), SegState::Seg(b)) if a == b => SegState::Seg(a),
+            _ => SegState::Conflict,
+        }
+    };
+    let mut val_seg_state: HashMap<(u32, ValueId), SegState> = HashMap::new();
+    let mut slot_seg_state: HashMap<(u32, u32), SegState> = HashMap::new();
     let mut changed = true;
     while changed {
         changed = false;
@@ -285,51 +300,98 @@ pub fn compute_layout(
                         IrInst::AddrGlobal { dst, global } => {
                             if let Some(GlobalLoc::FarSeg { seg, .. }) =
                                 global_locs.get(&(*global as usize))
-                                && val_segs.insert((fid, *dst), *seg) != Some(*seg)
                             {
-                                changed = true;
+                                let next = join_seg(
+                                    val_seg_state.get(&(fid, *dst)).copied(),
+                                    SegState::Seg(*seg),
+                                );
+                                if val_seg_state.insert((fid, *dst), next) != Some(next) {
+                                    changed = true;
+                                }
                             }
                         }
                         IrInst::FieldAddr { dst, base, .. }
-                        | IrInst::IndexAddr { dst, base, .. } => {
-                            if let Some(&seg) = val_segs.get(&(fid, *base))
-                                && val_segs.insert((fid, *dst), seg) != Some(seg)
-                            {
-                                changed = true;
-                            }
-                        }
-                        IrInst::Cast { dst, val, .. } => {
-                            if let Some(&seg) = val_segs.get(&(fid, *val))
-                                && val_segs.insert((fid, *dst), seg) != Some(seg)
-                            {
-                                changed = true;
+                        | IrInst::IndexAddr { dst, base, .. }
+                        | IrInst::Cast { dst, val: base, .. } => {
+                            if let Some(&st) = val_seg_state.get(&(fid, *base)) {
+                                let next = join_seg(val_seg_state.get(&(fid, *dst)).copied(), st);
+                                if val_seg_state.insert((fid, *dst), next) != Some(next) {
+                                    changed = true;
+                                }
                             }
                         }
                         IrInst::Phi { dst, incoming, .. } => {
-                            if let Some(&seg) =
-                                incoming.iter().find_map(|&(_, v)| val_segs.get(&(fid, v)))
-                                && val_segs.insert((fid, *dst), seg) != Some(seg)
-                            {
-                                changed = true;
+                            for &(_, v) in incoming {
+                                if let Some(&st) = val_seg_state.get(&(fid, v)) {
+                                    let next =
+                                        join_seg(val_seg_state.get(&(fid, *dst)).copied(), st);
+                                    if val_seg_state.insert((fid, *dst), next) != Some(next) {
+                                        changed = true;
+                                    }
+                                }
                             }
                         }
                         IrInst::StoreLocal { slot, val, .. } => {
-                            if let Some(&seg) = val_segs.get(&(fid, *val))
-                                && slot_segs.insert((fid, *slot), seg) != Some(seg)
-                            {
-                                changed = true;
+                            if let Some(&st) = val_seg_state.get(&(fid, *val)) {
+                                let next = join_seg(slot_seg_state.get(&(fid, *slot)).copied(), st);
+                                if slot_seg_state.insert((fid, *slot), next) != Some(next) {
+                                    changed = true;
+                                }
                             }
                         }
                         IrInst::LoadLocal { dst, slot, .. } => {
-                            if let Some(&seg) = slot_segs.get(&(fid, *slot))
-                                && val_segs.insert((fid, *dst), seg) != Some(seg)
-                            {
-                                changed = true;
+                            if let Some(&st) = slot_seg_state.get(&(fid, *slot)) {
+                                let next = join_seg(val_seg_state.get(&(fid, *dst)).copied(), st);
+                                if val_seg_state.insert((fid, *dst), next) != Some(next) {
+                                    changed = true;
+                                }
+                            }
+                        }
+                        IrInst::Call { dst, func, args } => {
+                            for (ai, &av) in args.iter().enumerate() {
+                                if let Some(&st) = val_seg_state.get(&(fid, av)) {
+                                    let next = join_seg(
+                                        slot_seg_state.get(&(*func, ai as u32)).copied(),
+                                        st,
+                                    );
+                                    if slot_seg_state.insert((*func, ai as u32), next) != Some(next)
+                                    {
+                                        changed = true;
+                                    }
+                                }
+                            }
+                            if let Some(d) = dst {
+                                let callee = &program.functions[*func as usize];
+                                for cbb in &callee.blocks {
+                                    if let aun_ir::Terminator::Return(Some(rv)) = cbb.term
+                                        && let Some(&st) = val_seg_state.get(&(*func, rv))
+                                    {
+                                        let next =
+                                            join_seg(val_seg_state.get(&(fid, *d)).copied(), st);
+                                        if val_seg_state.insert((fid, *d), next) != Some(next) {
+                                            changed = true;
+                                        }
+                                    }
+                                }
                             }
                         }
                         _ => {}
                     }
                 }
+            }
+        }
+    }
+    let mut val_segs: HashMap<(u32, ValueId), u16> = HashMap::new();
+    for (k, st) in val_seg_state {
+        match st {
+            SegState::Seg(seg) => {
+                val_segs.insert(k, seg);
+            }
+            SegState::Conflict => {
+                return Err(format!(
+                    "conflicting i8086 far segments merged into value v{} in function `{}`",
+                    k.1, program.functions[k.0 as usize].name
+                ));
             }
         }
     }

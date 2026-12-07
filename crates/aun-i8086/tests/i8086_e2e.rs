@@ -189,3 +189,47 @@ fn main() {
         assert_eq!(vm.ram[base + 14], 0x55, "release={release}");
     }
 }
+
+#[test]
+fn i8086_e2e_shift_mask_and_isr_iret() {
+    let src = r#"
+target dos : i8086 {
+    space Code @ 0x0100..0x7FFF;
+    space Ram  @ 0x8000..0xEFFF;
+    stack Main @ 0xF000..0xFFFE;
+    interrupt_controller Pic {
+        disable => asm!("cli");
+        enable  => asm!("sti");
+        source Timer @ vector(0x0020);
+    }
+}
+
+static mut OUT: [u16; 4] @ 0x8200;
+
+#[interrupt(Timer)]
+fn on_timer() {
+    OUT[3] = OUT[3] +% 1u16;
+}
+
+fn shift_u16(x: u16, s: u8) -> u16 {
+    x << (s as u16)
+}
+
+fn main() {
+    OUT[0] = shift_u16(1u16, 4u8);  // 16
+    OUT[1] = shift_u16(1u16, 20u8); // masked: 20 & 15 = 4 -> 16
+}
+"#;
+    let out = compile_src(src, true);
+    assert!(
+        out.asm_listing.contains("iret") && out.asm_listing.contains("push es"),
+        "expected ISR to save registers/ES and return via iret:\n{}",
+        out.asm_listing
+    );
+    let com = out.dos_com.as_ref().expect("expected DOS .COM output");
+    let mut vm = I8086Vm::new_dos_com(com);
+    vm.run(100_000).expect("VM execution failed");
+    assert_eq!(vm.dos_exit_code, Some(0));
+    assert_eq!(vm.read16(0x1000, 0x8200), 16);
+    assert_eq!(vm.read16(0x1000, 0x8202), 16);
+}
