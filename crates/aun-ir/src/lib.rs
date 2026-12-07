@@ -216,6 +216,15 @@ impl IrType {
     }
 
     pub fn byte_size_with_machines(&self, structs: &[StructDef], machines: &[MachineDef]) -> u16 {
+        self.byte_size_with_layout(structs, machines, TargetArch::Z80.data_layout())
+    }
+
+    pub fn byte_size_with_layout(
+        &self,
+        structs: &[StructDef],
+        machines: &[MachineDef],
+        layout: DataLayout,
+    ) -> u16 {
         match self {
             IrType::Unit | IrType::Never => 0,
             IrType::Bool => 1,
@@ -227,20 +236,24 @@ impl IrType {
                 .get(*id as usize)
                 .map(|m| m.total_size)
                 .unwrap_or(2),
-            IrType::Array { elem, len } => elem.byte_size_with_machines(structs, machines) * len,
+            IrType::Array { elem, len } => {
+                elem.byte_size_with_layout(structs, machines, layout) * len
+            }
             IrType::Pool { elem, capacity } => {
                 // Element storage + 1-byte alive bitmap per 8 slots (rounded up)
-                let elem_bytes = elem.byte_size_with_machines(structs, machines) * capacity;
+                let elem_bytes = elem.byte_size_with_layout(structs, machines, layout) * capacity;
                 elem_bytes + capacity.div_ceil(8)
             }
             IrType::Queue { elem, capacity } => {
                 // Ring storage [T; N] + 1-byte head + 1-byte tail
-                let elem_bytes = elem.byte_size_with_machines(structs, machines) * capacity;
+                let elem_bytes = elem.byte_size_with_layout(structs, machines, layout) * capacity;
                 elem_bytes + 2
             }
             IrType::Handle(_) => 1, // Always 1-byte u8 (AD-12)
-            IrType::Ref { .. } | IrType::VolatileRef { .. } | IrType::FnPtr(_) => 2,
-            IrType::Slice { .. } | IrType::ConstSlice(_) => 4,
+            IrType::Ref { .. } | IrType::VolatileRef { .. } | IrType::FnPtr(_) => {
+                layout.pointer_bytes
+            }
+            IrType::Slice { .. } | IrType::ConstSlice(_) => layout.slice_bytes,
         }
     }
 
@@ -694,6 +707,18 @@ pub struct DataLayout {
 }
 
 impl TargetArch {
+    /// All supported target architectures. Used by exhaustive cross-target tests
+    /// so newly added ISAs are automatically verified through [`crate::pipeline::prepare`].
+    pub const ALL: &'static [TargetArch] = &[
+        Self::Z80,
+        Self::Mcs51,
+        Self::Mos6502,
+        Self::Wdc65816,
+        Self::Spc700,
+        Self::M68k,
+        Self::I8086,
+    ];
+
     /// Parses a canonical target architecture name.
     pub fn parse(name: &str) -> Option<Self> {
         match name {
@@ -933,8 +958,129 @@ impl IrProgram {
         id
     }
 
+    pub fn data_layout(&self) -> DataLayout {
+        self.target
+            .as_ref()
+            .map(TargetDef::data_layout)
+            .unwrap_or_else(|| TargetArch::Z80.data_layout())
+    }
+
     pub fn type_size(&self, ty: &IrType) -> u16 {
-        ty.byte_size_with_machines(&self.structs, &self.machines)
+        ty.byte_size_with_layout(&self.structs, &self.machines, self.data_layout())
+    }
+
+    /// Returns `(dst, byte_size)` for any IR instruction that produces a value,
+    /// using this program's target [`DataLayout`]. Comparison `BinOp`s return `1` (bool).
+    pub fn inst_dst_and_size(&self, inst: &IrInst) -> Option<(ValueId, u16)> {
+        let ptr_sz = self.data_layout().pointer_bytes;
+        let slice_sz = self.data_layout().slice_bytes;
+        match inst {
+            IrInst::ConstInt { dst, ty, .. } => Some((*dst, self.type_size(ty))),
+            IrInst::ConstBool { dst, .. } => Some((*dst, 1)),
+            IrInst::FixedInt { dst, base, .. } => Some((*dst, base.byte_size())),
+            IrInst::LoadLocal { dst, ty, .. }
+            | IrInst::LoadPtr { dst, ty, .. }
+            | IrInst::UnOp { dst, ty, .. }
+            | IrInst::Cast { dst, to_ty: ty, .. }
+            | IrInst::Phi { dst, ty, .. } => Some((*dst, self.type_size(ty))),
+            IrInst::BinOp { dst, op, ty, .. } => {
+                let sz = match op {
+                    IrBinOp::Eq
+                    | IrBinOp::Ne
+                    | IrBinOp::Lt
+                    | IrBinOp::Le
+                    | IrBinOp::Gt
+                    | IrBinOp::Ge => 1,
+                    _ => self.type_size(ty),
+                };
+                Some((*dst, sz))
+            }
+            IrInst::AddrLocal { dst, .. }
+            | IrInst::AddrGlobal { dst, .. }
+            | IrInst::AddrFn { dst, .. }
+            | IrInst::FieldAddr { dst, .. }
+            | IrInst::IndexAddr { dst, .. }
+            | IrInst::SlicePtr { dst, .. }
+            | IrInst::PoolElemAddr { dst, .. } => Some((*dst, ptr_sz)),
+            IrInst::MakeSlice { dst, .. } => Some((*dst, slice_sz)),
+            IrInst::SliceLen { dst, .. } => Some((*dst, 2)),
+            IrInst::Call {
+                dst: Some(dst),
+                func,
+                ..
+            } => {
+                let sz = self
+                    .functions
+                    .iter()
+                    .find(|f| f.id == *func)
+                    .map(|f| self.type_size(&f.ret_ty))
+                    .unwrap_or(0);
+                Some((*dst, sz))
+            }
+            IrInst::CallIndirect {
+                dst: Some(dst),
+                sig,
+                ..
+            } => {
+                let sz = sig
+                    .and_then(|sid| self.fn_ptr_sigs.get(sid as usize))
+                    .and_then(|s| s.ret.as_ref())
+                    .map(|(ty, _)| self.type_size(ty))
+                    .unwrap_or(0);
+                Some((*dst, sz))
+            }
+            IrInst::ExternCall {
+                dst: Some(dst),
+                extern_fn,
+                ..
+            } => {
+                let sz = self
+                    .externs
+                    .get(*extern_fn as usize)
+                    .and_then(|e| e.ret.as_ref())
+                    .map(|(ty, _)| self.type_size(ty))
+                    .unwrap_or(0);
+                Some((*dst, sz))
+            }
+            IrInst::StateDispatch {
+                dst: Some(dst),
+                machine_id,
+                method,
+                ..
+            } => {
+                let sz = self
+                    .machines
+                    .get(*machine_id as usize)
+                    .and_then(|m| {
+                        m.states.iter().find_map(|s| {
+                            s.methods.iter().find(|(name, _)| *name == method).and_then(
+                                |(_, fid)| {
+                                    self.functions
+                                        .iter()
+                                        .find(|f| f.id == *fid)
+                                        .map(|f| self.type_size(&f.ret_ty))
+                                },
+                            )
+                        })
+                    })
+                    .unwrap_or(0);
+                Some((*dst, sz))
+            }
+            IrInst::StateTag { dst, .. }
+            | IrInst::PoolAlloc { dst, .. }
+            | IrInst::QueuePush { dst, .. }
+            | IrInst::QueuePop { dst, .. }
+            | IrInst::QueueIsEmpty { dst, .. }
+            | IrInst::QueueLen { dst, .. }
+            | IrInst::PortIn { dst, .. }
+            | IrInst::PortBitIn { dst, .. }
+            | IrInst::BcdCompare { dst, .. }
+            | IrInst::BcdChain { dst, .. }
+            | IrInst::BcdChainConst { dst: Some(dst), .. }
+            | IrInst::BcdShiftByte { dst, .. } => Some((*dst, 1)),
+            IrInst::BcdByte { dst, .. } => Some((*dst, 2)),
+            _ => None,
+        }
     }
 
     /// Returns `true` if `func` is a hardware ISR (`#[interrupt]`) or C-side ISR entry (`#[isr_entry]`).

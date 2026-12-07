@@ -77,6 +77,24 @@ impl InlinePolicy {
             max_inline_rounds: 3,
         }
     }
+
+    /// 16/32-bit targets (M68k, i8086) with generous ROM/RAM budgets and higher call overhead.
+    pub const fn wide_16_32bit() -> Self {
+        Self {
+            max_single_caller_insts: 96,
+            max_hot_single_caller_insts: 180,
+            max_tiny_leaf_insts: 10,
+            max_hot_leaf_helper_insts: 96,
+            max_hot_nonleaf_helper_insts: 48,
+            max_hot_leaf_total_dup_insts: 360,
+            max_hot_nonleaf_total_dup_insts: 160,
+            max_small_hot_leaf_partial_insts: 80,
+            max_ref_mismatch_insts: 24,
+            max_caller_insts_after_inline: 800,
+            max_hot_caller_insts_after_inline: 1000,
+            max_inline_rounds: 4,
+        }
+    }
 }
 
 impl Default for InlinePolicy {
@@ -104,6 +122,11 @@ pub struct OptConfig {
     pub excluded_private_fns: Vec<u32>,
     /// Use `assert!` conditions as VRP optimization assumptions (trapping in debug/test).
     pub assertions_enabled: bool,
+    /// Pack multiple `bool` locals into bitmask `u8` storage (useful on tight 8-bit RAM budgets;
+    /// disabled on 16/32-bit targets with ample RAM).
+    pub pack_bool_locals: bool,
+    /// Target pointer and slice sizes used by memory alias / overlap analyses.
+    pub data_layout: DataLayout,
 }
 
 impl OptConfig {
@@ -119,6 +142,8 @@ impl OptConfig {
             excluded_private_globals: Vec::new(),
             excluded_private_fns: Vec::new(),
             assertions_enabled: true,
+            pack_bool_locals: true,
+            data_layout: TargetArch::Z80.data_layout(),
         }
     }
 
@@ -134,6 +159,8 @@ impl OptConfig {
             excluded_private_globals: Vec::new(),
             excluded_private_fns: Vec::new(),
             assertions_enabled: true,
+            pack_bool_locals: true,
+            data_layout: TargetArch::Mcs51.data_layout(),
         }
     }
 
@@ -149,16 +176,91 @@ impl OptConfig {
             excluded_private_globals: Vec::new(),
             excluded_private_fns: Vec::new(),
             assertions_enabled: true,
+            pack_bool_locals: true,
+            data_layout: TargetArch::Mos6502.data_layout(),
+        }
+    }
+
+    pub const fn wdc65816() -> Self {
+        Self {
+            rematerialize_local_loads: false,
+            demote_cross_block_ssa: false,
+            reduce_u8_pow2_mul_div: true,
+            enable_osr_u8: true,
+            inline_policy: InlinePolicy::mcs51(),
+            keep_test_roots: false,
+            prove_private_globals: true,
+            excluded_private_globals: Vec::new(),
+            excluded_private_fns: Vec::new(),
+            assertions_enabled: true,
+            pack_bool_locals: true,
+            data_layout: TargetArch::Wdc65816.data_layout(),
+        }
+    }
+
+    pub const fn spc700() -> Self {
+        Self {
+            rematerialize_local_loads: false,
+            demote_cross_block_ssa: false,
+            // SPC700 MUL YA (9c+setup) / DIV YA, X (12c+setup) are slower than shifts/masks.
+            reduce_u8_pow2_mul_div: true,
+            enable_osr_u8: true,
+            inline_policy: InlinePolicy::mcs51(),
+            keep_test_roots: false,
+            prove_private_globals: true,
+            excluded_private_globals: Vec::new(),
+            excluded_private_fns: Vec::new(),
+            assertions_enabled: true,
+            pack_bool_locals: true,
+            data_layout: TargetArch::Spc700.data_layout(),
+        }
+    }
+
+    pub const fn m68k() -> Self {
+        Self {
+            rematerialize_local_loads: false,
+            demote_cross_block_ssa: false,
+            // M68k MULU (38-70c) / DIVU (76-140c) strongly prefer shifts and OSR.
+            reduce_u8_pow2_mul_div: true,
+            enable_osr_u8: true,
+            inline_policy: InlinePolicy::wide_16_32bit(),
+            keep_test_roots: false,
+            prove_private_globals: true,
+            excluded_private_globals: Vec::new(),
+            excluded_private_fns: Vec::new(),
+            assertions_enabled: true,
+            pack_bool_locals: false,
+            data_layout: TargetArch::M68k.data_layout(),
+        }
+    }
+
+    pub const fn i8086() -> Self {
+        Self {
+            rematerialize_local_loads: false,
+            demote_cross_block_ssa: false,
+            // 8086 MUL r8 (70-77c) / DIV r8 (80-90c) strongly prefer shifts and OSR.
+            reduce_u8_pow2_mul_div: true,
+            enable_osr_u8: true,
+            inline_policy: InlinePolicy::wide_16_32bit(),
+            keep_test_roots: false,
+            prove_private_globals: true,
+            excluded_private_globals: Vec::new(),
+            excluded_private_fns: Vec::new(),
+            assertions_enabled: true,
+            pack_bool_locals: false,
+            data_layout: TargetArch::I8086.data_layout(),
         }
     }
 
     pub const fn for_arch(arch: TargetArch) -> Self {
         match arch {
             TargetArch::Z80 => Self::z80(),
-            TargetArch::Mcs51 | TargetArch::Spc700 | TargetArch::M68k | TargetArch::I8086 => {
-                Self::mcs51()
-            }
-            TargetArch::Mos6502 | TargetArch::Wdc65816 => Self::mos6502(),
+            TargetArch::Mcs51 => Self::mcs51(),
+            TargetArch::Mos6502 => Self::mos6502(),
+            TargetArch::Wdc65816 => Self::wdc65816(),
+            TargetArch::Spc700 => Self::spc700(),
+            TargetArch::M68k => Self::m68k(),
+            TargetArch::I8086 => Self::i8086(),
         }
     }
 
@@ -192,6 +294,9 @@ pub fn optimize_program(program: &mut IrProgram) {
 
 /// Optimizes all functions in `program` in-place with an explicit `OptConfig`.
 pub fn optimize_program_with_config(program: &mut IrProgram, cfg: &OptConfig) {
+    let mut cfg = cfg.clone();
+    cfg.data_layout = program.data_layout();
+    let cfg = &cfg;
     for func in &mut program.functions {
         optimize_function_with_config(func, cfg);
     }
@@ -263,7 +368,7 @@ pub fn optimize_function_with_config(func: &mut IrFunction, cfg: &OptConfig) {
     run_cleanup_loop(func, cfg);
     optimize_function_ssa_with_config(func, cfg);
     run_cleanup_loop(func, cfg);
-    if pack_bool_locals(func) {
+    if cfg.pack_bool_locals && pack_bool_locals(func) {
         run_cleanup_loop(func, cfg);
     }
 }
@@ -278,7 +383,7 @@ pub(crate) fn run_cleanup_loop(func: &mut IrFunction, cfg: &OptConfig) {
         changed |= narrow_zero_extended_locals(func);
         changed |= simplify_cfg(func);
         changed |= forward_and_coalesce_locals(func);
-        changed |= forward_memory_loads(func);
+        changed |= forward_memory_loads(func, cfg.data_layout);
         changed |= dce(func);
         changed |= eliminate_dead_local_cycles(func);
         if !changed {

@@ -588,6 +588,7 @@ pub(super) fn eliminate_redundant_reg_reloads(
     let mut cur_fn_prefix: Option<String> = None;
     let mut reachable = true;
     let mut in_volatile = false;
+    let mut in_asm = false;
 
     let mut i = 0usize;
     while i < lines.len() {
@@ -600,6 +601,12 @@ pub(super) fn eliminate_redundant_reg_reloads(
                 } else if t == Some(LirRegion::VolatileEnd) {
                     cache.clear();
                     in_volatile = false;
+                } else if t == Some(LirRegion::AsmBegin) {
+                    cache.clear();
+                    in_asm = true;
+                } else if t == Some(LirRegion::AsmEnd) {
+                    cache.clear();
+                    in_asm = false;
                 }
                 out.push(lines[i].clone());
                 i += 1;
@@ -642,7 +649,7 @@ pub(super) fn eliminate_redundant_reg_reloads(
                 i += 1;
             }
             RuleKind::Inst { mnemonic, ops, .. } => {
-                if in_volatile {
+                if in_volatile || in_asm || lines[i].inline_asm {
                     cache.clear();
                     out.push(lines[i].clone());
                     i += 1;

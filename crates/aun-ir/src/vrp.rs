@@ -499,7 +499,8 @@ pub fn vrp_with_assertions(func: &mut IrFunction, assertions_enabled: bool) -> b
     let mut block_out_env: Vec<HashMap<ValueId, Interval>> = vec![HashMap::new(); n];
     let mut visited_block = vec![false; n];
 
-    for iter in 0..8 {
+    let mut converged = false;
+    for iter in 0..16 {
         let mut changed = false;
         for &bi in cfg.rpo_indices() {
             let bb = &func.blocks[bi];
@@ -620,8 +621,12 @@ pub fn vrp_with_assertions(func: &mut IrFunction, assertions_enabled: bool) -> b
             }
         }
         if !changed {
+            converged = true;
             break;
         }
+    }
+    if !converged {
+        return false;
     }
 
     // 2. Rewrite pass using the converged per-block entry intervals.

@@ -109,29 +109,45 @@ pub fn rotate_counted_loops(func: &mut IrFunction) -> bool {
             continue;
         }
 
-        // Check whether any SSA value defined inside `header` is used outside `header`.
-        let mut hdr_defs: HashSet<ValueId> = HashSet::new();
+        // Distinguish two uses of header-defined SSA values outside `header`:
+        // - `hdr_any_used_outside`: any value (including constants) used outside `header`;
+        //   forbids deleting `header` via `preheader -> then_bb`.
+        // - `hdr_nonconst_used_outside`: any non-constant value (e.g. `LoadLocal`) used
+        //   outside `header`; forbids rotating the backedge past `header` because subsequent
+        //   iterations would read stale values from iteration 0.
+        let mut hdr_all_defs: HashSet<ValueId> = HashSet::new();
+        let mut hdr_nonconst_defs: HashSet<ValueId> = HashSet::new();
         for inst in &func.blocks[hdr_idx].insts {
             if let Some(d) = inst.dst() {
-                hdr_defs.insert(d);
+                hdr_all_defs.insert(d);
+                if !matches!(inst, IrInst::ConstInt { .. } | IrInst::ConstBool { .. }) {
+                    hdr_nonconst_defs.insert(d);
+                }
             }
         }
-        let mut hdr_used_outside = false;
+        let mut hdr_any_used_outside = false;
+        let mut hdr_nonconst_used_outside = false;
         for bb in &func.blocks {
             if bb.id == header {
                 continue;
             }
             for inst in &bb.insts {
                 inst.for_each_use(|v| {
-                    if hdr_defs.contains(&v) {
-                        hdr_used_outside = true;
+                    if hdr_all_defs.contains(&v) {
+                        hdr_any_used_outside = true;
+                    }
+                    if hdr_nonconst_defs.contains(&v) {
+                        hdr_nonconst_used_outside = true;
                     }
                 });
             }
             match bb.term {
                 Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
-                    if hdr_defs.contains(&v) {
-                        hdr_used_outside = true;
+                    if hdr_all_defs.contains(&v) {
+                        hdr_any_used_outside = true;
+                    }
+                    if hdr_nonconst_defs.contains(&v) {
+                        hdr_nonconst_used_outside = true;
                     }
                 }
                 _ => {}
@@ -140,7 +156,7 @@ pub fn rotate_counted_loops(func: &mut IrFunction) -> bool {
 
         let hdr_insts = &func.blocks[hdr_idx].insts;
         let mut entry_ok = false;
-        if !hdr_used_outside {
+        if !hdr_any_used_outside {
             let mut consts: HashMap<ValueId, i64> = HashMap::new();
             for bb in &func.blocks {
                 for inst in &bb.insts {
@@ -175,8 +191,8 @@ pub fn rotate_counted_loops(func: &mut IrFunction) -> bool {
                 };
             }
         }
-        let should_rotate =
-            (!hdr_used_outside && entry_ok) || (hdr_insts.len() <= 3 && body.len() <= 3);
+        let should_rotate = !hdr_nonconst_used_outside
+            && ((!hdr_any_used_outside && entry_ok) || (hdr_insts.len() <= 3 && body.len() <= 3));
         if !should_rotate {
             continue;
         }
@@ -202,7 +218,7 @@ pub fn rotate_counted_loops(func: &mut IrFunction) -> bool {
             else_bb,
         };
 
-        if !hdr_used_outside && entry_ok {
+        if !hdr_any_used_outside && entry_ok {
             func.blocks[pre_idx].term = Terminator::Goto(then_bb);
             if let Some(bound) = func.loop_bounds.remove(&header) {
                 func.loop_bounds.entry(then_bb).or_insert(bound);

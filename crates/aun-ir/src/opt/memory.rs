@@ -386,11 +386,11 @@ pub(super) enum MemBase {
     Local(u32),
 }
 
-pub(super) fn scalar_mem_size(ty: &IrType) -> u16 {
+pub(super) fn scalar_mem_size(ty: &IrType, layout: DataLayout) -> u16 {
     match ty {
         IrType::Bool | IrType::Handle(_) => 1,
         IrType::Int(it) | IrType::Fixed { base: it, .. } => it.byte_size(),
-        IrType::Ref { .. } | IrType::VolatileRef { .. } | IrType::FnPtr(_) => 2,
+        IrType::Ref { .. } | IrType::VolatileRef { .. } | IrType::FnPtr(_) => layout.pointer_bytes,
         _ => 0,
     }
 }
@@ -401,7 +401,7 @@ pub(super) fn mem_ranges_overlap(o0: u16, s0: u16, o1: u16, s1: u16) -> bool {
 
 /// Scalar store-to-load forwarding and redundant load elimination on `AddrGlobal`/`AddrLocal`
 /// derived pointers. Never caches raw `ConstInt` pointers, preserving MMIO semantics.
-pub(super) fn forward_memory_loads(func: &mut IrFunction) -> bool {
+pub(super) fn forward_memory_loads(func: &mut IrFunction, layout: DataLayout) -> bool {
     if func.blocks.is_empty() {
         return false;
     }
@@ -513,7 +513,7 @@ pub(super) fn forward_memory_loads(func: &mut IrFunction) -> bool {
                     ty,
                     volatile,
                 } => {
-                    let sz = scalar_mem_size(ty);
+                    let sz = scalar_mem_size(ty, layout);
                     if sz > 0
                         && let Some(&(base, off)) = ptr_map.get(addr)
                     {
@@ -538,7 +538,7 @@ pub(super) fn forward_memory_loads(func: &mut IrFunction) -> bool {
                     ty,
                     volatile,
                 } => {
-                    let sz = scalar_mem_size(ty);
+                    let sz = scalar_mem_size(ty, layout);
                     if sz > 0
                         && let Some(&(base, off)) = ptr_map.get(addr)
                     {
@@ -562,6 +562,9 @@ pub(super) fn forward_memory_loads(func: &mut IrFunction) -> bool {
                             )
                         });
                     }
+                }
+                IrInst::StoreLocal { slot, .. } => {
+                    state.retain(|&(b, _), _| b != MemBase::Local(*slot));
                 }
                 IrInst::BcdRight { .. }
                 | IrInst::BcdFromInt { .. }
