@@ -1,4 +1,3 @@
-use super::super::inst::{eval_inst_possible_bits, type_possible_mask};
 use super::super::{BitPackAction, U8PackTerm, fmt_uchiguri_mem};
 use crate::analysis::{count_val_uses, is_signed_ty};
 use crate::lir::builder as b;
@@ -1044,103 +1043,7 @@ pub(super) fn can_use_direct_djnz(
     true
 }
 
-pub(super) fn compute_fn_possible_bits(
-    program: &IrProgram,
-    func: &IrFunction,
-    visit_order: &[usize],
-    fn_consts: &HashMap<ValueId, i64>,
-    u8_bound_vals: &HashSet<ValueId>,
-) -> (HashMap<ValueId, u16>, HashMap<SlotId, u16>, HashSet<SlotId>) {
-    let mut addr_taken_locals: HashSet<SlotId> = HashSet::new();
-    let mut slot_has_store: HashSet<SlotId> = HashSet::new();
-    let mut defined_vals: HashSet<ValueId> = HashSet::new();
-    for bb in &func.blocks {
-        for inst in &bb.insts {
-            if let Some(d) = inst.dst() {
-                defined_vals.insert(d);
-            }
-            match inst {
-                IrInst::AddrLocal { slot, .. } => {
-                    addr_taken_locals.insert(*slot);
-                }
-                IrInst::StoreLocal { slot, .. } => {
-                    slot_has_store.insert(*slot);
-                }
-                _ => {}
-            }
-        }
-    }
-
-    let mut val_bits: HashMap<ValueId, u16> = HashMap::new();
-    let mut slot_bits: HashMap<SlotId, u16> = HashMap::new();
-
-    for _ in 0..16 {
-        let mut changed = false;
-        for &bi in visit_order {
-            let bb = &func.blocks[bi];
-            for inst in &bb.insts {
-                if let IrInst::StoreLocal { slot, val, ty } = inst {
-                    if !addr_taken_locals.contains(slot)
-                        && (*slot as usize) >= func.param_count
-                        && let Some(mask) = type_possible_mask(program, ty)
-                    {
-                        let vb = val_bits.get(val).copied().unwrap_or_else(|| {
-                            if defined_vals.contains(val) {
-                                0
-                            } else {
-                                0xFFFF
-                            }
-                        }) & mask;
-                        let entry = slot_bits.entry(*slot).or_insert(0);
-                        let merged = *entry | vb;
-                        if merged != *entry {
-                            *entry = merged;
-                            changed = true;
-                        }
-                    }
-                    continue;
-                }
-                let Some(dst) = inst.dst() else {
-                    continue;
-                };
-                let b = eval_inst_possible_bits(
-                    program,
-                    inst,
-                    u8_bound_vals,
-                    |v| fn_consts.get(&v).copied(),
-                    |v| {
-                        val_bits
-                            .get(&v)
-                            .copied()
-                            .unwrap_or_else(|| if defined_vals.contains(&v) { 0 } else { 0xFFFF })
-                    },
-                    |slot, ty| {
-                        let mask = type_possible_mask(program, ty)?;
-                        if !addr_taken_locals.contains(&slot)
-                            && (slot as usize) >= func.param_count
-                            && slot_has_store.contains(&slot)
-                        {
-                            Some(slot_bits.get(&slot).copied().unwrap_or(0) & mask)
-                        } else {
-                            Some(mask)
-                        }
-                    },
-                )
-                .unwrap_or(0xFFFF);
-                let prev = val_bits.get(&dst).copied();
-                if prev != Some(b) {
-                    val_bits.insert(dst, b);
-                    changed = true;
-                }
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-
-    (val_bits, slot_bits, addr_taken_locals)
-}
+pub(super) use aun_ir::known_bits::compute_fn_possible_bits;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn only_folded_consts_between(

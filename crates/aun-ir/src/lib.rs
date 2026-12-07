@@ -1,19 +1,24 @@
 //! Target-independent intermediate representation (`aun-ir`) and middle-end passes.
 
 pub mod bcd;
+pub mod call_graph;
 pub mod cfg;
+pub mod checks;
 pub mod finite;
 pub mod gvn;
 pub mod inline;
+pub mod known_bits;
 pub mod licm;
 pub mod loop_opt;
 pub mod opt;
 pub mod osr;
 pub mod outline;
+pub mod overlay;
 pub mod sccp;
 pub mod slice_params;
 pub mod specialize;
 pub mod ssa;
+pub mod switch_detect;
 pub mod tabulate;
 pub mod verify;
 pub mod vrp;

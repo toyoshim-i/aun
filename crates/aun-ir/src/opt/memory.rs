@@ -621,3 +621,144 @@ pub(super) fn forward_memory_loads(func: &mut IrFunction, layout: DataLayout) ->
 
     changed
 }
+
+#[cfg(test)]
+mod soundness_tests {
+    use super::*;
+
+    fn make_fn(
+        locals: Vec<LocalSlot>,
+        ret_ty: IrType,
+        blocks: Vec<BasicBlock>,
+        next_val: ValueId,
+    ) -> IrFunction {
+        IrFunction {
+            id: 0,
+            name: "f".into(),
+            is_pub: false,
+            inline_hint: InlineHint::Auto,
+            is_hot: false,
+            branch_hints: HashMap::new(),
+            param_count: 0,
+            locals,
+            ret_ty,
+            is_test: false,
+            expected_panic: None,
+            is_reentrant: false,
+            interrupt_source: None,
+            isr_using: None,
+            requires_banks: vec![],
+            requires_di: false,
+            overlay_state: None,
+            owner_state: None,
+            mock_target: None,
+            export_name: None,
+            cycle_budget: None,
+            loop_bounds: HashMap::new(),
+            blocks,
+            next_val,
+        }
+    }
+
+    #[test]
+    fn forward_memory_loads_invalidates_addr_local_on_store_local() {
+        let u8t = IrType::Int(IntType::U8);
+        let mut func = make_fn(
+            vec![LocalSlot {
+                id: 0,
+                name: "x".into(),
+                ty: u8t.clone(),
+                mutable: true,
+            }],
+            u8t.clone(),
+            vec![BasicBlock {
+                id: 0,
+                insts: vec![
+                    IrInst::ConstInt {
+                        dst: 0,
+                        ty: u8t.clone(),
+                        val: 1,
+                    },
+                    IrInst::ConstInt {
+                        dst: 1,
+                        ty: u8t.clone(),
+                        val: 2,
+                    },
+                    IrInst::AddrLocal { dst: 2, slot: 0 },
+                    IrInst::StorePtr {
+                        addr: 2,
+                        val: 0,
+                        ty: u8t.clone(),
+                        volatile: false,
+                    },
+                    IrInst::StoreLocal {
+                        slot: 0,
+                        val: 1,
+                        ty: u8t.clone(),
+                    },
+                    IrInst::LoadPtr {
+                        dst: 3,
+                        addr: 2,
+                        ty: u8t.clone(),
+                        volatile: false,
+                    },
+                ],
+                term: Terminator::Return(Some(3)),
+            }],
+            4,
+        );
+        assert!(
+            !forward_memory_loads(&mut func, TargetArch::Z80.data_layout()),
+            "LoadPtr after direct StoreLocal to the same slot must not forward stale pre-store value"
+        );
+        assert!(matches!(func.blocks[0].term, Terminator::Return(Some(3))));
+    }
+
+    #[test]
+    fn forward_memory_loads_respects_m68k_4byte_pointer_overlap() {
+        let u8t = IrType::Int(IntType::U8);
+        let ptr_ty = IrType::Ref {
+            mutable: false,
+            inner: Box::new(u8t.clone()),
+        };
+        let mut func = make_fn(
+            vec![],
+            u8t.clone(),
+            vec![BasicBlock {
+                id: 0,
+                insts: vec![
+                    IrInst::AddrGlobal { dst: 0, global: 0 },
+                    IrInst::FieldAddr {
+                        dst: 1,
+                        base: 0,
+                        byte_offset: 2,
+                    },
+                    IrInst::LoadPtr {
+                        dst: 2,
+                        addr: 1,
+                        ty: u8t.clone(),
+                        volatile: false,
+                    },
+                    IrInst::StorePtr {
+                        addr: 0,
+                        val: 0,
+                        ty: ptr_ty,
+                        volatile: false,
+                    },
+                    IrInst::LoadPtr {
+                        dst: 3,
+                        addr: 1,
+                        ty: u8t.clone(),
+                        volatile: false,
+                    },
+                ],
+                term: Terminator::Return(Some(3)),
+            }],
+            4,
+        );
+        assert!(
+            !forward_memory_loads(&mut func, TargetArch::M68k.data_layout()),
+            "4-byte pointer StorePtr at offset 0 must invalidate cached byte load at offset 2 on M68k"
+        );
+    }
+}

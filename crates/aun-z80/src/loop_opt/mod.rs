@@ -4,17 +4,14 @@
 //! Z80-specific MIR passes (IX displacement coalescing, div/rem colocation, Z80 regalloc slot
 //! promotion, and cross-block rematerialization).
 
-mod z80_passes;
-
 #[cfg(test)]
 mod tests;
 
 pub use aun_ir::loop_opt::*;
 use aun_ir::*;
-pub use z80_passes::*;
 
-/// Z80-specific MIR pre-codegen passes.
-fn optimize_z80_specific_mir(program: &mut IrProgram) {
+/// Z80-configured MIR pre-codegen passes (implemented in `aun_ir::loop_opt`).
+pub(crate) fn optimize_z80_specific_mir(program: &mut IrProgram, is_release: bool) {
     let structs = &program.structs;
     let machines = &program.machines;
     let globals = &program.globals;
@@ -29,7 +26,7 @@ fn optimize_z80_specific_mir(program: &mut IrProgram) {
         if func.blocks.is_empty() {
             continue;
         }
-        if coalesce_sibling_static_index_addrs(func) {
+        if coalesce_sibling_static_index_addrs_with_policy(func, 127, !is_release) {
             aun_ir::loop_opt::schedule_loads_near_use_with_context(
                 func, structs, machines, globals, externs,
             );
@@ -40,8 +37,8 @@ fn optimize_z80_specific_mir(program: &mut IrProgram) {
     }
 }
 
-/// Entry point for all Z80 pre-codegen MIR optimizations: common group first, then Z80-specific.
+/// Entry point for all Z80 pre-codegen MIR optimizations: common group first, then Z80-configured.
 pub fn optimize_z80_program(program: &mut IrProgram, is_release: bool) {
     aun_ir::loop_opt::optimize_common_mir_loops(program, is_release);
-    optimize_z80_specific_mir(program);
+    optimize_z80_specific_mir(program, is_release);
 }

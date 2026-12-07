@@ -270,7 +270,7 @@ impl<'a> Codegen<'a> {
             std::collections::HashSet::new();
 
         // Pre-scan CFG for dense u8 match/switch chains (>= 6 arms, span <= 85, density >= 50%)
-        // to lower directly into O(1) `jmp @a+dptr` jump tables (#219).
+        // via shared `aun_ir::switch_detect` to lower directly into O(1) `jmp @a+dptr` tables (#219).
         struct JumpTable {
             cond_idx: usize,
             scrutinee_loc: SlotRegion,
@@ -278,222 +278,59 @@ impl<'a> Codegen<'a> {
             default_bb: BlockId,
             targets: Vec<BlockId>,
         }
-        let mut val_load_slot: HashMap<ValueId, SlotId> = HashMap::new();
-        let mut val_store_slot: HashMap<ValueId, SlotId> = HashMap::new();
-        for b in &func.blocks {
-            for inst in &b.insts {
-                match inst {
-                    IrInst::LoadLocal { dst, slot, .. } => {
-                        val_load_slot.insert(*dst, *slot);
-                    }
-                    IrInst::StoreLocal { slot, val, .. } => {
-                        val_store_slot.insert(*val, *slot);
-                    }
-                    _ => {}
-                }
-            }
-        }
+        let detected_switches = aun_ir::switch_detect::detect_dense_u8_switches(
+            self.program,
+            func,
+            order,
+            &const_vals,
+            &use_counts,
+            &pred_counts,
+            &bid_to_idx,
+            6,
+            85,
+            is_side_effect,
+            |head_bb, ci0, scrut_val| {
+                let scrut_loc = self.val_loc(fid, scrut_val);
+                let bb0 = &func.blocks[bid_to_idx[&head_bb]];
+                !bb0.insts[ci0 + 1..].iter().any(|inst| {
+                    inst.dst().is_some_and(|d| {
+                        let Some(&dloc) = self.layout.val_locs.get(&(fid, d)) else {
+                            return false;
+                        };
+                        let dsz = self.val_size_or(fid, d, 1);
+                        match (scrut_loc, dloc) {
+                            (SlotRegion::Data(va), SlotRegion::Data(da))
+                            | (SlotRegion::IData(va), SlotRegion::IData(da)) => {
+                                (va as u16) >= (da as u16) && (va as u16) < (da as u16) + dsz
+                            }
+                            (SlotRegion::XData(va), SlotRegion::XData(da)) => {
+                                va >= da && va < da + dsz
+                            }
+                            _ => false,
+                        }
+                    })
+                })
+            },
+            |dst| {
+                !(const_mem_needed.contains(&dst) && use_counts.get(&dst).copied().unwrap_or(0) > 1)
+            },
+        );
         let mut jump_table_at: HashMap<BlockId, JumpTable> = HashMap::new();
         let mut skip_blocks: std::collections::HashSet<BlockId> = std::collections::HashSet::new();
-        for &bb_idx in order {
-            let bb0 = &func.blocks[bb_idx];
-            if skip_blocks.contains(&bb0.id) {
-                continue;
+        for sw in detected_switches {
+            for b_id in sw.absorbed_blocks {
+                skip_blocks.insert(b_id);
             }
-            let Terminator::Branch {
-                cond,
-                then_bb,
-                else_bb,
-            } = bb0.term
-            else {
-                continue;
-            };
-            if use_counts.get(&cond).copied().unwrap_or(0) != 1 {
-                continue;
-            }
-            let mut cond_idx = None;
-            let mut clean = true;
-            for i in (0..bb0.insts.len()).rev() {
-                if bb0.insts[i].dst() == Some(cond) {
-                    cond_idx = Some(i);
-                    break;
-                }
-                if is_side_effect(&bb0.insts[i]) {
-                    clean = false;
-                    break;
-                }
-            }
-            let Some(ci0) = cond_idx else { continue };
-            if !clean {
-                continue;
-            }
-            let IrInst::BinOp {
-                op: op0 @ (IrBinOp::Eq | IrBinOp::Ne),
-                lhs: lhs0,
-                rhs: rhs0,
-                ty: ty0,
-                ..
-            } = &bb0.insts[ci0]
-            else {
-                continue;
-            };
-            if self.program.type_size(ty0) != 1 {
-                continue;
-            }
-            let Some((scrut_val, k0)) = (match (const_vals.get(lhs0), const_vals.get(rhs0)) {
-                (None, Some(&c)) if (0..=255).contains(&c) => Some((*lhs0, c as u8)),
-                (Some(&c), None) if (0..=255).contains(&c) => Some((*rhs0, c as u8)),
-                _ => None,
-            }) else {
-                continue;
-            };
-            let scrut_loc = self.val_loc(fid, scrut_val);
-            let scrut_clobbered = bb0.insts[ci0 + 1..].iter().any(|inst| {
-                inst.dst().is_some_and(|d| {
-                    let Some(&dloc) = self.layout.val_locs.get(&(fid, d)) else {
-                        return false;
-                    };
-                    let dsz = self.val_size_or(fid, d, 1);
-                    match (scrut_loc, dloc) {
-                        (SlotRegion::Data(va), SlotRegion::Data(da))
-                        | (SlotRegion::IData(va), SlotRegion::IData(da)) => {
-                            (va as u16) >= (da as u16) && (va as u16) < (da as u16) + dsz
-                        }
-                        (SlotRegion::XData(va), SlotRegion::XData(da)) => va >= da && va < da + dsz,
-                        _ => false,
-                    }
-                })
-            });
-            if scrut_clobbered {
-                continue;
-            }
-            let scrut_slot = val_load_slot
-                .get(&scrut_val)
-                .or_else(|| val_store_slot.get(&scrut_val))
-                .copied();
-            let (arm0, mut cur_next) = if *op0 == IrBinOp::Eq {
-                (then_bb, else_bb)
-            } else {
-                (else_bb, then_bb)
-            };
-            let mut arms: Vec<(u8, BlockId)> = vec![(k0, arm0)];
-            let mut absorbed: Vec<BlockId> = Vec::new();
-            let mut visited: std::collections::HashSet<BlockId> = std::collections::HashSet::new();
-            visited.insert(bb0.id);
-
-            while pred_counts.get(&cur_next).copied().unwrap_or(0) == 1
-                && !visited.contains(&cur_next)
-                && let Some(&cidx) = bid_to_idx.get(&cur_next)
-            {
-                let cbb = &func.blocks[cidx];
-                let Terminator::Branch {
-                    cond: c_cond,
-                    then_bb: c_then,
-                    else_bb: c_else,
-                } = cbb.term
-                else {
-                    break;
-                };
-                if use_counts.get(&c_cond).copied().unwrap_or(0) != 1 {
-                    break;
-                }
-                let mut c_cmp: Option<(IrBinOp, ValueId, ValueId)> = None;
-                let mut c_ok = true;
-                for inst in &cbb.insts {
-                    match inst {
-                        IrInst::ConstInt { dst, .. } | IrInst::ConstBool { dst, .. } => {
-                            if const_mem_needed.contains(dst)
-                                && use_counts.get(dst).copied().unwrap_or(0) > 1
-                            {
-                                c_ok = false;
-                                break;
-                            }
-                        }
-                        IrInst::LoadLocal { dst, slot, .. } => {
-                            if scrut_slot != Some(*slot)
-                                || use_counts.get(dst).copied().unwrap_or(0) != 1
-                            {
-                                c_ok = false;
-                                break;
-                            }
-                        }
-                        IrInst::BinOp {
-                            dst,
-                            op: op @ (IrBinOp::Eq | IrBinOp::Ne),
-                            lhs,
-                            rhs,
-                            ty,
-                            ..
-                        } if *dst == c_cond && self.program.type_size(ty) == 1 => {
-                            c_cmp = Some((*op, *lhs, *rhs));
-                        }
-                        _ => {
-                            c_ok = false;
-                            break;
-                        }
-                    }
-                }
-                let Some((cop, clhs, crhs)) = c_cmp else {
-                    break;
-                };
-                if !c_ok {
-                    break;
-                }
-                let Some((c_scrut, ck)) = (match (const_vals.get(&clhs), const_vals.get(&crhs)) {
-                    (None, Some(&c)) if (0..=255).contains(&c) => Some((clhs, c as u8)),
-                    (Some(&c), None) if (0..=255).contains(&c) => Some((crhs, c as u8)),
-                    _ => None,
-                }) else {
-                    break;
-                };
-                let same_scrut = c_scrut == scrut_val
-                    || (scrut_slot.is_some() && val_load_slot.get(&c_scrut).copied() == scrut_slot);
-                if !same_scrut {
-                    break;
-                }
-                let (c_arm, next_after) = if cop == IrBinOp::Eq {
-                    (c_then, c_else)
-                } else {
-                    (c_else, c_then)
-                };
-                visited.insert(cur_next);
-                absorbed.push(cur_next);
-                arms.push((ck, c_arm));
-                cur_next = next_after;
-            }
-
-            let mut dedup: Vec<(u8, BlockId)> = Vec::new();
-            let mut seen_vals = [false; 256];
-            for (v, arm) in arms {
-                if !seen_vals[v as usize] {
-                    seen_vals[v as usize] = true;
-                    dedup.push((v, arm));
-                }
-            }
-            if dedup.len() >= 6 {
-                let min_v = dedup.iter().map(|&(v, _)| v).min().unwrap();
-                let max_v = dedup.iter().map(|&(v, _)| v).max().unwrap();
-                let span = (max_v as usize - min_v as usize) + 1;
-                if span <= 85 && dedup.len() * 2 >= span {
-                    let mut targets = vec![cur_next; span];
-                    for (v, arm) in dedup {
-                        targets[(v - min_v) as usize] = arm;
-                    }
-                    for b_id in absorbed {
-                        skip_blocks.insert(b_id);
-                    }
-                    jump_table_at.insert(
-                        bb0.id,
-                        JumpTable {
-                            cond_idx: ci0,
-                            scrutinee_loc: scrut_loc,
-                            min_v,
-                            default_bb: cur_next,
-                            targets,
-                        },
-                    );
-                }
-            }
+            jump_table_at.insert(
+                sw.head_bb,
+                JumpTable {
+                    cond_idx: sw.cond_idx,
+                    scrutinee_loc: self.val_loc(fid, sw.scrutinee_val),
+                    min_v: sw.min_v,
+                    default_bb: sw.default_bb,
+                    targets: sw.targets,
+                },
+            );
         }
 
         let shared_isr_exit = is_isr

@@ -1,16 +1,27 @@
-//! Z80-specific MIR pre-codegen passes (IX displacement coalescing, div/rem
-//! colocation, Z80 regalloc slot promotion, and cross-block rematerialization).
+//! Target-parameterizable MIR pre-codegen passes (sibling indexed-address
+//! displacement coalescing, div/rem colocation, multi-use SSA slot promotion,
+//! and cross-block local-load rematerialization).
 
-use super::*;
-use aun_ir::cfg::Cfg;
-use aun_ir::*;
+use super::remove_dead_pure_insts;
+use crate::cfg::Cfg;
+use crate::*;
 use std::collections::{HashMap, HashSet};
 
 /// Coalesces non-loop `IndexAddr`s over sibling array fields of the same static global
-/// sharing an immutable index slot and element size (e.g. `SH.x[si]`, `SH.y[si]`,
-/// `SH.vx[si]`, `SH.vy[si]`) whose field offsets fit in Z80 `(ix + d)` displacement range
-/// into a single base pointer local promoted to `IX` (#196).
-pub(super) fn coalesce_sibling_static_index_addrs(func: &mut IrFunction) -> bool {
+/// sharing an immutable index slot and element size whose field offsets fit within
+/// `max_disp_limit` into a single base pointer local.
+///
+/// When `preserve_distinct_lens` is `true` (debug/bounds-checked builds), sites are only
+/// coalesced when they share the exact same array `len`, preserving per-array bounds checks.
+pub fn coalesce_sibling_static_index_addrs(func: &mut IrFunction) -> bool {
+    coalesce_sibling_static_index_addrs_with_policy(func, 127, false)
+}
+
+pub fn coalesce_sibling_static_index_addrs_with_policy(
+    func: &mut IrFunction,
+    max_disp_limit: u16,
+    preserve_distinct_lens: bool,
+) -> bool {
     if func.blocks.is_empty() {
         return false;
     }
@@ -95,7 +106,7 @@ pub(super) fn coalesce_sibling_static_index_addrs(func: &mut IrFunction) -> bool
         len: u16,
         site_id: u16,
     }
-    let mut buckets: std::collections::BTreeMap<(u32, SlotId, u16), Vec<SibSite>> =
+    let mut buckets: std::collections::BTreeMap<(u32, SlotId, u16, u16), Vec<SibSite>> =
         std::collections::BTreeMap::new();
     for &bi in cfg.rpo_indices() {
         let bb = &func.blocks[bi];
@@ -115,8 +126,9 @@ pub(super) fn coalesce_sibling_static_index_addrs(func: &mut IrFunction) -> bool
                 && let Some((gid, off)) = global_offset_of(*base)
                 && let Some(&idx_slot) = val_idx_slot.get(index)
             {
+                let len_key = if preserve_distinct_lens { *len } else { 0 };
                 buckets
-                    .entry((gid, idx_slot, *elem_size))
+                    .entry((gid, idx_slot, *elem_size, len_key))
                     .or_default()
                     .push(SibSite {
                         bid: bb.id,
@@ -144,7 +156,7 @@ pub(super) fn coalesce_sibling_static_index_addrs(func: &mut IrFunction) -> bool
     let mut rewrites: HashMap<usize, Vec<(usize, Vec<IrInst>)>> = HashMap::new();
     let mut any_changed = false;
 
-    for ((gid, idx_slot, elem_size), sites) in buckets {
+    for ((gid, idx_slot, elem_size, _len_key), sites) in buckets {
         // Distinct offsets in this bucket.
         let mut distinct_offs: Vec<u16> = sites.iter().map(|s| s.off).collect();
         distinct_offs.sort_unstable();
@@ -152,7 +164,7 @@ pub(super) fn coalesce_sibling_static_index_addrs(func: &mut IrFunction) -> bool
         if distinct_offs.len() < 2 {
             continue;
         }
-        let max_disp = 127u16.saturating_sub(elem_size.saturating_sub(1));
+        let max_disp = max_disp_limit.saturating_sub(elem_size.saturating_sub(1));
         let mut clusters: Vec<(u16, Vec<u16>)> = Vec::new();
         for off in distinct_offs {
             if let Some((anchor_off, offs)) = clusters.last_mut()
@@ -389,7 +401,9 @@ pub fn rematerialize_cross_block_local_loads(func: &mut IrFunction) -> bool {
             continue;
         }
         // Every block on a path from the load to the use, not passing the load's block again,
-        // must leave the slot alone.
+        // must leave the slot alone. Also check any cycle returning to `use_id` without passing
+        // `def_id` (including stores in `use_id` after `upto` when `use_id` can loop back to
+        // itself without passing `def_id`).
         let mut stack: Vec<BlockId> = cfg.succs(def_id).to_vec();
         let mut visited: HashSet<BlockId> = HashSet::new();
         let mut ok = true;
@@ -409,6 +423,43 @@ pub fn rematerialize_cross_block_local_loads(func: &mut IrFunction) -> bool {
                 break;
             }
             stack.extend(cfg.succs(b).iter().copied());
+        }
+        if ok {
+            let mut loop_stack: Vec<BlockId> = cfg.succs(use_id).to_vec();
+            let mut loop_visited: HashSet<BlockId> = HashSet::new();
+            let mut use_in_cycle = false;
+            while let Some(b) = loop_stack.pop() {
+                if b == def_id {
+                    continue;
+                }
+                if b == use_id {
+                    use_in_cycle = true;
+                    continue;
+                }
+                if !loop_visited.insert(b) {
+                    continue;
+                }
+                let Some(&bi) = idx_of.get(&b) else {
+                    continue;
+                };
+                if !cfg.reaches_avoiding(b, use_id, def_id) {
+                    continue;
+                }
+                use_in_cycle = true;
+                if block_stores[bi].contains(&slot) {
+                    ok = false;
+                    break;
+                }
+                loop_stack.extend(cfg.succs(b).iter().copied());
+            }
+            if ok
+                && use_in_cycle
+                && func.blocks[ui].insts[upto..]
+                    .iter()
+                    .any(|i| matches!(i, IrInst::StoreLocal { slot: s, .. } if *s == slot))
+            {
+                ok = false;
+            }
         }
         if !ok {
             continue;
@@ -466,7 +517,7 @@ pub fn rematerialize_cross_block_local_loads(func: &mut IrFunction) -> bool {
 /// (and re-emits `LoadLocal` at each use for immutable single-load param slots) so `regalloc`
 /// can allocate them to `B`/`C`/`BC`/`E`/`D` with full IPRA instead of spilling them to
 /// Uchiguri scratch RAM.
-pub(super) fn promote_multi_use_ssa_to_slots(
+pub fn promote_multi_use_ssa_to_slots(
     func: &mut IrFunction,
     fn_ret_tys: &[IrType],
     ext_ret_tys: &[Option<IrType>],
@@ -785,25 +836,22 @@ pub fn colocate_div_rem(func: &mut IrFunction) {
 
             // Track unmodified non-escaped local loads up to `i`,
             // then scan forward for a matching partner op whose operands are equivalent.
-            let mut slot_rep: HashMap<SlotId, ValueId> = HashMap::new();
             let mut val_from_slot: HashMap<ValueId, SlotId> = HashMap::new();
             for inst in &bb.insts[..i] {
                 match inst {
                     IrInst::LoadLocal { dst, slot, .. } => {
                         if (*slot as usize) >= escaped.len() || !escaped[*slot as usize] {
-                            slot_rep.entry(*slot).or_insert(*dst);
                             val_from_slot.insert(*dst, *slot);
                         }
                     }
                     IrInst::StoreLocal { slot, .. } => {
-                        slot_rep.remove(slot);
+                        val_from_slot.retain(|_, s| s != slot);
                     }
                     _ => {}
                 }
             }
 
             let mut partner_idx: Option<usize> = None;
-            let mut cur_slot_rep = slot_rep;
             let mut cur_val_slot = val_from_slot;
             let lhs1_const = fn_consts.get(&lhs1).cloned();
             let rhs1_const = fn_consts.get(&rhs1).cloned();
@@ -816,7 +864,6 @@ pub fn colocate_div_rem(func: &mut IrFunction) {
                 match inst {
                     IrInst::LoadLocal { dst, slot, .. } => {
                         if (*slot as usize) >= escaped.len() || !escaped[*slot as usize] {
-                            cur_slot_rep.entry(*slot).or_insert(*dst);
                             cur_val_slot.insert(*dst, *slot);
                         }
                     }
@@ -827,7 +874,7 @@ pub fn colocate_div_rem(func: &mut IrFunction) {
                         if rhs1_slot == Some(*slot) {
                             rhs1_slot_clobbered = true;
                         }
-                        cur_slot_rep.remove(slot);
+                        cur_val_slot.retain(|_, s| s != slot);
                     }
                     IrInst::BinOp {
                         op: op2 @ (IrBinOp::Div | IrBinOp::Rem),
@@ -873,5 +920,218 @@ pub fn colocate_div_rem(func: &mut IrFunction) {
             }
             i += 1;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_fn(
+        locals: Vec<LocalSlot>,
+        ret_ty: IrType,
+        blocks: Vec<BasicBlock>,
+        next_val: ValueId,
+    ) -> IrFunction {
+        IrFunction {
+            id: 0,
+            name: "f".into(),
+            is_pub: false,
+            inline_hint: InlineHint::Auto,
+            is_hot: false,
+            branch_hints: HashMap::new(),
+            param_count: 0,
+            locals,
+            ret_ty,
+            is_test: false,
+            expected_panic: None,
+            is_reentrant: false,
+            interrupt_source: None,
+            isr_using: None,
+            requires_banks: vec![],
+            requires_di: false,
+            overlay_state: None,
+            owner_state: None,
+            mock_target: None,
+            export_name: None,
+            cycle_budget: None,
+            loop_bounds: HashMap::new(),
+            blocks,
+            next_val,
+        }
+    }
+
+    #[test]
+    fn colocate_div_rem_invalidates_slot_across_store_local() {
+        let u8t = IrType::Int(IntType::U8);
+        let mut func = make_fn(
+            vec![LocalSlot {
+                id: 0,
+                name: "x".into(),
+                ty: u8t.clone(),
+                mutable: true,
+            }],
+            u8t.clone(),
+            vec![BasicBlock {
+                id: 0,
+                insts: vec![
+                    IrInst::ConstInt {
+                        dst: 0,
+                        ty: u8t.clone(),
+                        val: 10,
+                    },
+                    IrInst::ConstInt {
+                        dst: 1,
+                        ty: u8t.clone(),
+                        val: 7,
+                    },
+                    IrInst::ConstInt {
+                        dst: 2,
+                        ty: u8t.clone(),
+                        val: 3,
+                    },
+                    IrInst::StoreLocal {
+                        slot: 0,
+                        val: 0,
+                        ty: u8t.clone(),
+                    },
+                    IrInst::LoadLocal {
+                        dst: 3,
+                        slot: 0,
+                        ty: u8t.clone(),
+                    },
+                    IrInst::StoreLocal {
+                        slot: 0,
+                        val: 1,
+                        ty: u8t.clone(),
+                    },
+                    IrInst::BinOp {
+                        dst: 4,
+                        op: IrBinOp::Div,
+                        mode: ArithMode::Wrapping,
+                        ty: u8t.clone(),
+                        lhs: 3,
+                        rhs: 2,
+                        site_id: 0,
+                    },
+                    IrInst::LoadLocal {
+                        dst: 5,
+                        slot: 0,
+                        ty: u8t.clone(),
+                    },
+                    IrInst::BinOp {
+                        dst: 6,
+                        op: IrBinOp::Rem,
+                        mode: ArithMode::Wrapping,
+                        ty: u8t.clone(),
+                        lhs: 5,
+                        rhs: 2,
+                        site_id: 0,
+                    },
+                ],
+                term: Terminator::Return(Some(6)),
+            }],
+            7,
+        );
+
+        colocate_div_rem(&mut func);
+        let rem = func.blocks[0]
+            .insts
+            .iter()
+            .find(|i| {
+                matches!(
+                    i,
+                    IrInst::BinOp {
+                        op: IrBinOp::Rem,
+                        ..
+                    }
+                )
+            })
+            .unwrap();
+        match rem {
+            IrInst::BinOp { lhs, .. } => assert_eq!(
+                *lhs, 5,
+                "Rem must keep post-store LoadLocal `v5` instead of stale `v3`"
+            ),
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn rematerialize_cross_block_local_loads_respects_loop_backedge_store() {
+        let u8t = IrType::Int(IntType::U8);
+        let mut func = make_fn(
+            vec![LocalSlot {
+                id: 0,
+                name: "x".into(),
+                ty: u8t.clone(),
+                mutable: true,
+            }],
+            u8t.clone(),
+            vec![
+                BasicBlock {
+                    id: 0,
+                    insts: vec![
+                        IrInst::ConstInt {
+                            dst: 0,
+                            ty: u8t.clone(),
+                            val: 5,
+                        },
+                        IrInst::StoreLocal {
+                            slot: 0,
+                            val: 0,
+                            ty: u8t.clone(),
+                        },
+                        IrInst::LoadLocal {
+                            dst: 1,
+                            slot: 0,
+                            ty: u8t.clone(),
+                        },
+                    ],
+                    term: Terminator::Goto(1),
+                },
+                BasicBlock {
+                    id: 1,
+                    insts: vec![
+                        IrInst::ConstInt {
+                            dst: 2,
+                            ty: u8t.clone(),
+                            val: 1,
+                        },
+                        IrInst::BinOp {
+                            dst: 3,
+                            op: IrBinOp::Add,
+                            mode: ArithMode::Wrapping,
+                            ty: u8t.clone(),
+                            lhs: 1,
+                            rhs: 2,
+                            site_id: 0,
+                        },
+                        IrInst::StoreLocal {
+                            slot: 0,
+                            val: 3,
+                            ty: u8t.clone(),
+                        },
+                        IrInst::ConstBool { dst: 4, val: false },
+                    ],
+                    term: Terminator::Branch {
+                        cond: 4,
+                        then_bb: 1,
+                        else_bb: 2,
+                    },
+                },
+                BasicBlock {
+                    id: 2,
+                    insts: vec![],
+                    term: Terminator::Return(Some(3)),
+                },
+            ],
+            5,
+        );
+
+        assert!(
+            !rematerialize_cross_block_local_loads(&mut func),
+            "must not rematerialize preheader LoadLocal into loop header that mutates the slot on its backedge"
+        );
     }
 }

@@ -8,6 +8,7 @@ mod mem_coalesce;
 mod osr_byte_copy;
 mod reassoc_shift;
 mod sink_schedule;
+mod slot_passes;
 mod smc;
 
 use crate::*;
@@ -19,11 +20,124 @@ pub use mem_coalesce::*;
 pub use osr_byte_copy::*;
 pub use reassoc_shift::*;
 pub use sink_schedule::*;
+pub use slot_passes::*;
 pub use smc::*;
 
+/// Target-configurable policy governing which passes in [`optimize_mir_loops_with_policy`]
+/// are enabled for a given architecture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoopOptPolicy {
+    /// Only run the post-opt loop pipeline in release builds.
+    pub release_only: bool,
+    /// Run SMC singleton specialization and constant/single-caller `StateDispatch` folding
+    /// *before* `optimize_program_with_config` so inlining/SCCP/GVN simplify them.
+    pub pre_opt_smc_fold: bool,
+    /// Lower constant fill/copy loops to `IrInst::MemSet` / `IrInst::MemCopy`.
+    pub lower_memset_memcpy: bool,
+    /// Run pointer OSR and loop index-address strength reduction passes.
+    pub pointer_osr: bool,
+    /// Reduce loop bitmask shifts (`1 << i` -> `mask <<= 1`).
+    pub reduce_bitmask_shifts: bool,
+    /// Sink cold guard spills and cold loads out of hot loop bodies.
+    pub sink_cold_loads: bool,
+    /// Rotate counted loops (`while` -> guarded `do-while`).
+    pub rotate_counted_loops: bool,
+    /// Narrow `u16` induction variables and countdown locals to `u8` (8-bit targets).
+    pub narrow_u16_to_u8: bool,
+    /// Convert `u16` count-up loops to countdown.
+    pub u16_countup_to_countdown: bool,
+    /// Schedule loads near use and sink join copies into predecessors.
+    pub schedule_loads: bool,
+    /// Sink pure expressions into branches.
+    pub sink_pure_exprs: bool,
+}
+
+impl LoopOptPolicy {
+    /// Full 8-bit speed/size loop pipeline (used by Z80).
+    pub const fn full_8bit() -> Self {
+        Self {
+            release_only: false,
+            pre_opt_smc_fold: false,
+            lower_memset_memcpy: true,
+            pointer_osr: true,
+            reduce_bitmask_shifts: true,
+            sink_cold_loads: true,
+            rotate_counted_loops: true,
+            narrow_u16_to_u8: true,
+            u16_countup_to_countdown: true,
+            schedule_loads: true,
+            sink_pure_exprs: false,
+        }
+    }
+
+    /// Size-focused 8-bit loop pipeline for MCS-51 (skips loop rotation / pointer-OSR
+    /// that fight folded XData base-immediate addressing).
+    pub const fn mcs51() -> Self {
+        Self {
+            release_only: true,
+            pre_opt_smc_fold: true,
+            lower_memset_memcpy: true,
+            pointer_osr: false,
+            reduce_bitmask_shifts: false,
+            sink_cold_loads: false,
+            rotate_counted_loops: false,
+            narrow_u16_to_u8: true,
+            u16_countup_to_countdown: false,
+            schedule_loads: false,
+            sink_pure_exprs: true,
+        }
+    }
+
+    /// 8-bit accumulator/direct-page targets (MOS 6502, WDC 65816, SPC700).
+    pub const fn accumulator_8bit() -> Self {
+        Self {
+            release_only: true,
+            pre_opt_smc_fold: true,
+            lower_memset_memcpy: true,
+            pointer_osr: true,
+            reduce_bitmask_shifts: true,
+            sink_cold_loads: false,
+            rotate_counted_loops: true,
+            narrow_u16_to_u8: true,
+            u16_countup_to_countdown: true,
+            schedule_loads: false,
+            sink_pure_exprs: true,
+        }
+    }
+
+    /// Native 16/32-bit targets (M68k, i8086): avoids counterproductive `u16 -> u8` IV narrowing.
+    pub const fn wide_16_32bit(lower_memset_memcpy: bool) -> Self {
+        Self {
+            release_only: true,
+            pre_opt_smc_fold: true,
+            lower_memset_memcpy,
+            pointer_osr: true,
+            reduce_bitmask_shifts: false,
+            sink_cold_loads: false,
+            rotate_counted_loops: true,
+            narrow_u16_to_u8: false,
+            u16_countup_to_countdown: false,
+            schedule_loads: false,
+            sink_pure_exprs: true,
+        }
+    }
+}
+
 /// Runs the target-independent MIR loop, memory-coalescing, sinking, and SSA cleanup
-/// pipeline shared across 8/16-bit backends.
+/// pipeline with the full 8-bit policy.
 pub fn optimize_common_mir_loops(program: &mut IrProgram, is_release: bool) {
+    optimize_mir_loops_with_policy(program, &LoopOptPolicy::full_8bit(), is_release);
+}
+
+/// Runs the MIR loop, memory-coalescing, sinking, and SSA cleanup pipeline governed by `policy`.
+pub fn optimize_mir_loops_with_policy(
+    program: &mut IrProgram,
+    policy: &LoopOptPolicy,
+    is_release: bool,
+) {
+    if policy.release_only && !is_release {
+        return;
+    }
     specialize_smc_singleton_methods(program);
     let structs = &program.structs;
     let machines = &program.machines;
@@ -34,29 +148,56 @@ pub fn optimize_common_mir_loops(program: &mut IrProgram, is_release: bool) {
         }
         access_ref_locals_directly(func);
         thread_short_circuit_joins(func);
-        lower_memset_memcpy_loops_with_globals(func, globals, is_release);
-        osr_byte_copy_loops(func, globals, is_release);
-        reassociate_base_disp(func);
-        hoist_invariant_static_index_addrs(func, is_release);
-        reduce_loop_index_addrs_with_globals(func, globals, is_release);
-        collapse_osr_ref_aliases(func);
-        reduce_loop_bitmask_shifts(func);
+        if policy.lower_memset_memcpy {
+            lower_memset_memcpy_loops_with_globals(func, globals, is_release);
+        }
+        if policy.pointer_osr {
+            osr_byte_copy_loops(func, globals, is_release);
+            reassociate_base_disp(func);
+            hoist_invariant_static_index_addrs(func, is_release);
+            reduce_loop_index_addrs_with_globals(func, globals, is_release);
+            collapse_osr_ref_aliases(func);
+        }
+        if policy.reduce_bitmask_shifts {
+            reduce_loop_bitmask_shifts(func);
+        }
         coalesce_zero_field_stores(func);
-        sink_cold_guard_spills_with_context(func, structs, machines, globals);
-        sink_cold_loads_with_context(func, structs, machines, globals);
-        rotate_counted_loops(func);
-        narrow_u16_countdown_locals(func);
+        if policy.sink_cold_loads {
+            sink_cold_guard_spills_with_context(func, structs, machines, globals);
+            sink_cold_loads_with_context(func, structs, machines, globals);
+        }
+        if policy.rotate_counted_loops {
+            rotate_counted_loops(func);
+        }
+        if policy.narrow_u16_to_u8 {
+            narrow_u16_countdown_locals(func);
+        }
         convert_trip_counters_to_countdown(func);
-        convert_u16_countup_to_countdown(func);
-        narrow_constant_countdowns(func);
-        narrow_u16_countup_ivs(func);
-        narrow_live_u8_ranged_u16_ivs(func);
+        if policy.u16_countup_to_countdown {
+            convert_u16_countup_to_countdown(func);
+        }
+        if policy.narrow_u16_to_u8 {
+            narrow_constant_countdowns(func);
+            narrow_u16_countup_ivs(func);
+            narrow_live_u8_ranged_u16_ivs(func);
+        }
         coalesce_phi_copies(func);
-        schedule_loads_near_use_with_context(func, structs, machines, globals, &program.externs);
-        sink_join_copies_into_preds(func);
+        if policy.schedule_loads {
+            schedule_loads_near_use_with_context(
+                func,
+                structs,
+                machines,
+                globals,
+                &program.externs,
+            );
+            sink_join_copies_into_preds(func);
+        }
         // Loop rewrites above leave counters such as `n: u16 = len as u16` used only as bytes.
-        if crate::opt::narrow_zero_extended_locals(func) {
+        if policy.narrow_u16_to_u8 && crate::opt::narrow_zero_extended_locals(func) {
             crate::opt::dce(func);
+        }
+        if policy.sink_pure_exprs {
+            sink_pure_exprs_into_branches(func);
         }
         sink_branch_cmp_to_end(func);
     }
