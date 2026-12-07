@@ -304,7 +304,10 @@ pub fn optimize_program_with_config(program: &mut IrProgram, cfg: &OptConfig) {
     optimize_bcd_chains(program);
     crate::inline::inline_functions(program, cfg);
     crate::specialize::specialize_call_contexts(program, cfg);
-    crate::tabulate::tabulate_pure_functions(program);
+    if crate::tabulate::tabulate_pure_functions(program) > 0 {
+        // Re-run inlining so tiny tabulated ROM lookup wrappers can inline into callers.
+        crate::inline::inline_functions(program, cfg);
+    }
     if elide_bcd_operand_snapshots(program) | optimize_bcd_chains(program) {
         for func in &mut program.functions {
             run_cleanup_loop(func, cfg);

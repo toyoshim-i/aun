@@ -1084,9 +1084,11 @@ pub(super) fn is_pure_inst(inst: &IrInst) -> bool {
         | IrInst::SliceLen { .. }
         | IrInst::StateTag { .. }
         | IrInst::Phi { .. } => true,
-        IrInst::UnOp { op, mode, .. } => *op == IrUnOp::Not || *mode == ArithMode::Wrapping,
+        IrInst::UnOp { op, mode, .. } => {
+            *op == IrUnOp::Not || matches!(mode, ArithMode::Wrapping | ArithMode::Saturating)
+        }
         IrInst::BinOp { op, mode, .. } => {
-            (*mode == ArithMode::Wrapping
+            (matches!(mode, ArithMode::Wrapping | ArithMode::Saturating)
                 && matches!(
                     op,
                     IrBinOp::Add | IrBinOp::Sub | IrBinOp::Mul | IrBinOp::Shl | IrBinOp::Shr

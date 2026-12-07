@@ -64,7 +64,7 @@ impl TargetArch {
                 loop_opt: LoopOptPolicy::mcs51(),
                 has_hw_bcd: false,
                 has_native_saturating: true,
-                lower_bcd_before_opt: true,
+                lower_bcd_before_opt: false,
                 split_slice_params: false,
                 uses_uchiguri_static_frames: true,
                 disable_inlining_in_debug: true,
