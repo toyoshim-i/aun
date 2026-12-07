@@ -6,7 +6,6 @@ use crate::layout::{
     GlobalLoc, Layout6502, ZP_PTR0, ZP_PTR1, ZP_RET0, ZP_TMP0, ZP_TMP4, compute_layout, type_size,
 };
 use crate::{CompileOptions, Mos6502Output};
-use aun_ir::opt::OptConfig;
 use aun_ir::*;
 use std::collections::BTreeSet;
 use std::fmt::Write;
@@ -54,9 +53,13 @@ struct Codegen<'a> {
 }
 
 impl<'a> Codegen<'a> {
-    fn new(program: &'a IrProgram, layout: &'a Layout6502, opts: &'a CompileOptions) -> Self {
+    fn new(
+        program: &'a aun_ir::pipeline::PreparedIr,
+        layout: &'a Layout6502,
+        opts: &'a CompileOptions,
+    ) -> Self {
         Self {
-            program,
+            program: program.as_program(),
             layout,
             opts,
             asm: String::new(),
@@ -1263,32 +1266,17 @@ impl<'a> Codegen<'a> {
     }
 }
 
-fn prepare_mos6502_mir(program: &IrProgram, opts: &CompileOptions) -> IrProgram {
-    let mut prog = program.clone();
-    aun_ir::bcd::retain_checks(&mut prog, |k| match k {
-        CheckKind::Overflow => opts.check_overflow,
-        CheckKind::Bounds => opts.check_bounds,
-        CheckKind::Transition => opts.check_transitions,
-        CheckKind::Bank => opts.check_bank,
-    });
-    // Portable integer BCD lowering: works identically on RP2A03 without hardware decimal mode.
-    aun_ir::bcd::lower_portable(&mut prog);
-    let mut opt_config = OptConfig::mos6502();
-    opt_config.assertions_enabled = true;
-    if !opts.release {
-        opt_config.inline_policy.max_inline_rounds = 0;
-    }
-    aun_ir::opt::optimize_program_with_config(&mut prog, &opt_config);
-    // Re-run portable BCD lowering in case MIR opts fused constant BCD ops into BcdChainConst.
-    aun_ir::bcd::lower_portable(&mut prog);
-    aun_ir::opt::strip_disabled_asserts(&mut prog, &opt_config, |k| match k {
-        aun_ir::AssertKind::User => opts.check_asserts,
-        aun_ir::AssertKind::Range => opts.check_range,
-        aun_ir::AssertKind::Bounds => opts.check_bounds,
-    });
-    let empty_syms = std::collections::HashSet::new();
-    aun_ir::opt::eliminate_dead_whole_program_bin(&mut prog, &empty_syms, None);
-    prog
+fn prepare_mos6502_mir(program: &IrProgram, opts: &CompileOptions) -> aun_ir::pipeline::PreparedIr {
+    let prep = aun_ir::pipeline::PrepareOptions::from_checks(
+        opts.release,
+        opts.check_overflow,
+        opts.check_bounds,
+        opts.check_transitions,
+        opts.check_bank,
+        opts.check_asserts,
+        opts.check_range,
+    );
+    aun_ir::pipeline::prepare(program, TargetArch::Mos6502, &prep)
 }
 
 pub fn compile(program: &IrProgram, opts: CompileOptions) -> Result<Mos6502Output, String> {

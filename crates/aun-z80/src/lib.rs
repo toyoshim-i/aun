@@ -3,7 +3,6 @@
 
 pub mod analysis;
 pub mod asm;
-mod checks;
 pub mod codegen;
 pub mod jumptable;
 pub mod lir;

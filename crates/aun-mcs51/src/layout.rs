@@ -1211,7 +1211,10 @@ impl<'a> IrqTree<'a> {
     }
 }
 
-pub fn compute_layout(program: &IrProgram, code_origin: u16) -> Result<Mcs51Layout, String> {
+pub fn compute_layout(
+    program: &aun_ir::pipeline::PreparedIr,
+    code_origin: u16,
+) -> Result<Mcs51Layout, String> {
     let mut data_range = (0x08u16, 0x7Fu16);
     let mut idata_range = (0x80u16, 0xFFu16);
     let mut xdata_range = (0x0000u16, 0x17FFu16);

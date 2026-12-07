@@ -4,7 +4,6 @@
 use crate::asm::assemble_m68k;
 use crate::layout::{GlobalLoc, LayoutM68k, compute_layout, type_size};
 use crate::{CompileOptions, M68kOutput};
-use aun_ir::opt::OptConfig;
 use aun_ir::*;
 use std::fmt::Write;
 
@@ -49,9 +48,13 @@ struct Codegen<'a> {
 }
 
 impl<'a> Codegen<'a> {
-    fn new(program: &'a IrProgram, layout: &'a LayoutM68k, opts: &'a CompileOptions) -> Self {
+    fn new(
+        program: &'a aun_ir::pipeline::PreparedIr,
+        layout: &'a LayoutM68k,
+        opts: &'a CompileOptions,
+    ) -> Self {
         Self {
-            program,
+            program: program.as_program(),
             layout,
             opts,
             asm: String::new(),
@@ -663,9 +666,12 @@ impl<'a> Codegen<'a> {
                     let ok = self.fresh_lbl("assert_ok");
                     let _ = writeln!(
                         self.asm,
-                        "    tst.b ${c:08X}.L\n    bne.w {ok}\n    bra.w __aun_halt\n{ok}:"
+                        "    tst.b ${c:08X}.L\n    bne.w {ok}\n    jmp __aun_halt\n{ok}:"
                     );
                 }
+            }
+            IrInst::Panic { .. } => {
+                let _ = writeln!(self.asm, "    jmp __aun_halt");
             }
             other => {
                 return Err(format!(
@@ -773,30 +779,17 @@ impl<'a> Codegen<'a> {
     }
 }
 
-fn prepare_m68k_mir(program: &IrProgram, opts: &CompileOptions) -> IrProgram {
-    let mut prog = program.clone();
-    aun_ir::bcd::retain_checks(&mut prog, |k| match k {
-        CheckKind::Overflow => opts.check_overflow,
-        CheckKind::Bounds => opts.check_bounds,
-        CheckKind::Transition => opts.check_transitions,
-        CheckKind::Bank => opts.check_bank,
-    });
-    aun_ir::bcd::lower_portable(&mut prog);
-    let mut opt_config = OptConfig::mcs51();
-    opt_config.assertions_enabled = true;
-    if !opts.release {
-        opt_config.inline_policy.max_inline_rounds = 0;
-    }
-    aun_ir::opt::optimize_program_with_config(&mut prog, &opt_config);
-    aun_ir::bcd::lower_portable(&mut prog);
-    aun_ir::opt::strip_disabled_asserts(&mut prog, &opt_config, |k| match k {
-        aun_ir::AssertKind::User => opts.check_asserts,
-        aun_ir::AssertKind::Range => opts.check_range,
-        aun_ir::AssertKind::Bounds => opts.check_bounds,
-    });
-    let empty_syms = std::collections::HashSet::new();
-    aun_ir::opt::eliminate_dead_whole_program_bin(&mut prog, &empty_syms, None);
-    prog
+fn prepare_m68k_mir(program: &IrProgram, opts: &CompileOptions) -> aun_ir::pipeline::PreparedIr {
+    let prep = aun_ir::pipeline::PrepareOptions::from_checks(
+        opts.release,
+        opts.check_overflow,
+        opts.check_bounds,
+        opts.check_transitions,
+        opts.check_bank,
+        opts.check_asserts,
+        opts.check_range,
+    );
+    aun_ir::pipeline::prepare(program, TargetArch::M68k, &prep)
 }
 
 pub fn compile(program: &IrProgram, opts: CompileOptions) -> Result<M68kOutput, String> {

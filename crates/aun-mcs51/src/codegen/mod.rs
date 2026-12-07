@@ -54,12 +54,12 @@ pub(super) struct Codegen<'a> {
 
 impl<'a> Codegen<'a> {
     pub(super) fn new(
-        program: &'a IrProgram,
+        program: &'a aun_ir::pipeline::PreparedIr,
         layout: &'a Mcs51Layout,
         opts: &'a CompileOptions,
     ) -> Self {
         Self {
-            program,
+            program: program.as_program(),
             layout,
             opts,
             asm: String::new(),
@@ -1108,76 +1108,21 @@ pub const fn mcs51_opt_config() -> OptConfig {
 /// Shared MCS-51 MIR preparation pipeline:
 /// check retention -> portable BCD lowering -> common MIR optimization (with MCS-51 policy)
 /// -> disabled assertion stripping -> debug MIR verification.
-fn prepare_mcs51_mir(program: &IrProgram, opts: &CompileOptions) -> IrProgram {
-    let mut prog = program.clone();
-    aun_ir::bcd::retain_checks(&mut prog, |k| match k {
-        CheckKind::Overflow => opts.check_overflow,
-        CheckKind::Bounds => opts.check_bounds,
-        CheckKind::Transition => opts.check_transitions,
-        CheckKind::Bank => opts.check_bank,
-    });
-    aun_ir::bcd::lower_portable(&mut prog);
-    let mut opt_config = mcs51_opt_config();
-    opt_config.assertions_enabled = true;
-    if opts.release {
-        // Fold constant-returning machine methods, specialize singleton machine `self` to direct
-        // globals, and lower single-caller `StateDispatch` into MIR tag switches BEFORE the main
-        // MIR pipeline so `inline_functions` + `sccp` + `gvn` + `dce` inline and simplify them (#237).
-        aun_ir::loop_opt::specialize_smc_singleton_methods(&mut prog);
-        aun_ir::loop_opt::fold_const_return_state_dispatches(&mut prog);
-        aun_ir::loop_opt::lower_single_caller_state_dispatches(&mut prog);
-    } else {
-        // Keep debug builds faithful to source function boundaries and fast to compile.
-        opt_config.inline_policy.max_inline_rounds = 0;
-    }
-    aun_ir::opt::optimize_program_with_config(&mut prog, &opt_config);
-    aun_ir::opt::strip_disabled_asserts(&mut prog, &opt_config, |k| match k {
-        aun_ir::AssertKind::User => opts.check_asserts,
-        aun_ir::AssertKind::Range => opts.check_range,
-        aun_ir::AssertKind::Bounds => opts.check_bounds,
-    });
-    if opts.release {
-        // Apply size-beneficial target-independent passes from `aun_ir::loop_opt`
-        // (skipping speed-for-size loop rotation / branch duplication / pointer-OSR
-        // that fight MCS-51's folded XData base-immediate addressing).
-        aun_ir::loop_opt::specialize_smc_singleton_methods(&mut prog);
-        let globals = &prog.globals;
-        for func in &mut prog.functions {
-            if func.blocks.is_empty() {
-                continue;
-            }
-            aun_ir::loop_opt::access_ref_locals_directly(func);
-            aun_ir::loop_opt::thread_short_circuit_joins(func);
-            aun_ir::loop_opt::lower_memset_memcpy_loops_with_globals(func, globals, true);
-            aun_ir::loop_opt::coalesce_zero_field_stores(func);
-            aun_ir::loop_opt::narrow_u16_countup_ivs(func);
-            aun_ir::loop_opt::narrow_u16_countdown_locals(func);
-            aun_ir::loop_opt::convert_trip_counters_to_countdown(func);
-            aun_ir::loop_opt::narrow_constant_countdowns(func);
-            aun_ir::loop_opt::narrow_live_u8_ranged_u16_ivs(func);
-            aun_ir::loop_opt::coalesce_phi_copies(func);
-            if aun_ir::opt::narrow_zero_extended_locals(func) {
-                aun_ir::opt::dce(func);
-            }
-            aun_ir::loop_opt::sink_pure_exprs_into_branches(func);
-            aun_ir::loop_opt::sink_branch_cmp_to_end(func);
-        }
-        aun_ir::loop_opt::drop_unused_smc_self(&mut prog);
-    }
-    if cfg!(debug_assertions)
-        && let Err(errs) = aun_ir::verify::verify_program(&prog)
-    {
-        panic!("MIR verification failed:\n{}", errs.join("\n"));
-    }
-    prog
+fn prepare_mcs51_mir(program: &IrProgram, opts: &CompileOptions) -> aun_ir::pipeline::PreparedIr {
+    let prep = aun_ir::pipeline::PrepareOptions::from_checks(
+        opts.release,
+        opts.check_overflow,
+        opts.check_bounds,
+        opts.check_transitions,
+        opts.check_bank,
+        opts.check_asserts,
+        opts.check_range,
+    );
+    aun_ir::pipeline::prepare(program, TargetArch::Mcs51, &prep)
 }
 
 pub fn compile(program: &IrProgram, opts: CompileOptions) -> Result<Mcs51Output, String> {
-    let mut prog = prepare_mcs51_mir(program, &opts);
-    // Eliminate unreachable functions (including unspecialized `#[specialize]` originals
-    // and fully-inlined helpers) and unreferenced globals before layout and codegen (#212).
-    let empty_syms = std::collections::HashSet::new();
-    aun_ir::opt::eliminate_dead_whole_program_bin(&mut prog, &empty_syms, None);
+    let prog = prepare_mcs51_mir(program, &opts);
     let layout = compute_layout(&prog, opts.code_origin)?;
     let mut cg = Codegen::new(&prog, &layout, &opts);
     cg.emit_program()?;

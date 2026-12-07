@@ -189,26 +189,25 @@ fn prepare_z80_mir<'a>(
     program: &IrProgram,
     opts: &CompileOptions,
     external_asms: &'a [ExternalAsm],
-) -> Result<(IrProgram, HashSet<&'a str>), String> {
+) -> Result<(aun_ir::pipeline::PreparedIr, HashSet<&'a str>), String> {
     validate_fixed32_arithmetic(program)?;
-    let mut opt_prog = program.clone();
-    aun_ir::bcd::retain_checks(&mut opt_prog, |k| match k {
-        aun_ir::CheckKind::Overflow => opts.check_overflow,
-        aun_ir::CheckKind::Bounds => opts.check_bounds,
-        aun_ir::CheckKind::Transition => opts.check_transitions,
-        aun_ir::CheckKind::Bank => opts.check_bank,
-    });
-    if opts.check_overflow {
-        checks::lower_arithmetic_checks(&mut opt_prog);
-    }
-    let mut opt_config = z80_opt_config();
+    let is_release = !opts.check_bounds && !opts.check_transitions && !opts.check_overflow;
+    let mut prep = aun_ir::pipeline::PrepareOptions::from_checks(
+        is_release,
+        opts.check_overflow,
+        opts.check_bounds,
+        opts.check_transitions,
+        opts.check_bank,
+        opts.check_asserts,
+        opts.check_range,
+    );
     let mut ext_idents = HashSet::new();
     if !external_asms.is_empty() {
         for ext in external_asms {
             ext_idents.extend(aun_ir::finite::asm_identifiers(&ext.source));
         }
         let pfx = opts.symbol_prefix.as_deref();
-        for f in &opt_prog.functions {
+        for f in &program.functions {
             let z80_name = analysis::z80_sym(&f.name);
             let alias = fn_export_alias(f, pfx);
             let c_alias = (f.is_pub && pfx.is_none() && !z80_name.starts_with('_'))
@@ -218,41 +217,29 @@ fn prepare_z80_mir<'a>(
                 || alias.as_deref().is_some_and(|a| ext_idents.contains(a))
                 || c_alias.as_deref().is_some_and(|a| ext_idents.contains(a))
             {
-                opt_config.excluded_private_fns.push(f.id);
+                prep.excluded_private_fns.push(f.id);
             }
         }
         if ext_idents.contains("__aun_ram") {
-            opt_config.prove_private_globals = false;
+            prep.prove_private_globals = false;
         } else {
-            for (gid, g) in opt_prog.globals.iter().enumerate() {
+            for (gid, g) in program.globals.iter().enumerate() {
                 let z80_name = analysis::z80_sym(&g.name);
                 let alias = global_export_alias(g, pfx);
                 if ext_idents.contains(g.name.as_str())
                     || ext_idents.contains(z80_name.as_str())
                     || alias.as_deref().is_some_and(|a| ext_idents.contains(a))
                 {
-                    opt_config.excluded_private_globals.push(gid as u32);
+                    prep.excluded_private_globals.push(gid as u32);
                 }
             }
         }
     }
-    opt_config.assertions_enabled = true;
-    aun_ir::opt::optimize_program_with_config(&mut opt_prog, &opt_config);
-    aun_ir::opt::strip_disabled_asserts(&mut opt_prog, &opt_config, |k| match k {
-        aun_ir::AssertKind::User => opts.check_asserts,
-        aun_ir::AssertKind::Range => opts.check_range,
-        aun_ir::AssertKind::Bounds => opts.check_bounds,
-    });
-    aun_ir::slice_params::split_slice_params(&mut opt_prog, &opt_config);
-    let is_release = !opts.check_bounds && !opts.check_transitions && !opts.check_overflow;
-    crate::loop_opt::optimize_z80_program(&mut opt_prog, is_release);
-    uchiguri::split_isr_shared_reentrant_fns(&mut opt_prog);
-    if cfg!(debug_assertions)
-        && let Err(errs) = aun_ir::verify::verify_program(&opt_prog)
-    {
-        panic!("MIR verification failed:\n{}", errs.join("\n"));
-    }
-    Ok((opt_prog, ext_idents))
+    let prepared =
+        aun_ir::pipeline::prepare_with_hook(program, aun_ir::TargetArch::Z80, &prep, |prog| {
+            crate::loop_opt::optimize_z80_specific_mir(prog, is_release)
+        });
+    Ok((prepared, ext_idents))
 }
 
 /// Computes `#[export_asm_layout]` equates for a relocatable `--format sdasz80` build.

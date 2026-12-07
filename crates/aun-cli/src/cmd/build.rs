@@ -1183,48 +1183,40 @@ pub(crate) fn cmd_build(args: &[String]) -> ExitCode {
         }
         None => aun_ir::TargetArch::Z80,
     };
-    if target_arch == aun_ir::TargetArch::Mcs51 {
-        return build_mcs51(
+    match target_arch {
+        aun_ir::TargetArch::Mcs51 => build_mcs51(
             &program,
             &parsed.opts,
             parsed.release,
             parsed.code_origin_override,
             &parsed.out_dir,
             stem,
-        );
-    }
-    if target_arch == aun_ir::TargetArch::Mos6502 {
-        return build_mos6502(
+        ),
+        aun_ir::TargetArch::Mos6502 => build_mos6502(
             &program,
             &parsed.opts,
             parsed.release,
             parsed.code_origin_override,
             &parsed.out_dir,
             stem,
-        );
-    }
-    if target_arch == aun_ir::TargetArch::Wdc65816 {
-        return build_wdc65816(
+        ),
+        aun_ir::TargetArch::Wdc65816 => build_wdc65816(
             &program,
             &parsed.opts,
             parsed.release,
             parsed.code_origin_override,
             &parsed.out_dir,
             stem,
-        );
-    }
-    if target_arch == aun_ir::TargetArch::Spc700 {
-        return build_spc700(
+        ),
+        aun_ir::TargetArch::Spc700 => build_spc700(
             &program,
             &parsed.opts,
             parsed.release,
             parsed.code_origin_override,
             &parsed.out_dir,
             stem,
-        );
-    }
-    if target_arch == aun_ir::TargetArch::M68k {
-        return build_m68k(
+        ),
+        aun_ir::TargetArch::M68k => build_m68k(
             &program,
             &parsed.opts,
             parsed.release,
@@ -1232,10 +1224,8 @@ pub(crate) fn cmd_build(args: &[String]) -> ExitCode {
             parsed.output_format,
             &parsed.out_dir,
             stem,
-        );
-    }
-    if target_arch == aun_ir::TargetArch::I8086 {
-        return build_i8086(
+        ),
+        aun_ir::TargetArch::I8086 => build_i8086(
             &program,
             &parsed.opts,
             parsed.release,
@@ -1243,17 +1233,19 @@ pub(crate) fn cmd_build(args: &[String]) -> ExitCode {
             parsed.output_format,
             &parsed.out_dir,
             stem,
-        );
+        ),
+        aun_ir::TargetArch::Z80 => {
+            if parsed.output_format == OutputFormat::Sdasz80 {
+                return build_sdasz80(&program, &parsed.opts, &parsed.out_dir, stem);
+            }
+            build_z80_bin(
+                &src,
+                &path,
+                &mut program,
+                &parsed,
+                parsed.opts.clone(),
+                stem,
+            )
+        }
     }
-    if parsed.output_format == OutputFormat::Sdasz80 {
-        return build_sdasz80(&program, &parsed.opts, &parsed.out_dir, stem);
-    }
-    build_z80_bin(
-        &src,
-        &path,
-        &mut program,
-        &parsed,
-        parsed.opts.clone(),
-        stem,
-    )
 }

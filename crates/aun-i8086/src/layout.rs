@@ -66,7 +66,7 @@ fn align_up(addr: u16, align: u16) -> u16 {
 }
 
 pub fn compute_layout(
-    program: &IrProgram,
+    program: &aun_ir::pipeline::PreparedIr,
     default_code_origin: u16,
 ) -> Result<LayoutI8086, String> {
     let variant = match program.target.as_ref().map(|t| t.resolved_cpu()) {
@@ -396,85 +396,7 @@ pub fn compute_layout(
 }
 
 fn inst_dst_and_size(program: &IrProgram, inst: &IrInst) -> Option<(ValueId, u16)> {
-    match inst {
-        IrInst::ConstInt { dst, ty, .. }
-        | IrInst::BinOp { dst, ty, .. }
-        | IrInst::UnOp { dst, ty, .. }
-        | IrInst::LoadLocal { dst, ty, .. }
-        | IrInst::LoadPtr { dst, ty, .. }
-        | IrInst::Phi { dst, ty, .. } => Some((*dst, type_size(program, ty))),
-        IrInst::Cast { dst, to_ty, .. } => Some((*dst, type_size(program, to_ty))),
-        IrInst::FixedInt { dst, base, .. } => Some((*dst, type_size(program, &IrType::Int(*base)))),
-        IrInst::ConstBool { dst, .. }
-        | IrInst::StateTag { dst, .. }
-        | IrInst::PoolAlloc { dst, .. }
-        | IrInst::PortIn { dst, .. }
-        | IrInst::PortBitIn { dst, .. }
-        | IrInst::QueuePush { dst, .. }
-        | IrInst::QueuePop { dst, .. }
-        | IrInst::QueueIsEmpty { dst, .. }
-        | IrInst::QueueLen { dst, .. }
-        | IrInst::BcdCompare { dst, .. }
-        | IrInst::BcdChain { dst, .. }
-        | IrInst::BcdShiftByte { dst, .. } => Some((*dst, 1)),
-        IrInst::BcdChainConst { dst: Some(dst), .. } => Some((*dst, 1)),
-        IrInst::BcdByte { dst, .. } => Some((*dst, 2)),
-        IrInst::AddrLocal { dst, .. }
-        | IrInst::AddrGlobal { dst, .. }
-        | IrInst::FieldAddr { dst, .. }
-        | IrInst::IndexAddr { dst, .. }
-        | IrInst::SlicePtr { dst, .. }
-        | IrInst::SliceLen { dst, .. }
-        | IrInst::AddrFn { dst, .. }
-        | IrInst::PoolElemAddr { dst, .. } => Some((*dst, 2)),
-        IrInst::MakeSlice { dst, .. } => Some((*dst, 4)),
-        IrInst::Call {
-            dst: Some(dst),
-            func,
-            ..
-        } => Some((
-            *dst,
-            type_size(program, &program.functions[*func as usize].ret_ty).max(1),
-        )),
-        IrInst::StateDispatch {
-            dst: Some(dst),
-            machine_id,
-            method,
-            ..
-        } => {
-            let m = &program.machines[*machine_id as usize];
-            let ret_sz = m
-                .states
-                .iter()
-                .find_map(|s| {
-                    s.methods.get(method).map(|&fid| {
-                        type_size(program, &program.functions[fid as usize].ret_ty).max(1)
-                    })
-                })
-                .unwrap_or(1);
-            Some((*dst, ret_sz))
-        }
-        IrInst::ExternCall {
-            dst: Some(dst),
-            extern_fn,
-            ..
-        } => Some((
-            *dst,
-            program.externs[*extern_fn as usize]
-                .ret
-                .as_ref()
-                .map_or(1, |(t, _)| type_size(program, t)),
-        )),
-        IrInst::CallIndirect {
-            dst: Some(dst),
-            sig,
-            ..
-        } => Some((
-            *dst,
-            sig.and_then(|sid| program.fn_ptr_sigs.get(sid as usize))
-                .and_then(|s| s.ret.as_ref())
-                .map_or(2, |(t, _)| type_size(program, t)),
-        )),
-        _ => None,
-    }
+    program
+        .inst_dst_and_size(inst)
+        .map(|(d, sz)| (d, sz.max(1)))
 }

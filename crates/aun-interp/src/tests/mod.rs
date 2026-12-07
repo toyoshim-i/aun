@@ -1777,3 +1777,48 @@ mod pool_free_hook_tests {
 }
 
 mod bcd_and_tail;
+
+#[test]
+fn pipeline_prepare_preserves_semantics_across_all_target_arches() {
+    let src = r#"
+        static mut ARR: [u8; 8] = [0u8; 8];
+
+        fn sum_scaled(n: u8) -> u16 {
+            let mut acc: u16 = 0u16;
+            let mut i: u8 = 0u8;
+            while i < n {
+                ARR[i] = i *% 4u8;
+                acc = acc +% (ARR[i] as u16);
+                i = i +% 1u8;
+            }
+            return acc;
+        }
+
+        #[test]
+        fn verify_all_arches() {
+            let total: u16 = sum_scaled(6u8);
+            // 0 + 4 + 8 + 12 + 16 + 20 = 60
+            assert!(total == 60u16);
+            assert!(ARR[5] == 20u8);
+        }
+    "#;
+    let base = aun_front::compile_str(0, src).expect("front");
+    for &arch in aun_ir::TargetArch::ALL {
+        for release in [false, true] {
+            let mut opts = aun_ir::pipeline::PrepareOptions::from_checks(
+                release, !release, !release, !release, !release, true, !release,
+            );
+            opts.keep_test_roots = true;
+            opts.whole_program_bin_dce = Some(false);
+            let prepared = aun_ir::pipeline::prepare(&base, arch, &opts);
+            let mut interp = Interpreter::new();
+            let outcomes = interp.run_tests(&prepared);
+            assert_eq!(outcomes.len(), 1, "{arch:?} release={release}");
+            assert!(
+                matches!(outcomes[0].1, TestOutcome::Passed),
+                "{arch:?} release={release}: {:?}",
+                outcomes[0].1
+            );
+        }
+    }
+}

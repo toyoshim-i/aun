@@ -110,7 +110,10 @@ fn align_up(addr: u32, align: u32) -> u32 {
     if rem == 0 { addr } else { addr + (align - rem) }
 }
 
-pub fn compute_layout(program: &IrProgram, default_code_origin: u32) -> Result<LayoutM68k, String> {
+pub fn compute_layout(
+    program: &aun_ir::pipeline::PreparedIr,
+    default_code_origin: u32,
+) -> Result<LayoutM68k, String> {
     let variant = match program.target.as_ref().map(|t| t.resolved_cpu()) {
         Some(Ok(TargetCpu::M68k(v))) => v,
         Some(Ok(other)) => {
@@ -437,92 +440,7 @@ pub fn compute_layout(program: &IrProgram, default_code_origin: u32) -> Result<L
 }
 
 fn inst_dst_and_size(program: &IrProgram, inst: &IrInst) -> Option<(ValueId, u16)> {
-    match inst {
-        IrInst::ConstInt { dst, ty, .. }
-        | IrInst::BinOp { dst, ty, .. }
-        | IrInst::UnOp { dst, ty, .. }
-        | IrInst::LoadLocal { dst, ty, .. }
-        | IrInst::LoadPtr { dst, ty, .. }
-        | IrInst::Phi { dst, ty, .. } => Some((*dst, type_size(program, ty))),
-        IrInst::Cast { dst, to_ty, .. } => Some((*dst, type_size(program, to_ty))),
-        IrInst::FixedInt { dst, base, .. } => Some((*dst, type_size(program, &IrType::Int(*base)))),
-        IrInst::ConstBool { dst, .. }
-        | IrInst::StateTag { dst, .. }
-        | IrInst::PoolAlloc { dst, .. }
-        | IrInst::PortIn { dst, .. }
-        | IrInst::PortBitIn { dst, .. }
-        | IrInst::QueuePush { dst, .. }
-        | IrInst::QueuePop { dst, .. }
-        | IrInst::QueueIsEmpty { dst, .. }
-        | IrInst::QueueLen { dst, .. }
-        | IrInst::BcdCompare { dst, .. }
-        | IrInst::BcdChain { dst, .. }
-        | IrInst::BcdShiftByte { dst, .. } => Some((*dst, 1)),
-        IrInst::BcdChainConst { dst: Some(dst), .. } => Some((*dst, 1)),
-        IrInst::BcdByte { dst, .. } => Some((*dst, 2)),
-        IrInst::AddrLocal { dst, .. }
-        | IrInst::AddrGlobal { dst, .. }
-        | IrInst::FieldAddr { dst, .. }
-        | IrInst::IndexAddr { dst, .. }
-        | IrInst::SlicePtr { dst, .. }
-        | IrInst::AddrFn { dst, .. }
-        | IrInst::PoolElemAddr { dst, .. } => Some((*dst, 4)),
-        IrInst::SliceLen { dst, .. } => Some((*dst, 2)),
-        IrInst::MakeSlice { dst, .. } => Some((*dst, 8)),
-        IrInst::Call {
-            dst: Some(dst),
-            func,
-            ..
-        } => {
-            let ret_sz = type_size(program, &program.functions[*func as usize].ret_ty).max(1);
-            Some((*dst, ret_sz))
-        }
-        IrInst::StateDispatch {
-            dst: Some(dst),
-            machine_id,
-            method,
-            ..
-        } => {
-            let m = &program.machines[*machine_id as usize];
-            let ret_sz = m
-                .states
-                .iter()
-                .find_map(|s| {
-                    s.methods.iter().find_map(|(name, fid)| {
-                        if name == method {
-                            Some(
-                                type_size(program, &program.functions[*fid as usize].ret_ty).max(1),
-                            )
-                        } else {
-                            None
-                        }
-                    })
-                })
-                .unwrap_or(1);
-            Some((*dst, ret_sz))
-        }
-        IrInst::ExternCall {
-            dst: Some(dst),
-            extern_fn,
-            ..
-        } => {
-            let sz = program.externs[*extern_fn as usize]
-                .ret
-                .as_ref()
-                .map_or(1, |(t, _)| type_size(program, t));
-            Some((*dst, sz))
-        }
-        IrInst::CallIndirect {
-            dst: Some(dst),
-            sig,
-            ..
-        } => {
-            let sz = sig
-                .and_then(|sid| program.fn_ptr_sigs.get(sid as usize))
-                .and_then(|s| s.ret.as_ref())
-                .map_or(4, |(t, _)| type_size(program, t));
-            Some((*dst, sz))
-        }
-        _ => None,
-    }
+    program
+        .inst_dst_and_size(inst)
+        .map(|(d, sz)| (d, sz.max(1)))
 }
