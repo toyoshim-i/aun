@@ -304,13 +304,15 @@ pub(crate) fn peephole_arm(asm: &str) -> String {
             continue;
         }
 
-        // 3. Fuse `lsl rA, rB, #k` + `orr rA, rC, rA` (or `orr rA, rA, rC`) into `orr rA, rC, rB, lsl #k`.
+        // 3. Fuse `lsl rA, rB, #k` + `add|sub|and|orr|eor rA, rC, rA` into shifted-operand DP (#281, #289).
         if i + 1 < n
             && let Some(rest_lsl) = t.strip_prefix("lsl ")
-            && let Some(rest_orr) = pass1[i + 1].trim().strip_prefix("orr ")
+            && let Some((dp_mn, rest_dp)) = pass1[i + 1].trim().split_once(' ')
+            && matches!(dp_mn, "add" | "sub" | "and" | "orr" | "eor")
         {
             let lp: Vec<&str> = rest_lsl.split(',').map(str::trim).collect();
-            let op: Vec<&str> = rest_orr.split(',').map(str::trim).collect();
+            let op: Vec<&str> = rest_dp.split(',').map(str::trim).collect();
+            let commutative = dp_mn != "sub";
             if lp.len() == 3
                 && op.len() == 3
                 && let (Some(ra), Some(rb), Some(sh)) = (
@@ -326,24 +328,25 @@ pub(crate) fn peephole_arm(asm: &str) -> String {
                     parse_arm_reg_idx(op[2]),
                 )
                 && od == ra
-                && ((om == ra && on != ra) || (on == ra && om != ra))
+                && ((om == ra && on != ra) || (commutative && on == ra && om != ra))
             {
                 let other = if om == ra { on } else { om };
                 let _ = std::fmt::Write::write_fmt(
                     &mut out,
                     format_args!(
-                        "    orr {}, {}, {}, lsl #{sh}\n",
+                        "    {dp_mn} {}, {}, {}, lsl #{sh}\n",
                         arm_reg_name(od),
                         arm_reg_name(other),
                         arm_reg_name(rb)
                     ),
                 );
                 known_const[od] = None;
-                zext_bits[od] = if zext_bits[rb] <= 8 && sh <= 8 && zext_bits[other] <= 16 {
-                    16
-                } else {
-                    32
-                };
+                zext_bits[od] =
+                    if dp_mn == "orr" && zext_bits[rb] <= 8 && sh <= 8 && zext_bits[other] <= 16 {
+                        16
+                    } else {
+                        32
+                    };
                 i += 2;
                 continue;
             }

@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 
 mod binop;
+mod le16;
 mod reg;
 use reg::*;
 
@@ -108,6 +109,8 @@ struct Codegen<'a> {
     fn_consts: HashMap<ValueId, (u32, u16)>,
     /// Intra-block `r12` global base address cache for nearby `AddrGlobal(Ram)` sharing (#275).
     r12_global_base: Option<u32>,
+    /// True when `r12` is allocated to a cross-block value in a call-free small-frame fn (#289).
+    r12_reserved_for_cb: bool,
     /// RAM `AddrGlobal` addresses outside `r9` range in the current basic block (#275).
     bb_ram_global_addrs: Vec<u32>,
 }
@@ -126,6 +129,7 @@ impl<'a> Codegen<'a> {
             fn_val_regs: HashMap::new(),
             fn_consts: HashMap::new(),
             r12_global_base: None,
+            r12_reserved_for_cb: false,
             bb_ram_global_addrs: Vec::new(),
         }
     }
@@ -999,11 +1003,53 @@ impl<'a> Codegen<'a> {
         self.reg.cb_pool_mask = 0;
         self.reg.fn_used_mask = 0;
 
-        // Cross-block regalloc into callee-saved `r4..r8, r10..r11` (#270, #278):
-        // with caller-saved `r3`/`r2` handling intra-block temps, all callee-saved regs can serve loops.
-        let avail_cb_indices: Vec<usize> = (0..self.reg.pool_len)
+        // Cross-block regalloc into callee-saved `r4..r8, r10..r11` (#270, #278),
+        // plus caller-saved `r12` when the function is call-free, has no `r12`-clobbering asm,
+        // and all Uchiguri frame slots fit within 12-bit `[r9, #0..4095]` (#289).
+        let mut avail_cb_indices: Vec<usize> = (0..self.reg.pool_len)
             .filter(|&i| (asm_clob_mask & (1 << i)) == 0)
             .collect();
+        let has_calls_or_r12_clobber = func.blocks.iter().any(|blk| {
+            blk.insts.iter().any(|inst| match inst {
+                IrInst::Call { .. }
+                | IrInst::CallIndirect { .. }
+                | IrInst::ExternCall { .. }
+                | IrInst::StateTransition { .. }
+                | IrInst::StateDispatch { .. } => true,
+                IrInst::BinOp {
+                    op: IrBinOp::Div,
+                    ty: IrType::Fixed { base, frac_bits },
+                    ..
+                } if *frac_bits > 0 && base.byte_size() == 4 => true,
+                IrInst::InlineAsm {
+                    inputs,
+                    outputs,
+                    dst,
+                    clobbers,
+                    ..
+                } => clobbers.as_ref().is_none_or(|cs| {
+                    cs.iter()
+                        .map(String::as_str)
+                        .chain(inputs.iter().map(|(r, _, _)| r.as_str()))
+                        .chain(outputs.iter().map(|(r, _, _)| r.as_str()))
+                        .chain(dst.iter().map(|(r, _, _)| r.as_str()))
+                        .any(|r| r == "r12")
+                }),
+                _ => false,
+            })
+        });
+        let all_frame_in_r9 = self
+            .layout
+            .val_addrs
+            .iter()
+            .filter(|&(&(f, _), _)| f == fid)
+            .all(|(_, &a)| self.frame_offset(a).is_some())
+            && self.layout.slot_addrs[fid as usize]
+                .iter()
+                .all(|&a| self.frame_offset(a).is_some());
+        if !is_isr && !has_calls_or_r12_clobber && all_frame_in_r9 {
+            avail_cb_indices.push(ARM_R12_IDX);
+        }
         let max_cb_regs = avail_cb_indices.len() as u8;
         let mut fn_val_sizes: HashMap<ValueId, u16> = HashMap::new();
         for (&(v_fid, vid), &sz) in &self.layout.val_sizes {
@@ -1018,9 +1064,13 @@ impl<'a> Codegen<'a> {
             4,
             max_cb_regs,
         );
+        self.r12_reserved_for_cb = false;
         self.fn_slot_regs.clear();
         for (sid, c) in cb_alloc.slot_regs {
             let pool_idx = avail_cb_indices[c as usize];
+            if pool_idx == ARM_R12_IDX {
+                self.r12_reserved_for_cb = true;
+            }
             self.reg.cb_pool_mask |= 1 << pool_idx;
             self.reg.fn_used_mask |= 1 << pool_idx;
             self.fn_slot_regs.insert(sid, ARM_REG_POOL[pool_idx]);
@@ -1029,6 +1079,9 @@ impl<'a> Codegen<'a> {
         for (vid, c) in cb_alloc.val_regs {
             if !must_be_in_ram.contains(&vid) {
                 let pool_idx = avail_cb_indices[c as usize];
+                if pool_idx == ARM_R12_IDX {
+                    self.r12_reserved_for_cb = true;
+                }
                 self.reg.cb_pool_mask |= 1 << pool_idx;
                 self.reg.fn_used_mask |= 1 << pool_idx;
                 self.fn_val_regs.insert(vid, ARM_REG_POOL[pool_idx]);
@@ -1063,12 +1116,14 @@ impl<'a> Codegen<'a> {
             self.reg.reset_block();
             self.r12_global_base = None;
             self.bb_ram_global_addrs.clear();
-            for inst in &blk.insts {
-                if let IrInst::AddrGlobal { global, .. } = inst
-                    && let GlobalLoc::Ram(a) = self.layout.global_locs[&(*global as usize)]
-                    && self.frame_offset(a).is_none()
-                {
-                    self.bb_ram_global_addrs.push(a);
+            if !self.r12_reserved_for_cb {
+                for inst in &blk.insts {
+                    if let IrInst::AddrGlobal { global, .. } = inst
+                        && let GlobalLoc::Ram(a) = self.layout.global_locs[&(*global as usize)]
+                        && self.frame_offset(a).is_none()
+                    {
+                        self.bb_ram_global_addrs.push(a);
+                    }
                 }
             }
             for inst in &blk.insts {
@@ -1081,7 +1136,16 @@ impl<'a> Codegen<'a> {
                 Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
                     *self.reg.bb_uses.entry(v).or_default() += 1;
                 }
-                Terminator::Return(None) | Terminator::Goto(_) | Terminator::Unreachable => {}
+                Terminator::Goto(target) => {
+                    // Count outgoing phi-copy uses on single-successor edges so loop-backedge
+                    // temporaries (e.g. `os + 1`) stay in caller-saved regs without spilling (#289).
+                    if let Some(copies) = phi_copies.get(&(blk.id, target)) {
+                        for &(_, src_v, _) in copies {
+                            *self.reg.bb_uses.entry(src_v).or_default() += 1;
+                        }
+                    }
+                }
+                Terminator::Return(None) | Terminator::Unreachable => {}
             }
             for inst in &blk.insts {
                 if matches!(inst, IrInst::Phi { .. }) {
@@ -1205,8 +1269,45 @@ impl<'a> Codegen<'a> {
                 }
             }
 
+            let (le16_skip, le16_emit) = le16::detect_le16_loads(
+                self.program,
+                self.layout,
+                fid,
+                &blk.insts[..emit_end],
+                &total_uses,
+                &self.fn_consts,
+                &self.fn_val_regs,
+            );
+
             let mut ii = 0usize;
             while ii < emit_end {
+                if le16_skip.contains(&ii) {
+                    ii += 1;
+                    continue;
+                }
+                if let Some(&le) = le16_emit.get(&ii) {
+                    let b_sz = self.val_size(fid, le.base);
+                    let idx_sz = self.val_size(fid, le.index);
+                    let mut base_r = self.read_val_reg("r1", fid, le.base, b_sz, false);
+                    if base_r == "r2" {
+                        let _ = writeln!(self.asm, "    mov r1, r2");
+                        base_r = "r1";
+                    }
+                    self.evict_reg_if_live(fid, ARM_R2_IDX, Some(le.index));
+                    let idx_r = self.read_val_reg("r2", fid, le.index, idx_sz, false);
+                    let dst_t = self.alloc_dst_reg(le.dst, le.dst_sz, "r0");
+                    let dr = dst_t.reg;
+                    let mn = if le.signed { "ldrsh" } else { "ldrh" };
+                    let _ = writeln!(self.asm, "    {mn} {dr}, [{base_r}, {idx_r}]");
+                    let ext = if le.signed {
+                        ValExt::Full
+                    } else {
+                        ValExt::ZeroExt16
+                    };
+                    self.commit_dst_reg(dst_t, fid, le.dst, le.dst_sz, ext);
+                    ii += 1;
+                    continue;
+                }
                 // Zero-instruction alias when loading a callee-saved promoted `LocalSlot`
                 // into a block-local SSA value, provided no intervening instruction clobbers
                 // `fn_r` (via any slot or cross-block SSA value sharing `fn_r`) before `dst`'s
@@ -1418,7 +1519,13 @@ impl<'a> Codegen<'a> {
                 }
                 continue;
             }
-            let src_reg = self.fn_val_regs.get(&src_v).copied();
+            let src_reg = self
+                .reg
+                .val_to_reg
+                .get(&src_v)
+                .map(|c| ARM_REG_POOL[c.reg_idx as usize])
+                .or_else(|| self.reg.alias_to_fn_reg.get(&src_v).copied())
+                .or_else(|| self.fn_val_regs.get(&src_v).copied());
             match (dst_reg, src_reg) {
                 (None, None) => {
                     let d_addr = self.val_addr(fid, dst_v);

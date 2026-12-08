@@ -9,7 +9,10 @@ use std::collections::HashMap;
 pub(super) const ARM_CALLEE_SAVED_COUNT: usize = 7;
 pub(super) const ARM_R3_IDX: usize = 7;
 pub(super) const ARM_R2_IDX: usize = 8;
-pub(super) const ARM_REG_POOL: [&str; 9] = ["r4", "r5", "r6", "r7", "r8", "r10", "r11", "r3", "r2"];
+pub(super) const ARM_R12_IDX: usize = 9;
+pub(super) const ARM_REG_POOL: [&str; 10] = [
+    "r4", "r5", "r6", "r7", "r8", "r10", "r11", "r3", "r2", "r12",
+];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ValExt {
@@ -89,8 +92,8 @@ pub(super) struct BlockRegState {
     /// Zero-instruction aliases from a block-local `LoadLocal` dst directly to the
     /// callee-saved register holding its `LocalSlot` (#270).
     pub(super) alias_to_fn_reg: HashMap<ValueId, &'static str>,
-    /// Currently held ValueId per pool register (0..7 callee-saved, 7..9 caller-saved r3/r2).
-    pub(super) reg_owner: [Option<ValueId>; 9],
+    /// Currently held ValueId per pool register (0..7 callee-saved, 7..9 caller-saved r3/r2, 9 r12).
+    pub(super) reg_owner: [Option<ValueId>; 10],
     /// Active callee-saved pool size (4 for ISR using already-saved r4-r7; 7 for normal functions).
     pub(super) pool_len: usize,
     /// Bitmask of callee-saved pool indices (0..7) reserved for function-wide cross-block regalloc (#270).
@@ -105,7 +108,7 @@ impl BlockRegState {
         self.bb_uses.clear();
         self.val_to_reg.clear();
         self.alias_to_fn_reg.clear();
-        self.reg_owner = [None; 9];
+        self.reg_owner = [None; 10];
     }
 
     pub(super) fn free_reg(&mut self, reg_idx: u8) {
