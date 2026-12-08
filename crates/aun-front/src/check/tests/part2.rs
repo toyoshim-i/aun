@@ -1979,3 +1979,54 @@ fn issue244_rejects_specialize_on_state_method() {
         "unexpected diagnostics: {errs:?}"
     );
 }
+
+#[test]
+fn issue268_infers_for_loop_and_conjunction_if_ranges() {
+    let ok = r#"
+        fn render_voice(v: u8 in 0..=15) -> i16 {
+            v as i16
+        }
+
+        fn signed_voice(v: i8 in -4..=3) -> i16 {
+            v as i16
+        }
+
+        pub fn render(offset: u16) -> i16 {
+            let mut sum: i16 = 0i16;
+            for v in 0u8..16u8 {
+                sum = sum +% render_voice(v);
+            }
+            for v in 0u8..=15u8 {
+                sum = sum +% render_voice(v);
+            }
+            for v in -4i8..4i8 {
+                sum = sum +% signed_voice(v);
+            }
+            if offset >= 0x100u16 && offset <= 0x1FFu16 {
+                let idx: u16 in 0..=15 = (offset -% 0x100u16) >> 4u16;
+                sum = sum +% render_voice(idx as! u8 in 0..=15);
+            }
+            sum
+        }
+    "#;
+    crate::compile_str(0, ok).expect("for-loop and &&-if constant bounds must infer ranges");
+
+    // Out-of-bounds loop end must still fail range check.
+    let bad = r#"
+        fn render_voice(v: u8 in 0..=15) -> i16 { v as i16 }
+        pub fn render() -> i16 {
+            let mut sum: i16 = 0i16;
+            for v in 0u8..17u8 {
+                sum = sum +% render_voice(v);
+            }
+            sum
+        }
+    "#;
+    let errs = crate::compile_str(0, bad).expect_err("0u8..17u8 (0..=16) must not fit 0..=15");
+    assert!(
+        errs.iter().any(|d| d
+            .message
+            .contains("value range 0..=16 is not proven within required range 0..=15")),
+        "unexpected diagnostics: {errs:?}"
+    );
+}

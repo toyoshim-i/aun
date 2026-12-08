@@ -952,6 +952,43 @@ impl<'a> FnLowerer<'a> {
 
     /// Extracts `(slot, op, const_val, current_range)` from a simple comparison
     /// `local <op> const` or `const <op> local` for `if` branch range narrowing.
+    /// Extracts one or more simple constant-comparison range narrowings from `cond`.
+    /// When `cond` is a conjunction (`a && b`), all constituent comparisons are returned
+    /// (valid for the `then` branch; only a single comparison may be negated for `else`).
+    fn extract_const_cmp_narrowings(&self, cond: &Expr) -> Vec<(SlotId, BinOp, i64, IntRange)> {
+        let mut out = Vec::new();
+        self.collect_const_cmp_narrowings(cond, &mut out);
+        out
+    }
+
+    fn collect_const_cmp_narrowings(
+        &self,
+        cond: &Expr,
+        out: &mut Vec<(SlotId, BinOp, i64, IntRange)>,
+    ) {
+        let mut inner = cond;
+        while let ExprKind::Call { callee, args } = &inner.kind
+            && args.len() == 1
+            && matches!(&callee.kind, ExprKind::Ident(n) if n == "likely" || n == "unlikely")
+        {
+            inner = &args[0];
+        }
+        if let ExprKind::Binary {
+            op: BinOp::And,
+            lhs,
+            rhs,
+            ..
+        } = &inner.kind
+        {
+            self.collect_const_cmp_narrowings(lhs, out);
+            self.collect_const_cmp_narrowings(rhs, out);
+            return;
+        }
+        if let Some(single) = self.extract_const_cmp_narrowing(inner) {
+            out.push(single);
+        }
+    }
+
     fn extract_const_cmp_narrowing(&self, cond: &Expr) -> Option<(SlotId, BinOp, i64, IntRange)> {
         let mut inner = cond;
         while let ExprKind::Call { callee, args } = &inner.kind

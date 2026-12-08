@@ -1440,9 +1440,36 @@ impl<'a> FnLowerer<'a> {
                 });
 
                 self.cur_bb = body_bb;
+                let saved_narrow = self.narrowed_locals.clone();
+                if let IrType::Int(it) = sty {
+                    let full = IntRange::full(it);
+                    let mut lo = self.val_range(sval, &sty).map_or(full.min, |r| r.min);
+                    let mut hi = self.val_range(eval, &ety).map_or(full.max, |r| {
+                        if *inclusive {
+                            r.max
+                        } else {
+                            r.max.saturating_sub(1)
+                        }
+                    });
+                    if let Some(s_val) = self.checker.eval_const_expr(start, &sty) {
+                        lo = lo.max(s_val);
+                    }
+                    if let Some(e_val) = self.checker.eval_const_expr(end, &ety) {
+                        let e_hi = if *inclusive {
+                            e_val
+                        } else {
+                            e_val.saturating_sub(1)
+                        };
+                        hi = hi.min(e_hi);
+                    }
+                    if lo <= hi {
+                        self.narrowed_locals.insert(idx_slot, IntRange::new(lo, hi));
+                    }
+                }
                 self.loop_stack.push((step_bb, exit_bb));
                 self.lower_block(body, None);
                 self.loop_stack.pop();
+                self.narrowed_locals = saved_narrow;
                 if !self.is_terminated() {
                     self.set_term(Terminator::Goto(step_bb));
                 }

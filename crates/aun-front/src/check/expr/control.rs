@@ -112,7 +112,7 @@ impl<'a> FnLowerer<'a> {
                 then_block,
                 else_branch,
             } => {
-                let narrow_cmp = self.extract_const_cmp_narrowing(cond);
+                let narrow_cmps = self.extract_const_cmp_narrowings(cond);
                 let then_bb = self.new_block();
                 let else_bb = self.new_block();
                 let join_bb = self.new_block();
@@ -125,10 +125,11 @@ impl<'a> FnLowerer<'a> {
                 );
 
                 let saved_narrow = self.narrowed_locals.clone();
-                if let Some((slot, op, c, cur)) = narrow_cmp
-                    && let Some(refined) = IntRange::refine_cmp(cur, op, c, true)
-                {
-                    self.narrowed_locals.insert(slot, refined);
+                for &(slot, op, c, cur) in &narrow_cmps {
+                    let base = self.narrowed_locals.get(&slot).copied().unwrap_or(cur);
+                    if let Some(refined) = IntRange::refine_cmp(base, op, c, true) {
+                        self.narrowed_locals.insert(slot, refined);
+                    }
                 }
                 self.cur_bb = then_bb;
                 let then_val = self.lower_block(then_block, expected);
@@ -163,7 +164,8 @@ impl<'a> FnLowerer<'a> {
                     self.set_term(Terminator::Goto(join_bb));
                 }
 
-                if let Some((slot, op, c, cur)) = narrow_cmp
+                if narrow_cmps.len() == 1
+                    && let Some(&(slot, op, c, cur)) = narrow_cmps.first()
                     && let Some(refined) = IntRange::refine_cmp(cur, op, c, false)
                 {
                     self.narrowed_locals.insert(slot, refined);
