@@ -1,7 +1,10 @@
 use crate::*;
 use std::collections::{HashSet, VecDeque};
 
-/// Visits every symbol name inside `@aun_sym(name)` placeholders in an `asm!` or `#[naked]` template.
+/// Visits every symbol referenced in an `asm!` or `#[naked]` template:
+/// - `@aun_sym(name)` placeholders produced by `{...}` interpolation, and
+/// - raw operand identifier tokens (e.g. `call _stage1_on_target_hit` in migrated `.s`
+///   `#[naked]` bodies), skipping comments, label definitions, and instruction mnemonics (#290).
 fn for_each_asm_sym(template: &str, mut f: impl FnMut(&str)) {
     let mut rest = template;
     while let Some(pos) = rest.find("@aun_sym(") {
@@ -16,10 +19,74 @@ fn for_each_asm_sym(template: &str, mut f: impl FnMut(&str)) {
             break;
         }
     }
+
+    for raw_line in template.lines() {
+        let code = raw_line.split(';').next().unwrap_or("").trim();
+        if code.is_empty() {
+            continue;
+        }
+        // Strip leading label definition(s) `foo:` / `foo::`.
+        let mut after_lbl = code;
+        while let Some((head, tail)) = after_lbl.split_once(':') {
+            let h = head.trim();
+            if !h.is_empty()
+                && !h.contains(char::is_whitespace)
+                && h.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.' || b == b'$')
+            {
+                after_lbl = tail.trim_start_matches(':').trim_start();
+            } else {
+                break;
+            }
+        }
+        if after_lbl.is_empty() {
+            continue;
+        }
+        // Skip the instruction mnemonic (first whitespace-delimited token) and scan operand tokens.
+        let Some((_, operands)) = after_lbl.split_once(char::is_whitespace) else {
+            continue;
+        };
+        let bytes = operands.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b.is_ascii_alphabetic() || b == b'_' {
+                let start = i;
+                i += 1;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                let tok = &operands[start..i];
+                if tok != "aun_sym" {
+                    f(tok);
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
 }
 
-fn asm_sym_matches(sym: &str, name: &str, export_name: Option<&str>) -> bool {
-    sym == name || export_name == Some(sym) || sym == name.replace("::", "__")
+fn asm_sym_matches(
+    sym: &str,
+    name: &str,
+    export_name: Option<&str>,
+    symbol_prefix: Option<&str>,
+) -> bool {
+    let zsym = name.replace("::", "__");
+    if sym == name || export_name == Some(sym) || sym == zsym {
+        return true;
+    }
+    if let Some(pfx) = symbol_prefix
+        && !pfx.is_empty()
+    {
+        if sym.strip_prefix(pfx) == Some(zsym.as_str()) {
+            return true;
+        }
+    } else if !zsym.starts_with('_') && sym.strip_prefix('_') == Some(zsym.as_str()) {
+        return true;
+    }
+    false
 }
 
 /// Clears bodies/locals of unreachable private functions after whole-program inlining so
@@ -89,7 +156,7 @@ pub fn eliminate_unreachable_functions_with_options(
     for naked in program.naked_bodies.values() {
         for_each_asm_sym(&naked.template, |sym| {
             for (fi, f) in program.functions.iter().enumerate() {
-                if asm_sym_matches(sym, &f.name, f.export_name.as_deref()) {
+                if asm_sym_matches(sym, &f.name, f.export_name.as_deref(), None) {
                     mark(fi, &mut reachable, &mut work);
                 }
             }
@@ -116,7 +183,7 @@ pub fn eliminate_unreachable_functions_with_options(
                     IrInst::InlineAsm { template, .. } => {
                         for_each_asm_sym(template, |sym| {
                             for (tfi, tf) in program.functions.iter().enumerate() {
-                                if asm_sym_matches(sym, &tf.name, tf.export_name.as_deref()) {
+                                if asm_sym_matches(sym, &tf.name, tf.export_name.as_deref(), None) {
                                     mark(tfi, &mut reachable, &mut work);
                                 }
                             }
@@ -241,7 +308,7 @@ pub fn eliminate_dead_whole_program_bin(
             for (fi, f) in program.functions.iter().enumerate() {
                 if !f.is_test
                     && !f.blocks.is_empty()
-                    && asm_sym_matches(sym, &f.name, f.export_name.as_deref())
+                    && asm_sym_matches(sym, &f.name, f.export_name.as_deref(), symbol_prefix)
                 {
                     mark(fi, &mut reachable, &mut work);
                 }
@@ -272,7 +339,12 @@ pub fn eliminate_dead_whole_program_bin(
                             for (tfi, tf) in program.functions.iter().enumerate() {
                                 if !tf.is_test
                                     && !tf.blocks.is_empty()
-                                    && asm_sym_matches(sym, &tf.name, tf.export_name.as_deref())
+                                    && asm_sym_matches(
+                                        sym,
+                                        &tf.name,
+                                        tf.export_name.as_deref(),
+                                        symbol_prefix,
+                                    )
                                 {
                                     mark(tfi, &mut reachable, &mut work);
                                 }
@@ -318,7 +390,7 @@ pub fn eliminate_dead_whole_program_bin(
     for naked in program.naked_bodies.values() {
         for_each_asm_sym(&naked.template, |sym| {
             for (gi, g) in program.globals.iter().enumerate() {
-                if asm_sym_matches(sym, &g.name, g.export_name.as_deref()) {
+                if asm_sym_matches(sym, &g.name, g.export_name.as_deref(), symbol_prefix) {
                     live_global[gi] = true;
                 }
             }
@@ -340,7 +412,12 @@ pub fn eliminate_dead_whole_program_bin(
                     IrInst::InlineAsm { template, .. } => {
                         for_each_asm_sym(template, |sym| {
                             for (gi, g) in program.globals.iter().enumerate() {
-                                if asm_sym_matches(sym, &g.name, g.export_name.as_deref()) {
+                                if asm_sym_matches(
+                                    sym,
+                                    &g.name,
+                                    g.export_name.as_deref(),
+                                    symbol_prefix,
+                                ) {
                                     live_global[gi] = true;
                                 }
                             }
@@ -488,5 +565,77 @@ mod tests {
         assert!(eliminated.iter().any(|e| e.name == "dead_helper"));
         assert!(!eliminated.iter().any(|e| e.name == "G_VRTC"));
         assert!(!eliminated.iter().any(|e| e.name == "asm_helper"));
+    }
+
+    #[test]
+    fn issue290_preserves_underscore_prefixed_fns_and_globals_in_naked_and_asm() {
+        let mut prog = IrProgram::default();
+        prog.functions.push(empty_fn(
+            0,
+            "main",
+            vec![BasicBlock {
+                id: 0,
+                insts: vec![IrInst::InlineAsm {
+                    template: "call @aun_sym(_asm_target)".into(),
+                    inputs: vec![],
+                    outputs: vec![],
+                    dst: None,
+                    clobbers: Some(vec![]),
+                }],
+                term: Terminator::Return(None),
+            }],
+        ));
+        prog.functions.push(empty_fn(
+            1,
+            "stage1_on_target_hit",
+            vec![BasicBlock {
+                id: 0,
+                insts: vec![],
+                term: Terminator::Return(None),
+            }],
+        ));
+        prog.functions.push(empty_fn(
+            2,
+            "asm_target",
+            vec![BasicBlock {
+                id: 0,
+                insts: vec![],
+                term: Terminator::Return(None),
+            }],
+        ));
+        prog.functions.push(empty_fn(
+            3,
+            "dead_fn",
+            vec![BasicBlock {
+                id: 0,
+                insts: vec![],
+                term: Terminator::Return(None),
+            }],
+        ));
+        prog.naked_bodies.insert(
+            0,
+            NakedAsmBody {
+                template: "    call _stage1_on_target_hit\n    ret\n".into(),
+                is_pub: false,
+                export_name: None,
+            },
+        );
+        prog.entry_fn = Some(0);
+
+        let eliminated = eliminate_dead_whole_program_bin(&mut prog, &HashSet::new(), None);
+        assert!(
+            !prog.functions[1].blocks.is_empty(),
+            "issue #290: _stage1_on_target_hit called from #[naked] must survive DCE"
+        );
+        assert!(
+            !prog.functions[2].blocks.is_empty(),
+            "issue #290: _asm_target called from asm! must survive DCE"
+        );
+        assert!(
+            prog.functions[3].blocks.is_empty(),
+            "unreferenced dead_fn must still be eliminated"
+        );
+        assert!(eliminated.iter().any(|e| e.name == "dead_fn"));
+        assert!(!eliminated.iter().any(|e| e.name == "stage1_on_target_hit"));
     }
 }
