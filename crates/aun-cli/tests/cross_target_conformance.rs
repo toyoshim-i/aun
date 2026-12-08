@@ -103,6 +103,19 @@ target test_i8086 : i8086 {
 }
 "#,
     },
+    TargetSpec {
+        arch: TargetArch::Arm,
+        name: "arm_cortex_m33",
+        header: r#"
+target test_pico2 : arm(cortex_m33) {
+    space XipFlash @ 0x10000000..0x103FFFFF;
+    space SramCode @ 0x20000000..0x2003FFFF;
+    space SramData @ 0x20040000..0x2007FFFF;
+    space ScratchX @ 0x20080000..0x20080FFF;
+    stack Msp      @ 0x20081000..0x20081FFF;
+}
+"#,
+    },
 ];
 
 fn assert_interp_passes(prog: &aun_ir::IrProgram, label: &str) {
@@ -181,6 +194,14 @@ fn compile_backend(
                 aun_i8086::CompileOptions::debug()
             };
             aun_i8086::compile_i8086(ir, opts).map(|o| o.resident_bin.len())
+        }
+        TargetArch::Arm => {
+            let opts = if release {
+                aun_arm::CompileOptions::release()
+            } else {
+                aun_arm::CompileOptions::debug()
+            };
+            aun_arm::compile_arm(ir, opts).map(|o| o.resident_bin.len())
         }
     }
 }

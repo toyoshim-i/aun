@@ -1,0 +1,57 @@
+// Raspberry Pi Pico 2 (RP2350 / ARM Cortex-M33) example:
+// - Cold startup & state machine live in XIP Flash (`0x1000_0000`)
+// - `#[hot]` DSP/animation helper and `#[interrupt]` Timer IRQ execute from zero-wait-state
+//   SRAM (`SramCode @ 0x2000_0000`, copied from Flash LMA at startup)
+// - Uchiguri static state frames are pinned via `r9` in RP2350's zero-contention 4 KiB
+//   `ScratchX` SRAM bank (`0x2008_0000`)
+
+target pico2 : arm(cortex_m33) {
+    space XipFlash @ 0x10000000..0x103FFFFF;
+    space SramCode @ 0x20000000..0x2003FFFF;
+    space SramData @ 0x20040000..0x2007FFFF;
+    space ScratchX @ 0x20080000..0x20080FFF;
+    stack Msp      @ 0x20081000..0x20081FFF;
+
+    interrupt_controller Nvic {
+        disable => asm!("cpsid i");
+        enable  => asm!("cpsie i");
+        source TimerIrq0 @ vector(0x0040);
+    }
+}
+
+// RP2350 SIO GPIO atomic registers (LED on Pico 2 is GPIO 25)
+volatile static mut SIO_GPIO_OUT_XOR: u32 @ 0xD0000028;
+volatile static mut SIO_GPIO_OE_SET: u32  @ 0xD0000038;
+
+static mut TICK_COUNT: u32 = 0u32;
+static mut LED_PHASE: u32 = 0u32;
+
+const LED_MASK: u32 = 0x02000000u32; // 1 << 25
+
+// Executed from SRAM (zero wait-states) because `#[hot]` + `SramCode` space is declared.
+#[hot]
+fn step_phase(cur: u32, inc: u32) -> u32 {
+    (cur +% inc) & 0x0000_FFFFu32
+}
+
+// Executed from SRAM (zero XIP cache jitter) as NVIC IRQ 0.
+#[interrupt(TimerIrq0)]
+fn on_timer_irq0() {
+    TICK_COUNT = TICK_COUNT +% 1u32;
+    SIO_GPIO_OUT_XOR = LED_MASK;
+}
+
+pub fn main() {
+    SIO_GPIO_OE_SET = LED_MASK;
+    let mut i: u32 = 0u32;
+    while i < 8u32 {
+        LED_PHASE = step_phase(LED_PHASE, 17u32);
+        i = i +% 1u32;
+    }
+}
+
+#[test]
+fn pico2_phase_step_wraps_16bit() {
+    assert!(step_phase(0u32, 17u32) == 17u32);
+    assert!(step_phase(0xFFF0u32, 0x20u32) == 0x10u32);
+}

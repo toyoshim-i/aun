@@ -759,6 +759,65 @@ fn build_spc700(
     ExitCode::SUCCESS
 }
 
+fn build_arm(
+    program: &aun_ir::IrProgram,
+    opts: &aun_z80::CompileOptions,
+    release: bool,
+    out_dir: &Path,
+    stem: &str,
+) -> ExitCode {
+    let mut arm_opts = if release {
+        aun_arm::CompileOptions::release()
+    } else {
+        aun_arm::CompileOptions::debug()
+    };
+    arm_opts.check_bounds = opts.check_bounds;
+    arm_opts.check_transitions = opts.check_transitions;
+    arm_opts.check_overflow = opts.check_overflow;
+    arm_opts.check_bank = opts.check_bank;
+    arm_opts.check_asserts = opts.check_asserts;
+    arm_opts.check_range = opts.check_range;
+    let out = match aun_arm::compile_arm(program, arm_opts) {
+        Ok(o) => o,
+        Err(err) => {
+            docs::print_backend_error(&err);
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Err(e) = ensure_out_dir(out_dir) {
+        eprintln!("error: {e}");
+        return ExitCode::FAILURE;
+    }
+    let bin_path = out_dir.join(format!("{stem}.bin"));
+    let uf2_path = out_dir.join(format!("{stem}.uf2"));
+    let elf_path = out_dir.join(format!("{stem}.elf"));
+    let asm_path = out_dir.join(format!("{stem}.asm"));
+    let sym_path = out_dir.join(format!("{stem}.sym"));
+    let mut sym_txt = String::new();
+    let mut syms: Vec<(&String, &u32)> = out.symbols.iter().collect();
+    syms.sort_by(|a, b| a.1.cmp(b.1).then_with(|| a.0.cmp(b.0)));
+    for (name, addr) in syms {
+        sym_txt.push_str(&format!("{addr:08X} {name}\n"));
+    }
+    let _ = fs::write(&bin_path, &out.resident_bin);
+    if let Some(ref uf2) = out.uf2_bytes {
+        let _ = fs::write(&uf2_path, uf2);
+    }
+    let _ = fs::write(&elf_path, &out.elf_bytes);
+    let _ = fs::write(&asm_path, &out.asm_listing);
+    let _ = fs::write(&sym_path, &sym_txt);
+    println!(
+        "built arm({:?}): {} ({} B XIP, {} B SRAM code, {} B SRAM data, {} B max stack)",
+        out.variant,
+        uf2_path.display(),
+        out.xip_used_bytes,
+        out.sram_code_bytes,
+        out.sram_data_bytes,
+        out.max_stack_bytes,
+    );
+    ExitCode::SUCCESS
+}
+
 fn build_m68k(
     program: &aun_ir::IrProgram,
     opts: &aun_z80::CompileOptions,
@@ -1231,6 +1290,13 @@ pub(crate) fn cmd_build(args: &[String]) -> ExitCode {
             parsed.release,
             parsed.code_origin_override,
             parsed.output_format,
+            &parsed.out_dir,
+            stem,
+        ),
+        aun_ir::TargetArch::Arm => build_arm(
+            &program,
+            &parsed.opts,
+            parsed.release,
             &parsed.out_dir,
             stem,
         ),
