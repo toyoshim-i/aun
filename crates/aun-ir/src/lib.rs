@@ -559,6 +559,7 @@ pub enum TargetArch {
     M68k,
     I8086,
     Arm,
+    Aarch64,
 }
 
 /// Z80 CPU variants.
@@ -622,6 +623,13 @@ pub enum ArmVariant {
     CortexM33,
 }
 
+/// 64-bit ARM (AArch64) CPU variants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Aarch64Variant {
+    /// Generic ARMv8-A 64-bit (Apple Silicon / Linux AArch64; OS/object format selected via `--format`).
+    Armv8A,
+}
+
 /// Fully resolved target architecture and CPU variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TargetCpu {
@@ -633,6 +641,7 @@ pub enum TargetCpu {
     M68k(M68kVariant),
     I8086(I8086Variant),
     Arm(ArmVariant),
+    Aarch64(Aarch64Variant),
 }
 
 impl TargetCpu {
@@ -646,6 +655,7 @@ impl TargetCpu {
             Self::M68k(_) => TargetArch::M68k,
             Self::I8086(_) => TargetArch::I8086,
             Self::Arm(_) => TargetArch::Arm,
+            Self::Aarch64(_) => TargetArch::Aarch64,
         }
     }
 
@@ -663,6 +673,7 @@ impl TargetCpu {
             Self::M68k(M68kVariant::M68000) => "68000",
             Self::I8086(I8086Variant::I8086) => "8086",
             Self::Arm(ArmVariant::CortexM33) => "cortex_m33",
+            Self::Aarch64(Aarch64Variant::Armv8A) => "armv8a",
         }
     }
 
@@ -730,6 +741,13 @@ impl TargetCpu {
             (TargetArch::Arm, Some(v)) => {
                 Err(format!("unknown arm variant `{v}` (supported: cortex_m33)"))
             }
+            (
+                TargetArch::Aarch64,
+                None | Some("armv8a") | Some("armv8") | Some("arm64") | Some("aarch64"),
+            ) => Ok(Self::Aarch64(Aarch64Variant::Armv8A)),
+            (TargetArch::Aarch64, Some(v)) => {
+                Err(format!("unknown aarch64 variant `{v}` (supported: armv8a)"))
+            }
         }
     }
 }
@@ -753,6 +771,7 @@ impl TargetArch {
         Self::M68k,
         Self::I8086,
         Self::Arm,
+        Self::Aarch64,
     ];
 
     /// Parses a canonical target architecture name.
@@ -782,8 +801,9 @@ impl TargetArch {
             "m68k" | "68k" | "68000" | "mc68000" => Ok(Self::M68k),
             "i8086" | "8086" | "x86_16" => Ok(Self::I8086),
             "arm" | "arm_thumb" | "thumb" | "cortex_m" => Ok(Self::Arm),
+            "aarch64" | "arm64" => Ok(Self::Aarch64),
             other => Err(format!(
-                "unknown target architecture `{other}` (supported: z80, mcs51, mos6502, wdc65816, spc700, m68k, i8086, arm)"
+                "unknown target architecture `{other}` (supported: z80, mcs51, mos6502, wdc65816, spc700, m68k, i8086, arm, aarch64)"
             )),
         }
     }
@@ -798,6 +818,7 @@ impl TargetArch {
             Self::M68k => "m68k",
             Self::I8086 => "i8086",
             Self::Arm => "arm",
+            Self::Aarch64 => "aarch64",
         }
     }
 
@@ -810,6 +831,7 @@ impl TargetArch {
             Self::M68k => ("ori.w #$0700, sr", "andi.w #$F8FF, sr"),
             Self::I8086 => ("cli", "sti"),
             Self::Arm => ("cpsid i", "cpsie i"),
+            Self::Aarch64 => ("msr daifset, #2", "msr daifclr, #2"),
         }
     }
 
@@ -827,6 +849,10 @@ impl TargetArch {
             Self::M68k | Self::Arm => DataLayout {
                 pointer_bytes: 4,
                 slice_bytes: 8,
+            },
+            Self::Aarch64 => DataLayout {
+                pointer_bytes: 8,
+                slice_bytes: 16,
             },
         }
     }

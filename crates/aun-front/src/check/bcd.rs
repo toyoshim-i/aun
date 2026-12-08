@@ -125,8 +125,46 @@ impl Checker {
         if let Some(sig) = self.fn_sigs.get(&name) {
             return Some(sig.id);
         }
-        let is_ptr32 = self.program.data_layout().pointer_bytes == 4;
-        let (eff_params, eff_body) = if is_ptr32 {
+        let ptr_bytes = self.program.data_layout().pointer_bytes;
+        let (eff_params, eff_body) = if ptr_bytes == 8 {
+            let p = params
+                .replace("out:u16", "out:&mut [u8; 8]")
+                .replace("lhs:u16", "lhs:&[u8; 8]")
+                .replace("rhs:u16", "rhs:&[u8; 8]");
+            let mut b = body.to_string();
+            for ptr in ["out", "lhs", "rhs"] {
+                for i in 0..=16u8 {
+                    b = b.replace(
+                        &format!("mem_read_u8({ptr}+%{i}u16)"),
+                        &format!("{ptr}[{i}u8]"),
+                    );
+                    b = b.replace(
+                        &format!("mem_read_u8({ptr} +% {i}u16)"),
+                        &format!("{ptr}[{i}u8]"),
+                    );
+                }
+            }
+            let mut rewritten = String::with_capacity(b.len());
+            for line in b.lines() {
+                let t = line.trim();
+                let mut handled = false;
+                if let Some(rest) = t.strip_prefix("mem_write_u8(")
+                    && let Some(inner) = rest.strip_suffix(");")
+                    && let Some((lhs_part, val_part)) = inner.split_once(',')
+                    && let Some((ptr_part, idx_part)) = lhs_part.split_once("+%")
+                    && let Some(idx_str) = idx_part.trim().strip_suffix("u16")
+                {
+                    let ptr_name = ptr_part.trim();
+                    rewritten.push_str(&format!("{ptr_name}[{idx_str}u8]={val_part};\n"));
+                    handled = true;
+                }
+                if !handled {
+                    rewritten.push_str(line);
+                    rewritten.push('\n');
+                }
+            }
+            (p, rewritten)
+        } else if ptr_bytes == 4 {
             let p = params
                 .replace("out:u16", "out:u32")
                 .replace("lhs:u16", "lhs:u32")
@@ -200,7 +238,12 @@ impl FnLowerer<'_> {
         out
     }
     fn bcd_pointer(&mut self, addr: ValueId, ty: IrType) -> ValueId {
-        let ptr_int = if self.checker.program.data_layout().pointer_bytes == 4 {
+        let ptr_bytes = self.checker.program.data_layout().pointer_bytes;
+        if ptr_bytes == 8 {
+            // 64-bit targets pass BCD pointers directly as 8-byte `Ref` values without integer truncation.
+            return addr;
+        }
+        let ptr_int = if ptr_bytes == 4 {
             IntType::U32
         } else {
             IntType::U16
@@ -598,7 +641,8 @@ impl FnLowerer<'_> {
         args: &[Expr],
         span: Span,
     ) -> Option<(ValueId, IrType)> {
-        let ptr_ty = IrType::Int(if self.checker.program.data_layout().pointer_bytes == 4 {
+        let ptr_bytes = self.checker.program.data_layout().pointer_bytes;
+        let ptr_ty = IrType::Int(if ptr_bytes == 4 {
             IntType::U32
         } else {
             IntType::U16
@@ -610,8 +654,14 @@ impl FnLowerer<'_> {
             }
             let mut values = Vec::new();
             for arg in &args[..3] {
-                let (v, t) = self.lower_expr(arg, Some(&ptr_ty))?;
-                if t != ptr_ty {
+                let expected = if ptr_bytes == 8 { None } else { Some(&ptr_ty) };
+                let (v, t) = self.lower_expr(arg, expected)?;
+                let ok = if ptr_bytes == 8 {
+                    matches!(t, IrType::Ref { .. })
+                } else {
+                    t == ptr_ty
+                };
+                if !ok {
                     self.checker.error("BCD chain expects byte pointers", span);
                     return None;
                 }
@@ -652,9 +702,16 @@ impl FnLowerer<'_> {
             vec![IrType::Bool, IrType::Int(IntType::U16)]
         };
         let mut vals = Vec::new();
-        for (arg, ty) in args.iter().zip(types) {
-            let (v, t) = self.lower_expr(arg, Some(&ty))?;
-            if t != ty {
+        for (idx, (arg, ty)) in args.iter().zip(types).enumerate() {
+            let is_ref_arg = shift && idx == 0 && ptr_bytes == 8;
+            let expected = if is_ref_arg { None } else { Some(&ty) };
+            let (v, t) = self.lower_expr(arg, expected)?;
+            let ok = if is_ref_arg {
+                matches!(t, IrType::Ref { .. })
+            } else {
+                t == ty
+            };
+            if !ok {
                 self.checker
                     .error("invalid internal BCD intrinsic type", span);
                 return None;
