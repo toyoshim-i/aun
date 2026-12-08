@@ -1097,8 +1097,7 @@ pub fn ct_put_str(pos: u8, s: &const [u8]) {
 fn issue250_allocates_de_across_global_cast_and_disjoint_extern_call() {
     let src = "\
 extern \"asm\" {
-    #[clobbers(af, de)]
-    fn ext_take_de(x: u8 in d, y: u8 in e);
+    fn ext_take_de(x: u8 in d, y: u8 in e) clobbers(af, de);
 }
 
 static mut G_ACC: u16 = 0u16;
@@ -1145,8 +1144,7 @@ pub fn multi_loop_ext(a0: u8, b0: u8, c0: u8) -> u8 {
 fn issue250_allocates_hot_loop_scalars_across_cold_conditional_calls() {
     let src = r#"
         extern "asm" {
-            #[clobbers(af, bc, de, hl)]
-            fn cold_drag(v: u8 in a) -> u8 in a @ 0x4000;
+            fn cold_drag(v: u8 in a) -> u8 in a @ 0x4000 clobbers(af, bc, de, hl);
         }
         struct Item { x: u8, y: u8, z: u8 }
         static mut A: [Item; 8] = [Item { x: 1u8, y: 2u8, z: 3u8 }; 8];
