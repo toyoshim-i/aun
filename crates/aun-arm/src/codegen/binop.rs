@@ -203,45 +203,45 @@ impl<'a> Codegen<'a> {
                             let _ = writeln!(self.asm, "    {sh} r0, r0, #{frac_bits}");
                         }
                     } else {
-                        // 32-bit fixed-point: 64-bit product in (r2:r0), shift right by frac_bits.
-                        self.evict_reg_if_live(fid, ARM_R2_IDX, None);
+                        // 32-bit fixed-point: 64-bit product in (r1:r0), shift right by frac_bits.
+                        // Using r1 as RdHi avoids evicting live intra-block temps in r2 (#297).
                         let mul_mn = if signed { "smull" } else { "umull" };
-                        let _ = writeln!(self.asm, "    {mul_mn} r0, r2, r0, r1");
+                        let _ = writeln!(self.asm, "    {mul_mn} r0, r1, r0, r1");
                         let hi_sh = 32u8.saturating_sub(frac_bits);
                         if signed && op == IrBinOp::MulFixedTrunc {
                             let pos_lbl = self.fresh_lbl("fx32_trunc_pos");
                             let neg_dn = self.fresh_lbl("fx32_trunc_ndn");
                             let done_lbl = self.fresh_lbl("fx32_trunc_dn");
-                            let _ = writeln!(self.asm, "    cmp r2, #0");
+                            let _ = writeln!(self.asm, "    cmp r1, #0");
                             let _ = writeln!(self.asm, "    bge {pos_lbl}");
                             let _ = writeln!(self.asm, "    rsb r0, r0, #0");
-                            let _ = writeln!(self.asm, "    mvn r2, r2");
+                            let _ = writeln!(self.asm, "    mvn r1, r1");
                             let _ = writeln!(self.asm, "    cmp r0, #0");
                             let _ = writeln!(self.asm, "    bne {neg_dn}");
-                            let _ = writeln!(self.asm, "    add r2, r2, #1");
+                            let _ = writeln!(self.asm, "    add r1, r1, #1");
                             let _ = writeln!(self.asm, "{neg_dn}:");
                             let _ = writeln!(self.asm, "    lsr r0, r0, #{frac_bits}");
                             if hi_sh > 0 {
-                                let _ = writeln!(self.asm, "    orr r0, r0, r2, lsl #{hi_sh}");
+                                let _ = writeln!(self.asm, "    orr r0, r0, r1, lsl #{hi_sh}");
                             } else {
-                                let _ = writeln!(self.asm, "    orr r0, r0, r2");
+                                let _ = writeln!(self.asm, "    orr r0, r0, r1");
                             }
                             let _ = writeln!(self.asm, "    rsb r0, r0, #0");
                             let _ = writeln!(self.asm, "    b {done_lbl}");
                             let _ = writeln!(self.asm, "{pos_lbl}:");
                             let _ = writeln!(self.asm, "    lsr r0, r0, #{frac_bits}");
                             if hi_sh > 0 {
-                                let _ = writeln!(self.asm, "    orr r0, r0, r2, lsl #{hi_sh}");
+                                let _ = writeln!(self.asm, "    orr r0, r0, r1, lsl #{hi_sh}");
                             } else {
-                                let _ = writeln!(self.asm, "    orr r0, r0, r2");
+                                let _ = writeln!(self.asm, "    orr r0, r0, r1");
                             }
                             let _ = writeln!(self.asm, "{done_lbl}:");
                         } else {
                             let _ = writeln!(self.asm, "    lsr r0, r0, #{frac_bits}");
                             if hi_sh > 0 {
-                                let _ = writeln!(self.asm, "    orr r0, r0, r2, lsl #{hi_sh}");
+                                let _ = writeln!(self.asm, "    orr r0, r0, r1, lsl #{hi_sh}");
                             } else {
-                                let _ = writeln!(self.asm, "    orr r0, r0, r2");
+                                let _ = writeln!(self.asm, "    orr r0, r0, r1");
                             }
                         }
                     }

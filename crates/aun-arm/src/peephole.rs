@@ -616,14 +616,17 @@ pub(crate) fn peephole_arm(asm: &str) -> String {
         out.push('\n');
         i += 1;
     }
-    // Pass 3: collapse power-of-2 range clamps to single-cycle `ssat`/`usat` (#292, #296),
+    // Pass 3: collapse power-of-2 range clamps to single-cycle `ssat`/`usat` (#292, #296, #297),
     // then branchless Thumb-2 `IT` if-conversion for remaining clamps (#282),
-    // then bottom-tested countdown loop rotation + post-increment + `subs`/`bne` fusion (#291).
+    // then dead `[r9]` store elimination, in-place phi add/sub folding,
+    // countdown loop rotation, and post-increment / `subs`/`bne` fusion (#291, #297).
     let sat = collapse_power_of_2_sat_clamps(&out);
     let sat_ooo = collapse_out_of_order_sat_clamps(&sat);
     let it = if_convert_it_clamps(&sat_ooo);
     let sat2 = collapse_it_sat_clamps(&it);
-    let rot = rotate_countdown_loops_arm(&sat2);
+    let dead_cleaned = eliminate_dead_frame_stores(&sat2);
+    let phi_folded = fold_in_place_phi_add_sub(&dead_cleaned);
+    let rot = rotate_countdown_loops_arm(&phi_folded);
     fold_post_inc_and_subs_bne(&rot)
 }
 
@@ -781,7 +784,7 @@ fn parse_clamp_arm_const_assign(
         if lines.len() > n_ld {
             if let Some((rd, rs)) = parse_mov_reg(lines[n_ld])
                 && rs == ra
-                && ra == "r0"
+                && is_caller_saved_temp(&ra)
             {
                 return Some((ClampTarget::Reg(rd.to_string()), val as i32, n_ld + 1));
             }
@@ -850,6 +853,73 @@ fn clamp_bound_matches(val: i32, bound: i32) -> bool {
 fn is_arm_return_line(line: &str) -> bool {
     let t = line.trim();
     t == "bx lr" || (t.starts_with("pop {") && t.ends_with(", pc}")) || t == "pop {pc}"
+}
+
+/// Matches the fallthrough/else transfer of an unclamped value `rx` into `tgt` (`Reg` or
+/// `FrameSlot`), allowing up to 2 optional `mov`/`uxth`/`uxtb`/`sxth`/`sxtb` narrowing/copy
+/// instructions emitted by inlined `as| i16` / `as| u8` (#297).
+fn match_clamp_else_transfer(
+    lines: &[String],
+    idx: &mut usize,
+    rx: &str,
+    tgt: &ClampTarget,
+) -> bool {
+    let n = lines.len();
+    let mut e = *idx;
+    let mut cur_reg = rx;
+    for _ in 0..2 {
+        if e >= n {
+            break;
+        }
+        if let ClampTarget::Reg(rd) = tgt
+            && cur_reg == rd.as_str()
+        {
+            *idx = e;
+            return true;
+        }
+        if let ClampTarget::FrameSlot(smn, addr) = tgt
+            && parse_frame_mem(&lines[e]) == Some((smn.as_str(), cur_reg, addr.as_str()))
+        {
+            *idx = e + 1;
+            return true;
+        }
+        if let Some((m_d, m_s)) = parse_mov_reg(&lines[e])
+            && m_s == cur_reg
+        {
+            cur_reg = m_d;
+            e += 1;
+            continue;
+        }
+        if let Some((_, _, d_s, s_s)) = parse_two_reg_op(&lines[e], "uxth")
+            .or_else(|| parse_two_reg_op(&lines[e], "uxtb"))
+            .or_else(|| parse_two_reg_op(&lines[e], "sxth"))
+            .or_else(|| parse_two_reg_op(&lines[e], "sxtb"))
+            && s_s == cur_reg
+        {
+            cur_reg = d_s;
+            e += 1;
+            continue;
+        }
+        break;
+    }
+    match tgt {
+        ClampTarget::Reg(rd) => {
+            if cur_reg == rd.as_str() {
+                *idx = e;
+                true
+            } else {
+                false
+            }
+        }
+        ClampTarget::FrameSlot(smn, addr) => {
+            if e < n && parse_frame_mem(&lines[e]) == Some((smn.as_str(), cur_reg, addr.as_str())) {
+                *idx = e + 1;
+                true
+            } else {
+                false
+            }
+        }
+    }
 }
 
 /// Collapses 2-sided power-of-2 signed clamp diamonds (including 32-bit `movw`/`movt`
@@ -1024,53 +1094,12 @@ fn collapse_power_of_2_sat_clamps(asm: &str) -> String {
                                                     ref_counts.get(else_lbl).copied().unwrap_or(0);
                                                 if else_refs == 1 || else_lbl == join_lbl {
                                                     let mut end_idx = r + 1;
-                                                    let fallthrough_ok = match &tgt1 {
-                                                        ClampTarget::Reg(rd) => {
-                                                            if rd == &rx {
-                                                                true
-                                                            } else if end_idx < n
-                                                                && parse_mov_reg(&lines[end_idx])
-                                                                    == Some((
-                                                                        rd.as_str(),
-                                                                        rx.as_str(),
-                                                                    ))
-                                                            {
-                                                                end_idx += 1;
-                                                                true
-                                                            } else {
-                                                                false
-                                                            }
-                                                        }
-                                                        ClampTarget::FrameSlot(smn, addr) => {
-                                                            if end_idx < n
-                                                                && parse_frame_mem(&lines[end_idx])
-                                                                    == Some((
-                                                                        smn.as_str(),
-                                                                        rx.as_str(),
-                                                                        addr.as_str(),
-                                                                    ))
-                                                            {
-                                                                end_idx += 1;
-                                                                true
-                                                            } else if end_idx + 1 < n
-                                                                && let Some((m_rd, m_rs)) =
-                                                                    parse_mov_reg(&lines[end_idx])
-                                                                && m_rs == rx
-                                                                && parse_frame_mem(
-                                                                    &lines[end_idx + 1],
-                                                                ) == Some((
-                                                                    smn.as_str(),
-                                                                    m_rd,
-                                                                    addr.as_str(),
-                                                                ))
-                                                            {
-                                                                end_idx += 2;
-                                                                true
-                                                            } else {
-                                                                false
-                                                            }
-                                                        }
-                                                    };
+                                                    let fallthrough_ok = match_clamp_else_transfer(
+                                                        &lines,
+                                                        &mut end_idx,
+                                                        &rx,
+                                                        &tgt1,
+                                                    );
                                                     if fallthrough_ok {
                                                         let mut found_join = else_lbl == join_lbl;
                                                         if !found_join {
@@ -1277,36 +1306,9 @@ fn collapse_out_of_order_sat_clamps(asm: &str) -> String {
                                                 && let Some(&epos) = label_pos.get(else_lbl)
                                             {
                                                 let mut e = epos + 1;
-                                                let ok = match &tgt1 {
-                                                    ClampTarget::Reg(rd) => {
-                                                        if rd == &rx {
-                                                            true
-                                                        } else if e < n
-                                                            && parse_mov_reg(&lines[e])
-                                                                == Some((rd.as_str(), rx.as_str()))
-                                                        {
-                                                            e += 1;
-                                                            true
-                                                        } else {
-                                                            false
-                                                        }
-                                                    }
-                                                    ClampTarget::FrameSlot(smn, addr) => {
-                                                        if e < n
-                                                            && parse_frame_mem(&lines[e])
-                                                                == Some((
-                                                                    smn.as_str(),
-                                                                    rx.as_str(),
-                                                                    addr.as_str(),
-                                                                ))
-                                                        {
-                                                            e += 1;
-                                                            true
-                                                        } else {
-                                                            false
-                                                        }
-                                                    }
-                                                };
+                                                let ok = match_clamp_else_transfer(
+                                                    &lines, &mut e, &rx, &tgt1,
+                                                );
                                                 if ok && e < n {
                                                     if parse_uncond_branch(&lines[e])
                                                         == Some(join_lbl)
@@ -1476,6 +1478,150 @@ fn parse_add_sub_imm<'a>(line: &'a str, expected_mn: &str) -> Option<(&'a str, &
 
 fn is_caller_saved_temp(reg: &str) -> bool {
     matches!(reg, "r0" | "r1" | "r2" | "r3")
+}
+
+/// Eliminates dead Uchiguri frame stores (`str`/`strb`/`strh rX, [r9, #off]`) inside
+/// call-free functions that do not take the address of any `[r9]` frame slot (#297).
+fn eliminate_dead_frame_stores(asm: &str) -> String {
+    let lines: Vec<&str> = asm.lines().collect();
+    let mut out = String::with_capacity(asm.len());
+    let mut start = 0usize;
+    let n = lines.len();
+
+    let flush_chunk = |chunk: &[&str], out: &mut String| {
+        let mut has_call_or_r9_escape = false;
+        let mut loaded_slots: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for &l in chunk {
+            let t = l.trim();
+            if t.starts_with("bl ")
+                || t.starts_with("blx ")
+                || (t.contains("r9")
+                    && parse_frame_mem(l).is_none()
+                    && !t.starts_with("movw r9,")
+                    && !t.starts_with("movt r9,"))
+            {
+                has_call_or_r9_escape = true;
+                break;
+            }
+            if let Some((mn, _, addr)) = parse_frame_mem(l)
+                && matches!(mn, "ldr" | "ldrb" | "ldrh" | "ldrsb" | "ldrsh")
+            {
+                loaded_slots.insert(addr);
+            }
+        }
+        for &l in chunk {
+            if !has_call_or_r9_escape
+                && let Some((mn, _, addr)) = parse_frame_mem(l)
+                && matches!(mn, "str" | "strb" | "strh")
+                && !loaded_slots.contains(addr)
+            {
+                continue;
+            }
+            out.push_str(l);
+            out.push('\n');
+        }
+    };
+
+    for i in 0..n {
+        if i > start && lines[i].trim().starts_with("// fn ") {
+            flush_chunk(&lines[start..i], &mut out);
+            start = i;
+        }
+    }
+    if start < n {
+        flush_chunk(&lines[start..n], &mut out);
+    }
+    out
+}
+
+/// Folds `add/sub rT, rD, #imm` followed by trailing phi-copy `mov`s (including `mov rD, rT`)
+/// before an unconditional branch `b L` into in-place `add/sub rD, rD, #imm` (#297).
+fn fold_in_place_phi_add_sub(asm: &str) -> String {
+    let mut lines: Vec<String> = asm.lines().map(str::to_string).collect();
+    let n = lines.len();
+    let mut i = 0usize;
+    while i < n {
+        if parse_uncond_branch(&lines[i]).is_some() {
+            // Collect trailing `mov` phi copies immediately before `b L`.
+            let mut mov_start = i;
+            while mov_start > 0 && parse_mov_reg(&lines[mov_start - 1]).is_some() {
+                mov_start -= 1;
+            }
+            if mov_start < i {
+                // Walk backward over immediately preceding `add/sub rT, rD, #imm` instructions.
+                let mut add_start = mov_start;
+                while add_start > 0
+                    && (parse_add_sub_imm(&lines[add_start - 1], "add").is_some()
+                        || parse_add_sub_imm(&lines[add_start - 1], "sub").is_some())
+                {
+                    add_start -= 1;
+                }
+                for a_idx in add_start..mov_start {
+                    let parsed = parse_add_sub_imm(&lines[a_idx], "add")
+                        .map(|(d, n, im)| ("add", d.to_string(), n.to_string(), im))
+                        .or_else(|| {
+                            parse_add_sub_imm(&lines[a_idx], "sub")
+                                .map(|(d, n, im)| ("sub", d.to_string(), n.to_string(), im))
+                        });
+                    let Some((mn, rt, rd, imm)) = parsed else {
+                        continue;
+                    };
+                    if rt == rd || !is_caller_saved_temp(&rt) {
+                        continue;
+                    }
+                    // Find matching `mov rd, rt` in `mov_start..i`.
+                    let mut match_m = None;
+                    let mut safe = true;
+                    for (m_idx, ml) in lines.iter().enumerate().take(i).skip(a_idx + 1) {
+                        if m_idx < mov_start {
+                            // Another intervening `add`/`sub`: must not touch `rd` or `rt`.
+                            let other = parse_add_sub_imm(ml, "add")
+                                .or_else(|| parse_add_sub_imm(ml, "sub"));
+                            if let Some((od, on, _)) = other {
+                                if od == rd || on == rd || od == rt || on == rt {
+                                    safe = false;
+                                    break;
+                                }
+                            } else {
+                                safe = false;
+                                break;
+                            }
+                            continue;
+                        }
+                        if let Some((md, ms)) = parse_mov_reg(ml) {
+                            if md == rd && ms == rt && match_m.is_none() {
+                                match_m = Some(m_idx);
+                                continue;
+                            }
+                            if match_m.is_none() {
+                                if md == rd || ms == rd || md == rt || ms == rt {
+                                    safe = false;
+                                    break;
+                                }
+                            } else if ms == rt {
+                                // `rt` is read again by another phi copy after `mov rd, rt`.
+                                safe = false;
+                                break;
+                            }
+                        }
+                    }
+                    if safe && let Some(m_idx) = match_m {
+                        lines[a_idx] = format!("    {mn} {rd}, {rd}, #{imm}");
+                        lines[m_idx].clear();
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    let mut out = String::with_capacity(asm.len());
+    for l in lines {
+        if !l.is_empty() {
+            out.push_str(&l);
+            out.push('\n');
+        }
+    }
+    out
 }
 
 /// Rotates top-tested countdown loops into bottom-tested `subs rX, rX, #imm; bne L_body`
@@ -1999,5 +2145,47 @@ __bb9:\n\
         assert!(opt.contains("ssat r5, #31, r5"), "opt:\n{opt}");
         assert!(!opt.contains("bge __bb6"), "opt:\n{opt}");
         assert!(!opt.contains("ldrb r0, [r9, #210]"), "opt:\n{opt}");
+    }
+
+    #[test]
+    fn issue297_eliminates_dead_r9_store_folds_in_place_phi_add_and_inlined_ssat16() {
+        let asm = "\
+// fn sdm_loop\n\
+__bb13:\n\
+    add r2, r7, #1\n\
+    add r0, r6, #1\n\
+    str r0, [r9, #228]\n\
+    mov r5, r8\n\
+    mov r4, r3\n\
+    mov r7, r2\n\
+    mov r6, r0\n\
+    b __bb5\n\
+__clamp:\n\
+    movw r1, #0x8000\n\
+    movt r1, #0xFFFF\n\
+    cmp r4, r1\n\
+    bge __c2\n\
+__c1:\n\
+    movw r3, #0x8000\n\
+    mov r5, r3\n\
+    b __c5\n\
+__c2:\n\
+    movw r1, #0x7FFF\n\
+    cmp r4, r1\n\
+    ble __c4\n\
+__c3:\n\
+    movw r3, #0x7FFF\n\
+    mov r5, r3\n\
+    b __c5\n\
+__c4:\n\
+    uxth r5, r4\n\
+__c5:\n";
+        let opt = peephole_arm(asm);
+        assert!(!opt.contains("str r0, [r9, #228]"), "opt:\n{opt}");
+        assert!(opt.contains("add r7, r7, #1"), "opt:\n{opt}");
+        assert!(opt.contains("add r6, r6, #1"), "opt:\n{opt}");
+        assert!(!opt.contains("mov r7, r2"), "opt:\n{opt}");
+        assert!(!opt.contains("mov r6, r0"), "opt:\n{opt}");
+        assert!(opt.contains("ssat r5, #16, r4"), "opt:\n{opt}");
     }
 }

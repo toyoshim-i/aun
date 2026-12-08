@@ -364,11 +364,15 @@ impl<'a> Codegen<'a> {
             return out_reg;
         }
         let addr = self.val_addr(fid, v);
-        self.emit_load_reg(fallback, addr, sz, signed);
+        let target = self
+            .reg
+            .try_cache_ram_load(v, sz, signed)
+            .unwrap_or(fallback);
+        self.emit_load_reg(target, addr, sz, signed);
         if let Some(rem) = self.reg.local_rem.get_mut(&v) {
             *rem = rem.saturating_sub(1);
         }
-        fallback
+        target
     }
 
     /// Return a register holding the low `sz` bytes of `v` without sign/zero extension (#276).
@@ -532,70 +536,6 @@ impl<'a> Codegen<'a> {
                     ext,
                 },
             );
-        }
-    }
-
-    fn try_alias_identity_cast(&mut self, dst: ValueId, val: ValueId, sz: u16) -> bool {
-        if !matches!(sz, 1 | 2 | 4) || !self.reg.local_rem.contains_key(&dst) {
-            return false;
-        }
-        if self.reg.local_rem.get(&val).copied() == Some(1)
-            && let Some(c) = self.reg.val_to_reg.remove(&val)
-        {
-            self.reg.local_rem.remove(&val);
-            self.reg.reg_owner[c.reg_idx as usize] = Some(dst);
-            self.reg.val_to_reg.insert(
-                dst,
-                CachedVal {
-                    reg_idx: c.reg_idx,
-                    sz,
-                    in_ram: false,
-                    ext: c.ext,
-                },
-            );
-            return true;
-        }
-        false
-    }
-
-    pub(super) fn evict_reg_if_live(
-        &mut self,
-        fid: u32,
-        reg_idx: usize,
-        keep_val: Option<ValueId>,
-    ) {
-        if let Some(vid) = self.reg.reg_owner[reg_idx]
-            && Some(vid) != keep_val
-        {
-            self.reg.reg_owner[reg_idx] = None;
-            if let Some(c) = self.reg.val_to_reg.remove(&vid)
-                && !c.in_ram
-            {
-                let addr = self.val_addr(fid, vid);
-                let src = ARM_REG_POOL[c.reg_idx as usize];
-                self.emit_store_reg(src, addr, c.sz);
-            }
-        }
-    }
-
-    pub(super) fn flush_caller_saved_regs(&mut self, fid: u32) {
-        self.evict_reg_if_live(fid, ARM_R3_IDX, None);
-        self.evict_reg_if_live(fid, ARM_R2_IDX, None);
-        if self.reg.r12_intra_avail {
-            self.evict_reg_if_live(fid, ARM_R12_IDX, None);
-        }
-    }
-
-    fn flush_regs_to_ram(&mut self, fid: u32) {
-        for i in 0..ARM_REG_POOL.len() {
-            if let Some(vid) = self.reg.reg_owner[i].take()
-                && let Some(c) = self.reg.val_to_reg.remove(&vid)
-                && !c.in_ram
-            {
-                let addr = self.val_addr(fid, vid);
-                let src = ARM_REG_POOL[c.reg_idx as usize];
-                self.emit_store_reg(src, addr, c.sz);
-            }
         }
     }
 

@@ -1,4 +1,4 @@
-use aun_ir::ValueId;
+use super::{Codegen, ValueId};
 use std::collections::HashMap;
 
 /// Pool of registers available for register allocation:
@@ -175,6 +175,32 @@ impl BlockRegState {
         }
     }
 
+    /// Allocates a pool register to cache a RAM-resident value that has another use later
+    /// in the current basic block (#297), returning the register name if cached.
+    pub(super) fn try_cache_ram_load(
+        &mut self,
+        v: ValueId,
+        sz: u16,
+        signed: bool,
+    ) -> Option<&'static str> {
+        if !matches!(sz, 1 | 2 | 4) || self.next_use_after(v, self.cur_inst_idx) == usize::MAX {
+            return None;
+        }
+        let reg_idx = self.alloc_reg()?;
+        self.fn_used_mask |= 1 << reg_idx;
+        self.reg_owner[reg_idx as usize] = Some(v);
+        self.val_to_reg.insert(
+            v,
+            CachedVal {
+                reg_idx,
+                sz,
+                in_ram: true,
+                ext: ValExt::from_load(sz, signed),
+            },
+        );
+        Some(ARM_REG_POOL[reg_idx as usize])
+    }
+
     pub(super) fn alloc_reg(&mut self) -> Option<u8> {
         // Prefer caller-saved intra-block regs (r3, r2, and r12 when free) first:
         // zero prologue push/pop cost (#278, #293).
@@ -217,5 +243,71 @@ impl BlockRegState {
             }
         }
         None
+    }
+}
+
+impl<'a> Codegen<'a> {
+    pub(super) fn try_alias_identity_cast(&mut self, dst: ValueId, val: ValueId, sz: u16) -> bool {
+        if !matches!(sz, 1 | 2 | 4) || !self.reg.local_rem.contains_key(&dst) {
+            return false;
+        }
+        if self.reg.local_rem.get(&val).copied() == Some(1)
+            && let Some(c) = self.reg.val_to_reg.remove(&val)
+        {
+            self.reg.local_rem.remove(&val);
+            self.reg.reg_owner[c.reg_idx as usize] = Some(dst);
+            self.reg.val_to_reg.insert(
+                dst,
+                CachedVal {
+                    reg_idx: c.reg_idx,
+                    sz,
+                    in_ram: false,
+                    ext: c.ext,
+                },
+            );
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn evict_reg_if_live(
+        &mut self,
+        fid: u32,
+        reg_idx: usize,
+        keep_val: Option<ValueId>,
+    ) {
+        if let Some(vid) = self.reg.reg_owner[reg_idx]
+            && Some(vid) != keep_val
+        {
+            self.reg.reg_owner[reg_idx] = None;
+            if let Some(c) = self.reg.val_to_reg.remove(&vid)
+                && !c.in_ram
+            {
+                let addr = self.val_addr(fid, vid);
+                let src = ARM_REG_POOL[c.reg_idx as usize];
+                self.emit_store_reg(src, addr, c.sz);
+            }
+        }
+    }
+
+    pub(super) fn flush_caller_saved_regs(&mut self, fid: u32) {
+        self.evict_reg_if_live(fid, ARM_R3_IDX, None);
+        self.evict_reg_if_live(fid, ARM_R2_IDX, None);
+        if self.reg.r12_intra_avail {
+            self.evict_reg_if_live(fid, ARM_R12_IDX, None);
+        }
+    }
+
+    pub(super) fn flush_regs_to_ram(&mut self, fid: u32) {
+        for i in 0..ARM_REG_POOL.len() {
+            if let Some(vid) = self.reg.reg_owner[i].take()
+                && let Some(c) = self.reg.val_to_reg.remove(&vid)
+                && !c.in_ram
+            {
+                let addr = self.val_addr(fid, vid);
+                let src = ARM_REG_POOL[c.reg_idx as usize];
+                self.emit_store_reg(src, addr, c.sz);
+            }
+        }
     }
 }

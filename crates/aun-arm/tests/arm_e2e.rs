@@ -983,8 +983,8 @@ fn rp2350_e2e_issue292_ldrsh_ssat_usat_and_smull_orr_fusion() {
         "issue #292: expected usat for `as| u8`:\n{asm}"
     );
     assert!(
-        asm.contains("orr r0, r0, r2, lsl #16"),
-        "issue #292: expected fused `orr r0, r0, r2, lsl #16` after smull:\n{asm}"
+        asm.contains("orr r0, r0, r1, lsl #16"),
+        "issue #292/#297: expected fused `orr r0, r0, r1, lsl #16` after smull:\n{asm}"
     );
 
     let mut vm = ThumbVm::new();
