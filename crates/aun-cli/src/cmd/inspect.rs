@@ -109,6 +109,30 @@ pub(crate) fn cmd_inspect(args: &[String]) -> ExitCode {
         }
         None => aun_ir::TargetArch::Z80,
     };
+    if target_arch == aun_ir::TargetArch::Wasm32 {
+        let w_opts = if opts.release {
+            aun_wasm::CompileOptions::release()
+        } else {
+            aun_wasm::CompileOptions::debug()
+        };
+        let out = match aun_wasm::compile_wasm(&program, w_opts) {
+            Ok(o) => o,
+            Err(err) => {
+                docs::print_backend_error(&err);
+                return ExitCode::FAILURE;
+            }
+        };
+        println!(
+            "Target: wasm32 ({:?}, {:?})\n  Wasm:      {} bytes\n  RoData:    {} bytes\n  State RAM: {} bytes ({} pages)",
+            out.variant,
+            out.state_model,
+            out.wasm_bytes.len(),
+            out.rodata_bytes,
+            out.state_bytes,
+            out.initial_pages,
+        );
+        return ExitCode::SUCCESS;
+    }
     if target_arch == aun_ir::TargetArch::Pi32v2 {
         let p_opts = if opts.release {
             aun_pi32v2::CompileOptions::release()

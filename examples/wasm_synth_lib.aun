@@ -1,0 +1,96 @@
+// AudioWorklet-ready zero-heap fixed-point wavetable synthesizer library for WebAssembly (wasm32).
+//
+// Build standalone `.wasm` + `.d.ts` + `.h` + `.rs`:
+//   aun build examples/wasm_synth_lib.aun --release --format wasm
+// Build multi-instance `--context` library (e.g. multiple AudioWorkletProcessor nodes):
+//   aun build examples/wasm_synth_lib.aun --release --format wasm --context
+// Build relocatable `.o` for Rust/wasm-ld linking:
+//   aun build examples/wasm_synth_lib.aun --release --format wasm-o
+
+target web : wasm32 {}
+
+// 16-sample quarter-to-full triangle wavetable in linear-memory `.rodata`.
+static WAVE_TRI: [i16; 16] = [
+    0i16, 4096i16, 8192i16, 12288i16,
+    16384i16, 12288i16, 8192i16, 4096i16,
+    0i16, -4096i16, -8192i16, -12288i16,
+    -16384i16, -12288i16, -8192i16, -4096i16,
+];
+
+machine Env {
+    state Idle;
+    state Attack { level: q8_8, rate: q8_8 }
+    state Decay { level: q8_8, rate: q8_8 }
+    transitions {
+        Idle -> Attack;
+        Attack -> Decay;
+        Decay -> Idle;
+        Decay -> Attack;
+    }
+    on Idle {
+        fn trigger(&mut self, atk_rate: q8_8) {
+            goto Attack { level: 0.0q8_8, rate: atk_rate };
+        }
+        fn step(&mut self) -> q8_8 {
+            0.0q8_8
+        }
+    }
+    on Attack {
+        fn trigger(&mut self, atk_rate: q8_8) {
+            self.level = 0.0q8_8;
+            self.rate = atk_rate;
+        }
+        fn step(&mut self) -> q8_8 {
+            let next: q8_8 = self.level +| self.rate;
+            if next >= 1.0q8_8 {
+                goto Decay { level: 1.0q8_8, rate: 0.0625q8_8 };
+            }
+            self.level = next;
+            next
+        }
+    }
+    on Decay {
+        fn trigger(&mut self, atk_rate: q8_8) {
+            goto Attack { level: 0.0q8_8, rate: atk_rate };
+        }
+        fn step(&mut self) -> q8_8 {
+            if self.level <= self.rate {
+                goto Idle;
+            }
+            self.level = self.level -| self.rate;
+            self.level
+        }
+    }
+    initial Idle;
+}
+
+static mut G_ENV: Env = Env::new();
+static mut G_PHASE: u32 = 0u32;
+static mut G_STEP: u32 = 1u32;
+
+pub fn note_on(step: u32, atk_rate: q8_8) {
+    G_STEP = step;
+    G_PHASE = 0u32;
+    G_ENV.trigger(atk_rate);
+}
+
+// Renders `out.len()` 16-bit PCM samples into linear memory and returns peak absolute sample.
+pub fn render_block(out: &mut [i16]) -> i32 {
+    let mut peak: i32 = 0i32;
+    let mut i: u32 = 0u32;
+    let n: u32 = out.len() as u32;
+    while i < n {
+        let env: q8_8 = G_ENV.step();
+        let raw: i16 = WAVE_TRI[G_PHASE & 15u32];
+        G_PHASE = G_PHASE +% G_STEP;
+        // Scale 16-bit sample by q8_8 envelope (raw * env_raw >> 8).
+        let scaled: i32 = ((raw as i32) *% (env.raw() as i32)) >> 8i32;
+        out[i] = scaled as i16;
+        let abs_s: i32 = if scaled < 0i32 { 0i32 -% scaled } else { scaled };
+        if abs_s > peak {
+            peak = abs_s;
+        }
+        i = i +% 1u32;
+    }
+    peak
+}

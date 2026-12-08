@@ -1,0 +1,393 @@
+//! End-to-end WebAssembly (`wasm32`) backend tests executed on the built-in `WasmVm` (#284).
+
+use aun_wasm::vm::WasmVm;
+use aun_wasm::{CompileOptions, StateModel, WasmOutputFormat, compile_wasm};
+
+#[test]
+fn wasm32_e2e_dsp_fixed_point_slices_and_static_bss() {
+    let src = r#"
+        target web : wasm32 {}
+
+        type Q16 = fixed<i32, 16>;
+
+        static LUT: [i16; 4] = [-1000i16, 2000i16, -32768i16, 32767i16];
+        static mut GAIN: Q16 = 0.5;
+        static mut ACC: i32 = 100i32;
+
+        pub fn process_block(out: &mut [i16], n: u32) -> i32 {
+            let mut i: u32 = 0u32;
+            let mut sum: i32 = 0i32;
+            while i < n {
+                let s: i32 = LUT[i & 3u32] as i32;
+                let prod: Q16 = Q16::from_raw(s << 8i32) *% GAIN;
+                let sample: i16 = (prod.raw() >> 8i32) as| i16;
+                out[i] = sample;
+                sum = sum +% (sample as i32);
+                i = i +% 1u32;
+            }
+            ACC = ACC +% sum;
+            ACC
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front-end compile wasm32 DSP");
+    let out = compile_wasm(&prog, CompileOptions::release()).expect("compile_wasm release");
+    assert!(out.wasm_bytes.starts_with(b"\x00asm\x01\x00\x00\x00"));
+    assert!(out.wat_text.contains("(export \"process_block\")"));
+    assert!(
+        out.dts_text
+            .contains("process_block(out_ptr: number, out_len: number, n: number): number;")
+    );
+    assert!(out.c_header.contains("int32_t process_block("));
+
+    let mut vm = WasmVm::instantiate(&out.wasm_bytes).expect("instantiate wasm");
+    let buf_ptr = 0x8000i32;
+    let acc1 = vm
+        .call_export("process_block", &[buf_ptr, 4, 4])
+        .expect("call process_block")
+        .expect("i32 result");
+    // Expected samples: [-500, 1000, -16384, 16383], sum = 499, ACC = 100 + 499 = 599
+    assert_eq!(vm.read_i16(0x8000), -500);
+    assert_eq!(vm.read_i16(0x8002), 1000);
+    assert_eq!(vm.read_i16(0x8004), -16384);
+    assert_eq!(vm.read_i16(0x8006), 16383);
+    assert_eq!(acc1, 599);
+
+    // Second call accumulates in StaticBss ACC: 599 + 499 = 1098
+    let acc2 = vm
+        .call_export("process_block", &[buf_ptr, 4, 4])
+        .expect("call process_block #2")
+        .expect("i32 result");
+    assert_eq!(acc2, 1098);
+}
+
+#[test]
+fn wasm32_e2e_context_multi_instance_and_state_machine() {
+    let src = r#"
+        target web : wasm32 {}
+
+        machine Synth {
+            state Idle;
+            state Playing { level: i32 }
+            transitions {
+                Idle -> Playing;
+                Playing -> Idle;
+            }
+            on Idle {
+                fn note_on(&mut self, v: i32) {
+                    goto Playing { level: v };
+                }
+                fn step(&mut self) -> i32 { 0i32 }
+            }
+            on Playing {
+                fn note_on(&mut self, v: i32) {
+                    self.level = v;
+                }
+                fn step(&mut self) -> i32 {
+                    self.level = self.level +% 10i32;
+                    self.level
+                }
+            }
+            initial Idle;
+        }
+
+        static mut G_SYNTH: Synth = Synth::new();
+        static mut SEED: i32 = 42i32;
+
+        pub fn trigger(v: i32) -> i32 {
+            G_SYNTH.note_on(v +% SEED);
+            G_SYNTH.step()
+        }
+
+        pub fn tick() -> i32 {
+            G_SYNTH.step()
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front-end compile wasm32 context");
+    let mut opts = CompileOptions::release();
+    opts.state_model = StateModel::Context;
+    let out = compile_wasm(&prog, opts).expect("compile_wasm context");
+
+    assert!(out.dts_text.contains("aun_state_init(ctx: number): void;"));
+    assert!(
+        out.dts_text
+            .contains("trigger(ctx: number, v: number): number;")
+    );
+
+    let mut vm = WasmVm::instantiate(&out.wasm_bytes).expect("instantiate context wasm");
+    let ctx_a = 0x4000i32;
+    let ctx_b = 0x5000i32;
+    vm.call_export("aun_state_init", &[ctx_a]).unwrap();
+    vm.call_export("aun_state_init", &[ctx_b]).unwrap();
+
+    // Instance A triggers with 8 (+ SEED 42 = 50, then step -> 60); Instance B stays Idle (0).
+    assert_eq!(vm.call_export("trigger", &[ctx_a, 8]).unwrap(), Some(60));
+    assert_eq!(vm.call_export("tick", &[ctx_b]).unwrap(), Some(0));
+    assert_eq!(vm.call_export("tick", &[ctx_a]).unwrap(), Some(70));
+    assert_eq!(vm.call_export("tick", &[ctx_a]).unwrap(), Some(80));
+
+    // Now Instance B triggers with 100 (+ SEED 42 = 142, then step -> 152); A is unaffected.
+    assert_eq!(vm.call_export("trigger", &[ctx_b, 100]).unwrap(), Some(152));
+    assert_eq!(vm.call_export("tick", &[ctx_b]).unwrap(), Some(162));
+    assert_eq!(vm.call_export("tick", &[ctx_a]).unwrap(), Some(90));
+}
+
+#[test]
+fn wasm32_e2e_host_extern_import_and_relocatable_obj() {
+    let src = r#"
+        target web : wasm32 {}
+
+        extern "asm" {
+            fn host_add(a: i32 in stack, b: i32 in stack) -> i32 in r0;
+        }
+
+        static BIAS: [i32; 2] = [10i32, 20i32];
+        static mut COUNTER: i32 = 5i32;
+
+        pub fn run_step(x: i32) -> i32 {
+            COUNTER = host_add(COUNTER, x +% BIAS[1u32]);
+            COUNTER
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front-end compile wasm32 extern");
+
+    // 1. Standalone `.wasm` with host import execution on WasmVm.
+    let standalone = compile_wasm(&prog, CompileOptions::release()).expect("standalone wasm");
+    let mut vm = WasmVm::instantiate(&standalone.wasm_bytes).expect("instantiate standalone");
+    vm.register_host_fn("host_add", |_mem, args| Some(args[0].wrapping_add(args[1])));
+    assert_eq!(vm.call_export("run_step", &[7]).unwrap(), Some(5 + 7 + 20));
+    assert_eq!(vm.call_export("run_step", &[3]).unwrap(), Some(32 + 3 + 20));
+
+    // 2. Relocatable `.o` (`--format wasm-o`) with `linking` v2 + `reloc.CODE` + Rust FFI.
+    let mut obj_opts = CompileOptions::release();
+    obj_opts.format = WasmOutputFormat::RelocatableObj;
+    let obj = compile_wasm(&prog, obj_opts).expect("relocatable wasm-o");
+    assert!(obj.wasm_bytes.starts_with(b"\x00asm\x01\x00\x00\x00"));
+    assert!(obj.wat_text.contains("(import \"env\" \"__linear_memory\""));
+    assert!(obj.rust_ffi.contains("pub fn run_step(x: i32) -> i32;"));
+
+    let parsed_obj = WasmVm::instantiate(&obj.wasm_bytes).expect("parse relocatable .o");
+    assert!(
+        parsed_obj.custom_sections.contains_key("linking"),
+        "relocatable .o must contain `linking` v2 custom section"
+    );
+    assert!(
+        parsed_obj.custom_sections.contains_key("reloc.CODE"),
+        "relocatable .o must contain `reloc.CODE` custom section"
+    );
+    // Verify linking version == 2.
+    assert_eq!(parsed_obj.custom_sections["linking"][0], 2);
+}
+
+fn validate_with_wabt_if_installed(wasm_bytes: &[u8], tag: &str) {
+    let dir = std::env::temp_dir().join(format!("aun_wasm_val_{}_{}", std::process::id(), tag));
+    let _ = std::fs::create_dir_all(&dir);
+    let p = dir.join("mod.wasm");
+    std::fs::write(&p, wasm_bytes).expect("write temp wasm");
+    if let Ok(out) = std::process::Command::new("wasm-validate").arg(&p).output() {
+        assert!(
+            out.status.success(),
+            "wasm-validate failed for {tag}:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn find_rust_lld() -> Option<std::path::PathBuf> {
+    if let Ok(out) = std::process::Command::new("rustc")
+        .args(["--print", "sysroot"])
+        .output()
+        && out.status.success()
+    {
+        let sysroot = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let lib_dir = std::path::PathBuf::from(sysroot).join("lib/rustlib");
+        if let Ok(entries) = std::fs::read_dir(&lib_dir) {
+            for ent in entries.flatten() {
+                let cand = ent.path().join("bin/rust-lld");
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[test]
+fn wasm32_e2e_pool_queue_and_wabt_validation() {
+    let src = r#"
+        target web : wasm32 {}
+
+        struct Voice {
+            pitch: i32,
+            gain: i32,
+        }
+
+        static mut VOICES: Pool<Voice, 4>;
+        static mut EVENTS: Queue<i32, 4>;
+
+        pub fn push_event(v: i32) -> i32 {
+            if EVENTS.push(v) { 1i32 } else { 0i32 }
+        }
+
+        pub fn pop_event() -> i32 {
+            let mut out: i32 = 0i32;
+            if EVENTS.pop(&mut out) {
+                out
+            } else {
+                -1i32
+            }
+        }
+
+        pub fn pool_roundtrip(p: i32, g: i32) -> i32 {
+            let h: Handle<Voice> = VOICES.alloc(Voice { pitch: p, gain: g });
+            let v: &mut Voice = VOICES.get_mut(h);
+            let res: i32 = v.pitch +% v.gain;
+            VOICES.free(h);
+            res
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front-end compile wasm32 pool+queue");
+    let out = compile_wasm(&prog, CompileOptions::release()).expect("compile_wasm pool+queue");
+    validate_with_wabt_if_installed(&out.wasm_bytes, "pool_queue");
+
+    let mut vm = WasmVm::instantiate(&out.wasm_bytes).expect("instantiate pool+queue");
+    assert_eq!(vm.call_export("push_event", &[111]).unwrap(), Some(1));
+    assert_eq!(vm.call_export("push_event", &[222]).unwrap(), Some(1));
+    assert_eq!(vm.call_export("pop_event", &[]).unwrap(), Some(111));
+    assert_eq!(vm.call_export("pop_event", &[]).unwrap(), Some(222));
+    assert_eq!(vm.call_export("pop_event", &[]).unwrap(), Some(-1));
+    assert_eq!(
+        vm.call_export("pool_roundtrip", &[440, 100]).unwrap(),
+        Some(540)
+    );
+    assert_eq!(
+        vm.call_export("pool_roundtrip", &[880, 12]).unwrap(),
+        Some(892)
+    );
+}
+
+#[test]
+fn wasm32_e2e_relocatable_obj_links_with_lld() {
+    let src = r#"
+        target web : wasm32 {}
+
+        static TABLE: [i32; 4] = [10i32, 20i32, 30i32, 40i32];
+        static mut ACC: i32 = 100i32;
+
+        fn helper(x: i32) -> i32 {
+            x +% TABLE[2u32]
+        }
+
+        pub fn accumulate(x: i32) -> i32 {
+            ACC = ACC +% helper(x);
+            ACC
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front-end compile wasm32 lld");
+    let mut opts = CompileOptions::release();
+    opts.format = WasmOutputFormat::RelocatableObj;
+    let obj = compile_wasm(&prog, opts).expect("compile_wasm wasm-o");
+    validate_with_wabt_if_installed(&obj.wasm_bytes, "reloc_obj");
+
+    let Some(lld) = find_rust_lld() else {
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("aun_wasm_lld_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let obj_path = dir.join("dsp.o");
+    let out_wasm = dir.join("dsp_linked.wasm");
+    std::fs::write(&obj_path, &obj.wasm_bytes).expect("write dsp.o");
+
+    let status = std::process::Command::new(&lld)
+        .args(["-flavor", "wasm", "--no-entry", "--export=accumulate", "-o"])
+        .arg(&out_wasm)
+        .arg(&obj_path)
+        .output()
+        .expect("invoke rust-lld -flavor wasm");
+    assert!(
+        status.status.success(),
+        "rust-lld failed:\nstderr: {}\nWAT:\n{}",
+        String::from_utf8_lossy(&status.stderr),
+        obj.wat_text
+    );
+
+    let linked_bytes = std::fs::read(&out_wasm).expect("read linked wasm");
+    validate_with_wabt_if_installed(&linked_bytes, "lld_linked");
+
+    let mut vm = WasmVm::instantiate(&linked_bytes).expect("instantiate lld-linked wasm");
+    assert_eq!(
+        vm.call_export("accumulate", &[5]).unwrap(),
+        Some(100 + 5 + 30)
+    );
+    assert_eq!(
+        vm.call_export("accumulate", &[15]).unwrap(),
+        Some(135 + 15 + 30)
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wasm32_e2e_example_synth_lib_structured_cfg_and_context() {
+    let example_path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/wasm_synth_lib.aun");
+    let src = std::fs::read_to_string(&example_path).expect("read examples/wasm_synth_lib.aun");
+    let prog = aun_front::compile_str(0, &src).expect("front-end compile wasm_synth_lib.aun");
+
+    // 1. Standalone StaticBss build: structured CFG (no `br_table` in DSP loop) + WABT validation.
+    let out = compile_wasm(&prog, CompileOptions::release()).expect("compile wasm_synth_lib");
+    validate_with_wabt_if_installed(&out.wasm_bytes, "synth_lib_static");
+    assert!(
+        !out.wat_text.contains("br_table"),
+        "reducible DSP synth should lower to structured Wasm loop/if without br_table:\n{}",
+        out.wat_text
+    );
+
+    let mut vm = WasmVm::instantiate(&out.wasm_bytes).expect("instantiate synth_lib");
+    let buf_ptr = 0x4000i32;
+    // Before note_on: Idle envelope -> all zeros, peak == 0.
+    let peak0 = vm
+        .call_export("render_block", &[buf_ptr, 8])
+        .unwrap()
+        .unwrap();
+    assert_eq!(peak0, 0);
+
+    // Trigger with step=1, atk_rate=0.25q8_8 (raw 64).
+    vm.call_export("note_on", &[1, 64]).unwrap();
+    let peak1 = vm
+        .call_export("render_block", &[buf_ptr, 8])
+        .unwrap()
+        .unwrap();
+    assert!(
+        peak1 > 0,
+        "expected non-zero synth peak after note_on, got {peak1}"
+    );
+    // Sample 0 has phase=0 (WAVE_TRI[0] == 0), Sample 1 has phase=1 (WAVE_TRI[1] == 4096) * 0.5 == 2048.
+    assert_eq!(vm.read_i16(buf_ptr as u32), 0);
+    assert_eq!(vm.read_i16((buf_ptr + 2) as u32), 2048);
+
+    // 2. Context mode: two independent synth instances in linear memory.
+    let mut ctx_opts = CompileOptions::release();
+    ctx_opts.state_model = StateModel::Context;
+    let out_ctx = compile_wasm(&prog, ctx_opts).expect("compile wasm_synth_lib context");
+    validate_with_wabt_if_installed(&out_ctx.wasm_bytes, "synth_lib_ctx");
+
+    let mut cvm = WasmVm::instantiate(&out_ctx.wasm_bytes).expect("instantiate synth_lib ctx");
+    let ctx_a = 0x2000i32;
+    let ctx_b = 0x3000i32;
+    cvm.call_export("aun_state_init", &[ctx_a]).unwrap();
+    cvm.call_export("aun_state_init", &[ctx_b]).unwrap();
+    cvm.call_export("note_on", &[ctx_a, 1, 64]).unwrap();
+
+    let pa = cvm
+        .call_export("render_block", &[ctx_a, buf_ptr, 8])
+        .unwrap()
+        .unwrap();
+    let pb = cvm
+        .call_export("render_block", &[ctx_b, buf_ptr + 64, 8])
+        .unwrap()
+        .unwrap();
+    assert_eq!(pa, peak1);
+    assert_eq!(pb, 0);
+}

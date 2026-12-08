@@ -117,6 +117,7 @@ dependencies = [
  "aun-mcs51",
  "aun-pi32v2",
  "aun-spc700",
+ "aun-wasm",
  "aun-z80",
 ]
 
@@ -198,6 +199,14 @@ dependencies = [
  "aun-front",
  "aun-ir",
  "aun-link",
+]
+
+[[package]]
+name = "aun-wasm"
+version = "0.9.0"
+dependencies = [
+ "aun-front",
+ "aun-ir",
 ]
 
 [[package]]

@@ -15,6 +15,7 @@ members = [
     "crates/aun-arm",
     "crates/aun-aarch64",
     "crates/aun-pi32v2",
+    "crates/aun-wasm",
     "crates/aun-lsp",
     "crates/aun-cli",
 ]
@@ -40,4 +41,5 @@ aun-i8086 = { path = "crates/aun-i8086" }
 aun-arm = { path = "crates/aun-arm" }
 aun-aarch64 = { path = "crates/aun-aarch64" }
 aun-pi32v2 = { path = "crates/aun-pi32v2" }
+aun-wasm = { path = "crates/aun-wasm" }
 aun-lsp = { path = "crates/aun-lsp" }

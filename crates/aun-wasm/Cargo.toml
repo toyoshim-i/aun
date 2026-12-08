@@ -1,0 +1,12 @@
+[package]
+name = "aun-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Self-contained WebAssembly (wasm32) standalone (.wasm/.wat) and relocatable object (.o) backend for Aun"
+
+[dependencies]
+aun-ir.workspace = true
+
+[dev-dependencies]
+aun-front.workspace = true

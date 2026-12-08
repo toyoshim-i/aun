@@ -698,6 +698,10 @@ impl<'a> FnLowerer<'a> {
                                 "unsupported pi32v2 `asm!` register `{r}` (use `r0`..`r14`; `r15` is reserved for Uchiguri state base)"
                             )),
                         },
+                        aun_ir::TargetArch::Wasm32 => Err(
+                            "WebAssembly (`wasm32`) does not support register-bound `asm!` operands"
+                                .to_string(),
+                        ),
                         _ => {
                             let rw = match r {
                                 "a" | "b" | "c" | "d" | "e" | "h" | "l" => Some(1),

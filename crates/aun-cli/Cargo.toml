@@ -23,6 +23,7 @@ aun-i8086.workspace = true
 aun-arm.workspace = true
 aun-aarch64.workspace = true
 aun-pi32v2.workspace = true
+aun-wasm.workspace = true
 aun-lsp.workspace = true
 agent-man = { version = "0.6", features = ["mcp-stdio"] }
 

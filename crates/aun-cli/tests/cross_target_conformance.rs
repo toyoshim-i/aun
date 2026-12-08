@@ -130,6 +130,13 @@ target test_aarch64 : aarch64 {}
 target test_pi32v2 : pi32v2(r3) {}
 "#,
     },
+    TargetSpec {
+        arch: TargetArch::Wasm32,
+        name: "wasm32_mvp",
+        header: r#"
+target test_wasm32 : wasm32 {}
+"#,
+    },
 ];
 
 fn assert_interp_passes(prog: &aun_ir::IrProgram, label: &str) {
@@ -232,6 +239,17 @@ fn compile_backend(
                 aun_pi32v2::CompileOptions::debug()
             };
             aun_pi32v2::compile_pi32v2(ir, opts).map(|o| o.asm_listing.len())
+        }
+        TargetArch::Wasm32 => {
+            let opts = if release {
+                aun_wasm::CompileOptions::release()
+            } else {
+                aun_wasm::CompileOptions::debug()
+            };
+            let out = aun_wasm::compile_wasm(ir, opts)?;
+            let mut vm = aun_wasm::vm::WasmVm::instantiate(&out.wasm_bytes)?;
+            let _ = vm.call_export("main", &[])?;
+            Ok(out.wasm_bytes.len())
         }
     }
 }

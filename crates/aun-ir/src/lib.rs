@@ -581,6 +581,7 @@ pub enum TargetArch {
     Arm,
     Aarch64,
     Pi32v2,
+    Wasm32,
 }
 
 /// Z80 CPU variants.
@@ -658,6 +659,13 @@ pub enum Pi32v2Variant {
     R3,
 }
 
+/// WebAssembly (`wasm32`) CPU variants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Wasm32Variant {
+    /// Core WebAssembly 1.0 MVP (32-bit linear memory).
+    Mvp,
+}
+
 /// Fully resolved target architecture and CPU variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TargetCpu {
@@ -671,6 +679,7 @@ pub enum TargetCpu {
     Arm(ArmVariant),
     Aarch64(Aarch64Variant),
     Pi32v2(Pi32v2Variant),
+    Wasm32(Wasm32Variant),
 }
 
 impl TargetCpu {
@@ -686,6 +695,7 @@ impl TargetCpu {
             Self::Arm(_) => TargetArch::Arm,
             Self::Aarch64(_) => TargetArch::Aarch64,
             Self::Pi32v2(_) => TargetArch::Pi32v2,
+            Self::Wasm32(_) => TargetArch::Wasm32,
         }
     }
 
@@ -705,6 +715,7 @@ impl TargetCpu {
             Self::Arm(ArmVariant::CortexM33) => "cortex_m33",
             Self::Aarch64(Aarch64Variant::Armv8A) => "armv8a",
             Self::Pi32v2(Pi32v2Variant::R3) => "r3",
+            Self::Wasm32(Wasm32Variant::Mvp) => "mvp",
         }
     }
 
@@ -786,6 +797,12 @@ impl TargetCpu {
             (TargetArch::Pi32v2, Some(v)) => {
                 Err(format!("unknown pi32v2 variant `{v}` (supported: r3)"))
             }
+            (TargetArch::Wasm32, None | Some("mvp") | Some("wasm32")) => {
+                Ok(Self::Wasm32(Wasm32Variant::Mvp))
+            }
+            (TargetArch::Wasm32, Some(v)) => {
+                Err(format!("unknown wasm32 variant `{v}` (supported: mvp)"))
+            }
         }
     }
 }
@@ -811,6 +828,7 @@ impl TargetArch {
         Self::Arm,
         Self::Aarch64,
         Self::Pi32v2,
+        Self::Wasm32,
     ];
 
     /// Parses a canonical target architecture name.
@@ -826,6 +844,7 @@ impl TargetArch {
             "arm" | "arm_thumb" | "thumb" | "cortex_m" => Some(Self::Arm),
             "aarch64" | "arm64" => Some(Self::Aarch64),
             "pi32v2" => Some(Self::Pi32v2),
+            "wasm32" | "wasm" => Some(Self::Wasm32),
             _ => None,
         }
     }
@@ -844,8 +863,9 @@ impl TargetArch {
             "arm" | "arm_thumb" | "thumb" | "cortex_m" => Ok(Self::Arm),
             "aarch64" | "arm64" => Ok(Self::Aarch64),
             "pi32v2" => Ok(Self::Pi32v2),
+            "wasm32" | "wasm" => Ok(Self::Wasm32),
             other => Err(format!(
-                "unknown target architecture `{other}` (supported: z80, mcs51, mos6502, wdc65816, spc700, m68k, i8086, arm, aarch64, pi32v2)"
+                "unknown target architecture `{other}` (supported: z80, mcs51, mos6502, wdc65816, spc700, m68k, i8086, arm, aarch64, pi32v2, wasm32)"
             )),
         }
     }
@@ -862,6 +882,7 @@ impl TargetArch {
             Self::Arm => "arm",
             Self::Aarch64 => "aarch64",
             Self::Pi32v2 => "pi32v2",
+            Self::Wasm32 => "wasm32",
         }
     }
 
@@ -876,6 +897,7 @@ impl TargetArch {
             Self::Arm => ("cpsid i", "cpsie i"),
             Self::Aarch64 => ("msr daifset, #2", "msr daifclr, #2"),
             Self::Pi32v2 => ("cli", "csync\n\tsti"),
+            Self::Wasm32 => ("nop", "nop"),
         }
     }
 
@@ -890,7 +912,7 @@ impl TargetArch {
                 pointer_bytes: 2,
                 slice_bytes: 4,
             },
-            Self::M68k | Self::Arm | Self::Pi32v2 => DataLayout {
+            Self::M68k | Self::Arm | Self::Pi32v2 | Self::Wasm32 => DataLayout {
                 pointer_bytes: 4,
                 slice_bytes: 8,
             },

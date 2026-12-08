@@ -162,6 +162,18 @@ impl TargetArch {
                 // Linkable firmware modules export all `pub fn`s without requiring `main`.
                 default_whole_program_bin_dce: false,
             },
+            TargetArch::Wasm32 => TargetOptProfile {
+                opt_config: OptConfig::wasm32(),
+                loop_opt: LoopOptPolicy::wide_16_32bit(false),
+                has_hw_bcd: false,
+                has_native_saturating: false,
+                lower_bcd_before_opt: false,
+                split_slice_params: false,
+                uses_uchiguri_static_frames: true,
+                disable_inlining_in_debug: true,
+                // Standalone/linkable Wasm modules export all `pub fn`s without requiring `main`.
+                default_whole_program_bin_dce: false,
+            },
         }
     }
 }

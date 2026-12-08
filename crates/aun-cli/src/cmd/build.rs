@@ -19,6 +19,8 @@ enum OutputFormat {
     Com,
     DarwinS,
     ElfS,
+    Wasm,
+    WasmObj,
 }
 
 struct BuildArgs {
@@ -85,8 +87,10 @@ fn parse_format_value(fmt: &str) -> Result<OutputFormat, String> {
         "com" | "dos" => Ok(OutputFormat::Com),
         "darwin-s" | "macos-s" => Ok(OutputFormat::DarwinS),
         "elf-s" | "linux-s" => Ok(OutputFormat::ElfS),
+        "wasm" => Ok(OutputFormat::Wasm),
+        "wasm-o" | "wasm-obj" => Ok(OutputFormat::WasmObj),
         other => Err(format!(
-            "unknown format `{other}` (expected `bin`, `sdasz80`, `md`, `com`, `darwin-s`, or `elf-s`)"
+            "unknown format `{other}` (expected `bin`, `sdasz80`, `md`, `com`, `darwin-s`, `elf-s`, `wasm`, or `wasm-o`)"
         )),
     }
 }
@@ -983,6 +987,114 @@ fn build_pi32v2(
     ExitCode::SUCCESS
 }
 
+fn build_wasm(
+    program: &aun_ir::IrProgram,
+    opts: &aun_z80::CompileOptions,
+    release: bool,
+    output_format: OutputFormat,
+    context_mode: bool,
+    out_dir: &Path,
+    stem: &str,
+) -> ExitCode {
+    let fmt = match output_format {
+        OutputFormat::Bin | OutputFormat::Wasm => aun_wasm::WasmOutputFormat::Standalone,
+        OutputFormat::WasmObj => aun_wasm::WasmOutputFormat::RelocatableObj,
+        other => {
+            eprintln!(
+                "error: unsupported `--format {:?}` for `wasm32` (expected `wasm` or `wasm-o`)",
+                other
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    let state_model = if context_mode {
+        aun_wasm::StateModel::Context
+    } else {
+        aun_wasm::StateModel::StaticBss
+    };
+    let wasm_opts = aun_wasm::CompileOptions {
+        release,
+        state_model,
+        format: fmt,
+        module_stem: stem.to_string(),
+        check_overflow: opts.check_overflow,
+        check_bounds: opts.check_bounds,
+        check_transitions: opts.check_transitions,
+        check_bank: opts.check_bank,
+        check_asserts: opts.check_asserts,
+        check_range: opts.check_range,
+    };
+    let out = match aun_wasm::compile_wasm(program, wasm_opts) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Err(e) = ensure_out_dir(out_dir) {
+        eprintln!("error: {e}");
+        return ExitCode::FAILURE;
+    }
+    let hdr_path = out_dir.join(format!("{stem}.h"));
+    if let Err(e) = write_output_file(&hdr_path, out.c_header.as_bytes()) {
+        eprintln!("error: {e}");
+        return ExitCode::FAILURE;
+    }
+    match fmt {
+        aun_wasm::WasmOutputFormat::Standalone => {
+            let wasm_path = out_dir.join(format!("{stem}.wasm"));
+            let wat_path = out_dir.join(format!("{stem}.wat"));
+            let dts_path = out_dir.join(format!("{stem}.d.ts"));
+            for (p, data) in [
+                (&wasm_path, out.wasm_bytes.as_slice()),
+                (&wat_path, out.wat_text.as_bytes()),
+                (&dts_path, out.dts_text.as_bytes()),
+            ] {
+                if let Err(e) = write_output_file(p, data) {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            }
+            println!(
+                "built wasm32({:?}, {:?}): {} ({} B), {}, {}, {} ({} B state, {} pages)",
+                out.variant,
+                out.state_model,
+                wasm_path.display(),
+                out.wasm_bytes.len(),
+                wat_path.display(),
+                dts_path.display(),
+                hdr_path.display(),
+                out.state_bytes,
+                out.initial_pages,
+            );
+        }
+        aun_wasm::WasmOutputFormat::RelocatableObj => {
+            let obj_path = out_dir.join(format!("{stem}.o"));
+            let rs_path = out_dir.join(format!("{stem}.rs"));
+            for (p, data) in [
+                (&obj_path, out.wasm_bytes.as_slice()),
+                (&rs_path, out.rust_ffi.as_bytes()),
+            ] {
+                if let Err(e) = write_output_file(p, data) {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            }
+            println!(
+                "built wasm32({:?}, {:?}, relocatable): {} ({} B), {}, {} ({} B state)",
+                out.variant,
+                out.state_model,
+                obj_path.display(),
+                out.wasm_bytes.len(),
+                rs_path.display(),
+                hdr_path.display(),
+                out.state_bytes,
+            );
+        }
+    }
+    ExitCode::SUCCESS
+}
+
 fn build_m68k(
     program: &aun_ir::IrProgram,
     opts: &aun_z80::CompileOptions,
@@ -1475,6 +1587,15 @@ pub(crate) fn cmd_build(args: &[String]) -> ExitCode {
             stem,
         ),
         aun_ir::TargetArch::Pi32v2 => build_pi32v2(
+            &program,
+            &parsed.opts,
+            parsed.release,
+            parsed.output_format,
+            parsed.context_mode,
+            &parsed.out_dir,
+            stem,
+        ),
+        aun_ir::TargetArch::Wasm32 => build_wasm(
             &program,
             &parsed.opts,
             parsed.release,
