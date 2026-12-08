@@ -161,14 +161,14 @@ The *Uchiguri* allocator constructs a weighted interference graph $G = (V, E)$:
 - **ISR Isolation**: Functions reachable from `#[interrupt(...)]` ISRs are placed in an isolated RAM region strictly above `main_end`; sharing any non-`#[reentrant]` function across main-thread code and an ISR is a compile-time error (`E004`). Library-mode (`--format sdasz80`) C-called ISR roots (`#[isr_entry]`) and multi-priority nested ISR overlay groups are tracked in issue `#21`.
 - **Indirect Calls & State Dispatch**: Taking a function pointer via `addr_of(fn)` conservatively adds call-graph edges from every `CallIndirect` site to all address-taken functions; dispatched `machine` methods add edges to every implementing state's handler.
 - **External C Callbacks (`--format sdasz80`)**: Functions that transitively invoke external `extern "asm"` / C routines conservatively avoid overlapping any `pub fn` callback frame so C-to-Aun re-entry cannot corrupt caller locals (leaf extern opt-out is tracked in `#18`).
-- **`#[reentrant]` Status**: Non-`#[reentrant]` recursion and main/ISR function sharing are rejected at compile time today; compiler-managed hardware stack frames and main/ISR auto-cloning for shared functions are planned (`#21`).
+- **`#[reentrant]` Status**: Non-`#[reentrant]` recursion and main/ISR function sharing are rejected at compile time. Bounded recursion uses `#[reentrant(max_depth = N)]` (guarded by `recursion_budget_ok()`).
 
 ### 2.3 Static Stack Depth Verification
 Even with static locals, targets use the hardware stack for call return addresses, register saves, `#[reentrant]` frames, and ISR entry/saves.
 - At link time, the compiler computes:
   $$\text{MaxStack} = \max_{\text{path from main}} \text{stack\_bytes}(\text{path}) + \sum_{\text{nestable ISRs}} \text{isr\_stack\_bytes}$$
 - If `MaxStack > size(stack_region)`, the build fails with the exact worst-case call chain.
-- Functions annotated `#[reentrant]` must specify a `#[max_depth(K)]` attribute so the stack bound remains statically provable (unless explicitly opted out with `#[unbounded_stack]`).
+- Functions annotated `#[reentrant(max_depth = N)]` bound their recursion depth statically so the worst-case stack budget remains provable.
 
 ---
 
@@ -211,17 +211,20 @@ machine App {
     #[swap_boundary]
     state InGame {
         lives: u8,
-        static mut ITEM_BUF: [u8; 64] in HighMainRam;
+        #[space(HighMainRam)]
+        static mut ITEM_BUF: [u8; 64];
 
         #[swap_boundary]
         state Stage1 {
             wave: u8,
-            static mut STAGE_BUF: [u8; 32] in HighMainRam;
+            #[space(HighMainRam)]
+            static mut STAGE_BUF: [u8; 32];
         };
         #[swap_boundary]
         state Stage2 {
             boss_hp: u8,
-            static mut STAGE_BUF: [u8; 48] in HighMainRam; // Shares address with Stage1's STAGE_BUF
+            #[space(HighMainRam)]
+            static mut STAGE_BUF: [u8; 48]; // Shares address with Stage1's STAGE_BUF
         };
 
         initial Stage1;

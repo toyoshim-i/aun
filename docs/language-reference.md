@@ -19,16 +19,16 @@ This document specifies the lexical structure, grammar, type system, borrow rule
 
 ### 1.2 Identifiers and Keywords
 - Identifiers match `[A-Za-z_][A-Za-z0-9_]*`.
-- Reserved keywords:
+- Reserved keywords (`di` and `volatile` are contextual identifiers rather than reserved keywords):
   ```text
   as       asm      bank     bank_group  bool     break    const
-  continue default  di       ei          else     enum     extern
-  false    fn       for      goto        if       impl     in
-  interrupt_controller
+  continue default  else     enum        extern   false    fn
+  for      goto     if       impl        in       interrupt_controller
   let      loop     machine  match       mod      mut      on
   overlay_slot      pub      requires    return   self     Self
-  space    stack    state    struct      switch   target   transitions
-  true     type     use      while       with
+  space    stack    state    static      struct   switch   target
+  transitions       true     type        unsafe   use      while
+  with
   ```
 
 ### 1.3 Literals
@@ -310,9 +310,7 @@ machine Ball {
 - **Multi-state and wildcard handler sharing**:
   - `on StateA | StateB { ... }` shares a single handler body across the listed states (only shared machine fields and transitions permitted from every listed state are accessible inside the block).
   - `on _ { ... }` defines a fallback handler block for any state that does not provide a more specific `on <State>` handler for a dispatched method.
-- If a state does not define a dispatched method `step`, either:
-  - A default `fn step(&mut self, ...)` in the `machine` body is called, or
-  - If none exists, calling `ball.step(...)` is a no-op only if marked `default fn step(...) {}`; otherwise missing handlers are a compile-time error (exhaustiveness).
+- If a state does not define a dispatched method `step`, either an `on _ { ... }` wildcard handler or a shared `fn step(&mut self, ...)` in the `machine` body is called; otherwise missing handlers are a compile-time error (exhaustiveness).
 - Special lifecycle hooks:
   - `fn on_enter(&mut self)`: runs after the state tag and state-local fields are initialized.
   - `fn on_exit(&mut self)`: runs before the state tag changes and while old state-local fields are still valid.
@@ -339,7 +337,7 @@ machine Ball {
 
 ### 5.5 Hierarchical & Orthogonal State Machines
 - **Hierarchical (HSM)**:
-  - **Nested `state` blocks**: A `state` may declare child `state` declarations, `initial <Child>;`, and state-scoped RAM/bank buffers (`static mut BUF: [T; N] in Bank;`). Descendant blocks inherit ancestor shared fields, ancestor state methods (`on Parent { fn ... }`), and access to ancestor state-scoped buffers.
+  - **Nested `state` blocks**: A `state` may declare child `state` declarations, `initial <Child>;`, and state-scoped RAM/bank buffers (`#[space(Bank)] static mut BUF: [T; N];`). Descendant blocks inherit ancestor shared fields, ancestor state methods (`on Parent { fn ... }`), and access to ancestor state-scoped buffers.
   - States and transitions use `::` paths (`InGame::Stage1`, `App::InGame::Stage1`). Transitions run `on_exit` bottom-up from the active leaf to `LCA(from, to)`, then swap overlays (if crossing `#[swap_boundary]` / `#[overlay]`), then run `on_enter` top-down along `(LCA(from, to) .. to]`.
   - **Child `machine` fields**: A `state` field (directly, or inside a `struct` or fixed array `[M; N]` field) may hold another `machine`. On parent exit, child `machine` `on_exit` hooks run recursively innermost-out before the enclosing state's own `on_exit` (multiple fields in declaration order, array elements in `0..len` order); child `on_enter` is handled by `Child::new()`, not automatically re-run on parent transition.
 - **Orthogonal (Parallel)**: A `struct` or `state` may hold multiple independent `machine` fields side-by-side (e.g., `movement: MoveMachine, weapon: WeaponMachine`).
@@ -353,7 +351,7 @@ machine Ball {
 - `match expr { Pattern => expr, ... }` — exhaustive pattern matching over integers, `bool`, `enum`, and `machine` states. The scrutinee is evaluated once; patterns are single constant values, enum variants, `_`, or machine states such as `StateA(s)`. Arms must have compatible result types; duplicate/unreachable arms and missing cases are errors. Integer matches normally need `_` unless every value is covered. An explicit cast can construct an undeclared enum value; an exhaustive enum match traps with `InvalidEnum` (panic code 9) if it encounters such a value, including in release builds. An explicit `_` arm can handle undeclared values instead.
 - Enum typing alone does not establish a valid discriminant. The common IR optimizer removes the fallback only when finite-value analysis proves it unreachable (for example, selections between declared variants or an explicit value guard). It can also use the initializer and all proven writes of an unescaped private scalar global (single-byte globals remain provable when ISRs exist, while multi-byte globals do not). Volatile, fixed-address, exported, escaping or opaquely written globals are not assumed valid, and inline or linked external assembly invalidates only globals whose symbols it references (or all private globals if it references `__aun_ram`). Proof limits conservatively retain the trap.
 - In a machine arm, `StateA(s)` binds a scoped reference with the scrutinee's mutability, exposing that state's payload and ancestor fields. Parent-state patterns cover their leaf states. `goto StateB { ... }` and `s.goto(StateB { ... })` are statically checked transitions, including under `#[strict_transitions]`, and return immediately from the enclosing unit-returning helper. A wildcard arm does not narrow the state.
-- Loops: `loop { ... }`, `while cond { ... }`, `for i in 0..N { ... }` (half-open `..` and inclusive `..=`). Supports `break` and `continue` with optional labels `'outer: loop { ... }`.
+- Loops: `loop { ... }`, `while cond { ... }`, `for i in 0..N { ... }` (half-open `..` and inclusive `..=`), supporting `break` and `continue`.
 - No exceptions, no closures with captured environments, no dynamic dispatch (`dyn Trait`).
 
 ---
@@ -387,13 +385,14 @@ extern "asm" {
 
     static HAL_TABLE: [u8; 16];
     static mut HAL_FRAME_COUNT: u8;
-    static mut VRAM_BUF: [u8; 256] in VramAlu;
+    #[space(VramAlu)]
+    static mut VRAM_BUF: [u8; 256];
 }
 ```
 - Register bindings are target-specific (for example, on Z80: `A`, `B`, `C`, `D`, `E`, `H`, `L` (8-bit); `BC`, `DE`, `HL`, `IX`, `IY` (16-bit); `DEHL` (32-bit); `F` / `AF` in `clobbers`; see each backend guide for its register set).
 - `requires bank(...), di` attaches compile-time hardware preconditions checked at every call site.
-- **`extern` / `extern "asm"` statics (`static` / `static mut` / `const`)**: declare typed globals whose storage and linker symbol are defined by another translation unit — either external assembly or another separately compiled Aun unit that exports the symbol via `pub static` / `pub const`, `#[export_asm_layout]`, or `#[export_name]` (optionally annotated with `in Space` for bank checking). Plain `extern { ... }` accepts `static` and `const` declarations; register-bound `fn` declarations require `extern "asm" { ... }`. During host `aun test` runs, an unresolved `extern` static is backed by a zero-initialized host buffer of `sizeof(T)` (or aliases a matching non-`extern` definition if present in the test sources). See [Z80 Backend](z80-backend.md) for cross-unit linking details.
-- **Typed `extern "asm"` Function Pointers** (2-byte scalar, storable in `struct` / `state` / arrays / `static`):
+- **`extern` / `extern "asm"` statics (`static` / `static mut` / `const`)**: declare typed globals whose storage and linker symbol are defined by another translation unit — either external assembly or another separately compiled Aun unit that exports the symbol via `pub static` / `pub const`, `#[export_asm_layout]`, or `#[export_name]` (optionally annotated with `#[space(Space)]` for bank checking). Plain `extern { ... }` accepts `static` and `const` declarations; register-bound `fn` declarations require `extern "asm" { ... }`. During host `aun test` runs, an unresolved `extern` static is backed by a zero-initialized host buffer of `sizeof(T)` (or aliases a matching non-`extern` definition if present in the test sources). See [Z80 Backend](z80-backend.md) for cross-unit linking details.
+- **Typed `extern "asm"` Function Pointers** (pointer-sized scalar: 2 bytes on 16-bit targets, 4 bytes on `m68k`/`arm`, storable in `struct` / `state` / arrays / `static`):
   ```aun
   #[stack(16)]
   #[wcet(200T)]
@@ -409,16 +408,16 @@ extern "asm" {
   ```
   - Calls (`fp(args...)` or struct-field calls `api.sfx_play(args...)`) are **safe** (no `unsafe`), load arguments into their declared registers, check `requires bank(...), di`, honor `clobbers(...)` in IPRA/regalloc, and capture any declared return register.
   - Matching `extern "asm" fn` items and standard-ABI Aun functions (up to 2 register params `A`/`HL` [, `E`/`DE`], register return `A`/`HL`/`DEHL`, covering `AF, BC, DE, HL` clobbers) coerce safely to the function pointer type (bare or via `addr_of(fn)`).
-  - `unsafe { Alias::from_raw(addr_u16) }` constructs a function pointer from a raw address; `.addr() -> u16` extracts the underlying 16-bit address.
+  - `unsafe { Alias::from_raw(addr) }` constructs a function pointer from a raw address (`u16` on 16-bit targets, `u32` on `m68k`/`arm`); `.addr()` extracts the underlying target-width address.
   - Optional `#[stack(N)]` and `#[wcet(cyclesT)]` attributes on a function-pointer `type` alias attach static stack/WCET contracts to indirect calls through that type.
-- **Storable Volatile Pointers (`&volatile T` / `&mut volatile T`)** (2-byte scalar, storable in `struct` / `state` / arrays / `static` for scalar `T` — `bool`, integers, enums, fixed-point, `Handle`):
-  - Created safely via `&X` / `&mut X` on a `static volatile` global (with `&mut volatile T` coercing to `&volatile T`), or via `unsafe { Alias::from_raw(addr_u16) }`.
-  - Accessed safely via `.read() -> T`, `.write(val: T)` (`&mut volatile T` only), and `.addr() -> u16` (emitting volatile loads/stores that are never cached or elided).
+- **Storable Volatile Pointers (`&volatile T` / `&mut volatile T`)** (pointer-sized scalar, storable in `struct` / `state` / arrays / `static` for scalar `T` — `bool`, integers, enums, fixed-point, `Handle`):
+  - Created safely via `&X` / `&mut X` on a `volatile static mut` global (with `&mut volatile T` coercing to `&volatile T`), or via `unsafe { Alias::from_raw(addr) }`.
+  - Accessed safely via `.read() -> T`, `.write(val: T)` (`&mut volatile T` only), and `.addr()` (emitting volatile loads/stores that are never cached or elided).
 
-### 8.2 Hardware I/O Intrinsics
-- `io_out(addr: u8, val: u8)` — accesses the target's dedicated I/O instruction space: Z80 `OUT (n), A` / `OUT (C), r`, or MCS-51 direct SFR store (`mov dir, a` / `mov dir, #imm` for compile-time constant `addr` in `0x80..=0xFF`, with same-SFR read-modify-write fused to `orl`/`anl`/`xrl`).
-- `io_in(addr: u8) -> u8` — reads from the target's I/O instruction space: Z80 `IN A, (n)` / `IN r, (C)`, or MCS-51 direct SFR load (`mov a, dir`).
+### 8.2 Hardware I/O & Raw Memory Intrinsics
+- `io_out(addr, val: u8)` / `io_in(addr) -> u8` — accesses the target's dedicated I/O instruction space (`addr: u8` on Z80 `OUT`/`IN` and MCS-51 direct SFRs `0x80..=0xFF`; `addr: u16` on Intel 8086 `OUT DX, AL` / `IN AL, DX`).
 - `io_bit_out(addr: u8, bit: u8, val: bool)` / `io_bit_in(addr: u8, bit: u8) -> bool` — single-bit I/O operations on bit-addressable I/O targets (e.g. MCS-51 bit-addressable SFRs where `addr` is a compile-time constant in `0x80..=0xFF` divisible by 8 and `bit` is in `0..=7`, lowering to `setb`/`clr` and `jb`/`jnb`). Rejected on targets without bit-addressable I/O instructions (such as Z80).
+- `mem_read_u8`, `mem_read_u16`, `mem_read_u32` (and `_volatile` variants) / `mem_write_u8`, `mem_write_u16`, `mem_write_u32` (and `_volatile` variants) — `unsafe` raw memory loads/stores taking `addr: u16` on 16-bit address targets and `addr: u32` on 32-bit address targets (`m68k`, `arm`).
 - All I/O intrinsics are intercepted cleanly by `aun-interp` during host testing via mock handlers.
 
 ### 8.3 Inline Assembly & `#[naked]` Functions
