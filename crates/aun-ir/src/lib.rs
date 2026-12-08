@@ -999,6 +999,10 @@ pub struct IrProgram {
     pub local_spaces: HashMap<(u32, SlotId), String>,
     /// Explicit function code-space annotations (`#[space(Name)] fn ...`): `fn_id -> space_name`.
     pub fn_spaces: HashMap<u32, String>,
+    /// Functions whose `#[space(Name, recursive)]` annotation propagates transitively to callees (#263).
+    pub fn_spaces_recursive: std::collections::HashSet<u32>,
+    /// Functions explicitly marked `#[cold]` (stops transitive `#[space(..., recursive)]` propagation).
+    pub fn_cold: std::collections::HashSet<u32>,
     /// Optional binary-image entry function pinned at `code_origin` (`#[entry]` or `aun.toml` `entry_fn`).
     pub entry_fn: Option<u32>,
 }

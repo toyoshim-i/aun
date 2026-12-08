@@ -177,6 +177,9 @@ pub fn compute_layout(program: &aun_ir::pipeline::PreparedIr) -> Result<LayoutAr
     // Decide XIP vs SRAM code placement for each function:
     // Explicit `#[space(Name)]` takes precedence; otherwise when an `SramCode` space is
     // declared, `#[hot]` functions and `#[interrupt]` handlers default to SRAM execution.
+    // `#[space(Name, recursive)]` propagates transitively across the call graph, stopping
+    // at any callee with an explicit `#[space(...)]` or `#[cold]`.
+    let callees = aun_ir::call_graph::build_call_graph(program);
     let mut fn_code_space = Vec::with_capacity(program.functions.len());
     for f in &program.functions {
         let cs = if let Some(sp_name) = program.fn_spaces.get(&f.id) {
@@ -196,6 +199,31 @@ pub fn compute_layout(program: &aun_ir::pipeline::PreparedIr) -> Result<LayoutAr
             CodeSpace::Xip
         };
         fn_code_space.push(cs);
+    }
+
+    // Transitive propagation for `#[space(Name, recursive)]` roots (#263).
+    for (root_idx, f) in program.functions.iter().enumerate() {
+        if !program.fn_spaces_recursive.contains(&f.id) {
+            continue;
+        }
+        let target_cs = fn_code_space[root_idx];
+        let mut stack = vec![root_idx];
+        let mut visited = HashSet::new();
+        visited.insert(root_idx);
+        while let Some(cur) = stack.pop() {
+            for &callee_idx in &callees[cur] {
+                if !visited.insert(callee_idx) {
+                    continue;
+                }
+                let cf = &program.functions[callee_idx];
+                // Stop propagation at callees with explicit `#[space(...)]` or `#[cold]`.
+                if program.fn_spaces.contains_key(&cf.id) || program.fn_cold.contains(&cf.id) {
+                    continue;
+                }
+                fn_code_space[callee_idx] = target_cs;
+                stack.push(callee_idx);
+            }
+        }
     }
 
     // Place globals (ROM consts in XIP Flash, fixed-address MMIO as-is, mutable statics in RAM
@@ -304,8 +332,7 @@ pub fn compute_layout(program: &aun_ir::pipeline::PreparedIr) -> Result<LayoutAr
         fn_val_rel.push(fl.val_offs);
     }
 
-    // Call graph via shared `aun_ir::call_graph` (includes `StateDispatch` edges).
-    let callees = aun_ir::call_graph::build_call_graph(program);
+    // Call graph already built above (`callees`, includes `StateDispatch` edges).
     let main_idx = program
         .entry_fn
         .map(|id| id as usize)

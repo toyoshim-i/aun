@@ -649,6 +649,7 @@ impl Checker {
                     }
                     seen_cold = true;
                     seen_inline_never = true;
+                    self.program.fn_cold.insert(id);
                 }
                 "hot" => {
                     if !attr.args.is_empty() {
@@ -708,9 +709,11 @@ impl Checker {
                     }
                 }
                 "space" => {
-                    if attr.args.len() != 1 || attr.args[0].trim().is_empty() {
+                    let valid_arity = attr.args.len() == 1
+                        || (attr.args.len() == 2 && attr.args[1].trim() == "recursive");
+                    if !valid_arity || attr.args[0].trim().is_empty() {
                         self.error(
-                            "`#[space(Name)]` on function expects a single memory space name",
+                            "`#[space(Name)]` or `#[space(Name, recursive)]` expected on function",
                             attr.span,
                         );
                     } else {
@@ -731,6 +734,9 @@ impl Checker {
                             }
                         }
                         self.program.fn_spaces.insert(id, sname);
+                        if attr.args.len() == 2 {
+                            self.program.fn_spaces_recursive.insert(id);
+                        }
                     }
                 }
                 "test" | "should_panic" | "reentrant" | "interrupt" | "isr_entry" | "entry"

@@ -469,3 +469,64 @@ fn rp2350_e2e_fixed32_div_mul_trunc_and_reassoc_shift() {
         assert_eq!(vm.read32(0x2004_0514), 144, "reassoc_shift scan_pairs");
     }
 }
+
+#[test]
+fn rp2350_e2e_space_sram_code_recursive_propagates_and_stops_at_cold() {
+    let src = r#"
+        target pico2 : arm(cortex_m33) {
+            space XipFlash @ 0x10000000..0x103FFFFF;
+            space SramCode @ 0x20000000..0x2003FFFF;
+            space SramData @ 0x20040000..0x2007FFFF;
+            space ScratchX @ 0x20080000..0x20080FFF;
+            stack Msp      @ 0x20081000..0x20081FFF;
+        }
+
+        static mut OUT: u32 @ 0x20040600;
+
+        #[inline(never)]
+        fn leaf_dsp(x: u32) -> u32 {
+            (x +% 3u32) *% 5u32
+        }
+
+        #[cold]
+        fn cold_helper(x: u32) -> u32 {
+            x +% 100u32
+        }
+
+        #[inline(never)]
+        fn mid_dsp(x: u32) -> u32 {
+            leaf_dsp(x) +% cold_helper(x)
+        }
+
+        #[space(SramCode, recursive)]
+        pub fn main() {
+            OUT = mid_dsp(7u32); // (7+3)*5 + (7+100) = 50 + 107 = 157
+        }
+    "#;
+
+    let prog = aun_front::compile_str(0, src).expect("front-end compile");
+    let out = compile_arm(&prog, CompileOptions::release()).expect("compile_arm");
+
+    // Verify `main`, `mid_dsp`, and `leaf_dsp` landed in SramCode (0x2000_0000..),
+    // while `#[cold] fn cold_helper` stayed in XipFlash (0x1000_0000..).
+    let find_sym = |sub: &str| {
+        out.symbols
+            .iter()
+            .find(|(k, _)| k.contains(sub))
+            .map(|(_, &v)| v)
+            .unwrap_or_else(|| panic!("missing symbol containing `{sub}`"))
+    };
+    assert!(find_sym("main") >= 0x2000_0000, "main in SRAM");
+    assert!(find_sym("mid_dsp") >= 0x2000_0000, "mid_dsp in SRAM");
+    assert!(find_sym("leaf_dsp") >= 0x2000_0000, "leaf_dsp in SRAM");
+    assert!(
+        find_sym("cold_helper") < 0x2000_0000,
+        "#[cold] cold_helper must stay in XIP Flash"
+    );
+
+    let mut vm = ThumbVm::new();
+    vm.load_flash(&out.resident_bin);
+    let stop = vm.run(200_000);
+    assert!(matches!(stop, StopReason::HaltLoop(_)), "got {stop:?}");
+    assert_eq!(vm.read32(0x2004_0600), 157);
+}
