@@ -1269,6 +1269,9 @@ fn parse_ld(dst: &str, src: &str, raw_code: &str) -> LirInst {
             return LirInst::LdSp(s16);
         }
         if let Some(inner) = strip_parens(src) {
+            if is_indexed_inner(inner) {
+                return LirInst::Raw(raw_code.to_string());
+            }
             return LirInst::Ld16Mem {
                 dst: d16,
                 addr: SymExpr::parse(inner),
@@ -1281,6 +1284,7 @@ fn parse_ld(dst: &str, src: &str, raw_code: &str) -> LirInst {
     }
     if let Some(s16) = Reg16::parse(src)
         && let Some(inner) = strip_parens(dst)
+        && !is_indexed_inner(inner)
     {
         return LirInst::St16Mem {
             addr: SymExpr::parse(inner),
@@ -1307,21 +1311,26 @@ fn parse_ld(dst: &str, src: &str, raw_code: &str) -> LirInst {
         if let Some(op8) = parse_op8(src) {
             return LirInst::Ld8 { dst: d8, src: op8 };
         }
-        if let Some(inner) = strip_parens(src) {
+        if let Some(inner) = strip_parens(src)
+            && !is_indexed_inner(inner)
+        {
             if d8 == Reg8::A
                 && let Some(r16 @ (Reg16::BC | Reg16::DE)) = Reg16::parse(inner)
             {
                 return LirInst::LdAInd16(r16);
             }
-            return LirInst::LdMem8 {
-                dst: d8,
-                addr: SymExpr::parse(inner),
-            };
+            if d8 == Reg8::A {
+                return LirInst::LdMem8 {
+                    dst: d8,
+                    addr: SymExpr::parse(inner),
+                };
+            }
         }
     }
 
     // 5. Direct / (bc) / (de) 8-bit store
     if let Some(inner) = strip_parens(dst)
+        && !is_indexed_inner(inner)
         && let Some(s8) = Reg8::parse(src)
     {
         if s8 == Reg8::A
@@ -1329,10 +1338,12 @@ fn parse_ld(dst: &str, src: &str, raw_code: &str) -> LirInst {
         {
             return LirInst::StInd16A(r16);
         }
-        return LirInst::StMem8 {
-            addr: SymExpr::parse(inner),
-            src: s8,
-        };
+        if s8 == Reg8::A {
+            return LirInst::StMem8 {
+                addr: SymExpr::parse(inner),
+                src: s8,
+            };
+        }
     }
 
     LirInst::Raw(raw_code.to_string())
@@ -1340,6 +1351,25 @@ fn parse_ld(dst: &str, src: &str, raw_code: &str) -> LirInst {
 
 fn strip_parens(s: &str) -> Option<&str> {
     s.trim().strip_prefix('(')?.strip_suffix(')').map(str::trim)
+}
+
+/// Returns `true` when `inner` (trimmed text inside `(...)`) is an `ix`/`iy` indexed
+/// operand such as `ix`, `ix + SYM`, `iy - 4`, `IX+OFF` (while allowing symbol names
+/// like `ix_buf` that merely start with `ix`/`iy`, #287).
+fn is_indexed_inner(inner: &str) -> bool {
+    let bytes = inner.as_bytes();
+    if bytes.len() < 2 {
+        return false;
+    }
+    let is_ix_iy = (bytes[0] == b'i' || bytes[0] == b'I')
+        && (bytes[1] == b'x' || bytes[1] == b'X' || bytes[1] == b'y' || bytes[1] == b'Y');
+    if !is_ix_iy {
+        return false;
+    }
+    match bytes.get(2) {
+        None => true,
+        Some(b) => b.is_ascii_whitespace() || *b == b'+' || *b == b'-',
+    }
 }
 
 fn parse_indexed(s: &str) -> Option<(IndexReg, i8)> {
@@ -1615,6 +1645,41 @@ mod tests {
                 "ld a, #0xFF",
                 "ld hl, #(SYM + 16)",
             ]
+        );
+    }
+
+    #[test]
+    fn issue287_symbolic_indexed_loads_and_stores_stay_raw() {
+        let asm = "\
+    ld l, (ix + B_OFF_X)
+    ld (ix + B_OFF_X), l
+    ld a, (iy + SL_COL)
+    ld (iy - SL_ROW), a
+    ld a, (ix_buf)
+    ld (iy_count), a
+";
+        let items = parse_zilog_to_lir(asm);
+        let insts: Vec<&LirInst> = items
+            .iter()
+            .filter_map(|it| match it {
+                LirItem::Inst(i) => Some(i),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(insts.len(), 6);
+        assert!(matches!(insts[0], LirInst::Raw(_)), "got {:?}", insts[0]);
+        assert!(matches!(insts[1], LirInst::Raw(_)), "got {:?}", insts[1]);
+        assert!(matches!(insts[2], LirInst::Raw(_)), "got {:?}", insts[2]);
+        assert!(matches!(insts[3], LirInst::Raw(_)), "got {:?}", insts[3]);
+        assert!(
+            matches!(insts[4], LirInst::LdMem8 { dst: Reg8::A, .. }),
+            "symbol `ix_buf` must still parse as LdMem8, got {:?}",
+            insts[4]
+        );
+        assert!(
+            matches!(insts[5], LirInst::StMem8 { src: Reg8::A, .. }),
+            "symbol `iy_count` must still parse as StMem8, got {:?}",
+            insts[5]
         );
     }
 }
