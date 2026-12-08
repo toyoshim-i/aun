@@ -185,7 +185,6 @@ impl Parser {
                             }
                             TokenKind::Ident(s) => arg.push_str(&s),
                             TokenKind::StrLit(s) => arg.push_str(&s),
-                            TokenKind::Di => arg.push_str("di"),
                             TokenKind::ColonColon => arg.push_str("::"),
                             TokenKind::IntLit { value, suffix } => {
                                 arg.push_str(&value.to_string());
@@ -756,7 +755,12 @@ impl Parser {
                     self.expect(&TokenKind::At, "expected `@`")?;
                     let (blo, bhi) = self.parse_addr_range()?;
                     let requires_di = if self.eat(&TokenKind::Requires) {
-                        self.eat(&TokenKind::Di)
+                        if matches!(self.peek_kind(), TokenKind::Ident(s) if s == "di") {
+                            self.bump();
+                            true
+                        } else {
+                            false
+                        }
                     } else {
                         false
                     };
@@ -1175,22 +1179,11 @@ impl Parser {
         self.expect(&TokenKind::Colon, "expected `:`")?;
         let ty = self.parse_type()?;
         let space = None;
-        let mut fixed_addr = None;
-        loop {
-            if self.check(&TokenKind::In) {
-                let sp = self.peek().span;
-                self.diagnostics.push(Diagnostic::error(
-                    "memory space placement uses `#[space(Name)] static ...;` instead of `in Name`",
-                    sp,
-                ));
-                self.bump();
-                let _ = self.expect_ident("expected memory space or bank name");
-            } else if self.eat(&TokenKind::At) {
-                fixed_addr = Some(self.parse_expr(0)?);
-            } else {
-                break;
-            }
-        }
+        let fixed_addr = if self.eat(&TokenKind::At) {
+            Some(self.parse_expr(0)?)
+        } else {
+            None
+        };
         let init = if self.eat(&TokenKind::Eq) {
             Some(self.parse_expr(0)?)
         } else {
@@ -1282,15 +1275,6 @@ impl Parser {
                 let (name, _) = self.expect_ident("expected extern static name")?;
                 self.expect(&TokenKind::Colon, "expected `:`")?;
                 let ty = self.parse_type()?;
-                if self.check(&TokenKind::In) {
-                    let sp = self.peek().span;
-                    self.diagnostics.push(Diagnostic::error(
-                        "memory space placement uses `#[space(Name)] static ...;` instead of `in Name`",
-                        sp,
-                    ));
-                    self.bump();
-                    let _ = self.expect_ident("expected address space name");
-                }
                 let send = self
                     .expect(&TokenKind::Semi, "expected `;` after extern static")?
                     .span;
@@ -1321,15 +1305,6 @@ impl Parser {
                 let (name, _) = self.expect_ident("expected extern const name")?;
                 self.expect(&TokenKind::Colon, "expected `:`")?;
                 let ty = self.parse_type()?;
-                if self.check(&TokenKind::In) {
-                    let sp = self.peek().span;
-                    self.diagnostics.push(Diagnostic::error(
-                        "memory space placement uses `#[space(Name)] const ...;` instead of `in Name`",
-                        sp,
-                    ));
-                    self.bump();
-                    let _ = self.expect_ident("expected address space name");
-                }
                 let cend = self
                     .expect(&TokenKind::Semi, "expected `;` after extern const")?
                     .span;
@@ -1403,7 +1378,8 @@ impl Parser {
                             let (bname, _) = self.expect_ident("expected bank name")?;
                             requires_banks.push(bname);
                             self.expect(&TokenKind::RParen, "expected `)`")?;
-                        } else if self.eat(&TokenKind::Di) {
+                        } else if matches!(self.peek_kind(), TokenKind::Ident(s) if s == "di") {
+                            self.bump();
                             requires_di = true;
                         } else {
                             break;
@@ -1799,7 +1775,8 @@ impl Parser {
                 loop {
                     if self.eat(&TokenKind::Requires) {
                         loop {
-                            if self.eat(&TokenKind::Di) {
+                            if matches!(self.peek_kind(), TokenKind::Ident(s) if s == "di") {
+                                self.bump();
                                 requires_di = true;
                             } else if self.eat(&TokenKind::Bank) {
                                 self.expect(&TokenKind::LParen, "expected `(` after `bank`")?;

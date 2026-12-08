@@ -1679,10 +1679,10 @@ fn target_cpu_variant_syntax_and_deprecated_aliases() {
         }
         pub fn main() {}
     "#;
-    let errs = crate::compile_str(0, ch559_old).expect_err("deprecated ch559 must error");
+    let errs = crate::compile_str(0, ch559_old).expect_err("unknown ch559 must error");
     assert!(
         errs.iter()
-            .any(|d| d.message.contains("deprecated") && d.message.contains("mcs51(ch559)")),
+            .any(|d| d.message.contains("unknown target architecture")),
         "unexpected diagnostics: {errs:?}"
     );
 
@@ -1692,10 +1692,10 @@ fn target_cpu_variant_syntax_and_deprecated_aliases() {
         }
         pub fn main() {}
     "#;
-    let errs = crate::compile_str(0, old_8051).expect_err("deprecated 8051 must error");
+    let errs = crate::compile_str(0, old_8051).expect_err("unknown 8051 must error");
     assert!(
         errs.iter()
-            .any(|d| d.message.contains("deprecated") && d.message.contains("mcs51")),
+            .any(|d| d.message.contains("unknown target architecture")),
         "unexpected diagnostics: {errs:?}"
     );
 
@@ -1774,8 +1774,11 @@ fn issue188_dispatch_patchable_and_obsolete_smc_diagnostic() {
     assert!(prog.machines[0].smc, "expected MachineDef::smc == true");
 
     for (bad, needle) in [
-        ("#[smc] machine M { state A; } pub fn main() {}", "obsolete"),
-        ("#[smc] pub fn f() {}", "obsolete"),
+        (
+            "#[smc] machine M { state A; } pub fn main() {}",
+            "unknown or unsupported attribute",
+        ),
+        ("#[smc] pub fn f() {}", "unknown or unsupported attribute"),
         (
             "#[dispatch] machine M { state A; } pub fn main() {}",
             "expects `patchable`",

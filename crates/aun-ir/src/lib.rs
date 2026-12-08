@@ -778,12 +778,6 @@ impl TargetArch {
             "m68k" | "68k" | "68000" | "mc68000" => Ok(Self::M68k),
             "i8086" | "8086" | "x86_16" => Ok(Self::I8086),
             "arm" | "arm_thumb" | "thumb" | "cortex_m" => Ok(Self::Arm),
-            "ch559" => Err(
-                "target architecture `ch559` is deprecated; use `mcs51(ch559)` instead".to_string(),
-            ),
-            "8051" => {
-                Err("target architecture `8051` is deprecated; use `mcs51` instead".to_string())
-            }
             other => Err(format!(
                 "unknown target architecture `{other}` (supported: z80, mcs51, mos6502, wdc65816, spc700, m68k, i8086, arm)"
             )),

@@ -198,12 +198,6 @@ impl Checker {
                     let mut is_smc = false;
                     for attr in &m.attrs {
                         match attr.name.as_str() {
-                            "smc" => {
-                                self.error(
-                                    "`#[smc]` is obsolete; use `#[dispatch(patchable)]` instead",
-                                    attr.span,
-                                );
-                            }
                             "dispatch" => {
                                 if attr.args.len() == 1 && attr.args[0] == "patchable" {
                                     is_smc = true;

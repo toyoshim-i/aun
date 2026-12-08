@@ -1984,12 +1984,12 @@ fn issue107_target_arch_resolution_and_unknown_isa_rejection() {
     assert!(
         TargetCpu::parse("ch559", None)
             .unwrap_err()
-            .contains("mcs51(ch559)")
+            .contains("unknown target architecture")
     );
     assert!(
         TargetCpu::parse("8051", None)
             .unwrap_err()
-            .contains("mcs51")
+            .contains("unknown target architecture")
     );
     assert!(TargetCpu::parse("mos6502", Some("bogus")).is_err());
 

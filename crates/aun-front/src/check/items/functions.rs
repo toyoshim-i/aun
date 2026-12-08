@@ -687,12 +687,6 @@ impl Checker {
                         specialize_params.push(slot_idx);
                     }
                 }
-                "smc" => {
-                    self.error(
-                        "`#[smc]` is obsolete; use `#[dispatch(patchable)]` on `machine` declarations instead",
-                        attr.span,
-                    );
-                }
                 "space" => {
                     if attr.args.len() != 1 || attr.args[0].trim().is_empty() {
                         self.error(

@@ -299,15 +299,6 @@ impl Parser {
         } else {
             None
         };
-        if self.check(&TokenKind::In) {
-            let sp = self.peek().span;
-            self.diagnostics.push(Diagnostic::error(
-                "local memory space placement uses `#[space(Name)] let ...;` instead of `in Name`",
-                sp,
-            ));
-            self.bump();
-            let _ = self.expect_ident("expected memory space name after `in`");
-        }
         self.expect(&TokenKind::Eq, "expected `=` in `let` binding")?;
         let init = self.parse_expr(0)?;
         let end = self
