@@ -54,27 +54,21 @@ fn is_reg_dead_after(lines: &[String], after_idx: usize, reg: &str, overwritten_
         if mn == "bx" && rest.trim() == "lr" {
             return matches!(reg, "r1" | "r2" | "r3" | "r12");
         }
+        // In `aun-arm`, `r0..r3` are strictly intra-block temporaries (flushed before every
+        // branch; cross-block regalloc only uses `r4..r8, r10..r12`). Thus `r0..r3` are
+        // guaranteed dead upon branching to any internal `__bb` label (#300, #301).
         if matches!(
             mn,
-            "b" | "bl"
-                | "bx"
-                | "blx"
-                | "beq"
-                | "bne"
-                | "blt"
-                | "bge"
-                | "ble"
-                | "bgt"
-                | "blo"
-                | "bhs"
-                | "bls"
-                | "bhi"
-                | "it"
-                | "ite"
-                | "itt"
-                | "push"
-                | "cbz"
-                | "cbnz"
+            "b" | "beq" | "bne" | "blt" | "bge" | "ble" | "bgt" | "blo" | "bhs" | "bls" | "bhi"
+        ) {
+            if rest.contains("__bb") && matches!(reg, "r0" | "r1" | "r2" | "r3") {
+                return true;
+            }
+            return false;
+        }
+        if matches!(
+            mn,
+            "bl" | "bx" | "blx" | "it" | "ite" | "itt" | "push" | "cbz" | "cbnz"
         ) {
             return false;
         }
@@ -203,32 +197,84 @@ fn parse_ldr_dst(line: &str) -> Option<&str> {
     is_arm_reg(rt).then_some(rt)
 }
 
-fn parse_movw_65535(line: &str) -> Option<&str> {
+fn parse_movw_imm(line: &str) -> Option<(&str, u32)> {
     let t = line.trim();
     let (mn, rest) = t.split_once(' ')?;
-    if mn != "movw" {
+    if mn != "movw" && mn != "movs" {
         return None;
     }
     let (rd, imm) = rest.split_once(',')?;
     let rd = rd.trim();
-    if is_arm_reg(rd) && parse_imm_u32(imm) == Some(0xFFFF) {
-        Some(rd)
+    if is_arm_reg(rd) {
+        Some((rd, parse_imm_u32(imm)?))
     } else {
         None
     }
 }
 
+fn parse_and_imm_or_reg(line: &str) -> Option<(&str, &str, &str)> {
+    let t = line.trim();
+    let rest = t.strip_prefix("and ")?;
+    let mut parts = rest.split(',').map(str::trim);
+    let rd = parts.next()?;
+    let rn = parts.next()?;
+    let op2 = parts.next()?;
+    if parts.next().is_some() || !is_arm_reg(rd) || !is_arm_reg(rn) {
+        return None;
+    }
+    if is_arm_reg(op2) || parse_imm_u32(op2).is_some() {
+        Some((rd, rn, op2))
+    } else {
+        None
+    }
+}
+
+fn parse_ubfx(line: &str) -> Option<(&str, &str, u32, u32)> {
+    let rest = line.trim().strip_prefix("ubfx ")?;
+    let mut parts = rest.split(',').map(str::trim);
+    let rd = parts.next()?;
+    let rn = parts.next()?;
+    let lsb = parse_imm_u32(parts.next()?)?;
+    let width = parse_imm_u32(parts.next()?)?;
+    if parts.next().is_some() || !is_arm_reg(rd) || !is_arm_reg(rn) {
+        return None;
+    }
+    Some((rd, rn, lsb, width))
+}
+
+fn reg_idx(r: &str) -> Option<usize> {
+    match r.trim() {
+        "r0" => Some(0),
+        "r1" => Some(1),
+        "r2" => Some(2),
+        "r3" => Some(3),
+        "r4" => Some(4),
+        "r5" => Some(5),
+        "r6" => Some(6),
+        "r7" => Some(7),
+        "r8" => Some(8),
+        "r9" => Some(9),
+        "r10" => Some(10),
+        "r11" => Some(11),
+        "r12" => Some(12),
+        _ => None,
+    }
+}
+
 pub(crate) fn fuse_cortex_m33_dsp(asm: &str) -> String {
     let mut lines: Vec<String> = asm.lines().map(String::from).collect();
-    // Run up to 2 passes so `movw #0xFFFF; and -> uxth` feeds `uxth + orr lsl #16 -> pkhbt`.
-    for _ in 0..2 {
+    // Run up to 3 passes so `movw #mask; and -> ubfx/uxth` feeds `pkhbt`, `tst`, and `uxt` elision.
+    for _ in 0..3 {
         let mut out: Vec<String> = Vec::with_capacity(lines.len());
         let mut i = 0usize;
         let mut changed = false;
         while i < lines.len() {
-            // 1. `movw rTmp, #65535` + `and rD, rN, rTmp` (or `rTmp, rN`) -> `uxth rD, rN`.
+            // 1. `movw rTmp, #mask` + `and rD, rN, rTmp` (where mask = 2^w - 1, 1 <= w <= 16)
+            //    -> `uxth` (w=16), `uxtb` (w=8), or `ubfx rD, rN, #0, #w` (#298, #301).
             if i + 1 < lines.len()
-                && let Some(rtmp) = parse_movw_65535(&lines[i])
+                && let Some((rtmp, mask)) = parse_movw_imm(&lines[i])
+                && (1..=0xFFFF).contains(&mask)
+                && (mask + 1).is_power_of_two()
                 && let Some((rd, ra, rb)) = parse_3reg(&lines[i + 1], "and")
             {
                 let rn_opt = if rb == rtmp && ra != rtmp {
@@ -241,10 +287,121 @@ pub(crate) fn fuse_cortex_m33_dsp(asm: &str) -> String {
                 if let Some(rn) = rn_opt
                     && is_reg_dead_after(&lines, i + 1, rtmp, rd)
                 {
-                    out.push(format!("    uxth {rd}, {rn}"));
+                    let w = (mask + 1).trailing_zeros();
+                    if w == 16 {
+                        out.push(format!("    uxth {rd}, {rn}"));
+                    } else if w == 8 {
+                        out.push(format!("    uxtb {rd}, {rn}"));
+                    } else {
+                        out.push(format!("    ubfx {rd}, {rn}, #0, #{w}"));
+                    }
                     i += 2;
                     changed = true;
                     continue;
+                }
+            }
+
+            // 1b. `lsr rT, rN, #lsb` + `ubfx rD, rT, #0, #w` -> `ubfx rD, rN, #lsb, #w` (#301).
+            if i + 1 < lines.len()
+                && let Some(("lsr", rt, rn, lsb)) = parse_shift_imm(&lines[i])
+                && let Some((rd, u_rn, 0, w)) = parse_ubfx(&lines[i + 1])
+                && u_rn == rt
+                && lsb + w <= 32
+                && is_reg_dead_after(&lines, i + 1, rt, rd)
+            {
+                out.push(format!("    ubfx {rd}, {rn}, #{lsb}, #{w}"));
+                i += 2;
+                changed = true;
+                continue;
+            }
+
+            // 1c. `and rT, rN, #imm|rM` + `cmp rT, #0` -> `tst rN, #imm|rM` when `rT` is dead (#301).
+            if i + 1 < lines.len()
+                && let Some((rt, rn, op2)) = parse_and_imm_or_reg(&lines[i])
+                && lines[i + 1].trim() == format!("cmp {rt}, #0")
+                && is_reg_dead_after(&lines, i + 1, rt, "")
+            {
+                out.push(format!("    tst {rn}, {op2}"));
+                i += 2;
+                changed = true;
+                continue;
+            }
+
+            // 1d. Collapse materialized bit-test bool when tested by `cmp rD, #0; beq/bne L`
+            //     immediately or after independent instructions in the same BB (#301):
+            //     `tst rN, op2; ite eq|ne; mov(eq|ne) rD, #1; mov(ne|eq) rD, #0; ...; cmp rD, #0; beq|bne L`
+            if i + 5 < lines.len()
+                && let Some(tst_rest) = lines[i].trim().strip_prefix("tst ")
+                && let Some((tst_rn, tst_op2)) = tst_rest.split_once(',')
+                && let Some(ite_cc) = lines[i + 1].trim().strip_prefix("ite ")
+                && matches!(ite_cc, "eq" | "ne")
+            {
+                let tst_rn = tst_rn.trim();
+                let tst_op2 = tst_op2.trim();
+                let inv_cc = if ite_cc == "eq" { "ne" } else { "eq" };
+                if let Some(m1) = lines[i + 2].trim().strip_prefix(&format!("mov{ite_cc} "))
+                    && let Some((rd1, v1)) = m1.split_once(',')
+                    && parse_imm_u32(v1) == Some(1)
+                    && let Some(m0) = lines[i + 3].trim().strip_prefix(&format!("mov{inv_cc} "))
+                    && let Some((rd0, v0)) = m0.split_once(',')
+                    && rd1.trim() == rd0.trim()
+                    && parse_imm_u32(v0) == Some(0)
+                {
+                    let rd = rd1.trim();
+                    // Scan forward in the same BB for `cmp rd, #0; beq|bne L` without intervening
+                    // writes to `tst_rn`, `tst_op2`, or reads/writes of `rd`.
+                    let mut found_cmp = None;
+                    let mut scan = i + 4;
+                    while scan + 1 < lines.len() {
+                        let st = lines[scan].trim();
+                        if st == format!("cmp {rd}, #0") {
+                            let bt = lines[scan + 1].trim();
+                            if let Some((bmn, blbl)) = bt.split_once(' ')
+                                && matches!(bmn, "beq" | "bne")
+                                && is_reg_dead_after(&lines, scan + 1, rd, "")
+                            {
+                                found_cmp = Some((scan, bmn, blbl.trim()));
+                            }
+                            break;
+                        }
+                        if st.ends_with(':')
+                            || st.starts_with('b')
+                            || st.starts_with("pop")
+                            || st.starts_with("it")
+                            || mentions_reg(st, rd)
+                        {
+                            break;
+                        }
+                        // Ensure intervening inst does not clobber `tst_rn` or `tst_op2`.
+                        if let Some((_, rest)) = st.split_once(' ')
+                            && let Some((dst, _)) = rest.split_once(',')
+                        {
+                            let dst = dst.trim();
+                            if dst == tst_rn || (is_arm_reg(tst_op2) && dst == tst_op2) {
+                                break;
+                            }
+                        }
+                        scan += 1;
+                    }
+                    if let Some((cmp_idx, bmn, blbl)) = found_cmp {
+                        // Emit the intervening instructions first, then `tst` + folded branch!
+                        for mid in &lines[i + 4..cmp_idx] {
+                            out.push(mid.clone());
+                        }
+                        // If `ite eq` (rd = 1 iff Z==1) and `beq L` (branch if rd==0, i.e. Z==0) -> `bne L`.
+                        // If `ite eq` and `bne L` (branch if rd==1, i.e. Z==1) -> `beq L`.
+                        // If `ite ne` (rd = 1 iff Z==0) and `beq L` (branch if rd==0, i.e. Z==1) -> `beq L`.
+                        // If `ite ne` and `bne L` (branch if rd==1, i.e. Z==0) -> `bne L`.
+                        let new_bmn = match (ite_cc, bmn) {
+                            ("eq", "beq") | ("ne", "bne") => "bne",
+                            _ => "beq",
+                        };
+                        out.push(format!("    tst {tst_rn}, {tst_op2}"));
+                        out.push(format!("    {new_bmn} {blbl}"));
+                        i = cmp_idx + 2;
+                        changed = true;
+                        continue;
+                    }
                 }
             }
 
@@ -370,11 +527,174 @@ pub(crate) fn fuse_cortex_m33_dsp(asm: &str) -> String {
             break;
         }
     }
+    let lines = strip_redundant_uxt_by_bits(lines);
     let mut s = lines.join("\n");
     if asm.ends_with('\n') {
         s.push('\n');
     }
     s
+}
+
+/// Range-aware per-BB `uxtb`/`uxth` elision (#301): tracks an upper bound on active low bits
+/// (`max_bits[0..13]`) across `ldrb`/`ldrh`/`ubfx`/`and`/`lsr`/`add #small`/`mov`, replacing
+/// redundant `uxth`/`uxtb` with `mov` (or dropping self-`uxth`/`uxtb`) and folding dead
+/// `mov rTmp, rSrc; <use rTmp>` chains.
+fn strip_redundant_uxt_by_bits(lines: Vec<String>) -> Vec<String> {
+    let mut max_bits = [32u8; 13];
+    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    for line in lines {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('@') || t.starts_with('.') || t.starts_with("//") {
+            out.push(line);
+            continue;
+        }
+        if t.ends_with(':') {
+            max_bits = [32u8; 13];
+            out.push(line);
+            continue;
+        }
+        let (mn, rest) = match t.split_once(' ') {
+            Some((m, r)) => (m, r.trim()),
+            None => (t, ""),
+        };
+        if matches!(
+            mn,
+            "bl" | "blx"
+                | "it"
+                | "ite"
+                | "itt"
+                | "pop"
+                | "b"
+                | "beq"
+                | "bne"
+                | "blt"
+                | "bge"
+                | "ble"
+                | "bgt"
+                | "blo"
+                | "bhs"
+                | "bls"
+                | "bhi"
+        ) {
+            if matches!(mn, "bl" | "blx" | "it" | "ite" | "itt" | "pop") {
+                max_bits = [32u8; 13];
+            }
+            out.push(line);
+            continue;
+        }
+
+        // Check redundant `uxth rD, rS` (when max_bits[rS] <= 16) or `uxtb rD, rS` (<= 8).
+        if (mn == "uxth" || mn == "uxtb")
+            && let Some((rd_s, rs_s)) = rest.split_once(',')
+            && let (Some(rd), Some(rs)) = (reg_idx(rd_s), reg_idx(rs_s))
+        {
+            let lim = if mn == "uxth" { 16 } else { 8 };
+            if max_bits[rs] <= lim {
+                max_bits[rd] = max_bits[rs];
+                if rd != rs {
+                    out.push(format!("    mov {}, {}", rd_s.trim(), rs_s.trim()));
+                }
+                continue;
+            }
+            max_bits[rd] = lim;
+            out.push(line);
+            continue;
+        }
+
+        // Track `max_bits` updates for known width-producing instructions.
+        if mn == "mov"
+            && let Some((rd_s, rs_s)) = rest.split_once(',')
+            && let (Some(rd), Some(rs)) = (reg_idx(rd_s), reg_idx(rs_s))
+        {
+            if rd == rs {
+                continue;
+            }
+            max_bits[rd] = max_bits[rs];
+            out.push(line);
+            continue;
+        }
+        if (mn == "movs" || mn == "movw")
+            && let Some((rd_s, imm_s)) = rest.split_once(',')
+            && let Some(rd) = reg_idx(rd_s)
+        {
+            if let Some(v) = parse_imm_u32(imm_s) {
+                max_bits[rd] = if v == 0 {
+                    1
+                } else {
+                    (32 - v.leading_zeros()) as u8
+                };
+            } else {
+                max_bits[rd] = 16;
+            }
+            out.push(line);
+            continue;
+        }
+        if (mn == "ldrb" || mn == "ldrh")
+            && let Some((rd_s, _)) = rest.split_once(',')
+            && let Some(rd) = reg_idx(rd_s)
+        {
+            max_bits[rd] = if mn == "ldrb" { 8 } else { 16 };
+            out.push(line);
+            continue;
+        }
+        if let Some((rd_s, _, _, w)) = parse_ubfx(&line)
+            && let Some(rd) = reg_idx(rd_s)
+        {
+            max_bits[rd] = w as u8;
+            out.push(line);
+            continue;
+        }
+        if let Some(("lsr", rd_s, rn_s, k)) = parse_shift_imm(&line)
+            && let (Some(rd), Some(rn)) = (reg_idx(rd_s), reg_idx(rn_s))
+        {
+            max_bits[rd] = max_bits[rn].saturating_sub(k as u8).max(1);
+            out.push(line);
+            continue;
+        }
+        if let Some((rd_s, rn_s, op2)) = parse_and_imm_or_reg(&line)
+            && let (Some(rd), Some(rn)) = (reg_idx(rd_s), reg_idx(rn_s))
+        {
+            if let Some(imm) = parse_imm_u32(op2) {
+                let ib = if imm == 0 {
+                    1
+                } else {
+                    (32 - imm.leading_zeros()) as u8
+                };
+                max_bits[rd] = max_bits[rn].min(ib);
+            } else if let Some(rm) = reg_idx(op2) {
+                max_bits[rd] = max_bits[rn].min(max_bits[rm]);
+            } else {
+                max_bits[rd] = 32;
+            }
+            out.push(line);
+            continue;
+        }
+        if mn == "add"
+            && let Some((rd_s, rest2)) = rest.split_once(',')
+            && let Some((rn_s, imm_s)) = rest2.split_once(',')
+            && let (Some(rd), Some(rn), Some(imm)) =
+                (reg_idx(rd_s), reg_idx(rn_s), parse_imm_u32(imm_s))
+        {
+            if max_bits[rn] <= 7 && imm <= 127 {
+                let max_val = ((1u32 << max_bits[rn]) - 1).saturating_add(imm);
+                max_bits[rd] = (32 - max_val.leading_zeros()).max(1) as u8;
+            } else {
+                max_bits[rd] = 32;
+            }
+            out.push(line);
+            continue;
+        }
+
+        // Default: conservatively mark destination register as 32-bit unknown.
+        if !matches!(mn, "str" | "strb" | "strh" | "cmp" | "tst")
+            && let Some((dst_s, _)) = rest.split_once(',')
+            && let Some(rd) = reg_idx(dst_s)
+        {
+            max_bits[rd] = 32;
+        }
+        out.push(line);
+    }
+    out
 }
 
 /// Merges single-predecessor basic blocks reached exclusively via an unconditional `b L`

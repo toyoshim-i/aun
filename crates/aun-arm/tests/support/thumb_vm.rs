@@ -628,6 +628,14 @@ impl ThumbVm {
             let imm = decode_thumb_mod_imm(imm12);
             match hw1 & 0xFBF0 {
                 0xF000 => self.r[rd] = self.r[rn] & imm,
+                0xF010 => {
+                    let res = self.r[rn] & imm;
+                    self.n = (res & 0x8000_0000) != 0;
+                    self.z = res == 0;
+                    if rd != 15 {
+                        self.r[rd] = res;
+                    }
+                }
                 0xF040 => self.r[rd] = self.r[rn] | imm,
                 0xF080 => self.r[rd] = self.r[rn] ^ imm,
                 0xF100 => self.r[rd] = self.r[rn].wrapping_add(imm),
@@ -673,6 +681,14 @@ impl ThumbVm {
                     }
                 }
                 0xEA00 => self.r[rd] = self.r[rn] & shifted_rm,
+                0xEA10 => {
+                    let res = self.r[rn] & shifted_rm;
+                    self.n = (res & 0x8000_0000) != 0;
+                    self.z = res == 0;
+                    if rd != 15 {
+                        self.r[rd] = res;
+                    }
+                }
                 0xEA40 if rn == 15 => self.r[rd] = shifted_rm,
                 0xEA40 => self.r[rd] = self.r[rn] | shifted_rm,
                 0xEA60 => self.r[rd] = !shifted_rm,
@@ -791,6 +807,25 @@ impl ThumbVm {
                 }
                 _ => panic!("ThumbVm: unimplemented MUL/DIV 0x{hw1:04X} 0x{hw2:04X}"),
             }
+            return None;
+        }
+        // T32 UBFX (0xF3C0) / SBFX (0xF340)
+        if ((hw1 & 0xFFF0) == 0xF3C0 || (hw1 & 0xFFF0) == 0xF340) && (hw2 & 0x8020) == 0x0000 {
+            let signed = (hw1 & 0x0080) == 0;
+            let rn = (hw1 & 0xF) as usize;
+            let rd = ((hw2 >> 8) & 0xF) as usize;
+            let lsb = ((((hw2 >> 12) & 7) << 2) | ((hw2 >> 6) & 3)) as u32;
+            let width = ((hw2 & 0x1F) + 1) as u32;
+            let val = self.r[rn];
+            self.r[rd] = if signed {
+                let sh_l = 32u32.saturating_sub(lsb + width);
+                let sh_r = 32u32.saturating_sub(width);
+                (((val as i32).wrapping_shl(sh_l)) >> sh_r) as u32
+            } else if width >= 32 {
+                val >> lsb
+            } else {
+                (val >> lsb) & ((1u32 << width) - 1)
+            };
             return None;
         }
         // T32 SSAT (0xF300/0xF320) / USAT (0xF380/0xF3A0) with optional LSL/ASR shift:

@@ -7,8 +7,8 @@
 
 use crate::cfg::Cfg;
 use crate::{
-    BasicBlock, BlockId, IrBinOp, IrFunction, IrInst, IrProgram, IrType, SlotId, Terminator,
-    ValueId,
+    BasicBlock, BlockId, BranchHint, IrBinOp, IrFunction, IrInst, IrProgram, IrType, SlotId,
+    Terminator, ValueId,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -208,16 +208,77 @@ pub fn allocate_cross_block_regs(
         .map(|(i, b)| (b.id, i))
         .collect();
 
-    // 1. Compute per-block loop depth weight (10^depth: 1, 10, 100, 1000, ...).
+    // 1. Compute per-block loop-depth + branch-nesting/hint-discounted weight (#301).
+    //    Base weight is `100 * 10^depth` (depth 0 -> 100, depth 1 -> 1000, depth 2 -> 10000).
+    //    Within a loop, blocks inside conditional arms are discounted by branch depth
+    //    (1/2 per unhinted branch, 1/16 for `unlikely` / cold side of `likely`) so hot
+    //    loop-header / shallow-path pointers beat cold once-per-frame branches inside the
+    //    same outer loop (e.g. Core 1 ROM read path vs cold DMA path).
     let mut loop_depth = vec![0u32; func.blocks.len()];
+    let mut innermost_latch: Vec<Option<BlockId>> = vec![None; func.blocks.len()];
+    let mut innermost_len: Vec<usize> = vec![usize::MAX; func.blocks.len()];
     for nl in cfg.natural_loops() {
+        let len = nl.body.len();
         for &bb_id in &nl.body {
             if let Some(&bi) = bb_idx_by_id.get(&bb_id) {
                 loop_depth[bi] = loop_depth[bi].saturating_add(1);
+                if len < innermost_len[bi] {
+                    innermost_len[bi] = len;
+                    innermost_latch[bi] = Some(nl.latch);
+                }
             }
         }
     }
-    let bb_weight: Vec<u64> = loop_depth.iter().map(|&d| 10u64.pow(d.min(6))).collect();
+    let bb_weight: Vec<u64> = func
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(bi, bb)| {
+            let d = loop_depth[bi];
+            let mut w = 100u64.saturating_mul(10u64.pow(d.min(5)));
+            // Discount conditional arms inside the same loop nesting level.
+            let mut cur_id = bb.id;
+            let mut hops = 0u32;
+            while let Some(dom_id) = cfg.idom(cur_id) {
+                let Some(&dom_idx) = bb_idx_by_id.get(&dom_id) else {
+                    break;
+                };
+                if loop_depth[dom_idx] != d {
+                    break;
+                }
+                if let Terminator::Branch {
+                    then_bb, else_bb, ..
+                } = func.blocks[dom_idx].term
+                    && then_bb != else_bb
+                {
+                    // Only discount if `cur_id` is strictly on one side (does not dominate the latch).
+                    let on_spine = innermost_latch[bi].is_some_and(|l| cfg.dominates(cur_id, l));
+                    if !on_spine {
+                        let hint = func.branch_hints.get(&dom_id).copied();
+                        let is_then = cfg.dominates(then_bb, cur_id);
+                        let is_else = cfg.dominates(else_bb, cur_id);
+                        match (hint, is_then, is_else) {
+                            (Some(BranchHint::Likely), true, false)
+                            | (Some(BranchHint::Unlikely), false, true) => {}
+                            (Some(BranchHint::Likely), false, true)
+                            | (Some(BranchHint::Unlikely), true, false) => {
+                                w = (w / 16).max(1);
+                            }
+                            _ => {
+                                w = (w / 2).max(1);
+                            }
+                        }
+                    }
+                }
+                cur_id = dom_id;
+                hops += 1;
+                if hops >= 12 {
+                    break;
+                }
+            }
+            w
+        })
+        .collect();
 
     // 2. Identify escaped locals (address-taken via `AddrLocal`).
     let mut escaped: HashSet<SlotId> = HashSet::new();

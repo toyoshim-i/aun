@@ -776,6 +776,47 @@ fn encode_inst(
                 (imm3 << 12) | (rd << 8) | (imm2 << 6) | (sat_imm & 0x1F),
             );
         }
+        "TST" => {
+            let rn = parse_reg(o0).ok_or_else(|| format!("TST expects Rn, got `{o0}`"))?;
+            if let Some(rm) = parse_reg(o1) {
+                let (stype, sh) = parse_dp_shift(o2, pc, syms)?;
+                emit_t32(
+                    &mut out,
+                    0xEA10 | rn,
+                    encode_dp_shifted_hw2(15, rm, stype, sh),
+                );
+            } else {
+                let v = eval_expr_opt(o1, pc, syms)
+                    .ok_or_else(|| format!("cannot resolve TST imm `{o1}`"))?;
+                let imm12 = encode_thumb_mod_imm(v as u32).ok_or_else(|| {
+                    format!("TST immediate {v} is not a valid Thumb-2 modified immediate")
+                })?;
+                emit_mod_imm_dp(&mut out, 0xF010, rn, 15, imm12);
+            }
+        }
+        "UBFX" | "SBFX" => {
+            let rd = parse_reg(o0).ok_or_else(|| format!("{base} expects Rd, got `{o0}`"))?;
+            let rn = parse_reg(o1).ok_or_else(|| format!("{base} expects Rn, got `{o1}`"))?;
+            let lsb = eval_expr_opt(o2, pc, syms)
+                .ok_or_else(|| format!("cannot resolve {base} lsb `{o2}`"))?;
+            let width = eval_expr_opt(o3, pc, syms)
+                .ok_or_else(|| format!("cannot resolve {base} width `{o3}`"))?;
+            if !(0..=31).contains(&lsb) || !(1..=32).contains(&width) || lsb + width > 32 {
+                return Err(format!(
+                    "{base} lsb={lsb}, width={width} out of range (lsb+width <= 32)"
+                ));
+            }
+            let imm5 = lsb as u16;
+            let imm3 = (imm5 >> 2) & 0x7;
+            let imm2 = imm5 & 0x3;
+            let widthm1 = (width - 1) as u16 & 0x1F;
+            let hw1 = if base == "UBFX" { 0xF3C0 } else { 0xF340 } | rn;
+            emit_t32(
+                &mut out,
+                hw1,
+                (imm3 << 12) | (rd << 8) | (imm2 << 6) | widthm1,
+            );
+        }
         "CMP" => {
             let rn = parse_reg(o0).ok_or_else(|| format!("CMP expects Rn, got `{o0}`"))?;
             if let Some(rm) = parse_reg(o1) {

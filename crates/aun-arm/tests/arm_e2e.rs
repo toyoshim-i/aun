@@ -1400,3 +1400,71 @@ fn rp2350_e2e_issue299_svf_sroa_osc_sdm_and_unroll() {
     }
     assert_eq!(vm.read32(0x2001_1A0C) as i32, expected_sdm);
 }
+
+#[test]
+fn rp2350_e2e_issue301_core1_tst_ubfx_uxt_elision_and_hot_regalloc() {
+    let src = r#"
+        target pico2 : arm(cortex_m33) {
+            space XipFlash @ 0x10000000..0x103FFFFF;
+            space SramData @ 0x20000000..0x2007FFFF;
+            space ScratchX @ 0x20080000..0x20080FFF;
+            stack Msp      @ 0x20081000..0x20081FFF;
+        }
+
+        static PRG_SLOTS: [u8; 8] = [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8];
+        static mut OUT: [u32; 4] @ 0x20011B00;
+
+        #[inline(never)]
+        fn bus_decode_rom(pkt: u32) -> u32 {
+            let is_rom: bool = (pkt & 0x8000u32) == 0u32;
+            let is_rd: bool = (pkt & 0x0100_0000u32) != 0u32;
+            if is_rom {
+                if is_rd {
+                    let addr15: u16 = (pkt & 0x7FFFu32) as u16;
+                    let slot: u8 = ((addr15 >> 13u16) as u8) +% 1u8;
+                    let off: u16 = addr15 & 0x1FFFu16;
+                    let pg: u32 = PRG_SLOTS[slot as u32] as u32;
+                    (pg << 13u32) +% (off as u32)
+                } else {
+                    0xEEEEu32
+                }
+            } else {
+                0xFFFFu32
+            }
+        }
+
+        pub fn main() {
+            OUT[0] = bus_decode_rom(0x0100_4123u32);
+            OUT[1] = bus_decode_rom(0x0000_4123u32);
+            OUT[2] = bus_decode_rom(0x0100_8123u32);
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front-end compile #301");
+    let out = compile_arm(&prog, CompileOptions::release()).expect("compile_arm #301");
+    let bus_asm = out
+        .asm_listing
+        .split("// fn bus_decode_rom")
+        .nth(1)
+        .unwrap_or("")
+        .split("// fn ")
+        .next()
+        .unwrap_or("");
+
+    assert!(
+        bus_asm.contains("tst "),
+        "issue #301: expected `tst` for bit-flag checks in bus_decode_rom:\n{bus_asm}"
+    );
+    assert!(
+        bus_asm.contains("ubfx "),
+        "issue #301: expected `ubfx` for 13/15-bit mask extraction in bus_decode_rom:\n{bus_asm}"
+    );
+
+    let mut vm = ThumbVm::new();
+    vm.load_flash(&out.resident_bin);
+    let stop = vm.run(200_000);
+    assert!(matches!(stop, StopReason::HaltLoop(_)), "got {stop:?}");
+    // pkt=0x0100_4123: addr15=0x4123, slot=(0x4123>>13)+1=2+1=3, bank=PRG_SLOTS[3]=3, off=0x0123 -> (3<<13)+0x123 = 0x6123
+    assert_eq!(vm.read32(0x2001_1B00), 0x6123);
+    assert_eq!(vm.read32(0x2001_1B04), 0xEEEE);
+    assert_eq!(vm.read32(0x2001_1B08), 0xFFFF);
+}
