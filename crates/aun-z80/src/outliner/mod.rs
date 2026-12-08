@@ -1125,6 +1125,7 @@ fn layout_fallthrough_units(
                 LirItem::Blank | LirItem::Comment(_) => {}
                 LirItem::Inst(LirInst::Raw(_))
                 | LirItem::Org(_)
+                | LirItem::Bndry(_)
                 | LirItem::Region(_)
                 | LirItem::DataBytes(_)
                 | LirItem::DataWords(_)
@@ -1430,7 +1431,7 @@ fn merge_shared_tails(
                         cur.clear();
                         poisoned = in_inline_asm;
                     }
-                    LirItem::Org(_) => {
+                    LirItem::Org(_) | LirItem::Bndry(_) => {
                         segment += 1;
                         cur.clear();
                         poisoned = in_inline_asm;
@@ -1634,6 +1635,7 @@ fn collapse_tail_calls_lir(
             }
             LirItem::Label(_)
             | LirItem::Org(_)
+            | LirItem::Bndry(_)
             | LirItem::Equ(_, _)
             | LirItem::DataBytes(_)
             | LirItem::DataWords(_) => {

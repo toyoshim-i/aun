@@ -1580,6 +1580,9 @@ pub fn emit_z80_lir_with_overlays(
             continue;
         }
         asm.emit_item(crate::lir::LirItem::Blank).unwrap();
+        if g.align > 1 {
+            asm.emit_item(crate::lir::LirItem::Bndry(g.align)).unwrap();
+        }
         asm.emit_item(crate::lir::LirItem::Label(g.name.to_string()))
             .unwrap();
         for chunk in g.init.chunks(16) {
@@ -1746,14 +1749,16 @@ pub fn emit_overlay_blob_z80_lir(
 
     for &gid in &blob.rom_global_ids {
         let g = &program.globals[gid];
+        asm.emit_item(crate::lir::LirItem::Blank).unwrap();
+        if g.align > 1 {
+            asm.emit_item(crate::lir::LirItem::Bndry(g.align)).unwrap();
+        }
         if let Some(alias) = crate::global_export_alias(g, opts.symbol_prefix.as_deref()) {
-            asm.emit_item(crate::lir::LirItem::Blank).unwrap();
             asm.emit_item(crate::lir::LirItem::Label(alias.to_string()))
                 .unwrap();
             asm.emit_item(crate::lir::LirItem::Label(g.name.to_string()))
                 .unwrap();
         } else {
-            asm.emit_item(crate::lir::LirItem::Blank).unwrap();
             asm.emit_item(crate::lir::LirItem::Label(g.name.to_string()))
                 .unwrap();
         }

@@ -160,7 +160,9 @@ impl LirLine {
 
     pub(crate) fn is_legacy_directive(&self) -> bool {
         match &self.item {
-            LirItem::Org(_) | LirItem::DataBytes(_) | LirItem::DataWords(_) => true,
+            LirItem::Org(_) | LirItem::Bndry(_) | LirItem::DataBytes(_) | LirItem::DataWords(_) => {
+                true
+            }
             LirItem::Inst(LirInst::Raw(code)) => code.starts_with('.') || code.contains(':'),
             _ => false,
         }

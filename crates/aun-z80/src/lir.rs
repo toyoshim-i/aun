@@ -722,6 +722,7 @@ pub enum LirItem {
     Comment(String),
     Region(LirRegion),
     Org(u16),
+    Bndry(u16),
     Equ(String, u16),
     Label(String),
     DataBytes(Vec<u8>),
@@ -736,6 +737,7 @@ impl LirItem {
             | LirItem::Comment(_)
             | LirItem::Region(_)
             | LirItem::Org(_)
+            | LirItem::Bndry(_)
             | LirItem::Equ(_, _)
             | LirItem::Label(_) => 0,
             LirItem::DataBytes(v) => v.len(),
@@ -754,6 +756,7 @@ pub fn format_zilog_lir(items: &[LirItem]) -> String {
             LirItem::Comment(c) => writeln!(out, "{c}").unwrap(),
             LirItem::Region(region) => writeln!(out, "{}", region.as_comment()).unwrap(),
             LirItem::Org(addr) => writeln!(out, ".org 0x{addr:04X}").unwrap(),
+            LirItem::Bndry(n) => writeln!(out, "    .bndry {n}").unwrap(),
             LirItem::Equ(name, addr) => writeln!(out, "{name} = 0x{addr:04X}").unwrap(),
             LirItem::Label(lbl) => writeln!(out, "{lbl}:").unwrap(),
             LirItem::DataBytes(bytes) => {
@@ -899,6 +902,7 @@ fn szhpvn_dead_from(
             }
             LirItem::Region(_)
             | LirItem::Org(_)
+            | LirItem::Bndry(_)
             | LirItem::Equ(_, _)
             | LirItem::DataBytes(_)
             | LirItem::DataWords(_) => {

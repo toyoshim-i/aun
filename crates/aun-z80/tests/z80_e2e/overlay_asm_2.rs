@@ -2177,3 +2177,38 @@ fn z80_e2e_issue283_static_field_interpolation_no_outer_parens() {
         out.asm_listing
     );
 }
+
+#[test]
+fn z80_e2e_issue286_align_on_immutable_rom_table_emits_bndry() {
+    let src = r#"
+        #[align(256)]
+        #[export_name = "_QSQ_LO0"]
+        pub static QSQ_LUT: [u8; 16] = [
+            0u8, 1u8, 4u8, 9u8, 16u8, 25u8, 36u8, 49u8,
+            64u8, 81u8, 100u8, 121u8, 144u8, 169u8, 196u8, 225u8,
+        ];
+
+        pub fn main() -> u8 {
+            QSQ_LUT[5]
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front compile #286");
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("z80 compile #286");
+    let addr = *out
+        .symbols
+        .get("_QSQ_LO0")
+        .or_else(|| out.symbols.get("QSQ_LUT"))
+        .expect("QSQ_LUT symbol must exist");
+    assert_eq!(
+        addr & 0xFF,
+        0,
+        "issue #286: #[align(256)] ROM table must resolve to 256-byte boundary, got 0x{addr:04X}\n{}",
+        out.asm_listing
+    );
+    assert!(
+        out.asm_listing.contains(".bndry 256"),
+        "issue #286: Zilog listing must emit `.bndry 256`:\n{}",
+        out.asm_listing
+    );
+}

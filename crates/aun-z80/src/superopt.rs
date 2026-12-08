@@ -511,6 +511,7 @@ fn compute_live_after(items: &[LirItem], annots: &[Annot]) -> Vec<u16> {
                     (next_in, next_in)
                 }
                 LirItem::Org(_)
+                | LirItem::Bndry(_)
                 | LirItem::Equ(_, _)
                 | LirItem::DataBytes(_)
                 | LirItem::DataWords(_) => (LV_ALL, LV_ALL),

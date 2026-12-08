@@ -1608,6 +1608,7 @@ pub(crate) fn collapse_smc_forwarding_stubs(
                         }
                         LirItem::Label(_)
                         | LirItem::Org(_)
+                        | LirItem::Bndry(_)
                         | LirItem::DataBytes(_)
                         | LirItem::DataWords(_)
                         | LirItem::Equ(..) => break,

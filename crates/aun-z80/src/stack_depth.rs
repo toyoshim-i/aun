@@ -528,7 +528,10 @@ impl<'a> StackDepths<'a> {
                         i += 1;
                         continue;
                     }
-                    LirItem::Org(_) | LirItem::DataBytes(_) | LirItem::DataWords(_) => {
+                    LirItem::Org(_)
+                    | LirItem::Bndry(_)
+                    | LirItem::DataBytes(_)
+                    | LirItem::DataWords(_) => {
                         note_unknown(format!("`{entry}` runs into data"));
                         break;
                     }
@@ -934,7 +937,7 @@ fn collect_patchable_dispatch_targets(
                 }
             }
             LirItem::Blank | LirItem::Comment(_) | LirItem::Region(_) | LirItem::Equ(..) => {}
-            LirItem::Inst(_) | LirItem::Org(_) | LirItem::DataBytes(_) => {
+            LirItem::Inst(_) | LirItem::Org(_) | LirItem::Bndry(_) | LirItem::DataBytes(_) => {
                 cur_tbl = None;
             }
         }

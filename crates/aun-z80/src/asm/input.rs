@@ -82,6 +82,10 @@ impl AssemblyInput {
                 expr: n.to_string(),
                 line_no,
             }),
+            LirItem::Bndry(n) => Some(ParsedLine::Align {
+                expr: n.to_string(),
+                line_no,
+            }),
             LirItem::Equ(name, n) => Some(ParsedLine::Equ {
                 name,
                 expr: n.to_string(),

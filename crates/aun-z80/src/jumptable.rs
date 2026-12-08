@@ -264,6 +264,7 @@ fn check_dead_dfs(
             LirItem::DataBytes(_)
             | LirItem::DataWords(_)
             | LirItem::Org(_)
+            | LirItem::Bndry(_)
             | LirItem::Equ(_, _) => {
                 return false;
             }
