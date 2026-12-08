@@ -1,4 +1,6 @@
 use super::{Codegen, ValueId};
+use crate::layout::type_size;
+use aun_ir::{IrBinOp, IrInst};
 use std::collections::HashMap;
 
 /// Pool of registers available for register allocation:
@@ -309,5 +311,219 @@ impl<'a> Codegen<'a> {
                 self.emit_store_reg(src, addr, c.sz);
             }
         }
+    }
+
+    /// Collects single-use block-local constant-offset address computations (`FieldAddr`,
+    /// constant `IndexAddr`, or `Add(base, const_off)` with `0 <= off <= 4095`) whose sole
+    /// use is a scalar `LoadPtr`/`StorePtr` in the same basic block, so codegen folds them
+    /// directly into `ldr*/str* rD, [rBase, #off]` with zero address arithmetic or spills (#299).
+    pub(super) fn compute_deferred_off_addrs(
+        &self,
+        fid: u32,
+        insts: &[IrInst],
+        total_uses: &HashMap<ValueId, usize>,
+    ) -> HashMap<ValueId, (ValueId, u32)> {
+        let mut out = HashMap::new();
+        for (idx_i, inst) in insts.iter().enumerate() {
+            let cand: Option<(ValueId, ValueId, u32)> = match inst {
+                IrInst::FieldAddr {
+                    dst,
+                    base,
+                    byte_offset,
+                } if *byte_offset <= 4095 => Some((*dst, *base, u32::from(*byte_offset))),
+                IrInst::IndexAddr {
+                    dst,
+                    base,
+                    index,
+                    elem_size,
+                    ..
+                } => self
+                    .fn_consts
+                    .get(index)
+                    .and_then(|&(k, _)| k.checked_mul(u32::from(*elem_size)))
+                    .filter(|&off| off <= 4095)
+                    .map(|off| (*dst, *base, off)),
+                IrInst::BinOp {
+                    dst,
+                    op: IrBinOp::Add,
+                    lhs,
+                    rhs,
+                    ..
+                } => {
+                    if let Some(&(off, _)) = self.fn_consts.get(rhs)
+                        && off <= 4095
+                    {
+                        Some((*dst, *lhs, off))
+                    } else if let Some(&(off, _)) = self.fn_consts.get(lhs)
+                        && off <= 4095
+                    {
+                        Some((*dst, *rhs, off))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            let Some((dst, base, off)) = cand else {
+                continue;
+            };
+            if total_uses.get(&dst).copied().unwrap_or(0) != 1 {
+                continue;
+            }
+            let mut use_idx = None;
+            let mut bad = false;
+            for (j, later) in insts[idx_i + 1..].iter().enumerate() {
+                match later {
+                    IrInst::LoadPtr { addr, ty, .. }
+                        if *addr == dst && matches!(type_size(self.program, ty), 1 | 2 | 4) =>
+                    {
+                        use_idx = Some(idx_i + 1 + j);
+                    }
+                    IrInst::StorePtr { addr, val, ty, .. }
+                        if *addr == dst
+                            && *val != dst
+                            && matches!(type_size(self.program, ty), 1 | 2 | 4) =>
+                    {
+                        use_idx = Some(idx_i + 1 + j);
+                    }
+                    other => {
+                        other.for_each_use(|u| {
+                            if u == dst {
+                                bad = true;
+                            }
+                        });
+                    }
+                }
+            }
+            let Some(u_i) = use_idx else { continue };
+            if bad {
+                continue;
+            }
+            // Ensure `base` is not clobbered between `idx_i` and `u_i`.
+            let base_reg = self.fn_val_regs.get(&base).copied();
+            let base_addr = self.layout.val_addrs.get(&(fid, base)).copied();
+            let base_sz = u32::from(self.val_size(fid, base));
+            let mut clobbered = false;
+            for mid in &insts[idx_i + 1..u_i] {
+                if let Some(d) = mid.dst() {
+                    let d_reg = self.fn_val_regs.get(&d).copied();
+                    if d_reg.is_some() && d_reg == base_reg {
+                        clobbered = true;
+                        break;
+                    }
+                    if base_reg.is_none()
+                        && let (Some(ba), Some(da)) =
+                            (base_addr, self.layout.val_addrs.get(&(fid, d)).copied())
+                    {
+                        let dsz = u32::from(self.val_size(fid, d));
+                        if da < ba + base_sz && ba < da + dsz {
+                            clobbered = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !clobbered {
+                out.insert(dst, (base, off));
+            }
+        }
+        out
+    }
+
+    pub(super) fn compute_deferred_index_addrs(
+        &self,
+        fid: u32,
+        insts: &[IrInst],
+        total_uses: &HashMap<ValueId, usize>,
+        deferred_off_addrs: &HashMap<ValueId, (ValueId, u32)>,
+    ) -> HashMap<ValueId, (ValueId, ValueId, u32)> {
+        let mut deferred_index_addrs: HashMap<ValueId, (ValueId, ValueId, u32)> = HashMap::new();
+        for (idx_i, inst) in insts.iter().enumerate() {
+            if let IrInst::IndexAddr {
+                dst: idx_dst,
+                base,
+                index,
+                elem_size,
+                ..
+            } = inst
+                && !deferred_off_addrs.contains_key(idx_dst)
+                && matches!(*elem_size, 1 | 2 | 4)
+                && let Some(&tot) = total_uses.get(idx_dst)
+                && tot >= 1
+            {
+                let mut bb_mem_uses = 0usize;
+                let mut last_use_i = idx_i;
+                let mut bad_use = false;
+                for (j, later) in insts[idx_i + 1..].iter().enumerate() {
+                    let abs_j = idx_i + 1 + j;
+                    match later {
+                        IrInst::LoadPtr { addr, ty, .. }
+                            if *addr == *idx_dst
+                                && matches!(type_size(self.program, ty), 1 | 2 | 4) =>
+                        {
+                            bb_mem_uses += 1;
+                            last_use_i = abs_j;
+                        }
+                        IrInst::StorePtr { addr, val, ty, .. }
+                            if *addr == *idx_dst
+                                && *val != *idx_dst
+                                && matches!(type_size(self.program, ty), 1 | 2 | 4) =>
+                        {
+                            bb_mem_uses += 1;
+                            last_use_i = abs_j;
+                        }
+                        other => {
+                            other.for_each_use(|u| {
+                                if u == *idx_dst {
+                                    bad_use = true;
+                                }
+                            });
+                        }
+                    }
+                }
+                if !bad_use && bb_mem_uses == tot {
+                    let base_reg = self.fn_val_regs.get(base).copied();
+                    let idx_reg = self.fn_val_regs.get(index).copied();
+                    let base_addr = self.layout.val_addrs.get(&(fid, *base)).copied();
+                    let idx_addr = self.layout.val_addrs.get(&(fid, *index)).copied();
+                    let base_sz = u32::from(self.val_size(fid, *base));
+                    let idx_sz = u32::from(self.val_size(fid, *index));
+                    let mut clobbered = false;
+                    for mid in &insts[idx_i + 1..last_use_i] {
+                        if let Some(d) = mid.dst() {
+                            let d_reg = self.fn_val_regs.get(&d).copied();
+                            if d_reg.is_some() && (d_reg == base_reg || d_reg == idx_reg) {
+                                clobbered = true;
+                                break;
+                            }
+                            if let Some(da) = self.layout.val_addrs.get(&(fid, d)).copied() {
+                                let dsz = u32::from(self.val_size(fid, d));
+                                if base_reg.is_none()
+                                    && let Some(ba) = base_addr
+                                    && da < ba + base_sz
+                                    && ba < da + dsz
+                                {
+                                    clobbered = true;
+                                    break;
+                                }
+                                if idx_reg.is_none()
+                                    && let Some(ia) = idx_addr
+                                    && da < ia + idx_sz
+                                    && ia < da + dsz
+                                {
+                                    clobbered = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if !clobbered {
+                        deferred_index_addrs
+                            .insert(*idx_dst, (*base, *index, elem_size.trailing_zeros()));
+                    }
+                }
+            }
+        }
+        deferred_index_addrs
     }
 }

@@ -917,9 +917,9 @@ impl<'a> Codegen<'a> {
                         clobbers,
                         ..
                     } => {
-                        for &(_, v, _) in inputs {
-                            must_be_in_ram.insert(v);
-                        }
+                        // Inputs can be read directly from callee-saved `fn_val_regs` (since
+                        // `asm_clob_mask` excludes all asm-touched regs from `fn_val_regs`, #299).
+                        // Only output address values stay in RAM so they survive the asm block.
                         for &(_, v, _) in outputs {
                             must_be_in_ram.insert(v);
                         }
@@ -1143,98 +1143,14 @@ impl<'a> Codegen<'a> {
 
             let blk_lbl = format!("{label}__bb{}", blk.id);
             let _ = writeln!(self.asm, "{blk_lbl}:");
-            // Pre-scan BB for `IndexAddr` whose uses are ALL 1/2/4-byte `LoadPtr`/`StorePtr`
-            // address operands in this same BB, AND whose `base`/`index` storage is not
-            // overwritten by any intervening instruction before the last use (#266, #279).
-            let mut deferred_index_addrs: HashMap<ValueId, (ValueId, ValueId, u32)> =
-                HashMap::new();
-            for (idx_i, inst) in blk.insts[..emit_end].iter().enumerate() {
-                if let IrInst::IndexAddr {
-                    dst: idx_dst,
-                    base,
-                    index,
-                    elem_size,
-                    ..
-                } = inst
-                    && matches!(*elem_size, 1 | 2 | 4)
-                    && let Some(&tot) = total_uses.get(idx_dst)
-                    && tot >= 1
-                {
-                    let mut bb_mem_uses = 0usize;
-                    let mut last_use_i = idx_i;
-                    let mut bad_use = false;
-                    for (j, later) in blk.insts[idx_i + 1..emit_end].iter().enumerate() {
-                        let abs_j = idx_i + 1 + j;
-                        match later {
-                            IrInst::LoadPtr { addr, ty, .. }
-                                if *addr == *idx_dst
-                                    && matches!(type_size(self.program, ty), 1 | 2 | 4) =>
-                            {
-                                bb_mem_uses += 1;
-                                last_use_i = abs_j;
-                            }
-                            IrInst::StorePtr { addr, val, ty, .. }
-                                if *addr == *idx_dst
-                                    && *val != *idx_dst
-                                    && matches!(type_size(self.program, ty), 1 | 2 | 4) =>
-                            {
-                                bb_mem_uses += 1;
-                                last_use_i = abs_j;
-                            }
-                            other => {
-                                other.for_each_use(|u| {
-                                    if u == *idx_dst {
-                                        bad_use = true;
-                                    }
-                                });
-                            }
-                        }
-                    }
-                    if !bad_use && bb_mem_uses == tot {
-                        // Ensure no intervening instruction between `idx_i` and `last_use_i`
-                        // clobbers the register or frame slot holding `base` or `index`.
-                        let base_reg = self.fn_val_regs.get(base).copied();
-                        let idx_reg = self.fn_val_regs.get(index).copied();
-                        let base_addr = self.layout.val_addrs.get(&(fid, *base)).copied();
-                        let idx_addr = self.layout.val_addrs.get(&(fid, *index)).copied();
-                        let base_sz = u32::from(self.val_size(fid, *base));
-                        let idx_sz = u32::from(self.val_size(fid, *index));
-                        let mut clobbered = false;
-                        for mid in &blk.insts[idx_i + 1..last_use_i] {
-                            if let Some(d) = mid.dst() {
-                                let d_reg = self.fn_val_regs.get(&d).copied();
-                                if d_reg.is_some() && (d_reg == base_reg || d_reg == idx_reg) {
-                                    clobbered = true;
-                                    break;
-                                }
-                                if let Some(da) = self.layout.val_addrs.get(&(fid, d)).copied() {
-                                    let dsz = u32::from(self.val_size(fid, d));
-                                    if base_reg.is_none()
-                                        && let Some(ba) = base_addr
-                                        && da < ba + base_sz
-                                        && ba < da + dsz
-                                    {
-                                        clobbered = true;
-                                        break;
-                                    }
-                                    if idx_reg.is_none()
-                                        && let Some(ia) = idx_addr
-                                        && da < ia + idx_sz
-                                        && ia < da + dsz
-                                    {
-                                        clobbered = true;
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        if !clobbered {
-                            deferred_index_addrs
-                                .insert(*idx_dst, (*base, *index, elem_size.trailing_zeros()));
-                        }
-                    }
-                }
-            }
+            let deferred_off_addrs =
+                self.compute_deferred_off_addrs(fid, &blk.insts[..emit_end], &total_uses);
+            let deferred_index_addrs = self.compute_deferred_index_addrs(
+                fid,
+                &blk.insts[..emit_end],
+                &total_uses,
+                &deferred_off_addrs,
+            );
 
             let (le16_skip, le16_emit) = le16::detect_le16_loads(
                 self.program,
@@ -1327,6 +1243,50 @@ impl<'a> Codegen<'a> {
                 }
                 // Emit BB-wide fused `IndexAddr` + `LoadPtr`/`StorePtr` (#266, #279).
                 match &blk.insts[ii] {
+                    inst if inst
+                        .dst()
+                        .is_some_and(|d| deferred_off_addrs.contains_key(&d)) =>
+                    {
+                        ii += 1;
+                        continue;
+                    }
+                    IrInst::LoadPtr { dst, addr, ty, .. }
+                        if deferred_off_addrs.contains_key(addr) =>
+                    {
+                        let (base, off) = deferred_off_addrs[addr];
+                        let sz = type_size(self.program, ty);
+                        let signed = is_signed_ty(ty);
+                        let base_r = self.read_val_reg("r1", fid, base, 4, false);
+                        let dst_t = self.alloc_dst_reg(*dst, sz, "r0");
+                        let dr = dst_t.reg;
+                        let mn = match (sz, signed) {
+                            (1, true) => "ldrsb",
+                            (1, false) => "ldrb",
+                            (2, true) => "ldrsh",
+                            (2, false) => "ldrh",
+                            _ => "ldr",
+                        };
+                        let _ = writeln!(self.asm, "    {mn} {dr}, [{base_r}, #{off}]");
+                        self.commit_dst_reg(dst_t, fid, *dst, sz, ValExt::from_load(sz, signed));
+                        ii += 1;
+                        continue;
+                    }
+                    IrInst::StorePtr { addr, val, ty, .. }
+                        if deferred_off_addrs.contains_key(addr) =>
+                    {
+                        let (base, off) = deferred_off_addrs[addr];
+                        let sz = type_size(self.program, ty);
+                        let base_r = self.read_val_reg("r1", fid, base, 4, false);
+                        let val_r = self.read_val_reg_raw("r0", fid, *val, sz);
+                        let mn = match sz {
+                            1 => "strb",
+                            2 => "strh",
+                            _ => "str",
+                        };
+                        let _ = writeln!(self.asm, "    {mn} {val_r}, [{base_r}, #{off}]");
+                        ii += 1;
+                        continue;
+                    }
                     IrInst::IndexAddr { dst, .. } if deferred_index_addrs.contains_key(dst) => {
                         ii += 1;
                         continue;
@@ -2307,7 +2267,33 @@ impl<'a> Codegen<'a> {
                 clobbers,
             } => {
                 self.r12_global_base = None;
-                self.flush_regs_to_ram(fid);
+                // Only flush caller-saved scratch regs + any callee-saved pool regs explicitly
+                // clobbered by THIS `asm!` block (or all if `clobbers` is omitted) (#299).
+                self.flush_caller_saved_regs(fid);
+                let mut local_clob_mask: u8 = 0;
+                if let Some(cs) = clobbers {
+                    for r in inputs
+                        .iter()
+                        .map(|(r, _, _)| r.as_str())
+                        .chain(outputs.iter().map(|(r, _, _)| r.as_str()))
+                        .chain(dst.iter().map(|(r, _, _)| r.as_str()))
+                        .chain(cs.iter().map(String::as_str))
+                    {
+                        if let Some(idx) = ARM_REG_POOL[..ARM_CALLEE_SAVED_COUNT]
+                            .iter()
+                            .position(|&p| p == r)
+                        {
+                            local_clob_mask |= 1 << idx;
+                        }
+                    }
+                } else {
+                    local_clob_mask = 0x7F;
+                }
+                for idx in 0..ARM_CALLEE_SAVED_COUNT {
+                    if (local_clob_mask & (1 << idx)) != 0 {
+                        self.evict_reg_if_live(fid, idx, None);
+                    }
+                }
                 // Ensure any callee-saved pool register touched by inline asm is saved in prologue.
                 for r in inputs
                     .iter()
@@ -2329,13 +2315,11 @@ impl<'a> Codegen<'a> {
                 // Load inputs (load `r12` last since `emit_load_reg` uses `r12` as scratch for large offsets).
                 for (reg, val, ty) in inputs.iter().filter(|(r, _, _)| r != "r12") {
                     let sz = type_size(self.program, ty);
-                    let addr = self.val_addr(fid, *val);
-                    self.emit_load_reg(reg, addr, sz, is_signed_ty(ty));
+                    self.emit_load_val(reg, fid, *val, sz, is_signed_ty(ty));
                 }
                 for (reg, val, ty) in inputs.iter().filter(|(r, _, _)| r == "r12") {
                     let sz = type_size(self.program, ty);
-                    let addr = self.val_addr(fid, *val);
-                    self.emit_load_reg(reg, addr, sz, is_signed_ty(ty));
+                    self.emit_load_val(reg, fid, *val, sz, is_signed_ty(ty));
                 }
                 for line in template.lines() {
                     let t = line.trim();

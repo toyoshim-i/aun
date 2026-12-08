@@ -5,6 +5,7 @@ mod memory;
 mod narrow_pack;
 mod program_dce;
 mod simplify;
+mod sroa;
 
 #[cfg(test)]
 mod tests;
@@ -125,6 +126,7 @@ pub struct OptConfig {
     /// Pack multiple `bool` locals into bitmask `u8` storage (useful on tight 8-bit RAM budgets;
     /// disabled on 16/32-bit targets with ample RAM).
     pub pack_bool_locals: bool,
+    pub unroll_small_loops: bool,
     /// Target pointer and slice sizes used by memory alias / overlap analyses.
     pub data_layout: DataLayout,
 }
@@ -143,6 +145,7 @@ impl OptConfig {
             excluded_private_fns: Vec::new(),
             assertions_enabled: true,
             pack_bool_locals: true,
+            unroll_small_loops: false,
             data_layout: TargetArch::Z80.data_layout(),
         }
     }
@@ -160,6 +163,7 @@ impl OptConfig {
             excluded_private_fns: Vec::new(),
             assertions_enabled: true,
             pack_bool_locals: true,
+            unroll_small_loops: false,
             data_layout: TargetArch::Mcs51.data_layout(),
         }
     }
@@ -177,6 +181,7 @@ impl OptConfig {
             excluded_private_fns: Vec::new(),
             assertions_enabled: true,
             pack_bool_locals: true,
+            unroll_small_loops: false,
             data_layout: TargetArch::Mos6502.data_layout(),
         }
     }
@@ -194,6 +199,7 @@ impl OptConfig {
             excluded_private_fns: Vec::new(),
             assertions_enabled: true,
             pack_bool_locals: true,
+            unroll_small_loops: false,
             data_layout: TargetArch::Wdc65816.data_layout(),
         }
     }
@@ -212,6 +218,7 @@ impl OptConfig {
             excluded_private_fns: Vec::new(),
             assertions_enabled: true,
             pack_bool_locals: true,
+            unroll_small_loops: false,
             data_layout: TargetArch::Spc700.data_layout(),
         }
     }
@@ -230,6 +237,7 @@ impl OptConfig {
             excluded_private_fns: Vec::new(),
             assertions_enabled: true,
             pack_bool_locals: false,
+            unroll_small_loops: false,
             data_layout: TargetArch::M68k.data_layout(),
         }
     }
@@ -248,6 +256,7 @@ impl OptConfig {
             excluded_private_fns: Vec::new(),
             assertions_enabled: true,
             pack_bool_locals: false,
+            unroll_small_loops: false,
             data_layout: TargetArch::I8086.data_layout(),
         }
     }
@@ -266,6 +275,7 @@ impl OptConfig {
             excluded_private_fns: Vec::new(),
             assertions_enabled: true,
             pack_bool_locals: false,
+            unroll_small_loops: true,
             data_layout: TargetArch::Arm.data_layout(),
         }
     }
@@ -283,6 +293,7 @@ impl OptConfig {
             excluded_private_fns: Vec::new(),
             assertions_enabled: true,
             pack_bool_locals: false,
+            unroll_small_loops: true,
             data_layout: TargetArch::Aarch64.data_layout(),
         }
     }
@@ -300,6 +311,7 @@ impl OptConfig {
             excluded_private_fns: Vec::new(),
             assertions_enabled: true,
             pack_bool_locals: false,
+            unroll_small_loops: false,
             data_layout: TargetArch::Pi32v2.data_layout(),
         }
     }
@@ -317,6 +329,7 @@ impl OptConfig {
             excluded_private_fns: Vec::new(),
             assertions_enabled: true,
             pack_bool_locals: false,
+            unroll_small_loops: false,
             data_layout: TargetArch::Wasm32.data_layout(),
         }
     }
@@ -453,6 +466,7 @@ pub(crate) fn run_cleanup_loop(func: &mut IrFunction, cfg: &OptConfig) {
     for _ in 0..8 {
         let mut changed = false;
         changed |= lower_non_escaping_scalar_addr_locals(func);
+        changed |= sroa::sroa_local_arrays(func);
         changed |= fold_constants(func, cfg);
         changed |= simplify_insts_and_branches(func);
         changed |= narrow_truncating_binops(func);
@@ -493,6 +507,11 @@ pub fn optimize_function_ssa_with_config(func: &mut IrFunction, cfg: &OptConfig)
         if !changed {
             break;
         }
+    }
+    if cfg.unroll_small_loops && crate::loop_opt::unroll_small_constant_loops(func) {
+        let _ = crate::sccp::sccp(func);
+        let _ = crate::gvn::gvn(func);
+        let _ = dce(func);
     }
     crate::ssa::destruct_ssa_with_options(
         func,

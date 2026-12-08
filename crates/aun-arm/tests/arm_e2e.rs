@@ -1262,3 +1262,141 @@ fn rp2350_e2e_issue298_cortex_m33_dsp_instructions_and_codegen() {
     // pkhtb(0x4000_1234, 0x52000, asr #16) = 0x4000_0005
     assert_eq!(vm.read32(0x2001_1918), 0x4000_0005);
 }
+
+#[test]
+fn rp2350_e2e_issue299_svf_sroa_osc_sdm_and_unroll() {
+    let src = r#"
+        target pico2 : arm(cortex_m33) {
+            space XipFlash @ 0x10000000..0x103FFFFF;
+            space SramData @ 0x20000000..0x2007FFFF;
+            space ScratchX @ 0x20080000..0x20080FFF;
+            stack Msp      @ 0x20081000..0x20081FFF;
+        }
+
+        static SAMPLES: [i16; 8] = [100i16, -200i16, 300i16, -400i16, 500i16, -600i16, 700i16, -800i16];
+        static mut OUT: [u32; 8] @ 0x20011A00;
+
+        // Item 2: Local array SROA (`h: [i32; 8]`) for 8-point Hadamard stage.
+        #[inline(never)]
+        fn hadamard8_sroa(a: i32, b: i32) -> i32 {
+            let mut h: [i32; 8] = [0i32; 8];
+            h[0u8] = a;
+            h[1u8] = b;
+            h[2u8] = a +% b;
+            h[3u8] = a -% b;
+            h[4u8] = h[0u8] +% h[2u8];
+            h[5u8] = h[1u8] +% h[3u8];
+            h[6u8] = h[4u8] -% h[5u8];
+            h[7u8] = h[4u8] +% h[5u8];
+            h[6u8] +% h[7u8]
+        }
+
+        // Item 3: 4 contiguous `ldrsh` loads folded into `[rBase, #0/#2/#4/#6]`.
+        #[inline(never)]
+        fn load4_samples(buf: &[i16]) -> i32 {
+            let y0: i32 = buf[0u32] as i32;
+            let y1: i32 = buf[1u32] as i32;
+            let y2: i32 = buf[2u32] as i32;
+            let y3: i32 = buf[3u32] as i32;
+            y0 +% y1 +% y2 +% y3
+        }
+
+        // Item 1: `asm!` clobbering only caller-saved r0/r1 keeps callee-saved loop state in regs.
+        #[inline(never)]
+        fn asm_loop_keep_state(init: i32, n: u32) -> i32 {
+            let mut acc: i32 = init;
+            let mut i: u32 = 0u32;
+            while i < n {
+                let mut t: i32 = 0i32;
+                unsafe {
+                    asm!(
+                        "add r0, r0, #3",
+                        in("r0") acc,
+                        out("r0") t,
+                        clobbers(r0, r1)
+                    );
+                }
+                acc = t +% 1i32;
+                i = i +% 1u32;
+            }
+            acc
+        }
+
+        // Item 4 & 5: 25-iteration constant-trip error-feedback loop (5x unrolled in SSA).
+        #[inline(never)]
+        fn sdm_25_unroll(x: i32) -> i32 {
+            let mut e1: i32 = 0i32;
+            let mut e2: i32 = 0i32;
+            let mut sum: i32 = 0i32;
+            let mut os: u32 = 0u32;
+            while os < 25u32 {
+                let v: i32 = x +% (e1 << 1i32) -% e2;
+                let q: i32 = v >> 8i32;
+                e2 = e1;
+                e1 = v -% (q << 8i32);
+                sum = sum +% q;
+                os = os +% 1u32;
+            }
+            sum
+        }
+
+        pub fn main() {
+            OUT[0] = hadamard8_sroa(10i32, 3i32) as u32;
+            OUT[1] = load4_samples(&SAMPLES) as u32;
+            OUT[2] = asm_loop_keep_state(5i32, 4u32) as u32;
+            OUT[3] = sdm_25_unroll(128i32) as u32;
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front-end compile #299");
+    let out = compile_arm(&prog, CompileOptions::release()).expect("compile_arm #299");
+
+    let had_asm = out
+        .asm_listing
+        .split("// fn hadamard8_sroa")
+        .nth(1)
+        .unwrap_or("")
+        .split("// fn ")
+        .next()
+        .unwrap_or("");
+    assert!(
+        !had_asm.contains("[r9,"),
+        "issue #299: SROA should eliminate all [r9] ScratchX accesses for h: [i32; 8]:\n{had_asm}"
+    );
+
+    let ld4_asm = out
+        .asm_listing
+        .split("// fn load4_samples")
+        .nth(1)
+        .unwrap_or("")
+        .split("// fn ")
+        .next()
+        .unwrap_or("");
+    assert!(
+        ld4_asm.contains(", #2]") && ld4_asm.contains(", #4]") && ld4_asm.contains(", #6]"),
+        "issue #299: expected folded [rBase, #2/#4/#6] offsets in load4_samples:\n{ld4_asm}"
+    );
+
+    let mut vm = ThumbVm::new();
+    vm.load_flash(&out.resident_bin);
+    let stop = vm.run(200_000);
+    assert!(matches!(stop, StopReason::HaltLoop(_)), "got {stop:?}");
+
+    // hadamard8_sroa(10, 3): h0=10, h1=3, h2=13, h3=7, h4=23, h5=10, h6=13, h7=33 -> 46
+    assert_eq!(vm.read32(0x2001_1A00) as i32, 46);
+    // load4_samples: 100 - 200 + 300 - 400 = -200
+    assert_eq!(vm.read32(0x2001_1A04) as i32, -200);
+    // asm_loop_keep_state(5, 4): 5 + 4 * 4 = 21
+    assert_eq!(vm.read32(0x2001_1A08) as i32, 21);
+    // Verify sdm_25_unroll(128) against reference Rust loop
+    let mut e1 = 0i32;
+    let mut e2 = 0i32;
+    let mut expected_sdm = 0i32;
+    for _ in 0..25 {
+        let v = 128i32.wrapping_add(e1 << 1).wrapping_sub(e2);
+        let q = v >> 8;
+        e2 = e1;
+        e1 = v.wrapping_sub(q << 8);
+        expected_sdm = expected_sdm.wrapping_add(q);
+    }
+    assert_eq!(vm.read32(0x2001_1A0C) as i32, expected_sdm);
+}

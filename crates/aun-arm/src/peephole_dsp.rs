@@ -376,3 +376,300 @@ pub(crate) fn fuse_cortex_m33_dsp(asm: &str) -> String {
     }
     s
 }
+
+/// Merges single-predecessor basic blocks reached exclusively via an unconditional `b L`
+/// (such as `ssat r5, #31, r5; b __bb9` after out-of-order clamp collapse, #299).
+pub(crate) fn merge_single_pred_blocks(asm: &str) -> String {
+    let mut lines: Vec<String> = asm.lines().map(String::from).collect();
+    for _ in 0..8 {
+        let n = lines.len();
+        let mut ref_counts: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        let mut label_pos: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+
+        for (i, line) in lines.iter().enumerate() {
+            let t = line.trim();
+            if let Some(lbl) = t.strip_suffix(':')
+                && !lbl.is_empty()
+                && !lbl.contains(' ')
+            {
+                label_pos.insert(lbl.to_string(), i);
+                continue;
+            }
+            if let Some((mn, rest)) = t.split_once(' ') {
+                let tgt = rest.trim();
+                if matches!(
+                    mn,
+                    "b" | "beq"
+                        | "bne"
+                        | "blt"
+                        | "bge"
+                        | "ble"
+                        | "bgt"
+                        | "blo"
+                        | "bhs"
+                        | "bls"
+                        | "bhi"
+                ) {
+                    *ref_counts.entry(tgt.to_string()).or_insert(0) += 1;
+                } else if matches!(mn, "cbz" | "cbnz")
+                    && let Some((_, lbl)) = rest.split_once(',')
+                {
+                    *ref_counts.entry(lbl.trim().to_string()).or_insert(0) += 1;
+                }
+            }
+        }
+
+        let is_uncond_term = |s: &str| {
+            let t = s.trim();
+            t.starts_with("b ")
+                || t == "bx lr"
+                || t == "pop {pc}"
+                || (t.starts_with("pop {") && t.ends_with(", pc}"))
+        };
+
+        // Find the first `b L` where `L` is an internal `__bb` label with ref_count == 1
+        // and no fallthrough into `L:` (preceded by an unconditional terminator).
+        let mut splice: Option<(usize, usize, usize)> = None;
+        for (i, line) in lines.iter().enumerate() {
+            let t = line.trim();
+            let Some(tgt) = t.strip_prefix("b ").map(str::trim) else {
+                continue;
+            };
+            if !tgt.contains("__bb") {
+                continue;
+            }
+            if ref_counts.get(tgt).copied().unwrap_or(0) != 1 {
+                continue;
+            }
+            let Some(&lpos) = label_pos.get(tgt) else {
+                continue;
+            };
+            if lpos == i + 1 {
+                // Already adjacent; will be dropped by fallthrough cleanup.
+                continue;
+            }
+            // Verify no fallthrough into `lpos`: previous non-empty/comment line must be an uncond term.
+            let mut prev = lpos;
+            let mut no_fallthrough = false;
+            while prev > 0 {
+                prev -= 1;
+                let pt = lines[prev].trim();
+                if pt.is_empty() || pt.starts_with('@') {
+                    continue;
+                }
+                no_fallthrough = is_uncond_term(pt);
+                break;
+            }
+            if !no_fallthrough {
+                continue;
+            }
+            // Find end of `L:`'s basic block (up to next label / directive / fn comment),
+            // and require `L:`'s block to end with an unconditional terminator so moving it
+            // does not break fallthrough of the block following `L:`.
+            let mut end = lpos + 1;
+            let mut last_inst = "";
+            while end < n {
+                let et = lines[end].trim();
+                if et.ends_with(':') || et.starts_with("// fn ") || et.starts_with(".align") {
+                    break;
+                }
+                if !et.is_empty() && !et.starts_with('@') {
+                    last_inst = et;
+                }
+                end += 1;
+            }
+            if !is_uncond_term(last_inst) || (i >= lpos && i < end) {
+                continue;
+            }
+            splice = Some((i, lpos, end));
+            break;
+        }
+
+        let Some((br_idx, blk_start, blk_end)) = splice else {
+            break;
+        };
+        let body: Vec<String> = lines[blk_start + 1..blk_end].to_vec();
+        let mut next = Vec::with_capacity(lines.len());
+        for (idx, line) in lines.into_iter().enumerate() {
+            if idx >= blk_start && idx < blk_end {
+                continue;
+            }
+            if idx == br_idx {
+                next.extend(body.iter().cloned());
+                continue;
+            }
+            next.push(line);
+        }
+        lines = next;
+    }
+
+    let mut s = lines.join("\n");
+    if asm.ends_with('\n') {
+        s.push('\n');
+    }
+    s
+}
+
+/// Rotates constant-trip count-up loops whose counter `rX` is unused in the loop body
+/// (`movs rX, #0; L_hdr: cmp rX, #N; bhs/bge L_exit; L_body: ...; add rX, rX, #1; b L_hdr; L_exit:`)
+/// into bottom-tested countdown loops (`movs rX, #N; L_body: ...; subs rX, rX, #1; bne L_body; L_exit:`) (#299).
+pub(crate) fn rotate_countup_loops_arm(asm: &str) -> String {
+    let lines: Vec<String> = asm.lines().map(String::from).collect();
+    let n = lines.len();
+    let mut ref_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for line in &lines {
+        let t = line.trim();
+        if let Some((mn, rest)) = t.split_once(' ')
+            && matches!(
+                mn,
+                "b" | "beq" | "bne" | "blt" | "bge" | "ble" | "bgt" | "blo" | "bhs" | "bls" | "bhi"
+            )
+        {
+            *ref_counts.entry(rest.trim().to_string()).or_insert(0) += 1;
+        }
+    }
+
+    fn parse_mov_zero(s: &str) -> Option<&str> {
+        let t = s.trim();
+        let rest = t
+            .strip_prefix("movs ")
+            .or_else(|| t.strip_prefix("movw "))?;
+        let (rd, imm) = rest.split_once(',')?;
+        let rd = rd.trim();
+        if is_arm_reg(rd) && parse_imm_u32(imm) == Some(0) {
+            Some(rd)
+        } else {
+            None
+        }
+    }
+    fn parse_cmp_imm(s: &str) -> Option<(&str, u32)> {
+        let rest = s.trim().strip_prefix("cmp ")?;
+        let (rn, imm) = rest.split_once(',')?;
+        let rn = rn.trim();
+        if is_arm_reg(rn) {
+            Some((rn, parse_imm_u32(imm)?))
+        } else {
+            None
+        }
+    }
+    fn parse_add1(s: &str) -> Option<(&str, &str)> {
+        let rest = s.trim().strip_prefix("add ")?;
+        let mut p = rest.split(',').map(str::trim);
+        let rd = p.next()?;
+        let rn = p.next()?;
+        let imm = p.next()?;
+        if p.next().is_none() && is_arm_reg(rd) && is_arm_reg(rn) && parse_imm_u32(imm) == Some(1) {
+            Some((rd, rn))
+        } else {
+            None
+        }
+    }
+
+    let mut out: Vec<String> = Vec::with_capacity(n);
+    let mut i = 0usize;
+    while i < n {
+        if i + 5 < n
+            && let Some(rx) = parse_mov_zero(&lines[i])
+            && let Some(hdr_lbl) = lines[i + 1].trim().strip_suffix(':')
+            && ref_counts.get(hdr_lbl).copied().unwrap_or(0) == 1
+            && let Some((cmp_r, trip)) = parse_cmp_imm(&lines[i + 2])
+            && cmp_r == rx
+            && (1..=65535).contains(&trip)
+            && let Some((br_mn, exit_lbl)) = lines[i + 3].trim().split_once(' ')
+            && matches!(br_mn, "bhs" | "bge")
+            && let Some(body_lbl) = lines[i + 4].trim().strip_suffix(':')
+        {
+            let exit_lbl = exit_lbl.trim();
+            // Find the single back-edge `b hdr_lbl` followed by `exit_lbl:`.
+            let mut back_idx = None;
+            let mut scan = i + 5;
+            while scan < n {
+                let st = lines[scan].trim();
+                if st == format!("b {hdr_lbl}") {
+                    if scan + 1 < n && lines[scan + 1].trim().strip_suffix(':') == Some(exit_lbl) {
+                        back_idx = Some(scan);
+                    }
+                    break;
+                }
+                if st.strip_suffix(':') == Some(exit_lbl) {
+                    break;
+                }
+                scan += 1;
+            }
+            if let Some(b_idx) = back_idx {
+                // Walk backward over trailing `mov` phi copies before `b hdr_lbl`.
+                let mut k = b_idx;
+                while k > i + 5 && lines[k - 1].trim().starts_with("mov ") {
+                    k -= 1;
+                }
+                if k > i + 5
+                    && let Some((add_d, add_n)) = parse_add1(&lines[k - 1])
+                    && add_n == rx
+                {
+                    // Ensure `rx` is NEVER referenced inside `lines[i + 5..k - 1]` (loop body)
+                    // and `exit_lbl` doesn't depend on `rx` (i.e. `rx` is purely a trip counter).
+                    let body_uses_rx = lines[i + 5..k - 1].iter().any(|l| mentions_reg(l, rx));
+                    let mut saw_rx_copy = add_d == rx;
+                    let mut other_movs: Vec<String> = Vec::new();
+                    let mut ok = !body_uses_rx;
+                    if ok {
+                        for ml in &lines[k..b_idx] {
+                            if let Some(rest) = ml.trim().strip_prefix("mov ")
+                                && let Some((md, ms)) = rest.split_once(',')
+                            {
+                                let md = md.trim();
+                                let ms = ms.trim();
+                                if md == rx && ms == add_d && !saw_rx_copy {
+                                    saw_rx_copy = true;
+                                    continue;
+                                }
+                                if md == rx
+                                    || ms == rx
+                                    || (add_d != rx && (md == add_d || ms == add_d))
+                                {
+                                    ok = false;
+                                    break;
+                                }
+                                other_movs.push(ml.clone());
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    // Also check `rx` is not live-out at `exit_lbl` (dead or overwritten before use).
+                    if ok && saw_rx_copy && is_reg_dead_after(&lines, b_idx + 1, rx, "") {
+                        if trip <= 255
+                            && matches!(rx, "r0" | "r1" | "r2" | "r3" | "r4" | "r5" | "r6" | "r7")
+                        {
+                            out.push(format!("    movs {rx}, #{trip}"));
+                        } else {
+                            out.push(format!("    movw {rx}, #{trip}"));
+                        }
+                        out.push(lines[i + 4].clone()); // body_lbl:
+                        for l in &lines[i + 5..k - 1] {
+                            out.push(l.clone());
+                        }
+                        for ml in other_movs {
+                            out.push(ml);
+                        }
+                        out.push(format!("    subs {rx}, {rx}, #1"));
+                        out.push(format!("    bne {body_lbl}"));
+                        i = b_idx + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push(lines[i].clone());
+        i += 1;
+    }
+
+    let mut s = out.join("\n");
+    if asm.ends_with('\n') {
+        s.push('\n');
+    }
+    s
+}

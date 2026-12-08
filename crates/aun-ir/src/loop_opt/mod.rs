@@ -10,6 +10,7 @@ mod reassoc_shift;
 mod sink_schedule;
 mod slot_passes;
 mod smc;
+mod unroll;
 
 use crate::*;
 pub use countdown::*;
@@ -22,6 +23,7 @@ pub use reassoc_shift::*;
 pub use sink_schedule::*;
 pub use slot_passes::*;
 pub use smc::*;
+pub use unroll::*;
 
 /// Target-configurable policy governing which passes in [`optimize_mir_loops_with_policy`]
 /// are enabled for a given architecture.

@@ -622,12 +622,14 @@ pub(crate) fn peephole_arm(asm: &str) -> String {
     // countdown loop rotation, and post-increment / `subs`/`bne` fusion (#291, #297).
     let sat = collapse_power_of_2_sat_clamps(&out);
     let sat_ooo = collapse_out_of_order_sat_clamps(&sat);
-    let it = if_convert_it_clamps(&sat_ooo);
+    let merged = crate::peephole_dsp::merge_single_pred_blocks(&sat_ooo);
+    let it = if_convert_it_clamps(&merged);
     let sat2 = collapse_it_sat_clamps(&it);
     let dead_cleaned = eliminate_dead_frame_stores(&sat2);
     let phi_folded = fold_in_place_phi_add_sub(&dead_cleaned);
     let rot = rotate_countdown_loops_arm(&phi_folded);
-    let post = fold_post_inc_and_subs_bne(&rot);
+    let rot2 = crate::peephole_dsp::rotate_countup_loops_arm(&rot);
+    let post = fold_post_inc_and_subs_bne(&rot2);
     crate::peephole_dsp::fuse_cortex_m33_dsp(&post)
 }
 
@@ -780,13 +782,23 @@ fn parse_clamp_arm_const_assign(
     lines: &[&str],
     known_reg_const: Option<(&str, u32)>,
 ) -> Option<(ClampTarget, i32, usize)> {
-    // 1. `<const load rA = val>` optionally followed by `mov rd, rA` or `str* rA, [r9, #off]`.
+    // 1. `<const load rA = val>` optionally followed by `mov rB, rA` and/or `str* rA/rB, [r9, #off]`.
     if let Some((ra, val, n_ld)) = parse_const_load_u32(lines) {
         if lines.len() > n_ld {
             if let Some((rd, rs)) = parse_mov_reg(lines[n_ld])
                 && rs == ra
-                && is_caller_saved_temp(&ra)
             {
+                if lines.len() > n_ld + 1
+                    && let Some((smn, sreg, addr)) = parse_frame_mem(lines[n_ld + 1])
+                    && matches!(smn, "str" | "strh" | "strb")
+                    && sreg == rd
+                {
+                    return Some((
+                        ClampTarget::FrameSlot(smn.to_string(), addr.to_string()),
+                        val as i32,
+                        n_ld + 2,
+                    ));
+                }
                 return Some((ClampTarget::Reg(rd.to_string()), val as i32, n_ld + 1));
             }
             if let Some((smn, sreg, addr)) = parse_frame_mem(lines[n_ld])
@@ -1217,7 +1229,7 @@ fn collapse_out_of_order_sat_clamps(asm: &str) -> String {
         {
             // Inspect arm1 block: `<assign tgt1 = bound1>; b join_lbl` (or fallthrough to join_lbl).
             let a1_body = arm1_pos + 1;
-            let s1: Vec<&str> = lines[a1_body..n.min(a1_body + 3)]
+            let s1: Vec<&str> = lines[a1_body..n.min(a1_body + 4)]
                 .iter()
                 .map(String::as_str)
                 .collect();
@@ -1272,7 +1284,7 @@ fn collapse_out_of_order_sat_clamps(asm: &str) -> String {
                                 (after_br2, after_br2, after_br2)
                             };
                             if a2b_start < n && !dead_mask[a2b_dead_start] {
-                                let s2a: Vec<&str> = lines[a2b_start..n.min(a2b_start + 3)]
+                                let s2a: Vec<&str> = lines[a2b_start..n.min(a2b_start + 4)]
                                     .iter()
                                     .map(String::as_str)
                                     .collect();
