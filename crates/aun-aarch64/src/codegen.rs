@@ -110,6 +110,57 @@ fn internal_fn_label(program: &IrProgram, fid: u32) -> String {
 
 type PhiCopyMap = HashMap<(BlockId, BlockId), Vec<(u32, u32, u16)>>;
 
+/// Caller-saved AArch64 scratch pool (`x8..x15`) used for intra-block SSA values without
+/// adding any prologue/epilogue stack save overhead (flushed across calls).
+const AARCH64_REG_POOL: [u8; 8] = [8, 9, 10, 11, 12, 13, 14, 15];
+
+#[derive(Clone, Copy)]
+struct CachedVal {
+    pool_idx: u8,
+    sz: u16,
+    in_ram: bool,
+}
+
+#[derive(Default)]
+struct BlockRegState {
+    local_rem: HashMap<ValueId, usize>,
+    bb_uses: HashMap<ValueId, usize>,
+    val_to_reg: HashMap<ValueId, CachedVal>,
+    reg_owner: [Option<ValueId>; 8],
+}
+
+impl BlockRegState {
+    fn reset_block(&mut self) {
+        self.local_rem.clear();
+        self.bb_uses.clear();
+        self.val_to_reg.clear();
+        self.reg_owner = [None; 8];
+    }
+
+    fn free_slot(&mut self, pool_idx: u8) {
+        if let Some(vid) = self.reg_owner[pool_idx as usize].take() {
+            self.val_to_reg.remove(&vid);
+        }
+    }
+
+    fn alloc_slot(&mut self) -> Option<u8> {
+        for i in 0..AARCH64_REG_POOL.len() {
+            if self.reg_owner[i].is_none() {
+                return Some(i as u8);
+            }
+        }
+        for i in 0..AARCH64_REG_POOL.len() {
+            if let Some(vid) = self.reg_owner[i]
+                && self.val_to_reg.get(&vid).is_some_and(|c| c.in_ram)
+            {
+                self.free_slot(i as u8);
+                return Some(i as u8);
+            }
+        }
+        None
+    }
+}
+
 struct Codegen<'a> {
     program: &'a IrProgram,
     layout: &'a LayoutAarch64,
@@ -117,6 +168,7 @@ struct Codegen<'a> {
     state_model: StateModel,
     asm: String,
     lbl_counter: u32,
+    reg: BlockRegState,
 }
 
 impl<'a> Codegen<'a> {
@@ -133,6 +185,7 @@ impl<'a> Codegen<'a> {
             state_model,
             asm: String::with_capacity(8192),
             lbl_counter: 0,
+            reg: BlockRegState::default(),
         }
     }
 
@@ -513,6 +566,125 @@ impl<'a> Codegen<'a> {
         Ok(())
     }
 
+    fn emit_load_val(&mut self, dst_num: u8, fid: u32, v: ValueId, sz: u16, signed: bool) {
+        if let Some(c) = self.reg.val_to_reg.get(&v).copied() {
+            let r = AARCH64_REG_POOL[c.pool_idx as usize];
+            match (sz, signed) {
+                (8, _) => {
+                    let _ = writeln!(self.asm, "    mov x{dst_num}, x{r}");
+                }
+                (1, true) => {
+                    let _ = writeln!(self.asm, "    sxtb w{dst_num}, w{r}");
+                }
+                (1, false) => {
+                    let _ = writeln!(self.asm, "    uxtb w{dst_num}, w{r}");
+                }
+                (2, true) => {
+                    let _ = writeln!(self.asm, "    sxth w{dst_num}, w{r}");
+                }
+                (2, false) => {
+                    let _ = writeln!(self.asm, "    uxth w{dst_num}, w{r}");
+                }
+                _ => {
+                    let _ = writeln!(self.asm, "    mov w{dst_num}, w{r}");
+                }
+            }
+            if let Some(rem) = self.reg.local_rem.get_mut(&v) {
+                *rem = rem.saturating_sub(1);
+                if *rem == 0 {
+                    self.reg.free_slot(c.pool_idx);
+                }
+            }
+            return;
+        }
+        let off = self.val_off(fid, v);
+        self.emit_load_state(dst_num, off, sz, signed);
+        if let Some(rem) = self.reg.local_rem.get_mut(&v) {
+            *rem = rem.saturating_sub(1);
+        }
+    }
+
+    fn emit_store_val(&mut self, src_num: u8, fid: u32, dst: ValueId, sz: u16) {
+        if matches!(sz, 1 | 2 | 4 | 8)
+            && self.reg.local_rem.contains_key(&dst)
+            && let Some(pool_idx) = self.reg.alloc_slot()
+        {
+            let r = AARCH64_REG_POOL[pool_idx as usize];
+            if sz == 8 {
+                let _ = writeln!(self.asm, "    mov x{r}, x{src_num}");
+            } else {
+                let _ = writeln!(self.asm, "    mov w{r}, w{src_num}");
+            }
+            self.reg.reg_owner[pool_idx as usize] = Some(dst);
+            self.reg.val_to_reg.insert(
+                dst,
+                CachedVal {
+                    pool_idx,
+                    sz,
+                    in_ram: false,
+                },
+            );
+            return;
+        }
+        let off = self.val_off(fid, dst);
+        self.emit_store_state(src_num, off, sz);
+        if matches!(sz, 1 | 2 | 4 | 8)
+            && self.reg.bb_uses.get(&dst).copied().unwrap_or(0) > 0
+            && let Some(pool_idx) = self.reg.alloc_slot()
+        {
+            let r = AARCH64_REG_POOL[pool_idx as usize];
+            if sz == 8 {
+                let _ = writeln!(self.asm, "    mov x{r}, x{src_num}");
+            } else {
+                let _ = writeln!(self.asm, "    mov w{r}, w{src_num}");
+            }
+            self.reg.reg_owner[pool_idx as usize] = Some(dst);
+            self.reg.val_to_reg.insert(
+                dst,
+                CachedVal {
+                    pool_idx,
+                    sz,
+                    in_ram: true,
+                },
+            );
+        }
+    }
+
+    fn try_alias_identity_cast(&mut self, dst: ValueId, val: ValueId, sz: u16) -> bool {
+        if !matches!(sz, 1 | 2 | 4 | 8) || !self.reg.local_rem.contains_key(&dst) {
+            return false;
+        }
+        if self.reg.local_rem.get(&val).copied() == Some(1)
+            && let Some(c) = self.reg.val_to_reg.remove(&val)
+        {
+            self.reg.local_rem.remove(&val);
+            self.reg.reg_owner[c.pool_idx as usize] = Some(dst);
+            self.reg.val_to_reg.insert(
+                dst,
+                CachedVal {
+                    pool_idx: c.pool_idx,
+                    sz,
+                    in_ram: false,
+                },
+            );
+            return true;
+        }
+        false
+    }
+
+    fn flush_regs_to_ram(&mut self, fid: u32) {
+        for i in 0..AARCH64_REG_POOL.len() {
+            if let Some(vid) = self.reg.reg_owner[i].take()
+                && let Some(c) = self.reg.val_to_reg.remove(&vid)
+                && !c.in_ram
+            {
+                let off = self.val_off(fid, vid);
+                let r = AARCH64_REG_POOL[c.pool_idx as usize];
+                self.emit_store_state(r, off, c.sz);
+            }
+        }
+    }
+
     fn emit_internal_function(&mut self, fid: u32) -> Result<(), String> {
         let f = &self.program.functions[fid as usize];
         let lbl = internal_fn_label(self.program, fid);
@@ -521,7 +693,91 @@ impl<'a> Codegen<'a> {
         let _ = writeln!(self.asm, "    mov x29, sp");
 
         let phi_copies = collect_phi_copies(self.program, fid, self.layout);
+        let mut phi_vals: std::collections::HashSet<ValueId> = std::collections::HashSet::new();
+        let mut total_uses: HashMap<ValueId, usize> = HashMap::new();
+        let mut must_be_in_ram: std::collections::HashSet<ValueId> =
+            std::collections::HashSet::new();
+
         for bb in &f.blocks {
+            for inst in &bb.insts {
+                if let IrInst::Phi { dst, incoming, .. } = inst {
+                    phi_vals.insert(*dst);
+                    for &(_, val) in incoming {
+                        phi_vals.insert(val);
+                        *total_uses.entry(val).or_default() += 1;
+                    }
+                    continue;
+                }
+                match inst {
+                    IrInst::StateTransition {
+                        machine_addr,
+                        field_vals,
+                        ..
+                    } => {
+                        must_be_in_ram.insert(*machine_addr);
+                        for &(_, fv, _) in field_vals {
+                            must_be_in_ram.insert(fv);
+                        }
+                    }
+                    IrInst::StateDispatch {
+                        dst,
+                        machine_addr,
+                        args,
+                        ..
+                    } => {
+                        if let Some(d) = dst {
+                            must_be_in_ram.insert(*d);
+                        }
+                        must_be_in_ram.insert(*machine_addr);
+                        for &arg in args {
+                            must_be_in_ram.insert(arg);
+                        }
+                    }
+                    _ => {}
+                }
+                inst.for_each_use(|v| *total_uses.entry(v).or_default() += 1);
+            }
+            match bb.term {
+                Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
+                    *total_uses.entry(v).or_default() += 1;
+                }
+                Terminator::Return(None) | Terminator::Goto(_) | Terminator::Unreachable => {}
+            }
+        }
+
+        for bb in &f.blocks {
+            self.reg.reset_block();
+            for inst in &bb.insts {
+                if matches!(inst, IrInst::Phi { .. }) {
+                    continue;
+                }
+                inst.for_each_use(|v| *self.reg.bb_uses.entry(v).or_default() += 1);
+            }
+            match bb.term {
+                Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
+                    *self.reg.bb_uses.entry(v).or_default() += 1;
+                }
+                Terminator::Return(None) | Terminator::Goto(_) | Terminator::Unreachable => {}
+            }
+            for inst in &bb.insts {
+                if matches!(inst, IrInst::Phi { .. }) {
+                    continue;
+                }
+                if let Some(dst) = inst.dst() {
+                    let sz = self.val_size(fid, dst);
+                    let bb_u = self.reg.bb_uses.get(&dst).copied().unwrap_or(0);
+                    let tot_u = total_uses.get(&dst).copied().unwrap_or(0);
+                    if matches!(sz, 1 | 2 | 4 | 8)
+                        && bb_u > 0
+                        && bb_u == tot_u
+                        && !phi_vals.contains(&dst)
+                        && !must_be_in_ram.contains(&dst)
+                    {
+                        self.reg.local_rem.insert(dst, bb_u);
+                    }
+                }
+            }
+
             let _ = writeln!(self.asm, "{lbl}__bb{}:", bb.id);
             for inst in &bb.insts {
                 self.emit_inst(fid, inst)?;
@@ -559,9 +815,8 @@ impl<'a> Codegen<'a> {
                 then_bb,
                 else_bb,
             } => {
-                let c_off = self.val_off(fid, *cond);
                 let else_tramp = self.fresh_lbl("br_else");
-                self.emit_load_state(0, c_off, 1, false);
+                self.emit_load_val(0, fid, *cond, 1, false);
                 let _ = writeln!(self.asm, "    cbz w0, {else_tramp}");
                 self.emit_phi_edge(cur_bb, *then_bb, phi_copies);
                 let _ = writeln!(self.asm, "    b {fn_lbl}__bb{then_bb}");
@@ -572,10 +827,10 @@ impl<'a> Codegen<'a> {
             Terminator::Return(val) => {
                 if let Some(v) = val {
                     let sz = self.val_size(fid, *v);
-                    let off = self.val_off(fid, *v);
                     if matches!(sz, 1 | 2 | 4 | 8) {
-                        self.emit_load_state(0, off, sz, false);
+                        self.emit_load_val(0, fid, *v, sz, false);
                     } else if sz > 0 {
+                        let off = self.val_off(fid, *v);
                         self.emit_copy_state(self.layout.ret_buf_off, off, sz);
                     }
                 }
@@ -593,7 +848,6 @@ impl<'a> Codegen<'a> {
             IrInst::Phi { .. } => {}
             IrInst::ConstInt { dst, val, ty } => {
                 let sz = type_size(self.program, ty);
-                let d = self.val_off(fid, *dst);
                 if sz == 8 {
                     self.emit_mov_u64("x0", *val as u64);
                 } else {
@@ -605,16 +859,14 @@ impl<'a> Codegen<'a> {
                         };
                     self.emit_mov_u32("w0", masked);
                 }
-                self.emit_store_state(0, d, sz);
+                self.emit_store_val(0, fid, *dst, sz);
             }
             IrInst::ConstBool { dst, val } => {
-                let d = self.val_off(fid, *dst);
                 self.emit_mov_u32("w0", u32::from(*val));
-                self.emit_store_state(0, d, 1);
+                self.emit_store_val(0, fid, *dst, 1);
             }
             IrInst::FixedInt { dst, val, base, .. } => {
                 let sz = base.byte_size();
-                let d = self.val_off(fid, *dst);
                 let masked = (*val)
                     & match sz {
                         1 => 0xFF,
@@ -622,28 +874,36 @@ impl<'a> Codegen<'a> {
                         _ => 0xFFFF_FFFF,
                     };
                 self.emit_mov_u32("w0", masked);
-                self.emit_store_state(0, d, sz);
+                self.emit_store_val(0, fid, *dst, sz);
             }
             IrInst::LoadLocal { dst, slot, ty } => {
                 let sz = type_size(self.program, ty);
-                let d = self.val_off(fid, *dst);
                 let s = self.slot_off(fid, *slot);
-                self.emit_copy_state(d, s, sz);
+                if matches!(sz, 1 | 2 | 4 | 8) {
+                    self.emit_load_state(0, s, sz, false);
+                    self.emit_store_val(0, fid, *dst, sz);
+                } else {
+                    let d = self.val_off(fid, *dst);
+                    self.emit_copy_state(d, s, sz);
+                }
             }
             IrInst::StoreLocal { slot, val, ty } => {
                 let sz = type_size(self.program, ty);
                 let s = self.slot_off(fid, *slot);
-                let v = self.val_off(fid, *val);
-                self.emit_copy_state(s, v, sz);
+                if matches!(sz, 1 | 2 | 4 | 8) {
+                    self.emit_load_val(0, fid, *val, sz, false);
+                    self.emit_store_state(0, s, sz);
+                } else {
+                    let v = self.val_off(fid, *val);
+                    self.emit_copy_state(s, v, sz);
+                }
             }
             IrInst::AddrLocal { dst, slot } => {
-                let d = self.val_off(fid, *dst);
                 let s = self.slot_off(fid, *slot);
                 self.emit_state_addr("x0", s);
-                self.emit_store_state(0, d, 8);
+                self.emit_store_val(0, fid, *dst, 8);
             }
             IrInst::AddrGlobal { dst, global } => {
-                let d = self.val_off(fid, *dst);
                 match self.layout.global_locs[&(*global as usize)] {
                     GlobalLoc::Ram(off) => self.emit_state_addr("x0", off),
                     GlobalLoc::Rom(idx) => {
@@ -651,29 +911,24 @@ impl<'a> Codegen<'a> {
                         self.emit_adrp_add("x0", &lbl);
                     }
                 }
-                self.emit_store_state(0, d, 8);
+                self.emit_store_val(0, fid, *dst, 8);
             }
-            IrInst::AddrFn { dst, target } => {
-                let d = self.val_off(fid, *dst);
-                match target {
-                    IrFnTarget::Fn(target_fid) => {
-                        let lbl = internal_fn_label(self.program, *target_fid);
-                        self.emit_adrp_add("x0", &lbl);
-                        self.emit_store_state(0, d, 8);
-                    }
-                    IrFnTarget::Extern(eid) => {
-                        let ext = &self.program.externs[*eid as usize];
-                        let sym = self.export_sym(&ext.name);
-                        self.emit_adrp_add("x0", &sym);
-                        self.emit_store_state(0, d, 8);
-                    }
+            IrInst::AddrFn { dst, target } => match target {
+                IrFnTarget::Fn(target_fid) => {
+                    let lbl = internal_fn_label(self.program, *target_fid);
+                    self.emit_adrp_add("x0", &lbl);
+                    self.emit_store_val(0, fid, *dst, 8);
                 }
-            }
+                IrFnTarget::Extern(eid) => {
+                    let ext = &self.program.externs[*eid as usize];
+                    let sym = self.export_sym(&ext.name);
+                    self.emit_adrp_add("x0", &sym);
+                    self.emit_store_val(0, fid, *dst, 8);
+                }
+            },
             IrInst::LoadPtr { dst, addr, ty, .. } => {
                 let sz = type_size(self.program, ty);
-                let p = self.val_off(fid, *addr);
-                let d = self.val_off(fid, *dst);
-                self.emit_load_state(1, p, 8, false);
+                self.emit_load_val(1, fid, *addr, 8, false);
                 if matches!(sz, 1 | 2 | 4 | 8) {
                     let (mn, reg) = match sz {
                         1 => ("ldrb", "w0"),
@@ -682,8 +937,9 @@ impl<'a> Codegen<'a> {
                         _ => ("ldr", "x0"),
                     };
                     let _ = writeln!(self.asm, "    {mn} {reg}, [x1, #0]");
-                    self.emit_store_state(0, d, sz);
+                    self.emit_store_val(0, fid, *dst, sz);
                 } else {
+                    let d = self.val_off(fid, *dst);
                     for i in 0..u32::from(sz) {
                         let _ = writeln!(self.asm, "    ldrb w0, [x1, #0]");
                         self.emit_store_state(0, d + i, 1);
@@ -695,11 +951,9 @@ impl<'a> Codegen<'a> {
             }
             IrInst::StorePtr { addr, val, ty, .. } => {
                 let sz = type_size(self.program, ty);
-                let p = self.val_off(fid, *addr);
-                let v = self.val_off(fid, *val);
-                self.emit_load_state(1, p, 8, false);
+                self.emit_load_val(1, fid, *addr, 8, false);
                 if matches!(sz, 1 | 2 | 4 | 8) {
-                    self.emit_load_state(0, v, sz, false);
+                    self.emit_load_val(0, fid, *val, sz, false);
                     let (mn, reg) = match sz {
                         1 => ("strb", "w0"),
                         2 => ("strh", "w0"),
@@ -708,6 +962,7 @@ impl<'a> Codegen<'a> {
                     };
                     let _ = writeln!(self.asm, "    {mn} {reg}, [x1, #0]");
                 } else {
+                    let v = self.val_off(fid, *val);
                     for i in 0..u32::from(sz) {
                         self.emit_load_state(0, v + i, 1, false);
                         let _ = writeln!(self.asm, "    strb w0, [x1, #0]");
@@ -724,30 +979,25 @@ impl<'a> Codegen<'a> {
                 elem_size,
                 ..
             } => {
-                let d = self.val_off(fid, *dst);
-                let b = self.val_off(fid, *base);
                 let b_sz = self.val_size(fid, *base);
-                let idx = self.val_off(fid, *index);
                 let idx_sz = self.val_size(fid, *index);
-                self.emit_load_state(0, b, b_sz, false);
-                self.emit_load_state(1, idx, idx_sz, false);
+                self.emit_load_val(0, fid, *base, b_sz, false);
+                self.emit_load_val(1, fid, *index, idx_sz, false);
                 // w1 is zero-extended into x1 by 32-bit loads.
                 if *elem_size != 1 {
                     self.emit_mov_u64("x2", u64::from(*elem_size));
                     let _ = writeln!(self.asm, "    mul x1, x1, x2");
                 }
                 let _ = writeln!(self.asm, "    add x0, x0, x1");
-                self.emit_store_state(0, d, 8);
+                self.emit_store_val(0, fid, *dst, 8);
             }
             IrInst::FieldAddr {
                 dst,
                 base,
                 byte_offset,
             } => {
-                let d = self.val_off(fid, *dst);
-                let b = self.val_off(fid, *base);
                 let b_sz = self.val_size(fid, *base);
-                self.emit_load_state(0, b, b_sz, false);
+                self.emit_load_val(0, fid, *base, b_sz, false);
                 if *byte_offset != 0 {
                     if *byte_offset <= 4095 {
                         let _ = writeln!(self.asm, "    add x0, x0, #{byte_offset}");
@@ -756,37 +1006,33 @@ impl<'a> Codegen<'a> {
                         let _ = writeln!(self.asm, "    add x0, x0, x1");
                     }
                 }
-                self.emit_store_state(0, d, 8);
+                self.emit_store_val(0, fid, *dst, 8);
             }
             IrInst::MakeSlice { dst, ptr, len, .. } => {
                 let d = self.val_off(fid, *dst);
-                let p = self.val_off(fid, *ptr);
-                let l = self.val_off(fid, *len);
                 let l_sz = self.val_size(fid, *len);
-                self.emit_load_state(0, p, 8, false);
+                self.emit_load_val(0, fid, *ptr, 8, false);
                 self.emit_store_state(0, d, 8);
-                self.emit_load_state(1, l, l_sz, false);
+                self.emit_load_val(1, fid, *len, l_sz, false);
                 self.emit_store_state(1, d + 8, 8);
             }
             IrInst::SlicePtr { dst, slice, .. } => {
-                let d = self.val_off(fid, *dst);
                 let s = self.val_off(fid, *slice);
-                self.emit_copy_state(d, s, 8);
+                self.emit_load_state(0, s, 8, false);
+                self.emit_store_val(0, fid, *dst, 8);
             }
             IrInst::SliceLen { dst, slice } => {
-                let d = self.val_off(fid, *dst);
                 let s = self.val_off(fid, *slice);
-                self.emit_copy_state(d, s + 8, 2);
+                self.emit_load_state(0, s + 8, 2, false);
+                self.emit_store_val(0, fid, *dst, 2);
             }
             IrInst::MemCopy {
                 dst_addr,
                 src_addr,
                 len,
             } => {
-                let d = self.val_off(fid, *dst_addr);
-                let s = self.val_off(fid, *src_addr);
-                self.emit_load_state(0, d, 8, false);
-                self.emit_load_state(1, s, 8, false);
+                self.emit_load_val(0, fid, *dst_addr, 8, false);
+                self.emit_load_val(1, fid, *src_addr, 8, false);
                 self.emit_mov_u64("x2", u64::from(*len));
                 let lp = self.fresh_lbl("memcpy_lp");
                 let dn = self.fresh_lbl("memcpy_dn");
@@ -801,10 +1047,8 @@ impl<'a> Codegen<'a> {
                 let _ = writeln!(self.asm, "{dn}:");
             }
             IrInst::MemSet { dst_addr, val, len } => {
-                let d = self.val_off(fid, *dst_addr);
-                let v = self.val_off(fid, *val);
-                self.emit_load_state(0, d, 8, false);
-                self.emit_load_state(3, v, 1, false);
+                self.emit_load_val(0, fid, *dst_addr, 8, false);
+                self.emit_load_val(3, fid, *val, 1, false);
                 self.emit_mov_u64("x2", u64::from(*len));
                 let lp = self.fresh_lbl("memset_lp");
                 let dn = self.fresh_lbl("memset_dn");
@@ -823,8 +1067,7 @@ impl<'a> Codegen<'a> {
             } => {
                 if *count > 1 && *elem_size > 0 {
                     let total = u64::from(*elem_size) * u64::from(*count - 1);
-                    let d = self.val_off(fid, *dst_addr);
-                    self.emit_load_state(1, d, 8, false);
+                    self.emit_load_val(1, fid, *dst_addr, 8, false);
                     if *elem_size <= 4095 {
                         let _ = writeln!(self.asm, "    add x0, x1, #{elem_size}");
                     } else {
@@ -854,24 +1097,26 @@ impl<'a> Codegen<'a> {
             } => {
                 let from_sz = type_size(self.program, from_ty);
                 let to_sz = type_size(self.program, to_ty);
+                if from_sz == to_sz
+                    && !matches!(to_ty, IrType::Bool)
+                    && self.try_alias_identity_cast(*dst, *val, to_sz)
+                {
+                    return Ok(());
+                }
                 let signed_from = is_signed_ty(from_ty);
-                let v = self.val_off(fid, *val);
-                let d = self.val_off(fid, *dst);
-                self.emit_load_state(0, v, from_sz, signed_from);
+                self.emit_load_val(0, fid, *val, from_sz, signed_from);
                 if matches!(to_ty, IrType::Bool) {
                     let _ = writeln!(self.asm, "    cmp w0, #0");
                     let _ = writeln!(self.asm, "    cset w0, ne");
                 }
-                self.emit_store_state(0, d, to_sz);
+                self.emit_store_val(0, fid, *dst, to_sz);
             }
             IrInst::UnOp {
                 dst, op, val, ty, ..
             } => {
                 let sz = type_size(self.program, ty);
                 let signed = is_signed_ty(ty);
-                let v = self.val_off(fid, *val);
-                let d = self.val_off(fid, *dst);
-                self.emit_load_state(0, v, sz, signed);
+                self.emit_load_val(0, fid, *val, sz, signed);
                 match op {
                     IrUnOp::Neg => {
                         let _ = writeln!(self.asm, "    neg w0, w0");
@@ -885,7 +1130,7 @@ impl<'a> Codegen<'a> {
                         }
                     }
                 }
-                self.emit_store_state(0, d, sz);
+                self.emit_store_val(0, fid, *dst, sz);
             }
             IrInst::BinOp {
                 dst,
@@ -901,18 +1146,25 @@ impl<'a> Codegen<'a> {
                 let callee = &self.program.functions[*func as usize];
                 for (i, &arg) in args.iter().enumerate() {
                     let p_sz = type_size(self.program, &callee.locals[i].ty);
-                    let a_off = self.val_off(fid, arg);
                     let p_off = self.slot_off(*func, i as SlotId);
-                    self.emit_copy_state(p_off, a_off, p_sz);
+                    if matches!(p_sz, 1 | 2 | 4 | 8) {
+                        self.emit_load_val(0, fid, arg, p_sz, false);
+                        self.emit_store_state(0, p_off, p_sz);
+                    } else {
+                        let a_off = self.val_off(fid, arg);
+                        self.emit_copy_state(p_off, a_off, p_sz);
+                    }
                 }
+                // Flush caller-saved x8..x15 before crossing the call boundary.
+                self.flush_regs_to_ram(fid);
                 let target = internal_fn_label(self.program, *func);
                 let _ = writeln!(self.asm, "    bl {target}");
                 if let Some(d_vid) = dst {
                     let ret_sz = type_size(self.program, &callee.ret_ty);
-                    let d_off = self.val_off(fid, *d_vid);
                     if matches!(ret_sz, 1 | 2 | 4 | 8) {
-                        self.emit_store_state(0, d_off, ret_sz);
+                        self.emit_store_val(0, fid, *d_vid, ret_sz);
                     } else if ret_sz > 0 {
+                        let d_off = self.val_off(fid, *d_vid);
                         self.emit_copy_state(d_off, self.layout.ret_buf_off, ret_sz);
                     }
                 }
@@ -923,11 +1175,9 @@ impl<'a> Codegen<'a> {
                 machine_id,
             } => {
                 let tag_off = self.program.machines[*machine_id as usize].tag_offset;
-                let p = self.val_off(fid, *machine_addr);
-                let d = self.val_off(fid, *dst);
-                self.emit_load_state(1, p, 8, false);
+                self.emit_load_val(1, fid, *machine_addr, 8, false);
                 let _ = writeln!(self.asm, "    ldrb w0, [x1, #{tag_off}]");
-                self.emit_store_state(0, d, 1);
+                self.emit_store_val(0, fid, *dst, 1);
             }
             IrInst::StateTransition {
                 machine_id,
@@ -936,6 +1186,7 @@ impl<'a> Codegen<'a> {
                 field_vals,
                 ..
             } => {
+                self.flush_regs_to_ram(fid);
                 let m = &self.program.machines[*machine_id as usize];
                 let tag_off = m.tag_offset;
                 let payload_off = m.payload_offset;
@@ -1017,6 +1268,7 @@ impl<'a> Codegen<'a> {
                 machine_addr,
                 args,
             } => {
+                self.flush_regs_to_ram(fid);
                 let m = &self.program.machines[*machine_id as usize];
                 let tag_off = m.tag_offset;
                 let p = self.val_off(fid, *machine_addr);
@@ -1054,9 +1306,8 @@ impl<'a> Codegen<'a> {
                 let _ = writeln!(self.asm, "{done_lbl}:");
             }
             IrInst::Assert { cond, .. } | IrInst::Check { cond, .. } => {
-                let c = self.val_off(fid, *cond);
                 let ok = self.fresh_lbl("assert_ok");
-                self.emit_load_state(0, c, 1, false);
+                self.emit_load_val(0, fid, *cond, 1, false);
                 let _ = writeln!(self.asm, "    cbnz w0, {ok}");
                 let _ = writeln!(self.asm, "    brk #1");
                 let _ = writeln!(self.asm, "{ok}:");
@@ -1084,14 +1335,11 @@ impl<'a> Codegen<'a> {
     ) {
         let sz = type_size(self.program, ty);
         let signed = is_signed_ty(ty);
-        let l = self.val_off(fid, lhs);
-        let r = self.val_off(fid, rhs);
-        let d = self.val_off(fid, dst);
 
         match op {
             IrBinOp::Add | IrBinOp::Sub | IrBinOp::BitAnd | IrBinOp::BitOr | IrBinOp::BitXor => {
-                self.emit_load_state(0, l, sz, signed);
-                self.emit_load_state(1, r, sz, signed);
+                self.emit_load_val(0, fid, lhs, sz, signed);
+                self.emit_load_val(1, fid, rhs, sz, signed);
                 let mn = match op {
                     IrBinOp::Add => "add",
                     IrBinOp::Sub => "sub",
@@ -1105,7 +1353,7 @@ impl<'a> Codegen<'a> {
                 } else {
                     let _ = writeln!(self.asm, "    {mn} w0, w0, w1");
                 }
-                self.emit_store_state(0, d, sz);
+                self.emit_store_val(0, fid, dst, sz);
             }
             IrBinOp::Shl | IrBinOp::Shr => {
                 let r_sz = self.val_size(fid, rhs);
@@ -1114,8 +1362,8 @@ impl<'a> Codegen<'a> {
                     2 => 15u32,
                     _ => 31u32,
                 };
-                self.emit_load_state(0, l, sz, signed);
-                self.emit_load_state(1, r, r_sz, false);
+                self.emit_load_val(0, fid, lhs, sz, signed);
+                self.emit_load_val(1, fid, rhs, r_sz, false);
                 let _ = writeln!(self.asm, "    and w1, w1, #{mask}");
                 let mn = if op == IrBinOp::Shl {
                     "lsl"
@@ -1125,15 +1373,15 @@ impl<'a> Codegen<'a> {
                     "lsr"
                 };
                 let _ = writeln!(self.asm, "    {mn} w0, w0, w1");
-                self.emit_store_state(0, d, sz);
+                self.emit_store_val(0, fid, dst, sz);
             }
             IrBinOp::Mul | IrBinOp::MulFixedTrunc => {
                 let frac_bits = match ty {
                     IrType::Fixed { frac_bits, .. } => *frac_bits,
                     _ => 0,
                 };
-                self.emit_load_state(0, l, sz, signed);
-                self.emit_load_state(1, r, sz, signed);
+                self.emit_load_val(0, fid, lhs, sz, signed);
+                self.emit_load_val(1, fid, rhs, sz, signed);
                 if frac_bits == 0 {
                     let _ = writeln!(self.asm, "    mul w0, w0, w1");
                 } else {
@@ -1160,15 +1408,15 @@ impl<'a> Codegen<'a> {
                         let _ = writeln!(self.asm, "    {sh} x0, x0, #{frac_bits}");
                     }
                 }
-                self.emit_store_state(0, d, sz);
+                self.emit_store_val(0, fid, dst, sz);
             }
             IrBinOp::Div | IrBinOp::Rem => {
                 let frac_bits = match ty {
                     IrType::Fixed { frac_bits, .. } => *frac_bits,
                     _ => 0,
                 };
-                self.emit_load_state(0, l, sz, signed);
-                self.emit_load_state(1, r, sz, signed);
+                self.emit_load_val(0, fid, lhs, sz, signed);
+                self.emit_load_val(1, fid, rhs, sz, signed);
                 let div_mn = if signed { "sdiv" } else { "udiv" };
                 if op == IrBinOp::Div {
                     if frac_bits > 0 {
@@ -1185,12 +1433,12 @@ impl<'a> Codegen<'a> {
                     let _ = writeln!(self.asm, "    {div_mn} w2, w0, w1");
                     let _ = writeln!(self.asm, "    msub w0, w2, w1, w0");
                 }
-                self.emit_store_state(0, d, sz);
+                self.emit_store_val(0, fid, dst, sz);
             }
             IrBinOp::Eq | IrBinOp::Ne | IrBinOp::Lt | IrBinOp::Le | IrBinOp::Gt | IrBinOp::Ge => {
                 let l_sz = self.val_size(fid, lhs);
-                self.emit_load_state(0, l, l_sz, signed);
-                self.emit_load_state(1, r, l_sz, signed);
+                self.emit_load_val(0, fid, lhs, l_sz, signed);
+                self.emit_load_val(1, fid, rhs, l_sz, signed);
                 if l_sz == 8 {
                     let _ = writeln!(self.asm, "    cmp x0, x1");
                 } else {
@@ -1210,7 +1458,7 @@ impl<'a> Codegen<'a> {
                     _ => unreachable!(),
                 };
                 let _ = writeln!(self.asm, "    cset w0, {cond}");
-                self.emit_store_state(0, d, 1);
+                self.emit_store_val(0, fid, dst, 1);
             }
         }
     }

@@ -430,6 +430,22 @@ impl Aarch64Vm {
                     let is_w = inst.ops[0].starts_with('w');
                     self.write_reg(&inst.ops[0], if is_w { u64::from(!(a as u32)) } else { !a });
                 }
+                "sxtb" => {
+                    let a = self.read_reg(&inst.ops[1]) as u8 as i8 as i32 as u32;
+                    self.write_reg(&inst.ops[0], u64::from(a));
+                }
+                "sxth" => {
+                    let a = self.read_reg(&inst.ops[1]) as u16 as i16 as i32 as u32;
+                    self.write_reg(&inst.ops[0], u64::from(a));
+                }
+                "uxtb" => {
+                    let a = self.read_reg(&inst.ops[1]) & 0xFF;
+                    self.write_reg(&inst.ops[0], a);
+                }
+                "uxth" => {
+                    let a = self.read_reg(&inst.ops[1]) & 0xFFFF;
+                    self.write_reg(&inst.ops[0], a);
+                }
                 "sxtw" => {
                     let a = self.read_reg(&inst.ops[1]) as u32 as i32 as i64 as u64;
                     self.write_reg(&inst.ops[0], a);
