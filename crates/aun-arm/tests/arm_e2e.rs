@@ -800,3 +800,117 @@ fn rp2350_e2e_issue275_ite_bool_r12_global_sharing_and_no_immediate_spill_reload
     assert_eq!(vm.read32(0x2001_2008), 46);
     assert_eq!(vm.read32(0x2001_200C), 0x2750_0275);
 }
+
+#[test]
+fn rp2350_e2e_issue276_sdm_inner_loop_imm_shifts_and_zero_spills() {
+    let src = r#"
+        target pico2 : arm(cortex_m33) {
+            space XipFlash @ 0x10000000..0x103FFFFF;
+            space SramCode @ 0x20000000..0x2000FFFF;
+            space SramData @ 0x20010000..0x2007FFFF;
+            space ScratchX @ 0x20080000..0x20080FFF;
+            stack Msp      @ 0x20081000..0x20081FFF;
+        }
+
+        static mut SAMPLES: [i32; 4] @ 0x20011000;
+        static mut DST: [u32; 100] @ 0x20011100;
+        static mut E1: i32 @ 0x20011400;
+        static mut E2: i32 @ 0x20011404;
+        static mut OUT: [u32; 4] @ 0x20011500;
+
+        #[space(SramCode)]
+        #[inline(never)]
+        pub fn modulate_sdm(
+            samples: &[i32; 4],
+            dst: &mut [u32; 100],
+            e1_out: &mut i32,
+            e2_out: &mut i32,
+        ) {
+            let mut e1: i32 = *e1_out;
+            let mut e2: i32 = *e2_out;
+            let mut pos: u16 = 0u16;
+            let mut i: u8 = 0u8;
+            while i < 4u8 {
+                let x: i32 = samples[i];
+                let mut os: u8 = 0u8;
+                while os < 25u8 {
+                    let u: i32 = (x +% (e1 << 1i32)) -% e2;
+                    let mut q: i32 = (u +% 32768i32) >> 16i32;
+                    if q < 1i32 {
+                        q = 1i32;
+                    }
+                    if q > 123i32 {
+                        q = 123i32;
+                    }
+                    e2 = e1;
+                    e1 = u -% (q << 16i32);
+                    dst[pos] = q as u32;
+                    pos = pos +% 1u16;
+                    os = os +% 1u8;
+                }
+                i = i +% 1u8;
+            }
+            *e1_out = e1;
+            *e2_out = e2;
+        }
+
+        pub fn main() {
+            SAMPLES[0] = 62i32 << 16i32;
+            SAMPLES[1] = 62i32 << 16i32;
+            SAMPLES[2] = 62i32 << 16i32;
+            SAMPLES[3] = 62i32 << 16i32;
+            E1 = 0i32;
+            E2 = 0i32;
+            modulate_sdm(&SAMPLES, &mut DST, &mut E1, &mut E2);
+            OUT[0] = DST[0];
+            OUT[1] = DST[99];
+            OUT[2] = E1 as u32;
+            OUT[3] = 0x2760_0276u32;
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front-end compile #276");
+    let out = compile_arm(&prog, CompileOptions::release()).expect("compile_arm #276");
+
+    let sdm_asm = out
+        .asm_listing
+        .split("// fn modulate_sdm")
+        .nth(1)
+        .unwrap_or("")
+        .split(".end_sram_code")
+        .next()
+        .unwrap_or("");
+
+    // 1. Constant shifts must lower to immediate shifts (`lsl ..., #1`, `asr ..., #16`, `lsl ..., #16`)
+    //    with zero `and r1, ..., #31` masking.
+    assert!(
+        !sdm_asm.contains(", #31"),
+        "issue #276: constant shifts must not emit `& 31` register-shift masking:\n{sdm_asm}"
+    );
+    assert!(
+        sdm_asm.contains("lsl ")
+            && sdm_asm.contains(", #1\n")
+            && sdm_asm.contains("asr ")
+            && sdm_asm.contains(", #16\n"),
+        "issue #276: expected immediate shifts `#1` and `#16`:\n{sdm_asm}"
+    );
+
+    // 2. Small constant comparisons (`cmp ..., #25`, `cmp ..., #1`, `cmp ..., #123`) and
+    //    small constant adds (`add ..., #1`) must use immediates directly.
+    assert!(
+        sdm_asm.contains(", #25\n")
+            && sdm_asm.contains(", #123\n")
+            && sdm_asm.contains("add ")
+            && sdm_asm.contains(", #1\n"),
+        "issue #276: expected immediate cmp `#25`/`#123` and `add ..., #1`:\n{sdm_asm}"
+    );
+
+    // 3. Execute on ThumbVm and verify exact SDM output (constant 62.0 input -> q = 62, e1 = 0).
+    let mut vm = ThumbVm::new();
+    vm.load_flash(&out.resident_bin);
+    let stop = vm.run(200_000);
+    assert!(matches!(stop, StopReason::HaltLoop(_)), "got {stop:?}");
+    assert_eq!(vm.read32(0x2001_1500), 62);
+    assert_eq!(vm.read32(0x2001_1504), 62);
+    assert_eq!(vm.read32(0x2001_1508), 0);
+    assert_eq!(vm.read32(0x2001_150C), 0x2760_0276);
+}

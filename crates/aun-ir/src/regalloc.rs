@@ -142,6 +142,7 @@ pub fn allocate_cross_block_regs(
     let mut val_is_cross_block: HashSet<ValueId> = HashSet::new();
     let mut val_weight: HashMap<ValueId, u64> = HashMap::new();
     let mut addr_global_vals: HashSet<ValueId> = HashSet::new();
+    let mut const_vals: HashSet<ValueId> = HashSet::new();
     let mut val_max_use_depth: HashMap<ValueId, u32> = HashMap::new();
 
     for (bi, bb) in func.blocks.iter().enumerate() {
@@ -158,6 +159,9 @@ pub fn allocate_cross_block_regs(
                 }
                 IrInst::AddrGlobal { dst, .. } => {
                     addr_global_vals.insert(*dst);
+                }
+                IrInst::ConstInt { dst, .. } | IrInst::ConstBool { dst, .. } => {
+                    const_vals.insert(*dst);
                 }
                 IrInst::Phi { dst, incoming, .. } => {
                     val_def_bb.insert(*dst, bb.id);
@@ -250,6 +254,11 @@ pub fn allocate_cross_block_regs(
     let mut cross_vals: Vec<ValueId> = val_is_cross_block.into_iter().collect();
     cross_vals.sort_unstable();
     for v in cross_vals {
+        // Compile-time integer/bool constants are folded or rematerialized cheaply;
+        // never occupy a callee-saved register that loop-carried variables need (#276).
+        if const_vals.contains(&v) {
+            continue;
+        }
         let Some(&sz) = val_sizes.get(&v) else {
             continue;
         };
@@ -416,19 +425,41 @@ pub fn allocate_cross_block_regs(
             }
             let d_opt = inst_def_obj(inst, &slot_to_obj, &val_to_obj);
             if let Some(d) = d_opt {
-                // `d` interferes with everything live after `inst`...
-                live.for_each_set(|o| add_edge(d, o));
-                // ...and also with inputs of `inst` itself (safe for multi-instruction lowering).
-                if let IrInst::LoadLocal { slot, .. } = inst
-                    && let Some(Some(o)) = slot_to_obj.get(*slot as usize)
+                // Move-like `LoadLocal` (`dst = slot`) and `StoreLocal` (`slot = val`) can
+                // coalesce into the same callee-saved register when the source is not overwritten
+                // while the destination is live (#276).
+                let copy_src = match inst {
+                    IrInst::LoadLocal { slot, .. } => {
+                        slot_to_obj.get(*slot as usize).and_then(|&o| o)
+                    }
+                    IrInst::StoreLocal { val, .. } => val_to_obj.get(val).copied(),
+                    _ => None,
+                };
+                if let Some(src_o) = copy_src
+                    && d != src_o
                 {
-                    add_edge(d, *o);
+                    coalesce_hints[d].push(src_o);
+                    coalesce_hints[src_o].push(d);
                 }
-                inst.for_each_use(|v| {
-                    if let Some(&o) = val_to_obj.get(&v) {
+                // `d` interferes with everything live after `inst` (except its own copy source)...
+                live.for_each_set(|o| {
+                    if Some(o) != copy_src {
                         add_edge(d, o);
                     }
                 });
+                // ...and also with non-copy inputs of `inst` itself (safe for multi-instruction lowering).
+                if copy_src.is_none() {
+                    if let IrInst::LoadLocal { slot, .. } = inst
+                        && let Some(Some(o)) = slot_to_obj.get(*slot as usize)
+                    {
+                        add_edge(d, *o);
+                    }
+                    inst.for_each_use(|v| {
+                        if let Some(&o) = val_to_obj.get(&v) {
+                            add_edge(d, o);
+                        }
+                    });
+                }
                 live.remove(d);
             }
             if let IrInst::LoadLocal { slot, .. } = inst

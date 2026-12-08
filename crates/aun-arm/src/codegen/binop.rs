@@ -1,0 +1,288 @@
+use super::*;
+
+impl<'a> Codegen<'a> {
+    pub(super) fn emit_binop(
+        &mut self,
+        fid: u32,
+        dst: ValueId,
+        op: IrBinOp,
+        ty: &IrType,
+        lhs: ValueId,
+        rhs: ValueId,
+    ) {
+        let sz = type_size(self.program, ty);
+        let signed = is_signed_ty(ty);
+
+        match op {
+            IrBinOp::Add | IrBinOp::Sub | IrBinOp::BitAnd | IrBinOp::BitOr | IrBinOp::BitXor => {
+                let mn = match op {
+                    IrBinOp::Add => "add",
+                    IrBinOp::Sub => "sub",
+                    IrBinOp::BitAnd => "and",
+                    IrBinOp::BitOr => "orr",
+                    _ => "eor",
+                };
+                let max_imm: u32 = match op {
+                    IrBinOp::Add | IrBinOp::Sub => 4095,
+                    _ => 255,
+                };
+                let commutative = !matches!(op, IrBinOp::Sub);
+                if let Some(rc) = self
+                    .const_val_ext(rhs, sz, signed)
+                    .filter(|&c| c <= max_imm)
+                {
+                    let lr = self.read_val_reg("r0", fid, lhs, sz, signed);
+                    let dst_t = self.alloc_dst_reg(dst, sz, "r0");
+                    let dr = dst_t.reg;
+                    let _ = writeln!(self.asm, "    {mn} {dr}, {lr}, #{rc}");
+                    let ext = if sz >= 4 {
+                        ValExt::Full
+                    } else {
+                        ValExt::Unknown
+                    };
+                    self.commit_dst_reg(dst_t, fid, dst, sz, ext);
+                } else if commutative
+                    && let Some(lc) = self
+                        .const_val_ext(lhs, sz, signed)
+                        .filter(|&c| c <= max_imm)
+                {
+                    let rr = self.read_val_reg("r0", fid, rhs, sz, signed);
+                    let dst_t = self.alloc_dst_reg(dst, sz, "r0");
+                    let dr = dst_t.reg;
+                    let _ = writeln!(self.asm, "    {mn} {dr}, {rr}, #{lc}");
+                    let ext = if sz >= 4 {
+                        ValExt::Full
+                    } else {
+                        ValExt::Unknown
+                    };
+                    self.commit_dst_reg(dst_t, fid, dst, sz, ext);
+                } else {
+                    let lr = self.read_val_reg("r0", fid, lhs, sz, signed);
+                    let rr = self.read_val_reg("r1", fid, rhs, sz, signed);
+                    let dst_t = self.alloc_dst_reg(dst, sz, "r0");
+                    let dr = dst_t.reg;
+                    let _ = writeln!(self.asm, "    {mn} {dr}, {lr}, {rr}");
+                    let ext = if sz >= 4 {
+                        ValExt::Full
+                    } else {
+                        ValExt::Unknown
+                    };
+                    self.commit_dst_reg(dst_t, fid, dst, sz, ext);
+                }
+            }
+            IrBinOp::Shl | IrBinOp::Shr => {
+                let r_sz = self.val_size(fid, rhs);
+                let mask: u32 = match sz {
+                    1 => 7,
+                    2 => 15,
+                    _ => 31,
+                };
+                let mn = if op == IrBinOp::Shl {
+                    "lsl"
+                } else if signed {
+                    "asr"
+                } else {
+                    "lsr"
+                };
+                let lr = self.read_val_reg("r0", fid, lhs, sz, signed);
+                if let Some(&(rc, _)) = self.fn_consts.get(&rhs) {
+                    // Constant shift -> single-instruction Thumb-2 immediate shift (#276).
+                    let sh = rc & mask;
+                    let dst_t = self.alloc_dst_reg(dst, sz, "r0");
+                    let dr = dst_t.reg;
+                    if sh == 0 {
+                        if dr != lr {
+                            let _ = writeln!(self.asm, "    mov {dr}, {lr}");
+                        }
+                    } else {
+                        let _ = writeln!(self.asm, "    {mn} {dr}, {lr}, #{sh}");
+                    }
+                    let ext = if sz >= 4 {
+                        ValExt::Full
+                    } else {
+                        ValExt::Unknown
+                    };
+                    self.commit_dst_reg(dst_t, fid, dst, sz, ext);
+                } else {
+                    let rr = self.read_val_reg("r1", fid, rhs, r_sz, false);
+                    let _ = writeln!(self.asm, "    and r1, {rr}, #{mask}");
+                    let dst_t = self.alloc_dst_reg(dst, sz, "r0");
+                    let dr = dst_t.reg;
+                    let _ = writeln!(self.asm, "    {mn} {dr}, {lr}, r1");
+                    let ext = if sz >= 4 {
+                        ValExt::Full
+                    } else {
+                        ValExt::Unknown
+                    };
+                    self.commit_dst_reg(dst_t, fid, dst, sz, ext);
+                }
+            }
+            IrBinOp::Mul | IrBinOp::MulFixedTrunc => {
+                // Single-cycle 32-bit hardware MUL (or 64-bit SMULL/UMULL for 32-bit fixed-point) on Cortex-M33.
+                let frac_bits = match ty {
+                    IrType::Fixed { frac_bits, .. } => *frac_bits,
+                    _ => 0,
+                };
+                if frac_bits == 0 {
+                    let lr = self.read_val_reg("r0", fid, lhs, sz, signed);
+                    let rr = self.read_val_reg("r1", fid, rhs, sz, signed);
+                    let dst_t = self.alloc_dst_reg(dst, sz, "r0");
+                    let dr = dst_t.reg;
+                    let _ = writeln!(self.asm, "    mul {dr}, {lr}, {rr}");
+                    let ext = if sz >= 4 {
+                        ValExt::Full
+                    } else {
+                        ValExt::Unknown
+                    };
+                    self.commit_dst_reg(dst_t, fid, dst, sz, ext);
+                } else {
+                    self.emit_load_val("r0", fid, lhs, sz, signed);
+                    self.emit_load_val("r1", fid, rhs, sz, signed);
+                    if sz <= 2 {
+                        let _ = writeln!(self.asm, "    mul r0, r0, r1");
+                        if signed && op == IrBinOp::MulFixedTrunc {
+                            let pos_lbl = self.fresh_lbl("fx_trunc_pos");
+                            let done_lbl = self.fresh_lbl("fx_trunc_dn");
+                            let _ = writeln!(self.asm, "    cmp r0, #0");
+                            let _ = writeln!(self.asm, "    bge {pos_lbl}");
+                            let _ = writeln!(self.asm, "    rsb r0, r0, #0");
+                            let _ = writeln!(self.asm, "    lsr r0, r0, #{frac_bits}");
+                            let _ = writeln!(self.asm, "    rsb r0, r0, #0");
+                            let _ = writeln!(self.asm, "    b {done_lbl}");
+                            let _ = writeln!(self.asm, "{pos_lbl}:");
+                            let _ = writeln!(self.asm, "    lsr r0, r0, #{frac_bits}");
+                            let _ = writeln!(self.asm, "{done_lbl}:");
+                        } else {
+                            let sh = if signed { "asr" } else { "lsr" };
+                            let _ = writeln!(self.asm, "    {sh} r0, r0, #{frac_bits}");
+                        }
+                    } else {
+                        // 32-bit fixed-point: 64-bit product in (r2:r0), shift right by frac_bits.
+                        let mul_mn = if signed { "smull" } else { "umull" };
+                        let _ = writeln!(self.asm, "    {mul_mn} r0, r2, r0, r1");
+                        let hi_sh = 32u8.saturating_sub(frac_bits);
+                        if signed && op == IrBinOp::MulFixedTrunc {
+                            let pos_lbl = self.fresh_lbl("fx32_trunc_pos");
+                            let neg_dn = self.fresh_lbl("fx32_trunc_ndn");
+                            let done_lbl = self.fresh_lbl("fx32_trunc_dn");
+                            let _ = writeln!(self.asm, "    cmp r2, #0");
+                            let _ = writeln!(self.asm, "    bge {pos_lbl}");
+                            let _ = writeln!(self.asm, "    rsb r0, r0, #0");
+                            let _ = writeln!(self.asm, "    mvn r2, r2");
+                            let _ = writeln!(self.asm, "    cmp r0, #0");
+                            let _ = writeln!(self.asm, "    bne {neg_dn}");
+                            let _ = writeln!(self.asm, "    add r2, r2, #1");
+                            let _ = writeln!(self.asm, "{neg_dn}:");
+                            let _ = writeln!(self.asm, "    lsr r0, r0, #{frac_bits}");
+                            let _ = writeln!(self.asm, "    lsl r2, r2, #{hi_sh}");
+                            let _ = writeln!(self.asm, "    orr r0, r0, r2");
+                            let _ = writeln!(self.asm, "    rsb r0, r0, #0");
+                            let _ = writeln!(self.asm, "    b {done_lbl}");
+                            let _ = writeln!(self.asm, "{pos_lbl}:");
+                            let _ = writeln!(self.asm, "    lsr r0, r0, #{frac_bits}");
+                            let _ = writeln!(self.asm, "    lsl r2, r2, #{hi_sh}");
+                            let _ = writeln!(self.asm, "    orr r0, r0, r2");
+                            let _ = writeln!(self.asm, "{done_lbl}:");
+                        } else {
+                            let _ = writeln!(self.asm, "    lsr r0, r0, #{frac_bits}");
+                            let _ = writeln!(self.asm, "    lsl r2, r2, #{hi_sh}");
+                            let _ = writeln!(self.asm, "    orr r0, r0, r2");
+                        }
+                    }
+                    self.emit_store_val("r0", fid, dst, sz);
+                }
+            }
+            IrBinOp::Div | IrBinOp::Rem => {
+                // Hardware SDIV/UDIV + MLS for remainder on Cortex-M33; 64-by-32 helper for 32-bit fixed Div.
+                let frac_bits = match ty {
+                    IrType::Fixed { frac_bits, .. } => *frac_bits,
+                    _ => 0,
+                };
+                let div_mn = if signed { "sdiv" } else { "udiv" };
+                if op == IrBinOp::Div && frac_bits == 0 {
+                    let lr = self.read_val_reg("r0", fid, lhs, sz, signed);
+                    let rr = self.read_val_reg("r1", fid, rhs, sz, signed);
+                    let dst_t = self.alloc_dst_reg(dst, sz, "r0");
+                    let dr = dst_t.reg;
+                    let _ = writeln!(self.asm, "    {div_mn} {dr}, {lr}, {rr}");
+                    let ext = if sz >= 4 {
+                        ValExt::Full
+                    } else {
+                        ValExt::Unknown
+                    };
+                    self.commit_dst_reg(dst_t, fid, dst, sz, ext);
+                } else {
+                    self.emit_load_val("r0", fid, lhs, sz, signed);
+                    self.emit_load_val("r1", fid, rhs, sz, signed);
+                    if op == IrBinOp::Div {
+                        if frac_bits > 0 && sz == 4 {
+                            let caller_space = self.layout.fn_code_space[fid as usize];
+                            let _ = writeln!(self.asm, "    movw r2, #{frac_bits}");
+                            if signed {
+                                self.needs_div_fixed_s32 = true;
+                                self.emit_call_xip_helper(caller_space, "__aun_div_fixed_s32");
+                            } else {
+                                self.needs_div_fixed_u32 = true;
+                                self.emit_call_xip_helper(caller_space, "__aun_div_fixed_u32");
+                            }
+                        } else {
+                            if frac_bits > 0 {
+                                let _ = writeln!(self.asm, "    lsl r0, r0, #{frac_bits}");
+                            }
+                            let _ = writeln!(self.asm, "    {div_mn} r0, r0, r1");
+                        }
+                    } else {
+                        let _ = writeln!(self.asm, "    {div_mn} r2, r0, r1");
+                        let _ = writeln!(self.asm, "    mls r0, r2, r1, r0");
+                    }
+                    self.emit_store_val("r0", fid, dst, sz);
+                }
+            }
+            IrBinOp::Eq | IrBinOp::Ne | IrBinOp::Lt | IrBinOp::Le | IrBinOp::Gt | IrBinOp::Ge => {
+                let l_sz = self.val_size(fid, lhs);
+                let eff_op = if let Some(rc) =
+                    self.const_val_ext(rhs, l_sz, signed).filter(|&c| c <= 255)
+                {
+                    let lr = self.read_val_reg("r0", fid, lhs, l_sz, signed);
+                    let _ = writeln!(self.asm, "    cmp {lr}, #{rc}");
+                    op
+                } else if let Some(lc) = self.const_val_ext(lhs, l_sz, signed).filter(|&c| c <= 255)
+                {
+                    let rr = self.read_val_reg("r0", fid, rhs, l_sz, signed);
+                    let _ = writeln!(self.asm, "    cmp {rr}, #{lc}");
+                    match op {
+                        IrBinOp::Lt => IrBinOp::Gt,
+                        IrBinOp::Le => IrBinOp::Ge,
+                        IrBinOp::Gt => IrBinOp::Lt,
+                        IrBinOp::Ge => IrBinOp::Le,
+                        other => other,
+                    }
+                } else {
+                    let lr = self.read_val_reg("r0", fid, lhs, l_sz, signed);
+                    let rr = self.read_val_reg("r1", fid, rhs, l_sz, signed);
+                    let _ = writeln!(self.asm, "    cmp {lr}, {rr}");
+                    op
+                };
+                let (cond, inv_cond) = match (eff_op, signed) {
+                    (IrBinOp::Eq, _) => ("eq", "ne"),
+                    (IrBinOp::Ne, _) => ("ne", "eq"),
+                    (IrBinOp::Lt, false) => ("lo", "hs"),
+                    (IrBinOp::Le, false) => ("ls", "hi"),
+                    (IrBinOp::Gt, false) => ("hi", "ls"),
+                    (IrBinOp::Ge, false) => ("hs", "lo"),
+                    (IrBinOp::Lt, true) => ("lt", "ge"),
+                    (IrBinOp::Le, true) => ("le", "gt"),
+                    (IrBinOp::Gt, true) => ("gt", "le"),
+                    (IrBinOp::Ge, true) => ("ge", "lt"),
+                    _ => unreachable!(),
+                };
+                let dst_t = self.alloc_dst_reg(dst, 1, "r0");
+                let dr = dst_t.reg;
+                let _ = writeln!(self.asm, "    ite {cond}");
+                let _ = writeln!(self.asm, "    mov{cond} {dr}, #1");
+                let _ = writeln!(self.asm, "    mov{inv_cond} {dr}, #0");
+                self.commit_dst_reg(dst_t, fid, dst, 1, ValExt::ZeroExt8);
+            }
+        }
+    }
+}
