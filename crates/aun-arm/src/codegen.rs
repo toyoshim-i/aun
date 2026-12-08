@@ -1552,6 +1552,27 @@ impl<'a> Codegen<'a> {
                 }
                 self.commit_dst_reg(dst_t, fid, *dst, 4, ValExt::Full);
             }
+            IrInst::AddrFn { dst, target } => {
+                let dst_t = self.alloc_dst_reg(*dst, 4, "r0");
+                let dr = dst_t.reg;
+                match target {
+                    aun_ir::IrFnTarget::Fn(target_fid) => {
+                        let sym = fn_label(self.program, *target_fid);
+                        let _ = writeln!(self.asm, "    movw {dr}, #:lower16:{sym} | 1");
+                        let _ = writeln!(self.asm, "    movt {dr}, #:upper16:{sym}");
+                    }
+                    aun_ir::IrFnTarget::Extern(eid) => {
+                        let ext = &self.program.externs[*eid as usize];
+                        if let Some(addr) = ext.fixed_addr {
+                            self.emit_mov32(dr, addr | 1);
+                        } else {
+                            let _ = writeln!(self.asm, "    movw {dr}, #:lower16:{} | 1", ext.name);
+                            let _ = writeln!(self.asm, "    movt {dr}, #:upper16:{}", ext.name);
+                        }
+                    }
+                }
+                self.commit_dst_reg(dst_t, fid, *dst, 4, ValExt::Full);
+            }
             IrInst::FieldAddr {
                 dst,
                 base,

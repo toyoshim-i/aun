@@ -276,8 +276,12 @@ fn encode_inst(
 
     match base {
         "NOP" => emit_hw(&mut out, 0xBF00),
+        "YIELD" => emit_hw(&mut out, 0xBF10),
+        "WFE" => emit_hw(&mut out, 0xBF20),
         "WFI" => emit_hw(&mut out, 0xBF30),
+        "SEV" => emit_hw(&mut out, 0xBF40),
         "DSB" => emit_t32(&mut out, 0xF3BF, 0x8F4F),
+        "DMB" => emit_t32(&mut out, 0xF3BF, 0x8F5F),
         "ISB" => emit_t32(&mut out, 0xF3BF, 0x8F6F),
         "CPSID" => emit_hw(&mut out, 0xB672),
         "CPSIE" => emit_hw(&mut out, 0xB662),

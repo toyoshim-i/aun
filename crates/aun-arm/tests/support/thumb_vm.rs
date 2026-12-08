@@ -268,9 +268,9 @@ impl ThumbVm {
 
     fn exec_t16(&mut self, hw: u16, _pc: u32) {
         match hw {
-            0xBF00 | 0xBF30 => {}           // NOP / WFI
-            0xB672 => self.primask = true,  // CPSID i
-            0xB662 => self.primask = false, // CPSIE i
+            0xBF00 | 0xBF10 | 0xBF20 | 0xBF30 | 0xBF40 => {} // NOP / YIELD / WFE / WFI / SEV
+            0xB672 => self.primask = true,                   // CPSID i
+            0xB662 => self.primask = false,                  // CPSIE i
             _ if (hw & 0xF800) == 0x2000 => {
                 // T1 MOVS Rd, #imm8
                 let rd = ((hw >> 8) & 7) as usize;
@@ -371,8 +371,8 @@ impl ThumbVm {
     }
 
     fn exec_t32(&mut self, hw1: u16, hw2: u16, pc: u32) -> Option<StopReason> {
-        // DSB / ISB memory barriers
-        if hw1 == 0xF3BF && (hw2 == 0x8F4F || hw2 == 0x8F6F) {
+        // DSB / DMB / ISB memory barriers
+        if hw1 == 0xF3BF && (hw2 == 0x8F4F || hw2 == 0x8F5F || hw2 == 0x8F6F) {
             return None;
         }
         // T3 PUSH (STR Rt, [SP, #-4]!)

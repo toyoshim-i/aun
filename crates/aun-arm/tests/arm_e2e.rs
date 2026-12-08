@@ -628,3 +628,76 @@ fn rp2350_e2e_inline_asm_with_input_output_operands() {
     assert_eq!(vm.read32(0x2000_1000), 0);
     assert_eq!(vm.read32(0x2000_1004), 2);
 }
+
+#[test]
+fn rp2350_e2e_addr_fn_and_sev_wfe_wfi_hints() {
+    let src = r#"
+        target pico2 : arm(cortex_m33) {
+            space XipFlash @ 0x10000000..0x103FFFFF;
+            space SramCode @ 0x20000000..0x2000FFFF;
+            space SramData @ 0x20010000..0x2007FFFF;
+            space ScratchX @ 0x20080000..0x20080FFF;
+            stack Msp      @ 0x20081000..0x20081FFF;
+        }
+
+        static mut OUT: [u32; 3] @ 0x20011000;
+
+        #[space(SramCode)]
+        #[inline(never)]
+        pub fn core1_trampoline() {
+            unsafe {
+                asm!("sev");
+                asm!("wfe");
+            }
+        }
+
+        #[inline(never)]
+        pub fn xip_entry() {
+            unsafe {
+                asm!("wfi");
+            }
+        }
+
+        pub fn main() {
+            let p_sram: u32 = addr_of(core1_trampoline);
+            let p_xip: u32 = addr_of(xip_entry);
+            unsafe {
+                asm!("sev");
+                asm!("wfe");
+                asm!("wfi");
+                asm!("dmb");
+            }
+            OUT[0] = p_sram;
+            OUT[1] = p_xip;
+            OUT[2] = 0xCAFEBABEu32;
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front-end compile #271");
+    let out = compile_arm(&prog, CompileOptions::release()).expect("compile_arm #271");
+    let mut vm = ThumbVm::new();
+    vm.load_flash(&out.resident_bin);
+    let stop = vm.run(200_000);
+    assert!(matches!(stop, StopReason::HaltLoop(_)), "got {stop:?}");
+    let p_sram = vm.read32(0x2001_1000);
+    let p_xip = vm.read32(0x2001_1004);
+    assert_eq!(vm.read32(0x2001_1008), 0xCAFE_BABE);
+    // Both function pointers must have Thumb bit 0 set and point into their respective spaces.
+    assert_eq!(
+        p_sram & 1,
+        1,
+        "SramCode fn addr must set Thumb bit 0: 0x{p_sram:08X}"
+    );
+    assert_eq!(
+        p_xip & 1,
+        1,
+        "XipFlash fn addr must set Thumb bit 0: 0x{p_xip:08X}"
+    );
+    assert!(
+        (0x2000_0000..0x2001_0000).contains(&p_sram),
+        "core1_trampoline must reside in SramCode: 0x{p_sram:08X}"
+    );
+    assert!(
+        (0x1000_0000..0x1040_0000).contains(&p_xip),
+        "xip_entry must reside in XipFlash: 0x{p_xip:08X}"
+    );
+}
