@@ -1,6 +1,27 @@
 use crate::*;
 use std::collections::{HashSet, VecDeque};
 
+/// Visits every symbol name inside `@aun_sym(name)` placeholders in an `asm!` or `#[naked]` template.
+fn for_each_asm_sym(template: &str, mut f: impl FnMut(&str)) {
+    let mut rest = template;
+    while let Some(pos) = rest.find("@aun_sym(") {
+        let after = &rest[pos + "@aun_sym(".len()..];
+        if let Some(end) = after.find(')') {
+            let sym = after[..end].trim();
+            if !sym.is_empty() {
+                f(sym);
+            }
+            rest = &after[end + 1..];
+        } else {
+            break;
+        }
+    }
+}
+
+fn asm_sym_matches(sym: &str, name: &str, export_name: Option<&str>) -> bool {
+    sym == name || export_name == Some(sym) || sym == name.replace("::", "__")
+}
+
 /// Clears bodies/locals of unreachable private functions after whole-program inlining so
 /// zero-caller helpers (e.g., functions inlined into all call sites) emit 0 bytes downstream.
 pub fn eliminate_unreachable_functions(program: &mut IrProgram) -> bool {
@@ -65,6 +86,16 @@ pub fn eliminate_unreachable_functions_with_options(
         }
     }
 
+    for naked in program.naked_bodies.values() {
+        for_each_asm_sym(&naked.template, |sym| {
+            for (fi, f) in program.functions.iter().enumerate() {
+                if asm_sym_matches(sym, &f.name, f.export_name.as_deref()) {
+                    mark(fi, &mut reachable, &mut work);
+                }
+            }
+        });
+    }
+
     if work.is_empty() {
         return false;
     }
@@ -81,6 +112,15 @@ pub fn eliminate_unreachable_functions_with_options(
                         ..
                     } => {
                         mark(*func as usize, &mut reachable, &mut work);
+                    }
+                    IrInst::InlineAsm { template, .. } => {
+                        for_each_asm_sym(template, |sym| {
+                            for (tfi, tf) in program.functions.iter().enumerate() {
+                                if asm_sym_matches(sym, &tf.name, tf.export_name.as_deref()) {
+                                    mark(tfi, &mut reachable, &mut work);
+                                }
+                            }
+                        });
                     }
                     _ => {}
                 }
@@ -196,6 +236,19 @@ pub fn eliminate_dead_whole_program_bin(
         }
     }
 
+    for naked in program.naked_bodies.values() {
+        for_each_asm_sym(&naked.template, |sym| {
+            for (fi, f) in program.functions.iter().enumerate() {
+                if !f.is_test
+                    && !f.blocks.is_empty()
+                    && asm_sym_matches(sym, &f.name, f.export_name.as_deref())
+                {
+                    mark(fi, &mut reachable, &mut work);
+                }
+            }
+        });
+    }
+
     // If no executable entry root exists (e.g. library-only compilation), keep all pub items.
     if work.is_empty() {
         return Vec::new();
@@ -213,6 +266,18 @@ pub fn eliminate_dead_whole_program_bin(
                         ..
                     } => {
                         mark(*func as usize, &mut reachable, &mut work);
+                    }
+                    IrInst::InlineAsm { template, .. } => {
+                        for_each_asm_sym(template, |sym| {
+                            for (tfi, tf) in program.functions.iter().enumerate() {
+                                if !tf.is_test
+                                    && !tf.blocks.is_empty()
+                                    && asm_sym_matches(sym, &tf.name, tf.export_name.as_deref())
+                                {
+                                    mark(tfi, &mut reachable, &mut work);
+                                }
+                            }
+                        });
                     }
                     _ => {}
                 }
@@ -250,17 +315,38 @@ pub fn eliminate_dead_whole_program_bin(
             live_global[gid] = true;
         }
     }
+    for naked in program.naked_bodies.values() {
+        for_each_asm_sym(&naked.template, |sym| {
+            for (gi, g) in program.globals.iter().enumerate() {
+                if asm_sym_matches(sym, &g.name, g.export_name.as_deref()) {
+                    live_global[gi] = true;
+                }
+            }
+        });
+    }
     for f in &program.functions {
         if f.is_test || f.blocks.is_empty() {
             continue;
         }
         for bb in &f.blocks {
             for inst in &bb.insts {
-                if let IrInst::AddrGlobal { global, .. } = inst {
-                    let gi = *global as usize;
-                    if gi < ng {
-                        live_global[gi] = true;
+                match inst {
+                    IrInst::AddrGlobal { global, .. } => {
+                        let gi = *global as usize;
+                        if gi < ng {
+                            live_global[gi] = true;
+                        }
                     }
+                    IrInst::InlineAsm { template, .. } => {
+                        for_each_asm_sym(template, |sym| {
+                            for (gi, g) in program.globals.iter().enumerate() {
+                                if asm_sym_matches(sym, &g.name, g.export_name.as_deref()) {
+                                    live_global[gi] = true;
+                                }
+                            }
+                        });
+                    }
+                    _ => {}
                 }
             }
         }
@@ -299,4 +385,108 @@ pub fn eliminate_dead_whole_program_bin(
     }
 
     eliminated
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty_fn(id: u32, name: &str, blocks: Vec<BasicBlock>) -> IrFunction {
+        IrFunction {
+            id,
+            name: name.into(),
+            param_count: 0,
+            is_pub: false,
+            inline_hint: Default::default(),
+            is_hot: false,
+            branch_hints: Default::default(),
+            locals: vec![],
+            ret_ty: IrType::Unit,
+            is_test: false,
+            expected_panic: None,
+            is_reentrant: false,
+            interrupt_source: None,
+            isr_using: None,
+            requires_banks: vec![],
+            requires_di: false,
+            overlay_state: None,
+            owner_state: None,
+            mock_target: None,
+            export_name: None,
+            cycle_budget: None,
+            loop_bounds: HashMap::new(),
+            blocks,
+            next_val: 0,
+        }
+    }
+
+    #[test]
+    fn issue273_preserves_globals_and_fns_referenced_only_in_asm_templates() {
+        let mut prog = IrProgram::default();
+        let make_global = |name: &str| IrGlobal {
+            name: name.into(),
+            ty: IrType::Int(IntType::U8),
+            is_pub: false,
+            mutable: true,
+            in_rom: false,
+            volatile: false,
+            fixed_addr: None,
+            is_extern: false,
+            align: 1,
+            soa: false,
+            space: None,
+            owner_state: None,
+            owned_by_irq: None,
+            export_name: None,
+            zero_on_enter: false,
+            export_asm_layout: None,
+            init: vec![0],
+        };
+        prog.globals.push(make_global("G_VRTC"));
+        prog.globals.push(make_global("G_DEAD"));
+        prog.functions.push(empty_fn(
+            0,
+            "main",
+            vec![BasicBlock {
+                id: 0,
+                insts: vec![IrInst::InlineAsm {
+                    template: "ld a, (@aun_sym(G_VRTC))\ncall @aun_sym(asm_helper)".into(),
+                    inputs: vec![],
+                    outputs: vec![],
+                    dst: None,
+                    clobbers: Some(vec!["A".into()]),
+                }],
+                term: Terminator::Return(None),
+            }],
+        ));
+        prog.functions.push(empty_fn(
+            1,
+            "asm_helper",
+            vec![BasicBlock {
+                id: 0,
+                insts: vec![],
+                term: Terminator::Return(None),
+            }],
+        ));
+        prog.functions.push(empty_fn(
+            2,
+            "dead_helper",
+            vec![BasicBlock {
+                id: 0,
+                insts: vec![],
+                term: Terminator::Return(None),
+            }],
+        ));
+        prog.entry_fn = Some(0);
+
+        let eliminated = eliminate_dead_whole_program_bin(&mut prog, &HashSet::new(), None);
+        assert!(prog.globals.iter().any(|g| g.name == "G_VRTC"));
+        assert!(!prog.globals.iter().any(|g| g.name == "G_DEAD"));
+        assert!(!prog.functions[1].blocks.is_empty());
+        assert!(prog.functions[2].blocks.is_empty());
+        assert!(eliminated.iter().any(|e| e.name == "G_DEAD"));
+        assert!(eliminated.iter().any(|e| e.name == "dead_helper"));
+        assert!(!eliminated.iter().any(|e| e.name == "G_VRTC"));
+        assert!(!eliminated.iter().any(|e| e.name == "asm_helper"));
+    }
 }
