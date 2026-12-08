@@ -207,6 +207,7 @@ impl<'a> Codegen<'a> {
                         }
                     } else {
                         // 32-bit fixed-point: 64-bit product in (r2:r0), shift right by frac_bits.
+                        self.evict_reg_if_live(fid, ARM_R2_IDX, None);
                         let mul_mn = if signed { "smull" } else { "umull" };
                         let _ = writeln!(self.asm, "    {mul_mn} r0, r2, r0, r1");
                         let hi_sh = 32u8.saturating_sub(frac_bits);
@@ -265,6 +266,7 @@ impl<'a> Codegen<'a> {
                     self.emit_load_val("r1", fid, rhs, sz, signed);
                     if op == IrBinOp::Div {
                         if frac_bits > 0 && sz == 4 {
+                            self.flush_caller_saved_regs(fid);
                             let caller_space = self.layout.fn_code_space[fid as usize];
                             let _ = writeln!(self.asm, "    movw r2, #{frac_bits}");
                             if signed {
@@ -281,6 +283,7 @@ impl<'a> Codegen<'a> {
                             let _ = writeln!(self.asm, "    {div_mn} r0, r0, r1");
                         }
                     } else {
+                        self.evict_reg_if_live(fid, ARM_R2_IDX, None);
                         let _ = writeln!(self.asm, "    {div_mn} r2, r0, r1");
                         let _ = writeln!(self.asm, "    mls r0, r2, r1, r0");
                     }

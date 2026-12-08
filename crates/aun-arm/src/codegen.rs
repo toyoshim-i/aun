@@ -15,6 +15,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 
 mod binop;
+mod reg;
+use reg::*;
 
 #[derive(Debug, Clone)]
 pub struct CompileOptions {
@@ -89,131 +91,6 @@ fn is_signed_ty(ty: &IrType) -> bool {
 }
 
 type PhiCopyMap = HashMap<(BlockId, BlockId), Vec<(ValueId, ValueId, u16)>>;
-
-const ARM_REG_POOL: [&str; 7] = ["r4", "r5", "r6", "r7", "r8", "r10", "r11"];
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ValExt {
-    Unknown,
-    ZeroExt8,
-    SignExt8,
-    ZeroExt16,
-    SignExt16,
-    Full,
-}
-
-impl ValExt {
-    fn from_load(sz: u16, signed: bool) -> Self {
-        match (sz, signed) {
-            (1, false) => Self::ZeroExt8,
-            (1, true) => Self::SignExt8,
-            (2, false) => Self::ZeroExt16,
-            (2, true) => Self::SignExt16,
-            _ => Self::Full,
-        }
-    }
-
-    fn from_const_u32(v: u32, sz: u16) -> Self {
-        match sz {
-            1 => Self::ZeroExt8,
-            2 => Self::ZeroExt16,
-            _ => {
-                if v <= 0xFF {
-                    Self::ZeroExt8
-                } else if v <= 0xFFFF {
-                    Self::ZeroExt16
-                } else {
-                    Self::Full
-                }
-            }
-        }
-    }
-
-    fn satisfies(self, sz: u16, signed: bool) -> bool {
-        match (sz, signed) {
-            (1, false) => self == Self::ZeroExt8,
-            (1, true) => self == Self::SignExt8,
-            (2, false) => matches!(self, Self::ZeroExt16 | Self::ZeroExt8),
-            (2, true) => matches!(self, Self::SignExt16 | Self::SignExt8 | Self::ZeroExt8),
-            _ => true,
-        }
-    }
-}
-
-fn is_low_arm_reg(r: &str) -> bool {
-    matches!(r, "r0" | "r1" | "r2" | "r3" | "r4" | "r5" | "r6" | "r7")
-}
-
-#[derive(Clone, Copy)]
-struct CachedVal {
-    reg_idx: u8,
-    sz: u16,
-    in_ram: bool,
-    ext: ValExt,
-}
-
-#[derive(Clone, Copy)]
-struct DstTarget {
-    reg: &'static str,
-    reg_idx: Option<u8>,
-    needs_ram: bool,
-}
-
-#[derive(Default)]
-struct BlockRegState {
-    /// Remaining uses in the current block for block-local scalar SSA values.
-    local_rem: HashMap<ValueId, usize>,
-    /// Total uses in the current block for all values (for read-through caching).
-    bb_uses: HashMap<ValueId, usize>,
-    /// Currently cached ValueId -> register slot.
-    val_to_reg: HashMap<ValueId, CachedVal>,
-    /// Zero-instruction aliases from a block-local `LoadLocal` dst directly to the
-    /// callee-saved register holding its `LocalSlot` (#270).
-    alias_to_fn_reg: HashMap<ValueId, &'static str>,
-    /// Currently held ValueId per pool register (0..7).
-    reg_owner: [Option<ValueId>; 7],
-    /// Active pool size (4 for ISR using already-saved r4-r7; 7 for normal functions).
-    pool_len: usize,
-    /// Bitmask of pool indices reserved for function-wide cross-block regalloc (#270).
-    cb_pool_mask: u8,
-    /// Bitmask of pool registers used anywhere in the current function.
-    fn_used_mask: u8,
-}
-
-impl BlockRegState {
-    fn reset_block(&mut self) {
-        self.local_rem.clear();
-        self.bb_uses.clear();
-        self.val_to_reg.clear();
-        self.alias_to_fn_reg.clear();
-        self.reg_owner = [None; 7];
-    }
-
-    fn free_reg(&mut self, reg_idx: u8) {
-        if let Some(vid) = self.reg_owner[reg_idx as usize].take() {
-            self.val_to_reg.remove(&vid);
-        }
-    }
-
-    fn alloc_reg(&mut self) -> Option<u8> {
-        for i in 0..self.pool_len {
-            if (self.cb_pool_mask & (1 << i)) == 0 && self.reg_owner[i].is_none() {
-                return Some(i as u8);
-            }
-        }
-        // Evict a read-through cached value that already lives in RAM (0-cost eviction).
-        for i in 0..self.pool_len {
-            if (self.cb_pool_mask & (1 << i)) == 0
-                && let Some(vid) = self.reg_owner[i]
-                && self.val_to_reg.get(&vid).is_some_and(|c| c.in_ram)
-            {
-                self.free_reg(i as u8);
-                return Some(i as u8);
-            }
-        }
-        None
-    }
-}
 
 struct Codegen<'a> {
     program: &'a IrProgram,
@@ -667,8 +544,33 @@ impl<'a> Codegen<'a> {
         false
     }
 
+    pub(super) fn evict_reg_if_live(
+        &mut self,
+        fid: u32,
+        reg_idx: usize,
+        keep_val: Option<ValueId>,
+    ) {
+        if let Some(vid) = self.reg.reg_owner[reg_idx]
+            && Some(vid) != keep_val
+        {
+            self.reg.reg_owner[reg_idx] = None;
+            if let Some(c) = self.reg.val_to_reg.remove(&vid)
+                && !c.in_ram
+            {
+                let addr = self.val_addr(fid, vid);
+                let src = ARM_REG_POOL[c.reg_idx as usize];
+                self.emit_store_reg(src, addr, c.sz);
+            }
+        }
+    }
+
+    pub(super) fn flush_caller_saved_regs(&mut self, fid: u32) {
+        self.evict_reg_if_live(fid, ARM_R3_IDX, None);
+        self.evict_reg_if_live(fid, ARM_R2_IDX, None);
+    }
+
     fn flush_regs_to_ram(&mut self, fid: u32) {
-        for i in 0..self.reg.pool_len {
+        for i in 0..ARM_REG_POOL.len() {
             if let Some(vid) = self.reg.reg_owner[i].take()
                 && let Some(c) = self.reg.val_to_reg.remove(&vid)
                 && !c.in_ram
@@ -1068,7 +970,10 @@ impl<'a> Codegen<'a> {
                                 .chain(dst.iter().map(|(r, _, _)| r.as_str()))
                                 .chain(cs.iter().map(String::as_str))
                             {
-                                if let Some(idx) = ARM_REG_POOL.iter().position(|&p| p == r) {
+                                if let Some(idx) = ARM_REG_POOL[..ARM_CALLEE_SAVED_COUNT]
+                                    .iter()
+                                    .position(|&p| p == r)
+                                {
                                     asm_clob_mask |= 1 << idx;
                                 }
                             }
@@ -1090,16 +995,16 @@ impl<'a> Codegen<'a> {
 
         // Emit body into a temporary buffer so we only push/pop pool registers actually used.
         let saved_asm = std::mem::take(&mut self.asm);
-        self.reg.pool_len = if is_isr { 4 } else { ARM_REG_POOL.len() };
+        self.reg.pool_len = if is_isr { 4 } else { ARM_CALLEE_SAVED_COUNT };
         self.reg.cb_pool_mask = 0;
         self.reg.fn_used_mask = 0;
 
-        // Function-wide cross-block register allocation into callee-saved `r4..r8, r10..r11` (#270).
-        // Keep at least 2 pool registers available for intra-block SSA temporaries.
+        // Cross-block regalloc into callee-saved `r4..r8, r10..r11` (#270, #278):
+        // with caller-saved `r3`/`r2` handling intra-block temps, all callee-saved regs can serve loops.
         let avail_cb_indices: Vec<usize> = (0..self.reg.pool_len)
             .filter(|&i| (asm_clob_mask & (1 << i)) == 0)
             .collect();
-        let max_cb_regs = avail_cb_indices.len().saturating_sub(2) as u8;
+        let max_cb_regs = avail_cb_indices.len() as u8;
         let mut fn_val_sizes: HashMap<ValueId, u16> = HashMap::new();
         for (&(v_fid, vid), &sz) in &self.layout.val_sizes {
             if v_fid == fid && !must_be_in_ram.contains(&vid) {
@@ -1364,7 +1269,12 @@ impl<'a> Codegen<'a> {
                         let sz = type_size(self.program, ty);
                         let b_sz = self.val_size(fid, base);
                         let idx_sz = self.val_size(fid, index);
-                        let base_r = self.read_val_reg("r1", fid, base, b_sz, false);
+                        let mut base_r = self.read_val_reg("r1", fid, base, b_sz, false);
+                        if base_r == "r2" {
+                            let _ = writeln!(self.asm, "    mov r1, r2");
+                            base_r = "r1";
+                        }
+                        self.evict_reg_if_live(fid, ARM_R2_IDX, Some(index));
                         let idx_r = self.read_val_reg("r2", fid, index, idx_sz, false);
                         let dst_t = self.alloc_dst_reg(*dst, sz, "r0");
                         let dr = dst_t.reg;
@@ -1392,7 +1302,12 @@ impl<'a> Codegen<'a> {
                         let sz = type_size(self.program, ty);
                         let b_sz = self.val_size(fid, base);
                         let idx_sz = self.val_size(fid, index);
-                        let base_r = self.read_val_reg("r1", fid, base, b_sz, false);
+                        let mut base_r = self.read_val_reg("r1", fid, base, b_sz, false);
+                        if base_r == "r2" {
+                            let _ = writeln!(self.asm, "    mov r1, r2");
+                            base_r = "r1";
+                        }
+                        self.evict_reg_if_live(fid, ARM_R2_IDX, Some(index));
                         let idx_r = self.read_val_reg("r2", fid, index, idx_sz, false);
                         let val_r = self.read_val_reg_raw("r0", fid, *val, sz);
                         let mn = match sz {
@@ -1440,7 +1355,7 @@ impl<'a> Codegen<'a> {
             self.asm.push_str(&body);
         } else {
             let mut push_regs: Vec<&str> = Vec::new();
-            for (i, &r) in ARM_REG_POOL.iter().enumerate() {
+            for (i, &r) in ARM_REG_POOL[..ARM_CALLEE_SAVED_COUNT].iter().enumerate() {
                 if (self.reg.fn_used_mask & (1 << i)) != 0 {
                     push_regs.push(r);
                 }
@@ -1927,6 +1842,7 @@ impl<'a> Codegen<'a> {
                     let _ = writeln!(self.asm, "    {mn} {dr}, [{addr_r}, #0]");
                     self.commit_dst_reg(dst_t, fid, *dst, sz, ValExt::from_load(sz, false));
                 } else {
+                    self.flush_caller_saved_regs(fid);
                     self.emit_load_val("r1", fid, *addr, 4, false);
                     let d = self.val_addr(fid, *dst);
                     let lp = self.fresh_lbl("ldp_lp");
@@ -1954,6 +1870,7 @@ impl<'a> Codegen<'a> {
                     };
                     let _ = writeln!(self.asm, "    {mn} {val_r}, [{addr_r}, #0]");
                 } else {
+                    self.flush_caller_saved_regs(fid);
                     self.emit_load_val("r1", fid, *addr, 4, false);
                     let v = self.val_addr(fid, *val);
                     let lp = self.fresh_lbl("stp_lp");
@@ -1974,6 +1891,7 @@ impl<'a> Codegen<'a> {
                 src_addr,
                 len,
             } => {
+                self.flush_caller_saved_regs(fid);
                 if *len > 0 {
                     let lp = self.fresh_lbl("mcpy_lp");
                     let dn = self.fresh_lbl("mcpy_dn");
@@ -1990,6 +1908,7 @@ impl<'a> Codegen<'a> {
                 }
             }
             IrInst::MemSet { dst_addr, val, len } => {
+                self.flush_caller_saved_regs(fid);
                 if *len > 0 {
                     let lp = self.fresh_lbl("mset_lp");
                     let dn = self.fresh_lbl("mset_dn");
@@ -2010,6 +1929,7 @@ impl<'a> Codegen<'a> {
                 elem_size,
                 count,
             } => {
+                self.flush_caller_saved_regs(fid);
                 if *count > 1 && *elem_size > 0 {
                     let total = (*elem_size as u32) * (*count as u32 - 1);
                     let lp = self.fresh_lbl("mfill_lp");
@@ -2093,6 +2013,7 @@ impl<'a> Codegen<'a> {
                 self.emit_binop(fid, *dst, *op, ty, *lhs, *rhs);
             }
             IrInst::Call { dst, func, args } => {
+                self.flush_caller_saved_regs(fid);
                 let callee = &self.program.functions[*func as usize];
                 let reg_n = self.reg_param_count(*func).min(args.len());
                 // Copy overflow / non-scalar args to callee RAM slots first while r0-r3 are free.
@@ -2145,6 +2066,7 @@ impl<'a> Codegen<'a> {
                 ..
             } => {
                 self.r12_global_base = None;
+                self.flush_regs_to_ram(fid);
                 let m = &self.program.machines[*machine_id as usize];
                 let tag_off = m.tag_offset;
                 let payload_off = m.payload_offset;
@@ -2235,6 +2157,7 @@ impl<'a> Codegen<'a> {
                 args,
             } => {
                 self.r12_global_base = None;
+                self.flush_regs_to_ram(fid);
                 let m = &self.program.machines[*machine_id as usize];
                 let tag_off = m.tag_offset;
                 let p = self.val_addr(fid, *machine_addr);

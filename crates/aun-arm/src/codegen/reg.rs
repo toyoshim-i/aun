@@ -1,0 +1,149 @@
+use aun_ir::ValueId;
+use std::collections::HashMap;
+
+/// Pool of registers available for register allocation:
+/// - `0..7` (`r4..r8, r10, r11`): callee-saved, eligible for both cross-block (`cb_alloc`)
+///   and intra-block allocation; pushed/popped in prologue/epilogue when used.
+/// - `7..9` (`r3`, `r2`): caller-saved intra-block temporaries (#278), zero prologue cost,
+///   flushed to `[r9]` before calls/asm/byte-copy loops (and `r2` evicted before `r2`-using ops).
+pub(super) const ARM_CALLEE_SAVED_COUNT: usize = 7;
+pub(super) const ARM_R3_IDX: usize = 7;
+pub(super) const ARM_R2_IDX: usize = 8;
+pub(super) const ARM_REG_POOL: [&str; 9] = ["r4", "r5", "r6", "r7", "r8", "r10", "r11", "r3", "r2"];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ValExt {
+    Unknown,
+    ZeroExt8,
+    SignExt8,
+    ZeroExt16,
+    SignExt16,
+    Full,
+}
+
+impl ValExt {
+    pub(super) fn from_load(sz: u16, signed: bool) -> Self {
+        match (sz, signed) {
+            (1, false) => Self::ZeroExt8,
+            (1, true) => Self::SignExt8,
+            (2, false) => Self::ZeroExt16,
+            (2, true) => Self::SignExt16,
+            _ => Self::Full,
+        }
+    }
+
+    pub(super) fn from_const_u32(v: u32, sz: u16) -> Self {
+        match sz {
+            1 => Self::ZeroExt8,
+            2 => Self::ZeroExt16,
+            _ => {
+                if v <= 0xFF {
+                    Self::ZeroExt8
+                } else if v <= 0xFFFF {
+                    Self::ZeroExt16
+                } else {
+                    Self::Full
+                }
+            }
+        }
+    }
+
+    pub(super) fn satisfies(self, sz: u16, signed: bool) -> bool {
+        match (sz, signed) {
+            (1, false) => self == Self::ZeroExt8,
+            (1, true) => self == Self::SignExt8,
+            (2, false) => matches!(self, Self::ZeroExt16 | Self::ZeroExt8),
+            (2, true) => matches!(self, Self::SignExt16 | Self::SignExt8 | Self::ZeroExt8),
+            _ => true,
+        }
+    }
+}
+
+pub(super) fn is_low_arm_reg(r: &str) -> bool {
+    matches!(r, "r0" | "r1" | "r2" | "r3" | "r4" | "r5" | "r6" | "r7")
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct CachedVal {
+    pub(super) reg_idx: u8,
+    pub(super) sz: u16,
+    pub(super) in_ram: bool,
+    pub(super) ext: ValExt,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct DstTarget {
+    pub(super) reg: &'static str,
+    pub(super) reg_idx: Option<u8>,
+    pub(super) needs_ram: bool,
+}
+
+#[derive(Default)]
+pub(super) struct BlockRegState {
+    /// Remaining uses in the current block for block-local scalar SSA values.
+    pub(super) local_rem: HashMap<ValueId, usize>,
+    /// Total uses in the current block for all values (for read-through caching).
+    pub(super) bb_uses: HashMap<ValueId, usize>,
+    /// Currently cached ValueId -> register slot.
+    pub(super) val_to_reg: HashMap<ValueId, CachedVal>,
+    /// Zero-instruction aliases from a block-local `LoadLocal` dst directly to the
+    /// callee-saved register holding its `LocalSlot` (#270).
+    pub(super) alias_to_fn_reg: HashMap<ValueId, &'static str>,
+    /// Currently held ValueId per pool register (0..7 callee-saved, 7..9 caller-saved r3/r2).
+    pub(super) reg_owner: [Option<ValueId>; 9],
+    /// Active callee-saved pool size (4 for ISR using already-saved r4-r7; 7 for normal functions).
+    pub(super) pool_len: usize,
+    /// Bitmask of callee-saved pool indices (0..7) reserved for function-wide cross-block regalloc (#270).
+    pub(super) cb_pool_mask: u16,
+    /// Bitmask of callee-saved pool registers (0..7) used anywhere in the current function.
+    pub(super) fn_used_mask: u16,
+}
+
+impl BlockRegState {
+    pub(super) fn reset_block(&mut self) {
+        self.local_rem.clear();
+        self.bb_uses.clear();
+        self.val_to_reg.clear();
+        self.alias_to_fn_reg.clear();
+        self.reg_owner = [None; 9];
+    }
+
+    pub(super) fn free_reg(&mut self, reg_idx: u8) {
+        if let Some(vid) = self.reg_owner[reg_idx as usize].take() {
+            self.val_to_reg.remove(&vid);
+        }
+    }
+
+    pub(super) fn alloc_reg(&mut self) -> Option<u8> {
+        // Prefer caller-saved intra-block regs (r3, r2) first: zero prologue push/pop cost (#278).
+        for i in [ARM_R3_IDX, ARM_R2_IDX] {
+            if self.reg_owner[i].is_none() {
+                return Some(i as u8);
+            }
+        }
+        for i in 0..self.pool_len {
+            if (self.cb_pool_mask & (1 << i)) == 0 && self.reg_owner[i].is_none() {
+                return Some(i as u8);
+            }
+        }
+        // Evict a read-through cached value that already lives in RAM (0-cost eviction).
+        for i in [ARM_R3_IDX, ARM_R2_IDX] {
+            if let Some(vid) = self.reg_owner[i]
+                && self.val_to_reg.get(&vid).is_some_and(|c| c.in_ram)
+            {
+                self.free_reg(i as u8);
+                return Some(i as u8);
+            }
+        }
+        for i in 0..self.pool_len {
+            if (self.cb_pool_mask & (1 << i)) == 0
+                && let Some(vid) = self.reg_owner[i]
+                && self.val_to_reg.get(&vid).is_some_and(|c| c.in_ram)
+            {
+                self.free_reg(i as u8);
+                return Some(i as u8);
+            }
+        }
+        None
+    }
+}
