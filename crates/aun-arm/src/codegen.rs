@@ -225,6 +225,10 @@ struct Codegen<'a> {
     fn_slot_regs: HashMap<SlotId, &'static str>,
     /// Function-wide callee-saved register per promoted cross-block SSA `ValueId` (#270).
     fn_val_regs: HashMap<ValueId, &'static str>,
+    /// Intra-block `r12` global base address cache for nearby `AddrGlobal(Ram)` sharing (#275).
+    r12_global_base: Option<u32>,
+    /// RAM `AddrGlobal` addresses outside `r9` range in the current basic block (#275).
+    bb_ram_global_addrs: Vec<u32>,
 }
 
 impl<'a> Codegen<'a> {
@@ -239,6 +243,8 @@ impl<'a> Codegen<'a> {
             reg: BlockRegState::default(),
             fn_slot_regs: HashMap::new(),
             fn_val_regs: HashMap::new(),
+            r12_global_base: None,
+            bb_ram_global_addrs: Vec::new(),
         }
     }
 
@@ -315,7 +321,14 @@ impl<'a> Codegen<'a> {
         };
         if let Some(off) = self.frame_offset(addr) {
             let _ = writeln!(self.asm, "    {mn} {reg}, [r9, #{off}]");
+        } else if let Some(base) = self.r12_global_base
+            && addr >= base
+            && addr - base <= 4095
+        {
+            let off = addr - base;
+            let _ = writeln!(self.asm, "    {mn} {reg}, [r12, #{off}]");
         } else {
+            self.r12_global_base = None;
             self.emit_mov32("r12", addr);
             let _ = writeln!(self.asm, "    {mn} {reg}, [r12, #0]");
         }
@@ -329,7 +342,14 @@ impl<'a> Codegen<'a> {
         };
         if let Some(off) = self.frame_offset(addr) {
             let _ = writeln!(self.asm, "    {mn} {reg}, [r9, #{off}]");
+        } else if let Some(base) = self.r12_global_base
+            && addr >= base
+            && addr - base <= 4095
+        {
+            let off = addr - base;
+            let _ = writeln!(self.asm, "    {mn} {reg}, [r12, #{off}]");
         } else {
+            self.r12_global_base = None;
             self.emit_mov32("r12", addr);
             let _ = writeln!(self.asm, "    {mn} {reg}, [r12, #0]");
         }
@@ -618,6 +638,7 @@ impl<'a> Codegen<'a> {
     }
 
     fn emit_call_fn(&mut self, caller_space: CodeSpace, target_fid: u32) {
+        self.r12_global_base = None;
         let callee_space = self.layout.fn_code_space[target_fid as usize];
         let target = fn_label(self.program, target_fid);
         if caller_space == callee_space {
@@ -631,6 +652,7 @@ impl<'a> Codegen<'a> {
     }
 
     fn emit_call_xip_helper(&mut self, caller_space: CodeSpace, helper: &str) {
+        self.r12_global_base = None;
         if caller_space == CodeSpace::Xip {
             let _ = writeln!(self.asm, "    bl {helper}");
         } else {
@@ -1045,6 +1067,16 @@ impl<'a> Codegen<'a> {
         for (bi, blk) in func.blocks.iter().enumerate() {
             let next_bb = func.blocks.get(bi + 1).map(|b| b.id);
             self.reg.reset_block();
+            self.r12_global_base = None;
+            self.bb_ram_global_addrs.clear();
+            for inst in &blk.insts {
+                if let IrInst::AddrGlobal { global, .. } = inst
+                    && let GlobalLoc::Ram(a) = self.layout.global_locs[&(*global as usize)]
+                    && self.frame_offset(a).is_none()
+                {
+                    self.bb_ram_global_addrs.push(a);
+                }
+            }
             for inst in &blk.insts {
                 if matches!(inst, IrInst::Phi { .. }) {
                     continue;
@@ -1556,11 +1588,39 @@ impl<'a> Codegen<'a> {
             }
             IrInst::AddrGlobal { dst, global } => {
                 let dst_t = self.alloc_dst_reg(*dst, 4, "r0");
+                let dr = dst_t.reg;
                 match self.layout.global_locs[&(*global as usize)] {
-                    GlobalLoc::Ram(a) => self.emit_mov32(dst_t.reg, a),
-                    GlobalLoc::Rom(gid) => {
-                        self.emit_mov_sym(dst_t.reg, &format!("__aun_rom_g{gid}"))
+                    GlobalLoc::Ram(a) => {
+                        if let Some(off) = self.frame_offset(a) {
+                            if off == 0 {
+                                let _ = writeln!(self.asm, "    mov {dr}, r9");
+                            } else {
+                                let _ = writeln!(self.asm, "    add {dr}, r9, #{off}");
+                            }
+                        } else if let Some(base) = self.r12_global_base
+                            && a.abs_diff(base) <= 4095
+                        {
+                            if a == base {
+                                let _ = writeln!(self.asm, "    mov {dr}, r12");
+                            } else if a > base {
+                                let _ = writeln!(self.asm, "    add {dr}, r12, #{}", a - base);
+                            } else {
+                                let _ = writeln!(self.asm, "    sub {dr}, r12, #{}", base - a);
+                            }
+                        } else {
+                            self.emit_mov32(dr, a);
+                            let nearby = self
+                                .bb_ram_global_addrs
+                                .iter()
+                                .filter(|&&b| a.abs_diff(b) <= 4095)
+                                .count();
+                            if nearby >= 2 {
+                                let _ = writeln!(self.asm, "    mov r12, {dr}");
+                                self.r12_global_base = Some(a);
+                            }
+                        }
                     }
+                    GlobalLoc::Rom(gid) => self.emit_mov_sym(dr, &format!("__aun_rom_g{gid}")),
                 }
                 self.commit_dst_reg(dst_t, fid, *dst, 4, ValExt::Full);
             }
@@ -1885,6 +1945,7 @@ impl<'a> Codegen<'a> {
                 field_vals,
                 ..
             } => {
+                self.r12_global_base = None;
                 let m = &self.program.machines[*machine_id as usize];
                 let tag_off = m.tag_offset;
                 let payload_off = m.payload_offset;
@@ -1974,6 +2035,7 @@ impl<'a> Codegen<'a> {
                 machine_addr,
                 args,
             } => {
+                self.r12_global_base = None;
                 let m = &self.program.machines[*machine_id as usize];
                 let tag_off = m.tag_offset;
                 let p = self.val_addr(fid, *machine_addr);
@@ -2041,6 +2103,7 @@ impl<'a> Codegen<'a> {
                 dst,
                 clobbers,
             } => {
+                self.r12_global_base = None;
                 self.flush_regs_to_ram(fid);
                 // Ensure any callee-saved pool register touched by inline asm is saved in prologue.
                 for r in inputs
@@ -2314,30 +2377,25 @@ impl<'a> Codegen<'a> {
                 let l_sz = self.val_size(fid, lhs);
                 let lr = self.read_val_reg("r0", fid, lhs, l_sz, signed);
                 let rr = self.read_val_reg("r1", fid, rhs, l_sz, signed);
-                let br = match (op, signed) {
-                    (IrBinOp::Eq, _) => "beq",
-                    (IrBinOp::Ne, _) => "bne",
-                    (IrBinOp::Lt, false) => "blo",
-                    (IrBinOp::Le, false) => "bls",
-                    (IrBinOp::Gt, false) => "bhi",
-                    (IrBinOp::Ge, false) => "bhs",
-                    (IrBinOp::Lt, true) => "blt",
-                    (IrBinOp::Le, true) => "ble",
-                    (IrBinOp::Gt, true) => "bgt",
-                    (IrBinOp::Ge, true) => "bge",
+                let (cond, inv_cond) = match (op, signed) {
+                    (IrBinOp::Eq, _) => ("eq", "ne"),
+                    (IrBinOp::Ne, _) => ("ne", "eq"),
+                    (IrBinOp::Lt, false) => ("lo", "hs"),
+                    (IrBinOp::Le, false) => ("ls", "hi"),
+                    (IrBinOp::Gt, false) => ("hi", "ls"),
+                    (IrBinOp::Ge, false) => ("hs", "lo"),
+                    (IrBinOp::Lt, true) => ("lt", "ge"),
+                    (IrBinOp::Le, true) => ("le", "gt"),
+                    (IrBinOp::Gt, true) => ("gt", "le"),
+                    (IrBinOp::Ge, true) => ("ge", "lt"),
                     _ => unreachable!(),
                 };
-                let t_lbl = self.fresh_lbl("cmp_t");
-                let d_lbl = self.fresh_lbl("cmp_d");
                 let dst_t = self.alloc_dst_reg(dst, 1, "r0");
                 let dr = dst_t.reg;
                 let _ = writeln!(self.asm, "    cmp {lr}, {rr}");
-                let _ = writeln!(self.asm, "    {br} {t_lbl}");
-                self.emit_mov32(dr, 0);
-                let _ = writeln!(self.asm, "    b {d_lbl}");
-                let _ = writeln!(self.asm, "{t_lbl}:");
-                self.emit_mov32(dr, 1);
-                let _ = writeln!(self.asm, "{d_lbl}:");
+                let _ = writeln!(self.asm, "    ite {cond}");
+                let _ = writeln!(self.asm, "    mov{cond} {dr}, #1");
+                let _ = writeln!(self.asm, "    mov{inv_cond} {dr}, #0");
                 self.commit_dst_reg(dst_t, fid, dst, 1, ValExt::ZeroExt8);
             }
         }
@@ -2357,52 +2415,12 @@ fn prepare_arm_mir(program: &IrProgram, opts: &CompileOptions) -> aun_ir::pipeli
     aun_ir::pipeline::prepare(program, TargetArch::Arm, &prep)
 }
 
-/// Lightweight copy-elimination peephole (#267):
-/// - Drops self-moves (`mov rA, rA`).
-/// - Drops back-to-back ping-pong moves (`mov rB, rA` immediately followed by `mov rA, rB`).
-fn peephole_arm(asm: &str) -> String {
-    fn parse_mov(line: &str) -> Option<(&str, &str)> {
-        let t = line.trim();
-        let rest = t.strip_prefix("mov ")?;
-        let (dst, src) = rest.split_once(',')?;
-        let dst = dst.trim();
-        let src = src.trim();
-        if dst.starts_with('r') && src.starts_with('r') && !src.starts_with('#') {
-            Some((dst, src))
-        } else {
-            None
-        }
-    }
-
-    let mut out = String::with_capacity(asm.len());
-    let mut prev_mov: Option<(&str, &str)> = None;
-    for line in asm.lines() {
-        if let Some((dst, src)) = parse_mov(line) {
-            if dst == src {
-                continue;
-            }
-            if let Some((pdst, psrc)) = prev_mov
-                && pdst == src
-                && psrc == dst
-            {
-                continue;
-            }
-            prev_mov = Some((dst, src));
-        } else {
-            prev_mov = None;
-        }
-        out.push_str(line);
-        out.push('\n');
-    }
-    out
-}
-
 pub fn compile_arm(program: &IrProgram, opts: CompileOptions) -> Result<ArmOutput, String> {
     let prog = prepare_arm_mir(program, &opts);
     let layout = compute_layout(&prog)?;
     let mut cg = Codegen::new(&prog, &layout);
     cg.emit_program()?;
-    let asm_listing = peephole_arm(&cg.asm);
+    let asm_listing = crate::peephole::peephole_arm(&cg.asm);
 
     let uf2_cfg = if opts.emit_uf2 {
         Some(opts.uf2_config.unwrap_or(aun_link::Uf2Config::RP2350_ARM_S))

@@ -2419,56 +2419,12 @@ fn prepare_aarch64_mir(program: &IrProgram, opts: &CompileOptions) -> aun_ir::pi
     aun_ir::pipeline::prepare(program, TargetArch::Aarch64, &prep)
 }
 
-/// Lightweight copy-elimination peephole (#267):
-/// - Drops self-moves (`mov xA, xA` / `mov wA, wA`).
-/// - Drops back-to-back ping-pong moves (`mov A, B` immediately followed by `mov B, A`).
-fn peephole_aarch64(asm: &str) -> String {
-    fn parse_mov(line: &str) -> Option<(&str, &str)> {
-        let t = line.trim();
-        let rest = t.strip_prefix("mov ")?;
-        let (dst, src) = rest.split_once(',')?;
-        let dst = dst.trim();
-        let src = src.trim();
-        if (dst.starts_with('x') || dst.starts_with('w'))
-            && (src.starts_with('x') || src.starts_with('w'))
-            && !src.starts_with('#')
-        {
-            Some((dst, src))
-        } else {
-            None
-        }
-    }
-
-    let mut out = String::with_capacity(asm.len());
-    let mut prev_mov: Option<(&str, &str)> = None;
-    for line in asm.lines() {
-        if let Some((dst, src)) = parse_mov(line) {
-            if dst == src {
-                continue;
-            }
-            if let Some((pdst, psrc)) = prev_mov
-                && pdst == src
-                && psrc == dst
-            {
-                // `mov pdst, psrc` followed immediately by `mov psrc, pdst`: second is redundant.
-                continue;
-            }
-            prev_mov = Some((dst, src));
-        } else {
-            prev_mov = None;
-        }
-        out.push_str(line);
-        out.push('\n');
-    }
-    out
-}
-
 pub fn compile_aarch64(program: &IrProgram, opts: CompileOptions) -> Result<Aarch64Output, String> {
     let prog = prepare_aarch64_mir(program, &opts);
     let layout = compute_layout(&prog)?;
     let mut cg = Codegen::new(&prog, &layout, opts.dialect, opts.state_model);
     cg.emit_program()?;
-    let asm_listing = peephole_aarch64(&cg.asm);
+    let asm_listing = crate::peephole::peephole_aarch64(&cg.asm);
     let c_header = generate_c_header(&prog, &layout, opts.state_model, &opts.module_name);
 
     Ok(Aarch64Output {

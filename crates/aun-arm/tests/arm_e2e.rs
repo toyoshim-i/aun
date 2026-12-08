@@ -701,3 +701,102 @@ fn rp2350_e2e_addr_fn_and_sev_wfe_wfi_hints() {
         "xip_entry must reside in XipFlash: 0x{p_xip:08X}"
     );
 }
+
+#[test]
+fn rp2350_e2e_issue275_ite_bool_r12_global_sharing_and_no_immediate_spill_reload() {
+    let src = r#"
+        target pico2 : arm(cortex_m33) {
+            space XipFlash @ 0x10000000..0x103FFFFF;
+            space SramCode @ 0x20000000..0x2000FFFF;
+            space SramData @ 0x20010000..0x2007FFFF;
+            space ScratchX @ 0x20080000..0x20080FFF;
+            stack Msp      @ 0x20081000..0x20081FFF;
+        }
+
+        // Four nearby SoA arrays in SramData (outside ScratchX r9 frame range)
+        // to exercise intra-block r12 global base sharing.
+        static mut A: [i32; 8] @ 0x20011000;
+        static mut B: [i32; 8] @ 0x20011040;
+        static mut C: [i32; 8] @ 0x20011080;
+        static mut D: [i32; 8] @ 0x200110C0;
+        static mut OUT: [u32; 4] @ 0x20012000;
+
+        #[space(SramCode)]
+        #[inline(never)]
+        pub fn cmp_materialized(a: i32, b: i32, ua: u32, ub: u32) -> u32 {
+            let b0: u32 = (a < b) as u32;
+            let b1: u32 = ((a >= b) as u32) << 1u32;
+            let b2: u32 = ((ua > ub) as u32) << 2u32;
+            let b3: u32 = ((ua == ub) as u32) << 3u32;
+            return b0 | b1 | b2 | b3;
+        }
+
+        #[space(SramCode)]
+        #[inline(never)]
+        pub fn touch_soa(idx: u32, v: i32) -> i32 {
+            let i: u32 = idx & 7u32;
+            A[i] = v;
+            B[i] = v +% 1i32;
+            C[i] = v +% 2i32;
+            D[i] = v +% 3i32;
+            return A[i] +% B[i] +% C[i] +% D[i];
+        }
+
+        pub fn main() {
+            let m0: u32 = cmp_materialized(-5i32, 3i32, 10u32, 2u32);
+            let m1: u32 = cmp_materialized(7i32, 7i32, 4u32, 4u32);
+            let s: i32 = touch_soa(2u32, 10i32);
+            OUT[0] = m0;
+            OUT[1] = m1;
+            OUT[2] = s as u32;
+            OUT[3] = 0x2750_0275u32;
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front-end compile #275");
+    let out = compile_arm(&prog, CompileOptions::release()).expect("compile_arm #275");
+
+    // 1. Branchless ITE boolean materialization must be emitted.
+    assert!(
+        out.asm_listing.contains("    ite "),
+        "expected branchless Thumb-2 `ite` in ARM listing:\n{}",
+        out.asm_listing
+    );
+    // 2. Nearby SramData globals should share r12 base via `add ..., r12, #...`.
+    assert!(
+        out.asm_listing.contains(", r12, #"),
+        "expected r12 global base sharing (`add/sub ..., r12, #...`) in ARM listing:\n{}",
+        out.asm_listing
+    );
+    // 3. No immediate `str rX, [r9, #off]` followed directly by `ldr rY, [r9, #off]`.
+    let lines: Vec<&str> = out.asm_listing.lines().map(str::trim).collect();
+    for pair in lines.windows(2) {
+        if let Some(s_rest) = pair[0].strip_prefix("str ")
+            && let Some(l_rest) = pair[1].strip_prefix("ldr ")
+            && let Some((_, s_addr)) = s_rest.split_once(',')
+            && let Some((_, l_addr)) = l_rest.split_once(',')
+            && s_addr.trim().starts_with("[r9, #")
+        {
+            assert_ne!(
+                s_addr.trim(),
+                l_addr.trim(),
+                "found redundant immediate str->ldr reload on {}: `{}` / `{}`",
+                s_addr.trim(),
+                pair[0],
+                pair[1]
+            );
+        }
+    }
+
+    // 4. Execute in ThumbVm and verify exact runtime results.
+    let mut vm = ThumbVm::new();
+    vm.load_flash(&out.resident_bin);
+    let stop = vm.run(200_000);
+    assert!(matches!(stop, StopReason::HaltLoop(_)), "got {stop:?}");
+    // m0: (-5 < 3)=1, (-5 >= 3)=0, (10 > 2)=1, (10 == 2)=0 -> 1 | 4 = 5
+    assert_eq!(vm.read32(0x2001_2000), 5);
+    // m1: (7 < 7)=0, (7 >= 7)=1, (4 > 4)=0, (4 == 4)=1 -> 2 | 8 = 10
+    assert_eq!(vm.read32(0x2001_2004), 10);
+    // s: 10 + 11 + 12 + 13 = 46
+    assert_eq!(vm.read32(0x2001_2008), 46);
+    assert_eq!(vm.read32(0x2001_200C), 0x2750_0275);
+}

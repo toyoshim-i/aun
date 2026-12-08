@@ -24,6 +24,7 @@ pub struct ThumbVm {
     pub c: bool,
     pub v: bool,
     pub primask: bool,
+    pub it_state: u8,
     pub flash: Vec<u8>,
     pub sram: Vec<u8>,
     pub mmio: BTreeMap<u32, u32>,
@@ -41,6 +42,7 @@ impl ThumbVm {
             c: false,
             v: false,
             primask: false,
+            it_state: 0,
             flash: Vec::new(),
             // Poison SRAM with 0xA5 (like uninitialized silicon) so missing `.bss` zeroing is caught.
             sram: vec![0xA5u8; SRAM_SIZE],
@@ -251,33 +253,57 @@ impl ThumbVm {
 
             let hw1 = self.read16(pc);
             let is_t32 = (hw1 & 0xF800) >= 0xE800;
+            let in_it = self.it_state != 0;
+            let should_exec = if in_it {
+                let cur_cond = u16::from(self.it_state >> 4);
+                let run = self.cond_passed(cur_cond);
+                let next_low5 = ((self.it_state & 0x1F) << 1) & 0x1F;
+                self.it_state = if (next_low5 & 0x0F) == 0 {
+                    0
+                } else {
+                    (self.it_state & 0xE0) | next_low5
+                };
+                run
+            } else {
+                true
+            };
             if !is_t32 {
                 self.r[15] = pc.wrapping_add(2);
-                self.exec_t16(hw1, pc);
+                if should_exec {
+                    self.exec_t16(hw1, pc, in_it);
+                }
             } else {
                 let hw2 = self.read16(pc + 2);
                 self.r[15] = pc.wrapping_add(4);
-                let next = self.exec_t32(hw1, hw2, pc);
-                if next == Some(StopReason::HaltLoop(pc)) {
-                    return StopReason::HaltLoop(pc);
+                if should_exec {
+                    let next = self.exec_t32(hw1, hw2, pc);
+                    if next == Some(StopReason::HaltLoop(pc)) {
+                        return StopReason::HaltLoop(pc);
+                    }
                 }
             }
         }
         StopReason::StepLimit
     }
 
-    fn exec_t16(&mut self, hw: u16, _pc: u32) {
+    fn exec_t16(&mut self, hw: u16, _pc: u32, in_it: bool) {
         match hw {
             0xBF00 | 0xBF10 | 0xBF20 | 0xBF30 | 0xBF40 => {} // NOP / YIELD / WFE / WFI / SEV
-            0xB672 => self.primask = true,                   // CPSID i
-            0xB662 => self.primask = false,                  // CPSIE i
+            _ if (hw & 0xFF00) == 0xBF00 && (hw & 0x000F) != 0 => {
+                // T1 IT{x{y{z}}} firstcond
+                self.it_state = (hw & 0xFF) as u8;
+            }
+            0xB672 => self.primask = true,  // CPSID i
+            0xB662 => self.primask = false, // CPSIE i
             _ if (hw & 0xF800) == 0x2000 => {
-                // T1 MOVS Rd, #imm8
+                // T1 MOVS Rd, #imm8 (inside IT block: MOV<c> Rd, #imm8, does not update flags)
                 let rd = ((hw >> 8) & 7) as usize;
                 let imm8 = u32::from(hw & 0xFF);
                 self.r[rd] = imm8;
-                self.n = false;
-                self.z = imm8 == 0;
+                if !in_it {
+                    self.n = false;
+                    self.z = imm8 == 0;
+                }
             }
             _ if (hw & 0xFF00) == 0x4600 => {
                 // MOV Rd, Rm

@@ -317,6 +317,12 @@ fn encode_inst(
                 emit_t32(&mut out, 0xE8BD, mask);
             }
         }
+        "ITE" => {
+            let cond = cond_code(&o0.to_ascii_uppercase())
+                .ok_or_else(|| format!("ITE expects condition code, got `{o0}`"))?;
+            let mask = if (cond & 1) == 0 { 0x0C } else { 0x04 };
+            emit_hw(&mut out, 0xBF00 | (cond << 4) | mask);
+        }
         "BX" => {
             let rm = parse_reg(o0).ok_or_else(|| format!("BX expects register, got `{o0}`"))?;
             emit_hw(&mut out, 0x4700 | (rm << 3));
@@ -642,6 +648,26 @@ fn encode_inst(
                 let hw1 = 0xF000 | (s << 10) | (cond << 6) | imm6;
                 let hw2 = 0x8000 | (j1 << 13) | (j2 << 11) | imm11;
                 emit_t32(&mut out, hw1, hw2);
+            } else if let Some(cc_str) = base.strip_prefix("MOV")
+                && cond_code(cc_str).is_some()
+            {
+                let rd = parse_reg(o0).ok_or_else(|| format!("{base} expects Rd, got `{o0}`"))?;
+                let imm = eval_expr_opt(o1, pc, syms)
+                    .ok_or_else(|| format!("cannot resolve {base} imm `{o1}`"))?;
+                if rd < 8 && (0..=255).contains(&imm) {
+                    emit_hw(&mut out, 0x2000 | (rd << 8) | (imm as u16));
+                } else {
+                    let imm16 = imm as u16;
+                    let imm4 = (imm16 >> 12) & 0xF;
+                    let i = (imm16 >> 11) & 1;
+                    let imm3 = (imm16 >> 8) & 0x7;
+                    let imm8 = imm16 & 0xFF;
+                    emit_t32(
+                        &mut out,
+                        0xF240 | (i << 10) | imm4,
+                        (imm3 << 12) | (rd << 8) | imm8,
+                    );
+                }
             } else {
                 return Err(format!("unsupported ARM Thumb-2 mnemonic `{mnem}`"));
             }

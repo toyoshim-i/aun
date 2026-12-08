@@ -103,7 +103,7 @@ pub fn allocate_cross_block_regs(
         .map(|(i, b)| (b.id, i))
         .collect();
 
-    // 1. Compute per-block loop depth weight (1, 8, 64, 512, ...).
+    // 1. Compute per-block loop depth weight (10^depth: 1, 10, 100, 1000, ...).
     let mut loop_depth = vec![0u32; func.blocks.len()];
     for nl in cfg.natural_loops() {
         for &bb_id in &nl.body {
@@ -112,7 +112,7 @@ pub fn allocate_cross_block_regs(
             }
         }
     }
-    let bb_weight: Vec<u64> = loop_depth.iter().map(|&d| 1u64 << (d.min(5) * 3)).collect();
+    let bb_weight: Vec<u64> = loop_depth.iter().map(|&d| 10u64.pow(d.min(6))).collect();
 
     // 2. Identify escaped locals (address-taken via `AddrLocal`).
     let mut escaped: HashSet<SlotId> = HashSet::new();
@@ -141,6 +141,8 @@ pub fn allocate_cross_block_regs(
     let mut val_def_bb: HashMap<ValueId, BlockId> = HashMap::new();
     let mut val_is_cross_block: HashSet<ValueId> = HashSet::new();
     let mut val_weight: HashMap<ValueId, u64> = HashMap::new();
+    let mut addr_global_vals: HashSet<ValueId> = HashSet::new();
+    let mut val_max_use_depth: HashMap<ValueId, u32> = HashMap::new();
 
     for (bi, bb) in func.blocks.iter().enumerate() {
         let w = bb_weight[bi];
@@ -154,14 +156,21 @@ pub fn allocate_cross_block_regs(
                         slot_accesses[s] = slot_accesses[s].saturating_add(1);
                     }
                 }
+                IrInst::AddrGlobal { dst, .. } => {
+                    addr_global_vals.insert(*dst);
+                }
                 IrInst::Phi { dst, incoming, .. } => {
                     val_def_bb.insert(*dst, bb.id);
                     val_is_cross_block.insert(*dst);
                     *val_weight.entry(*dst).or_insert(0) += w;
                     for &(pred, v) in incoming {
                         val_is_cross_block.insert(v);
-                        let pw = bb_idx_by_id.get(&pred).map_or(1, |&pi| bb_weight[pi]);
+                        let (pw, pd) = bb_idx_by_id
+                            .get(&pred)
+                            .map_or((1, 0), |&pi| (bb_weight[pi], loop_depth[pi]));
                         *val_weight.entry(v).or_insert(0) += pw;
+                        let entry = val_max_use_depth.entry(v).or_insert(0);
+                        *entry = (*entry).max(pd).max(loop_depth[bi]);
                     }
                 }
                 _ => {}
@@ -177,12 +186,15 @@ pub fn allocate_cross_block_regs(
 
     for (bi, bb) in func.blocks.iter().enumerate() {
         let w = bb_weight[bi];
+        let d = loop_depth[bi];
         for inst in &bb.insts {
             if matches!(inst, IrInst::Phi { .. }) {
                 continue;
             }
             inst.for_each_use(|v| {
                 *val_weight.entry(v).or_insert(0) += w;
+                let entry = val_max_use_depth.entry(v).or_insert(0);
+                *entry = (*entry).max(d);
                 if val_def_bb.get(&v).copied() != Some(bb.id) {
                     val_is_cross_block.insert(v);
                 }
@@ -191,12 +203,16 @@ pub fn allocate_cross_block_regs(
         match bb.term {
             Terminator::Branch { cond, .. } => {
                 *val_weight.entry(cond).or_insert(0) += w;
+                let entry = val_max_use_depth.entry(cond).or_insert(0);
+                *entry = (*entry).max(d);
                 if val_def_bb.get(&cond).copied() != Some(bb.id) {
                     val_is_cross_block.insert(cond);
                 }
             }
             Terminator::Return(Some(v)) => {
                 *val_weight.entry(v).or_insert(0) += w;
+                let entry = val_max_use_depth.entry(v).or_insert(0);
+                *entry = (*entry).max(d);
                 if val_def_bb.get(&v).copied() != Some(bb.id) {
                     val_is_cross_block.insert(v);
                 }
@@ -222,7 +238,7 @@ pub fn allocate_cross_block_regs(
         if !is_scalar_size(sz, max_scalar_bytes) {
             continue;
         }
-        if slot_accesses[s] < 2 && slot_weight[s] < 8 && slot_blocks[s].len() < 2 {
+        if slot_accesses[s] < 2 && slot_weight[s] < 10 && slot_blocks[s].len() < 2 {
             continue;
         }
         let id = objs.len();
@@ -244,9 +260,13 @@ pub fn allocate_cross_block_regs(
         if w < 2 {
             continue;
         }
+        // Cold depth-0 `AddrGlobal` setup values are cheap to rematerialize / reload;
+        // deprioritize them so inner-loop accumulators keep callee-saved registers (#275).
+        let is_cold_addr_global =
+            addr_global_vals.contains(&v) && val_max_use_depth.get(&v).copied().unwrap_or(0) == 0;
         let id = objs.len();
         objs.push(RegObj::Val(v));
-        obj_weight.push(w);
+        obj_weight.push(if is_cold_addr_global { 1 } else { w });
         val_to_obj.insert(v, id);
     }
 
@@ -693,5 +713,136 @@ mod tests {
         assert_ne!(r0, r2);
         assert_ne!(r1, r2);
         assert_eq!(alloc.num_used, 3);
+    }
+
+    #[test]
+    fn loop_depth_weighting_deprioritizes_cold_addr_global_for_inner_loop_slot() {
+        let u32t = IrType::Int(IntType::U32);
+        let mut prog = IrProgram::default();
+        prog.functions.push(IrFunction {
+            id: 0,
+            name: "cold_global_vs_loop_acc".into(),
+            param_count: 0,
+            is_pub: true,
+            inline_hint: Default::default(),
+            is_hot: false,
+            branch_hints: Default::default(),
+            locals: vec![LocalSlot {
+                id: 0,
+                name: "acc".into(),
+                ty: u32t.clone(),
+                mutable: true,
+            }],
+            ret_ty: u32t.clone(),
+            is_test: false,
+            expected_panic: None,
+            is_reentrant: false,
+            interrupt_source: None,
+            isr_using: None,
+            requires_banks: vec![],
+            requires_di: false,
+            overlay_state: None,
+            owner_state: None,
+            mock_target: None,
+            export_name: None,
+            cycle_budget: None,
+            loop_bounds: HashMap::new(),
+            blocks: vec![
+                // bb0 (depth 0): cold AddrGlobal(0) used across bb0 and bb2 (both depth 0)
+                BasicBlock {
+                    id: 0,
+                    insts: vec![
+                        IrInst::AddrGlobal { dst: 0, global: 0 },
+                        IrInst::ConstInt {
+                            dst: 1,
+                            ty: u32t.clone(),
+                            val: 0,
+                        },
+                        IrInst::StoreLocal {
+                            slot: 0,
+                            val: 1,
+                            ty: u32t.clone(),
+                        },
+                    ],
+                    term: Terminator::Goto(1),
+                },
+                // bb1 (depth 1 loop): updates slot 0 while cold AddrGlobal v0 is live across it
+                BasicBlock {
+                    id: 1,
+                    insts: vec![
+                        IrInst::LoadLocal {
+                            dst: 2,
+                            slot: 0,
+                            ty: u32t.clone(),
+                        },
+                        IrInst::ConstInt {
+                            dst: 3,
+                            ty: u32t.clone(),
+                            val: 1,
+                        },
+                        IrInst::BinOp {
+                            dst: 4,
+                            op: IrBinOp::Add,
+                            mode: ArithMode::Wrapping,
+                            ty: u32t.clone(),
+                            lhs: 2,
+                            rhs: 3,
+                            site_id: 0,
+                        },
+                        IrInst::StoreLocal {
+                            slot: 0,
+                            val: 4,
+                            ty: u32t.clone(),
+                        },
+                        IrInst::ConstInt {
+                            dst: 5,
+                            ty: u32t.clone(),
+                            val: 10,
+                        },
+                        IrInst::BinOp {
+                            dst: 6,
+                            op: IrBinOp::Lt,
+                            mode: ArithMode::Checked,
+                            ty: u32t.clone(),
+                            lhs: 4,
+                            rhs: 5,
+                            site_id: 0,
+                        },
+                    ],
+                    term: Terminator::Branch {
+                        cond: 6,
+                        then_bb: 1,
+                        else_bb: 2,
+                    },
+                },
+                // bb2 (depth 0): uses both cold AddrGlobal v0 and loop acc slot 0
+                BasicBlock {
+                    id: 2,
+                    insts: vec![
+                        IrInst::LoadLocal {
+                            dst: 7,
+                            slot: 0,
+                            ty: u32t.clone(),
+                        },
+                        IrInst::BinOp {
+                            dst: 8,
+                            op: IrBinOp::Add,
+                            mode: ArithMode::Wrapping,
+                            ty: u32t.clone(),
+                            lhs: 0,
+                            rhs: 7,
+                            site_id: 0,
+                        },
+                    ],
+                    term: Terminator::Return(Some(8)),
+                },
+            ],
+            next_val: 9,
+        });
+        let val_sizes: HashMap<ValueId, u16> = (0..9).map(|v| (v, 4)).collect();
+        // With only 1 register available, the inner-loop accumulator slot 0 must win over cold AddrGlobal v0.
+        let alloc = allocate_cross_block_regs(&prog, &prog.functions[0], &val_sizes, 4, 1);
+        assert_eq!(alloc.slot_regs.get(&0), Some(&0));
+        assert!(!alloc.val_regs.contains_key(&0));
     }
 }
