@@ -1198,28 +1198,7 @@ impl<'a> Codegen<'a> {
             }
 
             // Fuse trailing comparison BinOp directly into `Terminator::Branch` (#265).
-            let fused_cmp = if let Terminator::Branch { cond, .. } = blk.term
-                && let Some(IrInst::BinOp {
-                    dst,
-                    op:
-                        op @ (IrBinOp::Eq
-                        | IrBinOp::Ne
-                        | IrBinOp::Lt
-                        | IrBinOp::Le
-                        | IrBinOp::Gt
-                        | IrBinOp::Ge),
-                    ty,
-                    lhs,
-                    rhs,
-                    ..
-                }) = blk.insts.last()
-                && *dst == cond
-                && total_uses.get(dst).copied().unwrap_or(0) == 1
-            {
-                Some((*op, ty, *lhs, *rhs))
-            } else {
-                None
-            };
+            let fused_cmp = aun_ir::regalloc::detect_fused_cmp_branch(blk, &total_uses);
             let emit_end = if fused_cmp.is_some() {
                 blk.insts.len() - 1
             } else {
@@ -1239,40 +1218,19 @@ impl<'a> Codegen<'a> {
                     && matches!(type_size(self.program, ty), 1 | 2 | 4)
                     && self.reg.local_rem.contains_key(dst)
                     && !self.fn_val_regs.contains_key(dst)
+                    && aun_ir::regalloc::can_alias_load_local_to_fn_reg(
+                        blk,
+                        ii,
+                        *dst,
+                        *slot,
+                        fn_r,
+                        &self.fn_slot_regs,
+                        &self.fn_val_regs,
+                    )
                 {
-                    let mut last_use = 0usize;
-                    let mut next_clobber = usize::MAX;
-                    for (jj, inst2) in blk.insts.iter().enumerate().skip(ii + 1) {
-                        if inst2.uses_val(*dst) {
-                            last_use = jj;
-                        }
-                        if next_clobber == usize::MAX {
-                            let clobbers_fn_r = match inst2 {
-                                IrInst::StoreLocal { slot: s, .. } => {
-                                    s == slot || self.fn_slot_regs.get(s) == Some(&fn_r)
-                                }
-                                _ => inst2
-                                    .dst()
-                                    .is_some_and(|d| self.fn_val_regs.get(&d) == Some(&fn_r)),
-                            };
-                            if clobbers_fn_r {
-                                next_clobber = jj;
-                            }
-                        }
-                    }
-                    let used_in_term = match blk.term {
-                        Terminator::Branch { cond, .. } => cond == *dst,
-                        Terminator::Return(Some(v)) => v == *dst,
-                        _ => false,
-                    };
-                    if used_in_term {
-                        last_use = blk.insts.len();
-                    }
-                    if last_use < next_clobber {
-                        self.reg.alias_to_fn_reg.insert(*dst, fn_r);
-                        ii += 1;
-                        continue;
-                    }
+                    self.reg.alias_to_fn_reg.insert(*dst, fn_r);
+                    ii += 1;
+                    continue;
                 }
                 // Zero-instruction alias for same-width identity `Cast` (e.g. `i32 as u32`)
                 // whose sole use is the immediately following instruction (#276).
@@ -1351,7 +1309,7 @@ impl<'a> Codegen<'a> {
                             let idx_sz = self.val_size(fid, *index);
                             let base_r = self.read_val_reg("r1", fid, *base, b_sz, false);
                             let idx_r = self.read_val_reg("r2", fid, *index, idx_sz, false);
-                            let val_r = self.read_val_reg("r0", fid, *val, sz, false);
+                            let val_r = self.read_val_reg_raw("r0", fid, *val, sz);
                             let mn = match sz {
                                 1 => "strb",
                                 2 => "strh",

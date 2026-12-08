@@ -768,10 +768,10 @@ pub(super) fn simplify_insts_and_branches(func: &mut IrFunction) -> bool {
                 }
                 IrInst::Cast {
                     dst,
-                    from_ty: IrType::Bool,
-                    to_ty: IrType::Bool,
+                    from_ty,
+                    to_ty,
                     val,
-                } => {
+                } if from_ty == to_ty => {
                     remap.insert(*dst, *val);
                     drop[ii] = true;
                     changed = true;

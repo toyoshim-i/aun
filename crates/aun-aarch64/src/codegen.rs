@@ -10,6 +10,8 @@ use aun_ir::{
 use std::collections::HashMap;
 use std::fmt::Write;
 
+mod binop;
+
 /// Target assembly dialect (OS / object format — independent of the CPU ISA).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AsmDialect {
@@ -238,6 +240,8 @@ struct Codegen<'a> {
     fn_slot_regs: HashMap<SlotId, u8>,
     /// Function-wide callee-saved register (`20..=28`) per promoted cross-block SSA `ValueId` (#270).
     fn_val_regs: HashMap<ValueId, u8>,
+    /// Function-wide scalar integer/bool constants (`dst -> (masked_u64, sz)`) folded on demand (#276).
+    fn_consts: HashMap<ValueId, (u64, u16)>,
     /// Number of callee-saved registers (`0..=9`) saved/restored in the current function.
     fn_callee_saved_count: u8,
 }
@@ -259,6 +263,7 @@ impl<'a> Codegen<'a> {
             reg: BlockRegState::default(),
             fn_slot_regs: HashMap::new(),
             fn_val_regs: HashMap::new(),
+            fn_consts: HashMap::new(),
             fn_callee_saved_count: 0,
         }
     }
@@ -651,7 +656,27 @@ impl<'a> Codegen<'a> {
         Ok(())
     }
 
+    fn const_val_ext(&self, v: ValueId, sz: u16, signed: bool) -> Option<u64> {
+        let &(raw, _) = self.fn_consts.get(&v)?;
+        Some(match (sz, signed) {
+            (1, true) => (raw as u8 as i8 as i32 as u32) as u64,
+            (1, false) => raw & 0xFF,
+            (2, true) => (raw as u16 as i16 as i32 as u32) as u64,
+            (2, false) => raw & 0xFFFF,
+            (4, _) => raw & 0xFFFF_FFFF,
+            _ => raw,
+        })
+    }
+
     fn emit_load_val(&mut self, dst_num: u8, fid: u32, v: ValueId, sz: u16, signed: bool) {
+        if let Some(c) = self.const_val_ext(v, sz, signed) {
+            if sz == 8 {
+                self.emit_mov_u64(&format!("x{dst_num}"), c);
+            } else {
+                self.emit_mov_u32(&format!("w{dst_num}"), c as u32);
+            }
+            return;
+        }
         if let Some(c) = self.reg.val_to_reg.get(&v).copied() {
             let r = AARCH64_REG_POOL[c.pool_idx as usize];
             if c.ext.satisfies(sz, signed) {
@@ -742,6 +767,14 @@ impl<'a> Codegen<'a> {
     /// Uses `v`'s allocated pool register directly when already properly extended,
     /// avoiding `mov` ping-pong and redundant `uxtb`/`uxth` (#267).
     fn read_val_reg(&mut self, fallback: u8, fid: u32, v: ValueId, sz: u16, signed: bool) -> u8 {
+        if let Some(c) = self.const_val_ext(v, sz, signed) {
+            if sz == 8 {
+                self.emit_mov_u64(&format!("x{fallback}"), c);
+            } else {
+                self.emit_mov_u32(&format!("w{fallback}"), c as u32);
+            }
+            return fallback;
+        }
         if let Some(c) = self.reg.val_to_reg.get(&v).copied() {
             let r = AARCH64_REG_POOL[c.pool_idx as usize];
             let out_reg = if c.ext.satisfies(sz, signed) {
@@ -807,6 +840,45 @@ impl<'a> Codegen<'a> {
         }
         let off = self.val_off(fid, v);
         self.emit_load_state(fallback, off, sz, signed);
+        if let Some(rem) = self.reg.local_rem.get_mut(&v) {
+            *rem = rem.saturating_sub(1);
+        }
+        fallback
+    }
+
+    /// Return a register number holding the low `sz` bytes of `v` without sign/zero extension (#276).
+    fn read_val_reg_raw(&mut self, fallback: u8, fid: u32, v: ValueId, sz: u16) -> u8 {
+        if let Some(&(c, _)) = self.fn_consts.get(&v) {
+            if sz == 8 {
+                self.emit_mov_u64(&format!("x{fallback}"), c);
+            } else {
+                self.emit_mov_u32(&format!("w{fallback}"), c as u32);
+            }
+            return fallback;
+        }
+        if let Some(c) = self.reg.val_to_reg.get(&v).copied() {
+            let r = AARCH64_REG_POOL[c.pool_idx as usize];
+            if let Some(rem) = self.reg.local_rem.get_mut(&v) {
+                *rem = rem.saturating_sub(1);
+                if *rem == 0 {
+                    self.reg.free_slot(c.pool_idx);
+                }
+            }
+            return r;
+        }
+        if let Some(&r) = self
+            .reg
+            .alias_to_fn_reg
+            .get(&v)
+            .or_else(|| self.fn_val_regs.get(&v))
+        {
+            if let Some(rem) = self.reg.local_rem.get_mut(&v) {
+                *rem = rem.saturating_sub(1);
+            }
+            return r;
+        }
+        let off = self.val_off(fid, v);
+        self.emit_load_state(fallback, off, sz, false);
         if let Some(rem) = self.reg.local_rem.get_mut(&v) {
             *rem = rem.saturating_sub(1);
         }
@@ -1078,6 +1150,7 @@ impl<'a> Codegen<'a> {
                     .insert(vid, AARCH64_CALLEE_POOL[c as usize]);
             }
         }
+        self.fn_consts = aun_ir::regalloc::collect_fn_consts(self.program, f, 8, &must_be_in_ram);
         self.fn_callee_saved_count = cb_alloc.num_used;
 
         let save_pairs = u32::from(self.fn_callee_saved_count).div_ceil(2);
@@ -1157,28 +1230,7 @@ impl<'a> Codegen<'a> {
             }
 
             // Fuse trailing comparison BinOp directly into `Terminator::Branch` (#265).
-            let fused_cmp = if let Terminator::Branch { cond, .. } = bb.term
-                && let Some(IrInst::BinOp {
-                    dst,
-                    op:
-                        op @ (IrBinOp::Eq
-                        | IrBinOp::Ne
-                        | IrBinOp::Lt
-                        | IrBinOp::Le
-                        | IrBinOp::Gt
-                        | IrBinOp::Ge),
-                    ty,
-                    lhs,
-                    rhs,
-                    ..
-                }) = bb.insts.last()
-                && *dst == cond
-                && total_uses.get(dst).copied().unwrap_or(0) == 1
-            {
-                Some((*op, ty, *lhs, *rhs))
-            } else {
-                None
-            };
+            let fused_cmp = aun_ir::regalloc::detect_fused_cmp_branch(bb, &total_uses);
             let emit_end = if fused_cmp.is_some() {
                 bb.insts.len() - 1
             } else {
@@ -1197,40 +1249,45 @@ impl<'a> Codegen<'a> {
                     && matches!(type_size(self.program, ty), 1 | 2 | 4 | 8)
                     && self.reg.local_rem.contains_key(dst)
                     && !self.fn_val_regs.contains_key(dst)
+                    && aun_ir::regalloc::can_alias_load_local_to_fn_reg(
+                        bb,
+                        ii,
+                        *dst,
+                        *slot,
+                        fn_r,
+                        &self.fn_slot_regs,
+                        &self.fn_val_regs,
+                    )
                 {
-                    let mut last_use = 0usize;
-                    let mut next_clobber = usize::MAX;
-                    for (jj, inst2) in bb.insts.iter().enumerate().skip(ii + 1) {
-                        if inst2.uses_val(*dst) {
-                            last_use = jj;
-                        }
-                        if next_clobber == usize::MAX {
-                            let clobbers_fn_r = match inst2 {
-                                IrInst::StoreLocal { slot: s, .. } => {
-                                    s == slot || self.fn_slot_regs.get(s) == Some(&fn_r)
-                                }
-                                _ => inst2
-                                    .dst()
-                                    .is_some_and(|d| self.fn_val_regs.get(&d) == Some(&fn_r)),
-                            };
-                            if clobbers_fn_r {
-                                next_clobber = jj;
-                            }
-                        }
-                    }
-                    let used_in_term = match bb.term {
-                        Terminator::Branch { cond, .. } => cond == *dst,
-                        Terminator::Return(Some(v)) => v == *dst,
-                        _ => false,
-                    };
-                    if used_in_term {
-                        last_use = bb.insts.len();
-                    }
-                    if last_use < next_clobber {
-                        self.reg.alias_to_fn_reg.insert(*dst, fn_r);
-                        ii += 1;
-                        continue;
-                    }
+                    self.reg.alias_to_fn_reg.insert(*dst, fn_r);
+                    ii += 1;
+                    continue;
+                }
+                // Zero-instruction alias for same-width identity `Cast` whose sole use is
+                // the immediately following instruction (#276).
+                if ii + 1 < emit_end
+                    && let IrInst::Cast {
+                        dst,
+                        val,
+                        from_ty,
+                        to_ty,
+                    } = &bb.insts[ii]
+                    && !matches!(from_ty, IrType::Fixed { .. })
+                    && !matches!(to_ty, IrType::Fixed { .. })
+                    && type_size(self.program, from_ty) == type_size(self.program, to_ty)
+                    && matches!(type_size(self.program, to_ty), 1 | 2 | 4 | 8)
+                    && total_uses.get(dst).copied().unwrap_or(0) == 1
+                    && !self.fn_val_regs.contains_key(dst)
+                    && bb.insts[ii + 1].uses_val(*dst)
+                    && let Some(&fn_r) = self
+                        .reg
+                        .alias_to_fn_reg
+                        .get(val)
+                        .or_else(|| self.fn_val_regs.get(val))
+                {
+                    self.reg.alias_to_fn_reg.insert(*dst, fn_r);
+                    ii += 1;
+                    continue;
                 }
                 // Fuse `IndexAddr` + immediately following `LoadPtr`/`StorePtr` (#266).
                 if ii + 1 < emit_end
@@ -1342,8 +1399,24 @@ impl<'a> Codegen<'a> {
         // 3. Load all `RAM -> Reg` destinations last (all reg sources have been read).
         let mut reg_to_reg: Vec<(u8, u8, u16)> = Vec::new();
         let mut ram_to_reg: Vec<(u8, u32, u16)> = Vec::new();
+        let mut const_to_reg: Vec<(u8, u64, u16)> = Vec::new();
         for &(dst_v, src_v, sz) in copies {
             let dst_reg = self.fn_val_regs.get(&dst_v).copied();
+            if let Some(&(c, _)) = self.fn_consts.get(&src_v) {
+                match dst_reg {
+                    None => {
+                        let dst_off = self.val_off(fid, dst_v);
+                        if sz == 8 {
+                            self.emit_mov_u64("x0", c);
+                        } else {
+                            self.emit_mov_u32("w0", c as u32);
+                        }
+                        self.emit_store_state(0, dst_off, sz);
+                    }
+                    Some(dr) => const_to_reg.push((dr, c, sz)),
+                }
+                continue;
+            }
             let src_reg = self.fn_val_regs.get(&src_v).copied();
             match (dst_reg, src_reg) {
                 (None, None) => {
@@ -1395,6 +1468,13 @@ impl<'a> Codegen<'a> {
         for (dr, src_off, sz) in ram_to_reg {
             self.emit_load_state(dr, src_off, sz, false);
         }
+        for (dr, c, sz) in const_to_reg {
+            if sz == 8 {
+                self.emit_mov_u64(&format!("x{dr}"), c);
+            } else {
+                self.emit_mov_u32(&format!("w{dr}"), c as u32);
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1423,14 +1503,32 @@ impl<'a> Codegen<'a> {
                 let (br_true, br_false) = if let Some((op, ty, lhs, rhs)) = fused_cmp {
                     let signed = is_signed_ty(ty);
                     let l_sz = self.val_size(fid, lhs);
-                    let lr = self.read_val_reg(0, fid, lhs, l_sz, signed);
-                    let rr = self.read_val_reg(1, fid, rhs, l_sz, signed);
-                    if l_sz == 8 {
-                        let _ = writeln!(self.asm, "    cmp x{lr}, x{rr}");
+                    let pfx = if l_sz == 8 { "x" } else { "w" };
+                    let eff_op = if let Some(rc) =
+                        self.const_val_ext(rhs, l_sz, signed).filter(|&c| c <= 4095)
+                    {
+                        let lr = self.read_val_reg(0, fid, lhs, l_sz, signed);
+                        let _ = writeln!(self.asm, "    cmp {pfx}{lr}, #{rc}");
+                        op
+                    } else if let Some(lc) =
+                        self.const_val_ext(lhs, l_sz, signed).filter(|&c| c <= 4095)
+                    {
+                        let rr = self.read_val_reg(0, fid, rhs, l_sz, signed);
+                        let _ = writeln!(self.asm, "    cmp {pfx}{rr}, #{lc}");
+                        match op {
+                            IrBinOp::Lt => IrBinOp::Gt,
+                            IrBinOp::Le => IrBinOp::Ge,
+                            IrBinOp::Gt => IrBinOp::Lt,
+                            IrBinOp::Ge => IrBinOp::Le,
+                            other => other,
+                        }
                     } else {
-                        let _ = writeln!(self.asm, "    cmp w{lr}, w{rr}");
-                    }
-                    match (op, signed) {
+                        let lr = self.read_val_reg(0, fid, lhs, l_sz, signed);
+                        let rr = self.read_val_reg(1, fid, rhs, l_sz, signed);
+                        let _ = writeln!(self.asm, "    cmp {pfx}{lr}, {pfx}{rr}");
+                        op
+                    };
+                    match (eff_op, signed) {
                         (IrBinOp::Eq, _) => ("b.eq", "b.ne"),
                         (IrBinOp::Ne, _) => ("b.ne", "b.eq"),
                         (IrBinOp::Lt, false) => ("b.lo", "b.hs"),
@@ -1530,6 +1628,9 @@ impl<'a> Codegen<'a> {
         match inst {
             IrInst::Phi { .. } => {}
             IrInst::ConstInt { dst, val, ty } => {
+                if self.fn_consts.contains_key(dst) {
+                    return Ok(());
+                }
                 let sz = type_size(self.program, ty);
                 let dst_t = self.alloc_dst_reg(*dst, sz, 0);
                 let dr = dst_t.reg_num;
@@ -1549,6 +1650,9 @@ impl<'a> Codegen<'a> {
                 self.commit_dst_reg(dst_t, fid, *dst, sz, ext);
             }
             IrInst::ConstBool { dst, val } => {
+                if self.fn_consts.contains_key(dst) {
+                    return Ok(());
+                }
                 let dst_t = self.alloc_dst_reg(*dst, 1, 0);
                 let dr = dst_t.reg_num;
                 self.emit_mov_u32(&format!("w{dr}"), u32::from(*val));
@@ -1572,7 +1676,7 @@ impl<'a> Codegen<'a> {
                 if matches!(sz, 1 | 2 | 4 | 8)
                     && let Some(&fn_r) = self.fn_slot_regs.get(slot)
                 {
-                    let dst_t = self.alloc_dst_reg(*dst, sz, 0);
+                    let dst_t = self.alloc_dst_reg(*dst, sz, fn_r);
                     let dr = dst_t.reg_num;
                     if dr != fn_r {
                         if sz == 8 {
@@ -1605,7 +1709,7 @@ impl<'a> Codegen<'a> {
                 if matches!(sz, 1 | 2 | 4 | 8)
                     && let Some(&fn_r) = self.fn_slot_regs.get(slot)
                 {
-                    let vr = self.read_val_reg(fn_r, fid, *val, sz, is_signed_ty(ty));
+                    let vr = self.read_val_reg_raw(fn_r, fid, *val, sz);
                     if vr != fn_r {
                         if sz == 8 {
                             let _ = writeln!(self.asm, "    mov x{fn_r}, x{vr}");
@@ -1617,7 +1721,7 @@ impl<'a> Codegen<'a> {
                 }
                 let s = self.slot_off(fid, *slot);
                 if matches!(sz, 1 | 2 | 4 | 8) {
-                    let vr = self.read_val_reg(0, fid, *val, sz, false);
+                    let vr = self.read_val_reg_raw(0, fid, *val, sz);
                     self.emit_store_state(vr, s, sz);
                 } else {
                     let v = self.val_off(fid, *val);
@@ -2191,181 +2295,6 @@ impl<'a> Codegen<'a> {
             }
         }
         Ok(())
-    }
-
-    fn emit_binop(
-        &mut self,
-        fid: u32,
-        dst: ValueId,
-        op: IrBinOp,
-        ty: &IrType,
-        lhs: ValueId,
-        rhs: ValueId,
-    ) {
-        let sz = type_size(self.program, ty);
-        let signed = is_signed_ty(ty);
-
-        match op {
-            IrBinOp::Add | IrBinOp::Sub | IrBinOp::BitAnd | IrBinOp::BitOr | IrBinOp::BitXor => {
-                let lr = self.read_val_reg(0, fid, lhs, sz, signed);
-                let rr = self.read_val_reg(1, fid, rhs, sz, signed);
-                let dst_t = self.alloc_dst_reg(dst, sz, 0);
-                let dr = dst_t.reg_num;
-                let mn = match op {
-                    IrBinOp::Add => "add",
-                    IrBinOp::Sub => "sub",
-                    IrBinOp::BitAnd => "and",
-                    IrBinOp::BitOr => "orr",
-                    IrBinOp::BitXor => "eor",
-                    _ => unreachable!(),
-                };
-                if sz == 8 {
-                    let _ = writeln!(self.asm, "    {mn} x{dr}, x{lr}, x{rr}");
-                } else {
-                    let _ = writeln!(self.asm, "    {mn} w{dr}, w{lr}, w{rr}");
-                }
-                let ext = if sz >= 4 {
-                    ValExt::Full
-                } else {
-                    ValExt::Unknown
-                };
-                self.commit_dst_reg(dst_t, fid, dst, sz, ext);
-            }
-            IrBinOp::Shl | IrBinOp::Shr => {
-                let r_sz = self.val_size(fid, rhs);
-                let mask = match sz {
-                    1 => 7u32,
-                    2 => 15u32,
-                    _ => 31u32,
-                };
-                let lr = self.read_val_reg(0, fid, lhs, sz, signed);
-                let rr = self.read_val_reg(1, fid, rhs, r_sz, false);
-                let _ = writeln!(self.asm, "    and w1, w{rr}, #{mask}");
-                let dst_t = self.alloc_dst_reg(dst, sz, 0);
-                let dr = dst_t.reg_num;
-                let mn = if op == IrBinOp::Shl {
-                    "lsl"
-                } else if signed {
-                    "asr"
-                } else {
-                    "lsr"
-                };
-                let _ = writeln!(self.asm, "    {mn} w{dr}, w{lr}, w1");
-                let ext = if sz >= 4 {
-                    ValExt::Full
-                } else {
-                    ValExt::Unknown
-                };
-                self.commit_dst_reg(dst_t, fid, dst, sz, ext);
-            }
-            IrBinOp::Mul | IrBinOp::MulFixedTrunc => {
-                let frac_bits = match ty {
-                    IrType::Fixed { frac_bits, .. } => *frac_bits,
-                    _ => 0,
-                };
-                if frac_bits == 0 {
-                    let lr = self.read_val_reg(0, fid, lhs, sz, signed);
-                    let rr = self.read_val_reg(1, fid, rhs, sz, signed);
-                    let dst_t = self.alloc_dst_reg(dst, sz, 0);
-                    let dr = dst_t.reg_num;
-                    let _ = writeln!(self.asm, "    mul w{dr}, w{lr}, w{rr}");
-                    let ext = if sz >= 4 {
-                        ValExt::Full
-                    } else {
-                        ValExt::Unknown
-                    };
-                    self.commit_dst_reg(dst_t, fid, dst, sz, ext);
-                } else {
-                    self.emit_load_val(0, fid, lhs, sz, signed);
-                    self.emit_load_val(1, fid, rhs, sz, signed);
-                    // Use full 64-bit multiply (`smull`/`umull` via `sxtw`/`uxtw` + `mul x0, x0, x1`).
-                    if signed {
-                        let _ = writeln!(self.asm, "    sxtw x0, w0");
-                        let _ = writeln!(self.asm, "    sxtw x1, w1");
-                    }
-                    let _ = writeln!(self.asm, "    mul x0, x0, x1");
-                    if signed && op == IrBinOp::MulFixedTrunc {
-                        let pos_lbl = self.fresh_lbl("fx_trunc_pos");
-                        let dn_lbl = self.fresh_lbl("fx_trunc_dn");
-                        let _ = writeln!(self.asm, "    cmp x0, #0");
-                        let _ = writeln!(self.asm, "    b.ge {pos_lbl}");
-                        let _ = writeln!(self.asm, "    neg x0, x0");
-                        let _ = writeln!(self.asm, "    lsr x0, x0, #{frac_bits}");
-                        let _ = writeln!(self.asm, "    neg x0, x0");
-                        let _ = writeln!(self.asm, "    b {dn_lbl}");
-                        let _ = writeln!(self.asm, "{pos_lbl}:");
-                        let _ = writeln!(self.asm, "    lsr x0, x0, #{frac_bits}");
-                        let _ = writeln!(self.asm, "{dn_lbl}:");
-                    } else {
-                        let sh = if signed { "asr" } else { "lsr" };
-                        let _ = writeln!(self.asm, "    {sh} x0, x0, #{frac_bits}");
-                    }
-                    self.emit_store_val(0, fid, dst, sz);
-                }
-            }
-            IrBinOp::Div | IrBinOp::Rem => {
-                let frac_bits = match ty {
-                    IrType::Fixed { frac_bits, .. } => *frac_bits,
-                    _ => 0,
-                };
-                let div_mn = if signed { "sdiv" } else { "udiv" };
-                if op == IrBinOp::Div && frac_bits == 0 {
-                    let lr = self.read_val_reg(0, fid, lhs, sz, signed);
-                    let rr = self.read_val_reg(1, fid, rhs, sz, signed);
-                    let dst_t = self.alloc_dst_reg(dst, sz, 0);
-                    let dr = dst_t.reg_num;
-                    let _ = writeln!(self.asm, "    {div_mn} w{dr}, w{lr}, w{rr}");
-                    let ext = if sz >= 4 {
-                        ValExt::Full
-                    } else {
-                        ValExt::Unknown
-                    };
-                    self.commit_dst_reg(dst_t, fid, dst, sz, ext);
-                } else {
-                    self.emit_load_val(0, fid, lhs, sz, signed);
-                    self.emit_load_val(1, fid, rhs, sz, signed);
-                    if op == IrBinOp::Div {
-                        if signed {
-                            let _ = writeln!(self.asm, "    sxtw x0, w0");
-                            let _ = writeln!(self.asm, "    sxtw x1, w1");
-                        }
-                        let _ = writeln!(self.asm, "    lsl x0, x0, #{frac_bits}");
-                        let _ = writeln!(self.asm, "    {div_mn} x0, x0, x1");
-                    } else {
-                        let _ = writeln!(self.asm, "    {div_mn} w2, w0, w1");
-                        let _ = writeln!(self.asm, "    msub w0, w2, w1, w0");
-                    }
-                    self.emit_store_val(0, fid, dst, sz);
-                }
-            }
-            IrBinOp::Eq | IrBinOp::Ne | IrBinOp::Lt | IrBinOp::Le | IrBinOp::Gt | IrBinOp::Ge => {
-                let l_sz = self.val_size(fid, lhs);
-                let lr = self.read_val_reg(0, fid, lhs, l_sz, signed);
-                let rr = self.read_val_reg(1, fid, rhs, l_sz, signed);
-                if l_sz == 8 {
-                    let _ = writeln!(self.asm, "    cmp x{lr}, x{rr}");
-                } else {
-                    let _ = writeln!(self.asm, "    cmp w{lr}, w{rr}");
-                }
-                let cond = match (op, signed) {
-                    (IrBinOp::Eq, _) => "eq",
-                    (IrBinOp::Ne, _) => "ne",
-                    (IrBinOp::Lt, false) => "lo",
-                    (IrBinOp::Le, false) => "ls",
-                    (IrBinOp::Gt, false) => "hi",
-                    (IrBinOp::Ge, false) => "hs",
-                    (IrBinOp::Lt, true) => "lt",
-                    (IrBinOp::Le, true) => "le",
-                    (IrBinOp::Gt, true) => "gt",
-                    (IrBinOp::Ge, true) => "ge",
-                    _ => unreachable!(),
-                };
-                let dst_t = self.alloc_dst_reg(dst, 1, 0);
-                let dr = dst_t.reg_num;
-                let _ = writeln!(self.asm, "    cset w{dr}, {cond}");
-                self.commit_dst_reg(dst_t, fid, dst, 1, ValExt::ZeroExt8);
-            }
-        }
     }
 }
 

@@ -6,7 +6,10 @@
 //! `aun-aarch64`) eliminate loop-carried Uchiguri frame loads and stores.
 
 use crate::cfg::Cfg;
-use crate::{BlockId, IrFunction, IrInst, IrProgram, SlotId, Terminator, ValueId};
+use crate::{
+    BasicBlock, BlockId, IrBinOp, IrFunction, IrInst, IrProgram, IrType, SlotId, Terminator,
+    ValueId,
+};
 use std::collections::{HashMap, HashSet};
 
 /// Result of function-wide cross-block register allocation.
@@ -79,7 +82,109 @@ enum RegObj {
 }
 
 fn is_scalar_size(sz: u16, max_scalar_bytes: u16) -> bool {
-    matches!(sz, 1 | 2 | 4) || (max_scalar_bytes >= 8 && sz == 8)
+    sz <= max_scalar_bytes && matches!(sz, 1 | 2 | 4 | 8)
+}
+
+/// Collects function-wide scalar `ConstInt` / `ConstBool` values (`dst -> (masked_u64, sz)`)
+/// excluding any values in `excluded` (e.g. `must_be_in_ram`).
+pub fn collect_fn_consts(
+    program: &IrProgram,
+    func: &IrFunction,
+    max_bytes: u16,
+    excluded: &HashSet<ValueId>,
+) -> HashMap<ValueId, (u64, u16)> {
+    let mut out = HashMap::new();
+    for blk in &func.blocks {
+        for inst in &blk.insts {
+            match inst {
+                IrInst::ConstInt { dst, val, ty } if !excluded.contains(dst) => {
+                    let sz = program.type_size(ty);
+                    if is_scalar_size(sz, max_bytes) {
+                        let mask = match sz {
+                            1 => 0xFFu64,
+                            2 => 0xFFFFu64,
+                            4 => 0xFFFF_FFFFu64,
+                            _ => u64::MAX,
+                        };
+                        out.insert(*dst, ((*val as u64) & mask, sz));
+                    }
+                }
+                IrInst::ConstBool { dst, val } if !excluded.contains(dst) => {
+                    out.insert(*dst, (u64::from(*val), 1));
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// Detects a trailing single-use comparison `BinOp` that can be fused directly into
+/// `Terminator::Branch` (#265).
+pub fn detect_fused_cmp_branch<'a>(
+    blk: &'a BasicBlock,
+    total_uses: &HashMap<ValueId, usize>,
+) -> Option<(IrBinOp, &'a IrType, ValueId, ValueId)> {
+    if let Terminator::Branch { cond, .. } = blk.term
+        && let Some(IrInst::BinOp {
+            dst,
+            op:
+                op @ (IrBinOp::Eq | IrBinOp::Ne | IrBinOp::Lt | IrBinOp::Le | IrBinOp::Gt | IrBinOp::Ge),
+            ty,
+            lhs,
+            rhs,
+            ..
+        }) = blk.insts.last()
+        && *dst == cond
+        && total_uses.get(dst).copied().unwrap_or(0) == 1
+    {
+        Some((*op, ty, *lhs, *rhs))
+    } else {
+        None
+    }
+}
+
+/// Returns true iff `LoadLocal { dst, slot }` at `blk.insts[ii]` can be zero-instruction-aliased
+/// to the callee-saved register `fn_r` holding `slot` without being clobbered before `dst`'s
+/// last use in `blk` (#270, #272).
+pub fn can_alias_load_local_to_fn_reg<R: Copy + Eq>(
+    blk: &BasicBlock,
+    ii: usize,
+    dst: ValueId,
+    slot: SlotId,
+    fn_r: R,
+    slot_regs: &HashMap<SlotId, R>,
+    val_regs: &HashMap<ValueId, R>,
+) -> bool {
+    let mut last_use = 0usize;
+    let mut next_clobber = usize::MAX;
+    for (jj, inst2) in blk.insts.iter().enumerate().skip(ii + 1) {
+        if inst2.uses_val(dst) {
+            last_use = jj;
+        }
+        if next_clobber == usize::MAX {
+            let clobbers_fn_r = match inst2 {
+                IrInst::StoreLocal { slot: s, .. } => {
+                    *s == slot || slot_regs.get(s).copied() == Some(fn_r)
+                }
+                _ => inst2
+                    .dst()
+                    .is_some_and(|d| val_regs.get(&d).copied() == Some(fn_r)),
+            };
+            if clobbers_fn_r {
+                next_clobber = jj;
+            }
+        }
+    }
+    let used_in_term = match blk.term {
+        Terminator::Branch { cond, .. } => cond == dst,
+        Terminator::Return(Some(v)) => v == dst,
+        _ => false,
+    };
+    if used_in_term {
+        last_use = blk.insts.len();
+    }
+    last_use < next_clobber
 }
 
 /// Allocates up to `num_regs` callee-saved register indices (`0..num_regs`) for
