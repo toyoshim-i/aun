@@ -962,6 +962,7 @@ impl<'a> Codegen<'a> {
                     IrInst::InlineAsm {
                         inputs,
                         outputs,
+                        dst,
                         clobbers,
                         ..
                     } => {
@@ -976,6 +977,7 @@ impl<'a> Codegen<'a> {
                                 .iter()
                                 .map(|(r, _, _)| r.as_str())
                                 .chain(outputs.iter().map(|(r, _, _)| r.as_str()))
+                                .chain(dst.iter().map(|(r, _, _)| r.as_str()))
                                 .chain(cs.iter().map(String::as_str))
                             {
                                 if let Some(idx) = ARM_REG_POOL.iter().position(|&p| p == r) {
@@ -2026,6 +2028,7 @@ impl<'a> Codegen<'a> {
                 template,
                 inputs,
                 outputs,
+                dst,
                 clobbers,
             } => {
                 self.flush_regs_to_ram(fid);
@@ -2034,6 +2037,7 @@ impl<'a> Codegen<'a> {
                     .iter()
                     .map(|(r, _, _)| r.as_str())
                     .chain(outputs.iter().map(|(r, _, _)| r.as_str()))
+                    .chain(dst.iter().map(|(r, _, _)| r.as_str()))
                     .chain(
                         clobbers
                             .as_deref()
@@ -2062,6 +2066,10 @@ impl<'a> Codegen<'a> {
                     if !t.is_empty() {
                         let _ = writeln!(self.asm, "    {t}");
                     }
+                }
+                if let Some((reg, dst_v, ty)) = dst {
+                    let sz = type_size(self.program, ty);
+                    self.emit_store_val(reg, fid, *dst_v, sz);
                 }
                 // Store outputs without clobbering any output register.
                 if outputs.len() == 1 && outputs[0].0 != "r1" && outputs[0].0 != "r12" {

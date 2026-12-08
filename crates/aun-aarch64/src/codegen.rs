@@ -2102,6 +2102,7 @@ impl<'a> Codegen<'a> {
                 template,
                 inputs,
                 outputs,
+                dst,
                 ..
             } => {
                 self.flush_regs_to_ram(fid);
@@ -2124,6 +2125,11 @@ impl<'a> Codegen<'a> {
                     if !t.is_empty() {
                         let _ = writeln!(self.asm, "    {t}");
                     }
+                }
+                if let Some((reg, dst_v, ty)) = dst {
+                    let rnum = parse_aarch64_reg_num(reg)?;
+                    let sz = type_size(self.program, ty);
+                    self.emit_store_val(rnum, fid, *dst_v, sz);
                 }
                 if outputs.len() == 1 && parse_aarch64_reg_num(&outputs[0].0)? != 1 {
                     let (ref reg, addr_val, ref ty) = outputs[0];

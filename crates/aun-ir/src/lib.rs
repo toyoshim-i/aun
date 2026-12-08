@@ -1132,6 +1132,10 @@ impl IrProgram {
                     .unwrap_or(0);
                 Some((*dst, sz))
             }
+            IrInst::InlineAsm {
+                dst: Some((_, dst, ty)),
+                ..
+            } => Some((*dst, self.type_size(ty))),
             IrInst::StateDispatch {
                 dst: Some(dst),
                 machine_id,
@@ -1628,8 +1632,11 @@ pub enum IrInst {
         template: String,
         /// `(reg_name, value, type)` inputs loaded into registers before executing `template`.
         inputs: Vec<(String, ValueId, IrType)>,
-        /// `(reg_name, dst_addr, elem_type)` outputs stored from registers after executing `template`.
+        /// `(reg_name, dst_addr, elem_type)` memory outputs stored from registers after executing `template`.
         outputs: Vec<(String, ValueId, IrType)>,
+        /// Optional single direct SSA register output `(reg_name, dst_val, elem_type)` (#269 Phase 2),
+        /// avoiding `AddrLocal` escaping and RAM round-trips for `out("reg") local_var`.
+        dst: Option<(String, ValueId, IrType)>,
         /// `None` when `clobbers(...)` was omitted (conservative fallback);
         /// `Some(vec)` when explicitly specified (including empty `clobbers()`).
         clobbers: Option<Vec<String>>,
@@ -1767,6 +1774,7 @@ impl IrInst {
             | IrInst::ExternCall { dst, .. }
             | IrInst::StateDispatch { dst, .. }
             | IrInst::BcdChainConst { dst, .. } => *dst,
+            IrInst::InlineAsm { dst, .. } => dst.as_ref().map(|(_, d, _)| *d),
             _ => None,
         }
     }
@@ -1809,6 +1817,7 @@ impl IrInst {
             | IrInst::ExternCall { dst, .. }
             | IrInst::StateDispatch { dst, .. }
             | IrInst::BcdChainConst { dst, .. } => dst.as_mut(),
+            IrInst::InlineAsm { dst, .. } => dst.as_mut().map(|(_, d, _)| d),
             _ => None,
         }
     }

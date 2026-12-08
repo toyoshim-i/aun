@@ -724,9 +724,10 @@ impl<'a> Codegen<'a> {
                 template,
                 inputs,
                 outputs,
+                dst,
                 ..
             } => {
-                if !inputs.is_empty() || !outputs.is_empty() {
+                if !inputs.is_empty() || !outputs.is_empty() || dst.is_some() {
                     return Err(
                         "aun-spc700: InlineAsm register inputs/outputs are not yet supported"
                             .to_string(),

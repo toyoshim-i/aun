@@ -383,6 +383,7 @@ fn aliased_load_local_extends_slot_liveness_across_subsequent_store() {
                     template: "nop".into(),
                     inputs: vec![],
                     outputs: vec![],
+                    dst: None,
                     clobbers: None,
                 },
             ],

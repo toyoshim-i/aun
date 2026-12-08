@@ -15,6 +15,7 @@ pub(super) fn can_use_ix_in_fn(program: &IrProgram, func: &IrFunction) -> bool {
                 IrInst::InlineAsm {
                     inputs,
                     outputs,
+                    dst,
                     clobbers,
                     ..
                 } => {
@@ -24,6 +25,7 @@ pub(super) fn can_use_ix_in_fn(program: &IrProgram, func: &IrFunction) -> bool {
                         !cs.iter().any(|c| touches_ix(c))
                             && !inputs.iter().any(|(r, _, _)| touches_ix(r))
                             && !outputs.iter().any(|(r, _, _)| touches_ix(r))
+                            && !dst.iter().any(|(r, _, _)| touches_ix(r))
                     });
                     if !safe {
                         return false;

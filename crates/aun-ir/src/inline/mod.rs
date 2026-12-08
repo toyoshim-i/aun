@@ -195,8 +195,12 @@ fn estimate_callee_z80_bytes(callee: &IrFunction) -> usize {
                     template,
                     inputs,
                     outputs,
+                    dst,
                     ..
-                } => inline_asm_inst_count(template) * 2 + (inputs.len() + outputs.len()) * 2,
+                } => {
+                    inline_asm_inst_count(template) * 2
+                        + (inputs.len() + outputs.len() + usize::from(dst.is_some())) * 2
+                }
                 _ => 10,
             };
         }

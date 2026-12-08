@@ -21,6 +21,7 @@ pub(super) fn can_use_iy_in_fn(program: &IrProgram, func: &IrFunction) -> bool {
                 IrInst::InlineAsm {
                     inputs,
                     outputs,
+                    dst,
                     clobbers,
                     ..
                 } => {
@@ -30,6 +31,7 @@ pub(super) fn can_use_iy_in_fn(program: &IrProgram, func: &IrFunction) -> bool {
                         !cs.iter().any(|c| touches_iy(c))
                             && !inputs.iter().any(|(r, _, _)| touches_iy(r))
                             && !outputs.iter().any(|(r, _, _)| touches_iy(r))
+                            && !dst.iter().any(|(r, _, _)| touches_iy(r))
                     });
                     if !safe {
                         return false;

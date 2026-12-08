@@ -343,9 +343,10 @@ fn inst_de_clobber_mask(
         IrInst::InlineAsm {
             inputs,
             outputs,
+            dst,
             clobbers,
             ..
-        } => RegMask(inline_asm_clobber_mask(inputs, outputs, clobbers).0 & RegMask::DE.0),
+        } => RegMask(inline_asm_clobber_mask(inputs, outputs, dst, clobbers).0 & RegMask::DE.0),
         _ => RegMask::DE,
     }
 }
@@ -353,10 +354,11 @@ fn inst_de_clobber_mask(
 /// Computes the exact Z80 `RegMask` clobbered by an `IrInst::InlineAsm`.
 /// - `clobbers == None` (omitted): conservative fallback (`BC | DE | IX`).
 /// - `clobbers == Some(cs)` (explicit, including `clobbers()`): exact union of
-///   `cs`, `inputs`, `outputs`, plus `DE` if any pair output may use the indirect `pop de` fallback.
+///   `cs`, `inputs`, `outputs`, `dst`, plus `DE` if any pair output may use the indirect `pop de` fallback.
 pub(crate) fn inline_asm_clobber_mask(
     inputs: &[(String, ValueId, IrType)],
     outputs: &[(String, ValueId, IrType)],
+    dst: &Option<(String, ValueId, IrType)>,
     clobbers: &Option<Vec<String>>,
 ) -> RegMask {
     let Some(cs) = clobbers else {
@@ -368,6 +370,7 @@ pub(crate) fn inline_asm_clobber_mask(
         .map(String::as_str)
         .chain(inputs.iter().map(|(r, _, _)| r.as_str()))
         .chain(outputs.iter().map(|(r, _, _)| r.as_str()))
+        .chain(dst.iter().map(|(r, _, _)| r.as_str()))
     {
         match r.to_ascii_lowercase().as_str() {
             "b" => m |= RegMask::B.0,
@@ -404,9 +407,10 @@ pub(crate) fn inst_internal_clobber_mask(
         IrInst::InlineAsm {
             inputs,
             outputs,
+            dst,
             clobbers,
             ..
-        } => inline_asm_clobber_mask(inputs, outputs, clobbers),
+        } => inline_asm_clobber_mask(inputs, outputs, dst, clobbers),
         IrInst::BcdCompare { .. }
         | IrInst::BcdRight { .. }
         | IrInst::BcdChain { .. }
@@ -1203,10 +1207,11 @@ pub fn allocate_fn_regs_full(
                 IrInst::InlineAsm {
                     inputs,
                     outputs,
+                    dst,
                     clobbers,
                     ..
                 } => {
-                    let am = inline_asm_clobber_mask(inputs, outputs, clobbers);
+                    let am = inline_asm_clobber_mask(inputs, outputs, dst, clobbers);
                     // Block clobbered registers for all slots live across the asm! block,
                     // as well as output address slots (used after the asm! body executes).
                     let mut affected_after: Vec<usize> = live.iter().copied().collect();

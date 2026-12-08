@@ -1861,6 +1861,7 @@ impl<'a> EmitCtx<'a> {
                 template,
                 inputs,
                 outputs,
+                dst,
                 ..
             } => {
                 // 1. Load register inputs (deferred: HL before A, A last so A can be scratch).
@@ -1982,7 +1983,41 @@ impl<'a> EmitCtx<'a> {
                 }
                 self.asm.emit_region(crate::lir::LirRegion::AsmEnd).unwrap();
 
-                // 3. Store register outputs (`a` first, then 16/32-bit pairs, then 8-bit non-A).
+                // 3a. Store direct SSA register output if present (#269 Phase 2).
+                if let Some((reg, d, ty)) = dst {
+                    let r = reg.to_ascii_lowercase();
+                    match self.program.type_size(ty) {
+                        1 => {
+                            if let Some(&rl) = self.fa.direct_reg_dsts.get(d) {
+                                let dr = rl.reg8_name();
+                                if dr != r {
+                                    emit_inst!(self.asm, Ld, b::arg(&dr), b::arg(&r)).unwrap();
+                                }
+                            } else {
+                                let da_mem = self.fmt_dst_mem(*d);
+                                if r != "a" {
+                                    emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::arg(&r)).unwrap();
+                                }
+                                emit_inst!(self.asm, Ld, b::arg(&da_mem), b::r8(Reg8::A)).unwrap();
+                            }
+                        }
+                        2 => {
+                            let da_mem = self.fmt_dst_mem(*d);
+                            emit_inst!(self.asm, Ld, b::arg(&da_mem), b::arg(&r)).unwrap();
+                        }
+                        4 => {
+                            if r == "dehl" {
+                                emit_inst!(self.asm, Ex, b::r16(Reg16::DE), b::r16(Reg16::HL))
+                                    .unwrap();
+                            }
+                            let da = self.val_addr(*d);
+                            self.emit_store_hlde_to(da, true);
+                        }
+                        _ => {}
+                    }
+                }
+
+                // 3b. Store memory-addressed register outputs (`a` first, then 16/32-bit pairs, then 8-bit non-A).
                 let mut outs_a = Vec::new();
                 let mut outs_pairs = Vec::new();
                 let mut outs_other8 = Vec::new();

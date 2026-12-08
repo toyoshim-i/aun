@@ -720,6 +720,43 @@ impl<'a> FnLowerer<'a> {
                         }
                     }
                 }
+                // Phase 2 (#269): When there is a single output targeting a plain mutable local
+                // variable (`out("reg") local`), lower directly to `InlineAsm.dst` + `StoreLocal`
+                // so the local is not marked address-taken and mem2reg/DSE eliminate RAM round-trips.
+                if outputs.len() == 1
+                    && let ExprKind::Ident(var_name) = &outputs[0].expr.kind
+                    && let Some(local_v) = self.lookup_var(var_name)
+                {
+                    let op = &outputs[0];
+                    if !local_v.mutable {
+                        self.checker
+                            .error("`asm!` output operand must be a mutable place", op.span);
+                    } else {
+                        let r_low = op.reg.to_ascii_lowercase();
+                        let tsz = self.checker.program.type_size(&local_v.ty);
+                        if let Err(msg) = reg_allowed(&r_low, tsz) {
+                            self.checker.error(msg, op.span);
+                        } else {
+                            let out_v = self.fresh_val();
+                            self.emit(IrInst::InlineAsm {
+                                template: resolved_template,
+                                inputs: ir_inputs,
+                                outputs: Vec::new(),
+                                dst: Some((r_low, out_v, local_v.ty.clone())),
+                                clobbers: clobbers.clone(),
+                            });
+                            self.emit(IrInst::StoreLocal {
+                                slot: local_v.slot,
+                                val: out_v,
+                                ty: local_v.ty.clone(),
+                            });
+                            self.narrowed_locals.remove(&local_v.slot);
+                            return Some((0, IrType::Unit));
+                        }
+                    }
+                    return Some((0, IrType::Unit));
+                }
+
                 let mut seen_out_regs = std::collections::HashSet::new();
                 let mut ir_outputs = Vec::with_capacity(outputs.len());
                 for op in outputs {
@@ -749,6 +786,7 @@ impl<'a> FnLowerer<'a> {
                     template: resolved_template,
                     inputs: ir_inputs,
                     outputs: ir_outputs,
+                    dst: None,
                     clobbers: clobbers.clone(),
                 });
                 Some((0, IrType::Unit))

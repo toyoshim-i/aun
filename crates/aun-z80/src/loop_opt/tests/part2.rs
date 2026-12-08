@@ -877,6 +877,7 @@ fn issue51_sink_cold_loads_and_guard_spills_respects_soundness_barriers() {
                 template: "nop".into(),
                 inputs: Vec::new(),
                 outputs: Vec::new(),
+                dst: None,
                 clobbers: None,
             },
         ),
