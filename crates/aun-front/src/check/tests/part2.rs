@@ -1377,8 +1377,8 @@ fn issue169_typed_fn_ptr_and_volatile_ref_typecheck() {
             ctrl: VolatileMutU8Ptr,
         }
 
-        static volatile mut VBLANK_FLAG: u8 = 0u8;
-        static volatile mut CTRL_REG: u8 = 0u8;
+        volatile static mut VBLANK_FLAG: u8 = 0u8;
+        volatile static mut CTRL_REG: u8 = 0u8;
 
         extern "asm" {
             fn rom_sfx(id: u8 in A) @ 0x8000 clobbers(AF, HL);
@@ -1439,7 +1439,7 @@ fn issue169_typed_fn_ptr_and_volatile_ref_typecheck() {
     let err_imm_write = crate::compile_str(
         0,
         r#"
-            static volatile mut V: u8 = 0u8;
+            volatile static mut V: u8 = 0u8;
             pub fn bad() {
                 let p: &volatile u8 = &V;
                 p.write(1u8);

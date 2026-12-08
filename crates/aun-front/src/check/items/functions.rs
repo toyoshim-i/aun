@@ -141,7 +141,12 @@ impl Checker {
                 }
                 "stack" => {
                     if let Some(arg) = attr.args.first() {
-                        if let Ok(v) = arg.trim().parse::<u16>() {
+                        let raw = arg.trim();
+                        let digits = raw
+                            .strip_suffix('B')
+                            .or_else(|| raw.strip_suffix('b'))
+                            .unwrap_or(raw);
+                        if let Ok(v) = digits.parse::<u16>() {
                             stack_bytes = Some(v);
                         } else {
                             self.error(
@@ -587,10 +592,25 @@ impl Checker {
             }
         }
 
-        let requires_di = f
-            .attrs
-            .iter()
-            .any(|a| a.name == "requires" && a.args.iter().any(|x| x == "di"));
+        let mut requires_di = false;
+        let mut requires_banks = Vec::new();
+        for attr in f.attrs.iter().filter(|a| a.name == "requires") {
+            for arg in &attr.args {
+                let a = arg.trim();
+                if a == "di" {
+                    requires_di = true;
+                } else if let Some(inner) =
+                    a.strip_prefix("bank(").and_then(|s| s.strip_suffix(')'))
+                {
+                    for b in inner.split('+') {
+                        let bt = b.trim();
+                        if !bt.is_empty() {
+                            requires_banks.push(bt.to_string());
+                        }
+                    }
+                }
+            }
+        }
         let export_name = self.parse_export_name(&f.attrs, "function");
 
         let mut seen_inline_always = false;
@@ -782,7 +802,7 @@ impl Checker {
             is_reentrant,
             interrupt_source,
             isr_using,
-            requires_banks: Vec::new(),
+            requires_banks,
             requires_di,
             overlay_state: None,
             owner_state,

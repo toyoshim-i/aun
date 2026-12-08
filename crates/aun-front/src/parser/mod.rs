@@ -578,8 +578,36 @@ impl Parser {
                         interrupt_controllers.push(ic);
                     }
                 }
+                TokenKind::Hash => {
+                    let slot_attrs = self.parse_attrs();
+                    let mut slot_space = None;
+                    for attr in &slot_attrs {
+                        if attr.name == "space" && attr.args.len() == 1 {
+                            slot_space = Some(attr.args[0].clone());
+                        } else {
+                            self.diagnostics.push(Diagnostic::error(
+                                format!(
+                                    "only `#[space(Name)]` is supported on `overlay_slot`, found `#[{}]`",
+                                    attr.name
+                                ),
+                                attr.span,
+                            ));
+                        }
+                    }
+                    if self.check(&TokenKind::OverlaySlot) {
+                        if let Some(os) = self.parse_overlay_slot(slot_space) {
+                            overlay_slots.push(os);
+                        }
+                    } else {
+                        let sp = self.peek().span;
+                        self.diagnostics.push(Diagnostic::error(
+                            "attributes inside `target` are only supported on `overlay_slot`",
+                            sp,
+                        ));
+                    }
+                }
                 TokenKind::OverlaySlot => {
-                    if let Some(os) = self.parse_overlay_slot() {
+                    if let Some(os) = self.parse_overlay_slot(None) {
                         overlay_slots.push(os);
                     }
                 }
@@ -879,16 +907,22 @@ impl Parser {
         })
     }
 
-    fn parse_overlay_slot(&mut self) -> Option<OverlaySlotDecl> {
+    fn parse_overlay_slot(&mut self, attr_space: Option<String>) -> Option<OverlaySlotDecl> {
         let start = self.bump().span; // overlay_slot
         let (name, _) = self.expect_ident("expected overlay_slot name")?;
         self.expect(&TokenKind::At, "expected `@`")?;
         let (lo, hi) = self.parse_addr_range()?;
         let (lo, hi) = (lo as u16, hi as u16);
-        let space = if self.eat(&TokenKind::In) {
+        let space = if self.check(&TokenKind::In) {
+            let sp = self.peek().span;
+            self.diagnostics.push(Diagnostic::error(
+                "overlay slot space placement uses `#[space(Name)] overlay_slot ...` instead of `in Name`",
+                sp,
+            ));
+            self.bump();
             Some(self.expect_ident("expected space or bank name")?.0)
         } else {
-            None
+            attr_space
         };
         let mut load_fn = None;
         if self.eat(&TokenKind::LBrace) {
@@ -1173,7 +1207,15 @@ impl Parser {
         pre_volatile: bool,
     ) -> Option<StaticDecl> {
         let start = self.bump().span; // static
-        let is_volatile = pre_volatile || self.eat_volatile();
+        let post_vol_span = self.peek().span;
+        let post_volatile = self.eat_volatile();
+        if post_volatile {
+            self.diagnostics.push(Diagnostic::error(
+                "use `volatile static mut` instead of `static volatile mut`",
+                post_vol_span,
+            ));
+        }
+        let is_volatile = pre_volatile || post_volatile;
         let is_mut = self.eat(&TokenKind::Mut);
         let (name, _) = self.expect_ident("expected static variable name")?;
         self.expect(&TokenKind::Colon, "expected `:`")?;
@@ -1270,7 +1312,15 @@ impl Parser {
                     }
                 }
                 let sstart = self.bump().span;
-                let is_volatile = ext_pre_vol || self.eat_volatile();
+                let ext_post_vol_span = self.peek().span;
+                let ext_post_vol = self.eat_volatile();
+                if ext_post_vol {
+                    self.diagnostics.push(Diagnostic::error(
+                        "use `volatile static mut` instead of `static volatile mut`",
+                        ext_post_vol_span,
+                    ));
+                }
+                let is_volatile = ext_pre_vol || ext_post_vol;
                 let is_mut = self.eat(&TokenKind::Mut);
                 let (name, _) = self.expect_ident("expected extern static name")?;
                 self.expect(&TokenKind::Colon, "expected `:`")?;

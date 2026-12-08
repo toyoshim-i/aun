@@ -608,8 +608,8 @@ mod bcd_fast_boundary_tests {
         }
 
         static mut SFX_LOG: u8 = 0u8;
-        static volatile mut VBLANK_FLAG: u8 = 0u8;
-        static volatile mut CTRL_REG: u8 = 0u8;
+        volatile static mut VBLANK_FLAG: u8 = 0u8;
+        volatile static mut CTRL_REG: u8 = 0u8;
 
         fn mock_sfx(id: u8) {
             SFX_LOG = SFX_LOG +% id;

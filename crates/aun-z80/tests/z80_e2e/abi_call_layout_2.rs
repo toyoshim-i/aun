@@ -1340,8 +1340,8 @@ fn z80_e2e_issue169_typed_fn_ptr_api_table_and_volatile_ref() {
         }
 
         static mut SFX_ACC: u8 = 0u8;
-        static volatile mut VBLANK_FLAG: u8 = 0u8;
-        static volatile mut CTRL_REG: u8 = 0u8;
+        volatile static mut VBLANK_FLAG: u8 = 0u8;
+        volatile static mut CTRL_REG: u8 = 0u8;
         static SAMPLE: u8 = 40u8;
 
         #[inline(never)]
