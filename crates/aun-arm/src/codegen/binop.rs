@@ -245,7 +245,16 @@ impl<'a> Codegen<'a> {
                             }
                         }
                     }
-                    self.emit_store_val("r0", fid, dst, sz);
+                    let dst_t = self.alloc_dst_reg(dst, sz, "r0");
+                    if dst_t.reg != "r0" {
+                        let _ = writeln!(self.asm, "    mov {}, r0", dst_t.reg);
+                    }
+                    let ext = if sz >= 4 {
+                        ValExt::Full
+                    } else {
+                        ValExt::Unknown
+                    };
+                    self.commit_dst_reg(dst_t, fid, dst, sz, ext);
                 }
             }
             IrBinOp::Div | IrBinOp::Rem => {
@@ -293,7 +302,16 @@ impl<'a> Codegen<'a> {
                         let _ = writeln!(self.asm, "    {div_mn} r2, r0, r1");
                         let _ = writeln!(self.asm, "    mls r0, r2, r1, r0");
                     }
-                    self.emit_store_val("r0", fid, dst, sz);
+                    let dst_t = self.alloc_dst_reg(dst, sz, "r0");
+                    if dst_t.reg != "r0" {
+                        let _ = writeln!(self.asm, "    mov {}, r0", dst_t.reg);
+                    }
+                    let ext = if sz >= 4 {
+                        ValExt::Full
+                    } else {
+                        ValExt::Unknown
+                    };
+                    self.commit_dst_reg(dst_t, fid, dst, sz, ext);
                 }
             }
             IrBinOp::Eq | IrBinOp::Ne | IrBinOp::Lt | IrBinOp::Le | IrBinOp::Gt | IrBinOp::Ge => {

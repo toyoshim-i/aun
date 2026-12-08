@@ -431,6 +431,16 @@ impl<'a> Codegen<'a> {
                         needs_ram: false,
                     };
                 }
+                if let Some(victim_idx) = self.reg.pick_belady_victim(dst) {
+                    let cur_fid = self.reg.cur_fid;
+                    self.evict_reg_if_live(cur_fid, victim_idx as usize, None);
+                    self.reg.fn_used_mask |= 1 << victim_idx;
+                    return DstTarget {
+                        reg: ARM_REG_POOL[victim_idx as usize],
+                        reg_idx: Some(victim_idx),
+                        needs_ram: false,
+                    };
+                }
             } else if self.reg.bb_uses.get(&dst).copied().unwrap_or(0) > 0
                 && let Some(reg_idx) = self.reg.alloc_reg()
             {
@@ -1117,6 +1127,7 @@ impl<'a> Codegen<'a> {
         for (bi, blk) in func.blocks.iter().enumerate() {
             let next_bb = func.blocks.get(bi + 1).map(|b| b.id);
             self.reg.reset_block();
+            self.reg.cur_fid = fid;
             self.r12_global_base = None;
             self.bb_ram_global_addrs.clear();
             if !self.r12_reserved_for_cb {
@@ -1130,22 +1141,30 @@ impl<'a> Codegen<'a> {
                 }
                 self.reg.r12_intra_avail = all_frame_in_r9 && self.bb_ram_global_addrs.len() < 2;
             }
-            for inst in &blk.insts {
+            for (inst_i, inst) in blk.insts.iter().enumerate() {
                 if matches!(inst, IrInst::Phi { .. }) {
                     continue;
                 }
-                inst.for_each_use(|v| *self.reg.bb_uses.entry(v).or_default() += 1);
+                inst.for_each_use(|v| {
+                    *self.reg.bb_uses.entry(v).or_default() += 1;
+                    self.reg.val_use_pos.entry(v).or_default().push(inst_i);
+                });
             }
+            let term_pos = blk.insts.len();
             match blk.term {
                 Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
                     *self.reg.bb_uses.entry(v).or_default() += 1;
+                    self.reg.val_use_pos.entry(v).or_default().push(term_pos);
                 }
                 Terminator::Goto(target) => {
-                    // Count outgoing phi-copy uses on single-successor edges so loop-backedge
-                    // temporaries (e.g. `os + 1`) stay in caller-saved regs without spilling (#289).
                     if let Some(copies) = phi_copies.get(&(blk.id, target)) {
                         for &(_, src_v, _) in copies {
                             *self.reg.bb_uses.entry(src_v).or_default() += 1;
+                            self.reg
+                                .val_use_pos
+                                .entry(src_v)
+                                .or_default()
+                                .push(term_pos);
                         }
                     }
                 }
@@ -1285,6 +1304,7 @@ impl<'a> Codegen<'a> {
 
             let mut ii = 0usize;
             while ii < emit_end {
+                self.reg.cur_inst_idx = ii;
                 if le16_skip.contains(&ii) {
                     ii += 1;
                     continue;
@@ -1405,14 +1425,17 @@ impl<'a> Codegen<'a> {
                         let sz = type_size(self.program, ty);
                         let b_sz = self.val_size(fid, base);
                         let idx_sz = self.val_size(fid, index);
-                        let mut base_r = self.read_val_reg("r1", fid, base, b_sz, false);
-                        if base_r == "r2" {
-                            let _ = writeln!(self.asm, "    mov r1, r2");
-                            base_r = "r1";
-                        }
-                        self.evict_reg_if_live(fid, ARM_R2_IDX, Some(index));
-                        let idx_r = self.read_val_reg("r2", fid, index, idx_sz, false);
                         let val_r = self.read_val_reg_raw("r0", fid, *val, sz);
+                        let base_r = self.read_val_reg("r1", fid, base, b_sz, false);
+                        let idx_scratch = if val_r != "r0" {
+                            "r0"
+                        } else if base_r != "r1" {
+                            "r1"
+                        } else {
+                            self.evict_reg_if_live(fid, ARM_R2_IDX, Some(index));
+                            "r2"
+                        };
+                        let idx_r = self.read_val_reg(idx_scratch, fid, index, idx_sz, false);
                         let mn = match sz {
                             1 => "strb",
                             2 => "strh",

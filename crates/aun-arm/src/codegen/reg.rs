@@ -102,6 +102,11 @@ pub(super) struct BlockRegState {
     pub(super) fn_used_mask: u16,
     /// True when `r12` is available as a caller-saved intra-block temporary in the current BB (#293).
     pub(super) r12_intra_avail: bool,
+    /// Current function ID and instruction index for Belady furthest-next-use eviction (#296).
+    pub(super) cur_fid: u32,
+    pub(super) cur_inst_idx: usize,
+    /// Per-BB sorted instruction indices where each ValueId is used (#296).
+    pub(super) val_use_pos: HashMap<ValueId, Vec<usize>>,
 }
 
 impl BlockRegState {
@@ -112,6 +117,56 @@ impl BlockRegState {
         self.alias_to_fn_reg.clear();
         self.reg_owner = [None; 10];
         self.r12_intra_avail = false;
+        self.cur_inst_idx = 0;
+        self.val_use_pos.clear();
+    }
+
+    /// Returns the earliest instruction index strictly after `idx` where `vid` is used,
+    /// or `usize::MAX` if no later use exists in the current block.
+    pub(super) fn next_use_after(&self, vid: ValueId, idx: usize) -> usize {
+        self.val_use_pos
+            .get(&vid)
+            .and_then(|pos| pos.iter().copied().find(|&p| p > idx))
+            .unwrap_or(usize::MAX)
+    }
+
+    /// Belady furthest-next-use eviction (#296): when all intra-block pool registers are
+    /// occupied by dirty values, pick a register whose value is not used at `cur_inst_idx`
+    /// and whose next use is strictly further than `new_dst`'s next use.
+    pub(super) fn pick_belady_victim(&self, new_dst: ValueId) -> Option<u8> {
+        let new_next = self.next_use_after(new_dst, self.cur_inst_idx);
+        if new_next == usize::MAX {
+            return None;
+        }
+        let mut best: Option<(u8, usize)> = None;
+        let mut consider = |idx: usize| {
+            let Some(vid) = self.reg_owner[idx] else {
+                return;
+            };
+            if self
+                .val_use_pos
+                .get(&vid)
+                .is_some_and(|pos| pos.contains(&self.cur_inst_idx))
+            {
+                return;
+            }
+            let next_u = self.next_use_after(vid, self.cur_inst_idx);
+            if next_u > new_next && best.is_none_or(|(_, b_u)| next_u > b_u) {
+                best = Some((idx as u8, next_u));
+            }
+        };
+        for idx in [ARM_R3_IDX, ARM_R2_IDX] {
+            consider(idx);
+        }
+        if self.r12_intra_avail {
+            consider(ARM_R12_IDX);
+        }
+        for idx in 0..self.pool_len {
+            if (self.cb_pool_mask & (1 << idx)) == 0 {
+                consider(idx);
+            }
+        }
+        best.map(|(idx, _)| idx)
     }
 
     pub(super) fn free_reg(&mut self, reg_idx: u8) {

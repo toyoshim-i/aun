@@ -105,21 +105,32 @@ fn parse_two_reg_op<'a>(
 /// - CSEs repeated 32-bit `movw`/`movt` constants within a basic block.
 /// - Fuses `lsl rA, rB, #k` + `orr rA, rC, rA` (or `orr rA, rA, rC`) into `orr rA, rC, rB, lsl #k`.
 pub(crate) fn peephole_arm(asm: &str) -> String {
-    // Pass 1: store-to-reload folding + self/ping-pong move elision.
-    let mut pass1: Vec<String> = Vec::with_capacity(asm.lines().count());
+    // Pass 1: store-to-reload folding (including across intervening register `mov`s)
+    // + self/ping-pong move elision + redundant `b L` right before `L:` (#267, #296).
+    let raw_lines: Vec<&str> = asm.lines().collect();
+    let mut pass1: Vec<String> = Vec::with_capacity(raw_lines.len());
     let mut prev_mov: Option<(&str, &str)> = None;
-    let mut prev_store: Option<(&str, &str, &str)> = None;
-    for line in asm.lines() {
+    let mut slot_cache: std::collections::HashMap<String, (&str, &str)> =
+        std::collections::HashMap::new();
+    for (idx, &line) in raw_lines.iter().enumerate() {
+        // Drop redundant unconditional branch to the immediately following label.
+        if let Some(tgt) = parse_uncond_branch(line)
+            && idx + 1 < raw_lines.len()
+            && parse_label_def(raw_lines[idx + 1]) == Some(tgt)
+        {
+            slot_cache.clear();
+            prev_mov = None;
+            continue;
+        }
+
         if let Some((mn, reg, addr)) = parse_frame_mem(line) {
             if matches!(mn, "str" | "strb" | "strh") {
-                prev_store = Some((mn, reg, addr));
+                slot_cache.insert(addr.to_string(), (mn, reg));
                 prev_mov = None;
                 pass1.push(line.to_string());
                 continue;
             }
-            if let Some((smn, sreg, saddr)) = prev_store
-                && saddr == addr
-            {
+            if let Some(&(smn, sreg)) = slot_cache.get(addr) {
                 let folded: Option<Option<String>> = match (smn, mn) {
                     ("str", "ldr") => {
                         if sreg == reg {
@@ -143,8 +154,8 @@ pub(crate) fn peephole_arm(asm: &str) -> String {
                     _ => None,
                 };
                 if let Some(repl) = folded {
-                    if reg == sreg {
-                        prev_store = None;
+                    if repl.is_some() {
+                        slot_cache.retain(|_, &mut (_, sr)| sr != reg);
                     }
                     prev_mov = None;
                     if let Some(new_line) = repl {
@@ -153,13 +164,12 @@ pub(crate) fn peephole_arm(asm: &str) -> String {
                     continue;
                 }
             }
-            prev_store = None;
+            slot_cache.retain(|_, &mut (_, sr)| sr != reg);
             prev_mov = None;
             pass1.push(line.to_string());
             continue;
         }
 
-        prev_store = None;
         if let Some((dst, src)) = parse_mov_reg(line) {
             if dst == src {
                 continue;
@@ -170,8 +180,10 @@ pub(crate) fn peephole_arm(asm: &str) -> String {
             {
                 continue;
             }
+            slot_cache.retain(|_, &mut (_, sr)| sr != dst);
             prev_mov = Some((dst, src));
         } else {
+            slot_cache.clear();
             prev_mov = None;
         }
         pass1.push(line.to_string());
@@ -604,11 +616,12 @@ pub(crate) fn peephole_arm(asm: &str) -> String {
         out.push('\n');
         i += 1;
     }
-    // Pass 3: collapse power-of-2 range clamps to single-cycle `ssat`/`usat` (#292),
+    // Pass 3: collapse power-of-2 range clamps to single-cycle `ssat`/`usat` (#292, #296),
     // then branchless Thumb-2 `IT` if-conversion for remaining clamps (#282),
     // then bottom-tested countdown loop rotation + post-increment + `subs`/`bne` fusion (#291).
     let sat = collapse_power_of_2_sat_clamps(&out);
-    let it = if_convert_it_clamps(&sat);
+    let sat_ooo = collapse_out_of_order_sat_clamps(&sat);
+    let it = if_convert_it_clamps(&sat_ooo);
     let sat2 = collapse_it_sat_clamps(&it);
     let rot = rotate_countdown_loops_arm(&sat2);
     fold_post_inc_and_subs_bne(&rot)
@@ -1127,6 +1140,266 @@ fn collapse_power_of_2_sat_clamps(asm: &str) -> String {
         out.push_str(&lines[i]);
         out.push('\n');
         i += 1;
+    }
+    out
+}
+
+/// Collapses out-of-order 5-BB power-of-2 clamp diamonds where `cmp rX, bound1; bge L_arm2; b L_arm1`
+/// jumps to non-adjacent arm blocks (e.g. `render_voice_svf` clamping to `-2^30..=2^30-1`) (#296).
+fn collapse_out_of_order_sat_clamps(asm: &str) -> String {
+    let lines: Vec<String> = asm.lines().map(str::to_string).collect();
+    let n = lines.len();
+    let mut ref_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut label_pos: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for (idx, l) in lines.iter().enumerate() {
+        if let Some(lbl) = parse_label_def(l) {
+            label_pos.insert(lbl.to_string(), idx);
+        } else if let Some((_, tgt)) = parse_cond_branch(l) {
+            *ref_counts.entry(tgt.to_string()).or_insert(0) += 1;
+        } else if let Some(tgt) = parse_uncond_branch(l) {
+            *ref_counts.entry(tgt.to_string()).or_insert(0) += 1;
+        }
+    }
+
+    let mut replacements: std::collections::HashMap<usize, (usize, Vec<String>)> =
+        std::collections::HashMap::new();
+    let mut dead_mask = vec![false; n];
+
+    let mut i = 0usize;
+    while i < n {
+        if dead_mask[i] {
+            i += 1;
+            continue;
+        }
+        let slice0: Vec<&str> = lines[i..n.min(i + 3)].iter().map(String::as_str).collect();
+        if let Some((rx, bound1, n1, kc1)) = parse_cmp_with_const(&slice0)
+            && i + n1 + 1 < n
+            && let Some((br1_cc, arm2_lbl)) = parse_cond_branch(&lines[i + n1])
+            && matches!(br1_cc, "ge" | "le")
+            && let Some(arm1_lbl) = parse_uncond_branch(&lines[i + n1 + 1])
+            && arm1_lbl != arm2_lbl
+            && ref_counts.get(arm1_lbl).copied().unwrap_or(0) == 1
+            && ref_counts.get(arm2_lbl).copied().unwrap_or(0) == 1
+            && let (Some(&arm1_pos), Some(&arm2_pos)) =
+                (label_pos.get(arm1_lbl), label_pos.get(arm2_lbl))
+            && !dead_mask[arm1_pos]
+            && !dead_mask[arm2_pos]
+        {
+            // Inspect arm1 block: `<assign tgt1 = bound1>; b join_lbl` (or fallthrough to join_lbl).
+            let a1_body = arm1_pos + 1;
+            let s1: Vec<&str> = lines[a1_body..n.min(a1_body + 3)]
+                .iter()
+                .map(String::as_str)
+                .collect();
+            let kc1_ref = kc1.as_ref().map(|(r, v)| (r.as_str(), *v));
+            if let Some((tgt1, val1, na1)) = parse_clamp_arm_const_assign(&s1, kc1_ref)
+                && clamp_bound_matches(val1, bound1)
+            {
+                let a1_term = a1_body + na1;
+                let arm1_join_info = if a1_term < n {
+                    if let Some(jl) = parse_uncond_branch(&lines[a1_term]) {
+                        Some((jl, a1_term + 1))
+                    } else {
+                        parse_label_def(&lines[a1_term]).map(|jl| (jl, a1_term))
+                    }
+                } else {
+                    None
+                };
+                if let Some((join_lbl, arm1_end)) = arm1_join_info {
+                    // Inspect arm2 block: `<cmp rx, bound2>; ble/bge else_lbl; [b arm2_body_lbl]`.
+                    let a2_body = arm2_pos + 1;
+                    let s2: Vec<&str> = lines[a2_body..n.min(a2_body + 3)]
+                        .iter()
+                        .map(String::as_str)
+                        .collect();
+                    let expected_br2 = if br1_cc == "ge" { "le" } else { "ge" };
+                    if let Some((rx2, bound2, n2, kc2)) = parse_cmp_with_const(&s2)
+                        && rx2 == rx
+                        && a2_body + n2 < n
+                        && let Some((br2_cc, else_lbl)) = parse_cond_branch(&lines[a2_body + n2])
+                        && br2_cc == expected_br2
+                    {
+                        let (lo, hi) = if br1_cc == "ge" {
+                            (bound1, bound2)
+                        } else {
+                            (bound2, bound1)
+                        };
+                        if let Some((sat_mn, sat_w)) = sat_op_for_bounds(lo, hi) {
+                            let after_br2 = a2_body + n2 + 1;
+                            // Locate arm2's clamp body (either explicit `b arm2_body_lbl` or fallthrough).
+                            let (a2b_start, a2b_dead_start, arm2_hdr_end) = if after_br2 < n
+                                && let Some(b_lbl) = parse_uncond_branch(&lines[after_br2])
+                                && ref_counts.get(b_lbl).copied().unwrap_or(0) == 1
+                                && let Some(&b_pos) = label_pos.get(b_lbl)
+                            {
+                                (b_pos + 1, b_pos, after_br2 + 1)
+                            } else if after_br2 < n
+                                && let Some(lbl) = parse_label_def(&lines[after_br2])
+                                && ref_counts.get(lbl).copied().unwrap_or(0) == 0
+                            {
+                                (after_br2 + 1, after_br2, after_br2)
+                            } else {
+                                (after_br2, after_br2, after_br2)
+                            };
+                            if a2b_start < n && !dead_mask[a2b_dead_start] {
+                                let s2a: Vec<&str> = lines[a2b_start..n.min(a2b_start + 3)]
+                                    .iter()
+                                    .map(String::as_str)
+                                    .collect();
+                                let kc2_ref = kc2.as_ref().map(|(r, v)| (r.as_str(), *v));
+                                if let Some((tgt2, val2, na2)) =
+                                    parse_clamp_arm_const_assign(&s2a, kc2_ref)
+                                    && tgt2 == tgt1
+                                    && clamp_bound_matches(val2, bound2)
+                                {
+                                    let a2b_term = a2b_start + na2;
+                                    let a2b_end = if a2b_term < n
+                                        && parse_uncond_branch(&lines[a2b_term]) == Some(join_lbl)
+                                    {
+                                        Some(a2b_term + 1)
+                                    } else if a2b_term < n
+                                        && parse_label_def(&lines[a2b_term]) == Some(join_lbl)
+                                    {
+                                        Some(a2b_term)
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(a2b_end) = a2b_end {
+                                        // Verify else_lbl path reaches join_lbl with the unclamped `rx`.
+                                        let else_dead_range: Option<Option<(usize, usize)>> =
+                                            if else_lbl == join_lbl {
+                                                match &tgt1 {
+                                                    ClampTarget::Reg(rd) if rd == &rx => Some(None),
+                                                    _ => None,
+                                                }
+                                            } else if ref_counts.get(else_lbl).copied().unwrap_or(0)
+                                                == 1
+                                                && let Some(&epos) = label_pos.get(else_lbl)
+                                            {
+                                                let mut e = epos + 1;
+                                                let ok = match &tgt1 {
+                                                    ClampTarget::Reg(rd) => {
+                                                        if rd == &rx {
+                                                            true
+                                                        } else if e < n
+                                                            && parse_mov_reg(&lines[e])
+                                                                == Some((rd.as_str(), rx.as_str()))
+                                                        {
+                                                            e += 1;
+                                                            true
+                                                        } else {
+                                                            false
+                                                        }
+                                                    }
+                                                    ClampTarget::FrameSlot(smn, addr) => {
+                                                        if e < n
+                                                            && parse_frame_mem(&lines[e])
+                                                                == Some((
+                                                                    smn.as_str(),
+                                                                    rx.as_str(),
+                                                                    addr.as_str(),
+                                                                ))
+                                                        {
+                                                            e += 1;
+                                                            true
+                                                        } else {
+                                                            false
+                                                        }
+                                                    }
+                                                };
+                                                if ok && e < n {
+                                                    if parse_uncond_branch(&lines[e])
+                                                        == Some(join_lbl)
+                                                    {
+                                                        Some(Some((epos, e + 1)))
+                                                    } else if parse_label_def(&lines[e])
+                                                        == Some(join_lbl)
+                                                    {
+                                                        Some(Some((epos, e)))
+                                                    } else {
+                                                        None
+                                                    }
+                                                } else {
+                                                    None
+                                                }
+                                            } else {
+                                                None
+                                            };
+
+                                        if let Some(opt_else_range) = else_dead_range {
+                                            let mut rep = Vec::new();
+                                            match &tgt1 {
+                                                ClampTarget::Reg(rd) => {
+                                                    rep.push(format!(
+                                                        "    {sat_mn} {rd}, #{sat_w}, {rx}"
+                                                    ));
+                                                }
+                                                ClampTarget::FrameSlot(smn, addr) => {
+                                                    rep.push(format!(
+                                                        "    {sat_mn} r0, #{sat_w}, {rx}"
+                                                    ));
+                                                    rep.push(format!("    {smn} r0, {addr}"));
+                                                }
+                                            }
+                                            rep.push(format!("    b {join_lbl}"));
+                                            replacements.insert(i, (i + n1 + 2, rep));
+                                            for d in &mut dead_mask[arm1_pos..arm1_end] {
+                                                *d = true;
+                                            }
+                                            for d in &mut dead_mask[arm2_pos..arm2_hdr_end] {
+                                                *d = true;
+                                            }
+                                            for d in &mut dead_mask[a2b_dead_start..a2b_end] {
+                                                *d = true;
+                                            }
+                                            if let Some((es, ee)) = opt_else_range {
+                                                for d in &mut dead_mask[es..ee] {
+                                                    *d = true;
+                                                }
+                                            }
+                                            i = i + n1 + 2;
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+
+    if replacements.is_empty() {
+        return asm.to_string();
+    }
+
+    let mut kept: Vec<String> = Vec::with_capacity(n);
+    let mut k = 0usize;
+    while k < n {
+        if let Some((end, rep)) = replacements.get(&k) {
+            kept.extend(rep.iter().cloned());
+            k = *end;
+            continue;
+        }
+        if !dead_mask[k] {
+            kept.push(lines[k].clone());
+        }
+        k += 1;
+    }
+
+    // Final cleanup: drop any `b L` immediately followed by `L:`.
+    let mut out = String::with_capacity(asm.len());
+    for idx in 0..kept.len() {
+        if let Some(tgt) = parse_uncond_branch(&kept[idx])
+            && idx + 1 < kept.len()
+            && parse_label_def(&kept[idx + 1]) == Some(tgt)
+        {
+            continue;
+        }
+        out.push_str(&kept[idx]);
+        out.push('\n');
     }
     out
 }
@@ -1691,5 +1964,40 @@ __lp:\n\
         assert!(opt.contains("str r0, [r5], #4"), "opt:\n{opt}");
         assert!(opt.contains("subs r6, r6, #1\n    bne __lp"), "opt:\n{opt}");
         assert!(!opt.contains("cmp r6, #0"), "opt:\n{opt}");
+    }
+
+    #[test]
+    fn issue296_out_of_order_ssat31_and_store_to_reload_across_movs() {
+        let asm = "\
+    cmp r5, #3221225472\n\
+    bge __bb6\n\
+    b __bb5\n\
+__bb6:\n\
+    movw r1, #0xFFFF\n\
+    movt r1, #0x3FFF\n\
+    cmp r5, r1\n\
+    ble __bb9\n\
+    b __bb7\n\
+__bb5:\n\
+    movw r0, #0x0000\n\
+    movt r0, #0xC000\n\
+    mov r5, r0\n\
+    b __bb9\n\
+__bb7:\n\
+    movw r0, #0xFFFF\n\
+    movt r0, #0x3FFF\n\
+    mov r5, r0\n\
+    b __bb9\n\
+__bb9:\n\
+    strb r0, [r9, #210]\n\
+    mov r5, r8\n\
+    mov r4, r3\n\
+    mov r7, r2\n\
+    ldrb r0, [r9, #210]\n\
+    mov r6, r0\n";
+        let opt = peephole_arm(asm);
+        assert!(opt.contains("ssat r5, #31, r5"), "opt:\n{opt}");
+        assert!(!opt.contains("bge __bb6"), "opt:\n{opt}");
+        assert!(!opt.contains("ldrb r0, [r9, #210]"), "opt:\n{opt}");
     }
 }
