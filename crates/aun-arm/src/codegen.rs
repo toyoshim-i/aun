@@ -188,12 +188,34 @@ impl<'a> Codegen<'a> {
     }
 
     fn emit_mov32(&mut self, reg: &str, val: u32) {
+        if val <= 255 && matches!(reg, "r0" | "r1" | "r2" | "r3" | "r4" | "r5" | "r6" | "r7") {
+            let _ = writeln!(self.asm, "    movs {reg}, #{val}");
+            return;
+        }
         let lo = val & 0xFFFF;
         let hi = (val >> 16) & 0xFFFF;
         let _ = writeln!(self.asm, "    movw {reg}, #0x{lo:04X}");
         if hi != 0 {
             let _ = writeln!(self.asm, "    movt {reg}, #0x{hi:04X}");
         }
+    }
+
+    /// Number of leading scalar parameters passed in `r0..r3` for internal ARM32 calls (#266).
+    fn reg_param_count(&self, fid: u32) -> usize {
+        let f = &self.program.functions[fid as usize];
+        if self.program.is_isr_root(f) {
+            return 0;
+        }
+        let mut n = 0;
+        for i in 0..f.param_count.min(4) {
+            let sz = type_size(self.program, &f.locals[i].ty);
+            if matches!(sz, 1 | 2 | 4) {
+                n += 1;
+            } else {
+                break;
+            }
+        }
+        n
     }
 
     fn emit_mov_sym(&mut self, reg: &str, sym: &str) {
@@ -797,8 +819,73 @@ impl<'a> Codegen<'a> {
 
             let blk_lbl = format!("{label}__bb{}", blk.id);
             let _ = writeln!(self.asm, "{blk_lbl}:");
-            for inst in &blk.insts[..emit_end] {
-                self.emit_inst(fid, inst)?;
+            let mut ii = 0usize;
+            while ii < emit_end {
+                // Fuse `IndexAddr` + immediately following `LoadPtr`/`StorePtr` (#266).
+                if ii + 1 < emit_end
+                    && let IrInst::IndexAddr {
+                        dst: idx_dst,
+                        base,
+                        index,
+                        elem_size,
+                        ..
+                    } = &blk.insts[ii]
+                    && total_uses.get(idx_dst).copied().unwrap_or(0) == 1
+                    && matches!(*elem_size, 1 | 2 | 4)
+                {
+                    let shift = elem_size.trailing_zeros();
+                    match &blk.insts[ii + 1] {
+                        IrInst::LoadPtr { dst, addr, ty, .. }
+                            if *addr == *idx_dst
+                                && matches!(type_size(self.program, ty), 1 | 2 | 4) =>
+                        {
+                            let sz = type_size(self.program, ty);
+                            let b_sz = self.val_size(fid, *base);
+                            let idx_sz = self.val_size(fid, *index);
+                            self.emit_load_val("r1", fid, *base, b_sz, false);
+                            self.emit_load_val("r2", fid, *index, idx_sz, false);
+                            let mn = match sz {
+                                1 => "ldrb",
+                                2 => "ldrh",
+                                _ => "ldr",
+                            };
+                            if shift == 0 {
+                                let _ = writeln!(self.asm, "    {mn} r0, [r1, r2]");
+                            } else {
+                                let _ = writeln!(self.asm, "    {mn} r0, [r1, r2, lsl #{shift}]");
+                            }
+                            self.emit_store_val("r0", fid, *dst, sz);
+                            ii += 2;
+                            continue;
+                        }
+                        IrInst::StorePtr { addr, val, ty, .. }
+                            if *addr == *idx_dst
+                                && matches!(type_size(self.program, ty), 1 | 2 | 4) =>
+                        {
+                            let sz = type_size(self.program, ty);
+                            let b_sz = self.val_size(fid, *base);
+                            let idx_sz = self.val_size(fid, *index);
+                            self.emit_load_val("r1", fid, *base, b_sz, false);
+                            self.emit_load_val("r2", fid, *index, idx_sz, false);
+                            self.emit_load_val("r0", fid, *val, sz, false);
+                            let mn = match sz {
+                                1 => "strb",
+                                2 => "strh",
+                                _ => "str",
+                            };
+                            if shift == 0 {
+                                let _ = writeln!(self.asm, "    {mn} r0, [r1, r2]");
+                            } else {
+                                let _ = writeln!(self.asm, "    {mn} r0, [r1, r2, lsl #{shift}]");
+                            }
+                            ii += 2;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                }
+                self.emit_inst(fid, &blk.insts[ii])?;
+                ii += 1;
             }
             self.emit_term(
                 fid,
@@ -835,6 +922,14 @@ impl<'a> Codegen<'a> {
             let push_str = push_regs.join(", ");
             let pop_str = pop_regs.join(", ");
             let _ = writeln!(self.asm, "    push {{{push_str}}}");
+            // Store leading scalar parameters received in `r0..r3` into local slots once.
+            let reg_params = self.reg_param_count(fid);
+            const ARG_REGS: [&str; 4] = ["r0", "r1", "r2", "r3"];
+            for (i, &areg) in ARG_REGS.iter().enumerate().take(reg_params) {
+                let p_sz = type_size(self.program, &func.locals[i].ty);
+                let p_addr = self.slot_addr(fid, i as SlotId);
+                self.emit_store_reg(areg, p_addr, p_sz);
+            }
             let epilogue = format!("    pop {{{pop_str}}}");
             self.asm
                 .push_str(&body.replace("    __AUN_FN_RET__", &epilogue));
@@ -1239,7 +1334,9 @@ impl<'a> Codegen<'a> {
             }
             IrInst::Call { dst, func, args } => {
                 let callee = &self.program.functions[*func as usize];
-                for (i, &arg) in args.iter().enumerate() {
+                let reg_n = self.reg_param_count(*func).min(args.len());
+                // Copy overflow / non-scalar args to callee RAM slots first while r0-r3 are free.
+                for (i, &arg) in args.iter().enumerate().skip(reg_n) {
                     let p_sz = type_size(self.program, &callee.locals[i].ty);
                     let p_addr = self.slot_addr(*func, i as SlotId);
                     if matches!(p_sz, 1 | 2 | 4) {
@@ -1249,6 +1346,12 @@ impl<'a> Codegen<'a> {
                         let a_addr = self.val_addr(fid, arg);
                         self.emit_copy_bytes(p_addr, a_addr, p_sz);
                     }
+                }
+                // Pass leading scalar args directly in r0..r3 (#266).
+                const ARG_REGS: [&str; 4] = ["r0", "r1", "r2", "r3"];
+                for (i, &arg) in args.iter().enumerate().take(reg_n) {
+                    let p_sz = type_size(self.program, &callee.locals[i].ty);
+                    self.emit_load_val(ARG_REGS[i], fid, arg, p_sz, false);
                 }
                 self.emit_call_fn(caller_space, *func);
                 if let Some(d_vid) = dst {
@@ -1298,8 +1401,12 @@ impl<'a> Codegen<'a> {
                         let _ = writeln!(self.asm, "    ldrb r0, [r1, #{tag_off}]");
                         let _ = writeln!(self.asm, "    cmp r0, #{st_id}");
                         let _ = writeln!(self.asm, "    bne {next_lbl}");
-                        let self_dst = self.slot_addr(exit_fn, 0);
-                        self.emit_copy_bytes(self_dst, p, 4);
+                        if self.reg_param_count(exit_fn) >= 1 {
+                            self.emit_load_reg("r0", p, 4, false);
+                        } else {
+                            let self_dst = self.slot_addr(exit_fn, 0);
+                            self.emit_copy_bytes(self_dst, p, 4);
+                        }
                         self.emit_call_fn(caller_space, exit_fn);
                         let _ = writeln!(self.asm, "    b {exit_done}\n{next_lbl}:");
                     }
@@ -1348,8 +1455,12 @@ impl<'a> Codegen<'a> {
                     .get(*to_state as usize)
                     .and_then(|st| st.on_enter)
                 {
-                    let self_dst = self.slot_addr(enter_fn, 0);
-                    self.emit_copy_bytes(self_dst, p, 4);
+                    if self.reg_param_count(enter_fn) >= 1 {
+                        self.emit_load_reg("r0", p, 4, false);
+                    } else {
+                        let self_dst = self.slot_addr(enter_fn, 0);
+                        self.emit_copy_bytes(self_dst, p, 4);
+                    }
                     self.emit_call_fn(caller_space, enter_fn);
                 }
             }
@@ -1372,13 +1483,31 @@ impl<'a> Codegen<'a> {
                         let _ = writeln!(self.asm, "    cmp r0, #{}", st.id);
                         let _ = writeln!(self.asm, "    bne {next_lbl}");
                         let callee = &self.program.functions[callee_id as usize];
-                        let self_dst = self.slot_addr(callee_id, 0);
-                        self.emit_copy_bytes(self_dst, p, 4);
+                        let reg_n = self.reg_param_count(callee_id).min(1 + args.len());
+                        if reg_n == 0 {
+                            let self_dst = self.slot_addr(callee_id, 0);
+                            self.emit_copy_bytes(self_dst, p, 4);
+                        }
                         for (i, &arg) in args.iter().enumerate() {
-                            let p_sz = type_size(self.program, &callee.locals[i + 1].ty);
-                            let a_addr = self.val_addr(fid, arg);
-                            let p_addr = self.slot_addr(callee_id, (i + 1) as SlotId);
-                            self.emit_copy_bytes(p_addr, a_addr, p_sz);
+                            let param_idx = i + 1;
+                            if param_idx >= reg_n {
+                                let p_sz = type_size(self.program, &callee.locals[param_idx].ty);
+                                let a_addr = self.val_addr(fid, arg);
+                                let p_addr = self.slot_addr(callee_id, param_idx as SlotId);
+                                self.emit_copy_bytes(p_addr, a_addr, p_sz);
+                            }
+                        }
+                        const ARG_REGS: [&str; 4] = ["r0", "r1", "r2", "r3"];
+                        if reg_n >= 1 {
+                            self.emit_load_reg("r0", p, 4, false);
+                        }
+                        for (i, &arg) in args.iter().enumerate() {
+                            let param_idx = i + 1;
+                            if param_idx < reg_n {
+                                let p_sz = type_size(self.program, &callee.locals[param_idx].ty);
+                                let a_addr = self.val_addr(fid, arg);
+                                self.emit_load_reg(ARG_REGS[param_idx], a_addr, p_sz, false);
+                            }
                         }
                         self.emit_call_fn(caller_space, callee_id);
                         if let Some(d_vid) = dst {

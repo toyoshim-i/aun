@@ -177,6 +177,43 @@ fn emit_t32(out: &mut Vec<u8>, hw1: u16, hw2: u16) {
     emit_hw(out, hw2);
 }
 
+fn try_parse_reg_mem_operand(
+    tok: &str,
+    pc: u32,
+    syms: &HashMap<String, u32>,
+) -> Result<Option<(u16, u16, u16)>, String> {
+    let t = tok.trim();
+    let Some(inner) = t.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+        return Ok(None);
+    };
+    let parts: Vec<&str> = inner.split(',').map(|s| s.trim()).collect();
+    if parts.len() < 2 {
+        return Ok(None);
+    }
+    let Some(rn) = parse_reg(parts[0]) else {
+        return Ok(None);
+    };
+    let Some(rm) = parse_reg(parts[1]) else {
+        return Ok(None);
+    };
+    let shift = if let Some(sh) = parts.get(2) {
+        let s_lo = sh.to_ascii_lowercase();
+        let rest = s_lo
+            .strip_prefix("lsl")
+            .ok_or_else(|| format!("expected `lsl #imm2` in `{t}`"))?
+            .trim();
+        let v = eval_expr_opt(rest, pc, syms)
+            .ok_or_else(|| format!("cannot evaluate shift in `{t}`"))?;
+        if !(0..=3).contains(&v) {
+            return Err(format!("Thumb-2 register-offset shift {v} out of 0..=3"));
+        }
+        v as u16
+    } else {
+        0
+    };
+    Ok(Some((rn, rm, shift)))
+}
+
 fn parse_mem_operand(
     tok: &str,
     pc: u32,
@@ -307,6 +344,18 @@ fn encode_inst(
                 );
             }
         }
+        "MOVS" => {
+            let rd = parse_reg(o0).ok_or_else(|| format!("MOVS expects Rd, got `{o0}`"))?;
+            let imm = eval_expr_opt(o1, pc, syms)
+                .ok_or_else(|| format!("cannot resolve MOVS imm `{o1}`"))?;
+            if rd < 8 && (0..=255).contains(&imm) {
+                emit_hw(&mut out, 0x2000 | (rd << 8) | (imm as u16));
+            } else {
+                return Err(format!(
+                    "MOVS 16-bit immediate requires r0-r7 and 0..=255, got `{o0}, {o1}`"
+                ));
+            }
+        }
         "MOVW" | "MOVT" => {
             let rd = parse_reg(o0).ok_or_else(|| format!("{base} expects Rd, got `{o0}`"))?;
             let imm = if pass2 {
@@ -362,18 +411,32 @@ fn encode_inst(
         }
         "LDR" | "LDRH" | "LDRB" | "LDRSH" | "LDRSB" | "STR" | "STRH" | "STRB" => {
             let rt = parse_reg(o0).ok_or_else(|| format!("{base} expects Rt, got `{o0}`"))?;
-            let (rn, imm12) = parse_mem_operand(o1, pc, syms)?;
-            let hw1 = match base {
-                "LDR" => 0xF8D0,
-                "LDRH" => 0xF8B0,
-                "LDRB" => 0xF890,
-                "LDRSH" => 0xF9B0,
-                "LDRSB" => 0xF990,
-                "STR" => 0xF8C0,
-                "STRH" => 0xF8A0,
-                _ => 0xF880,
-            } | rn;
-            emit_t32(&mut out, hw1, (rt << 12) | (imm12 & 0xFFF));
+            if let Some((rn, rm, shift)) = try_parse_reg_mem_operand(o1, pc, syms)? {
+                let hw1 = match base {
+                    "LDR" => 0xF850,
+                    "LDRH" => 0xF830,
+                    "LDRB" => 0xF810,
+                    "LDRSH" => 0xF930,
+                    "LDRSB" => 0xF910,
+                    "STR" => 0xF840,
+                    "STRH" => 0xF820,
+                    _ => 0xF800,
+                } | rn;
+                emit_t32(&mut out, hw1, (rt << 12) | ((shift & 3) << 4) | rm);
+            } else {
+                let (rn, imm12) = parse_mem_operand(o1, pc, syms)?;
+                let hw1 = match base {
+                    "LDR" => 0xF8D0,
+                    "LDRH" => 0xF8B0,
+                    "LDRB" => 0xF890,
+                    "LDRSH" => 0xF9B0,
+                    "LDRSB" => 0xF990,
+                    "STR" => 0xF8C0,
+                    "STRH" => 0xF8A0,
+                    _ => 0xF880,
+                } | rn;
+                emit_t32(&mut out, hw1, (rt << 12) | (imm12 & 0xFFF));
+            }
         }
         "ADD" | "SUB" => {
             let rd = parse_reg(o0).ok_or_else(|| format!("{base} expects Rd, got `{o0}`"))?;

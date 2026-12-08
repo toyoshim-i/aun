@@ -271,6 +271,14 @@ impl ThumbVm {
             0xBF00 | 0xBF30 => {}           // NOP / WFI
             0xB672 => self.primask = true,  // CPSID i
             0xB662 => self.primask = false, // CPSIE i
+            _ if (hw & 0xF800) == 0x2000 => {
+                // T1 MOVS Rd, #imm8
+                let rd = ((hw >> 8) & 7) as usize;
+                let imm8 = u32::from(hw & 0xFF);
+                self.r[rd] = imm8;
+                self.n = false;
+                self.z = imm8 == 0;
+            }
             _ if (hw & 0xFF00) == 0x4600 => {
                 // MOV Rd, Rm
                 let rd = (((hw >> 7) & 1) << 3) | (hw & 7);
@@ -439,6 +447,25 @@ impl ThumbVm {
                     );
                     self.r[15] = target & !1;
                 }
+            }
+            return None;
+        }
+        // T2 register-offset LDR/LDRH/LDRB/STR/STRH/STRB Rt, [Rn, Rm, LSL #imm2]
+        if (hw1 & 0xFF80) == 0xF800 && (hw2 & 0x0FC0) == 0 {
+            let op = (hw1 >> 4) & 0x7;
+            let rn = (hw1 & 0xF) as usize;
+            let rt = ((hw2 >> 12) & 0xF) as usize;
+            let shift = ((hw2 >> 4) & 0x3) as u32;
+            let rm = (hw2 & 0xF) as usize;
+            let addr = self.r[rn].wrapping_add(self.r[rm].wrapping_shl(shift));
+            match op {
+                0x5 => self.r[rt] = self.read32(addr),
+                0x3 => self.r[rt] = u32::from(self.read16(addr)),
+                0x1 => self.r[rt] = u32::from(self.read8(addr)),
+                0x4 => self.write32(addr, self.r[rt]),
+                0x2 => self.write16(addr, self.r[rt] as u16),
+                0x0 => self.write8(addr, self.r[rt] as u8),
+                _ => panic!("ThumbVm: unsupported T2 reg-offset op {op}"),
             }
             return None;
         }

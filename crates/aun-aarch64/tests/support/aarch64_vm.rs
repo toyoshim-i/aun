@@ -310,7 +310,10 @@ impl Aarch64Vm {
                 }
                 "add" => {
                     let a = self.read_reg(&inst.ops[1]);
-                    let b = self.eval_rhs(&inst.ops[2]);
+                    let mut b = self.eval_rhs(&inst.ops[2]);
+                    if let Some(sh) = inst.ops.get(3).and_then(|s| s.strip_prefix("lsl ")) {
+                        b = b.wrapping_shl(parse_imm(sh.trim()) as u32);
+                    }
                     let is_w = inst.ops[0].starts_with('w');
                     let res = if is_w {
                         u64::from((a as u32).wrapping_add(b as u32))
@@ -636,8 +639,22 @@ impl Aarch64Vm {
             .unwrap_or_else(|| panic!("Aarch64Vm: invalid mem operand `{s}`"));
         let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
         let base = self.read_reg(parts[0]);
-        let off = parts.get(1).map(|p| parse_signed_imm(p)).unwrap_or(0);
-        let addr = base.wrapping_add(off as u64);
+        let off = if let Some(&p1) = parts.get(1) {
+            if p1.starts_with('x') || p1.starts_with('w') {
+                let mut idx = self.read_reg(p1);
+                if let Some(&p2) = parts.get(2)
+                    && let Some(sh) = p2.strip_prefix("lsl ")
+                {
+                    idx = idx.wrapping_shl(parse_imm(sh.trim()) as u32);
+                }
+                idx
+            } else {
+                parse_signed_imm(p1) as u64
+            }
+        } else {
+            0
+        };
+        let addr = base.wrapping_add(off);
         if pre_idx {
             self.write_reg(parts[0], addr);
         }
