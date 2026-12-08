@@ -732,7 +732,8 @@ impl<'a> Codegen<'a> {
         self.reg.pool_len = if is_isr { 4 } else { ARM_REG_POOL.len() };
         self.reg.fn_used_mask = 0;
 
-        for blk in &func.blocks {
+        for (bi, blk) in func.blocks.iter().enumerate() {
+            let next_bb = func.blocks.get(bi + 1).map(|b| b.id);
             self.reg.reset_block();
             for inst in &blk.insts {
                 if matches!(inst, IrInst::Phi { .. }) {
@@ -765,12 +766,50 @@ impl<'a> Codegen<'a> {
                 }
             }
 
+            // Fuse trailing comparison BinOp directly into `Terminator::Branch` (#265).
+            let fused_cmp = if let Terminator::Branch { cond, .. } = blk.term
+                && let Some(IrInst::BinOp {
+                    dst,
+                    op:
+                        op @ (IrBinOp::Eq
+                        | IrBinOp::Ne
+                        | IrBinOp::Lt
+                        | IrBinOp::Le
+                        | IrBinOp::Gt
+                        | IrBinOp::Ge),
+                    ty,
+                    lhs,
+                    rhs,
+                    ..
+                }) = blk.insts.last()
+                && *dst == cond
+                && total_uses.get(dst).copied().unwrap_or(0) == 1
+            {
+                Some((*op, ty, *lhs, *rhs))
+            } else {
+                None
+            };
+            let emit_end = if fused_cmp.is_some() {
+                blk.insts.len() - 1
+            } else {
+                blk.insts.len()
+            };
+
             let blk_lbl = format!("{label}__bb{}", blk.id);
             let _ = writeln!(self.asm, "{blk_lbl}:");
-            for inst in &blk.insts {
+            for inst in &blk.insts[..emit_end] {
                 self.emit_inst(fid, inst)?;
             }
-            self.emit_term(fid, blk.id, &label, &blk.term, &phi_copies, is_isr);
+            self.emit_term(
+                fid,
+                blk.id,
+                next_bb,
+                &label,
+                &blk.term,
+                &phi_copies,
+                is_isr,
+                fused_cmp,
+            );
         }
 
         let body = std::mem::replace(&mut self.asm, saved_asm);
@@ -811,34 +850,90 @@ impl<'a> Codegen<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn emit_term(
         &mut self,
         fid: u32,
         cur_bb: BlockId,
+        next_bb: Option<BlockId>,
         fn_lbl: &str,
         term: &Terminator,
         phi_copies: &PhiCopyMap,
         is_isr: bool,
+        fused_cmp: Option<(IrBinOp, &IrType, ValueId, ValueId)>,
     ) {
         match term {
             Terminator::Goto(target) => {
                 self.emit_phi_edge(cur_bb, *target, phi_copies);
-                let _ = writeln!(self.asm, "    b {fn_lbl}__bb{target}");
+                if next_bb != Some(*target) {
+                    let _ = writeln!(self.asm, "    b {fn_lbl}__bb{target}");
+                }
             }
             Terminator::Branch {
                 cond,
                 then_bb,
                 else_bb,
             } => {
-                let else_tramp = self.fresh_lbl("br_else");
-                self.emit_load_val("r0", fid, *cond, 1, false);
-                let _ = writeln!(self.asm, "    cmp r0, #0");
-                let _ = writeln!(self.asm, "    beq {else_tramp}");
-                self.emit_phi_edge(cur_bb, *then_bb, phi_copies);
-                let _ = writeln!(self.asm, "    b {fn_lbl}__bb{then_bb}");
-                let _ = writeln!(self.asm, "{else_tramp}:");
-                self.emit_phi_edge(cur_bb, *else_bb, phi_copies);
-                let _ = writeln!(self.asm, "    b {fn_lbl}__bb{else_bb}");
+                let (br_true, br_false) = if let Some((op, ty, lhs, rhs)) = fused_cmp {
+                    let signed = is_signed_ty(ty);
+                    let l_sz = self.val_size(fid, lhs);
+                    self.emit_load_val("r0", fid, lhs, l_sz, signed);
+                    self.emit_load_val("r1", fid, rhs, l_sz, signed);
+                    let _ = writeln!(self.asm, "    cmp r0, r1");
+                    match (op, signed) {
+                        (IrBinOp::Eq, _) => ("beq", "bne"),
+                        (IrBinOp::Ne, _) => ("bne", "beq"),
+                        (IrBinOp::Lt, false) => ("blo", "bhs"),
+                        (IrBinOp::Le, false) => ("bls", "bhi"),
+                        (IrBinOp::Gt, false) => ("bhi", "bls"),
+                        (IrBinOp::Ge, false) => ("bhs", "blo"),
+                        (IrBinOp::Lt, true) => ("blt", "bge"),
+                        (IrBinOp::Le, true) => ("ble", "bgt"),
+                        (IrBinOp::Gt, true) => ("bgt", "ble"),
+                        (IrBinOp::Ge, true) => ("bge", "blt"),
+                        _ => unreachable!(),
+                    }
+                } else {
+                    self.emit_load_val("r0", fid, *cond, 1, false);
+                    let _ = writeln!(self.asm, "    cmp r0, #0");
+                    ("bne", "beq")
+                };
+                let has_then_phi = phi_copies
+                    .get(&(cur_bb, *then_bb))
+                    .is_some_and(|v| !v.is_empty());
+                let has_else_phi = phi_copies
+                    .get(&(cur_bb, *else_bb))
+                    .is_some_and(|v| !v.is_empty());
+
+                if !has_then_phi && !has_else_phi {
+                    if next_bb == Some(*then_bb) {
+                        let _ = writeln!(self.asm, "    {br_false} {fn_lbl}__bb{else_bb}");
+                    } else if next_bb == Some(*else_bb) {
+                        let _ = writeln!(self.asm, "    {br_true} {fn_lbl}__bb{then_bb}");
+                    } else {
+                        let _ = writeln!(self.asm, "    {br_false} {fn_lbl}__bb{else_bb}");
+                        let _ = writeln!(self.asm, "    b {fn_lbl}__bb{then_bb}");
+                    }
+                } else if !has_else_phi {
+                    let _ = writeln!(self.asm, "    {br_false} {fn_lbl}__bb{else_bb}");
+                    self.emit_phi_edge(cur_bb, *then_bb, phi_copies);
+                    if next_bb != Some(*then_bb) {
+                        let _ = writeln!(self.asm, "    b {fn_lbl}__bb{then_bb}");
+                    }
+                } else if !has_then_phi && next_bb == Some(*else_bb) {
+                    let _ = writeln!(self.asm, "    {br_true} {fn_lbl}__bb{then_bb}");
+                    self.emit_phi_edge(cur_bb, *else_bb, phi_copies);
+                } else {
+                    let else_tramp = self.fresh_lbl("br_else");
+                    let _ = writeln!(self.asm, "    {br_false} {else_tramp}");
+                    self.emit_phi_edge(cur_bb, *then_bb, phi_copies);
+                    let _ = writeln!(self.asm, "    b {fn_lbl}__bb{then_bb}");
+                    let _ = writeln!(self.asm, "{else_tramp}:");
+                    self.emit_phi_edge(cur_bb, *else_bb, phi_copies);
+                    if next_bb != Some(*else_bb) {
+                        let _ = writeln!(self.asm, "    b {fn_lbl}__bb{else_bb}");
+                    }
+                }
             }
             Terminator::Return(val) => {
                 if let Some(v) = val {
