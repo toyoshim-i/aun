@@ -17,8 +17,10 @@ impl PtrSpace {
         match s {
             IrAddrSpace::Data => Self::Data,
             IrAddrSpace::IData => Self::IData,
-            IrAddrSpace::XData | IrAddrSpace::Flat => Self::XData,
-            IrAddrSpace::Code => Self::Code,
+            IrAddrSpace::XData | IrAddrSpace::Flat | IrAddrSpace::Ram | IrAddrSpace::StateFrame => {
+                Self::XData
+            }
+            IrAddrSpace::Code | IrAddrSpace::SramCode => Self::Code,
         }
     }
 

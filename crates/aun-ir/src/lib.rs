@@ -445,6 +445,9 @@ pub enum IrAddrSpace {
     #[default]
     Flat,
     Code,
+    Ram,
+    SramCode,
+    StateFrame,
     Data,
     IData,
     XData,
@@ -454,7 +457,10 @@ impl IrAddrSpace {
     pub fn parse_name(s: &str) -> Option<Self> {
         match s.to_ascii_lowercase().as_str() {
             "flat" => Some(Self::Flat),
-            "code" | "rom" => Some(Self::Code),
+            "code" | "rom" | "flash" | "xip" => Some(Self::Code),
+            "ram" | "sram" => Some(Self::Ram),
+            "sram_code" | "sramcode" | "fast_code" | "ram_code" => Some(Self::SramCode),
+            "state_frame" | "stateframe" | "state_ram" | "stateram" => Some(Self::StateFrame),
             "data" => Some(Self::Data),
             "idata" => Some(Self::IData),
             "xdata" | "xram" => Some(Self::XData),
@@ -964,8 +970,10 @@ pub struct IrProgram {
     pub fn_opt_goals: HashMap<u32, OptGoal>,
     /// Explicit `#[specialize(param, ...)]` parameter slot indices per function (#191).
     pub specialize_params: HashMap<u32, Vec<usize>>,
-    /// Explicit local memory-space annotations (`let x: T in Space = ...`): `(fn_id, slot_id) -> space_name` (#241).
+    /// Explicit local memory-space annotations (`#[space(Name)] let x: T = ...`): `(fn_id, slot_id) -> space_name` (#241).
     pub local_spaces: HashMap<(u32, SlotId), String>,
+    /// Explicit function code-space annotations (`#[space(Name)] fn ...`): `fn_id -> space_name`.
+    pub fn_spaces: HashMap<u32, String>,
     /// Optional binary-image entry function pinned at `code_origin` (`#[entry]` or `aun.toml` `entry_fn`).
     pub entry_fn: Option<u32>,
 }

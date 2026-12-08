@@ -693,6 +693,32 @@ impl Checker {
                         attr.span,
                     );
                 }
+                "space" => {
+                    if attr.args.len() != 1 || attr.args[0].trim().is_empty() {
+                        self.error(
+                            "`#[space(Name)]` on function expects a single memory space name",
+                            attr.span,
+                        );
+                    } else {
+                        let sname = attr.args[0].trim().to_string();
+                        if let Some(ref td) = self.program.target {
+                            let valid = td.spaces.iter().any(|s| s.name == sname)
+                                || td
+                                    .bank_groups
+                                    .iter()
+                                    .any(|bg| bg.banks.iter().any(|b| b.name == sname));
+                            if !valid {
+                                self.error(
+                                    format!(
+                                        "unknown target memory space `{sname}` in `#[space({sname})]` on function `{sig_name}`"
+                                    ),
+                                    attr.span,
+                                );
+                            }
+                        }
+                        self.program.fn_spaces.insert(id, sname);
+                    }
+                }
                 "test" | "should_panic" | "reentrant" | "interrupt" | "isr_entry" | "entry"
                 | "overlay" | "mock" | "budget" | "requires" | "export_name" | "fixed_rounding"
                 | "cfg" => {}

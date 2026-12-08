@@ -17,10 +17,10 @@ category: guide
 
 ## 2. XIP Flash + SRAM-Resident Code (`VMA != LMA`)
 
-When the target declares an `SramCode` space alongside Flash/XIP code memory:
+Spaces can declare their architectural role explicitly via `space Name : <role> @ start..end` (`code`, `sram_code`, `ram`, `state_frame`; conventional names like `XipFlash`, `SramCode`, `SramData`, `ScratchX` also work as defaults):
 
-- **Automatic Placement**: `#[hot]` functions and `#[interrupt]` handlers are linked with `VMA` in `SramCode` (zero-wait-state SRAM execution) and `LMA` in XIP Flash, while cold code executes directly in place from XIP Flash.
-- **Startup Copy**: `__aun_start` copies the SRAM-resident code section from Flash (`LMA`) to `SramCode` (`VMA`), initializes `.data`, zeros `.bss`, and loads `r9` with the state-frame base before entering `main`.
+- **Explicit & Automatic Placement**: Functions annotated with `#[space(SramCode)]` (or `#[space(XipFlash)]`) are placed explicitly in that code space. When an `sram_code` space is declared, `#[hot]` functions and `#[interrupt]` handlers also default to `VMA` in `SramCode` (zero-wait-state SRAM execution) and `LMA` in XIP Flash, while cold code executes directly in place from XIP Flash.
+- **Startup Copy & `.bss` Zero-Fill**: `__aun_start` copies the SRAM-resident code section from Flash (`LMA`) to `SramCode` (`VMA`), executes `dsb` / `isb`, zero-fills `.bss`, copies `.data` initializers, and loads `r9` with the `state_frame` base before entering `main` (or `#[entry]`).
 - **Automatic Short vs. Cross-Space Calls**: Calls within the same code space emit PC-relative `bl`; calls crossing between XIP Flash and `SramCode` automatically emit a veneer sequence (`movw r12; movt r12; orr r12, r12, #1; blx r12`).
 
 ## 3. RP2350 Boot, Vector Table, and Interrupts

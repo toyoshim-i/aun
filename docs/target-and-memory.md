@@ -31,8 +31,8 @@ target famicom : mos6502(rp2a03) {
     space PrgRom   @ 0x8000..0xFFFF;
 }
 ```
-- `space <Name> @ <start>..<end>` defines a contiguous inclusive address range (`u16` on 16-bit address targets, `u32` on `m68k` and `arm`).
-- **XIP Flash + SRAM-resident code (`arm(cortex_m33)`)**: Declaring an `SramCode` space alongside XIP Flash automatically links `#[hot]` functions and `#[interrupt]` handlers with `VMA` in `SramCode` and `LMA` in Flash (copied during `__aun_start`), while keeping cold code executing from XIP Flash. See [ARM Cortex-M33 Backend](arm-backend.md).
+- `space <Name> [: <role>] @ <start>..<end>` defines a contiguous inclusive address range (`u16` on 16-bit address targets, `u32` on `m68k` and `arm`). Optional roles include `code` (`rom`/`flash`/`xip`), `ram` (`sram`), `sram_code`, `state_frame`, `data`, `idata`, `xdata`, and `flat`.
+- **XIP Flash + SRAM-resident code (`arm(cortex_m33)`)**: Declaring an `sram_code` space alongside `code` (XIP Flash) lets functions opt in explicitly via `#[space(SramCode)] fn ...` (with `#[hot]` functions and `#[interrupt]` handlers also defaulting to `VMA` in SRAM and `LMA` in Flash, copied during `__aun_start`), while keeping cold code executing from XIP Flash. See [ARM Cortex-M33 Backend](arm-backend.md).
 - `stack <Name> @ <start>..<end>` reserves hardware stack space. The linker initializes `SP = end + 1` (or `end` per target convention) and statically verifies that worst-case stack depth fits within `end - start + 1`.
 - Variables and functions default to the primary resident RAM/code space unless annotated with `#[space(Name)]` (where `Name` must be explicitly declared as a `space` or `bank` in the `target` block):
   - Persistent globals: `#[space(HighMainRam)] static mut SCORE: u32;`

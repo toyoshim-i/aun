@@ -1,7 +1,7 @@
 //! Memory layout, XIP/SRAM code placement, and `r9`-relative *Uchiguri* static frame
 //! allocation for ARM Cortex-M33 (RP2350 / Raspberry Pi Pico 2).
 
-use aun_ir::{ArmVariant, IrGlobal, IrProgram, IrType, TargetCpu, ValueId};
+use aun_ir::{ArmVariant, IrAddrSpace, IrGlobal, IrProgram, IrType, TargetCpu, ValueId};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Whether a function executes from XIP Flash or is copied into SRAM at startup.
@@ -126,25 +126,46 @@ pub fn compute_layout(program: &aun_ir::pipeline::PreparedIr) -> Result<LayoutAr
     let mut stack_top = 0x2008_1FF8u32;
     let mut stack_budget = 0x1000u32;
 
+    let mut xip_space_name: Option<String> = None;
+    let mut sram_code_space_name: Option<String> = None;
+    let mut state_frame_space_name: Option<String> = None;
+    let mut ram_space_name: Option<String> = None;
+
     if let Some(t) = &program.target {
         let mut found_ram = false;
         for sp in &t.spaces {
-            if space_is_xip(&sp.name) {
+            let is_xip = sp.kind == IrAddrSpace::Code
+                || (sp.kind == IrAddrSpace::Flat && space_is_xip(&sp.name));
+            let is_sram_code = sp.kind == IrAddrSpace::SramCode
+                || (sp.kind == IrAddrSpace::Flat && space_is_sram_code(&sp.name));
+            let is_state_frame = sp.kind == IrAddrSpace::StateFrame
+                || (sp.kind == IrAddrSpace::Flat && space_is_state_frame(&sp.name));
+            let is_ram = matches!(
+                sp.kind,
+                IrAddrSpace::Ram | IrAddrSpace::Data | IrAddrSpace::IData | IrAddrSpace::XData
+            ) || (sp.kind == IrAddrSpace::Flat && space_is_ram(&sp.name));
+
+            if is_xip {
                 xip_origin = sp.start;
                 xip_end = sp.end;
-            } else if space_is_sram_code(&sp.name) {
+                xip_space_name = Some(sp.name.clone());
+            } else if is_sram_code {
                 sram_code_range = Some((align_up(sp.start, 4), sp.end));
-            } else if space_is_state_frame(&sp.name) {
+                sram_code_space_name = Some(sp.name.clone());
+            } else if is_state_frame {
                 dedicated_frame_range = Some((sp.start, sp.end));
-            } else if space_is_ram(&sp.name) && !found_ram {
+                state_frame_space_name = Some(sp.name.clone());
+            } else if is_ram && !found_ram {
                 ram_start = sp.start;
                 ram_limit = sp.end;
+                ram_space_name = Some(sp.name.clone());
                 found_ram = true;
             }
         }
         if !found_ram && let Some((fs, fe)) = dedicated_frame_range {
             ram_start = fs;
             ram_limit = fe;
+            ram_space_name = state_frame_space_name.take();
             dedicated_frame_range = None;
         }
         if let Some(stk) = t.stacks.first() {
@@ -154,20 +175,33 @@ pub fn compute_layout(program: &aun_ir::pipeline::PreparedIr) -> Result<LayoutAr
     }
 
     // Decide XIP vs SRAM code placement for each function:
-    // When an `SramCode` space is declared, `#[hot]` functions and `#[interrupt]` handlers
-    // automatically execute from SRAM (zero wait-states, zero XIP cache jitter).
+    // Explicit `#[space(Name)]` takes precedence; otherwise when an `SramCode` space is
+    // declared, `#[hot]` functions and `#[interrupt]` handlers default to SRAM execution.
     let mut fn_code_space = Vec::with_capacity(program.functions.len());
     for f in &program.functions {
-        let in_sram = sram_code_range.is_some() && (f.is_hot || program.is_isr_root(f));
-        fn_code_space.push(if in_sram {
+        let cs = if let Some(sp_name) = program.fn_spaces.get(&f.id) {
+            if sram_code_space_name.as_deref() == Some(sp_name.as_str()) {
+                CodeSpace::Sram
+            } else if xip_space_name.as_deref() == Some(sp_name.as_str()) {
+                CodeSpace::Xip
+            } else {
+                return Err(format!(
+                    "ARM function `{}` cannot be placed in non-code space `{sp_name}`",
+                    f.name
+                ));
+            }
+        } else if sram_code_range.is_some() && (f.is_hot || program.is_isr_root(f)) {
             CodeSpace::Sram
         } else {
             CodeSpace::Xip
-        });
+        };
+        fn_code_space.push(cs);
     }
 
-    // Place globals (ROM consts in XIP Flash, fixed-address MMIO as-is, mutable statics in RAM).
+    // Place globals (ROM consts in XIP Flash, fixed-address MMIO as-is, mutable statics in RAM
+    // or explicitly requested `state_frame` space).
     let mut ram_cur = align_up(ram_start, 4);
+    let mut frame_static_cur = dedicated_frame_range.map(|(fs, _)| align_up(fs, 4));
     let mut global_locs = HashMap::new();
     let mut ram_inits = Vec::new();
     for (idx, g) in program.globals.iter().enumerate() {
@@ -190,32 +224,72 @@ pub fn compute_layout(program: &aun_ir::pipeline::PreparedIr) -> Result<LayoutAr
             } else {
                 1
             };
-            let addr = align_up(ram_cur, align);
-            if addr.saturating_add(sz) > ram_limit.saturating_add(1) {
-                return Err(format!(
-                    "ARM SRAM overflow placing global `{}` ({sz} bytes)",
-                    g.name
-                ));
-            }
-            global_locs.insert(idx, GlobalLoc::Ram(addr));
-            let bytes = eval_init_bytes_le(program, g);
-            if !is_zero_bytes(&bytes) {
+            let place_in_frame = if let Some(ref gsp) = g.space {
+                if state_frame_space_name.as_deref() == Some(gsp.as_str()) {
+                    true
+                } else if ram_space_name.as_deref() == Some(gsp.as_str()) {
+                    false
+                } else if xip_space_name.as_deref() == Some(gsp.as_str())
+                    || sram_code_space_name.as_deref() == Some(gsp.as_str())
+                {
+                    return Err(format!(
+                        "ARM mutable static `{}` cannot be placed in code space `{gsp}`",
+                        g.name
+                    ));
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
+            if place_in_frame
+                && let (Some(fcur), Some((_, flim))) =
+                    (frame_static_cur.as_mut(), dedicated_frame_range)
+            {
+                let addr = align_up(*fcur, align);
+                if addr.saturating_add(sz) > flim.saturating_add(1) {
+                    return Err(format!(
+                        "ARM state_frame overflow placing global `{}` ({sz} bytes)",
+                        g.name
+                    ));
+                }
+                global_locs.insert(idx, GlobalLoc::Ram(addr));
+                let bytes = eval_init_bytes_le(program, g);
+                // Dedicated state_frame is outside `ram_start..ram_bss_end`, so always initialize.
                 ram_inits.push((addr, bytes));
+                *fcur = addr + sz;
+            } else {
+                let addr = align_up(ram_cur, align);
+                if addr.saturating_add(sz) > ram_limit.saturating_add(1) {
+                    return Err(format!(
+                        "ARM SRAM overflow placing global `{}` ({sz} bytes)",
+                        g.name
+                    ));
+                }
+                global_locs.insert(idx, GlobalLoc::Ram(addr));
+                let bytes = eval_init_bytes_le(program, g);
+                if !is_zero_bytes(&bytes) {
+                    ram_inits.push((addr, bytes));
+                }
+                ram_cur = addr + sz;
             }
-            ram_cur = addr + sz;
         }
     }
 
     let ram_bss_end = ram_cur;
 
-    // If a dedicated state-frame space (e.g. RP2350 `ScratchX @ 0x20080000..0x20080FFF`) was
-    // declared, place Uchiguri frames there; otherwise place them right after RAM globals.
-    let (frame_region_start, frame_region_limit) = if let Some((fs, fe)) = dedicated_frame_range {
-        (align_up(fs, 4), fe)
-    } else {
-        (align_up(ram_cur, 4), ram_limit)
-    };
-    let frame_base = frame_region_start;
+    // If a dedicated state-frame space (e.g. RP2350 `ScratchX : state_frame @ 0x20080000..0x20080FFF`)
+    // was declared, pin `r9` to its base and place Uchiguri frames after any explicit globals there.
+    let (frame_base, frame_region_start, frame_region_limit) =
+        if let Some((fs, fe)) = dedicated_frame_range {
+            let base = align_up(fs, 4);
+            let start = align_up(frame_static_cur.unwrap_or(base), 4);
+            (base, start, fe)
+        } else {
+            let base = align_up(ram_cur, 4);
+            (base, base, ram_limit)
+        };
     let mut frame_cur = frame_region_start;
 
     // Per-function local slots and SSA values (relative offsets inside each function's frame).

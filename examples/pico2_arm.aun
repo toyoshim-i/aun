@@ -6,11 +6,11 @@
 //   `ScratchX` SRAM bank (`0x2008_0000`)
 
 target pico2 : arm(cortex_m33) {
-    space XipFlash @ 0x10000000..0x103FFFFF;
-    space SramCode @ 0x20000000..0x2003FFFF;
-    space SramData @ 0x20040000..0x2007FFFF;
-    space ScratchX @ 0x20080000..0x20080FFF;
-    stack Msp      @ 0x20081000..0x20081FFF;
+    space XipFlash : code        @ 0x10000000..0x103FFFFF;
+    space SramCode : sram_code   @ 0x20000000..0x2003FFFF;
+    space SramData : ram         @ 0x20040000..0x2007FFFF;
+    space ScratchX : state_frame @ 0x20080000..0x20080FFF;
+    stack Msp                    @ 0x20081000..0x20081FFF;
 
     interrupt_controller Nvic {
         disable => asm!("cpsid i");
@@ -33,8 +33,9 @@ static mut LED_PHASE: u32 = 0u32;
 const RESET_IO_PADS_MASK: u32 = 0x00000240u32; // bit 6 (IO_BANK0) | bit 9 (PADS_BANK0)
 const LED_MASK: u32 = 0x02000000u32;           // 1 << 25
 
-// Executed from SRAM (zero wait-states) because `#[hot]` + `SramCode` space is declared.
-#[hot]
+// Executed from SRAM (zero wait-states) via explicit `#[space(SramCode)]`.
+#[space(SramCode)]
+#[inline(never)]
 fn step_phase(cur: u32, inc: u32) -> u32 {
     (cur +% inc) & 0x0000_FFFFu32
 }
