@@ -718,7 +718,12 @@ impl<'a> EmitCtx<'a> {
                     (self.const_vals.get(&lhs), self.const_vals.get(&rhs))
                 {
                     let raw = if signed {
-                        ((cl as i8 as i32) * (cr as i8 as i32)) >> frac_bits
+                        let p = (cl as i8 as i32) * (cr as i8 as i32);
+                        if op == IrBinOp::MulFixedTrunc && p < 0 {
+                            -((-p) >> frac_bits)
+                        } else {
+                            p >> frac_bits
+                        }
                     } else {
                         (((cl as u8 as u32) * (cr as u8 as u32)) >> frac_bits) as i32
                     };
@@ -731,53 +736,55 @@ impl<'a> EmitCtx<'a> {
                     self.emit_store_dst_a(dst);
                     return;
                 }
-                let pow2_side = self
-                    .const_vals
-                    .get(&rhs)
-                    .filter(|&&c| {
-                        c == 0
-                            || if signed {
-                                let v = c as i8;
-                                v > 0 && (v as u8).is_power_of_two()
-                            } else {
-                                (c as u8).is_power_of_two()
-                            }
-                    })
-                    .map(|&c| (lhs, c))
-                    .or_else(|| {
-                        self.const_vals
-                            .get(&lhs)
-                            .filter(|&&c| {
-                                c == 0
-                                    || if signed {
-                                        let v = c as i8;
-                                        v > 0 && (v as u8).is_power_of_two()
-                                    } else {
-                                        (c as u8).is_power_of_two()
-                                    }
-                            })
-                            .map(|&c| (rhs, c))
-                    });
-                if let Some((x_val, c)) = pow2_side {
-                    if c == 0 {
-                        emit_inst!(self.asm, Xor, b::r8(Reg8::A)).unwrap();
-                    } else {
-                        let p = (c as u8).trailing_zeros() as u8;
-                        self.emit_load_a_from(x_val);
-                        if p < frac_bits {
-                            for _ in 0..(frac_bits - p) {
-                                if signed {
-                                    emit_inst!(self.asm, Sra, b::r8(Reg8::A)).unwrap();
+                if op == IrBinOp::Mul || !signed {
+                    let pow2_side = self
+                        .const_vals
+                        .get(&rhs)
+                        .filter(|&&c| {
+                            c == 0
+                                || if signed {
+                                    let v = c as i8;
+                                    v > 0 && (v as u8).is_power_of_two()
                                 } else {
-                                    emit_inst!(self.asm, Srl, b::r8(Reg8::A)).unwrap();
+                                    (c as u8).is_power_of_two()
                                 }
+                        })
+                        .map(|&c| (lhs, c))
+                        .or_else(|| {
+                            self.const_vals
+                                .get(&lhs)
+                                .filter(|&&c| {
+                                    c == 0
+                                        || if signed {
+                                            let v = c as i8;
+                                            v > 0 && (v as u8).is_power_of_two()
+                                        } else {
+                                            (c as u8).is_power_of_two()
+                                        }
+                                })
+                                .map(|&c| (rhs, c))
+                        });
+                    if let Some((x_val, c)) = pow2_side {
+                        if c == 0 {
+                            emit_inst!(self.asm, Xor, b::r8(Reg8::A)).unwrap();
+                        } else {
+                            let p = (c as u8).trailing_zeros() as u8;
+                            self.emit_load_a_from(x_val);
+                            if p < frac_bits {
+                                for _ in 0..(frac_bits - p) {
+                                    if signed {
+                                        emit_inst!(self.asm, Sra, b::r8(Reg8::A)).unwrap();
+                                    } else {
+                                        emit_inst!(self.asm, Srl, b::r8(Reg8::A)).unwrap();
+                                    }
+                                }
+                            } else if p > frac_bits {
+                                emit_shift_a_left_const(self.asm, p - frac_bits);
                             }
-                        } else if p > frac_bits {
-                            emit_shift_a_left_const(self.asm, p - frac_bits);
                         }
+                        self.emit_store_dst_a(dst);
+                        return;
                     }
-                    self.emit_store_dst_a(dst);
-                    return;
                 }
                 self.emit_load_a_from(rhs);
                 emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::A)).unwrap();
@@ -808,6 +815,17 @@ impl<'a> EmitCtx<'a> {
                     emit_inst!(self.asm, Call, b::symbol("__aun_mulu16_32".to_string())).unwrap();
                 }
                 emit_inst!(self.asm, Ex, b::r16(Reg16::DE), b::r16(Reg16::HL)).unwrap();
+                if op == IrBinOp::MulFixedTrunc && signed {
+                    let pos_lbl = self.fresh_label("fm8_trunc_pos");
+                    let bias = (1u16 << frac_bits) - 1;
+                    emit_inst!(self.asm, Bit, b::imm(7), b::r8(Reg8::H)).unwrap();
+                    emit_inst!(self.asm, Jr, b::symbol("z".to_string()), b::arg(&pos_lbl)).unwrap();
+                    emit_inst!(self.asm, Ld, b::r16(Reg16::DE), b::arg(&bias)).unwrap();
+                    emit_inst!(self.asm, Add, b::r16(Reg16::HL), b::r16(Reg16::DE)).unwrap();
+                    self.asm
+                        .emit_item(crate::lir::LirItem::Label(pos_lbl))
+                        .unwrap();
+                }
                 emit_shift16_hl_const(self.asm, IrBinOp::Shr, signed, frac_bits);
                 emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::r8(Reg8::L)).unwrap();
                 self.val_in_reg

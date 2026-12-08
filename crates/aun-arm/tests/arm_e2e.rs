@@ -355,3 +355,117 @@ fn rp2350_e2e_fixed_point_sram_assert_bss_zero_and_state_hooks() {
         assert_eq!(vm.read32(0x2004_0414), 15, "on_exit + on_enter hooks");
     }
 }
+
+#[test]
+fn rp2350_e2e_fixed32_div_mul_trunc_and_reassoc_shift() {
+    // Regression test for #254 (reassoc_shift on u16 index) and #255 (32-bit fixed<i32/u32, F>
+    // division widening to 64-by-32 and MulFixedTrunc for sz == 4).
+    let src = r#"
+        target pico2 : arm(cortex_m33) {
+            space XipFlash @ 0x10000000..0x103FFFFF;
+            space SramCode @ 0x20000000..0x2003FFFF;
+            space SramData @ 0x20040000..0x2007FFFF;
+            space ScratchX @ 0x20080000..0x20080FFF;
+            stack Msp      @ 0x20081000..0x20081FFF;
+        }
+
+        type Q28 = fixed<i32, 28>;
+        type UQ20 = fixed<u32, 20>;
+        type Q16 = fixed<i32, 16>;
+
+        static mut V_PBUF: [u8; 128] = [0u8; 128];
+        static mut OUT: [u32; 6] @ 0x20040500;
+
+        #[fixed_rounding(trunc)]
+        #[inline(never)]
+        fn mul32_trunc(a: Q16, b: Q16) -> Q16 {
+            a * b
+        }
+
+        #[inline(never)]
+        fn mul32_floor(a: Q16, b: Q16) -> Q16 {
+            a * b
+        }
+
+        #[inline(never)]
+        fn div_q28_s(a: Q28, b: Q28) -> Q28 {
+            a / b
+        }
+
+        #[inline(never)]
+        fn div_q20_u(a: UQ20, b: UQ20) -> UQ20 {
+            a / b
+        }
+
+        #[inline(never)]
+        fn scan_pairs(pbase: u16) -> u32 {
+            let mut si: u8 = 0u8;
+            while si < 8u8 {
+                V_PBUF[pbase +% 49u16 +% ((si as u16) << 1u16)] = si +% 1u8;
+                V_PBUF[pbase +% 50u16 +% ((si as u16) << 1u16)] = si +% 10u8;
+                si = si +% 1u8;
+            }
+            let mut total: u32 = 0u32;
+            let mut ri: u8 = 0u8;
+            while ri < 8u8 {
+                let dst: u8 = V_PBUF[pbase +% 49u16 +% ((ri as u16) << 1u16)];
+                let dep: u8 = V_PBUF[pbase +% 50u16 +% ((ri as u16) << 1u16)];
+                total = total +% (dst as u32) +% (dep as u32);
+                ri = ri +% 1u8;
+            }
+            total
+        }
+
+        pub fn main() {
+            // 1. Q28 signed division where lhs << 28 overflows 32 bits:
+            //    (1 << 28) / (3 << 28) => raw ((1<<28) << 28) / (3<<28) = (1<<28)/3 = 89478485
+            let one_q28: Q28 = Q28::from_raw(1i32 << 28i32);
+            let three_q28: Q28 = Q28::from_raw(3i32 * (1i32 << 28i32));
+            let neg_one_q28: Q28 = Q28::from_raw(-(1i32 << 28i32));
+            OUT[0] = div_q28_s(one_q28, three_q28).raw() as u32;
+            OUT[1] = div_q28_s(neg_one_q28, three_q28).raw() as u32;
+
+            // 2. Q20 unsigned division where lhs << 20 overflows 32 bits:
+            //    raw lhs = 48000, rhs = 48000 => ((48000 << 20) / 48000) = 1 << 20 = 1048576
+            let rate_q20: UQ20 = UQ20::from_raw(48000u32);
+            OUT[2] = div_q20_u(rate_q20, rate_q20).raw();
+
+            // 3. 32-bit MulFixedTrunc vs floor on negative product:
+            //    raw(-1) * raw(1) = -1; floor(-1 >> 16) = -1, trunc(-1 >> 16) = 0
+            let neg_lsb: Q16 = Q16::from_raw(-1i32);
+            let pos_lsb: Q16 = Q16::from_raw(1i32);
+            OUT[3] = mul32_floor(neg_lsb, pos_lsb).raw() as u32;
+            OUT[4] = mul32_trunc(neg_lsb, pos_lsb).raw() as u32;
+
+            // 4. #254 reassoc_shift on u16 index
+            OUT[5] = scan_pairs(4u16);
+        }
+    "#;
+
+    let prog = aun_front::compile_str(0, src).expect("front-end compile");
+    for release in [false, true] {
+        let opts = if release {
+            CompileOptions::release()
+        } else {
+            CompileOptions::debug()
+        };
+        let out = compile_arm(&prog, opts).expect("compile_arm");
+        let mut vm = ThumbVm::new();
+        vm.load_flash(&out.resident_bin);
+        let stop = vm.run(200_000);
+        assert!(
+            matches!(stop, StopReason::HaltLoop(_)),
+            "expected HaltLoop (release={release}), got {stop:?}"
+        );
+        assert_eq!(vm.read32(0x2004_0500), 89_478_485, "Q28 1/3");
+        assert_eq!(vm.read32(0x2004_0504), (-89_478_485i32) as u32, "Q28 -1/3");
+        assert_eq!(vm.read32(0x2004_0508), 1 << 20, "Q20 48000/48000");
+        assert_eq!(
+            vm.read32(0x2004_050C),
+            (-1i32) as u32,
+            "32-bit floor mul(-1, 1)"
+        );
+        assert_eq!(vm.read32(0x2004_0510), 0, "32-bit trunc mul(-1, 1)");
+        assert_eq!(vm.read32(0x2004_0514), 144, "reassoc_shift scan_pairs");
+    }
+}

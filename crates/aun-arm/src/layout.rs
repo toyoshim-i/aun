@@ -497,7 +497,26 @@ pub fn compute_layout(program: &aun_ir::pipeline::PreparedIr) -> Result<LayoutAr
         frame_peak = frame_peak.max(end);
     }
 
-    let max_stack_bytes = max_main_stack + isr_stack + 4;
+    let uses_div_fixed32 = program.functions.iter().any(|f| {
+        !f.is_test
+            && f.blocks.iter().any(|b| {
+                b.insts.iter().any(|i| {
+                    matches!(
+                        i,
+                        aun_ir::IrInst::BinOp {
+                            op: aun_ir::IrBinOp::Div,
+                            ty: IrType::Fixed {
+                                base: aun_ir::IntType::I32 | aun_ir::IntType::U32,
+                                frac_bits,
+                            },
+                            ..
+                        } if *frac_bits > 0
+                    )
+                })
+            })
+    });
+    let helper_stack = if uses_div_fixed32 { 24 } else { 0 };
+    let max_stack_bytes = max_main_stack + isr_stack + helper_stack + 4;
     if max_stack_bytes > stack_budget {
         return Err(format!(
             "ARM hardware stack overflow: worst-case {max_stack_bytes} bytes exceeds stack budget {stack_budget} bytes"

@@ -631,6 +631,27 @@ impl<'a> Codegen<'a> {
                     self.used_helpers.insert("__aun_mulu16_32");
                     writeln!(self.asm, "    lcall __aun_mulu16_32").unwrap();
                 }
+                if signed && op == IrBinOp::MulFixedTrunc {
+                    let pos_lbl = self.fresh_lbl("fmul_tpos");
+                    let bias = (1u32 << frac_bits) - 1;
+                    let b0 = (bias & 0xFF) as u8;
+                    let b1 = ((bias >> 8) & 0xFF) as u8;
+                    writeln!(self.asm, "    mov a, r5").unwrap();
+                    writeln!(self.asm, "    jnb acc.7, {pos_lbl}").unwrap();
+                    writeln!(self.asm, "    mov a, r2").unwrap();
+                    writeln!(self.asm, "    add a, #0x{b0:02X}").unwrap();
+                    writeln!(self.asm, "    mov r2, a").unwrap();
+                    writeln!(self.asm, "    mov a, r3").unwrap();
+                    writeln!(self.asm, "    addc a, #0x{b1:02X}").unwrap();
+                    writeln!(self.asm, "    mov r3, a").unwrap();
+                    writeln!(self.asm, "    mov a, r4").unwrap();
+                    writeln!(self.asm, "    addc a, #0x00").unwrap();
+                    writeln!(self.asm, "    mov r4, a").unwrap();
+                    writeln!(self.asm, "    mov a, r5").unwrap();
+                    writeln!(self.asm, "    addc a, #0x00").unwrap();
+                    writeln!(self.asm, "    mov r5, a").unwrap();
+                    writeln!(self.asm, "{pos_lbl}:").unwrap();
+                }
                 let lp = self.fresh_lbl("fmul_sr");
                 writeln!(self.asm, "    mov r6, #0x{frac_bits:02X}").unwrap();
                 writeln!(self.asm, "{lp}:").unwrap();

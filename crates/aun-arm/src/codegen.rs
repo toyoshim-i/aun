@@ -93,6 +93,8 @@ struct Codegen<'a> {
     layout: &'a LayoutArm,
     asm: String,
     lbl_counter: u32,
+    needs_div_fixed_u32: bool,
+    needs_div_fixed_s32: bool,
 }
 
 impl<'a> Codegen<'a> {
@@ -102,6 +104,8 @@ impl<'a> Codegen<'a> {
             layout,
             asm: String::new(),
             lbl_counter: 0,
+            needs_div_fixed_u32: false,
+            needs_div_fixed_s32: false,
         }
     }
 
@@ -207,6 +211,16 @@ impl<'a> Codegen<'a> {
         } else {
             // Cross-space XIP <-> SRAM call (256 MiB apart > +/-16 MiB BL range).
             self.emit_mov_sym("r12", &target);
+            let _ = writeln!(self.asm, "    orr r12, r12, #1");
+            let _ = writeln!(self.asm, "    blx r12");
+        }
+    }
+
+    fn emit_call_xip_helper(&mut self, caller_space: CodeSpace, helper: &str) {
+        if caller_space == CodeSpace::Xip {
+            let _ = writeln!(self.asm, "    bl {helper}");
+        } else {
+            self.emit_mov_sym("r12", helper);
             let _ = writeln!(self.asm, "    orr r12, r12, #1");
             let _ = writeln!(self.asm, "    blx r12");
         }
@@ -394,6 +408,68 @@ impl<'a> Codegen<'a> {
                 self.emit_byte_table(&raw);
             }
         }
+        if self.needs_div_fixed_s32 {
+            self.needs_div_fixed_u32 = true;
+            // Signed 64-by-32 fixed-point division: ((r0 as i64) << r2) / (r1 as i64) -> r0
+            let _ = writeln!(
+                self.asm,
+                "\n.align 2\n\
+                __aun_div_fixed_s32:\n\
+                    push {{r6, lr}}\n\
+                    eor r6, r0, r1\n\
+                    cmp r0, #0\n\
+                    bge __aun_div_s32_p0\n\
+                    rsb r0, r0, #0\n\
+                __aun_div_s32_p0:\n\
+                    cmp r1, #0\n\
+                    bge __aun_div_s32_p1\n\
+                    rsb r1, r1, #0\n\
+                __aun_div_s32_p1:\n\
+                    bl __aun_div_fixed_u32\n\
+                    cmp r6, #0\n\
+                    bge __aun_div_s32_dn\n\
+                    rsb r0, r0, #0\n\
+                __aun_div_s32_dn:\n\
+                    pop {{r6, pc}}"
+            );
+        }
+        if self.needs_div_fixed_u32 {
+            // Unsigned 64-by-32 fixed-point division: ((r0 as u64) << r2) / (r1 as u64) -> r0
+            let _ = writeln!(
+                self.asm,
+                "\n.align 2\n\
+                __aun_div_fixed_u32:\n\
+                    push {{r4, r5, r6, lr}}\n\
+                    movw r6, #32\n\
+                    sub r6, r6, r2\n\
+                    lsr r3, r0, r6\n\
+                    lsl r0, r0, r2\n\
+                    movw r4, #0\n\
+                    movw r5, #64\n\
+                __aun_div_u32_lp:\n\
+                    lsr r6, r4, #31\n\
+                    lsl r4, r4, #1\n\
+                    lsr r2, r3, #31\n\
+                    orr r4, r4, r2\n\
+                    lsl r3, r3, #1\n\
+                    lsr r2, r0, #31\n\
+                    orr r3, r3, r2\n\
+                    lsl r0, r0, #1\n\
+                    cmp r6, #0\n\
+                    bne __aun_div_u32_sub\n\
+                    cmp r4, r1\n\
+                    blo __aun_div_u32_ns\n\
+                __aun_div_u32_sub:\n\
+                    sub r4, r4, r1\n\
+                    add r0, r0, #1\n\
+                __aun_div_u32_ns:\n\
+                    sub r5, r5, #1\n\
+                    cmp r5, #0\n\
+                    bne __aun_div_u32_lp\n\
+                    pop {{r4, r5, r6, pc}}"
+            );
+        }
+
         for (idx, (_, bytes)) in self.layout.ram_inits.clone().iter().enumerate() {
             let _ = writeln!(self.asm, ".align 4");
             let _ = writeln!(self.asm, "__aun_init_{idx}:");
@@ -591,8 +667,9 @@ impl<'a> Codegen<'a> {
                 byte_offset,
             } => {
                 let b = self.val_addr(fid, *base);
+                let b_sz = self.val_size(fid, *base);
                 let d = self.val_addr(fid, *dst);
-                self.emit_load_reg("r0", b, 4, false);
+                self.emit_load_reg("r0", b, b_sz, false);
                 if *byte_offset != 0 {
                     if *byte_offset <= 4095 {
                         let _ = writeln!(self.asm, "    add r0, r0, #{byte_offset}");
@@ -611,10 +688,11 @@ impl<'a> Codegen<'a> {
                 ..
             } => {
                 let b = self.val_addr(fid, *base);
+                let b_sz = self.val_size(fid, *base);
                 let idx = self.val_addr(fid, *index);
                 let idx_sz = self.val_size(fid, *index);
                 let d = self.val_addr(fid, *dst);
-                self.emit_load_reg("r0", b, 4, false);
+                self.emit_load_reg("r0", b, b_sz, false);
                 self.emit_load_reg("r1", idx, idx_sz, false);
                 if *elem_size > 1 {
                     self.emit_mov32("r2", *elem_size as u32);
@@ -1085,14 +1163,38 @@ impl<'a> Codegen<'a> {
                     let mul_mn = if signed { "smull" } else { "umull" };
                     let _ = writeln!(self.asm, "    {mul_mn} r0, r2, r0, r1");
                     let hi_sh = 32u8.saturating_sub(frac_bits);
-                    let _ = writeln!(self.asm, "    lsr r0, r0, #{frac_bits}");
-                    let _ = writeln!(self.asm, "    lsl r2, r2, #{hi_sh}");
-                    let _ = writeln!(self.asm, "    orr r0, r0, r2");
+                    if signed && op == IrBinOp::MulFixedTrunc {
+                        let pos_lbl = self.fresh_lbl("fx32_trunc_pos");
+                        let neg_dn = self.fresh_lbl("fx32_trunc_ndn");
+                        let done_lbl = self.fresh_lbl("fx32_trunc_dn");
+                        let _ = writeln!(self.asm, "    cmp r2, #0");
+                        let _ = writeln!(self.asm, "    bge {pos_lbl}");
+                        let _ = writeln!(self.asm, "    rsb r0, r0, #0");
+                        let _ = writeln!(self.asm, "    mvn r2, r2");
+                        let _ = writeln!(self.asm, "    cmp r0, #0");
+                        let _ = writeln!(self.asm, "    bne {neg_dn}");
+                        let _ = writeln!(self.asm, "    add r2, r2, #1");
+                        let _ = writeln!(self.asm, "{neg_dn}:");
+                        let _ = writeln!(self.asm, "    lsr r0, r0, #{frac_bits}");
+                        let _ = writeln!(self.asm, "    lsl r2, r2, #{hi_sh}");
+                        let _ = writeln!(self.asm, "    orr r0, r0, r2");
+                        let _ = writeln!(self.asm, "    rsb r0, r0, #0");
+                        let _ = writeln!(self.asm, "    b {done_lbl}");
+                        let _ = writeln!(self.asm, "{pos_lbl}:");
+                        let _ = writeln!(self.asm, "    lsr r0, r0, #{frac_bits}");
+                        let _ = writeln!(self.asm, "    lsl r2, r2, #{hi_sh}");
+                        let _ = writeln!(self.asm, "    orr r0, r0, r2");
+                        let _ = writeln!(self.asm, "{done_lbl}:");
+                    } else {
+                        let _ = writeln!(self.asm, "    lsr r0, r0, #{frac_bits}");
+                        let _ = writeln!(self.asm, "    lsl r2, r2, #{hi_sh}");
+                        let _ = writeln!(self.asm, "    orr r0, r0, r2");
+                    }
                 }
                 self.emit_store_reg("r0", d, sz);
             }
             IrBinOp::Div | IrBinOp::Rem => {
-                // Hardware SDIV/UDIV + MLS for remainder on Cortex-M33!
+                // Hardware SDIV/UDIV + MLS for remainder on Cortex-M33; 64-by-32 helper for 32-bit fixed Div.
                 let frac_bits = match ty {
                     IrType::Fixed { frac_bits, .. } => *frac_bits,
                     _ => 0,
@@ -1101,10 +1203,22 @@ impl<'a> Codegen<'a> {
                 self.emit_load_reg("r1", r, sz, signed);
                 let div_mn = if signed { "sdiv" } else { "udiv" };
                 if op == IrBinOp::Div {
-                    if frac_bits > 0 {
-                        let _ = writeln!(self.asm, "    lsl r0, r0, #{frac_bits}");
+                    if frac_bits > 0 && sz == 4 {
+                        let caller_space = self.layout.fn_code_space[fid as usize];
+                        let _ = writeln!(self.asm, "    movw r2, #{frac_bits}");
+                        if signed {
+                            self.needs_div_fixed_s32 = true;
+                            self.emit_call_xip_helper(caller_space, "__aun_div_fixed_s32");
+                        } else {
+                            self.needs_div_fixed_u32 = true;
+                            self.emit_call_xip_helper(caller_space, "__aun_div_fixed_u32");
+                        }
+                    } else {
+                        if frac_bits > 0 {
+                            let _ = writeln!(self.asm, "    lsl r0, r0, #{frac_bits}");
+                        }
+                        let _ = writeln!(self.asm, "    {div_mn} r0, r0, r1");
                     }
-                    let _ = writeln!(self.asm, "    {div_mn} r0, r0, r1");
                 } else {
                     let _ = writeln!(self.asm, "    {div_mn} r2, r0, r1");
                     let _ = writeln!(self.asm, "    mls r0, r2, r1, r0");
