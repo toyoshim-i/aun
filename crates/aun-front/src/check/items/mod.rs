@@ -39,6 +39,98 @@ impl Checker {
                         TargetArch::Z80
                     }
                 };
+                let allow_wide_addr = matches!(
+                    resolved_arch,
+                    TargetArch::M68k | TargetArch::Arm | TargetArch::I8086 | TargetArch::Wdc65816
+                );
+                let max_space_addr: u32 = match resolved_arch {
+                    TargetArch::M68k | TargetArch::Arm => u32::MAX,
+                    TargetArch::Wdc65816 => 0x00FF_FFFF,
+                    TargetArch::I8086 => 0x000F_FFFF,
+                    _ => 0xFFFF,
+                };
+                for (n, _, s, e, sp) in &t.spaces {
+                    if *s > max_space_addr || *e > max_space_addr {
+                        self.error(
+                            format!(
+                                "space `{n}` range 0x{s:X}..0x{e:X} exceeds address width for `{}` (max 0x{max_space_addr:X})",
+                                resolved_arch.canonical_name()
+                            ),
+                            *sp,
+                        );
+                    }
+                }
+                for (n, s, e, sp) in &t.stacks {
+                    if *s > max_space_addr || *e > max_space_addr {
+                        self.error(
+                            format!(
+                                "stack `{n}` range 0x{s:X}..0x{e:X} exceeds address width for `{}` (max 0x{max_space_addr:X})",
+                                resolved_arch.canonical_name()
+                            ),
+                            *sp,
+                        );
+                    }
+                }
+                for bg in &t.bank_groups {
+                    if bg.start > 0xFFFF || bg.end > 0xFFFF {
+                        self.error(
+                            format!(
+                                "bank_group `{}` range 0x{:X}..0x{:X} exceeds 16-bit bank range",
+                                bg.name, bg.start, bg.end
+                            ),
+                            bg.span,
+                        );
+                    }
+                    for (bn, bs, be, _, bsp) in &bg.banks {
+                        if *bs > 0xFFFF || *be > 0xFFFF {
+                            self.error(
+                                format!(
+                                    "bank `{bn}` range 0x{bs:X}..0x{be:X} exceeds 16-bit bank range"
+                                ),
+                                *bsp,
+                            );
+                        }
+                    }
+                }
+                for os in &t.overlay_slots {
+                    if os.start > 0xFFFF || os.end > 0xFFFF {
+                        self.error(
+                            format!(
+                                "overlay_slot `{}` range 0x{:X}..0x{:X} exceeds 16-bit overlay range",
+                                os.name, os.start, os.end
+                            ),
+                            os.span,
+                        );
+                    }
+                }
+                for ic in &t.interrupt_controllers {
+                    for (sn, mode, vec_addr, _, ssp) in &ic.sources {
+                        if !matches!(
+                            mode.to_ascii_lowercase().as_str(),
+                            "im2" | "vector" | "irq" | "nmi" | "rst" | "int"
+                        ) {
+                            self.error(
+                                format!(
+                                    "unknown interrupt source mode `{mode}` on `{sn}` (expected one of: im2, vector, irq, nmi, rst, int)"
+                                ),
+                                *ssp,
+                            );
+                        }
+                        if *vec_addr > 0xFFFF {
+                            let kind = if allow_wide_addr {
+                                "16-bit vector offset"
+                            } else {
+                                "16-bit vector address"
+                            };
+                            self.error(
+                                format!(
+                                    "interrupt source `{sn}` vector 0x{vec_addr:X} exceeds {kind} range"
+                                ),
+                                *ssp,
+                            );
+                        }
+                    }
+                }
                 let (default_disable, default_enable) = resolved_arch.default_interrupt_asm();
                 self.program.target = Some(TargetDef {
                     name: t.name.clone(),
@@ -60,15 +152,15 @@ impl Checker {
                         .iter()
                         .map(|bg| BankGroupDef {
                             name: bg.name.clone(),
-                            start: bg.start,
-                            end: bg.end,
+                            start: bg.start as u16,
+                            end: bg.end as u16,
                             banks: bg
                                 .banks
                                 .iter()
                                 .map(|(n, s, e, di, _)| BankDef {
                                     name: n.clone(),
-                                    start: *s,
-                                    end: *e,
+                                    start: *s as u16,
+                                    end: *e as u16,
                                     requires_di: *di,
                                 })
                                 .collect(),
@@ -109,7 +201,7 @@ impl Checker {
                                 .map(|(n, mode, v, r, _)| IntSourceDef {
                                     name: n.clone(),
                                     mode: mode.clone(),
-                                    vector_addr: *v,
+                                    vector_addr: *v as u16,
                                     rearm: r
                                         .iter()
                                         .map(|(p, e)| PortWriteOp {
@@ -126,8 +218,8 @@ impl Checker {
                         .iter()
                         .map(|os| OverlaySlotDef {
                             name: os.name.clone(),
-                            start: os.start,
-                            end: os.end,
+                            start: os.start as u16,
+                            end: os.end as u16,
                             space: os.space.clone(),
                             load_fn: os.load_fn.clone(),
                         })
@@ -140,6 +232,33 @@ impl Checker {
                     if t.reserved_regs.iter().any(|r| r.eq_ignore_ascii_case(reg)) {
                         self.error(
                             format!("register `{reg}` cannot appear in both `reserved_regs` and `allow_regs`"),
+                            t.span,
+                        );
+                    }
+                }
+                if !t.allow_regs.is_empty() {
+                    self.diagnostics.push(Diagnostic::warning(
+                        format!(
+                            "target `allow_regs(...)` is an optimization hint not yet used by the `{}` backend",
+                            resolved_arch.canonical_name()
+                        ),
+                        t.span,
+                    ));
+                }
+                for reg in &t.reserved_regs {
+                    if resolved_arch != TargetArch::Z80 {
+                        self.error(
+                            format!(
+                                "target `reserved_regs({reg})` is not supported on `{}` (ignoring register reservations risks register corruption)",
+                                resolved_arch.canonical_name()
+                            ),
+                            t.span,
+                        );
+                    } else if !reg.eq_ignore_ascii_case("iy") {
+                        self.error(
+                            format!(
+                                "z80 backend currently only enforces `reserved_regs(IY)`; reserving `{reg}` is not yet supported"
+                            ),
                             t.span,
                         );
                     }

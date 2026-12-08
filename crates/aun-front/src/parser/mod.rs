@@ -768,7 +768,6 @@ impl Parser {
         let (name, _) = self.expect_ident("expected bank_group name")?;
         self.expect(&TokenKind::At, "expected `@`")?;
         let (lo, hi) = self.parse_addr_range()?;
-        let (lo, hi) = (lo as u16, hi as u16);
         self.expect(&TokenKind::LBrace, "expected `{`")?;
 
         let mut banks = Vec::new();
@@ -793,7 +792,7 @@ impl Parser {
                         false
                     };
                     self.expect(&TokenKind::Semi, "expected `;`")?;
-                    banks.push((bname, blo as u16, bhi as u16, requires_di, bsp));
+                    banks.push((bname, blo, bhi, requires_di, bsp));
                 }
                 TokenKind::Default => {
                     self.bump();
@@ -874,7 +873,7 @@ impl Parser {
                             .unwrap_or_else(|| "im2".to_string());
                         self.expect(&TokenKind::LParen, "expected `(`")?;
                         let vec_addr = match self.bump().kind {
-                            TokenKind::IntLit { value, .. } => value as u16,
+                            TokenKind::IntLit { value, .. } => value as u32,
                             _ => 0,
                         };
                         self.expect(&TokenKind::RParen, "expected `)`")?;
@@ -912,7 +911,6 @@ impl Parser {
         let (name, _) = self.expect_ident("expected overlay_slot name")?;
         self.expect(&TokenKind::At, "expected `@`")?;
         let (lo, hi) = self.parse_addr_range()?;
-        let (lo, hi) = (lo as u16, hi as u16);
         let space = if self.check(&TokenKind::In) {
             let sp = self.peek().span;
             self.diagnostics.push(Diagnostic::error(

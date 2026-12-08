@@ -167,7 +167,11 @@ impl Checker {
         checker.synthesize_exit_hooks();
         checker.lower_functions(file);
         checker.check_queue_spsc_safety();
-        if checker.diagnostics.is_empty() {
+        let has_errors = checker
+            .diagnostics
+            .iter()
+            .any(|d| d.severity == crate::diag::Severity::Error);
+        if !has_errors {
             erase::erase_enums(&mut checker.program);
             Ok(checker.program)
         } else {

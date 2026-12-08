@@ -115,14 +115,14 @@ pub struct TargetDecl {
 }
 
 pub type BankSwitchSpec = (Vec<String>, Vec<(u8, String)>);
-pub type IntCtrlSourceSpec = (String, String, u16, Vec<(u8, String)>, Span);
+pub type IntCtrlSourceSpec = (String, String, u32, Vec<(u8, String)>, Span);
 
 #[derive(Debug, Clone)]
 pub struct BankGroupDecl {
     pub name: String,
-    pub start: u16,
-    pub end: u16,
-    pub banks: Vec<(String, u16, u16, bool /* requires_di */, Span)>,
+    pub start: u32,
+    pub end: u32,
+    pub banks: Vec<(String, u32, u32, bool /* requires_di */, Span)>,
     pub default_banks: Vec<String>,
     pub switches: Vec<BankSwitchSpec>,
     pub span: Span,
@@ -140,8 +140,8 @@ pub struct IntCtrlDecl {
 #[derive(Debug, Clone)]
 pub struct OverlaySlotDecl {
     pub name: String,
-    pub start: u16,
-    pub end: u16,
+    pub start: u32,
+    pub end: u32,
     pub space: Option<String>,
     pub load_fn: Option<String>,
     pub span: Span,
