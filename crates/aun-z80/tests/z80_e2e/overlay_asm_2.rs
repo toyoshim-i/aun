@@ -1909,3 +1909,138 @@ fn z80_e2e_issue269_inline_asm_inlining_and_clobber_aware_regalloc() {
     cpu.call(&mut hal, out.symbols["main"], 0, 10_000);
     assert_eq!(cpu.a, 0x4D, "issue #269 runtime mismatch");
 }
+
+#[test]
+fn z80_e2e_issue274_inline_asm_no_dead_spills_or_reloads() {
+    let src = r#"
+        struct Vec2 {
+            x: i16,
+            y: i16,
+            vx: i16,
+        }
+        static mut VEC: Vec2 = Vec2 { x: 10i16, y: 20i16, vx: 0i16 };
+
+        #[inline]
+        fn rrca_u8(x: u8) -> u8 {
+            let mut r: u8 = 0u8;
+            unsafe {
+                asm!("rrca", in("a") x, out("a") r, clobbers(A, F));
+            }
+            r
+        }
+
+        #[inline]
+        fn oct_add(x: i16, y: i16) -> u16 {
+            let mut d: u16 = 0u16;
+            unsafe {
+                asm!(
+                    "add hl, de",
+                    in("hl") x,
+                    in("de") y,
+                    out("hl") d,
+                    clobbers(H, L, F),
+                );
+            }
+            d
+        }
+
+        #[inline]
+        fn combine_al(f: u8, i: u8) -> u8 {
+            let mut r: u8 = 0u8;
+            unsafe {
+                asm!("add a, l", in("a") f, in("l") i, out("a") r, clobbers(A, L, F));
+            }
+            r
+        }
+
+        #[inline(never)]
+        pub fn test_rrca(x: u8) -> u8 {
+            rrca_u8(x)
+        }
+
+        #[inline(never)]
+        pub fn test_oct(b: &mut Vec2) -> u16 {
+            let d: u16 = oct_add(b.x, b.y);
+            b.vx = d as i16;
+            d
+        }
+
+        #[inline(never)]
+        pub fn test_loop_reg_in(base: u8) -> u8 {
+            let mut acc: u8 = base;
+            let mut i: u8 = 0u8;
+            while i < 4u8 {
+                acc = combine_al(acc, i);
+                i = i +% 1u8;
+            }
+            acc
+        }
+
+        pub fn main() -> u16 {
+            VEC.x = 10i16;
+            VEC.y = 20i16;
+            let r1: u8 = test_rrca(0x84u8);
+            let r2: u16 = test_oct(&mut VEC);
+            let r3: u8 = test_loop_reg_in(10u8);
+            (r1 as u16) +% r2 +% (r3 as u16)
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #274");
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("z80 compile #274");
+
+    // 1. `test_rrca` must not spill `a` to `__aun_ram` before/after `rrca`.
+    let rrca_body = out
+        .asm_listing
+        .split("test_rrca:")
+        .nth(1)
+        .unwrap_or("")
+        .split("\ntest_oct:")
+        .next()
+        .unwrap_or("");
+    assert!(
+        !rrca_body.contains("__aun_ram"),
+        "issue #274: test_rrca must have zero RAM spills:\n{rrca_body}"
+    );
+
+    // 2. `test_oct` must load `b.x`/`b.y` directly from `(ix + disp)` into HL/DE and keep `d` in HL with zero `__aun_ram` spills/reloads.
+    let oct_body = out
+        .asm_listing
+        .split("test_oct:")
+        .nth(1)
+        .unwrap_or("")
+        .split("\ntest_loop_reg_in:")
+        .next()
+        .unwrap_or("");
+    assert!(
+        !oct_body.contains("__aun_ram"),
+        "issue #274: test_oct must have zero RAM spills/reloads:\n{oct_body}"
+    );
+    assert!(
+        oct_body.contains("ld e, (ix") && oct_body.contains("ld d, (ix"),
+        "issue #274: test_oct must load DE directly from (ix + disp):\n{oct_body}"
+    );
+
+    // 3. `test_loop_reg_in` must pass loop counter directly into `l` without spilling to `__aun_ram`.
+    let loop_body = out
+        .asm_listing
+        .split("test_loop_reg_in:")
+        .nth(1)
+        .unwrap_or("")
+        .split("\nmain:")
+        .next()
+        .unwrap_or("");
+    assert!(
+        !loop_body.contains("__aun_ram"),
+        "issue #274: test_loop_reg_in must have zero RAM spills:\n{loop_body}"
+    );
+
+    // 4. Execute on Z80 VM and verify exact runtime result.
+    // r1 = 0x84 rrca = 0x42 (66); r2 = 10 + 20 = 30; r3 = 10 + 0 + 1 + 2 + 3 = 16; total = 112.
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["main"], 0, 10_000);
+    assert_eq!(cpu.hl(), 112, "issue #274 runtime mismatch");
+}

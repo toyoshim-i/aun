@@ -711,10 +711,25 @@ pub(in crate::peephole) fn eliminate_dead_scratch_stores(
             }
         }
 
+        let mut guarded = vec![false; end - start];
+        let mut in_guard = false;
+        for idx in start..end {
+            let t = lines[idx].annotations.region;
+            if t == Some(LirRegion::VolatileBegin) || t == Some(LirRegion::AsmBegin) {
+                in_guard = true;
+            } else if t == Some(LirRegion::VolatileEnd) || t == Some(LirRegion::AsmEnd) {
+                in_guard = false;
+            }
+            guarded[idx - start] = in_guard;
+        }
+
         let mut drop = vec![false; end - start];
         for (b, &(bs, _)) in blk_ranges.iter().enumerate() {
             let mut live = live_out[b].clone();
             for idx in (bs..eff_ends[b]).rev() {
+                if guarded[idx - start] {
+                    continue;
+                }
                 let RuleKind::Inst { mnemonic, ops, .. } = &kinds[idx] else {
                     continue;
                 };
@@ -888,8 +903,21 @@ pub(in crate::peephole) fn eliminate_dead_bb_scratch_stores(
         let mut live_bytes: HashSet<MemAddr> = HashSet::new();
         let mut all_sb_live = false;
         let mut live_at_label: HashMap<String, (HashSet<MemAddr>, bool)> = HashMap::new();
+        let mut in_guard = false;
 
         for idx in (start..end).rev() {
+            let region = lines[idx].annotations.region;
+            if region == Some(LirRegion::VolatileEnd) || region == Some(LirRegion::AsmEnd) {
+                in_guard = true;
+                continue;
+            }
+            if region == Some(LirRegion::VolatileBegin) || region == Some(LirRegion::AsmBegin) {
+                in_guard = false;
+                continue;
+            }
+            if in_guard {
+                continue;
+            }
             match &kinds[idx] {
                 RuleKind::EmptyOrComment => {}
                 RuleKind::Directive => {

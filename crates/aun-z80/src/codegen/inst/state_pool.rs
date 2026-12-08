@@ -9,7 +9,7 @@ use aun_ir::*;
 impl<'a> EmitCtx<'a> {
     pub(super) fn emit_inst_state_pool(
         &mut self,
-        _bb_idx: usize,
+        bb_idx: usize,
         inst_idx: usize,
         inst: &IrInst,
     ) -> Result<(), String> {
@@ -1906,6 +1906,22 @@ impl<'a> EmitCtx<'a> {
                                 emit_inst!(self.asm, Ld, b::r16(Reg16::BC), b::arg(&imm)).unwrap();
                             } else if self.val_in_reg.get(val) == Some(&RegLoc::BC) {
                                 // already in BC
+                            } else if let Some(&(disp, _)) = self.ix_val_loads.get(val) {
+                                let d1 = disp.wrapping_add(1);
+                                emit_inst!(
+                                    self.asm,
+                                    Ld,
+                                    b::r8(Reg8::C),
+                                    b::index_arg(crate::lir::IndexReg::IX, b::arg(&disp), false)
+                                )
+                                .unwrap();
+                                emit_inst!(
+                                    self.asm,
+                                    Ld,
+                                    b::r8(Reg8::B),
+                                    b::index_arg(crate::lir::IndexReg::IX, b::arg(&d1), false)
+                                )
+                                .unwrap();
                             } else {
                                 let aa_mem = self.fmt_val_addr_mem(*val, 0);
                                 emit_inst!(self.asm, Ld, b::r16(Reg16::BC), b::arg(&aa_mem))
@@ -1983,12 +1999,25 @@ impl<'a> EmitCtx<'a> {
                 }
                 self.asm.emit_region(crate::lir::LirRegion::AsmEnd).unwrap();
 
-                // 3a. Store direct SSA register output if present (#269 Phase 2).
+                // 3a. Store direct SSA register output if present (#269 Phase 2, #274).
+                let mut post_hl_val: Option<ValueId> = None;
+                let mut post_a_val: Option<ValueId> = None;
                 if let Some((reg, d, ty)) = dst {
                     let r = reg.to_ascii_lowercase();
-                    match self.program.type_size(ty) {
+                    let sz = self.program.type_size(ty);
+                    let bb = &self.func.blocks[bb_idx];
+                    let is_tail_ret = outputs.is_empty()
+                        && inst_idx + 1 == bb.insts.len()
+                        && matches!(bb.term, Terminator::Return(Some(rv)) if rv == *d)
+                        && !self.fa.direct_reg_dsts.contains_key(d);
+                    match sz {
                         1 => {
-                            if let Some(&rl) = self.fa.direct_reg_dsts.get(d) {
+                            if is_tail_ret {
+                                if r != "a" {
+                                    emit_inst!(self.asm, Ld, b::r8(Reg8::A), b::arg(&r)).unwrap();
+                                }
+                                post_a_val = Some(*d);
+                            } else if let Some(&rl) = self.fa.direct_reg_dsts.get(d) {
                                 let dr = rl.reg8_name();
                                 if dr != r {
                                     emit_inst!(self.asm, Ld, b::arg(&dr), b::arg(&r)).unwrap();
@@ -2002,8 +2031,94 @@ impl<'a> EmitCtx<'a> {
                             }
                         }
                         2 => {
-                            let da_mem = self.fmt_dst_mem(*d);
-                            emit_inst!(self.asm, Ld, b::arg(&da_mem), b::arg(&r)).unwrap();
+                            if is_tail_ret {
+                                match r.as_str() {
+                                    "hl" => {}
+                                    "de" => {
+                                        emit_inst!(
+                                            self.asm,
+                                            Ex,
+                                            b::r16(Reg16::DE),
+                                            b::r16(Reg16::HL)
+                                        )
+                                        .unwrap();
+                                    }
+                                    "bc" => {
+                                        emit_inst!(self.asm, Ld, b::r8(Reg8::H), b::r8(Reg8::B))
+                                            .unwrap();
+                                        emit_inst!(self.asm, Ld, b::r8(Reg8::L), b::r8(Reg8::C))
+                                            .unwrap();
+                                    }
+                                    _ => {
+                                        let da_mem = self.fmt_dst_mem(*d);
+                                        emit_inst!(self.asm, Ld, b::arg(&da_mem), b::arg(&r))
+                                            .unwrap();
+                                    }
+                                }
+                                if matches!(r.as_str(), "hl" | "de" | "bc") {
+                                    post_hl_val = Some(*d);
+                                }
+                            } else if r == "hl" && self.iy_target_matches(*d) {
+                                emit_inst!(self.asm, Push, b::r16(Reg16::HL)).unwrap();
+                                emit_inst!(self.asm, Pop, b::r16(Reg16::IY)).unwrap();
+                                self.iy_addrs.insert(*d, 0);
+                                if self.iy_bb_ptr_target == Some(*d) {
+                                    self.iy_bb_ptr_target = None;
+                                }
+                                if outputs.is_empty() {
+                                    post_hl_val = Some(*d);
+                                }
+                            } else if let Some(&RegLoc::BC) = self.fa.direct_reg_dsts.get(d)
+                                && matches!(r.as_str(), "bc" | "hl" | "de")
+                            {
+                                match r.as_str() {
+                                    "bc" => {}
+                                    "hl" => {
+                                        emit_inst!(self.asm, Ld, b::r8(Reg8::B), b::r8(Reg8::H))
+                                            .unwrap();
+                                        emit_inst!(self.asm, Ld, b::r8(Reg8::C), b::r8(Reg8::L))
+                                            .unwrap();
+                                        if outputs.is_empty() {
+                                            post_hl_val = Some(*d);
+                                        }
+                                    }
+                                    "de" => {
+                                        emit_inst!(self.asm, Ld, b::r8(Reg8::B), b::r8(Reg8::D))
+                                            .unwrap();
+                                        emit_inst!(self.asm, Ld, b::r8(Reg8::C), b::r8(Reg8::E))
+                                            .unwrap();
+                                    }
+                                    _ => unreachable!(),
+                                }
+                            } else if let Some(&RegLoc::DE) = self.fa.direct_reg_dsts.get(d)
+                                && matches!(r.as_str(), "de" | "hl" | "bc")
+                            {
+                                match r.as_str() {
+                                    "de" => {}
+                                    "hl" => {
+                                        emit_inst!(self.asm, Ld, b::r8(Reg8::D), b::r8(Reg8::H))
+                                            .unwrap();
+                                        emit_inst!(self.asm, Ld, b::r8(Reg8::E), b::r8(Reg8::L))
+                                            .unwrap();
+                                        if outputs.is_empty() {
+                                            post_hl_val = Some(*d);
+                                        }
+                                    }
+                                    "bc" => {
+                                        emit_inst!(self.asm, Ld, b::r8(Reg8::D), b::r8(Reg8::B))
+                                            .unwrap();
+                                        emit_inst!(self.asm, Ld, b::r8(Reg8::E), b::r8(Reg8::C))
+                                            .unwrap();
+                                    }
+                                    _ => unreachable!(),
+                                }
+                            } else {
+                                let da_mem = self.fmt_dst_mem(*d);
+                                emit_inst!(self.asm, Ld, b::arg(&da_mem), b::arg(&r)).unwrap();
+                                if outputs.is_empty() && r == "hl" {
+                                    post_hl_val = Some(*d);
+                                }
+                            }
                         }
                         4 => {
                             if r == "dehl" {
@@ -2116,6 +2231,10 @@ impl<'a> EmitCtx<'a> {
                 }
                 self.clear_hl_tracking();
                 self.val_in_reg.clear();
+                self.hl_val = post_hl_val;
+                if let Some(av) = post_a_val {
+                    self.entry_a_val = Some(av);
+                }
             }
             _ => unreachable!("unexpected instruction in emit_inst_state_pool"),
         }

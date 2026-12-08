@@ -118,6 +118,39 @@ pub(crate) fn can_alias_reg_load(
                     && (args.first() == Some(&dst) || args.get(2) == Some(&dst)))
             }
             IrInst::ExternCall { .. } | IrInst::UnOp { .. } => true,
+            IrInst::InlineAsm {
+                inputs, outputs, ..
+            } => {
+                let asm_reg_mask = |r: &str| -> RegMask {
+                    match r.to_ascii_lowercase().as_str() {
+                        "b" => RegMask::B,
+                        "c" => RegMask::C,
+                        "d" => RegMask::D,
+                        "e" => RegMask::E,
+                        "bc" => RegMask::BC,
+                        "de" => RegMask::DE,
+                        "ix" => RegMask::IX,
+                        "hlde" | "dehl" => RegMask::DE,
+                        _ => RegMask::NONE,
+                    }
+                };
+                !outputs.iter().any(|(_, a, _)| *a == dst)
+                    && inputs.iter().all(|(r, v, ty)| {
+                        let rl = r.to_ascii_lowercase();
+                        if *v == dst {
+                            let sz = program.type_size(ty);
+                            (reg_sz == 1
+                                && sz == 1
+                                && matches!(rl.as_str(), "a" | "b" | "c" | "d" | "e" | "h" | "l"))
+                                || (reg_sz == 2
+                                    && sz == 2
+                                    && matches!(rl.as_str(), "hl" | "de" | "bc"))
+                        } else {
+                            // Another input must not clobber `reg` before `dst` is read.
+                            !asm_reg_mask(&rl).intersects(reg.mask())
+                        }
+                    })
+            }
             IrInst::PortOut { val, port } => reg_sz == 1 && *val == dst && *port != dst,
             IrInst::BinOp {
                 op, ty, lhs, rhs, ..
@@ -400,6 +433,19 @@ pub(crate) fn can_alias_ix_load(
             }
             IrInst::CallIndirect { addr, args, .. } => {
                 *addr == dst && !args.iter().any(|(a, _)| *a == dst)
+            }
+            IrInst::InlineAsm {
+                inputs, outputs, ..
+            } => {
+                !outputs.iter().any(|(_, a, _)| *a == dst)
+                    && inputs.iter().all(|(r, v, ty)| {
+                        *v != dst
+                            || matches!(
+                                (program.type_size(ty), r.to_ascii_lowercase().as_str()),
+                                (1, "a" | "b" | "c" | "d" | "e" | "h" | "l")
+                                    | (2, "hl" | "de" | "bc")
+                            )
+                    })
             }
             IrInst::BinOp {
                 dst: bd,

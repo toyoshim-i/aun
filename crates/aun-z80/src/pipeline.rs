@@ -400,13 +400,6 @@ fn build_fn_sb_ranges(
 ) -> HashMap<String, (u16, u16)> {
     let mut out = HashMap::new();
     for frame in &layout.fn_frames {
-        let has_inline_asm = analysis
-            .fns
-            .get(frame.func_id as usize)
-            .is_some_and(|fa| fa.has_inline_asm);
-        if has_inline_asm {
-            continue;
-        }
         if let Some(&r) = layout.fn_sb_scratch_ranges.get(&frame.func_id) {
             let sym = analysis::z80_sym(&frame.name);
             if analysis
@@ -431,24 +424,22 @@ fn build_fn_private_ranges(
     for frame in &layout.fn_frames {
         let mut ranges: Vec<(u16, u16)> = Vec::new();
         let fa = analysis.fns.get(frame.func_id as usize);
-        if !fa.is_some_and(|a| a.has_inline_asm) {
-            if frame.scratch_size > 0 {
-                ranges.push((
-                    frame.scratch_base,
-                    frame.scratch_base.wrapping_add(frame.scratch_size),
-                ));
-            }
-            if let Some(func) = program.functions.get(frame.func_id as usize)
-                && let Some(fa) = fa
-            {
-                for (slot_idx, local) in func.locals.iter().enumerate() {
-                    if !fa.escaped_locals[slot_idx]
-                        && let Some(&addr) = layout.slot_addrs.get(&(func.id, local.id))
-                    {
-                        let sz = program.type_size(&local.ty);
-                        if sz > 0 {
-                            ranges.push((addr, addr.wrapping_add(sz)));
-                        }
+        if frame.scratch_size > 0 {
+            ranges.push((
+                frame.scratch_base,
+                frame.scratch_base.wrapping_add(frame.scratch_size),
+            ));
+        }
+        if let Some(func) = program.functions.get(frame.func_id as usize)
+            && let Some(fa) = fa
+        {
+            for (slot_idx, local) in func.locals.iter().enumerate() {
+                if !fa.escaped_locals[slot_idx]
+                    && let Some(&addr) = layout.slot_addrs.get(&(func.id, local.id))
+                {
+                    let sz = program.type_size(&local.ty);
+                    if sz > 0 {
+                        ranges.push((addr, addr.wrapping_add(sz)));
                     }
                 }
             }
