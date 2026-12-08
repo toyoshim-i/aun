@@ -136,6 +136,13 @@ fn is_speculatively_hoistable_compute(inst: &IrInst) -> bool {
 /// Hoists loop-invariant pure, non-trapping computations into dedicated loop preheaders
 /// from innermost natural loops outward.
 pub fn licm(func: &mut IrFunction) -> bool {
+    licm_with_config(func, false)
+}
+
+/// Hoists loop-invariant pure computations (and, when `hoist_invariant_locals` is `true` on
+/// wide-register targets, loop-invariant non-escaped scalar/ref `LoadLocal`s, #282) to loop
+/// preheaders.
+pub fn licm_with_config(func: &mut IrFunction, hoist_invariant_locals: bool) -> bool {
     if func.blocks.is_empty() {
         return false;
     }
@@ -199,21 +206,46 @@ pub fn licm(func: &mut IrFunction) -> bool {
             .filter(|id| body.contains(id))
             .collect();
 
-        let mut readonly_slice_slots: HashSet<crate::SlotId> = func
+        let mut hoistable_local_slots: HashSet<crate::SlotId> = func
             .locals
             .iter()
             .filter(|l| {
                 matches!(
                     l.ty,
                     crate::IrType::Slice { .. } | crate::IrType::ConstSlice(_)
-                )
+                ) || (hoist_invariant_locals
+                    && matches!(
+                        l.ty,
+                        crate::IrType::Int(_)
+                            | crate::IrType::Bool
+                            | crate::IrType::Enum { .. }
+                            | crate::IrType::Fixed { .. }
+                            | crate::IrType::Ref { .. }
+                            | crate::IrType::VolatileRef { .. }
+                            | crate::IrType::FnPtr(_)
+                            | crate::IrType::Handle(_)
+                    ))
             })
             .map(|l| l.id)
             .collect();
         for bb in &func.blocks {
+            let in_loop = body.contains(&bb.id);
             for inst in &bb.insts {
-                if let IrInst::StoreLocal { slot, .. } | IrInst::AddrLocal { slot, .. } = inst {
-                    readonly_slice_slots.remove(slot);
+                match inst {
+                    IrInst::AddrLocal { slot, .. } => {
+                        hoistable_local_slots.remove(slot);
+                    }
+                    IrInst::StoreLocal { slot, .. } => {
+                        if in_loop
+                            || matches!(
+                                func.locals[*slot as usize].ty,
+                                crate::IrType::Slice { .. } | crate::IrType::ConstSlice(_)
+                            )
+                        {
+                            hoistable_local_slots.remove(slot);
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -240,7 +272,7 @@ pub fn licm(func: &mut IrFunction) -> bool {
                         continue;
                     }
                     if !is_speculatively_hoistable_compute(inst)
-                        && !matches!(inst, IrInst::LoadLocal { slot, .. } if readonly_slice_slots.contains(slot))
+                        && !matches!(inst, IrInst::LoadLocal { slot, .. } if hoistable_local_slots.contains(slot))
                     {
                         continue;
                     }

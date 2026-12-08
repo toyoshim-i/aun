@@ -347,6 +347,11 @@ fn encode_inst(
                 emit_t32(&mut out, 0xE8BD, mask);
             }
         }
+        "IT" => {
+            let cond = cond_code(&o0.to_ascii_uppercase())
+                .ok_or_else(|| format!("IT expects condition code, got `{o0}`"))?;
+            emit_hw(&mut out, 0xBF00 | (cond << 4) | 0x08);
+        }
         "ITE" => {
             let cond = cond_code(&o0.to_ascii_uppercase())
                 .ok_or_else(|| format!("ITE expects condition code, got `{o0}`"))?;
@@ -684,21 +689,25 @@ fn encode_inst(
                 && cond_code(cc_str).is_some()
             {
                 let rd = parse_reg(o0).ok_or_else(|| format!("{base} expects Rd, got `{o0}`"))?;
-                let imm = eval_expr_opt(o1, pc, syms)
-                    .ok_or_else(|| format!("cannot resolve {base} imm `{o1}`"))?;
-                if rd < 8 && (0..=255).contains(&imm) {
-                    emit_hw(&mut out, 0x2000 | (rd << 8) | (imm as u16));
+                if let Some(rm) = parse_reg(o1) {
+                    emit_hw(&mut out, 0x4600 | ((rd & 8) << 4) | (rm << 3) | (rd & 7));
                 } else {
-                    let imm16 = imm as u16;
-                    let imm4 = (imm16 >> 12) & 0xF;
-                    let i = (imm16 >> 11) & 1;
-                    let imm3 = (imm16 >> 8) & 0x7;
-                    let imm8 = imm16 & 0xFF;
-                    emit_t32(
-                        &mut out,
-                        0xF240 | (i << 10) | imm4,
-                        (imm3 << 12) | (rd << 8) | imm8,
-                    );
+                    let imm = eval_expr_opt(o1, pc, syms)
+                        .ok_or_else(|| format!("cannot resolve {base} imm `{o1}`"))?;
+                    if rd < 8 && (0..=255).contains(&imm) {
+                        emit_hw(&mut out, 0x2000 | (rd << 8) | (imm as u16));
+                    } else {
+                        let imm16 = imm as u16;
+                        let imm4 = (imm16 >> 12) & 0xF;
+                        let i = (imm16 >> 11) & 1;
+                        let imm3 = (imm16 >> 8) & 0x7;
+                        let imm8 = imm16 & 0xFF;
+                        emit_t32(
+                            &mut out,
+                            0xF240 | (i << 10) | imm4,
+                            (imm3 << 12) | (rd << 8) | imm8,
+                        );
+                    }
                 }
             } else {
                 return Err(format!("unsupported ARM Thumb-2 mnemonic `{mnem}`"));

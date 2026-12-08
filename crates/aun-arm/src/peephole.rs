@@ -463,7 +463,264 @@ pub(crate) fn peephole_arm(asm: &str) -> String {
         out.push('\n');
         i += 1;
     }
-    out
+    // Pass 3: branchless Thumb-2 `IT` if-conversion for conditional moves and range clamps (#282).
+    if_convert_it_clamps(&out)
+}
+
+fn invert_cond(cc: &str) -> Option<&'static str> {
+    match cc {
+        "eq" => Some("ne"),
+        "ne" => Some("eq"),
+        "lt" => Some("ge"),
+        "ge" => Some("lt"),
+        "le" => Some("gt"),
+        "gt" => Some("le"),
+        "lo" => Some("hs"),
+        "hs" => Some("lo"),
+        "ls" => Some("hi"),
+        "hi" => Some("ls"),
+        _ => None,
+    }
+}
+
+fn parse_cond_branch(line: &str) -> Option<(&str, &str)> {
+    let t = line.trim();
+    let (mn, target) = t.split_once(' ')?;
+    let cc = mn.strip_prefix('b')?;
+    if invert_cond(cc).is_some() {
+        Some((cc, target.trim()))
+    } else {
+        None
+    }
+}
+
+fn parse_uncond_branch(line: &str) -> Option<&str> {
+    let t = line.trim();
+    let target = t.strip_prefix("b ")?;
+    Some(target.trim())
+}
+
+fn parse_label_def(line: &str) -> Option<&str> {
+    let t = line.trim();
+    t.strip_suffix(':')
+}
+
+/// Parses a 1- or 2-instruction constant/register assignment to a register `rd`:
+/// - `mov rd, rm` or `movs rd, #imm` or `movw rd, #imm` (1 line)
+/// - `movs r0, #imm` / `movw r0, #imm` followed by `mov rd, r0` (2 lines, where `r0` is scratch)
+///
+/// Returns `(rd, rhs_text, lines_consumed, optional_imm_u32)`.
+fn parse_simple_reg_assign(lines: &[&str]) -> Option<(String, String, usize, Option<u32>)> {
+    let l0 = lines.first()?.trim();
+    // 2-line pattern: `movs r0, #imm` / `movw r0, #imm` followed by `mov rd, r0`.
+    if lines.len() >= 2
+        && let Some((rd, rs)) = parse_mov_reg(lines[1])
+        && rs == "r0"
+        && rd != "r0"
+        && let Some(rest) = l0
+            .strip_prefix("movs ")
+            .or_else(|| l0.strip_prefix("movw "))
+        && let Some((d0, imm_s)) = rest.split_once(',')
+        && d0.trim() == "r0"
+        && let Some(imm) = parse_imm_u32(imm_s)
+        && imm <= 0xFFFF
+    {
+        return Some((rd.to_string(), format!("#{imm}"), 2, Some(imm)));
+    }
+    // 1-line patterns: `movs rd, #imm`, `movw rd, #imm`, `mov rd, rm`.
+    if let Some((rd, rs)) = parse_mov_reg(l0) {
+        return Some((rd.to_string(), rs.to_string(), 1, None));
+    }
+    if let Some(rest) = l0
+        .strip_prefix("movs ")
+        .or_else(|| l0.strip_prefix("movw "))
+        && let Some((rd, imm_s)) = rest.split_once(',')
+        && parse_arm_reg_idx(rd).is_some()
+        && let Some(imm) = parse_imm_u32(imm_s)
+        && imm <= 0xFFFF
+    {
+        return Some((rd.trim().to_string(), format!("#{imm}"), 1, Some(imm)));
+    }
+    None
+}
+
+fn parse_cmp_reg_imm(line: &str) -> Option<(&str, u32)> {
+    let t = line.trim();
+    let rest = t.strip_prefix("cmp ")?;
+    let (rn, imm_s) = rest.split_once(',')?;
+    let rn = rn.trim();
+    parse_arm_reg_idx(rn)?;
+    let imm = parse_imm_u32(imm_s)?;
+    Some((rn, imm))
+}
+
+fn if_convert_it_clamps(asm: &str) -> String {
+    let mut lines: Vec<String> = asm.lines().map(str::to_string).collect();
+
+    // Run up to 2 iterations so inner clamp arm collapses first, then outer clamp arm merges.
+    for _round in 0..2 {
+        let mut ref_counts: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        for l in &lines {
+            if let Some((_, tgt)) = parse_cond_branch(l) {
+                *ref_counts.entry(tgt.to_string()).or_insert(0) += 1;
+            } else if let Some(tgt) = parse_uncond_branch(l) {
+                *ref_counts.entry(tgt.to_string()).or_insert(0) += 1;
+            }
+        }
+
+        let mut next_lines: Vec<String> = Vec::with_capacity(lines.len());
+        let mut changed = false;
+        let n = lines.len();
+        let mut i = 0usize;
+        while i < n {
+            // Pattern A: single-sided conditional move:
+            //   b<inv_cc> L_skip
+            //   [L_arm:]  (0 refs)
+            //   <simple reg assign: rd = rhs>
+            //   [b L_join]  (where L_skip falls through directly to L_join)
+            //   L_skip:
+            if let Some((inv_cc, skip_lbl)) = parse_cond_branch(&lines[i])
+                && let Some(cc) = invert_cond(inv_cc)
+            {
+                let mut j = i + 1;
+                let mut arm_lbl_ok = true;
+                if j < n
+                    && let Some(lbl) = parse_label_def(&lines[j])
+                {
+                    if ref_counts.get(lbl).copied().unwrap_or(0) > 0 {
+                        arm_lbl_ok = false;
+                    } else {
+                        j += 1;
+                    }
+                }
+                if arm_lbl_ok && j < n {
+                    let slice: Vec<&str> =
+                        lines[j..n.min(j + 2)].iter().map(String::as_str).collect();
+                    if let Some((rd, rhs, consumed, _)) = parse_simple_reg_assign(&slice) {
+                        let mut k = j + consumed;
+                        let opt_join = if k < n {
+                            parse_uncond_branch(&lines[k]).map(str::to_string)
+                        } else {
+                            None
+                        };
+                        if opt_join.is_some() {
+                            k += 1;
+                        }
+                        if k < n && parse_label_def(&lines[k]) == Some(skip_lbl) {
+                            // Verify optional `b L_join` jumps to a label right at or right after `L_skip:`.
+                            let join_ok = match &opt_join {
+                                None => true,
+                                Some(jl) => {
+                                    jl == skip_lbl
+                                        || (k + 1 < n
+                                            && parse_label_def(&lines[k + 1]) == Some(jl.as_str()))
+                                }
+                            };
+                            if join_ok {
+                                next_lines.push(format!("    it {cc}"));
+                                next_lines.push(format!("    mov{cc} {rd}, {rhs}"));
+                                // Keep `L_skip:` if anything else still jumps to it.
+                                if ref_counts.get(skip_lbl).copied().unwrap_or(0) > 1 {
+                                    next_lines.push(lines[k].clone());
+                                }
+                                i = k + 1;
+                                changed = true;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Pattern B: outer clamp arm wrapping an already-collapsed inner IT clamp:
+            //   cmp rX, #lo
+            //   bge/bhs L_hi
+            //   [L_lo:]  (0 refs)
+            //   <assign rX = #lo>
+            //   b L_join
+            //   L_hi:    (ref_count == 1)
+            //   cmp rX, #hi
+            //   it gt/hi
+            //   movgt/movhi rX, #hi
+            //   [L_end:]
+            //   L_join:
+            if i + 7 < n
+                && let Some((rx, lo_val)) = parse_cmp_reg_imm(&lines[i])
+                && let Some((inv_cc, hi_lbl)) = parse_cond_branch(&lines[i + 1])
+                && matches!(inv_cc, "ge" | "hs")
+                && let Some(lo_cc) = invert_cond(inv_cc)
+                && ref_counts.get(hi_lbl).copied().unwrap_or(0) == 1
+            {
+                let mut j = i + 2;
+                let mut ok = true;
+                if j < n
+                    && let Some(lbl) = parse_label_def(&lines[j])
+                {
+                    if ref_counts.get(lbl).copied().unwrap_or(0) > 0 {
+                        ok = false;
+                    } else {
+                        j += 1;
+                    }
+                }
+                if ok && j < n {
+                    let slice: Vec<&str> =
+                        lines[j..n.min(j + 2)].iter().map(String::as_str).collect();
+                    if let Some((rd, rhs, consumed, Some(assign_lo))) =
+                        parse_simple_reg_assign(&slice)
+                        && rd == rx
+                        && assign_lo == lo_val
+                    {
+                        let k = j + consumed;
+                        if k + 4 < n
+                            && let Some(join_lbl) = parse_uncond_branch(&lines[k])
+                            && parse_label_def(&lines[k + 1]) == Some(hi_lbl)
+                            && let Some((rx2, hi_val)) = parse_cmp_reg_imm(&lines[k + 2])
+                            && rx2 == rx
+                            && lo_val <= hi_val
+                            && lines[k + 3].trim()
+                                == (if inv_cc == "ge" { "it gt" } else { "it hi" })
+                        {
+                            let mut m = k + 5;
+                            let mut found_join = false;
+                            while m < n && parse_label_def(&lines[m]).is_some() {
+                                if parse_label_def(&lines[m]) == Some(join_lbl) {
+                                    found_join = true;
+                                    break;
+                                }
+                                m += 1;
+                            }
+                            if found_join {
+                                next_lines.push(lines[i].clone());
+                                next_lines.push(format!("    it {lo_cc}"));
+                                next_lines.push(format!("    mov{lo_cc} {rd}, {rhs}"));
+                                next_lines.push(lines[k + 2].clone());
+                                next_lines.push(lines[k + 3].clone());
+                                next_lines.push(lines[k + 4].clone());
+                                i = k + 5;
+                                changed = true;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+
+            next_lines.push(lines[i].clone());
+            i += 1;
+        }
+        lines = next_lines;
+        if !changed {
+            break;
+        }
+    }
+
+    let mut res = String::with_capacity(asm.len());
+    for l in lines {
+        res.push_str(&l);
+        res.push('\n');
+    }
+    res
 }
 
 #[cfg(test)]
@@ -492,5 +749,31 @@ mod tests {
         assert!(!opt.contains("uxtb"), "opt:\n{opt}");
         assert!(!opt.contains("uxth"), "opt:\n{opt}");
         assert!(opt.contains("orr r1, r0, r1, lsl #8"), "opt:\n{opt}");
+    }
+
+    #[test]
+    fn issue282_if_converts_range_clamp_to_branchless_it() {
+        let asm = "\
+    cmp r4, #1\n\
+    bge __bb10\n\
+__bb9:\n\
+    movs r0, #1\n\
+    mov r4, r0\n\
+    b __bb13\n\
+__bb10:\n\
+    cmp r4, #123\n\
+    ble __bb12\n\
+__bb11:\n\
+    movs r0, #123\n\
+    mov r4, r0\n\
+    b __bb13\n\
+__bb12:\n\
+__bb13:\n";
+        let opt = peephole_arm(asm);
+        assert!(opt.contains("it lt\n    movlt r4, #1"), "opt:\n{opt}");
+        assert!(opt.contains("it gt\n    movgt r4, #123"), "opt:\n{opt}");
+        assert!(!opt.contains("bge "), "opt:\n{opt}");
+        assert!(!opt.contains("ble "), "opt:\n{opt}");
+        assert!(!opt.contains("b __bb13"), "opt:\n{opt}");
     }
 }

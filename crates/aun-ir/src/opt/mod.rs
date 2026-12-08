@@ -469,7 +469,7 @@ pub fn optimize_function_ssa_with_config(func: &mut IrFunction, cfg: &OptConfig)
         changed |= thread_phi_branches(func);
         changed |= narrow_index_addr_u8_casts(func);
         changed |= crate::gvn::gvn(func);
-        changed |= crate::licm::licm(func);
+        changed |= crate::licm::licm_with_config(func, !cfg.rematerialize_local_loads);
         changed |= crate::osr::osr_with_config(func, cfg.enable_osr_u8);
         changed |= dce(func);
         if !changed {
