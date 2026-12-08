@@ -583,3 +583,48 @@ fn rp2350_e2e_256kib_array_and_16bit_target_rejection() {
     assert_eq!(vm.read32(0x2007_F004), 262_144);
     assert_eq!(vm.read32(0x2007_F008), 0);
 }
+
+#[test]
+fn rp2350_e2e_inline_asm_with_input_output_operands() {
+    let src = r#"
+        target pico2 : arm(cortex_m33) {
+            space XipFlash @ 0x10000000..0x103FFFFF;
+            space SramData @ 0x20000000..0x2007FFFF;
+            space ScratchX @ 0x20080000..0x20080FFF;
+            stack Msp      @ 0x20081000..0x20081FFF;
+        }
+
+        static mut OUT: [u32; 2] @ 0x20001000;
+
+        #[inline(never)]
+        fn mul64_hi_lo(a: i32, b: i32) {
+            let mut lo: u32 = 0u32;
+            let mut hi: i32 = 0i32;
+            unsafe {
+                asm!(
+                    "smull r0, r1, r2, r3",
+                    in("r2") a,
+                    in("r3") b,
+                    out("r0") lo,
+                    out("r1") hi,
+                    clobbers(r0, r1, r2, r3)
+                );
+            }
+            OUT[0] = lo;
+            OUT[1] = hi as u32;
+        }
+
+        pub fn main() {
+            // 0x1000_0000 * 0x20 = 0x2_0000_0000 -> lo = 0, hi = 2
+            mul64_hi_lo(0x10000000i32, 0x20i32);
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front-end compile ARM inline asm");
+    let out = compile_arm(&prog, CompileOptions::release()).expect("compile_arm inline asm");
+    let mut vm = ThumbVm::new();
+    vm.load_flash(&out.resident_bin);
+    let stop = vm.run(200_000);
+    assert!(matches!(stop, StopReason::HaltLoop(_)), "got {stop:?}");
+    assert_eq!(vm.read32(0x2000_1000), 0);
+    assert_eq!(vm.read32(0x2000_1004), 2);
+}

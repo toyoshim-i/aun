@@ -1305,6 +1305,66 @@ impl<'a> Codegen<'a> {
                 }
                 let _ = writeln!(self.asm, "{done_lbl}:");
             }
+            IrInst::InlineAsm {
+                template,
+                inputs,
+                outputs,
+                ..
+            } => {
+                self.flush_regs_to_ram(fid);
+                let parse_aarch64_reg_num = |r: &str| -> Result<u8, String> {
+                    r.strip_prefix('w')
+                        .or_else(|| r.strip_prefix('x'))
+                        .and_then(|n| n.parse::<u8>().ok())
+                        .ok_or_else(|| {
+                            format!("AArch64 backend: invalid inline asm register `{r}`")
+                        })
+                };
+                for (reg, val, ty) in inputs {
+                    let rnum = parse_aarch64_reg_num(reg)?;
+                    let sz = type_size(self.program, ty);
+                    let off = self.val_off(fid, *val);
+                    self.emit_load_state(rnum, off, sz, is_signed_ty(ty));
+                }
+                for line in template.lines() {
+                    let t = line.trim();
+                    if !t.is_empty() {
+                        let _ = writeln!(self.asm, "    {t}");
+                    }
+                }
+                if outputs.len() == 1 && parse_aarch64_reg_num(&outputs[0].0)? != 1 {
+                    let (ref reg, addr_val, ref ty) = outputs[0];
+                    let rnum = parse_aarch64_reg_num(reg)?;
+                    let sz = type_size(self.program, ty);
+                    let addr_off = self.val_off(fid, addr_val);
+                    self.emit_load_state(1, addr_off, 8, false);
+                    let (mn, src_r) = match sz {
+                        1 => ("strb", format!("w{rnum}")),
+                        2 => ("strh", format!("w{rnum}")),
+                        4 => ("str", format!("w{rnum}")),
+                        _ => ("str", format!("x{rnum}")),
+                    };
+                    let _ = writeln!(self.asm, "    {mn} {src_r}, [x1, #0]");
+                } else if !outputs.is_empty() {
+                    for (reg, _, _) in outputs {
+                        let rnum = parse_aarch64_reg_num(reg)?;
+                        let _ = writeln!(self.asm, "    str x{rnum}, [sp, #-16]!");
+                    }
+                    for (_, addr_val, ty) in outputs.iter().rev() {
+                        let sz = type_size(self.program, ty);
+                        let addr_off = self.val_off(fid, *addr_val);
+                        let _ = writeln!(self.asm, "    ldr x0, [sp], #16");
+                        self.emit_load_state(1, addr_off, 8, false);
+                        let (mn, src_r) = match sz {
+                            1 => ("strb", "w0"),
+                            2 => ("strh", "w0"),
+                            4 => ("str", "w0"),
+                            _ => ("str", "x0"),
+                        };
+                        let _ = writeln!(self.asm, "    {mn} {src_r}, [x1, #0]");
+                    }
+                }
+            }
             IrInst::Assert { cond, .. } | IrInst::Check { cond, .. } => {
                 let ok = self.fresh_lbl("assert_ok");
                 self.emit_load_val(0, fid, *cond, 1, false);

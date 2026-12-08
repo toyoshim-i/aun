@@ -627,25 +627,81 @@ impl<'a> FnLowerer<'a> {
                 clobbers,
             } => {
                 let resolved_template = self.resolve_asm_template(template, expr.span);
-                let reg_width = |r: &str| -> Option<u16> {
-                    match r.to_ascii_lowercase().as_str() {
-                        "a" | "b" | "c" | "d" | "e" | "h" | "l" => Some(1),
-                        "bc" | "de" | "hl" | "ix" | "iy" => Some(2),
-                        "hlde" | "dehl" => Some(4),
-                        _ => None,
+                let target_arch = self
+                    .checker
+                    .program
+                    .target
+                    .as_ref()
+                    .and_then(|t| t.resolved_arch().ok())
+                    .unwrap_or(aun_ir::TargetArch::Z80);
+                // Returns allowed operand byte sizes for `r` on the current target ISA.
+                let reg_allowed = |r: &str, tsz: u16| -> Result<(), String> {
+                    match target_arch {
+                        aun_ir::TargetArch::Arm => match r {
+                            "r0" | "r1" | "r2" | "r3" | "r4" | "r5" | "r6" | "r7" | "r8"
+                            | "r10" | "r11" | "r12" => {
+                                if matches!(tsz, 1 | 2 | 4) {
+                                    Ok(())
+                                } else {
+                                    Err(format!(
+                                        "`asm!` ARM register `{r}` expects a 1-, 2-, or 4-byte scalar operand, got {tsz} byte(s)"
+                                    ))
+                                }
+                            }
+                            _ => Err(format!(
+                                "unsupported ARM `asm!` register `{r}` (use `r0`..`r8`, `r10`..`r12`; `r9` is reserved for Uchiguri state base)"
+                            )),
+                        },
+                        aun_ir::TargetArch::Aarch64 => {
+                            let is_w = r.strip_prefix('w').and_then(|n| n.parse::<u8>().ok());
+                            let is_x = r.strip_prefix('x').and_then(|n| n.parse::<u8>().ok());
+                            if let Some(n) = is_w
+                                && (n <= 15 || n == 17 || n == 18)
+                            {
+                                if matches!(tsz, 1 | 2 | 4) {
+                                    Ok(())
+                                } else {
+                                    Err(format!(
+                                        "`asm!` AArch64 32-bit register `{r}` expects a 1-, 2-, or 4-byte operand, got {tsz} byte(s)"
+                                    ))
+                                }
+                            } else if let Some(n) = is_x
+                                && (n <= 15 || n == 17 || n == 18)
+                            {
+                                if matches!(tsz, 1 | 2 | 4 | 8) {
+                                    Ok(())
+                                } else {
+                                    Err(format!(
+                                        "`asm!` AArch64 64-bit register `{r}` expects a 1-, 2-, 4-, or 8-byte operand, got {tsz} byte(s)"
+                                    ))
+                                }
+                            } else {
+                                Err(format!(
+                                    "unsupported AArch64 `asm!` register `{r}` (use caller-saved `w0`..`w15`/`w17`..`w18` or `x0`..`x15`/`x17`..`x18`)"
+                                ))
+                            }
+                        }
+                        _ => {
+                            let rw = match r {
+                                "a" | "b" | "c" | "d" | "e" | "h" | "l" => Some(1),
+                                "bc" | "de" | "hl" | "ix" | "iy" => Some(2),
+                                "hlde" | "dehl" => Some(4),
+                                _ => None,
+                            };
+                            match rw {
+                                None => Err(format!("unsupported `asm!` register `{r}`")),
+                                Some(w) if w != tsz => Err(format!(
+                                    "`asm!` register `{r}` is {w} byte(s), but operand has size {tsz} byte(s)"
+                                )),
+                                Some(_) => Ok(()),
+                            }
+                        }
                     }
                 };
                 let mut seen_in_regs = std::collections::HashSet::new();
                 let mut ir_inputs = Vec::with_capacity(inputs.len());
                 for op in inputs {
                     let r_low = op.reg.to_ascii_lowercase();
-                    let Some(rw) = reg_width(&r_low) else {
-                        self.checker.error(
-                            format!("unsupported `asm!` input register `{}`", op.reg),
-                            op.span,
-                        );
-                        continue;
-                    };
                     if !seen_in_regs.insert(r_low.clone()) {
                         self.checker.error(
                             format!("duplicate `asm!` input register `{}`", op.reg),
@@ -655,14 +711,8 @@ impl<'a> FnLowerer<'a> {
                     }
                     if let Some((val, ty)) = self.lower_expr(&op.expr, None) {
                         let tsz = self.checker.program.type_size(&ty);
-                        if tsz != rw {
-                            self.checker.error(
-                                format!(
-                                    "`asm!` input register `{}` is {rw} byte(s), but operand has size {tsz} byte(s)",
-                                    op.reg
-                                ),
-                                op.span,
-                            );
+                        if let Err(msg) = reg_allowed(&r_low, tsz) {
+                            self.checker.error(msg, op.span);
                         } else {
                             ir_inputs.push((r_low, val, ty));
                         }
@@ -672,13 +722,6 @@ impl<'a> FnLowerer<'a> {
                 let mut ir_outputs = Vec::with_capacity(outputs.len());
                 for op in outputs {
                     let r_low = op.reg.to_ascii_lowercase();
-                    let Some(rw) = reg_width(&r_low) else {
-                        self.checker.error(
-                            format!("unsupported `asm!` output register `{}`", op.reg),
-                            op.span,
-                        );
-                        continue;
-                    };
                     if !seen_out_regs.insert(r_low.clone()) {
                         self.checker.error(
                             format!("duplicate `asm!` output register `{}`", op.reg),
@@ -693,14 +736,8 @@ impl<'a> FnLowerer<'a> {
                             continue;
                         }
                         let tsz = self.checker.program.type_size(&ty);
-                        if tsz != rw {
-                            self.checker.error(
-                                format!(
-                                    "`asm!` output register `{}` is {rw} byte(s), but destination has size {tsz} byte(s)",
-                                    op.reg
-                                ),
-                                op.span,
-                            );
+                        if let Err(msg) = reg_allowed(&r_low, tsz) {
+                            self.checker.error(msg, op.span);
                         } else {
                             ir_outputs.push((r_low, addr, ty));
                         }

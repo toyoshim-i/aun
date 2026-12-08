@@ -472,13 +472,44 @@ fn encode_inst(
             let hw1 = if base == "SDIV" { 0xFB90 } else { 0xFBB0 } | rn;
             emit_t32(&mut out, hw1, 0xF0F0 | (rd << 8) | rm);
         }
-        "SMULL" | "UMULL" => {
+        "SMULL" | "UMULL" | "SMLAL" | "UMLAL" => {
             let rdlo = parse_reg(o0).ok_or_else(|| format!("{base} expects RdLo, got `{o0}`"))?;
             let rdhi = parse_reg(o1).ok_or_else(|| format!("{base} expects RdHi, got `{o1}`"))?;
             let rn = parse_reg(o2).ok_or_else(|| format!("{base} expects Rn, got `{o2}`"))?;
             let rm = parse_reg(o3).ok_or_else(|| format!("{base} expects Rm, got `{o3}`"))?;
-            let hw1 = if base == "SMULL" { 0xFB80 } else { 0xFBA0 } | rn;
+            let hw1 = match base {
+                "SMULL" => 0xFB80,
+                "UMULL" => 0xFBA0,
+                "SMLAL" => 0xFBC0,
+                _ => 0xFBE0,
+            } | rn;
             emit_t32(&mut out, hw1, (rdlo << 12) | (rdhi << 8) | rm);
+        }
+        "SMLAD" => {
+            let rd = parse_reg(o0).ok_or_else(|| format!("SMLAD expects Rd, got `{o0}`"))?;
+            let rn = parse_reg(o1).ok_or_else(|| format!("SMLAD expects Rn, got `{o1}`"))?;
+            let rm = parse_reg(o2).ok_or_else(|| format!("SMLAD expects Rm, got `{o2}`"))?;
+            let ra = parse_reg(o3).ok_or_else(|| format!("SMLAD expects Ra, got `{o3}`"))?;
+            emit_t32(&mut out, 0xFB20 | rn, (ra << 12) | (rd << 8) | rm);
+        }
+        "SSAT" | "USAT" => {
+            let rd = parse_reg(o0).ok_or_else(|| format!("{base} expects Rd, got `{o0}`"))?;
+            let imm = eval_expr_opt(o1, pc, syms)
+                .ok_or_else(|| format!("cannot resolve {base} bit width `{o1}`"))?;
+            let rn = parse_reg(o2).ok_or_else(|| format!("{base} expects Rn, got `{o2}`"))?;
+            let sat_imm = if base == "SSAT" {
+                if !(1..=32).contains(&imm) {
+                    return Err(format!("SSAT width {imm} out of 1..=32 range"));
+                }
+                (imm - 1) as u16
+            } else {
+                if !(0..=31).contains(&imm) {
+                    return Err(format!("USAT width {imm} out of 0..=31 range"));
+                }
+                imm as u16
+            };
+            let hw1 = if base == "SSAT" { 0xF300 } else { 0xF380 } | rn;
+            emit_t32(&mut out, hw1, (rd << 8) | (sat_imm & 0x1F));
         }
         "CMP" => {
             let rn = parse_reg(o0).ok_or_else(|| format!("CMP expects Rn, got `{o0}`"))?;

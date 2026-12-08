@@ -1311,19 +1311,64 @@ impl<'a> Codegen<'a> {
                 template,
                 inputs,
                 outputs,
-                ..
+                clobbers,
             } => {
-                if !inputs.is_empty() || !outputs.is_empty() {
-                    return Err(
-                        "ARM backend does not yet support inline asm input/output operands"
-                            .to_string(),
-                    );
-                }
                 self.flush_regs_to_ram(fid);
+                // Ensure any callee-saved pool register touched by inline asm is saved in prologue.
+                for r in inputs
+                    .iter()
+                    .map(|(r, _, _)| r.as_str())
+                    .chain(outputs.iter().map(|(r, _, _)| r.as_str()))
+                    .chain(clobbers.iter().map(String::as_str))
+                {
+                    if let Some(idx) = ARM_REG_POOL.iter().position(|&p| p == r) {
+                        self.reg.fn_used_mask |= 1 << idx;
+                    }
+                }
+                // Load inputs (load `r12` last since `emit_load_reg` uses `r12` as scratch for large offsets).
+                for (reg, val, ty) in inputs.iter().filter(|(r, _, _)| r != "r12") {
+                    let sz = type_size(self.program, ty);
+                    let addr = self.val_addr(fid, *val);
+                    self.emit_load_reg(reg, addr, sz, is_signed_ty(ty));
+                }
+                for (reg, val, ty) in inputs.iter().filter(|(r, _, _)| r == "r12") {
+                    let sz = type_size(self.program, ty);
+                    let addr = self.val_addr(fid, *val);
+                    self.emit_load_reg(reg, addr, sz, is_signed_ty(ty));
+                }
                 for line in template.lines() {
                     let t = line.trim();
                     if !t.is_empty() {
                         let _ = writeln!(self.asm, "    {t}");
+                    }
+                }
+                // Store outputs without clobbering any output register.
+                if outputs.len() == 1 && outputs[0].0 != "r1" && outputs[0].0 != "r12" {
+                    let (ref reg, addr_val, ref ty) = outputs[0];
+                    let sz = type_size(self.program, ty);
+                    let addr_loc = self.val_addr(fid, addr_val);
+                    self.emit_load_reg("r1", addr_loc, 4, false);
+                    let mn = match sz {
+                        1 => "strb",
+                        2 => "strh",
+                        _ => "str",
+                    };
+                    let _ = writeln!(self.asm, "    {mn} {reg}, [r1, #0]");
+                } else if !outputs.is_empty() {
+                    for (reg, _, _) in outputs {
+                        let _ = writeln!(self.asm, "    push {{{reg}}}");
+                    }
+                    for (_, addr_val, ty) in outputs.iter().rev() {
+                        let sz = type_size(self.program, ty);
+                        let addr_loc = self.val_addr(fid, *addr_val);
+                        let _ = writeln!(self.asm, "    pop {{r0}}");
+                        self.emit_load_reg("r1", addr_loc, 4, false);
+                        let mn = match sz {
+                            1 => "strb",
+                            2 => "strh",
+                            _ => "str",
+                        };
+                        let _ = writeln!(self.asm, "    {mn} r0, [r1, #0]");
                     }
                 }
             }

@@ -297,3 +297,45 @@ fn aarch64_e2e_256kib_array_in_context_mode() {
     assert_eq!(vm.call("_pcm_write_read", &[ctx, 200_000, 0x5A]), 0x5A);
     assert_eq!(vm.call("_pcm_write_read", &[ctx, 262_143, 0xC3]), 0xC3);
 }
+
+#[test]
+fn aarch64_e2e_inline_asm_64bit_mac_operands() {
+    let src = r#"
+        target mac_mod : aarch64 {}
+
+        pub fn mac_shr28(a1: i32, b1: i32, a2: i32, b2: i32) -> i32 {
+            let mut res: i32 = 0i32;
+            unsafe {
+                asm!(
+                    "smull x0, w0, w1\nsmaddl x0, w2, w3, x0\nasr x0, x0, #28",
+                    in("w0") a1,
+                    in("w1") b1,
+                    in("w2") a2,
+                    in("w3") b2,
+                    out("w0") res,
+                    clobbers(x0, x1, x2, x3)
+                );
+            }
+            res
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front-end compile AArch64 inline asm");
+    let mut opts = CompileOptions::release();
+    opts.dialect = AsmDialect::Darwin;
+    opts.state_model = StateModel::Context;
+    opts.module_name = "mac_asm".to_string();
+
+    let out = compile_aarch64(&prog, opts).expect("compile_aarch64 inline asm");
+    let mut vm = Aarch64Vm::new();
+    vm.load_asm(&out.asm_listing);
+    let ctx = 0x0000_0001_0060_0000u64;
+    vm.call("_aun_state_init", &[ctx]);
+
+    // ((1<<28)*3 + (1<<28)*(-1)) >> 28 = 2
+    let one_q28 = (1u64 << 28) as u32 as u64;
+    let neg_one = (-1i32) as u32 as u64;
+    assert_eq!(
+        vm.call("_mac_shr28", &[ctx, one_q28, 3, one_q28, neg_one]) as i32,
+        2
+    );
+}

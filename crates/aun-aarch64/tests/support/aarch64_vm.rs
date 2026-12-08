@@ -430,6 +430,28 @@ impl Aarch64Vm {
                     let is_w = inst.ops[0].starts_with('w');
                     self.write_reg(&inst.ops[0], if is_w { u64::from(!(a as u32)) } else { !a });
                 }
+                "smull" => {
+                    let a = self.read_reg(&inst.ops[1]) as u32 as i32 as i64;
+                    let b = self.read_reg(&inst.ops[2]) as u32 as i32 as i64;
+                    self.write_reg(&inst.ops[0], a.wrapping_mul(b) as u64);
+                }
+                "umull" => {
+                    let a = self.read_reg(&inst.ops[1]) as u32 as u64;
+                    let b = self.read_reg(&inst.ops[2]) as u32 as u64;
+                    self.write_reg(&inst.ops[0], a.wrapping_mul(b));
+                }
+                "smaddl" => {
+                    let a = self.read_reg(&inst.ops[1]) as u32 as i32 as i64;
+                    let b = self.read_reg(&inst.ops[2]) as u32 as i32 as i64;
+                    let c = self.read_reg(&inst.ops[3]) as i64;
+                    self.write_reg(&inst.ops[0], c.wrapping_add(a.wrapping_mul(b)) as u64);
+                }
+                "umaddl" => {
+                    let a = self.read_reg(&inst.ops[1]) as u32 as u64;
+                    let b = self.read_reg(&inst.ops[2]) as u32 as u64;
+                    let c = self.read_reg(&inst.ops[3]);
+                    self.write_reg(&inst.ops[0], c.wrapping_add(a.wrapping_mul(b)));
+                }
                 "sxtb" => {
                     let a = self.read_reg(&inst.ops[1]) as u8 as i8 as i32 as u32;
                     self.write_reg(&inst.ops[0], u64::from(a));
