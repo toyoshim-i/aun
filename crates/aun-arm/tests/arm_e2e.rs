@@ -90,22 +90,66 @@ fn rp2350_e2e_xip_and_sram_resident_hot_code_scratch_x_state_frame_and_irq() {
         };
         let out = compile_arm(&prog, opts).expect("compile_arm");
 
-        // Verify RP2350 PICOBIN IMAGE_DEF marker is present within first 4 KiB of Flash.
+        // Verify complete 5-word RP2350 PICOBIN IMAGE_DEF block (4-byte aligned, within first 4 KiB).
         let bin = &out.resident_bin;
         assert!(bin.len() > 280);
-        assert!(
-            bin[..bin.len().min(4096)]
-                .windows(4)
-                .any(|w| w == 0xFFFF_DED3u32.to_le_bytes()),
-            "missing RP2350 PICOBIN IMAGE_DEF marker in first 4 KiB"
-        );
-        // Verify UF2 output has RP2350 ARM-S family ID.
+        let expected_picobin: [u8; 20] = [
+            0xFFFF_DED3u32.to_le_bytes(),
+            0x1021_0142u32.to_le_bytes(),
+            0x0000_01FFu32.to_le_bytes(),
+            0x0000_0000u32.to_le_bytes(),
+            0xAB12_3579u32.to_le_bytes(),
+        ]
+        .concat()
+        .try_into()
+        .unwrap();
+        let picobin_off = bin[..bin.len().min(4096)]
+            .windows(20)
+            .position(|w| w == expected_picobin)
+            .expect("missing complete 5-word RP2350 PICOBIN IMAGE_DEF block in first 4 KiB");
+        assert_eq!(picobin_off % 4, 0, "PICOBIN block must be 4-byte aligned");
+
+        // Verify UF2 round-trip: every 512-byte block has valid headers, family ID, and payload.
         let uf2 = out.uf2_bytes.as_ref().expect("uf2_bytes");
         assert_eq!(uf2.len() % 512, 0);
-        assert_eq!(
-            u32::from_le_bytes(uf2[28..32].try_into().unwrap()),
-            aun_link::Uf2Config::RP2350_ARM_S.family_id
-        );
+        let num_blocks = (uf2.len() / 512) as u32;
+        assert!(num_blocks > 0);
+        let mut reconstructed = Vec::new();
+        for (i, blk) in uf2.chunks_exact(512).enumerate() {
+            assert_eq!(
+                u32::from_le_bytes(blk[0..4].try_into().unwrap()),
+                0x0A32_4655
+            );
+            assert_eq!(
+                u32::from_le_bytes(blk[4..8].try_into().unwrap()),
+                0x9E5D_5157
+            );
+            assert_eq!(
+                u32::from_le_bytes(blk[8..12].try_into().unwrap()),
+                0x0000_2000
+            );
+            let target_addr = u32::from_le_bytes(blk[12..16].try_into().unwrap());
+            assert_eq!(target_addr, 0x1000_0000 + (i as u32) * 256);
+            assert_eq!(u32::from_le_bytes(blk[16..20].try_into().unwrap()), 256);
+            assert_eq!(
+                u32::from_le_bytes(blk[20..24].try_into().unwrap()),
+                i as u32
+            );
+            assert_eq!(
+                u32::from_le_bytes(blk[24..28].try_into().unwrap()),
+                num_blocks
+            );
+            assert_eq!(
+                u32::from_le_bytes(blk[28..32].try_into().unwrap()),
+                aun_link::Uf2Config::RP2350_ARM_S.family_id
+            );
+            assert_eq!(
+                u32::from_le_bytes(blk[508..512].try_into().unwrap()),
+                0x0AB1_6F30
+            );
+            reconstructed.extend_from_slice(&blk[32..288]);
+        }
+        assert_eq!(&reconstructed[..bin.len()], bin.as_slice());
         // Verify SRAM code section was emitted for #[hot] + #[interrupt] functions.
         assert!(
             out.sram_code_bytes > 0,
@@ -177,8 +221,21 @@ fn rp2350_e2e_example_pico2_arm_boots_and_blinks() {
 
     let mut vm = ThumbVm::new();
     vm.load_flash(&out.resident_bin);
-    let _ = vm.run(100_000);
-    // Verify LED GPIO25 OE + initial toggle and fire 2 timer IRQs.
+    let stop = vm.run(100_000);
+    assert!(matches!(stop, StopReason::HaltLoop(_)));
+    // Verify RP2350 peripheral bring-up: PADS_BANK0 (ISO cleared), IO_BANK0 FUNCSEL=5, SIO OE.
+    assert!(
+        vm.mmio_writes
+            .iter()
+            .any(|&(a, v)| a == 0x4003_8068 && (v & (1 << 8)) == 0),
+        "expected PADS_BANK0_GPIO25 ISO bit cleared"
+    );
+    assert!(
+        vm.mmio_writes
+            .iter()
+            .any(|&(a, v)| a == 0x4002_80CC && v == 5),
+        "expected IO_BANK0_GPIO25_CTRL FUNCSEL=5"
+    );
     assert!(
         vm.mmio_writes
             .iter()
@@ -195,7 +252,106 @@ fn rp2350_e2e_example_pico2_arm_boots_and_blinks() {
             .iter()
             .filter(|&&(a, v)| a == 0xD000_0028 && v == (1u32 << 25))
             .count()
-            >= 2,
-        "expected SIO GPIO_OUT_XOR toggles from SRAM ISR"
+            >= 10,
+        "expected SIO GPIO_OUT_XOR toggles from main loop and SRAM ISR"
     );
+}
+
+#[test]
+fn rp2350_e2e_fixed_point_sram_assert_bss_zero_and_state_hooks() {
+    let src = r#"
+        target pico2 : arm(cortex_m33) {
+            space XipFlash @ 0x10000000..0x103FFFFF;
+            space SramCode @ 0x20000000..0x2003FFFF;
+            space SramData @ 0x20040000..0x2007FFFF;
+            space ScratchX @ 0x20080000..0x20080FFF;
+            stack Msp      @ 0x20081000..0x20081FFF;
+        }
+
+        static mut BSS_COUNTER: u32 = 0u32;
+        static mut HOOK_LOG: u32 = 0u32;
+        static mut OUT: [u32; 6] @ 0x20040400;
+
+        machine Link {
+            state Idle;
+            state Active;
+            transitions {
+                Idle -> Active;
+            }
+            on Idle {
+                fn start(&mut self) {
+                    goto Active;
+                }
+                fn on_exit(&mut self) {
+                    HOOK_LOG = HOOK_LOG +% 10u32;
+                }
+            }
+            on Active {
+                fn start(&mut self) {}
+                fn on_enter(&mut self) {
+                    HOOK_LOG = HOOK_LOG +% 5u32;
+                }
+            }
+        }
+
+        static mut LINK: Link = Link::Idle;
+
+        #[hot]
+        #[inline(never)]
+        fn sram_checked_add(a: u32, b: u32) -> u32 {
+            assert!(a < 1000u32);
+            a + b
+        }
+
+        #[fixed_rounding(trunc)]
+        fn mul_trunc(a: q8_8, b: q8_8) -> q8_8 {
+            a * b
+        }
+
+        pub fn main() {
+            // 1. Verify .bss global was zeroed against 0xA5-poisoned SRAM.
+            OUT[0] = BSS_COUNTER;
+            BSS_COUNTER = BSS_COUNTER +% 7u32;
+            OUT[1] = BSS_COUNTER;
+
+            // 2. Verify assert! + checked add inside SramCode uses local __aun_sram_halt.
+            OUT[2] = sram_checked_add(123u32, 456u32);
+
+            // 3. Verify q8_8 fixed-point Mul, MulFixedTrunc (negative), and Div.
+            let a: q8_8 = 2.5q8_8;
+            let b: q8_8 = 3.0q8_8;
+            let p: q8_8 = a * b; // 7.5 = 1920 raw
+            let q: q8_8 = p / 2.0q8_8; // 3.75 = 960 raw
+            let neg_t: q8_8 = mul_trunc(-1.5q8_8, 0.5q8_8); // -0.75 = -192 raw
+            OUT[3] = ((p.raw() as u16) as u32) | (((q.raw() as u16) as u32) << 16u32);
+            OUT[4] = (neg_t.raw() as i32) as u32;
+
+            // 4. Verify StateTransition invokes on_exit and on_enter hooks.
+            LINK.start();
+            OUT[5] = HOOK_LOG; // 10 + 5 = 15
+        }
+    "#;
+
+    let prog = aun_front::compile_str(0, src).expect("front-end compile");
+    for release in [false, true] {
+        let opts = if release {
+            CompileOptions::release()
+        } else {
+            CompileOptions::debug()
+        };
+        let out = compile_arm(&prog, opts).expect("compile_arm");
+        let mut vm = ThumbVm::new();
+        vm.load_flash(&out.resident_bin);
+        let stop = vm.run(200_000);
+        assert!(
+            matches!(stop, StopReason::HaltLoop(_)),
+            "expected HaltLoop (release={release}), got {stop:?}"
+        );
+        assert_eq!(vm.read32(0x2004_0400), 0, "BSS must start at 0");
+        assert_eq!(vm.read32(0x2004_0404), 7);
+        assert_eq!(vm.read32(0x2004_0408), 579);
+        assert_eq!(vm.read32(0x2004_040C), (960u32 << 16) | 1920u32);
+        assert_eq!(vm.read32(0x2004_0410), (-192i32) as u32);
+        assert_eq!(vm.read32(0x2004_0414), 15, "on_exit + on_enter hooks");
+    }
 }

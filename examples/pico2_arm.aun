@@ -1,5 +1,5 @@
 // Raspberry Pi Pico 2 (RP2350 / ARM Cortex-M33) example:
-// - Cold startup & state machine live in XIP Flash (`0x1000_0000`)
+// - Cold startup & RP2350 peripheral bring-up live in XIP Flash (`0x1000_0000`)
 // - `#[hot]` DSP/animation helper and `#[interrupt]` Timer IRQ execute from zero-wait-state
 //   SRAM (`SramCode @ 0x2000_0000`, copied from Flash LMA at startup)
 // - Uchiguri static state frames are pinned via `r9` in RP2350's zero-contention 4 KiB
@@ -19,14 +19,19 @@ target pico2 : arm(cortex_m33) {
     }
 }
 
-// RP2350 SIO GPIO atomic registers (LED on Pico 2 is GPIO 25)
-volatile static mut SIO_GPIO_OUT_XOR: u32 @ 0xD0000028;
-volatile static mut SIO_GPIO_OE_SET: u32  @ 0xD0000038;
+// RP2350 RESETS, IO_BANK0, PADS_BANK0, and SIO registers (Pico 2 LED = GPIO 25)
+volatile static mut RESETS_RESET: u32        @ 0x40020000;
+volatile static mut RESETS_RESET_DONE: u32   @ 0x40020008;
+volatile static mut IO_BANK0_GPIO25_CTRL: u32 @ 0x400280CC;
+volatile static mut PADS_BANK0_GPIO25: u32   @ 0x40038068;
+volatile static mut SIO_GPIO_OUT_XOR: u32    @ 0xD0000028;
+volatile static mut SIO_GPIO_OE_SET: u32     @ 0xD0000038;
 
 static mut TICK_COUNT: u32 = 0u32;
 static mut LED_PHASE: u32 = 0u32;
 
-const LED_MASK: u32 = 0x02000000u32; // 1 << 25
+const RESET_IO_PADS_MASK: u32 = 0x00000240u32; // bit 6 (IO_BANK0) | bit 9 (PADS_BANK0)
+const LED_MASK: u32 = 0x02000000u32;           // 1 << 25
 
 // Executed from SRAM (zero wait-states) because `#[hot]` + `SramCode` space is declared.
 #[hot]
@@ -41,11 +46,24 @@ fn on_timer_irq0() {
     SIO_GPIO_OUT_XOR = LED_MASK;
 }
 
-pub fn main() {
+fn init_led_gpio25() {
+    // 1. Bring IO_BANK0 and PADS_BANK0 out of reset and wait for RESET_DONE.
+    let cur: u32 = RESETS_RESET;
+    RESETS_RESET = cur & (RESET_IO_PADS_MASK ^ 0xFFFF_FFFFu32);
+    while (RESETS_RESET_DONE & RESET_IO_PADS_MASK) != RESET_IO_PADS_MASK {}
+    // 2. Clear RP2350 pad isolation bit (ISO, bit 8) and configure normal output pad.
+    PADS_BANK0_GPIO25 = 0x0000_0056u32;
+    // 3. Connect GPIO 25 to SIO (FUNCSEL = 5) and enable output.
+    IO_BANK0_GPIO25_CTRL = 5u32;
     SIO_GPIO_OE_SET = LED_MASK;
+}
+
+pub fn main() {
+    init_led_gpio25();
     let mut i: u32 = 0u32;
     while i < 8u32 {
         LED_PHASE = step_phase(LED_PHASE, 17u32);
+        SIO_GPIO_OUT_XOR = LED_MASK;
         i = i +% 1u32;
     }
 }
