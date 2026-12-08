@@ -103,16 +103,7 @@ impl<'a> FnLowerer<'a> {
         &mut self,
         base: &Expr,
     ) -> Option<(ValueId, IrType, bool, bool)> {
-        let is_local_ref = matches!(
-            &base.kind,
-            ExprKind::Ident(name)
-                if self
-                    .lookup_var(name)
-                    .is_some_and(|v| matches!(v.ty, IrType::Ref { .. }))
-        );
-        if !is_local_ref
-            && let Some((addr, ty, is_mut, is_vol)) = self.lower_lvalue_if_place_ext(base)
-        {
+        if let Some((addr, ty, is_mut, is_vol)) = self.lower_lvalue_if_place_ext(base) {
             match ty {
                 IrType::Ref { mutable, inner } => {
                     let loaded = self.fresh_val();

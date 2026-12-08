@@ -1005,12 +1005,14 @@ fn should_inline_site(
     // Small leaf / asm!-wrapper helpers (including `pub fn` helpers like `sat16` or
     // `mac_shr28_i32`) should always inline into hot Speed callers (#280): the inline body
     // is comparable to call setup and avoids caller-saved register spill cascades even in
-    // large hot callers.
+    // large hot callers. On tight 8-bit budgets, restrict this bypass to `#[hot]` or `asm!`
+    // leaves so Z80 code-size budgets (e.g. MDXNT) are preserved.
     let is_hot_small_leaf = is_hot_site
         && caller_goal == OptGoal::Speed
         && !caller_in_overlay
         && callee_is_leaf
-        && callee_cost <= 24;
+        && callee_cost <= 24
+        && (callee.is_hot || has_inline_asm(callee) || policy.max_tiny_leaf_insts >= 10);
     if callee.is_pub && !is_explicit_always && !is_hot_small_leaf {
         return false;
     }
