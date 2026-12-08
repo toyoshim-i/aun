@@ -128,20 +128,34 @@ pub fn compute_layout(
         for sp in &t.spaces {
             let (s, e) = (sp.start as u16, sp.end as u16);
             named_spaces.insert(sp.name.clone(), (s, e));
-            match sp.name.as_str() {
-                "ZeroPage" | "ZP" => {
+            match sp.kind {
+                aun_ir::IrAddrSpace::DirectPage | aun_ir::IrAddrSpace::StateFrame => {
                     zp_start = s.max(zp_base + ZP_USER_MIN as u16);
                     zp_limit = e.min(zp_base + 0x00FF);
                 }
-                "Ram" | "WorkRam" | "MainRam" => {
+                aun_ir::IrAddrSpace::Ram | aun_ir::IrAddrSpace::Data => {
                     ram_start = s;
                     ram_limit = e;
                 }
-                "PrgRom" | "Rom" | "Code" => {
+                aun_ir::IrAddrSpace::Code => {
                     code_origin = s;
                     code_end = e;
                 }
-                _ => {}
+                _ => match sp.name.as_str() {
+                    "ZeroPage" | "ZP" => {
+                        zp_start = s.max(zp_base + ZP_USER_MIN as u16);
+                        zp_limit = e.min(zp_base + 0x00FF);
+                    }
+                    "Ram" | "WorkRam" | "MainRam" => {
+                        ram_start = s;
+                        ram_limit = e;
+                    }
+                    "PrgRom" | "Rom" | "Code" => {
+                        code_origin = s;
+                        code_end = e;
+                    }
+                    _ => {}
+                },
             }
         }
         if let Some(stk) = t.stacks.first() {

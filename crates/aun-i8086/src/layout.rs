@@ -93,16 +93,26 @@ pub fn compute_layout(
     if let Some(t) = &program.target {
         for sp in &t.spaces {
             named_spaces.insert(sp.name.clone(), (sp.start, sp.end));
-            match sp.name.as_str() {
-                "Code" | "Rom" | "PrgRom" => {
+            match sp.kind {
+                aun_ir::IrAddrSpace::Code => {
                     code_origin = sp.start as u16;
                     code_end = sp.end as u16;
                 }
-                "Ram" | "WorkRam" | "MainRam" | "Data" => {
+                aun_ir::IrAddrSpace::Ram | aun_ir::IrAddrSpace::Data => {
                     ram_start = sp.start as u16;
                     ram_limit = sp.end as u16;
                 }
-                _ => {}
+                _ => match sp.name.as_str() {
+                    "Code" | "Rom" | "PrgRom" => {
+                        code_origin = sp.start as u16;
+                        code_end = sp.end as u16;
+                    }
+                    "Ram" | "WorkRam" | "MainRam" | "Data" => {
+                        ram_start = sp.start as u16;
+                        ram_limit = sp.end as u16;
+                    }
+                    _ => {}
+                },
             }
         }
         if let Some(stk) = t.stacks.first() {

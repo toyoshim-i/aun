@@ -15,7 +15,7 @@ pub enum PtrSpace {
 impl PtrSpace {
     pub fn from_addr_space(s: IrAddrSpace) -> Self {
         match s {
-            IrAddrSpace::Data => Self::Data,
+            IrAddrSpace::Data | IrAddrSpace::DirectPage => Self::Data,
             IrAddrSpace::IData => Self::IData,
             IrAddrSpace::XData | IrAddrSpace::Flat | IrAddrSpace::Ram | IrAddrSpace::StateFrame => {
                 Self::XData

@@ -448,6 +448,7 @@ pub enum IrAddrSpace {
     Ram,
     SramCode,
     StateFrame,
+    DirectPage,
     Data,
     IData,
     XData,
@@ -461,6 +462,9 @@ impl IrAddrSpace {
             "ram" | "sram" => Some(Self::Ram),
             "sram_code" | "sramcode" | "fast_code" | "ram_code" => Some(Self::SramCode),
             "state_frame" | "stateframe" | "state_ram" | "stateram" => Some(Self::StateFrame),
+            "direct_page" | "directpage" | "dp" | "zero_page" | "zeropage" | "zp" => {
+                Some(Self::DirectPage)
+            }
             "data" => Some(Self::Data),
             "idata" => Some(Self::IData),
             "xdata" | "xram" => Some(Self::XData),

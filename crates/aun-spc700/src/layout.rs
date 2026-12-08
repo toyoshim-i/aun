@@ -103,20 +103,34 @@ pub fn compute_layout(
         for sp in &t.spaces {
             let (s, e) = (sp.start as u16, sp.end as u16);
             named_spaces.insert(sp.name.clone(), (s, e));
-            match sp.name.as_str() {
-                "DirectPage" | "ZeroPage" | "DP" | "ZP" => {
+            match sp.kind {
+                aun_ir::IrAddrSpace::DirectPage | aun_ir::IrAddrSpace::StateFrame => {
                     dp_start = s.max(DP_USER_MIN as u16);
                     dp_limit = e.min(DP_USER_MAX as u16);
                 }
-                "Code" | "CodeRam" => {
+                aun_ir::IrAddrSpace::Code => {
                     code_origin = s;
                     code_end = e;
                 }
-                "ARam" | "Ram" | "WorkRam" | "DataRam" => {
+                aun_ir::IrAddrSpace::Ram | aun_ir::IrAddrSpace::Data => {
                     ram_start = s;
                     ram_limit = e;
                 }
-                _ => {}
+                _ => match sp.name.as_str() {
+                    "DirectPage" | "ZeroPage" | "DP" | "ZP" => {
+                        dp_start = s.max(DP_USER_MIN as u16);
+                        dp_limit = e.min(DP_USER_MAX as u16);
+                    }
+                    "Code" | "CodeRam" => {
+                        code_origin = s;
+                        code_end = e;
+                    }
+                    "ARam" | "Ram" | "WorkRam" | "DataRam" => {
+                        ram_start = s;
+                        ram_limit = e;
+                    }
+                    _ => {}
+                },
             }
         }
         if let Some(stk) = t.stacks.first() {
