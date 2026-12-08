@@ -134,35 +134,15 @@ pub fn compute_layout(program: &aun_ir::pipeline::PreparedIr) -> Result<LayoutAa
         frame_cur = align_up(frame_cur + max_ret_buf_sz, 8);
     }
 
-    // 3. Compute per-function local + SSA frame sizes.
+    // 3. Compute per-function local + SSA frame sizes via liveness coloring.
     let mut fn_ram_size = vec![0u32; program.functions.len()];
     let mut fn_slot_rel: Vec<Vec<u32>> = Vec::with_capacity(program.functions.len());
     let mut fn_val_rel: Vec<Vec<(ValueId, u16, u32)>> = Vec::with_capacity(program.functions.len());
     for (fid, f) in program.functions.iter().enumerate() {
-        let mut off = 0u32;
-        let mut s_rel = Vec::with_capacity(f.locals.len());
-        for loc in &f.locals {
-            let sz = type_size(program, &loc.ty).max(1) as u32;
-            off = align_up(off, align_for_size(sz));
-            s_rel.push(off);
-            off += sz;
-        }
-        let mut v_rel = Vec::new();
-        let mut seen = HashSet::new();
-        for bb in &f.blocks {
-            for inst in &bb.insts {
-                if let Some((dst, sz)) = inst_dst_and_size(program, inst)
-                    && seen.insert(dst)
-                {
-                    off = align_up(off, align_for_size(sz as u32));
-                    v_rel.push((dst, sz, off));
-                    off += sz as u32;
-                }
-            }
-        }
-        fn_ram_size[fid] = align_up(off, 8);
-        fn_slot_rel.push(s_rel);
-        fn_val_rel.push(v_rel);
+        let fl = aun_ir::frame_alloc::layout_function_frame(program, f, 8, 8);
+        fn_ram_size[fid] = fl.frame_size;
+        fn_slot_rel.push(fl.slot_offs);
+        fn_val_rel.push(fl.val_offs);
     }
 
     // 4. Overlay call trees from every exported root (`pub fn` or `main` / `entry_fn`).
@@ -265,10 +245,4 @@ pub fn compute_layout(program: &aun_ir::pipeline::PreparedIr) -> Result<LayoutAa
         ret_buf_off,
         max_stack_bytes,
     })
-}
-
-fn inst_dst_and_size(program: &IrProgram, inst: &aun_ir::IrInst) -> Option<(ValueId, u16)> {
-    program
-        .inst_dst_and_size(inst)
-        .map(|(d, sz)| (d, sz.max(1)))
 }

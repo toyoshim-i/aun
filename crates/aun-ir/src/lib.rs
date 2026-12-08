@@ -5,6 +5,7 @@ pub mod call_graph;
 pub mod cfg;
 pub mod checks;
 pub mod finite;
+pub mod frame_alloc;
 pub mod gvn;
 pub mod inline;
 pub mod known_bits;

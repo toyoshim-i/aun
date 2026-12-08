@@ -292,50 +292,16 @@ pub fn compute_layout(program: &aun_ir::pipeline::PreparedIr) -> Result<LayoutAr
         };
     let mut frame_cur = frame_region_start;
 
-    // Per-function local slots and SSA values (relative offsets inside each function's frame).
+    // Per-function local slots and SSA values via liveness-colored Uchiguri frame allocation.
     let mut fn_ram_size = vec![0u32; program.functions.len()];
     let mut fn_slot_rel: Vec<Vec<u32>> = Vec::with_capacity(program.functions.len());
     let mut fn_val_rel: Vec<Vec<(ValueId, u16, u32)>> = Vec::with_capacity(program.functions.len());
 
     for (fid, f) in program.functions.iter().enumerate() {
-        let mut off = 0u32;
-        let mut s_rel = Vec::with_capacity(f.locals.len());
-        for loc in &f.locals {
-            let sz = type_size(program, &loc.ty).max(1) as u32;
-            let align = if sz >= 4 {
-                4
-            } else if sz >= 2 {
-                2
-            } else {
-                1
-            };
-            off = align_up(off, align);
-            s_rel.push(off);
-            off += sz;
-        }
-        let mut v_rel = Vec::new();
-        let mut seen = HashSet::new();
-        for bb in &f.blocks {
-            for inst in &bb.insts {
-                if let Some((dst, sz)) = inst_dst_and_size(program, inst)
-                    && seen.insert(dst)
-                {
-                    let align = if sz >= 4 {
-                        4
-                    } else if sz >= 2 {
-                        2
-                    } else {
-                        1
-                    };
-                    off = align_up(off, align);
-                    v_rel.push((dst, sz, off));
-                    off += sz as u32;
-                }
-            }
-        }
-        fn_ram_size[fid] = align_up(off, 4);
-        fn_slot_rel.push(s_rel);
-        fn_val_rel.push(v_rel);
+        let fl = aun_ir::frame_alloc::layout_function_frame(program, f, 4, 4);
+        fn_ram_size[fid] = fl.frame_size;
+        fn_slot_rel.push(fl.slot_offs);
+        fn_val_rel.push(fl.val_offs);
     }
 
     // Call graph via shared `aun_ir::call_graph` (includes `StateDispatch` edges).
@@ -426,7 +392,7 @@ pub fn compute_layout(program: &aun_ir::pipeline::PreparedIr) -> Result<LayoutAr
     let mut frame_peak = frame_cur;
     let mut visiting = HashSet::new();
 
-    // Each call pushes `{lr}` (4 bytes) onto MSP; align call frame to 4 bytes.
+    // Each non-ISR call pushes `{used r4..r8,r10..r11, lr}` (up to 32 bytes) onto MSP.
     let max_main_stack = if let Some(m) = main_idx {
         aun_ir::call_graph::place_single_space_tree(
             m,
@@ -435,7 +401,7 @@ pub fn compute_layout(program: &aun_ir::pipeline::PreparedIr) -> Result<LayoutAr
             frame_cur,
             frame_region_limit,
             4,
-            4,
+            32,
             "ARM",
             &mut fn_ram_base,
             &mut frame_peak,
@@ -468,7 +434,7 @@ pub fn compute_layout(program: &aun_ir::pipeline::PreparedIr) -> Result<LayoutAr
             isr_start,
             frame_region_limit,
             4,
-            4,
+            32,
             "ARM",
             &mut fn_ram_base,
             &mut frame_peak,
@@ -563,10 +529,4 @@ pub fn compute_layout(program: &aun_ir::pipeline::PreparedIr) -> Result<LayoutAr
         fn_ret_buf,
         irq_vectors,
     })
-}
-
-fn inst_dst_and_size(program: &IrProgram, inst: &aun_ir::IrInst) -> Option<(ValueId, u16)> {
-    program
-        .inst_dst_and_size(inst)
-        .map(|(d, sz)| (d, sz.max(1)))
 }
