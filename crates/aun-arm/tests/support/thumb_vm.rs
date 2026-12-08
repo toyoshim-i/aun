@@ -613,26 +613,28 @@ impl ThumbVm {
             let rn = (hw1 & 0xF) as usize;
             let rd = ((hw2 >> 8) & 0xF) as usize;
             let rm = (hw2 & 0xF) as usize;
-            match hw1 & 0xFFF0 {
-                0xEB00 => self.r[rd] = self.r[rn].wrapping_add(self.r[rm]),
-                0xEBA0 => self.r[rd] = self.r[rn].wrapping_sub(self.r[rm]),
-                0xEBB0 => self.set_cmp_flags(self.r[rn], self.r[rm]),
-                0xEA00 => self.r[rd] = self.r[rn] & self.r[rm],
-                0xEA40 if rn == 15 => {
-                    // LSL/LSR/ASR imm5
-                    let imm3 = ((hw2 >> 12) & 0x7) as u32;
-                    let imm2 = ((hw2 >> 6) & 0x3) as u32;
-                    let sh = (imm3 << 2) | imm2;
-                    let stype = (hw2 >> 4) & 3;
-                    self.r[rd] = match stype {
-                        0 => self.r[rm].wrapping_shl(sh),
-                        1 => self.r[rm].wrapping_shr(sh),
-                        _ => ((self.r[rm] as i32).wrapping_shr(sh)) as u32,
-                    };
+            let imm3 = ((hw2 >> 12) & 0x7) as u32;
+            let imm2 = ((hw2 >> 6) & 0x3) as u32;
+            let sh = (imm3 << 2) | imm2;
+            let stype = (hw2 >> 4) & 3;
+            let shifted_rm = if sh == 0 {
+                self.r[rm]
+            } else {
+                match stype {
+                    0 => self.r[rm].wrapping_shl(sh),
+                    1 => self.r[rm].wrapping_shr(sh),
+                    _ => ((self.r[rm] as i32).wrapping_shr(sh)) as u32,
                 }
-                0xEA40 => self.r[rd] = self.r[rn] | self.r[rm],
-                0xEA60 => self.r[rd] = !self.r[rm],
-                0xEA80 => self.r[rd] = self.r[rn] ^ self.r[rm],
+            };
+            match hw1 & 0xFFF0 {
+                0xEB00 => self.r[rd] = self.r[rn].wrapping_add(shifted_rm),
+                0xEBA0 => self.r[rd] = self.r[rn].wrapping_sub(shifted_rm),
+                0xEBB0 => self.set_cmp_flags(self.r[rn], shifted_rm),
+                0xEA00 => self.r[rd] = self.r[rn] & shifted_rm,
+                0xEA40 if rn == 15 => self.r[rd] = shifted_rm,
+                0xEA40 => self.r[rd] = self.r[rn] | shifted_rm,
+                0xEA60 => self.r[rd] = !shifted_rm,
+                0xEA80 => self.r[rd] = self.r[rn] ^ shifted_rm,
                 _ => panic!("ThumbVm: unimplemented DP-reg 0x{hw1:04X} 0x{hw2:04X}"),
             }
             return None;

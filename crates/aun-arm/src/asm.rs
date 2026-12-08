@@ -259,6 +259,36 @@ fn cond_code(cc: &str) -> Option<u16> {
     }
 }
 
+fn parse_dp_shift(s: &str, pc: u32, syms: &HashMap<String, u32>) -> Result<(u16, u16), String> {
+    let t = s.trim();
+    if t.is_empty() {
+        return Ok((0, 0));
+    }
+    let up = t.to_ascii_uppercase();
+    let (stype, rest) = if let Some(r) = up.strip_prefix("LSL") {
+        (0u16, r)
+    } else if let Some(r) = up.strip_prefix("LSR") {
+        (1u16, r)
+    } else if let Some(r) = up.strip_prefix("ASR") {
+        (2u16, r)
+    } else {
+        return Err(format!("expected `lsl|lsr|asr #imm` shift, got `{t}`"));
+    };
+    let imm_str = rest.trim().strip_prefix('#').unwrap_or(rest.trim());
+    let sh = eval_expr_opt(imm_str, pc, syms)
+        .ok_or_else(|| format!("cannot resolve shift immediate `{t}`"))?;
+    if !(0..=31).contains(&sh) {
+        return Err(format!("shift amount {sh} out of range 0..=31 in `{t}`"));
+    }
+    Ok((stype, sh as u16))
+}
+
+fn encode_dp_shifted_hw2(rd: u16, rm: u16, stype: u16, sh: u16) -> u16 {
+    let imm3 = (sh >> 2) & 0x7;
+    let imm2 = sh & 0x3;
+    (imm3 << 12) | (rd << 8) | (imm2 << 6) | ((stype & 3) << 4) | rm
+}
+
 fn encode_inst(
     mnem: &str,
     ops: &[String],
@@ -452,8 +482,9 @@ fn encode_inst(
             let rd = parse_reg(o0).ok_or_else(|| format!("{base} expects Rd, got `{o0}`"))?;
             let rn = parse_reg(o1).ok_or_else(|| format!("{base} expects Rn, got `{o1}`"))?;
             if let Some(rm) = parse_reg(o2) {
+                let (stype, sh) = parse_dp_shift(o3, pc, syms)?;
                 let hw1 = if base == "ADD" { 0xEB00 } else { 0xEBA0 } | rn;
-                emit_t32(&mut out, hw1, (rd << 8) | rm);
+                emit_t32(&mut out, hw1, encode_dp_shifted_hw2(rd, rm, stype, sh));
             } else {
                 let v = eval_expr_opt(o2, pc, syms)
                     .ok_or_else(|| format!("cannot resolve {base} imm `{o2}`"))?;
@@ -476,12 +507,13 @@ fn encode_inst(
             let rd = parse_reg(o0).ok_or_else(|| format!("{base} expects Rd, got `{o0}`"))?;
             let rn = parse_reg(o1).ok_or_else(|| format!("{base} expects Rn, got `{o1}`"))?;
             if let Some(rm) = parse_reg(o2) {
+                let (stype, sh) = parse_dp_shift(o3, pc, syms)?;
                 let hw1 = match base {
                     "AND" => 0xEA00,
                     "ORR" => 0xEA40,
                     _ => 0xEA80,
                 } | rn;
-                emit_t32(&mut out, hw1, (rd << 8) | rm);
+                emit_t32(&mut out, hw1, encode_dp_shifted_hw2(rd, rm, stype, sh));
             } else {
                 let v = eval_expr_opt(o2, pc, syms)
                     .ok_or_else(|| format!("cannot resolve {base} imm `{o2}`"))?;

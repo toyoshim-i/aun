@@ -1,5 +1,9 @@
 use super::*;
 
+fn is_low_arm_reg_name(reg: &str) -> bool {
+    matches!(reg, "r0" | "r1" | "r2" | "r3" | "r4" | "r5" | "r6" | "r7")
+}
+
 impl<'a> Codegen<'a> {
     pub(super) fn emit_binop(
         &mut self,
@@ -124,17 +128,62 @@ impl<'a> Codegen<'a> {
                     _ => 0,
                 };
                 if frac_bits == 0 {
-                    let lr = self.read_val_reg("r0", fid, lhs, sz, signed);
-                    let rr = self.read_val_reg("r1", fid, rhs, sz, signed);
-                    let dst_t = self.alloc_dst_reg(dst, sz, "r0");
-                    let dr = dst_t.reg;
-                    let _ = writeln!(self.asm, "    mul {dr}, {lr}, {rr}");
-                    let ext = if sz >= 4 {
-                        ValExt::Full
+                    // Strength-reduce small constant multipliers (0, 1, 2^k, 3, 5, 9) to single
+                    // Thumb-2 shift / shifted-add instructions (#281).
+                    let const_pair = self
+                        .const_val_ext(rhs, sz, signed)
+                        .map(|c| (lhs, c))
+                        .or_else(|| self.const_val_ext(lhs, sz, signed).map(|c| (rhs, c)));
+                    let reduced = const_pair.filter(|&(_, c)| {
+                        c == 0 || c == 1 || c.is_power_of_two() || matches!(c, 3 | 5 | 9)
+                    });
+                    if let Some((var_v, c)) = reduced {
+                        let dst_t = self.alloc_dst_reg(dst, sz, "r0");
+                        let dr = dst_t.reg;
+                        if c == 0 {
+                            if is_low_arm_reg_name(dr) {
+                                let _ = writeln!(self.asm, "    movs {dr}, #0");
+                            } else {
+                                let _ = writeln!(self.asm, "    movw {dr}, #0");
+                            }
+                        } else {
+                            let vr = self.read_val_reg("r0", fid, var_v, sz, signed);
+                            if c == 1 {
+                                if dr != vr {
+                                    let _ = writeln!(self.asm, "    mov {dr}, {vr}");
+                                }
+                            } else if c.is_power_of_two() {
+                                let k = c.trailing_zeros();
+                                let _ = writeln!(self.asm, "    lsl {dr}, {vr}, #{k}");
+                            } else {
+                                let k = match c {
+                                    3 => 1,
+                                    5 => 2,
+                                    9 => 3,
+                                    _ => unreachable!(),
+                                };
+                                let _ = writeln!(self.asm, "    add {dr}, {vr}, {vr}, lsl #{k}");
+                            }
+                        }
+                        let ext = if sz >= 4 {
+                            ValExt::Full
+                        } else {
+                            ValExt::Unknown
+                        };
+                        self.commit_dst_reg(dst_t, fid, dst, sz, ext);
                     } else {
-                        ValExt::Unknown
-                    };
-                    self.commit_dst_reg(dst_t, fid, dst, sz, ext);
+                        let lr = self.read_val_reg("r0", fid, lhs, sz, signed);
+                        let rr = self.read_val_reg("r1", fid, rhs, sz, signed);
+                        let dst_t = self.alloc_dst_reg(dst, sz, "r0");
+                        let dr = dst_t.reg;
+                        let _ = writeln!(self.asm, "    mul {dr}, {lr}, {rr}");
+                        let ext = if sz >= 4 {
+                            ValExt::Full
+                        } else {
+                            ValExt::Unknown
+                        };
+                        self.commit_dst_reg(dst_t, fid, dst, sz, ext);
+                    }
                 } else {
                     self.emit_load_val("r0", fid, lhs, sz, signed);
                     self.emit_load_val("r1", fid, rhs, sz, signed);
