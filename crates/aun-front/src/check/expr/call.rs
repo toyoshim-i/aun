@@ -494,7 +494,13 @@ impl<'a> FnLowerer<'a> {
                             );
                             return None;
                         }
-                        let (a, _) = self.lower_expr(&args[0], Some(&IrType::Int(IntType::U16)))?;
+                        let ptr_ty =
+                            IrType::Int(if self.checker.program.data_layout().pointer_bytes == 4 {
+                                IntType::U32
+                            } else {
+                                IntType::U16
+                            });
+                        let (a, _) = self.lower_expr(&args[0], Some(&ptr_ty))?;
                         let dst = self.fresh_val();
                         self.emit(IrInst::LoadPtr {
                             dst,
@@ -532,7 +538,13 @@ impl<'a> FnLowerer<'a> {
                             );
                             return None;
                         }
-                        let (a, _) = self.lower_expr(&args[0], Some(&IrType::Int(IntType::U16)))?;
+                        let ptr_ty =
+                            IrType::Int(if self.checker.program.data_layout().pointer_bytes == 4 {
+                                IntType::U32
+                            } else {
+                                IntType::U16
+                            });
+                        let (a, _) = self.lower_expr(&args[0], Some(&ptr_ty))?;
                         let (v, _) = self.lower_expr(&args[1], Some(&val_ty))?;
                         self.emit(IrInst::StorePtr {
                             addr: a,

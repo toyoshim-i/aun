@@ -548,6 +548,7 @@ pub enum TargetArch {
     Spc700,
     M68k,
     I8086,
+    Arm,
 }
 
 /// Z80 CPU variants.
@@ -604,6 +605,13 @@ pub enum I8086Variant {
     I8086,
 }
 
+/// ARM Cortex-M (Thumb / Thumb-2) CPU variants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ArmVariant {
+    /// ARM Cortex-M33 (ARMv8-M Mainline Thumb-2, e.g. Raspberry Pi Pico 2 / RP2350).
+    CortexM33,
+}
+
 /// Fully resolved target architecture and CPU variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TargetCpu {
@@ -614,6 +622,7 @@ pub enum TargetCpu {
     Spc700(Spc700Variant),
     M68k(M68kVariant),
     I8086(I8086Variant),
+    Arm(ArmVariant),
 }
 
 impl TargetCpu {
@@ -626,6 +635,7 @@ impl TargetCpu {
             Self::Spc700(_) => TargetArch::Spc700,
             Self::M68k(_) => TargetArch::M68k,
             Self::I8086(_) => TargetArch::I8086,
+            Self::Arm(_) => TargetArch::Arm,
         }
     }
 
@@ -642,6 +652,7 @@ impl TargetCpu {
             Self::Spc700(Spc700Variant::Spc700) => "spc700",
             Self::M68k(M68kVariant::M68000) => "68000",
             Self::I8086(I8086Variant::I8086) => "8086",
+            Self::Arm(ArmVariant::CortexM33) => "cortex_m33",
         }
     }
 
@@ -702,6 +713,13 @@ impl TargetCpu {
             (TargetArch::I8086, Some(v)) => {
                 Err(format!("unknown i8086 variant `{v}` (supported: 8086)"))
             }
+            (
+                TargetArch::Arm,
+                None | Some("cortex_m33") | Some("m33") | Some("rp2350") | Some("pico2"),
+            ) => Ok(Self::Arm(ArmVariant::CortexM33)),
+            (TargetArch::Arm, Some(v)) => {
+                Err(format!("unknown arm variant `{v}` (supported: cortex_m33)"))
+            }
         }
     }
 }
@@ -724,6 +742,7 @@ impl TargetArch {
         Self::Spc700,
         Self::M68k,
         Self::I8086,
+        Self::Arm,
     ];
 
     /// Parses a canonical target architecture name.
@@ -736,6 +755,7 @@ impl TargetArch {
             "spc700" => Some(Self::Spc700),
             "m68k" | "68k" | "68000" | "mc68000" => Some(Self::M68k),
             "i8086" | "8086" | "x86_16" => Some(Self::I8086),
+            "arm" | "arm_thumb" | "thumb" | "cortex_m" => Some(Self::Arm),
             _ => None,
         }
     }
@@ -751,6 +771,7 @@ impl TargetArch {
             "spc700" => Ok(Self::Spc700),
             "m68k" | "68k" | "68000" | "mc68000" => Ok(Self::M68k),
             "i8086" | "8086" | "x86_16" => Ok(Self::I8086),
+            "arm" | "arm_thumb" | "thumb" | "cortex_m" => Ok(Self::Arm),
             "ch559" => Err(
                 "target architecture `ch559` is deprecated; use `mcs51(ch559)` instead".to_string(),
             ),
@@ -758,7 +779,7 @@ impl TargetArch {
                 Err("target architecture `8051` is deprecated; use `mcs51` instead".to_string())
             }
             other => Err(format!(
-                "unknown target architecture `{other}` (supported: z80, mcs51, mos6502, wdc65816, spc700, m68k, i8086)"
+                "unknown target architecture `{other}` (supported: z80, mcs51, mos6502, wdc65816, spc700, m68k, i8086, arm)"
             )),
         }
     }
@@ -772,6 +793,7 @@ impl TargetArch {
             Self::Spc700 => "spc700",
             Self::M68k => "m68k",
             Self::I8086 => "i8086",
+            Self::Arm => "arm",
         }
     }
 
@@ -783,6 +805,7 @@ impl TargetArch {
             Self::Mos6502 | Self::Wdc65816 => ("sei", "cli"),
             Self::M68k => ("ori.w #$0700, sr", "andi.w #$F8FF, sr"),
             Self::I8086 => ("cli", "sti"),
+            Self::Arm => ("cpsid i", "cpsie i"),
         }
     }
 
@@ -797,7 +820,7 @@ impl TargetArch {
                 pointer_bytes: 2,
                 slice_bytes: 4,
             },
-            Self::M68k => DataLayout {
+            Self::M68k | Self::Arm => DataLayout {
                 pointer_bytes: 4,
                 slice_bytes: 8,
             },

@@ -167,7 +167,10 @@ impl Checker {
             .target
             .as_ref()
             .and_then(|t| t.resolved_arch().ok());
-        let is_wide = matches!(arch, Some(TargetArch::M68k | TargetArch::I8086));
+        let is_wide = matches!(
+            arch,
+            Some(TargetArch::M68k | TargetArch::I8086 | TargetArch::Arm)
+        );
         let addr_ty = IrType::Int(if is_wide { IntType::U32 } else { IntType::U16 });
         let Some(v) = self.eval_const_expr(expr, &addr_ty) else {
             self.error(
@@ -176,7 +179,7 @@ impl Checker {
             );
             return None;
         };
-        if matches!(arch, Some(TargetArch::M68k)) {
+        if matches!(arch, Some(TargetArch::M68k | TargetArch::Arm)) {
             if let Ok(addr) = u32::try_from(v) {
                 Some(addr)
             } else {

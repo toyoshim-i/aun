@@ -537,6 +537,69 @@ pub fn to_dos_com(img: &LinkedImage) -> Result<Vec<u8>, String> {
     Ok(bin)
 }
 
+/// Configuration for Microsoft UF2 (USB Flashing Format) firmware packaging.
+#[derive(Debug, Clone, Copy)]
+pub struct Uf2Config {
+    /// Target UF2 family ID (e.g. `0xE48BFF59` for RP2350 ARM-S, `0xE48BFF56` for RP2040).
+    pub family_id: u32,
+}
+
+impl Uf2Config {
+    /// RP2350 (Raspberry Pi Pico 2) ARM Secure family ID (`0xE48BFF59`).
+    pub const RP2350_ARM_S: Self = Self {
+        family_id: 0xE48B_FF59,
+    };
+
+    /// RP2040 (Raspberry Pi Pico 1) family ID (`0xE48BFF56`).
+    pub const RP2040: Self = Self {
+        family_id: 0xE48B_FF56,
+    };
+}
+
+/// Packages a [`LinkedImage`] into a standard 512-byte-block UF2 firmware image using each
+/// `ProgBits` section's load address (`lma`) so XIP Flash images carrying SRAM-resident code
+/// and data flash cleanly onto RP2350 / RP2040 bootloaders.
+pub fn to_uf2(img: &LinkedImage, cfg: Uf2Config) -> Vec<u8> {
+    const UF2_MAGIC0: u32 = 0x0A32_4655; // "UF2\n"
+    const UF2_MAGIC1: u32 = 0x9E5D_5157;
+    const UF2_MAGIC_END: u32 = 0x0AB1_6F30;
+    const UF2_FLAG_FAMILY_ID_PRESENT: u32 = 0x0000_2000;
+    const PAYLOAD_PER_BLOCK: usize = 256;
+
+    // Collect contiguous 256-byte pages keyed by aligned LMA page address.
+    let mut pages: std::collections::BTreeMap<u32, [u8; PAYLOAD_PER_BLOCK]> =
+        std::collections::BTreeMap::new();
+    for sec in &img.sections {
+        if sec.kind != SectionKind::ProgBits || sec.data.is_empty() {
+            continue;
+        }
+        for (i, &byte) in sec.data.iter().enumerate() {
+            let addr = sec.lma.wrapping_add(i as u32);
+            let page_base = addr & !(PAYLOAD_PER_BLOCK as u32 - 1);
+            let off = (addr - page_base) as usize;
+            pages.entry(page_base).or_insert([0u8; PAYLOAD_PER_BLOCK])[off] = byte;
+        }
+    }
+
+    let num_blocks = pages.len() as u32;
+    let mut out = Vec::with_capacity(pages.len() * 512);
+    for (block_no, (page_base, payload)) in pages.into_iter().enumerate() {
+        let mut blk = [0u8; 512];
+        blk[0..4].copy_from_slice(&UF2_MAGIC0.to_le_bytes());
+        blk[4..8].copy_from_slice(&UF2_MAGIC1.to_le_bytes());
+        blk[8..12].copy_from_slice(&UF2_FLAG_FAMILY_ID_PRESENT.to_le_bytes());
+        blk[12..16].copy_from_slice(&page_base.to_le_bytes());
+        blk[16..20].copy_from_slice(&(PAYLOAD_PER_BLOCK as u32).to_le_bytes());
+        blk[20..24].copy_from_slice(&(block_no as u32).to_le_bytes());
+        blk[24..28].copy_from_slice(&num_blocks.to_le_bytes());
+        blk[28..32].copy_from_slice(&cfg.family_id.to_le_bytes());
+        blk[32..32 + PAYLOAD_PER_BLOCK].copy_from_slice(&payload);
+        blk[508..512].copy_from_slice(&UF2_MAGIC_END.to_le_bytes());
+        out.extend_from_slice(&blk);
+    }
+    out
+}
+
 /// Formats a sorted symbol table (`.sym`) from a [`LinkedImage`].
 pub fn to_sym_file(img: &LinkedImage) -> String {
     let mut syms: Vec<(&String, &u32)> = img.symbols.iter().collect();

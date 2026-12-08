@@ -125,7 +125,22 @@ impl Checker {
         if let Some(sig) = self.fn_sigs.get(&name) {
             return Some(sig.id);
         }
-        let text = format!("#[inline(never)] fn {name}({params})->{ret}{{ unsafe {{ {body} }} }}");
+        let is_ptr32 = self.program.data_layout().pointer_bytes == 4;
+        let (eff_params, eff_body) = if is_ptr32 {
+            let p = params
+                .replace("out:u16", "out:u32")
+                .replace("lhs:u16", "lhs:u32")
+                .replace("rhs:u16", "rhs:u32");
+            let mut b = body.to_string();
+            for i in 0..=16u8 {
+                b = b.replace(&format!("+%{i}u16"), &format!("+%{i}u32"));
+            }
+            (p, b)
+        } else {
+            (params.to_string(), body.to_string())
+        };
+        let text =
+            format!("#[inline(never)] fn {name}({eff_params})->{ret}{{ unsafe {{ {eff_body} }} }}");
         let file = match Parser::parse_str(u16::MAX, &text) {
             Ok(f) => f,
             Err(e) => {
@@ -185,6 +200,11 @@ impl FnLowerer<'_> {
         out
     }
     fn bcd_pointer(&mut self, addr: ValueId, ty: IrType) -> ValueId {
+        let ptr_int = if self.checker.program.data_layout().pointer_bytes == 4 {
+            IntType::U32
+        } else {
+            IntType::U16
+        };
         let dst = self.fresh_val();
         self.emit(IrInst::Cast {
             dst,
@@ -193,7 +213,7 @@ impl FnLowerer<'_> {
                 mutable: false,
                 inner: Box::new(ty),
             },
-            to_ty: IrType::Int(IntType::U16),
+            to_ty: IrType::Int(ptr_int),
         });
         dst
     }
@@ -578,6 +598,11 @@ impl FnLowerer<'_> {
         args: &[Expr],
         span: Span,
     ) -> Option<(ValueId, IrType)> {
+        let ptr_ty = IrType::Int(if self.checker.program.data_layout().pointer_bytes == 4 {
+            IntType::U32
+        } else {
+            IntType::U16
+        });
         if matches!(name, "__aun_bcd_chain_add" | "__aun_bcd_chain_sub") {
             if args.len() != 4 {
                 self.checker.error("invalid BCD chain arguments", span);
@@ -585,8 +610,8 @@ impl FnLowerer<'_> {
             }
             let mut values = Vec::new();
             for arg in &args[..3] {
-                let (v, t) = self.lower_expr(arg, Some(&IrType::Int(IntType::U16)))?;
-                if t != IrType::Int(IntType::U16) {
+                let (v, t) = self.lower_expr(arg, Some(&ptr_ty))?;
+                if t != ptr_ty {
                     self.checker.error("BCD chain expects byte pointers", span);
                     return None;
                 }
@@ -622,7 +647,7 @@ impl FnLowerer<'_> {
         let types = if byte {
             vec![IrType::Int(IntType::U8); 3]
         } else if shift {
-            vec![IrType::Int(IntType::U16), IrType::Int(IntType::U8)]
+            vec![ptr_ty, IrType::Int(IntType::U8)]
         } else {
             vec![IrType::Bool, IrType::Int(IntType::U16)]
         };

@@ -127,6 +127,17 @@ impl TargetArch {
                 disable_inlining_in_debug: true,
                 default_whole_program_bin_dce: true,
             },
+            TargetArch::Arm => TargetOptProfile {
+                opt_config: OptConfig::arm(),
+                loop_opt: LoopOptPolicy::wide_16_32bit(false),
+                has_hw_bcd: false,
+                has_native_saturating: false,
+                lower_bcd_before_opt: false,
+                split_slice_params: false,
+                uses_uchiguri_static_frames: true,
+                disable_inlining_in_debug: true,
+                default_whole_program_bin_dce: true,
+            },
         }
     }
 }

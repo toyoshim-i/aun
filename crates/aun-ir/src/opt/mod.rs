@@ -252,6 +252,24 @@ impl OptConfig {
         }
     }
 
+    pub const fn arm() -> Self {
+        Self {
+            rematerialize_local_loads: false,
+            demote_cross_block_ssa: false,
+            // Cortex-M33 has single-cycle 32-bit MUL; avoid rewriting u8 mul/div into shift loops.
+            reduce_u8_pow2_mul_div: false,
+            enable_osr_u8: false,
+            inline_policy: InlinePolicy::wide_16_32bit(),
+            keep_test_roots: false,
+            prove_private_globals: true,
+            excluded_private_globals: Vec::new(),
+            excluded_private_fns: Vec::new(),
+            assertions_enabled: true,
+            pack_bool_locals: false,
+            data_layout: TargetArch::Arm.data_layout(),
+        }
+    }
+
     pub const fn for_arch(arch: TargetArch) -> Self {
         match arch {
             TargetArch::Z80 => Self::z80(),
@@ -261,6 +279,7 @@ impl OptConfig {
             TargetArch::Spc700 => Self::spc700(),
             TargetArch::M68k => Self::m68k(),
             TargetArch::I8086 => Self::i8086(),
+            TargetArch::Arm => Self::arm(),
         }
     }
 
