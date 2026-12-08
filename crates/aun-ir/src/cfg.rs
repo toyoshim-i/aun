@@ -1,7 +1,7 @@
 //! Control-flow graph, Cooper-Harvey-Kennedy dominator tree, dominance frontier,
 //! and natural loop detection for `aun-ir`.
 
-use crate::{BlockId, IrFunction, Terminator};
+use crate::{BlockId, IrFunction, IrInst, SlotId, Terminator};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// A natural loop identified by a back-edge `latch -> header` where `header` dominates `latch`.
@@ -362,6 +362,139 @@ impl Cfg {
         }
         Some(cur)
     }
+
+    /// Computes static per-block execution weights with loop-depth scaling and
+    /// loop-conditional arm discounting (#250, #252).
+    ///
+    /// Blocks at loop depth `d` receive base weight `1 << (d + 1).min(4)`.
+    /// Blocks inside conditional arms of their innermost natural loop (neither
+    /// the loop header nor dominating the loop latch) are discounted by half
+    /// (minimum 1) relative to unconditional loop-body / latch blocks.
+    pub fn block_weights(&self, func: &IrFunction) -> Vec<usize> {
+        let n = func.blocks.len();
+        let mut loop_depth = vec![0u32; n];
+        let mut innermost_loop: Vec<Option<(usize, BlockId, BlockId)>> = vec![None; n];
+        for lp in self.natural_loops() {
+            let len = lp.body.len();
+            for &b in &lp.body {
+                if let Some(&bi) = self.id_to_idx.get(&b) {
+                    loop_depth[bi] += 1;
+                    if innermost_loop[bi].is_none_or(|(best_len, _, _)| len < best_len) {
+                        innermost_loop[bi] = Some((len, lp.header, lp.latch));
+                    }
+                }
+            }
+        }
+        func.blocks
+            .iter()
+            .enumerate()
+            .map(|(bi, bb)| {
+                let bw = 1usize << (loop_depth[bi] + 1).min(4);
+                if let Some((_, hdr, latch)) = innermost_loop[bi]
+                    && bb.id != hdr
+                    && !self.dominates(bb.id, latch)
+                {
+                    (bw / 2).max(1)
+                } else {
+                    bw
+                }
+            })
+            .collect()
+    }
+}
+
+/// Block-level backward liveness and occupancy analysis for a set of `LocalSlot`s (#252).
+///
+/// Shared across backends (e.g., Z80 disjoint `IX`/`IY` pointer reuse) to query
+/// `live_in`, `live_out`, active block sets, and pairwise block-level disjointness.
+#[derive(Debug, Clone)]
+pub struct LocalSlotLiveness {
+    pub live_in: Vec<HashSet<SlotId>>,
+    pub live_out: Vec<HashSet<SlotId>>,
+    pub touch_bbs: HashMap<SlotId, HashSet<usize>>,
+}
+
+impl LocalSlotLiveness {
+    /// Computes backward CFG liveness for all `LocalSlot`s in `slots`.
+    pub fn compute(cfg: &Cfg, func: &IrFunction, slots: &HashSet<SlotId>) -> Self {
+        let n_bbs = func.blocks.len();
+        let mut use_sets: Vec<HashSet<SlotId>> = vec![HashSet::new(); n_bbs];
+        let mut def_sets: Vec<HashSet<SlotId>> = vec![HashSet::new(); n_bbs];
+        let mut touch_bbs: HashMap<SlotId, HashSet<usize>> = HashMap::new();
+        for (bi, bb) in func.blocks.iter().enumerate() {
+            if !cfg.is_reachable(bb.id) {
+                continue;
+            }
+            for inst in &bb.insts {
+                match inst {
+                    IrInst::LoadLocal { slot, .. } if slots.contains(slot) => {
+                        touch_bbs.entry(*slot).or_default().insert(bi);
+                        if !def_sets[bi].contains(slot) {
+                            use_sets[bi].insert(*slot);
+                        }
+                    }
+                    IrInst::StoreLocal { slot, .. } if slots.contains(slot) => {
+                        touch_bbs.entry(*slot).or_default().insert(bi);
+                        def_sets[bi].insert(*slot);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut live_in: Vec<HashSet<SlotId>> = vec![HashSet::new(); n_bbs];
+        let mut live_out: Vec<HashSet<SlotId>> = vec![HashSet::new(); n_bbs];
+        loop {
+            let mut changed = false;
+            for &bi in cfg.rpo_indices().iter().rev() {
+                let mut out: HashSet<SlotId> = HashSet::new();
+                for &succ_id in cfg.succs(func.blocks[bi].id) {
+                    if let Some(&sbi) = cfg.id_to_idx.get(&succ_id) {
+                        out.extend(live_in[sbi].iter().copied());
+                    }
+                }
+                let mut ins = use_sets[bi].clone();
+                for &s in &out {
+                    if !def_sets[bi].contains(&s) {
+                        ins.insert(s);
+                    }
+                }
+                if out != live_out[bi] {
+                    live_out[bi] = out;
+                    changed = true;
+                }
+                if ins != live_in[bi] {
+                    live_in[bi] = ins;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        Self {
+            live_in,
+            live_out,
+            touch_bbs,
+        }
+    }
+
+    /// Returns all basic-block indices where `slot` is live (`live_in`, `live_out`, or touched).
+    pub fn active_blocks(&self, slot: SlotId) -> HashSet<usize> {
+        let mut bbs: HashSet<usize> = self.touch_bbs.get(&slot).cloned().unwrap_or_default();
+        for bi in 0..self.live_in.len() {
+            if self.live_in[bi].contains(&slot) || self.live_out[bi].contains(&slot) {
+                bbs.insert(bi);
+            }
+        }
+        bbs
+    }
+
+    /// Returns `true` if `slot_a` and `slot_b` occupy strictly disjoint sets of basic blocks.
+    pub fn are_disjoint(&self, slot_a: SlotId, slot_b: SlotId) -> bool {
+        let a = self.active_blocks(slot_a);
+        let b = self.active_blocks(slot_b);
+        a.is_disjoint(&b)
+    }
 }
 
 fn intersect(
@@ -538,5 +671,83 @@ mod tests {
         assert_eq!(loops[0].header, 1);
         assert_eq!(loops[0].latch, 2);
         assert_eq!(loops[0].body, BTreeSet::from([1, 2]));
+    }
+
+    #[test]
+    fn block_weights_discount_loop_conditional_arm_and_slot_liveness_tracks_disjointness() {
+        // bb0 -> bb1 (loop header)
+        // bb1 -> bb2 (cond arm, does not dominate latch bb3) | bb3 (latch)
+        // bb2 -> bb3
+        // bb3 -> bb1 | bb4 (exit)
+        // bb4 -> return
+        // slot 0 lives only in bb0..bb3 (loop 1), slot 1 lives only in bb4 (disjoint).
+        let u8t = IrType::Int(crate::IntType::U8);
+        let func = make_fn(vec![
+            BasicBlock {
+                id: 0,
+                insts: vec![IrInst::StoreLocal {
+                    slot: 0,
+                    val: 0,
+                    ty: u8t.clone(),
+                }],
+                term: Terminator::Goto(1),
+            },
+            BasicBlock {
+                id: 1,
+                insts: vec![],
+                term: Terminator::Branch {
+                    cond: 0,
+                    then_bb: 2,
+                    else_bb: 3,
+                },
+            },
+            BasicBlock {
+                id: 2,
+                insts: vec![IrInst::LoadLocal {
+                    dst: 1,
+                    slot: 0,
+                    ty: u8t.clone(),
+                }],
+                term: Terminator::Goto(3),
+            },
+            BasicBlock {
+                id: 3,
+                insts: vec![],
+                term: Terminator::Branch {
+                    cond: 0,
+                    then_bb: 1,
+                    else_bb: 4,
+                },
+            },
+            BasicBlock {
+                id: 4,
+                insts: vec![
+                    IrInst::StoreLocal {
+                        slot: 1,
+                        val: 0,
+                        ty: u8t.clone(),
+                    },
+                    IrInst::LoadLocal {
+                        dst: 2,
+                        slot: 1,
+                        ty: u8t,
+                    },
+                ],
+                term: Terminator::Return(None),
+            },
+        ]);
+        let cfg = Cfg::build(&func);
+        let weights = cfg.block_weights(&func);
+        assert_eq!(weights[0], 2); // depth 0
+        assert_eq!(weights[1], 4); // depth 1 header
+        assert_eq!(weights[2], 2); // depth 1 conditional arm (discounted)
+        assert_eq!(weights[3], 4); // depth 1 latch
+        assert_eq!(weights[4], 2); // depth 0 exit
+
+        let slots = HashSet::from([0, 1]);
+        let live = LocalSlotLiveness::compute(&cfg, &func, &slots);
+        assert!(live.are_disjoint(0, 1));
+        assert!(live.live_in[1].contains(&0));
+        assert!(!live.live_in[4].contains(&0));
     }
 }

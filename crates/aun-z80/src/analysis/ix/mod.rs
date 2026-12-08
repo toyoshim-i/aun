@@ -689,70 +689,12 @@ pub(super) fn detect_ix_local(
     if !cands.is_empty() {
         // Compute per-slot block occupancy (live_in, live_out, def, use, entry_addrs) so
         // non-overlapping pointer slots in disjoint loops can reuse `IX` at zero extra cost (#250).
-        let n_bbs = func.blocks.len();
         let cand_slot_set: HashSet<SlotId> = std::iter::once(best_slot)
             .chain(cands.iter().map(|c| c.1))
             .collect();
-        let mut use_sets: Vec<HashSet<SlotId>> = vec![HashSet::new(); n_bbs];
-        let mut def_sets: Vec<HashSet<SlotId>> = vec![HashSet::new(); n_bbs];
-        let mut touch_bbs: HashMap<SlotId, HashSet<usize>> = HashMap::new();
-        for (bi, bb) in func.blocks.iter().enumerate() {
-            if !cfg.is_reachable(bb.id) {
-                continue;
-            }
-            for inst in &bb.insts {
-                match inst {
-                    IrInst::LoadLocal { slot, .. } if cand_slot_set.contains(slot) => {
-                        touch_bbs.entry(*slot).or_default().insert(bi);
-                        if !def_sets[bi].contains(slot) {
-                            use_sets[bi].insert(*slot);
-                        }
-                    }
-                    IrInst::StoreLocal { slot, .. } if cand_slot_set.contains(slot) => {
-                        touch_bbs.entry(*slot).or_default().insert(bi);
-                        def_sets[bi].insert(*slot);
-                    }
-                    _ => {}
-                }
-            }
-        }
-        let mut live_in: Vec<HashSet<SlotId>> = vec![HashSet::new(); n_bbs];
-        let mut live_out: Vec<HashSet<SlotId>> = vec![HashSet::new(); n_bbs];
-        loop {
-            let mut changed = false;
-            for &bi in cfg.rpo_indices().iter().rev() {
-                let mut out: HashSet<SlotId> = HashSet::new();
-                for &succ_id in cfg.succs(func.blocks[bi].id) {
-                    if let Some(&sbi) = id_to_idx.get(&succ_id) {
-                        out.extend(live_in[sbi].iter().copied());
-                    }
-                }
-                let mut ins = use_sets[bi].clone();
-                for &s in &out {
-                    if !def_sets[bi].contains(&s) {
-                        ins.insert(s);
-                    }
-                }
-                if out != live_out[bi] {
-                    live_out[bi] = out;
-                    changed = true;
-                }
-                if ins != live_in[bi] {
-                    live_in[bi] = ins;
-                    changed = true;
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
+        let slot_live = aun_ir::cfg::LocalSlotLiveness::compute(&cfg, func, &cand_slot_set);
         let span_blocks = |slot: SlotId, entry_addrs: &HashMap<BlockId, Vec<(ValueId, i8)>>| {
-            let mut bbs: HashSet<usize> = touch_bbs.get(&slot).cloned().unwrap_or_default();
-            for bi in 0..n_bbs {
-                if live_in[bi].contains(&slot) || live_out[bi].contains(&slot) {
-                    bbs.insert(bi);
-                }
-            }
+            let mut bbs = slot_live.active_blocks(slot);
             for &bid in entry_addrs.keys() {
                 if let Some(&bi) = id_to_idx.get(&bid) {
                     bbs.insert(bi);

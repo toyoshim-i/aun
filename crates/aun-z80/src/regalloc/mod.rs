@@ -685,43 +685,7 @@ pub fn allocate_fn_regs_full(
     for (bi, bb) in func.blocks.iter().enumerate() {
         id_to_idx.insert(bb.id, bi);
     }
-    let nat_loops = cfg.natural_loops();
-    let mut loop_depth = vec![0u32; func.blocks.len()];
-    let mut innermost_loop: Vec<Option<(usize, BlockId, BlockId)>> = vec![None; func.blocks.len()];
-    for lp in nat_loops {
-        let len = lp.body.len();
-        for &b in &lp.body {
-            if let Some(&bi) = id_to_idx.get(&b) {
-                loop_depth[bi] += 1;
-                if innermost_loop[bi].is_none_or(|(best_len, _, _)| len < best_len) {
-                    innermost_loop[bi] = Some((len, lp.header, lp.latch));
-                }
-            }
-        }
-    }
-    let base_weight: Vec<usize> = loop_depth
-        .iter()
-        .map(|&d| 1usize << (d + 1).min(4))
-        .collect();
-    // Blocks inside conditional arms of a loop (neither the loop header nor dominating the
-    // loop latch) execute on a subset of iterations; discount both their uses and call-clobber
-    // weights relative to unconditional loop-body / latch blocks (#250).
-    let bb_weight: Vec<usize> = func
-        .blocks
-        .iter()
-        .enumerate()
-        .map(|(bi, bb)| {
-            let bw = base_weight[bi];
-            if let Some((_, hdr, latch)) = innermost_loop[bi]
-                && bb.id != hdr
-                && !cfg.dominates(bb.id, latch)
-            {
-                (bw / 2).max(1)
-            } else {
-                bw
-            }
-        })
-        .collect();
+    let bb_weight = cfg.block_weights(func);
 
     let mut addr_taken = vec![false; n_slots];
     let mut uses = vec![0usize; n_slots];
