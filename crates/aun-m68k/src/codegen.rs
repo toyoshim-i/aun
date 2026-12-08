@@ -44,6 +44,7 @@ struct Codegen<'a> {
     layout: &'a LayoutM68k,
     asm: String,
     lbl_counter: u32,
+    fn_consts: std::collections::HashMap<ValueId, (u64, u16)>,
 }
 
 impl<'a> Codegen<'a> {
@@ -57,6 +58,7 @@ impl<'a> Codegen<'a> {
             layout,
             asm: String::new(),
             lbl_counter: 0,
+            fn_consts: std::collections::HashMap::new(),
         }
     }
 
@@ -286,12 +288,39 @@ impl<'a> Codegen<'a> {
             }
         }
 
+        self.fn_consts = aun_ir::regalloc::collect_fn_consts(
+            self.program,
+            f,
+            4,
+            &std::collections::HashSet::new(),
+        );
+        let mut total_uses: std::collections::HashMap<ValueId, usize> =
+            std::collections::HashMap::new();
         for bb in &f.blocks {
-            let _ = writeln!(self.asm, "{lbl}_bb{}:", bb.id);
             for inst in &bb.insts {
+                inst.for_each_use(|v| *total_uses.entry(v).or_default() += 1);
+            }
+            match bb.term {
+                Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
+                    *total_uses.entry(v).or_default() += 1;
+                }
+                _ => {}
+            }
+        }
+
+        for (bi, bb) in f.blocks.iter().enumerate() {
+            let next_bb = f.blocks.get(bi + 1).map(|b| b.id);
+            let fused_cmp = aun_ir::regalloc::detect_fused_cmp_branch(bb, &total_uses);
+            let emit_end = if fused_cmp.is_some() {
+                bb.insts.len() - 1
+            } else {
+                bb.insts.len()
+            };
+            let _ = writeln!(self.asm, "{lbl}_bb{}:", bb.id);
+            for inst in &bb.insts[..emit_end] {
                 self.emit_inst(fid, inst)?;
             }
-            self.emit_term(fid, &lbl, bb.id, &bb.term, &phi_copies);
+            self.emit_term(fid, &lbl, bb.id, next_bb, &bb.term, &phi_copies, fused_cmp);
         }
         Ok(())
     }
@@ -304,32 +333,85 @@ impl<'a> Codegen<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn emit_term(
         &mut self,
         fid: u32,
         fn_lbl: &str,
         bb_id: BlockId,
+        next_bb: Option<BlockId>,
         term: &Terminator,
         phi_copies: &PhiCopyMap,
+        fused_cmp: Option<(IrBinOp, &IrType, ValueId, ValueId)>,
     ) {
         match term {
             Terminator::Goto(target) => {
                 self.emit_phi_moves(bb_id, *target, phi_copies);
-                let _ = writeln!(self.asm, "    bra.w {fn_lbl}_bb{target}");
+                if next_bb != Some(*target) {
+                    let _ = writeln!(self.asm, "    bra.w {fn_lbl}_bb{target}");
+                }
             }
             Terminator::Branch {
                 cond,
                 then_bb,
                 else_bb,
             } => {
-                let c = self.val_addr(fid, *cond);
-                let else_lbl = self.fresh_lbl("br");
-                let _ = writeln!(self.asm, "    tst.b ${c:08X}.L\n    beq.w {else_lbl}");
-                self.emit_phi_moves(bb_id, *then_bb, phi_copies);
-                let _ = writeln!(self.asm, "    bra.w {fn_lbl}_bb{then_bb}");
-                let _ = writeln!(self.asm, "{else_lbl}:");
-                self.emit_phi_moves(bb_id, *else_bb, phi_copies);
-                let _ = writeln!(self.asm, "    bra.w {fn_lbl}_bb{else_bb}");
+                let has_then_phi = phi_copies
+                    .get(&(bb_id, *then_bb))
+                    .is_some_and(|v| !v.is_empty());
+                let has_else_phi = phi_copies
+                    .get(&(bb_id, *else_bb))
+                    .is_some_and(|v| !v.is_empty());
+                let (br_true, br_false) = if let Some((op, ty, lhs, rhs)) = fused_cmp {
+                    let signed = is_signed_ty(ty);
+                    let l_sz = self.val_size(fid, lhs);
+                    let csf = sz_suf(l_sz);
+                    let l = self.val_addr(fid, lhs);
+                    let _ = writeln!(self.asm, "    move.{csf} ${l:08X}.L, d0");
+                    if let Some(&(rc, _)) = self.fn_consts.get(&rhs) {
+                        let _ = writeln!(self.asm, "    cmpi.{csf} #${:08X}, d0", rc as u32);
+                    } else {
+                        let r = self.val_addr(fid, rhs);
+                        let _ = writeln!(self.asm, "    cmp.{csf} ${r:08X}.L, d0");
+                    }
+                    match (op, signed) {
+                        (IrBinOp::Eq, _) => ("beq.w", "bne.w"),
+                        (IrBinOp::Ne, _) => ("bne.w", "beq.w"),
+                        (IrBinOp::Lt, false) => ("bcs.w", "bcc.w"),
+                        (IrBinOp::Le, false) => ("bls.w", "bhi.w"),
+                        (IrBinOp::Gt, false) => ("bhi.w", "bls.w"),
+                        (IrBinOp::Ge, false) => ("bcc.w", "bcs.w"),
+                        (IrBinOp::Lt, true) => ("blt.w", "bge.w"),
+                        (IrBinOp::Le, true) => ("ble.w", "bgt.w"),
+                        (IrBinOp::Gt, true) => ("bgt.w", "ble.w"),
+                        (IrBinOp::Ge, true) => ("bge.w", "blt.w"),
+                        _ => unreachable!(),
+                    }
+                } else {
+                    let c = self.val_addr(fid, *cond);
+                    let _ = writeln!(self.asm, "    tst.b ${c:08X}.L");
+                    ("bne.w", "beq.w")
+                };
+                if !has_then_phi && !has_else_phi {
+                    if next_bb == Some(*then_bb) {
+                        let _ = writeln!(self.asm, "    {br_false} {fn_lbl}_bb{else_bb}");
+                    } else if next_bb == Some(*else_bb) {
+                        let _ = writeln!(self.asm, "    {br_true} {fn_lbl}_bb{then_bb}");
+                    } else {
+                        let _ = writeln!(self.asm, "    {br_false} {fn_lbl}_bb{else_bb}");
+                        let _ = writeln!(self.asm, "    bra.w {fn_lbl}_bb{then_bb}");
+                    }
+                } else {
+                    let else_lbl = self.fresh_lbl("br");
+                    let _ = writeln!(self.asm, "    {br_false} {else_lbl}");
+                    self.emit_phi_moves(bb_id, *then_bb, phi_copies);
+                    let _ = writeln!(self.asm, "    bra.w {fn_lbl}_bb{then_bb}");
+                    let _ = writeln!(self.asm, "{else_lbl}:");
+                    self.emit_phi_moves(bb_id, *else_bb, phi_copies);
+                    if next_bb != Some(*else_bb) {
+                        let _ = writeln!(self.asm, "    bra.w {fn_lbl}_bb{else_bb}");
+                    }
+                }
             }
             Terminator::Return(val_opt) => {
                 if let Some(v) = val_opt {
@@ -781,27 +863,53 @@ impl<'a> Codegen<'a> {
 
         match op {
             IrBinOp::Add | IrBinOp::Sub | IrBinOp::BitAnd | IrBinOp::BitOr => {
-                let mn = match op {
-                    IrBinOp::Add => "add",
-                    IrBinOp::Sub => "sub",
-                    IrBinOp::BitAnd => "and",
-                    _ => "or",
-                };
-                let _ = writeln!(
-                    self.asm,
-                    "    move.{sf} ${l:08X}.L, d0\n    {mn}.{sf} ${r:08X}.L, d0\n    move.{sf} d0, ${d:08X}.L"
-                );
+                let _ = writeln!(self.asm, "    move.{sf} ${l:08X}.L, d0");
+                if let Some(&(rc, _)) = self.fn_consts.get(&rhs) {
+                    let rc32 = rc as u32;
+                    match op {
+                        IrBinOp::Add if (1..=8).contains(&rc32) => {
+                            let _ = writeln!(self.asm, "    addq.{sf} #{rc32}, d0");
+                        }
+                        IrBinOp::Sub if (1..=8).contains(&rc32) => {
+                            let _ = writeln!(self.asm, "    subq.{sf} #{rc32}, d0");
+                        }
+                        IrBinOp::Add => {
+                            let _ = writeln!(self.asm, "    addi.{sf} #${rc32:08X}, d0");
+                        }
+                        IrBinOp::Sub => {
+                            let _ = writeln!(self.asm, "    subi.{sf} #${rc32:08X}, d0");
+                        }
+                        IrBinOp::BitAnd => {
+                            let _ = writeln!(self.asm, "    andi.{sf} #${rc32:08X}, d0");
+                        }
+                        _ => {
+                            let _ = writeln!(self.asm, "    ori.{sf} #${rc32:08X}, d0");
+                        }
+                    }
+                } else {
+                    let mn = match op {
+                        IrBinOp::Add => "add",
+                        IrBinOp::Sub => "sub",
+                        IrBinOp::BitAnd => "and",
+                        _ => "or",
+                    };
+                    let _ = writeln!(self.asm, "    {mn}.{sf} ${r:08X}.L, d0");
+                }
+                let _ = writeln!(self.asm, "    move.{sf} d0, ${d:08X}.L");
             }
             IrBinOp::BitXor => {
-                let _ = writeln!(
-                    self.asm,
-                    "    move.{sf} ${l:08X}.L, d0\n    move.{sf} ${r:08X}.L, d1\n    eor.{sf} d1, d0\n    move.{sf} d0, ${d:08X}.L"
-                );
+                let _ = writeln!(self.asm, "    move.{sf} ${l:08X}.L, d0");
+                if let Some(&(rc, _)) = self.fn_consts.get(&rhs) {
+                    let _ = writeln!(self.asm, "    eori.{sf} #${:08X}, d0", rc as u32);
+                } else {
+                    let _ = writeln!(
+                        self.asm,
+                        "    move.{sf} ${r:08X}.L, d1\n    eor.{sf} d1, d0"
+                    );
+                }
+                let _ = writeln!(self.asm, "    move.{sf} d0, ${d:08X}.L");
             }
             IrBinOp::Shl | IrBinOp::Shr => {
-                let r_sz = self.val_size(fid, rhs);
-                self.emit_load_reg("d1", r, r_sz, false);
-                let _ = writeln!(self.asm, "    move.{sf} ${l:08X}.L, d0");
                 let mn = if op == IrBinOp::Shl {
                     "lsl"
                 } else if signed {
@@ -809,10 +917,23 @@ impl<'a> Codegen<'a> {
                 } else {
                     "lsr"
                 };
-                let _ = writeln!(
-                    self.asm,
-                    "    {mn}.{sf} d1, d0\n    move.{sf} d0, ${d:08X}.L"
-                );
+                let _ = writeln!(self.asm, "    move.{sf} ${l:08X}.L, d0");
+                if let Some(&(rc, _)) = self.fn_consts.get(&rhs)
+                    && let sh = (rc as u32)
+                        & match sz {
+                            1 => 7,
+                            2 => 15,
+                            _ => 31,
+                        }
+                    && (1..=8).contains(&sh)
+                {
+                    let _ = writeln!(self.asm, "    {mn}.{sf} #{sh}, d0");
+                } else {
+                    let r_sz = self.val_size(fid, rhs);
+                    self.emit_load_reg("d1", r, r_sz, false);
+                    let _ = writeln!(self.asm, "    {mn}.{sf} d1, d0");
+                }
+                let _ = writeln!(self.asm, "    move.{sf} d0, ${d:08X}.L");
             }
             IrBinOp::Mul | IrBinOp::MulFixedTrunc => {
                 self.emit_load_reg("d0", l, sz, signed);
