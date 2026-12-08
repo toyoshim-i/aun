@@ -339,3 +339,55 @@ fn aarch64_e2e_inline_asm_64bit_mac_operands() {
         2
     );
 }
+
+#[test]
+fn aarch64_e2e_issue272_load_local_alias_not_clobbered_by_shared_callee_reg() {
+    let src = r#"
+        target host : aarch64 {}
+
+        static mut V_START: [u32; 16] = [0u32; 16];
+        static mut V_LSTART: [u32; 16] = [0u32; 16];
+        static mut V_LEND: [u32; 16] = [0u32; 16];
+        static mut V_FLAGS: [u8; 16] = [0u8; 16];
+
+        pub fn init_voice(v: u8, s: u32, ls: u32, le: u32, fl: u8) {
+            let i: u16 = v as u16;
+            V_START[i] = s;
+            V_LSTART[i] = ls;
+            V_LEND[i] = le;
+            V_FLAGS[i] = fl;
+        }
+
+        pub fn fetch_sample(v: u8, pos: u32) -> u32 {
+            let s: u32 = V_START[v as u16];
+            let ls: u32 = V_LSTART[v as u16];
+            let le: u32 = V_LEND[v as u16];
+            let fl: u8 = V_FLAGS[v as u16];
+            if (fl & 1u8) != 0u8 && pos >= le {
+                s +% ls
+            } else {
+                s +% pos
+            }
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #272");
+    let out = compile_aarch64(
+        &prog,
+        CompileOptions {
+            dialect: AsmDialect::Darwin,
+            state_model: StateModel::Context,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("compile_aarch64 #272");
+
+    let mut vm = Aarch64Vm::new();
+    vm.load_asm(&out.asm_listing);
+    let ctx = 0x0000_0001_0070_0000u64;
+    vm.call("_aun_state_init", &[ctx]);
+    vm.call("_init_voice", &[ctx, 3, 1000, 200, 500, 1]);
+    // Voice 3 with flags=1, pos=600 >= le=500 -> s + ls = 1200
+    assert_eq!(vm.call("_fetch_sample", &[ctx, 3, 600]) as u32, 1200);
+    // Voice 3 with flags=1, pos=100 < le=500 -> s + pos = 1100
+    assert_eq!(vm.call("_fetch_sample", &[ctx, 3, 100]) as u32, 1100);
+}

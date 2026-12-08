@@ -1189,7 +1189,9 @@ impl<'a> Codegen<'a> {
             let mut ii = 0usize;
             while ii < emit_end {
                 // Zero-instruction alias when loading a callee-saved promoted `LocalSlot`
-                // into a block-local SSA value that is not live past any store to that slot (#270).
+                // into a block-local SSA value, provided no intervening instruction clobbers
+                // `fn_r` (via any slot or cross-block SSA value sharing `fn_r`) before `dst`'s
+                // last use (#270, #272).
                 if let IrInst::LoadLocal { dst, slot, ty } = &bb.insts[ii]
                     && let Some(&fn_r) = self.fn_slot_regs.get(slot)
                     && matches!(type_size(self.program, ty), 1 | 2 | 4 | 8)
@@ -1197,15 +1199,23 @@ impl<'a> Codegen<'a> {
                     && !self.fn_val_regs.contains_key(dst)
                 {
                     let mut last_use = 0usize;
-                    let mut next_store = usize::MAX;
+                    let mut next_clobber = usize::MAX;
                     for (jj, inst2) in bb.insts.iter().enumerate().skip(ii + 1) {
                         if inst2.uses_val(*dst) {
                             last_use = jj;
                         }
-                        if next_store == usize::MAX
-                            && matches!(inst2, IrInst::StoreLocal { slot: s, .. } if s == slot)
-                        {
-                            next_store = jj;
+                        if next_clobber == usize::MAX {
+                            let clobbers_fn_r = match inst2 {
+                                IrInst::StoreLocal { slot: s, .. } => {
+                                    s == slot || self.fn_slot_regs.get(s) == Some(&fn_r)
+                                }
+                                _ => inst2
+                                    .dst()
+                                    .is_some_and(|d| self.fn_val_regs.get(&d) == Some(&fn_r)),
+                            };
+                            if clobbers_fn_r {
+                                next_clobber = jj;
+                            }
                         }
                     }
                     let used_in_term = match bb.term {
@@ -1216,7 +1226,7 @@ impl<'a> Codegen<'a> {
                     if used_in_term {
                         last_use = bb.insts.len();
                     }
-                    if last_use < next_store {
+                    if last_use < next_clobber {
                         self.reg.alias_to_fn_reg.insert(*dst, fn_r);
                         ii += 1;
                         continue;
