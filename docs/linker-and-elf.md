@@ -38,7 +38,8 @@ target x68030  : m68k(68030) { ... }
 | --- | --- | --- |
 | `z80` | **`z80`** | Standard Zilog Z80 (future: `r800`, `z180`) |
 | `mcs51` | **`8051`**, `ch559` | `ch559` enables WCH CH559 dual-DPTR (`XBUS_AUX`) and CH559 SFR names |
-| `mos6502` (or `6502`) | **`nmos6502`**, `rp2a03` | `rp2a03` disables hardware BCD (`SED` never emitted); future: `65c02` |
+| `mos6502` (or `6502`) | **`nmos6502`**, `rp2a03`, `huc6280` | `rp2a03` disables hardware BCD (`SED` never emitted); `huc6280` enables PC Engine instructions & MPR banking |
+| `arm` | **`cortex_m33`** | ARMv8-M Mainline (Thumb-2) for RP2350 / Raspberry Pi Pico 2 (future: `cortex_m0plus`) |
 
 ### 1.3 Deprecation Policy (No Legacy Aliases)
 
@@ -112,6 +113,9 @@ Rather than inventing a proprietary object format, `aun-link` serializes and par
   - `EM_Z80` (`220`)
   - `EM_8051` (`165`)
   - `EM_6502` (`257` — matching `llvm-mos` convention)
+  - `EM_68K` (`4`, big-endian `ELFDATA2MSB`)
+  - `EM_386` (`3`, 16-bit real-mode `i8086`)
+  - `EM_ARM` (`40`, ARMv8-M Thumb-2)
 - **Relocation Kinds**:
   - Shared/common byte-level kinds mapped per `e_machine`: `Abs16`, `Abs8` (ZP / IRAM), `Lo8`, `Hi8`, `Rel8` (signed PC-relative branch), plus ISA-specific kinds (e.g. MCS-51 `Ajmp11` for `AJMP`/`ACALL`).
 - **Aun Metadata (`.note.aun.*`)**:
@@ -137,6 +141,7 @@ All converters consume `LinkedImage` / linked ELF32:
 | Flat binary + overlays | `format::bin` | `{stem}.bin`, `ovl_*.bin` | Z80, MCS-51, 6502 |
 | Intel HEX | `format::ihx` | `{stem}.ihx` | MCS-51, Z80 |
 | iNES / NES 2.0 | `format::nes` | `{stem}.nes` (16-byte header + PRG-ROM + CHR-ROM) | 6502 / Famicom |
+| UF2 | `format::to_uf2` | `{stem}.uf2` (512-byte UF2 blocks with `RP2350_ARM_S` / `RP2040` family IDs) | ARM Cortex-M33 / Pico 2 |
 | Symbol & Manifest | `format::sym`, `format::manifest` | `{stem}.sym`, `{stem}.manifest.json` | All targets |
 | ELF32 | `elf::write_exec` | `{stem}.elf` | All targets (optional `--emit-elf` or default) |
 

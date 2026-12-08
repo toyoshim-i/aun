@@ -1,0 +1,35 @@
+---
+id: arm-backend
+title: ARM Cortex-M33 (arm) Backend Design
+summary: ARMv8-M Mainline (Thumb-2) codegen for RP2350 / Raspberry Pi Pico 2, r9-pinned Uchiguri state frames, XIP Flash + SRAM-resident code (VMA != LMA), PICOBIN boot block, UF2 output, and built-in Thumb-2 VM.
+category: guide
+---
+# Aun ARM Cortex-M33 Backend (`aun-arm`)
+
+`aun-arm` targets **ARMv8-M Mainline (Thumb-2)** microcontrollers, starting with the **ARM Cortex-M33** (`target <board> : arm(cortex_m33)`, e.g. Raspberry Pi Pico 2 / RP2350). Board-specific memory maps, peripherals, and SRAM-resident regions are declared in the target DSL.
+
+## 1. Architecture, State Frames, and Data Layout
+
+- **Target Syntax**: `target <board> : arm(cortex_m33)` (extensible to future variants such as `arm(cortex_m0plus)`).
+- **Little-Endian & 32-Bit Addresses**: `DataLayout { pointer_bytes: 4, slice_bytes: 8 }`. `space` ranges and `@ 0xXXXXXXXX` fixed MMIO addresses accept full 32-bit values (e.g. `0x1000_0000` XIP Flash, `0x2000_0000` SRAM, `0x2008_0000` RP2350 ScratchX, `0xD000_0000` SIO).
+- **Uchiguri Static State Frames via `r9`**: Rather than switching to SP-relative stack frames, `aun-arm` pins `r9` (Static Base) to the static state-frame base (for example RP2350 `ScratchX @ 0x2008_0000`). Function locals, parameters, and state-machine slots live in non-overlapping *Uchiguri* offsets accessed in a single cycle via `ldr/str [r9, #imm12]` across a 4 KiB window. Hardware `sp` is reserved strictly for exception stacking and `#[reentrant]` functions.
+- **Thumb-2 Encoding without Literal Pools**: 32-bit constants and addresses are materialized via `movw`/`movt`, eliminating literal pools and constant-island alignment constraints. Hardware 32-bit `mul` and `udiv`/`sdiv` are emitted natively; `bcd<N>` uses portable IR lowering.
+
+## 2. XIP Flash + SRAM-Resident Code (`VMA != LMA`)
+
+When the target declares an `SramCode` space alongside Flash/XIP code memory:
+
+- **Automatic Placement**: `#[hot]` functions and `#[interrupt]` handlers are linked with `VMA` in `SramCode` (zero-wait-state SRAM execution) and `LMA` in XIP Flash, while cold code executes directly in place from XIP Flash.
+- **Startup Copy**: `__aun_start` copies the SRAM-resident code section from Flash (`LMA`) to `SramCode` (`VMA`), initializes `.data`, zeros `.bss`, and loads `r9` with the state-frame base before entering `main`.
+- **Automatic Short vs. Cross-Space Calls**: Calls within the same code space emit PC-relative `bl`; calls crossing between XIP Flash and `SramCode` automatically emit a veneer sequence (`movw r12; movt r12; orr r12, r12, #1; blx r12`).
+
+## 3. RP2350 Boot, Vector Table, and Interrupts
+
+- Emits an ARMv8-M vector table at the start of XIP Flash (initial MSP, Reset handler `__aun_start`, core exceptions, and external NVIC IRQ slots with Thumb bit 0 set).
+- Automatically embeds an RP2350 **PICOBIN `IMAGE_DEF`** block (`ARM_S`, Cortex-M33 executable) within the first 4 KiB of the Flash image so the RP2350 bootrom recognizes and boots the binary directly.
+- `#[interrupt(...)]` handlers execute in disjoint *Uchiguri* partitions, rely on hardware exception stacking for caller-saved registers, preserve callee-saved state as needed, and return via `EXC_RETURN` (`bx lr`). Critical sections use `cpsid i` / `cpsie i`.
+
+## 4. Packaging & Verification
+
+- `aun build examples/pico2_arm.aun` emits `.bin`, `.uf2` (`Uf2Config::RP2350_ARM_S = 0xE48BFF59`, ready to drag-and-drop onto a Pico 2 in BOOTSEL mode), `.elf` (`EM_ARM = 40`), `.asm`, and `.sym`.
+- Built-in ARMv8-M Thumb-2 VM (`crates/aun-arm/tests/support/thumb_vm.rs`) models XIP Flash, 520 KiB SRAM (including `ScratchX`), SIO MMIO, vector-table reset boot, NVIC exception stacking / `EXC_RETURN`, and XIP vs. SRAM execution counters. End-to-end tests in `crates/aun-arm/tests/arm_e2e.rs` verify PICOBIN layout, XIP→SRAM calls, `ScratchX` state frames, and IRQ dispatch in both debug and release builds under `cargo test -p aun-arm`.
