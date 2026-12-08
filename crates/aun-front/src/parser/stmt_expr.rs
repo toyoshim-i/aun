@@ -572,7 +572,7 @@ impl Parser {
                 };
                 let mut inputs = Vec::new();
                 let mut outputs = Vec::new();
-                let mut clobbers = Vec::new();
+                let mut clobbers: Option<Vec<String>> = None;
                 while self.eat(&TokenKind::Comma) {
                     if self.check(&TokenKind::RParen) || self.check(&TokenKind::Eof) {
                         break;
@@ -636,9 +636,10 @@ impl Parser {
                         TokenKind::Ident(ref kw) if kw == "clobbers" => {
                             self.bump();
                             self.expect(&TokenKind::LParen, "expected `(` after `clobbers`")?;
+                            let list = clobbers.get_or_insert_with(Vec::new);
                             while !self.check(&TokenKind::RParen) && !self.check(&TokenKind::Eof) {
                                 let (r, _) = self.expect_ident("expected register name")?;
-                                clobbers.push(r);
+                                list.push(r);
                                 if !self.eat(&TokenKind::Comma) {
                                     break;
                                 }

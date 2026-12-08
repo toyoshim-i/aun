@@ -17,7 +17,24 @@ pub(super) fn can_use_iy_in_fn(program: &IrProgram, func: &IrFunction) -> bool {
         for inst in &bb.insts {
             match inst {
                 // 32-bit multiply/divide helpers preserve `IY`.
-                IrInst::InlineAsm { .. } | IrInst::CallIndirect { .. } => return false,
+                IrInst::CallIndirect { .. } => return false,
+                IrInst::InlineAsm {
+                    inputs,
+                    outputs,
+                    clobbers,
+                    ..
+                } => {
+                    let touches_iy =
+                        |r: &str| matches!(r.to_ascii_lowercase().as_str(), "iy" | "iyh" | "iyl");
+                    let safe = clobbers.as_deref().is_some_and(|cs| {
+                        !cs.iter().any(|c| touches_iy(c))
+                            && !inputs.iter().any(|(r, _, _)| touches_iy(r))
+                            && !outputs.iter().any(|(r, _, _)| touches_iy(r))
+                    });
+                    if !safe {
+                        return false;
+                    }
+                }
                 IrInst::ExternCall { extern_fn, .. } => {
                     let safe = program.externs.get(*extern_fn as usize).is_some_and(|ef| {
                         ef.clobbers

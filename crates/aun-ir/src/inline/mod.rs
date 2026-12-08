@@ -191,6 +191,12 @@ fn estimate_callee_z80_bytes(callee: &IrFunction) -> usize {
                 | IrInst::FieldAddr { .. }
                 | IrInst::IndexAddr { .. } => 4,
                 IrInst::MemCopy { .. } | IrInst::MemSet { .. } => 13,
+                IrInst::InlineAsm {
+                    template,
+                    inputs,
+                    outputs,
+                    ..
+                } => inline_asm_inst_count(template) * 2 + (inputs.len() + outputs.len()) * 2,
                 _ => 10,
             };
         }
@@ -203,6 +209,35 @@ fn estimate_callee_z80_bytes(callee: &IrFunction) -> usize {
     bytes
 }
 
+/// Counts non-empty, non-comment, non-label assembly instructions in an `asm!` template.
+fn inline_asm_inst_count(template: &str) -> usize {
+    let mut count = 0usize;
+    let lines: Vec<&str> = if template.contains('\n') {
+        template.lines().collect()
+    } else {
+        template.split(';').collect()
+    };
+    for raw in lines {
+        // Strip `;` or `//` comments when multi-line.
+        let code = if template.contains('\n') {
+            raw.split(';')
+                .next()
+                .unwrap_or("")
+                .split("//")
+                .next()
+                .unwrap_or("")
+        } else {
+            raw.split("//").next().unwrap_or("")
+        };
+        let t = code.trim();
+        if t.is_empty() || t.ends_with(':') {
+            continue;
+        }
+        count += 1;
+    }
+    count
+}
+
 fn fn_inst_cost(f: &IrFunction) -> usize {
     let consts = collect_fn_const_vals(f);
     f.blocks
@@ -211,9 +246,21 @@ fn fn_inst_cost(f: &IrFunction) -> usize {
             let extra: usize = b
                 .insts
                 .iter()
-                .filter(|i| is_runtime_call_inst(i, &consts))
-                .count()
-                * 3;
+                .map(|i| {
+                    let rt = if is_runtime_call_inst(i, &consts) {
+                        3
+                    } else {
+                        0
+                    };
+                    let asm_extra = match i {
+                        IrInst::InlineAsm { template, .. } => {
+                            inline_asm_inst_count(template).saturating_sub(1)
+                        }
+                        _ => 0,
+                    };
+                    rt + asm_extra
+                })
+                .sum();
             b.insts.len() + 1 + extra
         })
         .sum()
@@ -231,8 +278,7 @@ fn has_uninlineable_inst(f: &IrFunction) -> bool {
         bb.insts.iter().any(|inst| {
             matches!(
                 inst,
-                IrInst::InlineAsm { .. }
-                    | IrInst::CriticalEnter
+                IrInst::CriticalEnter
                     | IrInst::CriticalExit
                     | IrInst::BankEnter { .. }
                     | IrInst::BankExit { .. }

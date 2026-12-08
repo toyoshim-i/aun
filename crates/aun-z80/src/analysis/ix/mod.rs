@@ -12,7 +12,23 @@ pub(super) fn can_use_ix_in_fn(program: &IrProgram, func: &IrFunction) -> bool {
     for bb in &func.blocks {
         for inst in &bb.insts {
             match inst {
-                IrInst::InlineAsm { .. } => return false,
+                IrInst::InlineAsm {
+                    inputs,
+                    outputs,
+                    clobbers,
+                    ..
+                } => {
+                    let touches_ix =
+                        |r: &str| matches!(r.to_ascii_lowercase().as_str(), "ix" | "ixh" | "ixl");
+                    let safe = clobbers.as_deref().is_some_and(|cs| {
+                        !cs.iter().any(|c| touches_ix(c))
+                            && !inputs.iter().any(|(r, _, _)| touches_ix(r))
+                            && !outputs.iter().any(|(r, _, _)| touches_ix(r))
+                    });
+                    if !safe {
+                        return false;
+                    }
+                }
                 IrInst::ExternCall { extern_fn, .. } => {
                     if let Some(ef) = program.externs.get(*extern_fn as usize)
                         && ef

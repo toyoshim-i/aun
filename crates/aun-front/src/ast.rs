@@ -563,7 +563,9 @@ pub enum ExprKind {
         template: String,
         inputs: Vec<AsmOperand>,
         outputs: Vec<AsmOperand>,
-        clobbers: Vec<String>,
+        /// `None` when `clobbers(...)` was omitted (conservative fallback);
+        /// `Some(vec)` when explicitly specified (including empty `clobbers()`).
+        clobbers: Option<Vec<String>>,
     },
 }
 

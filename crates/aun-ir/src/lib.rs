@@ -1629,7 +1629,9 @@ pub enum IrInst {
         inputs: Vec<(String, ValueId, IrType)>,
         /// `(reg_name, dst_addr, elem_type)` outputs stored from registers after executing `template`.
         outputs: Vec<(String, ValueId, IrType)>,
-        clobbers: Vec<String>,
+        /// `None` when `clobbers(...)` was omitted (conservative fallback);
+        /// `Some(vec)` when explicitly specified (including empty `clobbers()`).
+        clobbers: Option<Vec<String>>,
     },
     /// Enters a `with bank(...)` scope, disabling interrupts if required and switching banks.
     BankEnter {

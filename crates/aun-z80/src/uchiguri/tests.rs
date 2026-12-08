@@ -273,12 +273,12 @@ fn rejects_non_reentrant_recursion() {
 
 #[test]
 fn aliased_load_local_extends_slot_liveness_across_subsequent_store() {
-    let u8t = IrType::Int(IntType::U8);
+    let u32t = IrType::Int(IntType::U32);
     let mut prog = IrProgram {
         externs: vec![IrExternFn {
             name: "_ext_c".into(),
-            params: vec![("e".into(), u8t.clone(), "E".into())],
-            ret: Some((u8t.clone(), "C".into())),
+            params: vec![("e".into(), IrType::Int(IntType::U8), "E".into())],
+            ret: Some((IrType::Int(IntType::U8), "C".into())),
             clobbers: Some(vec!["C".into(), "D".into(), "E".into()]),
             requires_di: false,
             requires_banks: vec![],
@@ -304,17 +304,17 @@ fn aliased_load_local_extends_slot_liveness_across_subsequent_store() {
             LocalSlot {
                 id: 0,
                 name: "s0".into(),
-                ty: u8t.clone(),
+                ty: u32t.clone(),
                 mutable: false,
             },
             LocalSlot {
                 id: 1,
                 name: "s1".into(),
-                ty: u8t.clone(),
+                ty: u32t.clone(),
                 mutable: false,
             },
         ],
-        ret_ty: u8t.clone(),
+        ret_ty: u32t.clone(),
         is_test: false,
         expected_panic: None,
         is_reentrant: false,
@@ -333,29 +333,29 @@ fn aliased_load_local_extends_slot_liveness_across_subsequent_store() {
             insts: vec![
                 IrInst::ConstInt {
                     dst: 0,
-                    ty: u8t.clone(),
+                    ty: u32t.clone(),
                     val: 5,
                 },
                 IrInst::ConstInt {
                     dst: 1,
-                    ty: u8t.clone(),
+                    ty: u32t.clone(),
                     val: 1,
                 },
                 IrInst::StoreLocal {
                     slot: 0,
                     val: 0,
-                    ty: u8t.clone(),
+                    ty: u32t.clone(),
                 },
                 IrInst::LoadLocal {
                     dst: 2,
                     slot: 0,
-                    ty: u8t.clone(),
+                    ty: u32t.clone(),
                 },
                 IrInst::BinOp {
                     dst: 3,
                     op: IrBinOp::Add,
                     mode: ArithMode::Wrapping,
-                    ty: u8t.clone(),
+                    ty: u32t.clone(),
                     lhs: 2,
                     rhs: 1,
                     site_id: 0,
@@ -363,13 +363,13 @@ fn aliased_load_local_extends_slot_liveness_across_subsequent_store() {
                 IrInst::StoreLocal {
                     slot: 1,
                     val: 3,
-                    ty: u8t.clone(),
+                    ty: u32t.clone(),
                 },
                 IrInst::BinOp {
                     dst: 4,
                     op: IrBinOp::Add,
                     mode: ArithMode::Wrapping,
-                    ty: u8t.clone(),
+                    ty: u32t.clone(),
                     lhs: 2,
                     rhs: 1,
                     site_id: 0,
@@ -377,18 +377,13 @@ fn aliased_load_local_extends_slot_liveness_across_subsequent_store() {
                 IrInst::LoadLocal {
                     dst: 5,
                     slot: 1,
-                    ty: u8t.clone(),
-                },
-                IrInst::ExternCall {
-                    dst: Some(6),
-                    extern_fn: 0,
-                    args: vec![0],
+                    ty: u32t.clone(),
                 },
                 IrInst::InlineAsm {
                     template: "nop".into(),
                     inputs: vec![],
                     outputs: vec![],
-                    clobbers: vec![],
+                    clobbers: None,
                 },
             ],
             term: Terminator::Return(Some(4)),

@@ -1877,8 +1877,10 @@ impl<'a> EmitCtx<'a> {
                                 emit_inst!(self.asm, Ld, b::arg(&r), b::arg(&((c & 0xFF) as u8)))
                                     .unwrap();
                             } else if let Some(&vr) = self.val_in_reg.get(val) {
-                                emit_inst!(self.asm, Ld, b::arg(&r), b::arg(&vr.reg8_name()))
-                                    .unwrap();
+                                let src = vr.reg8_name();
+                                if src != r {
+                                    emit_inst!(self.asm, Ld, b::arg(&r), b::arg(&src)).unwrap();
+                                }
                             } else if let Some(&(disp, _)) = self.ix_val_loads.get(val) {
                                 emit_inst!(
                                     self.asm,

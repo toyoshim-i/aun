@@ -340,8 +340,56 @@ fn inst_de_clobber_mask(
             }
         }
         IrInst::FieldAddr { byte_offset, .. } if *byte_offset <= 3 => RegMask::NONE,
+        IrInst::InlineAsm {
+            inputs,
+            outputs,
+            clobbers,
+            ..
+        } => RegMask(inline_asm_clobber_mask(inputs, outputs, clobbers).0 & RegMask::DE.0),
         _ => RegMask::DE,
     }
+}
+
+/// Computes the exact Z80 `RegMask` clobbered by an `IrInst::InlineAsm`.
+/// - `clobbers == None` (omitted): conservative fallback (`BC | DE | IX`).
+/// - `clobbers == Some(cs)` (explicit, including `clobbers()`): exact union of
+///   `cs`, `inputs`, `outputs`, plus `DE` if any pair output may use the indirect `pop de` fallback.
+pub(crate) fn inline_asm_clobber_mask(
+    inputs: &[(String, ValueId, IrType)],
+    outputs: &[(String, ValueId, IrType)],
+    clobbers: &Option<Vec<String>>,
+) -> RegMask {
+    let Some(cs) = clobbers else {
+        return RegMask(RegMask::BC.0 | RegMask::DE.0 | RegMask::IX.0);
+    };
+    let mut m = RegMask::NONE.0;
+    for r in cs
+        .iter()
+        .map(String::as_str)
+        .chain(inputs.iter().map(|(r, _, _)| r.as_str()))
+        .chain(outputs.iter().map(|(r, _, _)| r.as_str()))
+    {
+        match r.to_ascii_lowercase().as_str() {
+            "b" => m |= RegMask::B.0,
+            "c" => m |= RegMask::C.0,
+            "bc" => m |= RegMask::BC.0,
+            "d" => m |= RegMask::D.0,
+            "e" => m |= RegMask::E.0,
+            "de" | "hlde" | "dehl" => m |= RegMask::DE.0,
+            "ix" | "ixh" | "ixl" => m |= RegMask::IX.0,
+            _ => {}
+        }
+    }
+    // Pair outputs in `state_pool.rs` may fall back to `pop de` for indirect addresses.
+    if outputs.iter().any(|(r, _, _)| {
+        matches!(
+            r.to_ascii_lowercase().as_str(),
+            "hl" | "de" | "bc" | "ix" | "iy" | "hlde" | "dehl"
+        )
+    }) {
+        m |= RegMask::DE.0;
+    }
+    RegMask(m)
 }
 
 /// Returns the `RegMask` of fixed scratch/loop registers clobbered internally by emitting `inst`.
@@ -358,31 +406,7 @@ pub(crate) fn inst_internal_clobber_mask(
             outputs,
             clobbers,
             ..
-        } => {
-            if clobbers.is_empty() && inputs.is_empty() && outputs.is_empty() {
-                RegMask(RegMask::BC.0 | RegMask::IX.0)
-            } else {
-                let mut m = RegMask::NONE.0;
-                for r in clobbers
-                    .iter()
-                    .map(String::as_str)
-                    .chain(inputs.iter().map(|(r, _, _)| r.as_str()))
-                    .chain(outputs.iter().map(|(r, _, _)| r.as_str()))
-                {
-                    match r.to_ascii_lowercase().as_str() {
-                        "b" => m |= RegMask::B.0,
-                        "c" => m |= RegMask::C.0,
-                        "bc" => m |= RegMask::BC.0,
-                        "d" => m |= RegMask::D.0,
-                        "e" => m |= RegMask::E.0,
-                        "de" | "hlde" | "dehl" => m |= RegMask::DE.0,
-                        "ix" => m |= RegMask::IX.0,
-                        _ => {}
-                    }
-                }
-                RegMask(m)
-            }
-        }
+        } => inline_asm_clobber_mask(inputs, outputs, clobbers),
         IrInst::BcdCompare { .. }
         | IrInst::BcdRight { .. }
         | IrInst::BcdChain { .. }
@@ -547,10 +571,10 @@ fn analyze_internal_reg_constraints(
     func: &IrFunction,
 ) -> (RegMask, bool, bool, bool, bool) {
     let mut clob = RegMask::NONE;
-    let mut can_use_c = true;
+    let can_use_c = true;
     let mut can_use_b = true;
-    let mut can_use_e = true;
-    let mut can_use_d = true;
+    let can_use_e = true;
+    let can_use_d = true;
     let mut const_ints: HashMap<ValueId, i64> = HashMap::new();
 
     for bb in &func.blocks {
@@ -562,10 +586,8 @@ fn analyze_internal_reg_constraints(
             clob = clob.union(inst_internal_clobber_mask(program, inst, &const_ints));
             match inst {
                 IrInst::InlineAsm { .. } => {
-                    can_use_c = false;
-                    can_use_b = false;
-                    can_use_e = false;
-                    can_use_d = false;
+                    // Clobbers are already tracked precisely via `inst_internal_clobber_mask`
+                    // and point-interval interference in `allocate_fn_regs_full` (#269).
                 }
                 IrInst::CallIndirect { sig, .. } => {
                     if let Some(sig_id) = sig {
@@ -1178,6 +1200,73 @@ pub fn allocate_fn_regs_full(
                         call_live_slots.push(((bi, ii), live.clone()));
                     }
                 }
+                IrInst::InlineAsm {
+                    inputs,
+                    outputs,
+                    clobbers,
+                    ..
+                } => {
+                    let am = inline_asm_clobber_mask(inputs, outputs, clobbers);
+                    // Block clobbered registers for all slots live across the asm! block,
+                    // as well as output address slots (used after the asm! body executes).
+                    let mut affected_after: Vec<usize> = live.iter().copied().collect();
+                    for (_, addr_v, _) in outputs {
+                        if let Some(&s) = val_slot.get(addr_v)
+                            && s < n_slots
+                        {
+                            affected_after.push(s);
+                        }
+                    }
+                    for s in affected_after {
+                        if am.intersects(RegMask::B) {
+                            blocked_b[s] = true;
+                        }
+                        if am.intersects(RegMask::C) {
+                            blocked_c[s] = true;
+                        }
+                        if am.intersects(RegMask::D) {
+                            blocked_d[s] = true;
+                        }
+                        if am.intersects(RegMask::E) {
+                            blocked_e[s] = true;
+                        }
+                    }
+                    // When loading multiple inputs, prevent register-load collisions between
+                    // register-allocated input slots and the target registers of other inputs.
+                    if inputs.len() > 1 {
+                        let mut in_mask = RegMask::NONE.0;
+                        for (r, _, _) in inputs {
+                            match r.to_ascii_lowercase().as_str() {
+                                "b" => in_mask |= RegMask::B.0,
+                                "c" => in_mask |= RegMask::C.0,
+                                "bc" => in_mask |= RegMask::BC.0,
+                                "d" => in_mask |= RegMask::D.0,
+                                "e" => in_mask |= RegMask::E.0,
+                                "de" | "hlde" | "dehl" => in_mask |= RegMask::DE.0,
+                                _ => {}
+                            }
+                        }
+                        let im = RegMask(in_mask);
+                        for (_, val, _) in inputs {
+                            if let Some(&s) = val_slot.get(val)
+                                && s < n_slots
+                            {
+                                if im.intersects(RegMask::B) {
+                                    blocked_b[s] = true;
+                                }
+                                if im.intersects(RegMask::C) {
+                                    blocked_c[s] = true;
+                                }
+                                if im.intersects(RegMask::D) {
+                                    blocked_d[s] = true;
+                                }
+                                if im.intersects(RegMask::E) {
+                                    blocked_e[s] = true;
+                                }
+                            }
+                        }
+                    }
+                }
                 IrInst::ConstInt { .. } | IrInst::ConstBool { .. } => {}
                 IrInst::LoadLocal { slot, ty, .. } => {
                     let s = *slot as usize;
@@ -1279,6 +1368,15 @@ pub fn allocate_fn_regs_full(
                     }
                 }
             }
+            // Any SSA value loaded from a local slot (`val_slot`) aliases that slot's register
+            // until its last use; mark the backing slot live at every use site.
+            inst.for_each_use(|v| {
+                if let Some(&s) = val_slot.get(&v)
+                    && s < n_slots
+                {
+                    live.insert(s);
+                }
+            });
         }
         if let Some(&bm) = bcl_bb_clobbers.get(&bi) {
             for &s in &live {

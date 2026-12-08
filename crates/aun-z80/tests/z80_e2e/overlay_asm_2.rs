@@ -1796,3 +1796,116 @@ fn z80_e2e_issue193_smc_dispatch_binds_directly_to_tail_called_extern_asm() {
     }
     assert_eq!(cpu.a, 0, "issue #193 runtime failed at step {}", cpu.a);
 }
+
+#[test]
+fn z80_e2e_issue269_inline_asm_inlining_and_clobber_aware_regalloc() {
+    let src = r#"
+        struct Node {
+            a: u8,
+            b: u8,
+            c: u8,
+            d: u8,
+        }
+        static mut NODES: [Node; 4] = [
+            Node { a: 0x84u8, b: 0x05u8, c: 0u8, d: 0u8 }; 4
+        ];
+
+        #[inline]
+        fn rrca_labeled(x: u8) -> u8 {
+            let mut r: u8 = 0u8;
+            asm!(
+                "or a\n jr z, 1$\n rrca\n1$:",
+                in("a") x,
+                out("a") r,
+                clobbers(F),
+            );
+            r
+        }
+
+        #[inline]
+        fn add_bc_asm(x: u8, y: u8) -> u8 {
+            let mut r: u8 = 0u8;
+            asm!(
+                "ld a, b\n add a, c",
+                in("b") x,
+                in("c") y,
+                out("a") r,
+                clobbers(A, F),
+            );
+            r
+        }
+
+        #[inline(never)]
+        pub fn run_precise(n: &mut Node) -> u8 {
+            let x: u8 = rrca_labeled(n.a);
+            let y: u8 = rrca_labeled(n.b);
+            n.c = x;
+            n.d = y;
+            add_bc_asm(x, y)
+        }
+
+        #[inline(never)]
+        pub fn run_conservative(n: &mut Node) -> u8 {
+            let x: u8 = n.a;
+            asm!("nop");
+            let y: u8 = n.b;
+            x +% y
+        }
+
+        pub fn main() -> u8 {
+            NODES[0u16].a = 0x84u8;
+            NODES[0u16].b = 0x05u8;
+            let r1: u8 = run_precise(&mut NODES[0u16]);
+            let r2: u8 = run_conservative(&mut NODES[0u16]);
+            r1 ^ r2
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #269");
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("z80 compile #269");
+
+    // 1. #[inline] asm! helpers are inlined at both sites (no `call rrca_labeled` / `call add_bc_asm`).
+    assert!(
+        !out.asm_listing.contains("call rrca_labeled")
+            && !out.asm_listing.contains("call add_bc_asm"),
+        "issue #269: #[inline] asm! helpers must be inlined:\n{}",
+        out.asm_listing
+    );
+
+    // 2. `run_precise` retains IX promotion for `n: &mut Node` despite explicit `clobbers(F)` / `clobbers(A, F)`.
+    let precise_body = out
+        .asm_listing
+        .split("run_precise:")
+        .nth(1)
+        .unwrap_or("")
+        .split("\nrun_conservative:")
+        .next()
+        .unwrap_or("");
+    assert!(
+        precise_body.contains("(ix"),
+        "issue #269: run_precise should preserve IX promotion across explicit-clobber asm!:\n{precise_body}"
+    );
+
+    // 3. `run_conservative` (omitted `clobbers(...)`) conservatively disables IX.
+    let cons_body = out
+        .asm_listing
+        .split("run_conservative:")
+        .nth(1)
+        .unwrap_or("")
+        .split("\nmain:")
+        .next()
+        .unwrap_or("");
+    assert!(
+        !cons_body.contains("(ix"),
+        "issue #269: omitted clobbers(...) must conservatively avoid IX:\n{cons_body}"
+    );
+
+    // 4. Execute on Z80 VM and verify exact runtime result.
+    // 0x84 rrca = 0x42; 0x05 rrca = 0x82; r1 = 0x42 + 0x82 = 0xC4; r2 = 0x84 + 0x05 = 0x89; r1 ^ r2 = 0x4D.
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["main"], 0, 10_000);
+    assert_eq!(cpu.a, 0x4D, "issue #269 runtime mismatch");
+}

@@ -1774,7 +1774,13 @@ impl<'a> Codegen<'a> {
                     .iter()
                     .map(|(r, _, _)| r.as_str())
                     .chain(outputs.iter().map(|(r, _, _)| r.as_str()))
-                    .chain(clobbers.iter().map(String::as_str))
+                    .chain(
+                        clobbers
+                            .as_deref()
+                            .unwrap_or(&[])
+                            .iter()
+                            .map(String::as_str),
+                    )
                 {
                     if let Some(idx) = ARM_REG_POOL.iter().position(|&p| p == r) {
                         self.reg.fn_used_mask |= 1 << idx;

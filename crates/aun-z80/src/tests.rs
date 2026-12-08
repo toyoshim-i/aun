@@ -1394,6 +1394,7 @@ fn issue51_codegen_hl_walk_and_invalidation_negative_cases() {
         static mut OUT_X: u8 = 0u8;
         static mut OUT_Y: u8 = 0u8;
 
+        #[inline(never)]
         fn touch_extern() {
             asm!("nop");
         }
