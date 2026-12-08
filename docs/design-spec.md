@@ -7,7 +7,7 @@ category: guide
 # Aun Language and Compiler Design Specification
 
 > [!NOTE]
-> **Aun** (Japanese: 阿吽) is a systems programming language and integrated development toolchain designed for 8/16/32-bit retro and embedded CPUs (**Z80**, **MCS-51**, **MOS 6502 / RP2A03 / HuC6280**, **WDC 65C816 / 5A22**, **Sony SPC700**, **Motorola 68000**, and future **8086** targets), centered on **first-class state machines** and **static memory layout**.
+> **Aun** (Japanese: 阿吽) is a systems programming language and integrated development toolchain designed for 8/16/32-bit retro and embedded CPUs (**Z80**, **MCS-51**, **MOS 6502 / RP2A03 / HuC6280**, **WDC 65C816 / 5A22**, **Sony SPC700**, **Motorola 68000**, **Intel 8086**, and **ARM Cortex-M33**), centered on **first-class state machines** and **static memory layout**.
 >
 > The name draws from three ideas: the Buddhist sculptor's tradition of *ichiboku-zukuri* (carving a statue directly out of a single tree trunk, hollowing out the interior via *uchiguri*), the paired *Kongōrikishi* temple guardians (*Agyō* and *Ungyō*) standing watch against invalid state (representing static and dynamic checks), and *A-Un*—the beginning and the end—expressing state machines operating in seamless harmony with the hardware.
 
@@ -57,8 +57,9 @@ flowchart TD
     end
     IR --> Interp["aun-interp (Host Test Execution)"]
     IR --> Z80["aun-z80 (WPO-ABI / Instruction Selection / Built-in Assembler & Linker)"]
-    IR --> Future["Future: aun-x86 / aun-m68k"]
+    IR --> Backends["aun-mcs51 / aun-6502 / aun-65816 / aun-spc700 / aun-m68k / aun-i8086 / aun-arm"]
     Z80 --> Out["resident.bin + ovl_*.bin + manifest.json + .asm/.sym"]
+    Backends --> Link["aun-link (.elf / .bin / .ihx / .nes / .pce / .sfc / .spc / .md / .com / .uf2)"]
 ```
 
 ---
@@ -208,7 +209,8 @@ target pc88sr : z80 {
       #[swap_boundary]
       state InGame {
           lives: u8,
-          static mut BUF: [u8; 64] in HighMainRam;
+          #[space(HighMainRam)]
+          static mut BUF: [u8; 64];
           #[swap_boundary] state Stage1 { wave: u8 };
           #[swap_boundary] state Stage2 { boss_hp: u8 };
           initial Stage1;
@@ -289,6 +291,6 @@ Planned repository layout (`~/Work/aun`):
 2. **Phase 2 (State Machines + `bbb88` MVP Benchmark)**
    - `machine`/`state`/`transitions` (static + dynamic transition checks, `JP (HL)` dispatch) and `Pool<T, N>` automatic SoA expansion.
    - **Milestone**: Rewrite part of `bbb88`'s `physics` / `stage1` in Aun, link with the existing `hal_pc88.s`, and compare binary size and T-states on QUASI88 against the SDCC and hand-written ASM versions.
-3. **Phase 3 (Hardware Spaces + Overlay Integration)**
-   - `bank_group`, `interrupt_controller`, and `overlay_slot` (top-level state-linked multi-binary output).
-   - Full `bbb88` rewrite validation and foundational abstractions for future `aun-x86` / `aun-m68k` backends.
+3. **Phase 3 (Hardware Spaces, Overlays, and Multi-ISA Expansion)**
+   - `bank_group`, `interrupt_controller`, `overlay_slot`, and top-level state-linked multi-binary overlays.
+   - Multi-ISA backends via shared `aun-link` ELF32 / image packaging (`aun-mcs51`, `aun-6502`, `aun-65816`, `aun-spc700`, `aun-m68k`, `aun-i8086`, and `aun-arm`).
