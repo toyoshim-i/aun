@@ -37,6 +37,7 @@ struct Codegen<'a> {
     layout: &'a LayoutI8086,
     asm: String,
     lbl_counter: u32,
+    fn_consts: std::collections::HashMap<ValueId, (u64, u16)>,
 }
 
 impl<'a> Codegen<'a> {
@@ -50,6 +51,7 @@ impl<'a> Codegen<'a> {
             layout,
             asm: String::new(),
             lbl_counter: 0,
+            fn_consts: std::collections::HashMap::new(),
         }
     }
 
@@ -300,13 +302,49 @@ impl<'a> Codegen<'a> {
             }
         }
 
+        self.fn_consts = aun_ir::regalloc::collect_fn_consts(
+            self.program,
+            func,
+            2,
+            &std::collections::HashSet::new(),
+        );
+        let mut total_uses: std::collections::HashMap<ValueId, usize> =
+            std::collections::HashMap::new();
         for blk in &func.blocks {
+            for inst in &blk.insts {
+                inst.for_each_use(|v| *total_uses.entry(v).or_default() += 1);
+            }
+            match blk.term {
+                Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
+                    *total_uses.entry(v).or_default() += 1;
+                }
+                _ => {}
+            }
+        }
+
+        for (bi, blk) in func.blocks.iter().enumerate() {
+            let next_bb = func.blocks.get(bi + 1).map(|b| b.id);
+            let fused_cmp = aun_ir::regalloc::detect_fused_cmp_branch(blk, &total_uses)
+                .filter(|&(_, _, lhs, _)| matches!(self.val_size(fid, lhs), 1 | 2));
+            let emit_end = if fused_cmp.is_some() {
+                blk.insts.len() - 1
+            } else {
+                blk.insts.len()
+            };
             let blk_lbl = format!("{label}__bb{}", blk.id);
             let _ = writeln!(self.asm, "{blk_lbl}:");
-            for inst in &blk.insts {
+            for inst in &blk.insts[..emit_end] {
                 self.emit_inst(fid, inst)?;
             }
-            self.emit_term(fid, blk.id, &label, &blk.term, &phi_copies);
+            self.emit_term(
+                fid,
+                blk.id,
+                next_bb,
+                &label,
+                &blk.term,
+                &phi_copies,
+                fused_cmp,
+            );
         }
         Ok(())
     }
@@ -319,33 +357,78 @@ impl<'a> Codegen<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn emit_term(
         &mut self,
         fid: u32,
         cur_bb: BlockId,
+        next_bb: Option<BlockId>,
         fn_lbl: &str,
         term: &Terminator,
         phi_copies: &PhiCopyMap,
+        fused_cmp: Option<(IrBinOp, &IrType, ValueId, ValueId)>,
     ) {
         match term {
             Terminator::Goto(target) => {
                 self.emit_phi_edge(cur_bb, *target, phi_copies);
-                let _ = writeln!(self.asm, "    jmp {fn_lbl}__bb{target}");
+                if next_bb != Some(*target) {
+                    let _ = writeln!(self.asm, "    jmp {fn_lbl}__bb{target}");
+                }
             }
             Terminator::Branch {
                 cond,
                 then_bb,
                 else_bb,
             } => {
-                let c_addr = self.val_addr(fid, *cond);
+                // `emit_jcc_near(jcc_true, target)` jumps to `target` when `jcc_true` is FALSE!
+                let jcc_true = if let Some((op, ty, lhs, rhs)) = fused_cmp {
+                    let signed = is_signed_ty(ty);
+                    let l_sz = self.val_size(fid, lhs);
+                    let l = self.val_addr(fid, lhs);
+                    if l_sz == 1 {
+                        let _ = writeln!(self.asm, "    mov al, [0x{l:04X}]");
+                        if let Some(&(rc, _)) = self.fn_consts.get(&rhs) {
+                            let _ = writeln!(self.asm, "    cmp al, 0x{:02X}", rc as u8);
+                        } else {
+                            let r = self.val_addr(fid, rhs);
+                            let _ = writeln!(self.asm, "    cmp al, [0x{r:04X}]");
+                        }
+                    } else {
+                        let _ = writeln!(self.asm, "    mov ax, [0x{l:04X}]");
+                        if let Some(&(rc, _)) = self.fn_consts.get(&rhs) {
+                            let _ = writeln!(self.asm, "    cmp ax, 0x{:04X}", rc as u16);
+                        } else {
+                            let r = self.val_addr(fid, rhs);
+                            let _ = writeln!(self.asm, "    cmp ax, [0x{r:04X}]");
+                        }
+                    }
+                    match (op, signed) {
+                        (IrBinOp::Eq, _) => "je",
+                        (IrBinOp::Ne, _) => "jne",
+                        (IrBinOp::Lt, false) => "jb",
+                        (IrBinOp::Le, false) => "jbe",
+                        (IrBinOp::Gt, false) => "ja",
+                        (IrBinOp::Ge, false) => "jae",
+                        (IrBinOp::Lt, true) => "jl",
+                        (IrBinOp::Le, true) => "jle",
+                        (IrBinOp::Gt, true) => "jg",
+                        (IrBinOp::Ge, true) => "jge",
+                        _ => unreachable!(),
+                    }
+                } else {
+                    let c_addr = self.val_addr(fid, *cond);
+                    let _ = writeln!(self.asm, "    mov al, [0x{c_addr:04X}]\n    cmp al, 0x00");
+                    "jne"
+                };
                 let else_tramp = self.fresh_lbl("br_else");
-                let _ = writeln!(self.asm, "    mov al, [0x{c_addr:04X}]\n    cmp al, 0x00");
-                self.emit_jcc_near("jne", &else_tramp);
+                self.emit_jcc_near(jcc_true, &else_tramp);
                 self.emit_phi_edge(cur_bb, *then_bb, phi_copies);
                 let _ = writeln!(self.asm, "    jmp {fn_lbl}__bb{then_bb}");
                 let _ = writeln!(self.asm, "{else_tramp}:");
                 self.emit_phi_edge(cur_bb, *else_bb, phi_copies);
-                let _ = writeln!(self.asm, "    jmp {fn_lbl}__bb{else_bb}");
+                if next_bb != Some(*else_bb) {
+                    let _ = writeln!(self.asm, "    jmp {fn_lbl}__bb{else_bb}");
+                }
             }
             Terminator::Return(val) => {
                 let is_isr = self
@@ -953,16 +1036,32 @@ impl<'a> Codegen<'a> {
                 };
                 match sz {
                     1 => {
-                        let _ = writeln!(
-                            self.asm,
-                            "    mov al, [0x{l:04X}]\n    {mn_lo} al, [0x{r:04X}]\n    mov [0x{d:04X}], al"
-                        );
+                        if let Some(&(rc, _)) = self.fn_consts.get(&rhs) {
+                            let _ = writeln!(
+                                self.asm,
+                                "    mov al, [0x{l:04X}]\n    {mn_lo} al, 0x{:02X}\n    mov [0x{d:04X}], al",
+                                rc as u8
+                            );
+                        } else {
+                            let _ = writeln!(
+                                self.asm,
+                                "    mov al, [0x{l:04X}]\n    {mn_lo} al, [0x{r:04X}]\n    mov [0x{d:04X}], al"
+                            );
+                        }
                     }
                     2 => {
-                        let _ = writeln!(
-                            self.asm,
-                            "    mov ax, [0x{l:04X}]\n    {mn_lo} ax, [0x{r:04X}]\n    mov [0x{d:04X}], ax"
-                        );
+                        if let Some(&(rc, _)) = self.fn_consts.get(&rhs) {
+                            let _ = writeln!(
+                                self.asm,
+                                "    mov ax, [0x{l:04X}]\n    {mn_lo} ax, 0x{:04X}\n    mov [0x{d:04X}], ax",
+                                rc as u16
+                            );
+                        } else {
+                            let _ = writeln!(
+                                self.asm,
+                                "    mov ax, [0x{l:04X}]\n    {mn_lo} ax, [0x{r:04X}]\n    mov [0x{d:04X}], ax"
+                            );
+                        }
                     }
                     _ => {
                         let _ = writeln!(
@@ -985,16 +1084,34 @@ impl<'a> Codegen<'a> {
                 };
                 match sz {
                     1 => {
-                        let _ = writeln!(
-                            self.asm,
-                            "    mov al, [0x{l:04X}]\n    mov cl, [0x{r:04X}]\n    and cl, 0x07\n    {mn} al, cl\n    mov [0x{d:04X}], al"
-                        );
+                        if let Some(&(rc, _)) = self.fn_consts.get(&rhs)
+                            && (rc & 7) == 1
+                        {
+                            let _ = writeln!(
+                                self.asm,
+                                "    mov al, [0x{l:04X}]\n    {mn} al, 1\n    mov [0x{d:04X}], al"
+                            );
+                        } else {
+                            let _ = writeln!(
+                                self.asm,
+                                "    mov al, [0x{l:04X}]\n    mov cl, [0x{r:04X}]\n    and cl, 0x07\n    {mn} al, cl\n    mov [0x{d:04X}], al"
+                            );
+                        }
                     }
                     2 => {
-                        let _ = writeln!(
-                            self.asm,
-                            "    mov ax, [0x{l:04X}]\n    mov cl, [0x{r:04X}]\n    and cl, 0x0F\n    {mn} ax, cl\n    mov [0x{d:04X}], ax"
-                        );
+                        if let Some(&(rc, _)) = self.fn_consts.get(&rhs)
+                            && (rc & 15) == 1
+                        {
+                            let _ = writeln!(
+                                self.asm,
+                                "    mov ax, [0x{l:04X}]\n    {mn} ax, 1\n    mov [0x{d:04X}], ax"
+                            );
+                        } else {
+                            let _ = writeln!(
+                                self.asm,
+                                "    mov ax, [0x{l:04X}]\n    mov cl, [0x{r:04X}]\n    and cl, 0x0F\n    {mn} ax, cl\n    mov [0x{d:04X}], ax"
+                            );
+                        }
                     }
                     _ => {
                         // 32-bit shift loop by CL (masked to 0..31 for 8086).
