@@ -23,7 +23,7 @@ target pc88sr  : z80 {
 }
 
 // Optional CPU variant syntax: target <name> : <arch>(<variant>)
-// Supported ISAs & variants: z80, mcs51 / mcs51(ch559), mos6502 / mos6502(rp2a03) / mos6502(huc6280), wdc65816 / wdc65816(5a22), spc700, m68k, i8086, arm(cortex_m33)
+// Supported ISAs & variants: z80, mcs51 / mcs51(ch559), mos6502 / mos6502(rp2a03) / mos6502(huc6280), wdc65816 / wdc65816(5a22), spc700, m68k, i8086, arm(cortex_m33), aarch64
 target famicom : mos6502(rp2a03) {
     space ZeroPage @ 0x0000..0x00FF;
     stack HwStack  @ 0x0100..0x01FF;

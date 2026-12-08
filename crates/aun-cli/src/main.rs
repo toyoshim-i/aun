@@ -17,7 +17,7 @@ fn print_usage() {
     eprintln!(
         "aun {} — Aun language compiler and Z80 toolchain\n\n\
          Usage:\n  \
-           aun build [-o <dir>] [--release] [--checks=<list>] [--format bin|sdasz80] [--message-format human|short|json] [--asm <file.s|dir>] [--startup-asm <file.s>] [-I <dir>] [--code-origin <addr>] [--ram-base <addr|auto>] [--overlay-load-align <bytes>] [--symbol-prefix <prefix>] <file.aun|file.s|aun.toml> ...\n  \
+           aun build [-o <dir>] [--release] [--checks=<list>] [--format bin|sdasz80|md|com|darwin-s|elf-s] [--context] [--message-format human|short|json] [--asm <file.s|dir>] [--startup-asm <file.s>] [-I <dir>] [--code-origin <addr>] [--ram-base <addr|auto>] [--overlay-load-align <bytes>] [--symbol-prefix <prefix>] <file.aun|file.s|aun.toml> ...\n  \
            aun test [--strict-externs] [--trace] [--message-format human|short|json] <file.aun|aun.toml> ...\n  \
            aun inspect [--release] [--tstates <fn>] [--message-format human|short|json] <file.aun>\n  \
            aun guide [topic] [--agent|--terminal|--json]       (list or read built-in guides)\n  \

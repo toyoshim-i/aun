@@ -1,0 +1,82 @@
+// Apple Silicon macOS / Linux AArch64 linkable module example:
+//   Default static .bss (1-instance, direct C signatures):
+//     aun build --release --format darwin-s examples/macos_aarch64_lib.aun
+//     clang -arch arm64 -c target/aun/macos_aarch64_lib.s -o macos_aarch64_lib.o
+//   Multi-instance / thread-safe Context mode:
+//     aun build --release --format darwin-s --context examples/macos_aarch64_lib.aun
+
+target aarch64_mod : aarch64 {}
+
+machine SynthVoice {
+    level: q8_8,
+    state Off;
+    state Attack  { rate: q8_8 }
+    state Release { rate: q8_8 }
+
+    transitions {
+        Off     -> Attack;
+        Attack  -> Release;
+        Release -> Off;
+    }
+
+    on Off {
+        fn note_on(&mut self, atk: q8_8) {
+            goto Attack { rate: atk };
+        }
+        fn note_off(&mut self, _rel: q8_8) {}
+        fn step(&mut self) -> q8_8 {
+            0.0q8_8
+        }
+    }
+    on Attack {
+        fn note_on(&mut self, _atk: q8_8) {}
+        fn note_off(&mut self, rel: q8_8) {
+            goto Release { rate: rel };
+        }
+        fn step(&mut self) -> q8_8 {
+            let next: q8_8 = self.level + self.rate;
+            if next > 1.0q8_8 {
+                self.level = 1.0q8_8;
+            } else {
+                self.level = next;
+            }
+            self.level
+        }
+    }
+    on Release {
+        fn note_on(&mut self, _atk: q8_8) {}
+        fn note_off(&mut self, _rel: q8_8) {}
+        fn step(&mut self) -> q8_8 {
+            let next: q8_8 = self.level - self.rate;
+            if next <= 0.0q8_8 {
+                self.level = 0.0q8_8;
+                goto Off;
+            }
+            self.level = next;
+            self.level
+        }
+    }
+}
+
+static mut VOICE: SynthVoice = SynthVoice::Off;
+
+pub fn synth_note_on(attack_rate_q8_8: i16) {
+    VOICE.note_on(q8_8::from_raw(attack_rate_q8_8));
+}
+
+pub fn synth_note_off(release_rate_q8_8: i16) {
+    VOICE.note_off(q8_8::from_raw(release_rate_q8_8));
+}
+
+pub fn synth_render_step() -> i16 {
+    VOICE.step().raw()
+}
+
+#[test]
+fn synth_voice_attack_and_release() {
+    synth_note_on(64i16); // +0.25 per step
+    assert!(synth_render_step() == 64i16);
+    assert!(synth_render_step() == 128i16);
+    synth_note_off(128i16); // -0.50 per step
+    assert!(synth_render_step() == 0i16);
+}

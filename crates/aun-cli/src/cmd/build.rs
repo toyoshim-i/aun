@@ -17,6 +17,8 @@ enum OutputFormat {
     Sdasz80,
     Md,
     Com,
+    DarwinS,
+    ElfS,
 }
 
 struct BuildArgs {
@@ -31,6 +33,7 @@ struct BuildArgs {
     msg_format: MessageFormat,
     release: bool,
     output_format: OutputFormat,
+    context_mode: bool,
     memory_report: bool,
     memory_report_full: bool,
     opts: aun_z80::CompileOptions,
@@ -80,8 +83,10 @@ fn parse_format_value(fmt: &str) -> Result<OutputFormat, String> {
         "bin" => Ok(OutputFormat::Bin),
         "md" | "megadrive" | "genesis" => Ok(OutputFormat::Md),
         "com" | "dos" => Ok(OutputFormat::Com),
+        "darwin-s" | "macos-s" => Ok(OutputFormat::DarwinS),
+        "elf-s" | "linux-s" => Ok(OutputFormat::ElfS),
         other => Err(format!(
-            "unknown format `{other}` (expected `bin`, `sdasz80`, `md`, or `com`)"
+            "unknown format `{other}` (expected `bin`, `sdasz80`, `md`, `com`, `darwin-s`, or `elf-s`)"
         )),
     }
 }
@@ -105,6 +110,7 @@ fn parse_build_args(args: &[String]) -> Result<BuildArgs, String> {
     let mut release = false;
     let mut explicit_checks: Option<String> = None;
     let mut output_format = OutputFormat::Bin;
+    let mut context_mode = false;
     let mut memory_report = false;
     let mut memory_report_full = false;
 
@@ -262,6 +268,10 @@ fn parse_build_args(args: &[String]) -> Result<BuildArgs, String> {
                 output_format = parse_format_value(&a["--format=".len()..])?;
                 i += 1;
             }
+            "--context" => {
+                context_mode = true;
+                i += 1;
+            }
             "--memory-report" => {
                 memory_report = true;
                 i += 1;
@@ -362,6 +372,7 @@ fn parse_build_args(args: &[String]) -> Result<BuildArgs, String> {
         msg_format,
         release,
         output_format,
+        context_mode,
         memory_report,
         memory_report_full,
         opts,
@@ -828,6 +839,77 @@ fn build_arm(
         out.xip_used_bytes,
         out.sram_code_bytes,
         out.sram_data_bytes,
+        out.max_stack_bytes,
+    );
+    ExitCode::SUCCESS
+}
+
+fn build_aarch64(
+    program: &aun_ir::IrProgram,
+    opts: &aun_z80::CompileOptions,
+    release: bool,
+    output_format: OutputFormat,
+    context_mode: bool,
+    out_dir: &Path,
+    stem: &str,
+) -> ExitCode {
+    let dialect = match output_format {
+        OutputFormat::ElfS => aun_aarch64::AsmDialect::Elf,
+        OutputFormat::DarwinS | OutputFormat::Bin => aun_aarch64::AsmDialect::Darwin,
+        other => {
+            eprintln!(
+                "error: unsupported `--format {:?}` for `aarch64` (expected `darwin-s` or `elf-s`)",
+                other
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    let state_model = if context_mode {
+        aun_aarch64::StateModel::Context
+    } else {
+        aun_aarch64::StateModel::StaticBss
+    };
+    let a64_opts = aun_aarch64::CompileOptions {
+        release,
+        dialect,
+        state_model,
+        module_name: stem.to_string(),
+        check_overflow: opts.check_overflow,
+        check_bounds: opts.check_bounds,
+        check_transitions: opts.check_transitions,
+        check_bank: opts.check_bank,
+        check_asserts: opts.check_asserts,
+        check_range: opts.check_range,
+    };
+    let out = match aun_aarch64::compile_aarch64(program, a64_opts) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Err(e) = ensure_out_dir(out_dir) {
+        eprintln!("error: {e}");
+        return ExitCode::FAILURE;
+    }
+    let asm_path = out_dir.join(format!("{stem}.s"));
+    let hdr_path = out_dir.join(format!("{stem}.h"));
+    if let Err(e) = write_output_file(&asm_path, out.asm_listing.as_bytes()) {
+        eprintln!("error: {e}");
+        return ExitCode::FAILURE;
+    }
+    if let Err(e) = write_output_file(&hdr_path, out.c_header.as_bytes()) {
+        eprintln!("error: {e}");
+        return ExitCode::FAILURE;
+    }
+    println!(
+        "built aarch64({:?}, {:?}, {:?}): {}, {} ({} B state, {} B max stack)",
+        out.variant,
+        out.dialect,
+        out.state_model,
+        asm_path.display(),
+        hdr_path.display(),
+        out.state_size_bytes,
         out.max_stack_bytes,
     );
     ExitCode::SUCCESS
@@ -1312,6 +1394,15 @@ pub(crate) fn cmd_build(args: &[String]) -> ExitCode {
             &program,
             &parsed.opts,
             parsed.release,
+            &parsed.out_dir,
+            stem,
+        ),
+        aun_ir::TargetArch::Aarch64 => build_aarch64(
+            &program,
+            &parsed.opts,
+            parsed.release,
+            parsed.output_format,
+            parsed.context_mode,
             &parsed.out_dir,
             stem,
         ),

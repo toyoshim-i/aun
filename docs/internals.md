@@ -6,7 +6,7 @@ category: guide
 ---
 # Aun Compiler Internals
 
-This document describes the internal architecture of the **Aun** (`aun`) compiler toolchain: its 5-layer compilation and optimization pipeline, its target-independent frontend (`aun-front`), MIR optimizer (`aun-ir`), host interpreter (`aun-interp`), shared ELF32 linker (`aun-link`), and detailed backend walkthrough (using `aun-z80` as the reference backend; see the individual backend guides for `aun-mcs51`, `aun-6502`, `aun-65816`, `aun-spc700`, `aun-m68k`, `aun-i8086`, and `aun-arm`).
+This document describes the internal architecture of the **Aun** (`aun`) compiler toolchain: its 5-layer compilation and optimization pipeline, its target-independent frontend (`aun-front`), MIR optimizer (`aun-ir`), host interpreter (`aun-interp`), shared ELF32 linker (`aun-link`), and detailed backend walkthrough (using `aun-z80` as the reference backend; see the individual backend guides for `aun-mcs51`, `aun-6502`, `aun-65816`, `aun-spc700`, `aun-m68k`, `aun-i8086`, `aun-arm`, and `aun-aarch64`).
 
 ---
 

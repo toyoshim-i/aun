@@ -116,6 +116,13 @@ target test_pico2 : arm(cortex_m33) {
 }
 "#,
     },
+    TargetSpec {
+        arch: TargetArch::Aarch64,
+        name: "aarch64_darwin",
+        header: r#"
+target test_aarch64 : aarch64 {}
+"#,
+    },
 ];
 
 fn assert_interp_passes(prog: &aun_ir::IrProgram, label: &str) {
@@ -202,6 +209,14 @@ fn compile_backend(
                 aun_arm::CompileOptions::debug()
             };
             aun_arm::compile_arm(ir, opts).map(|o| o.resident_bin.len())
+        }
+        TargetArch::Aarch64 => {
+            let opts = if release {
+                aun_aarch64::CompileOptions::release()
+            } else {
+                aun_aarch64::CompileOptions::debug()
+            };
+            aun_aarch64::compile_aarch64(ir, opts).map(|o| o.asm_listing.len())
         }
     }
 }
