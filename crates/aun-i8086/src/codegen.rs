@@ -661,6 +661,22 @@ impl<'a> Codegen<'a> {
                     let _ = writeln!(self.asm, "    mov ax, ds\n    mov es, ax");
                 }
             }
+            IrInst::MemFill {
+                dst_addr,
+                elem_size,
+                count,
+            } => {
+                if *count > 1 && *elem_size > 0 {
+                    let total = elem_size.wrapping_mul(*count - 1);
+                    let d_ptr = self.val_addr(fid, *dst_addr);
+                    let lp = self.fresh_lbl("mfill");
+                    let _ = writeln!(
+                        self.asm,
+                        "    mov si, [0x{d_ptr:04X}]\n    mov di, si\n    add di, 0x{:04X}\n    mov cx, 0x{total:04X}\n{lp}:\n    mov al, [si]\n    mov [di], al\n    inc si\n    inc di\n    dec cx\n    jnz {lp}",
+                        *elem_size
+                    );
+                }
+            }
             IrInst::BinOp {
                 dst,
                 op,

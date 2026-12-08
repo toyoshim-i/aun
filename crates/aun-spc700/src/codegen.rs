@@ -479,6 +479,30 @@ impl<'a> Codegen<'a> {
                 self.used_helpers.insert("memcpy");
                 let _ = writeln!(self.asm, "    call !__aun_memcpy");
             }
+            IrInst::MemFill {
+                dst_addr,
+                elem_size,
+                count,
+            } => {
+                if *count > 1 && *elem_size > 0 {
+                    let total = elem_size.wrapping_mul(*count - 1);
+                    let dp = self.val_addr(fid, *dst_addr);
+                    self.emit_copy_bytes(DP_PTR1 as u16, dp, 2);
+                    let _ = writeln!(
+                        self.asm,
+                        "    clrc\n    mov a, {}\n    adc a, #${:02X}\n    mov ${:02X}, a\n    mov a, {}\n    adc a, #${:02X}\n    mov ${:02X}, a",
+                        addr_fmt(dp),
+                        (*elem_size & 0xFF) as u8,
+                        DP_PTR0,
+                        addr_fmt(dp + 1),
+                        (*elem_size >> 8) as u8,
+                        DP_PTR0 + 1
+                    );
+                    self.emit_store_u16_imm(DP_TMP0 as u16, total);
+                    self.used_helpers.insert("memcpy");
+                    let _ = writeln!(self.asm, "    call !__aun_memcpy");
+                }
+            }
             IrInst::UnOp {
                 dst, op, ty, val, ..
             } => {

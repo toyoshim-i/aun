@@ -96,10 +96,10 @@ pub fn compute_layout(program: &aun_ir::pipeline::PreparedIr) -> Result<LayoutAa
         }
     }
 
-    // 1. Place globals (const -> .rodata, mutable static -> relative offset in __aun_ram).
-    let mut ram_cur = 0u32;
+    // 1. Validate globals and classify ROM vs mutable RAM globals (small scalars vs large arrays).
     let mut global_locs = HashMap::new();
-    let mut ram_inits = Vec::new();
+    let mut small_ram_globals: Vec<(usize, u32)> = Vec::new();
+    let mut large_ram_globals: Vec<(usize, u32)> = Vec::new();
     for (idx, g) in program.globals.iter().enumerate() {
         if g.fixed_addr.is_some() {
             return Err(format!(
@@ -110,21 +110,17 @@ pub fn compute_layout(program: &aun_ir::pipeline::PreparedIr) -> Result<LayoutAa
         let sz = type_size(program, &g.ty).max(1) as u32;
         if g.in_rom || !g.mutable {
             global_locs.insert(idx, GlobalLoc::Rom(idx));
+        } else if sz <= 64 {
+            small_ram_globals.push((idx, sz));
         } else {
-            let align = align_for_size(sz);
-            let off = align_up(ram_cur, align);
-            global_locs.insert(idx, GlobalLoc::Ram(off));
-            let bytes = eval_init_bytes_le(program, g);
-            if !is_zero_bytes(&bytes) {
-                ram_inits.push((off, bytes));
-            }
-            ram_cur = off + sz;
+            large_ram_globals.push((idx, sz));
         }
     }
-    let globals_end = align_up(ram_cur, 8);
 
-    // 2. Reserve static aggregate return buffer if any function returns a non-register-sized value.
-    let mut frame_cur = globals_end;
+    // 2. Reserve static aggregate return buffer at offset 0 if needed, followed immediately by
+    //    Uchiguri local/SSA frames so hot local loads/stores hit `[x19, #imm12]` directly instead
+    //    of being pushed past large `static mut` arrays.
+    let mut frame_cur = 0u32;
     let max_ret_buf_sz: u32 = program
         .functions
         .iter()
@@ -233,9 +229,29 @@ pub fn compute_layout(program: &aun_ir::pipeline::PreparedIr) -> Result<LayoutAa
         }
     }
 
+    // 5. Place small scalar mutable globals right after the Uchiguri frame (so they also fit in
+    //    `[x19, #imm12]`), then large mutable arrays after them.
+    let mut ram_cur = align_up(frame_peak, 8);
+    let mut ram_inits = Vec::new();
+    for (idx, sz) in small_ram_globals
+        .into_iter()
+        .chain(large_ram_globals.into_iter())
+    {
+        let g = &program.globals[idx];
+        let align = align_for_size(sz);
+        let off = align_up(ram_cur, align);
+        global_locs.insert(idx, GlobalLoc::Ram(off));
+        let bytes = eval_init_bytes_le(program, g);
+        if !is_zero_bytes(&bytes) {
+            ram_inits.push((off, bytes));
+        }
+        ram_cur = off + sz;
+    }
+    let globals_end = align_up(ram_cur, 8);
+
     // Exported C wrapper pushes 32 bytes (x29, x30, x19, pad) + max internal call depth.
     let max_stack_bytes = 32 + max_call_stack;
-    let total_state_size = align_up(frame_peak.max(16), 16);
+    let total_state_size = align_up(globals_end.max(16), 16);
 
     Ok(LayoutAarch64 {
         variant,

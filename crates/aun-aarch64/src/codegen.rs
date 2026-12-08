@@ -726,9 +726,10 @@ impl<'a> Codegen<'a> {
             } => {
                 let d = self.val_off(fid, *dst);
                 let b = self.val_off(fid, *base);
+                let b_sz = self.val_size(fid, *base);
                 let idx = self.val_off(fid, *index);
                 let idx_sz = self.val_size(fid, *index);
-                self.emit_load_state(0, b, 8, false);
+                self.emit_load_state(0, b, b_sz, false);
                 self.emit_load_state(1, idx, idx_sz, false);
                 // w1 is zero-extended into x1 by 32-bit loads.
                 if *elem_size != 1 {
@@ -745,7 +746,8 @@ impl<'a> Codegen<'a> {
             } => {
                 let d = self.val_off(fid, *dst);
                 let b = self.val_off(fid, *base);
-                self.emit_load_state(0, b, 8, false);
+                let b_sz = self.val_size(fid, *base);
+                self.emit_load_state(0, b, b_sz, false);
                 if *byte_offset != 0 {
                     if *byte_offset <= 4095 {
                         let _ = writeln!(self.asm, "    add x0, x0, #{byte_offset}");
@@ -813,6 +815,35 @@ impl<'a> Codegen<'a> {
                 let _ = writeln!(self.asm, "    sub x2, x2, #1");
                 let _ = writeln!(self.asm, "    b {lp}");
                 let _ = writeln!(self.asm, "{dn}:");
+            }
+            IrInst::MemFill {
+                dst_addr,
+                elem_size,
+                count,
+            } => {
+                if *count > 1 && *elem_size > 0 {
+                    let total = u64::from(*elem_size) * u64::from(*count - 1);
+                    let d = self.val_off(fid, *dst_addr);
+                    self.emit_load_state(1, d, 8, false);
+                    if *elem_size <= 4095 {
+                        let _ = writeln!(self.asm, "    add x0, x1, #{elem_size}");
+                    } else {
+                        self.emit_mov_u64("x0", u64::from(*elem_size));
+                        let _ = writeln!(self.asm, "    add x0, x1, x0");
+                    }
+                    self.emit_mov_u64("x2", total);
+                    let lp = self.fresh_lbl("mfill_lp");
+                    let dn = self.fresh_lbl("mfill_dn");
+                    let _ = writeln!(self.asm, "{lp}:");
+                    let _ = writeln!(self.asm, "    cbz x2, {dn}");
+                    let _ = writeln!(self.asm, "    ldrb w3, [x1, #0]");
+                    let _ = writeln!(self.asm, "    strb w3, [x0, #0]");
+                    let _ = writeln!(self.asm, "    add x0, x0, #1");
+                    let _ = writeln!(self.asm, "    add x1, x1, #1");
+                    let _ = writeln!(self.asm, "    sub x2, x2, #1");
+                    let _ = writeln!(self.asm, "    b {lp}");
+                    let _ = writeln!(self.asm, "{dn}:");
+                }
             }
             IrInst::Cast {
                 dst,

@@ -177,3 +177,88 @@ fn aarch64_e2e_context_mode_multi_instance_isolation() {
         assert_eq!(vm.call(&format!("{prefix}add_accum"), &[ctx_b, 1]), 601);
     }
 }
+
+#[test]
+fn aarch64_e2e_reassoc_shift_memfill_and_uchiguri_offset_zero() {
+    // Regression test for #254 (reassoc_shift on u16 index), #256 (MemFill repeat literals),
+    // and #257 (Uchiguri local frame placed at offset 0 before large static mut arrays).
+    let src = r#"
+        target mac_mod : aarch64 {}
+
+        static mut BIG_BUF: [u8; 32768] = [0u8; 32768];
+        static mut V_PBUF: [u8; 128] = [0u8; 128];
+
+        pub fn fill_and_sum(seed: i32) -> i32 {
+            let mut o: [i32; 8] = [seed; 8];
+            let mut acc: i32 = 0i32;
+            let mut i: u8 = 0u8;
+            while i < 8u8 {
+                acc = acc +% o[i];
+                i = i +% 1u8;
+            }
+            acc
+        }
+
+        pub fn scan_pairs(pbase: u16) -> i32 {
+            let mut si: u8 = 0u8;
+            while si < 8u8 {
+                let idx0: u16 = pbase +% 49u16 +% ((si as u16) << 1u16);
+                let idx1: u16 = pbase +% 50u16 +% ((si as u16) << 1u16);
+                V_PBUF[idx0] = si +% 1u8;
+                V_PBUF[idx1] = (si +% 10u8);
+                si = si +% 1u8;
+            }
+            let mut total: i32 = 0i32;
+            let mut ri: u8 = 0u8;
+            while ri < 8u8 {
+                let dst: u8 = V_PBUF[pbase +% 49u16 +% ((ri as u16) << 1u16)];
+                let dep: i8 = V_PBUF[pbase +% 50u16 +% ((ri as u16) << 1u16)] as i8;
+                total = total +% (dst as i32) +% (dep as i32);
+                ri = ri +% 1u8;
+            }
+            // Touch BIG_BUF so it stays live.
+            BIG_BUF[0] = (total & 0xFFi32) as u8;
+            total
+        }
+    "#;
+
+    let prog = aun_front::compile_str(0, src).expect("front-end compile");
+    let mut opts = CompileOptions::release();
+    opts.dialect = AsmDialect::Darwin;
+    opts.state_model = StateModel::Context;
+    opts.module_name = "reassoc_test".to_string();
+
+    let out = compile_aarch64(&prog, opts).expect("compile_aarch64");
+
+    // #257: `fill_and_sum` only accesses locals (no BIG_BUF), so its body should use direct
+    // `[x19, #imm]` loads/stores with zero `movk x16` large-offset materializations.
+    let fill_start = out
+        .asm_listing
+        .find("__aun_fn_0_fill_and_sum:")
+        .expect("fill_and_sum fn");
+    let fill_end = out.asm_listing[fill_start..]
+        .find("__aun_fn_1_scan_pairs:")
+        .map(|d| fill_start + d)
+        .unwrap_or(out.asm_listing.len());
+    let fill_asm = &out.asm_listing[fill_start..fill_end];
+    assert!(
+        !fill_asm.contains("movk x16"),
+        "Uchiguri locals in fill_and_sum should sit near offset 0 without large-offset movk:\n{fill_asm}"
+    );
+
+    let mut vm = Aarch64Vm::new();
+    vm.load_asm(&out.asm_listing);
+    let ctx = 0x0000_0001_0040_0000u64;
+    vm.poison_region(ctx, u64::from(out.state_size_bytes), 0xA5);
+    vm.call("_aun_state_init", &[ctx]);
+
+    // #256: MemFill repeat literal `[seed; 8]`
+    assert_eq!(vm.call("_fill_and_sum", &[ctx, 123]) as i32, 123 * 8);
+    assert_eq!(
+        vm.call("_fill_and_sum", &[ctx, (-7i32) as u32 as u64]) as i32,
+        -56
+    );
+
+    // #254: sum_{i=0..8} ((i+1) + (i+10)) = 36 + 108 = 144
+    assert_eq!(vm.call("_scan_pairs", &[ctx, 4]) as i32, 144);
+}

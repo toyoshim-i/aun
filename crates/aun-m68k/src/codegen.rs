@@ -529,6 +529,22 @@ impl<'a> Codegen<'a> {
                     );
                 }
             }
+            IrInst::MemFill {
+                dst_addr,
+                elem_size,
+                count,
+            } => {
+                if *count > 1 && *elem_size > 0 {
+                    let total = (*elem_size as u32) * (*count as u32 - 1);
+                    let lbl = self.fresh_lbl("mfill");
+                    self.emit_load_ptr("a0", fid, *dst_addr);
+                    let _ = writeln!(
+                        self.asm,
+                        "    movea.l a0, a1\n    adda.l #${:08X}, a1\n    move.l #${total:08X}, d0\n{lbl}:\n    move.b (a0)+, (a1)+\n    subq.l #1, d0\n    bne.w {lbl}",
+                        *elem_size as u32
+                    );
+                }
+            }
             IrInst::BinOp {
                 dst,
                 op,
