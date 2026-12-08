@@ -145,7 +145,7 @@ pub(super) fn emit_function(
 
     // Pre-collect same-block fused `p = p + k` pointer step updates for `ix_local_slot` / `iy_stepped_slot`.
     let mut fused_ix_step: HashMap<ValueId, i16> = HashMap::new();
-    for cslot in fa.ix_local_slots().chain(fa.iy_stepped_slot) {
+    for cslot in fa.ix_local_slots().chain(fa.iy_stepped_slots()) {
         for (bi, bb) in func.blocks.iter().enumerate() {
             let mut blk_consts: HashMap<ValueId, i64> = HashMap::new();
             let mut blk_ix_loads: HashSet<ValueId> = HashSet::new();

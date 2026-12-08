@@ -639,6 +639,7 @@ pub fn allocate_fn_regs_with_clobbers(
     fn_clobbers: Option<&[RegMask]>,
 ) -> FnRegAlloc {
     let empty_iy = HashMap::new();
+    let empty_iy_stepped = HashSet::new();
     let ix_excluded: HashSet<SlotId> = ix_param_slot.into_iter().collect();
     allocate_fn_regs_full(
         program,
@@ -647,7 +648,7 @@ pub fn allocate_fn_regs_with_clobbers(
         false,
         &[],
         &ix_excluded,
-        None,
+        &empty_iy_stepped,
         fn_clobbers,
         &[],
         &empty_iy,
@@ -664,7 +665,7 @@ pub fn allocate_fn_regs_full(
     reg_p2: bool,
     extra_reg_params: &[(usize, RegLoc)],
     ix_excluded_slots: &HashSet<SlotId>,
-    iy_stepped_slot: Option<SlotId>,
+    iy_stepped_slots: &HashSet<SlotId>,
     fn_clobbers: Option<&[RegMask]>,
     byte_copy_loops: &[crate::analysis::ByteCopyLoop],
     iy_bb_ptrs: &HashMap<usize, ValueId>,
@@ -724,7 +725,7 @@ pub fn allocate_fn_regs_full(
                     }
                 }
                 IrInst::LoadLocal { dst, slot, .. } => {
-                    if ix_excluded_slots.contains(slot) || iy_stepped_slot == Some(*slot) {
+                    if ix_excluded_slots.contains(slot) || iy_stepped_slots.contains(slot) {
                         ix_vals.insert(*dst, 0);
                     }
                     let s = *slot as usize;
@@ -936,7 +937,7 @@ pub fn allocate_fn_regs_full(
                         live.remove(&s);
                     }
                     let ix_iy_clobbers_de = (ix_excluded_slots.contains(slot)
-                        || iy_stepped_slot == Some(*slot))
+                        || iy_stepped_slots.contains(slot))
                         && !ix_step_de_clean.contains(val)
                         && !const_addr_vals.contains(val)
                         && !const_ints.contains_key(val)
@@ -1442,7 +1443,7 @@ pub fn allocate_fn_regs_full(
         let sid = s as SlotId;
         if addr_taken[s]
             || ix_excluded_slots.contains(&sid)
-            || iy_stepped_slot == Some(sid)
+            || iy_stepped_slots.contains(&sid)
             || bcl_slots.contains(&sid)
             || uses[s] == 0
         {

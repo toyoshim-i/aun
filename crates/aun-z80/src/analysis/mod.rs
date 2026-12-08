@@ -163,6 +163,8 @@ pub struct FnAnalysis {
     /// Multi-store loop-carried 2-byte local pointer (e.g. OSR stride pointer) promoted to `IY`
     /// across the whole function when `IX` is already occupied (#124).
     pub iy_stepped_slot: Option<SlotId>,
+    /// Additional disjoint stepped local pointer slots reusing `IY` in separate loops (#251).
+    pub iy_extra_stepped_slots: Vec<SlotId>,
     /// Function-wide multi-block SSA `IndexAddr` promoted to `IY` at its dominating definition.
     pub iy_fn_ptr: Option<ValueId>,
     pub reg_alloc: FnRegAlloc,
@@ -283,6 +285,18 @@ impl FnAnalysis {
     /// Returns `true` when `ix_inner_region` is promoted to `IY` instead of borrowing `IX`.
     pub fn uses_iy_inner_region(&self) -> bool {
         self.ix_inner_region.as_ref().is_some_and(|r| r.use_iy)
+    }
+
+    /// Returns `true` when `slot` is promoted to `IY` as a stepped pointer (primary or extra).
+    pub fn is_iy_stepped_slot(&self, slot: SlotId) -> bool {
+        self.iy_stepped_slot == Some(slot) || self.iy_extra_stepped_slots.contains(&slot)
+    }
+
+    /// Iterates over all stepped local pointer slots promoted to `IY` (primary + disjoint extras).
+    pub fn iy_stepped_slots(&self) -> impl Iterator<Item = SlotId> + '_ {
+        self.iy_stepped_slot
+            .into_iter()
+            .chain(self.iy_extra_stepped_slots.iter().copied())
     }
 
     /// Returns `true` when this function uses `IY` and must save/restore it.
@@ -784,6 +798,7 @@ impl ProgramAnalysis {
                 iy_bb_ptrs,
                 iy_local_slot: None,
                 iy_stepped_slot: None,
+                iy_extra_stepped_slots: Vec::new(),
                 iy_fn_ptr: None,
                 reg_alloc: regalloc::FnRegAlloc::default(),
                 escaped_locals,
@@ -1088,6 +1103,7 @@ impl ProgramAnalysis {
                 fns[i].iy_bb_ptrs.clear();
                 fns[i].iy_local_slot = None;
                 fns[i].iy_stepped_slot = None;
+                fns[i].iy_extra_stepped_slots.clear();
                 continue;
             }
             let ix_slots_set: HashSet<SlotId> = fns[i]
@@ -1096,7 +1112,7 @@ impl ProgramAnalysis {
                 .chain(fns[i].ix_local_slots())
                 .collect();
             if fns[i].uses_ix()
-                && let Some(stepped) = detect_iy_stepped_slot(
+                && let Some((stepped, extras)) = detect_iy_stepped_slot(
                     program,
                     func,
                     &fns[i].byte_copy_loops,
@@ -1106,6 +1122,7 @@ impl ProgramAnalysis {
                 )
             {
                 fns[i].iy_stepped_slot = Some(stepped);
+                fns[i].iy_extra_stepped_slots = extras;
                 fns[i].iy_bb_ptrs.clear();
                 fns[i].iy_local_slot = None;
                 continue;
@@ -1306,6 +1323,7 @@ impl ProgramAnalysis {
                 continue;
             }
             let ix_excluded = fns[i].ix_excluded_slots();
+            let iy_stepped_set: HashSet<SlotId> = fns[i].iy_stepped_slots().collect();
             fns[i].reg_alloc = regalloc::allocate_fn_regs_full(
                 program,
                 func,
@@ -1313,7 +1331,7 @@ impl ProgramAnalysis {
                 fns[i].uses_reg_param2,
                 &fns[i].extra_reg_params,
                 &ix_excluded,
-                fns[i].iy_stepped_slot,
+                &iy_stepped_set,
                 None,
                 &fns[i].byte_copy_loops,
                 &fns[i].iy_bb_ptrs,
@@ -1329,6 +1347,7 @@ impl ProgramAnalysis {
                     continue;
                 }
                 let ix_excluded = fns[i].ix_excluded_slots();
+                let iy_stepped_set: HashSet<SlotId> = fns[i].iy_stepped_slots().collect();
                 fns[i].reg_alloc = regalloc::allocate_fn_regs_full(
                     program,
                     func,
@@ -1336,7 +1355,7 @@ impl ProgramAnalysis {
                     fns[i].uses_reg_param2,
                     &fns[i].extra_reg_params,
                     &ix_excluded,
-                    fns[i].iy_stepped_slot,
+                    &iy_stepped_set,
                     Some(&fn_clobbers),
                     &fns[i].byte_copy_loops,
                     &fns[i].iy_bb_ptrs,

@@ -193,3 +193,73 @@ fn issue250_disjoint_loops_reuse_ix_local_slots() {
         out.asm_listing
     );
 }
+
+#[test]
+fn issue251_disjoint_loops_reuse_iy_stepped_slots() {
+    let src = r#"
+        struct PairA { x: u8, y: u8, vx: u8, vy: u8, tag: u8 }
+        struct PairB { x: u8, y: u8, dx: u8, dy: u8, mask: u8 }
+        static mut A1: [PairA; 4] = [PairA { x: 1u8, y: 2u8, vx: 1u8, vy: 2u8, tag: 3u8 }; 4];
+        static mut B1: [PairB; 4] = [PairB { x: 4u8, y: 5u8, dx: 2u8, dy: 1u8, mask: 7u8 }; 4];
+        static mut A2: [PairA; 3] = [PairA { x: 3u8, y: 4u8, vx: 2u8, vy: 1u8, tag: 5u8 }; 3];
+        static mut B2: [PairB; 3] = [PairB { x: 6u8, y: 7u8, dx: 1u8, dy: 2u8, mask: 9u8 }; 3];
+
+        pub fn step_two_pairs() -> u8 {
+            let mut sum: u8 = 0u8;
+            for i in 0u8..4u8 {
+                let a = &mut A1[i];
+                let b = &mut B1[i];
+                a.x = a.x +% a.vx +% b.dx;
+                a.y = a.y +% a.vy +% b.dy;
+                b.x = b.x +% b.dx +% a.tag;
+                b.y = b.y +% b.dy +% b.mask;
+                sum = sum +% a.x +% b.y;
+            }
+            for j in 0u8..3u8 {
+                let a = &mut A2[j];
+                let b = &mut B2[j];
+                a.x = a.x +% a.vx +% b.dx;
+                a.y = a.y +% a.vy +% b.dy;
+                b.x = b.x +% b.dx +% a.tag;
+                b.y = b.y +% b.dy +% b.mask;
+                sum = sum +% a.x +% b.y;
+            }
+            sum
+        }
+    "#;
+    let raw_prog = aun_front::compile_str(0, src).expect("should compile");
+    let mut prog = raw_prog.clone();
+    aun_ir::opt::optimize_program(&mut prog);
+    crate::loop_opt::optimize_z80_program(&mut prog, true);
+    let an = ProgramAnalysis::analyze(&prog);
+    let idx = prog
+        .functions
+        .iter()
+        .position(|f| f.name == "step_two_pairs")
+        .unwrap();
+    assert!(
+        an.fns[idx].ix_local_slot.is_some() && !an.fns[idx].ix_extra_local_slots.is_empty(),
+        "expected disjoint loops to reuse IX: primary={:?}, extras={:?}",
+        an.fns[idx].ix_local_slot,
+        an.fns[idx].ix_extra_local_slots
+    );
+    assert!(
+        an.fns[idx].iy_stepped_slot.is_some() && !an.fns[idx].iy_extra_stepped_slots.is_empty(),
+        "expected disjoint loops to reuse IY via iy_extra_stepped_slots: primary={:?}, extras={:?}",
+        an.fns[idx].iy_stepped_slot,
+        an.fns[idx].iy_extra_stepped_slots
+    );
+    let out = crate::compile_z80_with_options(&raw_prog, &[], crate::CompileOptions::release())
+        .expect("release compile should succeed");
+    assert!(
+        out.asm_listing.matches("ld iy,").count() >= 2,
+        "expected both loops to initialize IY:\n{}",
+        out.asm_listing
+    );
+    assert_eq!(
+        out.asm_listing.matches("push iy").count(),
+        1,
+        "expected single push iy per function:\n{}",
+        out.asm_listing
+    );
+}

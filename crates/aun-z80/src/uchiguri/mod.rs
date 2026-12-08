@@ -1095,7 +1095,7 @@ fn color_fn_locals(
         let sz = program.type_size(&local.ty).max(1);
         if fa.is_ix_slot(s as SlotId)
             || fa.iy_local_slot.is_some_and(|(is, _)| is == s as SlotId)
-            || fa.iy_stepped_slot == Some(s as SlotId)
+            || fa.is_iy_stepped_slot(s as SlotId)
             || fa.is_ix_alias_slot(s as SlotId)
             || fa.reg_alloc.slot_reg(s as SlotId).is_some()
             || fa.remat_global_slots.contains_key(&(s as SlotId))

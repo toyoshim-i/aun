@@ -381,7 +381,7 @@ impl<'a> EmitCtx<'a> {
             }
             IrInst::LoadLocal { dst, slot, ty } => {
                 if self.fa.iy_local_slot.is_some_and(|(s, _)| s == *slot)
-                    || self.fa.iy_stepped_slot == Some(*slot)
+                    || self.fa.is_iy_stepped_slot(*slot)
                 {
                     self.iy_addrs.insert(*dst, 0);
                     return Ok(());
@@ -612,9 +612,9 @@ impl<'a> EmitCtx<'a> {
                 {
                     return Ok(());
                 }
-                if self.fa.is_ix_local_slot(*slot) || self.fa.iy_stepped_slot == Some(*slot) {
+                if self.fa.is_ix_local_slot(*slot) || self.fa.is_iy_stepped_slot(*slot) {
                     let use_iy =
-                        self.fa.iy_stepped_slot == Some(*slot) || self.fa.uses_iy_inner_region();
+                        self.fa.is_iy_stepped_slot(*slot) || self.fa.uses_iy_inner_region();
                     if !use_iy
                         && let Some(ref reg) = self.fa.ix_inner_region
                         && matches!(

@@ -229,7 +229,7 @@ pub(super) fn detect_scan_loops(
         if (ps_idx < escaped.len() && escaped[ps_idx])
             || fa.reg_alloc.slot_reg(ptr_slot).is_some()
             || fa.ix_param_slot == Some(ptr_slot)
-            || fa.iy_stepped_slot == Some(ptr_slot)
+            || fa.is_iy_stepped_slot(ptr_slot)
         {
             continue;
         }

@@ -313,7 +313,7 @@ pub(super) fn detect_iy_stepped_slot(
     ix_slots: &HashSet<SlotId>,
     ix_param_alias_slots: &HashMap<SlotId, i8>,
     ix_static_elem: Option<&IxStaticElem>,
-) -> Option<SlotId> {
+) -> Option<(SlotId, Vec<SlotId>)> {
     if func.blocks.len() < 2 {
         return None;
     }
@@ -333,7 +333,7 @@ pub(super) fn detect_iy_stepped_slot(
         .count();
     let iy_save_overhead = 2 + 2 * num_returns;
 
-    let mut best: Option<((bool, usize), SlotId)> = None;
+    let mut cands: Vec<((bool, usize), SlotId)> = Vec::new();
     for s in func.param_count..func.locals.len() {
         let local = &func.locals[s];
         let cslot = s as SlotId;
@@ -555,12 +555,32 @@ pub(super) fn detect_iy_stepped_slot(
             && !is_scan_loop_ptr_slot(program, func, &cfg, cslot)
         {
             let rank = (has_nonzero_field, score);
-            if best.is_none_or(|(br, _)| rank > br) {
-                best = Some((rank, cslot));
+            cands.push((rank, cslot));
+        }
+    }
+    if cands.is_empty() {
+        return None;
+    }
+    cands.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let (_, best_slot) = cands.remove(0);
+    let mut extra_slots: Vec<SlotId> = Vec::new();
+    if !cands.is_empty() {
+        // Greedily reuse `IY` for additional stepped pointer slots whose block occupancy
+        // is strictly disjoint from all already-selected `IY` slots (#251, #252).
+        let cand_slot_set: HashSet<SlotId> = std::iter::once(best_slot)
+            .chain(cands.iter().map(|&(_, s)| s))
+            .collect();
+        let slot_live = aun_ir::cfg::LocalSlotLiveness::compute(&cfg, func, &cand_slot_set);
+        let mut used_blocks = slot_live.active_blocks(best_slot);
+        for (_, cand_slot) in cands {
+            let cand_bbs = slot_live.active_blocks(cand_slot);
+            if cand_bbs.is_disjoint(&used_blocks) {
+                used_blocks.extend(cand_bbs);
+                extra_slots.push(cand_slot);
             }
         }
     }
-    best.map(|(_, s)| s)
+    Some((best_slot, extra_slots))
 }
 
 /// Promotes a single multi-block SSA `IndexAddr` (`elem_size > 1`, not already IX-promoted)
