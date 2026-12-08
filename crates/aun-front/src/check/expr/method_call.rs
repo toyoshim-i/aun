@@ -914,11 +914,21 @@ impl<'a> FnLowerer<'a> {
                         return Some((0, IrType::Unit));
                     }
                     if method == "addr" && args.is_empty() {
-                        return Some((rval, IrType::Int(IntType::U16)));
+                        let ptr_int = if self.checker.program.data_layout().pointer_bytes == 4 {
+                            IntType::U32
+                        } else {
+                            IntType::U16
+                        };
+                        return Some((rval, IrType::Int(ptr_int)));
                     }
                 }
                 if matches!(rty, IrType::FnPtr(_)) && method == "addr" && args.is_empty() {
-                    return Some((rval, IrType::Int(IntType::U16)));
+                    let ptr_int = if self.checker.program.data_layout().pointer_bytes == 4 {
+                        IntType::U32
+                    } else {
+                        IntType::U16
+                    };
+                    return Some((rval, IrType::Int(ptr_int)));
                 }
                 self.checker.error(
                     format!("unknown method `{method}` on type `{rty:?}`"),

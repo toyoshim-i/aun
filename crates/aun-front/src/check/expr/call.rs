@@ -472,6 +472,8 @@ impl<'a> FnLowerer<'a> {
                             | "mem_read_u8_volatile"
                             | "mem_read_u16"
                             | "mem_read_u16_volatile"
+                            | "mem_read_u32"
+                            | "mem_read_u32_volatile"
                     ) {
                         if self.unsafe_depth == 0 {
                             self.checker.error(
@@ -482,24 +484,31 @@ impl<'a> FnLowerer<'a> {
                             );
                         }
                         let volatile = name.ends_with("_volatile");
-                        let read_ty = if name.starts_with("mem_read_u16") {
+                        let read_ty = if name.starts_with("mem_read_u32") {
+                            IrType::Int(IntType::U32)
+                        } else if name.starts_with("mem_read_u16") {
                             IrType::Int(IntType::U16)
                         } else {
                             IrType::Int(IntType::U8)
                         };
+                        let ptr_int = if self.checker.program.data_layout().pointer_bytes == 4 {
+                            IntType::U32
+                        } else {
+                            IntType::U16
+                        };
                         if args.len() != 1 {
+                            let ptr_name = if ptr_int == IntType::U32 {
+                                "u32"
+                            } else {
+                                "u16"
+                            };
                             self.checker.error(
-                                format!("`{name}` expects 1 argument (addr: u16)"),
+                                format!("`{name}` expects 1 argument (addr: {ptr_name})"),
                                 expr.span,
                             );
                             return None;
                         }
-                        let ptr_ty =
-                            IrType::Int(if self.checker.program.data_layout().pointer_bytes == 4 {
-                                IntType::U32
-                            } else {
-                                IntType::U16
-                            });
+                        let ptr_ty = IrType::Int(ptr_int);
                         let (a, _) = self.lower_expr(&args[0], Some(&ptr_ty))?;
                         let dst = self.fresh_val();
                         self.emit(IrInst::LoadPtr {
@@ -516,6 +525,8 @@ impl<'a> FnLowerer<'a> {
                             | "mem_write_u8_volatile"
                             | "mem_write_u16"
                             | "mem_write_u16_volatile"
+                            | "mem_write_u32"
+                            | "mem_write_u32_volatile"
                     ) {
                         if self.unsafe_depth == 0 {
                             self.checker.error(
@@ -526,24 +537,31 @@ impl<'a> FnLowerer<'a> {
                             );
                         }
                         let volatile = name.ends_with("_volatile");
-                        let val_ty = if name.starts_with("mem_write_u16") {
+                        let val_ty = if name.starts_with("mem_write_u32") {
+                            IrType::Int(IntType::U32)
+                        } else if name.starts_with("mem_write_u16") {
                             IrType::Int(IntType::U16)
                         } else {
                             IrType::Int(IntType::U8)
                         };
+                        let ptr_int = if self.checker.program.data_layout().pointer_bytes == 4 {
+                            IntType::U32
+                        } else {
+                            IntType::U16
+                        };
                         if args.len() != 2 {
+                            let ptr_name = if ptr_int == IntType::U32 {
+                                "u32"
+                            } else {
+                                "u16"
+                            };
                             self.checker.error(
-                                format!("`{name}` expects 2 arguments (addr: u16, val)"),
+                                format!("`{name}` expects 2 arguments (addr: {ptr_name}, val)"),
                                 expr.span,
                             );
                             return None;
                         }
-                        let ptr_ty =
-                            IrType::Int(if self.checker.program.data_layout().pointer_bytes == 4 {
-                                IntType::U32
-                            } else {
-                                IntType::U16
-                            });
+                        let ptr_ty = IrType::Int(ptr_int);
                         let (a, _) = self.lower_expr(&args[0], Some(&ptr_ty))?;
                         let (v, _) = self.lower_expr(&args[1], Some(&val_ty))?;
                         self.emit(IrInst::StorePtr {
@@ -562,6 +580,12 @@ impl<'a> FnLowerer<'a> {
                             );
                             return None;
                         }
+                        let ptr_int = if self.checker.program.data_layout().pointer_bytes == 4 {
+                            IntType::U32
+                        } else {
+                            IntType::U16
+                        };
+                        let ptr_ty = IrType::Int(ptr_int);
                         if let ExprKind::Ident(ref fname) = args[0].kind
                             && self.lookup_var(fname).is_none()
                             && !self.checker.global_ids.contains_key(fname)
@@ -577,7 +601,7 @@ impl<'a> FnLowerer<'a> {
                                 {
                                     self.emit(IrInst::ConstInt {
                                         dst,
-                                        ty: IrType::Int(IntType::U16),
+                                        ty: ptr_ty.clone(),
                                         val: fixed as i64,
                                     });
                                 } else {
@@ -592,10 +616,10 @@ impl<'a> FnLowerer<'a> {
                                     target: IrFnTarget::Fn(sig.id),
                                 });
                             }
-                            return Some((dst, IrType::Int(IntType::U16)));
+                            return Some((dst, ptr_ty));
                         }
                         let (addr, _, _) = self.lower_lvalue(&args[0])?;
-                        return Some((addr, IrType::Int(IntType::U16)));
+                        return Some((addr, ptr_ty));
                     }
                     if name == "call_u16" {
                         if self.unsafe_depth == 0 {
@@ -690,18 +714,34 @@ impl<'a> FnLowerer<'a> {
                                 expr.span,
                             );
                         }
+                        let ptr_int = if self.checker.program.data_layout().pointer_bytes == 4 {
+                            IntType::U32
+                        } else {
+                            IntType::U16
+                        };
+                        let ptr_name = if ptr_int == IntType::U32 {
+                            "u32"
+                        } else {
+                            "u16"
+                        };
                         if args.len() != 1 {
                             self.checker.error(
-                                format!("`{}::from_raw` expects 1 `u16` address argument", segs[0]),
+                                format!(
+                                    "`{}::from_raw` expects 1 `{ptr_name}` address argument",
+                                    segs[0]
+                                ),
                                 expr.span,
                             );
                             return None;
                         }
-                        let u16t = IrType::Int(IntType::U16);
-                        let (av, at) = self.lower_expr(&args[0], Some(&u16t))?;
-                        if at != u16t {
+                        let ptr_ty = IrType::Int(ptr_int);
+                        let (av, at) = self.lower_expr(&args[0], Some(&ptr_ty))?;
+                        if at != ptr_ty {
                             self.checker.error(
-                                format!("`{}::from_raw` expects `u16`, found `{at:?}`", segs[0]),
+                                format!(
+                                    "`{}::from_raw` expects `{ptr_name}`, found `{at:?}`",
+                                    segs[0]
+                                ),
                                 args[0].span,
                             );
                             return None;
