@@ -871,6 +871,14 @@ fn compute_fn_placements(
         .collect()
 }
 
+fn has_inline_asm(f: &IrFunction) -> bool {
+    f.blocks.iter().any(|bb| {
+        bb.insts
+            .iter()
+            .any(|inst| matches!(inst, IrInst::InlineAsm { .. }))
+    })
+}
+
 fn is_callee_basically_inlineable(
     program: &IrProgram,
     callee: &IrFunction,
@@ -878,9 +886,12 @@ fn is_callee_basically_inlineable(
     machine_fns: &HashSet<u32>,
     isr_roots: &HashSet<u32>,
 ) -> bool {
+    let pub_hot_leaf_ok = (callee.is_hot || has_inline_asm(callee))
+        && is_leaf_fn(callee)
+        && fn_inst_cost(callee) <= 24;
     !(callee.blocks.is_empty()
         || callee.inline_hint == InlineHint::Never
-        || (callee.is_pub && callee.inline_hint != InlineHint::Always)
+        || (callee.is_pub && callee.inline_hint != InlineHint::Always && !pub_hot_leaf_ok)
         || callee.export_name.is_some()
         || callee.name == "main"
         || callee.is_test
@@ -991,8 +1002,22 @@ fn should_inline_site(
     let caller_goal = program.fn_opt_goal(caller.id);
     let caller_cost = fn_inst_cost(caller);
     let is_explicit_always = callee.inline_hint == InlineHint::Always && callee_cost <= 256;
-    let is_tiny_leaf =
-        call_count >= 1 && callee_is_leaf && callee_cost <= policy.max_tiny_leaf_insts;
+    // Small leaf / asm!-wrapper helpers (including `pub fn` helpers like `sat16` or
+    // `mac_shr28_i32`) should always inline into hot Speed callers (#280): the inline body
+    // is comparable to call setup and avoids caller-saved register spill cascades even in
+    // large hot callers.
+    let is_hot_small_leaf = is_hot_site
+        && caller_goal == OptGoal::Speed
+        && !caller_in_overlay
+        && callee_is_leaf
+        && callee_cost <= 24;
+    if callee.is_pub && !is_explicit_always && !is_hot_small_leaf {
+        return false;
+    }
+    let is_tiny_leaf = !callee.is_pub
+        && call_count >= 1
+        && callee_is_leaf
+        && callee_cost <= policy.max_tiny_leaf_insts;
     if caller_in_overlay
         && callee_placement == FnPlacement::Resident
         && !is_tiny_leaf
@@ -1006,7 +1031,7 @@ fn should_inline_site(
     } else {
         policy.max_single_caller_insts
     };
-    let is_single_caller = call_count == 1 && callee_cost <= single_limit;
+    let is_single_caller = !callee.is_pub && call_count == 1 && callee_cost <= single_limit;
     let hot_dup_sites = if hot_call_count == call_count {
         hot_call_count.saturating_sub(1)
     } else {
@@ -1058,6 +1083,7 @@ fn should_inline_site(
         && ((call_count == 2 && callee_cost <= 12 && estimate_callee_z80_bytes(callee) <= 10)
             || (call_count == 3 && callee_cost <= 8 && estimate_callee_z80_bytes(callee) <= 7));
     if !is_explicit_always
+        && !is_hot_small_leaf
         && !is_single_caller
         && !is_tiny_leaf
         && !is_size_neutral_small
@@ -1071,6 +1097,7 @@ fn should_inline_site(
         policy.max_caller_insts_after_inline
     };
     if !is_explicit_always
+        && !is_hot_small_leaf
         && (!is_single_caller || callee_cost > policy.max_single_caller_insts)
         && caller_cost + callee_cost > caller_limit
     {

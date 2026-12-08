@@ -1884,3 +1884,143 @@ fn issue249_inlines_same_overlay_always_and_blocks_cross_overlay() {
     );
     verify::verify_program(&prog).expect("MIR must verify");
 }
+
+#[test]
+fn issue280_inlines_pub_asm_leaf_into_hot_speed_caller_only() {
+    let i32t = IrType::Int(IntType::I32);
+    // 0: pub fn sat16_asm(x: i32) -> i32 (1-insn asm! wrapper)
+    let sat16 = make_test_fn(
+        0,
+        "sat16_asm",
+        true,
+        1,
+        vec![LocalSlot {
+            id: 0,
+            name: "x".into(),
+            ty: i32t.clone(),
+            mutable: false,
+        }],
+        i32t.clone(),
+        vec![BasicBlock {
+            id: 0,
+            insts: vec![
+                IrInst::LoadLocal {
+                    dst: 0,
+                    slot: 0,
+                    ty: i32t.clone(),
+                },
+                IrInst::InlineAsm {
+                    template: "ssat r0, #16, r0".into(),
+                    inputs: vec![("r0".into(), 0, i32t.clone())],
+                    outputs: vec![],
+                    dst: Some(("r0".into(), 1, i32t.clone())),
+                    clobbers: Some(vec!["r0".into()]),
+                },
+            ],
+            term: Terminator::Return(Some(1)),
+        }],
+        2,
+    );
+
+    // 1: #[hot] pub fn hot_caller(x: i32) -> i32
+    let mut hot_caller = make_test_fn(
+        1,
+        "hot_caller",
+        true,
+        1,
+        vec![LocalSlot {
+            id: 0,
+            name: "x".into(),
+            ty: i32t.clone(),
+            mutable: false,
+        }],
+        i32t.clone(),
+        vec![BasicBlock {
+            id: 0,
+            insts: vec![
+                IrInst::LoadLocal {
+                    dst: 0,
+                    slot: 0,
+                    ty: i32t.clone(),
+                },
+                IrInst::Call {
+                    dst: Some(1),
+                    func: 0,
+                    args: vec![0],
+                },
+            ],
+            term: Terminator::Return(Some(1)),
+        }],
+        2,
+    );
+    hot_caller.is_hot = true;
+
+    // 2: cold pub fn cold_caller(x: i32) -> i32
+    let cold_caller = make_test_fn(
+        2,
+        "cold_caller",
+        true,
+        1,
+        vec![LocalSlot {
+            id: 0,
+            name: "x".into(),
+            ty: i32t.clone(),
+            mutable: false,
+        }],
+        i32t.clone(),
+        vec![BasicBlock {
+            id: 0,
+            insts: vec![
+                IrInst::LoadLocal {
+                    dst: 0,
+                    slot: 0,
+                    ty: i32t.clone(),
+                },
+                IrInst::Call {
+                    dst: Some(1),
+                    func: 0,
+                    args: vec![0],
+                },
+            ],
+            term: Terminator::Return(Some(1)),
+        }],
+        2,
+    );
+
+    let mut prog = IrProgram {
+        opt_goal: OptGoal::Size,
+        functions: vec![sat16, hot_caller, cold_caller],
+        ..Default::default()
+    };
+    prog.fn_opt_goals.insert(1, OptGoal::Speed);
+
+    inline_functions(&mut prog, &OptConfig::default());
+
+    let hot_has_call = prog.functions[1]
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .any(|i| matches!(i, IrInst::Call { .. }));
+    let hot_has_asm = prog.functions[1]
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .any(|i| matches!(i, IrInst::InlineAsm { .. }));
+    let cold_has_call = prog.functions[2]
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .any(|i| matches!(i, IrInst::Call { .. }));
+
+    assert!(!hot_has_call, "hot_caller must inline pub asm! leaf");
+    assert!(hot_has_asm, "hot_caller must contain inlined InlineAsm");
+    assert!(
+        cold_has_call,
+        "cold OptGoal::Size caller must not inline pub leaf"
+    );
+    assert!(
+        !prog.functions[0].blocks.is_empty(),
+        "pub callee must remain intact for external callers"
+    );
+    verify::verify_program(&prog).expect("MIR must verify");
+}
