@@ -285,6 +285,22 @@ impl Checker {
             }
             TypeExpr::Array { elem, len } => {
                 let elem_ty = self.resolve_type(elem, span, false);
+                let elem_sz = u64::from(self.program.type_size_u32(&elem_ty));
+                let total_bytes = elem_sz.saturating_mul(u64::from(*len));
+                let ptr_bytes = self.program.data_layout().pointer_bytes;
+                if ptr_bytes <= 2 && total_bytes > u64::from(u16::MAX) {
+                    self.error(
+                        format!(
+                            "array size {total_bytes} bytes exceeds 65535-byte limit on 16-bit target"
+                        ),
+                        span,
+                    );
+                } else if total_bytes > u64::from(u32::MAX) {
+                    self.error(
+                        format!("array size {total_bytes} bytes exceeds 4 GiB limit"),
+                        span,
+                    );
+                }
                 IrType::Array {
                     elem: Box::new(elem_ty),
                     len: *len,

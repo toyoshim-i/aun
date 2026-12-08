@@ -883,7 +883,7 @@ impl FnLowerer<'_> {
                     mutable: true,
                     inner: Box::new(IrType::Array {
                         elem: Box::new(IrType::Int(IntType::U8)),
-                        len: u16::from(digits),
+                        len: u32::from(digits),
                     }),
                 };
                 let (v, t) = self.lower_expr(&args[0], Some(&ty))?;
@@ -1207,7 +1207,7 @@ impl FnLowerer<'_> {
     ) -> Option<(ValueId, IrType)> {
         let raw_ty = IrType::Array {
             elem: Box::new(IrType::Int(IntType::U8)),
-            len: u16::from(digits).div_ceil(2),
+            len: u32::from(digits).div_ceil(2),
         };
         let expected = IrType::Ref {
             mutable: false,

@@ -479,9 +479,9 @@ impl<'a> Codegen<'a> {
         self.emit_mov_u64("x2", u64::from(self.layout.total_state_size));
         let _ = writeln!(self.asm, "{zero_lp}:");
         let _ = writeln!(self.asm, "    cbz x2, {zero_dn}");
-        let _ = writeln!(self.asm, "    strb wzr, [x1, #0]");
-        let _ = writeln!(self.asm, "    add x1, x1, #1");
-        let _ = writeln!(self.asm, "    sub x2, x2, #1");
+        let _ = writeln!(self.asm, "    str xzr, [x1, #0]");
+        let _ = writeln!(self.asm, "    add x1, x1, #8");
+        let _ = writeln!(self.asm, "    sub x2, x2, #8");
         let _ = writeln!(self.asm, "    b {zero_lp}");
         let _ = writeln!(self.asm, "{zero_dn}:");
 

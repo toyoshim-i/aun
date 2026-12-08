@@ -1384,7 +1384,7 @@ pub fn hoist_invariant_static_index_addrs(func: &mut IrFunction, is_release: boo
             idx: InvIdx,
             idx_ty: Option<IrType>,
             elem_size: u16,
-            len: u16,
+            len: u32,
             site_id: u16,
             sites: Vec<(usize, usize, ValueId)>,
         }

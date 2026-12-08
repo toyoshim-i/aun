@@ -53,7 +53,7 @@ enum ExprKey {
         index: ValueId,
         index_cast: Option<(IrType, IrType)>,
         elem_size: u16,
-        len: u16,
+        len: u32,
     },
     Phi {
         bb_id: BlockId,

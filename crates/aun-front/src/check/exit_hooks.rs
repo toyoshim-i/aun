@@ -437,7 +437,7 @@ impl Checker {
         &mut self,
         arr_ty: &IrType,
         elem: &IrType,
-        len: u16,
+        len: u32,
         wrapped: &mut [bool],
     ) -> Option<u32> {
         if len == 0 {
@@ -479,7 +479,7 @@ impl Checker {
             let hdr = b.new_block();
             let body = b.new_block();
             let exit_bb = b.new_block();
-            b.func.loop_bounds.insert(hdr, u32::from(len));
+            b.func.loop_bounds.insert(hdr, len);
             b.set_term(Terminator::Goto(hdr));
 
             b.cur_bb = hdr;

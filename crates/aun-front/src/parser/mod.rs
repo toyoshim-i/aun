@@ -1602,12 +1602,12 @@ impl Parser {
         }
     }
 
-    fn parse_array_len(&mut self) -> Option<u16> {
+    fn parse_array_len(&mut self) -> Option<u32> {
         match self.bump() {
             Token {
                 kind: TokenKind::IntLit { value, .. },
                 ..
-            } => Some(value as u16),
+            } => Some(value as u32),
             other => {
                 self.diagnostics.push(Diagnostic::error(
                     format!("expected array length integer, found `{:?}`", other.kind),

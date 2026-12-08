@@ -1641,7 +1641,7 @@ impl<'a> FnLowerer<'a> {
     pub(in crate::check) fn lower_array_eq_cond_from_lhs(
         &mut self,
         laddr: ValueId,
-        (elem, len): (&IrType, u16),
+        (elem, len): (&IrType, u32),
         rhs: &Expr,
         is_ne: bool,
         (then_bb, else_bb): (BlockId, BlockId),
@@ -1751,7 +1751,7 @@ impl<'a> FnLowerer<'a> {
     fn emit_array_eq_cond(
         &mut self,
         (laddr, raddr): (ValueId, ValueId),
-        (elem, len): (&IrType, u16),
+        (elem, len): (&IrType, u32),
         is_ne: bool,
         (then_bb, else_bb): (BlockId, BlockId),
         span: Span,
@@ -1773,7 +1773,7 @@ impl<'a> FnLowerer<'a> {
                     self.emit(IrInst::FieldAddr {
                         dst: a,
                         base: laddr,
-                        byte_offset: i.wrapping_mul(elem_size),
+                        byte_offset: (i as u16).wrapping_mul(elem_size),
                     });
                     a
                 };
@@ -1784,7 +1784,7 @@ impl<'a> FnLowerer<'a> {
                     self.emit(IrInst::FieldAddr {
                         dst: a,
                         base: raddr,
-                        byte_offset: i.wrapping_mul(elem_size),
+                        byte_offset: (i as u16).wrapping_mul(elem_size),
                     });
                     a
                 };
@@ -1995,7 +1995,7 @@ impl<'a> FnLowerer<'a> {
         &mut self,
         laddr: ValueId,
         elem: &IrType,
-        len: u16,
+        len: u32,
         rhs: &Expr,
         is_ne: bool,
         span: Span,

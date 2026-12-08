@@ -55,7 +55,7 @@ impl<'a> FnLowerer<'a> {
                 }
                 let arr_ty = IrType::Array {
                     elem: Box::new(elem_ty.clone()),
-                    len,
+                    len: u32::from(len),
                 };
                 let tmp_slot = self.alloc_local_slot("__arr_tmp".into(), arr_ty.clone(), true);
                 let base_addr = self.fresh_val();
@@ -101,7 +101,7 @@ impl<'a> FnLowerer<'a> {
                     slot: tmp_slot,
                 });
                 let esize = self.checker.program.type_size(&elem_ty);
-                self.emit_repeat_into(base_addr, v, &elem_ty, esize, *len);
+                self.emit_repeat_into(base_addr, v, &elem_ty, esize, *len as u16);
                 Some((base_addr, arr_ty))
             }
             ExprKind::Match { scrutinee, arms } => {

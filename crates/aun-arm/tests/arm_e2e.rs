@@ -530,3 +530,56 @@ fn rp2350_e2e_space_sram_code_recursive_propagates_and_stops_at_cold() {
     assert!(matches!(stop, StopReason::HaltLoop(_)), "got {stop:?}");
     assert_eq!(vm.read32(0x2004_0600), 157);
 }
+
+#[test]
+fn rp2350_e2e_256kib_array_and_16bit_target_rejection() {
+    // Regression test for #261: >64 KiB arrays work on 32-bit ARM (RP2350 512 KiB SRAM)
+    // and are rejected on 16-bit targets (Z80).
+    let z80_src = r#"
+        target msx : z80 {}
+        static mut TOO_BIG: [u8; 70000] = [0u8; 70000];
+        pub fn main() {}
+    "#;
+    let err = aun_front::compile_str(0, z80_src)
+        .expect_err("16-bit Z80 target must reject >64 KiB array");
+    assert!(
+        err.iter().any(|d| d.message.contains("65535")),
+        "expected 65535-byte limit error, got {err:?}"
+    );
+
+    let arm_src = r#"
+        target pico2 : arm(cortex_m33) {
+            space XipFlash @ 0x10000000..0x103FFFFF;
+            space SramData @ 0x20000000..0x2007FFFF;
+            space ScratchX @ 0x20080000..0x20080FFF;
+            stack Msp      @ 0x20081000..0x20081FFF;
+        }
+
+        static mut PCM: [u8; 262144] = [0u8; 262144];
+        static mut OUT: [u32; 3] @ 0x2007F000;
+
+        pub fn main() {
+            PCM[0u32] = 0x11u8;
+            PCM[65536u32] = 0x22u8;
+            PCM[262143u32] = 0x33u8;
+            OUT[0] = (PCM[0u32] as u32) | ((PCM[65536u32] as u32) << 8u32) | ((PCM[262143u32] as u32) << 16u32);
+            OUT[1] = PCM.len();
+            OUT[2] = PCM[131072u32] as u32;
+        }
+    "#;
+    let prog = aun_front::compile_str(0, arm_src).expect("front-end compile 256 KiB ARM array");
+    let out = compile_arm(&prog, CompileOptions::release()).expect("compile_arm 256 KiB");
+    assert!(
+        out.sram_data_bytes >= 262_144,
+        "expected >= 262144B SRAM data, got {}",
+        out.sram_data_bytes
+    );
+
+    let mut vm = ThumbVm::new();
+    vm.load_flash(&out.resident_bin);
+    let stop = vm.run(2_000_000);
+    assert!(matches!(stop, StopReason::HaltLoop(_)), "got {stop:?}");
+    assert_eq!(vm.read32(0x2007_F000), 0x0033_2211);
+    assert_eq!(vm.read32(0x2007_F004), 262_144);
+    assert_eq!(vm.read32(0x2007_F008), 0);
+}

@@ -818,13 +818,18 @@ impl<'a> FnLowerer<'a> {
                 if method == "len" && args.is_empty() {
                     match &rty {
                         IrType::Array { len, .. } => {
+                            let len_ty = if *len > u32::from(u16::MAX) {
+                                IrType::Int(IntType::U32)
+                            } else {
+                                IrType::Int(IntType::U16)
+                            };
                             let dst = self.fresh_val();
                             self.emit(IrInst::ConstInt {
                                 dst,
-                                ty: IrType::Int(IntType::U16),
+                                ty: len_ty.clone(),
                                 val: *len as i64,
                             });
-                            return Some((dst, IrType::Int(IntType::U16)));
+                            return Some((dst, len_ty));
                         }
                         IrType::Ref { inner, .. }
                             if matches!(inner.as_ref(), IrType::Array { .. }) =>
@@ -832,13 +837,18 @@ impl<'a> FnLowerer<'a> {
                             let IrType::Array { len, .. } = inner.as_ref() else {
                                 unreachable!();
                             };
+                            let len_ty = if *len > u32::from(u16::MAX) {
+                                IrType::Int(IntType::U32)
+                            } else {
+                                IrType::Int(IntType::U16)
+                            };
                             let dst = self.fresh_val();
                             self.emit(IrInst::ConstInt {
                                 dst,
-                                ty: IrType::Int(IntType::U16),
+                                ty: len_ty.clone(),
                                 val: *len as i64,
                             });
-                            return Some((dst, IrType::Int(IntType::U16)));
+                            return Some((dst, len_ty));
                         }
                         IrType::Slice { .. } | IrType::ConstSlice(_) => {
                             let dst = self.fresh_val();
@@ -1214,7 +1224,7 @@ impl<'a> FnLowerer<'a> {
         let (const_end, end_val_opt): (Option<u16>, Option<ValueId>) = match end {
             None => {
                 end_bounds_checked = true;
-                (base_const_len, base_len_val)
+                (base_const_len.map(|n| n as u16), base_len_val)
             }
             Some(ee) => {
                 if let Some(c) = self.try_eval_const_subslice_index(ee) {
@@ -1281,7 +1291,7 @@ impl<'a> FnLowerer<'a> {
         }
         if let Some(blen) = base_const_len {
             if let Some(s) = const_start
-                && s > blen
+                && u32::from(s) > blen
             {
                 self.checker.error(
                     format!("sub-slice start ({s}) exceeds array length ({blen})"),
@@ -1290,7 +1300,7 @@ impl<'a> FnLowerer<'a> {
                 return None;
             }
             if let Some(e) = const_end
-                && e > blen
+                && u32::from(e) > blen
             {
                 self.checker.error(
                     format!("sub-slice end ({e}) exceeds array length ({blen})"),

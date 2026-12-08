@@ -453,7 +453,7 @@ pub(super) fn forward_memory_loads(func: &mut IrFunction, layout: DataLayout) ->
                 } => {
                     if let Some(&(b, off)) = ptr_map.get(base)
                         && let Some(&c_idx) = const_vals.get(index)
-                        && (*len == 0 || (c_idx >= 0 && (c_idx as u16) < *len))
+                        && (*len == 0 || (c_idx >= 0 && (c_idx as u32) < *len))
                         && let Some(ioff) = u16::try_from(c_idx)
                             .ok()
                             .and_then(|i| i.checked_mul(*elem_size))

@@ -230,7 +230,7 @@ impl<'a> Codegen<'a> {
                     }
                     if self.opts.check_bounds && *len > 0 {
                         let ok = self.fresh_lbl("bnd_ok");
-                        self.emit_cmp_u16_r2r3_const(*len);
+                        self.emit_cmp_u16_r2r3_const(*len as u16);
                         writeln!(self.asm, "    jc {ok}").unwrap();
                         writeln!(self.asm, "    sjmp $").unwrap();
                         writeln!(self.asm, "{ok}:").unwrap();

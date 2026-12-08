@@ -1637,7 +1637,7 @@ impl<'a> FnLowerer<'a> {
             base: bitmap,
             index: byte_index,
             elem_size: 1,
-            len: capacity.div_ceil(8),
+            len: u32::from(capacity.div_ceil(8)),
             site_id,
         });
         let byte = self.fresh_val();

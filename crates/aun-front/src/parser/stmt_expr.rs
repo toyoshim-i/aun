@@ -887,7 +887,7 @@ impl Parser {
                         Token {
                             kind: TokenKind::IntLit { value, .. },
                             ..
-                        } => value as u16,
+                        } => value as u32,
                         other => {
                             self.diagnostics.push(Diagnostic::error(
                                 format!("expected array repeat length, found `{:?}`", other.kind),

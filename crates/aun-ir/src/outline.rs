@@ -67,7 +67,7 @@ enum CanonInst {
         base: u32,
         index: u32,
         elem_size: u16,
-        len: u16,
+        len: u32,
         site_id: u16,
     },
     LoadPtr {

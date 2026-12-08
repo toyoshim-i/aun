@@ -324,7 +324,7 @@ pub enum TypeExpr {
     },
     Array {
         elem: Box<TypeExpr>,
-        len: u16,
+        len: u32,
     },
     Pool {
         elem: Box<TypeExpr>,
@@ -521,7 +521,7 @@ pub enum ExprKind {
     ArrayLit(Vec<Expr>),
     ArrayRepeat {
         val: Box<Expr>,
-        len: u16,
+        len: u32,
     },
     Ref {
         mutable: bool,

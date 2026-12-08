@@ -65,7 +65,7 @@ pub fn type_size(program: &IrProgram, ty: &IrType) -> u16 {
 }
 
 fn eval_init_bytes_le(program: &IrProgram, g: &IrGlobal) -> Vec<u8> {
-    let sz = type_size(program, &g.ty) as usize;
+    let sz = program.type_size_u32(&g.ty) as usize;
     let mut raw = vec![0u8; sz];
     let n = g.init.len().min(sz);
     raw[..n].copy_from_slice(&g.init[..n]);
@@ -233,7 +233,7 @@ pub fn compute_layout(program: &aun_ir::pipeline::PreparedIr) -> Result<LayoutAr
     let mut global_locs = HashMap::new();
     let mut ram_inits = Vec::new();
     for (idx, g) in program.globals.iter().enumerate() {
-        let sz = type_size(program, &g.ty).max(1) as u32;
+        let sz = program.type_size_u32(&g.ty).max(1);
         if let Some(fixed) = g.fixed_addr {
             global_locs.insert(idx, GlobalLoc::Ram(fixed));
             if g.mutable && !g.in_rom && !g.volatile {

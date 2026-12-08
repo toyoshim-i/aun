@@ -189,7 +189,7 @@ pub enum IrType {
     Machine(u32),
     Array {
         elem: Box<IrType>,
-        len: u16,
+        len: u32,
     },
     Pool {
         elem: Box<IrType>,
@@ -227,42 +227,60 @@ impl IrType {
         self.byte_size_with_layout(structs, machines, TargetArch::Z80.data_layout())
     }
 
+    pub fn byte_size_u32_with_layout(
+        &self,
+        structs: &[StructDef],
+        machines: &[MachineDef],
+        layout: DataLayout,
+    ) -> u32 {
+        match self {
+            IrType::Unit | IrType::Never => 0,
+            IrType::Bool => 1,
+            IrType::Int(i) | IrType::Enum { repr: i, .. } => u32::from(i.byte_size()),
+            IrType::Fixed { base, .. } => u32::from(base.byte_size()),
+            IrType::Bcd { digits } => u32::from(*digits).div_ceil(2),
+            IrType::Struct(id) => u32::from(structs[*id as usize].size),
+            IrType::Machine(id) => u32::from(
+                machines
+                    .get(*id as usize)
+                    .map(|m| m.total_size)
+                    .unwrap_or(2),
+            ),
+            IrType::Array { elem, len } => elem
+                .byte_size_u32_with_layout(structs, machines, layout)
+                .saturating_mul(*len),
+            IrType::Pool { elem, capacity } => {
+                // Element storage + 1-byte alive bitmap per 8 slots (rounded up)
+                let cap = u32::from(*capacity);
+                let elem_bytes = elem
+                    .byte_size_u32_with_layout(structs, machines, layout)
+                    .saturating_mul(cap);
+                elem_bytes.saturating_add(cap.div_ceil(8))
+            }
+            IrType::Queue { elem, capacity } => {
+                // Ring storage [T; N] + 1-byte head + 1-byte tail
+                let cap = u32::from(*capacity);
+                let elem_bytes = elem
+                    .byte_size_u32_with_layout(structs, machines, layout)
+                    .saturating_mul(cap);
+                elem_bytes.saturating_add(2)
+            }
+            IrType::Handle(_) => 1, // Always 1-byte u8 (AD-12)
+            IrType::Ref { .. } | IrType::VolatileRef { .. } | IrType::FnPtr(_) => {
+                u32::from(layout.pointer_bytes)
+            }
+            IrType::Slice { .. } | IrType::ConstSlice(_) => u32::from(layout.slice_bytes),
+        }
+    }
+
     pub fn byte_size_with_layout(
         &self,
         structs: &[StructDef],
         machines: &[MachineDef],
         layout: DataLayout,
     ) -> u16 {
-        match self {
-            IrType::Unit | IrType::Never => 0,
-            IrType::Bool => 1,
-            IrType::Int(i) | IrType::Enum { repr: i, .. } => i.byte_size(),
-            IrType::Fixed { base, .. } => base.byte_size(),
-            IrType::Bcd { digits } => u16::from(*digits).div_ceil(2),
-            IrType::Struct(id) => structs[*id as usize].size,
-            IrType::Machine(id) => machines
-                .get(*id as usize)
-                .map(|m| m.total_size)
-                .unwrap_or(2),
-            IrType::Array { elem, len } => {
-                elem.byte_size_with_layout(structs, machines, layout) * len
-            }
-            IrType::Pool { elem, capacity } => {
-                // Element storage + 1-byte alive bitmap per 8 slots (rounded up)
-                let elem_bytes = elem.byte_size_with_layout(structs, machines, layout) * capacity;
-                elem_bytes + capacity.div_ceil(8)
-            }
-            IrType::Queue { elem, capacity } => {
-                // Ring storage [T; N] + 1-byte head + 1-byte tail
-                let elem_bytes = elem.byte_size_with_layout(structs, machines, layout) * capacity;
-                elem_bytes + 2
-            }
-            IrType::Handle(_) => 1, // Always 1-byte u8 (AD-12)
-            IrType::Ref { .. } | IrType::VolatileRef { .. } | IrType::FnPtr(_) => {
-                layout.pointer_bytes
-            }
-            IrType::Slice { .. } | IrType::ConstSlice(_) => layout.slice_bytes,
-        }
+        self.byte_size_u32_with_layout(structs, machines, layout)
+            .min(u32::from(u16::MAX)) as u16
     }
 
     pub fn is_ref(&self) -> bool {
@@ -1036,6 +1054,10 @@ impl IrProgram {
         ty.byte_size_with_layout(&self.structs, &self.machines, self.data_layout())
     }
 
+    pub fn type_size_u32(&self, ty: &IrType) -> u32 {
+        ty.byte_size_u32_with_layout(&self.structs, &self.machines, self.data_layout())
+    }
+
     /// Returns `(dst, byte_size)` for any IR instruction that produces a value,
     /// using this program's target [`DataLayout`]. Comparison `BinOp`s return `1` (bool).
     pub fn inst_dst_and_size(&self, inst: &IrInst) -> Option<(ValueId, u16)> {
@@ -1459,7 +1481,7 @@ pub enum IrInst {
         base: ValueId,
         index: ValueId,
         elem_size: u16,
-        len: u16,
+        len: u32,
         site_id: u16,
     },
     LoadPtr {

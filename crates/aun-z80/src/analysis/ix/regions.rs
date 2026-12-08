@@ -214,7 +214,7 @@ pub(in crate::analysis) fn detect_ix_static_elem(
                     global: gid,
                     base_offset: base_off,
                     elem_size: *elem_size,
-                    len: *len,
+                    len: *len as u16,
                     param_slot,
                 });
             }

@@ -1231,7 +1231,7 @@ impl<'a> EmitCtx<'a> {
                 if let Some(&c_idx) = self.const_vals.get(&eff_index)
                     && (!self.opts.check_bounds
                         || *len == 0
-                        || (c_idx >= 0 && (c_idx as u16) < *len))
+                        || (c_idx >= 0 && (c_idx as u32) < *len))
                     && let Some(byte_off) = u16::try_from(c_idx)
                         .ok()
                         .and_then(|i| i.checked_mul(*elem_size))
@@ -1396,7 +1396,7 @@ impl<'a> EmitCtx<'a> {
                     self.hl_val = Some(*dst);
                     return Ok(());
                 }
-                let small_u8_mul = is_small_u8_array_mul(*len, *elem_size);
+                let small_u8_mul = is_small_u8_array_mul(*len as u16, *elem_size);
                 let need_bounds_check = self.opts.check_bounds && *len > 0;
                 let use_mul_a = idx_size == 1
                     && !need_bounds_check
@@ -1411,7 +1411,7 @@ impl<'a> EmitCtx<'a> {
                     && self
                         .ix_addrs
                         .get(base)
-                        .is_some_and(|&d| d > 0 && (d as u16) + (*len - 1) <= 255);
+                        .is_some_and(|&d| d > 0 && (d as u32) + (*len - 1) <= 255);
                 let aligned256_fixed_byte = idx_size == 1
                     && *elem_size == 1
                     && !need_bounds_check

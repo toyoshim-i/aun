@@ -973,7 +973,7 @@ impl<'a> FnLowerer<'a> {
                 Some(())
             }
             (ExprKind::ArrayLit(elems), IrType::Array { elem, len }) => {
-                if elems.len() as u16 != *len {
+                if elems.len() as u32 != *len {
                     self.checker.error(
                         format!(
                             "array length mismatch: expected `{len}`, found `{}`",
@@ -1029,7 +1029,7 @@ impl<'a> FnLowerer<'a> {
                     );
                     raw_v
                 };
-                self.emit_repeat_into(dst_addr, v, elem, esize, *len);
+                self.emit_repeat_into(dst_addr, v, elem, esize, *len as u16);
                 Some(())
             }
             _ => {
@@ -1184,7 +1184,7 @@ impl<'a> FnLowerer<'a> {
                 base: arr_base,
                 index: handle_val,
                 elem_size: fsz,
-                len: soa.capacity,
+                len: u32::from(soa.capacity),
                 site_id,
             });
             if fty.is_scalar() {
@@ -1240,7 +1240,7 @@ impl<'a> FnLowerer<'a> {
                 base: arr_base,
                 index: h,
                 elem_size: fsz,
-                len: soa.capacity,
+                len: u32::from(soa.capacity),
                 site_id,
             });
             return Some(Some((elem_addr, fty.clone(), is_mut, false)));
@@ -1318,7 +1318,7 @@ impl<'a> FnLowerer<'a> {
                 base: arr_base,
                 index: hval,
                 elem_size: fsz,
-                len: soa.capacity,
+                len: u32::from(soa.capacity),
                 site_id,
             });
             return Some(Some((elem_addr, fty.clone(), want_mut, false)));

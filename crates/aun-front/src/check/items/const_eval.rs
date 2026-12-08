@@ -219,7 +219,7 @@ impl Checker {
         expr: &Expr,
         expected_ty: &IrType,
     ) -> Option<Vec<u8>> {
-        let total_size = self.program.type_size(expected_ty) as usize;
+        let total_size = self.program.type_size_u32(expected_ty) as usize;
         // A struct / array constant used by name contributes the bytes of its own initializer.
         if matches!(
             expected_ty,
@@ -251,7 +251,7 @@ impl Checker {
                 Some(out)
             }
             IrType::Array { elem, len } => {
-                let elem_sz = self.program.type_size(elem) as usize;
+                let elem_sz = self.program.type_size_u32(elem) as usize;
                 let mut out = vec![0u8; total_size];
                 match &expr.kind {
                     ExprKind::ArrayLit(elems) => {
@@ -270,9 +270,11 @@ impl Checker {
                             return None;
                         }
                         let eb = self.eval_const_bytes(val, elem)?;
-                        for i in 0..(*len as usize) {
-                            let off = i * elem_sz;
-                            out[off..off + elem_sz].copy_from_slice(&eb[..elem_sz]);
+                        if !eb.iter().all(|&b| b == 0) {
+                            for i in 0..(*len as usize) {
+                                let off = i * elem_sz;
+                                out[off..off + elem_sz].copy_from_slice(&eb[..elem_sz]);
+                            }
                         }
                         Some(out)
                     }

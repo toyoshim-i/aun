@@ -418,7 +418,7 @@ pub fn tabulate_pure_functions(program: &mut IrProgram) -> usize {
             name: lut_name,
             ty: IrType::Array {
                 elem: Box::new(ret_ty.clone()),
-                len: domain_len,
+                len: u32::from(domain_len),
             },
             is_pub: false,
             mutable: false,
@@ -476,7 +476,7 @@ pub fn tabulate_pure_functions(program: &mut IrProgram) -> usize {
             base: base_val,
             index: idx_val,
             elem_size,
-            len: domain_len,
+            len: u32::from(domain_len),
             site_id: 0,
         });
         insts.push(IrInst::LoadPtr {

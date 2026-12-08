@@ -540,7 +540,7 @@ fn rotate_and_convert_counted_loop_to_countdown() {
 fn lowers_constant_fill_and_copy_loops_to_memset_and_memcpy_and_skips_volatile_or_overlap() {
     let u8t = IrType::Int(IntType::U8);
     let u16t = IrType::Int(IntType::U16);
-    let mk_arr = |name: &str, len: u16| IrGlobal {
+    let mk_arr = |name: &str, len: u32| IrGlobal {
         name: name.into(),
         ty: IrType::Array {
             elem: Box::new(u8t.clone()),

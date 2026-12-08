@@ -222,7 +222,7 @@ fn extract_indexed_addr(
     addr_v: ValueId,
     body_inst_by_dst: &HashMap<ValueId, (BlockId, usize, IrInst)>,
     iv_cands: &HashSet<SlotId>,
-) -> Option<(ValueId, Option<ValueId>, u16, SlotId)> {
+) -> Option<(ValueId, Option<ValueId>, u32, SlotId)> {
     let unwrap_idx_slot = |iv: ValueId| -> Option<SlotId> {
         let mut cur = iv;
         if let Some((
@@ -985,7 +985,7 @@ pub fn osr_byte_copy_loops(func: &mut IrFunction, globals: &[IrGlobal], is_relea
         // Check debug-mode fixed array bounds safety for `dst_addr_len > 0`.
         if !is_release
             && dst_addr_len > 0
-            && col_u8_limit.is_none_or(|lim| (lim as u16) > dst_addr_len)
+            && col_u8_limit.is_none_or(|lim| u32::from(lim) > dst_addr_len)
         {
             continue;
         }

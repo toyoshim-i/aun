@@ -249,14 +249,14 @@ impl<'a> FnLowerer<'a> {
                 let IrType::Array { len, .. } = *inner else {
                     unreachable!();
                 };
-                Some(self.pack_fat_slice(val, len, expected.clone(), span))
+                Some(self.pack_fat_slice(val, len as u16, expected.clone(), span))
             }
             (IrType::Ref { inner, .. }, IrType::ConstSlice(e_elem)) if matches!(inner.as_ref(), IrType::Array { elem, .. } if elem == e_elem) =>
             {
                 let IrType::Array { len, .. } = *inner else {
                     unreachable!();
                 };
-                Some(self.pack_fat_slice(val, len, expected.clone(), span))
+                Some(self.pack_fat_slice(val, len as u16, expected.clone(), span))
             }
             (
                 IrType::ConstSlice(f_elem),
@@ -302,15 +302,16 @@ impl<'a> FnLowerer<'a> {
             global: gid,
         });
         let u8_ty = IrType::Int(IntType::U8);
+        let len32 = u32::from(len);
         if let Some(IrType::Array { elem, len: elen }) = expected
             && **elem == u8_ty
-            && *elen == len
+            && *elen == len32
         {
             return Some((
                 addr,
                 IrType::Array {
                     elem: Box::new(u8_ty),
-                    len,
+                    len: len32,
                 },
             ));
         }
@@ -318,7 +319,7 @@ impl<'a> FnLowerer<'a> {
             mutable: false,
             inner: Box::new(IrType::Array {
                 elem: Box::new(u8_ty),
-                len,
+                len: len32,
             }),
         };
         if let Some(exp) = expected

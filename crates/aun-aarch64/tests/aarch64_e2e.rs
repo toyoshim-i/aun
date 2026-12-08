@@ -262,3 +262,38 @@ fn aarch64_e2e_reassoc_shift_memfill_and_uchiguri_offset_zero() {
     // #254: sum_{i=0..8} ((i+1) + (i+10)) = 36 + 108 = 144
     assert_eq!(vm.call("_scan_pairs", &[ctx, 4]) as i32, 144);
 }
+
+#[test]
+fn aarch64_e2e_256kib_array_in_context_mode() {
+    let src = r#"
+        target mac_mod : aarch64 {}
+
+        static mut PCM: [u8; 262144] = [0u8; 262144];
+
+        pub fn pcm_len() -> u32 {
+            PCM.len()
+        }
+
+        pub fn pcm_write_read(idx: u32, v: u8) -> u8 {
+            PCM[idx] = v;
+            PCM[idx]
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front-end compile 256 KiB AArch64 array");
+    let mut opts = CompileOptions::release();
+    opts.dialect = AsmDialect::Darwin;
+    opts.state_model = StateModel::Context;
+    opts.module_name = "pcm256k".to_string();
+
+    let out = compile_aarch64(&prog, opts).expect("compile_aarch64 256 KiB");
+    assert!(out.state_size_bytes >= 262_144);
+
+    let mut vm = Aarch64Vm::new();
+    vm.load_asm(&out.asm_listing);
+    let ctx = 0x0000_0001_0050_0000u64;
+    vm.call("_aun_state_init", &[ctx]);
+
+    assert_eq!(vm.call("_pcm_len", &[ctx]), 262_144);
+    assert_eq!(vm.call("_pcm_write_read", &[ctx, 200_000, 0x5A]), 0x5A);
+    assert_eq!(vm.call("_pcm_write_read", &[ctx, 262_143, 0xC3]), 0xC3);
+}

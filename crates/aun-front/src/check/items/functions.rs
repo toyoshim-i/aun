@@ -965,7 +965,7 @@ impl Checker {
             return id;
         }
         let id = self.program.globals.len() as u32;
-        let len = bytes.len() as u16;
+        let len = bytes.len() as u32;
         self.str_globals.insert(bytes.to_vec(), id);
         self.program.globals.push(IrGlobal {
             name: format!("__aun_str_{id}"),
@@ -1163,7 +1163,7 @@ impl Checker {
             debug_assert_eq!(self.program.globals.len() as u32, *expected_gid);
             let arr_ty = IrType::Array {
                 elem: Box::new(fty.clone()),
-                len: info.capacity,
+                len: u32::from(info.capacity),
             };
             let arr_sz = self.program.type_size(&arr_ty) as usize;
             self.program.globals.push(IrGlobal {

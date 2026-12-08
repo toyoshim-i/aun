@@ -219,7 +219,7 @@ pub fn compute_ptr_origins(
                     let const_off = const_vals
                         .get(index)
                         .copied()
-                        .filter(|&c| *len == 0 || (c >= 0 && (c as u16) < *len))
+                        .filter(|&c| *len == 0 || (c >= 0 && (c as u32) < *len))
                         .and_then(|c| u16::try_from(c).ok())
                         .and_then(|i| i.checked_mul(*elem_size));
                     let parent = origins

@@ -1443,7 +1443,7 @@ fn color_fn_scratch(
                         ..
                     } => {
                         if let Some(&c_idx) = const_int_nums.get(index)
-                            && (*len == 0 || (c_idx >= 0 && (c_idx as u16) < *len))
+                            && (*len == 0 || (c_idx >= 0 && (c_idx as u32) < *len))
                             && u16::try_from(c_idx)
                                 .ok()
                                 .and_then(|i| i.checked_mul(*elem_size))

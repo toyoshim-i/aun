@@ -103,10 +103,10 @@ pub fn coalesce_sibling_static_index_addrs_with_policy(
         ii: usize,
         dst: ValueId,
         off: u16,
-        len: u16,
+        len: u32,
         site_id: u16,
     }
-    let mut buckets: std::collections::BTreeMap<(u32, SlotId, u16, u16), Vec<SibSite>> =
+    let mut buckets: std::collections::BTreeMap<(u32, SlotId, u16, u32), Vec<SibSite>> =
         std::collections::BTreeMap::new();
     for &bi in cfg.rpo_indices() {
         let bb = &func.blocks[bi];

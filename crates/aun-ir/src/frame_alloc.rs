@@ -119,7 +119,7 @@ pub fn layout_function_frame(
     let mut obj_aligns: Vec<u32> = Vec::new();
 
     for (si, loc) in func.locals.iter().enumerate() {
-        let sz = program.type_size(&loc.ty).max(1) as u32;
+        let sz = program.type_size_u32(&loc.ty).max(1);
         let align = align_for_size(sz, max_align);
         let is_pinned = si < func.param_count || escaped_slots.contains(&(si as SlotId));
         if is_pinned {
