@@ -571,6 +571,9 @@ impl<'a> Codegen<'a> {
     pub(super) fn flush_caller_saved_regs(&mut self, fid: u32) {
         self.evict_reg_if_live(fid, ARM_R3_IDX, None);
         self.evict_reg_if_live(fid, ARM_R2_IDX, None);
+        if self.reg.r12_intra_avail {
+            self.evict_reg_if_live(fid, ARM_R12_IDX, None);
+        }
     }
 
     fn flush_regs_to_ram(&mut self, fid: u32) {
@@ -1125,6 +1128,7 @@ impl<'a> Codegen<'a> {
                         self.bb_ram_global_addrs.push(a);
                     }
                 }
+                self.reg.r12_intra_avail = all_frame_in_r9 && self.bb_ram_global_addrs.len() < 2;
             }
             for inst in &blk.insts {
                 if matches!(inst, IrInst::Phi { .. }) {
@@ -1371,13 +1375,8 @@ impl<'a> Codegen<'a> {
                         let signed = is_signed_ty(ty);
                         let b_sz = self.val_size(fid, base);
                         let idx_sz = self.val_size(fid, index);
-                        let mut base_r = self.read_val_reg("r1", fid, base, b_sz, false);
-                        if base_r == "r2" {
-                            let _ = writeln!(self.asm, "    mov r1, r2");
-                            base_r = "r1";
-                        }
-                        self.evict_reg_if_live(fid, ARM_R2_IDX, Some(index));
-                        let idx_r = self.read_val_reg("r2", fid, index, idx_sz, false);
+                        let base_r = self.read_val_reg("r1", fid, base, b_sz, false);
+                        let idx_r = self.read_val_reg("r0", fid, index, idx_sz, false);
                         let dst_t = self.alloc_dst_reg(*dst, sz, "r0");
                         let dr = dst_t.reg;
                         let mn = match (sz, signed) {

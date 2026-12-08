@@ -1083,3 +1083,68 @@ fn rp2350_e2e_issue291_mod_imm_subs_bne_and_post_inc() {
     assert_eq!(vm.read32(0x2001_1700), expected_mask);
     assert_eq!(vm.read32(0x2001_1704), 55);
 }
+
+#[test]
+fn rp2350_e2e_issue293_loop_inliner_guard_and_r12_intra_temp() {
+    let src = r#"
+        target pico2 : arm(cortex_m33) {
+            space XipFlash @ 0x10000000..0x103FFFFF;
+            space SramData @ 0x20000000..0x2007FFFF;
+            space ScratchX @ 0x20080000..0x20080FFF;
+            stack Msp      @ 0x20081000..0x20081FFF;
+        }
+
+        static LUT: [u16; 8] = [10u16, 20u16, 30u16, 40u16, 50u16, 60u16, 70u16, 80u16];
+        static mut OUT: [u32; 2] @ 0x20011800;
+
+        fn inner_loop(tbl: &[u16], n: u32) -> u32 {
+            let mut acc: u32 = 0u32;
+            let mut i: u32 = 0u32;
+            while i < n {
+                let a = tbl[i & 7u32] as u32;
+                let b = tbl[(i +% 1u32) & 7u32] as u32;
+                let c = tbl[(i +% 2u32) & 7u32] as u32;
+                acc = acc +% a +% b +% c;
+                i = i +% 1u32;
+            }
+            acc
+        }
+
+        #[inline(never)]
+        fn outer_loop(tbl: &[u16], k: u32) -> u32 {
+            let mut total: u32 = 0u32;
+            let mut j: u32 = 0u32;
+            while j < k {
+                total = total +% inner_loop(tbl, 4u32);
+                j = j +% 1u32;
+            }
+            total
+        }
+
+        pub fn main() {
+            OUT[0] = outer_loop(&LUT, 3u32);
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front-end compile #293");
+    let out = compile_arm(&prog, CompileOptions::release()).expect("compile_arm #293");
+
+    let outer_asm = out
+        .asm_listing
+        .split("// fn outer_loop")
+        .nth(1)
+        .unwrap_or("")
+        .split("// fn ")
+        .next()
+        .unwrap_or("");
+    assert!(
+        outer_asm.contains("bl __inner_loop"),
+        "issue #293: loop-containing inner_loop must stay out-of-line in loop-containing outer_loop:\n{outer_asm}"
+    );
+
+    let mut vm = ThumbVm::new();
+    vm.load_flash(&out.resident_bin);
+    let stop = vm.run(200_000);
+    assert!(matches!(stop, StopReason::HaltLoop(_)), "got {stop:?}");
+    // i=0: 10+20+30=60, i=1: 20+30+40=90, i=2: 30+40+50=120, i=3: 40+50+60=150 -> sum=420 * 3 = 1260
+    assert_eq!(vm.read32(0x2001_1800), 1260);
+}

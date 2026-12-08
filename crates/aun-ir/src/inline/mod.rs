@@ -1459,6 +1459,15 @@ pub fn inline_functions(program: &mut IrProgram, cfg: &OptConfig) -> bool {
                             continue;
                         }
                         let callee = &snapshots[callee_idx];
+                        // Avoid auto-inlining a loop-containing callee into a loop-containing
+                        // caller (#293): merging two independent loop register sets inflates
+                        // cross-block register pressure and spills both loops to RAM.
+                        if !hot_info.loop_bbs[caller_idx].is_empty()
+                            && !hot_info.loop_bbs[callee_idx].is_empty()
+                            && callee.inline_hint != InlineHint::Always
+                        {
+                            continue;
+                        }
                         let callee_cost = snapshot_costs[callee_idx];
                         let callee_is_leaf = snapshot_is_leaf[callee_idx];
                         let count = call_counts[callee_idx];

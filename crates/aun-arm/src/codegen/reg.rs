@@ -100,6 +100,8 @@ pub(super) struct BlockRegState {
     pub(super) cb_pool_mask: u16,
     /// Bitmask of callee-saved pool registers (0..7) used anywhere in the current function.
     pub(super) fn_used_mask: u16,
+    /// True when `r12` is available as a caller-saved intra-block temporary in the current BB (#293).
+    pub(super) r12_intra_avail: bool,
 }
 
 impl BlockRegState {
@@ -109,6 +111,7 @@ impl BlockRegState {
         self.val_to_reg.clear();
         self.alias_to_fn_reg.clear();
         self.reg_owner = [None; 10];
+        self.r12_intra_avail = false;
     }
 
     pub(super) fn free_reg(&mut self, reg_idx: u8) {
@@ -118,11 +121,15 @@ impl BlockRegState {
     }
 
     pub(super) fn alloc_reg(&mut self) -> Option<u8> {
-        // Prefer caller-saved intra-block regs (r3, r2) first: zero prologue push/pop cost (#278).
+        // Prefer caller-saved intra-block regs (r3, r2, and r12 when free) first:
+        // zero prologue push/pop cost (#278, #293).
         for i in [ARM_R3_IDX, ARM_R2_IDX] {
             if self.reg_owner[i].is_none() {
                 return Some(i as u8);
             }
+        }
+        if self.r12_intra_avail && self.reg_owner[ARM_R12_IDX].is_none() {
+            return Some(ARM_R12_IDX as u8);
         }
         for i in 0..self.pool_len {
             if (self.cb_pool_mask & (1 << i)) == 0 && self.reg_owner[i].is_none() {
@@ -137,6 +144,13 @@ impl BlockRegState {
                 self.free_reg(i as u8);
                 return Some(i as u8);
             }
+        }
+        if self.r12_intra_avail
+            && let Some(vid) = self.reg_owner[ARM_R12_IDX]
+            && self.val_to_reg.get(&vid).is_some_and(|c| c.in_ram)
+        {
+            self.free_reg(ARM_R12_IDX as u8);
+            return Some(ARM_R12_IDX as u8);
         }
         for i in 0..self.pool_len {
             if (self.cb_pool_mask & (1 << i)) == 0

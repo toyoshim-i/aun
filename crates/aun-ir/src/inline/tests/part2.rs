@@ -2024,3 +2024,202 @@ fn issue280_inlines_pub_asm_leaf_into_hot_speed_caller_only() {
     );
     verify::verify_program(&prog).expect("MIR must verify");
 }
+
+#[test]
+fn issue293_does_not_auto_inline_loop_callee_into_loop_caller() {
+    let u32t = IrType::Int(IntType::U32);
+    // Private single-caller callee with a natural loop (e.g. `decode_block`).
+    let loop_callee = make_test_fn(
+        0,
+        "decode_block",
+        false,
+        1,
+        vec![LocalSlot {
+            id: 0,
+            name: "n".into(),
+            ty: u32t.clone(),
+            mutable: true,
+        }],
+        u32t.clone(),
+        vec![
+            BasicBlock {
+                id: 0,
+                insts: vec![],
+                term: Terminator::Goto(1),
+            },
+            BasicBlock {
+                id: 1,
+                insts: vec![
+                    IrInst::LoadLocal {
+                        dst: 0,
+                        slot: 0,
+                        ty: u32t.clone(),
+                    },
+                    IrInst::ConstInt {
+                        dst: 1,
+                        val: 0,
+                        ty: u32t.clone(),
+                    },
+                    IrInst::BinOp {
+                        dst: 2,
+                        op: IrBinOp::Ne,
+                        ty: u32t.clone(),
+                        lhs: 0,
+                        rhs: 1,
+                        mode: ArithMode::Wrapping,
+                        site_id: 0,
+                    },
+                ],
+                term: Terminator::Branch {
+                    cond: 2,
+                    then_bb: 2,
+                    else_bb: 3,
+                },
+            },
+            BasicBlock {
+                id: 2,
+                insts: vec![
+                    IrInst::ConstInt {
+                        dst: 3,
+                        val: 1,
+                        ty: u32t.clone(),
+                    },
+                    IrInst::BinOp {
+                        dst: 4,
+                        op: IrBinOp::Sub,
+                        ty: u32t.clone(),
+                        lhs: 0,
+                        rhs: 3,
+                        mode: ArithMode::Wrapping,
+                        site_id: 0,
+                    },
+                    IrInst::StoreLocal {
+                        slot: 0,
+                        val: 4,
+                        ty: u32t.clone(),
+                    },
+                ],
+                term: Terminator::Goto(1),
+            },
+            BasicBlock {
+                id: 3,
+                insts: vec![IrInst::ConstInt {
+                    dst: 5,
+                    val: 0,
+                    ty: u32t.clone(),
+                }],
+                term: Terminator::Return(Some(5)),
+            },
+        ],
+        6,
+    );
+
+    // Caller with its own natural loop calling `decode_block`.
+    let loop_caller = make_test_fn(
+        1,
+        "render_frame",
+        true,
+        1,
+        vec![LocalSlot {
+            id: 0,
+            name: "k".into(),
+            ty: u32t.clone(),
+            mutable: true,
+        }],
+        IrType::Unit,
+        vec![
+            BasicBlock {
+                id: 0,
+                insts: vec![],
+                term: Terminator::Goto(1),
+            },
+            BasicBlock {
+                id: 1,
+                insts: vec![
+                    IrInst::LoadLocal {
+                        dst: 0,
+                        slot: 0,
+                        ty: u32t.clone(),
+                    },
+                    IrInst::ConstInt {
+                        dst: 1,
+                        val: 0,
+                        ty: u32t.clone(),
+                    },
+                    IrInst::BinOp {
+                        dst: 2,
+                        op: IrBinOp::Ne,
+                        ty: u32t.clone(),
+                        lhs: 0,
+                        rhs: 1,
+                        mode: ArithMode::Wrapping,
+                        site_id: 0,
+                    },
+                ],
+                term: Terminator::Branch {
+                    cond: 2,
+                    then_bb: 2,
+                    else_bb: 3,
+                },
+            },
+            BasicBlock {
+                id: 2,
+                insts: vec![
+                    IrInst::Call {
+                        dst: Some(3),
+                        func: 0,
+                        args: vec![0],
+                    },
+                    IrInst::ConstInt {
+                        dst: 4,
+                        val: 1,
+                        ty: u32t.clone(),
+                    },
+                    IrInst::BinOp {
+                        dst: 5,
+                        op: IrBinOp::Sub,
+                        ty: u32t.clone(),
+                        lhs: 0,
+                        rhs: 4,
+                        mode: ArithMode::Wrapping,
+                        site_id: 0,
+                    },
+                    IrInst::StoreLocal {
+                        slot: 0,
+                        val: 5,
+                        ty: u32t.clone(),
+                    },
+                ],
+                term: Terminator::Goto(1),
+            },
+            BasicBlock {
+                id: 3,
+                insts: vec![],
+                term: Terminator::Return(None),
+            },
+        ],
+        6,
+    );
+
+    let mut prog = IrProgram {
+        opt_goal: OptGoal::Speed,
+        functions: vec![loop_callee, loop_caller],
+        ..Default::default()
+    };
+    inline_functions(&mut prog, &OptConfig::default());
+
+    let caller_still_calls = prog.functions[1]
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .any(|i| matches!(i, IrInst::Call { func: 0, .. }));
+    assert!(
+        caller_still_calls,
+        "issue #293: loop-containing callee must not auto-inline into loop-containing caller"
+    );
+    assert!(
+        !prog.functions[0].blocks.is_empty(),
+        "callee body must remain intact"
+    );
+    verify::verify_program(&prog).expect("MIR must verify");
+}
