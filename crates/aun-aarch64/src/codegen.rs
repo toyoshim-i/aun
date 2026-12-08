@@ -108,11 +108,15 @@ fn internal_fn_label(program: &IrProgram, fid: u32) -> String {
     )
 }
 
-type PhiCopyMap = HashMap<(BlockId, BlockId), Vec<(u32, u32, u16)>>;
+type PhiCopyMap = HashMap<(BlockId, BlockId), Vec<(ValueId, ValueId, u16)>>;
 
 /// Caller-saved AArch64 scratch pool (`x8..x15`) used for intra-block SSA values without
 /// adding any prologue/epilogue stack save overhead (flushed across calls).
 const AARCH64_REG_POOL: [u8; 8] = [8, 9, 10, 11, 12, 13, 14, 15];
+
+/// Callee-saved AArch64 pool (`x20..x28`) used for function-wide cross-block locals and
+/// loop-carried SSA values (#270). Preserved across calls via prologue/epilogue `stp`/`ldp`.
+const AARCH64_CALLEE_POOL: [u8; 9] = [20, 21, 22, 23, 24, 25, 26, 27, 28];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ValExt {
@@ -182,6 +186,10 @@ struct BlockRegState {
     local_rem: HashMap<ValueId, usize>,
     bb_uses: HashMap<ValueId, usize>,
     val_to_reg: HashMap<ValueId, CachedVal>,
+    /// Zero-instruction aliases from a block-local `LoadLocal` dst directly to the
+    /// callee-saved register holding its `LocalSlot` (valid when no intervening `StoreLocal`
+    /// overwrites that slot before `dst`'s last use).
+    alias_to_fn_reg: HashMap<ValueId, u8>,
     reg_owner: [Option<ValueId>; 8],
 }
 
@@ -190,6 +198,7 @@ impl BlockRegState {
         self.local_rem.clear();
         self.bb_uses.clear();
         self.val_to_reg.clear();
+        self.alias_to_fn_reg.clear();
         self.reg_owner = [None; 8];
     }
 
@@ -225,6 +234,12 @@ struct Codegen<'a> {
     asm: String,
     lbl_counter: u32,
     reg: BlockRegState,
+    /// Function-wide callee-saved register (`20..=28`) per promoted `LocalSlot` (#270).
+    fn_slot_regs: HashMap<SlotId, u8>,
+    /// Function-wide callee-saved register (`20..=28`) per promoted cross-block SSA `ValueId` (#270).
+    fn_val_regs: HashMap<ValueId, u8>,
+    /// Number of callee-saved registers (`0..=9`) saved/restored in the current function.
+    fn_callee_saved_count: u8,
 }
 
 impl<'a> Codegen<'a> {
@@ -242,6 +257,9 @@ impl<'a> Codegen<'a> {
             asm: String::with_capacity(8192),
             lbl_counter: 0,
             reg: BlockRegState::default(),
+            fn_slot_regs: HashMap::new(),
+            fn_val_regs: HashMap::new(),
+            fn_callee_saved_count: 0,
         }
     }
 
@@ -678,6 +696,41 @@ impl<'a> Codegen<'a> {
             }
             return;
         }
+        if let Some(&r) = self
+            .reg
+            .alias_to_fn_reg
+            .get(&v)
+            .or_else(|| self.fn_val_regs.get(&v))
+        {
+            match (sz, signed) {
+                (8, _) => {
+                    if dst_num != r {
+                        let _ = writeln!(self.asm, "    mov x{dst_num}, x{r}");
+                    }
+                }
+                (1, true) => {
+                    let _ = writeln!(self.asm, "    sxtb w{dst_num}, w{r}");
+                }
+                (1, false) => {
+                    let _ = writeln!(self.asm, "    uxtb w{dst_num}, w{r}");
+                }
+                (2, true) => {
+                    let _ = writeln!(self.asm, "    sxth w{dst_num}, w{r}");
+                }
+                (2, false) => {
+                    let _ = writeln!(self.asm, "    uxth w{dst_num}, w{r}");
+                }
+                _ => {
+                    if dst_num != r {
+                        let _ = writeln!(self.asm, "    mov w{dst_num}, w{r}");
+                    }
+                }
+            }
+            if let Some(rem) = self.reg.local_rem.get_mut(&v) {
+                *rem = rem.saturating_sub(1);
+            }
+            return;
+        }
         let off = self.val_off(fid, v);
         self.emit_load_state(dst_num, off, sz, signed);
         if let Some(rem) = self.reg.local_rem.get_mut(&v) {
@@ -722,6 +775,36 @@ impl<'a> Codegen<'a> {
             }
             return out_reg;
         }
+        if let Some(&r) = self
+            .reg
+            .alias_to_fn_reg
+            .get(&v)
+            .or_else(|| self.fn_val_regs.get(&v))
+        {
+            let out_reg = match (sz, signed) {
+                (1, true) => {
+                    let _ = writeln!(self.asm, "    sxtb w{fallback}, w{r}");
+                    fallback
+                }
+                (1, false) => {
+                    let _ = writeln!(self.asm, "    uxtb w{fallback}, w{r}");
+                    fallback
+                }
+                (2, true) => {
+                    let _ = writeln!(self.asm, "    sxth w{fallback}, w{r}");
+                    fallback
+                }
+                (2, false) => {
+                    let _ = writeln!(self.asm, "    uxth w{fallback}, w{r}");
+                    fallback
+                }
+                _ => r,
+            };
+            if let Some(rem) = self.reg.local_rem.get_mut(&v) {
+                *rem = rem.saturating_sub(1);
+            }
+            return out_reg;
+        }
         let off = self.val_off(fid, v);
         self.emit_load_state(fallback, off, sz, signed);
         if let Some(rem) = self.reg.local_rem.get_mut(&v) {
@@ -733,6 +816,13 @@ impl<'a> Codegen<'a> {
     /// Reserve a direct destination register for `dst` so 3-address instructions can
     /// write straight into the allocated register without routing through `x0`/`w0`.
     fn alloc_dst_reg(&mut self, dst: ValueId, sz: u16, fallback: u8) -> DstTarget {
+        if let Some(&r) = self.fn_val_regs.get(&dst) {
+            return DstTarget {
+                reg_num: r,
+                pool_idx: None,
+                needs_ram: false,
+            };
+        }
         if matches!(sz, 1 | 2 | 4 | 8) {
             if self.reg.local_rem.contains_key(&dst) {
                 if let Some(pool_idx) = self.reg.alloc_slot() {
@@ -783,6 +873,16 @@ impl<'a> Codegen<'a> {
     }
 
     fn emit_store_val_ext(&mut self, src_num: u8, fid: u32, dst: ValueId, sz: u16, ext: ValExt) {
+        if let Some(&r) = self.fn_val_regs.get(&dst) {
+            if r != src_num {
+                if sz == 8 {
+                    let _ = writeln!(self.asm, "    mov x{r}, x{src_num}");
+                } else {
+                    let _ = writeln!(self.asm, "    mov w{r}, w{src_num}");
+                }
+            }
+            return;
+        }
         if matches!(sz, 1 | 2 | 4 | 8)
             && self.reg.local_rem.contains_key(&dst)
             && let Some(pool_idx) = self.reg.alloc_slot()
@@ -888,19 +988,8 @@ impl<'a> Codegen<'a> {
     fn emit_internal_function(&mut self, fid: u32) -> Result<(), String> {
         let f = &self.program.functions[fid as usize];
         let lbl = internal_fn_label(self.program, fid);
-        let _ = writeln!(self.asm, "{lbl}:");
-        let _ = writeln!(self.asm, "    stp x29, x30, [sp, #-16]!");
-        let _ = writeln!(self.asm, "    mov x29, sp");
 
-        // Store leading scalar parameters received in `x0..x6` into local slots once.
-        let reg_params = self.reg_param_count(fid);
-        for i in 0..reg_params {
-            let p_sz = type_size(self.program, &f.locals[i].ty);
-            let p_off = self.slot_off(fid, i as SlotId);
-            self.emit_store_state(i as u8, p_off, p_sz);
-        }
-
-        let phi_copies = collect_phi_copies(self.program, fid, self.layout);
+        let phi_copies = collect_phi_copies(self.program, fid);
         let mut phi_vals: std::collections::HashSet<ValueId> = std::collections::HashSet::new();
         let mut total_uses: HashMap<ValueId, usize> = HashMap::new();
         let mut must_be_in_ram: std::collections::HashSet<ValueId> =
@@ -941,6 +1030,16 @@ impl<'a> Codegen<'a> {
                             must_be_in_ram.insert(arg);
                         }
                     }
+                    IrInst::InlineAsm {
+                        inputs, outputs, ..
+                    } => {
+                        for &(_, v, _) in inputs {
+                            must_be_in_ram.insert(v);
+                        }
+                        for &(_, v, _) in outputs {
+                            must_be_in_ram.insert(v);
+                        }
+                    }
                     _ => {}
                 }
                 inst.for_each_use(|v| *total_uses.entry(v).or_default() += 1);
@@ -950,6 +1049,76 @@ impl<'a> Codegen<'a> {
                     *total_uses.entry(v).or_default() += 1;
                 }
                 Terminator::Return(None) | Terminator::Goto(_) | Terminator::Unreachable => {}
+            }
+        }
+
+        // Function-wide cross-block register allocation into callee-saved `x20..x28` (#270).
+        let mut fn_val_sizes: HashMap<ValueId, u16> = HashMap::new();
+        for (&(v_fid, vid), &sz) in &self.layout.val_sizes {
+            if v_fid == fid && !must_be_in_ram.contains(&vid) {
+                fn_val_sizes.insert(vid, sz);
+            }
+        }
+        let cb_alloc = aun_ir::regalloc::allocate_cross_block_regs(
+            self.program,
+            f,
+            &fn_val_sizes,
+            8,
+            AARCH64_CALLEE_POOL.len() as u8,
+        );
+        self.fn_slot_regs.clear();
+        for (sid, c) in cb_alloc.slot_regs {
+            self.fn_slot_regs
+                .insert(sid, AARCH64_CALLEE_POOL[c as usize]);
+        }
+        self.fn_val_regs.clear();
+        for (vid, c) in cb_alloc.val_regs {
+            if !must_be_in_ram.contains(&vid) {
+                self.fn_val_regs
+                    .insert(vid, AARCH64_CALLEE_POOL[c as usize]);
+            }
+        }
+        self.fn_callee_saved_count = cb_alloc.num_used;
+
+        let save_pairs = u32::from(self.fn_callee_saved_count).div_ceil(2);
+        let frame_bytes = 16 + save_pairs * 16;
+
+        let _ = writeln!(self.asm, "{lbl}:");
+        let _ = writeln!(self.asm, "    stp x29, x30, [sp, #-{frame_bytes}]!");
+        let _ = writeln!(self.asm, "    mov x29, sp");
+        for p in 0..save_pairs as usize {
+            let off = 16 + p * 16;
+            let ra = AARCH64_CALLEE_POOL[p * 2];
+            if p * 2 + 1 < self.fn_callee_saved_count as usize {
+                let rb = AARCH64_CALLEE_POOL[p * 2 + 1];
+                let _ = writeln!(self.asm, "    stp x{ra}, x{rb}, [sp, #{off}]");
+            } else {
+                let _ = writeln!(self.asm, "    str x{ra}, [sp, #{off}]");
+            }
+        }
+
+        // Initialize scalar parameters into their promoted callee-saved registers or local slots.
+        let reg_params = self.reg_param_count(fid);
+        for i in 0..reg_params {
+            let sid = i as SlotId;
+            let p_sz = type_size(self.program, &f.locals[i].ty);
+            if let Some(&r) = self.fn_slot_regs.get(&sid) {
+                if p_sz == 8 {
+                    let _ = writeln!(self.asm, "    mov x{r}, x{i}");
+                } else {
+                    let _ = writeln!(self.asm, "    mov w{r}, w{i}");
+                }
+            } else {
+                let p_off = self.slot_off(fid, sid);
+                self.emit_store_state(i as u8, p_off, p_sz);
+            }
+        }
+        for i in reg_params..f.param_count {
+            let sid = i as SlotId;
+            if let Some(&r) = self.fn_slot_regs.get(&sid) {
+                let p_sz = type_size(self.program, &f.locals[i].ty);
+                let p_off = self.slot_off(fid, sid);
+                self.emit_load_state(r, p_off, p_sz, is_signed_ty(&f.locals[i].ty));
             }
         }
 
@@ -1019,6 +1188,40 @@ impl<'a> Codegen<'a> {
             let _ = writeln!(self.asm, "{lbl}__bb{}:", bb.id);
             let mut ii = 0usize;
             while ii < emit_end {
+                // Zero-instruction alias when loading a callee-saved promoted `LocalSlot`
+                // into a block-local SSA value that is not live past any store to that slot (#270).
+                if let IrInst::LoadLocal { dst, slot, ty } = &bb.insts[ii]
+                    && let Some(&fn_r) = self.fn_slot_regs.get(slot)
+                    && matches!(type_size(self.program, ty), 1 | 2 | 4 | 8)
+                    && self.reg.local_rem.contains_key(dst)
+                    && !self.fn_val_regs.contains_key(dst)
+                {
+                    let mut last_use = 0usize;
+                    let mut next_store = usize::MAX;
+                    for (jj, inst2) in bb.insts.iter().enumerate().skip(ii + 1) {
+                        if inst2.uses_val(*dst) {
+                            last_use = jj;
+                        }
+                        if next_store == usize::MAX
+                            && matches!(inst2, IrInst::StoreLocal { slot: s, .. } if s == slot)
+                        {
+                            next_store = jj;
+                        }
+                    }
+                    let used_in_term = match bb.term {
+                        Terminator::Branch { cond, .. } => cond == *dst,
+                        Terminator::Return(Some(v)) => v == *dst,
+                        _ => false,
+                    };
+                    if used_in_term {
+                        last_use = bb.insts.len();
+                    }
+                    if last_use < next_store {
+                        self.reg.alias_to_fn_reg.insert(*dst, fn_r);
+                        ii += 1;
+                        continue;
+                    }
+                }
                 // Fuse `IndexAddr` + immediately following `LoadPtr`/`StorePtr` (#266).
                 if ii + 1 < emit_end
                     && let IrInst::IndexAddr {
@@ -1113,12 +1316,74 @@ impl<'a> Codegen<'a> {
         Ok(())
     }
 
-    fn emit_phi_edge(&mut self, from_bb: BlockId, to_bb: BlockId, phi_copies: &PhiCopyMap) {
+    fn emit_phi_edge(
+        &mut self,
+        fid: u32,
+        from_bb: BlockId,
+        to_bb: BlockId,
+        phi_copies: &PhiCopyMap,
+    ) {
         let Some(copies) = phi_copies.get(&(from_bb, to_bb)) else {
             return;
         };
-        for &(dst_off, src_off, sz) in copies {
-            self.emit_copy_state(dst_off, src_off, sz);
+        // Parallel copy lowering (#270):
+        // 1. Write all `* -> RAM` destinations first (does not clobber any callee-saved reg).
+        // 2. Execute `Reg -> Reg` copies as a parallel move (breaking cycles via `x0`).
+        // 3. Load all `RAM -> Reg` destinations last (all reg sources have been read).
+        let mut reg_to_reg: Vec<(u8, u8, u16)> = Vec::new();
+        let mut ram_to_reg: Vec<(u8, u32, u16)> = Vec::new();
+        for &(dst_v, src_v, sz) in copies {
+            let dst_reg = self.fn_val_regs.get(&dst_v).copied();
+            let src_reg = self.fn_val_regs.get(&src_v).copied();
+            match (dst_reg, src_reg) {
+                (None, None) => {
+                    let dst_off = self.val_off(fid, dst_v);
+                    let src_off = self.val_off(fid, src_v);
+                    self.emit_copy_state(dst_off, src_off, sz);
+                }
+                (None, Some(sr)) => {
+                    let dst_off = self.val_off(fid, dst_v);
+                    self.emit_store_state(sr, dst_off, sz);
+                }
+                (Some(dr), Some(sr)) => {
+                    if dr != sr {
+                        reg_to_reg.push((dr, sr, sz));
+                    }
+                }
+                (Some(dr), None) => {
+                    let src_off = self.val_off(fid, src_v);
+                    ram_to_reg.push((dr, src_off, sz));
+                }
+            }
+        }
+        while !reg_to_reg.is_empty() {
+            if let Some(pos) = reg_to_reg
+                .iter()
+                .position(|&(dr, _, _)| !reg_to_reg.iter().any(|&(_, sr, _)| sr == dr))
+            {
+                let (dr, sr, sz) = reg_to_reg.swap_remove(pos);
+                if sz == 8 {
+                    let _ = writeln!(self.asm, "    mov x{dr}, x{sr}");
+                } else {
+                    let _ = writeln!(self.asm, "    mov w{dr}, w{sr}");
+                }
+            } else {
+                // Pure cycle: save one source into `x0` to break it.
+                let (_, sr, sz) = reg_to_reg[0];
+                if sz == 8 {
+                    let _ = writeln!(self.asm, "    mov x0, x{sr}");
+                } else {
+                    let _ = writeln!(self.asm, "    mov w0, w{sr}");
+                }
+                for entry in &mut reg_to_reg {
+                    if entry.1 == sr {
+                        entry.1 = 0;
+                    }
+                }
+            }
+        }
+        for (dr, src_off, sz) in ram_to_reg {
+            self.emit_load_state(dr, src_off, sz, false);
         }
     }
 
@@ -1135,7 +1400,7 @@ impl<'a> Codegen<'a> {
     ) {
         match term {
             Terminator::Goto(target) => {
-                self.emit_phi_edge(cur_bb, *target, phi_copies);
+                self.emit_phi_edge(fid, cur_bb, *target, phi_copies);
                 if next_bb != Some(*target) {
                     let _ = writeln!(self.asm, "    b {fn_lbl}__bb{target}");
                 }
@@ -1201,20 +1466,20 @@ impl<'a> Codegen<'a> {
                     }
                 } else if !has_else_phi {
                     let _ = writeln!(self.asm, "    {br_false} {fn_lbl}__bb{else_bb}");
-                    self.emit_phi_edge(cur_bb, *then_bb, phi_copies);
+                    self.emit_phi_edge(fid, cur_bb, *then_bb, phi_copies);
                     if next_bb != Some(*then_bb) {
                         let _ = writeln!(self.asm, "    b {fn_lbl}__bb{then_bb}");
                     }
                 } else if !has_then_phi && next_bb == Some(*else_bb) {
                     let _ = writeln!(self.asm, "    {br_true} {fn_lbl}__bb{then_bb}");
-                    self.emit_phi_edge(cur_bb, *else_bb, phi_copies);
+                    self.emit_phi_edge(fid, cur_bb, *else_bb, phi_copies);
                 } else {
                     let else_tramp = self.fresh_lbl("br_else");
                     let _ = writeln!(self.asm, "    {br_false} {else_tramp}");
-                    self.emit_phi_edge(cur_bb, *then_bb, phi_copies);
+                    self.emit_phi_edge(fid, cur_bb, *then_bb, phi_copies);
                     let _ = writeln!(self.asm, "    b {fn_lbl}__bb{then_bb}");
                     let _ = writeln!(self.asm, "{else_tramp}:");
-                    self.emit_phi_edge(cur_bb, *else_bb, phi_copies);
+                    self.emit_phi_edge(fid, cur_bb, *else_bb, phi_copies);
                     if next_bb != Some(*else_bb) {
                         let _ = writeln!(self.asm, "    b {fn_lbl}__bb{else_bb}");
                     }
@@ -1230,7 +1495,19 @@ impl<'a> Codegen<'a> {
                         self.emit_copy_state(self.layout.ret_buf_off, off, sz);
                     }
                 }
-                let _ = writeln!(self.asm, "    ldp x29, x30, [sp], #16");
+                let save_pairs = u32::from(self.fn_callee_saved_count).div_ceil(2);
+                let frame_bytes = 16 + save_pairs * 16;
+                for p in 0..save_pairs as usize {
+                    let off = 16 + p * 16;
+                    let ra = AARCH64_CALLEE_POOL[p * 2];
+                    if p * 2 + 1 < self.fn_callee_saved_count as usize {
+                        let rb = AARCH64_CALLEE_POOL[p * 2 + 1];
+                        let _ = writeln!(self.asm, "    ldp x{ra}, x{rb}, [sp, #{off}]");
+                    } else {
+                        let _ = writeln!(self.asm, "    ldr x{ra}, [sp, #{off}]");
+                    }
+                }
+                let _ = writeln!(self.asm, "    ldp x29, x30, [sp], #{frame_bytes}");
                 let _ = writeln!(self.asm, "    ret");
             }
             Terminator::Unreachable => {
@@ -1282,6 +1559,26 @@ impl<'a> Codegen<'a> {
             }
             IrInst::LoadLocal { dst, slot, ty } => {
                 let sz = type_size(self.program, ty);
+                if matches!(sz, 1 | 2 | 4 | 8)
+                    && let Some(&fn_r) = self.fn_slot_regs.get(slot)
+                {
+                    let dst_t = self.alloc_dst_reg(*dst, sz, 0);
+                    let dr = dst_t.reg_num;
+                    if dr != fn_r {
+                        if sz == 8 {
+                            let _ = writeln!(self.asm, "    mov x{dr}, x{fn_r}");
+                        } else {
+                            let _ = writeln!(self.asm, "    mov w{dr}, w{fn_r}");
+                        }
+                    }
+                    let ext = if sz >= 4 {
+                        ValExt::Full
+                    } else {
+                        ValExt::Unknown
+                    };
+                    self.commit_dst_reg(dst_t, fid, *dst, sz, ext);
+                    return Ok(());
+                }
                 let s = self.slot_off(fid, *slot);
                 if matches!(sz, 1 | 2 | 4 | 8) {
                     let signed = is_signed_ty(ty);
@@ -1295,6 +1592,19 @@ impl<'a> Codegen<'a> {
             }
             IrInst::StoreLocal { slot, val, ty } => {
                 let sz = type_size(self.program, ty);
+                if matches!(sz, 1 | 2 | 4 | 8)
+                    && let Some(&fn_r) = self.fn_slot_regs.get(slot)
+                {
+                    let vr = self.read_val_reg(fn_r, fid, *val, sz, is_signed_ty(ty));
+                    if vr != fn_r {
+                        if sz == 8 {
+                            let _ = writeln!(self.asm, "    mov x{fn_r}, x{vr}");
+                        } else {
+                            let _ = writeln!(self.asm, "    mov w{fn_r}, w{vr}");
+                        }
+                    }
+                    return Ok(());
+                }
                 let s = self.slot_off(fid, *slot);
                 if matches!(sz, 1 | 2 | 4 | 8) {
                     let vr = self.read_val_reg(0, fid, *val, sz, false);
@@ -2064,19 +2374,15 @@ fn emit_byte_directives(asm: &mut String, bytes: &[u8]) {
     }
 }
 
-fn collect_phi_copies(program: &IrProgram, fid: u32, layout: &LayoutAarch64) -> PhiCopyMap {
+fn collect_phi_copies(program: &IrProgram, fid: u32) -> PhiCopyMap {
     let mut map: PhiCopyMap = HashMap::new();
     let f = &program.functions[fid as usize];
     for bb in &f.blocks {
         for inst in &bb.insts {
             if let IrInst::Phi { dst, ty, incoming } = inst {
                 let sz = type_size(program, ty);
-                let dst_off = layout.val_offs[&(fid, *dst)];
                 for &(pred, val) in incoming {
-                    let src_off = layout.val_offs[&(fid, val)];
-                    map.entry((pred, bb.id))
-                        .or_default()
-                        .push((dst_off, src_off, sz));
+                    map.entry((pred, bb.id)).or_default().push((*dst, val, sz));
                 }
             }
         }

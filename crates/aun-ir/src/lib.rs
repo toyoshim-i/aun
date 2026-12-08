@@ -16,6 +16,7 @@ pub mod osr;
 pub mod outline;
 pub mod overlay;
 pub mod pipeline;
+pub mod regalloc;
 pub mod saturating;
 pub mod sccp;
 pub mod slice_params;

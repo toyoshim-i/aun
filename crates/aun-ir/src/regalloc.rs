@@ -1,0 +1,697 @@
+//! Function-wide cross-block graph-coloring register allocator (#270).
+//!
+//! Assigns callee-saved register indices (`0..num_regs`) to hot non-escaped scalar
+//! local slots and cross-block SSA values (including `Phi` nodes and loop-invariant
+//! pointers/accumulators) across basic blocks so 32/64-bit backends (`aun-arm`,
+//! `aun-aarch64`) eliminate loop-carried Uchiguri frame loads and stores.
+
+use crate::cfg::Cfg;
+use crate::{BlockId, IrFunction, IrInst, IrProgram, SlotId, Terminator, ValueId};
+use std::collections::{HashMap, HashSet};
+
+/// Result of function-wide cross-block register allocation.
+#[derive(Debug, Clone, Default)]
+pub struct CrossBlockRegAlloc {
+    /// Non-escaped scalar `LocalSlot` -> callee-saved register index `0..num_regs`.
+    pub slot_regs: HashMap<SlotId, u8>,
+    /// Cross-block scalar SSA `ValueId` -> callee-saved register index `0..num_regs`.
+    pub val_regs: HashMap<ValueId, u8>,
+    /// Number of distinct callee-saved register indices used (`0..=num_regs`).
+    pub num_used: u8,
+}
+
+#[derive(Clone)]
+struct BitSet {
+    words: Vec<u64>,
+}
+
+impl BitSet {
+    fn new(bits: usize) -> Self {
+        Self {
+            words: vec![0u64; bits.div_ceil(64)],
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, bit: usize) -> bool {
+        let w = bit / 64;
+        let m = 1u64 << (bit % 64);
+        let had = (self.words[w] & m) != 0;
+        self.words[w] |= m;
+        !had
+    }
+
+    #[inline]
+    fn remove(&mut self, bit: usize) {
+        let w = bit / 64;
+        let m = 1u64 << (bit % 64);
+        self.words[w] &= !m;
+    }
+
+    fn union_from(&mut self, other: &Self) -> bool {
+        let mut changed = false;
+        for (a, &b) in self.words.iter_mut().zip(&other.words) {
+            let next = *a | b;
+            if next != *a {
+                *a = next;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn for_each_set(&self, mut f: impl FnMut(usize)) {
+        for (wi, &w) in self.words.iter().enumerate() {
+            let mut bits = w;
+            while bits != 0 {
+                let tz = bits.trailing_zeros() as usize;
+                f(wi * 64 + tz);
+                bits &= bits - 1;
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum RegObj {
+    Slot(SlotId),
+    Val(ValueId),
+}
+
+fn is_scalar_size(sz: u16, max_scalar_bytes: u16) -> bool {
+    matches!(sz, 1 | 2 | 4) || (max_scalar_bytes >= 8 && sz == 8)
+}
+
+/// Allocates up to `num_regs` callee-saved register indices (`0..num_regs`) for
+/// non-escaped scalar `LocalSlot`s and cross-block scalar SSA `ValueId`s in `func`.
+pub fn allocate_cross_block_regs(
+    program: &IrProgram,
+    func: &IrFunction,
+    val_sizes: &HashMap<ValueId, u16>,
+    max_scalar_bytes: u16,
+    num_regs: u8,
+) -> CrossBlockRegAlloc {
+    if num_regs == 0 || func.blocks.is_empty() {
+        return CrossBlockRegAlloc::default();
+    }
+
+    let cfg = Cfg::build(func);
+    let bb_idx_by_id: HashMap<BlockId, usize> = func
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.id, i))
+        .collect();
+
+    // 1. Compute per-block loop depth weight (1, 8, 64, 512, ...).
+    let mut loop_depth = vec![0u32; func.blocks.len()];
+    for nl in cfg.natural_loops() {
+        for &bb_id in &nl.body {
+            if let Some(&bi) = bb_idx_by_id.get(&bb_id) {
+                loop_depth[bi] = loop_depth[bi].saturating_add(1);
+            }
+        }
+    }
+    let bb_weight: Vec<u64> = loop_depth.iter().map(|&d| 1u64 << (d.min(5) * 3)).collect();
+
+    // 2. Identify escaped locals (address-taken via `AddrLocal`).
+    let mut escaped: HashSet<SlotId> = HashSet::new();
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            if let IrInst::AddrLocal { slot, .. } = inst {
+                escaped.insert(*slot);
+            }
+        }
+    }
+
+    // 3. Collect access weights and cross-block status for slots and SSA values.
+    let mut slot_weight: Vec<u64> = vec![0; func.locals.len()];
+    let mut slot_blocks: Vec<HashSet<BlockId>> = vec![HashSet::new(); func.locals.len()];
+    let mut slot_accesses: Vec<u32> = vec![0; func.locals.len()];
+
+    // Parameter slots are written once at entry.
+    if let Some(entry_bb) = func.blocks.first() {
+        for s in 0..func.param_count.min(func.locals.len()) {
+            slot_blocks[s].insert(entry_bb.id);
+            slot_weight[s] += bb_weight[0];
+            slot_accesses[s] += 1;
+        }
+    }
+
+    let mut val_def_bb: HashMap<ValueId, BlockId> = HashMap::new();
+    let mut val_is_cross_block: HashSet<ValueId> = HashSet::new();
+    let mut val_weight: HashMap<ValueId, u64> = HashMap::new();
+
+    for (bi, bb) in func.blocks.iter().enumerate() {
+        let w = bb_weight[bi];
+        for inst in &bb.insts {
+            match inst {
+                IrInst::LoadLocal { slot, .. } | IrInst::StoreLocal { slot, .. } => {
+                    let s = *slot as usize;
+                    if s < func.locals.len() {
+                        slot_weight[s] = slot_weight[s].saturating_add(w);
+                        slot_blocks[s].insert(bb.id);
+                        slot_accesses[s] = slot_accesses[s].saturating_add(1);
+                    }
+                }
+                IrInst::Phi { dst, incoming, .. } => {
+                    val_def_bb.insert(*dst, bb.id);
+                    val_is_cross_block.insert(*dst);
+                    *val_weight.entry(*dst).or_insert(0) += w;
+                    for &(pred, v) in incoming {
+                        val_is_cross_block.insert(v);
+                        let pw = bb_idx_by_id.get(&pred).map_or(1, |&pi| bb_weight[pi]);
+                        *val_weight.entry(v).or_insert(0) += pw;
+                    }
+                }
+                _ => {}
+            }
+            if let Some(d) = inst.dst()
+                && !matches!(inst, IrInst::Phi { .. })
+            {
+                val_def_bb.insert(d, bb.id);
+                *val_weight.entry(d).or_insert(0) += w;
+            }
+        }
+    }
+
+    for (bi, bb) in func.blocks.iter().enumerate() {
+        let w = bb_weight[bi];
+        for inst in &bb.insts {
+            if matches!(inst, IrInst::Phi { .. }) {
+                continue;
+            }
+            inst.for_each_use(|v| {
+                *val_weight.entry(v).or_insert(0) += w;
+                if val_def_bb.get(&v).copied() != Some(bb.id) {
+                    val_is_cross_block.insert(v);
+                }
+            });
+        }
+        match bb.term {
+            Terminator::Branch { cond, .. } => {
+                *val_weight.entry(cond).or_insert(0) += w;
+                if val_def_bb.get(&cond).copied() != Some(bb.id) {
+                    val_is_cross_block.insert(cond);
+                }
+            }
+            Terminator::Return(Some(v)) => {
+                *val_weight.entry(v).or_insert(0) += w;
+                if val_def_bb.get(&v).copied() != Some(bb.id) {
+                    val_is_cross_block.insert(v);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // 4. Build candidate list:
+    //    - Non-escaped scalar local slots with cross-block or loop or >= 2 accesses.
+    //    - Cross-block scalar SSA values (including Phi results and incoming values).
+    let mut objs: Vec<RegObj> = Vec::new();
+    let mut obj_weight: Vec<u64> = Vec::new();
+    let mut slot_to_obj: Vec<Option<usize>> = vec![None; func.locals.len()];
+    let mut val_to_obj: HashMap<ValueId, usize> = HashMap::new();
+
+    for (s, loc) in func.locals.iter().enumerate() {
+        let sid = s as SlotId;
+        if escaped.contains(&sid) {
+            continue;
+        }
+        let sz = program.type_size(&loc.ty);
+        if !is_scalar_size(sz, max_scalar_bytes) {
+            continue;
+        }
+        if slot_accesses[s] < 2 && slot_weight[s] < 8 && slot_blocks[s].len() < 2 {
+            continue;
+        }
+        let id = objs.len();
+        objs.push(RegObj::Slot(sid));
+        obj_weight.push(slot_weight[s].saturating_mul(2)); // slightly favor slots (eliminates both ld+st)
+        slot_to_obj[s] = Some(id);
+    }
+
+    let mut cross_vals: Vec<ValueId> = val_is_cross_block.into_iter().collect();
+    cross_vals.sort_unstable();
+    for v in cross_vals {
+        let Some(&sz) = val_sizes.get(&v) else {
+            continue;
+        };
+        if !is_scalar_size(sz, max_scalar_bytes) {
+            continue;
+        }
+        let w = val_weight.get(&v).copied().unwrap_or(0);
+        if w < 2 {
+            continue;
+        }
+        let id = objs.len();
+        objs.push(RegObj::Val(v));
+        obj_weight.push(w);
+        val_to_obj.insert(v, id);
+    }
+
+    let n_objs = objs.len();
+    if n_objs == 0 {
+        return CrossBlockRegAlloc::default();
+    }
+
+    // 5. Build CFG liveness (standard backward dataflow with Phi edge uses).
+    let n_bbs = func.blocks.len();
+    let mut phi_edge_uses: HashMap<(usize, usize), Vec<usize>> = HashMap::new();
+    let mut phi_defs: Vec<Vec<usize>> = vec![Vec::new(); n_bbs];
+    let mut coalesce_hints: Vec<Vec<usize>> = vec![Vec::new(); n_objs];
+
+    for (bi, bb) in func.blocks.iter().enumerate() {
+        for inst in &bb.insts {
+            if let IrInst::Phi { dst, incoming, .. } = inst {
+                let d_obj = val_to_obj.get(dst).copied();
+                if let Some(d) = d_obj {
+                    phi_defs[bi].push(d);
+                }
+                for &(pred_id, v) in incoming {
+                    if let Some(&v_obj) = val_to_obj.get(&v) {
+                        if let Some(&pi) = bb_idx_by_id.get(&pred_id) {
+                            phi_edge_uses.entry((pi, bi)).or_default().push(v_obj);
+                        }
+                        if let Some(d) = d_obj
+                            && d != v_obj
+                        {
+                            coalesce_hints[d].push(v_obj);
+                            coalesce_hints[v_obj].push(d);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut live_in = vec![BitSet::new(n_objs); n_bbs];
+    let mut live_out = vec![BitSet::new(n_objs); n_bbs];
+
+    // Precompute block-level use/def sets (excluding Phi instructions).
+    let mut bb_use = vec![BitSet::new(n_objs); n_bbs];
+    let mut bb_def = vec![BitSet::new(n_objs); n_bbs];
+    for (bi, bb) in func.blocks.iter().enumerate() {
+        for inst in &bb.insts {
+            if matches!(inst, IrInst::Phi { .. }) {
+                continue;
+            }
+            // Use before def in forward scan:
+            if let IrInst::LoadLocal { slot, .. } = inst
+                && let Some(Some(o)) = slot_to_obj.get(*slot as usize)
+                && (bb_def[bi].words[*o / 64] & (1u64 << (*o % 64))) == 0
+            {
+                bb_use[bi].insert(*o);
+            }
+            inst.for_each_use(|v| {
+                if let Some(&o) = val_to_obj.get(&v)
+                    && (bb_def[bi].words[o / 64] & (1u64 << (o % 64))) == 0
+                {
+                    bb_use[bi].insert(o);
+                }
+            });
+            if let Some(d) = inst_def_obj(inst, &slot_to_obj, &val_to_obj) {
+                bb_def[bi].insert(d);
+            }
+        }
+        match bb.term {
+            Terminator::Branch { cond, .. } => {
+                if let Some(&o) = val_to_obj.get(&cond)
+                    && (bb_def[bi].words[o / 64] & (1u64 << (o % 64))) == 0
+                {
+                    bb_use[bi].insert(o);
+                }
+            }
+            Terminator::Return(Some(v)) => {
+                if let Some(&o) = val_to_obj.get(&v)
+                    && (bb_def[bi].words[o / 64] & (1u64 << (o % 64))) == 0
+                {
+                    bb_use[bi].insert(o);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for bi in (0..n_bbs).rev() {
+            let mut new_out = BitSet::new(n_objs);
+            for &succ_id in cfg.succs(func.blocks[bi].id) {
+                if let Some(&si) = bb_idx_by_id.get(&succ_id) {
+                    new_out.union_from(&live_in[si]);
+                    if let Some(pus) = phi_edge_uses.get(&(bi, si)) {
+                        for &o in pus {
+                            new_out.insert(o);
+                        }
+                    }
+                }
+            }
+            if live_out[bi].union_from(&new_out) {
+                changed = true;
+            }
+            // live_in = bb_use | (live_out \ bb_def \ phi_defs)
+            let mut new_in = bb_use[bi].clone();
+            for (wi, (&lo, &bd)) in live_out[bi].words.iter().zip(&bb_def[bi].words).enumerate() {
+                new_in.words[wi] |= lo & !bd;
+            }
+            for &pd in &phi_defs[bi] {
+                new_in.remove(pd);
+            }
+            if live_in[bi].union_from(&new_in) {
+                changed = true;
+            }
+        }
+    }
+
+    // 6. Build interference graph.
+    let mut adj: Vec<BitSet> = vec![BitSet::new(n_objs); n_objs];
+    let mut add_edge = |a: usize, b: usize| {
+        if a != b {
+            adj[a].insert(b);
+            adj[b].insert(a);
+        }
+    };
+
+    for (bi, bb) in func.blocks.iter().enumerate() {
+        let mut live = live_out[bi].clone();
+        match bb.term {
+            Terminator::Branch { cond, .. } => {
+                if let Some(&o) = val_to_obj.get(&cond) {
+                    live.insert(o);
+                }
+            }
+            Terminator::Return(Some(v)) => {
+                if let Some(&o) = val_to_obj.get(&v) {
+                    live.insert(o);
+                }
+            }
+            _ => {}
+        }
+
+        for inst in bb.insts.iter().rev() {
+            if matches!(inst, IrInst::Phi { .. }) {
+                continue;
+            }
+            let d_opt = inst_def_obj(inst, &slot_to_obj, &val_to_obj);
+            if let Some(d) = d_opt {
+                // `d` interferes with everything live after `inst`...
+                live.for_each_set(|o| add_edge(d, o));
+                // ...and also with inputs of `inst` itself (safe for multi-instruction lowering).
+                if let IrInst::LoadLocal { slot, .. } = inst
+                    && let Some(Some(o)) = slot_to_obj.get(*slot as usize)
+                {
+                    add_edge(d, *o);
+                }
+                inst.for_each_use(|v| {
+                    if let Some(&o) = val_to_obj.get(&v) {
+                        add_edge(d, o);
+                    }
+                });
+                live.remove(d);
+            }
+            if let IrInst::LoadLocal { slot, .. } = inst
+                && let Some(Some(o)) = slot_to_obj.get(*slot as usize)
+            {
+                live.insert(*o);
+            }
+            inst.for_each_use(|v| {
+                if let Some(&o) = val_to_obj.get(&v) {
+                    live.insert(o);
+                }
+            });
+        }
+
+        // Phi defs at block entry are defined simultaneously and interfere with each other and `live`.
+        for (idx, &pd) in phi_defs[bi].iter().enumerate() {
+            live.for_each_set(|o| add_edge(pd, o));
+            for &pd2 in &phi_defs[bi][idx + 1..] {
+                add_edge(pd, pd2);
+            }
+        }
+
+        // Entry block: parameters are simultaneously live at function entry.
+        if bi == 0 {
+            let mut entry_params = Vec::new();
+            for &slot_obj in slot_to_obj
+                .iter()
+                .take(func.param_count.min(func.locals.len()))
+            {
+                if let Some(o) = slot_obj {
+                    entry_params.push(o);
+                }
+            }
+            for (idx, &p) in entry_params.iter().enumerate() {
+                live.for_each_set(|o| add_edge(p, o));
+                for &p2 in &entry_params[idx + 1..] {
+                    add_edge(p, p2);
+                }
+            }
+        }
+    }
+
+    // 7. Priority-ordered greedy graph coloring with Phi coalescing hints.
+    let mut order: Vec<usize> = (0..n_objs).collect();
+    order.sort_by(|&a, &b| obj_weight[b].cmp(&obj_weight[a]).then_with(|| a.cmp(&b)));
+
+    let mut color: Vec<Option<u8>> = vec![None; n_objs];
+    let mut max_color_used: u8 = 0;
+
+    for &u in &order {
+        let mut forbidden: u32 = 0;
+        adj[u].for_each_set(|nb| {
+            if let Some(c) = color[nb] {
+                forbidden |= 1u32 << c;
+            }
+        });
+        // Try coalescing hint first.
+        let mut chosen: Option<u8> = None;
+        for &h in &coalesce_hints[u] {
+            if let Some(hc) = color[h]
+                && (forbidden & (1u32 << hc)) == 0
+            {
+                chosen = Some(hc);
+                break;
+            }
+        }
+        if chosen.is_none() {
+            for c in 0..num_regs {
+                if (forbidden & (1u32 << c)) == 0 {
+                    chosen = Some(c);
+                    break;
+                }
+            }
+        }
+        if let Some(c) = chosen {
+            color[u] = Some(c);
+            max_color_used = max_color_used.max(c + 1);
+        }
+    }
+
+    let mut result = CrossBlockRegAlloc {
+        slot_regs: HashMap::new(),
+        val_regs: HashMap::new(),
+        num_used: max_color_used,
+    };
+    for (u, obj) in objs.into_iter().enumerate() {
+        if let Some(c) = color[u] {
+            match obj {
+                RegObj::Slot(sid) => {
+                    result.slot_regs.insert(sid, c);
+                }
+                RegObj::Val(vid) => {
+                    result.val_regs.insert(vid, c);
+                }
+            }
+        }
+    }
+    result
+}
+
+fn inst_def_obj(
+    inst: &IrInst,
+    slot_to_obj: &[Option<usize>],
+    val_to_obj: &HashMap<ValueId, usize>,
+) -> Option<usize> {
+    match inst {
+        IrInst::StoreLocal { slot, .. } => slot_to_obj.get(*slot as usize).copied().flatten(),
+        _ => inst.dst().and_then(|d| val_to_obj.get(&d).copied()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ArithMode, BasicBlock, IntType, IrBinOp, IrType, LocalSlot};
+
+    #[test]
+    fn colors_disjoint_loop_slots_and_separates_interfering_ones() {
+        let u32t = IrType::Int(IntType::U32);
+        let mut prog = IrProgram::default();
+        prog.functions.push(IrFunction {
+            id: 0,
+            name: "f".into(),
+            param_count: 1,
+            is_pub: false,
+            inline_hint: Default::default(),
+            is_hot: false,
+            branch_hints: Default::default(),
+            locals: vec![
+                LocalSlot {
+                    id: 0,
+                    name: "n".into(),
+                    ty: u32t.clone(),
+                    mutable: false,
+                },
+                LocalSlot {
+                    id: 1,
+                    name: "acc".into(),
+                    ty: u32t.clone(),
+                    mutable: true,
+                },
+                LocalSlot {
+                    id: 2,
+                    name: "i".into(),
+                    ty: u32t.clone(),
+                    mutable: true,
+                },
+            ],
+            ret_ty: u32t.clone(),
+            is_test: false,
+            expected_panic: None,
+            is_reentrant: false,
+            interrupt_source: None,
+            isr_using: None,
+            requires_banks: vec![],
+            requires_di: false,
+            overlay_state: None,
+            owner_state: None,
+            mock_target: None,
+            export_name: None,
+            cycle_budget: None,
+            loop_bounds: HashMap::new(),
+            blocks: vec![
+                BasicBlock {
+                    id: 0,
+                    insts: vec![
+                        IrInst::ConstInt {
+                            dst: 0,
+                            ty: u32t.clone(),
+                            val: 0,
+                        },
+                        IrInst::StoreLocal {
+                            slot: 1,
+                            val: 0,
+                            ty: u32t.clone(),
+                        },
+                        IrInst::StoreLocal {
+                            slot: 2,
+                            val: 0,
+                            ty: u32t.clone(),
+                        },
+                    ],
+                    term: Terminator::Goto(1),
+                },
+                BasicBlock {
+                    id: 1,
+                    insts: vec![
+                        IrInst::LoadLocal {
+                            dst: 1,
+                            slot: 2,
+                            ty: u32t.clone(),
+                        },
+                        IrInst::LoadLocal {
+                            dst: 2,
+                            slot: 0,
+                            ty: u32t.clone(),
+                        },
+                        IrInst::BinOp {
+                            dst: 3,
+                            op: IrBinOp::Lt,
+                            mode: ArithMode::Checked,
+                            ty: u32t.clone(),
+                            lhs: 1,
+                            rhs: 2,
+                            site_id: 0,
+                        },
+                    ],
+                    term: Terminator::Branch {
+                        cond: 3,
+                        then_bb: 2,
+                        else_bb: 3,
+                    },
+                },
+                BasicBlock {
+                    id: 2,
+                    insts: vec![
+                        IrInst::LoadLocal {
+                            dst: 4,
+                            slot: 1,
+                            ty: u32t.clone(),
+                        },
+                        IrInst::LoadLocal {
+                            dst: 5,
+                            slot: 2,
+                            ty: u32t.clone(),
+                        },
+                        IrInst::BinOp {
+                            dst: 6,
+                            op: IrBinOp::Add,
+                            mode: ArithMode::Wrapping,
+                            ty: u32t.clone(),
+                            lhs: 4,
+                            rhs: 5,
+                            site_id: 0,
+                        },
+                        IrInst::StoreLocal {
+                            slot: 1,
+                            val: 6,
+                            ty: u32t.clone(),
+                        },
+                        IrInst::ConstInt {
+                            dst: 7,
+                            ty: u32t.clone(),
+                            val: 1,
+                        },
+                        IrInst::BinOp {
+                            dst: 8,
+                            op: IrBinOp::Add,
+                            mode: ArithMode::Wrapping,
+                            ty: u32t.clone(),
+                            lhs: 5,
+                            rhs: 7,
+                            site_id: 0,
+                        },
+                        IrInst::StoreLocal {
+                            slot: 2,
+                            val: 8,
+                            ty: u32t.clone(),
+                        },
+                    ],
+                    term: Terminator::Goto(1),
+                },
+                BasicBlock {
+                    id: 3,
+                    insts: vec![IrInst::LoadLocal {
+                        dst: 9,
+                        slot: 1,
+                        ty: u32t.clone(),
+                    }],
+                    term: Terminator::Return(Some(9)),
+                },
+            ],
+            next_val: 10,
+        });
+        let val_sizes: HashMap<ValueId, u16> = (0..10).map(|v| (v, 4)).collect();
+        let alloc = allocate_cross_block_regs(&prog, &prog.functions[0], &val_sizes, 8, 9);
+        assert_eq!(alloc.slot_regs.len(), 3);
+        let r0 = alloc.slot_regs[&0];
+        let r1 = alloc.slot_regs[&1];
+        let r2 = alloc.slot_regs[&2];
+        assert_ne!(r0, r1);
+        assert_ne!(r0, r2);
+        assert_ne!(r1, r2);
+        assert_eq!(alloc.num_used, 3);
+    }
+}
