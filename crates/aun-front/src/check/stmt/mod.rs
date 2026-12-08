@@ -1968,82 +1968,93 @@ impl<'a> FnLowerer<'a> {
                 )
             }
             ExprKind::Index { base, index } => {
-                let (mut base_addr, base_ty, mut is_mut, is_vol) =
-                    if let Some((baddr, bty, bmut, bvol)) = self.lower_lvalue_if_place_ext(base) {
-                        match bty {
-                            IrType::Ref { mutable, inner } => {
-                                let loaded = self.fresh_val();
-                                self.emit(IrInst::LoadPtr {
-                                    dst: loaded,
-                                    addr: baddr,
-                                    ty: IrType::Ref {
-                                        mutable,
-                                        inner: inner.clone(),
-                                    },
-                                    volatile: bvol,
-                                });
-                                (loaded, *inner, mutable, false)
-                            }
-                            ref sty @ (IrType::Slice {
-                                mutable: _,
-                                ref elem,
-                            }
-                            | IrType::ConstSlice(ref elem)) => {
-                                let mutable = matches!(sty, IrType::Slice { mutable: true, .. });
-                                let elem = elem.clone();
-                                let fat = self.fresh_val();
-                                self.emit(IrInst::LoadPtr {
-                                    dst: fat,
-                                    addr: baddr,
-                                    ty: sty.clone(),
-                                    volatile: bvol,
-                                });
-                                let ptr = self.fresh_val();
-                                let ptr_ty = IrType::Ref {
+                // Avoid taking `AddrLocal` + `LoadPtr` on local `&[T; N]`/`&mut [T; N]`/slice
+                // variables so they stay unescaped for mem2reg/LICM/regalloc (#279).
+                let is_local_ref_or_slice = matches!(
+                    &base.kind,
+                    ExprKind::Ident(name)
+                        if self.lookup_var(name).is_some_and(|v| matches!(
+                            v.ty,
+                            IrType::Ref { .. } | IrType::Slice { .. } | IrType::ConstSlice(_)
+                        ))
+                );
+                let (mut base_addr, base_ty, mut is_mut, is_vol) = if !is_local_ref_or_slice
+                    && let Some((baddr, bty, bmut, bvol)) = self.lower_lvalue_if_place_ext(base)
+                {
+                    match bty {
+                        IrType::Ref { mutable, inner } => {
+                            let loaded = self.fresh_val();
+                            self.emit(IrInst::LoadPtr {
+                                dst: loaded,
+                                addr: baddr,
+                                ty: IrType::Ref {
                                     mutable,
-                                    inner: Box::new(IrType::Array {
-                                        elem: elem.clone(),
-                                        len: 0,
-                                    }),
-                                };
-                                self.emit(IrInst::SlicePtr {
-                                    dst: ptr,
-                                    slice: fat,
-                                    ty: ptr_ty,
-                                });
-                                (ptr, IrType::Array { elem, len: 0 }, mutable, false)
-                            }
-                            other => (baddr, other, bmut, bvol),
+                                    inner: inner.clone(),
+                                },
+                                volatile: bvol,
+                            });
+                            (loaded, *inner, mutable, false)
                         }
-                    } else {
-                        let (val, ty) = self.lower_expr(base, None)?;
-                        match ty {
-                            IrType::Ref { mutable, inner } => (val, *inner, mutable, false),
-                            ref sty @ (IrType::Slice {
-                                mutable: _,
-                                ref elem,
-                            }
-                            | IrType::ConstSlice(ref elem)) => {
-                                let mutable = matches!(sty, IrType::Slice { mutable: true, .. });
-                                let elem = elem.clone();
-                                let ptr = self.fresh_val();
-                                let ptr_ty = IrType::Ref {
-                                    mutable,
-                                    inner: Box::new(IrType::Array {
-                                        elem: elem.clone(),
-                                        len: 0,
-                                    }),
-                                };
-                                self.emit(IrInst::SlicePtr {
-                                    dst: ptr,
-                                    slice: val,
-                                    ty: ptr_ty,
-                                });
-                                (ptr, IrType::Array { elem, len: 0 }, mutable, false)
-                            }
-                            other => (val, other, false, false),
+                        ref sty @ (IrType::Slice {
+                            mutable: _,
+                            ref elem,
                         }
-                    };
+                        | IrType::ConstSlice(ref elem)) => {
+                            let mutable = matches!(sty, IrType::Slice { mutable: true, .. });
+                            let elem = elem.clone();
+                            let fat = self.fresh_val();
+                            self.emit(IrInst::LoadPtr {
+                                dst: fat,
+                                addr: baddr,
+                                ty: sty.clone(),
+                                volatile: bvol,
+                            });
+                            let ptr = self.fresh_val();
+                            let ptr_ty = IrType::Ref {
+                                mutable,
+                                inner: Box::new(IrType::Array {
+                                    elem: elem.clone(),
+                                    len: 0,
+                                }),
+                            };
+                            self.emit(IrInst::SlicePtr {
+                                dst: ptr,
+                                slice: fat,
+                                ty: ptr_ty,
+                            });
+                            (ptr, IrType::Array { elem, len: 0 }, mutable, false)
+                        }
+                        other => (baddr, other, bmut, bvol),
+                    }
+                } else {
+                    let (val, ty) = self.lower_expr(base, None)?;
+                    match ty {
+                        IrType::Ref { mutable, inner } => (val, *inner, mutable, false),
+                        ref sty @ (IrType::Slice {
+                            mutable: _,
+                            ref elem,
+                        }
+                        | IrType::ConstSlice(ref elem)) => {
+                            let mutable = matches!(sty, IrType::Slice { mutable: true, .. });
+                            let elem = elem.clone();
+                            let ptr = self.fresh_val();
+                            let ptr_ty = IrType::Ref {
+                                mutable,
+                                inner: Box::new(IrType::Array {
+                                    elem: elem.clone(),
+                                    len: 0,
+                                }),
+                            };
+                            self.emit(IrInst::SlicePtr {
+                                dst: ptr,
+                                slice: val,
+                                ty: ptr_ty,
+                            });
+                            (ptr, IrType::Array { elem, len: 0 }, mutable, false)
+                        }
+                        other => (val, other, false, false),
+                    }
+                };
                 let _ = (&mut base_addr, &mut is_mut);
                 match base_ty {
                     IrType::Array { elem, len } => {
