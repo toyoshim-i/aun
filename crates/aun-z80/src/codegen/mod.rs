@@ -1679,14 +1679,17 @@ pub fn emit_overlay_blob_z80_lir(
     for &fid in &blob.fn_ids {
         blob_local_defs.insert(z80_sym(&program.functions[fid].name));
     }
-    for (&eid, body) in &program.naked_bodies {
-        let ef = &program.externs[eid as usize];
-        if ef.owner_state == Some((blob.machine_id, blob.state_id)) {
-            let sym = body
-                .export_name
-                .clone()
-                .unwrap_or_else(|| z80_sym(&ef.name));
-            blob_local_defs.insert(sym);
+    let is_primary_blob = plan.is_primary_blob(blob.blob_id as usize);
+    if is_primary_blob {
+        for (&eid, body) in &program.naked_bodies {
+            let ef = &program.externs[eid as usize];
+            if ef.owner_state == Some((blob.machine_id, blob.state_id)) {
+                let sym = body
+                    .export_name
+                    .clone()
+                    .unwrap_or_else(|| z80_sym(&ef.name));
+                blob_local_defs.insert(sym);
+            }
         }
     }
     for &gid in &blob.rom_global_ids {
@@ -1734,17 +1737,19 @@ pub fn emit_overlay_blob_z80_lir(
             func::emit_function(&env, func, &mut runtime_needs, &mut asm)?;
         }
     }
-    let mut blob_naked: Vec<(u32, &aun_ir::NakedAsmBody)> = program
-        .naked_bodies
-        .iter()
-        .filter(|&(&eid, _)| {
-            program.externs[eid as usize].owner_state == Some((blob.machine_id, blob.state_id))
-        })
-        .map(|(&id, b)| (id, b))
-        .collect();
-    blob_naked.sort_by_key(|(id, _)| *id);
-    for (eid, body) in blob_naked {
-        emit_naked_asm_body(&mut asm, program, &program.externs[eid as usize], body);
+    if is_primary_blob {
+        let mut blob_naked: Vec<(u32, &aun_ir::NakedAsmBody)> = program
+            .naked_bodies
+            .iter()
+            .filter(|&(&eid, _)| {
+                program.externs[eid as usize].owner_state == Some((blob.machine_id, blob.state_id))
+            })
+            .map(|(&id, b)| (id, b))
+            .collect();
+        blob_naked.sort_by_key(|(id, _)| *id);
+        for (eid, body) in blob_naked {
+            emit_naked_asm_body(&mut asm, program, &program.externs[eid as usize], body);
+        }
     }
 
     for &gid in &blob.rom_global_ids {

@@ -2272,3 +2272,108 @@ fn z80_e2e_issue288_naked_asm_callback_preserves_caller_uchiguri_locals() {
         out.asm_listing
     );
 }
+
+#[test]
+fn z80_e2e_issue294_naked_overlay_stays_in_primary_and_spills_aun_fn() {
+    // Regression test for #294: a multi-space overlay state with #[naked] functions
+    // must keep #[naked] bodies exclusively in the primary space (MainRam) and spill
+    // only bank-safe Aun functions into the secondary space (HighMainRam).
+    let mut nops = String::new();
+    for _ in 0..240 {
+        nops.push_str("nop\n");
+    }
+    let src = format!(
+        r#"
+        target t : z80 {{
+            space MainRam @ 0x0100..0x0218;
+            space HighMainRam @ 0xD000..0xDFFF;
+            stack MainStack @ 0xBF80..0xBFFF;
+            on_swap(ops: &const [LoadOp]) => swap(ops);
+        }}
+        fn swap(ops: &const [LoadOp]) {{ let _n: u16 = ops.len(); }}
+
+        static mut ACC: u8 = 0u8;
+
+        #[overlay(Game::Stage3)]
+        #[naked]
+        fn stage3_naked_gvram() clobbers(A, H, L) {{
+            asm!("{nops}ret");
+        }}
+
+        #[overlay(Game::Stage3)]
+        #[inline(never)]
+        fn s3_impulse_jiggle(x: u8) -> u8 {{
+            stage3_naked_gvram();
+            let mut a: u8 = x +% 1u8;
+            a = a +% 2u8;
+            a = a +% 3u8;
+            a = a +% 4u8;
+            a = a +% 5u8;
+            a = a +% 6u8;
+            a = a +% 7u8;
+            a = a +% 8u8;
+            ACC = ACC +% a;
+            a
+        }}
+
+        machine Game {{
+            #[swap_boundary(MainRam, HighMainRam)]
+            state Stage3;
+            #[swap_boundary(MainRam, HighMainRam)]
+            state Stage4;
+            transitions {{ Stage3 -> Stage4; Stage4 -> Stage3; }}
+            on Stage3 {{
+                fn tick(&mut self) {{
+                    stage3_naked_gvram();
+                    let _r: u8 = s3_impulse_jiggle(1u8);
+                }}
+            }}
+            on Stage4 {{
+                fn tick(&mut self) {{}}
+            }}
+            initial Stage3;
+        }}
+
+        static mut G_GAME: Game = Game::new();
+
+        pub fn main() {{
+            loop {{ G_GAME.tick(); }}
+        }}
+    "#
+    );
+    let prog = aun_front::compile_str(0, &src).expect("front compile #294");
+    let out = aun_z80::compile_z80_with_external_asms(
+        &prog,
+        &[],
+        CompileOptions {
+            ram_base: 0xC000,
+            ..CompileOptions::release()
+        },
+    )
+    .expect("issue #294: multi-space Stage3 with #[naked] must spill pure Aun fn to HighMainRam");
+
+    let primary_ov = out
+        .overlays
+        .iter()
+        .find(|ov| ov.state_name.contains("Stage3") && ov.space_name == "MainRam")
+        .expect("Stage3 primary MainRam overlay");
+    let high_ov = out
+        .overlays
+        .iter()
+        .find(|ov| ov.state_name.contains("Stage3") && ov.space_name == "HighMainRam")
+        .expect("Stage3 should spill s3_impulse_jiggle into HighMainRam");
+    assert!(
+        !high_ov.bin.is_empty(),
+        "HighMainRam overlay must contain spilled Aun function"
+    );
+    assert!(
+        high_ov.bin.len() < 200,
+        "HighMainRam overlay must NOT duplicate the 241-byte #[naked] function (got {} bytes)",
+        high_ov.bin.len()
+    );
+    assert!(
+        primary_ov.bin.len() >= 240,
+        "primary MainRam overlay must keep the #[naked] function (got {} bytes)",
+        primary_ov.bin.len()
+    );
+}

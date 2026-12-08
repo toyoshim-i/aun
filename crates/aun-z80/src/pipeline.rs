@@ -1366,6 +1366,18 @@ fn link_overlays(
                             vis.entry(sym).or_insert(0xBEEF);
                         }
                     }
+                    if cur_plan.is_primary_blob(sbi) {
+                        for (&eid, body) in &program.naked_bodies {
+                            let ef = &program.externs[eid as usize];
+                            if ef.owner_state == Some((blob.machine_id, aid)) {
+                                let sym = body
+                                    .export_name
+                                    .clone()
+                                    .unwrap_or_else(|| analysis::z80_sym(&ef.name));
+                                vis.entry(sym).or_insert(0xBEEF);
+                            }
+                        }
+                    }
                 }
             }
             let raw_ovl = codegen::emit_overlay_blob_z80_lir(

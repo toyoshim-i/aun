@@ -109,6 +109,20 @@ impl OverlayPlan {
             .is_some_and(|o| *o != OverlayOwner::Resident)
     }
 
+    /// Returns `true` if `blob_idx` is the primary (first) co-resident blob for its
+    /// `(machine_id, state_id)`. Non-spillable state items such as `#[naked]` functions
+    /// and `.s` files belong exclusively to the primary blob (#294).
+    pub fn is_primary_blob(&self, blob_idx: usize) -> bool {
+        let Some(blob) = self.blobs.get(blob_idx) else {
+            return false;
+        };
+        self.state_blob_indices
+            .get(&(blob.machine_id, blob.state_id))
+            .and_then(|v| v.first())
+            .copied()
+            == Some(blob_idx)
+    }
+
     pub fn blobs_for_state(&self, mid: u32, sid: u8) -> &[usize] {
         self.state_blob_indices
             .get(&(mid, sid))
@@ -172,7 +186,12 @@ pub fn is_fn_spillable_to_secondary_space(program: &IrProgram, fid: usize) -> bo
     let Some(f) = program.functions.get(fid) else {
         return false;
     };
-    if !f.requires_banks.is_empty() || f.requires_di || f.interrupt_source.is_some() {
+    if f.blocks.is_empty()
+        || program.naked_bodies.contains_key(&f.id)
+        || !f.requires_banks.is_empty()
+        || f.requires_di
+        || f.interrupt_source.is_some()
+    {
         return false;
     }
     for bb in &f.blocks {
@@ -807,5 +826,53 @@ fn fmt_owner(program: &IrProgram, owner: OverlayOwner) -> String {
             let mdef = &program.machines[mid as usize];
             format!("{}::{}", mdef.name, mdef.states[sid as usize].name)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn issue294_naked_and_empty_fns_are_not_spillable() {
+        let mut prog = IrProgram::default();
+        prog.functions.push(IrFunction {
+            id: 0,
+            name: "naked_stub".into(),
+            locals: vec![],
+            param_count: 0,
+            ret_ty: IrType::Unit,
+            blocks: vec![],
+            next_val: 0,
+            is_pub: false,
+            is_test: false,
+            expected_panic: None,
+            is_hot: false,
+            inline_hint: InlineHint::default(),
+            export_name: None,
+            is_reentrant: false,
+            requires_banks: vec![],
+            requires_di: false,
+            interrupt_source: None,
+            isr_using: None,
+            cycle_budget: None,
+            overlay_state: None,
+            owner_state: None,
+            mock_target: None,
+            loop_bounds: HashMap::new(),
+            branch_hints: HashMap::new(),
+        });
+        prog.naked_bodies.insert(
+            0,
+            NakedAsmBody {
+                template: "ret".into(),
+                is_pub: false,
+                export_name: None,
+            },
+        );
+        assert!(
+            !is_fn_spillable_to_secondary_space(&prog, 0),
+            "issue #294: empty-block / naked functions must not be spillable to secondary spaces"
+        );
     }
 }
