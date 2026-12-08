@@ -2119,3 +2119,61 @@ fn z80_e2e_issue277_asm_local_label_preserves_live_prologue_store_and_drops_trai
         );
     }
 }
+
+#[test]
+fn z80_e2e_issue283_static_field_interpolation_no_outer_parens() {
+    let src = r#"
+        struct State {
+            pad: [u8; 4],
+            val: u8,
+        }
+        static mut S: State = State { pad: [1u8, 2u8, 3u8, 4u8], val: 0x5Au8 };
+
+        #[inline(never)]
+        fn read_via_imm_addr() -> u8 {
+            let mut out: u8 = 0u8;
+            unsafe {
+                asm!(
+                    "ld hl, {S.val}",
+                    "ld a, (hl)",
+                    out("a") out,
+                    clobbers(a, hl)
+                );
+            }
+            out
+        }
+
+        #[inline(never)]
+        fn read_via_indirect() -> u8 {
+            let mut out: u8 = 0u8;
+            unsafe {
+                asm!(
+                    "ld a, ({S.val})",
+                    out("a") out,
+                    clobbers(a)
+                );
+            }
+            out
+        }
+
+        pub fn main() -> u8 {
+            S.val = 0x42u8;
+            let a: u8 = read_via_imm_addr();
+            let b: u8 = read_via_indirect();
+            if a == 0x42u8 && b == 0x42u8 { 1u8 } else { 0u8 }
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front compile #283");
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("z80 compile #283");
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["main"], 0, 10_000);
+    assert_eq!(
+        cpu.a, 1,
+        "issue #283: both `ld hl, {{S.val}}` and `ld a, ({{S.val}})` must read 0x42:\n{}",
+        out.asm_listing
+    );
+}

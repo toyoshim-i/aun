@@ -1491,7 +1491,7 @@ impl Checker {
             if total_off == 0 {
                 return Some(format!("@aun_sym({gname})"));
             } else {
-                return Some(format!("(@aun_sym({gname}) + {total_off})"));
+                return Some(format!("@aun_sym({gname}) + {total_off}"));
             }
         }
         // 6. Function or extern "asm" symbol (no field access)
