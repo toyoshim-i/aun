@@ -109,6 +109,67 @@ pub(crate) fn cmd_inspect(args: &[String]) -> ExitCode {
         }
         None => aun_ir::TargetArch::Z80,
     };
+    if target_arch == aun_ir::TargetArch::Pi32v2 {
+        let p_opts = if opts.release {
+            aun_pi32v2::CompileOptions::release()
+        } else {
+            aun_pi32v2::CompileOptions::debug()
+        };
+        let out = match aun_pi32v2::compile_pi32v2(&program, p_opts) {
+            Ok(o) => o,
+            Err(err) => {
+                docs::print_backend_error(&err);
+                return ExitCode::FAILURE;
+            }
+        };
+        println!(
+            "Target: pi32v2 ({:?}, {:?})\n  State RAM: {} bytes\n  MaxStack:  {} bytes",
+            out.variant, out.state_model, out.state_size_bytes, out.max_stack_bytes,
+        );
+        return ExitCode::SUCCESS;
+    }
+    if target_arch == aun_ir::TargetArch::Arm {
+        let arm_opts = if opts.release {
+            aun_arm::CompileOptions::release()
+        } else {
+            aun_arm::CompileOptions::debug()
+        };
+        let out = match aun_arm::compile_arm(&program, arm_opts) {
+            Ok(o) => o,
+            Err(err) => {
+                docs::print_backend_error(&err);
+                return ExitCode::FAILURE;
+            }
+        };
+        println!(
+            "Target: arm ({:?})\n  XIP code:  {} bytes\n  SRAM code: {} bytes\n  SRAM data: {} bytes\n  MaxStack:  {} bytes",
+            out.variant,
+            out.xip_used_bytes,
+            out.sram_code_bytes,
+            out.sram_data_bytes,
+            out.max_stack_bytes,
+        );
+        return ExitCode::SUCCESS;
+    }
+    if target_arch == aun_ir::TargetArch::Aarch64 {
+        let a64_opts = if opts.release {
+            aun_aarch64::CompileOptions::release()
+        } else {
+            aun_aarch64::CompileOptions::debug()
+        };
+        let out = match aun_aarch64::compile_aarch64(&program, a64_opts) {
+            Ok(o) => o,
+            Err(err) => {
+                docs::print_backend_error(&err);
+                return ExitCode::FAILURE;
+            }
+        };
+        println!(
+            "Target: aarch64 ({:?}, {:?})\n  State RAM: {} bytes\n  MaxStack:  {} bytes",
+            out.variant, out.state_model, out.state_size_bytes, out.max_stack_bytes,
+        );
+        return ExitCode::SUCCESS;
+    }
     if target_arch == aun_ir::TargetArch::I8086 {
         let x86_opts = if opts.release {
             aun_i8086::CompileOptions::release()

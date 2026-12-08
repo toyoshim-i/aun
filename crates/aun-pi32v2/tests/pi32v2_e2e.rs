@@ -285,3 +285,89 @@ pub fn step_env() -> i16 {
     assert_eq!(vm.call("step_env", &[]) as i16, 0);
     assert_eq!(vm.call("step_env", &[]) as i16, 0);
 }
+
+#[test]
+fn pi32v2_fixed32_div_inline_asm_critical_and_fn_ptr() {
+    let src = r#"
+target fm1 : pi32v2 {}
+
+#[inline(never)]
+fn add_two(a: i32, b: i32) -> i32 {
+    a +% b
+}
+
+pub fn test_fixed32_div_s(a: fixed<i32, 16>, b: fixed<i32, 16>) -> fixed<i32, 16> {
+    a / b
+}
+
+pub fn test_fixed32_div_u(a: fixed<u32, 16>, b: fixed<u32, 16>) -> fixed<u32, 16> {
+    a / b
+}
+
+pub fn test_inline_asm_and_critical(x: i32, y: i32) -> i32 {
+    let mut sum: i32 = 0i32;
+    let mut diff: i32 = 0i32;
+    let mut i: i32 = 0i32;
+    critical {
+        while i < 3i32 {
+            let mut tmp: i32 = 0i32;
+            unsafe {
+                asm!(
+                    "r4 = r0 + r1\nr0 = r4",
+                    in("r0") x,
+                    in("r1") y,
+                    out("r0") tmp,
+                    clobbers(r0, r4),
+                );
+            }
+            sum = sum +% tmp;
+            i = i +% 1i32;
+        }
+        unsafe {
+            asm!(
+                "r2 = r0 - r1",
+                in("r0") x,
+                in("r1") y,
+                out("r0") sum,
+                out("r2") diff,
+                clobbers(r0, r2),
+            );
+        }
+    }
+    sum +% diff
+}
+
+pub fn test_fn_ptr() -> u32 {
+    addr_of(add_two)
+}
+"#;
+
+    let out = compile(src, StateModel::StaticBss, true);
+    assert_assembles_with_jieli_clang(&out.asm_listing);
+    assert!(out.asm_listing.contains("\tcli\n"));
+    assert!(out.asm_listing.contains("\tcsync\n\tsti\n"));
+    assert!(out.asm_listing.contains("__aun_div_fixed_s32:"));
+    assert!(out.asm_listing.contains("__aun_div_fixed_u32:"));
+    assert!(out.asm_listing.contains("__aun_thunk_"));
+
+    let mut vm = Pi32v2Vm::load(&out.asm_listing);
+    // Q16.16: 1.0 / 0.5 = 2.0 (0x20000), -3.0 / 1.5 = -2.0 (-0x20000)
+    assert_eq!(
+        vm.call("test_fixed32_div_s", &[0x1_0000, 0x0_8000]) as i32,
+        0x2_0000
+    );
+    assert_eq!(
+        vm.call("test_fixed32_div_s", &[(-0x3_0000i32) as u32, 0x1_8000]) as i32,
+        -0x2_0000
+    );
+    assert_eq!(
+        vm.call("test_fixed32_div_u", &[0x5_0000, 0x2_0000]),
+        0x2_8000
+    );
+
+    // inline asm + critical: sum = 10, diff = 10 - 3 = 7 -> 17
+    assert_eq!(vm.call("test_inline_asm_and_critical", &[10, 3]) as i32, 17);
+
+    // AddrFn emits a C-ABI thunk `__aun_thunk_0` that forwards r0/r1 to Uchiguri param slots.
+    assert_ne!(vm.call("test_fn_ptr", &[]), 0);
+}

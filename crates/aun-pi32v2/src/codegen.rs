@@ -116,6 +116,8 @@ struct HelperTracker {
     need_mul64_shr_s: bool,
     need_mul64_shr_u: bool,
     need_mul64_trunc_s: bool,
+    need_div_fixed_u32: bool,
+    need_div_fixed_s32: bool,
     in_sram: bool,
 }
 
@@ -162,6 +164,7 @@ struct CodegenPi32v2<'a> {
     cur_code_space: CodeSpace,
     cur_has_calls: bool,
     cur_num_callee_regs: u8,
+    addr_taken_fns: std::collections::BTreeSet<u32>,
 }
 
 impl<'a> CodegenPi32v2<'a> {
@@ -178,6 +181,7 @@ impl<'a> CodegenPi32v2<'a> {
             cur_code_space: CodeSpace::Xip,
             cur_has_calls: false,
             cur_num_callee_regs: 0,
+            addr_taken_fns: std::collections::BTreeSet::new(),
         }
     }
 
@@ -464,17 +468,55 @@ impl<'a> CodegenPi32v2<'a> {
             self.emit_internal_fn(fid as u32, space)?;
         }
 
-        // 2. Emit `aun_state_init(void *ctx)` in Context mode.
+        // 2. Emit C-ABI-to-Uchiguri thunks for address-taken internal functions (`AddrFn`).
+        let thunks: Vec<u32> = self.addr_taken_fns.iter().copied().collect();
+        for tfid in thunks {
+            let space = self.layout.fn_code_space[tfid as usize];
+            self.emit_fn_ptr_thunk(tfid, space)?;
+        }
+
+        // 3. Emit `aun_state_init(void *ctx)` in Context mode.
         if self.opts.state_model == StateModel::Context {
             self.emit_context_init_fn();
         }
 
-        // 3. Emit out-of-line 64-bit multiply-shift helpers if needed (AC79 erratum safe).
+        // 4. Emit out-of-line 64-bit multiply-shift & fixed-div helpers if needed.
         self.emit_mul64_helpers();
 
-        // 4. Emit read-only globals (`.rodata`) and static state buffer (`.data`/`.bss`).
+        // 5. Emit read-only globals (`.rodata`) and static state buffer (`.data`/`.bss`).
         self.emit_rodata_and_state();
 
+        Ok(())
+    }
+
+    fn emit_fn_ptr_thunk(&mut self, fid: u32, space: CodeSpace) -> Result<(), String> {
+        let f = &self.program.functions[fid as usize];
+        let thunk_lbl = format!("__aun_thunk_{fid}");
+        let internal = internal_fn_label(self.program, fid);
+        self.emit_section_for_space(space);
+        let _ = writeln!(self.asm, "\t.p2align\t1");
+        let _ = writeln!(self.asm, "\t.type\t{thunk_lbl},@function");
+        let _ = writeln!(self.asm, "{thunk_lbl}:");
+        let _ = writeln!(self.asm, "\t[--sp] = {{rets, r14}}");
+        for i in 0..f.param_count.min(4) {
+            let p_sz = type_size(self.program, &f.locals[i].ty);
+            let p_off = self.slot_off(fid, i as SlotId);
+            if matches!(p_sz, 1 | 2 | 4) {
+                self.emit_store_state(i as u8, p_off, p_sz);
+            }
+        }
+        for i in 4..f.param_count {
+            let p_sz = type_size(self.program, &f.locals[i].ty);
+            let p_off = self.slot_off(fid, i as SlotId);
+            let sp_off = 8u32 + ((i - 4) as u32) * 4;
+            if matches!(p_sz, 1 | 2 | 4) {
+                let _ = writeln!(self.asm, "\tr0 = [sp+{sp_off}]");
+                self.emit_store_state(0, p_off, p_sz);
+            }
+        }
+        let _ = writeln!(self.asm, "\tcall {internal}");
+        let _ = writeln!(self.asm, "\t{{pc, r14}} = [sp++]");
+        let _ = writeln!(self.asm, "\t.size\t{thunk_lbl}, .-{thunk_lbl}\n");
         Ok(())
     }
 
@@ -535,6 +577,11 @@ impl<'a> CodegenPi32v2<'a> {
         }
 
         let _ = writeln!(self.asm, "\tcall {internal}");
+        let ret_sz = type_size(self.program, &f.ret_ty);
+        if ret_sz == 3 || ret_sz > 4 {
+            let ret_off = self.layout.ret_buf_off;
+            self.emit_add_imm(0, 15, ret_off, 1);
+        }
         let _ = writeln!(self.asm, "\t{{pc, r15, r14}} = [sp++]");
         let _ = writeln!(self.asm, "\t.size\t{export}, .-{export}\n");
         Ok(())
@@ -552,28 +599,81 @@ impl<'a> CodegenPi32v2<'a> {
             }
         }
 
-        // Run function-wide cross-block graph-coloring register allocator on r4..r13.
+        // Pre-scan `InlineAsm` so callee-saved registers touched/clobbered by asm! are
+        // excluded from cross-block regalloc and still saved in the prologue/epilogue.
+        let mut asm_clob_mask: u16 = 0;
+        for bb in &f.blocks {
+            for inst in &bb.insts {
+                if let IrInst::InlineAsm {
+                    inputs,
+                    outputs,
+                    dst,
+                    clobbers,
+                    ..
+                } = inst
+                {
+                    if let Some(cs) = clobbers {
+                        for r in cs
+                            .iter()
+                            .map(String::as_str)
+                            .chain(inputs.iter().map(|(r, _, _)| r.as_str()))
+                            .chain(outputs.iter().map(|(r, _, _)| r.as_str()))
+                            .chain(dst.iter().map(|(r, _, _)| r.as_str()))
+                        {
+                            if let Ok(rn) = parse_pi32v2_reg(r)
+                                && (4..=13).contains(&rn)
+                            {
+                                asm_clob_mask |= 1 << rn;
+                            }
+                        }
+                    } else {
+                        for rn in 4..=13u8 {
+                            asm_clob_mask |= 1 << rn;
+                        }
+                    }
+                }
+            }
+        }
+        let avail_pool: Vec<u8> = PI32V2_CALLEE_POOL
+            .iter()
+            .copied()
+            .filter(|&rn| (asm_clob_mask & (1 << rn)) == 0)
+            .collect();
+
+        // Run function-wide cross-block graph-coloring register allocator on available r4..r13.
         let alloc = aun_ir::regalloc::allocate_cross_block_regs(
             self.program,
             f,
             &fn_val_sizes,
             4,
-            PI32V2_CALLEE_POOL.len() as u8,
+            avail_pool.len() as u8,
         );
+        let mut max_saved_reg: u8 = 0;
         self.cur_slot_regs.clear();
         for (&slot, &idx) in &alloc.slot_regs {
-            self.cur_slot_regs
-                .insert(slot, PI32V2_CALLEE_POOL[idx as usize]);
+            let rn = avail_pool[idx as usize];
+            max_saved_reg = max_saved_reg.max(rn);
+            self.cur_slot_regs.insert(slot, rn);
         }
         self.cur_val_regs.clear();
         for (&vid, &idx) in &alloc.val_regs {
-            self.cur_val_regs
-                .insert(vid, PI32V2_CALLEE_POOL[idx as usize]);
+            let rn = avail_pool[idx as usize];
+            max_saved_reg = max_saved_reg.max(rn);
+            self.cur_val_regs.insert(vid, rn);
         }
-        self.cur_num_callee_regs = alloc.num_used;
+        for rn in 4..=13u8 {
+            if (asm_clob_mask & (1 << rn)) != 0 {
+                max_saved_reg = max_saved_reg.max(rn);
+            }
+        }
+        self.cur_num_callee_regs = if max_saved_reg >= 4 {
+            max_saved_reg - 3
+        } else {
+            0
+        };
         self.cur_code_space = space;
 
-        // Detect whether this function makes any calls (including 32-bit fixed mul64 helpers).
+        // Detect whether this function makes any calls (including 32-bit fixed mul/div helpers).
         self.cur_has_calls = f.blocks.iter().any(|bb| {
             bb.insts.iter().any(|inst| match inst {
                 IrInst::Call { .. }
@@ -582,7 +682,7 @@ impl<'a> CodegenPi32v2<'a> {
                 | IrInst::StateTransition { .. }
                 | IrInst::StateDispatch { .. } => true,
                 IrInst::BinOp { op, ty, .. }
-                    if matches!(op, IrBinOp::Mul | IrBinOp::MulFixedTrunc)
+                    if matches!(op, IrBinOp::Mul | IrBinOp::MulFixedTrunc | IrBinOp::Div)
                         && matches!(ty, IrType::Fixed { frac_bits, .. } if *frac_bits > 0)
                         && type_size(self.program, ty) == 4 =>
                 {
@@ -797,8 +897,8 @@ impl<'a> CodegenPi32v2<'a> {
             IrInst::AddrFn { dst, target } => {
                 match target {
                     IrFnTarget::Fn(id) => {
-                        let lbl = internal_fn_label(self.program, *id);
-                        let _ = writeln!(self.asm, "\tr0 = {lbl}");
+                        self.addr_taken_fns.insert(*id);
+                        let _ = writeln!(self.asm, "\tr0 = __aun_thunk_{id}");
                     }
                     IrFnTarget::Extern(id) => {
                         let name = &self.program.externs[*id as usize].name;
@@ -1030,14 +1130,19 @@ impl<'a> CodegenPi32v2<'a> {
                     let _ = writeln!(self.asm, "\tsp += -{stack_bytes}");
                     for (idx, &arg) in args.iter().enumerate().skip(4) {
                         let a_sz = self.val_size(fid, arg);
-                        self.emit_load_val(0, fid, arg, a_sz, false);
+                        let a_signed = ef
+                            .params
+                            .get(idx)
+                            .is_some_and(|(_, ty, _)| is_signed_ty(ty));
+                        self.emit_load_val(0, fid, arg, a_sz, a_signed);
                         let sp_off = ((idx - 4) as u32) * 4;
                         let _ = writeln!(self.asm, "\t[sp+{sp_off}] = r0");
                     }
                 }
                 for (i, &arg) in args.iter().enumerate().take(4) {
                     let a_sz = self.val_size(fid, arg);
-                    self.emit_load_val(i as u8, fid, arg, a_sz, false);
+                    let a_signed = ef.params.get(i).is_some_and(|(_, ty, _)| is_signed_ty(ty));
+                    self.emit_load_val(i as u8, fid, arg, a_sz, a_signed);
                 }
                 let _ = writeln!(self.asm, "\tcall {}", ef.name);
                 if stack_bytes > 0 {
@@ -1066,11 +1171,12 @@ impl<'a> CodegenPi32v2<'a> {
                         let _ = writeln!(self.asm, "\t[sp+{sp_off}] = r0");
                     }
                 }
-                self.emit_load_val(14, fid, *addr, 4, false);
                 for (i, &(arg, ref ty)) in args.iter().enumerate().take(4) {
                     let a_sz = type_size(self.program, ty);
                     self.emit_load_val(i as u8, fid, arg, a_sz, is_signed_ty(ty));
                 }
+                // Load target pointer into r14 last so large-offset arg loads cannot clobber it.
+                self.emit_load_val(14, fid, *addr, 4, false);
                 let _ = writeln!(self.asm, "\tcall r14");
                 if stack_bytes > 0 {
                     let _ = writeln!(self.asm, "\tsp += {stack_bytes}");
@@ -1217,6 +1323,13 @@ impl<'a> CodegenPi32v2<'a> {
                 }
                 let _ = writeln!(self.asm, "{done_lbl}:");
             }
+            IrInst::CriticalEnter => {
+                let _ = writeln!(self.asm, "\tcli");
+            }
+            IrInst::CriticalExit => {
+                let _ = writeln!(self.asm, "\tcsync");
+                let _ = writeln!(self.asm, "\tsti");
+            }
             IrInst::InlineAsm {
                 template,
                 inputs,
@@ -1224,13 +1337,21 @@ impl<'a> CodegenPi32v2<'a> {
                 dst,
                 ..
             } => {
+                // Load non-r14 inputs first, then r14 last so large-offset `emit_load_state`
+                // scratch `r14` cannot clobber an already-loaded `r14` input.
+                let mut r14_input: Option<(ValueId, &IrType)> = None;
                 for (reg, vid, ty) in inputs {
-                    let rnum: u8 = reg
-                        .strip_prefix('r')
-                        .and_then(|n| n.parse().ok())
-                        .ok_or_else(|| format!("invalid pi32v2 asm! input register `{reg}`"))?;
+                    let rnum = parse_pi32v2_reg(reg)?;
+                    if rnum == 14 {
+                        r14_input = Some((*vid, ty));
+                    } else {
+                        let sz = type_size(self.program, ty);
+                        self.emit_load_val(rnum, fid, *vid, sz, is_signed_ty(ty));
+                    }
+                }
+                if let Some((vid, ty)) = r14_input {
                     let sz = type_size(self.program, ty);
-                    self.emit_load_val(rnum, fid, *vid, sz, is_signed_ty(ty));
+                    self.emit_load_val(14, fid, vid, sz, is_signed_ty(ty));
                 }
                 for line in template.lines() {
                     let t = line.trim();
@@ -1239,23 +1360,48 @@ impl<'a> CodegenPi32v2<'a> {
                     }
                 }
                 if let Some((reg, d_vid, ty)) = dst {
-                    let rnum: u8 = reg
-                        .strip_prefix('r')
-                        .and_then(|n| n.parse().ok())
-                        .ok_or_else(|| format!("invalid pi32v2 asm! output register `{reg}`"))?;
+                    let rnum = parse_pi32v2_reg(reg)?;
                     let sz = type_size(self.program, ty);
-                    self.emit_store_val(rnum, fid, *d_vid, sz);
+                    if rnum == 14 {
+                        // Avoid r14 scratch clobber inside `emit_store_val` for large offsets.
+                        let _ = writeln!(self.asm, "\tr0 = r14");
+                        self.emit_store_val(0, fid, *d_vid, sz);
+                    } else {
+                        self.emit_store_val(rnum, fid, *d_vid, sz);
+                    }
                 }
-                for (reg, addr, ty) in outputs {
-                    let rnum: u8 = reg
-                        .strip_prefix('r')
-                        .and_then(|n| n.parse().ok())
-                        .ok_or_else(|| format!("invalid pi32v2 asm! output register `{reg}`"))?;
+                if outputs.len() == 1 {
+                    let (reg, addr, ty) = &outputs[0];
+                    let rnum = parse_pi32v2_reg(reg)?;
                     let sz = type_size(self.program, ty);
-                    let addr_reg = if rnum == 1 { 2 } else { 1 };
-                    let scratch = if rnum == 3 || addr_reg == 3 { 14 } else { 3 };
+                    let src_reg = if rnum == 14 {
+                        let _ = writeln!(self.asm, "\tr0 = r14");
+                        0
+                    } else {
+                        rnum
+                    };
+                    let addr_reg = if src_reg == 1 { 2 } else { 1 };
                     self.emit_load_val(addr_reg, fid, *addr, 4, false);
-                    self.emit_store_mem(rnum, addr_reg, 0, sz, scratch);
+                    self.emit_store_mem(src_reg, addr_reg, 0, sz, 14);
+                } else if outputs.len() > 1 {
+                    // Stage multiple output registers on stack so loading addresses into r1/r14
+                    // cannot clobber unread output registers.
+                    let n = outputs.len() as u32;
+                    let bytes = n * 4;
+                    let _ = writeln!(self.asm, "\tsp += -{bytes}");
+                    for (i, (reg, _, _)) in outputs.iter().enumerate() {
+                        let rnum = parse_pi32v2_reg(reg)?;
+                        let sp_off = (i as u32) * 4;
+                        let _ = writeln!(self.asm, "\t[sp+{sp_off}] = r{rnum}");
+                    }
+                    for (i, (_, addr, ty)) in outputs.iter().enumerate() {
+                        let sz = type_size(self.program, ty);
+                        let sp_off = (i as u32) * 4;
+                        self.emit_load_val(1, fid, *addr, 4, false);
+                        let _ = writeln!(self.asm, "\tr0 = [sp+{sp_off}]");
+                        self.emit_store_mem(0, 1, 0, sz, 14);
+                    }
+                    let _ = writeln!(self.asm, "\tsp += {bytes}");
                 }
             }
             IrInst::Assert { cond, .. } | IrInst::Check { cond, .. } => {
@@ -1381,10 +1527,25 @@ impl<'a> CodegenPi32v2<'a> {
                 self.emit_load_val(0, fid, lhs, sz, signed);
                 self.emit_load_val(1, fid, rhs, sz, signed);
                 if op == IrBinOp::Div {
-                    if frac_bits > 0 {
-                        let _ = writeln!(self.asm, "\tr0 = r0 << {frac_bits}");
+                    if frac_bits > 0 && sz == 4 {
+                        if self.cur_code_space == CodeSpace::Sram {
+                            self.helpers.in_sram = true;
+                        }
+                        let _ = writeln!(self.asm, "\tr2 = {frac_bits}");
+                        if signed {
+                            self.helpers.need_div_fixed_s32 = true;
+                            self.helpers.need_div_fixed_u32 = true;
+                            let _ = writeln!(self.asm, "\tcall __aun_div_fixed_s32");
+                        } else {
+                            self.helpers.need_div_fixed_u32 = true;
+                            let _ = writeln!(self.asm, "\tcall __aun_div_fixed_u32");
+                        }
+                    } else {
+                        if frac_bits > 0 {
+                            let _ = writeln!(self.asm, "\tr0 = r0 << {frac_bits}");
+                        }
+                        let _ = writeln!(self.asm, "\tr0 = r0 / r1 {sfx}");
                     }
-                    let _ = writeln!(self.asm, "\tr0 = r0 / r1 {sfx}");
                 } else {
                     let _ = writeln!(self.asm, "\tr2 = r0 / r1 {sfx}");
                     let _ = writeln!(self.asm, "\tr2 = r2 * r1");
@@ -1459,6 +1620,8 @@ impl<'a> CodegenPi32v2<'a> {
         if !self.helpers.need_mul64_shr_s
             && !self.helpers.need_mul64_shr_u
             && !self.helpers.need_mul64_trunc_s
+            && !self.helpers.need_div_fixed_u32
+            && !self.helpers.need_div_fixed_s32
         {
             return;
         }
@@ -1516,6 +1679,70 @@ impl<'a> CodegenPi32v2<'a> {
             let _ = writeln!(
                 self.asm,
                 "\t.size\t__aun_mul64_trunc_s, .-__aun_mul64_trunc_s\n"
+            );
+        }
+        if self.helpers.need_div_fixed_u32 {
+            // 64-by-32 unsigned restoring division: r0 = ((u64::from(r0) << r2) / u64::from(r1)) as u32.
+            let _ = writeln!(self.asm, "\t.p2align\t1");
+            let _ = writeln!(self.asm, "\t.type\t__aun_div_fixed_u32,@function");
+            let _ = writeln!(self.asm, "__aun_div_fixed_u32:");
+            let _ = writeln!(self.asm, "\t[--sp] = {{rets, r7-r4}}");
+            // r4 = lo = r0 << r2, r5 = rem = (r0 >> (32 - r2)) % r1, r6 = divisor = r1, r7 = quot = 0
+            let _ = writeln!(self.asm, "\tr6 = r1");
+            let _ = writeln!(self.asm, "\tr4 = r0 << r2");
+            let _ = writeln!(self.asm, "\tr3 = 32");
+            let _ = writeln!(self.asm, "\tr3 = r3 - r2");
+            let _ = writeln!(self.asm, "\tr5 = r0 >> r3 (u)");
+            let _ = writeln!(self.asm, "\tr3 = r5 / r6 (u)");
+            let _ = writeln!(self.asm, "\tr3 = r3 * r6");
+            let _ = writeln!(self.asm, "\tr5 = r5 - r3");
+            let _ = writeln!(self.asm, "\tr7 = 0");
+            let _ = writeln!(self.asm, "\tr2 = 32");
+            let _ = writeln!(self.asm, ".L_dfu_lp:");
+            let _ = writeln!(self.asm, "\tr3 = r5 >> 31 (u)");
+            let _ = writeln!(self.asm, "\tr5 = r5 << 1");
+            let _ = writeln!(self.asm, "\tr0 = r4 >> 31 (u)");
+            let _ = writeln!(self.asm, "\tr5 = r5 | r0");
+            let _ = writeln!(self.asm, "\tr4 = r4 << 1");
+            let _ = writeln!(self.asm, "\tr7 = r7 << 1");
+            let _ = writeln!(self.asm, "\tif (r3 != 0) goto .L_dfu_sub");
+            let _ = writeln!(self.asm, "\tif (r5 < r6) goto .L_dfu_next");
+            let _ = writeln!(self.asm, ".L_dfu_sub:");
+            let _ = writeln!(self.asm, "\tr5 = r5 - r6");
+            let _ = writeln!(self.asm, "\tr0 = 1");
+            let _ = writeln!(self.asm, "\tr7 = r7 | r0");
+            let _ = writeln!(self.asm, ".L_dfu_next:");
+            let _ = writeln!(self.asm, "\tif (--r2 != 0) goto .L_dfu_lp");
+            let _ = writeln!(self.asm, "\tr0 = r7");
+            let _ = writeln!(self.asm, "\t{{pc, r7-r4}} = [sp++]");
+            let _ = writeln!(
+                self.asm,
+                "\t.size\t__aun_div_fixed_u32, .-__aun_div_fixed_u32\n"
+            );
+        }
+        if self.helpers.need_div_fixed_s32 {
+            // 64-by-32 signed fixed-point division via __aun_div_fixed_u32.
+            let _ = writeln!(self.asm, "\t.p2align\t1");
+            let _ = writeln!(self.asm, "\t.type\t__aun_div_fixed_s32,@function");
+            let _ = writeln!(self.asm, "__aun_div_fixed_s32:");
+            let _ = writeln!(self.asm, "\t[--sp] = {{rets, r4}}");
+            let _ = writeln!(self.asm, "\tr4 = r0 ^ r1");
+            let _ = writeln!(self.asm, "\tr3 = 0");
+            let _ = writeln!(self.asm, "\tifs (r0 >= r3) goto .L_dfs_a");
+            let _ = writeln!(self.asm, "\tr0 = 0x0 - r0");
+            let _ = writeln!(self.asm, ".L_dfs_a:");
+            let _ = writeln!(self.asm, "\tifs (r1 >= r3) goto .L_dfs_b");
+            let _ = writeln!(self.asm, "\tr1 = 0x0 - r1");
+            let _ = writeln!(self.asm, ".L_dfs_b:");
+            let _ = writeln!(self.asm, "\tcall __aun_div_fixed_u32");
+            let _ = writeln!(self.asm, "\tr3 = 0");
+            let _ = writeln!(self.asm, "\tifs (r4 >= r3) goto .L_dfs_dn");
+            let _ = writeln!(self.asm, "\tr0 = 0x0 - r0");
+            let _ = writeln!(self.asm, ".L_dfs_dn:");
+            let _ = writeln!(self.asm, "\t{{pc, r4}} = [sp++]");
+            let _ = writeln!(
+                self.asm,
+                "\t.size\t__aun_div_fixed_s32, .-__aun_div_fixed_s32\n"
             );
         }
     }
@@ -1585,6 +1812,19 @@ impl<'a> CodegenPi32v2<'a> {
             }
         }
     }
+}
+
+fn parse_pi32v2_reg(reg: &str) -> Result<u8, String> {
+    let rnum: u8 = reg
+        .strip_prefix('r')
+        .and_then(|n| n.parse().ok())
+        .ok_or_else(|| format!("invalid pi32v2 asm! register `{reg}`"))?;
+    if rnum > 14 {
+        return Err(format!(
+            "pi32v2 asm! register `{reg}` out of range (expected r0..r14)"
+        ));
+    }
+    Ok(rnum)
 }
 
 fn emit_byte_lines(out: &mut String, bytes: &[u8]) {
