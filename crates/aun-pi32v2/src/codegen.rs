@@ -161,6 +161,7 @@ struct CodegenPi32v2<'a> {
     /// Cross-block register allocation for the currently emitted function.
     cur_slot_regs: HashMap<SlotId, u8>,
     cur_val_regs: HashMap<ValueId, u8>,
+    cur_consts: HashMap<ValueId, (u64, u16)>,
     cur_code_space: CodeSpace,
     cur_has_calls: bool,
     cur_num_callee_regs: u8,
@@ -178,6 +179,7 @@ impl<'a> CodegenPi32v2<'a> {
             helpers: HelperTracker::default(),
             cur_slot_regs: HashMap::new(),
             cur_val_regs: HashMap::new(),
+            cur_consts: HashMap::new(),
             cur_code_space: CodeSpace::Xip,
             cur_has_calls: false,
             cur_num_callee_regs: 0,
@@ -359,8 +361,23 @@ impl<'a> CodegenPi32v2<'a> {
         }
     }
 
-    /// Loads an SSA value (from its allocated callee-saved register or Uchiguri state frame) into `r{dst}`.
+    fn const_val_ext(&self, vid: ValueId, sz: u16, signed: bool) -> Option<u32> {
+        let &(raw, _) = self.cur_consts.get(&vid)?;
+        Some(match (sz, signed) {
+            (1, true) => (raw as u8 as i8 as i32) as u32,
+            (1, false) => (raw & 0xFF) as u32,
+            (2, true) => (raw as u16 as i16 as i32) as u32,
+            (2, false) => (raw & 0xFFFF) as u32,
+            _ => raw as u32,
+        })
+    }
+
+    /// Loads an SSA value (from its constant, allocated callee-saved register, or Uchiguri state frame) into `r{dst}`.
     fn emit_load_val(&mut self, dst: u8, fid: u32, vid: ValueId, sz: u16, signed: bool) {
+        if let Some(c) = self.const_val_ext(vid, sz, signed) {
+            self.emit_mov_u32(dst, c);
+            return;
+        }
         if let Some(&reg) = self.cur_val_regs.get(&vid) {
             if reg != dst {
                 let _ = writeln!(self.asm, "\tr{dst} = r{reg}");
@@ -692,7 +709,25 @@ impl<'a> CodegenPi32v2<'a> {
             })
         });
 
+        self.cur_consts = aun_ir::regalloc::collect_fn_consts(
+            self.program,
+            f,
+            4,
+            &std::collections::HashSet::new(),
+        );
         let phi_copies = collect_phi_copies(self.program, f);
+        let mut total_uses: HashMap<ValueId, usize> = HashMap::new();
+        for bb in &f.blocks {
+            for inst in &bb.insts {
+                inst.for_each_use(|v| *total_uses.entry(v).or_default() += 1);
+            }
+            match bb.term {
+                Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } => {
+                    *total_uses.entry(v).or_default() += 1;
+                }
+                _ => {}
+            }
+        }
 
         self.emit_section_for_space(space);
         let _ = writeln!(self.asm, "\t.p2align\t1");
@@ -713,12 +748,18 @@ impl<'a> CodegenPi32v2<'a> {
         }
 
         for bb in &f.blocks {
+            let fused_cmp = aun_ir::regalloc::detect_fused_cmp_branch(bb, &total_uses);
+            let emit_end = if fused_cmp.is_some() {
+                bb.insts.len() - 1
+            } else {
+                bb.insts.len()
+            };
             let bb_l = self.bb_lbl(fid, bb.id);
             let _ = writeln!(self.asm, "{bb_l}:");
-            for inst in &bb.insts {
+            for inst in &bb.insts[..emit_end] {
                 self.emit_inst(fid, inst)?;
             }
-            self.emit_terminator(fid, bb.id, &bb.term, &phi_copies)?;
+            self.emit_terminator(fid, bb.id, &bb.term, &phi_copies, fused_cmp)?;
         }
 
         let _ = writeln!(self.asm, "\t.size\t{lbl}, .-{lbl}\n");
@@ -779,6 +820,7 @@ impl<'a> CodegenPi32v2<'a> {
         bb_id: BlockId,
         term: &Terminator,
         phi_copies: &PhiCopyMap,
+        fused_cmp: Option<(IrBinOp, &IrType, ValueId, ValueId)>,
     ) -> Result<(), String> {
         match term {
             Terminator::Unreachable => {
@@ -814,20 +856,43 @@ impl<'a> CodegenPi32v2<'a> {
                 let has_else_phi = phi_copies
                     .get(&(bb_id, *else_bb))
                     .is_some_and(|v| !v.is_empty());
-                self.emit_load_val(0, fid, *cond, 1, false);
                 let then_lbl = self.bb_lbl(fid, *then_bb);
                 let else_lbl = self.bb_lbl(fid, *else_bb);
+                let cond_true = if let Some((op, ty, lhs, rhs)) = fused_cmp {
+                    let signed = is_signed_ty(ty);
+                    let l_sz = self.val_size(fid, lhs);
+                    self.emit_load_val(0, fid, lhs, l_sz, signed);
+                    self.emit_load_val(1, fid, rhs, l_sz, signed);
+                    let kw = if signed && !matches!(op, IrBinOp::Eq | IrBinOp::Ne) {
+                        "ifs"
+                    } else {
+                        "if"
+                    };
+                    let sym = match op {
+                        IrBinOp::Eq => "==",
+                        IrBinOp::Ne => "!=",
+                        IrBinOp::Lt => "<",
+                        IrBinOp::Le => "<=",
+                        IrBinOp::Gt => ">",
+                        IrBinOp::Ge => ">=",
+                        _ => unreachable!(),
+                    };
+                    format!("{kw} (r0 {sym} r1)")
+                } else {
+                    self.emit_load_val(0, fid, *cond, 1, false);
+                    "if (r0 != 0)".to_string()
+                };
                 if !has_then_phi && !has_else_phi {
-                    let _ = writeln!(self.asm, "\tif (r0 != 0) goto {then_lbl}");
+                    let _ = writeln!(self.asm, "\t{cond_true} goto {then_lbl}");
                     let _ = writeln!(self.asm, "\tgoto {else_lbl}");
                 } else {
-                    let edge_else = self.fresh_lbl("br_else");
-                    let _ = writeln!(self.asm, "\tif (r0 == 0) goto {edge_else}");
-                    self.emit_phi_copies_for_edge(fid, bb_id, *then_bb, phi_copies);
-                    let _ = writeln!(self.asm, "\tgoto {then_lbl}");
-                    let _ = writeln!(self.asm, "{edge_else}:");
+                    let edge_then = self.fresh_lbl("br_then");
+                    let _ = writeln!(self.asm, "\t{cond_true} goto {edge_then}");
                     self.emit_phi_copies_for_edge(fid, bb_id, *else_bb, phi_copies);
                     let _ = writeln!(self.asm, "\tgoto {else_lbl}");
+                    let _ = writeln!(self.asm, "{edge_then}:");
+                    self.emit_phi_copies_for_edge(fid, bb_id, *then_bb, phi_copies);
+                    let _ = writeln!(self.asm, "\tgoto {then_lbl}");
                 }
             }
         }
@@ -838,6 +903,9 @@ impl<'a> CodegenPi32v2<'a> {
         match inst {
             IrInst::Phi { .. } => {}
             IrInst::ConstInt { dst, val, ty } => {
+                if self.cur_consts.contains_key(dst) {
+                    return Ok(());
+                }
                 let sz = type_size(self.program, ty);
                 let masked = match sz {
                     1 => (*val as u32) & 0xFF,
@@ -848,6 +916,9 @@ impl<'a> CodegenPi32v2<'a> {
                 self.emit_store_val(0, fid, *dst, sz);
             }
             IrInst::ConstBool { dst, val } => {
+                if self.cur_consts.contains_key(dst) {
+                    return Ok(());
+                }
                 self.emit_mov_u32(0, u32::from(*val));
                 self.emit_store_val(0, fid, *dst, 1);
             }
@@ -1459,9 +1530,6 @@ impl<'a> CodegenPi32v2<'a> {
                     2 => 15u32,
                     _ => 31u32,
                 };
-                self.emit_load_val(0, fid, lhs, sz, signed);
-                self.emit_load_val(1, fid, rhs, r_sz, false);
-                let _ = writeln!(self.asm, "\tr1 = r1 & 0x{mask:X}");
                 let sym = if op == IrBinOp::Shl {
                     "<<"
                 } else if signed {
@@ -1469,7 +1537,17 @@ impl<'a> CodegenPi32v2<'a> {
                 } else {
                     ">>"
                 };
-                let _ = writeln!(self.asm, "\tr0 = r0 {sym} r1");
+                self.emit_load_val(0, fid, lhs, sz, signed);
+                if let Some(&(rc, _)) = self.cur_consts.get(&rhs) {
+                    let sh = (rc as u32) & mask;
+                    if sh != 0 {
+                        let _ = writeln!(self.asm, "\tr0 = r0 {sym} {sh}");
+                    }
+                } else {
+                    self.emit_load_val(1, fid, rhs, r_sz, false);
+                    let _ = writeln!(self.asm, "\tr1 = r1 & 0x{mask:X}");
+                    let _ = writeln!(self.asm, "\tr0 = r0 {sym} r1");
+                }
                 self.emit_store_val(0, fid, dst, sz);
             }
             IrBinOp::Mul | IrBinOp::MulFixedTrunc => {
