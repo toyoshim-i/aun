@@ -1,0 +1,12 @@
+[package]
+name = "aun-arm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+aun-ir.workspace = true
+aun-link.workspace = true
+
+[dev-dependencies]
+aun-front.workspace = true

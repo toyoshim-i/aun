@@ -1,0 +1,863 @@
+//! Two-pass ARMv8-M Mainline (Thumb-2) assembler for Cortex-M33 (RP2350 / Pico 2).
+//!
+//! Emits real little-endian Thumb-2 machine code, supports XIP Flash + SRAM-resident
+//! code sections (`VMA != LMA`), and packages output through `aun-link` into ELF32
+//! (`EM_ARM`), flat `.bin`, and optional RP2350 `.uf2`.
+
+use std::collections::{BTreeMap, HashMap};
+
+#[derive(Debug, Clone)]
+pub struct ArmAssembled {
+    pub bin: Vec<u8>,
+    pub uf2: Option<Vec<u8>>,
+    pub elf_bytes: Vec<u8>,
+    pub symbols: BTreeMap<String, u32>,
+    pub xip_bytes: u32,
+    pub sram_code_bytes: u32,
+}
+
+fn strip_comment(line: &str) -> &str {
+    if let Some(i) = line.find("//") {
+        &line[..i]
+    } else if let Some(i) = line.find(';') {
+        &line[..i]
+    } else {
+        line
+    }
+}
+
+fn split_operands(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut depth = 0i32;
+    for ch in s.chars() {
+        match ch {
+            '[' | '{' | '(' => {
+                depth += 1;
+                cur.push(ch);
+            }
+            ']' | '}' | ')' => {
+                depth -= 1;
+                cur.push(ch);
+            }
+            ',' if depth == 0 => {
+                let t = cur.trim();
+                if !t.is_empty() {
+                    out.push(t.to_string());
+                }
+                cur.clear();
+            }
+            _ => cur.push(ch),
+        }
+    }
+    let t = cur.trim();
+    if !t.is_empty() {
+        out.push(t.to_string());
+    }
+    out
+}
+
+fn parse_reg(tok: &str) -> Option<u16> {
+    match tok.trim().to_ascii_lowercase().as_str() {
+        "r0" => Some(0),
+        "r1" => Some(1),
+        "r2" => Some(2),
+        "r3" => Some(3),
+        "r4" => Some(4),
+        "r5" => Some(5),
+        "r6" => Some(6),
+        "r7" => Some(7),
+        "r8" => Some(8),
+        "r9" | "sb" => Some(9),
+        "r10" | "sl" => Some(10),
+        "r11" | "fp" => Some(11),
+        "r12" | "ip" => Some(12),
+        "r13" | "sp" => Some(13),
+        "r14" | "lr" => Some(14),
+        "r15" | "pc" => Some(15),
+        _ => None,
+    }
+}
+
+fn parse_reg_list(tok: &str) -> Result<u16, String> {
+    let t = tok.trim();
+    let inner = t
+        .strip_prefix('{')
+        .and_then(|s| s.strip_suffix('}'))
+        .ok_or_else(|| format!("expected register list `{{...}}`, got `{t}`"))?;
+    let mut mask = 0u16;
+    for part in inner.split(',') {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        if let Some((a, b)) = p.split_once('-') {
+            let ra = parse_reg(a).ok_or_else(|| format!("invalid register `{a}`"))?;
+            let rb = parse_reg(b).ok_or_else(|| format!("invalid register `{b}`"))?;
+            for r in ra..=rb {
+                mask |= 1u16 << r;
+            }
+        } else {
+            let r = parse_reg(p).ok_or_else(|| format!("invalid register `{p}`"))?;
+            mask |= 1u16 << r;
+        }
+    }
+    Ok(mask)
+}
+
+fn eval_atom(tok: &str, pc: u32, syms: &HashMap<String, u32>) -> Option<i64> {
+    let t = tok.trim().trim_start_matches('#');
+    if t.is_empty() {
+        return None;
+    }
+    if t == "." {
+        return Some(pc as i64);
+    }
+    if let Some(inner) = t.strip_prefix(":lower16:") {
+        return eval_expr_opt(inner, pc, syms).map(|v| (v as u32 & 0xFFFF) as i64);
+    }
+    if let Some(inner) = t.strip_prefix(":upper16:") {
+        return eval_expr_opt(inner, pc, syms).map(|v| ((v as u32 >> 16) & 0xFFFF) as i64);
+    }
+    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        return u64::from_str_radix(hex, 16).ok().map(|v| v as i64);
+    }
+    if let Some(hex) = t.strip_prefix('$') {
+        return u64::from_str_radix(hex, 16).ok().map(|v| v as i64);
+    }
+    if let Ok(n) = t.parse::<i64>() {
+        return Some(n);
+    }
+    syms.get(t).map(|&v| v as i64)
+}
+
+fn eval_expr_opt(expr: &str, pc: u32, syms: &HashMap<String, u32>) -> Option<i64> {
+    let e = expr.trim().trim_start_matches('#').trim();
+    if e.is_empty() {
+        return None;
+    }
+    if e.starts_with(":lower16:") || e.starts_with(":upper16:") {
+        return eval_atom(e, pc, syms);
+    }
+    if let Some(rest) = e.strip_prefix('-')
+        && let Some(v) = eval_expr_opt(rest, pc, syms)
+    {
+        return Some(-v);
+    }
+    let bytes = e.as_bytes();
+    for i in (1..bytes.len()).rev() {
+        match bytes[i] {
+            b'|' => {
+                let l = eval_expr_opt(&e[..i], pc, syms)?;
+                let r = eval_expr_opt(&e[i + 1..], pc, syms)?;
+                return Some(l | r);
+            }
+            b'+' => {
+                let l = eval_expr_opt(&e[..i], pc, syms)?;
+                let r = eval_expr_opt(&e[i + 1..], pc, syms)?;
+                return Some(l.wrapping_add(r));
+            }
+            b'-' => {
+                let l = eval_expr_opt(&e[..i], pc, syms)?;
+                let r = eval_expr_opt(&e[i + 1..], pc, syms)?;
+                return Some(l.wrapping_sub(r));
+            }
+            _ => {}
+        }
+    }
+    eval_atom(e, pc, syms)
+}
+
+fn emit_hw(out: &mut Vec<u8>, hw: u16) {
+    out.extend_from_slice(&hw.to_le_bytes());
+}
+
+fn emit_t32(out: &mut Vec<u8>, hw1: u16, hw2: u16) {
+    emit_hw(out, hw1);
+    emit_hw(out, hw2);
+}
+
+fn parse_mem_operand(
+    tok: &str,
+    pc: u32,
+    syms: &HashMap<String, u32>,
+) -> Result<(u16, u16), String> {
+    let t = tok.trim();
+    let inner = t
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .ok_or_else(|| format!("expected memory operand `[Rn, #imm]`, got `{t}`"))?;
+    let parts: Vec<&str> = inner.split(',').map(|s| s.trim()).collect();
+    let rn = parse_reg(parts[0]).ok_or_else(|| format!("invalid base register `{}`", parts[0]))?;
+    let imm = if parts.len() >= 2 {
+        let v = eval_expr_opt(parts[1], pc, syms)
+            .ok_or_else(|| format!("cannot evaluate memory offset `{}`", parts[1]))?;
+        if !(0..=4095).contains(&v) {
+            return Err(format!("Thumb-2 memory offset {v} out of range 0..=4095"));
+        }
+        v as u16
+    } else {
+        0
+    };
+    Ok((rn, imm))
+}
+
+fn cond_code(cc: &str) -> Option<u16> {
+    match cc {
+        "EQ" => Some(0x0),
+        "NE" => Some(0x1),
+        "CS" | "HS" => Some(0x2),
+        "CC" | "LO" => Some(0x3),
+        "MI" => Some(0x4),
+        "PL" => Some(0x5),
+        "VS" => Some(0x6),
+        "VC" => Some(0x7),
+        "HI" => Some(0x8),
+        "LS" => Some(0x9),
+        "GE" => Some(0xA),
+        "LT" => Some(0xB),
+        "GT" => Some(0xC),
+        "LE" => Some(0xD),
+        _ => None,
+    }
+}
+
+fn encode_inst(
+    mnem: &str,
+    ops: &[String],
+    pc: u32,
+    syms: &HashMap<String, u32>,
+    pass2: bool,
+) -> Result<Vec<u8>, String> {
+    let up = mnem.to_ascii_uppercase();
+    let base = up.strip_suffix(".W").unwrap_or(&up);
+    let mut out = Vec::with_capacity(4);
+    let o0 = ops.first().map(String::as_str).unwrap_or("");
+    let o1 = ops.get(1).map(String::as_str).unwrap_or("");
+    let o2 = ops.get(2).map(String::as_str).unwrap_or("");
+    let o3 = ops.get(3).map(String::as_str).unwrap_or("");
+
+    match base {
+        "NOP" => emit_hw(&mut out, 0xBF00),
+        "WFI" => emit_hw(&mut out, 0xBF30),
+        "CPSID" => emit_hw(&mut out, 0xB672),
+        "CPSIE" => emit_hw(&mut out, 0xB662),
+        "PUSH" => {
+            let mask = parse_reg_list(o0)?;
+            emit_t32(&mut out, 0xE92D, mask);
+        }
+        "POP" => {
+            let mask = parse_reg_list(o0)?;
+            emit_t32(&mut out, 0xE8BD, mask);
+        }
+        "BX" => {
+            let rm = parse_reg(o0).ok_or_else(|| format!("BX expects register, got `{o0}`"))?;
+            emit_hw(&mut out, 0x4700 | (rm << 3));
+        }
+        "BLX" => {
+            let rm = parse_reg(o0).ok_or_else(|| format!("BLX expects register, got `{o0}`"))?;
+            emit_hw(&mut out, 0x4780 | (rm << 3));
+        }
+        "MOV" => {
+            let rd = parse_reg(o0).ok_or_else(|| format!("MOV expects Rd, got `{o0}`"))?;
+            if let Some(rm) = parse_reg(o1) {
+                emit_hw(&mut out, 0x4600 | ((rd & 8) << 4) | (rm << 3) | (rd & 7));
+            } else {
+                let imm = if pass2 {
+                    eval_expr_opt(o1, pc, syms)
+                        .ok_or_else(|| format!("cannot resolve MOV imm `{o1}`"))?
+                        as u16
+                } else {
+                    0
+                };
+                let imm4 = (imm >> 12) & 0xF;
+                let i = (imm >> 11) & 1;
+                let imm3 = (imm >> 8) & 0x7;
+                let imm8 = imm & 0xFF;
+                emit_t32(
+                    &mut out,
+                    0xF240 | (i << 10) | imm4,
+                    (imm3 << 12) | (rd << 8) | imm8,
+                );
+            }
+        }
+        "MOVW" | "MOVT" => {
+            let rd = parse_reg(o0).ok_or_else(|| format!("{base} expects Rd, got `{o0}`"))?;
+            let imm = if pass2 {
+                eval_expr_opt(o1, pc, syms)
+                    .ok_or_else(|| format!("cannot resolve {base} imm `{o1}`"))?
+                    as u16
+            } else {
+                0
+            };
+            let imm4 = (imm >> 12) & 0xF;
+            let i = (imm >> 11) & 1;
+            let imm3 = (imm >> 8) & 0x7;
+            let imm8 = imm & 0xFF;
+            let op_hi = if base == "MOVW" { 0xF240 } else { 0xF2C0 };
+            emit_t32(
+                &mut out,
+                op_hi | (i << 10) | imm4,
+                (imm3 << 12) | (rd << 8) | imm8,
+            );
+        }
+        "MVN" => {
+            let rd = parse_reg(o0).ok_or_else(|| format!("MVN expects Rd, got `{o0}`"))?;
+            let rm = parse_reg(o1).ok_or_else(|| format!("MVN expects Rm, got `{o1}`"))?;
+            emit_t32(&mut out, 0xEA6F, (rd << 8) | rm);
+        }
+        "RSB" => {
+            // RSB Rd, Rn, #0 (32-bit two's-complement negation)
+            let rd = parse_reg(o0).ok_or_else(|| format!("RSB expects Rd, got `{o0}`"))?;
+            let rn = parse_reg(o1).ok_or_else(|| format!("RSB expects Rn, got `{o1}`"))?;
+            let imm = eval_expr_opt(o2, pc, syms).unwrap_or(0) as u16 & 0xFF;
+            emit_t32(&mut out, 0xF1C0 | rn, (rd << 8) | imm);
+        }
+        "SXTB" | "SXTH" | "UXTB" | "UXTH" => {
+            let rd = parse_reg(o0).ok_or_else(|| format!("{base} expects Rd, got `{o0}`"))?;
+            let rm = parse_reg(o1).ok_or_else(|| format!("{base} expects Rm, got `{o1}`"))?;
+            if rd < 8 && rm < 8 {
+                let op = match base {
+                    "SXTH" => 0xB200,
+                    "SXTB" => 0xB240,
+                    "UXTH" => 0xB280,
+                    _ => 0xB2C0,
+                };
+                emit_hw(&mut out, op | (rm << 3) | rd);
+            } else {
+                let hw1 = match base {
+                    "SXTH" => 0xFA0F,
+                    "SXTB" => 0xFA4F,
+                    "UXTH" => 0xFA1F,
+                    _ => 0xFA5F,
+                };
+                emit_t32(&mut out, hw1, 0xF080 | (rd << 8) | rm);
+            }
+        }
+        "LDR" | "LDRH" | "LDRB" | "LDRSH" | "LDRSB" | "STR" | "STRH" | "STRB" => {
+            let rt = parse_reg(o0).ok_or_else(|| format!("{base} expects Rt, got `{o0}`"))?;
+            let (rn, imm12) = parse_mem_operand(o1, pc, syms)?;
+            let hw1 = match base {
+                "LDR" => 0xF8D0,
+                "LDRH" => 0xF8B0,
+                "LDRB" => 0xF890,
+                "LDRSH" => 0xF9B0,
+                "LDRSB" => 0xF990,
+                "STR" => 0xF8C0,
+                "STRH" => 0xF8A0,
+                _ => 0xF880,
+            } | rn;
+            emit_t32(&mut out, hw1, (rt << 12) | (imm12 & 0xFFF));
+        }
+        "ADD" | "SUB" => {
+            let rd = parse_reg(o0).ok_or_else(|| format!("{base} expects Rd, got `{o0}`"))?;
+            let rn = parse_reg(o1).ok_or_else(|| format!("{base} expects Rn, got `{o1}`"))?;
+            if let Some(rm) = parse_reg(o2) {
+                let hw1 = if base == "ADD" { 0xEB00 } else { 0xEBA0 } | rn;
+                emit_t32(&mut out, hw1, (rd << 8) | rm);
+            } else {
+                let v = eval_expr_opt(o2, pc, syms)
+                    .ok_or_else(|| format!("cannot resolve {base} imm `{o2}`"))?;
+                if !(0..=4095).contains(&v) {
+                    return Err(format!("{base} immediate {v} out of 12-bit range 0..=4095"));
+                }
+                let imm12 = v as u16;
+                let i = (imm12 >> 11) & 1;
+                let imm3 = (imm12 >> 8) & 0x7;
+                let imm8 = imm12 & 0xFF;
+                let op_hi = if base == "ADD" { 0xF200 } else { 0xF2A0 };
+                emit_t32(
+                    &mut out,
+                    op_hi | (i << 10) | rn,
+                    (imm3 << 12) | (rd << 8) | imm8,
+                );
+            }
+        }
+        "AND" | "ORR" | "EOR" => {
+            let rd = parse_reg(o0).ok_or_else(|| format!("{base} expects Rd, got `{o0}`"))?;
+            let rn = parse_reg(o1).ok_or_else(|| format!("{base} expects Rn, got `{o1}`"))?;
+            if let Some(rm) = parse_reg(o2) {
+                let hw1 = match base {
+                    "AND" => 0xEA00,
+                    "ORR" => 0xEA40,
+                    _ => 0xEA80,
+                } | rn;
+                emit_t32(&mut out, hw1, (rd << 8) | rm);
+            } else {
+                let v = eval_expr_opt(o2, pc, syms)
+                    .ok_or_else(|| format!("cannot resolve {base} imm `{o2}`"))?;
+                if !(0..=255).contains(&v) {
+                    return Err(format!("{base} immediate {v} out of 8-bit range 0..=255"));
+                }
+                let hw1 = match base {
+                    "AND" => 0xF000,
+                    "ORR" => 0xF040,
+                    _ => 0xF080,
+                } | rn;
+                emit_t32(&mut out, hw1, (rd << 8) | (v as u16 & 0xFF));
+            }
+        }
+        "LSL" | "LSR" | "ASR" => {
+            let rd = parse_reg(o0).ok_or_else(|| format!("{base} expects Rd, got `{o0}`"))?;
+            let rn = parse_reg(o1).ok_or_else(|| format!("{base} expects Rn, got `{o1}`"))?;
+            if let Some(rm) = parse_reg(o2) {
+                let hw1 = match base {
+                    "LSL" => 0xFA00,
+                    "LSR" => 0xFA20,
+                    _ => 0xFA40,
+                } | rn;
+                emit_t32(&mut out, hw1, 0xF000 | (rd << 8) | rm);
+            } else {
+                let sh = eval_expr_opt(o2, pc, syms)
+                    .ok_or_else(|| format!("cannot resolve {base} shift `{o2}`"))?
+                    as u16
+                    & 0x1F;
+                let stype = match base {
+                    "LSL" => 0x0000,
+                    "LSR" => 0x0010,
+                    _ => 0x0020,
+                };
+                let imm3 = (sh >> 2) & 0x7;
+                let imm2 = sh & 0x3;
+                emit_t32(
+                    &mut out,
+                    0xEA4F,
+                    (imm3 << 12) | (rd << 8) | (imm2 << 6) | stype | rn,
+                );
+            }
+        }
+        "MUL" => {
+            let rd = parse_reg(o0).ok_or_else(|| format!("MUL expects Rd, got `{o0}`"))?;
+            let rn = parse_reg(o1).ok_or_else(|| format!("MUL expects Rn, got `{o1}`"))?;
+            let rm = parse_reg(o2).ok_or_else(|| format!("MUL expects Rm, got `{o2}`"))?;
+            emit_t32(&mut out, 0xFB00 | rn, 0xF000 | (rd << 8) | rm);
+        }
+        "MLS" => {
+            let rd = parse_reg(o0).ok_or_else(|| format!("MLS expects Rd, got `{o0}`"))?;
+            let rn = parse_reg(o1).ok_or_else(|| format!("MLS expects Rn, got `{o1}`"))?;
+            let rm = parse_reg(o2).ok_or_else(|| format!("MLS expects Rm, got `{o2}`"))?;
+            let ra = parse_reg(o3).ok_or_else(|| format!("MLS expects Ra, got `{o3}`"))?;
+            emit_t32(&mut out, 0xFB00 | rn, (ra << 12) | (rd << 8) | 0x0010 | rm);
+        }
+        "SDIV" | "UDIV" => {
+            let rd = parse_reg(o0).ok_or_else(|| format!("{base} expects Rd, got `{o0}`"))?;
+            let rn = parse_reg(o1).ok_or_else(|| format!("{base} expects Rn, got `{o1}`"))?;
+            let rm = parse_reg(o2).ok_or_else(|| format!("{base} expects Rm, got `{o2}`"))?;
+            let hw1 = if base == "SDIV" { 0xFB90 } else { 0xFBB0 } | rn;
+            emit_t32(&mut out, hw1, 0xF0F0 | (rd << 8) | rm);
+        }
+        "SMULL" | "UMULL" => {
+            let rdlo = parse_reg(o0).ok_or_else(|| format!("{base} expects RdLo, got `{o0}`"))?;
+            let rdhi = parse_reg(o1).ok_or_else(|| format!("{base} expects RdHi, got `{o1}`"))?;
+            let rn = parse_reg(o2).ok_or_else(|| format!("{base} expects Rn, got `{o2}`"))?;
+            let rm = parse_reg(o3).ok_or_else(|| format!("{base} expects Rm, got `{o3}`"))?;
+            let hw1 = if base == "SMULL" { 0xFB80 } else { 0xFBA0 } | rn;
+            emit_t32(&mut out, hw1, (rdlo << 12) | (rdhi << 8) | rm);
+        }
+        "CMP" => {
+            let rn = parse_reg(o0).ok_or_else(|| format!("CMP expects Rn, got `{o0}`"))?;
+            if let Some(rm) = parse_reg(o1) {
+                emit_t32(&mut out, 0xEBB0 | rn, 0x0F00 | rm);
+            } else {
+                let v = eval_expr_opt(o1, pc, syms)
+                    .ok_or_else(|| format!("cannot resolve CMP imm `{o1}`"))?;
+                if !(0..=255).contains(&v) {
+                    return Err(format!("CMP immediate {v} out of 8-bit range 0..=255"));
+                }
+                emit_t32(&mut out, 0xF1B0 | rn, 0x0F00 | (v as u16 & 0xFF));
+            }
+        }
+        "B" | "BL" => {
+            let is_bl = base == "BL";
+            let disp = if pass2 {
+                let target = eval_expr_opt(o0, pc, syms)
+                    .ok_or_else(|| format!("cannot resolve {base} target `{o0}`"))?;
+                let d = target - (pc as i64 + 4);
+                if (d & 1) != 0 || !(-16_777_216..=16_777_214).contains(&d) {
+                    return Err(format!(
+                        "{base} target `{o0}` out of 24-bit range (disp={d})"
+                    ));
+                }
+                d as i32 as u32
+            } else {
+                0
+            };
+            let s = ((disp >> 24) & 1) as u16;
+            let i1 = ((disp >> 23) & 1) as u16;
+            let i2 = ((disp >> 22) & 1) as u16;
+            let j1 = (!(i1 ^ s)) & 1;
+            let j2 = (!(i2 ^ s)) & 1;
+            let imm10 = ((disp >> 12) & 0x3FF) as u16;
+            let imm11 = ((disp >> 1) & 0x7FF) as u16;
+            let hw1 = 0xF000 | (s << 10) | imm10;
+            let hw2 = (if is_bl { 0xD000 } else { 0x9000 }) | (j1 << 13) | (j2 << 11) | imm11;
+            emit_t32(&mut out, hw1, hw2);
+        }
+        _ => {
+            if let Some(cc_str) = base.strip_prefix('B')
+                && let Some(cond) = cond_code(cc_str)
+            {
+                let disp = if pass2 {
+                    let target = eval_expr_opt(o0, pc, syms)
+                        .ok_or_else(|| format!("cannot resolve {base} target `{o0}`"))?;
+                    let d = target - (pc as i64 + 4);
+                    if (d & 1) != 0 || !(-1_048_576..=1_048_574).contains(&d) {
+                        return Err(format!(
+                            "{base} target `{o0}` out of 20-bit range (disp={d})"
+                        ));
+                    }
+                    d as i32 as u32
+                } else {
+                    0
+                };
+                let s = ((disp >> 20) & 1) as u16;
+                let j2 = ((disp >> 19) & 1) as u16;
+                let j1 = ((disp >> 18) & 1) as u16;
+                let imm6 = ((disp >> 12) & 0x3F) as u16;
+                let imm11 = ((disp >> 1) & 0x7FF) as u16;
+                let hw1 = 0xF000 | (s << 10) | (cond << 6) | imm6;
+                let hw2 = 0x8000 | (j1 << 13) | (j2 << 11) | imm11;
+                emit_t32(&mut out, hw1, hw2);
+            } else {
+                return Err(format!("unsupported ARM Thumb-2 mnemonic `{mnem}`"));
+            }
+        }
+    }
+    Ok(out)
+}
+
+struct Segment {
+    name: String,
+    vma: u32,
+    lma: u32,
+    data: Vec<u8>,
+}
+
+/// Assembles Thumb-2 source with optional `.sram_code <vma>` / `.end_sram_code` VMA!=LMA
+/// sections into flat binary, ELF32 (`EM_ARM`), and optional RP2350 UF2.
+pub fn assemble_arm(
+    src: &str,
+    xip_origin: u32,
+    xip_limit: u32,
+    uf2_cfg: Option<aun_link::Uf2Config>,
+) -> Result<ArmAssembled, String> {
+    let mut syms: HashMap<String, u32> = HashMap::new();
+    let mut segments: Vec<Segment> = Vec::new();
+    let mut sram_code_bytes = 0u32;
+
+    for pass in 0..2 {
+        let pass2 = pass == 1;
+        if pass2 {
+            segments.clear();
+        }
+        let mut pc = xip_origin;
+        let mut cur_vma = xip_origin;
+        let mut cur_lma = xip_origin;
+        let mut cur_name = ".text".to_string();
+        let mut cur_bytes: Vec<u8> = Vec::new();
+        let mut saved_xip_lma: Option<u32> = None;
+
+        let flush_seg = |segments: &mut Vec<Segment>,
+                         name: &str,
+                         vma: u32,
+                         lma: u32,
+                         bytes: &mut Vec<u8>,
+                         pass2: bool| {
+            if pass2 && !bytes.is_empty() {
+                segments.push(Segment {
+                    name: name.to_string(),
+                    vma,
+                    lma,
+                    data: std::mem::take(bytes),
+                });
+            } else {
+                bytes.clear();
+            }
+        };
+
+        for (lineno, raw_line) in src.lines().enumerate() {
+            let line = strip_comment(raw_line).trim();
+            if line.is_empty() {
+                continue;
+            }
+            let rest = if let Some(colon) = line.find(':') {
+                let maybe_lbl = line[..colon].trim();
+                if !maybe_lbl.is_empty()
+                    && !maybe_lbl.contains(' ')
+                    && !maybe_lbl.contains('\t')
+                    && !maybe_lbl.starts_with('.')
+                {
+                    if !pass2 {
+                        syms.insert(maybe_lbl.to_string(), pc);
+                    }
+                    line[colon + 1..].trim()
+                } else {
+                    line
+                }
+            } else {
+                line
+            };
+            if rest.is_empty() {
+                continue;
+            }
+
+            let mut parts = rest.splitn(2, char::is_whitespace);
+            let head = parts.next().unwrap().trim();
+            let tail = parts.next().unwrap_or("").trim();
+            let head_lo = head.to_ascii_lowercase();
+
+            match head_lo.as_str() {
+                ".org" => {
+                    let addr = eval_expr_opt(tail, pc, &syms)
+                        .ok_or_else(|| format!("line {}: invalid .org `{tail}`", lineno + 1))?
+                        as u32;
+                    flush_seg(
+                        &mut segments,
+                        &cur_name,
+                        cur_vma,
+                        cur_lma,
+                        &mut cur_bytes,
+                        pass2,
+                    );
+                    pc = addr;
+                    cur_vma = addr;
+                    cur_lma = addr;
+                    cur_name = ".text".to_string();
+                }
+                ".sram_code" => {
+                    // Align current XIP LMA to 4 bytes before storing SRAM code payload in Flash.
+                    let pad = (4 - (pc & 3)) & 3;
+                    for _ in 0..pad {
+                        if pass2 {
+                            cur_bytes.push(0);
+                        }
+                        pc += 1;
+                    }
+                    let lma_start = pc;
+                    flush_seg(
+                        &mut segments,
+                        &cur_name,
+                        cur_vma,
+                        cur_lma,
+                        &mut cur_bytes,
+                        pass2,
+                    );
+                    let sram_vma = eval_expr_opt(tail, pc, &syms).ok_or_else(|| {
+                        format!("line {}: invalid .sram_code `{tail}`", lineno + 1)
+                    })? as u32;
+                    if !pass2 {
+                        syms.insert("__aun_sram_code_lma".to_string(), lma_start);
+                        syms.insert("__aun_sram_code_vma".to_string(), sram_vma);
+                    }
+                    saved_xip_lma = Some(lma_start);
+                    pc = sram_vma;
+                    cur_vma = sram_vma;
+                    cur_lma = lma_start;
+                    cur_name = ".sram_code".to_string();
+                }
+                ".end_sram_code" => {
+                    let pad = (4 - (pc & 3)) & 3;
+                    for _ in 0..pad {
+                        if pass2 {
+                            cur_bytes.push(0);
+                        }
+                        pc += 1;
+                    }
+                    let lma_start = saved_xip_lma.take().ok_or_else(|| {
+                        format!("line {}: .end_sram_code without .sram_code", lineno + 1)
+                    })?;
+                    let sz = pc - cur_vma;
+                    sram_code_bytes = sz;
+                    if !pass2 {
+                        syms.insert("__aun_sram_code_end".to_string(), pc);
+                        syms.insert("__aun_sram_code_size".to_string(), sz);
+                    }
+                    flush_seg(
+                        &mut segments,
+                        &cur_name,
+                        cur_vma,
+                        cur_lma,
+                        &mut cur_bytes,
+                        pass2,
+                    );
+                    let resume_xip = lma_start + sz;
+                    pc = resume_xip;
+                    cur_vma = resume_xip;
+                    cur_lma = resume_xip;
+                    cur_name = ".text.post_sram".to_string();
+                }
+                ".align" => {
+                    let a = eval_expr_opt(tail, pc, &syms).unwrap_or(4) as u32;
+                    let a = a.max(1);
+                    let rem = pc % a;
+                    if rem != 0 {
+                        let pad = a - rem;
+                        for _ in 0..pad {
+                            if pass2 {
+                                cur_bytes.push(0);
+                            }
+                            pc += 1;
+                        }
+                    }
+                }
+                ".byte" => {
+                    for op in split_operands(tail) {
+                        let v = if pass2 {
+                            eval_expr_opt(&op, pc, &syms).ok_or_else(|| {
+                                format!("line {}: unresolved .byte `{op}`", lineno + 1)
+                            })? as u8
+                        } else {
+                            0
+                        };
+                        if pass2 {
+                            cur_bytes.push(v);
+                        }
+                        pc += 1;
+                    }
+                }
+                ".hword" => {
+                    for op in split_operands(tail) {
+                        let v = if pass2 {
+                            eval_expr_opt(&op, pc, &syms).ok_or_else(|| {
+                                format!("line {}: unresolved .hword `{op}`", lineno + 1)
+                            })? as u16
+                        } else {
+                            0
+                        };
+                        if pass2 {
+                            cur_bytes.extend_from_slice(&v.to_le_bytes());
+                        }
+                        pc += 2;
+                    }
+                }
+                ".word" => {
+                    for op in split_operands(tail) {
+                        let v = if pass2 {
+                            eval_expr_opt(&op, pc, &syms).ok_or_else(|| {
+                                format!("line {}: unresolved .word `{op}`", lineno + 1)
+                            })? as u32
+                        } else {
+                            0
+                        };
+                        if pass2 {
+                            cur_bytes.extend_from_slice(&v.to_le_bytes());
+                        }
+                        pc += 4;
+                    }
+                }
+                _ => {
+                    let ops = split_operands(tail);
+                    let encoded = encode_inst(head, &ops, pc, &syms, pass2)
+                        .map_err(|e| format!("line {}: {e}", lineno + 1))?;
+                    pc += encoded.len() as u32;
+                    if pass2 {
+                        cur_bytes.extend_from_slice(&encoded);
+                    }
+                }
+            }
+        }
+        flush_seg(
+            &mut segments,
+            &cur_name,
+            cur_vma,
+            cur_lma,
+            &mut cur_bytes,
+            pass2,
+        );
+    }
+
+    let mut sections = Vec::with_capacity(segments.len());
+    let mut xip_end_used = xip_origin;
+    for seg in segments {
+        let lma_end = seg.lma.saturating_add(seg.data.len() as u32);
+        if lma_end > xip_limit.saturating_add(1) {
+            return Err(format!(
+                "ARM XIP Flash overflow: section `{}` ends at 0x{lma_end:08X} (limit 0x{xip_limit:08X})",
+                seg.name
+            ));
+        }
+        xip_end_used = xip_end_used.max(lma_end);
+        sections.push(aun_link::PlacedSection {
+            name: seg.name,
+            kind: aun_link::SectionKind::ProgBits,
+            space: Some("XipFlash".to_string()),
+            bank: None,
+            overlay: None,
+            vma: seg.vma,
+            lma: seg.lma,
+            align: 4,
+            data: seg.data,
+            nobits_size: 0,
+        });
+    }
+
+    let sorted_syms: BTreeMap<String, u32> = syms.into_iter().collect();
+    let linked = aun_link::LinkedImage {
+        arch: aun_link::Arch::Arm,
+        entry: sorted_syms.get("__aun_start").map(|&a| a | 1),
+        sections,
+        symbols: sorted_syms.clone(),
+    };
+
+    let bin = aun_link::to_flat_bin(&linked, xip_origin, 0x00);
+    let elf_bytes = aun_link::write_exec_elf(&linked);
+    let uf2 = uf2_cfg.map(|cfg| aun_link::to_uf2(&linked, cfg));
+
+    Ok(ArmAssembled {
+        bin,
+        uf2,
+        elf_bytes,
+        symbols: sorted_syms,
+        xip_bytes: xip_end_used.saturating_sub(xip_origin),
+        sram_code_bytes,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn assembles_thumb2_core_and_emits_valid_rp2350_uf2() {
+        let src = r#"
+            .org 0x10000000
+            .word 0x20081FF8
+            .word __aun_start | 1
+            __aun_start:
+                movw r9, #0x0000
+                movt r9, #0x2008
+                movw r0, #42
+                str r0, [r9, #0]
+                ldr r1, [r9, #0]
+                add r0, r1, #8
+                bl helper
+            __aun_halt:
+                b __aun_halt
+            helper:
+                push {lr}
+                mul r0, r0, r1
+                pop {pc}
+        "#;
+        let out = assemble_arm(
+            src,
+            0x1000_0000,
+            0x103F_FFFF,
+            Some(aun_link::Uf2Config::RP2350_ARM_S),
+        )
+        .expect("assemble_arm");
+        assert!(!out.bin.is_empty());
+        let uf2 = out.uf2.expect("uf2");
+        assert_eq!(uf2.len() % 512, 0);
+        assert_eq!(&uf2[0..4], b"UF2\n");
+        assert_eq!(
+            u32::from_le_bytes(uf2[28..32].try_into().unwrap()),
+            aun_link::Uf2Config::RP2350_ARM_S.family_id
+        );
+        // Check ELF32 EM_ARM (40) little-endian
+        assert_eq!(out.elf_bytes[5], 1);
+        assert_eq!(
+            u16::from_le_bytes([out.elf_bytes[18], out.elf_bytes[19]]),
+            40
+        );
+    }
+}

@@ -1,0 +1,432 @@
+//! Memory layout, XIP/SRAM code placement, and `r9`-relative *Uchiguri* static frame
+//! allocation for ARM Cortex-M33 (RP2350 / Raspberry Pi Pico 2).
+
+use aun_ir::{ArmVariant, IrGlobal, IrProgram, IrType, TargetCpu, ValueId};
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+/// Whether a function executes from XIP Flash or is copied into SRAM at startup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodeSpace {
+    Xip,
+    Sram,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GlobalLoc {
+    Ram(u32),
+    Rom(usize),
+}
+
+#[derive(Debug, Clone)]
+pub struct LayoutArm {
+    pub variant: ArmVariant,
+    pub xip_origin: u32,
+    pub xip_end: u32,
+    /// Optional SRAM code space `(start, end)` for zero-wait-state hot code / ISRs.
+    pub sram_code_range: Option<(u32, u32)>,
+    /// Start of SRAM data / Uchiguri state-frame region.
+    pub ram_start: u32,
+    pub ram_end: u32,
+    pub ram_used_end: u32,
+    /// Base address held permanently in `r9` for single-cycle `[r9, #imm12]` frame accesses.
+    pub frame_base: u32,
+    /// Initial MSP (top of hardware stack, 8-byte aligned).
+    pub stack_top: u32,
+    pub stack_budget: u32,
+    pub max_stack_bytes: u32,
+    /// Per-function execution space (`Xip` vs `Sram`).
+    pub fn_code_space: Vec<CodeSpace>,
+    pub global_locs: HashMap<usize, GlobalLoc>,
+    /// Non-zero RAM global initializers `(ram_addr, init_bytes)` copied at startup.
+    pub ram_inits: Vec<(u32, Vec<u8>)>,
+    pub slot_addrs: Vec<Vec<u32>>,
+    pub val_addrs: HashMap<(u32, ValueId), u32>,
+    pub val_sizes: HashMap<(u32, ValueId), u16>,
+    /// Static return buffer for `> 4B` and `3B` aggregate return values.
+    pub ret_buf_addr: u32,
+    /// Maps NVIC vector byte offset (e.g. `0x40` for IRQ 0) -> ISR function index.
+    pub irq_vectors: BTreeMap<u32, usize>,
+}
+
+pub fn resolve_variant(program: &IrProgram) -> ArmVariant {
+    if let Some(t) = &program.target
+        && let Ok(TargetCpu::Arm(v)) = t.resolved_cpu()
+    {
+        return v;
+    }
+    ArmVariant::CortexM33
+}
+
+pub fn type_size(program: &IrProgram, ty: &IrType) -> u16 {
+    program.type_size(ty)
+}
+
+fn eval_init_bytes_le(program: &IrProgram, g: &IrGlobal) -> Vec<u8> {
+    let sz = type_size(program, &g.ty) as usize;
+    let mut raw = vec![0u8; sz];
+    let n = g.init.len().min(sz);
+    raw[..n].copy_from_slice(&g.init[..n]);
+    raw
+}
+
+fn is_zero_bytes(bytes: &[u8]) -> bool {
+    bytes.iter().all(|&b| b == 0)
+}
+
+fn align_up(addr: u32, align: u32) -> u32 {
+    if align <= 1 {
+        return addr;
+    }
+    (addr + align - 1) & !(align - 1)
+}
+
+fn space_is_xip(name: &str) -> bool {
+    let l = name.to_ascii_lowercase();
+    l.contains("xip") || l.contains("flash") || l.contains("rom") || l == "code"
+}
+
+fn space_is_sram_code(name: &str) -> bool {
+    let l = name.to_ascii_lowercase();
+    l == "sramcode"
+        || l == "sram_code"
+        || l == "ramcode"
+        || l == "ram_code"
+        || l == "fastcode"
+        || l == "fast_code"
+}
+
+fn space_is_state_frame(name: &str) -> bool {
+    let l = name.to_ascii_lowercase();
+    l == "scratchx" || l == "scratch_x" || l == "stateram" || l == "state_ram"
+}
+
+fn space_is_ram(name: &str) -> bool {
+    let l = name.to_ascii_lowercase();
+    !space_is_xip(name)
+        && !space_is_sram_code(name)
+        && (l.contains("ram") || l.contains("scratch") || l.contains("data") || l.contains("bss"))
+}
+
+pub fn compute_layout(program: &aun_ir::pipeline::PreparedIr) -> Result<LayoutArm, String> {
+    let variant = resolve_variant(program);
+
+    // Default RP2350 (Raspberry Pi Pico 2) memory map:
+    // - XIP Flash: 0x1000_0000..=0x103F_FFFF (4 MiB)
+    // - SRAM Data / State Frame: 0x2000_0000..=0x2007_FFFF (512 KiB)
+    // - Hardware Stack: 0x2008_0000..=0x2008_1FFC (8 KiB Scratch X/Y)
+    let mut xip_origin = 0x1000_0000u32;
+    let mut xip_end = 0x103F_FFFFu32;
+    let mut sram_code_range: Option<(u32, u32)> = None;
+    let mut ram_start = 0x2000_0000u32;
+    let mut ram_limit = 0x2007_FFFFu32;
+    let mut dedicated_frame_range: Option<(u32, u32)> = None;
+    let mut stack_top = 0x2008_1FF8u32;
+    let mut stack_budget = 0x1000u32;
+
+    if let Some(t) = &program.target {
+        let mut found_ram = false;
+        for sp in &t.spaces {
+            if space_is_xip(&sp.name) {
+                xip_origin = sp.start;
+                xip_end = sp.end;
+            } else if space_is_sram_code(&sp.name) {
+                sram_code_range = Some((sp.start, sp.end));
+            } else if space_is_state_frame(&sp.name) {
+                dedicated_frame_range = Some((sp.start, sp.end));
+            } else if space_is_ram(&sp.name) && !found_ram {
+                ram_start = sp.start;
+                ram_limit = sp.end;
+                found_ram = true;
+            }
+        }
+        if !found_ram && let Some((fs, fe)) = dedicated_frame_range {
+            ram_start = fs;
+            ram_limit = fe;
+            dedicated_frame_range = None;
+        }
+        if let Some(stk) = t.stacks.first() {
+            stack_top = (stk.end.saturating_add(1)) & !7;
+            stack_budget = stk.end.saturating_sub(stk.start).saturating_add(1);
+        }
+    }
+
+    // Decide XIP vs SRAM code placement for each function:
+    // When an `SramCode` space is declared, `#[hot]` functions and `#[interrupt]` handlers
+    // automatically execute from SRAM (zero wait-states, zero XIP cache jitter).
+    let mut fn_code_space = Vec::with_capacity(program.functions.len());
+    for f in &program.functions {
+        let in_sram = sram_code_range.is_some() && (f.is_hot || program.is_isr_root(f));
+        fn_code_space.push(if in_sram {
+            CodeSpace::Sram
+        } else {
+            CodeSpace::Xip
+        });
+    }
+
+    // Place globals (ROM consts in XIP Flash, fixed-address MMIO as-is, mutable statics in RAM).
+    let mut ram_cur = align_up(ram_start, 4);
+    let mut global_locs = HashMap::new();
+    let mut ram_inits = Vec::new();
+    for (idx, g) in program.globals.iter().enumerate() {
+        let sz = type_size(program, &g.ty).max(1) as u32;
+        if let Some(fixed) = g.fixed_addr {
+            global_locs.insert(idx, GlobalLoc::Ram(fixed));
+            if g.mutable && !g.in_rom {
+                let bytes = eval_init_bytes_le(program, g);
+                if !is_zero_bytes(&bytes) {
+                    ram_inits.push((fixed, bytes));
+                }
+            }
+            continue;
+        }
+        if g.in_rom || !g.mutable {
+            global_locs.insert(idx, GlobalLoc::Rom(idx));
+        } else {
+            let align = if sz >= 4 {
+                4
+            } else if sz >= 2 {
+                2
+            } else {
+                1
+            };
+            let addr = align_up(ram_cur, align);
+            if addr.saturating_add(sz) > ram_limit.saturating_add(1) {
+                return Err(format!(
+                    "ARM SRAM overflow placing global `{}` ({sz} bytes)",
+                    g.name
+                ));
+            }
+            global_locs.insert(idx, GlobalLoc::Ram(addr));
+            let bytes = eval_init_bytes_le(program, g);
+            if !is_zero_bytes(&bytes) {
+                ram_inits.push((addr, bytes));
+            }
+            ram_cur = addr + sz;
+        }
+    }
+
+    // If a dedicated state-frame space (e.g. RP2350 `ScratchX @ 0x20080000..0x20080FFF`) was
+    // declared, place Uchiguri frames there; otherwise place them right after RAM globals.
+    let (frame_region_start, frame_region_limit) = if let Some((fs, fe)) = dedicated_frame_range {
+        (align_up(fs, 4), fe)
+    } else {
+        (align_up(ram_cur, 4), ram_limit)
+    };
+    let frame_base = frame_region_start;
+
+    // Reserve static return buffer for `> 4B` and `3B` aggregate return values inside the frame
+    // region so it is directly addressable via `[r9, #0]`.
+    let max_ret_buf_sz: u32 = program
+        .functions
+        .iter()
+        .filter(|f| !f.is_test && !f.blocks.is_empty())
+        .map(|f| type_size(program, &f.ret_ty) as u32)
+        .filter(|&sz| sz == 3 || sz > 4)
+        .max()
+        .unwrap_or(0);
+    let ret_buf_addr = frame_region_start;
+    let mut frame_cur = frame_region_start;
+    if max_ret_buf_sz > 0 {
+        let end = align_up(frame_cur + max_ret_buf_sz, 4);
+        if end > frame_region_limit.saturating_add(1) {
+            return Err("ARM SRAM overflow reserving aggregate return buffer".to_string());
+        }
+        frame_cur = end;
+    }
+
+    // Per-function local slots and SSA values (relative offsets inside each function's frame).
+    let mut fn_ram_size = vec![0u32; program.functions.len()];
+    let mut fn_slot_rel: Vec<Vec<u32>> = Vec::with_capacity(program.functions.len());
+    let mut fn_val_rel: Vec<Vec<(ValueId, u16, u32)>> = Vec::with_capacity(program.functions.len());
+
+    for (fid, f) in program.functions.iter().enumerate() {
+        let mut off = 0u32;
+        let mut s_rel = Vec::with_capacity(f.locals.len());
+        for loc in &f.locals {
+            let sz = type_size(program, &loc.ty).max(1) as u32;
+            let align = if sz >= 4 {
+                4
+            } else if sz >= 2 {
+                2
+            } else {
+                1
+            };
+            off = align_up(off, align);
+            s_rel.push(off);
+            off += sz;
+        }
+        let mut v_rel = Vec::new();
+        let mut seen = HashSet::new();
+        for bb in &f.blocks {
+            for inst in &bb.insts {
+                if let Some((dst, sz)) = inst_dst_and_size(program, inst)
+                    && seen.insert(dst)
+                {
+                    let align = if sz >= 4 {
+                        4
+                    } else if sz >= 2 {
+                        2
+                    } else {
+                        1
+                    };
+                    off = align_up(off, align);
+                    v_rel.push((dst, sz, off));
+                    off += sz as u32;
+                }
+            }
+        }
+        fn_ram_size[fid] = align_up(off, 4);
+        fn_slot_rel.push(s_rel);
+        fn_val_rel.push(v_rel);
+    }
+
+    // Call graph via shared `aun_ir::call_graph` (includes `StateDispatch` edges).
+    let callees = aun_ir::call_graph::build_call_graph(program);
+    let main_idx = program
+        .functions
+        .iter()
+        .position(|f| f.name == "main" && !f.is_test && !f.blocks.is_empty());
+
+    let mut isr_roots = Vec::new();
+    let mut irq_vectors: BTreeMap<u32, usize> = BTreeMap::new();
+    for (idx, f) in program.functions.iter().enumerate() {
+        if program.is_isr_root(f) && !f.blocks.is_empty() {
+            isr_roots.push(idx);
+            if let Some(src_name) = &f.interrupt_source
+                && let Some(t) = &program.target
+                && let Some(vec_off) = t
+                    .interrupt_controllers
+                    .iter()
+                    .flat_map(|ic| ic.sources.iter())
+                    .find(|s| s.name == *src_name)
+                    .map(|s| s.vector_addr as u32)
+            {
+                irq_vectors.insert(vec_off, idx);
+            }
+        }
+    }
+
+    let main_roots: Vec<usize> = main_idx.into_iter().collect();
+    aun_ir::call_graph::validate_disjoint_isr_reachability(
+        program,
+        &callees,
+        &main_roots,
+        &isr_roots,
+    )?;
+
+    let mut fn_ram_base: Vec<Option<u32>> = vec![None; program.functions.len()];
+    let mut frame_peak = frame_cur;
+    let mut visiting = HashSet::new();
+
+    // Each call pushes `{lr}` (4 bytes) onto MSP; align call frame to 4 bytes.
+    let max_main_stack = if let Some(m) = main_idx {
+        aun_ir::call_graph::place_single_space_tree(
+            m,
+            &callees,
+            &fn_ram_size,
+            frame_cur,
+            frame_region_limit,
+            4,
+            4,
+            "ARM",
+            &mut fn_ram_base,
+            &mut frame_peak,
+            &mut visiting,
+        )?
+    } else {
+        0
+    };
+
+    // Place each ISR tree disjointly after `frame_peak`.
+    // Cortex-M hardware exception frame = 32 bytes (r0-r3, r12, lr, pc, xpsr),
+    // plus ISR prologue `push {r4, r5, r6, r7, r9, lr}` = 24 bytes = 56 bytes overhead.
+    let mut isr_stack = 0u32;
+    for isr_root in isr_roots {
+        let isr_start = align_up(frame_peak, 4);
+        let depth = aun_ir::call_graph::place_single_space_tree(
+            isr_root,
+            &callees,
+            &fn_ram_size,
+            isr_start,
+            frame_region_limit,
+            4,
+            4,
+            "ARM",
+            &mut fn_ram_base,
+            &mut frame_peak,
+            &mut visiting,
+        )?;
+        isr_stack += 56 + depth;
+    }
+
+    // Place any remaining unreached functions (e.g. `pub` library exports).
+    for idx in 0..program.functions.len() {
+        let f = &program.functions[idx];
+        if f.is_test || f.blocks.is_empty() || fn_ram_base[idx].is_some() {
+            continue;
+        }
+        let base = align_up(frame_peak, 4);
+        let end = base + fn_ram_size[idx];
+        if end > frame_region_limit.saturating_add(1) {
+            return Err(format!(
+                "ARM SRAM overflow placing function `{}` (need 0x{end:08X}, limit 0x{frame_region_limit:08X})",
+                f.name
+            ));
+        }
+        fn_ram_base[idx] = Some(base);
+        frame_peak = frame_peak.max(end);
+    }
+
+    let max_stack_bytes = max_main_stack + isr_stack + 8;
+    if max_stack_bytes > stack_budget {
+        return Err(format!(
+            "ARM hardware stack overflow: worst-case {max_stack_bytes} bytes exceeds stack budget {stack_budget} bytes"
+        ));
+    }
+
+    let mut slot_addrs = Vec::with_capacity(program.functions.len());
+    let mut val_addrs = HashMap::new();
+    let mut val_sizes = HashMap::new();
+    for idx in 0..program.functions.len() {
+        let rb = fn_ram_base[idx].unwrap_or(frame_base);
+        slot_addrs.push(fn_slot_rel[idx].iter().map(|&rel| rb + rel).collect());
+        for &(vid, sz, rel) in &fn_val_rel[idx] {
+            val_addrs.insert((idx as u32, vid), rb + rel);
+            val_sizes.insert((idx as u32, vid), sz);
+        }
+    }
+
+    let ram_used_end = if dedicated_frame_range.is_some() {
+        ram_cur
+    } else {
+        frame_peak
+    };
+
+    Ok(LayoutArm {
+        variant,
+        xip_origin,
+        xip_end,
+        sram_code_range,
+        ram_start,
+        ram_end: ram_limit,
+        ram_used_end,
+        frame_base,
+        stack_top,
+        stack_budget,
+        max_stack_bytes,
+        fn_code_space,
+        global_locs,
+        ram_inits,
+        slot_addrs,
+        val_addrs,
+        val_sizes,
+        ret_buf_addr,
+        irq_vectors,
+    })
+}
+
+fn inst_dst_and_size(program: &IrProgram, inst: &aun_ir::IrInst) -> Option<(ValueId, u16)> {
+    program
+        .inst_dst_and_size(inst)
+        .map(|(d, sz)| (d, sz.max(1)))
+}

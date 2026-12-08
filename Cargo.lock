@@ -82,12 +82,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "aun-arm"
+version = "0.9.0"
+dependencies = [
+ "aun-front",
+ "aun-ir",
+ "aun-link",
+]
+
+[[package]]
 name = "aun-cli"
 version = "0.9.0"
 dependencies = [
  "agent-man",
  "aun-6502",
  "aun-65816",
+ "aun-arm",
  "aun-front",
  "aun-i8086",
  "aun-interp",
