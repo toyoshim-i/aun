@@ -1148,3 +1148,117 @@ fn rp2350_e2e_issue293_loop_inliner_guard_and_r12_intra_temp() {
     // i=0: 10+20+30=60, i=1: 20+30+40=90, i=2: 30+40+50=120, i=3: 40+50+60=150 -> sum=420 * 3 = 1260
     assert_eq!(vm.read32(0x2001_1800), 1260);
 }
+
+#[test]
+fn rp2350_e2e_issue298_cortex_m33_dsp_instructions_and_codegen() {
+    let src = r#"
+        target pico2 : arm(cortex_m33) {
+            space XipFlash @ 0x10000000..0x103FFFFF;
+            space SramData @ 0x20000000..0x2007FFFF;
+            space ScratchX @ 0x20080000..0x20080FFF;
+            stack Msp      @ 0x20081000..0x20081FFF;
+        }
+
+        type Q16 = fixed<i32, 16>;
+        static mut OUT: [u32; 8] @ 0x20011900;
+
+        #[inline(never)]
+        fn dsp_smulwb(x: i32, y: i16) -> i32 {
+            (Q16::from_raw(x) * Q16::from_raw(y as i32)).raw()
+        }
+
+        #[inline(never)]
+        fn dsp_smlawb(acc: i32, x: i32, y: i16) -> i32 {
+            acc +% (Q16::from_raw(x) * Q16::from_raw(y as i32)).raw()
+        }
+
+        #[inline(never)]
+        fn dsp_ssat_asr(x: i32) -> i16 {
+            (x >> 8i32) as| i16
+        }
+
+        #[inline(never)]
+        fn dsp_pkhbt(lo: u32, hi: u32) -> u32 {
+            (lo & 0xFFFFu32) | (hi << 16u32)
+        }
+
+        #[inline(never)]
+        fn dsp_rsb_lsl(x: i32, y: i32) -> i32 {
+            (x << 2i32) -% y
+        }
+
+        #[inline(never)]
+        fn dsp_inline_top_and_pkhtb(word: i32, packed: i32, acc: i32) -> i32 {
+            let mut r0_val: i32 = 0i32;
+            unsafe {
+                asm!(
+                    "smulwt r0, r0, r1",
+                    "smlawt r0, r0, r1, r2",
+                    "pkhtb r0, r1, r0, asr #16",
+                    in("r0") word,
+                    in("r1") packed,
+                    in("r2") acc,
+                    out("r0") r0_val,
+                    clobbers(r0)
+                );
+            }
+            r0_val
+        }
+
+        pub fn main() {
+            OUT[0] = dsp_smulwb(0x0002_0000i32, 16384i16) as u32;
+            OUT[1] = dsp_smlawb(1000i32, -0x0004_0000i32, 8192i16) as u32;
+            OUT[2] = (dsp_ssat_asr(10_000_000i32) as i32) as u32;
+            OUT[3] = (dsp_ssat_asr(-10_000_000i32) as i32) as u32;
+            OUT[4] = dsp_pkhbt(0xAAAA_1234u32, 0xBBBB_5678u32);
+            OUT[5] = dsp_rsb_lsl(100i32, 35i32) as u32;
+            OUT[6] = dsp_inline_top_and_pkhtb(0x0002_0000i32, 0x4000_1234i32, 0x0005_0000i32) as u32;
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front-end compile #298");
+    let out = compile_arm(&prog, CompileOptions::release()).expect("compile_arm #298");
+    let asm = &out.asm_listing;
+
+    assert!(
+        asm.contains("smulwb "),
+        "issue #298: expected `smulwb` in pure-Aun Q16*i16 multiply:\n{asm}"
+    );
+    assert!(
+        asm.contains("smlawb "),
+        "issue #298: expected `smlawb` in pure-Aun acc + Q16*i16:\n{asm}"
+    );
+    assert!(
+        asm.contains("ssat ") && asm.contains("asr #8"),
+        "issue #298: expected `ssat ..., asr #8` in pure-Aun `(x >> 8) as| i16`:\n{asm}"
+    );
+    assert!(
+        asm.contains("pkhbt ") && asm.contains("lsl #16"),
+        "issue #298: expected `pkhbt ..., lsl #16` in pure-Aun `(lo & 0xFFFF) | (hi << 16)`:\n{asm}"
+    );
+    assert!(
+        asm.contains("rsb ") && asm.contains("lsl #2"),
+        "issue #298: expected `rsb ..., lsl #2` in pure-Aun `(x << 2) -% y`:\n{asm}"
+    );
+
+    let mut vm = ThumbVm::new();
+    vm.load_flash(&out.resident_bin);
+    let stop = vm.run(200_000);
+    assert!(matches!(stop, StopReason::HaltLoop(_)), "got {stop:?}");
+
+    // smulwb(0x20000, 16384) = (131072 * 16384) >> 16 = 32768
+    assert_eq!(vm.read32(0x2001_1900) as i32, 32768);
+    // smlawb(1000, -0x40000, 8192) = 1000 + ((-262144 * 8192) >> 16) = 1000 - 32768 = -31768
+    assert_eq!(vm.read32(0x2001_1904) as i32, -31768);
+    // ssat((10_000_000 >> 8), 16) = 32767
+    assert_eq!(vm.read32(0x2001_1908) as i32, 32767);
+    // ssat((-10_000_000 >> 8), 16) = -32768
+    assert_eq!(vm.read32(0x2001_190C) as i32, -32768);
+    // pkhbt(0xAAAA1234, 0xBBBB5678, lsl #16) = 0x56781234
+    assert_eq!(vm.read32(0x2001_1910), 0x5678_1234);
+    // rsb(35, 100, lsl #2) = 400 - 35 = 365
+    assert_eq!(vm.read32(0x2001_1914) as i32, 365);
+    // smulwt(0x20000, 0x4000_1234) = (131072 * 16384) >> 16 = 32768
+    // smlawt(32768, 0x4000_1234, 0x50000) = 0x50000 + ((32768 * 16384) >> 16) = 0x52000
+    // pkhtb(0x4000_1234, 0x52000, asr #16) = 0x4000_0005
+    assert_eq!(vm.read32(0x2001_1918), 0x4000_0005);
+}

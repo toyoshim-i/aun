@@ -463,12 +463,23 @@ fn encode_inst(
             let rm = parse_reg(o1).ok_or_else(|| format!("MVN expects Rm, got `{o1}`"))?;
             emit_t32(&mut out, 0xEA6F, (rd << 8) | rm);
         }
-        "RSB" => {
-            // RSB Rd, Rn, #0 (32-bit two's-complement negation)
-            let rd = parse_reg(o0).ok_or_else(|| format!("RSB expects Rd, got `{o0}`"))?;
-            let rn = parse_reg(o1).ok_or_else(|| format!("RSB expects Rn, got `{o1}`"))?;
-            let imm = eval_expr_opt(o2, pc, syms).unwrap_or(0) as u16 & 0xFF;
-            emit_t32(&mut out, 0xF1C0 | rn, (rd << 8) | imm);
+        "RSB" | "RSBS" => {
+            let rd = parse_reg(o0).ok_or_else(|| format!("{base} expects Rd, got `{o0}`"))?;
+            let rn = parse_reg(o1).ok_or_else(|| format!("{base} expects Rn, got `{o1}`"))?;
+            let set_flags = base == "RSBS";
+            if let Some(rm) = parse_reg(o2) {
+                let (stype, sh) = parse_dp_shift(o3, pc, syms)?;
+                let hw1 = if set_flags { 0xEBD0 } else { 0xEBC0 } | rn;
+                emit_t32(&mut out, hw1, encode_dp_shifted_hw2(rd, rm, stype, sh));
+            } else {
+                let v = eval_expr_opt(o2, pc, syms)
+                    .ok_or_else(|| format!("cannot resolve {base} imm `{o2}`"))?;
+                let imm12 = encode_thumb_mod_imm(v as u32).ok_or_else(|| {
+                    format!("{base} immediate {v} is not a valid Thumb-2 modified immediate")
+                })?;
+                let hw1 = if set_flags { 0xF1D0 } else { 0xF1C0 };
+                emit_mod_imm_dp(&mut out, hw1, rn, rd, imm12);
+            }
         }
         "SXTB" | "SXTH" | "UXTB" | "UXTH" => {
             let rd = parse_reg(o0).ok_or_else(|| format!("{base} expects Rd, got `{o0}`"))?;
@@ -685,6 +696,51 @@ fn encode_inst(
             let ra = parse_reg(o3).ok_or_else(|| format!("SMLAD expects Ra, got `{o3}`"))?;
             emit_t32(&mut out, 0xFB20 | rn, (ra << 12) | (rd << 8) | rm);
         }
+        "SMULWB" | "SMULWT" => {
+            let rd = parse_reg(o0).ok_or_else(|| format!("{base} expects Rd, got `{o0}`"))?;
+            let rn = parse_reg(o1).ok_or_else(|| format!("{base} expects Rn, got `{o1}`"))?;
+            let rm = parse_reg(o2).ok_or_else(|| format!("{base} expects Rm, got `{o2}`"))?;
+            let top = if base == "SMULWT" { 0x0010 } else { 0x0000 };
+            emit_t32(&mut out, 0xFB30 | rn, 0xF000 | (rd << 8) | top | rm);
+        }
+        "SMLAWB" | "SMLAWT" => {
+            let rd = parse_reg(o0).ok_or_else(|| format!("{base} expects Rd, got `{o0}`"))?;
+            let rn = parse_reg(o1).ok_or_else(|| format!("{base} expects Rn, got `{o1}`"))?;
+            let rm = parse_reg(o2).ok_or_else(|| format!("{base} expects Rm, got `{o2}`"))?;
+            let ra = parse_reg(o3).ok_or_else(|| format!("{base} expects Ra, got `{o3}`"))?;
+            let top = if base == "SMLAWT" { 0x0010 } else { 0x0000 };
+            emit_t32(&mut out, 0xFB30 | rn, (ra << 12) | (rd << 8) | top | rm);
+        }
+        "PKHBT" | "PKHTB" => {
+            let rd = parse_reg(o0).ok_or_else(|| format!("{base} expects Rd, got `{o0}`"))?;
+            let rn = parse_reg(o1).ok_or_else(|| format!("{base} expects Rn, got `{o1}`"))?;
+            let rm = parse_reg(o2).ok_or_else(|| format!("{base} expects Rm, got `{o2}`"))?;
+            let is_tb = base == "PKHTB";
+            let imm5: u16 = if o3.is_empty() {
+                0
+            } else {
+                let (stype, sh) = parse_dp_shift(o3, pc, syms)?;
+                if is_tb {
+                    if stype != 2 {
+                        return Err(format!("PKHTB only supports ASR shift, got `{o3}`"));
+                    }
+                    sh & 0x1F
+                } else {
+                    if stype != 0 {
+                        return Err(format!("PKHBT only supports LSL shift, got `{o3}`"));
+                    }
+                    sh & 0x1F
+                }
+            };
+            let imm3 = (imm5 >> 2) & 0x7;
+            let imm2 = imm5 & 0x3;
+            let tb = if is_tb { 0x0020 } else { 0x0000 };
+            emit_t32(
+                &mut out,
+                0xEAC0 | rn,
+                (imm3 << 12) | (rd << 8) | (imm2 << 6) | tb | rm,
+            );
+        }
         "SSAT" | "USAT" => {
             let rd = parse_reg(o0).ok_or_else(|| format!("{base} expects Rd, got `{o0}`"))?;
             let imm = eval_expr_opt(o1, pc, syms)
@@ -701,8 +757,24 @@ fn encode_inst(
                 }
                 imm as u16
             };
-            let hw1 = if base == "SSAT" { 0xF300 } else { 0xF380 } | rn;
-            emit_t32(&mut out, hw1, (rd << 8) | (sat_imm & 0x1F));
+            let (sh_bit, imm5): (u16, u16) = if o3.is_empty() {
+                (0, 0)
+            } else {
+                let (stype, sh) = parse_dp_shift(o3, pc, syms)?;
+                match stype {
+                    0 => (0, sh & 0x1F), // LSL #0..=31
+                    2 => (1, sh & 0x1F), // ASR #1..=32 (32 encodes as 0)
+                    _ => return Err(format!("{base} only supports LSL or ASR shift, got `{o3}`")),
+                }
+            };
+            let imm3 = (imm5 >> 2) & 0x7;
+            let imm2 = imm5 & 0x3;
+            let hw1 = (if base == "SSAT" { 0xF300 } else { 0xF380 }) | (sh_bit << 5) | rn;
+            emit_t32(
+                &mut out,
+                hw1,
+                (imm3 << 12) | (rd << 8) | (imm2 << 6) | (sat_imm & 0x1F),
+            );
         }
         "CMP" => {
             let rn = parse_reg(o0).ok_or_else(|| format!("CMP expects Rn, got `{o0}`"))?;

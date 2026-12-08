@@ -677,6 +677,29 @@ impl ThumbVm {
                 0xEA40 => self.r[rd] = self.r[rn] | shifted_rm,
                 0xEA60 => self.r[rd] = !shifted_rm,
                 0xEA80 => self.r[rd] = self.r[rn] ^ shifted_rm,
+                0xEAC0 => {
+                    // PKHBT (T=0, LSL) / PKHTB (T=1, ASR)
+                    let tb = (hw2 >> 5) & 1;
+                    let imm5 = (((hw2 >> 12) & 7) << 2) | ((hw2 >> 6) & 3);
+                    if tb == 0 {
+                        let op2 = self.r[rm].wrapping_shl(imm5 as u32);
+                        self.r[rd] = (self.r[rn] & 0xFFFF) | (op2 & 0xFFFF_0000);
+                    } else {
+                        let sh = if imm5 == 0 { 32 } else { imm5 as u32 };
+                        let op2 = if sh >= 32 {
+                            ((self.r[rm] as i32) >> 31) as u32
+                        } else {
+                            ((self.r[rm] as i32) >> sh) as u32
+                        };
+                        self.r[rd] = (self.r[rn] & 0xFFFF_0000) | (op2 & 0xFFFF);
+                    }
+                }
+                0xEBC0 => self.r[rd] = shifted_rm.wrapping_sub(self.r[rn]),
+                0xEBD0 => {
+                    let res = shifted_rm.wrapping_sub(self.r[rn]);
+                    self.set_cmp_flags(shifted_rm, self.r[rn]);
+                    self.r[rd] = res;
+                }
                 _ => panic!("ThumbVm: unimplemented DP-reg 0x{hw1:04X} 0x{hw2:04X}"),
             }
             return None;
@@ -737,6 +760,25 @@ impl ThumbVm {
                     let b = self.r[rm];
                     self.r[rd] = if b == 0 { 0 } else { a / b };
                 }
+                (0xFB30, 0x0000) => {
+                    // SMULWB (Ra=15) / SMLAWB (Ra!=15)
+                    let prod = ((self.r[rn] as i32 as i64) * (self.r[rm] as i16 as i64)) >> 16;
+                    self.r[rd] = if ra == 15 {
+                        prod as u32
+                    } else {
+                        (self.r[ra] as i32).wrapping_add(prod as i32) as u32
+                    };
+                }
+                (0xFB30, 0x0010) => {
+                    // SMULWT (Ra=15) / SMLAWT (Ra!=15)
+                    let top = (self.r[rm] >> 16) as i16 as i64;
+                    let prod = ((self.r[rn] as i32 as i64) * top) >> 16;
+                    self.r[rd] = if ra == 15 {
+                        prod as u32
+                    } else {
+                        (self.r[ra] as i32).wrapping_add(prod as i32) as u32
+                    };
+                }
                 (0xFB80, 0x0000) => {
                     let p = (self.r[rn] as i32 as i64) * (self.r[rm] as i32 as i64);
                     self.r[ra] = p as u32;
@@ -751,29 +793,36 @@ impl ThumbVm {
             }
             return None;
         }
-        // T32 SSAT (0xF300) / USAT (0xF380) without shift:
-        // hw1: 0xF300 | rn (SSAT) or 0xF380 | rn (USAT), hw2: (rd << 8) | sat_imm
-        if (hw1 & 0xFF70) == 0xF300 && (hw2 & 0xF0E0) == 0x0000 {
+        // T32 SSAT (0xF300/0xF320) / USAT (0xF380/0xF3A0) with optional LSL/ASR shift:
+        if (hw1 & 0xFF50) == 0xF300 && (hw2 & 0x8020) == 0x0000 {
             let unsigned = (hw1 & 0x0080) != 0;
+            let sh_asr = (hw1 & 0x0020) != 0;
             let rn = (hw1 & 0xF) as usize;
             let rd = ((hw2 >> 8) & 0xF) as usize;
             let sat_imm = (hw2 & 0x1F) as u32;
-            let val = self.r[rn] as i32;
+            let imm5 = (((hw2 >> 12) & 7) << 2) | ((hw2 >> 6) & 3);
+            let raw = self.r[rn] as i32 as i64;
+            let val = if sh_asr {
+                let sh = if imm5 == 0 { 32 } else { imm5 as u32 };
+                raw >> sh
+            } else {
+                raw << (imm5 as u32)
+            };
             if unsigned {
                 let hi = if sat_imm == 0 {
-                    0i32
+                    0i64
                 } else {
-                    ((1u32 << sat_imm) - 1) as i32
+                    (1i64 << sat_imm) - 1
                 };
                 self.r[rd] = val.clamp(0, hi) as u32;
             } else {
                 let bits = sat_imm + 1;
                 if bits >= 32 {
-                    self.r[rd] = val as u32;
+                    self.r[rd] = val.clamp(i32::MIN as i64, i32::MAX as i64) as i32 as u32;
                 } else {
                     let hi = (1i64 << (bits - 1)) - 1;
                     let lo = -(1i64 << (bits - 1));
-                    self.r[rd] = (val as i64).clamp(lo, hi) as i32 as u32;
+                    self.r[rd] = val.clamp(lo, hi) as i32 as u32;
                 }
             }
             return None;

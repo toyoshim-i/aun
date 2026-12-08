@@ -1,4 +1,5 @@
 use super::*;
+use aun_ir::{IntType, IrFunction};
 
 fn is_low_arm_reg_name(reg: &str) -> bool {
     matches!(reg, "r0" | "r1" | "r2" | "r3" | "r4" | "r5" | "r6" | "r7")
@@ -181,6 +182,24 @@ impl<'a> Codegen<'a> {
                         };
                         self.commit_dst_reg(dst_t, fid, dst, sz, ext);
                     }
+                } else if sz == 4
+                    && signed
+                    && frac_bits == 16
+                    && op == IrBinOp::Mul
+                    && (self.fn_proven_i16.contains(&rhs) || self.fn_proven_i16.contains(&lhs))
+                {
+                    // Cortex-M33 1-cycle `smulwb Rd, Rn, Rm` = (SInt(Rn) * SInt(Rm[15:0])) >> 16 (#298).
+                    let (word_v, half_v) = if self.fn_proven_i16.contains(&rhs) {
+                        (lhs, rhs)
+                    } else {
+                        (rhs, lhs)
+                    };
+                    let wr = self.read_val_reg("r0", fid, word_v, 4, true);
+                    let hr = self.read_val_reg("r1", fid, half_v, 4, true);
+                    let dst_t = self.alloc_dst_reg(dst, 4, "r0");
+                    let dr = dst_t.reg;
+                    let _ = writeln!(self.asm, "    smulwb {dr}, {wr}, {hr}");
+                    self.commit_dst_reg(dst_t, fid, dst, 4, ValExt::Full);
                 } else {
                     self.emit_load_val("r0", fid, lhs, sz, signed);
                     self.emit_load_val("r1", fid, rhs, sz, signed);
@@ -363,5 +382,196 @@ impl<'a> Codegen<'a> {
                 self.commit_dst_reg(dst_t, fid, dst, 1, ValExt::ZeroExt8);
             }
         }
+    }
+
+    /// Identifies SSA values guaranteed to lie in signed 16-bit range (`-32768..=32767`)
+    /// so `fixed<i32, 16>` multiplies can lower to 1-cycle `smulwb` / `smlawb` (#298).
+    pub(super) fn compute_proven_i16(func: &IrFunction) -> std::collections::HashSet<ValueId> {
+        let mut consts: HashMap<ValueId, i64> = HashMap::new();
+        let mut addr_taken: std::collections::HashSet<SlotId> = std::collections::HashSet::new();
+        for blk in &func.blocks {
+            for inst in &blk.insts {
+                match inst {
+                    IrInst::ConstInt { dst, val, .. } => {
+                        consts.insert(*dst, *val);
+                    }
+                    IrInst::AddrLocal { slot, .. } => {
+                        addr_taken.insert(*slot);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let is_narrow_signed_i16_ty = |ty: &IrType| {
+            matches!(
+                ty,
+                IrType::Int(IntType::I16 | IntType::I8 | IntType::U8)
+                    | IrType::Fixed {
+                        base: IntType::I16 | IntType::I8 | IntType::U8,
+                        ..
+                    }
+            )
+        };
+
+        let mut proven: std::collections::HashSet<ValueId> = std::collections::HashSet::new();
+        let mut slot_proven: Vec<bool> = func
+            .locals
+            .iter()
+            .map(|l| !addr_taken.contains(&l.id) && is_narrow_signed_i16_ty(&l.ty))
+            .collect();
+        // Track whether each non-escaping non-param slot has at least one store and all stores are proven i16.
+        let mut slot_has_store = vec![false; func.locals.len()];
+        let mut slot_all_stores_i16 = vec![true; func.locals.len()];
+
+        for _ in 0..4 {
+            let mut changed = false;
+            slot_has_store.fill(false);
+            slot_all_stores_i16.fill(true);
+
+            for blk in &func.blocks {
+                for inst in &blk.insts {
+                    match inst {
+                        IrInst::ConstInt { dst, val, .. } => {
+                            if (-32768..=32767).contains(val) && proven.insert(*dst) {
+                                changed = true;
+                            }
+                        }
+                        IrInst::LoadLocal { dst, slot, ty } => {
+                            if (is_narrow_signed_i16_ty(ty)
+                                || slot_proven.get(*slot as usize).copied().unwrap_or(false))
+                                && proven.insert(*dst)
+                            {
+                                changed = true;
+                            }
+                        }
+                        IrInst::LoadPtr { dst, ty, .. } => {
+                            if is_narrow_signed_i16_ty(ty) && proven.insert(*dst) {
+                                changed = true;
+                            }
+                        }
+                        IrInst::StoreLocal { slot, val, .. } => {
+                            let si = *slot as usize;
+                            if si < slot_has_store.len() {
+                                slot_has_store[si] = true;
+                                if !proven.contains(val) {
+                                    slot_all_stores_i16[si] = false;
+                                }
+                            }
+                        }
+                        IrInst::Cast {
+                            dst,
+                            val,
+                            from_ty,
+                            to_ty,
+                        } => {
+                            let from_ok = is_narrow_signed_i16_ty(from_ty);
+                            let same_32 = matches!(
+                                (from_ty, to_ty),
+                                (
+                                    IrType::Int(IntType::I32 | IntType::U32)
+                                        | IrType::Fixed {
+                                            base: IntType::I32 | IntType::U32,
+                                            ..
+                                        },
+                                    IrType::Int(IntType::I32 | IntType::U32)
+                                        | IrType::Fixed {
+                                            base: IntType::I32 | IntType::U32,
+                                            ..
+                                        }
+                                )
+                            ) && proven.contains(val);
+                            if (from_ok || same_32) && proven.insert(*dst) {
+                                changed = true;
+                            }
+                        }
+                        IrInst::FixedInt {
+                            dst,
+                            val,
+                            base,
+                            frac_bits,
+                        } => {
+                            let ok = matches!(base, IntType::I16 | IntType::I8 | IntType::U8)
+                                || (*frac_bits == 0 && proven.contains(val))
+                                || (*frac_bits >= 16 && *base == IntType::I32)
+                                || (*frac_bits >= 17 && *base == IntType::U32);
+                            if ok && proven.insert(*dst) {
+                                changed = true;
+                            }
+                        }
+                        IrInst::BinOp {
+                            dst,
+                            op: IrBinOp::BitAnd,
+                            lhs,
+                            rhs,
+                            ..
+                        } => {
+                            let masked = consts
+                                .get(lhs)
+                                .or_else(|| consts.get(rhs))
+                                .is_some_and(|&c| (0..=32767).contains(&c));
+                            if masked && proven.insert(*dst) {
+                                changed = true;
+                            }
+                        }
+                        IrInst::BinOp {
+                            dst,
+                            op: IrBinOp::Shr,
+                            ty,
+                            rhs,
+                            ..
+                        } => {
+                            if let Some(&sh) = consts.get(rhs) {
+                                let signed_i32 = matches!(
+                                    ty,
+                                    IrType::Int(IntType::I32)
+                                        | IrType::Fixed {
+                                            base: IntType::I32,
+                                            ..
+                                        }
+                                );
+                                let unsigned_u32 = matches!(
+                                    ty,
+                                    IrType::Int(IntType::U32)
+                                        | IrType::Fixed {
+                                            base: IntType::U32,
+                                            ..
+                                        }
+                                );
+                                if ((signed_i32 && sh >= 16) || (unsigned_u32 && sh >= 17))
+                                    && proven.insert(*dst)
+                                {
+                                    changed = true;
+                                }
+                            }
+                        }
+                        IrInst::Phi { dst, incoming, .. } => {
+                            if !incoming.is_empty()
+                                && incoming.iter().all(|&(_, v)| proven.contains(&v))
+                                && proven.insert(*dst)
+                            {
+                                changed = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            for si in func.param_count..func.locals.len() {
+                if !slot_proven[si]
+                    && !addr_taken.contains(&(si as u32))
+                    && slot_has_store[si]
+                    && slot_all_stores_i16[si]
+                {
+                    slot_proven[si] = true;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        proven
     }
 }

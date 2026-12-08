@@ -627,7 +627,8 @@ pub(crate) fn peephole_arm(asm: &str) -> String {
     let dead_cleaned = eliminate_dead_frame_stores(&sat2);
     let phi_folded = fold_in_place_phi_add_sub(&dead_cleaned);
     let rot = rotate_countdown_loops_arm(&phi_folded);
-    fold_post_inc_and_subs_bne(&rot)
+    let post = fold_post_inc_and_subs_bne(&rot);
+    crate::peephole_dsp::fuse_cortex_m33_dsp(&post)
 }
 
 fn invert_cond(cc: &str) -> Option<&'static str> {

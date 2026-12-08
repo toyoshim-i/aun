@@ -113,6 +113,8 @@ struct Codegen<'a> {
     r12_reserved_for_cb: bool,
     /// RAM `AddrGlobal` addresses outside `r9` range in the current basic block (#275).
     bb_ram_global_addrs: Vec<u32>,
+    /// SSA values in the current function proven to fit in signed 16-bit (`-32768..=32767`) (#298).
+    fn_proven_i16: std::collections::HashSet<ValueId>,
 }
 
 impl<'a> Codegen<'a> {
@@ -131,6 +133,7 @@ impl<'a> Codegen<'a> {
             r12_global_base: None,
             r12_reserved_for_cb: false,
             bb_ram_global_addrs: Vec::new(),
+            fn_proven_i16: std::collections::HashSet::new(),
         }
     }
 
@@ -865,6 +868,7 @@ impl<'a> Codegen<'a> {
             std::collections::HashSet::new();
 
         let mut asm_clob_mask: u8 = 0;
+        self.fn_proven_i16 = Self::compute_proven_i16(func);
 
         for blk in &func.blocks {
             for inst in &blk.insts {

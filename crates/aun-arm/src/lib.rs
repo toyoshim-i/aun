@@ -19,6 +19,7 @@ pub mod asm;
 pub mod codegen;
 pub mod layout;
 mod peephole;
+mod peephole_dsp;
 
 pub use asm::{ArmAssembled, assemble_arm};
 pub use codegen::{ArmOutput, CompileOptions, compile_arm};
