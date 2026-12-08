@@ -211,7 +211,16 @@ impl Checker {
                                     self.error("`#[dispatch(...)]` expects `patchable`", attr.span);
                                 }
                             }
-                            _ => {}
+                            "strict_transitions" | "cfg" => {}
+                            other => {
+                                self.error(
+                                    format!(
+                                        "unknown or unsupported attribute `#[{other}]` on `machine` `{}`",
+                                        m.name
+                                    ),
+                                    attr.span,
+                                );
+                            }
                         }
                     }
                     if is_smc
@@ -345,7 +354,16 @@ impl Checker {
                                     ),
                                 }
                             }
-                            _ => {}
+                            "cfg" => {}
+                            other => {
+                                self.error(
+                                    format!(
+                                        "unknown or unsupported attribute `#[{other}]` on type alias `{}`",
+                                        ta.name
+                                    ),
+                                    attr.span,
+                                );
+                            }
                         }
                     }
                     if wcet.is_some() || stack.is_some() {
@@ -1026,11 +1044,11 @@ impl Checker {
                     );
                     let is_banked_space = !is_resident_mcs51_ram
                         && effective_space.as_deref().is_some_and(|sname| {
-                            if let Some(ref td) = self.program.target {
-                                td.spaces.first().is_none_or(|s| s.name != sname)
-                            } else {
-                                true
-                            }
+                            self.program.target.as_ref().is_some_and(|td| {
+                                td.bank_groups
+                                    .iter()
+                                    .any(|bg| bg.banks.iter().any(|b| b.name == sname))
+                            })
                         });
                     if st.init.is_none()
                         && st.is_mut
@@ -1728,7 +1746,16 @@ impl Checker {
                                         }
                                     }
                                 }
-                                _ => {}
+                                "overlay" | "no_callback" | "fixed_mul" | "cfg" => {}
+                                other => {
+                                    self.error(
+                                        format!(
+                                            "unknown or unsupported attribute `#[{other}]` on extern function `{}`",
+                                            ef.name
+                                        ),
+                                        attr.span,
+                                    );
+                                }
                             }
                         }
                         if ef.name.starts_with("__aun_bcd_") {

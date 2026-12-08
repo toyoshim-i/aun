@@ -156,7 +156,15 @@ impl Checker {
                         ef_owner_state = self.resolve_overlay_owner_state(arg.trim(), attr.span);
                     }
                 }
-                _ => {}
+                "naked" | "export_name" | "cfg" => {}
+                other => {
+                    self.error(
+                        format!(
+                            "unknown or unsupported attribute `#[{other}]` on naked function `{sig_name}`"
+                        ),
+                        attr.span,
+                    );
+                }
             }
         }
         let clobbers = if f.clobbers.is_empty() {
@@ -685,7 +693,17 @@ impl Checker {
                         attr.span,
                     );
                 }
-                _ => {}
+                "test" | "should_panic" | "reentrant" | "interrupt" | "isr_entry" | "entry"
+                | "overlay" | "mock" | "budget" | "requires" | "export_name" | "fixed_rounding"
+                | "cfg" => {}
+                other => {
+                    self.error(
+                        format!(
+                            "unknown or unsupported attribute `#[{other}]` on function `{sig_name}`"
+                        ),
+                        attr.span,
+                    );
+                }
             }
         }
         if !specialize_params.is_empty() {
