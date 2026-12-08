@@ -184,6 +184,7 @@ impl Parser {
                                 arg.push(')');
                             }
                             TokenKind::Ident(s) => arg.push_str(&s),
+                            TokenKind::Target => arg.push_str("target"),
                             TokenKind::StrLit(s) => arg.push_str(&s),
                             TokenKind::ColonColon => arg.push_str("::"),
                             TokenKind::IntLit { value, suffix } => {

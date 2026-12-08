@@ -80,6 +80,10 @@ pub fn analyze_files_with_overrides(
     let mut units = Vec::with_capacity(paths.len());
     let mut had_parse_error = false;
 
+    let mut cfg = CfgContext {
+        include_cfg_test,
+        ..Default::default()
+    };
     for (idx, &path) in paths.iter().enumerate() {
         let file_id = if idx == 0 {
             0
@@ -105,7 +109,8 @@ pub fn analyze_files_with_overrides(
             file_id,
             &src,
             path,
-            (true, include_cfg_test),
+            true,
+            &mut cfg,
             overrides,
             &mut stack,
             &mut next_file_id,
@@ -193,7 +198,12 @@ fn compile_str_with_options(
     include_cfg_test: bool,
 ) -> Result<aun_ir::IrProgram, Vec<Diagnostic>> {
     let mut file = Parser::parse_str(file_id, src)?;
-    file.items = filter_cfg_test(file.items, include_cfg_test);
+    let mut cfg = CfgContext {
+        include_cfg_test,
+        ..Default::default()
+    };
+    cfg.update_from_items(&file.items);
+    file.items = filter_cfg(file.items, &cfg)?;
     let resolved = resolve::resolve_file(file)?;
     Checker::check_and_lower(&resolved)
 }
@@ -236,11 +246,16 @@ fn compile_file_with_options_map(
     let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let mut stack = vec![canonical];
     let mut next_file_id = 1u16;
+    let mut cfg = CfgContext {
+        include_cfg_test,
+        ..Default::default()
+    };
     let file = load_and_expand_file(
         0,
         &root_src,
         path,
-        (true, include_cfg_test),
+        true,
+        &mut cfg,
         &mut stack,
         &mut next_file_id,
         &mut source_map,
@@ -310,6 +325,10 @@ fn compile_files_with_options_map(
     let mut first_src = String::new();
     let mut next_file_id = 1u16;
     let mut source_map = SourceMap::default();
+    let mut cfg = CfgContext {
+        include_cfg_test,
+        ..Default::default()
+    };
     let mut units = Vec::with_capacity(paths.len());
     for (idx, &path) in paths.iter().enumerate() {
         let src = std::fs::read_to_string(path).map_err(|e| CompileError {
@@ -333,7 +352,8 @@ fn compile_files_with_options_map(
             file_id,
             &src,
             path,
-            (true, include_cfg_test),
+            true,
+            &mut cfg,
             &mut stack,
             &mut next_file_id,
             &mut source_map,
@@ -361,14 +381,131 @@ fn compile_files_with_options_map(
     Ok((first_src, program))
 }
 
-fn filter_cfg_test(items: Vec<ast::Item>, include_cfg_test: bool) -> Vec<ast::Item> {
-    if include_cfg_test {
-        return items;
+#[derive(Debug, Clone, Default)]
+struct CfgContext {
+    include_cfg_test: bool,
+    target_name: Option<String>,
+    arch: Option<String>,
+    cpu: Option<String>,
+}
+
+impl CfgContext {
+    fn update_from_items(&mut self, items: &[ast::Item]) {
+        for item in items {
+            if let ast::Item::Target(t) = item {
+                if self.target_name.is_none() {
+                    self.target_name = Some(t.name.clone());
+                }
+                if self.arch.is_none() {
+                    self.arch = Some(t.arch.clone());
+                }
+                if self.cpu.is_none() {
+                    self.cpu = t.variant.clone();
+                }
+            }
+        }
     }
-    let mut out = Vec::with_capacity(items.len());
-    for item in items {
-        if item.is_cfg_test() {
+}
+
+fn split_cfg_args(s: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (i, ch) in s.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                let seg = s[start..i].trim();
+                if !seg.is_empty() {
+                    parts.push(seg);
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = s[start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+    parts
+}
+
+fn eval_cfg_expr(expr: &str, cfg: &CfgContext, span: aun_ir::Span) -> Result<bool, Diagnostic> {
+    let s = expr.trim();
+    if s == "test" {
+        return Ok(cfg.include_cfg_test);
+    }
+    if let Some(inner) = s.strip_prefix("not(").and_then(|r| r.strip_suffix(')')) {
+        return Ok(!eval_cfg_expr(inner, cfg, span)?);
+    }
+    if let Some(inner) = s.strip_prefix("all(").and_then(|r| r.strip_suffix(')')) {
+        for part in split_cfg_args(inner) {
+            if !eval_cfg_expr(part, cfg, span)? {
+                return Ok(false);
+            }
+        }
+        return Ok(true);
+    }
+    if let Some(inner) = s.strip_prefix("any(").and_then(|r| r.strip_suffix(')')) {
+        for part in split_cfg_args(inner) {
+            if eval_cfg_expr(part, cfg, span)? {
+                return Ok(true);
+            }
+        }
+        return Ok(false);
+    }
+    if let Some((k, v)) = s.split_once('=') {
+        let k = k.trim();
+        let v = v.trim();
+        return match k {
+            "arch" => Ok(cfg.arch.as_deref() == Some(v)),
+            "cpu" => Ok(cfg.cpu.as_deref() == Some(v)),
+            "target" => Ok(cfg.target_name.as_deref() == Some(v)),
+            _ => Err(Diagnostic::error(
+                format!("unknown `#[cfg(...)]` predicate `{s}`"),
+                span,
+            )),
+        };
+    }
+    Err(Diagnostic::error(
+        format!("invalid `#[cfg(...)]` predicate `{s}`"),
+        span,
+    ))
+}
+
+fn eval_attrs_cfg(attrs: &[ast::Attr], cfg: &CfgContext) -> Result<bool, Diagnostic> {
+    for attr in attrs {
+        if attr.name != "cfg" {
             continue;
+        }
+        if attr.args.is_empty() {
+            return Err(Diagnostic::error(
+                "empty `#[cfg(...)]` attribute",
+                attr.span,
+            ));
+        }
+        for arg in &attr.args {
+            if !eval_cfg_expr(arg, cfg, attr.span)? {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn filter_cfg(items: Vec<ast::Item>, cfg: &CfgContext) -> Result<Vec<ast::Item>, Vec<Diagnostic>> {
+    let mut out = Vec::with_capacity(items.len());
+    let mut diags = Vec::new();
+    for item in items {
+        match eval_attrs_cfg(item.attrs(), cfg) {
+            Ok(false) => continue,
+            Ok(true) => {}
+            Err(d) => {
+                diags.push(d);
+                continue;
+            }
         }
         match item {
             ast::Item::Mod {
@@ -378,33 +515,62 @@ fn filter_cfg_test(items: Vec<ast::Item>, include_cfg_test: bool) -> Vec<ast::It
                 items: Some(inner),
                 span,
             } => {
+                let inner_filtered = match filter_cfg(inner, cfg) {
+                    Ok(v) => v,
+                    Err(ds) => {
+                        diags.extend(ds);
+                        Vec::new()
+                    }
+                };
                 out.push(ast::Item::Mod {
                     attrs,
                     is_pub,
                     name,
-                    items: Some(filter_cfg_test(inner, false)),
+                    items: Some(inner_filtered),
                     span,
                 });
             }
+            ast::Item::Impl(mut imp) => {
+                let mut kept = Vec::with_capacity(imp.methods.len());
+                for m in imp.methods {
+                    match eval_attrs_cfg(&m.attrs, cfg) {
+                        Ok(true) => kept.push(m),
+                        Ok(false) => {}
+                        Err(d) => diags.push(d),
+                    }
+                }
+                imp.methods = kept;
+                out.push(ast::Item::Impl(imp));
+            }
             ast::Item::ExternAsm(mut block) => {
-                block.fns.retain(|ef| {
-                    !ef.attrs
-                        .iter()
-                        .any(|a| a.name == "cfg" && a.args.iter().any(|arg| arg == "test"))
-                });
+                let mut kept = Vec::with_capacity(block.fns.len());
+                for ef in block.fns {
+                    match eval_attrs_cfg(&ef.attrs, cfg) {
+                        Ok(true) => kept.push(ef),
+                        Ok(false) => {}
+                        Err(d) => diags.push(d),
+                    }
+                }
+                block.fns = kept;
                 out.push(ast::Item::ExternAsm(block));
             }
             other => out.push(other),
         }
     }
-    out
+    if diags.is_empty() {
+        Ok(out)
+    } else {
+        Err(diags)
+    }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_and_expand_file(
     file_id: u16,
     src: &str,
     cur_path: &std::path::Path,
-    (is_root, include_cfg_test): (bool, bool),
+    is_root: bool,
+    cfg: &mut CfgContext,
     stack: &mut Vec<std::path::PathBuf>,
     next_file_id: &mut u16,
     source_map: &mut SourceMap,
@@ -414,7 +580,8 @@ fn load_and_expand_file(
         file_id,
         src,
         cur_path,
-        (is_root, include_cfg_test),
+        is_root,
+        cfg,
         &empty,
         stack,
         next_file_id,
@@ -427,7 +594,8 @@ fn load_and_expand_file_with_overrides(
     file_id: u16,
     src: &str,
     cur_path: &std::path::Path,
-    (is_root, include_cfg_test): (bool, bool),
+    is_root: bool,
+    cfg: &mut CfgContext,
     overrides: &HashMap<PathBuf, String>,
     stack: &mut Vec<std::path::PathBuf>,
     next_file_id: &mut u16,
@@ -435,20 +603,19 @@ fn load_and_expand_file_with_overrides(
 ) -> Result<ast::File, Vec<Diagnostic>> {
     source_map.set(file_id, cur_path.to_string_lossy().into_owned(), src);
     let parsed = Parser::parse_str(file_id, src)?;
-    let filtered = filter_cfg_test(parsed.items, include_cfg_test);
+    cfg.update_from_items(&parsed.items);
     let expanded_items = expand_items(
-        filtered,
+        parsed.items,
         cur_path,
         is_root,
-        include_cfg_test,
+        cfg,
         overrides,
         stack,
         next_file_id,
         source_map,
     )?;
-    Ok(ast::File {
-        items: expanded_items,
-    })
+    let filtered = filter_cfg(expanded_items, cfg)?;
+    Ok(ast::File { items: filtered })
 }
 
 fn resolve_mod_candidates(
@@ -478,7 +645,7 @@ fn expand_items(
     items: Vec<ast::Item>,
     cur_path: &std::path::Path,
     is_root: bool,
-    include_cfg_test: bool,
+    cfg: &mut CfgContext,
     overrides: &HashMap<PathBuf, String>,
     stack: &mut Vec<std::path::PathBuf>,
     next_file_id: &mut u16,
@@ -490,6 +657,9 @@ fn expand_items(
         .unwrap_or_else(|| std::path::Path::new("."));
     let mut expanded_items = Vec::with_capacity(items.len());
     for item in items {
+        if !eval_attrs_cfg(item.attrs(), cfg).map_err(|d| vec![d])? {
+            continue;
+        }
         match item {
             ast::Item::Include { path: rel, span } => {
                 let inc_path = base_dir.join(&rel);
@@ -513,7 +683,8 @@ fn expand_items(
                     child_id,
                     &inc_src,
                     &inc_path,
-                    (is_root, include_cfg_test),
+                    is_root,
+                    cfg,
                     overrides,
                     stack,
                     next_file_id,
@@ -568,7 +739,8 @@ fn expand_items(
                     child_id,
                     &mod_src,
                     &mod_path,
-                    (false, include_cfg_test),
+                    false,
+                    cfg,
                     overrides,
                     stack,
                     next_file_id,
@@ -594,7 +766,7 @@ fn expand_items(
                     inner,
                     cur_path,
                     false,
-                    include_cfg_test,
+                    cfg,
                     overrides,
                     stack,
                     next_file_id,
@@ -652,5 +824,83 @@ mod const_reference_tests {
         let mismatch = "struct P { a: u8 }\nstruct Q { a: u8 }\n\
             const A: P = P { a: 1u8 };\nconst B: Q = A;\npub fn main() {}\n";
         assert!(compile_str(0, mismatch).is_err());
+    }
+
+    #[test]
+    fn cfg_arch_cpu_target_and_combinators_filter_items() {
+        let arm_src = r#"
+            target rp2350b_fc : arm(cortex_m33) {
+                space flash : rom @ 0x10000000..0x10010000;
+                space sram  : ram @ 0x20000000..0x20010000;
+            }
+            #[cfg(cpu = "cortex_m33")]
+            const VAL_CPU: u8 = 11u8;
+            #[cfg(not(cpu = "cortex_m33"))]
+            const VAL_CPU: u8 = 99u8;
+
+            #[cfg(all(arch = "arm", target = "rp2350b_fc"))]
+            const VAL_BOARD: u8 = 22u8;
+            #[cfg(not(all(arch = "arm", target = "rp2350b_fc")))]
+            const VAL_BOARD: u8 = 88u8;
+
+            #[cfg(any(arch = "aarch64", arch = "z80"))]
+            fn should_be_stripped() -> u8 { undefined_symbol_never_checked() }
+
+            #[cfg(arch = "aarch64")]
+            mod nonexistent_file_never_loaded;
+
+            pub fn main() -> u8 {
+                VAL_CPU + VAL_BOARD
+            }
+        "#;
+        let prog = compile_str(0, arm_src).expect("arm cfg compile");
+        assert!(
+            prog.functions
+                .iter()
+                .all(|f| f.name != "should_be_stripped")
+        );
+
+        let aarch64_src = r#"
+            target macos_host : aarch64 {
+                space code : rom @ 0x1000..0x8000;
+                space ram  : ram @ 0x8000..0xF000;
+            }
+            #[cfg(cpu = "cortex_m33")]
+            const VAL_CPU: u8 = 11u8;
+            #[cfg(not(cpu = "cortex_m33"))]
+            const VAL_CPU: u8 = 99u8;
+
+            #[cfg(any(arch = "arm", arch = "aarch64"))]
+            pub fn main() -> u8 { VAL_CPU }
+        "#;
+        let prog2 = compile_str(0, aarch64_src).expect("aarch64 cfg compile");
+        assert!(prog2.functions.iter().any(|f| f.name == "main"));
+    }
+
+    #[test]
+    fn cfg_disabled_external_mod_skips_file_loading() {
+        let mut overrides = std::collections::HashMap::new();
+        let root = std::path::PathBuf::from("/virtual/root.aun");
+        overrides.insert(
+            root.clone(),
+            r#"
+                target pico2_eval : arm(cortex_m33) {
+                    space flash : rom @ 0x10000000..0x10010000;
+                    space sram  : ram @ 0x20000000..0x20010000;
+                }
+                #[cfg(target = "rp2350b_fc")]
+                mod only_on_fc_missing;
+
+                pub fn main() {}
+            "#
+            .to_string(),
+        );
+        let analyzed = super::analyze_files_with_overrides(&[root.as_path()], &overrides, false);
+        assert!(
+            analyzed.diagnostics.is_empty(),
+            "unexpected diagnostics: {:?}",
+            analyzed.diagnostics
+        );
+        assert!(analyzed.program.is_some());
     }
 }
