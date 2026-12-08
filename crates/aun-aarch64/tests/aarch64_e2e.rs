@@ -1,0 +1,179 @@
+//! End-to-end AArch64 linkable module tests (Darwin Mach-O & Linux ELF, StaticBss & Context).
+
+#[path = "support/aarch64_vm.rs"]
+mod aarch64_vm;
+
+use aarch64_vm::Aarch64Vm;
+use aun_aarch64::{AsmDialect, CompileOptions, StateModel, compile_aarch64};
+
+const MODULE_SRC: &str = r#"
+    target mac_mod : aarch64 {}
+
+    struct Vec2 { x: q8_8, y: q8_8 }
+
+    machine Player {
+        score: bcd<4>,
+        state Idle;
+        state Running { speed: u32 }
+
+        transitions {
+            Idle -> Running;
+            Running -> Idle;
+        }
+
+        on Idle {
+            fn start(&mut self, spd: u32) {
+                goto Running { speed: spd };
+            }
+            fn tick(&mut self) -> u32 {
+                0u32
+            }
+            fn on_exit(&mut self) {
+                HOOK_SUM = HOOK_SUM +% 10u32;
+            }
+        }
+        on Running {
+            fn start(&mut self, _spd: u32) {}
+            fn tick(&mut self) -> u32 {
+                self.score = self.score +% (15 as bcd<4>);
+                self.speed
+            }
+            fn on_enter(&mut self) {
+                HOOK_SUM = HOOK_SUM +% 5u32;
+            }
+        }
+    }
+
+    static mut ACCUM: u32 = 100u32;
+    static mut HOOK_SUM: u32 = 0u32;
+    static mut PLAYER: Player = Player::Idle;
+
+    #[fixed_rounding(trunc)]
+    fn mul_trunc(a: q8_8, b: q8_8) -> q8_8 {
+        a * b
+    }
+
+    pub fn add_accum(delta: u32) -> u32 {
+        ACCUM = ACCUM +% delta;
+        ACCUM
+    }
+
+    pub fn run_physics(out: &mut [u32; 6]) -> u32 {
+        // 1. State machine transition + hooks + BCD<4> with 64-bit pointers
+        PLAYER.start(42u32);
+        let s1: u32 = PLAYER.tick();
+        let s2: u32 = PLAYER.tick();
+        out[0] = s1 +% s2;                  // 84
+        out[1] = HOOK_SUM;                  // 15
+        out[2] = (PLAYER.score as u16) as u32; // 30
+
+        // 2. Fixed-point q8_8 Mul, MulFixedTrunc, Div
+        let p: q8_8 = 2.5q8_8 * 3.0q8_8;    // 7.5 = 1920
+        let q: q8_8 = p / 2.0q8_8;          // 3.75 = 960
+        let nt: q8_8 = mul_trunc(-1.5q8_8, 0.5q8_8); // -0.75 = -192
+        out[3] = ((p.raw() as u16) as u32) | (((q.raw() as u16) as u32) << 16u32);
+        out[4] = (nt.raw() as i32) as u32;
+
+        // 3. Saturating ops + signed div/rem
+        let sat: u8 = 250u8 +| 20u8;        // 255
+        let sn: i32 = -1007i32;
+        let rem: i32 = sn % 100i32;         // -7
+        out[5] = ((sat as u32) << 8u32) | (((rem as i8) as u8) as u32);
+        ACCUM
+    }
+"#;
+
+#[test]
+fn aarch64_e2e_static_bss_darwin_and_elf() {
+    let prog = aun_front::compile_str(0, MODULE_SRC).expect("front-end compile aarch64");
+
+    for dialect in [AsmDialect::Darwin, AsmDialect::Elf] {
+        for release in [false, true] {
+            let mut opts = if release {
+                CompileOptions::release()
+            } else {
+                CompileOptions::debug()
+            };
+            opts.dialect = dialect;
+            opts.state_model = StateModel::StaticBss;
+            opts.module_name = "mac_mod".to_string();
+
+            let out = compile_aarch64(&prog, opts).expect("compile_aarch64");
+            assert!(out.c_header.contains("uint32_t add_accum(uint32_t delta);"));
+            assert!(
+                out.c_header
+                    .contains("uint32_t run_physics(uint32_t * out);")
+            );
+            assert!(!out.c_header.contains("aun_state_init"));
+
+            let prefix = if dialect == AsmDialect::Darwin {
+                "_"
+            } else {
+                ""
+            };
+            let mut vm = Aarch64Vm::new();
+            vm.load_asm(&out.asm_listing);
+
+            // Verify non-zero static mut ACCUM starts at 100 and persists across calls.
+            assert_eq!(vm.call(&format!("{prefix}add_accum"), &[23]), 123);
+            assert_eq!(vm.call(&format!("{prefix}add_accum"), &[7]), 130);
+
+            // Pass a 64-bit host buffer above 4 GiB into run_physics(out).
+            let host_buf = 0x0000_0001_0030_0000u64;
+            vm.poison_region(host_buf, 24, 0xCC);
+            let ret = vm.call(&format!("{prefix}run_physics"), &[host_buf]);
+            assert_eq!(ret, 130);
+            assert_eq!(vm.read32(host_buf), 84);
+            assert_eq!(vm.read32(host_buf + 4), 15);
+            assert_eq!(vm.read32(host_buf + 8), 30);
+            assert_eq!(vm.read32(host_buf + 12), (960u32 << 16) | 1920u32);
+            assert_eq!(vm.read32(host_buf + 16), (-192i32) as u32);
+            assert_eq!(vm.read32(host_buf + 20), 0x0000_FFF9);
+        }
+    }
+}
+
+#[test]
+fn aarch64_e2e_context_mode_multi_instance_isolation() {
+    let prog = aun_front::compile_str(0, MODULE_SRC).expect("front-end compile aarch64");
+
+    for dialect in [AsmDialect::Darwin, AsmDialect::Elf] {
+        let mut opts = CompileOptions::release();
+        opts.dialect = dialect;
+        opts.state_model = StateModel::Context;
+        opts.module_name = "mac_mod".to_string();
+
+        let out = compile_aarch64(&prog, opts).expect("compile_aarch64 context");
+        assert!(out.c_header.contains("void aun_state_init(void *ctx);"));
+        assert!(
+            out.c_header
+                .contains("uint32_t add_accum(void *ctx, uint32_t delta);")
+        );
+        // Context mode must NOT emit a static __aun_ram buffer.
+        assert!(!out.asm_listing.contains("__aun_ram"));
+
+        let prefix = if dialect == AsmDialect::Darwin {
+            "_"
+        } else {
+            ""
+        };
+        let mut vm = Aarch64Vm::new();
+        vm.load_asm(&out.asm_listing);
+
+        // Two caller-owned state instances above 4 GiB, poisoned with 0xA5 before init.
+        let ctx_a = 0x0000_0001_0031_0000u64;
+        let ctx_b = 0x0000_0001_0032_0000u64;
+        let sz = u64::from(out.state_size_bytes);
+        vm.poison_region(ctx_a, sz, 0xA5);
+        vm.poison_region(ctx_b, sz, 0xA5);
+
+        vm.call(&format!("{prefix}aun_state_init"), &[ctx_a]);
+        vm.call(&format!("{prefix}aun_state_init"), &[ctx_b]);
+
+        // Interleave calls across both instances and verify complete isolation.
+        assert_eq!(vm.call(&format!("{prefix}add_accum"), &[ctx_a, 10]), 110);
+        assert_eq!(vm.call(&format!("{prefix}add_accum"), &[ctx_b, 500]), 600);
+        assert_eq!(vm.call(&format!("{prefix}add_accum"), &[ctx_a, 5]), 115);
+        assert_eq!(vm.call(&format!("{prefix}add_accum"), &[ctx_b, 1]), 601);
+    }
+}

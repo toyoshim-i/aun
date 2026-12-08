@@ -1,0 +1,1258 @@
+//! AArch64 (ARMv8-A 64-bit) code generator emitting Apple Darwin (Mach-O) or Linux ELF
+//! assembly with `x19`-pinned *Uchiguri* static state frames.
+
+use crate::header::generate_c_header;
+use crate::layout::{GlobalLoc, LayoutAarch64, compute_layout, type_size};
+use aun_ir::{
+    Aarch64Variant, BlockId, IrBinOp, IrFnTarget, IrInst, IrProgram, IrType, IrUnOp, SlotId,
+    TargetArch, Terminator, ValueId,
+};
+use std::collections::HashMap;
+use std::fmt::Write;
+
+/// Target assembly dialect (OS / object format — independent of the CPU ISA).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AsmDialect {
+    /// macOS / Apple Silicon Mach-O assembly (`_sym`, `@PAGE`/`@PAGEOFF`, `__TEXT,__text`).
+    #[default]
+    Darwin,
+    /// Linux AArch64 ELF assembly (`sym`, `:lo12:`, `.text`).
+    Elf,
+}
+
+/// How the module's *Uchiguri* static state buffer is supplied at runtime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StateModel {
+    /// Default: static `.data`/`.bss` buffer (`__aun_ram`) loaded via PIC `adrp`/`add` into `x19`.
+    #[default]
+    StaticBss,
+    /// Multi-instance / thread-safe: caller passes `void *ctx` in `x0` (moved to `x19`),
+    /// initialized via `aun_state_init(void *ctx)`.
+    Context,
+}
+
+#[derive(Debug, Clone)]
+pub struct CompileOptions {
+    pub release: bool,
+    pub dialect: AsmDialect,
+    pub state_model: StateModel,
+    pub module_name: String,
+    pub check_overflow: bool,
+    pub check_bounds: bool,
+    pub check_transitions: bool,
+    pub check_bank: bool,
+    pub check_asserts: bool,
+    pub check_range: bool,
+}
+
+impl CompileOptions {
+    pub fn debug() -> Self {
+        Self {
+            release: false,
+            dialect: AsmDialect::Darwin,
+            state_model: StateModel::StaticBss,
+            module_name: "module".to_string(),
+            check_overflow: true,
+            check_bounds: true,
+            check_transitions: true,
+            check_bank: true,
+            check_asserts: true,
+            check_range: true,
+        }
+    }
+
+    pub fn release() -> Self {
+        Self {
+            release: true,
+            dialect: AsmDialect::Darwin,
+            state_model: StateModel::StaticBss,
+            module_name: "module".to_string(),
+            check_overflow: false,
+            check_bounds: false,
+            check_transitions: false,
+            check_bank: false,
+            check_asserts: false,
+            check_range: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Aarch64Output {
+    pub variant: Aarch64Variant,
+    pub dialect: AsmDialect,
+    pub state_model: StateModel,
+    pub asm_listing: String,
+    pub c_header: String,
+    pub state_size_bytes: u32,
+    pub max_stack_bytes: u32,
+}
+
+fn sanitize_ident(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn internal_fn_label(program: &IrProgram, fid: u32) -> String {
+    format!(
+        "__aun_fn_{}_{}",
+        fid,
+        sanitize_ident(&program.functions[fid as usize].name)
+    )
+}
+
+type PhiCopyMap = HashMap<(BlockId, BlockId), Vec<(u32, u32, u16)>>;
+
+struct Codegen<'a> {
+    program: &'a IrProgram,
+    layout: &'a LayoutAarch64,
+    dialect: AsmDialect,
+    state_model: StateModel,
+    asm: String,
+    lbl_counter: u32,
+}
+
+impl<'a> Codegen<'a> {
+    fn new(
+        program: &'a IrProgram,
+        layout: &'a LayoutAarch64,
+        dialect: AsmDialect,
+        state_model: StateModel,
+    ) -> Self {
+        Self {
+            program,
+            layout,
+            dialect,
+            state_model,
+            asm: String::with_capacity(8192),
+            lbl_counter: 0,
+        }
+    }
+
+    fn fresh_lbl(&mut self, prefix: &str) -> String {
+        let id = self.lbl_counter;
+        self.lbl_counter += 1;
+        match self.dialect {
+            AsmDialect::Darwin => format!("L__aun_{prefix}_{id}"),
+            AsmDialect::Elf => format!(".L__aun_{prefix}_{id}"),
+        }
+    }
+
+    fn export_sym(&self, name: &str) -> String {
+        match self.dialect {
+            AsmDialect::Darwin => format!("_{name}"),
+            AsmDialect::Elf => name.to_string(),
+        }
+    }
+
+    fn local_sym(&self, name: &str) -> String {
+        match self.dialect {
+            AsmDialect::Darwin => format!("L{name}"),
+            AsmDialect::Elf => name.to_string(),
+        }
+    }
+
+    /// Emit PIC address load `reg = &sym` using `adrp` + `add`.
+    fn emit_adrp_add(&mut self, reg: &str, sym: &str) {
+        match self.dialect {
+            AsmDialect::Darwin => {
+                let _ = writeln!(self.asm, "    adrp {reg}, {sym}@PAGE");
+                let _ = writeln!(self.asm, "    add {reg}, {reg}, {sym}@PAGEOFF");
+            }
+            AsmDialect::Elf => {
+                let _ = writeln!(self.asm, "    adrp {reg}, {sym}");
+                let _ = writeln!(self.asm, "    add {reg}, {reg}, :lo12:{sym}");
+            }
+        }
+    }
+
+    fn emit_mov_u64(&mut self, reg: &str, val: u64) {
+        let h0 = (val & 0xFFFF) as u16;
+        let h1 = ((val >> 16) & 0xFFFF) as u16;
+        let h2 = ((val >> 32) & 0xFFFF) as u16;
+        let h3 = ((val >> 48) & 0xFFFF) as u16;
+        let _ = writeln!(self.asm, "    movz {reg}, #0x{h0:04X}");
+        if h1 != 0 {
+            let _ = writeln!(self.asm, "    movk {reg}, #0x{h1:04X}, lsl #16");
+        }
+        if h2 != 0 {
+            let _ = writeln!(self.asm, "    movk {reg}, #0x{h2:04X}, lsl #32");
+        }
+        if h3 != 0 {
+            let _ = writeln!(self.asm, "    movk {reg}, #0x{h3:04X}, lsl #48");
+        }
+    }
+
+    fn emit_mov_u32(&mut self, wreg: &str, val: u32) {
+        let lo = (val & 0xFFFF) as u16;
+        let hi = (val >> 16) as u16;
+        let _ = writeln!(self.asm, "    movz {wreg}, #0x{lo:04X}");
+        if hi != 0 {
+            let _ = writeln!(self.asm, "    movk {wreg}, #0x{hi:04X}, lsl #16");
+        }
+    }
+
+    /// Compute `reg = x19 + off`.
+    fn emit_state_addr(&mut self, xreg: &str, off: u32) {
+        if off == 0 {
+            let _ = writeln!(self.asm, "    mov {xreg}, x19");
+        } else if off <= 4095 {
+            let _ = writeln!(self.asm, "    add {xreg}, x19, #{off}");
+        } else {
+            self.emit_mov_u64(xreg, u64::from(off));
+            let _ = writeln!(self.asm, "    add {xreg}, x19, {xreg}");
+        }
+    }
+
+    /// Load `sz` bytes (`1`, `2`, `4`, or `8`) from `[x19 + off]` into `xreg`/`wreg`.
+    fn emit_load_state(&mut self, reg_num: u8, off: u32, sz: u16, signed: bool) {
+        let wreg = format!("w{reg_num}");
+        let xreg = format!("x{reg_num}");
+        let (mn, dst, scale): (&str, &str, u32) = match (sz, signed) {
+            (1, false) => ("ldrb", &wreg, 1),
+            (1, true) => ("ldrsb", &wreg, 1),
+            (2, false) => ("ldrh", &wreg, 2),
+            (2, true) => ("ldrsh", &wreg, 2),
+            (4, _) => ("ldr", &wreg, 4),
+            (8, _) => ("ldr", &xreg, 8),
+            _ => ("ldr", &wreg, 4),
+        };
+        if off.is_multiple_of(scale) && (off / scale) <= 4095 {
+            let _ = writeln!(self.asm, "    {mn} {dst}, [x19, #{off}]");
+        } else {
+            self.emit_state_addr("x16", off);
+            let _ = writeln!(self.asm, "    {mn} {dst}, [x16, #0]");
+        }
+    }
+
+    /// Store `sz` bytes (`1`, `2`, `4`, or `8`) from `xreg`/`wreg` into `[x19 + off]`.
+    fn emit_store_state(&mut self, reg_num: u8, off: u32, sz: u16) {
+        let wreg = format!("w{reg_num}");
+        let xreg = format!("x{reg_num}");
+        let (mn, src, scale): (&str, &str, u32) = match sz {
+            1 => ("strb", &wreg, 1),
+            2 => ("strh", &wreg, 2),
+            4 => ("str", &wreg, 4),
+            8 => ("str", &xreg, 8),
+            _ => ("str", &wreg, 4),
+        };
+        if off.is_multiple_of(scale) && (off / scale) <= 4095 {
+            let _ = writeln!(self.asm, "    {mn} {src}, [x19, #{off}]");
+        } else {
+            self.emit_state_addr("x16", off);
+            let _ = writeln!(self.asm, "    {mn} {src}, [x16, #0]");
+        }
+    }
+
+    /// Copy `sz` bytes between two state-frame offsets (`[x19 + dst_off] = [x19 + src_off]`).
+    fn emit_copy_state(&mut self, dst_off: u32, src_off: u32, sz: u16) {
+        if dst_off == src_off || sz == 0 {
+            return;
+        }
+        let mut off = 0u32;
+        let total = u32::from(sz);
+        while off + 8 <= total {
+            self.emit_load_state(0, src_off + off, 8, false);
+            self.emit_store_state(0, dst_off + off, 8);
+            off += 8;
+        }
+        while off + 4 <= total {
+            self.emit_load_state(0, src_off + off, 4, false);
+            self.emit_store_state(0, dst_off + off, 4);
+            off += 4;
+        }
+        while off + 2 <= total {
+            self.emit_load_state(0, src_off + off, 2, false);
+            self.emit_store_state(0, dst_off + off, 2);
+            off += 2;
+        }
+        while off < total {
+            self.emit_load_state(0, src_off + off, 1, false);
+            self.emit_store_state(0, dst_off + off, 1);
+            off += 1;
+        }
+    }
+
+    fn slot_off(&self, fid: u32, slot: SlotId) -> u32 {
+        self.layout.slot_offs[fid as usize][slot as usize]
+    }
+
+    fn val_off(&self, fid: u32, vid: ValueId) -> u32 {
+        self.layout.val_offs[&(fid, vid)]
+    }
+
+    fn val_size(&self, fid: u32, vid: ValueId) -> u16 {
+        self.layout.val_sizes.get(&(fid, vid)).copied().unwrap_or(4)
+    }
+
+    fn emit_program(&mut self) -> Result<(), String> {
+        let _ = writeln!(
+            self.asm,
+            "// Generated by aun-aarch64 (ARMv8-A 64-bit, {:?}, {:?})",
+            self.dialect, self.state_model
+        );
+        match self.dialect {
+            AsmDialect::Darwin => {
+                let _ = writeln!(self.asm, ".section __TEXT,__text,regular,pure_instructions");
+                let _ = writeln!(self.asm, ".p2align 2\n");
+            }
+            AsmDialect::Elf => {
+                let _ = writeln!(self.asm, ".text");
+                let _ = writeln!(self.asm, ".balign 4\n");
+            }
+        }
+
+        // In Context mode, emit `aun_state_init(void *ctx)`.
+        if self.state_model == StateModel::Context {
+            self.emit_context_init();
+        }
+
+        // Emit exported AAPCS64 C wrappers for every `pub fn`.
+        for (idx, f) in self.program.functions.iter().enumerate() {
+            if f.is_test || f.blocks.is_empty() || !f.is_pub {
+                continue;
+            }
+            self.emit_export_wrapper(idx as u32)?;
+        }
+
+        // Emit internal functions (all assume `x19` already holds state base).
+        for (idx, f) in self.program.functions.iter().enumerate() {
+            if f.is_test || f.blocks.is_empty() {
+                continue;
+            }
+            self.emit_internal_function(idx as u32)?;
+        }
+
+        // Emit `.rodata` for immutable ROM globals and (in Context mode) non-zero init templates.
+        let mut has_rodata = false;
+        let ro_header = |asm: &mut String, dialect: AsmDialect| match dialect {
+            AsmDialect::Darwin => {
+                let _ = writeln!(asm, "\n.section __TEXT,__const");
+                let _ = writeln!(asm, ".p2align 3");
+            }
+            AsmDialect::Elf => {
+                let _ = writeln!(asm, "\n.section .rodata");
+                let _ = writeln!(asm, ".balign 8");
+            }
+        };
+
+        for (idx, g) in self.program.globals.iter().enumerate() {
+            if !matches!(self.layout.global_locs.get(&idx), Some(GlobalLoc::Rom(_))) {
+                continue;
+            }
+            if !has_rodata {
+                ro_header(&mut self.asm, self.dialect);
+                has_rodata = true;
+            }
+            let lbl = self.local_sym(&format!("__aun_ro_{idx}"));
+            let sz = type_size(self.program, &g.ty).max(1) as usize;
+            let _ = writeln!(self.asm, "{lbl}:");
+            let mut bytes = vec![0u8; sz];
+            let n = g.init.len().min(sz);
+            bytes[..n].copy_from_slice(&g.init[..n]);
+            emit_byte_directives(&mut self.asm, &bytes);
+        }
+
+        if self.state_model == StateModel::Context {
+            for (idx, (_, bytes)) in self.layout.ram_inits.iter().enumerate() {
+                if !has_rodata {
+                    ro_header(&mut self.asm, self.dialect);
+                    has_rodata = true;
+                }
+                let lbl = self.local_sym(&format!("__aun_init_{idx}"));
+                let _ = writeln!(self.asm, "{lbl}:");
+                emit_byte_directives(&mut self.asm, bytes);
+            }
+        }
+
+        // In StaticBss mode, emit `__aun_ram` pre-initialized in `.data` (or `.bss` if all zero).
+        if self.state_model == StateModel::StaticBss {
+            let ram_lbl = self.local_sym("__aun_ram");
+            if self.layout.ram_inits.is_empty() {
+                match self.dialect {
+                    AsmDialect::Darwin => {
+                        let _ = writeln!(
+                            self.asm,
+                            "\n.zerofill __DATA,__bss,{ram_lbl},{},4",
+                            self.layout.total_state_size
+                        );
+                    }
+                    AsmDialect::Elf => {
+                        let _ = writeln!(self.asm, "\n.bss");
+                        let _ = writeln!(self.asm, ".balign 16");
+                        let _ = writeln!(self.asm, "{ram_lbl}:");
+                        let _ = writeln!(self.asm, "    .zero {}", self.layout.total_state_size);
+                    }
+                }
+            } else {
+                match self.dialect {
+                    AsmDialect::Darwin => {
+                        let _ = writeln!(self.asm, "\n.section __DATA,__data");
+                        let _ = writeln!(self.asm, ".p2align 4");
+                    }
+                    AsmDialect::Elf => {
+                        let _ = writeln!(self.asm, "\n.data");
+                        let _ = writeln!(self.asm, ".balign 16");
+                    }
+                }
+                let _ = writeln!(self.asm, "{ram_lbl}:");
+                let mut img = vec![0u8; self.layout.total_state_size as usize];
+                for (off, bytes) in &self.layout.ram_inits {
+                    let s = *off as usize;
+                    img[s..s + bytes.len()].copy_from_slice(bytes);
+                }
+                emit_byte_directives(&mut self.asm, &img);
+            }
+        }
+
+        Ok(())
+    }
+
+    fn emit_context_init(&mut self) {
+        let sym = self.export_sym("aun_state_init");
+        let _ = writeln!(self.asm, ".globl {sym}");
+        let _ = writeln!(self.asm, "{sym}:");
+        // x0 = void *ctx
+        let zero_lp = self.fresh_lbl("ctx_zero_lp");
+        let zero_dn = self.fresh_lbl("ctx_zero_dn");
+        let _ = writeln!(self.asm, "    mov x1, x0");
+        self.emit_mov_u64("x2", u64::from(self.layout.total_state_size));
+        let _ = writeln!(self.asm, "{zero_lp}:");
+        let _ = writeln!(self.asm, "    cbz x2, {zero_dn}");
+        let _ = writeln!(self.asm, "    strb wzr, [x1, #0]");
+        let _ = writeln!(self.asm, "    add x1, x1, #1");
+        let _ = writeln!(self.asm, "    sub x2, x2, #1");
+        let _ = writeln!(self.asm, "    b {zero_lp}");
+        let _ = writeln!(self.asm, "{zero_dn}:");
+
+        for (idx, (off, bytes)) in self.layout.ram_inits.clone().iter().enumerate() {
+            let lp = self.fresh_lbl("ctx_init_lp");
+            let dn = self.fresh_lbl("ctx_init_dn");
+            let init_lbl = self.local_sym(&format!("__aun_init_{idx}"));
+            self.emit_adrp_add("x1", &init_lbl);
+            if *off == 0 {
+                let _ = writeln!(self.asm, "    mov x2, x0");
+            } else if *off <= 4095 {
+                let _ = writeln!(self.asm, "    add x2, x0, #{off}");
+            } else {
+                self.emit_mov_u64("x2", u64::from(*off));
+                let _ = writeln!(self.asm, "    add x2, x0, x2");
+            }
+            self.emit_mov_u64("x3", bytes.len() as u64);
+            let _ = writeln!(self.asm, "{lp}:");
+            let _ = writeln!(self.asm, "    cbz x3, {dn}");
+            let _ = writeln!(self.asm, "    ldrb w4, [x1, #0]");
+            let _ = writeln!(self.asm, "    strb w4, [x2, #0]");
+            let _ = writeln!(self.asm, "    add x1, x1, #1");
+            let _ = writeln!(self.asm, "    add x2, x2, #1");
+            let _ = writeln!(self.asm, "    sub x3, x3, #1");
+            let _ = writeln!(self.asm, "    b {lp}");
+            let _ = writeln!(self.asm, "{dn}:");
+        }
+        let _ = writeln!(self.asm, "    ret\n");
+    }
+
+    fn emit_export_wrapper(&mut self, fid: u32) -> Result<(), String> {
+        let f = &self.program.functions[fid as usize];
+        let export_name = f.export_name.as_deref().unwrap_or(&f.name);
+        let sym = self.export_sym(export_name);
+        let first_reg: u8 = if self.state_model == StateModel::Context {
+            1
+        } else {
+            0
+        };
+        if (first_reg as usize) + f.param_count > 8 {
+            return Err(format!(
+                "AArch64 exported function `{}` exceeds 8 AAPCS64 register arguments",
+                f.name
+            ));
+        }
+
+        let _ = writeln!(self.asm, ".globl {sym}");
+        let _ = writeln!(self.asm, "{sym}:");
+        let _ = writeln!(self.asm, "    stp x29, x30, [sp, #-32]!");
+        let _ = writeln!(self.asm, "    mov x29, sp");
+        let _ = writeln!(self.asm, "    str x19, [sp, #16]");
+
+        match self.state_model {
+            StateModel::StaticBss => {
+                let ram_lbl = self.local_sym("__aun_ram");
+                self.emit_adrp_add("x19", &ram_lbl);
+            }
+            StateModel::Context => {
+                let _ = writeln!(self.asm, "    mov x19, x0");
+            }
+        }
+
+        for i in 0..f.param_count {
+            let p_sz = type_size(self.program, &f.locals[i].ty);
+            let p_off = self.slot_off(fid, i as SlotId);
+            let reg = first_reg + (i as u8);
+            if matches!(p_sz, 1 | 2 | 4 | 8) {
+                self.emit_store_state(reg, p_off, p_sz);
+            } else {
+                return Err(format!(
+                    "AArch64 exported function `{}` parameter `{}` has non-scalar size {p_sz}B (pass by `&T` / `&mut T`)",
+                    f.name, f.locals[i].name
+                ));
+            }
+        }
+
+        let internal = internal_fn_label(self.program, fid);
+        let _ = writeln!(self.asm, "    bl {internal}");
+        let _ = writeln!(self.asm, "    ldr x19, [sp, #16]");
+        let _ = writeln!(self.asm, "    ldp x29, x30, [sp], #32");
+        let _ = writeln!(self.asm, "    ret\n");
+        Ok(())
+    }
+
+    fn emit_internal_function(&mut self, fid: u32) -> Result<(), String> {
+        let f = &self.program.functions[fid as usize];
+        let lbl = internal_fn_label(self.program, fid);
+        let _ = writeln!(self.asm, "{lbl}:");
+        let _ = writeln!(self.asm, "    stp x29, x30, [sp, #-16]!");
+        let _ = writeln!(self.asm, "    mov x29, sp");
+
+        let phi_copies = collect_phi_copies(self.program, fid, self.layout);
+        for bb in &f.blocks {
+            let _ = writeln!(self.asm, "{lbl}__bb{}:", bb.id);
+            for inst in &bb.insts {
+                self.emit_inst(fid, inst)?;
+            }
+            self.emit_terminator(fid, bb.id, &bb.term, &lbl, &phi_copies);
+        }
+        let _ = writeln!(self.asm);
+        Ok(())
+    }
+
+    fn emit_phi_edge(&mut self, from_bb: BlockId, to_bb: BlockId, phi_copies: &PhiCopyMap) {
+        let Some(copies) = phi_copies.get(&(from_bb, to_bb)) else {
+            return;
+        };
+        for &(dst_off, src_off, sz) in copies {
+            self.emit_copy_state(dst_off, src_off, sz);
+        }
+    }
+
+    fn emit_terminator(
+        &mut self,
+        fid: u32,
+        cur_bb: BlockId,
+        term: &Terminator,
+        fn_lbl: &str,
+        phi_copies: &PhiCopyMap,
+    ) {
+        match term {
+            Terminator::Goto(target) => {
+                self.emit_phi_edge(cur_bb, *target, phi_copies);
+                let _ = writeln!(self.asm, "    b {fn_lbl}__bb{target}");
+            }
+            Terminator::Branch {
+                cond,
+                then_bb,
+                else_bb,
+            } => {
+                let c_off = self.val_off(fid, *cond);
+                let else_tramp = self.fresh_lbl("br_else");
+                self.emit_load_state(0, c_off, 1, false);
+                let _ = writeln!(self.asm, "    cbz w0, {else_tramp}");
+                self.emit_phi_edge(cur_bb, *then_bb, phi_copies);
+                let _ = writeln!(self.asm, "    b {fn_lbl}__bb{then_bb}");
+                let _ = writeln!(self.asm, "{else_tramp}:");
+                self.emit_phi_edge(cur_bb, *else_bb, phi_copies);
+                let _ = writeln!(self.asm, "    b {fn_lbl}__bb{else_bb}");
+            }
+            Terminator::Return(val) => {
+                if let Some(v) = val {
+                    let sz = self.val_size(fid, *v);
+                    let off = self.val_off(fid, *v);
+                    if matches!(sz, 1 | 2 | 4 | 8) {
+                        self.emit_load_state(0, off, sz, false);
+                    } else if sz > 0 {
+                        self.emit_copy_state(self.layout.ret_buf_off, off, sz);
+                    }
+                }
+                let _ = writeln!(self.asm, "    ldp x29, x30, [sp], #16");
+                let _ = writeln!(self.asm, "    ret");
+            }
+            Terminator::Unreachable => {
+                let _ = writeln!(self.asm, "    brk #1");
+            }
+        }
+    }
+
+    fn emit_inst(&mut self, fid: u32, inst: &IrInst) -> Result<(), String> {
+        match inst {
+            IrInst::Phi { .. } => {}
+            IrInst::ConstInt { dst, val, ty } => {
+                let sz = type_size(self.program, ty);
+                let d = self.val_off(fid, *dst);
+                if sz == 8 {
+                    self.emit_mov_u64("x0", *val as u64);
+                } else {
+                    let masked = (*val as u32)
+                        & match sz {
+                            1 => 0xFF,
+                            2 => 0xFFFF,
+                            _ => 0xFFFF_FFFF,
+                        };
+                    self.emit_mov_u32("w0", masked);
+                }
+                self.emit_store_state(0, d, sz);
+            }
+            IrInst::ConstBool { dst, val } => {
+                let d = self.val_off(fid, *dst);
+                self.emit_mov_u32("w0", u32::from(*val));
+                self.emit_store_state(0, d, 1);
+            }
+            IrInst::FixedInt { dst, val, base, .. } => {
+                let sz = base.byte_size();
+                let d = self.val_off(fid, *dst);
+                let masked = (*val)
+                    & match sz {
+                        1 => 0xFF,
+                        2 => 0xFFFF,
+                        _ => 0xFFFF_FFFF,
+                    };
+                self.emit_mov_u32("w0", masked);
+                self.emit_store_state(0, d, sz);
+            }
+            IrInst::LoadLocal { dst, slot, ty } => {
+                let sz = type_size(self.program, ty);
+                let d = self.val_off(fid, *dst);
+                let s = self.slot_off(fid, *slot);
+                self.emit_copy_state(d, s, sz);
+            }
+            IrInst::StoreLocal { slot, val, ty } => {
+                let sz = type_size(self.program, ty);
+                let s = self.slot_off(fid, *slot);
+                let v = self.val_off(fid, *val);
+                self.emit_copy_state(s, v, sz);
+            }
+            IrInst::AddrLocal { dst, slot } => {
+                let d = self.val_off(fid, *dst);
+                let s = self.slot_off(fid, *slot);
+                self.emit_state_addr("x0", s);
+                self.emit_store_state(0, d, 8);
+            }
+            IrInst::AddrGlobal { dst, global } => {
+                let d = self.val_off(fid, *dst);
+                match self.layout.global_locs[&(*global as usize)] {
+                    GlobalLoc::Ram(off) => self.emit_state_addr("x0", off),
+                    GlobalLoc::Rom(idx) => {
+                        let lbl = self.local_sym(&format!("__aun_ro_{idx}"));
+                        self.emit_adrp_add("x0", &lbl);
+                    }
+                }
+                self.emit_store_state(0, d, 8);
+            }
+            IrInst::AddrFn { dst, target } => {
+                let d = self.val_off(fid, *dst);
+                match target {
+                    IrFnTarget::Fn(target_fid) => {
+                        let lbl = internal_fn_label(self.program, *target_fid);
+                        self.emit_adrp_add("x0", &lbl);
+                        self.emit_store_state(0, d, 8);
+                    }
+                    IrFnTarget::Extern(eid) => {
+                        let ext = &self.program.externs[*eid as usize];
+                        let sym = self.export_sym(&ext.name);
+                        self.emit_adrp_add("x0", &sym);
+                        self.emit_store_state(0, d, 8);
+                    }
+                }
+            }
+            IrInst::LoadPtr { dst, addr, ty, .. } => {
+                let sz = type_size(self.program, ty);
+                let p = self.val_off(fid, *addr);
+                let d = self.val_off(fid, *dst);
+                self.emit_load_state(1, p, 8, false);
+                if matches!(sz, 1 | 2 | 4 | 8) {
+                    let (mn, reg) = match sz {
+                        1 => ("ldrb", "w0"),
+                        2 => ("ldrh", "w0"),
+                        4 => ("ldr", "w0"),
+                        _ => ("ldr", "x0"),
+                    };
+                    let _ = writeln!(self.asm, "    {mn} {reg}, [x1, #0]");
+                    self.emit_store_state(0, d, sz);
+                } else {
+                    for i in 0..u32::from(sz) {
+                        let _ = writeln!(self.asm, "    ldrb w0, [x1, #0]");
+                        self.emit_store_state(0, d + i, 1);
+                        if i + 1 < u32::from(sz) {
+                            let _ = writeln!(self.asm, "    add x1, x1, #1");
+                        }
+                    }
+                }
+            }
+            IrInst::StorePtr { addr, val, ty, .. } => {
+                let sz = type_size(self.program, ty);
+                let p = self.val_off(fid, *addr);
+                let v = self.val_off(fid, *val);
+                self.emit_load_state(1, p, 8, false);
+                if matches!(sz, 1 | 2 | 4 | 8) {
+                    self.emit_load_state(0, v, sz, false);
+                    let (mn, reg) = match sz {
+                        1 => ("strb", "w0"),
+                        2 => ("strh", "w0"),
+                        4 => ("str", "w0"),
+                        _ => ("str", "x0"),
+                    };
+                    let _ = writeln!(self.asm, "    {mn} {reg}, [x1, #0]");
+                } else {
+                    for i in 0..u32::from(sz) {
+                        self.emit_load_state(0, v + i, 1, false);
+                        let _ = writeln!(self.asm, "    strb w0, [x1, #0]");
+                        if i + 1 < u32::from(sz) {
+                            let _ = writeln!(self.asm, "    add x1, x1, #1");
+                        }
+                    }
+                }
+            }
+            IrInst::IndexAddr {
+                dst,
+                base,
+                index,
+                elem_size,
+                ..
+            } => {
+                let d = self.val_off(fid, *dst);
+                let b = self.val_off(fid, *base);
+                let idx = self.val_off(fid, *index);
+                let idx_sz = self.val_size(fid, *index);
+                self.emit_load_state(0, b, 8, false);
+                self.emit_load_state(1, idx, idx_sz, false);
+                // w1 is zero-extended into x1 by 32-bit loads.
+                if *elem_size != 1 {
+                    self.emit_mov_u64("x2", u64::from(*elem_size));
+                    let _ = writeln!(self.asm, "    mul x1, x1, x2");
+                }
+                let _ = writeln!(self.asm, "    add x0, x0, x1");
+                self.emit_store_state(0, d, 8);
+            }
+            IrInst::FieldAddr {
+                dst,
+                base,
+                byte_offset,
+            } => {
+                let d = self.val_off(fid, *dst);
+                let b = self.val_off(fid, *base);
+                self.emit_load_state(0, b, 8, false);
+                if *byte_offset != 0 {
+                    if *byte_offset <= 4095 {
+                        let _ = writeln!(self.asm, "    add x0, x0, #{byte_offset}");
+                    } else {
+                        self.emit_mov_u64("x1", u64::from(*byte_offset));
+                        let _ = writeln!(self.asm, "    add x0, x0, x1");
+                    }
+                }
+                self.emit_store_state(0, d, 8);
+            }
+            IrInst::MakeSlice { dst, ptr, len, .. } => {
+                let d = self.val_off(fid, *dst);
+                let p = self.val_off(fid, *ptr);
+                let l = self.val_off(fid, *len);
+                let l_sz = self.val_size(fid, *len);
+                self.emit_load_state(0, p, 8, false);
+                self.emit_store_state(0, d, 8);
+                self.emit_load_state(1, l, l_sz, false);
+                self.emit_store_state(1, d + 8, 8);
+            }
+            IrInst::SlicePtr { dst, slice, .. } => {
+                let d = self.val_off(fid, *dst);
+                let s = self.val_off(fid, *slice);
+                self.emit_copy_state(d, s, 8);
+            }
+            IrInst::SliceLen { dst, slice } => {
+                let d = self.val_off(fid, *dst);
+                let s = self.val_off(fid, *slice);
+                self.emit_copy_state(d, s + 8, 2);
+            }
+            IrInst::MemCopy {
+                dst_addr,
+                src_addr,
+                len,
+            } => {
+                let d = self.val_off(fid, *dst_addr);
+                let s = self.val_off(fid, *src_addr);
+                self.emit_load_state(0, d, 8, false);
+                self.emit_load_state(1, s, 8, false);
+                self.emit_mov_u64("x2", u64::from(*len));
+                let lp = self.fresh_lbl("memcpy_lp");
+                let dn = self.fresh_lbl("memcpy_dn");
+                let _ = writeln!(self.asm, "{lp}:");
+                let _ = writeln!(self.asm, "    cbz x2, {dn}");
+                let _ = writeln!(self.asm, "    ldrb w3, [x1, #0]");
+                let _ = writeln!(self.asm, "    strb w3, [x0, #0]");
+                let _ = writeln!(self.asm, "    add x0, x0, #1");
+                let _ = writeln!(self.asm, "    add x1, x1, #1");
+                let _ = writeln!(self.asm, "    sub x2, x2, #1");
+                let _ = writeln!(self.asm, "    b {lp}");
+                let _ = writeln!(self.asm, "{dn}:");
+            }
+            IrInst::MemSet { dst_addr, val, len } => {
+                let d = self.val_off(fid, *dst_addr);
+                let v = self.val_off(fid, *val);
+                self.emit_load_state(0, d, 8, false);
+                self.emit_load_state(3, v, 1, false);
+                self.emit_mov_u64("x2", u64::from(*len));
+                let lp = self.fresh_lbl("memset_lp");
+                let dn = self.fresh_lbl("memset_dn");
+                let _ = writeln!(self.asm, "{lp}:");
+                let _ = writeln!(self.asm, "    cbz x2, {dn}");
+                let _ = writeln!(self.asm, "    strb w3, [x0, #0]");
+                let _ = writeln!(self.asm, "    add x0, x0, #1");
+                let _ = writeln!(self.asm, "    sub x2, x2, #1");
+                let _ = writeln!(self.asm, "    b {lp}");
+                let _ = writeln!(self.asm, "{dn}:");
+            }
+            IrInst::Cast {
+                dst,
+                val,
+                from_ty,
+                to_ty,
+                ..
+            } => {
+                let from_sz = type_size(self.program, from_ty);
+                let to_sz = type_size(self.program, to_ty);
+                let signed_from = is_signed_ty(from_ty);
+                let v = self.val_off(fid, *val);
+                let d = self.val_off(fid, *dst);
+                self.emit_load_state(0, v, from_sz, signed_from);
+                if matches!(to_ty, IrType::Bool) {
+                    let _ = writeln!(self.asm, "    cmp w0, #0");
+                    let _ = writeln!(self.asm, "    cset w0, ne");
+                }
+                self.emit_store_state(0, d, to_sz);
+            }
+            IrInst::UnOp {
+                dst, op, val, ty, ..
+            } => {
+                let sz = type_size(self.program, ty);
+                let signed = is_signed_ty(ty);
+                let v = self.val_off(fid, *val);
+                let d = self.val_off(fid, *dst);
+                self.emit_load_state(0, v, sz, signed);
+                match op {
+                    IrUnOp::Neg => {
+                        let _ = writeln!(self.asm, "    neg w0, w0");
+                    }
+                    IrUnOp::Not => {
+                        if matches!(ty, IrType::Bool) {
+                            let _ = writeln!(self.asm, "    cmp w0, #0");
+                            let _ = writeln!(self.asm, "    cset w0, eq");
+                        } else {
+                            let _ = writeln!(self.asm, "    mvn w0, w0");
+                        }
+                    }
+                }
+                self.emit_store_state(0, d, sz);
+            }
+            IrInst::BinOp {
+                dst,
+                op,
+                lhs,
+                rhs,
+                ty,
+                ..
+            } => {
+                self.emit_binop(fid, *dst, *op, ty, *lhs, *rhs);
+            }
+            IrInst::Call { dst, func, args } => {
+                let callee = &self.program.functions[*func as usize];
+                for (i, &arg) in args.iter().enumerate() {
+                    let p_sz = type_size(self.program, &callee.locals[i].ty);
+                    let a_off = self.val_off(fid, arg);
+                    let p_off = self.slot_off(*func, i as SlotId);
+                    self.emit_copy_state(p_off, a_off, p_sz);
+                }
+                let target = internal_fn_label(self.program, *func);
+                let _ = writeln!(self.asm, "    bl {target}");
+                if let Some(d_vid) = dst {
+                    let ret_sz = type_size(self.program, &callee.ret_ty);
+                    let d_off = self.val_off(fid, *d_vid);
+                    if matches!(ret_sz, 1 | 2 | 4 | 8) {
+                        self.emit_store_state(0, d_off, ret_sz);
+                    } else if ret_sz > 0 {
+                        self.emit_copy_state(d_off, self.layout.ret_buf_off, ret_sz);
+                    }
+                }
+            }
+            IrInst::StateTag {
+                dst,
+                machine_addr,
+                machine_id,
+            } => {
+                let tag_off = self.program.machines[*machine_id as usize].tag_offset;
+                let p = self.val_off(fid, *machine_addr);
+                let d = self.val_off(fid, *dst);
+                self.emit_load_state(1, p, 8, false);
+                let _ = writeln!(self.asm, "    ldrb w0, [x1, #{tag_off}]");
+                self.emit_store_state(0, d, 1);
+            }
+            IrInst::StateTransition {
+                machine_id,
+                machine_addr,
+                to_state,
+                field_vals,
+                ..
+            } => {
+                let m = &self.program.machines[*machine_id as usize];
+                let tag_off = m.tag_offset;
+                let payload_off = m.payload_offset;
+                let p = self.val_off(fid, *machine_addr);
+
+                let exit_hooks: Vec<(u8, u32)> = m
+                    .states
+                    .iter()
+                    .filter_map(|st| st.on_exit.map(|fn_id| (st.id, fn_id)))
+                    .collect();
+                if !exit_hooks.is_empty() {
+                    let exit_done = self.fresh_lbl("st_exit_done");
+                    for (st_id, exit_fn) in exit_hooks {
+                        let next_lbl = self.fresh_lbl("st_exit_next");
+                        self.emit_load_state(1, p, 8, false);
+                        let _ = writeln!(self.asm, "    ldrb w0, [x1, #{tag_off}]");
+                        let _ = writeln!(self.asm, "    cmp w0, #{st_id}");
+                        let _ = writeln!(self.asm, "    b.ne {next_lbl}");
+                        let self_dst = self.slot_off(exit_fn, 0);
+                        self.emit_copy_state(self_dst, p, 8);
+                        let lbl = internal_fn_label(self.program, exit_fn);
+                        let _ = writeln!(self.asm, "    bl {lbl}");
+                        let _ = writeln!(self.asm, "    b {exit_done}\n{next_lbl}:");
+                    }
+                    let _ = writeln!(self.asm, "{exit_done}:");
+                }
+
+                self.emit_load_state(1, p, 8, false);
+                self.emit_mov_u32("w0", u32::from(*to_state));
+                let _ = writeln!(self.asm, "    strb w0, [x1, #{tag_off}]");
+                for &(off, fv, ref fty) in field_vals {
+                    let fsz = type_size(self.program, fty);
+                    let fva = self.val_off(fid, fv);
+                    let total_off = u32::from(payload_off + off);
+                    self.emit_load_state(1, p, 8, false);
+                    if total_off != 0 {
+                        if total_off <= 4095 {
+                            let _ = writeln!(self.asm, "    add x1, x1, #{total_off}");
+                        } else {
+                            self.emit_mov_u64("x2", u64::from(total_off));
+                            let _ = writeln!(self.asm, "    add x1, x1, x2");
+                        }
+                    }
+                    if matches!(fsz, 1 | 2 | 4 | 8) {
+                        self.emit_load_state(0, fva, fsz, false);
+                        let (mn, reg) = match fsz {
+                            1 => ("strb", "w0"),
+                            2 => ("strh", "w0"),
+                            4 => ("str", "w0"),
+                            _ => ("str", "x0"),
+                        };
+                        let _ = writeln!(self.asm, "    {mn} {reg}, [x1, #0]");
+                    } else {
+                        for i in 0..u32::from(fsz) {
+                            self.emit_load_state(0, fva + i, 1, false);
+                            let _ = writeln!(self.asm, "    strb w0, [x1, #0]");
+                            if i + 1 < u32::from(fsz) {
+                                let _ = writeln!(self.asm, "    add x1, x1, #1");
+                            }
+                        }
+                    }
+                }
+
+                if let Some(enter_fn) = self.program.machines[*machine_id as usize]
+                    .states
+                    .get(*to_state as usize)
+                    .and_then(|st| st.on_enter)
+                {
+                    let self_dst = self.slot_off(enter_fn, 0);
+                    self.emit_copy_state(self_dst, p, 8);
+                    let lbl = internal_fn_label(self.program, enter_fn);
+                    let _ = writeln!(self.asm, "    bl {lbl}");
+                }
+            }
+            IrInst::StateDispatch {
+                dst,
+                machine_id,
+                method,
+                machine_addr,
+                args,
+            } => {
+                let m = &self.program.machines[*machine_id as usize];
+                let tag_off = m.tag_offset;
+                let p = self.val_off(fid, *machine_addr);
+                let done_lbl = self.fresh_lbl("sdisp_done");
+                for st in &m.states {
+                    if let Some(&callee_id) = st.methods.get(method) {
+                        let next_lbl = self.fresh_lbl("sdisp_next");
+                        self.emit_load_state(1, p, 8, false);
+                        let _ = writeln!(self.asm, "    ldrb w0, [x1, #{tag_off}]");
+                        let _ = writeln!(self.asm, "    cmp w0, #{}", st.id);
+                        let _ = writeln!(self.asm, "    b.ne {next_lbl}");
+                        let callee = &self.program.functions[callee_id as usize];
+                        let self_dst = self.slot_off(callee_id, 0);
+                        self.emit_copy_state(self_dst, p, 8);
+                        for (i, &arg) in args.iter().enumerate() {
+                            let p_sz = type_size(self.program, &callee.locals[i + 1].ty);
+                            let a_off = self.val_off(fid, arg);
+                            let p_off = self.slot_off(callee_id, (i + 1) as SlotId);
+                            self.emit_copy_state(p_off, a_off, p_sz);
+                        }
+                        let target = internal_fn_label(self.program, callee_id);
+                        let _ = writeln!(self.asm, "    bl {target}");
+                        if let Some(d_vid) = dst {
+                            let ret_sz = type_size(self.program, &callee.ret_ty);
+                            let d_off = self.val_off(fid, *d_vid);
+                            if matches!(ret_sz, 1 | 2 | 4 | 8) {
+                                self.emit_store_state(0, d_off, ret_sz);
+                            } else if ret_sz > 0 {
+                                self.emit_copy_state(d_off, self.layout.ret_buf_off, ret_sz);
+                            }
+                        }
+                        let _ = writeln!(self.asm, "    b {done_lbl}\n{next_lbl}:");
+                    }
+                }
+                let _ = writeln!(self.asm, "{done_lbl}:");
+            }
+            IrInst::Assert { cond, .. } | IrInst::Check { cond, .. } => {
+                let c = self.val_off(fid, *cond);
+                let ok = self.fresh_lbl("assert_ok");
+                self.emit_load_state(0, c, 1, false);
+                let _ = writeln!(self.asm, "    cbnz w0, {ok}");
+                let _ = writeln!(self.asm, "    brk #1");
+                let _ = writeln!(self.asm, "{ok}:");
+            }
+            IrInst::Panic { .. } => {
+                let _ = writeln!(self.asm, "    brk #1");
+            }
+            other => {
+                return Err(format!(
+                    "AArch64 backend: unsupported IR instruction {other:?}"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_binop(
+        &mut self,
+        fid: u32,
+        dst: ValueId,
+        op: IrBinOp,
+        ty: &IrType,
+        lhs: ValueId,
+        rhs: ValueId,
+    ) {
+        let sz = type_size(self.program, ty);
+        let signed = is_signed_ty(ty);
+        let l = self.val_off(fid, lhs);
+        let r = self.val_off(fid, rhs);
+        let d = self.val_off(fid, dst);
+
+        match op {
+            IrBinOp::Add | IrBinOp::Sub | IrBinOp::BitAnd | IrBinOp::BitOr | IrBinOp::BitXor => {
+                self.emit_load_state(0, l, sz, signed);
+                self.emit_load_state(1, r, sz, signed);
+                let mn = match op {
+                    IrBinOp::Add => "add",
+                    IrBinOp::Sub => "sub",
+                    IrBinOp::BitAnd => "and",
+                    IrBinOp::BitOr => "orr",
+                    IrBinOp::BitXor => "eor",
+                    _ => unreachable!(),
+                };
+                if sz == 8 {
+                    let _ = writeln!(self.asm, "    {mn} x0, x0, x1");
+                } else {
+                    let _ = writeln!(self.asm, "    {mn} w0, w0, w1");
+                }
+                self.emit_store_state(0, d, sz);
+            }
+            IrBinOp::Shl | IrBinOp::Shr => {
+                let r_sz = self.val_size(fid, rhs);
+                let mask = match sz {
+                    1 => 7u32,
+                    2 => 15u32,
+                    _ => 31u32,
+                };
+                self.emit_load_state(0, l, sz, signed);
+                self.emit_load_state(1, r, r_sz, false);
+                let _ = writeln!(self.asm, "    and w1, w1, #{mask}");
+                let mn = if op == IrBinOp::Shl {
+                    "lsl"
+                } else if signed {
+                    "asr"
+                } else {
+                    "lsr"
+                };
+                let _ = writeln!(self.asm, "    {mn} w0, w0, w1");
+                self.emit_store_state(0, d, sz);
+            }
+            IrBinOp::Mul | IrBinOp::MulFixedTrunc => {
+                let frac_bits = match ty {
+                    IrType::Fixed { frac_bits, .. } => *frac_bits,
+                    _ => 0,
+                };
+                self.emit_load_state(0, l, sz, signed);
+                self.emit_load_state(1, r, sz, signed);
+                if frac_bits == 0 {
+                    let _ = writeln!(self.asm, "    mul w0, w0, w1");
+                } else {
+                    // Use full 64-bit multiply (`smull`/`umull` via `sxtw`/`uxtw` + `mul x0, x0, x1`).
+                    if signed {
+                        let _ = writeln!(self.asm, "    sxtw x0, w0");
+                        let _ = writeln!(self.asm, "    sxtw x1, w1");
+                    }
+                    let _ = writeln!(self.asm, "    mul x0, x0, x1");
+                    if signed && op == IrBinOp::MulFixedTrunc {
+                        let pos_lbl = self.fresh_lbl("fx_trunc_pos");
+                        let dn_lbl = self.fresh_lbl("fx_trunc_dn");
+                        let _ = writeln!(self.asm, "    cmp x0, #0");
+                        let _ = writeln!(self.asm, "    b.ge {pos_lbl}");
+                        let _ = writeln!(self.asm, "    neg x0, x0");
+                        let _ = writeln!(self.asm, "    lsr x0, x0, #{frac_bits}");
+                        let _ = writeln!(self.asm, "    neg x0, x0");
+                        let _ = writeln!(self.asm, "    b {dn_lbl}");
+                        let _ = writeln!(self.asm, "{pos_lbl}:");
+                        let _ = writeln!(self.asm, "    lsr x0, x0, #{frac_bits}");
+                        let _ = writeln!(self.asm, "{dn_lbl}:");
+                    } else {
+                        let sh = if signed { "asr" } else { "lsr" };
+                        let _ = writeln!(self.asm, "    {sh} x0, x0, #{frac_bits}");
+                    }
+                }
+                self.emit_store_state(0, d, sz);
+            }
+            IrBinOp::Div | IrBinOp::Rem => {
+                let frac_bits = match ty {
+                    IrType::Fixed { frac_bits, .. } => *frac_bits,
+                    _ => 0,
+                };
+                self.emit_load_state(0, l, sz, signed);
+                self.emit_load_state(1, r, sz, signed);
+                let div_mn = if signed { "sdiv" } else { "udiv" };
+                if op == IrBinOp::Div {
+                    if frac_bits > 0 {
+                        if signed {
+                            let _ = writeln!(self.asm, "    sxtw x0, w0");
+                            let _ = writeln!(self.asm, "    sxtw x1, w1");
+                        }
+                        let _ = writeln!(self.asm, "    lsl x0, x0, #{frac_bits}");
+                        let _ = writeln!(self.asm, "    {div_mn} x0, x0, x1");
+                    } else {
+                        let _ = writeln!(self.asm, "    {div_mn} w0, w0, w1");
+                    }
+                } else {
+                    let _ = writeln!(self.asm, "    {div_mn} w2, w0, w1");
+                    let _ = writeln!(self.asm, "    msub w0, w2, w1, w0");
+                }
+                self.emit_store_state(0, d, sz);
+            }
+            IrBinOp::Eq | IrBinOp::Ne | IrBinOp::Lt | IrBinOp::Le | IrBinOp::Gt | IrBinOp::Ge => {
+                let l_sz = self.val_size(fid, lhs);
+                self.emit_load_state(0, l, l_sz, signed);
+                self.emit_load_state(1, r, l_sz, signed);
+                if l_sz == 8 {
+                    let _ = writeln!(self.asm, "    cmp x0, x1");
+                } else {
+                    let _ = writeln!(self.asm, "    cmp w0, w1");
+                }
+                let cond = match (op, signed) {
+                    (IrBinOp::Eq, _) => "eq",
+                    (IrBinOp::Ne, _) => "ne",
+                    (IrBinOp::Lt, false) => "lo",
+                    (IrBinOp::Le, false) => "ls",
+                    (IrBinOp::Gt, false) => "hi",
+                    (IrBinOp::Ge, false) => "hs",
+                    (IrBinOp::Lt, true) => "lt",
+                    (IrBinOp::Le, true) => "le",
+                    (IrBinOp::Gt, true) => "gt",
+                    (IrBinOp::Ge, true) => "ge",
+                    _ => unreachable!(),
+                };
+                let _ = writeln!(self.asm, "    cset w0, {cond}");
+                self.emit_store_state(0, d, 1);
+            }
+        }
+    }
+}
+
+fn is_signed_ty(ty: &IrType) -> bool {
+    match ty {
+        IrType::Int(it) => it.is_signed(),
+        IrType::Fixed { base, .. } => base.is_signed(),
+        _ => false,
+    }
+}
+
+fn emit_byte_directives(asm: &mut String, bytes: &[u8]) {
+    for chunk in bytes.chunks(16) {
+        let _ = write!(asm, "    .byte ");
+        for (i, &b) in chunk.iter().enumerate() {
+            if i > 0 {
+                let _ = write!(asm, ", ");
+            }
+            let _ = write!(asm, "0x{b:02X}");
+        }
+        let _ = writeln!(asm);
+    }
+}
+
+fn collect_phi_copies(program: &IrProgram, fid: u32, layout: &LayoutAarch64) -> PhiCopyMap {
+    let mut map: PhiCopyMap = HashMap::new();
+    let f = &program.functions[fid as usize];
+    for bb in &f.blocks {
+        for inst in &bb.insts {
+            if let IrInst::Phi { dst, ty, incoming } = inst {
+                let sz = type_size(program, ty);
+                let dst_off = layout.val_offs[&(fid, *dst)];
+                for &(pred, val) in incoming {
+                    let src_off = layout.val_offs[&(fid, val)];
+                    map.entry((pred, bb.id))
+                        .or_default()
+                        .push((dst_off, src_off, sz));
+                }
+            }
+        }
+    }
+    map
+}
+
+fn prepare_aarch64_mir(program: &IrProgram, opts: &CompileOptions) -> aun_ir::pipeline::PreparedIr {
+    let prep = aun_ir::pipeline::PrepareOptions::from_checks(
+        opts.release,
+        opts.check_overflow,
+        opts.check_bounds,
+        opts.check_transitions,
+        opts.check_bank,
+        opts.check_asserts,
+        opts.check_range,
+    );
+    aun_ir::pipeline::prepare(program, TargetArch::Aarch64, &prep)
+}
+
+pub fn compile_aarch64(program: &IrProgram, opts: CompileOptions) -> Result<Aarch64Output, String> {
+    let prog = prepare_aarch64_mir(program, &opts);
+    let layout = compute_layout(&prog)?;
+    let mut cg = Codegen::new(&prog, &layout, opts.dialect, opts.state_model);
+    cg.emit_program()?;
+    let c_header = generate_c_header(&prog, &layout, opts.state_model, &opts.module_name);
+
+    Ok(Aarch64Output {
+        variant: layout.variant,
+        dialect: opts.dialect,
+        state_model: opts.state_model,
+        asm_listing: cg.asm,
+        c_header,
+        state_size_bytes: layout.total_state_size,
+        max_stack_bytes: layout.max_stack_bytes,
+    })
+}
