@@ -193,7 +193,7 @@ mod tests {
         assert!(broken.is_empty(), "broken doc links: {broken:?}");
 
         let guides = engine.list_topics(Some("guide"));
-        assert_eq!(guides.len(), 19, "expected 19 guide pages: {guides:?}");
+        assert_eq!(guides.len(), 20, "expected 20 guide pages: {guides:?}");
         let rules = engine.list_topics(Some("rule"));
         assert_eq!(rules.len(), 11, "expected 11 rule pages: {rules:?}");
 
@@ -210,6 +210,7 @@ mod tests {
         assert!(overview.contains("i8086-backend"));
         assert!(overview.contains("arm-backend"));
         assert!(overview.contains("aarch64-backend"));
+        assert!(overview.contains("pi32v2-backend"));
         assert!(overview.contains("memory-optimization"));
         assert!(overview.contains("bcd"));
 

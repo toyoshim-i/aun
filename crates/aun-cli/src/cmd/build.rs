@@ -915,6 +915,74 @@ fn build_aarch64(
     ExitCode::SUCCESS
 }
 
+fn build_pi32v2(
+    program: &aun_ir::IrProgram,
+    opts: &aun_z80::CompileOptions,
+    release: bool,
+    output_format: OutputFormat,
+    context_mode: bool,
+    out_dir: &Path,
+    stem: &str,
+) -> ExitCode {
+    match output_format {
+        OutputFormat::ElfS | OutputFormat::Bin => {}
+        other => {
+            eprintln!(
+                "error: unsupported `--format {:?}` for `pi32v2` (omit `--format` or pass `elf-s`)",
+                other
+            );
+            return ExitCode::FAILURE;
+        }
+    }
+    let state_model = if context_mode {
+        aun_pi32v2::StateModel::Context
+    } else {
+        aun_pi32v2::StateModel::StaticBss
+    };
+    let pi_opts = aun_pi32v2::CompileOptions {
+        release,
+        state_model,
+        module_name: stem.to_string(),
+        check_overflow: opts.check_overflow,
+        check_bounds: opts.check_bounds,
+        check_transitions: opts.check_transitions,
+        check_bank: opts.check_bank,
+        check_asserts: opts.check_asserts,
+        check_range: opts.check_range,
+    };
+    let out = match aun_pi32v2::compile_pi32v2(program, pi_opts) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Err(e) = ensure_out_dir(out_dir) {
+        eprintln!("error: {e}");
+        return ExitCode::FAILURE;
+    }
+    let asm_path = out_dir.join(format!("{stem}.s"));
+    let hdr_path = out_dir.join(format!("{stem}.h"));
+    if let Err(e) = write_output_file(&asm_path, out.asm_listing.as_bytes()) {
+        eprintln!("error: {e}");
+        return ExitCode::FAILURE;
+    }
+    if let Err(e) = write_output_file(&hdr_path, out.c_header.as_bytes()) {
+        eprintln!("error: {e}");
+        return ExitCode::FAILURE;
+    }
+    println!(
+        "built pi32v2({:?}, {:?}): {}, {} ({} B state, {} B max stack)",
+        out.variant,
+        out.state_model,
+        asm_path.display(),
+        hdr_path.display(),
+        out.state_size_bytes,
+        out.max_stack_bytes,
+    );
+    ExitCode::SUCCESS
+}
+
 fn build_m68k(
     program: &aun_ir::IrProgram,
     opts: &aun_z80::CompileOptions,
@@ -1398,6 +1466,15 @@ pub(crate) fn cmd_build(args: &[String]) -> ExitCode {
             stem,
         ),
         aun_ir::TargetArch::Aarch64 => build_aarch64(
+            &program,
+            &parsed.opts,
+            parsed.release,
+            parsed.output_format,
+            parsed.context_mode,
+            &parsed.out_dir,
+            stem,
+        ),
+        aun_ir::TargetArch::Pi32v2 => build_pi32v2(
             &program,
             &parsed.opts,
             parsed.release,

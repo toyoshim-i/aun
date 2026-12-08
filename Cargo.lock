@@ -115,6 +115,7 @@ dependencies = [
  "aun-lsp",
  "aun-m68k",
  "aun-mcs51",
+ "aun-pi32v2",
  "aun-spc700",
  "aun-z80",
 ]
@@ -180,6 +181,14 @@ dependencies = [
  "aun-ir",
  "aun-link",
  "sim559",
+]
+
+[[package]]
+name = "aun-pi32v2"
+version = "0.9.0"
+dependencies = [
+ "aun-front",
+ "aun-ir",
 ]
 
 [[package]]

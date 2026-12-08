@@ -123,6 +123,13 @@ target test_pico2 : arm(cortex_m33) {
 target test_aarch64 : aarch64 {}
 "#,
     },
+    TargetSpec {
+        arch: TargetArch::Pi32v2,
+        name: "pi32v2_r3",
+        header: r#"
+target test_pi32v2 : pi32v2(r3) {}
+"#,
+    },
 ];
 
 fn assert_interp_passes(prog: &aun_ir::IrProgram, label: &str) {
@@ -217,6 +224,14 @@ fn compile_backend(
                 aun_aarch64::CompileOptions::debug()
             };
             aun_aarch64::compile_aarch64(ir, opts).map(|o| o.asm_listing.len())
+        }
+        TargetArch::Pi32v2 => {
+            let opts = if release {
+                aun_pi32v2::CompileOptions::release()
+            } else {
+                aun_pi32v2::CompileOptions::debug()
+            };
+            aun_pi32v2::compile_pi32v2(ir, opts).map(|o| o.asm_listing.len())
         }
     }
 }

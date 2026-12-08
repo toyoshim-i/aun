@@ -1,0 +1,58 @@
+// M-VAVE FM-1 (JieLi AC791N / pi32v2 rev 3) linkable synth module example:
+//   Host unit test:
+//     aun test examples/fm1_pi32v2_lib.aun
+//   Default static .bss (1-instance, direct C signatures -> target/aun/fm1_pi32v2_lib.{s,h}):
+//     aun build --release examples/fm1_pi32v2_lib.aun
+//   Multi-instance / dual-core Context mode:
+//     aun build --release --context examples/fm1_pi32v2_lib.aun
+//   In an fm1-base project's fm1.toml:
+//     asm = ["fm1_pi32v2_lib.s"]
+
+target fm1 : pi32v2(r3) {
+    space XipFlash : code @ 0x0200_0000..0x0210_0000;
+    space SramCode : sram_code @ 0x01C0_0000..0x01C0_8000;
+}
+
+static WAVE: [i16; 8] = [0, 12000, 24000, 12000, 0, -12000, -24000, -12000];
+
+static mut PHASE: u32 = 0;
+static mut PHASE_STEP: u32 = 1;
+static mut GAIN: fixed<i32, 16> = 0.5;
+
+fn sample_wave(p: u32) -> i16 {
+    let idx: u32 = p & 7;
+    WAVE[idx]
+}
+
+// Placed in `.ram_text` along with transitive callees (`sample_wave` and any `mul64` helper).
+#[space(SramCode, recursive)]
+pub fn fm1_synth_render(out: &mut [i16; 16]) -> i32 {
+    let mut acc: i32 = 0;
+    let mut i: u32 = 0;
+    while i < 16 {
+        let raw: i32 = sample_wave(PHASE) as i32;
+        let scaled: fixed<i32, 16> = (raw as fixed<i32, 16>) * GAIN;
+        let s: i16 = (scaled as i32) as i16;
+        out[i] = s;
+        acc = acc + (s as i32);
+        PHASE = PHASE + PHASE_STEP;
+        i = i + 1;
+    }
+    acc
+}
+
+// Cold control entrypoint stays in XIP `.text`.
+pub fn fm1_synth_set_step(step: u32) {
+    PHASE_STEP = step;
+}
+
+#[test]
+fn fm1_synth_renders_scaled_wave() {
+    let mut buf: [i16; 16] = [0; 16];
+    fm1_synth_set_step(2);
+    let sum: i32 = fm1_synth_render(&mut buf);
+    assert!(sum == 0);
+    assert!(buf[0] == 0i16);
+    assert!(buf[1] == 12000i16);
+    assert!(buf[3] == -12000i16);
+}

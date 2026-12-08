@@ -683,6 +683,21 @@ impl<'a> FnLowerer<'a> {
                                 ))
                             }
                         }
+                        aun_ir::TargetArch::Pi32v2 => match r {
+                            "r0" | "r1" | "r2" | "r3" | "r4" | "r5" | "r6" | "r7" | "r8" | "r9"
+                            | "r10" | "r11" | "r12" | "r13" | "r14" => {
+                                if matches!(tsz, 1 | 2 | 4) {
+                                    Ok(())
+                                } else {
+                                    Err(format!(
+                                        "`asm!` pi32v2 register `{r}` expects a 1-, 2-, or 4-byte scalar operand, got {tsz} byte(s)"
+                                    ))
+                                }
+                            }
+                            _ => Err(format!(
+                                "unsupported pi32v2 `asm!` register `{r}` (use `r0`..`r14`; `r15` is reserved for Uchiguri state base)"
+                            )),
+                        },
                         _ => {
                             let rw = match r {
                                 "a" | "b" | "c" | "d" | "e" | "h" | "l" => Some(1),

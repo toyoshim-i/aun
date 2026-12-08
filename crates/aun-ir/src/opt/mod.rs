@@ -287,6 +287,23 @@ impl OptConfig {
         }
     }
 
+    pub const fn pi32v2() -> Self {
+        Self {
+            rematerialize_local_loads: false,
+            demote_cross_block_ssa: false,
+            reduce_u8_pow2_mul_div: false,
+            enable_osr_u8: false,
+            inline_policy: InlinePolicy::wide_16_32bit(),
+            keep_test_roots: false,
+            prove_private_globals: true,
+            excluded_private_globals: Vec::new(),
+            excluded_private_fns: Vec::new(),
+            assertions_enabled: true,
+            pack_bool_locals: false,
+            data_layout: TargetArch::Pi32v2.data_layout(),
+        }
+    }
+
     pub const fn for_arch(arch: TargetArch) -> Self {
         match arch {
             TargetArch::Z80 => Self::z80(),
@@ -298,6 +315,7 @@ impl OptConfig {
             TargetArch::I8086 => Self::i8086(),
             TargetArch::Arm => Self::arm(),
             TargetArch::Aarch64 => Self::aarch64(),
+            TargetArch::Pi32v2 => Self::pi32v2(),
         }
     }
 

@@ -41,10 +41,14 @@ impl Checker {
                 };
                 let allow_wide_addr = matches!(
                     resolved_arch,
-                    TargetArch::M68k | TargetArch::Arm | TargetArch::I8086 | TargetArch::Wdc65816
+                    TargetArch::M68k
+                        | TargetArch::Arm
+                        | TargetArch::Pi32v2
+                        | TargetArch::I8086
+                        | TargetArch::Wdc65816
                 );
                 let max_space_addr: u32 = match resolved_arch {
-                    TargetArch::M68k | TargetArch::Arm => u32::MAX,
+                    TargetArch::M68k | TargetArch::Arm | TargetArch::Pi32v2 => u32::MAX,
                     TargetArch::Wdc65816 => 0x00FF_FFFF,
                     TargetArch::I8086 => 0x000F_FFFF,
                     _ => 0xFFFF,

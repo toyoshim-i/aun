@@ -150,6 +150,18 @@ impl TargetArch {
                 // Hosted library modules export all `pub fn`s without requiring `main`.
                 default_whole_program_bin_dce: false,
             },
+            TargetArch::Pi32v2 => TargetOptProfile {
+                opt_config: OptConfig::pi32v2(),
+                loop_opt: LoopOptPolicy::wide_16_32bit(false),
+                has_hw_bcd: false,
+                has_native_saturating: false,
+                lower_bcd_before_opt: false,
+                split_slice_params: false,
+                uses_uchiguri_static_frames: true,
+                disable_inlining_in_debug: true,
+                // Linkable firmware modules export all `pub fn`s without requiring `main`.
+                default_whole_program_bin_dce: false,
+            },
         }
     }
 }
