@@ -26,6 +26,8 @@ pub struct LayoutArm {
     pub sram_code_range: Option<(u32, u32)>,
     /// Start of SRAM data / Uchiguri state-frame region.
     pub ram_start: u32,
+    /// End of allocated non-fixed RAM globals (`.bss` zero-fill range is `ram_start..ram_bss_end`).
+    pub ram_bss_end: u32,
     pub ram_end: u32,
     pub ram_used_end: u32,
     /// Base address held permanently in `r9` for single-cycle `[r9, #imm12]` frame accesses.
@@ -42,8 +44,9 @@ pub struct LayoutArm {
     pub slot_addrs: Vec<Vec<u32>>,
     pub val_addrs: HashMap<(u32, ValueId), u32>,
     pub val_sizes: HashMap<(u32, ValueId), u16>,
-    /// Static return buffer for `> 4B` and `3B` aggregate return values.
-    pub ret_buf_addr: u32,
+    /// Per-function static return buffer for `> 4B` and `3B` aggregate return values
+    /// (disjoint between `main` and each ISR call tree to prevent preemption corruption).
+    pub fn_ret_buf: Vec<u32>,
     /// Maps NVIC vector byte offset (e.g. `0x40` for IRQ 0) -> ISR function index.
     pub irq_vectors: BTreeMap<u32, usize>,
 }
@@ -130,7 +133,7 @@ pub fn compute_layout(program: &aun_ir::pipeline::PreparedIr) -> Result<LayoutAr
                 xip_origin = sp.start;
                 xip_end = sp.end;
             } else if space_is_sram_code(&sp.name) {
-                sram_code_range = Some((sp.start, sp.end));
+                sram_code_range = Some((align_up(sp.start, 4), sp.end));
             } else if space_is_state_frame(&sp.name) {
                 dedicated_frame_range = Some((sp.start, sp.end));
             } else if space_is_ram(&sp.name) && !found_ram {
@@ -171,11 +174,9 @@ pub fn compute_layout(program: &aun_ir::pipeline::PreparedIr) -> Result<LayoutAr
         let sz = type_size(program, &g.ty).max(1) as u32;
         if let Some(fixed) = g.fixed_addr {
             global_locs.insert(idx, GlobalLoc::Ram(fixed));
-            if g.mutable && !g.in_rom {
+            if g.mutable && !g.in_rom && !g.volatile {
                 let bytes = eval_init_bytes_le(program, g);
-                if !is_zero_bytes(&bytes) {
-                    ram_inits.push((fixed, bytes));
-                }
+                ram_inits.push((fixed, bytes));
             }
             continue;
         }
@@ -205,6 +206,8 @@ pub fn compute_layout(program: &aun_ir::pipeline::PreparedIr) -> Result<LayoutAr
         }
     }
 
+    let ram_bss_end = ram_cur;
+
     // If a dedicated state-frame space (e.g. RP2350 `ScratchX @ 0x20080000..0x20080FFF`) was
     // declared, place Uchiguri frames there; otherwise place them right after RAM globals.
     let (frame_region_start, frame_region_limit) = if let Some((fs, fe)) = dedicated_frame_range {
@@ -213,26 +216,7 @@ pub fn compute_layout(program: &aun_ir::pipeline::PreparedIr) -> Result<LayoutAr
         (align_up(ram_cur, 4), ram_limit)
     };
     let frame_base = frame_region_start;
-
-    // Reserve static return buffer for `> 4B` and `3B` aggregate return values inside the frame
-    // region so it is directly addressable via `[r9, #0]`.
-    let max_ret_buf_sz: u32 = program
-        .functions
-        .iter()
-        .filter(|f| !f.is_test && !f.blocks.is_empty())
-        .map(|f| type_size(program, &f.ret_ty) as u32)
-        .filter(|&sz| sz == 3 || sz > 4)
-        .max()
-        .unwrap_or(0);
-    let ret_buf_addr = frame_region_start;
     let mut frame_cur = frame_region_start;
-    if max_ret_buf_sz > 0 {
-        let end = align_up(frame_cur + max_ret_buf_sz, 4);
-        if end > frame_region_limit.saturating_add(1) {
-            return Err("ARM SRAM overflow reserving aggregate return buffer".to_string());
-        }
-        frame_cur = end;
-    }
 
     // Per-function local slots and SSA values (relative offsets inside each function's frame).
     let mut fn_ram_size = vec![0u32; program.functions.len()];
@@ -283,9 +267,15 @@ pub fn compute_layout(program: &aun_ir::pipeline::PreparedIr) -> Result<LayoutAr
     // Call graph via shared `aun_ir::call_graph` (includes `StateDispatch` edges).
     let callees = aun_ir::call_graph::build_call_graph(program);
     let main_idx = program
-        .functions
-        .iter()
-        .position(|f| f.name == "main" && !f.is_test && !f.blocks.is_empty());
+        .entry_fn
+        .map(|id| id as usize)
+        .filter(|&i| i < program.functions.len() && !program.functions[i].blocks.is_empty())
+        .or_else(|| {
+            program
+                .functions
+                .iter()
+                .position(|f| f.name == "main" && !f.is_test && !f.blocks.is_empty())
+        });
 
     let mut isr_roots = Vec::new();
     let mut irq_vectors: BTreeMap<u32, usize> = BTreeMap::new();
@@ -301,6 +291,12 @@ pub fn compute_layout(program: &aun_ir::pipeline::PreparedIr) -> Result<LayoutAr
                     .find(|s| s.name == *src_name)
                     .map(|s| s.vector_addr as u32)
             {
+                if !(8..68 * 4).contains(&vec_off) || (vec_off & 3) != 0 {
+                    return Err(format!(
+                        "ARM interrupt vector offset 0x{vec_off:04X} for `{}` out of range (expected 4-byte aligned 0x0008..0x010C)",
+                        f.name
+                    ));
+                }
                 irq_vectors.insert(vec_off, idx);
             }
         }
@@ -313,6 +309,44 @@ pub fn compute_layout(program: &aun_ir::pipeline::PreparedIr) -> Result<LayoutAr
         &main_roots,
         &isr_roots,
     )?;
+
+    // Partition functions into contexts (0 = main/default, 1 + i = isr_roots[i]) so each
+    // context gets its own disjoint aggregate return buffer (`> 4B` and `3B` returns).
+    let mut fn_ctx = vec![0usize; program.functions.len()];
+    for (i, &root) in isr_roots.iter().enumerate() {
+        let mut stack = vec![root];
+        while let Some(u) = stack.pop() {
+            if fn_ctx[u] == 1 + i {
+                continue;
+            }
+            fn_ctx[u] = 1 + i;
+            for &v in &callees[u] {
+                if fn_ctx[v] != 1 + i {
+                    stack.push(v);
+                }
+            }
+        }
+    }
+    let mut ctx_max_ret = vec![0u32; 1 + isr_roots.len()];
+    for (fid, f) in program.functions.iter().enumerate() {
+        if f.is_test || f.blocks.is_empty() {
+            continue;
+        }
+        let rsz = type_size(program, &f.ret_ty) as u32;
+        if rsz == 3 || rsz > 4 {
+            let c = fn_ctx[fid];
+            ctx_max_ret[c] = ctx_max_ret[c].max(rsz);
+        }
+    }
+    let mut ctx_ret_buf = vec![frame_base; 1 + isr_roots.len()];
+    if ctx_max_ret[0] > 0 {
+        let end = align_up(frame_cur + ctx_max_ret[0], 4);
+        if end > frame_region_limit.saturating_add(1) {
+            return Err("ARM SRAM overflow reserving aggregate return buffer".to_string());
+        }
+        ctx_ret_buf[0] = frame_cur;
+        frame_cur = end;
+    }
 
     let mut fn_ram_base: Vec<Option<u32>> = vec![None; program.functions.len()];
     let mut frame_peak = frame_cur;
@@ -338,11 +372,21 @@ pub fn compute_layout(program: &aun_ir::pipeline::PreparedIr) -> Result<LayoutAr
     };
 
     // Place each ISR tree disjointly after `frame_peak`.
-    // Cortex-M hardware exception frame = 32 bytes (r0-r3, r12, lr, pc, xpsr),
-    // plus ISR prologue `push {r4, r5, r6, r7, r9, lr}` = 24 bytes = 56 bytes overhead.
+    // Cortex-M33 hardware exception frame = 32 bytes (r0-r3, r12, lr, pc, xpsr)
+    // + up to 4 bytes ARMv8-M CCR.STKALIGN 8-byte alignment padding = 36 bytes,
+    // plus ISR prologue `push {r4, r5, r6, r7, r9, lr}` = 24 bytes -> 60 bytes per ISR level.
     let mut isr_stack = 0u32;
-    for isr_root in isr_roots {
-        let isr_start = align_up(frame_peak, 4);
+    for (i, isr_root) in isr_roots.iter().copied().enumerate() {
+        let mut isr_start = align_up(frame_peak, 4);
+        if ctx_max_ret[1 + i] > 0 {
+            let end = align_up(isr_start + ctx_max_ret[1 + i], 4);
+            if end > frame_region_limit.saturating_add(1) {
+                return Err("ARM SRAM overflow reserving ISR aggregate return buffer".to_string());
+            }
+            ctx_ret_buf[1 + i] = isr_start;
+            isr_start = end;
+            frame_peak = frame_peak.max(end);
+        }
         let depth = aun_ir::call_graph::place_single_space_tree(
             isr_root,
             &callees,
@@ -356,8 +400,10 @@ pub fn compute_layout(program: &aun_ir::pipeline::PreparedIr) -> Result<LayoutAr
             &mut frame_peak,
             &mut visiting,
         )?;
-        isr_stack += 56 + depth;
+        isr_stack += 60 + depth;
     }
+
+    let fn_ret_buf: Vec<u32> = fn_ctx.iter().map(|&c| ctx_ret_buf[c]).collect();
 
     // Place any remaining unreached functions (e.g. `pub` library exports).
     for idx in 0..program.functions.len() {
@@ -377,7 +423,7 @@ pub fn compute_layout(program: &aun_ir::pipeline::PreparedIr) -> Result<LayoutAr
         frame_peak = frame_peak.max(end);
     }
 
-    let max_stack_bytes = max_main_stack + isr_stack + 8;
+    let max_stack_bytes = max_main_stack + isr_stack + 4;
     if max_stack_bytes > stack_budget {
         return Err(format!(
             "ARM hardware stack overflow: worst-case {max_stack_bytes} bytes exceeds stack budget {stack_budget} bytes"
@@ -408,6 +454,7 @@ pub fn compute_layout(program: &aun_ir::pipeline::PreparedIr) -> Result<LayoutAr
         xip_end,
         sram_code_range,
         ram_start,
+        ram_bss_end,
         ram_end: ram_limit,
         ram_used_end,
         frame_base,
@@ -420,7 +467,7 @@ pub fn compute_layout(program: &aun_ir::pipeline::PreparedIr) -> Result<LayoutAr
         slot_addrs,
         val_addrs,
         val_sizes,
-        ret_buf_addr,
+        fn_ret_buf,
         irq_vectors,
     })
 }

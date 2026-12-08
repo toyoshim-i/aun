@@ -240,15 +240,41 @@ fn encode_inst(
     match base {
         "NOP" => emit_hw(&mut out, 0xBF00),
         "WFI" => emit_hw(&mut out, 0xBF30),
+        "DSB" => emit_t32(&mut out, 0xF3BF, 0x8F4F),
+        "ISB" => emit_t32(&mut out, 0xF3BF, 0x8F6F),
         "CPSID" => emit_hw(&mut out, 0xB672),
         "CPSIE" => emit_hw(&mut out, 0xB662),
         "PUSH" => {
             let mask = parse_reg_list(o0)?;
-            emit_t32(&mut out, 0xE92D, mask);
+            if mask == 0 {
+                return Err("PUSH register list cannot be empty".to_string());
+            }
+            if (mask & !0x40FF) == 0 {
+                // 16-bit T1 PUSH: supports {r0-r7, lr} including single-register `push {lr}` (0xB500).
+                emit_hw(&mut out, 0xB400 | ((mask >> 6) & 0x0100) | (mask & 0x00FF));
+            } else if mask.count_ones() == 1 {
+                // 32-bit T3 PUSH (STR Rt, [SP, #-4]!): avoids UNPREDICTABLE 1-reg T2 encoding.
+                let rt = mask.trailing_zeros() as u16;
+                emit_t32(&mut out, 0xF84D, (rt << 12) | 0x0D04);
+            } else {
+                emit_t32(&mut out, 0xE92D, mask);
+            }
         }
         "POP" => {
             let mask = parse_reg_list(o0)?;
-            emit_t32(&mut out, 0xE8BD, mask);
+            if mask == 0 {
+                return Err("POP register list cannot be empty".to_string());
+            }
+            if (mask & !0x80FF) == 0 {
+                // 16-bit T1 POP: supports {r0-r7, pc} including single-register `pop {pc}` (0xBD00).
+                emit_hw(&mut out, 0xBC00 | ((mask >> 7) & 0x0100) | (mask & 0x00FF));
+            } else if mask.count_ones() == 1 {
+                // 32-bit T3 POP (LDR Rt, [SP], #4): avoids UNPREDICTABLE 1-reg T2 encoding.
+                let rt = mask.trailing_zeros() as u16;
+                emit_t32(&mut out, 0xF85D, (rt << 12) | 0x0B04);
+            } else {
+                emit_t32(&mut out, 0xE8BD, mask);
+            }
         }
         "BX" => {
             let rm = parse_reg(o0).ok_or_else(|| format!("BX expects register, got `{o0}`"))?;
@@ -539,6 +565,7 @@ pub fn assemble_arm(
     src: &str,
     xip_origin: u32,
     xip_limit: u32,
+    sram_code_limit: Option<u32>,
     uf2_cfg: Option<aun_link::Uf2Config>,
 ) -> Result<ArmAssembled, String> {
     let mut syms: HashMap<String, u32> = HashMap::new();
@@ -776,6 +803,16 @@ pub fn assemble_arm(
                 seg.name
             ));
         }
+        if seg.name == ".sram_code"
+            && let Some(sram_lim) = sram_code_limit
+        {
+            let vma_end = seg.vma.saturating_add(seg.data.len() as u32);
+            if vma_end > sram_lim.saturating_add(1) {
+                return Err(format!(
+                    "ARM SramCode overflow: section `.sram_code` ends at 0x{vma_end:08X} (limit 0x{sram_lim:08X})"
+                ));
+            }
+        }
         xip_end_used = xip_end_used.max(lma_end);
         sections.push(aun_link::PlacedSection {
             name: seg.name,
@@ -842,6 +879,7 @@ mod tests {
             src,
             0x1000_0000,
             0x103F_FFFF,
+            None,
             Some(aun_link::Uf2Config::RP2350_ARM_S),
         )
         .expect("assemble_arm");

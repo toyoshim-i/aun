@@ -212,6 +212,14 @@ impl<'a> Codegen<'a> {
         }
     }
 
+    fn emit_halt_branch(&mut self, caller_space: CodeSpace) {
+        if caller_space == CodeSpace::Sram {
+            let _ = writeln!(self.asm, "    b __aun_sram_halt");
+        } else {
+            let _ = writeln!(self.asm, "    b __aun_halt");
+        }
+    }
+
     fn emit_program(&mut self) -> Result<(), String> {
         let has_sram_code = self
             .layout
@@ -275,6 +283,24 @@ impl<'a> Codegen<'a> {
             let _ = writeln!(self.asm, "    add r1, r1, #4");
             let _ = writeln!(self.asm, "    b {copy_lp}");
             let _ = writeln!(self.asm, "{copy_dn}:");
+            let _ = writeln!(self.asm, "    dsb");
+            let _ = writeln!(self.asm, "    isb");
+        }
+
+        // Zero-fill `.bss` (all allocated non-fixed RAM globals) before copying non-zero inits.
+        if self.layout.ram_bss_end > self.layout.ram_start {
+            let bss_lp = self.fresh_lbl("bss_zero_lp");
+            let bss_dn = self.fresh_lbl("bss_zero_dn");
+            self.emit_mov32("r0", self.layout.ram_start);
+            self.emit_mov32("r1", self.layout.ram_bss_end);
+            self.emit_mov32("r2", 0);
+            let _ = writeln!(self.asm, "{bss_lp}:");
+            let _ = writeln!(self.asm, "    cmp r0, r1");
+            let _ = writeln!(self.asm, "    bhs {bss_dn}");
+            let _ = writeln!(self.asm, "    strb r2, [r0, #0]");
+            let _ = writeln!(self.asm, "    add r0, r0, #1");
+            let _ = writeln!(self.asm, "    b {bss_lp}");
+            let _ = writeln!(self.asm, "{bss_dn}:");
         }
 
         // Copy non-zero RAM global initializers from Flash to SRAM.
@@ -299,13 +325,24 @@ impl<'a> Codegen<'a> {
         // Pin `r9` to the Uchiguri static state-frame base address.
         self.emit_mov32("r9", self.layout.frame_base);
 
-        if let Some(main_f) = self
+        let entry_id = self
             .program
-            .functions
-            .iter()
-            .find(|f| f.name == "main" && !f.is_test && !f.blocks.is_empty())
-        {
-            self.emit_call_fn(CodeSpace::Xip, main_f.id);
+            .entry_fn
+            .filter(|&id| {
+                self.program
+                    .functions
+                    .get(id as usize)
+                    .is_some_and(|f| !f.blocks.is_empty())
+            })
+            .or_else(|| {
+                self.program
+                    .functions
+                    .iter()
+                    .find(|f| f.name == "main" && !f.is_test && !f.blocks.is_empty())
+                    .map(|f| f.id)
+            });
+        if let Some(eid) = entry_id {
+            self.emit_call_fn(CodeSpace::Xip, eid);
         }
 
         let _ = writeln!(self.asm, "__aun_halt:");
@@ -330,6 +367,8 @@ impl<'a> Codegen<'a> {
                 .map(|(s, _)| s)
                 .unwrap_or(0x2000_0000);
             let _ = writeln!(self.asm, "\n.sram_code 0x{sram_vma:08X}");
+            let _ = writeln!(self.asm, "__aun_sram_halt:");
+            let _ = writeln!(self.asm, "    b __aun_sram_halt");
             for (idx, f) in self.program.functions.iter().enumerate() {
                 if f.is_test
                     || f.blocks.is_empty()
@@ -466,7 +505,8 @@ impl<'a> Codegen<'a> {
                     if sz == 1 || sz == 2 || sz == 4 {
                         self.emit_load_reg("r0", addr, sz, false);
                     } else if sz > 0 {
-                        self.emit_copy_bytes(self.layout.ret_buf_addr, addr, sz);
+                        let ret_buf = self.layout.fn_ret_buf[fid as usize];
+                        self.emit_copy_bytes(ret_buf, addr, sz);
                     }
                 }
                 if is_isr {
@@ -476,7 +516,8 @@ impl<'a> Codegen<'a> {
                 }
             }
             Terminator::Unreachable => {
-                let _ = writeln!(self.asm, "    b __aun_halt");
+                let caller_space = self.layout.fn_code_space[fid as usize];
+                self.emit_halt_branch(caller_space);
             }
         }
     }
@@ -777,7 +818,8 @@ impl<'a> Codegen<'a> {
                     if ret_sz == 1 || ret_sz == 2 || ret_sz == 4 {
                         self.emit_store_reg("r0", d_addr, ret_sz);
                     } else if ret_sz > 0 {
-                        self.emit_copy_bytes(d_addr, self.layout.ret_buf_addr, ret_sz);
+                        let ret_buf = self.layout.fn_ret_buf[*func as usize];
+                        self.emit_copy_bytes(d_addr, ret_buf, ret_sz);
                     }
                 }
             }
@@ -804,6 +846,30 @@ impl<'a> Codegen<'a> {
                 let tag_off = m.tag_offset;
                 let payload_off = m.payload_offset;
                 let p = self.val_addr(fid, *machine_addr);
+
+                // Invoke `on_exit` hook for the current state (if any state defines one).
+                let exit_hooks: Vec<(u8, u32)> = m
+                    .states
+                    .iter()
+                    .filter_map(|st| st.on_exit.map(|fn_id| (st.id, fn_id)))
+                    .collect();
+                if !exit_hooks.is_empty() {
+                    let exit_done = self.fresh_lbl("st_exit_done");
+                    for (st_id, exit_fn) in exit_hooks {
+                        let next_lbl = self.fresh_lbl("st_exit_next");
+                        self.emit_load_reg("r1", p, 4, false);
+                        let _ = writeln!(self.asm, "    ldrb r0, [r1, #{tag_off}]");
+                        let _ = writeln!(self.asm, "    cmp r0, #{st_id}");
+                        let _ = writeln!(self.asm, "    bne {next_lbl}");
+                        let self_dst = self.slot_addr(exit_fn, 0);
+                        self.emit_copy_bytes(self_dst, p, 4);
+                        self.emit_call_fn(caller_space, exit_fn);
+                        let _ = writeln!(self.asm, "    b {exit_done}\n{next_lbl}:");
+                    }
+                    let _ = writeln!(self.asm, "{exit_done}:");
+                }
+
+                // Write new state tag and payload fields.
                 self.emit_load_reg("r1", p, 4, false);
                 self.emit_mov32("r0", *to_state as u32);
                 let _ = writeln!(self.asm, "    strb r0, [r1, #{tag_off}]");
@@ -831,9 +897,23 @@ impl<'a> Codegen<'a> {
                     } else {
                         for i in 0..fsz as u32 {
                             self.emit_load_reg("r0", fva + i, 1, false);
-                            let _ = writeln!(self.asm, "    strb r0, [r1, #{i}]");
+                            let _ = writeln!(self.asm, "    strb r0, [r1, #0]");
+                            if i + 1 < fsz as u32 {
+                                let _ = writeln!(self.asm, "    add r1, r1, #1");
+                            }
                         }
                     }
+                }
+
+                // Invoke `on_enter` hook for the target state (if defined).
+                if let Some(enter_fn) = self.program.machines[*machine_id as usize]
+                    .states
+                    .get(*to_state as usize)
+                    .and_then(|st| st.on_enter)
+                {
+                    let self_dst = self.slot_addr(enter_fn, 0);
+                    self.emit_copy_bytes(self_dst, p, 4);
+                    self.emit_call_fn(caller_space, enter_fn);
                 }
             }
             IrInst::StateDispatch {
@@ -870,7 +950,8 @@ impl<'a> Codegen<'a> {
                             if ret_sz == 1 || ret_sz == 2 || ret_sz == 4 {
                                 self.emit_store_reg("r0", d_addr, ret_sz);
                             } else if ret_sz > 0 {
-                                self.emit_copy_bytes(d_addr, self.layout.ret_buf_addr, ret_sz);
+                                let ret_buf = self.layout.fn_ret_buf[callee_id as usize];
+                                self.emit_copy_bytes(d_addr, ret_buf, ret_sz);
                             }
                         }
                         let _ = writeln!(self.asm, "    b {done_lbl}\n{next_lbl}:");
@@ -909,11 +990,11 @@ impl<'a> Codegen<'a> {
                 self.emit_load_reg("r0", c, 1, false);
                 let _ = writeln!(self.asm, "    cmp r0, #0");
                 let _ = writeln!(self.asm, "    bne {ok}");
-                let _ = writeln!(self.asm, "    b __aun_halt");
+                self.emit_halt_branch(caller_space);
                 let _ = writeln!(self.asm, "{ok}:");
             }
             IrInst::Panic { .. } => {
-                let _ = writeln!(self.asm, "    b __aun_halt");
+                self.emit_halt_branch(caller_space);
             }
             other => {
                 return Err(format!("ARM backend: unsupported IR instruction {other:?}"));
@@ -972,18 +1053,57 @@ impl<'a> Codegen<'a> {
                 self.emit_store_reg("r0", d, sz);
             }
             IrBinOp::Mul | IrBinOp::MulFixedTrunc => {
-                // Single-cycle 32-bit hardware MUL on Cortex-M33!
+                // Single-cycle 32-bit hardware MUL (or 64-bit SMULL/UMULL for 32-bit fixed-point) on Cortex-M33.
+                let frac_bits = match ty {
+                    IrType::Fixed { frac_bits, .. } => *frac_bits,
+                    _ => 0,
+                };
                 self.emit_load_reg("r0", l, sz, signed);
                 self.emit_load_reg("r1", r, sz, signed);
-                let _ = writeln!(self.asm, "    mul r0, r0, r1");
+                if frac_bits == 0 {
+                    let _ = writeln!(self.asm, "    mul r0, r0, r1");
+                } else if sz <= 2 {
+                    let _ = writeln!(self.asm, "    mul r0, r0, r1");
+                    if signed && op == IrBinOp::MulFixedTrunc {
+                        let pos_lbl = self.fresh_lbl("fx_trunc_pos");
+                        let done_lbl = self.fresh_lbl("fx_trunc_dn");
+                        let _ = writeln!(self.asm, "    cmp r0, #0");
+                        let _ = writeln!(self.asm, "    bge {pos_lbl}");
+                        let _ = writeln!(self.asm, "    rsb r0, r0, #0");
+                        let _ = writeln!(self.asm, "    lsr r0, r0, #{frac_bits}");
+                        let _ = writeln!(self.asm, "    rsb r0, r0, #0");
+                        let _ = writeln!(self.asm, "    b {done_lbl}");
+                        let _ = writeln!(self.asm, "{pos_lbl}:");
+                        let _ = writeln!(self.asm, "    lsr r0, r0, #{frac_bits}");
+                        let _ = writeln!(self.asm, "{done_lbl}:");
+                    } else {
+                        let sh = if signed { "asr" } else { "lsr" };
+                        let _ = writeln!(self.asm, "    {sh} r0, r0, #{frac_bits}");
+                    }
+                } else {
+                    // 32-bit fixed-point: 64-bit product in (r2:r0), shift right by frac_bits.
+                    let mul_mn = if signed { "smull" } else { "umull" };
+                    let _ = writeln!(self.asm, "    {mul_mn} r0, r2, r0, r1");
+                    let hi_sh = 32u8.saturating_sub(frac_bits);
+                    let _ = writeln!(self.asm, "    lsr r0, r0, #{frac_bits}");
+                    let _ = writeln!(self.asm, "    lsl r2, r2, #{hi_sh}");
+                    let _ = writeln!(self.asm, "    orr r0, r0, r2");
+                }
                 self.emit_store_reg("r0", d, sz);
             }
             IrBinOp::Div | IrBinOp::Rem => {
                 // Hardware SDIV/UDIV + MLS for remainder on Cortex-M33!
+                let frac_bits = match ty {
+                    IrType::Fixed { frac_bits, .. } => *frac_bits,
+                    _ => 0,
+                };
                 self.emit_load_reg("r0", l, sz, signed);
                 self.emit_load_reg("r1", r, sz, signed);
                 let div_mn = if signed { "sdiv" } else { "udiv" };
                 if op == IrBinOp::Div {
+                    if frac_bits > 0 {
+                        let _ = writeln!(self.asm, "    lsl r0, r0, #{frac_bits}");
+                    }
                     let _ = writeln!(self.asm, "    {div_mn} r0, r0, r1");
                 } else {
                     let _ = writeln!(self.asm, "    {div_mn} r2, r0, r1");
@@ -1047,7 +1167,13 @@ pub fn compile_arm(program: &IrProgram, opts: CompileOptions) -> Result<ArmOutpu
     } else {
         None
     };
-    let assembled = assemble_arm(&cg.asm, layout.xip_origin, layout.xip_end, uf2_cfg)?;
+    let assembled = assemble_arm(
+        &cg.asm,
+        layout.xip_origin,
+        layout.xip_end,
+        layout.sram_code_range.map(|(_, e)| e),
+        uf2_cfg,
+    )?;
 
     Ok(ArmOutput {
         variant: layout.variant,

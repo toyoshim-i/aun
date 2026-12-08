@@ -42,7 +42,8 @@ impl ThumbVm {
             v: false,
             primask: false,
             flash: Vec::new(),
-            sram: vec![0u8; SRAM_SIZE],
+            // Poison SRAM with 0xA5 (like uninitialized silicon) so missing `.bss` zeroing is caught.
+            sram: vec![0xA5u8; SRAM_SIZE],
             mmio: BTreeMap::new(),
             mmio_writes: Vec::new(),
             xip_exec_count: 0,
@@ -52,10 +53,20 @@ impl ThumbVm {
 
     pub fn load_flash(&mut self, bin: &[u8]) {
         self.flash = bin.to_vec();
-        // ARMv8-M reset sequence: SP = [0x10000000], PC = [0x10000004] & !1
+        // ARMv8-M reset sequence: SP = [0x10000000], PC = [0x10000004] & !1 (Thumb bit must be 1).
         self.r[13] = self.read32(XIP_BASE);
-        self.r[15] = self.read32(XIP_BASE + 4) & !1;
+        let reset_vec = self.read32(XIP_BASE + 4);
+        assert_eq!(
+            reset_vec & 1,
+            1,
+            "ThumbVm: Reset vector 0x{reset_vec:08X} missing Thumb bit 0 (INVSTATE)"
+        );
+        self.r[15] = reset_vec & !1;
         self.r[14] = 0xFFFF_FFFF;
+    }
+
+    fn is_mmio(addr: u32) -> bool {
+        (0x4000_0000..0x5000_0000).contains(&addr) || addr >= 0xD000_0000
     }
 
     pub fn read8(&self, addr: u32) -> u8 {
@@ -63,11 +74,17 @@ impl ThumbVm {
             self.flash[(addr - XIP_BASE) as usize]
         } else if addr >= SRAM_BASE && ((addr - SRAM_BASE) as usize) < self.sram.len() {
             self.sram[(addr - SRAM_BASE) as usize]
-        } else if addr >= 0xD000_0000 {
-            let word = self.mmio.get(&(addr & !3)).copied().unwrap_or(0);
+        } else if Self::is_mmio(addr) {
+            let aligned = addr & !3;
+            let word = if aligned == 0x4002_0008 {
+                // RP2350 RESETS.RESET_DONE: every peripheral not held in RESET (0x4002_0000) is done.
+                !self.mmio.get(&0x4002_0000).copied().unwrap_or(0)
+            } else {
+                self.mmio.get(&aligned).copied().unwrap_or(0)
+            };
             ((word >> ((addr & 3) * 8)) & 0xFF) as u8
         } else {
-            0
+            panic!("ThumbVm: BusFault reading unmapped address 0x{addr:08X}");
         }
     }
 
@@ -87,13 +104,15 @@ impl ThumbVm {
     pub fn write8(&mut self, addr: u32, val: u8) {
         if addr >= SRAM_BASE && ((addr - SRAM_BASE) as usize) < self.sram.len() {
             self.sram[(addr - SRAM_BASE) as usize] = val;
-        } else if addr >= 0xD000_0000 {
+        } else if Self::is_mmio(addr) {
             let aligned = addr & !3;
             let shift = (addr & 3) * 8;
             let cur = self.mmio.get(&aligned).copied().unwrap_or(0);
             let next = (cur & !(0xFF << shift)) | ((val as u32) << shift);
             self.mmio.insert(aligned, next);
             self.mmio_writes.push((addr, val as u32));
+        } else {
+            panic!("ThumbVm: BusFault writing to read-only/unmapped address 0x{addr:08X}");
         }
     }
 
@@ -104,7 +123,12 @@ impl ThumbVm {
     }
 
     pub fn write32(&mut self, addr: u32, val: u32) {
-        if addr >= 0xD000_0000 {
+        if Self::is_mmio(addr) {
+            assert_eq!(
+                addr & 3,
+                0,
+                "ThumbVm: unaligned 32-bit MMIO write to 0x{addr:08X}"
+            );
             self.mmio.insert(addr, val);
             self.mmio_writes.push((addr, val));
             return;
@@ -135,8 +159,10 @@ impl ThumbVm {
         if self.primask {
             return;
         }
-        // Hardware exception stacking (32 bytes: r0, r1, r2, r3, r12, lr, pc, xpsr)
-        self.r[13] = self.r[13].wrapping_sub(32);
+        // ARMv8-M CCR.STKALIGN = 1: align SP down to 8 bytes and record pad in xPSR bit 9.
+        let pad = (self.r[13] & 4) != 0;
+        let xpsr = self.xpsr() | if pad { 1 << 9 } else { 0 };
+        self.r[13] = self.r[13].wrapping_sub(if pad { 36 } else { 32 });
         let sp = self.r[13];
         self.write32(sp, self.r[0]);
         self.write32(sp + 4, self.r[1]);
@@ -145,10 +171,15 @@ impl ThumbVm {
         self.write32(sp + 16, self.r[12]);
         self.write32(sp + 20, self.r[14]);
         self.write32(sp + 24, self.r[15]);
-        self.write32(sp + 28, self.xpsr());
+        self.write32(sp + 28, xpsr);
         self.r[14] = EXC_RETURN_THREAD_MSP;
         let vec_addr = XIP_BASE + 0x40 + irq * 4;
         let handler = self.read32(vec_addr);
+        assert_eq!(
+            handler & 1,
+            1,
+            "ThumbVm: IRQ{irq} vector 0x{handler:08X} missing Thumb bit 0 (INVSTATE)"
+        );
         self.r[15] = handler & !1;
     }
 
@@ -163,7 +194,8 @@ impl ThumbVm {
         self.r[15] = self.read32(sp + 24) & !1;
         let xpsr = self.read32(sp + 28);
         self.set_xpsr(xpsr);
-        self.r[13] = sp.wrapping_add(32);
+        let pad = (xpsr & (1 << 9)) != 0;
+        self.r[13] = sp.wrapping_add(if pad { 36 } else { 32 });
     }
 
     fn cond_passed(&self, cond: u16) -> bool {
@@ -245,6 +277,49 @@ impl ThumbVm {
                 let rm = (hw >> 3) & 0xF;
                 self.r[rd as usize] = self.r[rm as usize];
             }
+            _ if (hw & 0xFE00) == 0xB400 => {
+                // T1 PUSH {r0-r7, lr}
+                let mask = (hw & 0x00FF) | (((hw >> 8) & 1) << 14);
+                let count = mask.count_ones();
+                self.r[13] = self.r[13].wrapping_sub(count * 4);
+                let mut addr = self.r[13];
+                for reg in 0..16 {
+                    if (mask & (1 << reg)) != 0 {
+                        self.write32(addr, self.r[reg]);
+                        addr += 4;
+                    }
+                }
+            }
+            _ if (hw & 0xFE00) == 0xBC00 => {
+                // T1 POP {r0-r7, pc}
+                let mask = (hw & 0x00FF) | (((hw >> 8) & 1) << 15);
+                let mut addr = self.r[13];
+                let mut loaded_pc: Option<u32> = None;
+                for reg in 0..16 {
+                    if (mask & (1 << reg)) != 0 {
+                        let v = self.read32(addr);
+                        addr += 4;
+                        if reg == 15 {
+                            loaded_pc = Some(v);
+                        } else {
+                            self.r[reg] = v;
+                        }
+                    }
+                }
+                self.r[13] = addr;
+                if let Some(target) = loaded_pc {
+                    if (target & 0xF000_0000) == 0xF000_0000 {
+                        self.exception_return();
+                    } else {
+                        assert_eq!(
+                            target & 1,
+                            1,
+                            "ThumbVm: T1 POP {{pc}} target 0x{target:08X} missing Thumb bit 0 (INVSTATE)"
+                        );
+                        self.r[15] = target & !1;
+                    }
+                }
+            }
             _ if (hw & 0xFF87) == 0x4700 => {
                 // BX Rm
                 let rm = ((hw >> 3) & 0xF) as usize;
@@ -252,6 +327,11 @@ impl ThumbVm {
                 if (target & 0xF000_0000) == 0xF000_0000 {
                     self.exception_return();
                 } else {
+                    assert_eq!(
+                        target & 1,
+                        1,
+                        "ThumbVm: BX target 0x{target:08X} missing Thumb bit 0 (INVSTATE)"
+                    );
                     self.r[15] = target & !1;
                 }
             }
@@ -259,6 +339,11 @@ impl ThumbVm {
                 // BLX Rm
                 let rm = ((hw >> 3) & 0xF) as usize;
                 let target = self.r[rm];
+                assert_eq!(
+                    target & 1,
+                    1,
+                    "ThumbVm: BLX target 0x{target:08X} missing Thumb bit 0 (INVSTATE)"
+                );
                 self.r[14] = self.r[15] | 1;
                 self.r[15] = target & !1;
             }
@@ -278,9 +363,41 @@ impl ThumbVm {
     }
 
     fn exec_t32(&mut self, hw1: u16, hw2: u16, pc: u32) -> Option<StopReason> {
-        // PUSH (STMDB SP!, {reglist})
+        // DSB / ISB memory barriers
+        if hw1 == 0xF3BF && (hw2 == 0x8F4F || hw2 == 0x8F6F) {
+            return None;
+        }
+        // T3 PUSH (STR Rt, [SP, #-4]!)
+        if hw1 == 0xF84D && (hw2 & 0x0FFF) == 0x0D04 {
+            let rt = ((hw2 >> 12) & 0xF) as usize;
+            self.r[13] = self.r[13].wrapping_sub(4);
+            self.write32(self.r[13], self.r[rt]);
+            return None;
+        }
+        // T3 POP (LDR Rt, [SP], #4)
+        if hw1 == 0xF85D && (hw2 & 0x0FFF) == 0x0B04 {
+            let rt = ((hw2 >> 12) & 0xF) as usize;
+            let v = self.read32(self.r[13]);
+            self.r[13] = self.r[13].wrapping_add(4);
+            if rt == 15 {
+                if (v & 0xF000_0000) == 0xF000_0000 {
+                    self.exception_return();
+                } else {
+                    assert_eq!(v & 1, 1, "ThumbVm: T3 POP {{pc}} missing Thumb bit 0");
+                    self.r[15] = v & !1;
+                }
+            } else {
+                self.r[rt] = v;
+            }
+            return None;
+        }
+        // PUSH (T2 STMDB SP!, {reglist}) — ARMv8-M requires >= 2 registers
         if hw1 == 0xE92D {
             let count = hw2.count_ones();
+            assert!(
+                count >= 2,
+                "ThumbVm: UNPREDICTABLE 1-register T2 PUSH.W (mask=0x{hw2:04X}) at PC=0x{pc:08X}"
+            );
             self.r[13] = self.r[13].wrapping_sub(count * 4);
             let mut addr = self.r[13];
             for reg in 0..16 {
@@ -291,8 +408,12 @@ impl ThumbVm {
             }
             return None;
         }
-        // POP (LDMIA SP!, {reglist})
+        // POP (T2 LDMIA SP!, {reglist}) — ARMv8-M requires >= 2 registers
         if hw1 == 0xE8BD {
+            assert!(
+                hw2.count_ones() >= 2,
+                "ThumbVm: UNPREDICTABLE 1-register T2 POP.W (mask=0x{hw2:04X}) at PC=0x{pc:08X}"
+            );
             let mut addr = self.r[13];
             let mut loaded_pc: Option<u32> = None;
             for reg in 0..16 {
@@ -311,6 +432,11 @@ impl ThumbVm {
                 if (target & 0xF000_0000) == 0xF000_0000 {
                     self.exception_return();
                 } else {
+                    assert_eq!(
+                        target & 1,
+                        1,
+                        "ThumbVm: T2 POP {{pc}} target 0x{target:08X} missing Thumb bit 0 (INVSTATE)"
+                    );
                     self.r[15] = target & !1;
                 }
             }

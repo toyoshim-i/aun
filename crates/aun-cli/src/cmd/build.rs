@@ -799,13 +799,28 @@ fn build_arm(
     for (name, addr) in syms {
         sym_txt.push_str(&format!("{addr:08X} {name}\n"));
     }
-    let _ = fs::write(&bin_path, &out.resident_bin);
-    if let Some(ref uf2) = out.uf2_bytes {
-        let _ = fs::write(&uf2_path, uf2);
+    if let Err(e) = write_output_file(&bin_path, &out.resident_bin) {
+        eprintln!("error: {e}");
+        return ExitCode::FAILURE;
     }
-    let _ = fs::write(&elf_path, &out.elf_bytes);
-    let _ = fs::write(&asm_path, &out.asm_listing);
-    let _ = fs::write(&sym_path, &sym_txt);
+    if let Some(ref uf2) = out.uf2_bytes
+        && let Err(e) = write_output_file(&uf2_path, uf2)
+    {
+        eprintln!("error: {e}");
+        return ExitCode::FAILURE;
+    }
+    if let Err(e) = write_output_file(&elf_path, &out.elf_bytes) {
+        eprintln!("error: {e}");
+        return ExitCode::FAILURE;
+    }
+    if let Err(e) = write_output_file(&asm_path, out.asm_listing.as_bytes()) {
+        eprintln!("error: {e}");
+        return ExitCode::FAILURE;
+    }
+    if let Err(e) = write_output_file(&sym_path, sym_txt.as_bytes()) {
+        eprintln!("error: {e}");
+        return ExitCode::FAILURE;
+    }
     println!(
         "built arm({:?}): {} ({} B XIP, {} B SRAM code, {} B SRAM data, {} B max stack)",
         out.variant,

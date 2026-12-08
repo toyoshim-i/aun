@@ -376,7 +376,12 @@ fn write_ehdr(
     endian.push_u32(buf, e_entry);
     endian.push_u32(buf, e_phoff);
     endian.push_u32(buf, e_shoff);
-    endian.push_u32(buf, 0); // e_flags
+    let e_flags = if arch == Arch::Arm {
+        0x0500_0000 // EF_ARM_EABI_VER5
+    } else {
+        0
+    };
+    endian.push_u32(buf, e_flags); // e_flags
     endian.push_u16(buf, ELF32_EHDR_SIZE as u16);
     endian.push_u16(
         buf,
