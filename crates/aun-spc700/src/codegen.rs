@@ -7,7 +7,7 @@ use crate::layout::{
 };
 use crate::{CompileOptions, Spc700Output};
 use aun_ir::*;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 
 fn sanitize_sym(name: &str) -> String {
@@ -46,6 +46,7 @@ struct Codegen<'a> {
     asm: String,
     lbl_counter: u32,
     used_helpers: BTreeSet<&'static str>,
+    fn_consts: HashMap<ValueId, (u64, u16)>,
 }
 
 impl<'a> Codegen<'a> {
@@ -60,6 +61,7 @@ impl<'a> Codegen<'a> {
             asm: String::new(),
             lbl_counter: 0,
             used_helpers: BTreeSet::new(),
+            fn_consts: HashMap::new(),
         }
     }
 
@@ -220,33 +222,83 @@ impl<'a> Codegen<'a> {
         let f = &self.program.functions[fid as usize];
         let lbl = fn_label(self.program, fid);
         let _ = writeln!(self.asm, "{lbl}:");
+
+        self.fn_consts = aun_ir::regalloc::collect_fn_consts(self.program, f, 4, &HashSet::new());
+        let mut total_uses: HashMap<ValueId, usize> = HashMap::new();
         for bb in &f.blocks {
-            let _ = writeln!(self.asm, "{lbl}_bb{}:", bb.id);
             for inst in &bb.insts {
+                inst.for_each_use(|v| *total_uses.entry(v).or_insert(0) += 1);
+            }
+            match &bb.term {
+                Terminator::Branch { cond, .. } => {
+                    *total_uses.entry(*cond).or_insert(0) += 1;
+                }
+                Terminator::Return(Some(v)) => {
+                    *total_uses.entry(*v).or_insert(0) += 1;
+                }
+                _ => {}
+            }
+        }
+
+        for (bi, bb) in f.blocks.iter().enumerate() {
+            let next_bb = f.blocks.get(bi + 1).map(|b| b.id);
+            let fused_cmp = aun_ir::regalloc::detect_fused_cmp_branch(bb, &total_uses);
+            let inst_count = if fused_cmp.is_some() {
+                bb.insts.len() - 1
+            } else {
+                bb.insts.len()
+            };
+            let _ = writeln!(self.asm, "{lbl}_bb{}:", bb.id);
+            for inst in &bb.insts[..inst_count] {
                 self.emit_inst(fid, inst)?;
             }
-            self.emit_terminator(fid, &lbl, &bb.term)?;
+            self.emit_terminator(fid, &lbl, &bb.term, next_bb, fused_cmp)?;
         }
         Ok(())
     }
 
-    fn emit_terminator(&mut self, fid: u32, fn_lbl: &str, term: &Terminator) -> Result<(), String> {
+    fn emit_terminator(
+        &mut self,
+        fid: u32,
+        fn_lbl: &str,
+        term: &Terminator,
+        next_bb: Option<u32>,
+        fused_cmp: Option<(IrBinOp, &IrType, ValueId, ValueId)>,
+    ) -> Result<(), String> {
         match term {
             Terminator::Goto(target) => {
-                let _ = writeln!(self.asm, "    jmp !{fn_lbl}_bb{target}");
+                if next_bb != Some(*target) {
+                    let _ = writeln!(self.asm, "    jmp !{fn_lbl}_bb{target}");
+                }
             }
             Terminator::Branch {
                 cond,
                 then_bb,
                 else_bb,
             } => {
+                if let Some((op, ty, lhs, rhs)) = fused_cmp {
+                    self.emit_fused_branch(
+                        fid, fn_lbl, op, ty, lhs, rhs, *then_bb, *else_bb, next_bb,
+                    );
+                    return Ok(());
+                }
                 let c_addr = self.val_addr(fid, *cond);
                 let skip = self.fresh_lbl("br");
                 let _ = writeln!(self.asm, "    mov a, {}", addr_fmt(c_addr));
-                let _ = writeln!(self.asm, "    beq {skip}");
-                let _ = writeln!(self.asm, "    jmp !{fn_lbl}_bb{then_bb}");
-                let _ = writeln!(self.asm, "{skip}:");
-                let _ = writeln!(self.asm, "    jmp !{fn_lbl}_bb{else_bb}");
+                if next_bb == Some(*else_bb) {
+                    let _ = writeln!(self.asm, "    beq {skip}");
+                    let _ = writeln!(self.asm, "    jmp !{fn_lbl}_bb{then_bb}");
+                    let _ = writeln!(self.asm, "{skip}:");
+                } else if next_bb == Some(*then_bb) {
+                    let _ = writeln!(self.asm, "    bne {skip}");
+                    let _ = writeln!(self.asm, "    jmp !{fn_lbl}_bb{else_bb}");
+                    let _ = writeln!(self.asm, "{skip}:");
+                } else {
+                    let _ = writeln!(self.asm, "    beq {skip}");
+                    let _ = writeln!(self.asm, "    jmp !{fn_lbl}_bb{then_bb}");
+                    let _ = writeln!(self.asm, "{skip}:");
+                    let _ = writeln!(self.asm, "    jmp !{fn_lbl}_bb{else_bb}");
+                }
             }
             Terminator::Return(val_opt) => {
                 if let Some(v) = val_opt {
@@ -790,6 +842,102 @@ impl<'a> Codegen<'a> {
         }
     }
 
+    fn rhs_op(r: u16, rhs_const: Option<u64>, i: u16) -> String {
+        if let Some(c) = rhs_const {
+            format!("#${:02X}", (c >> (i * 8)) as u8)
+        } else {
+            addr_fmt(r + i)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_fused_branch(
+        &mut self,
+        fid: u32,
+        fn_lbl: &str,
+        op: IrBinOp,
+        ty: &IrType,
+        lhs: ValueId,
+        rhs: ValueId,
+        then_bb: u32,
+        else_bb: u32,
+        next_bb: Option<u32>,
+    ) {
+        let mut l = self.val_addr(fid, lhs);
+        let mut r = self.val_addr(fid, rhs);
+        let mut lhs_c = self.fn_consts.get(&lhs).map(|&(c, _)| c);
+        let mut rhs_c = self.fn_consts.get(&rhs).map(|&(c, _)| c);
+        let sz = type_size(self.program, ty);
+        let signed = is_signed_ty(ty);
+
+        match op {
+            IrBinOp::Eq | IrBinOp::Ne => {
+                if rhs_c.is_none() && lhs_c.is_some() {
+                    std::mem::swap(&mut l, &mut r);
+                    std::mem::swap(&mut lhs_c, &mut rhs_c);
+                }
+                let ne_lbl = self.fresh_lbl("br_ne");
+                for i in 0..sz {
+                    let _ = writeln!(
+                        self.asm,
+                        "    mov a, {}\n    cmp a, {}\n    bne {ne_lbl}",
+                        addr_fmt(l + i),
+                        Self::rhs_op(r, rhs_c, i)
+                    );
+                }
+                let (eq_bb, ne_bb) = if op == IrBinOp::Eq {
+                    (then_bb, else_bb)
+                } else {
+                    (else_bb, then_bb)
+                };
+                let _ = writeln!(self.asm, "    jmp !{fn_lbl}_bb{eq_bb}");
+                let _ = writeln!(self.asm, "{ne_lbl}:");
+                if next_bb != Some(ne_bb) {
+                    let _ = writeln!(self.asm, "    jmp !{fn_lbl}_bb{ne_bb}");
+                }
+            }
+            IrBinOp::Lt | IrBinOp::Ge | IrBinOp::Gt | IrBinOp::Le => {
+                let (a, b, b_const, invert) = match op {
+                    IrBinOp::Lt => (l, r, rhs_c, false),
+                    IrBinOp::Ge => (l, r, rhs_c, true),
+                    IrBinOp::Gt => (r, l, lhs_c, false),
+                    IrBinOp::Le => (r, l, lhs_c, true),
+                    _ => unreachable!(),
+                };
+                let lt_lbl = self.fresh_lbl("br_lt");
+                let _ = writeln!(self.asm, "    setc");
+                for i in 0..sz {
+                    let _ = writeln!(
+                        self.asm,
+                        "    mov a, {}\n    sbc a, {}",
+                        addr_fmt(a + i),
+                        Self::rhs_op(b, b_const, i)
+                    );
+                }
+                if signed {
+                    let nv = self.fresh_lbl("br_nv");
+                    let _ = writeln!(
+                        self.asm,
+                        "    bvc {nv}\n    eor a, #$80\n{nv}:\n    bmi {lt_lbl}"
+                    );
+                } else {
+                    let _ = writeln!(self.asm, "    bcc {lt_lbl}");
+                }
+                let (false_bb, true_bb) = if invert {
+                    (then_bb, else_bb)
+                } else {
+                    (else_bb, then_bb)
+                };
+                let _ = writeln!(self.asm, "    jmp !{fn_lbl}_bb{false_bb}");
+                let _ = writeln!(self.asm, "{lt_lbl}:");
+                if next_bb != Some(true_bb) {
+                    let _ = writeln!(self.asm, "    jmp !{fn_lbl}_bb{true_bb}");
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+
     fn emit_binop(
         &mut self,
         fid: u32,
@@ -800,10 +948,27 @@ impl<'a> Codegen<'a> {
         rhs: ValueId,
     ) -> Result<(), String> {
         let d = self.val_addr(fid, dst);
-        let l = self.val_addr(fid, lhs);
-        let r = self.val_addr(fid, rhs);
+        let mut l = self.val_addr(fid, lhs);
+        let mut r = self.val_addr(fid, rhs);
+        let mut lhs_c = self.fn_consts.get(&lhs).map(|&(c, _)| c);
+        let mut rhs_c = self.fn_consts.get(&rhs).map(|&(c, _)| c);
         let sz = type_size(self.program, ty);
         let signed = is_signed_ty(ty);
+
+        if matches!(
+            op,
+            IrBinOp::Add
+                | IrBinOp::BitAnd
+                | IrBinOp::BitOr
+                | IrBinOp::BitXor
+                | IrBinOp::Eq
+                | IrBinOp::Ne
+        ) && rhs_c.is_none()
+            && lhs_c.is_some()
+        {
+            std::mem::swap(&mut l, &mut r);
+            std::mem::swap(&mut lhs_c, &mut rhs_c);
+        }
 
         match op {
             IrBinOp::Add => {
@@ -813,7 +978,7 @@ impl<'a> Codegen<'a> {
                         self.asm,
                         "    mov a, {}\n    adc a, {}\n    mov {}, a",
                         addr_fmt(l + i),
-                        addr_fmt(r + i),
+                        Self::rhs_op(r, rhs_c, i),
                         addr_fmt(d + i)
                     );
                 }
@@ -825,7 +990,7 @@ impl<'a> Codegen<'a> {
                         self.asm,
                         "    mov a, {}\n    sbc a, {}\n    mov {}, a",
                         addr_fmt(l + i),
-                        addr_fmt(r + i),
+                        Self::rhs_op(r, rhs_c, i),
                         addr_fmt(d + i)
                     );
                 }
@@ -836,7 +1001,7 @@ impl<'a> Codegen<'a> {
                         self.asm,
                         "    mov a, {}\n    and a, {}\n    mov {}, a",
                         addr_fmt(l + i),
-                        addr_fmt(r + i),
+                        Self::rhs_op(r, rhs_c, i),
                         addr_fmt(d + i)
                     );
                 }
@@ -847,7 +1012,7 @@ impl<'a> Codegen<'a> {
                         self.asm,
                         "    mov a, {}\n    or a, {}\n    mov {}, a",
                         addr_fmt(l + i),
-                        addr_fmt(r + i),
+                        Self::rhs_op(r, rhs_c, i),
                         addr_fmt(d + i)
                     );
                 }
@@ -858,43 +1023,73 @@ impl<'a> Codegen<'a> {
                         self.asm,
                         "    mov a, {}\n    eor a, {}\n    mov {}, a",
                         addr_fmt(l + i),
-                        addr_fmt(r + i),
+                        Self::rhs_op(r, rhs_c, i),
                         addr_fmt(d + i)
                     );
                 }
             }
             IrBinOp::Shl => {
                 self.emit_copy_bytes(d, l, sz);
-                let lp = self.fresh_lbl("shl");
-                let dn = self.fresh_lbl("shl_d");
-                let _ = writeln!(
-                    self.asm,
-                    "    mov x, {}\n    beq {dn}\n{lp}:\n    asl {}",
-                    addr_fmt(r),
-                    addr_fmt(d)
-                );
-                for i in 1..sz {
-                    let _ = writeln!(self.asm, "    rol {}", addr_fmt(d + i));
+                if let Some(cnt) = rhs_c.filter(|&c| (0..=3).contains(&c) && (c == 0 || sz <= 2)) {
+                    for _ in 0..cnt {
+                        let _ = writeln!(self.asm, "    asl {}", addr_fmt(d));
+                        for i in 1..sz {
+                            let _ = writeln!(self.asm, "    rol {}", addr_fmt(d + i));
+                        }
+                    }
+                } else {
+                    let lp = self.fresh_lbl("shl");
+                    let dn = self.fresh_lbl("shl_d");
+                    let _ = writeln!(
+                        self.asm,
+                        "    mov x, {}\n    beq {dn}\n{lp}:\n    asl {}",
+                        addr_fmt(r),
+                        addr_fmt(d)
+                    );
+                    for i in 1..sz {
+                        let _ = writeln!(self.asm, "    rol {}", addr_fmt(d + i));
+                    }
+                    let _ = writeln!(self.asm, "    dec x\n    bne {lp}\n{dn}:");
                 }
-                let _ = writeln!(self.asm, "    dec x\n    bne {lp}\n{dn}:");
             }
             IrBinOp::Shr => {
                 self.emit_copy_bytes(d, l, sz);
-                let lp = self.fresh_lbl("shr");
-                let dn = self.fresh_lbl("shr_d");
-                let _ = writeln!(self.asm, "    mov x, {}\n    beq {dn}\n{lp}:", addr_fmt(r));
-                if signed {
-                    let _ = writeln!(self.asm, "    mov a, {}\n    asl a", addr_fmt(d + sz - 1));
-                    for i in (0..sz).rev() {
-                        let _ = writeln!(self.asm, "    ror {}", addr_fmt(d + i));
+                if let Some(cnt) = rhs_c.filter(|&c| (0..=3).contains(&c) && (c == 0 || sz <= 2)) {
+                    for _ in 0..cnt {
+                        if signed {
+                            let _ = writeln!(
+                                self.asm,
+                                "    mov a, {}\n    asl a",
+                                addr_fmt(d + sz - 1)
+                            );
+                            for i in (0..sz).rev() {
+                                let _ = writeln!(self.asm, "    ror {}", addr_fmt(d + i));
+                            }
+                        } else {
+                            let _ = writeln!(self.asm, "    lsr {}", addr_fmt(d + sz - 1));
+                            for i in (0..sz - 1).rev() {
+                                let _ = writeln!(self.asm, "    ror {}", addr_fmt(d + i));
+                            }
+                        }
                     }
                 } else {
-                    let _ = writeln!(self.asm, "    lsr {}", addr_fmt(d + sz - 1));
-                    for i in (0..sz - 1).rev() {
-                        let _ = writeln!(self.asm, "    ror {}", addr_fmt(d + i));
+                    let lp = self.fresh_lbl("shr");
+                    let dn = self.fresh_lbl("shr_d");
+                    let _ = writeln!(self.asm, "    mov x, {}\n    beq {dn}\n{lp}:", addr_fmt(r));
+                    if signed {
+                        let _ =
+                            writeln!(self.asm, "    mov a, {}\n    asl a", addr_fmt(d + sz - 1));
+                        for i in (0..sz).rev() {
+                            let _ = writeln!(self.asm, "    ror {}", addr_fmt(d + i));
+                        }
+                    } else {
+                        let _ = writeln!(self.asm, "    lsr {}", addr_fmt(d + sz - 1));
+                        for i in (0..sz - 1).rev() {
+                            let _ = writeln!(self.asm, "    ror {}", addr_fmt(d + i));
+                        }
                     }
+                    let _ = writeln!(self.asm, "    dec x\n    bne {lp}\n{dn}:");
                 }
-                let _ = writeln!(self.asm, "    dec x\n    bne {lp}\n{dn}:");
             }
             IrBinOp::Mul => {
                 if sz == 1 {
@@ -954,7 +1149,7 @@ impl<'a> Codegen<'a> {
                         self.asm,
                         "    mov a, {}\n    cmp a, {}\n    bne {ne_lbl}",
                         addr_fmt(l + i),
-                        addr_fmt(r + i)
+                        Self::rhs_op(r, rhs_c, i)
                     );
                 }
                 let eq_v = u8::from(op == IrBinOp::Eq);
@@ -966,10 +1161,10 @@ impl<'a> Codegen<'a> {
                 );
             }
             IrBinOp::Lt | IrBinOp::Ge => {
-                self.emit_cmp_lt(d, l, r, sz, signed, op == IrBinOp::Ge);
+                self.emit_cmp_lt(d, l, r, rhs_c, sz, signed, op == IrBinOp::Ge);
             }
             IrBinOp::Gt | IrBinOp::Le => {
-                self.emit_cmp_lt(d, r, l, sz, signed, op == IrBinOp::Le);
+                self.emit_cmp_lt(d, r, l, lhs_c, sz, signed, op == IrBinOp::Le);
             }
             IrBinOp::MulFixedTrunc => {
                 return Err("aun-spc700: MulFixedTrunc not yet implemented".to_string());
@@ -978,7 +1173,17 @@ impl<'a> Codegen<'a> {
         Ok(())
     }
 
-    fn emit_cmp_lt(&mut self, dst: u16, l: u16, r: u16, sz: u16, signed: bool, invert: bool) {
+    #[allow(clippy::too_many_arguments)]
+    fn emit_cmp_lt(
+        &mut self,
+        dst: u16,
+        l: u16,
+        r: u16,
+        rhs_const: Option<u64>,
+        sz: u16,
+        signed: bool,
+        invert: bool,
+    ) {
         let t_lbl = self.fresh_lbl("lt_t");
         let d_lbl = self.fresh_lbl("lt_d");
         let _ = writeln!(self.asm, "    setc");
@@ -987,7 +1192,7 @@ impl<'a> Codegen<'a> {
                 self.asm,
                 "    mov a, {}\n    sbc a, {}",
                 addr_fmt(l + i),
-                addr_fmt(r + i)
+                Self::rhs_op(r, rhs_const, i)
             );
         }
         if signed {

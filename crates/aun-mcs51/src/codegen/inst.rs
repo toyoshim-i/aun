@@ -697,11 +697,161 @@ impl<'a> Codegen<'a> {
                     writeln!(self.asm, "    {en}").unwrap();
                 }
             }
-            IrInst::InlineAsm { template, .. } => {
+            IrInst::InlineAsm {
+                template,
+                inputs,
+                outputs,
+                dst,
+                ..
+            } => {
+                let reg_sfrs = |reg: &str| -> Result<&'static [&'static str], String> {
+                    match reg.to_ascii_lowercase().as_str() {
+                        "a" | "acc" => Ok(&["acc"]),
+                        "b" => Ok(&["b"]),
+                        "r0" => Ok(&["0x00"]),
+                        "r1" => Ok(&["0x01"]),
+                        "r2" => Ok(&["0x02"]),
+                        "r3" => Ok(&["0x03"]),
+                        "r4" => Ok(&["0x04"]),
+                        "r5" => Ok(&["0x05"]),
+                        "r6" => Ok(&["0x06"]),
+                        "r7" => Ok(&["0x07"]),
+                        "dptr" => Ok(&["dpl", "dph"]),
+                        _ => Err(format!("aun-mcs51: unsupported InlineAsm register `{reg}`")),
+                    }
+                };
+                // Stage all inputs via the 8051 stack so XData/IData loads cannot clobber
+                // previously loaded input registers (dptr, r0, a).
+                let mut input_sfrs: Vec<&'static [&'static str]> = Vec::with_capacity(inputs.len());
+                for (reg, val, ty) in inputs {
+                    let sfrs = reg_sfrs(reg)?;
+                    let sz = self.program.type_size(ty);
+                    if let Some(&c) = const_vals.get(val) {
+                        let u = c as u64;
+                        for i in 0..sfrs.len() {
+                            let b = ((u >> (i * 8)) & 0xFF) as u8;
+                            if b == 0 {
+                                writeln!(self.asm, "    clr a").unwrap();
+                            } else {
+                                writeln!(self.asm, "    mov a, #0x{b:02X}").unwrap();
+                            }
+                            writeln!(self.asm, "    push acc").unwrap();
+                        }
+                    } else {
+                        let vloc = self.val_loc(fid, *val);
+                        for i in 0..sfrs.len() {
+                            if (i as u16) < sz {
+                                self.emit_load_region_byte_a(vloc, i as u16);
+                            } else {
+                                writeln!(self.asm, "    clr a").unwrap();
+                            }
+                            writeln!(self.asm, "    push acc").unwrap();
+                        }
+                    }
+                    input_sfrs.push(sfrs);
+                }
+                for sfrs in input_sfrs.into_iter().rev() {
+                    for &sfr in sfrs.iter().rev() {
+                        writeln!(self.asm, "    pop {sfr}").unwrap();
+                    }
+                }
+
                 for l in template.lines() {
                     let t = l.trim();
                     if !t.is_empty() {
                         writeln!(self.asm, "    {t}").unwrap();
+                    }
+                }
+
+                // Stage all output registers on the stack before storing so stores cannot
+                // clobber remaining output registers. Push bytes in reverse order so popping
+                // yields byte 0, 1, ... in forward order.
+                let dst_sfrs = if let Some((reg, _, _)) = dst {
+                    let sfrs = reg_sfrs(reg)?;
+                    for &sfr in sfrs.iter().rev() {
+                        writeln!(self.asm, "    push {sfr}").unwrap();
+                    }
+                    Some(sfrs)
+                } else {
+                    None
+                };
+                let mut out_sfrs: Vec<&'static [&'static str]> = Vec::with_capacity(outputs.len());
+                for (reg, _, _) in outputs {
+                    let sfrs = reg_sfrs(reg)?;
+                    for &sfr in sfrs.iter().rev() {
+                        writeln!(self.asm, "    push {sfr}").unwrap();
+                    }
+                    out_sfrs.push(sfrs);
+                }
+                for ((_, addr, ty), sfrs) in outputs.iter().zip(out_sfrs.into_iter()).rev() {
+                    let sz = self.program.type_size(ty);
+                    let direct_dst = if let Some(&dst_slot) = local_ptr_slot.get(addr) {
+                        Some(self.slot_loc(fid, dst_slot))
+                    } else if let Some(&gid) = const_global.get(addr) {
+                        let ga = self.layout.global(gid);
+                        match ga.space {
+                            PtrSpace::Data if ga.rom_label.is_none() => {
+                                Some(SlotRegion::Data(ga.addr as u8))
+                            }
+                            PtrSpace::XData if ga.rom_label.is_none() => {
+                                Some(SlotRegion::XData(ga.addr))
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(dreg) = direct_dst {
+                        for i in 0..sfrs.len() {
+                            writeln!(self.asm, "    pop acc").unwrap();
+                            if (i as u16) < sz {
+                                self.emit_store_region_byte_a(dreg, i as u16);
+                            }
+                        }
+                    } else {
+                        let aloc = self.val_loc(fid, *addr);
+                        let sp = self.val_ptr_space(fid, *addr);
+                        let tl = self.layout.val_ptr_tags.get(&(fid, *addr)).copied();
+                        if tl.is_none() && matches!(sp, PtrSpace::Data | PtrSpace::IData) {
+                            self.emit_load_region_byte_rn(aloc, 0, 0);
+                            for i in 0..sfrs.len() {
+                                writeln!(self.asm, "    pop acc").unwrap();
+                                if (i as u16) < sz {
+                                    writeln!(self.asm, "    mov @r0, a").unwrap();
+                                    if (i as u16) + 1 < sz {
+                                        writeln!(self.asm, "    inc r0").unwrap();
+                                    }
+                                }
+                            }
+                        } else if tl.is_none() && sp == PtrSpace::XData {
+                            self.emit_load_region_u16(aloc, 2, 3);
+                            writeln!(self.asm, "    mov dpl, r2").unwrap();
+                            writeln!(self.asm, "    mov dph, r3").unwrap();
+                            for i in 0..sfrs.len() {
+                                writeln!(self.asm, "    pop acc").unwrap();
+                                if (i as u16) < sz {
+                                    writeln!(self.asm, "    movx @dptr, a").unwrap();
+                                    if (i as u16) + 1 < sz {
+                                        writeln!(self.asm, "    inc dptr").unwrap();
+                                    }
+                                }
+                            }
+                        } else {
+                            return Err(
+                                "aun-mcs51: InlineAsm memory output to generic/ROM pointer is not supported"
+                                    .to_string(),
+                            );
+                        }
+                    }
+                }
+                if let (Some((_, dval, ty)), Some(sfrs)) = (dst, dst_sfrs) {
+                    let dloc = self.val_loc(fid, *dval);
+                    let sz = self.program.type_size(ty);
+                    for i in 0..sfrs.len() {
+                        writeln!(self.asm, "    pop acc").unwrap();
+                        if (i as u16) < sz {
+                            self.emit_store_region_byte_a(dloc, i as u16);
+                        }
                     }
                 }
             }
