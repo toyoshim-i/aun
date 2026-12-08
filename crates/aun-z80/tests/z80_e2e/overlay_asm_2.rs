@@ -2212,3 +2212,63 @@ fn z80_e2e_issue286_align_on_immutable_rom_table_emits_bndry() {
         out.asm_listing
     );
 }
+
+#[test]
+fn z80_e2e_issue288_naked_asm_callback_preserves_caller_uchiguri_locals() {
+    let src = r#"
+        static mut LOG: u16 = 0u16;
+
+        #[inline(never)]
+        #[export_name = "_on_hit_cb"]
+        pub fn on_hit_cb(x: u8) {
+            // Multiple locals that would overwrite caller's Uchiguri frame if callback edge is missed.
+            let mut a: u16 = (x as u16) +% 0x1111u16;
+            let mut b: u16 = a +% 0x2222u16;
+            let mut c: u16 = b +% 0x3333u16;
+            LOG = LOG +% a +% b +% c;
+        }
+
+        #[naked]
+        pub fn naked_runner(v: u8 in a) clobbers(af, hl) {
+            unsafe {
+                asm!(
+                    "push bc",
+                    "call _on_hit_cb",
+                    "pop bc",
+                    "ret"
+                );
+            }
+        }
+
+        #[inline(never)]
+        fn caller_with_locals(seed: u16) -> u16 {
+            let mut acc: u16 = seed;
+            let mut prev: u16 = seed +% 0x100u16;
+            for i in 0u8..4u8 {
+                naked_runner(i);
+                acc = acc +% prev +% (i as u16);
+                prev = prev +% 1u16;
+            }
+            acc
+        }
+
+        pub fn main() -> u16 {
+            caller_with_locals(0x0010u16)
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front compile #288");
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("z80 compile #288");
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["main"], 0, 50_000);
+    // Expected: acc = 0x10 + (0x110+0) + (0x111+1) + (0x112+2) + (0x113+3) = 0x10 + 0x446 + 6 = 0x45C.
+    assert_eq!(
+        cpu.hl(),
+        0x045C,
+        "issue #288: caller locals must not be corrupted by callback invoked from #[naked] asm!\n{}",
+        out.asm_listing
+    );
+}
