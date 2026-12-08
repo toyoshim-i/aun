@@ -363,7 +363,8 @@ pub fn compile_z80_sdasz80(
     let opt_asm =
         peephole::optimize_lir_full(raw_asm, &fn_private_ranges, &fn_sb_ranges, &no_bc_fns);
     let opt_asm = peephole::collapse_smc_forwarding_stubs(opt_asm, program, &HashSet::new());
-    let items = sdasz80::prepare_sdasz80_emission(opt_asm, program);
+    let mut items = sdasz80::prepare_sdasz80_emission(opt_asm, program);
+    codegen::append_resident_naked_lir_items(&mut items, program);
     let stack_analysis = sdasz80::analyze_stack(
         &items,
         program,
@@ -796,6 +797,11 @@ impl<'a> PipelineEnv<'a> {
                 text.push_str("; @aun:ext_end\n");
                 assembly.push_external_text(&text);
             }
+        }
+        let mut resident_naked_text = String::new();
+        codegen::append_resident_naked_asms(&mut resident_naked_text, self.program, cur_plan);
+        if !resident_naked_text.is_empty() {
+            assembly.push_external_text(&resident_naked_text);
         }
         let assembled = asm::assemble_input(
             &assembly,
@@ -1442,6 +1448,7 @@ fn link_overlays(
             let mut ovl_input = asm::AssemblyInput::new();
             ovl_input.push_items(&ovl_aliased_items);
             let mut external_text = String::new();
+            codegen::append_overlay_naked_asms(&mut external_text, program, cur_plan, blob);
             codegen::append_overlay_external_asms(&mut external_text, blob, external_asms);
             ovl_input.push_external_text(&external_text);
             let ovl_assembled =
@@ -1898,6 +1905,7 @@ fn link_overlays(
                 let mut ovl_input = asm::AssemblyInput::new();
                 ovl_input.push_items(&ovl_aliased_items);
                 let mut external_text = String::new();
+                codegen::append_overlay_naked_asms(&mut external_text, program, plan, blob);
                 codegen::append_overlay_external_asms(&mut external_text, blob, external_asms);
                 ovl_input.push_external_text(&external_text);
                 let ovl_asm = ovl_input.listing().to_string();

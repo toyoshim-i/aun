@@ -1282,7 +1282,9 @@ pub fn emit_z80_lir_with_overlays(
         func::emit_function(&env, func, &mut runtime_needs, &mut asm)?;
     }
 
-    // Emit resident `#[naked]` asm-bodied functions (#177).
+    // Emit only tiny SMC forwarding-stub `#[naked]` methods into LIR so
+    // `collapse_smc_forwarding_stubs` can fold them; all other `#[naked]` bodies
+    // are appended as opaque raw assembly after LIR optimization (#295).
     let overlay_owner_states: HashSet<(u32, u8)> = plan
         .blobs
         .iter()
@@ -1299,7 +1301,7 @@ pub fn emit_z80_lir_with_overlays(
         let in_overlay = ef
             .owner_state
             .is_some_and(|st| overlay_owner_states.contains(&st));
-        if !in_overlay {
+        if !in_overlay && is_inline_smc_naked_stub(program, eid, body) {
             emit_naked_asm_body(&mut asm, program, ef, body);
         }
     }
@@ -1741,8 +1743,9 @@ pub fn emit_overlay_blob_z80_lir(
         let mut blob_naked: Vec<(u32, &aun_ir::NakedAsmBody)> = program
             .naked_bodies
             .iter()
-            .filter(|&(&eid, _)| {
+            .filter(|&(&eid, body)| {
                 program.externs[eid as usize].owner_state == Some((blob.machine_id, blob.state_id))
+                    && is_inline_smc_naked_stub(program, eid, body)
             })
             .map(|(&id, b)| (id, b))
             .collect();
@@ -2136,6 +2139,144 @@ pub fn emit_overlay_z80_lir(
     }
 
     Ok(asm)
+}
+
+/// Returns `true` only for tiny non-public `#[naked]` SMC state-method stubs (`<= 4` lines)
+/// that `collapse_smc_forwarding_stubs` may fold into a direct table target. All other
+/// `#[naked]` bodies bypass the LIR optimization pipeline as opaque raw assembly (#295).
+fn is_inline_smc_naked_stub(program: &IrProgram, eid: u32, body: &aun_ir::NakedAsmBody) -> bool {
+    if body.is_pub || body.export_name.is_some() || body.template.lines().count() > 4 {
+        return false;
+    }
+    program
+        .naked_state_methods
+        .iter()
+        .any(|((mid, _), st_map)| {
+            program.machines.get(*mid as usize).is_some_and(|m| m.smc)
+                && st_map.values().any(|&v| v == eid)
+        })
+}
+
+fn format_naked_asm_body_text(
+    out: &mut String,
+    program: &IrProgram,
+    ef: &aun_ir::IrExternFn,
+    body: &aun_ir::NakedAsmBody,
+) {
+    let sym = body
+        .export_name
+        .clone()
+        .unwrap_or_else(|| z80_sym(&ef.name));
+    out.push('\n');
+    out.push_str(&sym);
+    out.push_str(":\n");
+    let expanded = inst::expand_asm_template_for_program(program, &sym, 0, &body.template);
+    if expanded.contains('\n') {
+        for line in expanded.lines() {
+            let t = line.trim();
+            if t.is_empty() {
+                continue;
+            }
+            if t.ends_with(':') && !t.starts_with(';') {
+                out.push_str(t);
+                out.push('\n');
+            } else {
+                out.push_str("    ");
+                out.push_str(t);
+                out.push('\n');
+            }
+        }
+    } else {
+        for line in expanded.split(';') {
+            let t = line.trim();
+            if !t.is_empty() {
+                out.push_str("    ");
+                out.push_str(t);
+                out.push('\n');
+            }
+        }
+    }
+}
+
+/// Appends opaque raw assembly for all primary-blob `#[naked]` functions belonging to `blob`
+/// after LIR optimization passes (#295).
+pub(crate) fn append_overlay_naked_asms(
+    out: &mut String,
+    program: &IrProgram,
+    plan: &OverlayPlan,
+    blob: &LoadOpSpec,
+) {
+    if !plan.is_primary_blob(blob.blob_id as usize) {
+        return;
+    }
+    let mut blob_naked: Vec<(u32, &aun_ir::NakedAsmBody)> = program
+        .naked_bodies
+        .iter()
+        .filter(|&(&eid, body)| {
+            program.externs[eid as usize].owner_state == Some((blob.machine_id, blob.state_id))
+                && !is_inline_smc_naked_stub(program, eid, body)
+        })
+        .map(|(&id, b)| (id, b))
+        .collect();
+    blob_naked.sort_by_key(|(id, _)| *id);
+    for (eid, body) in blob_naked {
+        format_naked_asm_body_text(out, program, &program.externs[eid as usize], body);
+    }
+}
+
+/// Appends opaque raw assembly for all resident `#[naked]` functions after LIR optimization (#295).
+pub(crate) fn append_resident_naked_asms(
+    out: &mut String,
+    program: &IrProgram,
+    plan: &OverlayPlan,
+) {
+    let overlay_owner_states: HashSet<(u32, u8)> = plan
+        .blobs
+        .iter()
+        .map(|b| (b.machine_id, b.state_id))
+        .collect();
+    let mut sorted_naked: Vec<(u32, &aun_ir::NakedAsmBody)> = program
+        .naked_bodies
+        .iter()
+        .filter(|&(&eid, body)| {
+            let ef = &program.externs[eid as usize];
+            let in_overlay = ef
+                .owner_state
+                .is_some_and(|st| overlay_owner_states.contains(&st));
+            !in_overlay && !is_inline_smc_naked_stub(program, eid, body)
+        })
+        .map(|(&id, b)| (id, b))
+        .collect();
+    sorted_naked.sort_by_key(|(id, _)| *id);
+    if sorted_naked.is_empty() {
+        return;
+    }
+    out.push_str("\n        .area _CODE\n");
+    for (eid, body) in sorted_naked {
+        format_naked_asm_body_text(out, program, &program.externs[eid as usize], body);
+    }
+}
+
+/// Appends opaque `#[naked]` `LirItem`s after peephole optimization for sdasz80 output (#295).
+pub(crate) fn append_resident_naked_lir_items(
+    items: &mut Vec<crate::lir::LirItem>,
+    program: &IrProgram,
+) {
+    let mut sorted_naked: Vec<(u32, &aun_ir::NakedAsmBody)> = program
+        .naked_bodies
+        .iter()
+        .filter(|&(&eid, body)| !is_inline_smc_naked_stub(program, eid, body))
+        .map(|(&id, b)| (id, b))
+        .collect();
+    sorted_naked.sort_by_key(|(id, _)| *id);
+    if sorted_naked.is_empty() {
+        return;
+    }
+    let mut tmp = LirEmission::new();
+    for (eid, body) in sorted_naked {
+        emit_naked_asm_body(&mut tmp, program, &program.externs[eid as usize], body);
+    }
+    items.extend(tmp.into_lines().into_iter().map(|l| l.item));
 }
 
 fn emit_naked_asm_body(

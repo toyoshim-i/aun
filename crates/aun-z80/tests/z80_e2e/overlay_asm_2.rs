@@ -2377,3 +2377,61 @@ fn z80_e2e_issue294_naked_overlay_stays_in_primary_and_spills_aun_fn() {
         primary_ov.bin.len()
     );
 }
+
+#[test]
+fn z80_e2e_issue295_naked_body_bypasses_lir_optimizers() {
+    // Regression test for #295: #[naked] function bodies must bypass peephole, outliner,
+    // superopt, and jp->jr relaxation (appended as opaque raw assembly like external .s files).
+    // Here we emit repeated `ld a, #0` + `jp .done` sequences that peephole/outliner/relax
+    // would otherwise rewrite or spend quadratic time scanning.
+    let mut body = String::new();
+    for i in 0..40 {
+        body.push_str(&format!(
+            "    ld a, #0\n    ld b, #0\n    ld c, #0\n    inc a\n    inc b\n    inc c\n    jp __bn_l{i}\n__bn_l{i}:\n"
+        ));
+    }
+    body.push_str("    ld hl, #0x1234\n    ret\n");
+    let src = format!(
+        r#"
+        target t : z80 {{}}
+
+        #[naked]
+        fn big_naked() -> u16 in HL clobbers(A, B, C) {{
+            asm!("{body}");
+        }}
+
+        pub fn main() -> u16 {{
+            big_naked()
+        }}
+    "#
+    );
+    let prog = aun_front::compile_str(0, &src).expect("front compile #295");
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("z80 compile #295");
+
+    // Peephole must NOT have rewritten `ld a, #0` -> `xor a` inside #[naked],
+    // outliner must NOT have created `__aun_out_` calls from #[naked],
+    // and relax_jp_to_jr must NOT have rewritten `jp __bn_l0` -> `jr __bn_l0`.
+    assert!(
+        out.asm_listing.contains("ld a, #0"),
+        "issue #295: #[naked] body must not be rewritten by peephole:\n{}",
+        out.asm_listing
+    );
+    assert!(
+        out.asm_listing.contains("jp __bn_l0"),
+        "issue #295: #[naked] body must not be rewritten by relax_jp_to_jr:\n{}",
+        out.asm_listing
+    );
+    assert!(
+        !out.asm_listing.contains("__aun_out_"),
+        "issue #295: #[naked] body must not be processed by outliner:\n{}",
+        out.asm_listing
+    );
+
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["main"], 0, 50_000);
+    assert_eq!(cpu.hl(), 0x1234);
+}
