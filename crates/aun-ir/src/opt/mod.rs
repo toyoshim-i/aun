@@ -508,10 +508,15 @@ pub fn optimize_function_ssa_with_config(func: &mut IrFunction, cfg: &OptConfig)
             break;
         }
     }
-    if cfg.unroll_small_loops && crate::loop_opt::unroll_small_constant_loops(func) {
-        let _ = crate::sccp::sccp(func);
-        let _ = crate::gvn::gvn(func);
-        let _ = dce(func);
+    if cfg.unroll_small_loops {
+        for _ in 0..4 {
+            if !crate::loop_opt::unroll_small_constant_loops(func) {
+                break;
+            }
+            let _ = crate::sccp::sccp(func);
+            let _ = crate::gvn::gvn(func);
+            let _ = dce(func);
+        }
     }
     crate::ssa::destruct_ssa_with_options(
         func,

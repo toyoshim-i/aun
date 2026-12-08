@@ -1,15 +1,18 @@
-//! Small constant-trip single-block SSA inner loop unrolling (#299).
+//! Small constant-trip SSA inner loop unrolling (#299, #300).
 //!
-//! Unrolls tiny call-free constant-trip inner loops (`0..N` with exact divisor `U in {5, 4, 2}`)
-//! in Pruned SSA form so loop-carried state shifts (e.g. `e2 = e1; e1 = next` in Sigma-Delta
-//! modulation or `ic1`/`ic2` in SVF) eliminate register-swap `mov`s and amortize the loop
-//! branch 2x-5x with zero epilogue code.
+//! Unrolls tiny call-free constant-trip inner loops (`0..N`) in Pruned SSA form:
+//! - Full unrolling (`factor = N`) for tiny `2..=8` loops that index a local array
+//!   (e.g. `for j in 0..8 { h[j] = ... }` around FDN Hadamard), turning dynamic indices
+//!   into constants so `sroa_local_arrays` promotes `h: [i32; 8]` into 8 scalar registers.
+//! - Partial exact-divisor unrolling (`U in {5, 4, 2}` where `U | N`) for single-block
+//!   and small multi-block (`<= 5` blocks, single latch) inner loops (e.g. SDM `0..25`
+//!   5x unroll and SVF `0..32` 2x unroll), eliminating phi-swap `mov`s with zero epilogue.
 
 use crate::cfg::Cfg;
-use crate::{BlockId, IrBinOp, IrFunction, IrInst, Terminator, ValueId};
+use crate::{BasicBlock, BlockId, IrBinOp, IrFunction, IrInst, Terminator, ValueId};
 use std::collections::{HashMap, HashSet};
 
-/// Unrolls eligible small constant-trip single-block inner loops in SSA form.
+/// Unrolls eligible small constant-trip inner loops in SSA form.
 /// Returns `true` if any loop was unrolled.
 pub fn unroll_small_constant_loops(func: &mut IrFunction) -> bool {
     let cfg = Cfg::build(func);
@@ -18,67 +21,147 @@ pub fn unroll_small_constant_loops(func: &mut IrFunction) -> bool {
         id_to_idx.insert(bb.id, i);
     }
 
-    // Collect integer constants defined anywhere in `func` (valid in SSA).
+    // Collect integer constants and local-array `AddrLocal` values in SSA.
     let mut const_ints: HashMap<ValueId, i64> = HashMap::new();
+    let mut local_arr_ptrs: HashSet<ValueId> = HashSet::new();
     for bb in &func.blocks {
         for inst in &bb.insts {
-            if let IrInst::ConstInt { dst, val, .. } = inst {
-                const_ints.insert(*dst, *val);
+            match inst {
+                IrInst::ConstInt { dst, val, .. } => {
+                    const_ints.insert(*dst, *val);
+                }
+                IrInst::AddrLocal { dst, slot } => {
+                    if let Some(loc) = func.locals.get(*slot as usize)
+                        && matches!(loc.ty, crate::IrType::Array { .. })
+                    {
+                        local_arr_ptrs.insert(*dst);
+                    }
+                }
+                _ => {}
             }
         }
     }
 
-    let mut unrolled_any = false;
     let loops = cfg.natural_loops().to_vec();
+    let mut all_headers: HashSet<BlockId> = HashSet::new();
+    for nl in &loops {
+        all_headers.insert(nl.header);
+    }
+
+    let mut unrolled_any = false;
     for nl in loops {
-        if nl.body.len() != 2 {
+        if nl.body.len() < 2 || nl.body.len() > 5 {
             continue;
         }
         let header_id = nl.header;
-        let body_id = nl.latch;
-        if header_id == body_id {
+        let latch_id = nl.latch;
+        if header_id == latch_id {
             continue;
         }
-        let (Some(&h_idx), Some(&b_idx)) = (id_to_idx.get(&header_id), id_to_idx.get(&body_id))
-        else {
+        // Only innermost loops (no nested loop header inside `nl.body \ {header}`).
+        if nl
+            .body
+            .iter()
+            .any(|&b| b != header_id && all_headers.contains(&b))
+        {
+            continue;
+        }
+        let Some(&h_idx) = id_to_idx.get(&header_id) else {
             continue;
         };
 
-        // Header must have exactly 2 reachable preds: one preheader outside loop, one latch (`body_id`).
+        // Header must have exactly 2 reachable preds: preheader outside loop + single `latch_id`.
         let h_preds = cfg.reachable_preds(header_id);
-        if h_preds.len() != 2 || !h_preds.contains(&body_id) {
+        if h_preds.len() != 2 || !h_preds.contains(&latch_id) {
             continue;
         }
-        let pre_id = if h_preds[0] == body_id {
+        let pre_id = if h_preds[0] == latch_id {
             h_preds[1]
         } else {
             h_preds[0]
         };
 
-        // Body must have only `header_id` as predecessor and end in `Goto(header_id)`.
-        let b_preds = cfg.reachable_preds(body_id);
-        if b_preds.len() != 1 || b_preds[0] != header_id {
-            continue;
-        }
-        if !matches!(func.blocks[b_idx].term, Terminator::Goto(t) if t == header_id) {
-            continue;
-        }
-
-        // Header must end in `Branch { cond, then_bb: body_id, else_bb: exit_id }`.
+        // Header must end in `Branch { cond, then_bb: entry_body, else_bb: exit_id }`.
         let Terminator::Branch {
             cond,
-            then_bb,
-            else_bb,
+            then_bb: body_entry_id,
+            else_bb: exit_id,
         } = func.blocks[h_idx].term
         else {
             continue;
         };
-        if then_bb != body_id || nl.body.contains(&else_bb) {
+        if !nl.body.contains(&body_entry_id)
+            || body_entry_id == header_id
+            || nl.body.contains(&exit_id)
+        {
             continue;
         }
 
-        // Collect header Phis and non-Phi defs; ensure no non-Phi header def is used inside body.
-        let mut phis: Vec<(ValueId, ValueId, ValueId)> = Vec::new(); // (phi_dst, init_v, back_v)
+        // Verify latch ends in `Goto(header_id)` and all other body blocks stay strictly inside
+        // `nl.body \ {header_id}` with no outside exits or extra back-edges.
+        let body_ids: Vec<BlockId> = {
+            let mut v = vec![body_entry_id];
+            for &b in &nl.body {
+                if b != header_id && b != body_entry_id {
+                    v.push(b);
+                }
+            }
+            v
+        };
+        let mut topology_ok = true;
+        for &bid in &body_ids {
+            let Some(&b_idx) = id_to_idx.get(&bid) else {
+                topology_ok = false;
+                break;
+            };
+            // No outside predecessors into non-header body blocks.
+            for p in cfg.reachable_preds(bid) {
+                if !nl.body.contains(&p) {
+                    topology_ok = false;
+                    break;
+                }
+            }
+            if !topology_ok {
+                break;
+            }
+            if bid == latch_id {
+                if !matches!(func.blocks[b_idx].term, Terminator::Goto(t) if t == header_id) {
+                    topology_ok = false;
+                    break;
+                }
+            } else {
+                match func.blocks[b_idx].term {
+                    Terminator::Goto(t) => {
+                        if !nl.body.contains(&t) || t == header_id {
+                            topology_ok = false;
+                            break;
+                        }
+                    }
+                    Terminator::Branch {
+                        then_bb, else_bb, ..
+                    } => {
+                        if !nl.body.contains(&then_bb)
+                            || !nl.body.contains(&else_bb)
+                            || then_bb == header_id
+                            || else_bb == header_id
+                        {
+                            topology_ok = false;
+                            break;
+                        }
+                    }
+                    Terminator::Return(_) | Terminator::Unreachable => {
+                        topology_ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if !topology_ok {
+            continue;
+        }
+
+        // Collect header Phis and verify `cond` is `iv_phi < trip_n` with `iv_init == 0`.
+        let mut phis: Vec<(ValueId, ValueId, ValueId)> = Vec::new();
         let mut header_non_phi_defs: HashSet<ValueId> = HashSet::new();
         let mut cond_cmp: Option<(ValueId, i64)> = None;
         let mut header_ok = true;
@@ -90,7 +173,7 @@ pub fn unroll_small_constant_loops(func: &mut IrFunction) -> bool {
                     for &(p, v) in incoming {
                         if p == pre_id {
                             init_v = Some(v);
-                        } else if p == body_id {
+                        } else if p == latch_id {
                             back_v = Some(v);
                         }
                     }
@@ -128,7 +211,7 @@ pub fn unroll_small_constant_loops(func: &mut IrFunction) -> bool {
         let Some((iv_phi, trip_n)) = cond_cmp else {
             continue;
         };
-        if !(4..=256).contains(&trip_n) {
+        if !(2..=256).contains(&trip_n) {
             continue;
         }
         let Some(&(_, iv_init, iv_back)) = phis.iter().find(|&&(d, _, _)| d == iv_phi) else {
@@ -138,71 +221,80 @@ pub fn unroll_small_constant_loops(func: &mut IrFunction) -> bool {
             continue;
         }
 
-        // Verify `iv_back` is `iv_phi + 1` in `body`, and check body eligibility.
-        let body_insts = &func.blocks[b_idx].insts;
-        if body_insts.is_empty() || body_insts.len() > 24 {
-            continue;
-        }
+        // Inspect all body blocks: no calls/asm/traps, count insts, detect `iv_phi + 1` and local array indexing.
+        let mut total_body_insts = 0usize;
         let mut body_defs: HashSet<ValueId> = HashSet::new();
         let mut iv_step_ok = false;
+        let mut indexes_local_array = false;
         let mut body_ok = true;
-        for inst in body_insts {
-            match inst {
-                IrInst::Phi { .. }
-                | IrInst::Call { .. }
-                | IrInst::ExternCall { .. }
-                | IrInst::CallIndirect { .. }
-                | IrInst::InlineAsm { .. }
-                | IrInst::StateDispatch { .. }
-                | IrInst::StateTransition { .. }
-                | IrInst::Assert { .. }
-                | IrInst::Check { .. }
-                | IrInst::Panic { .. }
-                | IrInst::PoolAlloc { .. }
-                | IrInst::PoolFree { .. }
-                | IrInst::QueuePush { .. }
-                | IrInst::QueuePop { .. }
-                | IrInst::BankEnter { .. }
-                | IrInst::BankExit { .. } => {
-                    body_ok = false;
-                    break;
-                }
-                IrInst::BinOp {
-                    dst,
-                    op: IrBinOp::Add,
-                    lhs,
-                    rhs,
-                    ..
-                } if *dst == iv_back => {
-                    if (*lhs == iv_phi && const_ints.get(rhs).copied() == Some(1))
-                        || (*rhs == iv_phi && const_ints.get(lhs).copied() == Some(1))
-                    {
-                        iv_step_ok = true;
+        for &bid in &body_ids {
+            let b_idx = id_to_idx[&bid];
+            total_body_insts += func.blocks[b_idx].insts.len();
+            for inst in &func.blocks[b_idx].insts {
+                match inst {
+                    IrInst::Call { .. }
+                    | IrInst::ExternCall { .. }
+                    | IrInst::CallIndirect { .. }
+                    | IrInst::InlineAsm { .. }
+                    | IrInst::StateDispatch { .. }
+                    | IrInst::StateTransition { .. }
+                    | IrInst::Assert { .. }
+                    | IrInst::Check { .. }
+                    | IrInst::Panic { .. }
+                    | IrInst::PoolAlloc { .. }
+                    | IrInst::PoolFree { .. }
+                    | IrInst::QueuePush { .. }
+                    | IrInst::QueuePop { .. }
+                    | IrInst::BankEnter { .. }
+                    | IrInst::BankExit { .. } => {
+                        body_ok = false;
+                        break;
                     }
+                    IrInst::IndexAddr { base, .. } => {
+                        if local_arr_ptrs.contains(base) {
+                            indexes_local_array = true;
+                        }
+                    }
+                    IrInst::BinOp {
+                        dst,
+                        op: IrBinOp::Add,
+                        lhs,
+                        rhs,
+                        ..
+                    } if *dst == iv_back => {
+                        if (*lhs == iv_phi && const_ints.get(rhs).copied() == Some(1))
+                            || (*rhs == iv_phi && const_ints.get(lhs).copied() == Some(1))
+                        {
+                            iv_step_ok = true;
+                        }
+                    }
+                    _ => {}
                 }
-                _ => {}
-            }
-            if let Some(d) = inst.dst() {
-                body_defs.insert(d);
-            }
-            inst.for_each_use(|u| {
-                if header_non_phi_defs.contains(&u) {
-                    body_ok = false;
+                if let Some(d) = inst.dst() {
+                    body_defs.insert(d);
                 }
-            });
+                inst.for_each_use(|u| {
+                    if header_non_phi_defs.contains(&u) {
+                        body_ok = false;
+                    }
+                });
+            }
+            if !body_ok {
+                break;
+            }
         }
-        if !body_ok || !iv_step_ok {
+        if !body_ok || !iv_step_ok || total_body_insts == 0 || total_body_insts > 24 {
             continue;
         }
 
-        // Ensure no body-defined value escapes outside the loop (except via header Phis).
+        // Ensure no body-defined value escapes outside `nl.body` (except via header Phis).
         let mut escapes = false;
-        for (bi, bb) in func.blocks.iter().enumerate() {
-            if bi == b_idx {
+        for bb in &func.blocks {
+            if nl.body.contains(&bb.id) && bb.id != header_id {
                 continue;
             }
             for inst in &bb.insts {
-                if bi == h_idx && matches!(inst, IrInst::Phi { .. }) {
+                if bb.id == header_id && matches!(inst, IrInst::Phi { .. }) {
                     continue;
                 }
                 inst.for_each_use(|u| {
@@ -225,67 +317,198 @@ pub fn unroll_small_constant_loops(func: &mut IrFunction) -> bool {
         }
 
         // Choose exact divisor unroll factor `U` (zero epilogue required).
-        let n_len = body_insts.len();
-        let factor: usize = if trip_n % 5 == 0 && trip_n >= 10 && n_len <= 18 {
+        let factor: usize = if indexes_local_array && trip_n <= 8 && total_body_insts <= 20 {
+            // Full unroll of tiny 2..=8 local-array loops unlocks whole-function SROA (#300).
+            trip_n as usize
+        } else if trip_n % 5 == 0 && trip_n >= 10 && total_body_insts <= 20 {
             5
-        } else if trip_n % 4 == 0 && trip_n >= 8 && n_len <= 14 {
+        } else if trip_n % 4 == 0 && trip_n >= 8 && total_body_insts <= 14 {
             4
-        } else if trip_n % 2 == 0 && trip_n >= 4 && n_len <= 24 {
+        } else if trip_n % 2 == 0 && trip_n >= 4 && total_body_insts <= 24 {
             2
         } else {
             continue;
         };
 
-        // Perform exact `factor`-way unrolling of `body_insts`.
-        let orig_body = func.blocks[b_idx].insts.clone();
-        let mut next_val = func.next_val;
-        let mut new_body = Vec::with_capacity(orig_body.len() * factor);
-        let mut cur_phi: HashMap<ValueId, ValueId> = phis.iter().map(|&(d, _, _)| (d, d)).collect();
+        if body_ids.len() == 1 {
+            // Fast path: single-block body (inline copies directly into `body_entry_id`).
+            let b_idx = id_to_idx[&body_entry_id];
+            let orig_body = func.blocks[b_idx].insts.clone();
+            let mut next_val = func.next_val;
+            let mut new_body = Vec::with_capacity(orig_body.len() * factor);
+            let mut cur_phi: HashMap<ValueId, ValueId> =
+                phis.iter().map(|&(d, _, _)| (d, d)).collect();
 
-        for copy_k in 0..factor {
-            let mut vmap: HashMap<ValueId, ValueId> = cur_phi.clone();
-            for inst in &orig_body {
-                let mut cloned = inst.clone();
-                if copy_k > 0 || !vmap.is_empty() {
+            for copy_k in 0..factor {
+                let mut vmap: HashMap<ValueId, ValueId> = cur_phi.clone();
+                for inst in &orig_body {
+                    let mut cloned = inst.clone();
                     cloned.for_each_use_mut(|v| {
                         if let Some(&mapped) = vmap.get(v) {
                             *v = mapped;
                         }
                     });
+                    if copy_k > 0
+                        && let Some(d_ref) = cloned.dst_mut()
+                    {
+                        let old_d = *d_ref;
+                        let new_d = next_val;
+                        next_val += 1;
+                        *d_ref = new_d;
+                        vmap.insert(old_d, new_d);
+                    }
+                    new_body.push(cloned);
                 }
-                if copy_k > 0
-                    && let Some(d_ref) = cloned.dst_mut()
-                {
-                    let old_d = *d_ref;
-                    let new_d = next_val;
-                    next_val += 1;
-                    *d_ref = new_d;
-                    vmap.insert(old_d, new_d);
-                }
-                new_body.push(cloned);
+                cur_phi = phis
+                    .iter()
+                    .map(|&(phi_dst, _, back_v)| {
+                        (phi_dst, vmap.get(&back_v).copied().unwrap_or(back_v))
+                    })
+                    .collect();
             }
-            let mut next_phi = HashMap::with_capacity(phis.len());
-            for &(phi_dst, _, back_v) in &phis {
-                let mapped = vmap.get(&back_v).copied().unwrap_or(back_v);
-                next_phi.insert(phi_dst, mapped);
-            }
-            cur_phi = next_phi;
-        }
 
-        func.blocks[b_idx].insts = new_body;
-        func.next_val = next_val;
-        for inst in &mut func.blocks[h_idx].insts {
-            if let IrInst::Phi { dst, incoming, .. } = inst
-                && let Some(&final_v) = cur_phi.get(dst)
-            {
-                for (pred, val) in incoming {
-                    if *pred == body_id {
-                        *val = final_v;
+            func.blocks[b_idx].insts = new_body;
+            func.next_val = next_val;
+            for inst in &mut func.blocks[h_idx].insts {
+                if let IrInst::Phi { dst, incoming, .. } = inst
+                    && let Some(&final_v) = cur_phi.get(dst)
+                {
+                    for (pred, val) in incoming {
+                        if *pred == latch_id {
+                            *val = final_v;
+                        }
+                    }
+                }
+            }
+        } else {
+            // Multi-block single-latch body: clone `body_ids` for copies `1..factor`, chaining
+            // copy `k`'s latch -> copy `k+1`'s entry and final latch -> `header_id`.
+            let orig_blocks: Vec<BasicBlock> = body_ids
+                .iter()
+                .map(|bid| func.blocks[id_to_idx[bid]].clone())
+                .collect();
+            let mut next_bb_id = func.blocks.iter().map(|b| b.id).max().unwrap_or(0) + 1;
+            let mut next_val = func.next_val;
+
+            // Pre-allocate block IDs for copies 1..factor so copy k's latch knows copy k+1's entry.
+            let mut copy_bb_maps: Vec<HashMap<BlockId, BlockId>> = Vec::with_capacity(factor);
+            let map0: HashMap<BlockId, BlockId> = body_ids.iter().map(|&b| (b, b)).collect();
+            copy_bb_maps.push(map0);
+            for _ in 1..factor {
+                let mut m = HashMap::with_capacity(body_ids.len());
+                for &bid in &body_ids {
+                    m.insert(bid, next_bb_id);
+                    next_bb_id += 1;
+                }
+                copy_bb_maps.push(m);
+            }
+
+            let mut cur_phi: HashMap<ValueId, ValueId> =
+                phis.iter().map(|&(d, _, _)| (d, d)).collect();
+            let mut extra_blocks: Vec<BasicBlock> =
+                Vec::with_capacity(body_ids.len() * (factor - 1));
+
+            for copy_k in 0..factor {
+                let mut vmap: HashMap<ValueId, ValueId> = cur_phi.clone();
+                // Pre-allocate ValueIds for all defs in this copy (handles internal Phis cleanly).
+                if copy_k > 0 {
+                    for ob in &orig_blocks {
+                        for inst in &ob.insts {
+                            if let Some(old_d) = inst.dst() {
+                                let new_d = next_val;
+                                next_val += 1;
+                                vmap.insert(old_d, new_d);
+                            }
+                        }
+                    }
+                }
+                let bmap = &copy_bb_maps[copy_k];
+                let next_entry = if copy_k + 1 < factor {
+                    copy_bb_maps[copy_k + 1][&body_entry_id]
+                } else {
+                    header_id
+                };
+
+                for ob in &orig_blocks {
+                    let mut nb = ob.clone();
+                    nb.id = bmap[&ob.id];
+                    for inst in &mut nb.insts {
+                        if let IrInst::Phi { incoming, .. } = inst {
+                            for (pred, val) in incoming {
+                                if let Some(&np) = bmap.get(pred) {
+                                    *pred = np;
+                                }
+                                if let Some(&nv) = vmap.get(val) {
+                                    *val = nv;
+                                }
+                            }
+                        } else {
+                            inst.for_each_use_mut(|v| {
+                                if let Some(&nv) = vmap.get(v) {
+                                    *v = nv;
+                                }
+                            });
+                        }
+                        if copy_k > 0
+                            && let Some(d_ref) = inst.dst_mut()
+                        {
+                            *d_ref = vmap[d_ref];
+                        }
+                    }
+                    nb.term = if ob.id == latch_id {
+                        Terminator::Goto(next_entry)
+                    } else {
+                        match nb.term {
+                            Terminator::Goto(t) => Terminator::Goto(bmap[&t]),
+                            Terminator::Branch {
+                                cond,
+                                then_bb,
+                                else_bb,
+                            } => Terminator::Branch {
+                                cond: vmap.get(&cond).copied().unwrap_or(cond),
+                                then_bb: bmap[&then_bb],
+                                else_bb: bmap[&else_bb],
+                            },
+                            other => other,
+                        }
+                    };
+                    if copy_k == 0 {
+                        let idx = id_to_idx[&ob.id];
+                        func.blocks[idx] = nb;
+                    } else {
+                        extra_blocks.push(nb);
+                    }
+                }
+
+                cur_phi = phis
+                    .iter()
+                    .map(|&(phi_dst, _, back_v)| {
+                        (phi_dst, vmap.get(&back_v).copied().unwrap_or(back_v))
+                    })
+                    .collect();
+            }
+
+            let final_latch = copy_bb_maps[factor - 1][&latch_id];
+            func.blocks.extend(extra_blocks);
+            func.next_val = next_val;
+            for inst in &mut func.blocks[h_idx].insts {
+                if let IrInst::Phi { dst, incoming, .. } = inst
+                    && let Some(&final_v) = cur_phi.get(dst)
+                {
+                    for (pred, val) in incoming {
+                        if *pred == latch_id {
+                            *pred = final_latch;
+                            *val = final_v;
+                        }
                     }
                 }
             }
         }
+
         unrolled_any = true;
+        // Re-running on a second loop in the same function would see stale `id_to_idx` after
+        // `func.blocks.extend`; break so the caller's outer loop / next pass handles any others.
+        break;
     }
 
     unrolled_any

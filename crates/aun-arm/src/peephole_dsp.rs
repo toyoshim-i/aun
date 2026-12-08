@@ -890,95 +890,126 @@ pub(crate) fn rotate_countup_loops_arm(asm: &str) -> String {
     let mut out: Vec<String> = Vec::with_capacity(n);
     let mut i = 0usize;
     while i < n {
-        if i + 5 < n
-            && let Some(rx) = parse_mov_zero(&lines[i])
-            && let Some(hdr_lbl) = lines[i + 1].trim().strip_suffix(':')
+        // Match `L_hdr: [0..=4 leading phi movs not touching rX] cmp rX, #N; bhs/bge L_exit; L_body: ...`
+        // where `movs/movw rX, #0` appears in the immediately preceding preheader block (#299, #300).
+        if let Some(hdr_lbl) = lines[i].trim().strip_suffix(':')
             && ref_counts.get(hdr_lbl).copied().unwrap_or(0) == 1
-            && let Some((cmp_r, trip)) = parse_cmp_imm(&lines[i + 2])
-            && cmp_r == rx
-            && (1..=65535).contains(&trip)
-            && let Some((br_mn, exit_lbl)) = lines[i + 3].trim().split_once(' ')
-            && matches!(br_mn, "bhs" | "bge")
-            && let Some(body_lbl) = lines[i + 4].trim().strip_suffix(':')
         {
-            let exit_lbl = exit_lbl.trim();
-            // Find the single back-edge `b hdr_lbl` followed by `exit_lbl:`.
-            let mut back_idx = None;
-            let mut scan = i + 5;
-            while scan < n {
-                let st = lines[scan].trim();
-                if st == format!("b {hdr_lbl}") {
-                    if scan + 1 < n && lines[scan + 1].trim().strip_suffix(':') == Some(exit_lbl) {
-                        back_idx = Some(scan);
-                    }
-                    break;
-                }
-                if st.strip_suffix(':') == Some(exit_lbl) {
-                    break;
-                }
-                scan += 1;
+            // Skip up to 4 leading `mov` phi copies at the top of `L_hdr:`.
+            let mut cmp_i = i + 1;
+            while cmp_i < n && cmp_i < i + 5 && lines[cmp_i].trim().starts_with("mov ") {
+                cmp_i += 1;
             }
-            if let Some(b_idx) = back_idx {
-                // Walk backward over trailing `mov` phi copies before `b hdr_lbl`.
-                let mut k = b_idx;
-                while k > i + 5 && lines[k - 1].trim().starts_with("mov ") {
-                    k -= 1;
+            if cmp_i + 2 < n
+                && let Some((rx, trip)) = parse_cmp_imm(&lines[cmp_i])
+                && (1..=65535).contains(&trip)
+                && let Some((br_mn, exit_lbl)) = lines[cmp_i + 1].trim().split_once(' ')
+                && matches!(br_mn, "bhs" | "bge")
+                && let Some(body_lbl) = lines[cmp_i + 2].trim().strip_suffix(':')
+                && !lines[i + 1..cmp_i].iter().any(|l| mentions_reg(l, rx))
+            {
+                let exit_lbl = exit_lbl.trim();
+                // Look back in `out` (current preheader BB) for `movs/movw rx, #0`.
+                let mut init_out_idx = None;
+                let mut bscan = out.len();
+                while bscan > 0 && out.len() - bscan <= 8 {
+                    bscan -= 1;
+                    let ot = out[bscan].trim();
+                    if ot.ends_with(':') || ot.starts_with('b') || ot.starts_with("pop") {
+                        break;
+                    }
+                    if parse_mov_zero(ot) == Some(rx) {
+                        init_out_idx = Some(bscan);
+                        break;
+                    }
+                    if mentions_reg(ot, rx) {
+                        break;
+                    }
                 }
-                if k > i + 5
-                    && let Some((add_d, add_n)) = parse_add1(&lines[k - 1])
-                    && add_n == rx
-                {
-                    // Ensure `rx` is NEVER referenced inside `lines[i + 5..k - 1]` (loop body)
-                    // and `exit_lbl` doesn't depend on `rx` (i.e. `rx` is purely a trip counter).
-                    let body_uses_rx = lines[i + 5..k - 1].iter().any(|l| mentions_reg(l, rx));
-                    let mut saw_rx_copy = add_d == rx;
-                    let mut other_movs: Vec<String> = Vec::new();
-                    let mut ok = !body_uses_rx;
-                    if ok {
-                        for ml in &lines[k..b_idx] {
-                            if let Some(rest) = ml.trim().strip_prefix("mov ")
-                                && let Some((md, ms)) = rest.split_once(',')
+                if let Some(init_idx) = init_out_idx {
+                    let body_start = cmp_i + 3;
+                    let mut back_idx = None;
+                    let mut scan = body_start;
+                    while scan < n {
+                        let st = lines[scan].trim();
+                        if st == format!("b {hdr_lbl}") {
+                            if scan + 1 < n
+                                && lines[scan + 1].trim().strip_suffix(':') == Some(exit_lbl)
                             {
-                                let md = md.trim();
-                                let ms = ms.trim();
-                                if md == rx && ms == add_d && !saw_rx_copy {
-                                    saw_rx_copy = true;
-                                    continue;
+                                back_idx = Some(scan);
+                            }
+                            break;
+                        }
+                        if st.strip_suffix(':') == Some(exit_lbl) {
+                            break;
+                        }
+                        scan += 1;
+                    }
+                    if let Some(b_idx) = back_idx {
+                        let mut k = b_idx;
+                        while k > body_start && lines[k - 1].trim().starts_with("mov ") {
+                            k -= 1;
+                        }
+                        if k > body_start
+                            && let Some((add_d, add_n)) = parse_add1(&lines[k - 1])
+                            && add_n == rx
+                        {
+                            let body_uses_rx =
+                                lines[body_start..k - 1].iter().any(|l| mentions_reg(l, rx));
+                            let mut saw_rx_copy = add_d == rx;
+                            let mut other_movs: Vec<String> = Vec::new();
+                            let mut ok = !body_uses_rx;
+                            if ok {
+                                for ml in &lines[k..b_idx] {
+                                    if let Some(rest) = ml.trim().strip_prefix("mov ")
+                                        && let Some((md, ms)) = rest.split_once(',')
+                                    {
+                                        let md = md.trim();
+                                        let ms = ms.trim();
+                                        if md == rx && ms == add_d && !saw_rx_copy {
+                                            saw_rx_copy = true;
+                                            continue;
+                                        }
+                                        if md == rx
+                                            || ms == rx
+                                            || (add_d != rx && (md == add_d || ms == add_d))
+                                        {
+                                            ok = false;
+                                            break;
+                                        }
+                                        other_movs.push(ml.clone());
+                                    } else {
+                                        ok = false;
+                                        break;
+                                    }
                                 }
-                                if md == rx
-                                    || ms == rx
-                                    || (add_d != rx && (md == add_d || ms == add_d))
-                                {
-                                    ok = false;
-                                    break;
+                            }
+                            if ok && saw_rx_copy && is_reg_dead_after(&lines, b_idx + 1, rx, "") {
+                                out[init_idx] = if trip <= 255
+                                    && matches!(
+                                        rx,
+                                        "r0" | "r1" | "r2" | "r3" | "r4" | "r5" | "r6" | "r7"
+                                    ) {
+                                    format!("    movs {rx}, #{trip}")
+                                } else {
+                                    format!("    movw {rx}, #{trip}")
+                                };
+                                out.push(lines[cmp_i + 2].clone()); // body_lbl:
+                                for l in &lines[i + 1..cmp_i] {
+                                    out.push(l.clone());
                                 }
-                                other_movs.push(ml.clone());
-                            } else {
-                                ok = false;
-                                break;
+                                for l in &lines[body_start..k - 1] {
+                                    out.push(l.clone());
+                                }
+                                for ml in other_movs {
+                                    out.push(ml);
+                                }
+                                out.push(format!("    subs {rx}, {rx}, #1"));
+                                out.push(format!("    bne {body_lbl}"));
+                                i = b_idx + 1;
+                                continue;
                             }
                         }
-                    }
-                    // Also check `rx` is not live-out at `exit_lbl` (dead or overwritten before use).
-                    if ok && saw_rx_copy && is_reg_dead_after(&lines, b_idx + 1, rx, "") {
-                        if trip <= 255
-                            && matches!(rx, "r0" | "r1" | "r2" | "r3" | "r4" | "r5" | "r6" | "r7")
-                        {
-                            out.push(format!("    movs {rx}, #{trip}"));
-                        } else {
-                            out.push(format!("    movw {rx}, #{trip}"));
-                        }
-                        out.push(lines[i + 4].clone()); // body_lbl:
-                        for l in &lines[i + 5..k - 1] {
-                            out.push(l.clone());
-                        }
-                        for ml in other_movs {
-                            out.push(ml);
-                        }
-                        out.push(format!("    subs {rx}, {rx}, #1"));
-                        out.push(format!("    bne {body_lbl}"));
-                        i = b_idx + 1;
-                        continue;
                     }
                 }
             }

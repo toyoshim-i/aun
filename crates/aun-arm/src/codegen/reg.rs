@@ -526,4 +526,111 @@ impl<'a> Codegen<'a> {
         }
         deferred_index_addrs
     }
+
+    /// Collects single-use block-local constant shifts (`x << k` / `x >> k`, `1 <= k <= 31`)
+    /// whose sole use is as the LHS of a 32-bit `Sub(shift_dst, y)` in the same BB, so codegen
+    /// skips the shift and emits a single 1-cycle `rsb rD, rY, rX, lsl/lsr/asr #k` (#300).
+    pub(super) fn compute_deferred_rsb_shifts(
+        &self,
+        fid: u32,
+        insts: &[IrInst],
+        total_uses: &HashMap<ValueId, usize>,
+    ) -> HashMap<ValueId, (ValueId, &'static str, u32)> {
+        let mut out = HashMap::new();
+        for (idx_i, inst) in insts.iter().enumerate() {
+            let IrInst::BinOp {
+                dst: sh_dst,
+                op: op @ (IrBinOp::Shl | IrBinOp::Shr),
+                ty,
+                lhs,
+                rhs,
+                ..
+            } = inst
+            else {
+                continue;
+            };
+            if type_size(self.program, ty) != 4 {
+                continue;
+            }
+            let Some(&(k, _)) = self.fn_consts.get(rhs) else {
+                continue;
+            };
+            if !(1..=31).contains(&k) {
+                continue;
+            }
+            if total_uses.get(sh_dst).copied().unwrap_or(0) != 1 {
+                continue;
+            }
+            let sh_mn = match (op, ty) {
+                (IrBinOp::Shl, _) => "lsl",
+                (
+                    IrBinOp::Shr,
+                    aun_ir::IrType::Int(aun_ir::IntType::I32)
+                    | aun_ir::IrType::Fixed {
+                        base: aun_ir::IntType::I32,
+                        ..
+                    },
+                ) => "asr",
+                (IrBinOp::Shr, _) => "lsr",
+                _ => continue,
+            };
+            let mut sub_idx = None;
+            let mut bad = false;
+            for (j, later) in insts[idx_i + 1..].iter().enumerate() {
+                match later {
+                    IrInst::BinOp {
+                        op: IrBinOp::Sub,
+                        ty: sub_ty,
+                        lhs: s_lhs,
+                        rhs: s_rhs,
+                        ..
+                    } if *s_lhs == *sh_dst
+                        && *s_rhs != *sh_dst
+                        && type_size(self.program, sub_ty) == 4 =>
+                    {
+                        sub_idx = Some(idx_i + 1 + j);
+                    }
+                    other => {
+                        other.for_each_use(|u| {
+                            if u == *sh_dst {
+                                bad = true;
+                            }
+                        });
+                    }
+                }
+            }
+            let Some(u_i) = sub_idx else { continue };
+            if bad {
+                continue;
+            }
+            // Ensure `lhs` is not clobbered between `idx_i` and `u_i`.
+            let lhs_reg = self.fn_val_regs.get(lhs).copied();
+            let lhs_addr = self.layout.val_addrs.get(&(fid, *lhs)).copied();
+            let lhs_sz = u32::from(self.val_size(fid, *lhs));
+            let mut clobbered = false;
+            for mid in &insts[idx_i + 1..u_i] {
+                if let Some(d) = mid.dst() {
+                    let d_reg = self.fn_val_regs.get(&d).copied();
+                    if d_reg.is_some() && d_reg == lhs_reg {
+                        clobbered = true;
+                        break;
+                    }
+                    if lhs_reg.is_none()
+                        && let (Some(la), Some(da)) =
+                            (lhs_addr, self.layout.val_addrs.get(&(fid, d)).copied())
+                    {
+                        let dsz = u32::from(self.val_size(fid, d));
+                        if da < la + lhs_sz && la < da + dsz {
+                            clobbered = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !clobbered {
+                out.insert(*sh_dst, (*lhs, sh_mn, k));
+            }
+        }
+        out
+    }
 }

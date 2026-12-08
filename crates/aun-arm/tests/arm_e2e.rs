@@ -1468,3 +1468,124 @@ fn rp2350_e2e_issue301_core1_tst_ubfx_uxt_elision_and_hot_regalloc() {
     assert_eq!(vm.read32(0x2001_1B04), 0xEEEE);
     assert_eq!(vm.read32(0x2001_1B08), 0xFFFF);
 }
+
+#[test]
+fn rp2350_e2e_issue300_reverb_sroa_sdm_unroll_and_rsb() {
+    let src = r#"
+        target pico2 : arm(cortex_m33) {
+            space XipFlash @ 0x10000000..0x103FFFFF;
+            space SramData @ 0x20000000..0x2007FFFF;
+            space ScratchX @ 0x20080000..0x20080FFF;
+            stack Msp      @ 0x20081000..0x20081FFF;
+        }
+
+        static IN_TAP: [i32; 8] = [1i32, 2i32, 3i32, 4i32, 5i32, 6i32, 7i32, 8i32];
+        static mut OUT: [u32; 8] @ 0x20011C00;
+
+        // Item 1: `h: [i32; 8]` populated & consumed by `0..8` loops around unrolled Hadamard.
+        #[inline(never)]
+        fn reverb_hadamard_sroa(gain: i32) -> i32 {
+            let mut h: [i32; 8] = [0i32; 8];
+            let mut j: u32 = 0u32;
+            while j < 8u32 {
+                h[j] = IN_TAP[j] +% gain;
+                j = j +% 1u32;
+            }
+            let a0: i32 = h[0u32] +% h[1u32];
+            let a1: i32 = h[0u32] -% h[1u32];
+            h[0u32] = a0;
+            h[1u32] = a1;
+            let mut sum: i32 = 0i32;
+            let mut k: u32 = 0u32;
+            while k < 8u32 {
+                sum = sum +% h[k];
+                k = k +% 1u32;
+            }
+            sum
+        }
+
+        // Item 2: Multi-block 25-iteration SDM loop (branch inside body).
+        #[inline(never)]
+        fn sdm_multiblock_25(x: i32) -> i32 {
+            let mut e1: i32 = 0i32;
+            let mut e2: i32 = 0i32;
+            let mut sum: i32 = 0i32;
+            let mut os: u32 = 0u32;
+            while os < 25u32 {
+                let v: i32 = x +% (e1 << 1i32) -% e2;
+                let q: i32 = if v >= 0i32 { 1i32 } else { -1i32 };
+                e2 = e1;
+                e1 = v -% (q << 8i32);
+                sum = sum +% q;
+                os = os +% 1u32;
+            }
+            sum
+        }
+
+        // Item 3: `rsb ..., lsl #8` and `ssat ..., asr #8` in SVF-style loop.
+        #[inline(never)]
+        fn svf_rsb_step(x: i32, ic2: i32) -> i16 {
+            let v: i32 = (x << 8i32) -% ic2;
+            (v >> 8i32) as| i16
+        }
+
+        pub fn main() {
+            OUT[0] = reverb_hadamard_sroa(10i32) as u32;
+            OUT[1] = sdm_multiblock_25(64i32) as u32;
+            OUT[2] = (svf_rsb_step(200i32, 512i32) as i32) as u32;
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front-end compile #300");
+    let out = compile_arm(&prog, CompileOptions::release()).expect("compile_arm #300");
+
+    let rev_asm = out
+        .asm_listing
+        .split("// fn reverb_hadamard_sroa")
+        .nth(1)
+        .unwrap_or("")
+        .split("// fn ")
+        .next()
+        .unwrap_or("");
+    assert!(
+        !rev_asm.contains("[r9,"),
+        "issue #300: unrolling 0..8 loops + SROA should eliminate all [r9] accesses for h:[i32;8]:\n{rev_asm}"
+    );
+
+    let svf_asm = out
+        .asm_listing
+        .split("// fn svf_rsb_step")
+        .nth(1)
+        .unwrap_or("")
+        .split("// fn ")
+        .next()
+        .unwrap_or("");
+    assert!(
+        svf_asm.contains("rsb ") && svf_asm.contains("lsl #8"),
+        "issue #300: expected `rsb ..., lsl #8` in svf_rsb_step:\n{svf_asm}"
+    );
+    assert!(
+        svf_asm.contains("ssat ") && svf_asm.contains("asr #8"),
+        "issue #300: expected `ssat ..., asr #8` in svf_rsb_step:\n{svf_asm}"
+    );
+
+    let mut vm = ThumbVm::new();
+    vm.load_flash(&out.resident_bin);
+    let stop = vm.run(200_000);
+    assert!(matches!(stop, StopReason::HaltLoop(_)), "got {stop:?}");
+
+    // h = [11,12,13,14,15,16,17,18]; h0=23, h1=-1 -> sum = 23 - 1 + 13+14+15+16+17+18 = 115
+    assert_eq!(vm.read32(0x2001_1C00) as i32, 115);
+    let mut e1 = 0i32;
+    let mut e2 = 0i32;
+    let mut expected_sdm = 0i32;
+    for _ in 0..25 {
+        let v = 64i32.wrapping_add(e1 << 1).wrapping_sub(e2);
+        let q = if v >= 0 { 1i32 } else { -1i32 };
+        e2 = e1;
+        e1 = v.wrapping_sub(q << 8);
+        expected_sdm = expected_sdm.wrapping_add(q);
+    }
+    assert_eq!(vm.read32(0x2001_1C04) as i32, expected_sdm);
+    // ((200 << 8) - 512) >> 8 = 198
+    assert_eq!(vm.read32(0x2001_1C08) as i32, 198);
+}

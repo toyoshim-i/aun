@@ -1151,6 +1151,8 @@ impl<'a> Codegen<'a> {
                 &total_uses,
                 &deferred_off_addrs,
             );
+            let deferred_rsb_shifts =
+                self.compute_deferred_rsb_shifts(fid, &blk.insts[..emit_end], &total_uses);
 
             let (le16_skip, le16_emit) = le16::detect_le16_loads(
                 self.program,
@@ -1243,10 +1245,27 @@ impl<'a> Codegen<'a> {
                 }
                 // Emit BB-wide fused `IndexAddr` + `LoadPtr`/`StorePtr` (#266, #279).
                 match &blk.insts[ii] {
-                    inst if inst
-                        .dst()
-                        .is_some_and(|d| deferred_off_addrs.contains_key(&d)) =>
+                    inst if inst.dst().is_some_and(|d| {
+                        deferred_off_addrs.contains_key(&d) || deferred_rsb_shifts.contains_key(&d)
+                    }) =>
                     {
+                        ii += 1;
+                        continue;
+                    }
+                    IrInst::BinOp {
+                        dst,
+                        op: IrBinOp::Sub,
+                        lhs,
+                        rhs,
+                        ..
+                    } if deferred_rsb_shifts.contains_key(lhs) => {
+                        let (src_x, sh_mn, k) = deferred_rsb_shifts[lhs];
+                        let yr = self.read_val_reg("r0", fid, *rhs, 4, true);
+                        let xr = self.read_val_reg("r1", fid, src_x, 4, true);
+                        let dst_t = self.alloc_dst_reg(*dst, 4, "r0");
+                        let dr = dst_t.reg;
+                        let _ = writeln!(self.asm, "    rsb {dr}, {yr}, {xr}, {sh_mn} #{k}");
+                        self.commit_dst_reg(dst_t, fid, *dst, 4, ValExt::Full);
                         ii += 1;
                         continue;
                     }
