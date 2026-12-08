@@ -2072,7 +2072,7 @@ fn issue247_bcd8_digits_msd_padded_elides_snapshot_and_add_sat_fast() {
         static mut S_ODD_A: bcd<5> = 0;
         static mut S_ODD_B: bcd<5> = 0;
 
-        #[noinline]
+        #[inline(never)]
         fn append_bcd8(pos_in: u8, val: bcd<8>) -> u8 {
             let mut pos: u8 = pos_in;
             if pos >= 48u8 {
@@ -2087,22 +2087,22 @@ fn issue247_bcd8_digits_msd_padded_elides_snapshot_and_add_sat_fast() {
             pos
         }
 
-        #[noinline]
+        #[inline(never)]
         fn add_score(d: bcd<8>) {
             S_SCORE = S_SCORE +| d;
         }
 
-        #[noinline]
+        #[inline(never)]
         fn sub_score(d: bcd<8>) {
             S_SCORE = S_SCORE -| d;
         }
 
-        #[noinline]
+        #[inline(never)]
         fn add_odd() {
             S_ODD_A = S_ODD_A +| S_ODD_B;
         }
 
-        #[noinline]
+        #[inline(never)]
         fn sub_odd() {
             S_ODD_A = S_ODD_A -| S_ODD_B;
         }
