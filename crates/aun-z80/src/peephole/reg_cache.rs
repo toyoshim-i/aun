@@ -496,7 +496,20 @@ pub(super) fn eliminate_redundant_reg_reloads(
     {
         let mut cur_start = 0usize;
         let mut cur_fn_name: Option<&str> = None;
+        let mut in_asm = false;
         for (idx, kind) in kinds.iter().enumerate() {
+            let region = lines[idx].annotations.region;
+            if region == Some(LirRegion::AsmBegin) {
+                in_asm = true;
+                continue;
+            }
+            if region == Some(LirRegion::AsmEnd) {
+                in_asm = false;
+                continue;
+            }
+            if in_asm {
+                continue;
+            }
             let is_new_fn = match kind {
                 RuleKind::Label(lbl) => {
                     cur_fn_name.is_none()

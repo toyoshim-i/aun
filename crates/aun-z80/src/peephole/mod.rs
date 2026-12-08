@@ -302,6 +302,7 @@ pub(crate) fn is_intra_fn_label(lbl: &str, cur_fn_name: Option<&str>) -> bool {
     }
     lbl.starts_with("__scan_cold_save_")
         || lbl.starts_with("__scan_reenter_")
+        || lbl.starts_with("__aun_asm_")
         || lbl.contains("_bb")
         || lbl.contains("_tail")
         || lbl.contains("_sat_")
@@ -331,6 +332,7 @@ pub(crate) fn is_intra_fn_label(lbl: &str, cur_fn_name: Option<&str>) -> bool {
 pub(super) type FnSpan<'a> = (usize, usize, Option<&'a [(u16, u16)]>);
 
 pub(super) fn partition_fn_spans<'a>(
+    lines: &[LirLine],
     kinds: &[RuleKind],
     fn_private_ranges: &'a HashMap<String, Vec<(u16, u16)>>,
 ) -> Vec<FnSpan<'a>> {
@@ -338,7 +340,20 @@ pub(super) fn partition_fn_spans<'a>(
     let mut cur_start = 0usize;
     let mut cur_range: Option<&'a [(u16, u16)]> = None;
     let mut cur_fn_name: Option<&str> = None;
+    let mut in_asm = false;
     for (idx, kind) in kinds.iter().enumerate() {
+        let region = lines[idx].annotations.region;
+        if region == Some(LirRegion::AsmBegin) {
+            in_asm = true;
+            continue;
+        }
+        if region == Some(LirRegion::AsmEnd) {
+            in_asm = false;
+            continue;
+        }
+        if in_asm {
+            continue;
+        }
         if let RuleKind::Label(lbl) = kind
             && let Some(ranges) = fn_private_ranges.get(lbl)
         {

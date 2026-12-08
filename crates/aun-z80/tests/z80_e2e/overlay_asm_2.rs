@@ -2044,3 +2044,78 @@ fn z80_e2e_issue274_inline_asm_no_dead_spills_or_reloads() {
     cpu.call(&mut hal, out.symbols["main"], 0, 10_000);
     assert_eq!(cpu.hl(), 112, "issue #274 runtime mismatch");
 }
+
+#[test]
+fn z80_e2e_issue277_asm_local_label_preserves_live_prologue_store_and_drops_trailing_dead_stores() {
+    let src = r#"
+        #[inline]
+        fn count_down_asm(n: u8) -> u16 {
+            let mut spins: u16 = 0u16;
+            unsafe {
+                asm!(
+                    "ld c, a",
+                    "ld de, 0",
+                    "1$:",
+                    "inc de",
+                    "dec c",
+                    "jr nz, 1$",
+                    in("a") n,
+                    out("de") spins,
+                    clobbers(A, C, D, E, F),
+                );
+            }
+            spins
+        }
+
+        #[inline(never)]
+        pub fn test_caller_two_asm(p1: u8, p2: u8) -> u16 {
+            let a: u16 = count_down_asm(p1);
+            let b: u16 = count_down_asm(p2);
+            a +% b
+        }
+
+        pub fn main() -> u16 {
+            test_caller_two_asm(3u8, 5u8)
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front #277");
+    let out = aun_z80::compile_z80_with_options(&prog, &[], CompileOptions::release())
+        .expect("z80 compile #277");
+
+    // Verify on Z80 VM that `p2 = 5` survives the first `asm!` block with local label `1$:`:
+    // a = 3, b = 5 -> a +% b = 8.
+    let mut cpu = Z80::new();
+    let mut hal = MockHal::default();
+    cpu.ram[out.code_origin as usize..out.code_origin as usize + out.resident_bin.len()]
+        .copy_from_slice(&out.resident_bin);
+    cpu.call(&mut hal, out.symbols["main"], 0, 10_000);
+    assert_eq!(
+        cpu.hl(),
+        8,
+        "issue #277: p2 must survive first asm! block with local label:\n{}",
+        out.asm_listing
+    );
+
+    // Verify trailing dead store right before `ret` in `test_caller_two_asm` is eliminated.
+    let fn_body = out
+        .asm_listing
+        .split("test_caller_two_asm:")
+        .nth(1)
+        .unwrap_or("")
+        .split("\nmain:")
+        .next()
+        .unwrap_or("");
+    let insts: Vec<&str> = fn_body
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with(';'))
+        .collect();
+    if let Some(ret_idx) = insts.iter().position(|&l| l == "ret")
+        && ret_idx > 0
+    {
+        assert!(
+            !insts[ret_idx - 1].starts_with("ld (__aun_ram"),
+            "issue #277: trailing dead store before ret should be eliminated:\n{fn_body}"
+        );
+    }
+}

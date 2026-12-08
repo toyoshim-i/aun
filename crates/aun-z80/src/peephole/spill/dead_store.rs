@@ -360,7 +360,7 @@ pub(in crate::peephole) fn coalesce_duplicate_private_spills(
 ) -> (LineBuffer, bool) {
     let uchiguri_base = detect_uchiguri_base(lines);
     let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
-    let fn_spans = partition_fn_spans(&kinds, fn_private_ranges);
+    let fn_spans = partition_fn_spans(lines, &kinds, fn_private_ranges);
 
     let mut out: LineBuffer = LineBuffer::with_capacity(lines.len());
     let mut changed = false;
@@ -625,7 +625,7 @@ pub(in crate::peephole) fn eliminate_dead_scratch_stores(
 ) -> (LineBuffer, bool) {
     let uchiguri_base = detect_uchiguri_base(lines);
     let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
-    let fn_spans = partition_fn_spans(&kinds, fn_private_ranges);
+    let fn_spans = partition_fn_spans(lines, &kinds, fn_private_ranges);
 
     let mut out: LineBuffer = LineBuffer::with_capacity(lines.len());
     let mut changed = false;
@@ -879,7 +879,7 @@ pub(in crate::peephole) fn eliminate_dead_bb_scratch_stores(
         .iter()
         .map(|(k, &r)| (k.clone(), vec![r]))
         .collect();
-    let fn_spans = partition_fn_spans(&kinds, &wrapped);
+    let fn_spans = partition_fn_spans(lines, &kinds, &wrapped);
 
     let mut drop = vec![false; lines.len()];
     let mut changed = false;
@@ -1041,7 +1041,20 @@ pub(in crate::peephole) fn coalesce_forward_store_copies(
     let mut cur_fn: Option<&str> = None;
     let mut cur_sb: Option<(u16, u16)> = None;
     let mut cur_priv: Option<&[(u16, u16)]> = None;
+    let mut in_asm = false;
     for (idx, kind) in kinds.iter().enumerate() {
+        let region = lines[idx].annotations.region;
+        if region == Some(LirRegion::AsmBegin) {
+            in_asm = true;
+            continue;
+        }
+        if region == Some(LirRegion::AsmEnd) {
+            in_asm = false;
+            continue;
+        }
+        if in_asm {
+            continue;
+        }
         let is_new_fn = match kind {
             RuleKind::Label(lbl) => {
                 cur_fn.is_none()
@@ -1316,7 +1329,9 @@ pub(in crate::peephole) fn rematerialize_indexed_spills(
             guard = false;
         }
         match &kinds[idx] {
-            RuleKind::Label(lbl) if cur_fn.is_none() || !is_intra_fn_label(lbl, cur_fn) => {
+            RuleKind::Label(lbl)
+                if !guard && (cur_fn.is_none() || !is_intra_fn_label(lbl, cur_fn)) =>
+            {
                 cur_fn = Some(lbl.as_str());
                 sb = fn_sb_ranges.get(lbl).copied();
                 continue;

@@ -14,7 +14,20 @@ pub(super) fn eliminate_redundant_index_reg_copies(lines: &[LirLine]) -> (LineBu
     let mut fn_spans: Vec<(usize, usize)> = Vec::new();
     let mut cur_start = 0usize;
     let mut cur_fn: Option<&str> = None;
+    let mut in_asm = false;
     for (idx, kind) in kinds.iter().enumerate() {
+        let region = lines[idx].annotations.region;
+        if region == Some(LirRegion::AsmBegin) {
+            in_asm = true;
+            continue;
+        }
+        if region == Some(LirRegion::AsmEnd) {
+            in_asm = false;
+            continue;
+        }
+        if in_asm {
+            continue;
+        }
         let is_new = match kind {
             RuleKind::Label(lbl) => cur_fn.is_none() || !is_intra_fn_label(lbl, cur_fn),
             RuleKind::Directive => true,

@@ -195,7 +195,7 @@ pub(super) fn promote_single_block_spills_to_regs(
     for (k, &r) in fn_sb_ranges {
         combined_ranges.entry(k.clone()).or_insert_with(|| vec![r]);
     }
-    let fn_spans = partition_fn_spans(&kinds, &combined_ranges);
+    let fn_spans = partition_fn_spans(lines, &kinds, &combined_ranges);
 
     let mut out: LineBuffer = LineBuffer::with_capacity(lines.len());
     let mut changed = false;
@@ -625,7 +625,7 @@ pub(super) fn promote_single_block_spills_to_bc(
     let uchiguri_base = detect_uchiguri_base(lines);
     let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
     let label_pos = build_label_positions(&kinds);
-    let fn_spans = partition_fn_spans(&kinds, fn_private_ranges);
+    let fn_spans = partition_fn_spans(lines, &kinds, fn_private_ranges);
 
     let mut out: LineBuffer = LineBuffer::with_capacity(lines.len());
     let mut changed = false;
@@ -941,7 +941,7 @@ pub(super) fn promote_single_block_spills_to_stack(
     for (k, &r) in fn_sb_ranges {
         combined_ranges.entry(k.clone()).or_insert_with(|| vec![r]);
     }
-    let fn_spans = partition_fn_spans(&kinds, &combined_ranges);
+    let fn_spans = partition_fn_spans(lines, &kinds, &combined_ranges);
 
     let mut out: LineBuffer = LineBuffer::with_capacity(lines.len());
     let mut changed = false;
@@ -1239,7 +1239,7 @@ pub(super) fn hoist_zero_reg_b(
     no_bc_fns: &HashSet<String>,
 ) -> LineBuffer {
     let kinds: Vec<RuleKind> = lines.iter().map(rule_view).collect();
-    let fn_spans = partition_fn_spans(&kinds, fn_private_ranges);
+    let fn_spans = partition_fn_spans(lines, &kinds, fn_private_ranges);
     let mut out: LineBuffer = LineBuffer::with_capacity(lines.len() + 16);
 
     let inst_touches_b = |kind: &RuleKind| -> bool {
