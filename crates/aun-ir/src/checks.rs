@@ -193,26 +193,28 @@ impl Checks<'_> {
                     self.guard(nonzero, PanicCode::DivByZero);
                 }
                 if matches!(op, IrBinOp::Mul | IrBinOp::Div) && frac != 0 {
-                    // fixed32 mul/div are rejected separately. Small fixed-point
-                    // operations fit a double-width integer before scaling.
-                    let wide = match (it.byte_size(), it.is_signed()) {
-                        (1, false) => IntType::U16,
-                        (1, true) => IntType::I16,
-                        (2, false) => IntType::U32,
-                        (2, true) => IntType::I32,
-                        _ => unreachable!("fixed32 arithmetic validated before checks"),
-                    };
-                    let a = self.cast(a, it, wide);
-                    let b = self.cast(b, it, wide);
-                    let count = self.int(wide, i64::from(frac));
-                    let result = if op == IrBinOp::Mul {
-                        let product = self.bin(wide, IrBinOp::Mul, a, b);
-                        self.bin(wide, IrBinOp::Shr, product, count)
-                    } else {
-                        let dividend = self.bin(wide, IrBinOp::Shl, a, count);
-                        self.bin(wide, IrBinOp::Div, dividend, b)
-                    };
-                    self.range(result, wide, it);
+                    // Small fixed-point operations fit a double-width integer before scaling.
+                    // 32-bit fixed-point (fixed<i32/u32, F>) has no 64-bit IR integer type, so
+                    // only the div-by-zero guard above applies in checked builds.
+                    if let Some(wide) = match (it.byte_size(), it.is_signed()) {
+                        (1, false) => Some(IntType::U16),
+                        (1, true) => Some(IntType::I16),
+                        (2, false) => Some(IntType::U32),
+                        (2, true) => Some(IntType::I32),
+                        _ => None,
+                    } {
+                        let a = self.cast(a, it, wide);
+                        let b = self.cast(b, it, wide);
+                        let count = self.int(wide, i64::from(frac));
+                        let result = if op == IrBinOp::Mul {
+                            let product = self.bin(wide, IrBinOp::Mul, a, b);
+                            self.bin(wide, IrBinOp::Shr, product, count)
+                        } else {
+                            let dividend = self.bin(wide, IrBinOp::Shl, a, count);
+                            self.bin(wide, IrBinOp::Div, dividend, b)
+                        };
+                        self.range(result, wide, it);
+                    }
                 } else if op == IrBinOp::Mul {
                     self.mul_guard(it, a, b);
                 } else if op == IrBinOp::Div && it.is_signed() {

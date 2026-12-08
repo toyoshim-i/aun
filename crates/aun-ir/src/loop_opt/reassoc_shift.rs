@@ -3,10 +3,15 @@ use crate::cfg::Cfg;
 use crate::*;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-/// Reassociates `(root + const_k) + var_idx` into `FieldAddr(root + var_idx, const_k)` when
-/// `root + const_k` has no other uses and multiple offsets share `(root, var_idx)`. This avoids
-/// hoisting/spilling `N` separate `root + const_k` base pointers across a loop.
+/// Reassociates `(root + const_k) + var_idx` into `FieldAddr(root + var_idx, const_k)` (on
+/// 16-bit pointer targets) or `(root + var_idx) +% const_k` (on 32/64-bit pointer targets, where
+/// `FieldAddr` widens to pointer width and would corrupt `u16` arithmetic) when `root + const_k`
+/// has no other uses and multiple offsets share `(root, var_idx)`.
 pub fn reassociate_base_disp(func: &mut IrFunction) -> bool {
+    reassociate_base_disp_with_ptr_size(func, 2)
+}
+
+pub fn reassociate_base_disp_with_ptr_size(func: &mut IrFunction, pointer_bytes: u16) -> bool {
     let mut all_defs: HashMap<ValueId, IrInst> = HashMap::new();
     let mut consts: HashMap<ValueId, i64> = HashMap::new();
     let mut use_count: HashMap<ValueId, usize> = HashMap::new();
@@ -215,24 +220,61 @@ pub fn reassociate_base_disp(func: &mut IrFunction) -> bool {
 
             for c in cands {
                 used_insts.insert(c.ii);
-                if c.const_k == 0 {
-                    if c.dst != p_val {
+                if pointer_bytes == 2 {
+                    if c.const_k == 0 {
+                        if c.dst != p_val {
+                            replace_inst.insert(
+                                c.ii,
+                                IrInst::FieldAddr {
+                                    dst: c.dst,
+                                    base: p_val,
+                                    byte_offset: 0,
+                                },
+                            );
+                        }
+                    } else {
                         replace_inst.insert(
                             c.ii,
                             IrInst::FieldAddr {
                                 dst: c.dst,
                                 base: p_val,
-                                byte_offset: 0,
+                                byte_offset: c.const_k,
+                            },
+                        );
+                    }
+                } else if c.const_k == 0 {
+                    if c.dst != p_val {
+                        replace_inst.insert(
+                            c.ii,
+                            IrInst::Cast {
+                                dst: c.dst,
+                                val: p_val,
+                                from_ty: u16t.clone(),
+                                to_ty: u16t.clone(),
                             },
                         );
                     }
                 } else {
+                    let kv = next_val;
+                    next_val += 1;
+                    insert_before
+                        .entry(c.ii)
+                        .or_default()
+                        .push(IrInst::ConstInt {
+                            dst: kv,
+                            val: c.const_k as i64,
+                            ty: u16t.clone(),
+                        });
                     replace_inst.insert(
                         c.ii,
-                        IrInst::FieldAddr {
+                        IrInst::BinOp {
                             dst: c.dst,
-                            base: p_val,
-                            byte_offset: c.const_k,
+                            op: IrBinOp::Add,
+                            mode: ArithMode::Wrapping,
+                            ty: u16t.clone(),
+                            lhs: p_val,
+                            rhs: kv,
+                            site_id: 0,
                         },
                     );
                 }

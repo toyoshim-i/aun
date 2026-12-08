@@ -139,6 +139,7 @@ pub fn optimize_mir_loops_with_policy(
         return;
     }
     specialize_smc_singleton_methods(program);
+    let pointer_bytes = program.data_layout().pointer_bytes;
     let structs = &program.structs;
     let machines = &program.machines;
     let globals = &program.globals;
@@ -153,7 +154,7 @@ pub fn optimize_mir_loops_with_policy(
         }
         if policy.pointer_osr {
             osr_byte_copy_loops(func, globals, is_release);
-            reassociate_base_disp(func);
+            reassociate_base_disp_with_ptr_size(func, pointer_bytes);
             hoist_invariant_static_index_addrs(func, is_release);
             reduce_loop_index_addrs_with_globals(func, globals, is_release);
             collapse_osr_ref_aliases(func);
