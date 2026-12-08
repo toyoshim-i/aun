@@ -239,6 +239,43 @@ fn parse_mem_operand(
     Ok((rn, imm))
 }
 
+/// Encodes a 32-bit constant as a 12-bit Thumb-2 modified immediate (`i:imm3:imm8`),
+/// matching ARMv8-M `ThumbExpandImm` (#291).
+pub(crate) fn encode_thumb_mod_imm(v: u32) -> Option<u16> {
+    if v <= 0xFF {
+        return Some(v as u16);
+    }
+    let b0 = v & 0xFF;
+    if b0 != 0 && v == (b0 | (b0 << 16)) {
+        return Some(0x100 | b0 as u16);
+    }
+    let b1 = (v >> 8) & 0xFF;
+    if b1 != 0 && v == ((b1 << 8) | (b1 << 24)) {
+        return Some(0x200 | b1 as u16);
+    }
+    if b0 != 0 && v == b0.wrapping_mul(0x0101_0101) {
+        return Some(0x300 | b0 as u16);
+    }
+    for rot in 8u32..=31 {
+        let unrot = v.rotate_left(rot);
+        if (unrot & 0xFFFF_FF80) == 0x80 {
+            return Some(((rot as u16) << 7) | ((unrot & 0x7F) as u16));
+        }
+    }
+    None
+}
+
+fn emit_mod_imm_dp(out: &mut Vec<u8>, hw1_base: u16, rn: u16, rd: u16, imm12: u16) {
+    let i = (imm12 >> 11) & 1;
+    let imm3 = (imm12 >> 8) & 0x7;
+    let imm8 = imm12 & 0xFF;
+    emit_t32(
+        out,
+        hw1_base | (i << 10) | rn,
+        (imm3 << 12) | (rd << 8) | imm8,
+    );
+}
+
 fn cond_code(cc: &str) -> Option<u16> {
     match cc {
         "EQ" => Some(0x0),
@@ -456,7 +493,38 @@ fn encode_inst(
         }
         "LDR" | "LDRH" | "LDRB" | "LDRSH" | "LDRSB" | "STR" | "STRH" | "STRB" => {
             let rt = parse_reg(o0).ok_or_else(|| format!("{base} expects Rt, got `{o0}`"))?;
-            if let Some((rn, rm, shift)) = try_parse_reg_mem_operand(o1, pc, syms)? {
+            if !o2.is_empty() {
+                // T3 post-increment addressing: `LDR/STR Rt, [Rn], #imm8` (#291).
+                let (rn, off) = parse_mem_operand(o1, pc, syms)?;
+                if off != 0 {
+                    return Err(format!(
+                        "{base} post-increment base `{o1}` must not include an offset"
+                    ));
+                }
+                if rt == rn || rn == 15 {
+                    return Err(format!(
+                        "{base} post-increment cannot use Rt == Rn or PC as base"
+                    ));
+                }
+                let step = eval_expr_opt(o2, pc, syms)
+                    .ok_or_else(|| format!("cannot evaluate {base} post-inc step `{o2}`"))?;
+                if !(0..=255).contains(&step) {
+                    return Err(format!(
+                        "{base} post-increment step {step} out of range 0..=255"
+                    ));
+                }
+                let hw1 = match base {
+                    "LDR" => 0xF850,
+                    "LDRH" => 0xF830,
+                    "LDRB" => 0xF810,
+                    "LDRSH" => 0xF930,
+                    "LDRSB" => 0xF910,
+                    "STR" => 0xF840,
+                    "STRH" => 0xF820,
+                    _ => 0xF800,
+                } | rn;
+                emit_t32(&mut out, hw1, (rt << 12) | 0x0B00 | (step as u16 & 0xFF));
+            } else if let Some((rn, rm, shift)) = try_parse_reg_mem_operand(o1, pc, syms)? {
                 let hw1 = match base {
                     "LDR" => 0xF850,
                     "LDRH" => 0xF830,
@@ -483,29 +551,44 @@ fn encode_inst(
                 emit_t32(&mut out, hw1, (rt << 12) | (imm12 & 0xFFF));
             }
         }
-        "ADD" | "SUB" => {
+        "ADD" | "SUB" | "SUBS" => {
             let rd = parse_reg(o0).ok_or_else(|| format!("{base} expects Rd, got `{o0}`"))?;
             let rn = parse_reg(o1).ok_or_else(|| format!("{base} expects Rn, got `{o1}`"))?;
             if let Some(rm) = parse_reg(o2) {
                 let (stype, sh) = parse_dp_shift(o3, pc, syms)?;
-                let hw1 = if base == "ADD" { 0xEB00 } else { 0xEBA0 } | rn;
+                let hw1 = match base {
+                    "ADD" => 0xEB00,
+                    "SUB" => 0xEBA0,
+                    _ => 0xEBB0,
+                } | rn;
                 emit_t32(&mut out, hw1, encode_dp_shifted_hw2(rd, rm, stype, sh));
             } else {
                 let v = eval_expr_opt(o2, pc, syms)
                     .ok_or_else(|| format!("cannot resolve {base} imm `{o2}`"))?;
-                if !(0..=4095).contains(&v) {
-                    return Err(format!("{base} immediate {v} out of 12-bit range 0..=4095"));
+                if base == "SUBS" {
+                    let imm12 = encode_thumb_mod_imm(v as u32).ok_or_else(|| {
+                        format!("SUBS immediate {v} is not a valid Thumb-2 modified immediate")
+                    })?;
+                    emit_mod_imm_dp(&mut out, 0xF1B0, rn, rd, imm12);
+                } else if (0..=4095).contains(&v) {
+                    let imm12 = v as u16;
+                    let i = (imm12 >> 11) & 1;
+                    let imm3 = (imm12 >> 8) & 0x7;
+                    let imm8 = imm12 & 0xFF;
+                    let op_hi = if base == "ADD" { 0xF200 } else { 0xF2A0 };
+                    emit_t32(
+                        &mut out,
+                        op_hi | (i << 10) | rn,
+                        (imm3 << 12) | (rd << 8) | imm8,
+                    );
+                } else if let Some(imm12) = encode_thumb_mod_imm(v as u32) {
+                    let op_hi = if base == "ADD" { 0xF100 } else { 0xF1A0 };
+                    emit_mod_imm_dp(&mut out, op_hi, rn, rd, imm12);
+                } else {
+                    return Err(format!(
+                        "{base} immediate {v} out of 12-bit / Thumb-2 modified immediate range"
+                    ));
                 }
-                let imm12 = v as u16;
-                let i = (imm12 >> 11) & 1;
-                let imm3 = (imm12 >> 8) & 0x7;
-                let imm8 = imm12 & 0xFF;
-                let op_hi = if base == "ADD" { 0xF200 } else { 0xF2A0 };
-                emit_t32(
-                    &mut out,
-                    op_hi | (i << 10) | rn,
-                    (imm3 << 12) | (rd << 8) | imm8,
-                );
             }
         }
         "AND" | "ORR" | "EOR" => {
@@ -522,15 +605,15 @@ fn encode_inst(
             } else {
                 let v = eval_expr_opt(o2, pc, syms)
                     .ok_or_else(|| format!("cannot resolve {base} imm `{o2}`"))?;
-                if !(0..=255).contains(&v) {
-                    return Err(format!("{base} immediate {v} out of 8-bit range 0..=255"));
-                }
+                let imm12 = encode_thumb_mod_imm(v as u32).ok_or_else(|| {
+                    format!("{base} immediate {v} is not a valid Thumb-2 modified immediate")
+                })?;
                 let hw1 = match base {
                     "AND" => 0xF000,
                     "ORR" => 0xF040,
                     _ => 0xF080,
-                } | rn;
-                emit_t32(&mut out, hw1, (rd << 8) | (v as u16 & 0xFF));
+                };
+                emit_mod_imm_dp(&mut out, hw1, rn, rd, imm12);
             }
         }
         "LSL" | "LSR" | "ASR" => {
@@ -628,10 +711,10 @@ fn encode_inst(
             } else {
                 let v = eval_expr_opt(o1, pc, syms)
                     .ok_or_else(|| format!("cannot resolve CMP imm `{o1}`"))?;
-                if !(0..=255).contains(&v) {
-                    return Err(format!("CMP immediate {v} out of 8-bit range 0..=255"));
-                }
-                emit_t32(&mut out, 0xF1B0 | rn, 0x0F00 | (v as u16 & 0xFF));
+                let imm12 = encode_thumb_mod_imm(v as u32).ok_or_else(|| {
+                    format!("CMP immediate {v} is not a valid Thumb-2 modified immediate")
+                })?;
+                emit_mod_imm_dp(&mut out, 0xF1B0, rn, 15, imm12);
             }
         }
         "B" | "BL" => {

@@ -526,8 +526,8 @@ pub(crate) fn peephole_arm(asm: &str) -> String {
                     reset(&mut zext_bits, &mut sext_bits, &mut known_const);
                 }
             }
-            "ldr" | "mvn" | "rsb" | "add" | "sub" | "and" | "orr" | "eor" | "lsl" | "lsr"
-            | "asr" | "mul" | "sdiv" | "udiv" | "mls" | "ssat" | "usat" | "movt" => {
+            "ldr" | "mvn" | "rsb" | "add" | "sub" | "subs" | "and" | "orr" | "eor" | "lsl"
+            | "lsr" | "asr" | "mul" | "sdiv" | "udiv" | "mls" | "ssat" | "usat" | "movt" => {
                 if let Some((dst, tail)) = rest.split_once(',')
                     && let Some(rd) = parse_arm_reg_idx(dst)
                 {
@@ -605,10 +605,13 @@ pub(crate) fn peephole_arm(asm: &str) -> String {
         i += 1;
     }
     // Pass 3: collapse power-of-2 range clamps to single-cycle `ssat`/`usat` (#292),
-    // then branchless Thumb-2 `IT` if-conversion for remaining clamps (#282).
+    // then branchless Thumb-2 `IT` if-conversion for remaining clamps (#282),
+    // then bottom-tested countdown loop rotation + post-increment + `subs`/`bne` fusion (#291).
     let sat = collapse_power_of_2_sat_clamps(&out);
     let it = if_convert_it_clamps(&sat);
-    collapse_it_sat_clamps(&it)
+    let sat2 = collapse_it_sat_clamps(&it);
+    let rot = rotate_countdown_loops_arm(&sat2);
+    fold_post_inc_and_subs_bne(&rot)
 }
 
 fn invert_cond(cc: &str) -> Option<&'static str> {
@@ -1157,6 +1160,249 @@ fn collapse_it_sat_clamps(asm: &str) -> String {
     out
 }
 
+fn parse_zero_offset_mem(line: &str) -> Option<(&str, &str, &str)> {
+    let t = line.trim();
+    let (mn, rest) = t.split_once(' ')?;
+    if !matches!(
+        mn,
+        "ldr" | "ldrh" | "ldrb" | "ldrsh" | "ldrsb" | "str" | "strh" | "strb"
+    ) {
+        return None;
+    }
+    let (rt, addr) = rest.split_once(',')?;
+    let rt = rt.trim();
+    parse_arm_reg_idx(rt)?;
+    let inner = addr.trim().strip_prefix('[')?.strip_suffix(']')?;
+    let (rn, off) = inner.split_once(',')?;
+    let rn = rn.trim();
+    parse_arm_reg_idx(rn)?;
+    if parse_imm_u32(off)? != 0 {
+        return None;
+    }
+    Some((mn, rt, rn))
+}
+
+fn parse_add_sub_imm<'a>(line: &'a str, expected_mn: &str) -> Option<(&'a str, &'a str, u32)> {
+    let t = line.trim();
+    let (mn, rest) = t.split_once(' ')?;
+    if mn != expected_mn {
+        return None;
+    }
+    let mut parts = rest.split(',').map(str::trim);
+    let rd = parts.next()?;
+    let rn = parts.next()?;
+    let imm_s = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    parse_arm_reg_idx(rd)?;
+    parse_arm_reg_idx(rn)?;
+    let imm = parse_imm_u32(imm_s)?;
+    Some((rd, rn, imm))
+}
+
+fn is_caller_saved_temp(reg: &str) -> bool {
+    matches!(reg, "r0" | "r1" | "r2" | "r3")
+}
+
+/// Rotates top-tested countdown loops into bottom-tested `subs rX, rX, #imm; bne L_body`
+/// loops (#291):
+/// ```text
+/// L_hdr:                  (ref_count == 1, only from back-edge)
+///     cmp rX, #0
+///     beq L_exit
+/// L_body:
+///     ...
+///     sub rT, rX, #imm    (or `sub rX, rX, #imm`)
+///     [mov rX, rT]        (rT in r0..=r3)
+///     [other phi movs not touching rX or rT]
+///     b L_hdr
+/// L_exit:
+/// ```
+/// becomes:
+/// ```text
+/// L_hdr:
+///     cmp rX, #0
+///     beq L_exit
+/// L_body:
+///     ...
+///     [other phi movs]
+///     subs rX, rX, #imm
+///     bne L_body
+/// L_exit:
+/// ```
+fn rotate_countdown_loops_arm(asm: &str) -> String {
+    let lines: Vec<String> = asm.lines().map(str::to_string).collect();
+    let mut ref_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for l in &lines {
+        if let Some((_, tgt)) = parse_cond_branch(l) {
+            *ref_counts.entry(tgt.to_string()).or_insert(0) += 1;
+        } else if let Some(tgt) = parse_uncond_branch(l) {
+            *ref_counts.entry(tgt.to_string()).or_insert(0) += 1;
+        }
+    }
+
+    let n = lines.len();
+    let mut out = String::with_capacity(asm.len());
+    let mut i = 0usize;
+    while i < n {
+        if i + 4 < n
+            && let Some(hdr_lbl) = parse_label_def(&lines[i])
+            && ref_counts.get(hdr_lbl).copied().unwrap_or(0) == 1
+            && let Some((rx, 0)) = parse_cmp_reg_imm(&lines[i + 1])
+            && let Some(("eq", exit_lbl)) = parse_cond_branch(&lines[i + 2])
+            && let Some(body_lbl) = parse_label_def(&lines[i + 3])
+        {
+            // Find the single back-edge `b hdr_lbl` followed by `exit_lbl:`.
+            let mut back_idx = None;
+            let mut scan = i + 4;
+            while scan < n {
+                if parse_uncond_branch(&lines[scan]) == Some(hdr_lbl) {
+                    if scan + 1 < n && parse_label_def(&lines[scan + 1]) == Some(exit_lbl) {
+                        back_idx = Some(scan);
+                    }
+                    break;
+                }
+                if parse_label_def(&lines[scan]) == Some(exit_lbl) {
+                    break;
+                }
+                scan += 1;
+            }
+            if let Some(b_idx) = back_idx {
+                // Walk backward over trailing `mov` phi copies right before `b hdr_lbl`.
+                let mut k = b_idx;
+                while k > i + 4 && parse_mov_reg(&lines[k - 1]).is_some() {
+                    k -= 1;
+                }
+                // Check if `lines[k - 1]` is `sub rT, rX, #imm`.
+                if k > i + 4
+                    && let Some((rt, srn, imm)) = parse_add_sub_imm(&lines[k - 1], "sub")
+                    && srn == rx
+                    && crate::asm::encode_thumb_mod_imm(imm).is_some()
+                    && (rt == rx || is_caller_saved_temp(rt))
+                {
+                    let mut saw_rx_copy = rt == rx;
+                    let mut other_movs: Vec<&str> = Vec::new();
+                    let mut ok = true;
+                    for ml in &lines[k..b_idx] {
+                        let Some((md, ms)) = parse_mov_reg(ml) else {
+                            ok = false;
+                            break;
+                        };
+                        if md == rx && ms == rt && !saw_rx_copy {
+                            saw_rx_copy = true;
+                            continue;
+                        }
+                        if md == rx || ms == rx || (rt != rx && (md == rt || ms == rt)) {
+                            ok = false;
+                            break;
+                        }
+                        other_movs.push(ml.as_str());
+                    }
+                    if ok && saw_rx_copy {
+                        // Emit header guard + body up to `sub` + other phi movs + `subs` + `bne body_lbl`.
+                        for l in &lines[i..k - 1] {
+                            out.push_str(l);
+                            out.push('\n');
+                        }
+                        for ml in other_movs {
+                            out.push_str(ml);
+                            out.push('\n');
+                        }
+                        let _ = std::fmt::Write::write_fmt(
+                            &mut out,
+                            format_args!("    subs {rx}, {rx}, #{imm}\n    bne {body_lbl}\n"),
+                        );
+                        i = b_idx + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push_str(&lines[i]);
+        out.push('\n');
+        i += 1;
+    }
+    out
+}
+
+/// Folds sequential `ldr/str rt, [rn, #0]; add rn, rn, #imm` into T3 post-increment
+/// `ldr/str rt, [rn], #imm` and folds countdown `sub` + `cmp #0` + `bne`/`beq` into
+/// `subs` + `bne`/`beq` (#291).
+fn fold_post_inc_and_subs_bne(asm: &str) -> String {
+    let lines: Vec<&str> = asm.lines().collect();
+    let n = lines.len();
+    let mut out = String::with_capacity(asm.len());
+    let mut i = 0usize;
+    while i < n {
+        // 1. Post-increment addressing:
+        //    `ldr/str rt, [rn, #0]` + `add rn, rn, #imm` -> `ldr/str rt, [rn], #imm`
+        if i + 1 < n
+            && let Some((mn, rt, rn)) = parse_zero_offset_mem(lines[i])
+            && rt != rn
+            && rn != "r9"
+            && let Some((ard, arn, step)) = parse_add_sub_imm(lines[i + 1], "add")
+            && ard == rn
+            && arn == rn
+            && step <= 255
+        {
+            let _ = std::fmt::Write::write_fmt(
+                &mut out,
+                format_args!("    {mn} {rt}, [{rn}], #{step}\n"),
+            );
+            i += 2;
+            continue;
+        }
+
+        // 2a. Direct countdown: `sub rX, rX, #imm` + `cmp rX, #0` + `bne|beq L`
+        if i + 2 < n
+            && let Some((rd, rn, imm)) = parse_add_sub_imm(lines[i], "sub")
+            && rd == rn
+            && crate::asm::encode_thumb_mod_imm(imm).is_some()
+            && parse_cmp_reg_imm(lines[i + 1]) == Some((rd, 0))
+            && let Some((cc, tgt)) = parse_cond_branch(lines[i + 2])
+            && matches!(cc, "ne" | "eq")
+        {
+            let _ = std::fmt::Write::write_fmt(
+                &mut out,
+                format_args!("    subs {rd}, {rd}, #{imm}\n    b{cc} {tgt}\n"),
+            );
+            i += 3;
+            continue;
+        }
+
+        // 2b. Countdown with phi copy before cmp:
+        //     `sub rT, rX, #imm` + `mov rX, rT` + `cmp rX, #0` + `bne|beq L`
+        //     OR `sub rT, rX, #imm` + `cmp rT, #0` + `mov rX, rT` + `bne|beq L`
+        if i + 3 < n
+            && let Some((rt, rx, imm)) = parse_add_sub_imm(lines[i], "sub")
+            && rt != rx
+            && is_caller_saved_temp(rt)
+            && crate::asm::encode_thumb_mod_imm(imm).is_some()
+            && let Some((cc, tgt)) = parse_cond_branch(lines[i + 3])
+            && matches!(cc, "ne" | "eq")
+        {
+            let form1 = parse_mov_reg(lines[i + 1]) == Some((rx, rt))
+                && parse_cmp_reg_imm(lines[i + 2]) == Some((rx, 0));
+            let form2 = parse_cmp_reg_imm(lines[i + 1]) == Some((rt, 0))
+                && parse_mov_reg(lines[i + 2]) == Some((rx, rt));
+            if form1 || form2 {
+                let _ = std::fmt::Write::write_fmt(
+                    &mut out,
+                    format_args!("    subs {rx}, {rx}, #{imm}\n    b{cc} {tgt}\n"),
+                );
+                i += 4;
+                continue;
+            }
+        }
+
+        out.push_str(lines[i]);
+        out.push('\n');
+        i += 1;
+    }
+    out
+}
+
 fn if_convert_it_clamps(asm: &str) -> String {
     let mut lines: Vec<String> = asm.lines().map(str::to_string).collect();
 
@@ -1426,5 +1672,24 @@ __bb10:\n";
         assert!(!opt.contains("sxtb"), "opt:\n{opt}");
         assert!(opt.contains("ssat r4, #16, r4"), "opt:\n{opt}");
         assert!(opt.contains("usat r6, #8, r6"), "opt:\n{opt}");
+    }
+
+    #[test]
+    fn issue291_folds_post_increment_and_subs_bne() {
+        let asm = "\
+__lp:\n\
+    ldr r0, [r4, #0]\n\
+    add r4, r4, #4\n\
+    str r0, [r5, #0]\n\
+    add r5, r5, #4\n\
+    sub r3, r6, #1\n\
+    mov r6, r3\n\
+    cmp r6, #0\n\
+    bne __lp\n";
+        let opt = peephole_arm(asm);
+        assert!(opt.contains("ldr r0, [r4], #4"), "opt:\n{opt}");
+        assert!(opt.contains("str r0, [r5], #4"), "opt:\n{opt}");
+        assert!(opt.contains("subs r6, r6, #1\n    bne __lp"), "opt:\n{opt}");
+        assert!(!opt.contains("cmp r6, #0"), "opt:\n{opt}");
     }
 }

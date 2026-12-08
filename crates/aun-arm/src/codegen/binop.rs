@@ -26,15 +26,14 @@ impl<'a> Codegen<'a> {
                     IrBinOp::BitOr => "orr",
                     _ => "eor",
                 };
-                let max_imm: u32 = match op {
-                    IrBinOp::Add | IrBinOp::Sub => 4095,
-                    _ => 255,
+                let fits_imm = |c: u32| match op {
+                    IrBinOp::Add | IrBinOp::Sub => {
+                        c <= 4095 || crate::asm::encode_thumb_mod_imm(c).is_some()
+                    }
+                    _ => crate::asm::encode_thumb_mod_imm(c).is_some(),
                 };
                 let commutative = !matches!(op, IrBinOp::Sub);
-                if let Some(rc) = self
-                    .const_val_ext(rhs, sz, signed)
-                    .filter(|&c| c <= max_imm)
-                {
+                if let Some(rc) = self.const_val_ext(rhs, sz, signed).filter(|&c| fits_imm(c)) {
                     let lr = self.read_val_reg("r0", fid, lhs, sz, signed);
                     let dst_t = self.alloc_dst_reg(dst, sz, "r0");
                     let dr = dst_t.reg;
@@ -46,9 +45,7 @@ impl<'a> Codegen<'a> {
                     };
                     self.commit_dst_reg(dst_t, fid, dst, sz, ext);
                 } else if commutative
-                    && let Some(lc) = self
-                        .const_val_ext(lhs, sz, signed)
-                        .filter(|&c| c <= max_imm)
+                    && let Some(lc) = self.const_val_ext(lhs, sz, signed).filter(|&c| fits_imm(c))
                 {
                     let rr = self.read_val_reg("r0", fid, rhs, sz, signed);
                     let dst_t = self.alloc_dst_reg(dst, sz, "r0");
@@ -301,13 +298,16 @@ impl<'a> Codegen<'a> {
             }
             IrBinOp::Eq | IrBinOp::Ne | IrBinOp::Lt | IrBinOp::Le | IrBinOp::Gt | IrBinOp::Ge => {
                 let l_sz = self.val_size(fid, lhs);
-                let eff_op = if let Some(rc) =
-                    self.const_val_ext(rhs, l_sz, signed).filter(|&c| c <= 255)
+                let eff_op = if let Some(rc) = self
+                    .const_val_ext(rhs, l_sz, signed)
+                    .filter(|&c| crate::asm::encode_thumb_mod_imm(c).is_some())
                 {
                     let lr = self.read_val_reg("r0", fid, lhs, l_sz, signed);
                     let _ = writeln!(self.asm, "    cmp {lr}, #{rc}");
                     op
-                } else if let Some(lc) = self.const_val_ext(lhs, l_sz, signed).filter(|&c| c <= 255)
+                } else if let Some(lc) = self
+                    .const_val_ext(lhs, l_sz, signed)
+                    .filter(|&c| crate::asm::encode_thumb_mod_imm(c).is_some())
                 {
                     let rr = self.read_val_reg("r0", fid, rhs, l_sz, signed);
                     let _ = writeln!(self.asm, "    cmp {rr}, #{lc}");

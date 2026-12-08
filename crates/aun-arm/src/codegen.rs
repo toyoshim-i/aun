@@ -1602,14 +1602,16 @@ impl<'a> Codegen<'a> {
                 let (br_true, br_false) = if let Some((op, ty, lhs, rhs)) = fused_cmp {
                     let signed = is_signed_ty(ty);
                     let l_sz = self.val_size(fid, lhs);
-                    let eff_op = if let Some(rc) =
-                        self.const_val_ext(rhs, l_sz, signed).filter(|&c| c <= 255)
+                    let eff_op = if let Some(rc) = self
+                        .const_val_ext(rhs, l_sz, signed)
+                        .filter(|&c| crate::asm::encode_thumb_mod_imm(c).is_some())
                     {
                         let lr = self.read_val_reg("r0", fid, lhs, l_sz, signed);
                         let _ = writeln!(self.asm, "    cmp {lr}, #{rc}");
                         op
-                    } else if let Some(lc) =
-                        self.const_val_ext(lhs, l_sz, signed).filter(|&c| c <= 255)
+                    } else if let Some(lc) = self
+                        .const_val_ext(lhs, l_sz, signed)
+                        .filter(|&c| crate::asm::encode_thumb_mod_imm(c).is_some())
                     {
                         let rr = self.read_val_reg("r0", fid, rhs, l_sz, signed);
                         let _ = writeln!(self.asm, "    cmp {rr}, #{lc}");

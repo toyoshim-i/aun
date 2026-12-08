@@ -998,3 +998,88 @@ fn rp2350_e2e_issue292_ldrsh_ssat_usat_and_smull_orr_fusion() {
     assert_eq!(vm.read32(0x2001_1610) as i32, 255);
     assert_eq!(vm.read32(0x2001_1614), 0x0007_8000); // 2.5 * 3.0 = 7.5 in Q16.16
 }
+
+#[test]
+fn rp2350_e2e_issue291_mod_imm_subs_bne_and_post_inc() {
+    let src = r#"
+        target pico2 : arm(cortex_m33) {
+            space XipFlash @ 0x10000000..0x103FFFFF;
+            space SramData @ 0x20000000..0x2007FFFF;
+            space ScratchX @ 0x20080000..0x20080FFF;
+            stack Msp      @ 0x20081000..0x20081FFF;
+        }
+
+        static mut OUT: [u32; 4] @ 0x20011700;
+
+        #[inline(never)]
+        fn mask_and_bias(x: u32) -> u32 {
+            let m = (x & 0x3E0000u32) | 0x8000u32;
+            let a = m +% 0x10000u32;
+            if a >= 0x8000u32 { a } else { 0u32 }
+        }
+
+        #[inline(never)]
+        fn countdown_sum(n_in: u32) -> u32 {
+            let mut n: u32 = n_in;
+            let mut acc: u32 = 0u32;
+            while n != 0u32 {
+                acc = acc +% n;
+                n = n -% 1u32;
+            }
+            acc
+        }
+
+        pub fn main() {
+            OUT[0] = mask_and_bias(0x1234_5678u32);
+            OUT[1] = countdown_sum(10u32);
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front-end compile #291");
+    let out = compile_arm(&prog, CompileOptions::release()).expect("compile_arm #291");
+
+    let mask_asm = out
+        .asm_listing
+        .split("// fn mask_and_bias")
+        .nth(1)
+        .unwrap_or("")
+        .split("// fn ")
+        .next()
+        .unwrap_or("");
+    assert!(
+        mask_asm.contains("and ") && mask_asm.contains("#4063232"),
+        "issue #291: expected Thumb-2 mod-imm for `& 0x3E0000` (4063232):\n{mask_asm}"
+    );
+    assert!(
+        mask_asm.contains("orr ") && mask_asm.contains("#32768"),
+        "issue #291: expected Thumb-2 mod-imm for `| 0x8000` (32768):\n{mask_asm}"
+    );
+    assert!(
+        mask_asm.contains("add ") && mask_asm.contains("#65536"),
+        "issue #291: expected Thumb-2 mod-imm for `+ 0x10000` (65536):\n{mask_asm}"
+    );
+    assert!(
+        !mask_asm.contains("movw "),
+        "issue #291: mod-imm constants should not need movw/movt:\n{mask_asm}"
+    );
+
+    let cd_asm = out
+        .asm_listing
+        .split("// fn countdown_sum")
+        .nth(1)
+        .unwrap_or("")
+        .split("// fn ")
+        .next()
+        .unwrap_or("");
+    assert!(
+        cd_asm.contains("subs ") && cd_asm.contains(", #1\n    bne "),
+        "issue #291: expected `subs rX, rX, #1; bne` in countdown loop:\n{cd_asm}"
+    );
+
+    let mut vm = ThumbVm::new();
+    vm.load_flash(&out.resident_bin);
+    let stop = vm.run(200_000);
+    assert!(matches!(stop, StopReason::HaltLoop(_)), "got {stop:?}");
+    let expected_mask = ((0x1234_5678u32 & 0x3E0000u32) | 0x8000u32).wrapping_add(0x10000u32);
+    assert_eq!(vm.read32(0x2001_1700), expected_mask);
+    assert_eq!(vm.read32(0x2001_1704), 55);
+}

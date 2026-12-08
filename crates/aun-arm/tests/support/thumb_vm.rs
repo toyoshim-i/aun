@@ -476,6 +476,28 @@ impl ThumbVm {
             }
             return None;
         }
+        // T3 post-increment LDR/LDRH/LDRB/LDRSH/LDRSB/STR/STRH/STRB Rt, [Rn], #imm8 (#291)
+        if (hw1 & 0xFE80) == 0xF800 && (hw2 & 0x0F00) == 0x0B00 {
+            let is_signed = (hw1 & 0x0100) != 0;
+            let op = (hw1 >> 4) & 0x7;
+            let rn = (hw1 & 0xF) as usize;
+            let rt = ((hw2 >> 12) & 0xF) as usize;
+            let imm8 = (hw2 & 0xFF) as u32;
+            let addr = self.r[rn];
+            match (is_signed, op) {
+                (false, 0x5) => self.r[rt] = self.read32(addr),
+                (false, 0x3) => self.r[rt] = u32::from(self.read16(addr)),
+                (false, 0x1) => self.r[rt] = u32::from(self.read8(addr)),
+                (true, 0x3) => self.r[rt] = (self.read16(addr) as i16) as i32 as u32,
+                (true, 0x1) => self.r[rt] = (self.read8(addr) as i8) as i32 as u32,
+                (false, 0x4) => self.write32(addr, self.r[rt]),
+                (false, 0x2) => self.write16(addr, self.r[rt] as u16),
+                (false, 0x0) => self.write8(addr, self.r[rt] as u8),
+                _ => panic!("ThumbVm: unsupported T3 post-inc op signed={is_signed} op={op}"),
+            }
+            self.r[rn] = addr.wrapping_add(imm8);
+            return None;
+        }
         // T2 register-offset LDR/LDRH/LDRB/LDRSH/LDRSB/STR/STRH/STRB Rt, [Rn, Rm, LSL #imm2]
         if (hw1 & 0xFE80) == 0xF800 && (hw2 & 0x0FC0) == 0 {
             let is_signed = (hw1 & 0x0100) != 0;
@@ -591,27 +613,38 @@ impl ThumbVm {
                 return None;
             }
         }
-        // Data processing (modified immediate): AND/ORR/EOR/CMP/RSB
+        // Data processing (modified immediate): AND/ORR/EOR/ADD/SUB/SUBS/CMP/RSB (#291)
         if (hw1 & 0xFBE0) == 0xF000
             || (hw1 & 0xFBE0) == 0xF040
             || (hw1 & 0xFBE0) == 0xF080
+            || (hw1 & 0xFBF0) == 0xF100
+            || (hw1 & 0xFBF0) == 0xF1A0
             || (hw1 & 0xFBF0) == 0xF1B0
             || (hw1 & 0xFBF0) == 0xF1C0
         {
             let rn = (hw1 & 0xF) as usize;
             let rd = ((hw2 >> 8) & 0xF) as usize;
-            let imm8 = (hw2 & 0xFF) as u32;
-            match hw1 & 0xFFF0 {
-                0xF000 => self.r[rd] = self.r[rn] & imm8,
-                0xF040 => self.r[rd] = self.r[rn] | imm8,
-                0xF080 => self.r[rd] = self.r[rn] ^ imm8,
-                0xF1B0 => self.set_cmp_flags(self.r[rn], imm8),
-                0xF1C0 => self.r[rd] = imm8.wrapping_sub(self.r[rn]),
+            let imm12 = (((hw1 >> 10) & 1) << 11) | (((hw2 >> 12) & 0x7) << 8) | (hw2 & 0xFF);
+            let imm = decode_thumb_mod_imm(imm12);
+            match hw1 & 0xFBF0 {
+                0xF000 => self.r[rd] = self.r[rn] & imm,
+                0xF040 => self.r[rd] = self.r[rn] | imm,
+                0xF080 => self.r[rd] = self.r[rn] ^ imm,
+                0xF100 => self.r[rd] = self.r[rn].wrapping_add(imm),
+                0xF1A0 => self.r[rd] = self.r[rn].wrapping_sub(imm),
+                0xF1B0 => {
+                    let lhs = self.r[rn];
+                    self.set_cmp_flags(lhs, imm);
+                    if rd != 15 {
+                        self.r[rd] = lhs.wrapping_sub(imm);
+                    }
+                }
+                0xF1C0 => self.r[rd] = imm.wrapping_sub(self.r[rn]),
                 _ => panic!("ThumbVm: unimplemented DP-imm 0x{hw1:04X} 0x{hw2:04X}"),
             }
             return None;
         }
-        // Data processing (shifted register): ADD/SUB/CMP/AND/ORR/EOR/MVN/shift-imm
+        // Data processing (shifted register): ADD/SUB/SUBS/CMP/AND/ORR/EOR/MVN/shift-imm
         if (hw1 & 0xFE00) == 0xEA00 {
             let rn = (hw1 & 0xF) as usize;
             let rd = ((hw2 >> 8) & 0xF) as usize;
@@ -632,7 +665,13 @@ impl ThumbVm {
             match hw1 & 0xFFF0 {
                 0xEB00 => self.r[rd] = self.r[rn].wrapping_add(shifted_rm),
                 0xEBA0 => self.r[rd] = self.r[rn].wrapping_sub(shifted_rm),
-                0xEBB0 => self.set_cmp_flags(self.r[rn], shifted_rm),
+                0xEBB0 => {
+                    let lhs = self.r[rn];
+                    self.set_cmp_flags(lhs, shifted_rm);
+                    if rd != 15 {
+                        self.r[rd] = lhs.wrapping_sub(shifted_rm);
+                    }
+                }
                 0xEA00 => self.r[rd] = self.r[rn] & shifted_rm,
                 0xEA40 if rn == 15 => self.r[rd] = shifted_rm,
                 0xEA40 => self.r[rd] = self.r[rn] | shifted_rm,
@@ -740,5 +779,21 @@ impl ThumbVm {
             return None;
         }
         panic!("ThumbVm: unimplemented T32 opcode 0x{hw1:04X} 0x{hw2:04X} at PC=0x{pc:08X}");
+    }
+}
+
+fn decode_thumb_mod_imm(imm12: u16) -> u32 {
+    if (imm12 >> 10) == 0 {
+        let imm8 = (imm12 & 0xFF) as u32;
+        match (imm12 >> 8) & 3 {
+            0 => imm8,
+            1 => imm8 | (imm8 << 16),
+            2 => (imm8 << 8) | (imm8 << 24),
+            _ => imm8.wrapping_mul(0x0101_0101),
+        }
+    } else {
+        let rot = (imm12 >> 7) as u32;
+        let unrot = 0x80u32 | ((imm12 & 0x7F) as u32);
+        unrot.rotate_right(rot)
     }
 }
