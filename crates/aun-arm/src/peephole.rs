@@ -177,14 +177,16 @@ pub(crate) fn peephole_arm(asm: &str) -> String {
         pass1.push(line.to_string());
     }
 
-    // Pass 2: intra-BB `movw`/`movt` constant CSE, redundant `uxtb`/`uxth` elimination,
-    // and `lsl` + `orr` shifted-operand fusion (#281).
+    // Pass 2: intra-BB `movw`/`movt` constant CSE, redundant `uxtb`/`uxth`/`sxtb`/`sxth`
+    // elimination, and `lsl` + `add|sub|and|orr|eor` shifted-operand fusion (#281, #289, #292).
     let mut out = String::with_capacity(asm.len());
     let mut zext_bits = [32u8; 13];
+    let mut sext_bits = [32u8; 13];
     let mut known_const: [Option<u32>; 13] = [None; 13];
 
-    let reset = |zext: &mut [u8; 13], kc: &mut [Option<u32>; 13]| {
+    let reset = |zext: &mut [u8; 13], sext: &mut [u8; 13], kc: &mut [Option<u32>; 13]| {
         *zext = [32u8; 13];
+        *sext = [32u8; 13];
         *kc = [None; 13];
     };
 
@@ -204,7 +206,7 @@ pub(crate) fn peephole_arm(asm: &str) -> String {
 
         // Labels and directives reset BB state.
         if t.ends_with(':') || t.starts_with('.') {
-            reset(&mut zext_bits, &mut known_const);
+            reset(&mut zext_bits, &mut sext_bits, &mut known_const);
             out.push_str(line);
             out.push('\n');
             i += 1;
@@ -229,6 +231,7 @@ pub(crate) fn peephole_arm(asm: &str) -> String {
                     );
                     known_const[rd] = Some(full);
                     zext_bits[rd] = zext_bits[rk];
+                    sext_bits[rd] = sext_bits[rk];
                     i += 2;
                     continue;
                 }
@@ -240,6 +243,14 @@ pub(crate) fn peephole_arm(asm: &str) -> String {
                 zext_bits[rd] = if full <= 0xFF {
                     8
                 } else if full <= 0xFFFF {
+                    16
+                } else {
+                    32
+                };
+                let sfull = full as i32;
+                sext_bits[rd] = if (-128..=127).contains(&sfull) {
+                    8
+                } else if (-32768..=32767).contains(&sfull) {
                     16
                 } else {
                     32
@@ -256,11 +267,18 @@ pub(crate) fn peephole_arm(asm: &str) -> String {
             out.push('\n');
             known_const[rd] = Some(val);
             zext_bits[rd] = if val <= 0xFF { 8 } else { 16 };
+            sext_bits[rd] = if val <= 0x7F {
+                8
+            } else if val <= 0x7FFF {
+                16
+            } else {
+                32
+            };
             i += 1;
             continue;
         }
 
-        // 2. Strip redundant `uxtb rd, rm` / `uxth rd, rm`.
+        // 2. Strip redundant `uxtb`/`uxth`/`sxtb`/`sxth`.
         if let Some((rd, rm, rd_s, rm_s)) = parse_two_reg_op(line, "uxtb") {
             if zext_bits[rm] <= 8 {
                 if rd != rm {
@@ -271,12 +289,14 @@ pub(crate) fn peephole_arm(asm: &str) -> String {
                     out.push('\n');
                     known_const[rd] = known_const[rm];
                     zext_bits[rd] = zext_bits[rm];
+                    sext_bits[rd] = sext_bits[rm];
                 }
                 i += 1;
                 continue;
             }
             known_const[rd] = known_const[rm].map(|v| v & 0xFF);
             zext_bits[rd] = 8;
+            sext_bits[rd] = 16;
             out.push_str(line);
             out.push('\n');
             i += 1;
@@ -292,12 +312,60 @@ pub(crate) fn peephole_arm(asm: &str) -> String {
                     out.push('\n');
                     known_const[rd] = known_const[rm];
                     zext_bits[rd] = zext_bits[rm];
+                    sext_bits[rd] = sext_bits[rm];
                 }
                 i += 1;
                 continue;
             }
             known_const[rd] = known_const[rm].map(|v| v & 0xFFFF);
             zext_bits[rd] = 16;
+            sext_bits[rd] = 32;
+            out.push_str(line);
+            out.push('\n');
+            i += 1;
+            continue;
+        }
+        if let Some((rd, rm, rd_s, rm_s)) = parse_two_reg_op(line, "sxtb") {
+            if sext_bits[rm] <= 8 {
+                if rd != rm {
+                    out.push_str("    mov ");
+                    out.push_str(rd_s);
+                    out.push_str(", ");
+                    out.push_str(rm_s);
+                    out.push('\n');
+                    known_const[rd] = known_const[rm];
+                    zext_bits[rd] = zext_bits[rm];
+                    sext_bits[rd] = sext_bits[rm];
+                }
+                i += 1;
+                continue;
+            }
+            known_const[rd] = known_const[rm].map(|v| (v as i8) as i32 as u32);
+            zext_bits[rd] = 32;
+            sext_bits[rd] = 8;
+            out.push_str(line);
+            out.push('\n');
+            i += 1;
+            continue;
+        }
+        if let Some((rd, rm, rd_s, rm_s)) = parse_two_reg_op(line, "sxth") {
+            if sext_bits[rm] <= 16 || zext_bits[rm] <= 8 {
+                if rd != rm {
+                    out.push_str("    mov ");
+                    out.push_str(rd_s);
+                    out.push_str(", ");
+                    out.push_str(rm_s);
+                    out.push('\n');
+                    known_const[rd] = known_const[rm];
+                    zext_bits[rd] = zext_bits[rm];
+                    sext_bits[rd] = sext_bits[rm];
+                }
+                i += 1;
+                continue;
+            }
+            known_const[rd] = known_const[rm].map(|v| (v as i16) as i32 as u32);
+            zext_bits[rd] = 32;
+            sext_bits[rd] = 16;
             out.push_str(line);
             out.push('\n');
             i += 1;
@@ -347,6 +415,7 @@ pub(crate) fn peephole_arm(asm: &str) -> String {
                     } else {
                         32
                     };
+                sext_bits[od] = 32;
                 i += 2;
                 continue;
             }
@@ -364,6 +433,7 @@ pub(crate) fn peephole_arm(asm: &str) -> String {
                         }
                         known_const[rd] = known_const[rs];
                         zext_bits[rd] = zext_bits[rs];
+                        sext_bits[rd] = sext_bits[rs];
                     } else if let (Some(rd), Some(imm)) =
                         (parse_arm_reg_idx(dst), parse_imm_u32(src))
                     {
@@ -375,11 +445,18 @@ pub(crate) fn peephole_arm(asm: &str) -> String {
                         } else {
                             32
                         };
+                        sext_bits[rd] = if imm <= 0x7F {
+                            8
+                        } else if imm <= 0x7FFF {
+                            16
+                        } else {
+                            32
+                        };
                     } else {
-                        reset(&mut zext_bits, &mut known_const);
+                        reset(&mut zext_bits, &mut sext_bits, &mut known_const);
                     }
                 } else {
-                    reset(&mut zext_bits, &mut known_const);
+                    reset(&mut zext_bits, &mut sext_bits, &mut known_const);
                 }
             }
             "movs" => {
@@ -394,8 +471,15 @@ pub(crate) fn peephole_arm(asm: &str) -> String {
                     } else {
                         32
                     };
+                    sext_bits[rd] = if imm <= 0x7F {
+                        8
+                    } else if imm <= 0x7FFF {
+                        16
+                    } else {
+                        32
+                    };
                 } else {
-                    reset(&mut zext_bits, &mut known_const);
+                    reset(&mut zext_bits, &mut sext_bits, &mut known_const);
                 }
             }
             "ldrb" => {
@@ -404,8 +488,9 @@ pub(crate) fn peephole_arm(asm: &str) -> String {
                 {
                     known_const[rd] = None;
                     zext_bits[rd] = 8;
+                    sext_bits[rd] = 16;
                 } else {
-                    reset(&mut zext_bits, &mut known_const);
+                    reset(&mut zext_bits, &mut sext_bits, &mut known_const);
                 }
             }
             "ldrh" => {
@@ -414,24 +499,48 @@ pub(crate) fn peephole_arm(asm: &str) -> String {
                 {
                     known_const[rd] = None;
                     zext_bits[rd] = 16;
+                    sext_bits[rd] = 32;
                 } else {
-                    reset(&mut zext_bits, &mut known_const);
+                    reset(&mut zext_bits, &mut sext_bits, &mut known_const);
                 }
             }
-            "ldr" | "ldrsb" | "ldrsh" | "sxtb" | "sxth" | "mvn" | "rsb" | "add" | "sub" | "and"
-            | "orr" | "eor" | "lsl" | "lsr" | "asr" | "mul" | "sdiv" | "udiv" | "mls" | "ssat"
-            | "usat" | "movt" => {
+            "ldrsb" => {
+                if let Some((dst, _)) = rest.split_once(',')
+                    && let Some(rd) = parse_arm_reg_idx(dst)
+                {
+                    known_const[rd] = None;
+                    zext_bits[rd] = 32;
+                    sext_bits[rd] = 8;
+                } else {
+                    reset(&mut zext_bits, &mut sext_bits, &mut known_const);
+                }
+            }
+            "ldrsh" => {
+                if let Some((dst, _)) = rest.split_once(',')
+                    && let Some(rd) = parse_arm_reg_idx(dst)
+                {
+                    known_const[rd] = None;
+                    zext_bits[rd] = 32;
+                    sext_bits[rd] = 16;
+                } else {
+                    reset(&mut zext_bits, &mut sext_bits, &mut known_const);
+                }
+            }
+            "ldr" | "mvn" | "rsb" | "add" | "sub" | "and" | "orr" | "eor" | "lsl" | "lsr"
+            | "asr" | "mul" | "sdiv" | "udiv" | "mls" | "ssat" | "usat" | "movt" => {
                 if let Some((dst, tail)) = rest.split_once(',')
                     && let Some(rd) = parse_arm_reg_idx(dst)
                 {
                     known_const[rd] = None;
                     zext_bits[rd] = 32;
+                    sext_bits[rd] = 32;
                     if mn == "and"
                         && let Some((_, op2)) = tail.split_once(',')
                         && let Some(mask) = parse_imm_u32(op2)
                     {
                         if mask <= 0xFF {
                             zext_bits[rd] = 8;
+                            sext_bits[rd] = 16;
                         } else if mask <= 0xFFFF {
                             zext_bits[rd] = 16;
                         }
@@ -448,9 +557,38 @@ pub(crate) fn peephole_arm(asm: &str) -> String {
                             (parse_arm_reg_idx(rn_s), parse_arm_reg_idx(rm_s))
                     {
                         zext_bits[rd] = zext_bits[rn].max(zext_bits[rm]);
+                    } else if mn == "ssat"
+                        && let Some((w_s, _)) = tail.split_once(',')
+                        && let Some(w) = parse_imm_u32(w_s)
+                    {
+                        sext_bits[rd] = if w <= 8 {
+                            8
+                        } else if w <= 16 {
+                            16
+                        } else {
+                            32
+                        };
+                    } else if mn == "usat"
+                        && let Some((w_s, _)) = tail.split_once(',')
+                        && let Some(w) = parse_imm_u32(w_s)
+                    {
+                        zext_bits[rd] = if w <= 8 {
+                            8
+                        } else if w <= 16 {
+                            16
+                        } else {
+                            32
+                        };
+                        sext_bits[rd] = if w <= 7 {
+                            8
+                        } else if w <= 15 {
+                            16
+                        } else {
+                            32
+                        };
                     }
                 } else {
-                    reset(&mut zext_bits, &mut known_const);
+                    reset(&mut zext_bits, &mut sext_bits, &mut known_const);
                 }
             }
             "str" | "strb" | "strh" | "cmp" | "tst" => {
@@ -458,7 +596,7 @@ pub(crate) fn peephole_arm(asm: &str) -> String {
             }
             _ => {
                 // Branches, calls, IT blocks, push/pop, inline asm, etc.: conservatively reset.
-                reset(&mut zext_bits, &mut known_const);
+                reset(&mut zext_bits, &mut sext_bits, &mut known_const);
             }
         }
 
@@ -466,8 +604,11 @@ pub(crate) fn peephole_arm(asm: &str) -> String {
         out.push('\n');
         i += 1;
     }
-    // Pass 3: branchless Thumb-2 `IT` if-conversion for conditional moves and range clamps (#282).
-    if_convert_it_clamps(&out)
+    // Pass 3: collapse power-of-2 range clamps to single-cycle `ssat`/`usat` (#292),
+    // then branchless Thumb-2 `IT` if-conversion for remaining clamps (#282).
+    let sat = collapse_power_of_2_sat_clamps(&out);
+    let it = if_convert_it_clamps(&sat);
+    collapse_it_sat_clamps(&it)
 }
 
 fn invert_cond(cc: &str) -> Option<&'static str> {
@@ -555,6 +696,465 @@ fn parse_cmp_reg_imm(line: &str) -> Option<(&str, u32)> {
     parse_arm_reg_idx(rn)?;
     let imm = parse_imm_u32(imm_s)?;
     Some((rn, imm))
+}
+
+fn parse_cmp_reg_reg(line: &str) -> Option<(&str, &str)> {
+    let t = line.trim();
+    let rest = t.strip_prefix("cmp ")?;
+    let (rn, rm) = rest.split_once(',')?;
+    let rn = rn.trim();
+    let rm = rm.trim();
+    parse_arm_reg_idx(rn)?;
+    parse_arm_reg_idx(rm)?;
+    Some((rn, rm))
+}
+
+fn parse_const_load_u32(lines: &[&str]) -> Option<(String, u32, usize)> {
+    let l0 = lines.first()?.trim();
+    if let Some(("movw", rd, lo)) = parse_movw_movt(l0) {
+        if lines.len() >= 2
+            && let Some(("movt", rd2, hi)) = parse_movw_movt(lines[1])
+            && rd2 == rd
+        {
+            return Some((arm_reg_name(rd).to_string(), (hi << 16) | (lo & 0xFFFF), 2));
+        }
+        return Some((arm_reg_name(rd).to_string(), lo & 0xFFFF, 1));
+    }
+    if let Some(rest) = l0.strip_prefix("movs ").or_else(|| l0.strip_prefix("mov "))
+        && let Some((rd_s, imm_s)) = rest.split_once(',')
+        && let Some(rd) = parse_arm_reg_idx(rd_s)
+        && let Some(imm) = parse_imm_u32(imm_s)
+    {
+        return Some((arm_reg_name(rd).to_string(), imm, 1));
+    }
+    None
+}
+
+type ParsedCmpConst = (String, i32, usize, Option<(String, u32)>);
+
+/// Parses either `cmp rX, #imm` or `<const load rT = val>; cmp rX, rT`.
+fn parse_cmp_with_const(lines: &[&str]) -> Option<ParsedCmpConst> {
+    if let Some((rx, imm)) = parse_cmp_reg_imm(lines.first()?) {
+        return Some((rx.to_string(), imm as i32, 1, None));
+    }
+    if let Some((rt, val, n_ld)) = parse_const_load_u32(lines)
+        && lines.len() > n_ld
+        && let Some((rx, rm)) = parse_cmp_reg_reg(lines[n_ld])
+        && rm == rt
+        && rx != rt
+    {
+        return Some((rx.to_string(), val as i32, n_ld + 1, Some((rt, val))));
+    }
+    None
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum ClampTarget {
+    Reg(String),
+    FrameSlot(String, String), // (store_mn, "[r9, #off]")
+}
+
+/// Parses a constant assignment inside a clamp arm, either writing to a register `rd`
+/// or storing to a frame slot `[r9, #off]`.
+fn parse_clamp_arm_const_assign(
+    lines: &[&str],
+    known_reg_const: Option<(&str, u32)>,
+) -> Option<(ClampTarget, i32, usize)> {
+    // 1. `<const load rA = val>` optionally followed by `mov rd, rA` or `str* rA, [r9, #off]`.
+    if let Some((ra, val, n_ld)) = parse_const_load_u32(lines) {
+        if lines.len() > n_ld {
+            if let Some((rd, rs)) = parse_mov_reg(lines[n_ld])
+                && rs == ra
+                && ra == "r0"
+            {
+                return Some((ClampTarget::Reg(rd.to_string()), val as i32, n_ld + 1));
+            }
+            if let Some((smn, sreg, addr)) = parse_frame_mem(lines[n_ld])
+                && matches!(smn, "str" | "strh" | "strb")
+                && sreg == ra
+            {
+                return Some((
+                    ClampTarget::FrameSlot(smn.to_string(), addr.to_string()),
+                    val as i32,
+                    n_ld + 1,
+                ));
+            }
+        }
+        return Some((ClampTarget::Reg(ra), val as i32, n_ld));
+    }
+    // 2. `mov rd, rT` or `str* rT, [r9, #off]` where `rT` still holds the compared constant.
+    if let Some((rt, val)) = known_reg_const {
+        if let Some((rd, rs)) = parse_mov_reg(lines.first()?)
+            && rs == rt
+        {
+            return Some((ClampTarget::Reg(rd.to_string()), val as i32, 1));
+        }
+        if let Some((smn, sreg, addr)) = parse_frame_mem(lines.first()?)
+            && matches!(smn, "str" | "strh" | "strb")
+            && sreg == rt
+        {
+            return Some((
+                ClampTarget::FrameSlot(smn.to_string(), addr.to_string()),
+                val as i32,
+                1,
+            ));
+        }
+    }
+    None
+}
+
+/// Returns `Some(("ssat" | "usat", width))` if signed range `[lo, hi]` matches a single-cycle
+/// Thumb-2 `ssat`/`usat` saturation instruction (#292).
+fn sat_op_for_bounds(lo: i32, hi: i32) -> Option<(&'static str, u32)> {
+    if lo == 0 && hi >= 0 {
+        let span = (hi as u32).wrapping_add(1);
+        if span.is_power_of_two() {
+            let k = span.trailing_zeros();
+            if k <= 31 {
+                return Some(("usat", k));
+            }
+        }
+    }
+    if lo < 0 && hi > 0 && lo == -(hi + 1) {
+        let half = (hi as u32).wrapping_add(1);
+        if half.is_power_of_two() {
+            let k = half.trailing_zeros() + 1;
+            if (2..=31).contains(&k) {
+                return Some(("ssat", k));
+            }
+        }
+    }
+    None
+}
+
+fn clamp_bound_matches(val: i32, bound: i32) -> bool {
+    val == bound || (bound == -32768 && val == 0x8000) || (bound == -128 && val == 0x80)
+}
+
+fn is_arm_return_line(line: &str) -> bool {
+    let t = line.trim();
+    t == "bx lr" || (t.starts_with("pop {") && t.ends_with(", pc}")) || t == "pop {pc}"
+}
+
+/// Collapses 2-sided power-of-2 signed clamp diamonds (including 32-bit `movw`/`movt`
+/// constants emitted for `as| i16`, `as| i8`, `as| u16`, `as| u8`, and `-2^30..=2^30-1`)
+/// into single-cycle `ssat`/`usat` instructions (#292).
+fn collapse_power_of_2_sat_clamps(asm: &str) -> String {
+    let lines: Vec<String> = asm.lines().map(str::to_string).collect();
+    let mut ref_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for l in &lines {
+        if let Some((_, tgt)) = parse_cond_branch(l) {
+            *ref_counts.entry(tgt.to_string()).or_insert(0) += 1;
+        } else if let Some(tgt) = parse_uncond_branch(l) {
+            *ref_counts.entry(tgt.to_string()).or_insert(0) += 1;
+        }
+    }
+
+    let n = lines.len();
+    let mut out = String::with_capacity(asm.len());
+    let mut i = 0usize;
+    while i < n {
+        let slice0: Vec<&str> = lines[i..n.min(i + 3)].iter().map(String::as_str).collect();
+        if let Some((rx, bound1, n1, kc1)) = parse_cmp_with_const(&slice0)
+            && i + n1 < n
+            && let Some((br1_cc, arm2_lbl)) = parse_cond_branch(&lines[i + n1])
+            && matches!(br1_cc, "ge" | "le")
+            && ref_counts.get(arm2_lbl).copied().unwrap_or(0) == 1
+        {
+            let mut j = i + n1 + 1;
+            let mut ok = true;
+            if j < n
+                && let Some(lbl) = parse_label_def(&lines[j])
+            {
+                if ref_counts.get(lbl).copied().unwrap_or(0) > 0 {
+                    ok = false;
+                } else {
+                    j += 1;
+                }
+            }
+            if ok && j < n {
+                let s1: Vec<&str> = lines[j..n.min(j + 3)].iter().map(String::as_str).collect();
+                let kc1_ref = kc1.as_ref().map(|(r, v)| (r.as_str(), *v));
+                if let Some((tgt1, val1, na1)) = parse_clamp_arm_const_assign(&s1, kc1_ref)
+                    && clamp_bound_matches(val1, bound1)
+                {
+                    let k = j + na1;
+                    // Arm 1 ends with either `b L_join` OR a function return (`pop {..., pc}` / `bx lr`).
+                    let arm1_join = if k < n {
+                        parse_uncond_branch(&lines[k])
+                    } else {
+                        None
+                    };
+                    let arm1_ret = if arm1_join.is_none() && k < n && is_arm_return_line(&lines[k])
+                    {
+                        Some(lines[k].trim())
+                    } else {
+                        None
+                    };
+                    if (arm1_join.is_some() || arm1_ret.is_some())
+                        && k + 2 < n
+                        && parse_label_def(&lines[k + 1]) == Some(arm2_lbl)
+                    {
+                        let p2 = k + 2;
+                        let s2: Vec<&str> = lines[p2..n.min(p2 + 3)]
+                            .iter()
+                            .map(String::as_str)
+                            .collect();
+                        let expected_br2 = if br1_cc == "ge" { "le" } else { "ge" };
+                        if let Some((rx2, bound2, n2, kc2)) = parse_cmp_with_const(&s2)
+                            && rx2 == rx
+                            && p2 + n2 < n
+                            && let Some((br2_cc, else_lbl)) = parse_cond_branch(&lines[p2 + n2])
+                            && br2_cc == expected_br2
+                        {
+                            let (lo, hi) = if br1_cc == "ge" {
+                                (bound1, bound2)
+                            } else {
+                                (bound2, bound1)
+                            };
+                            if let Some((sat_mn, sat_w)) = sat_op_for_bounds(lo, hi) {
+                                let mut q = p2 + n2 + 1;
+                                let mut ok2 = true;
+                                if q < n
+                                    && let Some(lbl) = parse_label_def(&lines[q])
+                                {
+                                    if ref_counts.get(lbl).copied().unwrap_or(0) > 0 {
+                                        ok2 = false;
+                                    } else {
+                                        q += 1;
+                                    }
+                                }
+                                if ok2 && q < n {
+                                    let s2a: Vec<&str> =
+                                        lines[q..n.min(q + 3)].iter().map(String::as_str).collect();
+                                    let kc2_ref = kc2.as_ref().map(|(r, v)| (r.as_str(), *v));
+                                    if let Some((tgt2, val2, na2)) =
+                                        parse_clamp_arm_const_assign(&s2a, kc2_ref)
+                                        && tgt2 == tgt1
+                                        && clamp_bound_matches(val2, bound2)
+                                    {
+                                        let mut r = q + na2;
+                                        if let Some(ret_line) = arm1_ret {
+                                            // Direct-return clamp diamond: arm2 and else must end with the same return.
+                                            if r + 1 < n
+                                                && lines[r].trim() == ret_line
+                                                && parse_label_def(&lines[r + 1]) == Some(else_lbl)
+                                                && ref_counts.get(else_lbl).copied().unwrap_or(0)
+                                                    == 1
+                                                && let ClampTarget::Reg(rd) = &tgt1
+                                            {
+                                                let mut e = r + 2;
+                                                let mut cur_reg = rx.as_str();
+                                                // Skip optional `mov rT, rx` and/or `uxth`/`uxtb`/`sxth`/`sxtb` before return.
+                                                for _ in 0..2 {
+                                                    if e < n {
+                                                        if let Some((m_d, m_s)) =
+                                                            parse_mov_reg(&lines[e])
+                                                            && m_s == cur_reg
+                                                        {
+                                                            cur_reg = m_d;
+                                                            e += 1;
+                                                            continue;
+                                                        }
+                                                        if let Some((_, _, d_s, s_s)) =
+                                                            parse_two_reg_op(&lines[e], "uxth")
+                                                                .or_else(|| {
+                                                                    parse_two_reg_op(
+                                                                        &lines[e], "uxtb",
+                                                                    )
+                                                                })
+                                                                .or_else(|| {
+                                                                    parse_two_reg_op(
+                                                                        &lines[e], "sxth",
+                                                                    )
+                                                                })
+                                                                .or_else(|| {
+                                                                    parse_two_reg_op(
+                                                                        &lines[e], "sxtb",
+                                                                    )
+                                                                })
+                                                            && s_s == cur_reg
+                                                        {
+                                                            cur_reg = d_s;
+                                                            e += 1;
+                                                            continue;
+                                                        }
+                                                    }
+                                                    break;
+                                                }
+                                                if e < n
+                                                    && cur_reg == rd.as_str()
+                                                    && lines[e].trim() == ret_line
+                                                {
+                                                    let _ = std::fmt::Write::write_fmt(
+                                                        &mut out,
+                                                        format_args!(
+                                                            "    {sat_mn} {rd}, #{sat_w}, {rx}\n    {ret_line}\n"
+                                                        ),
+                                                    );
+                                                    i = e + 1;
+                                                    continue;
+                                                }
+                                            }
+                                        } else if let Some(join_lbl) = arm1_join {
+                                            if r < n
+                                                && parse_uncond_branch(&lines[r]) == Some(join_lbl)
+                                            {
+                                                r += 1;
+                                            }
+                                            if r < n && parse_label_def(&lines[r]) == Some(else_lbl)
+                                            {
+                                                let else_refs =
+                                                    ref_counts.get(else_lbl).copied().unwrap_or(0);
+                                                if else_refs == 1 || else_lbl == join_lbl {
+                                                    let mut end_idx = r + 1;
+                                                    let fallthrough_ok = match &tgt1 {
+                                                        ClampTarget::Reg(rd) => {
+                                                            if rd == &rx {
+                                                                true
+                                                            } else if end_idx < n
+                                                                && parse_mov_reg(&lines[end_idx])
+                                                                    == Some((
+                                                                        rd.as_str(),
+                                                                        rx.as_str(),
+                                                                    ))
+                                                            {
+                                                                end_idx += 1;
+                                                                true
+                                                            } else {
+                                                                false
+                                                            }
+                                                        }
+                                                        ClampTarget::FrameSlot(smn, addr) => {
+                                                            if end_idx < n
+                                                                && parse_frame_mem(&lines[end_idx])
+                                                                    == Some((
+                                                                        smn.as_str(),
+                                                                        rx.as_str(),
+                                                                        addr.as_str(),
+                                                                    ))
+                                                            {
+                                                                end_idx += 1;
+                                                                true
+                                                            } else if end_idx + 1 < n
+                                                                && let Some((m_rd, m_rs)) =
+                                                                    parse_mov_reg(&lines[end_idx])
+                                                                && m_rs == rx
+                                                                && parse_frame_mem(
+                                                                    &lines[end_idx + 1],
+                                                                ) == Some((
+                                                                    smn.as_str(),
+                                                                    m_rd,
+                                                                    addr.as_str(),
+                                                                ))
+                                                            {
+                                                                end_idx += 2;
+                                                                true
+                                                            } else {
+                                                                false
+                                                            }
+                                                        }
+                                                    };
+                                                    if fallthrough_ok {
+                                                        let mut found_join = else_lbl == join_lbl;
+                                                        if !found_join {
+                                                            let mut scan = end_idx;
+                                                            while scan < n
+                                                                && parse_label_def(&lines[scan])
+                                                                    .is_some()
+                                                            {
+                                                                if parse_label_def(&lines[scan])
+                                                                    == Some(join_lbl)
+                                                                {
+                                                                    found_join = true;
+                                                                    break;
+                                                                }
+                                                                scan += 1;
+                                                            }
+                                                        }
+                                                        if found_join {
+                                                            match &tgt1 {
+                                                                ClampTarget::Reg(rd) => {
+                                                                    let _ =
+                                                                        std::fmt::Write::write_fmt(
+                                                                            &mut out,
+                                                                            format_args!(
+                                                                                "    {sat_mn} {rd}, #{sat_w}, {rx}\n"
+                                                                            ),
+                                                                        );
+                                                                }
+                                                                ClampTarget::FrameSlot(
+                                                                    smn,
+                                                                    addr,
+                                                                ) => {
+                                                                    let _ =
+                                                                        std::fmt::Write::write_fmt(
+                                                                            &mut out,
+                                                                            format_args!(
+                                                                                "    {sat_mn} r0, #{sat_w}, {rx}\n    {smn} r0, {addr}\n"
+                                                                            ),
+                                                                        );
+                                                                }
+                                                            }
+                                                            if else_lbl == join_lbl
+                                                                && ref_counts
+                                                                    .get(join_lbl)
+                                                                    .copied()
+                                                                    .unwrap_or(0)
+                                                                    > 2
+                                                            {
+                                                                out.push_str(&lines[r]);
+                                                                out.push('\n');
+                                                            }
+                                                            i = end_idx;
+                                                            continue;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out.push_str(&lines[i]);
+        out.push('\n');
+        i += 1;
+    }
+    out
+}
+
+/// Collapses already-IT-converted `[0, 2^k - 1]` clamps into `usat rX, #k, rX` (#292).
+fn collapse_it_sat_clamps(asm: &str) -> String {
+    let lines: Vec<&str> = asm.lines().collect();
+    let n = lines.len();
+    let mut out = String::with_capacity(asm.len());
+    let mut i = 0usize;
+    while i < n {
+        if i + 5 < n
+            && let Some((rx, 0)) = parse_cmp_reg_imm(lines[i])
+            && lines[i + 1].trim() == "it lt"
+            && lines[i + 2].trim() == format!("movlt {rx}, #0")
+            && let Some((rx2, hi)) = parse_cmp_reg_imm(lines[i + 3])
+            && rx2 == rx
+            && lines[i + 4].trim() == "it gt"
+            && lines[i + 5].trim() == format!("movgt {rx}, #{hi}")
+            && let Some(("usat", k)) = sat_op_for_bounds(0, hi as i32)
+        {
+            let _ =
+                std::fmt::Write::write_fmt(&mut out, format_args!("    usat {rx}, #{k}, {rx}\n"));
+            i += 6;
+            continue;
+        }
+        out.push_str(lines[i]);
+        out.push('\n');
+        i += 1;
+    }
+    out
 }
 
 fn if_convert_it_clamps(asm: &str) -> String {
@@ -778,5 +1378,53 @@ __bb13:\n";
         assert!(!opt.contains("bge "), "opt:\n{opt}");
         assert!(!opt.contains("ble "), "opt:\n{opt}");
         assert!(!opt.contains("b __bb13"), "opt:\n{opt}");
+    }
+
+    #[test]
+    fn issue292_strips_redundant_sxt_after_ldrsh_ldrsb_and_collapses_ssat_usat() {
+        let asm = "\
+    ldrsh r0, [r5, r2, lsl #1]\n\
+    sxth r0, r0\n\
+    ldrsb r1, [r5, r3]\n\
+    sxtb r1, r1\n\
+    movw r1, #0x8000\n\
+    movt r1, #0xFFFF\n\
+    cmp r4, r1\n\
+    bge __bb2\n\
+__bb1:\n\
+    movw r0, #0x8000\n\
+    movt r0, #0xFFFF\n\
+    mov r4, r0\n\
+    b __bb5\n\
+__bb2:\n\
+    movw r1, #0x7FFF\n\
+    cmp r4, r1\n\
+    ble __bb4\n\
+__bb3:\n\
+    movw r0, #0x7FFF\n\
+    mov r4, r0\n\
+    b __bb5\n\
+__bb4:\n\
+__bb5:\n\
+    cmp r6, #0\n\
+    bge __bb7\n\
+__bb6:\n\
+    movs r0, #0\n\
+    mov r6, r0\n\
+    b __bb10\n\
+__bb7:\n\
+    cmp r6, #255\n\
+    ble __bb9\n\
+__bb8:\n\
+    movs r0, #255\n\
+    mov r6, r0\n\
+    b __bb10\n\
+__bb9:\n\
+__bb10:\n";
+        let opt = peephole_arm(asm);
+        assert!(!opt.contains("sxth"), "opt:\n{opt}");
+        assert!(!opt.contains("sxtb"), "opt:\n{opt}");
+        assert!(opt.contains("ssat r4, #16, r4"), "opt:\n{opt}");
+        assert!(opt.contains("usat r6, #8, r6"), "opt:\n{opt}");
     }
 }

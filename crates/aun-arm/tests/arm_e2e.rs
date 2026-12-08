@@ -914,3 +914,87 @@ fn rp2350_e2e_issue276_sdm_inner_loop_imm_shifts_and_zero_spills() {
     assert_eq!(vm.read32(0x2001_1508), 0);
     assert_eq!(vm.read32(0x2001_150C), 0x2760_0276);
 }
+
+#[test]
+fn rp2350_e2e_issue292_ldrsh_ssat_usat_and_smull_orr_fusion() {
+    let src = r#"
+        target pico2 : arm(cortex_m33) {
+            space XipFlash @ 0x10000000..0x103FFFFF;
+            space SramData @ 0x20000000..0x2007FFFF;
+            space ScratchX @ 0x20080000..0x20080FFF;
+            stack Msp      @ 0x20081000..0x20081FFF;
+        }
+
+        static SAMPLES: [i16; 4] = [-1000i16, 2000i16, -32768i16, 32767i16];
+        static mut OUT: [i32; 6] @ 0x20011600;
+
+        #[inline(never)]
+        fn sum_signed(buf: &[i16], n: u32) -> i32 {
+            let mut acc: i32 = 0i32;
+            let mut i: u32 = 0u32;
+            while i < n {
+                acc = acc +% (buf[i] as i32);
+                i = i +% 1u32;
+            }
+            acc
+        }
+
+        #[inline(never)]
+        fn sat_i16(x: i32) -> i16 {
+            x as| i16
+        }
+
+        #[inline(never)]
+        fn sat_u8(x: i32) -> u8 {
+            x as| u8
+        }
+
+        type Q16 = fixed<i32, 16>;
+
+        #[inline(never)]
+        fn mul_q16(a: Q16, b: Q16) -> Q16 {
+            a *% b
+        }
+
+        pub fn main() {
+            OUT[0] = sum_signed(&SAMPLES, 4u32);
+            OUT[1] = sat_i16(-50000i32) as i32;
+            OUT[2] = sat_i16(50000i32) as i32;
+            OUT[3] = sat_u8(-10i32) as i32;
+            OUT[4] = sat_u8(999i32) as i32;
+            let p: Q16 = mul_q16(2.5, 3.0);
+            OUT[5] = p.raw();
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front-end compile #292");
+    let out = compile_arm(&prog, CompileOptions::release()).expect("compile_arm #292");
+
+    let asm = &out.asm_listing;
+    assert!(
+        asm.contains("ldrsh "),
+        "issue #292: expected ldrsh for signed i16 load:\n{asm}"
+    );
+    assert!(
+        asm.contains("ssat "),
+        "issue #292: expected ssat for `as| i16`:\n{asm}"
+    );
+    assert!(
+        asm.contains("usat "),
+        "issue #292: expected usat for `as| u8`:\n{asm}"
+    );
+    assert!(
+        asm.contains("orr r0, r0, r2, lsl #16"),
+        "issue #292: expected fused `orr r0, r0, r2, lsl #16` after smull:\n{asm}"
+    );
+
+    let mut vm = ThumbVm::new();
+    vm.load_flash(&out.resident_bin);
+    let stop = vm.run(200_000);
+    assert!(matches!(stop, StopReason::HaltLoop(_)), "got {stop:?}");
+    assert_eq!(vm.read32(0x2001_1600) as i32, -1000 + 2000 - 32768 + 32767);
+    assert_eq!(vm.read32(0x2001_1604) as i32, -32768);
+    assert_eq!(vm.read32(0x2001_1608) as i32, 32767);
+    assert_eq!(vm.read32(0x2001_160C) as i32, 0);
+    assert_eq!(vm.read32(0x2001_1610) as i32, 255);
+    assert_eq!(vm.read32(0x2001_1614), 0x0007_8000); // 2.5 * 3.0 = 7.5 in Q16.16
+}

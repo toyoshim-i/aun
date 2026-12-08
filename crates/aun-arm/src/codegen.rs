@@ -1368,6 +1368,7 @@ impl<'a> Codegen<'a> {
                     {
                         let (base, index, shift) = deferred_index_addrs[addr];
                         let sz = type_size(self.program, ty);
+                        let signed = is_signed_ty(ty);
                         let b_sz = self.val_size(fid, base);
                         let idx_sz = self.val_size(fid, index);
                         let mut base_r = self.read_val_reg("r1", fid, base, b_sz, false);
@@ -1379,9 +1380,11 @@ impl<'a> Codegen<'a> {
                         let idx_r = self.read_val_reg("r2", fid, index, idx_sz, false);
                         let dst_t = self.alloc_dst_reg(*dst, sz, "r0");
                         let dr = dst_t.reg;
-                        let mn = match sz {
-                            1 => "ldrb",
-                            2 => "ldrh",
+                        let mn = match (sz, signed) {
+                            (1, true) => "ldrsb",
+                            (1, false) => "ldrb",
+                            (2, true) => "ldrsh",
+                            (2, false) => "ldrh",
                             _ => "ldr",
                         };
                         if shift == 0 {
@@ -1392,7 +1395,7 @@ impl<'a> Codegen<'a> {
                                 "    {mn} {dr}, [{base_r}, {idx_r}, lsl #{shift}]"
                             );
                         }
-                        self.commit_dst_reg(dst_t, fid, *dst, sz, ValExt::from_load(sz, false));
+                        self.commit_dst_reg(dst_t, fid, *dst, sz, ValExt::from_load(sz, signed));
                         ii += 1;
                         continue;
                     }
@@ -1937,17 +1940,20 @@ impl<'a> Codegen<'a> {
             IrInst::LoadPtr { dst, addr, ty, .. } => {
                 // Cortex-M33 supports hardware unaligned LDR/LDRH, so 1/2/4B loads are direct.
                 let sz = type_size(self.program, ty);
+                let signed = is_signed_ty(ty);
                 if sz == 1 || sz == 2 || sz == 4 {
                     let addr_r = self.read_val_reg("r1", fid, *addr, 4, false);
                     let dst_t = self.alloc_dst_reg(*dst, sz, "r0");
                     let dr = dst_t.reg;
-                    let mn = match sz {
-                        1 => "ldrb",
-                        2 => "ldrh",
+                    let mn = match (sz, signed) {
+                        (1, true) => "ldrsb",
+                        (1, false) => "ldrb",
+                        (2, true) => "ldrsh",
+                        (2, false) => "ldrh",
                         _ => "ldr",
                     };
                     let _ = writeln!(self.asm, "    {mn} {dr}, [{addr_r}, #0]");
-                    self.commit_dst_reg(dst_t, fid, *dst, sz, ValExt::from_load(sz, false));
+                    self.commit_dst_reg(dst_t, fid, *dst, sz, ValExt::from_load(sz, signed));
                 } else {
                     self.flush_caller_saved_regs(fid);
                     self.emit_load_val("r1", fid, *addr, 4, false);

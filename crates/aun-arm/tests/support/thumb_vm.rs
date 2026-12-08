@@ -476,22 +476,25 @@ impl ThumbVm {
             }
             return None;
         }
-        // T2 register-offset LDR/LDRH/LDRB/STR/STRH/STRB Rt, [Rn, Rm, LSL #imm2]
-        if (hw1 & 0xFF80) == 0xF800 && (hw2 & 0x0FC0) == 0 {
+        // T2 register-offset LDR/LDRH/LDRB/LDRSH/LDRSB/STR/STRH/STRB Rt, [Rn, Rm, LSL #imm2]
+        if (hw1 & 0xFE80) == 0xF800 && (hw2 & 0x0FC0) == 0 {
+            let is_signed = (hw1 & 0x0100) != 0;
             let op = (hw1 >> 4) & 0x7;
             let rn = (hw1 & 0xF) as usize;
             let rt = ((hw2 >> 12) & 0xF) as usize;
             let shift = ((hw2 >> 4) & 0x3) as u32;
             let rm = (hw2 & 0xF) as usize;
             let addr = self.r[rn].wrapping_add(self.r[rm].wrapping_shl(shift));
-            match op {
-                0x5 => self.r[rt] = self.read32(addr),
-                0x3 => self.r[rt] = u32::from(self.read16(addr)),
-                0x1 => self.r[rt] = u32::from(self.read8(addr)),
-                0x4 => self.write32(addr, self.r[rt]),
-                0x2 => self.write16(addr, self.r[rt] as u16),
-                0x0 => self.write8(addr, self.r[rt] as u8),
-                _ => panic!("ThumbVm: unsupported T2 reg-offset op {op}"),
+            match (is_signed, op) {
+                (false, 0x5) => self.r[rt] = self.read32(addr),
+                (false, 0x3) => self.r[rt] = u32::from(self.read16(addr)),
+                (false, 0x1) => self.r[rt] = u32::from(self.read8(addr)),
+                (true, 0x3) => self.r[rt] = (self.read16(addr) as i16) as i32 as u32,
+                (true, 0x1) => self.r[rt] = (self.read8(addr) as i8) as i32 as u32,
+                (false, 0x4) => self.write32(addr, self.r[rt]),
+                (false, 0x2) => self.write16(addr, self.r[rt] as u16),
+                (false, 0x0) => self.write8(addr, self.r[rt] as u8),
+                _ => panic!("ThumbVm: unsupported T2 reg-offset op signed={is_signed} op={op}"),
             }
             return None;
         }
@@ -706,6 +709,33 @@ impl ThumbVm {
                     self.r[rd] = (p >> 32) as u32;
                 }
                 _ => panic!("ThumbVm: unimplemented MUL/DIV 0x{hw1:04X} 0x{hw2:04X}"),
+            }
+            return None;
+        }
+        // T32 SSAT (0xF300) / USAT (0xF380) without shift:
+        // hw1: 0xF300 | rn (SSAT) or 0xF380 | rn (USAT), hw2: (rd << 8) | sat_imm
+        if (hw1 & 0xFF70) == 0xF300 && (hw2 & 0xF0E0) == 0x0000 {
+            let unsigned = (hw1 & 0x0080) != 0;
+            let rn = (hw1 & 0xF) as usize;
+            let rd = ((hw2 >> 8) & 0xF) as usize;
+            let sat_imm = (hw2 & 0x1F) as u32;
+            let val = self.r[rn] as i32;
+            if unsigned {
+                let hi = if sat_imm == 0 {
+                    0i32
+                } else {
+                    ((1u32 << sat_imm) - 1) as i32
+                };
+                self.r[rd] = val.clamp(0, hi) as u32;
+            } else {
+                let bits = sat_imm + 1;
+                if bits >= 32 {
+                    self.r[rd] = val as u32;
+                } else {
+                    let hi = (1i64 << (bits - 1)) - 1;
+                    let lo = -(1i64 << (bits - 1));
+                    self.r[rd] = (val as i64).clamp(lo, hi) as i32 as u32;
+                }
             }
             return None;
         }

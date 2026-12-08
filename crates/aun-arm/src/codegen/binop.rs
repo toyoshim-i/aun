@@ -224,19 +224,28 @@ impl<'a> Codegen<'a> {
                             let _ = writeln!(self.asm, "    add r2, r2, #1");
                             let _ = writeln!(self.asm, "{neg_dn}:");
                             let _ = writeln!(self.asm, "    lsr r0, r0, #{frac_bits}");
-                            let _ = writeln!(self.asm, "    lsl r2, r2, #{hi_sh}");
-                            let _ = writeln!(self.asm, "    orr r0, r0, r2");
+                            if hi_sh > 0 {
+                                let _ = writeln!(self.asm, "    orr r0, r0, r2, lsl #{hi_sh}");
+                            } else {
+                                let _ = writeln!(self.asm, "    orr r0, r0, r2");
+                            }
                             let _ = writeln!(self.asm, "    rsb r0, r0, #0");
                             let _ = writeln!(self.asm, "    b {done_lbl}");
                             let _ = writeln!(self.asm, "{pos_lbl}:");
                             let _ = writeln!(self.asm, "    lsr r0, r0, #{frac_bits}");
-                            let _ = writeln!(self.asm, "    lsl r2, r2, #{hi_sh}");
-                            let _ = writeln!(self.asm, "    orr r0, r0, r2");
+                            if hi_sh > 0 {
+                                let _ = writeln!(self.asm, "    orr r0, r0, r2, lsl #{hi_sh}");
+                            } else {
+                                let _ = writeln!(self.asm, "    orr r0, r0, r2");
+                            }
                             let _ = writeln!(self.asm, "{done_lbl}:");
                         } else {
                             let _ = writeln!(self.asm, "    lsr r0, r0, #{frac_bits}");
-                            let _ = writeln!(self.asm, "    lsl r2, r2, #{hi_sh}");
-                            let _ = writeln!(self.asm, "    orr r0, r0, r2");
+                            if hi_sh > 0 {
+                                let _ = writeln!(self.asm, "    orr r0, r0, r2, lsl #{hi_sh}");
+                            } else {
+                                let _ = writeln!(self.asm, "    orr r0, r0, r2");
+                            }
                         }
                     }
                     self.emit_store_val("r0", fid, dst, sz);
