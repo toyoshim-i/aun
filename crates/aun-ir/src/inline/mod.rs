@@ -27,7 +27,9 @@ fn collect_fn_const_vals(f: &IrFunction) -> HashSet<ValueId> {
 /// Returns `true` when `inst` lowers to a runtime helper call on 8-bit targets
 /// (clobbering caller-saved registers and emitting arg setup + `call`), so the
 /// inliner treats the containing function as non-leaf and accounts for call size.
-fn is_runtime_call_inst(inst: &IrInst, consts: &HashSet<ValueId>) -> bool {
+/// Wide 16/32/64-bit targets (`native_wide_arith`) lower wide mul/div natively
+/// (or in a few inline instructions), so tiny arithmetic helpers remain leaves (#369).
+fn is_runtime_call_inst(inst: &IrInst, consts: &HashSet<ValueId>, native_wide_arith: bool) -> bool {
     match inst {
         IrInst::BinOp {
             op: IrBinOp::Mul | IrBinOp::MulFixedTrunc,
@@ -35,7 +37,7 @@ fn is_runtime_call_inst(inst: &IrInst, consts: &HashSet<ValueId>) -> bool {
             lhs,
             rhs,
             ..
-        } => {
+        } if !native_wide_arith => {
             let wide_or_fixed = matches!(
                 ty,
                 IrType::Fixed { .. }
@@ -48,7 +50,7 @@ fn is_runtime_call_inst(inst: &IrInst, consts: &HashSet<ValueId>) -> bool {
             ty,
             rhs,
             ..
-        } => {
+        } if !native_wide_arith => {
             let wide_or_fixed = matches!(
                 ty,
                 IrType::Fixed { .. }
@@ -242,7 +244,8 @@ fn inline_asm_inst_count(template: &str) -> usize {
     count
 }
 
-fn fn_inst_cost(f: &IrFunction) -> usize {
+fn fn_inst_cost_for(f: &IrFunction, policy: &InlinePolicy) -> usize {
+    let native_wide_arith = policy.max_tiny_leaf_insts >= 10;
     let consts = collect_fn_const_vals(f);
     f.blocks
         .iter()
@@ -251,7 +254,7 @@ fn fn_inst_cost(f: &IrFunction) -> usize {
                 .insts
                 .iter()
                 .map(|i| {
-                    let rt = if is_runtime_call_inst(i, &consts) {
+                    let rt = if is_runtime_call_inst(i, &consts, native_wide_arith) {
                         3
                     } else {
                         0
@@ -306,14 +309,25 @@ fn is_call_free_fn(f: &IrFunction) -> bool {
     })
 }
 
-fn is_leaf_fn(f: &IrFunction) -> bool {
+#[cfg(test)]
+fn fn_inst_cost(f: &IrFunction) -> usize {
+    fn_inst_cost_for(f, &InlinePolicy::default_8bit())
+}
+
+fn is_leaf_fn_for(f: &IrFunction, policy: &InlinePolicy) -> bool {
+    let native_wide_arith = policy.max_tiny_leaf_insts >= 10;
     let consts = collect_fn_const_vals(f);
     is_call_free_fn(f)
         && !f.blocks.iter().any(|bb| {
             bb.insts
                 .iter()
-                .any(|inst| is_runtime_call_inst(inst, &consts))
+                .any(|inst| is_runtime_call_inst(inst, &consts, native_wide_arith))
         })
+}
+
+#[cfg(test)]
+fn is_leaf_fn(f: &IrFunction) -> bool {
+    is_leaf_fn_for(f, &InlinePolicy::default_8bit())
 }
 
 fn collect_addr_taken_and_machine_fns(program: &IrProgram) -> (HashSet<u32>, HashSet<u32>) {
@@ -885,10 +899,12 @@ fn is_callee_basically_inlineable(
     addr_taken: &HashSet<u32>,
     machine_fns: &HashSet<u32>,
     isr_roots: &HashSet<u32>,
+    policy: &InlinePolicy,
 ) -> bool {
-    let pub_hot_leaf_ok = (callee.is_hot || has_inline_asm(callee))
-        && is_leaf_fn(callee)
-        && fn_inst_cost(callee) <= 24;
+    let pub_hot_leaf_ok =
+        (callee.is_hot || has_inline_asm(callee) || policy.max_tiny_leaf_insts >= 10)
+            && is_leaf_fn_for(callee, policy)
+            && fn_inst_cost_for(callee, policy) <= 24;
     !(callee.blocks.is_empty()
         || callee.inline_hint == InlineHint::Never
         || (callee.is_pub && callee.inline_hint != InlineHint::Always && !pub_hot_leaf_ok)
@@ -928,11 +944,18 @@ fn callee_has_inlineable_call(
                 && let Some(sub) = snapshots.get(*func as usize)
                 && sub.id != callee.id
                 && args.len() == sub.param_count
-                && is_callee_basically_inlineable(program, sub, addr_taken, machine_fns, isr_roots)
+                && is_callee_basically_inlineable(
+                    program,
+                    sub,
+                    addr_taken,
+                    machine_fns,
+                    isr_roots,
+                    policy,
+                )
                 && !can_reach(sub.id as usize, callee.id as usize, callees)
             {
-                let sub_cost = fn_inst_cost(sub);
-                let sub_leaf = is_leaf_fn(sub);
+                let sub_cost = fn_inst_cost_for(sub, policy);
+                let sub_leaf = is_leaf_fn_for(sub, policy);
                 let sub_calls = call_counts.get(*func as usize).copied().unwrap_or(0);
                 (sub_calls == 1 && sub_cost <= policy.max_hot_single_caller_insts)
                     || (sub_leaf && sub_cost <= policy.max_hot_leaf_helper_insts)
@@ -973,7 +996,14 @@ fn should_inline_site(
         || caller.is_test
         || args.len() != callee.param_count
         || caller.locals.len() < caller.param_count
-        || !is_callee_basically_inlineable(program, callee, addr_taken, machine_fns, isr_roots)
+        || !is_callee_basically_inlineable(
+            program,
+            callee,
+            addr_taken,
+            machine_fns,
+            isr_roots,
+            policy,
+        )
         || can_reach(callee.id as usize, caller.id as usize, callees)
         || is_in_call_cycle(callee.id as usize, callees)
     {
@@ -1000,7 +1030,7 @@ fn should_inline_site(
     }
 
     let caller_goal = program.fn_opt_goal(caller.id);
-    let caller_cost = fn_inst_cost(caller);
+    let caller_cost = fn_inst_cost_for(caller, policy);
     let is_explicit_always = callee.inline_hint == InlineHint::Always && callee_cost <= 256;
     // Small leaf / asm!-wrapper helpers (including `pub fn` helpers like `sat16` or
     // `mac_shr28_i32`) should always inline into hot Speed callers (#280): the inline body
@@ -1013,13 +1043,16 @@ fn should_inline_site(
         && callee_is_leaf
         && callee_cost <= 24
         && (callee.is_hot || has_inline_asm(callee) || policy.max_tiny_leaf_insts >= 10);
-    if callee.is_pub && !is_explicit_always && !is_hot_small_leaf {
-        return false;
-    }
-    let is_tiny_leaf = !callee.is_pub
+    // Tiny leaf functions (size <= max_tiny_leaf_insts) cost no more than a call site,
+    // so they always inline regardless of caller size budget (#369). On wide 32/64-bit
+    // targets, also allow `pub fn` tiny leaves outside overlays (the exported copy is kept).
+    let is_tiny_leaf = (!callee.is_pub || (policy.max_tiny_leaf_insts >= 10 && !caller_in_overlay))
         && call_count >= 1
         && callee_is_leaf
         && callee_cost <= policy.max_tiny_leaf_insts;
+    if callee.is_pub && !is_explicit_always && !is_hot_small_leaf && !is_tiny_leaf {
+        return false;
+    }
     if caller_in_overlay
         && callee_placement == FnPlacement::Resident
         && !is_tiny_leaf
@@ -1100,6 +1133,7 @@ fn should_inline_site(
     };
     if !is_explicit_always
         && !is_hot_small_leaf
+        && !is_tiny_leaf
         && (!is_single_caller || callee_cost > policy.max_single_caller_insts)
         && caller_cost + callee_cost > caller_limit
     {
@@ -1385,12 +1419,16 @@ pub fn inline_functions(program: &mut IrProgram, cfg: &OptConfig) -> bool {
         .filter(|f| program.is_isr_root(f))
         .map(|f| f.id)
         .collect();
-    let initial_program_insts: usize = program.functions.iter().map(fn_inst_cost).sum();
+    let policy = &cfg.inline_policy;
+    let initial_program_insts: usize = program
+        .functions
+        .iter()
+        .map(|f| fn_inst_cost_for(f, policy))
+        .sum();
     let mut remaining_dup_budget: usize = (initial_program_insts / 5).max(340);
     let mut any_changed = false;
     let mut inlined_callees: HashSet<u32> = HashSet::new();
 
-    let policy = &cfg.inline_policy;
     for _round in 0..policy.max_inline_rounds {
         let mut round_changed = false;
         let call_counts = count_direct_calls(program);
@@ -1399,8 +1437,14 @@ pub fn inline_functions(program: &mut IrProgram, cfg: &OptConfig) -> bool {
         let snapshots: Vec<IrFunction> = program.functions.clone();
         let placements = compute_fn_placements(program, &addr_taken, &isr_roots);
         let n = program.functions.len();
-        let snapshot_costs: Vec<usize> = snapshots.iter().map(fn_inst_cost).collect();
-        let snapshot_is_leaf: Vec<bool> = snapshots.iter().map(is_leaf_fn).collect();
+        let snapshot_costs: Vec<usize> = snapshots
+            .iter()
+            .map(|f| fn_inst_cost_for(f, policy))
+            .collect();
+        let snapshot_is_leaf: Vec<bool> = snapshots
+            .iter()
+            .map(|f| is_leaf_fn_for(f, policy))
+            .collect();
         let snapshot_has_inlineable_call: Vec<bool> = snapshots
             .iter()
             .map(|s| {

@@ -2223,3 +2223,189 @@ fn issue293_does_not_auto_inline_loop_callee_into_loop_caller() {
     );
     verify::verify_program(&prog).expect("MIR must verify");
 }
+
+#[test]
+fn inlines_tiny_leaf_even_when_caller_exceeds_size_budget() {
+    let i32t = IrType::Int(IntType::I32);
+    let make_tiny_leaf = |id: u32, name: &str, is_pub: bool| {
+        make_test_fn(
+            id,
+            name,
+            is_pub,
+            2,
+            vec![
+                LocalSlot {
+                    id: 0,
+                    name: "a".into(),
+                    ty: i32t.clone(),
+                    mutable: false,
+                },
+                LocalSlot {
+                    id: 1,
+                    name: "b".into(),
+                    ty: i32t.clone(),
+                    mutable: false,
+                },
+            ],
+            i32t.clone(),
+            vec![BasicBlock {
+                id: 0,
+                insts: vec![
+                    IrInst::LoadLocal {
+                        dst: 0,
+                        slot: 0,
+                        ty: i32t.clone(),
+                    },
+                    IrInst::LoadLocal {
+                        dst: 1,
+                        slot: 1,
+                        ty: i32t.clone(),
+                    },
+                    IrInst::BinOp {
+                        dst: 2,
+                        op: IrBinOp::Mul,
+                        ty: i32t.clone(),
+                        lhs: 0,
+                        rhs: 1,
+                        mode: ArithMode::Wrapping,
+                        site_id: 0,
+                    },
+                    IrInst::ConstInt {
+                        dst: 3,
+                        val: 16,
+                        ty: i32t.clone(),
+                    },
+                    IrInst::BinOp {
+                        dst: 4,
+                        op: IrBinOp::Shr,
+                        ty: i32t.clone(),
+                        lhs: 2,
+                        rhs: 3,
+                        mode: ArithMode::Wrapping,
+                        site_id: 0,
+                    },
+                ],
+                term: Terminator::Return(Some(4)),
+            }],
+            5,
+        )
+    };
+
+    let priv_tiny = make_tiny_leaf(0, "priv_mul_shr16", false);
+    let pub_tiny = make_tiny_leaf(1, "pub_mul_shr16", true);
+
+    // Build an oversized cold caller (> wide_16_32bit().max_caller_insts_after_inline)
+    // that calls both tiny leaves at 2 sites each (so neither is single-caller).
+    let policy = InlinePolicy::wide_16_32bit();
+    let mut insts = vec![
+        IrInst::LoadLocal {
+            dst: 0,
+            slot: 0,
+            ty: i32t.clone(),
+        },
+        IrInst::LoadLocal {
+            dst: 1,
+            slot: 1,
+            ty: i32t.clone(),
+        },
+    ];
+    let mut cur = 0u32;
+    let mut next_v = 2u32;
+    for _ in 0..(policy.max_caller_insts_after_inline / 2 + 20) {
+        let sum = next_v;
+        next_v += 1;
+        insts.push(IrInst::BinOp {
+            dst: sum,
+            op: IrBinOp::BitXor,
+            ty: i32t.clone(),
+            lhs: cur,
+            rhs: 1,
+            mode: ArithMode::Wrapping,
+            site_id: 0,
+        });
+        let add = next_v;
+        next_v += 1;
+        insts.push(IrInst::BinOp {
+            dst: add,
+            op: IrBinOp::Add,
+            ty: i32t.clone(),
+            lhs: sum,
+            rhs: 1,
+            mode: ArithMode::Wrapping,
+            site_id: 0,
+        });
+        cur = add;
+    }
+    for callee_id in [0u32, 0, 1, 1] {
+        let dst = next_v;
+        next_v += 1;
+        insts.push(IrInst::Call {
+            dst: Some(dst),
+            func: callee_id,
+            args: vec![cur, 1],
+        });
+        cur = dst;
+    }
+    let big_caller = make_test_fn(
+        2,
+        "big_caller",
+        true,
+        2,
+        vec![
+            LocalSlot {
+                id: 0,
+                name: "x".into(),
+                ty: i32t.clone(),
+                mutable: false,
+            },
+            LocalSlot {
+                id: 1,
+                name: "y".into(),
+                ty: i32t.clone(),
+                mutable: false,
+            },
+        ],
+        i32t.clone(),
+        vec![BasicBlock {
+            id: 0,
+            insts,
+            term: Terminator::Return(Some(cur)),
+        }],
+        next_v,
+    );
+    assert!(fn_inst_cost(&big_caller) > policy.max_caller_insts_after_inline);
+
+    let mut prog = IrProgram {
+        opt_goal: OptGoal::Speed,
+        functions: vec![priv_tiny, pub_tiny, big_caller],
+        ..Default::default()
+    };
+    let cfg = OptConfig {
+        inline_policy: policy,
+        ..OptConfig::default()
+    };
+    inline_functions(&mut prog, &cfg);
+
+    let remaining_calls: Vec<u32> = prog.functions[2]
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .filter_map(|i| match i {
+            IrInst::Call { func, .. } => Some(*func),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        remaining_calls.is_empty(),
+        "issue #369: tiny leaves must inline even when caller exceeds size budget, remaining calls: {remaining_calls:?}"
+    );
+    assert!(
+        prog.functions[0].blocks.is_empty(),
+        "private tiny leaf should be dead-eliminated after inlining all sites"
+    );
+    assert!(
+        !prog.functions[1].blocks.is_empty(),
+        "pub tiny leaf must keep its exported body"
+    );
+    verify::verify_program(&prog).expect("MIR must verify");
+}
