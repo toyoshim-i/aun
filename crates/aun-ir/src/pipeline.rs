@@ -200,6 +200,11 @@ impl PreparedIr {
         &self.program
     }
 
+    /// Mutably borrows the prepared [`IrProgram`] for backend-specific post-layout IR passes.
+    pub fn as_program_mut(&mut self) -> &mut IrProgram {
+        &mut self.program
+    }
+
     /// Consumes the token and returns the underlying [`IrProgram`].
     pub fn into_program(self) -> IrProgram {
         self.program

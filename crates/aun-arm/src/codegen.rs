@@ -2460,8 +2460,13 @@ fn prepare_arm_mir(program: &IrProgram, opts: &CompileOptions) -> aun_ir::pipeli
 }
 
 pub fn compile_arm(program: &IrProgram, opts: CompileOptions) -> Result<ArmOutput, String> {
-    let prog = prepare_arm_mir(program, &opts);
-    let layout = compute_layout(&prog)?;
+    let mut prog = prepare_arm_mir(program, &opts);
+    let mut layout = compute_layout(&prog)?;
+    if opts.release
+        && crate::cluster_osr::osr_adjacent_static_clusters(prog.as_program_mut(), &layout)
+    {
+        layout = compute_layout(&prog)?;
+    }
     let mut cg = Codegen::new(&prog, &layout);
     cg.emit_program()?;
     let asm_listing = crate::peephole::peephole_arm(&cg.asm);
