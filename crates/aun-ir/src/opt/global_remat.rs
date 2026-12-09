@@ -15,30 +15,147 @@
 use crate::{BlockId, IrFunction, IrInst, IrProgram, IrType, SlotId, Terminator, ValueId};
 use std::collections::{HashMap, HashSet, VecDeque};
 
-/// Computes per-function sets of globals that may be written (directly or transitively),
-/// plus a conservative `may_write_any` flag for unknown-pointer stores, `InlineAsm`,
-/// `ExternCall`, and `CallIndirect`.
-fn compute_global_mod_ref(program: &IrProgram) -> (Vec<HashSet<u32>>, Vec<bool>) {
+/// Byte-range write summary for a single static global (#324).
+/// Distinguishes field-level writes (e.g. `G_HUD.prev_score`) from writes to another
+/// field of the same struct global (e.g. `G_HUD.force_all`), while falling back to
+/// `Whole` on dynamic-indexed or bulk writes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GlobalWriteRange {
+    Whole,
+    Ranges(Vec<(u16, u16)>),
+}
+
+impl GlobalWriteRange {
+    fn insert_range(&mut self, off: u16, sz: u16) -> bool {
+        if sz == 0 {
+            return false;
+        }
+        match self {
+            Self::Whole => false,
+            Self::Ranges(rs) => {
+                if rs.contains(&(off, sz)) {
+                    false
+                } else {
+                    rs.push((off, sz));
+                    if rs.len() > 16 {
+                        *self = Self::Whole;
+                    }
+                    true
+                }
+            }
+        }
+    }
+
+    fn insert_whole(&mut self) -> bool {
+        if matches!(self, Self::Whole) {
+            false
+        } else {
+            *self = Self::Whole;
+            true
+        }
+    }
+
+    fn merge_from(&mut self, other: &Self) -> bool {
+        match other {
+            Self::Whole => self.insert_whole(),
+            Self::Ranges(rs) => {
+                let mut changed = false;
+                for &(off, sz) in rs {
+                    if self.insert_range(off, sz) {
+                        changed = true;
+                    }
+                }
+                changed
+            }
+        }
+    }
+
+    fn overlaps(&self, off: u16, sz: u16) -> bool {
+        let end = off.saturating_add(sz.max(1));
+        match self {
+            Self::Whole => true,
+            Self::Ranges(rs) => rs
+                .iter()
+                .any(|&(wo, wsz)| wo < end && off < wo.saturating_add(wsz.max(1))),
+        }
+    }
+}
+
+fn mark_global_write(
+    map: &mut HashMap<u32, GlobalWriteRange>,
+    g: u32,
+    off_opt: Option<u16>,
+    sz: u16,
+) {
+    let entry = map
+        .entry(g)
+        .or_insert_with(|| GlobalWriteRange::Ranges(Vec::new()));
+    if let Some(off) = off_opt
+        && sz > 0
+    {
+        entry.insert_range(off, sz);
+    } else {
+        entry.insert_whole();
+    }
+}
+
+/// Computes per-function maps of globals (and byte ranges within struct globals) that may
+/// be written (directly or transitively), plus a conservative `may_write_any` flag for
+/// unknown-pointer stores, `InlineAsm`, `ExternCall`, and `CallIndirect`.
+fn compute_global_mod_ref(program: &IrProgram) -> (Vec<HashMap<u32, GlobalWriteRange>>, Vec<bool>) {
     let n_fns = program.functions.len();
-    let mut may_write: Vec<HashSet<u32>> = vec![HashSet::new(); n_fns];
+    let mut may_write: Vec<HashMap<u32, GlobalWriteRange>> = vec![HashMap::new(); n_fns];
     let mut may_write_any = vec![false; n_fns];
     let mut call_edges: Vec<Vec<usize>> = vec![Vec::new(); n_fns];
 
     for (fi, func) in program.functions.iter().enumerate() {
-        let mut ptr_global: HashMap<ValueId, u32> = HashMap::new();
+        let mut const_ints: HashMap<ValueId, i64> = HashMap::new();
+        let mut ptr_global: HashMap<ValueId, (u32, Option<u16>)> = HashMap::new();
         let mut local_ptr: HashSet<ValueId> = HashSet::new();
         for bb in &func.blocks {
             for inst in &bb.insts {
                 match inst {
+                    IrInst::ConstInt { dst, val, .. } => {
+                        const_ints.insert(*dst, *val);
+                    }
                     IrInst::AddrGlobal { dst, global } => {
-                        ptr_global.insert(*dst, *global);
+                        ptr_global.insert(*dst, (*global, Some(0)));
                     }
                     IrInst::AddrLocal { dst, .. } => {
                         local_ptr.insert(*dst);
                     }
-                    IrInst::FieldAddr { dst, base, .. } | IrInst::IndexAddr { dst, base, .. } => {
-                        if let Some(&g) = ptr_global.get(base) {
-                            ptr_global.insert(*dst, g);
+                    IrInst::FieldAddr {
+                        dst,
+                        base,
+                        byte_offset,
+                    } => {
+                        if let Some(&(g, off_opt)) = ptr_global.get(base) {
+                            ptr_global.insert(
+                                *dst,
+                                (g, off_opt.and_then(|o| o.checked_add(*byte_offset))),
+                            );
+                        } else if local_ptr.contains(base) {
+                            local_ptr.insert(*dst);
+                        }
+                    }
+                    IrInst::IndexAddr {
+                        dst,
+                        base,
+                        index,
+                        elem_size,
+                        ..
+                    } => {
+                        if let Some(&(g, off_opt)) = ptr_global.get(base) {
+                            let new_off = off_opt.and_then(|off| {
+                                let k = *const_ints.get(index)?;
+                                if k < 0 {
+                                    return None;
+                                }
+                                let delta = (k as u32).checked_mul(u32::from(*elem_size))?;
+                                let delta16 = u16::try_from(delta).ok()?;
+                                off.checked_add(delta16)
+                            });
+                            ptr_global.insert(*dst, (g, new_off));
                         } else if local_ptr.contains(base) {
                             local_ptr.insert(*dst);
                         }
@@ -49,9 +166,9 @@ fn compute_global_mod_ref(program: &IrProgram) -> (Vec<HashSet<u32>>, Vec<bool>)
         }
 
         let mut fn_any = false;
-        let mut mark_addr_write = |addr: ValueId, fn_any: &mut bool| {
-            if let Some(&g) = ptr_global.get(&addr) {
-                may_write[fi].insert(g);
+        let mut mark_addr_write = |addr: ValueId, sz: u16, fn_any: &mut bool| {
+            if let Some(&(g, off_opt)) = ptr_global.get(&addr) {
+                mark_global_write(&mut may_write[fi], g, off_opt, sz);
             } else if !local_ptr.contains(&addr) {
                 *fn_any = true;
             }
@@ -60,16 +177,21 @@ fn compute_global_mod_ref(program: &IrProgram) -> (Vec<HashSet<u32>>, Vec<bool>)
         for bb in &func.blocks {
             for inst in &bb.insts {
                 match inst {
-                    IrInst::StorePtr { addr, .. } => mark_addr_write(*addr, &mut fn_any),
+                    IrInst::StorePtr { addr, ty, .. } => {
+                        let sz = program.type_size(ty);
+                        mark_addr_write(*addr, sz, &mut fn_any);
+                    }
                     IrInst::MemCopy { dst_addr, .. }
                     | IrInst::MemSet { dst_addr, .. }
-                    | IrInst::MemFill { dst_addr, .. } => mark_addr_write(*dst_addr, &mut fn_any),
+                    | IrInst::MemFill { dst_addr, .. } => {
+                        mark_addr_write(*dst_addr, 0, &mut fn_any)
+                    }
                     IrInst::StateTransition {
                         machine_id,
                         machine_addr,
                         ..
                     } => {
-                        mark_addr_write(*machine_addr, &mut fn_any);
+                        mark_addr_write(*machine_addr, 0, &mut fn_any);
                         if let Some(mdef) = program.machines.get(*machine_id as usize) {
                             for st in &mdef.states {
                                 if let Some(ef) = st.on_exit {
@@ -82,10 +204,10 @@ fn compute_global_mod_ref(program: &IrProgram) -> (Vec<HashSet<u32>>, Vec<bool>)
                         }
                     }
                     IrInst::PoolAlloc { pool_addr, .. } | IrInst::PoolFree { pool_addr, .. } => {
-                        mark_addr_write(*pool_addr, &mut fn_any);
+                        mark_addr_write(*pool_addr, 0, &mut fn_any);
                     }
                     IrInst::QueuePush { queue_addr, .. } | IrInst::QueuePop { queue_addr, .. } => {
-                        mark_addr_write(*queue_addr, &mut fn_any);
+                        mark_addr_write(*queue_addr, 0, &mut fn_any);
                     }
                     IrInst::Call { func: callee, .. } => {
                         call_edges[fi].push(*callee as usize);
@@ -128,14 +250,17 @@ fn compute_global_mod_ref(program: &IrProgram) -> (Vec<HashSet<u32>>, Vec<bool>)
                     changed = true;
                 }
                 if !may_write_any[fi] {
-                    let to_add: Vec<u32> = may_write[callee]
+                    let callee_writes: Vec<(u32, GlobalWriteRange)> = may_write[callee]
                         .iter()
-                        .copied()
-                        .filter(|g| !may_write[fi].contains(g))
+                        .map(|(&g, r)| (g, r.clone()))
                         .collect();
-                    if !to_add.is_empty() {
-                        may_write[fi].extend(to_add);
-                        changed = true;
+                    for (g, r) in callee_writes {
+                        let entry = may_write[fi]
+                            .entry(g)
+                            .or_insert_with(|| GlobalWriteRange::Ranges(Vec::new()));
+                        if entry.merge_from(&r) {
+                            changed = true;
+                        }
                     }
                 }
             }
@@ -148,11 +273,22 @@ fn compute_global_mod_ref(program: &IrProgram) -> (Vec<HashSet<u32>>, Vec<bool>)
     (may_write, may_write_any)
 }
 
+fn scalar_type_size(ty: &IrType, ptr_sz: u16) -> u16 {
+    match ty {
+        IrType::Bool | IrType::Enum { .. } | IrType::Handle(_) => 1,
+        IrType::Int(it) => it.byte_size(),
+        IrType::Fixed { base, .. } => base.byte_size(),
+        IrType::Ref { .. } | IrType::VolatileRef { .. } | IrType::FnPtr(_) => ptr_sz,
+        _ => 0,
+    }
+}
+
 /// Rematerializes single-def local slots initialized from unmodified static globals directly
 /// at each `LoadLocal` site across `program`. Returns `true` if any slot was rematerialized.
 pub(super) fn rematerialize_unmodified_global_locals(program: &mut IrProgram) -> bool {
     let (fn_may_write, fn_may_write_any) = compute_global_mod_ref(program);
     let global_is_volatile: Vec<bool> = program.globals.iter().map(|g| g.volatile).collect();
+    let ptr_sz = program.type_size(&IrType::FnPtr(0));
     let machines = &program.machines;
 
     let mut any_changed = false;
@@ -163,6 +299,7 @@ pub(super) fn rematerialize_unmodified_global_locals(program: &mut IrProgram) ->
         if rematerialize_in_fn(
             func,
             &global_is_volatile,
+            ptr_sz,
             machines,
             &fn_may_write,
             &fn_may_write_any,
@@ -176,8 +313,9 @@ pub(super) fn rematerialize_unmodified_global_locals(program: &mut IrProgram) ->
 fn rematerialize_in_fn(
     func: &mut IrFunction,
     global_is_volatile: &[bool],
+    ptr_sz: u16,
     machines: &[crate::MachineDef],
-    fn_may_write: &[HashSet<u32>],
+    fn_may_write: &[HashMap<u32, GlobalWriteRange>],
     fn_may_write_any: &[bool],
 ) -> bool {
     let n_slots = func.locals.len();
@@ -185,7 +323,9 @@ fn rematerialize_in_fn(
 
     let mut addr_taken = vec![false; n_slots];
     let mut const_ints: HashMap<ValueId, i64> = HashMap::new();
-    let mut ptr_global_off: HashMap<ValueId, (u32, u16)> = HashMap::new();
+    // Maps pointer SSA values to `(global_id, Option<exact_byte_offset>)`.
+    // `None` means a dynamic offset within that specific global (never aliasing other globals).
+    let mut ptr_global_off: HashMap<ValueId, (u32, Option<u16>)> = HashMap::new();
     let mut local_ptr: HashSet<ValueId> = HashSet::new();
     // Map `LoadPtr` dst -> `(global_id, byte_offset, ty, def_bb_idx, def_inst_idx)`
     let mut global_loads: HashMap<ValueId, (u32, u16, IrType, usize, usize)> = HashMap::new();
@@ -205,17 +345,16 @@ fn rematerialize_in_fn(
                     const_ints.insert(*dst, *val);
                 }
                 IrInst::AddrGlobal { dst, global } => {
-                    ptr_global_off.insert(*dst, (*global, 0));
+                    ptr_global_off.insert(*dst, (*global, Some(0)));
                 }
                 IrInst::FieldAddr {
                     dst,
                     base,
                     byte_offset,
                 } => {
-                    if let Some(&(g, off)) = ptr_global_off.get(base)
-                        && let Some(new_off) = off.checked_add(*byte_offset)
-                    {
-                        ptr_global_off.insert(*dst, (g, new_off));
+                    if let Some(&(g, off_opt)) = ptr_global_off.get(base) {
+                        ptr_global_off
+                            .insert(*dst, (g, off_opt.and_then(|o| o.checked_add(*byte_offset))));
                     } else if local_ptr.contains(base) {
                         local_ptr.insert(*dst);
                     }
@@ -227,13 +366,16 @@ fn rematerialize_in_fn(
                     elem_size,
                     ..
                 } => {
-                    if let Some(&(g, off)) = ptr_global_off.get(base)
-                        && let Some(&k) = const_ints.get(index)
-                        && k >= 0
-                        && let Some(delta) = (k as u32).checked_mul(u32::from(*elem_size))
-                        && let Ok(delta16) = u16::try_from(delta)
-                        && let Some(new_off) = off.checked_add(delta16)
-                    {
+                    if let Some(&(g, off_opt)) = ptr_global_off.get(base) {
+                        let new_off = off_opt.and_then(|off| {
+                            let k = *const_ints.get(index)?;
+                            if k < 0 {
+                                return None;
+                            }
+                            let delta = (k as u32).checked_mul(u32::from(*elem_size))?;
+                            let delta16 = u16::try_from(delta).ok()?;
+                            off.checked_add(delta16)
+                        });
                         ptr_global_off.insert(*dst, (g, new_off));
                     } else if local_ptr.contains(base) {
                         local_ptr.insert(*dst);
@@ -245,7 +387,7 @@ fn rematerialize_in_fn(
                     ty,
                     volatile: false,
                 } => {
-                    if let Some(&(g, off)) = ptr_global_off.get(addr)
+                    if let Some(&(g, Some(off))) = ptr_global_off.get(addr)
                         && ty.is_scalar()
                         && !global_is_volatile.get(g as usize).copied().unwrap_or(true)
                     {
@@ -297,35 +439,47 @@ fn rematerialize_in_fn(
         }
     }
 
-    // Helper: does instruction `inst` potentially modify global `g`?
-    let inst_may_write_global = |inst: &IrInst, g: u32| -> bool {
-        let addr_writes_g = |addr: ValueId| -> bool {
-            if let Some(&(ag, _)) = ptr_global_off.get(&addr) {
-                ag == g
+    // Helper: does instruction `inst` potentially modify byte range `[off..off+load_sz)`
+    // of global `g` (#324)?
+    let inst_may_write_global = |inst: &IrInst, g: u32, off: u16, load_sz: u16| -> bool {
+        let end = off.saturating_add(load_sz.max(1));
+        let addr_writes_g = |addr: ValueId, w_sz: u16| -> bool {
+            if let Some(&(ag, woff_opt)) = ptr_global_off.get(&addr) {
+                if ag != g {
+                    return false;
+                }
+                match (woff_opt, w_sz) {
+                    (Some(wo), sz) if sz > 0 => wo < end && off < wo.saturating_add(sz),
+                    _ => true,
+                }
             } else {
                 !local_ptr.contains(&addr)
             }
         };
+        let fn_writes_g = |fi: usize| -> bool {
+            fn_may_write_any.get(fi).copied().unwrap_or(true)
+                || fn_may_write
+                    .get(fi)
+                    .and_then(|m| m.get(&g))
+                    .is_some_and(|r| r.overlaps(off, load_sz))
+        };
         match inst {
-            IrInst::StorePtr { addr, .. } => addr_writes_g(*addr),
+            IrInst::StorePtr { addr, ty, .. } => addr_writes_g(*addr, scalar_type_size(ty, ptr_sz)),
             IrInst::MemCopy { dst_addr, .. }
             | IrInst::MemSet { dst_addr, .. }
-            | IrInst::MemFill { dst_addr, .. } => addr_writes_g(*dst_addr),
+            | IrInst::MemFill { dst_addr, .. } => addr_writes_g(*dst_addr, 0),
             IrInst::StateTransition {
                 machine_id,
                 machine_addr,
                 ..
             } => {
-                if addr_writes_g(*machine_addr) {
+                if addr_writes_g(*machine_addr, 0) {
                     return true;
                 }
                 if let Some(mdef) = machines.get(*machine_id as usize) {
                     for st in &mdef.states {
                         for ef in st.on_exit.into_iter().chain(st.on_enter) {
-                            let fi = ef as usize;
-                            if fn_may_write_any.get(fi).copied().unwrap_or(true)
-                                || fn_may_write.get(fi).is_some_and(|s| s.contains(&g))
-                            {
+                            if fn_writes_g(ef as usize) {
                                 return true;
                             }
                         }
@@ -334,28 +488,21 @@ fn rematerialize_in_fn(
                 false
             }
             IrInst::PoolAlloc { pool_addr, .. } | IrInst::PoolFree { pool_addr, .. } => {
-                addr_writes_g(*pool_addr)
+                addr_writes_g(*pool_addr, 0)
             }
             IrInst::QueuePush { queue_addr, .. } | IrInst::QueuePop { queue_addr, .. } => {
-                addr_writes_g(*queue_addr)
+                addr_writes_g(*queue_addr, 0)
             }
-            IrInst::Call { func: callee, .. } => {
-                let fi = *callee as usize;
-                fn_may_write_any.get(fi).copied().unwrap_or(true)
-                    || fn_may_write.get(fi).is_some_and(|s| s.contains(&g))
-            }
+            IrInst::Call { func: callee, .. } => fn_writes_g(*callee as usize),
             IrInst::StateDispatch {
                 machine_id, method, ..
             } => {
                 if let Some(mdef) = machines.get(*machine_id as usize) {
                     for st in &mdef.states {
-                        if let Some(&fid) = st.methods.get(method) {
-                            let fi = fid as usize;
-                            if fn_may_write_any.get(fi).copied().unwrap_or(true)
-                                || fn_may_write.get(fi).is_some_and(|s| s.contains(&g))
-                            {
-                                return true;
-                            }
+                        if let Some(&fid) = st.methods.get(method)
+                            && fn_writes_g(fid as usize)
+                        {
+                            return true;
                         }
                     }
                 }
@@ -369,7 +516,7 @@ fn rematerialize_in_fn(
     };
 
     // Identify rematerializable slots: single StoreLocal from a scalar non-volatile global load,
-    // with zero `may_write(g)` along any path from `load_bb/load_ii` to any `LoadLocal(slot)`.
+    // with zero `may_write(g, off, sz)` along any path from `load_bb/load_ii` to any `LoadLocal(slot)`.
     let mut remat_slots: HashMap<SlotId, (u32, u16, IrType)> = HashMap::new();
     for (&slot, writes) in &slot_writes {
         let si = slot as usize;
@@ -389,6 +536,7 @@ fn rematerialize_in_fn(
         if load_ty != store_ty || load_bb != store_bb {
             continue;
         }
+        let load_sz = scalar_type_size(load_ty, ptr_sz).max(1);
         // Only bother if the slot is read in another block (cross-block spill) or across calls.
         let has_cross_bb_read = reads.iter().any(|&(rb, _)| rb != load_bb);
         if !has_cross_bb_read {
@@ -434,14 +582,18 @@ fn rematerialize_in_fn(
                 if end_i > load_ii + 1
                     && bb.insts[load_ii + 1..end_i]
                         .iter()
-                        .any(|inst| inst_may_write_global(inst, g))
+                        .any(|inst| inst_may_write_global(inst, g, off, load_sz))
                 {
                     modified = true;
                     break;
                 }
             } else if live_out[bi] {
                 // Entire block `bi` lies on a path before some later read.
-                if bb.insts.iter().any(|inst| inst_may_write_global(inst, g)) {
+                if bb
+                    .insts
+                    .iter()
+                    .any(|inst| inst_may_write_global(inst, g, off, load_sz))
+                {
                     modified = true;
                     break;
                 }
@@ -455,7 +607,7 @@ fn rematerialize_in_fn(
                     .unwrap_or(0);
                 if bb.insts[..end_i]
                     .iter()
-                    .any(|inst| inst_may_write_global(inst, g))
+                    .any(|inst| inst_may_write_global(inst, g, off, load_sz))
                 {
                     modified = true;
                     break;
@@ -789,6 +941,159 @@ mod tests {
         assert!(
             !has_slot1_store,
             "multi-read spill-to-spill copy into slot 1 should be coalesced"
+        );
+    }
+
+    #[test]
+    fn issue324_rematerializes_struct_field_written_at_exit_with_sibling_field_writes() {
+        // Simulates `G_HUD` (struct with `force_all` at offset 0 and `prev_score` at offset 1)
+        // plus a separate array global `G_TVRAM` written with dynamic index:
+        // - bb0 loads `G_HUD.force_all` into local slot 0 (`force`) and branches
+        // - bb1 writes `G_HUD.prev_score` (offset 1, disjoint!) and `G_TVRAM[i]` (different global!)
+        //   then reads `force` again
+        // - bb2 clears `G_HUD.force_all = 0` AFTER the last read of `force` and returns
+        // Slot 0 must be rematerialized directly from `G_HUD + 0`!
+        let mut prog = IrProgram::default();
+        let mut g_hud = make_u8_global("G_HUD");
+        g_hud.ty = IrType::Array {
+            elem: Box::new(IrType::Int(IntType::U8)),
+            len: 4,
+        };
+        prog.globals.push(g_hud);
+        let mut g_tvram = make_u8_global("G_TVRAM");
+        g_tvram.ty = IrType::Array {
+            elem: Box::new(IrType::Int(IntType::U8)),
+            len: 16,
+        };
+        prog.globals.push(g_tvram);
+
+        let mut f = make_fn(0, "tvram_update", IrType::Int(IntType::U8));
+        f.param_count = 1;
+        f.locals.push(LocalSlot {
+            id: 0,
+            name: "idx".into(),
+            ty: IrType::Int(IntType::U8),
+            mutable: false,
+        });
+        f.locals.push(LocalSlot {
+            id: 1,
+            name: "force".into(),
+            ty: IrType::Int(IntType::U8),
+            mutable: false,
+        });
+        // bb0: load G_HUD.force_all (off 0) -> slot 1, branch to bb1
+        f.blocks.push(BasicBlock {
+            id: 0,
+            insts: vec![
+                IrInst::AddrGlobal { dst: 0, global: 0 },
+                IrInst::LoadPtr {
+                    dst: 1,
+                    addr: 0,
+                    ty: IrType::Int(IntType::U8),
+                    volatile: false,
+                },
+                IrInst::StoreLocal {
+                    slot: 1,
+                    val: 1,
+                    ty: IrType::Int(IntType::U8),
+                },
+            ],
+            term: Terminator::Goto(1),
+        });
+        // bb1: write G_HUD+1 (sibling field) and G_TVRAM[idx] (dynamic other global), then read slot 1
+        f.blocks.push(BasicBlock {
+            id: 1,
+            insts: vec![
+                IrInst::AddrGlobal { dst: 2, global: 0 },
+                IrInst::FieldAddr {
+                    dst: 3,
+                    base: 2,
+                    byte_offset: 1,
+                },
+                IrInst::ConstInt {
+                    dst: 4,
+                    val: 7,
+                    ty: IrType::Int(IntType::U8),
+                },
+                IrInst::StorePtr {
+                    addr: 3,
+                    val: 4,
+                    ty: IrType::Int(IntType::U8),
+                    volatile: false,
+                },
+                IrInst::AddrGlobal { dst: 5, global: 1 },
+                IrInst::LoadLocal {
+                    dst: 6,
+                    slot: 0,
+                    ty: IrType::Int(IntType::U8),
+                },
+                IrInst::IndexAddr {
+                    dst: 7,
+                    base: 5,
+                    index: 6,
+                    elem_size: 1,
+                    len: 16,
+                    site_id: 0,
+                },
+                IrInst::StorePtr {
+                    addr: 7,
+                    val: 4,
+                    ty: IrType::Int(IntType::U8),
+                    volatile: false,
+                },
+                IrInst::LoadLocal {
+                    dst: 8,
+                    slot: 1,
+                    ty: IrType::Int(IntType::U8),
+                },
+                IrInst::StoreLocal {
+                    slot: 0,
+                    val: 8,
+                    ty: IrType::Int(IntType::U8),
+                },
+            ],
+            term: Terminator::Goto(2),
+        });
+        // bb2: clear G_HUD.force_all (off 0) = 0 AFTER last read of slot 1, then return
+        f.blocks.push(BasicBlock {
+            id: 2,
+            insts: vec![
+                IrInst::AddrGlobal { dst: 9, global: 0 },
+                IrInst::ConstInt {
+                    dst: 10,
+                    val: 0,
+                    ty: IrType::Int(IntType::U8),
+                },
+                IrInst::StorePtr {
+                    addr: 9,
+                    val: 10,
+                    ty: IrType::Int(IntType::U8),
+                    volatile: false,
+                },
+                IrInst::LoadLocal {
+                    dst: 11,
+                    slot: 0,
+                    ty: IrType::Int(IntType::U8),
+                },
+            ],
+            term: Terminator::Return(Some(11)),
+        });
+        f.next_val = 12;
+        prog.functions.push(f);
+
+        let changed = rematerialize_unmodified_global_locals(&mut prog);
+        assert!(
+            changed,
+            "issue #324: G_HUD.force_all should be rematerialized despite sibling-field write, other-global dynamic write, and trailing clear at exit"
+        );
+        let has_slot1_store = prog.functions[0].blocks.iter().any(|b| {
+            b.insts
+                .iter()
+                .any(|i| matches!(i, IrInst::StoreLocal { slot: 1, .. }))
+        });
+        assert!(
+            !has_slot1_store,
+            "issue #324: entry spill store into slot 1 should be eliminated"
         );
     }
 }

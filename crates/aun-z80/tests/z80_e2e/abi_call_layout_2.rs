@@ -218,7 +218,10 @@ fn z80_e2e_fourth_and_fifth_u8_params_use_b_and_d() {
     ] {
         let (sdas, got) = run_seeds(tag, src, opts, &[0, 5, 200]);
         assert_eq!(got, [expected(0), expected(5), expected(200)], "{tag}");
-        assert!(sdas.contains("ld b, #0x04"), "{tag}:\n{sdas}");
+        assert!(
+            sdas.contains("ld b, #0x04") || sdas.contains("ld bc, #0x0403"),
+            "{tag}:\n{sdas}"
+        );
         assert!(sdas.contains("ld d, #0x05"), "{tag}:\n{sdas}");
         // A computed fourth argument waits on the stack until the first three are placed.
         assert!(sdas.contains("ex (sp), hl"), "{tag}:\n{sdas}");
@@ -821,8 +824,9 @@ fn z80_e2e_issue149_4th_arg_enum_match_and_select() {
         .next()
         .unwrap();
     assert!(
-        draw_body.contains("ld b, 0xC8") && draw_body.contains("ld b, 0x68"),
-        "expected 4th arg passed in B in draw:\n{draw_body}"
+        (draw_body.contains("ld b, 0xC8") || draw_body.contains("ld bc, 0xC828"))
+            && (draw_body.contains("ld b, 0x68") || draw_body.contains("ld bc, 0x6829")),
+        "expected 4th arg passed in B (or combined BC) in draw:\n{draw_body}"
     );
 
     // 2. tick drops __aun_panic on exhaustive private struct-field enum match

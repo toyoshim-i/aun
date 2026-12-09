@@ -50,6 +50,8 @@ fn parse_label(line: &str) -> Option<&str> {
     }
 }
 
+const DELETED_LINE: &str = "\0";
+
 /// Collapses BCD equality/inequality compare tails that materialize `0/1` into `A` and
 /// immediately test `or a; jr/jp nz|z, target` into a direct branch from the compare loop (#306).
 pub(super) fn optimize_bcd_direct_branch(lines: &LineBuffer) -> (LineBuffer, bool) {
@@ -166,7 +168,7 @@ pub(super) fn optimize_bcd_direct_branch(lines: &LineBuffer) -> (LineBuffer, boo
                 out[idx] = format!("    {br_mn_s} nz, {tgt_s}");
             }
             for slot in &mut out[i..=i + 6] {
-                slot.clear();
+                *slot = DELETED_LINE.to_string();
             }
         } else {
             // Equal jumps to `tgt`; mismatch jumps to `done_lbl` (fallthrough).
@@ -174,12 +176,12 @@ pub(super) fn optimize_bcd_direct_branch(lines: &LineBuffer) -> (LineBuffer, boo
                 out[idx] = format!("    {jmn} nz, {done_lbl_s}");
             }
             out[i] = format!("    {br_mn_s} {tgt_s}");
-            out[i + 1].clear();
-            out[i + 2].clear();
-            out[i + 3].clear();
+            out[i + 1] = DELETED_LINE.to_string();
+            out[i + 2] = DELETED_LINE.to_string();
+            out[i + 3] = DELETED_LINE.to_string();
             // keep out[i + 4] (`<done>:`)
-            out[i + 5].clear();
-            out[i + 6].clear();
+            out[i + 5] = DELETED_LINE.to_string();
+            out[i + 6] = DELETED_LINE.to_string();
         }
         changed = true;
         i += 7;
@@ -191,7 +193,7 @@ pub(super) fn optimize_bcd_direct_branch(lines: &LineBuffer) -> (LineBuffer, boo
             false,
         );
     }
-    let filtered: Vec<String> = out.into_iter().filter(|l| !l.is_empty()).collect();
+    let filtered: Vec<String> = out.into_iter().filter(|l| l != DELETED_LINE).collect();
     (
         LineBuffer::from(LirLine::parse_legacy_lines(&filtered)),
         true,
@@ -239,26 +241,70 @@ fn pair_for_reg(r: &str) -> &'static str {
 }
 
 /// Conservatively checks whether 8-bit register `reg` (`"a"` or `"b".."l"`) is
-/// definitely overwritten before any read starting at `start_idx` in the current block.
+/// definitely overwritten before any read starting at `start_idx`.
 fn is_reg8_dead_forward(lines: &[String], start_idx: usize, reg: &str) -> bool {
+    is_reg8_dead_forward_rec(lines, start_idx, reg, 0)
+}
+
+fn is_reg8_dead_forward_rec(lines: &[String], start_idx: usize, reg: &str, depth: u8) -> bool {
+    if depth > 2 {
+        return false;
+    }
     let pair = pair_for_reg(reg);
+    let pair_mem = if pair.is_empty() {
+        String::new()
+    } else {
+        format!("({pair})")
+    };
     let mut j = start_idx;
-    let limit = (start_idx + 12).min(lines.len());
-    while j < limit {
+    let mut steps = 0usize;
+    while j < lines.len() && steps < 24 {
         let t = lines[j].trim();
         if t.is_empty() || t.starts_with(';') {
             j += 1;
             continue;
         }
+        steps += 1;
         if t.ends_with(':') || t.starts_with('.') {
             return false;
         }
-        if reg == "a" && is_trimmed_inst(t, "xor a") {
-            return true;
+        if is_trimmed_inst(t, "xor a") {
+            if reg == "a" {
+                return true;
+            }
+            j += 1;
+            continue;
+        }
+        if is_trimmed_inst(t, "or a")
+            || is_trimmed_inst(t, "and a")
+            || is_trimmed_inst(t, "cpl")
+            || is_trimmed_inst(t, "neg")
+            || is_trimmed_inst(t, "daa")
+            || is_trimmed_inst(t, "rla")
+            || is_trimmed_inst(t, "rra")
+            || is_trimmed_inst(t, "rlca")
+            || is_trimmed_inst(t, "rrca")
+        {
+            if reg == "a" {
+                return false;
+            }
+            j += 1;
+            continue;
+        }
+        if is_trimmed_inst(t, "scf") || is_trimmed_inst(t, "ccf") || is_trimmed_inst(t, "nop") {
+            j += 1;
+            continue;
+        }
+        if is_trimmed_inst(t, "ex de, hl") {
+            if matches!(reg, "d" | "e" | "h" | "l") {
+                return false;
+            }
+            j += 1;
+            continue;
         }
         if let Some((dst, src)) = parse_ld_pair(t) {
             let src_reads = src == reg
-                || (!pair.is_empty() && (src == pair || src == format!("({pair})")))
+                || (!pair.is_empty() && (src == pair || src == pair_mem))
                 || src.contains(&format!("({reg})"));
             if src_reads {
                 return false;
@@ -266,30 +312,190 @@ fn is_reg8_dead_forward(lines: &[String], start_idx: usize, reg: &str) -> bool {
             if dst == reg || (!pair.is_empty() && dst == pair) {
                 return true;
             }
-            if !pair.is_empty() && dst == format!("({pair})") {
+            if !pair.is_empty() && dst == pair_mem {
                 return false;
             }
             j += 1;
             continue;
         }
+        if let Some((_, tgt)) = parse_uncond_jump(t) {
+            return find_label_idx(lines, tgt)
+                .is_some_and(|ti| is_reg8_dead_forward_rec(lines, ti + 1, reg, depth + 1));
+        }
+        if let Some((_, _, tgt)) = parse_cond_jump(t) {
+            return is_reg8_dead_forward_rec(lines, j + 1, reg, depth + 1)
+                && find_label_idx(lines, tgt)
+                    .is_some_and(|ti| is_reg8_dead_forward_rec(lines, ti + 1, reg, depth + 1));
+        }
         if let Some((mn, rest)) = t.split_once(' ') {
-            if matches!(mn, "jr" | "jp" | "djnz" | "call" | "rst") {
+            let op = rest.trim();
+            if matches!(mn, "djnz" | "call" | "rst") {
                 return false;
             }
-            if matches!(mn, "pop") && !pair.is_empty() && rest.trim() == pair {
-                return true;
+            if mn == "pop" {
+                if (!pair.is_empty() && op == pair) || (reg == "a" && op == "af") {
+                    return true;
+                }
+                j += 1;
+                continue;
             }
-            if matches!(mn, "pop") && reg == "a" && rest.trim() == "af" {
-                return true;
-            }
-            if matches!(mn, "inc" | "dec") {
-                let op = rest.trim();
-                if op == reg || (!pair.is_empty() && op == pair) {
+            if mn == "push" {
+                if (!pair.is_empty() && op == pair) || (reg == "a" && op == "af") {
                     return false;
                 }
                 j += 1;
                 continue;
             }
+            if matches!(mn, "inc" | "dec") {
+                if op == reg || (!pair.is_empty() && (op == pair || op == pair_mem)) {
+                    return false;
+                }
+                j += 1;
+                continue;
+            }
+            if matches!(mn, "cp" | "and" | "or" | "xor" | "sub") {
+                if reg == "a" || op == reg || (!pair.is_empty() && op == pair_mem) {
+                    return false;
+                }
+                j += 1;
+                continue;
+            }
+            if matches!(mn, "add" | "adc" | "sbc")
+                && let Some((lhs, rhs)) = op.split_once(',')
+            {
+                let lhs = lhs.trim();
+                let rhs = rhs.trim();
+                if lhs == "a" {
+                    if reg == "a" || rhs == reg || (!pair.is_empty() && rhs == pair_mem) {
+                        return false;
+                    }
+                    j += 1;
+                    continue;
+                }
+                if lhs == "hl" {
+                    if matches!(reg, "h" | "l") || (!pair.is_empty() && rhs == pair) {
+                        return false;
+                    }
+                    j += 1;
+                    continue;
+                }
+            }
+            if mn == "bit"
+                && let Some((_, target)) = op.split_once(',')
+            {
+                let target = target.trim();
+                if target == reg || (!pair.is_empty() && target == pair_mem) {
+                    return false;
+                }
+                j += 1;
+                continue;
+            }
+        }
+        return false;
+    }
+    false
+}
+
+fn is_hl_dead_forward(lines: &[String], start_idx: usize) -> bool {
+    is_reg8_dead_forward(lines, start_idx, "h") && is_reg8_dead_forward(lines, start_idx, "l")
+}
+
+/// Parses a static direct memory operand `(0xFE68)` or `(__aun_ram + 888)` or `(_sym)`,
+/// returning `(base_sym, offset, is_pure_hex)` where `base_sym` is empty for pure numeric addresses.
+fn parse_static_addr_mem(s: &str) -> Option<(String, u16, bool)> {
+    let t = s.trim();
+    let inner = t.strip_prefix('(')?.strip_suffix(')')?.trim();
+    if inner.is_empty()
+        || matches!(inner, "hl" | "de" | "bc" | "sp" | "ix" | "iy")
+        || inner.starts_with("ix")
+        || inner.starts_with("iy")
+    {
+        return None;
+    }
+    if let Some(hex) = inner
+        .strip_prefix("0x")
+        .or_else(|| inner.strip_prefix("0X"))
+    {
+        let v = u16::from_str_radix(hex, 16).ok()?;
+        return Some((String::new(), v, true));
+    }
+    if inner.bytes().all(|b| b.is_ascii_digit()) {
+        let v = inner.parse::<u16>().ok()?;
+        return Some((String::new(), v, false));
+    }
+    if let Some((sym, off_s)) = inner.split_once('+') {
+        let sym = sym.trim();
+        let off_s = off_s.trim();
+        let off = if let Some(hex) = off_s
+            .strip_prefix("0x")
+            .or_else(|| off_s.strip_prefix("0X"))
+        {
+            u16::from_str_radix(hex, 16).ok()?
+        } else {
+            off_s.parse::<u16>().ok()?
+        };
+        if !sym.is_empty() && !sym.contains(' ') {
+            return Some((sym.to_string(), off, false));
+        }
+        return None;
+    }
+    if !inner.contains(' ') && !inner.contains('-') {
+        return Some((inner.to_string(), 0, false));
+    }
+    None
+}
+
+/// Parses `ld a, imm8` (or `xor a` -> `0`, returning `(val, has_hash, is_xor)`).
+fn parse_load_a_imm8(line: &str) -> Option<(u8, bool, bool)> {
+    if is_trimmed_inst(line, "xor a") {
+        return Some((0, false, true));
+    }
+    let (dst, src) = parse_ld_pair(line)?;
+    if dst != "a" {
+        return None;
+    }
+    let (v, h) = parse_u8_imm(src)?;
+    Some((v, h, false))
+}
+
+/// Parses an 8-bit ALU instruction whose sole register operand is `r` in `{b,c,d,e,h,l}`:
+/// returns `(prefix_before_reg, reg)` (e.g. `("add a, ", "d")` or `("cp ", "d")`).
+fn parse_alu_reg8(line: &str) -> Option<(&'static str, &str)> {
+    let t = line.trim();
+    for (prefix, mn_prefix) in [
+        ("add a, ", "add a, "),
+        ("adc a, ", "adc a, "),
+        ("sbc a, ", "sbc a, "),
+        ("sub ", "sub "),
+        ("and ", "and "),
+        ("or ", "or "),
+        ("xor ", "xor "),
+        ("cp ", "cp "),
+    ] {
+        if let Some(rest) = t.strip_prefix(prefix) {
+            let r = rest.trim();
+            if is_gpr8(r) {
+                return Some((mn_prefix, r));
+            }
+        }
+    }
+    None
+}
+
+/// Returns `true` if starting at `start_idx`, flags are only consumed by `jr/jp z|nz`
+/// (never carry/parity/overflow) after optional flag-preserving `ld` instructions (#325.4).
+fn next_flag_consumer_is_z_only(lines: &[String], start_idx: usize) -> bool {
+    let limit = (start_idx + 8).min(lines.len());
+    for line in lines.iter().take(limit).skip(start_idx) {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with(';') {
+            continue;
+        }
+        if let Some((_, cc, _)) = parse_cond_jump(t) {
+            return matches!(cc, "z" | "nz");
+        }
+        if parse_ld_pair(t).is_some() {
+            continue;
         }
         return false;
     }
@@ -311,7 +517,7 @@ pub(super) fn optimize_z80_size_peepholes(lines: &LineBuffer) -> (LineBuffer, bo
     let mut i = 0usize;
 
     while i < n {
-        if out[i].is_empty() {
+        if out[i].is_empty() || out[i] == DELETED_LINE {
             i += 1;
             continue;
         }
@@ -339,8 +545,8 @@ pub(super) fn optimize_z80_size_peepholes(lines: &LineBuffer) -> (LineBuffer, bo
             let a_dead = is_reg8_dead_forward(&out, i + 5, "a")
                 && tgt_idx.is_some_and(|ti| is_reg8_dead_forward(&out, ti + 1, "a"));
             if tmp_dead && a_dead {
-                out[i + 1].clear();
-                out[i + 2].clear();
+                out[i + 1] = DELETED_LINE.to_string();
+                out[i + 2] = DELETED_LINE.to_string();
                 out[i + 3] = format!("    cp {r2_s}");
                 changed = true;
                 i += 5;
@@ -367,7 +573,7 @@ pub(super) fn optimize_z80_size_peepholes(lines: &LineBuffer) -> (LineBuffer, bo
             if let Some((pair, val)) = pair_val {
                 let prefix = if h1 || h2 { "#" } else { "" };
                 out[i] = format!("    ld {pair}, {prefix}0x{val:04X}");
-                out[i + 1].clear();
+                out[i + 1] = DELETED_LINE.to_string();
                 changed = true;
                 i += 2;
                 continue;
@@ -399,11 +605,140 @@ pub(super) fn optimize_z80_size_peepholes(lines: &LineBuffer) -> (LineBuffer, bo
             if !other_lbl_refs && is_reg8_dead_forward(&out, i + 5, &r_s) {
                 out[i] = format!("    ld a, {imm1_owned}");
                 out[i + 2] = format!("    ld a, {imm2_owned}");
-                out[i + 4].clear();
+                out[i + 4] = DELETED_LINE.to_string();
                 changed = true;
                 i += 5;
                 continue;
             }
+        }
+
+        // Pattern 4 (#322): Coalesce adjacent 8-bit immediate stores to consecutive static
+        // addresses (`ld a, lo; ld (m), a; ld a, hi; ld (m+1), a` -> `ld hl, imm16; ld (m), hl`).
+        if i + 3 < n
+            && let Some((v1, h1, is_xor1)) = parse_load_a_imm8(&out[i])
+            && let Some((addr1, "a")) = parse_ld_pair(&out[i + 1])
+            && let Some((sym1, off1, _)) = parse_static_addr_mem(addr1)
+            && let Some((v2, h2, is_xor2)) = parse_load_a_imm8(&out[i + 2])
+            && let Some((addr2, "a")) = parse_ld_pair(&out[i + 3])
+            && let Some((sym2, off2, _)) = parse_static_addr_mem(addr2)
+            && sym1 == sym2
+            && off1.checked_add(1) == Some(off2)
+            && (!is_xor1 && !is_xor2
+                || out
+                    .get(i + 4)
+                    .is_some_and(|nx| parse_cond_jump(nx).is_none()))
+            && is_hl_dead_forward(&out, i + 4)
+            && is_reg8_dead_forward(&out, i + 4, "a")
+        {
+            let addr1_s = addr1.to_string();
+            let val16 = (u16::from(v2) << 8) | u16::from(v1);
+            let prefix = if h1 || h2 { "#" } else { "" };
+            out[i] = format!("    ld hl, {prefix}0x{val16:04X}");
+            out[i + 1] = format!("    ld {addr1_s}, hl");
+            out[i + 2] = DELETED_LINE.to_string();
+            out[i + 3] = DELETED_LINE.to_string();
+            changed = true;
+            i += 4;
+            continue;
+        }
+
+        // Pattern 5 (#323): Lower static 8-bit inc/dec (`ld a, (m); inc/dec a; ld (m), a`)
+        // to `ld hl, m; inc/dec (hl)` when `HL` and `A` are dead afterward.
+        if i + 2 < n
+            && let Some(("a", addr1)) = parse_ld_pair(&out[i])
+            && parse_static_addr_mem(addr1).is_some()
+            && let Some(op_mn) = if is_trimmed_inst(&out[i + 1], "inc a") {
+                Some("inc")
+            } else if is_trimmed_inst(&out[i + 1], "dec a") {
+                Some("dec")
+            } else {
+                None
+            }
+            && let Some((addr2, "a")) = parse_ld_pair(&out[i + 2])
+            && addr2 == addr1
+            && is_hl_dead_forward(&out, i + 3)
+            && is_reg8_dead_forward(&out, i + 3, "a")
+        {
+            let inner = addr1[1..addr1.len() - 1].trim().to_string();
+            out[i] = format!("    ld hl, {inner}");
+            out[i + 1] = format!("    {op_mn} (hl)");
+            out[i + 2] = DELETED_LINE.to_string();
+            changed = true;
+            i += 3;
+            continue;
+        }
+
+        // Pattern 6 (#325.2): Non-destructive `bit b, a` for single-bit `and (1<<b)` followed
+        // by a Z/NZ branch and reload of the same static address into `A`.
+        if i + 3 < n
+            && let Some(("a", addr1)) = parse_ld_pair(&out[i])
+            && parse_static_addr_mem(addr1).is_some()
+            && let Some(and_rest) = out[i + 1].trim().strip_prefix("and ")
+            && let Some((mask, _)) = parse_u8_imm(and_rest)
+            && mask.count_ones() == 1
+            && let Some((_, cc, tgt)) = parse_cond_jump(&out[i + 2])
+            && matches!(cc, "z" | "nz")
+            && let Some(("a", addr2)) = parse_ld_pair(&out[i + 3])
+            && addr2 == addr1
+        {
+            let tgt_s = tgt.to_string();
+            if find_label_idx(&out, &tgt_s)
+                .is_some_and(|ti| is_reg8_dead_forward(&out, ti + 1, "a"))
+            {
+                let bit = mask.trailing_zeros();
+                out[i + 1] = format!("    bit {bit}, a");
+                out[i + 3] = DELETED_LINE.to_string();
+                changed = true;
+                i += 4;
+                continue;
+            }
+        }
+
+        // Pattern 7 (#325.3): `ld a, r; ld (hl), a` -> `ld (hl), r` for `r in {b,c,d,e}`
+        // when `A` is dead afterward.
+        if i + 1 < n
+            && let Some(("a", r)) = parse_ld_pair(&out[i])
+            && matches!(r, "b" | "c" | "d" | "e")
+            && let Some(("(hl)", "a")) = parse_ld_pair(&out[i + 1])
+            && is_reg8_dead_forward(&out, i + 2, "a")
+        {
+            let r_s = r.to_string();
+            out[i] = format!("    ld (hl), {r_s}");
+            out[i + 1] = DELETED_LINE.to_string();
+            changed = true;
+            i += 2;
+            continue;
+        }
+
+        // Pattern 8 (#325.4): Drop redundant `or a` after `inc a` / `dec a` when only Z/NZ
+        // is tested afterward.
+        if i + 1 < n
+            && (is_trimmed_inst(&out[i], "inc a") || is_trimmed_inst(&out[i], "dec a"))
+            && is_trimmed_inst(&out[i + 1], "or a")
+            && next_flag_consumer_is_z_only(&out, i + 2)
+        {
+            out[i + 1] = DELETED_LINE.to_string();
+            changed = true;
+            i += 2;
+            continue;
+        }
+
+        // Pattern 9 (#325.5): `ld r1, r2; <alu> r1` -> `<alu> r2` when `r1` is dead afterward.
+        if i + 1 < n
+            && let Some((r1, r2)) = parse_ld_pair(&out[i])
+            && is_gpr8(r1)
+            && is_gpr8(r2)
+            && r1 != r2
+            && let Some((alu_prefix, alu_r)) = parse_alu_reg8(&out[i + 1])
+            && alu_r == r1
+            && is_reg8_dead_forward(&out, i + 2, r1)
+        {
+            let r2_s = r2.to_string();
+            out[i] = format!("    {alu_prefix}{r2_s}");
+            out[i + 1] = DELETED_LINE.to_string();
+            changed = true;
+            i += 2;
+            continue;
         }
 
         i += 1;
@@ -415,7 +750,7 @@ pub(super) fn optimize_z80_size_peepholes(lines: &LineBuffer) -> (LineBuffer, bo
             false,
         );
     }
-    let filtered: Vec<String> = out.into_iter().filter(|l| !l.is_empty()).collect();
+    let filtered: Vec<String> = out.into_iter().filter(|l| l != DELETED_LINE).collect();
     (
         LineBuffer::from(LirLine::parse_legacy_lines(&filtered)),
         true,
@@ -499,6 +834,93 @@ tvram_update_bb73:
         assert!(
             opt.contains("ld a, 0x2B") && opt.contains("ld a, 0x20") && !opt.contains("ld a, e"),
             "issue #307(3): expected A-targeted ternary select without ld a, e:\n{opt}"
+        );
+    }
+
+    #[test]
+    fn issues322_323_325_z80_size_peepholes() {
+        let asm = "\
+tvram_update:
+    ; #322: adjacent 8-bit imm stores -> ld hl, imm16; ld (addr), hl
+    ld a, 0x24
+    ld (0xFE68), a
+    ld a, 0xE8
+    ld (0xFE69), a
+    ; #323: static 8-bit dec -> ld hl, m; dec (hl) preserving nz branch
+    ld a, (__aun_ram + 891)
+    dec a
+    ld (__aun_ram + 891), a
+    jp nz, tvram_update_bb208
+    ; #325.1: commutable cp with ALU/branch in successor blocks
+    ld a, (__aun_ram + 415)
+    ld d, a
+    ld a, c
+    cp d
+    jr z, tvram_update_bb88
+    ld a, (__aun_ram + 416)
+    and 0x01
+    jr nz, tvram_update_bb88
+    ld a, (__aun_ram + 416)
+    and 0x02
+    jr z, tvram_update_bb88
+    ld d, 0x00
+    ; #325.3: ld a, b; ld (hl), a -> ld (hl), b
+    ld hl, (__aun_ram + 948)
+    ld a, b
+    ld (hl), a
+    ; #325.4: dec a; or a -> drop or a before jr z
+    ld a, (__aun_ram + 892)
+    dec a
+    or a
+    ld b, a
+    ld a, 0x01
+    jr z, tvram_update_bb88
+    ; #325.5: ld d, e; add a, d -> add a, e
+    ld d, e
+    add a, d
+    ld d, 0x00
+    ret
+tvram_update_bb208:
+    ld hl, 0x0000
+    ld a, 0x00
+    ret
+tvram_update_bb88:
+    ld hl, 0x0000
+    ld d, 0x00
+    ld a, 0x00
+    ret
+";
+        let opt = optimize_asm(asm);
+        assert!(
+            opt.contains("ld hl, 0xE824") && opt.contains("ld (0xFE68), hl"),
+            "issue #322: expected coalesced 16-bit store ld hl, 0xE824; ld (0xFE68), hl:\n{opt}"
+        );
+        assert!(
+            opt.contains("ld hl, __aun_ram + 891") && opt.contains("dec (hl)"),
+            "issue #323: expected ld hl, __aun_ram + 891; dec (hl):\n{opt}"
+        );
+        assert!(
+            opt.contains("ld a, (__aun_ram + 415)\n    cp c\n    jr z, tvram_update_bb88")
+                || opt.contains(
+                    "ld a, (__aun_ram + 415)\n        cp c\n        jr z, tvram_update_bb88"
+                ),
+            "issue #325.1: expected commutable cp c without ld d, a:\n{opt}"
+        );
+        assert!(
+            opt.contains("bit 0, a") && opt.matches("ld a, (__aun_ram + 416)").count() == 1,
+            "issue #325.2: expected bit 0, a eliminating reload of (__aun_ram + 416):\n{opt}"
+        );
+        assert!(
+            opt.contains("ld (hl), b"),
+            "issue #325.3: expected ld (hl), b:\n{opt}"
+        );
+        assert!(
+            !opt.lines().any(|l| l.trim() == "or a"),
+            "issue #325.4: expected redundant or a after dec a to be dropped:\n{opt}"
+        );
+        assert!(
+            opt.contains("add a, e") && !opt.lines().any(|l| l.trim() == "ld d, e"),
+            "issue #325.5: expected ld d, e; add a, d -> add a, e:\n{opt}"
         );
     }
 }
