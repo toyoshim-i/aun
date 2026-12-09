@@ -244,7 +244,14 @@ fn pair_for_reg(r: &str) -> &'static str {
 /// definitely overwritten before any read starting at `start_idx`.
 fn is_reg8_dead_forward(lines: &[String], start_idx: usize, reg: &str) -> bool {
     let mut visited = std::collections::HashSet::new();
-    is_reg8_dead_forward_rec(lines, start_idx, reg, 0, &mut visited)
+    is_reg8_dead_forward_rec(lines, start_idx, reg, 0, &mut visited, true)
+}
+
+/// Stricter variant that does NOT assume unannotated `ret` kills `b`/`c` (safe for dead-move
+/// elimination in functions with IPRA or inline-asm blocks).
+fn is_reg8_dead_forward_strict(lines: &[String], start_idx: usize, reg: &str) -> bool {
+    let mut visited = std::collections::HashSet::new();
+    is_reg8_dead_forward_rec(lines, start_idx, reg, 0, &mut visited, false)
 }
 
 fn is_reg8_dead_forward_rec(
@@ -253,6 +260,7 @@ fn is_reg8_dead_forward_rec(
     reg: &str,
     depth: u8,
     visited: &mut std::collections::HashSet<usize>,
+    allow_unannotated_bc_ret: bool,
 ) -> bool {
     if depth > 12 {
         return false;
@@ -269,8 +277,19 @@ fn is_reg8_dead_forward_rec(
         if !visited.insert(j) {
             return true;
         }
-        let t = lines[j].trim();
-        if t.is_empty() || t.starts_with(';') {
+        let raw_line = lines[j].trim();
+        if raw_line.contains("@aun:asm_begin") {
+            return false;
+        }
+        if raw_line.is_empty() || raw_line.starts_with(';') {
+            j += 1;
+            continue;
+        }
+        let (t, comment) = match raw_line.split_once(';') {
+            Some((a, b)) => (a.trim(), b),
+            None => (raw_line, ""),
+        };
+        if t.is_empty() {
             j += 1;
             continue;
         }
@@ -311,8 +330,12 @@ fn is_reg8_dead_forward_rec(
             continue;
         }
         if is_trimmed_inst(t, "ret") {
-            // Z80 ABI returns u8 in A, u16 in HL, u32 in DE:HL; B and C are never return regs.
-            return matches!(reg, "b" | "c");
+            if let Some(live_regs) = parse_annot_reg_list(comment, "@live=") {
+                return !live_regs.contains(&reg);
+            }
+            // Z80 ABI returns u8 in A, u16 in HL, u32 in DE:HL; B and C are never return regs
+            // in standard ABI, unless IPRA/inline-asm preserves them.
+            return allow_unannotated_bc_ret && matches!(reg, "b" | "c");
         }
         if is_trimmed_inst(t, "ex de, hl") {
             if matches!(reg, "d" | "e" | "h" | "l") {
@@ -352,23 +375,81 @@ fn is_reg8_dead_forward_rec(
             continue;
         }
         if let Some((_, tgt)) = parse_uncond_jump(t) {
-            return find_label_idx(lines, tgt).is_some_and(|ti| {
-                is_reg8_dead_forward_rec(lines, ti + 1, reg, depth + 1, visited)
-            });
+            if let Some(ti) = find_label_idx(lines, tgt) {
+                return is_reg8_dead_forward_rec(
+                    lines,
+                    ti + 1,
+                    reg,
+                    depth + 1,
+                    visited,
+                    allow_unannotated_bc_ret,
+                );
+            }
+            // Tail call with `@uses=` and `@live=` annotations: `reg` is dead iff neither
+            // read by the callee nor live-out on return.
+            if let (Some(uses), Some(live)) = (
+                parse_annot_reg_list(comment, "@uses="),
+                parse_annot_reg_list(comment, "@live="),
+            ) {
+                return !uses.contains(&reg) && !live.contains(&reg);
+            }
+            return false;
         }
         if let Some((_, _, tgt)) = parse_cond_jump(t) {
-            return is_reg8_dead_forward_rec(lines, j + 1, reg, depth + 1, visited)
-                && find_label_idx(lines, tgt).is_some_and(|ti| {
-                    is_reg8_dead_forward_rec(lines, ti + 1, reg, depth + 1, visited)
-                });
+            return is_reg8_dead_forward_rec(
+                lines,
+                j + 1,
+                reg,
+                depth + 1,
+                visited,
+                allow_unannotated_bc_ret,
+            ) && find_label_idx(lines, tgt).is_some_and(|ti| {
+                is_reg8_dead_forward_rec(
+                    lines,
+                    ti + 1,
+                    reg,
+                    depth + 1,
+                    visited,
+                    allow_unannotated_bc_ret,
+                )
+            });
         }
         if let Some((mn, rest)) = t.split_once(' ') {
             let op = rest.trim();
             if mn == "call" && !op.contains(',') {
+                if let Some(uses) = parse_annot_reg_list(comment, "@uses=") {
+                    if uses.contains(&reg) {
+                        return false;
+                    }
+                    // Callee does not read `reg`. Whether it clobbers or preserves `reg` (IPRA),
+                    // `reg` is dead here if either the local callee overwrites it or it is dead
+                    // after the call (#395).
+                    if find_label_idx(lines, op).is_some_and(|ti| {
+                        is_reg8_dead_forward_rec(
+                            lines,
+                            ti + 1,
+                            reg,
+                            depth + 1,
+                            visited,
+                            allow_unannotated_bc_ret,
+                        )
+                    }) {
+                        return true;
+                    }
+                    j += 1;
+                    continue;
+                }
                 // Local module callee (#340.2): if the callee immediately overwrites `reg`
                 // before reading it, `reg` is dead at the call site.
                 return find_label_idx(lines, op).is_some_and(|ti| {
-                    is_reg8_dead_forward_rec(lines, ti + 1, reg, depth + 1, visited)
+                    is_reg8_dead_forward_rec(
+                        lines,
+                        ti + 1,
+                        reg,
+                        depth + 1,
+                        visited,
+                        allow_unannotated_bc_ret,
+                    )
                 });
             }
             if matches!(mn, "djnz" | "call" | "rst") {
@@ -446,6 +527,16 @@ fn is_reg8_dead_forward_rec(
         return false;
     }
     false
+}
+
+fn parse_annot_reg_list<'a>(comment: &'a str, key: &str) -> Option<Vec<&'a str>> {
+    let idx = comment.find(key)?;
+    let rest = &comment[idx + key.len()..];
+    let token = rest.split_whitespace().next().unwrap_or("");
+    if token.is_empty() || token == "-" {
+        return Some(Vec::new());
+    }
+    Some(token.split(',').filter(|s| !s.is_empty()).collect())
 }
 
 fn is_hl_dead_forward(lines: &[String], start_idx: usize) -> bool {
@@ -567,9 +658,20 @@ pub(super) fn optimize_z80_size_peepholes(lines: &LineBuffer) -> (LineBuffer, bo
     let n = out.len();
     let mut changed = false;
     let mut i = 0usize;
+    let mut in_inline_asm = false;
 
     while i < n {
-        if out[i].is_empty() || out[i] == DELETED_LINE {
+        if out[i].contains("@aun:asm_begin") {
+            in_inline_asm = true;
+            i += 1;
+            continue;
+        }
+        if out[i].contains("@aun:asm_end") {
+            in_inline_asm = false;
+            i += 1;
+            continue;
+        }
+        if in_inline_asm || out[i].is_empty() || out[i] == DELETED_LINE {
             i += 1;
             continue;
         }
@@ -793,6 +895,193 @@ pub(super) fn optimize_z80_size_peepholes(lines: &LineBuffer) -> (LineBuffer, bo
             continue;
         }
 
+        // Pattern 9b (#397.3): `ld r1, r2; ld a, (mem); <alu> r1` -> `ld a, (mem); <alu> r2`
+        // when `r1` is dead afterward.
+        if i + 2 < n
+            && let Some((r1, r2)) = parse_ld_pair(&out[i])
+            && is_gpr8(r1)
+            && is_gpr8(r2)
+            && r1 != r2
+            && let Some(("a", mem_src)) = parse_ld_pair(&out[i + 1])
+            && mem_src.starts_with('(')
+            && mem_src.ends_with(')')
+            && !mem_src.contains(r1)
+            && let Some((alu_prefix, alu_r)) = parse_alu_reg8(&out[i + 2])
+            && alu_r == r1
+            && is_reg8_dead_forward(&out, i + 3, r1)
+        {
+            let r2_s = r2.to_string();
+            out[i] = DELETED_LINE.to_string();
+            out[i + 2] = format!("    {alu_prefix}{r2_s}");
+            changed = true;
+            i += 3;
+            continue;
+        }
+
+        // Pattern 12 (#396.2): `ld (ram), hl; ld ix, (ram)` -> `ld (ram), hl; push hl; pop ix` (-1 B),
+        // and also drop `ld (ram), hl` (-4 B total) when `(ram)` is overwritten in the same block.
+        if i + 1 < n
+            && let Some((addr1, "hl")) = parse_ld_pair(&out[i])
+            && addr1.starts_with("(__aun_ram")
+            && let Some(("ix", addr2)) = parse_ld_pair(&out[i + 1])
+            && addr2 == addr1
+        {
+            if is_static_mem_overwritten_in_block(&out, i + 2, addr1) {
+                out[i] = "    push hl".to_string();
+                out[i + 1] = "    pop ix".to_string();
+            } else {
+                // Keep `out[i]` (`ld (ram), hl`) intact for global/escaped static soundness,
+                // and replace `ld ix, (ram)` (4 B) with `push hl; pop ix` (3 B) if we can't
+                // prove `(ram)` is dead. (Handled by emitting two lines at final filter? Skip
+                // unless we can overwrite in place — here we only rewrite when dead in block.)
+                i += 1;
+                continue;
+            }
+            changed = true;
+            i += 2;
+            continue;
+        }
+
+        // Pattern 13a (#397.1): Dead `ld hl, (mem)` / `ld hl, imm` immediately overwritten by
+        // `ld l, r1; ld h, r2` (or `ld h, r1; ld l, r2`) where neither reads `h`/`l` (-3 B).
+        if i + 2 < n
+            && let Some(("hl", _)) = parse_ld_pair(&out[i])
+            && let Some((d1, s1)) = parse_ld_pair(&out[i + 1])
+            && let Some((d2, s2)) = parse_ld_pair(&out[i + 2])
+            && ((d1 == "l" && d2 == "h") || (d1 == "h" && d2 == "l"))
+            && !matches!(s1, "h" | "l" | "(hl)")
+            && !matches!(s2, "h" | "l" | "(hl)")
+        {
+            out[i] = DELETED_LINE.to_string();
+            changed = true;
+            i += 1;
+            continue;
+        }
+
+        // Pattern 13b (#397.3): Dead `ld r, src` where `r` in `{b,c,d,e,h,l}` and `src` is an
+        // 8-bit register (`a,b,c,d,e,h,l`), and `r` is strictly dead forward (-1 B).
+        if let Some((dst, src)) = parse_ld_pair(&out[i])
+            && is_gpr8(dst)
+            && (is_gpr8(src) || src == "a")
+            && is_reg8_dead_forward_strict(&out, i + 1, dst)
+        {
+            out[i] = DELETED_LINE.to_string();
+            changed = true;
+            i += 1;
+            continue;
+        }
+
+        // Pattern 11 (#393): Eliminate `push af; <body not touching r/sp/cf>; ex (sp), hl; ld r, h; pop hl`
+        // for `r in {"b", "d"}` by replacing `push af` with `ld r, a` (and folding preceding
+        // `ld a, src` -> `ld r, src` when `a` is dead in body).
+        if is_trimmed_inst(&out[i], "push af") {
+            let mut match_end: Option<(usize, &str)> = None;
+            let mut k = i + 1;
+            let mut steps = 0usize;
+            while k + 2 < n && steps < 16 {
+                if out[k] == DELETED_LINE {
+                    k += 1;
+                    continue;
+                }
+                let tk = out[k].split(';').next().unwrap_or("").trim();
+                if tk.is_empty() {
+                    k += 1;
+                    continue;
+                }
+                if tk == "ex (sp), hl" {
+                    // Find next two non-deleted lines: `ld r, h` and `pop hl`.
+                    let mut k1 = k + 1;
+                    while k1 < n && out[k1] == DELETED_LINE {
+                        k1 += 1;
+                    }
+                    let mut k2 = k1 + 1;
+                    while k2 < n && out[k2] == DELETED_LINE {
+                        k2 += 1;
+                    }
+                    if k2 < n
+                        && let Some((r, "h")) = parse_ld_pair(&out[k1])
+                        && matches!(r, "b" | "d")
+                        && is_trimmed_inst(&out[k2], "pop hl")
+                    {
+                        match_end = Some((k, r));
+                    }
+                    break;
+                }
+                // Stop if control flow, stack op, or label intervenes.
+                if tk.ends_with(':')
+                    || tk.starts_with('.')
+                    || tk.starts_with("push ")
+                    || tk.starts_with("pop ")
+                    || tk.starts_with("call ")
+                    || tk.starts_with("jp ")
+                    || tk.starts_with("jr ")
+                    || tk.starts_with("djnz ")
+                    || tk.starts_with("ret")
+                    || tk.contains("sp")
+                {
+                    break;
+                }
+                steps += 1;
+                k += 1;
+            }
+            if let Some((ex_idx, target_r)) = match_end {
+                let target_r_owned = target_r.to_string();
+                let pair = if target_r == "b" { "bc" } else { "de" };
+                let body_touches_r = (i + 1..ex_idx).any(|m| {
+                    if out[m] == DELETED_LINE {
+                        return false;
+                    }
+                    let tm = out[m].split(';').next().unwrap_or("").trim();
+                    if tm.is_empty() {
+                        return false;
+                    }
+                    if let Some((lhs, rhs)) = parse_ld_pair(&out[m]) {
+                        lhs == target_r
+                            || rhs == target_r
+                            || lhs == pair
+                            || rhs == pair
+                            || lhs.contains(pair)
+                            || rhs.contains(pair)
+                    } else {
+                        tm.split(|c: char| !c.is_ascii_alphanumeric())
+                            .any(|tok| tok == target_r || tok == pair)
+                    }
+                });
+                if !body_touches_r {
+                    let mut k1 = ex_idx + 1;
+                    while k1 < n && out[k1] == DELETED_LINE {
+                        k1 += 1;
+                    }
+                    let mut k2 = k1 + 1;
+                    while k2 < n && out[k2] == DELETED_LINE {
+                        k2 += 1;
+                    }
+                    out[i] = format!("    ld {target_r_owned}, a");
+                    out[ex_idx] = DELETED_LINE.to_string();
+                    out[k1] = DELETED_LINE.to_string();
+                    out[k2] = DELETED_LINE.to_string();
+                    // Fold immediately preceding `ld a, src; ld r, a` -> `ld r, src` when `a` is dead.
+                    if i > 0
+                        && out[i - 1] != DELETED_LINE
+                        && let Some(("a", src)) = parse_ld_pair(&out[i - 1])
+                        && (is_gpr8(src)
+                            || src == "(hl)"
+                            || src.starts_with("(ix")
+                            || src.starts_with("(iy")
+                            || parse_u8_imm(src).is_some())
+                        && is_reg8_dead_forward(&out, i + 1, "a")
+                    {
+                        let src_s = src.to_string();
+                        out[i - 1] = format!("    ld {target_r_owned}, {src_s}");
+                        out[i] = DELETED_LINE.to_string();
+                    }
+                    changed = true;
+                    i += 1;
+                    continue;
+                }
+            }
+        }
+
         i += 1;
     }
 
@@ -844,6 +1133,250 @@ pub(super) fn optimize_z80_size_peepholes(lines: &LineBuffer) -> (LineBuffer, bo
         }
     }
 
+    // Pattern 13d (#397.3): Track known-zero 8-bit registers and elide `ld a, r; or z; ld r, a`
+    // when `z` is known `0x00`, `a` is dead afterward, and no conditional jump reads flags (-3 B).
+    let mut zero_mask: u8 = 0; // bit 0=a, 1=b, 2=c, 3=d, 4=e, 5=h, 6=l
+    let reg_bit = |r: &str| -> Option<u8> {
+        match r {
+            "a" => Some(0),
+            "b" => Some(1),
+            "c" => Some(2),
+            "d" => Some(3),
+            "e" => Some(4),
+            "h" => Some(5),
+            "l" => Some(6),
+            _ => None,
+        }
+    };
+    let mut zi = 0usize;
+    while zi < n {
+        if out[zi] == DELETED_LINE {
+            zi += 1;
+            continue;
+        }
+        let tz = out[zi].split(';').next().unwrap_or("").trim();
+        if tz.is_empty() {
+            zi += 1;
+            continue;
+        }
+        if tz.ends_with(':')
+            || tz.starts_with('.')
+            || tz.starts_with("call ")
+            || tz.starts_with("jp ")
+            || tz.starts_with("jr ")
+            || tz.starts_with("djnz ")
+            || tz.starts_with("ret")
+            || tz == "ex de, hl"
+            || tz == "ex (sp), hl"
+            || tz == "ldir"
+            || tz == "lddr"
+        {
+            zero_mask = 0;
+            zi += 1;
+            continue;
+        }
+        if zi + 2 < n
+            && out[zi + 1] != DELETED_LINE
+            && out[zi + 2] != DELETED_LINE
+            && let Some(("a", r1)) = parse_ld_pair(&out[zi])
+            && is_gpr8(r1)
+            && let Some(zreg) = out[zi + 1]
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .strip_prefix("or ")
+                .map(str::trim)
+            && let Some(zb) = reg_bit(zreg)
+            && (zero_mask & (1 << zb)) != 0
+            && let Some((r2, "a")) = parse_ld_pair(&out[zi + 2])
+            && r2 == r1
+            && is_reg8_dead_forward(&out, zi + 3, "a")
+            && out
+                .get(zi + 3)
+                .is_none_or(|nx| parse_cond_jump(nx).is_none())
+        {
+            out[zi] = DELETED_LINE.to_string();
+            out[zi + 1] = DELETED_LINE.to_string();
+            out[zi + 2] = DELETED_LINE.to_string();
+            changed = true;
+            zi += 3;
+            continue;
+        }
+        if tz == "xor a" {
+            zero_mask |= 1 << 0;
+        } else if let Some((dst, src)) = parse_ld_pair(&out[zi]) {
+            if let Some(db) = reg_bit(dst) {
+                if parse_u8_imm(src).is_some_and(|(v, _)| v == 0) {
+                    zero_mask |= 1 << db;
+                } else if let Some(sb) = reg_bit(src) {
+                    if (zero_mask & (1 << sb)) != 0 {
+                        zero_mask |= 1 << db;
+                    } else {
+                        zero_mask &= !(1 << db);
+                    }
+                } else {
+                    zero_mask &= !(1 << db);
+                }
+            } else if dst == "hl" {
+                zero_mask &= !((1 << 5) | (1 << 6));
+                if parse_u16_lit(src) == Some(0) {
+                    zero_mask |= (1 << 5) | (1 << 6);
+                }
+            } else if dst == "bc" {
+                zero_mask &= !((1 << 1) | (1 << 2));
+                if parse_u16_lit(src) == Some(0) {
+                    zero_mask |= (1 << 1) | (1 << 2);
+                }
+            } else if dst == "de" {
+                zero_mask &= !((1 << 3) | (1 << 4));
+                if parse_u16_lit(src) == Some(0) {
+                    zero_mask |= (1 << 3) | (1 << 4);
+                }
+            }
+        } else if tz.starts_with("pop ") {
+            zero_mask = 0;
+        } else if tz.starts_with("add ")
+            || tz.starts_with("adc ")
+            || tz.starts_with("sub ")
+            || tz.starts_with("sbc ")
+            || tz.starts_with("and ")
+            || tz.starts_with("or ")
+            || tz.starts_with("xor ")
+            || tz.starts_with("inc ")
+            || tz.starts_with("dec ")
+            || tz.starts_with("sla ")
+            || tz.starts_with("sra ")
+            || tz.starts_with("srl ")
+            || tz == "rla"
+            || tz == "rra"
+            || tz == "rlca"
+            || tz == "rrca"
+            || tz == "cpl"
+            || tz == "neg"
+            || tz == "daa"
+        {
+            if let Some((_, op)) = tz.split_once(' ') {
+                let op = op.trim();
+                if let Some(b) = reg_bit(op) {
+                    zero_mask &= !(1 << b);
+                } else if op.starts_with("hl") {
+                    zero_mask &= !((1 << 5) | (1 << 6));
+                } else if op.starts_with("bc") {
+                    zero_mask &= !((1 << 1) | (1 << 2));
+                } else if op.starts_with("de") {
+                    zero_mask &= !((1 << 3) | (1 << 4));
+                } else {
+                    zero_mask &= !(1 << 0);
+                }
+            } else {
+                zero_mask &= !(1 << 0);
+            }
+        } else if tz.starts_with("cp ")
+            || tz.starts_with("bit ")
+            || tz.starts_with("push ")
+            || tz == "scf"
+            || tz == "ccf"
+            || tz == "nop"
+        {
+            // Pure flag/stack reads — preserve `zero_mask`.
+        } else {
+            zero_mask = 0;
+        }
+        zi += 1;
+    }
+
+    // Pattern 14 (#394): Reuse `HL` via `inc hl` (-9 to -10 B) when consecutive static/fixed
+    // base+index calculations compute `base + (idx + k)` and `base + (idx + k + 1)`.
+    let mut hl_idx: Option<(String, String, u8)> = None;
+    let mut hi = 0usize;
+    while hi < n {
+        if out[hi] == DELETED_LINE {
+            hi += 1;
+            continue;
+        }
+        let th = out[hi].split(';').next().unwrap_or("").trim();
+        if th.is_empty() {
+            hi += 1;
+            continue;
+        }
+        // Try matching 5- or 6-instruction `ld a, <idx>; [add a, K | inc a]; ld l, a; ld h, 0x00; ld de, <base>; add hl, de`.
+        if let Some(("a", idx_src)) = parse_ld_pair(&out[hi])
+            && is_gpr8(idx_src)
+        {
+            let mut next_k = hi + 1;
+            let mut off = 0u8;
+            let mut has_off_inst = false;
+            if next_k < n && out[next_k] != DELETED_LINE {
+                let tn = out[next_k].split(';').next().unwrap_or("").trim();
+                if tn == "inc a" {
+                    off = 1;
+                    has_off_inst = true;
+                    next_k += 1;
+                } else if let Some(imm_s) = tn.strip_prefix("add a,")
+                    && let Some((v, _)) = parse_u8_imm(imm_s.trim())
+                {
+                    off = v;
+                    has_off_inst = true;
+                    next_k += 1;
+                }
+            }
+            let seq_end = next_k + 4;
+            if seq_end <= n
+                && (next_k..seq_end).all(|k| out[k] != DELETED_LINE)
+                && parse_ld_pair(&out[next_k]) == Some(("l", "a"))
+                && let Some(("h", h_imm)) = parse_ld_pair(&out[next_k + 1])
+                && parse_u8_imm(h_imm).is_some_and(|(v, _)| v == 0)
+                && let Some(("de", base_expr)) = parse_ld_pair(&out[next_k + 2])
+                && !base_expr.starts_with('(')
+                && is_trimmed_inst(&out[next_k + 3], "add hl, de")
+            {
+                let idx_s = idx_src.to_string();
+                let base_s = base_expr.to_string();
+                if let Some((ref prev_base, ref prev_idx, prev_off)) = hl_idx
+                    && prev_base == &base_s
+                    && prev_idx == &idx_s
+                    && off == prev_off.wrapping_add(1)
+                    && is_reg8_dead_forward(&out, seq_end, "a")
+                    && is_reg8_dead_forward(&out, seq_end, "d")
+                    && is_reg8_dead_forward(&out, seq_end, "e")
+                {
+                    out[hi] = "    inc hl".to_string();
+                    for slot in &mut out[hi + 1..seq_end] {
+                        *slot = DELETED_LINE.to_string();
+                    }
+                    hl_idx = Some((base_s, idx_s, off));
+                    changed = true;
+                    hi = seq_end;
+                    continue;
+                }
+                let _ = has_off_inst;
+                hl_idx = Some((base_s, idx_s, off));
+                hi = seq_end;
+                continue;
+            }
+        }
+        // Invalidate `hl_idx` if `HL` or `idx_src` is clobbered, or at any control-flow barrier.
+        if let Some((_, ref idx_s, _)) = hl_idx {
+            let kills_hl = line_touches_hl_or_barrier(th)
+                && !matches!(
+                    parse_ld_pair(&out[hi]),
+                    Some(("(hl)", _)) | Some((_, "(hl)"))
+                );
+            let kills_idx = if idx_s.starts_with('(') {
+                parse_ld_pair(&out[hi]).is_some_and(|(lhs, _)| lhs == idx_s)
+            } else {
+                parse_ld_pair(&out[hi]).is_some_and(|(lhs, _)| lhs == idx_s)
+                    || th == format!("inc {idx_s}")
+                    || th == format!("dec {idx_s}")
+            };
+            if kills_hl || kills_idx {
+                hl_idx = None;
+            }
+        }
+        hi += 1;
+    }
+
     if !changed {
         return (
             LineBuffer::from(lines.iter().cloned().collect::<Vec<_>>()),
@@ -855,6 +1388,37 @@ pub(super) fn optimize_z80_size_peepholes(lines: &LineBuffer) -> (LineBuffer, bo
         LineBuffer::from(LirLine::parse_legacy_lines(&filtered)),
         true,
     )
+}
+
+fn is_static_mem_overwritten_in_block(lines: &[String], start_idx: usize, mem: &str) -> bool {
+    let mut j = start_idx;
+    let mut steps = 0usize;
+    while j < lines.len() && steps < 32 {
+        let t = lines[j].split(';').next().unwrap_or("").trim();
+        if t.is_empty() || lines[j] == DELETED_LINE {
+            j += 1;
+            continue;
+        }
+        if t.ends_with(':') || t.starts_with('.') {
+            return false;
+        }
+        steps += 1;
+        if let Some((lhs, rhs)) = parse_ld_pair(&lines[j]) {
+            if rhs == mem {
+                return false;
+            }
+            if lhs == mem {
+                return true;
+            }
+            j += 1;
+            continue;
+        }
+        if t == "ret" || t.starts_with("call ") || t.starts_with("jp ") || t.starts_with("jr ") {
+            return false;
+        }
+        j += 1;
+    }
+    false
 }
 
 fn parse_u16_lit(s: &str) -> Option<u16> {
@@ -1405,6 +1969,92 @@ tvram_force_redraw:
         assert!(
             !opt.contains("ld hl, 0xFFFF"),
             "issue #351: 0x0000 -> 0xFFFF should fold to dec hl:\n{opt}"
+        );
+    }
+
+    #[test]
+    fn issues393_to_397_z80_peepholes() {
+        let asm = "\
+hud_test:
+    ; #393: stack-saved arg folds to ld b, c
+    ld a, c
+    push af
+    ld a, (__aun_ram + 664)
+    ld e, a
+    ld a, 0x04
+    ld c, 0x3E
+    ex (sp), hl
+    ld b, h
+    pop hl
+    call tvram_flush ; @uses=a,e,c,b @live=
+    ; #394: adjacent arr[c+3] / arr[c+4] -> inc hl
+    ld a, c
+    add a, 0x03
+    ld l, a
+    ld h, 0x00
+    ld de, __aun_ram + 348
+    add hl, de
+    ld (hl), 0x5B
+    ld a, c
+    add a, 0x04
+    ld l, a
+    ld h, 0x00
+    ld de, __aun_ram + 348
+    add hl, de
+    ld (hl), 0x5D
+    ; #395: static-RAM dec before void call -> ld hl, m; dec (hl)
+    ld a, (__aun_ram + 814)
+    dec a
+    ld (__aun_ram + 814), a
+    call tvram_flush ; @uses= @live=
+    ; #396.2: ld (ram), hl; ld ix, (ram) -> push hl; pop ix (when ram overwritten in block)
+    ld hl, 0x1234
+    ld (__aun_ram + 694), hl
+    ld ix, (__aun_ram + 694)
+    ld (__aun_ram + 694), hl
+    ; #397.1: dead ld hl, (mem) before ld l, c; ld h, b
+    ld hl, (__aun_ram + 648)
+    ld l, c
+    ld h, b
+    ; #397.3: known-zero OR and dead reg move
+    ld e, 0x00
+    ld d, e
+    ld a, h
+    or d
+    ld h, a
+    ld a, c
+    and 0xC0
+    ld d, a
+    or e
+    ld e, a
+    ret ; @live=h,l,e
+";
+        let opt = optimize_asm(asm);
+        assert!(
+            !opt.contains("ex (sp), hl") && opt.contains("ld b, c"),
+            "issue #393: expected ld b, c without push/ex/pop:\n{opt}"
+        );
+        assert!(
+            opt.contains("inc hl") && !opt.contains("add a, 0x04"),
+            "issue #394: expected inc hl for adjacent arr[c+4]:\n{opt}"
+        );
+        assert!(
+            opt.contains("dec (hl)"),
+            "issue #395: expected ld hl, __aun_ram + 814; dec (hl):\n{opt}"
+        );
+        assert!(
+            opt.contains("push hl")
+                && opt.contains("pop ix")
+                && !opt.contains("ld ix, (__aun_ram + 694)"),
+            "issue #396: expected push hl; pop ix:\n{opt}"
+        );
+        assert!(
+            !opt.contains("ld hl, (__aun_ram + 648)"),
+            "issue #397.1: expected dead ld hl, (__aun_ram + 648) removed:\n{opt}"
+        );
+        assert!(
+            !opt.contains("or d") && !opt.contains("ld d, a"),
+            "issue #397.3: expected known-zero or d and dead ld d, a removed:\n{opt}"
         );
     }
 }

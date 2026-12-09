@@ -806,7 +806,9 @@ fn z80_e2e_issue127_scan_loops_avoid_unnecessary_ix_promotion() {
     );
     let sp = slice_fn("spawn");
     assert!(
-        !sp.contains("push ix") && !sp.contains("ld b, 0x00") && sp.contains("ld (hl), a"),
+        !sp.contains("push ix")
+            && !sp.contains("ld b, 0x00")
+            && (sp.contains("ld (hl), a") || sp.contains("ld (hl), b")),
         "spawn should keep HL directly without IX plumbing:\n{sp}"
     );
 

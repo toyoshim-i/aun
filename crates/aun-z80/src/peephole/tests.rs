@@ -1723,7 +1723,7 @@ foo:
 foo:
     ld a, (hl)
     ld e, a
-    ret ; @live=a,b,c
+    ret ; @live=a,b,c,e
 ";
     let got_live = optimize_asm(live_a);
     assert!(got_live.contains("ld e, a"), "{got_live}");
