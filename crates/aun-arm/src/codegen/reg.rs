@@ -1101,6 +1101,8 @@ impl<'a> Codegen<'a> {
         insts: &[IrInst],
         total_uses: &HashMap<ValueId, usize>,
         fn_val_global: &HashMap<ValueId, u32>,
+        le16_skip: &HashSet<usize>,
+        le16_emit: &HashMap<usize, super::le16::CoalescedLe16>,
     ) -> SharedPtrPlan {
         let mut plan = SharedPtrPlan::default();
         if insts.len() < 3 {
@@ -1168,6 +1170,9 @@ impl<'a> Codegen<'a> {
         }
         let mut idx_infos: Vec<IdxInfo> = Vec::new();
         for (ii, inst) in insts.iter().enumerate() {
+            if le16_skip.contains(&ii) {
+                continue;
+            }
             let IrInst::IndexAddr {
                 dst,
                 base,
@@ -1191,6 +1196,9 @@ impl<'a> Codegen<'a> {
             let mut bad = false;
             for (j, later) in insts[ii + 1..].iter().enumerate() {
                 let abs_j = ii + 1 + j;
+                if le16_skip.contains(&abs_j) {
+                    continue;
+                }
                 match later {
                     IrInst::LoadPtr { addr, ty, .. }
                         if *addr == *dst && matches!(type_size(self.program, ty), 1 | 2 | 4) =>
@@ -1357,6 +1365,54 @@ impl<'a> Codegen<'a> {
             }
         }
 
+        // Pattern C: Coalesced LE16 loads sharing `(base, root_idx)` with constant byte
+        // displacements `<= 4095` (e.g. `ldrsh rX, [r12, #0/#2/#4/#6]`) (#321).
+        if le16_emit.len() >= 2 {
+            type Le16GroupMap = HashMap<(ValueId, ValueId), Vec<(usize, u32, ValueId)>>;
+            let mut le_groups: Le16GroupMap = HashMap::new();
+            for (&emit_i, le) in le16_emit {
+                if self.val_size(fid, le.index) != 4 {
+                    continue;
+                }
+                let (root_idx, disp) = off_map.get(&le.index).copied().unwrap_or((le.index, 0));
+                if disp <= 4095 {
+                    le_groups
+                        .entry((le.base, root_idx))
+                        .or_default()
+                        .push((emit_i, disp, le.index));
+                }
+            }
+            let mut sorted_le_keys: Vec<(ValueId, ValueId)> = le_groups.keys().copied().collect();
+            sorted_le_keys.sort();
+            for key in sorted_le_keys {
+                let group = &le_groups[&key];
+                if group.len() < 2 {
+                    continue;
+                }
+                let first_emit = group.iter().map(|&(ei, _, _)| ei).min().unwrap();
+                let last_emit = group.iter().map(|&(ei, _, _)| ei).max().unwrap();
+                if insts[first_emit..=last_emit].iter().any(is_barrier) {
+                    continue;
+                }
+                let cid = plan.clusters.len() as u32;
+                plan.clusters.push(SharedPtrCluster {
+                    base: SharedPtrBase::Val(key.0),
+                    index: key.1,
+                    shift: 0,
+                    total_uses: group.len(),
+                });
+                for &(emit_i, disp, orig_idx) in group {
+                    plan.le16_ops.insert(emit_i, (cid, disp));
+                    if orig_idx != key.1
+                        && total_uses.get(&orig_idx).copied() == Some(1)
+                        && let Some(&add_ii) = off_def_inst.get(&orig_idx)
+                    {
+                        plan.skip_insts.insert(add_ii);
+                    }
+                }
+            }
+        }
+
         plan
     }
 }
@@ -1378,9 +1434,98 @@ pub(super) struct SharedPtrPlan {
     pub(super) clusters: Vec<SharedPtrCluster>,
     pub(super) skip_insts: HashSet<usize>,
     pub(super) mem_ops: HashMap<usize, (u32, u32)>,
+    pub(super) le16_ops: HashMap<usize, (u32, u32)>,
 }
 
 impl<'a> Codegen<'a> {
+    fn materialize_cluster_ptr(
+        &mut self,
+        fid: u32,
+        cid: u32,
+        plan: &SharedPtrPlan,
+        active: &mut HashMap<u32, (u8, usize)>,
+    ) -> Option<u8> {
+        use std::fmt::Write;
+        if let Some(&(r_idx, _)) = active.get(&cid) {
+            return Some(r_idx);
+        }
+        let cluster = &plan.clusters[cid as usize];
+        let base_r = match cluster.base {
+            SharedPtrBase::StaticAddr { addr, base_val } => {
+                if self.reg.val_to_reg.contains_key(&base_val)
+                    || self.reg.alias_to_fn_reg.contains_key(&base_val)
+                    || self.fn_val_regs.contains_key(&base_val)
+                {
+                    self.read_val_reg("r1", fid, base_val, 4, false)
+                } else {
+                    self.emit_mov32("r1", addr);
+                    "r1"
+                }
+            }
+            SharedPtrBase::Val(base_val) => {
+                let b_sz = self.val_size(fid, base_val);
+                self.read_val_reg("r1", fid, base_val, b_sz, false)
+            }
+        };
+        let idx_sz = self.val_size(fid, cluster.index);
+        let idx_r = self.read_val_reg("r0", fid, cluster.index, idx_sz, false);
+        let reg_idx = self.alloc_cluster_ptr_reg(fid)?;
+        let ptr_r = ARM_REG_POOL[reg_idx as usize];
+        if cluster.shift == 0 {
+            let _ = writeln!(self.asm, "    add {ptr_r}, {base_r}, {idx_r}");
+        } else {
+            let _ = writeln!(
+                self.asm,
+                "    add {ptr_r}, {base_r}, {idx_r}, lsl #{}",
+                cluster.shift
+            );
+        }
+        self.reg.flush_pending_frees();
+        self.reg.inst_read_mask = 0;
+        active.insert(cid, (reg_idx, cluster.total_uses));
+        Some(reg_idx)
+    }
+
+    fn release_cluster_use(&mut self, cid: u32, active: &mut HashMap<u32, (u8, usize)>) {
+        if let Some(entry) = active.get_mut(&cid) {
+            entry.1 = entry.1.saturating_sub(1);
+            if entry.1 == 0 {
+                let r_idx = entry.0;
+                active.remove(&cid);
+                self.reg.cluster_pin_mask &= !(1 << r_idx);
+            }
+        }
+    }
+
+    /// Emits a clustered LE16 `ldrsh`/`ldrh rD, [rPtr, #disp]` (#321).
+    pub(super) fn emit_shared_ptr_le16(
+        &mut self,
+        fid: u32,
+        le: super::le16::CoalescedLe16,
+        cid: u32,
+        disp: u32,
+        plan: &SharedPtrPlan,
+        active: &mut HashMap<u32, (u8, usize)>,
+    ) -> bool {
+        use std::fmt::Write;
+        let Some(ptr_reg_idx) = self.materialize_cluster_ptr(fid, cid, plan, active) else {
+            return false;
+        };
+        let ptr_r = ARM_REG_POOL[ptr_reg_idx as usize];
+        let dst_t = self.alloc_dst_reg(le.dst, le.dst_sz, "r0");
+        let dr = dst_t.reg;
+        let mn = if le.signed { "ldrsh" } else { "ldrh" };
+        let _ = writeln!(self.asm, "    {mn} {dr}, [{ptr_r}, #{disp}]");
+        let ext = if le.signed {
+            ValExt::Full
+        } else {
+            ValExt::ZeroExt16
+        };
+        self.commit_dst_reg(dst_t, fid, le.dst, le.dst_sz, ext);
+        self.release_cluster_use(cid, active);
+        true
+    }
+
     /// Emits a `LoadPtr`/`StorePtr` belonging to a `SharedPtrPlan` cluster (#305),
     /// materializing the shared base+index pointer into a pinned pool register on first use
     /// and releasing the pin on the cluster's last memory access.
@@ -1394,46 +1539,8 @@ impl<'a> Codegen<'a> {
         active: &mut HashMap<u32, (u8, usize)>,
     ) -> bool {
         use std::fmt::Write;
-        let ptr_reg_idx = if let Some(&(r_idx, _)) = active.get(&cid) {
-            r_idx
-        } else {
-            let cluster = &plan.clusters[cid as usize];
-            let base_r = match cluster.base {
-                SharedPtrBase::StaticAddr { addr, base_val } => {
-                    if self.reg.val_to_reg.contains_key(&base_val)
-                        || self.reg.alias_to_fn_reg.contains_key(&base_val)
-                        || self.fn_val_regs.contains_key(&base_val)
-                    {
-                        self.read_val_reg("r1", fid, base_val, 4, false)
-                    } else {
-                        self.emit_mov32("r1", addr);
-                        "r1"
-                    }
-                }
-                SharedPtrBase::Val(base_val) => {
-                    let b_sz = self.val_size(fid, base_val);
-                    self.read_val_reg("r1", fid, base_val, b_sz, false)
-                }
-            };
-            let idx_sz = self.val_size(fid, cluster.index);
-            let idx_r = self.read_val_reg("r0", fid, cluster.index, idx_sz, false);
-            let Some(reg_idx) = self.alloc_cluster_ptr_reg(fid) else {
-                return false;
-            };
-            let ptr_r = ARM_REG_POOL[reg_idx as usize];
-            if cluster.shift == 0 {
-                let _ = writeln!(self.asm, "    add {ptr_r}, {base_r}, {idx_r}");
-            } else {
-                let _ = writeln!(
-                    self.asm,
-                    "    add {ptr_r}, {base_r}, {idx_r}, lsl #{}",
-                    cluster.shift
-                );
-            }
-            self.reg.flush_pending_frees();
-            self.reg.inst_read_mask = 0;
-            active.insert(cid, (reg_idx, cluster.total_uses));
-            reg_idx
+        let Some(ptr_reg_idx) = self.materialize_cluster_ptr(fid, cid, plan, active) else {
+            return false;
         };
 
         let ptr_r = ARM_REG_POOL[ptr_reg_idx as usize];
@@ -1478,29 +1585,52 @@ impl<'a> Codegen<'a> {
     }
 
     /// Computes function-wide known upper-bit extension facts (`ValExt`) for SSA values so
-    /// cross-block register reads (`fn_val_regs` / `alias_to_fn_reg`) can elide redundant
-    /// `uxth`/`uxtb` instructions on values already proven `<= 0xFFFF` or `<= 0xFF` (#316).
+    /// cross-block register reads (`fn_val_regs` / `alias_to_fn_reg`) and intra-block binops
+    /// can elide redundant `uxth`/`uxtb` instructions on values already proven `<= 0xFFFF` or
+    /// `<= 0xFF` (including through `ubfx`/`BitAnd`, unsigned `Shr`, and small `Add`) (#316, #319).
     pub(super) fn compute_fn_val_ext(&self, func: &IrFunction) -> HashMap<ValueId, ValExt> {
+        let bits_u64 = |v: u64| -> u8 { (64 - v.leading_zeros()) as u8 };
+        let mut max_bits: HashMap<ValueId, u8> = HashMap::new();
         let mut out: HashMap<ValueId, ValExt> = HashMap::new();
-        for _ in 0..3 {
+        for _ in 0..4 {
             let mut changed = false;
             for blk in &func.blocks {
                 for inst in &blk.insts {
-                    let next: Option<(ValueId, ValExt)> = match inst {
+                    let mut mb: Option<(ValueId, u8)> = None;
+                    let mut next: Option<(ValueId, ValExt)> = None;
+                    match inst {
                         IrInst::ConstInt { dst, val, ty } => {
                             let sz = type_size(self.program, ty);
-                            Some((*dst, ValExt::from_const_u32(*val as u32, sz)))
+                            let mask = match sz {
+                                1 => 0xFFu32,
+                                2 => 0xFFFFu32,
+                                _ => u32::MAX,
+                            };
+                            let v = (*val as u32) & mask;
+                            mb = Some((*dst, bits_u64(u64::from(v))));
+                            next = Some((*dst, ValExt::from_const_u32(v, sz)));
                         }
-                        IrInst::ConstBool { dst, .. } => Some((*dst, ValExt::ZeroExt8)),
+                        IrInst::ConstBool { dst, .. } => {
+                            mb = Some((*dst, 1));
+                            next = Some((*dst, ValExt::ZeroExt8));
+                        }
                         IrInst::LoadPtr { dst, ty, .. } => {
                             let sz = type_size(self.program, ty);
-                            Some((*dst, ValExt::from_load(sz, super::is_signed_ty(ty))))
+                            let signed = super::is_signed_ty(ty);
+                            if !signed && matches!(sz, 1 | 2) {
+                                mb = Some((*dst, (sz * 8) as u8));
+                            }
+                            next = Some((*dst, ValExt::from_load(sz, signed)));
                         }
                         IrInst::LoadLocal { dst, slot, ty }
                             if !self.fn_slot_regs.contains_key(slot) =>
                         {
                             let sz = type_size(self.program, ty);
-                            Some((*dst, ValExt::from_load(sz, super::is_signed_ty(ty))))
+                            let signed = super::is_signed_ty(ty);
+                            if !signed && matches!(sz, 1 | 2) {
+                                mb = Some((*dst, (sz * 8) as u8));
+                            }
+                            next = Some((*dst, ValExt::from_load(sz, signed)));
                         }
                         IrInst::BinOp {
                             dst,
@@ -1509,38 +1639,56 @@ impl<'a> Codegen<'a> {
                             rhs,
                             ..
                         } => {
-                            let c = self
+                            if let Some(mask) = self
                                 .fn_consts
                                 .get(rhs)
                                 .or_else(|| self.fn_consts.get(lhs))
-                                .map(|&(v, _)| v);
-                            c.and_then(|mask| {
-                                if mask <= 0xFF {
-                                    Some((*dst, ValExt::ZeroExt8))
-                                } else if mask <= 0xFFFF {
-                                    Some((*dst, ValExt::ZeroExt16))
-                                } else {
-                                    None
-                                }
-                            })
+                                .map(|&(v, _)| v)
+                            {
+                                mb = Some((*dst, bits_u64(u64::from(mask))));
+                            }
                         }
                         IrInst::BinOp {
                             dst,
                             op: IrBinOp::Shr,
                             ty,
+                            lhs,
                             rhs,
                             ..
                         } if !super::is_signed_ty(ty) => {
                             let sz = type_size(self.program, ty);
-                            self.fn_consts.get(rhs).and_then(|&(k, _)| {
-                                if sz == 4 && k >= 24 {
-                                    Some((*dst, ValExt::ZeroExt8))
-                                } else if sz == 4 && k >= 16 {
-                                    Some((*dst, ValExt::ZeroExt16))
-                                } else {
-                                    None
+                            let ty_bits = (sz * 8).min(32) as u8;
+                            if let Some(&(k, _)) = self.fn_consts.get(rhs) {
+                                let sh = (k & (u32::from(ty_bits) - 1)) as u8;
+                                let src_b =
+                                    max_bits.get(lhs).copied().unwrap_or(ty_bits).min(ty_bits);
+                                mb = Some((*dst, src_b.saturating_sub(sh)));
+                            }
+                        }
+                        IrInst::BinOp {
+                            dst,
+                            op: IrBinOp::Add,
+                            ty,
+                            lhs,
+                            rhs,
+                            ..
+                        } if !super::is_signed_ty(ty) => {
+                            let pair = self
+                                .fn_consts
+                                .get(rhs)
+                                .map(|&(c, _)| (*lhs, c))
+                                .or_else(|| self.fn_consts.get(lhs).map(|&(c, _)| (*rhs, c)));
+                            if let Some((x, c)) = pair
+                                && let Some(&xb) = max_bits.get(&x)
+                                && xb <= 30
+                            {
+                                let max_v = ((1u64 << xb) - 1).saturating_add(u64::from(c));
+                                let sz = type_size(self.program, ty);
+                                let ty_max = (1u64 << ((sz * 8).min(32) as u32)) - 1;
+                                if max_v <= ty_max {
+                                    mb = Some((*dst, bits_u64(max_v)));
                                 }
-                            })
+                            }
                         }
                         IrInst::Cast {
                             dst,
@@ -1550,35 +1698,52 @@ impl<'a> Codegen<'a> {
                         } => {
                             let fsz = type_size(self.program, from_ty);
                             let tsz = type_size(self.program, to_ty);
+                            let signed_from = super::is_signed_ty(from_ty);
                             if tsz >= fsz {
-                                Some((*dst, ValExt::from_load(fsz, super::is_signed_ty(from_ty))))
+                                if !signed_from && matches!(fsz, 1 | 2) {
+                                    let b = max_bits
+                                        .get(val)
+                                        .copied()
+                                        .unwrap_or((fsz * 8) as u8)
+                                        .min((fsz * 8) as u8);
+                                    mb = Some((*dst, b));
+                                }
+                                next = Some((*dst, ValExt::from_load(fsz, signed_from)));
                             } else {
-                                out.get(val).copied().map(|e| (*dst, e))
+                                if let Some(&b) = max_bits.get(val) {
+                                    mb = Some((*dst, b));
+                                }
+                                next = out.get(val).copied().map(|e| (*dst, e));
                             }
                         }
                         IrInst::Phi { dst, incoming, .. } if !incoming.is_empty() => {
-                            let mut all_u8 = true;
-                            let mut all_u16 = true;
+                            let mut max_in = 0u8;
+                            let mut all_known = true;
                             for &(_, v) in incoming {
-                                match out.get(&v).copied() {
-                                    Some(ValExt::ZeroExt8) => {}
-                                    Some(ValExt::ZeroExt16) => all_u8 = false,
-                                    _ => {
-                                        all_u8 = false;
-                                        all_u16 = false;
-                                    }
+                                if let Some(&b) = max_bits.get(&v) {
+                                    max_in = max_in.max(b);
+                                } else {
+                                    all_known = false;
+                                    break;
                                 }
                             }
-                            if all_u8 {
-                                Some((*dst, ValExt::ZeroExt8))
-                            } else if all_u16 {
-                                Some((*dst, ValExt::ZeroExt16))
-                            } else {
-                                None
+                            if all_known {
+                                mb = Some((*dst, max_in));
                             }
                         }
-                        _ => None,
-                    };
+                        _ => {}
+                    }
+                    if let Some((d, b)) = mb {
+                        if max_bits.get(&d).copied() != Some(b) {
+                            max_bits.insert(d, b);
+                            changed = true;
+                        }
+                        if b <= 8 {
+                            next = Some((d, ValExt::ZeroExt8));
+                        } else if b <= 16 && next.is_none() {
+                            next = Some((d, ValExt::ZeroExt16));
+                        }
+                    }
                     if let Some((d, e)) = next
                         && out.get(&d).copied() != Some(e)
                     {
@@ -1589,6 +1754,123 @@ impl<'a> Codegen<'a> {
             }
             if !changed {
                 break;
+            }
+        }
+        out
+    }
+
+    /// Collects single-use block-local constant shifts (`x << k` / `x >> k`, `1 <= k <= 31`)
+    /// whose sole use is as the shifted operand of a 32-bit `Sub` (RHS), or `Add`/`BitAnd`/
+    /// `BitOr`/`BitXor` (either side) in the same BB, so codegen folds them into a single
+    /// 1-cycle `sub/add/and/orr/eor rD, rN, rM, lsl/lsr/asr #k` even across intervening loads (#320).
+    pub(super) fn compute_deferred_rhs_shifts(
+        &self,
+        fid: u32,
+        insts: &[IrInst],
+        total_uses: &HashMap<ValueId, usize>,
+        deferred_rsb_shifts: &HashMap<ValueId, (ValueId, &'static str, u32)>,
+    ) -> HashMap<ValueId, (ValueId, &'static str, u32)> {
+        let mut out = HashMap::new();
+        for (idx_i, inst) in insts.iter().enumerate() {
+            let IrInst::BinOp {
+                dst: sh_dst,
+                op: op @ (IrBinOp::Shl | IrBinOp::Shr),
+                ty,
+                lhs,
+                rhs,
+                ..
+            } = inst
+            else {
+                continue;
+            };
+            if deferred_rsb_shifts.contains_key(sh_dst) || type_size(self.program, ty) != 4 {
+                continue;
+            }
+            let Some(&(k, _)) = self.fn_consts.get(rhs) else {
+                continue;
+            };
+            if !(1..=31).contains(&k) || total_uses.get(sh_dst).copied().unwrap_or(0) != 1 {
+                continue;
+            }
+            let sh_mn = match (op, ty) {
+                (IrBinOp::Shl, _) => "lsl",
+                (
+                    IrBinOp::Shr,
+                    aun_ir::IrType::Int(aun_ir::IntType::I32)
+                    | aun_ir::IrType::Fixed {
+                        base: aun_ir::IntType::I32,
+                        ..
+                    },
+                ) => "asr",
+                (IrBinOp::Shr, _) => "lsr",
+                _ => continue,
+            };
+            let mut use_idx = None;
+            let mut bad = false;
+            for (j, later) in insts[idx_i + 1..].iter().enumerate() {
+                match later {
+                    IrInst::BinOp {
+                        op: IrBinOp::Sub,
+                        ty: d_ty,
+                        lhs: d_lhs,
+                        rhs: d_rhs,
+                        ..
+                    } if *d_rhs == *sh_dst
+                        && *d_lhs != *sh_dst
+                        && type_size(self.program, d_ty) == 4 =>
+                    {
+                        use_idx = Some(idx_i + 1 + j);
+                    }
+                    IrInst::BinOp {
+                        op: IrBinOp::Add | IrBinOp::BitAnd | IrBinOp::BitOr | IrBinOp::BitXor,
+                        ty: d_ty,
+                        lhs: d_lhs,
+                        rhs: d_rhs,
+                        ..
+                    } if (*d_rhs == *sh_dst || *d_lhs == *sh_dst)
+                        && *d_lhs != *d_rhs
+                        && type_size(self.program, d_ty) == 4 =>
+                    {
+                        use_idx = Some(idx_i + 1 + j);
+                    }
+                    other => {
+                        other.for_each_use(|u| {
+                            if u == *sh_dst {
+                                bad = true;
+                            }
+                        });
+                    }
+                }
+            }
+            let Some(u_i) = use_idx else { continue };
+            if bad {
+                continue;
+            }
+            let lhs_reg = self.fn_val_regs.get(lhs).copied();
+            let lhs_addr = self.layout.val_addrs.get(&(fid, *lhs)).copied();
+            let lhs_sz = u32::from(self.val_size(fid, *lhs));
+            let mut clobbered = false;
+            for mid in &insts[idx_i + 1..u_i] {
+                if let Some(d) = mid.dst() {
+                    let d_reg = self.fn_val_regs.get(&d).copied();
+                    if d_reg.is_some() && d_reg == lhs_reg {
+                        clobbered = true;
+                        break;
+                    }
+                    if lhs_reg.is_none()
+                        && let (Some(la), Some(da)) =
+                            (lhs_addr, self.layout.val_addrs.get(&(fid, d)).copied())
+                    {
+                        let dsz = u32::from(self.val_size(fid, d));
+                        if da < la + lhs_sz && la < da + dsz {
+                            clobbered = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !clobbered {
+                out.insert(*sh_dst, (*lhs, sh_mn, k));
             }
         }
         out

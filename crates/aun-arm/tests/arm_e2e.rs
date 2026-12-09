@@ -1927,3 +1927,133 @@ fn rp2350_e2e_issues313_314_315_316_core1_bus_opts() {
     assert_eq!(vm.read32(0x2001_2458), 0xCD);
     assert_eq!(vm.read32(0x2001_245C), 0x00CD_8234);
 }
+
+#[test]
+fn rp2350_e2e_issues317_318_319_320_321_arm_p1_wave() {
+    let src = r#"
+        target pico2 : arm(cortex_m33) {
+            space XipFlash @ 0x10000000..0x103FFFFF;
+            space SramData @ 0x20000000..0x2007FFFF;
+            space ScratchX @ 0x20080000..0x20080FFF;
+            stack Msp      @ 0x20081000..0x20081FFF;
+        }
+
+        static PCM_BYTES: [u8; 16] = [
+            0x64u8, 0x00u8, 0xC8u8, 0x00u8, 0x2Cu8, 0x01u8, 0x90u8, 0x01u8,
+            0x9Cu8, 0xFFu8, 0x38u8, 0xFFu8, 0xD4u8, 0xFEu8, 0x70u8, 0xFEu8,
+        ];
+        static PRG_SLOTS: [u8; 8] = [0u8, 10u8, 20u8, 30u8, 40u8, 50u8, 60u8, 70u8];
+        static mut OUT: [u32; 8] @ 0x20012600;
+
+        // #317 (multi-use bit-test) + #319 (ubfx/lsr/add bit-width)
+        #[inline(never)]
+        fn multi_use_bittest_and_slot(bus: u32) -> u32 {
+            let is_read: bool = (bus & 0x0100_0000u32) != 0u32;
+            let addr15: u16 = (bus & 0x7FFFu32) as u16;
+            if (bus & 0x0200_0000u32) == 0u32 {
+                if is_read {
+                    let slot: u8 = ((addr15 >> 13u16) as u8) +% 1u8;
+                    return PRG_SLOTS[slot as u32] as u32;
+                }
+                return 0x1111u32;
+            }
+            if is_read {
+                return 0x2222u32;
+            }
+            return 0x3333u32;
+        }
+
+        // #320: `sub rD, rN, rM, lsl #16`
+        #[inline(never)]
+        fn sub_lsl16_step(acc: i32, q: i32) -> i32 {
+            return acc -% (q << 16i32);
+        }
+
+        // #321: 4 contiguous pure-Aun LE16 PCM loads -> clustered ldrsh [rPtr, #0/#2/#4/#6] with zero ldrb
+        #[inline(never)]
+        fn load_le16_quad(b0: u32) -> i32 {
+            let a: i32 = ((((PCM_BYTES[b0] as u16) | ((PCM_BYTES[b0 +% 1u32] as u16) << 8u16)) as i16)) as i32;
+            let b: i32 = ((((PCM_BYTES[b0 +% 2u32] as u16) | ((PCM_BYTES[b0 +% 3u32] as u16) << 8u16)) as i16)) as i32;
+            let c: i32 = ((((PCM_BYTES[b0 +% 4u32] as u16) | ((PCM_BYTES[b0 +% 5u32] as u16) << 8u16)) as i16)) as i32;
+            let d: i32 = ((((PCM_BYTES[b0 +% 6u32] as u16) | ((PCM_BYTES[b0 +% 7u32] as u16) << 8u16)) as i16)) as i32;
+            return a +% b +% c +% d;
+        }
+
+        pub fn main() {
+            // bit25=0, bit24=1 (is_read=true), addr15=0x4000 -> slot = (0x4000>>13)+1 = 3 -> PRG_SLOTS[3] = 30
+            OUT[0] = multi_use_bittest_and_slot(0x0100_4000u32);
+            // bit25=1, bit24=1 -> 0x2222
+            OUT[1] = multi_use_bittest_and_slot(0x0300_0000u32);
+            // bit25=1, bit24=0 -> 0x3333
+            OUT[2] = multi_use_bittest_and_slot(0x0200_0000u32);
+            // 0x0005_0000 - (2 << 16) = 0x0003_0000
+            OUT[3] = sub_lsl16_step(0x0005_0000i32, 2i32) as u32;
+            // PCM_BYTES[0..8] LE16 = 100 + 200 + 300 + 400 = 1000
+            OUT[4] = load_le16_quad(0u32) as u32;
+            // PCM_BYTES[8..16] LE16 = -100 + -200 + -300 + -400 = -1000
+            OUT[5] = load_le16_quad(8u32) as u32;
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front-end compile #317-#321");
+    let out = compile_arm(&prog, CompileOptions::release()).expect("compile_arm #317-#321");
+
+    let bt_asm = out
+        .asm_listing
+        .split("// fn multi_use_bittest_and_slot")
+        .nth(1)
+        .unwrap_or("")
+        .split("// fn ")
+        .next()
+        .unwrap_or("");
+    assert!(
+        bt_asm.contains("tst ") && !bt_asm.contains("ite ne") && !bt_asm.contains("ite eq"),
+        "issue #317: multi-use bit-test should duplicate into `tst` without `ite`:\n{bt_asm}"
+    );
+    assert!(
+        !bt_asm.contains("uxth ") && !bt_asm.contains("uxtb "),
+        "issue #319: known bit-width after ubfx/lsr/add should elide all uxth/uxtb:\n{bt_asm}"
+    );
+
+    let sub_asm = out
+        .asm_listing
+        .split("// fn sub_lsl16_step")
+        .nth(1)
+        .unwrap_or("")
+        .split("// fn ")
+        .next()
+        .unwrap_or("");
+    assert!(
+        sub_asm.contains("sub ") && sub_asm.contains("lsl #16"),
+        "issue #320: expected fused `sub rD, rN, rM, lsl #16`:\n{sub_asm}"
+    );
+
+    let le_asm = out
+        .asm_listing
+        .split("// fn load_le16_quad")
+        .nth(1)
+        .unwrap_or("")
+        .split("// fn ")
+        .next()
+        .unwrap_or("");
+    assert!(
+        !le_asm.contains("ldrb ")
+            && !le_asm.contains("strb ")
+            && le_asm.contains("ldrsh ")
+            && le_asm.contains("#0]")
+            && le_asm.contains("#2]")
+            && le_asm.contains("#4]")
+            && le_asm.contains("#6]"),
+        "issue #321: expected clustered ldrsh [rPtr, #0/#2/#4/#6] with zero dead ldrb/strb:\n{le_asm}"
+    );
+
+    let mut vm = ThumbVm::new();
+    vm.load_flash(&out.resident_bin);
+    let stop = vm.run(200_000);
+    assert!(matches!(stop, StopReason::HaltLoop(_)), "got {stop:?}");
+    assert_eq!(vm.read32(0x2001_2600), 30);
+    assert_eq!(vm.read32(0x2001_2604), 0x2222);
+    assert_eq!(vm.read32(0x2001_2608), 0x3333);
+    assert_eq!(vm.read32(0x2001_260C), 0x0003_0000);
+    assert_eq!(vm.read32(0x2001_2610) as i32, 1000);
+    assert_eq!(vm.read32(0x2001_2614) as i32, -1000);
+}

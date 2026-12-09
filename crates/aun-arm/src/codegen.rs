@@ -1029,11 +1029,22 @@ impl<'a> Codegen<'a> {
             for (&k, &v) in &fn_deferred_off_addrs {
                 deferred_off_addrs.entry(k).or_insert(v);
             }
+            let (le16_skip, le16_emit) = le16::detect_le16_loads(
+                self.program,
+                self.layout,
+                fid,
+                &blk.insts[..emit_end],
+                &total_uses,
+                &self.fn_consts,
+                &self.fn_val_regs,
+            );
             let shared_ptr_plan = self.compute_shared_ptr_clusters(
                 fid,
                 &blk.insts[..emit_end],
                 &total_uses,
                 &fn_val_global,
+                &le16_skip,
+                &le16_emit,
             );
             let mut active_clusters: HashMap<u32, (u8, usize)> = HashMap::new();
             let deferred_index_addrs = self.compute_deferred_index_addrs(
@@ -1044,42 +1055,34 @@ impl<'a> Codegen<'a> {
             );
             let deferred_rsb_shifts =
                 self.compute_deferred_rsb_shifts(fid, &blk.insts[..emit_end], &total_uses);
-
-            let (le16_skip, le16_emit) = le16::detect_le16_loads(
-                self.program,
-                self.layout,
+            let deferred_rhs_shifts = self.compute_deferred_rhs_shifts(
                 fid,
                 &blk.insts[..emit_end],
                 &total_uses,
-                &self.fn_consts,
-                &self.fn_val_regs,
+                &deferred_rsb_shifts,
             );
 
             let mut ii = 0usize;
             while ii < emit_end {
                 self.reg.begin_inst(ii);
-                if shared_ptr_plan.skip_insts.contains(&ii) {
-                    ii += 1;
-                    continue;
-                }
-                if let Some(&(cid, disp)) = shared_ptr_plan.mem_ops.get(&ii)
-                    && self.emit_shared_ptr_mem_op(
-                        fid,
-                        &blk.insts[ii],
-                        cid,
-                        disp,
-                        &shared_ptr_plan,
-                        &mut active_clusters,
-                    )
-                {
-                    ii += 1;
-                    continue;
-                }
-                if le16_skip.contains(&ii) {
+                if le16_skip.contains(&ii) || shared_ptr_plan.skip_insts.contains(&ii) {
                     ii += 1;
                     continue;
                 }
                 if let Some(&le) = le16_emit.get(&ii) {
+                    if let Some(&(cid, disp)) = shared_ptr_plan.le16_ops.get(&ii)
+                        && self.emit_shared_ptr_le16(
+                            fid,
+                            le,
+                            cid,
+                            disp,
+                            &shared_ptr_plan,
+                            &mut active_clusters,
+                        )
+                    {
+                        ii += 1;
+                        continue;
+                    }
                     let b_sz = self.val_size(fid, le.base);
                     let idx_sz = self.val_size(fid, le.index);
                     let mut base_r = self.read_val_reg("r1", fid, le.base, b_sz, false);
@@ -1099,6 +1102,19 @@ impl<'a> Codegen<'a> {
                         ValExt::ZeroExt16
                     };
                     self.commit_dst_reg(dst_t, fid, le.dst, le.dst_sz, ext);
+                    ii += 1;
+                    continue;
+                }
+                if let Some(&(cid, disp)) = shared_ptr_plan.mem_ops.get(&ii)
+                    && self.emit_shared_ptr_mem_op(
+                        fid,
+                        &blk.insts[ii],
+                        cid,
+                        disp,
+                        &shared_ptr_plan,
+                        &mut active_clusters,
+                    )
+                {
                     ii += 1;
                     continue;
                 }
@@ -1154,9 +1170,47 @@ impl<'a> Codegen<'a> {
                 // Emit BB-wide fused `IndexAddr` + `LoadPtr`/`StorePtr` (#266, #279).
                 match &blk.insts[ii] {
                     inst if inst.dst().is_some_and(|d| {
-                        deferred_off_addrs.contains_key(&d) || deferred_rsb_shifts.contains_key(&d)
+                        deferred_off_addrs.contains_key(&d)
+                            || deferred_rsb_shifts.contains_key(&d)
+                            || deferred_rhs_shifts.contains_key(&d)
                     }) =>
                     {
+                        ii += 1;
+                        continue;
+                    }
+                    IrInst::BinOp {
+                        dst,
+                        op:
+                            op @ (IrBinOp::Add
+                            | IrBinOp::Sub
+                            | IrBinOp::BitAnd
+                            | IrBinOp::BitOr
+                            | IrBinOp::BitXor),
+                        lhs,
+                        rhs,
+                        ..
+                    } if deferred_rhs_shifts.contains_key(rhs)
+                        || (*op != IrBinOp::Sub && deferred_rhs_shifts.contains_key(lhs)) =>
+                    {
+                        let (plain_v, sh_v) = if deferred_rhs_shifts.contains_key(rhs) {
+                            (*lhs, *rhs)
+                        } else {
+                            (*rhs, *lhs)
+                        };
+                        let (src_x, sh_mn, k) = deferred_rhs_shifts[&sh_v];
+                        let mn = match op {
+                            IrBinOp::Add => "add",
+                            IrBinOp::Sub => "sub",
+                            IrBinOp::BitAnd => "and",
+                            IrBinOp::BitOr => "orr",
+                            _ => "eor",
+                        };
+                        let pr = self.read_val_reg("r0", fid, plain_v, 4, true);
+                        let xr = self.read_val_reg("r1", fid, src_x, 4, true);
+                        let dst_t = self.alloc_dst_reg(*dst, 4, "r0");
+                        let dr = dst_t.reg;
+                        let _ = writeln!(self.asm, "    {mn} {dr}, {pr}, {xr}, {sh_mn} #{k}");
+                        self.commit_dst_reg(dst_t, fid, *dst, 4, ValExt::Full);
                         ii += 1;
                         continue;
                     }

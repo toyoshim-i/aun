@@ -328,6 +328,255 @@ pub(super) fn sink_pure_defs(func: &mut IrFunction, sink_cross_bb: bool) -> bool
                 break;
             }
         }
+
+        // Phase A1b: Unrolled running-pointer sharing (#320):
+        // When `base_ptr = IndexAddr(base, iv, elem_size)` dominates `IndexAddr(base, iv + k, elem_size)`
+        // (with `1 <= k * elem_size <= 4095`), rewrite the offset `IndexAddr` to
+        // `FieldAddr(base_ptr, k * elem_size)` so ARM emits `[r_ptr, #4/#8/#12/#16]` directly.
+        let mut const_u32: HashMap<ValueId, u32> = HashMap::new();
+        let mut add_off: HashMap<ValueId, (ValueId, u32)> = HashMap::new();
+        let mut root_idx_addrs: HashMap<(ValueId, ValueId, u16), (ValueId, usize)> = HashMap::new();
+        for (bi, blk) in func.blocks.iter().enumerate() {
+            if idom[bi] == usize::MAX {
+                continue;
+            }
+            for inst in &blk.insts {
+                match inst {
+                    IrInst::ConstInt { dst, val, .. } if *val >= 0 && *val <= 4095 => {
+                        const_u32.insert(*dst, *val as u32);
+                    }
+                    IrInst::BinOp {
+                        dst,
+                        op: IrBinOp::Add,
+                        lhs,
+                        rhs,
+                        ..
+                    } => {
+                        if let Some(&k) = const_u32.get(rhs) {
+                            let (root, prev) = add_off.get(lhs).copied().unwrap_or((*lhs, 0));
+                            if let Some(sum) = prev.checked_add(k) {
+                                add_off.insert(*dst, (root, sum));
+                            }
+                        } else if let Some(&k) = const_u32.get(lhs) {
+                            let (root, prev) = add_off.get(rhs).copied().unwrap_or((*rhs, 0));
+                            if let Some(sum) = prev.checked_add(k) {
+                                add_off.insert(*dst, (root, sum));
+                            }
+                        }
+                    }
+                    IrInst::IndexAddr {
+                        dst,
+                        base,
+                        index,
+                        elem_size,
+                        ..
+                    } if matches!(*elem_size, 1 | 2 | 4) => {
+                        root_idx_addrs
+                            .entry((*base, *index, *elem_size))
+                            .or_insert((*dst, bi));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !root_idx_addrs.is_empty() && !add_off.is_empty() {
+            for (bi, blk) in func.blocks.iter_mut().enumerate() {
+                if idom[bi] == usize::MAX {
+                    continue;
+                }
+                for inst in &mut blk.insts {
+                    if let IrInst::IndexAddr {
+                        dst,
+                        base,
+                        index,
+                        elem_size,
+                        ..
+                    } = *inst
+                        && matches!(elem_size, 1 | 2 | 4)
+                        && let Some(&(root, k)) = add_off.get(&index)
+                        && k > 0
+                        && let Some(byte_off) = k.checked_mul(u32::from(elem_size))
+                        && byte_off <= 4095
+                        && let Some(&(base_ptr, def_bi)) =
+                            root_idx_addrs.get(&(base, root, elem_size))
+                        && def_bi != bi
+                        && base_ptr != dst
+                        && dominates(&idom, def_bi, bi)
+                    {
+                        *inst = IrInst::FieldAddr {
+                            dst,
+                            base: base_ptr,
+                            byte_offset: byte_off as u16,
+                        };
+                        any_changed = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // Phase A2: Multi-use pure bit-test boolean duplication into each consuming `BrIf` (#317).
+    // When `cond = CmpEq/CmpNe(And(x, const_mask), 0)` is ONLY consumed by `Terminator::Branch`
+    // terminators (2+ sites), duplicate `(And, Cmp)` into the end of each consuming block so
+    // ARM lowers every site directly to `tst rX, #MASK; beq/bne` without materializing a bool.
+    if sink_cross_bb && func.blocks.len() >= 2 {
+        let mut const_ints: HashMap<ValueId, i64> = HashMap::new();
+        let mut bitand_defs: HashMap<ValueId, (crate::IrType, ValueId, ValueId, ArithMode, u16)> =
+            HashMap::new();
+        let mut cmp_defs: HashMap<
+            ValueId,
+            (IrBinOp, crate::IrType, ValueId, ValueId, ArithMode, u16),
+        > = HashMap::new();
+        let mut branch_uses: HashMap<ValueId, Vec<usize>> = HashMap::new();
+        let mut non_branch_uses: HashSet<ValueId> = HashSet::new();
+
+        for (bi, blk) in func.blocks.iter().enumerate() {
+            for inst in &blk.insts {
+                match inst {
+                    IrInst::ConstInt { dst, val, .. } => {
+                        const_ints.insert(*dst, *val);
+                    }
+                    IrInst::BinOp {
+                        dst,
+                        op: IrBinOp::BitAnd,
+                        ty,
+                        lhs,
+                        rhs,
+                        mode,
+                        site_id,
+                    } => {
+                        bitand_defs.insert(*dst, (ty.clone(), *lhs, *rhs, *mode, *site_id));
+                    }
+                    IrInst::BinOp {
+                        dst,
+                        op: op @ (IrBinOp::Eq | IrBinOp::Ne),
+                        ty,
+                        lhs,
+                        rhs,
+                        mode,
+                        site_id,
+                    } => {
+                        cmp_defs.insert(*dst, (*op, ty.clone(), *lhs, *rhs, *mode, *site_id));
+                    }
+                    _ => {}
+                }
+                inst.for_each_use(|v| {
+                    non_branch_uses.insert(v);
+                });
+            }
+            match blk.term {
+                Terminator::Branch { cond, .. } => {
+                    branch_uses.entry(cond).or_default().push(bi);
+                }
+                Terminator::Return(Some(v)) => {
+                    non_branch_uses.insert(v);
+                }
+                _ => {}
+            }
+        }
+
+        let mut dup_list: Vec<(ValueId, Vec<usize>)> = branch_uses
+            .into_iter()
+            .filter(|(cond, bbs)| {
+                bbs.len() >= 2
+                    && !non_branch_uses.contains(cond)
+                    && cmp_defs.get(cond).is_some_and(|(_, _, lhs, rhs, _, _)| {
+                        let pair = if const_ints.get(rhs) == Some(&0) {
+                            Some(*lhs)
+                        } else if const_ints.get(lhs) == Some(&0) {
+                            Some(*rhs)
+                        } else {
+                            None
+                        };
+                        pair.and_then(|and_v| bitand_defs.get(&and_v)).is_some_and(
+                            |(_, ax, ay, _, _)| {
+                                const_ints.contains_key(ax) || const_ints.contains_key(ay)
+                            },
+                        )
+                    })
+            })
+            .collect();
+        dup_list.sort_by_key(|(cond, _)| *cond);
+
+        let mut dead_conds: HashSet<ValueId> = HashSet::new();
+        for (cond, use_bbs) in dup_list {
+            let (cmp_op, cmp_ty, cmp_lhs, cmp_rhs, cmp_mode, cmp_site) = cmp_defs[&cond].clone();
+            let (and_v, zero_v, and_on_lhs) = if const_ints.get(&cmp_rhs) == Some(&0) {
+                (cmp_lhs, cmp_rhs, true)
+            } else {
+                (cmp_rhs, cmp_lhs, false)
+            };
+            let (and_ty, ax, ay, and_mode, and_site) = bitand_defs[&and_v].clone();
+            for bi in use_bbs {
+                let new_and = func.next_val;
+                func.next_val += 1;
+                let new_cmp = func.next_val;
+                func.next_val += 1;
+                func.blocks[bi].insts.push(IrInst::BinOp {
+                    dst: new_and,
+                    op: IrBinOp::BitAnd,
+                    ty: and_ty.clone(),
+                    lhs: ax,
+                    rhs: ay,
+                    mode: and_mode,
+                    site_id: and_site,
+                });
+                let (nl, nr) = if and_on_lhs {
+                    (new_and, zero_v)
+                } else {
+                    (zero_v, new_and)
+                };
+                func.blocks[bi].insts.push(IrInst::BinOp {
+                    dst: new_cmp,
+                    op: cmp_op,
+                    ty: cmp_ty.clone(),
+                    lhs: nl,
+                    rhs: nr,
+                    mode: cmp_mode,
+                    site_id: cmp_site,
+                });
+                if let Terminator::Branch {
+                    cond: ref mut c, ..
+                } = func.blocks[bi].term
+                {
+                    *c = new_cmp;
+                }
+            }
+            dead_conds.insert(cond);
+            any_changed = true;
+        }
+        if !dead_conds.is_empty() {
+            for blk in &mut func.blocks {
+                blk.insts
+                    .retain(|inst| inst.dst().is_none_or(|d| !dead_conds.contains(&d)));
+            }
+            // Also drop now-unused original `BitAnd` definitions.
+            let mut still_used: HashSet<ValueId> = HashSet::new();
+            for blk in &func.blocks {
+                for inst in &blk.insts {
+                    inst.for_each_use(|v| {
+                        still_used.insert(v);
+                    });
+                }
+                if let Terminator::Return(Some(v)) | Terminator::Branch { cond: v, .. } = blk.term {
+                    still_used.insert(v);
+                }
+            }
+            for blk in &mut func.blocks {
+                blk.insts.retain(|inst| {
+                    if let IrInst::BinOp {
+                        dst,
+                        op: IrBinOp::BitAnd,
+                        ..
+                    } = inst
+                    {
+                        still_used.contains(dst)
+                    } else {
+                        true
+                    }
+                });
+            }
+        }
     }
 
     // Phase B: Same-BB single-use branch-condition sinking (#313).

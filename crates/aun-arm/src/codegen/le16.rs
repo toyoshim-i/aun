@@ -174,17 +174,28 @@ pub(super) fn detect_le16_loads(
             let Some(&idx_hi_i) = def_idx.get(idx_hi_v) else {
                 continue;
             };
-            let IrInst::BinOp {
-                op: IrBinOp::Add,
-                lhs: a_l,
-                rhs: a_r,
-                ..
-            } = &insts[idx_hi_i]
-            else {
-                continue;
+            let resolve_add = |v: ValueId| -> (ValueId, u32) {
+                if let Some(&di) = def_idx.get(&v)
+                    && let IrInst::BinOp {
+                        op: IrBinOp::Add,
+                        lhs: al,
+                        rhs: ar,
+                        ..
+                    } = &insts[di]
+                {
+                    if let Some(&(c, _)) = fn_consts.get(ar) {
+                        return (*al, c);
+                    }
+                    if let Some(&(c, _)) = fn_consts.get(al) {
+                        return (*ar, c);
+                    }
+                }
+                (v, 0)
             };
-            let is_plus_one = (*a_l == *idx_lo && fn_consts.get(a_r).map(|&(c, _)| c) == Some(1))
-                || (*a_r == *idx_lo && fn_consts.get(a_l).map(|&(c, _)| c) == Some(1));
+            let (lo_root, lo_off) = resolve_add(*idx_lo);
+            let (hi_root, hi_off) = resolve_add(*idx_hi_v);
+            let is_plus_one = (hi_root == *idx_lo && hi_off == 1)
+                || (hi_root == lo_root && hi_off == lo_off.wrapping_add(1));
             if !is_plus_one {
                 continue;
             }

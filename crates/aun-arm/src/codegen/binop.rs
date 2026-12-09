@@ -75,15 +75,11 @@ impl<'a> Codegen<'a> {
                     let dst_t = self.alloc_dst_reg(dst, sz, "r0");
                     let dr = dst_t.reg;
                     let _ = writeln!(self.asm, "    {mn} {dr}, {lr}, #{rc}");
-                    let ext = if op == IrBinOp::BitAnd && rc <= 0xFF {
-                        ValExt::ZeroExt8
-                    } else if op == IrBinOp::BitAnd && rc <= 0xFFFF {
-                        ValExt::ZeroExt16
-                    } else if sz >= 4 {
+                    let ext = self.fn_val_ext.get(&dst).copied().unwrap_or(if sz >= 4 {
                         ValExt::Full
                     } else {
                         ValExt::Unknown
-                    };
+                    });
                     self.commit_dst_reg(dst_t, fid, dst, sz, ext);
                 } else if commutative
                     && let Some(lc) = self.const_val_ext(lhs, sz, signed).filter(|&c| fits_imm(c))
@@ -92,15 +88,11 @@ impl<'a> Codegen<'a> {
                     let dst_t = self.alloc_dst_reg(dst, sz, "r0");
                     let dr = dst_t.reg;
                     let _ = writeln!(self.asm, "    {mn} {dr}, {rr}, #{lc}");
-                    let ext = if op == IrBinOp::BitAnd && lc <= 0xFF {
-                        ValExt::ZeroExt8
-                    } else if op == IrBinOp::BitAnd && lc <= 0xFFFF {
-                        ValExt::ZeroExt16
-                    } else if sz >= 4 {
+                    let ext = self.fn_val_ext.get(&dst).copied().unwrap_or(if sz >= 4 {
                         ValExt::Full
                     } else {
                         ValExt::Unknown
-                    };
+                    });
                     self.commit_dst_reg(dst_t, fid, dst, sz, ext);
                 } else {
                     let lr = self.read_val_reg("r0", fid, lhs, sz, signed);
@@ -143,11 +135,11 @@ impl<'a> Codegen<'a> {
                     } else {
                         let _ = writeln!(self.asm, "    {mn} {dr}, {lr}, #{sh}");
                     }
-                    let ext = if sz >= 4 {
+                    let ext = self.fn_val_ext.get(&dst).copied().unwrap_or(if sz >= 4 {
                         ValExt::Full
                     } else {
                         ValExt::Unknown
-                    };
+                    });
                     self.commit_dst_reg(dst_t, fid, dst, sz, ext);
                 } else {
                     let rr = self.read_val_reg("r1", fid, rhs, r_sz, false);

@@ -1377,3 +1377,193 @@ pub(crate) fn cse_frame_loads(asm: &str) -> String {
     }
     out
 }
+
+fn invert_arm_cc(cc: &str) -> Option<&'static str> {
+    match cc {
+        "eq" => Some("ne"),
+        "ne" => Some("eq"),
+        "lt" => Some("ge"),
+        "ge" => Some("lt"),
+        "le" => Some("gt"),
+        "gt" => Some("le"),
+        "lo" | "cc" => Some("hs"),
+        "hs" | "cs" => Some("lo"),
+        "ls" => Some("hi"),
+        "hi" => Some("ls"),
+        _ => None,
+    }
+}
+
+fn parse_arm_branch(line: &str) -> Option<(&str, &str)> {
+    let t = line.trim();
+    let (mn, tgt) = t.split_once(' ')?;
+    let tgt = tgt.trim();
+    if tgt.contains(',') || tgt.contains(' ') || tgt.is_empty() {
+        return None;
+    }
+    if mn == "b" || (mn.starts_with('b') && invert_arm_cc(&mn[1..]).is_some()) {
+        Some((mn, tgt))
+    } else {
+        None
+    }
+}
+
+/// Threads jumps past empty `L1: b L2` trampoline blocks, drops redundant `b L` before `L:`,
+/// and inverts `b<cc> L1; b L2; L1:` into `b<!cc> L2; L1:` so the hot continuation falls
+/// through with zero taken branches (#318).
+pub(crate) fn thread_trampolines_and_invert_fallthrough(asm: &str) -> String {
+    let mut lines: Vec<String> = asm.lines().map(str::to_string).collect();
+
+    for _ in 0..4 {
+        let mut changed = false;
+
+        // 1. Collect empty jump-only trampolines: `L1:` immediately followed by `b L2` (ignoring
+        //    blank/comment lines) before the next label/directive.
+        let mut tramp: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        let n = lines.len();
+        for i in 0..n {
+            let t = lines[i].trim();
+            let Some(lbl) = t.strip_suffix(':') else {
+                continue;
+            };
+            if lbl.is_empty() || lbl.contains(' ') || !lbl.contains("__bb") {
+                continue;
+            }
+            let mut j = i + 1;
+            while j < n {
+                let tj = lines[j].trim();
+                if tj.is_empty() || tj.starts_with('@') || tj.starts_with(';') {
+                    j += 1;
+                    continue;
+                }
+                if let Some(("b", tgt)) = parse_arm_branch(tj)
+                    && tgt != lbl
+                {
+                    tramp.insert(lbl.to_string(), tgt.to_string());
+                }
+                break;
+            }
+        }
+        if !tramp.is_empty() {
+            // Resolve transitive chains `L1 -> L2 -> L3`.
+            let keys: Vec<String> = tramp.keys().cloned().collect();
+            for k in keys {
+                let mut cur = tramp[&k].clone();
+                for _ in 0..16 {
+                    if let Some(next) = tramp.get(&cur)
+                        && next != &k
+                    {
+                        cur = next.clone();
+                    } else {
+                        break;
+                    }
+                }
+                tramp.insert(k, cur);
+            }
+            for line in &mut lines {
+                if let Some((mn, tgt)) = parse_arm_branch(line)
+                    && let Some(final_tgt) = tramp.get(tgt)
+                {
+                    *line = format!("    {mn} {final_tgt}");
+                    changed = true;
+                }
+            }
+        }
+
+        // 2. Invert `b<cc> L1; b L2` when immediately followed by `L1:` -> `b<!cc> L2`,
+        //    and drop redundant `b L` immediately before `L:`.
+        let mut next_lines: Vec<String> = Vec::with_capacity(lines.len());
+        let mut i = 0usize;
+        while i < lines.len() {
+            // Look ahead to the next non-blank/non-comment line.
+            let next_sig = |start: usize, ls: &[String]| -> Option<usize> {
+                let mut k = start;
+                while k < ls.len() {
+                    let tk = ls[k].trim();
+                    if !tk.is_empty() && !tk.starts_with('@') && !tk.starts_with(';') {
+                        return Some(k);
+                    }
+                    k += 1;
+                }
+                None
+            };
+
+            if let Some((mn, tgt)) = parse_arm_branch(&lines[i]) {
+                if mn == "b" {
+                    if let Some(ni) = next_sig(i + 1, &lines)
+                        && lines[ni].trim().strip_suffix(':') == Some(tgt)
+                    {
+                        changed = true;
+                        i += 1;
+                        continue;
+                    }
+                } else if let Some(inv_cc) = invert_arm_cc(&mn[1..])
+                    && let Some(ni) = next_sig(i + 1, &lines)
+                    && let Some(("b", else_tgt)) = parse_arm_branch(&lines[ni])
+                    && let Some(li) = next_sig(ni + 1, &lines)
+                    && lines[li].trim().strip_suffix(':') == Some(tgt)
+                {
+                    next_lines.push(format!("    b{inv_cc} {else_tgt}"));
+                    changed = true;
+                    i = ni + 1;
+                    continue;
+                }
+            }
+            next_lines.push(lines[i].clone());
+            i += 1;
+        }
+        lines = next_lines;
+
+        // 3. Remove now-unreferenced dead trampoline blocks `L1:\n    b L2` preceded by an
+        //    unconditional branch / return / pop {..., pc}.
+        let mut referenced: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for line in &lines {
+            if let Some((_, tgt)) = parse_arm_branch(line) {
+                referenced.insert(tgt.to_string());
+            } else {
+                let t = line.trim();
+                if let Some((_, rest)) = t.split_once(' ')
+                    && (t.starts_with("cbz ") || t.starts_with("cbnz "))
+                    && let Some((_, tgt)) = rest.split_once(',')
+                {
+                    referenced.insert(tgt.trim().to_string());
+                }
+            }
+        }
+        let mut pruned: Vec<String> = Vec::with_capacity(lines.len());
+        let mut i = 0usize;
+        let mut prev_uncond = false;
+        while i < lines.len() {
+            let t = lines[i].trim();
+            if prev_uncond
+                && let Some(lbl) = t.strip_suffix(':')
+                && lbl.contains("__bb")
+                && !referenced.contains(lbl)
+                && i + 1 < lines.len()
+                && parse_arm_branch(&lines[i + 1]).is_some_and(|(m, _)| m == "b")
+            {
+                changed = true;
+                i += 2;
+                continue;
+            }
+            if !t.is_empty() && !t.starts_with('@') && !t.starts_with(';') {
+                prev_uncond = parse_arm_branch(t).is_some_and(|(m, _)| m == "b")
+                    || t == "bx lr"
+                    || (t.starts_with("pop {") && t.contains("pc}"));
+            }
+            pruned.push(lines[i].clone());
+            i += 1;
+        }
+        lines = pruned;
+
+        if !changed {
+            break;
+        }
+    }
+
+    let mut s = lines.join("\n");
+    if asm.ends_with('\n') {
+        s.push('\n');
+    }
+    s
+}

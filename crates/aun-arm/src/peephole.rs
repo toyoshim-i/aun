@@ -631,7 +631,8 @@ pub(crate) fn peephole_arm(asm: &str) -> String {
     let rot = rotate_countdown_loops_arm(&phi_folded);
     let rot2 = crate::peephole_dsp::rotate_countup_loops_arm(&rot);
     let post = fold_post_inc_and_subs_bne(&rot2);
-    crate::peephole_dsp::fuse_cortex_m33_dsp(&post)
+    let dsp = crate::peephole_dsp::fuse_cortex_m33_dsp(&post);
+    crate::peephole_dsp::thread_trampolines_and_invert_fallthrough(&dsp)
 }
 
 fn invert_cond(cc: &str) -> Option<&'static str> {
