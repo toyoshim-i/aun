@@ -6,6 +6,7 @@
 
 use crate::bindings::{emit_c_header, emit_dts, emit_rust_ffi};
 use crate::layout::{GlobalLoc, LayoutWasm, compute_layout, is_scalar_i32_ty, type_size};
+use crate::locals::FnLocals;
 use crate::wasm_enc::{
     FuncBuilder, FuncType, LinkSym, ValType, WasmDataSeg, WasmDefFn, WasmImportFn, WasmModule,
 };
@@ -272,128 +273,6 @@ impl<'a> ModuleCtx<'a> {
     }
 }
 
-/// Per-function local allocation table.
-struct FnLocals {
-    ctx_local: Option<u32>,
-    sret_local: Option<u32>,
-    /// Param `LocalSlot` -> Wasm param local index (or `(ptr, len)` for slices).
-    param_locals: HashMap<SlotId, (u32, Option<u32>)>,
-    /// Non-escaped scalar `LocalSlot` -> Wasm `i32` local index.
-    slot_local: HashMap<SlotId, u32>,
-    /// Scalar `ValueId` -> Wasm `i32` local index.
-    val_local: HashMap<ValueId, u32>,
-    /// Basic-block dispatch variable `$bb` (for `br_table` lowering).
-    bb_local: u32,
-    /// Scratch `i32` locals (`tmp0`, `tmp1`, `tmp2`, `tmp3`) for memcopy/div/phi.
-    tmp0: u32,
-    tmp1: u32,
-    tmp2: u32,
-    tmp3: u32,
-    /// Scratch `i64` local for fixed-point multiply/divide.
-    tmp64: u32,
-    /// Extra locals declared after parameters: `(count, ValType)`.
-    extra_locals: Vec<(u32, ValType)>,
-}
-
-impl FnLocals {
-    fn build(
-        program: &IrProgram,
-        layout: &LayoutWasm,
-        state_model: StateModel,
-        f: &IrFunction,
-    ) -> Self {
-        let mut next_idx = 0u32;
-        let ctx_local = if state_model == StateModel::Context {
-            let i = next_idx;
-            next_idx += 1;
-            Some(i)
-        } else {
-            None
-        };
-        let ret_sz = type_size(program, &f.ret_ty);
-        let sret_local = if ret_sz > 4 {
-            let i = next_idx;
-            next_idx += 1;
-            Some(i)
-        } else {
-            None
-        };
-        let mut param_locals = HashMap::new();
-        let mut slot_local = HashMap::new();
-        let escaped = &layout.fn_escaped_locals[&f.id];
-
-        for i in 0..f.param_count {
-            let loc = &f.locals[i];
-            if matches!(loc.ty, IrType::Slice { .. }) {
-                let p = next_idx;
-                let l = next_idx + 1;
-                next_idx += 2;
-                param_locals.insert(loc.id, (p, Some(l)));
-            } else {
-                let p = next_idx;
-                next_idx += 1;
-                param_locals.insert(loc.id, (p, None));
-                if !escaped.contains(&loc.id) && is_scalar_i32_ty(program, &loc.ty) {
-                    slot_local.insert(loc.id, p);
-                }
-            }
-        }
-
-        let extra_start = next_idx;
-        for loc in f.locals.iter().skip(f.param_count) {
-            if !escaped.contains(&loc.id) && is_scalar_i32_ty(program, &loc.ty) {
-                slot_local.insert(loc.id, next_idx);
-                next_idx += 1;
-            }
-        }
-
-        let mem_vals = &layout.fn_mem_vals[&f.id];
-        let mut val_local = HashMap::new();
-        for bb in &f.blocks {
-            for inst in &bb.insts {
-                if let Some(d) = inst.dst()
-                    && !mem_vals.contains(&d)
-                    && !val_local.contains_key(&d)
-                {
-                    val_local.insert(d, next_idx);
-                    next_idx += 1;
-                }
-            }
-        }
-
-        let bb_local = next_idx;
-        let tmp0 = next_idx + 1;
-        let tmp1 = next_idx + 2;
-        let tmp2 = next_idx + 3;
-        let tmp3 = next_idx + 4;
-        next_idx += 5;
-
-        let i32_extras = next_idx - extra_start;
-        let tmp64 = next_idx;
-
-        let mut extra_locals = Vec::new();
-        if i32_extras > 0 {
-            extra_locals.push((i32_extras, ValType::I32));
-        }
-        extra_locals.push((1, ValType::I64));
-
-        Self {
-            ctx_local,
-            sret_local,
-            param_locals,
-            slot_local,
-            val_local,
-            bb_local,
-            tmp0,
-            tmp1,
-            tmp2,
-            tmp3,
-            tmp64,
-            extra_locals,
-        }
-    }
-}
-
 fn emit_mask_extend(fb: &mut FuncBuilder, sz: u16, signed: bool) {
     match (sz, signed) {
         (1, false) => {
@@ -504,9 +383,26 @@ fn emit_val_read(
     sz: u16,
     signed: bool,
 ) {
+    if let Some(&(raw, _)) = locs.fn_consts.get(&v) {
+        let imm = match (sz, signed) {
+            (1, true) => (raw as i8) as i32,
+            (1, false) => (raw as u8) as i32,
+            (2, true) => (raw as i16) as i32,
+            (2, false) => (raw as u16) as i32,
+            _ => raw as i32,
+        };
+        fb.i32_const(imm);
+        return;
+    }
+    if let Some(&addr) = locs.const_addrs.get(&v) {
+        fb.i32_const(addr as i32);
+        return;
+    }
     if let Some(&l) = locs.val_local.get(&v) {
         fb.local_get(l);
-        emit_mask_extend(fb, sz, signed);
+        if !(sz == 1 && !signed && locs.bool_vals.contains(&v)) {
+            emit_mask_extend(fb, sz, signed);
+        }
     } else {
         let off = ctx.layout.val_offs[&(f.id, v)];
         ctx.emit_ram_addr(fb, locs.ctx_local, off);
@@ -549,7 +445,11 @@ fn emit_val_write(
     sz: u16,
 ) {
     if let Some(&l) = locs.val_local.get(&dst) {
-        fb.local_set(l);
+        if locs.single_use_vals.contains(&dst) {
+            fb.local_set_single_use(l);
+        } else {
+            fb.local_set(l);
+        }
     } else {
         fb.local_set(locs.tmp0);
         emit_val_addr(ctx, fb, f, locs, dst);
@@ -569,11 +469,17 @@ fn emit_inst(
     match inst {
         IrInst::Phi { .. } | IrInst::CriticalEnter | IrInst::CriticalExit => {}
         IrInst::ConstInt { dst, val, ty } => {
+            if locs.fn_consts.contains_key(dst) {
+                return Ok(());
+            }
             let sz = type_size(program, ty);
             fb.i32_const(*val as i32);
             emit_val_write(ctx, fb, f, locs, *dst, sz);
         }
         IrInst::ConstBool { dst, val } => {
+            if locs.fn_consts.contains_key(dst) {
+                return Ok(());
+            }
             fb.i32_const(i32::from(*val));
             emit_val_write(ctx, fb, f, locs, *dst, 1);
         }
@@ -617,6 +523,9 @@ fn emit_inst(
             emit_val_write(ctx, fb, f, locs, *dst, 4);
         }
         IrInst::AddrGlobal { dst, global } => {
+            if locs.const_addrs.contains_key(dst) {
+                return Ok(());
+            }
             match ctx.layout.global_locs[&(*global as usize)] {
                 GlobalLoc::RoData(addr) => ctx.emit_rodata_addr(fb, addr),
                 GlobalLoc::Ram(off) => ctx.emit_ram_addr(fb, locs.ctx_local, off),
@@ -639,6 +548,9 @@ fn emit_inst(
             base,
             byte_offset,
         } => {
+            if locs.const_addrs.contains_key(dst) {
+                return Ok(());
+            }
             emit_val_read(ctx, fb, f, locs, *base, 4, false);
             if *byte_offset != 0 {
                 fb.i32_const(*byte_offset as i32);
@@ -671,8 +583,13 @@ fn emit_inst(
         IrInst::LoadPtr { dst, addr, ty, .. } => {
             let sz = type_size(program, ty);
             if is_scalar_i32_ty(program, ty) {
-                emit_val_read(ctx, fb, f, locs, *addr, 4, false);
-                emit_load_scalar(fb, sz, is_signed_ty(ty), 0);
+                if let Some(&abs) = locs.const_addrs.get(addr) {
+                    fb.i32_const(0);
+                    emit_load_scalar(fb, sz, is_signed_ty(ty), abs);
+                } else {
+                    emit_val_read(ctx, fb, f, locs, *addr, 4, false);
+                    emit_load_scalar(fb, sz, is_signed_ty(ty), 0);
+                }
                 emit_val_write(ctx, fb, f, locs, *dst, sz);
             } else if sz > 0 {
                 emit_val_addr(ctx, fb, f, locs, *dst);
@@ -685,9 +602,15 @@ fn emit_inst(
         IrInst::StorePtr { addr, val, ty, .. } => {
             let sz = type_size(program, ty);
             if is_scalar_i32_ty(program, ty) {
-                emit_val_read(ctx, fb, f, locs, *addr, 4, false);
-                emit_val_read(ctx, fb, f, locs, *val, sz, false);
-                emit_store_scalar(fb, sz, 0);
+                if let Some(&abs) = locs.const_addrs.get(addr) {
+                    fb.i32_const(0);
+                    emit_val_read(ctx, fb, f, locs, *val, sz, false);
+                    emit_store_scalar(fb, sz, abs);
+                } else {
+                    emit_val_read(ctx, fb, f, locs, *addr, 4, false);
+                    emit_val_read(ctx, fb, f, locs, *val, sz, false);
+                    emit_store_scalar(fb, sz, 0);
+                }
             } else if sz > 0 {
                 emit_val_read(ctx, fb, f, locs, *addr, 4, false);
                 fb.local_set(locs.tmp0);
@@ -1523,8 +1446,16 @@ fn emit_binop(
             };
             emit_val_read(ctx, fb, f, locs, lhs, sz, signed);
             emit_val_read(ctx, fb, f, locs, rhs, r_sz, false);
-            fb.i32_const(mask);
-            fb.i32_and();
+            // Wasm `i32.shl`/`shr_s`/`shr_u` already mask the shift amount modulo 32 (#383).
+            let need_mask = mask != 31
+                && !locs
+                    .fn_consts
+                    .get(&rhs)
+                    .is_some_and(|&(c, _)| (c as i32) >= 0 && (c as i32) <= mask);
+            if need_mask {
+                fb.i32_const(mask);
+                fb.i32_and();
+            }
             if op == IrBinOp::Shl {
                 fb.i32_shl();
             } else if signed {
@@ -1735,6 +1666,302 @@ fn find_label_depth(labels: &[WasmLabel], target: BlockId) -> Option<u32> {
     None
 }
 
+/// Emits a basic block's instructions with LE16 load coalescing (#384) and 1-use
+/// `FieldAddr`/`IndexAddr(const_base)` memarg offset folding (#384).
+fn emit_block_insts(
+    ctx: &mut ModuleCtx<'_>,
+    fb: &mut FuncBuilder,
+    f: &IrFunction,
+    locs: &FnLocals,
+    insts: &[IrInst],
+) -> Result<(), String> {
+    let program = ctx.program;
+    let fn_consts_u32: HashMap<ValueId, (u32, u16)> = locs
+        .fn_consts
+        .iter()
+        .map(|(&v, &(c, sz))| (v, (c as u32, sz)))
+        .collect();
+    let (le16_skip, le16_emit) = aun_ir::le16::detect_le16_loads(
+        program,
+        insts,
+        &locs.total_uses,
+        &fn_consts_u32,
+        u16::MAX,
+        |_, _| false,
+    );
+
+    let mut ii = 0usize;
+    while ii < insts.len() {
+        if le16_skip.contains(&ii) {
+            ii += 1;
+            continue;
+        }
+        if let Some(&c) = le16_emit.get(&ii) {
+            let static_base = locs.const_addrs.get(&c.base).copied();
+            if let Some(off) = c.byte_offset {
+                if let Some(abs) = static_base.and_then(|b| b.checked_add(u32::from(off))) {
+                    fb.i32_const(0);
+                    emit_load_scalar(fb, 2, c.signed, abs);
+                } else {
+                    emit_val_read(ctx, fb, f, locs, c.base, 4, false);
+                    emit_load_scalar(fb, 2, c.signed, u32::from(off));
+                }
+            } else {
+                let idx_sz = val_size(ctx, f.id, c.index);
+                if let Some(abs) = static_base {
+                    emit_val_read(ctx, fb, f, locs, c.index, idx_sz, false);
+                    emit_load_scalar(fb, 2, c.signed, abs);
+                } else {
+                    emit_val_read(ctx, fb, f, locs, c.base, 4, false);
+                    emit_val_read(ctx, fb, f, locs, c.index, idx_sz, false);
+                    fb.i32_add();
+                    emit_load_scalar(fb, 2, c.signed, 0);
+                }
+            }
+            emit_val_write(ctx, fb, f, locs, c.dst, c.dst_sz);
+            ii += 1;
+            continue;
+        }
+        // Fuse 1-use `FieldAddr` + immediately following scalar `LoadPtr`/`StorePtr` into memarg offset (#384).
+        if ii + 1 < insts.len()
+            && !le16_skip.contains(&(ii + 1))
+            && !le16_emit.contains_key(&(ii + 1))
+            && let IrInst::FieldAddr {
+                dst: fa_dst,
+                base,
+                byte_offset,
+            } = &insts[ii]
+            && !locs.const_addrs.contains_key(fa_dst)
+            && locs.total_uses.get(fa_dst).copied().unwrap_or(0) == 1
+        {
+            match &insts[ii + 1] {
+                IrInst::LoadPtr { dst, addr, ty, .. }
+                    if *addr == *fa_dst && is_scalar_i32_ty(program, ty) =>
+                {
+                    let sz = type_size(program, ty);
+                    emit_val_read(ctx, fb, f, locs, *base, 4, false);
+                    emit_load_scalar(fb, sz, is_signed_ty(ty), u32::from(*byte_offset));
+                    emit_val_write(ctx, fb, f, locs, *dst, sz);
+                    ii += 2;
+                    continue;
+                }
+                IrInst::StorePtr { addr, val, ty, .. }
+                    if *addr == *fa_dst && is_scalar_i32_ty(program, ty) =>
+                {
+                    let sz = type_size(program, ty);
+                    emit_val_read(ctx, fb, f, locs, *base, 4, false);
+                    emit_val_read(ctx, fb, f, locs, *val, sz, false);
+                    emit_store_scalar(fb, sz, u32::from(*byte_offset));
+                    ii += 2;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        // Fuse 1-use `IndexAddr` on a static `const_addrs` base + immediately following scalar
+        // `LoadPtr`/`StorePtr` into `memarg.offset = base_addr` (#384).
+        if ii + 1 < insts.len()
+            && !le16_skip.contains(&(ii + 1))
+            && !le16_emit.contains_key(&(ii + 1))
+            && let IrInst::IndexAddr {
+                dst: ia_dst,
+                base,
+                index,
+                elem_size,
+                ..
+            } = &insts[ii]
+            && let Some(&base_addr) = locs.const_addrs.get(base)
+            && locs.total_uses.get(ia_dst).copied().unwrap_or(0) == 1
+        {
+            match &insts[ii + 1] {
+                IrInst::LoadPtr { dst, addr, ty, .. }
+                    if *addr == *ia_dst && is_scalar_i32_ty(program, ty) =>
+                {
+                    let sz = type_size(program, ty);
+                    let idx_sz = val_size(ctx, f.id, *index);
+                    emit_val_read(ctx, fb, f, locs, *index, idx_sz, false);
+                    if *elem_size > 1 {
+                        if elem_size.is_power_of_two() {
+                            fb.i32_const(elem_size.trailing_zeros() as i32);
+                            fb.i32_shl();
+                        } else {
+                            fb.i32_const(*elem_size as i32);
+                            fb.i32_mul();
+                        }
+                    }
+                    emit_load_scalar(fb, sz, is_signed_ty(ty), base_addr);
+                    emit_val_write(ctx, fb, f, locs, *dst, sz);
+                    ii += 2;
+                    continue;
+                }
+                IrInst::StorePtr { addr, val, ty, .. }
+                    if *addr == *ia_dst && is_scalar_i32_ty(program, ty) =>
+                {
+                    let sz = type_size(program, ty);
+                    let idx_sz = val_size(ctx, f.id, *index);
+                    emit_val_read(ctx, fb, f, locs, *index, idx_sz, false);
+                    if *elem_size > 1 {
+                        if elem_size.is_power_of_two() {
+                            fb.i32_const(elem_size.trailing_zeros() as i32);
+                            fb.i32_shl();
+                        } else {
+                            fb.i32_const(*elem_size as i32);
+                            fb.i32_mul();
+                        }
+                    }
+                    emit_val_read(ctx, fb, f, locs, *val, sz, false);
+                    emit_store_scalar(fb, sz, base_addr);
+                    ii += 2;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        emit_inst(ctx, fb, f, locs, &insts[ii])?;
+        ii += 1;
+    }
+    Ok(())
+}
+
+fn emit_stackifier_cfg(
+    ctx: &mut ModuleCtx<'_>,
+    fb: &mut FuncBuilder,
+    f: &IrFunction,
+    locs: &FnLocals,
+    phi_copies: &PhiCopyMap,
+    plan: &crate::cfg_struct::StackifierPlan,
+) -> Result<(), String> {
+    let mut bb_map: HashMap<BlockId, usize> = HashMap::with_capacity(f.blocks.len());
+    for (i, bb) in f.blocks.iter().enumerate() {
+        bb_map.insert(bb.id, i);
+    }
+    let mut labels: Vec<WasmLabel> = Vec::new();
+
+    for &tgt in &plan.top_blocks {
+        fb.block_void();
+        labels.push(WasmLabel::LoopBreak(Some(tgt)));
+    }
+
+    for (i, &bb_id) in plan.order.iter().enumerate() {
+        if plan.block_closes.contains(&bb_id) {
+            let popped = labels.pop();
+            debug_assert!(matches!(popped, Some(WasmLabel::LoopBreak(Some(t))) if t == bb_id));
+            fb.end();
+        }
+        if let Some(&hdr) = plan.loop_starts.get(&i) {
+            fb.loop_void();
+            labels.push(WasmLabel::LoopContinue(hdr));
+            if let Some(inners) = plan.loop_inner_blocks.get(&hdr) {
+                for &tgt in inners {
+                    fb.block_void();
+                    labels.push(WasmLabel::LoopBreak(Some(tgt)));
+                }
+            }
+        }
+
+        let bb = &f.blocks[bb_map[&bb_id]];
+        let next_bb = plan.order.get(i + 1).copied();
+        emit_block_insts(ctx, fb, f, locs, &bb.insts)?;
+
+        match bb.term {
+            Terminator::Return(v) => emit_return_term(ctx, fb, f, locs, v),
+            Terminator::Unreachable => fb.unreachable(),
+            Terminator::Goto(tgt) => {
+                emit_phi_edge(ctx, fb, f, locs, phi_copies, bb_id, tgt);
+                if next_bb != Some(tgt) {
+                    let d = find_label_depth(&labels, tgt)
+                        .ok_or_else(|| format!("wasm32 stackifier: unresolved label {tgt}"))?;
+                    fb.br(d);
+                }
+            }
+            Terminator::Branch {
+                cond,
+                then_bb,
+                else_bb,
+            } => {
+                let then_has_phi = phi_copies
+                    .get(&(bb_id, then_bb))
+                    .is_some_and(|v| !v.is_empty());
+                let else_has_phi = phi_copies
+                    .get(&(bb_id, else_bb))
+                    .is_some_and(|v| !v.is_empty());
+                if next_bb == Some(else_bb) && !else_has_phi {
+                    emit_val_read(ctx, fb, f, locs, cond, 1, false);
+                    if !then_has_phi && next_bb != Some(then_bb) {
+                        let d = find_label_depth(&labels, then_bb).ok_or_else(|| {
+                            format!("wasm32 stackifier: unresolved label {then_bb}")
+                        })?;
+                        fb.br_if(d);
+                    } else if next_bb != Some(then_bb) || then_has_phi {
+                        fb.if_void();
+                        labels.push(WasmLabel::If);
+                        emit_phi_edge(ctx, fb, f, locs, phi_copies, bb_id, then_bb);
+                        if next_bb != Some(then_bb) {
+                            let d = find_label_depth(&labels, then_bb).ok_or_else(|| {
+                                format!("wasm32 stackifier: unresolved label {then_bb}")
+                            })?;
+                            fb.br(d);
+                        }
+                        labels.pop();
+                        fb.end();
+                    }
+                } else if next_bb == Some(then_bb) && !then_has_phi {
+                    emit_val_read(ctx, fb, f, locs, cond, 1, false);
+                    fb.i32_eqz();
+                    if !else_has_phi {
+                        let d = find_label_depth(&labels, else_bb).ok_or_else(|| {
+                            format!("wasm32 stackifier: unresolved label {else_bb}")
+                        })?;
+                        fb.br_if(d);
+                    } else {
+                        fb.if_void();
+                        labels.push(WasmLabel::If);
+                        emit_phi_edge(ctx, fb, f, locs, phi_copies, bb_id, else_bb);
+                        let d = find_label_depth(&labels, else_bb).ok_or_else(|| {
+                            format!("wasm32 stackifier: unresolved label {else_bb}")
+                        })?;
+                        fb.br(d);
+                        labels.pop();
+                        fb.end();
+                    }
+                } else {
+                    emit_val_read(ctx, fb, f, locs, cond, 1, false);
+                    fb.if_void();
+                    labels.push(WasmLabel::If);
+                    emit_phi_edge(ctx, fb, f, locs, phi_copies, bb_id, then_bb);
+                    if next_bb != Some(then_bb) {
+                        let d = find_label_depth(&labels, then_bb).ok_or_else(|| {
+                            format!("wasm32 stackifier: unresolved label {then_bb}")
+                        })?;
+                        fb.br(d);
+                    }
+                    fb.else_();
+                    emit_phi_edge(ctx, fb, f, locs, phi_copies, bb_id, else_bb);
+                    if next_bb != Some(else_bb) {
+                        let d = find_label_depth(&labels, else_bb).ok_or_else(|| {
+                            format!("wasm32 stackifier: unresolved label {else_bb}")
+                        })?;
+                        fb.br(d);
+                    }
+                    labels.pop();
+                    fb.end();
+                }
+            }
+        }
+
+        if let Some(ends) = plan.loop_ends.get(&i) {
+            for &hdr in ends {
+                let popped = labels.pop();
+                debug_assert!(matches!(popped, Some(WasmLabel::LoopContinue(h)) if h == hdr));
+                fb.end();
+            }
+        }
+    }
+
+    debug_assert!(labels.is_empty());
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_structured_node(
     ctx: &mut ModuleCtx<'_>,
@@ -1755,9 +1982,7 @@ fn emit_structured_node(
         }
         StructNode::Block { bb_id, exit } => {
             let bb = &f.blocks[bb_map[bb_id]];
-            for inst in &bb.insts {
-                emit_inst(ctx, fb, f, locs, inst)?;
-            }
+            emit_block_insts(ctx, fb, f, locs, &bb.insts)?;
             match *exit {
                 BlockExit::Return(v) => emit_return_term(ctx, fb, f, locs, v),
                 BlockExit::Unreachable => fb.unreachable(),
@@ -1780,9 +2005,7 @@ fn emit_structured_node(
             ..
         } => {
             let bb = &f.blocks[bb_map[bb_id]];
-            for inst in &bb.insts {
-                emit_inst(ctx, fb, f, locs, inst)?;
-            }
+            emit_block_insts(ctx, fb, f, locs, &bb.insts)?;
             emit_val_read(ctx, fb, f, locs, *cond, 1, false);
             fb.if_void();
             labels.push(WasmLabel::If);
@@ -1821,7 +2044,7 @@ fn emit_structured_node(
 
 fn compile_function(ctx: &mut ModuleCtx<'_>, f: &IrFunction) -> Result<WasmDefFn, String> {
     let program = ctx.program;
-    let locs = FnLocals::build(program, ctx.layout, ctx.state_model, f);
+    let locs = FnLocals::build(program, ctx.layout, ctx.state_model, ctx.relocatable, f);
     let mut fb = FuncBuilder::new(ctx.relocatable);
 
     // Prologue: spill escaped scalar params, slice params, and aggregate params into Uchiguri frame.
@@ -1872,9 +2095,7 @@ fn compile_function(ctx: &mut ModuleCtx<'_>, f: &IrFunction) -> Result<WasmDefFn
     // Fast path 1: single-block function needs zero dispatch loop.
     if f.blocks.len() == 1 {
         let bb = &f.blocks[0];
-        for inst in &bb.insts {
-            emit_inst(ctx, &mut fb, f, &locs, inst)?;
-        }
+        emit_block_insts(ctx, &mut fb, f, &locs, &bb.insts)?;
         match bb.term {
             Terminator::Return(v) => emit_return_term(ctx, &mut fb, f, &locs, v),
             Terminator::Unreachable => fb.unreachable(),
@@ -1897,6 +2118,14 @@ fn compile_function(ctx: &mut ModuleCtx<'_>, f: &IrFunction) -> Result<WasmDefFn
             &mut labels,
             &tree,
         )?;
+        let ret_sz = type_size(program, &f.ret_ty);
+        if !matches!(f.ret_ty, IrType::Unit) && ret_sz <= 4 {
+            fb.unreachable();
+        }
+    } else if let Some(plan) = crate::cfg_struct::try_build_stackifier_cfg(f) {
+        // Fast path 3: Stackifier structured Wasm `block`/`loop`/`br` for any reducible CFG
+        // (multi-exit loops, `&&`/`||` diamonds, early returns) with zero `br_table` (#382).
+        emit_stackifier_cfg(ctx, &mut fb, f, &locs, &phi_copies, &plan)?;
         let ret_sz = type_size(program, &f.ret_ty);
         if !matches!(f.ret_ty, IrType::Unit) && ret_sz <= 4 {
             fb.unreachable();
@@ -1934,9 +2163,7 @@ fn compile_function(ctx: &mut ModuleCtx<'_>, f: &IrFunction) -> Result<WasmDefFn
         for (bi, bb) in f.blocks.iter().enumerate() {
             fb.end(); // closes block $b_{bi}; remaining enclosing blocks = (n - 1 - bi), loop is at depth (n - 1 - bi)
             let loop_depth = (n - 1 - bi) as u32;
-            for inst in &bb.insts {
-                emit_inst(ctx, &mut fb, f, &locs, inst)?;
-            }
+            emit_block_insts(ctx, &mut fb, f, &locs, &bb.insts)?;
             match bb.term {
                 Terminator::Goto(tgt) => {
                     emit_phi_edge(ctx, &mut fb, f, &locs, &phi_copies, bb.id, tgt);

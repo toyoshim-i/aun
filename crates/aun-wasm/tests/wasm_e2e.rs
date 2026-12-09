@@ -391,3 +391,96 @@ fn wasm32_e2e_example_synth_lib_structured_cfg_and_context() {
     assert_eq!(pa, peak1);
     assert_eq!(pb, 0);
 }
+
+#[test]
+fn wasm32_e2e_issues381_to_384_opts() {
+    let src = r#"
+target dsp : wasm32 {}
+
+static PCM: [u8; 8] = [0x01, 0x02, 0xFE, 0xFF, 0x34, 0x12, 0x80, 0x7F];
+
+pub fn le16_and_shift(idx: u32, sh: u32) -> i32 {
+    let lo: u16 = PCM[idx] as u16;
+    let hi: u16 = PCM[idx +% 1u32] as u16;
+    let s: i32 = ((lo | (hi << 8u16)) as i16) as i32;
+    s >> (sh as i32)
+}
+
+pub fn multi_exit_and_short_circuit(n: u32, limit: u32) -> u32 {
+    let mut i: u32 = 0u32;
+    let mut acc: u32 = 0u32;
+    while i < n {
+        if i == limit || acc > 100u32 {
+            return acc +% 1000u32;
+        }
+        if (i & 1u32) == 0u32 && i > 0u32 {
+            acc = acc +% i;
+        } else {
+            acc = acc +% 1u32;
+        }
+        i = i +% 1u32;
+    }
+    acc
+}
+"#;
+    let prog = aun_front::compile_str(0, src).expect("compile_str issues381_to_384");
+    let out =
+        compile_wasm(&prog, CompileOptions::release()).expect("compile_wasm issues381_to_384");
+    validate_with_wabt_if_installed(&out.wasm_bytes, "issues381_to_384");
+
+    // #382: multi-exit loop + `||`/`&&` short-circuit must NOT fall back to `br_table`.
+    assert!(
+        !out.wat_text.contains("br_table"),
+        "expected zero br_table via Stackifier:\n{}",
+        out.wat_text
+    );
+    // #383: no redundant `i32.const 31; i32.and` before 32-bit shift, and no `i32.const 255; i32.and`.
+    assert!(
+        !out.wat_text.contains("i32.const 31\n    i32.and"),
+        "unexpected redundant & 31 mask:\n{}",
+        out.wat_text
+    );
+    assert!(
+        !out.wat_text.contains("i32.const 255\n    i32.and"),
+        "unexpected redundant & 255 bool mask:\n{}",
+        out.wat_text
+    );
+    // #384: LE16 byte-pair coalesced to `i32.load16_s` with static PCM base folded into `offset=`.
+    assert!(
+        out.wat_text.contains("i32.load16_s offset="),
+        "expected coalesced i32.load16_s with folded memarg offset:\n{}",
+        out.wat_text
+    );
+    assert!(
+        !out.wat_text.contains("i32.load16_s offset=0\n"),
+        "expected non-zero folded PCM base offset:\n{}",
+        out.wat_text
+    );
+
+    let mut vm = WasmVm::instantiate(&out.wasm_bytes).expect("instantiate issues381_to_384");
+    // PCM[0..2] = 0x0201 = 513; 513 >> 1 = 256.
+    assert_eq!(
+        vm.call_export("le16_and_shift", &[0, 1]).unwrap(),
+        Some(256)
+    );
+    // PCM[2..4] = 0xFFFE = -2; -2 >> 1 = -1.
+    assert_eq!(vm.call_export("le16_and_shift", &[2, 1]).unwrap(), Some(-1));
+    // PCM[4..6] = 0x1234 = 4660; 4660 >> 0 = 4660.
+    assert_eq!(
+        vm.call_export("le16_and_shift", &[4, 0]).unwrap(),
+        Some(4660)
+    );
+    // multi_exit_and_short_circuit(6, 99):
+    // i=0 -> +1 (1); i=1 -> +1 (2); i=2 -> +2 (4); i=3 -> +1 (5); i=4 -> +4 (9); i=5 -> +1 (10).
+    assert_eq!(
+        vm.call_export("multi_exit_and_short_circuit", &[6, 99])
+            .unwrap(),
+        Some(10)
+    );
+    // Early return at i == 3: acc=4 -> returns 1004.
+    assert_eq!(
+        vm.call_export("multi_exit_and_short_circuit", &[6, 3])
+            .unwrap(),
+        Some(1004)
+    );
+}

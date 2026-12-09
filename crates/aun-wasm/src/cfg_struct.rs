@@ -478,3 +478,189 @@ fn Ok_or_seq(mut seq: Vec<StructNode>) -> Option<StructNode> {
         Some(StructNode::Seq(seq))
     }
 }
+
+/// Stackifier plan for any reducible CFG (including multi-exit loops, short-circuit
+/// `&&`/`||` diamonds, `switch` chains, and early `return`s inside loops) with zero
+/// `br_table` dispatch overhead (#382).
+#[derive(Debug)]
+pub(crate) struct StackifierPlan {
+    /// Loop-contiguous RPO emission order of all reachable blocks.
+    pub(crate) order: Vec<BlockId>,
+    /// `block $target` scopes opened at the very top of the function (outside all loops),
+    /// sorted by descending target index (outermost first).
+    pub(crate) top_blocks: Vec<BlockId>,
+    /// For each loop header `H`, the `block $target` scopes opened immediately inside
+    /// `loop $H`, sorted by descending target index (outermost first).
+    pub(crate) loop_inner_blocks: HashMap<BlockId, Vec<BlockId>>,
+    /// For each block index `i`, the loop header `H` starting at `i` (if any).
+    pub(crate) loop_starts: HashMap<usize, BlockId>,
+    /// For each block index `i`, the loop headers ending at `i` (innermost first).
+    pub(crate) loop_ends: HashMap<usize, Vec<BlockId>>,
+    /// Set of target `BlockId`s that have a `block $target` closing immediately before them.
+    pub(crate) block_closes: HashSet<BlockId>,
+}
+
+/// Builds a Stackifier plan for any reducible CFG with strictly nested loops (#382).
+/// Returns `None` only for irreducible CFGs or partially overlapping loops.
+pub(crate) fn try_build_stackifier_cfg(f: &IrFunction) -> Option<StackifierPlan> {
+    if f.blocks.len() <= 1 {
+        return None;
+    }
+    let cfg = Cfg::build(f);
+    let entry = cfg.entry_block()?;
+
+    // 1. Verify reducibility: every back-edge (rpo(v) <= rpo(u)) must be dominated by v.
+    for &u in cfg.rpo() {
+        let u_pos = cfg.rpo_pos(u)?;
+        for &v in cfg.succs(u) {
+            let v_pos = cfg.rpo_pos(v)?;
+            if v_pos <= u_pos && !cfg.dominates(v, u) {
+                return None;
+            }
+        }
+    }
+
+    // 2. Merge natural loops sharing a header and verify strict nesting + single entry.
+    let mut merged: HashMap<BlockId, BTreeSet<BlockId>> = HashMap::new();
+    for nl in cfg.natural_loops() {
+        merged
+            .entry(nl.header)
+            .or_default()
+            .extend(nl.body.iter().copied());
+    }
+    let headers: Vec<BlockId> = merged.keys().copied().collect();
+    for i in 0..headers.len() {
+        let a = &merged[&headers[i]];
+        for &b in a {
+            if b != headers[i] && cfg.reachable_preds(b).into_iter().any(|p| !a.contains(&p)) {
+                return None;
+            }
+        }
+        for j in (i + 1)..headers.len() {
+            let b = &merged[&headers[j]];
+            let has_inter = a.iter().any(|x| b.contains(x));
+            if has_inter && !a.is_subset(b) && !b.is_subset(a) {
+                return None;
+            }
+        }
+    }
+
+    // 3. Build loop-contiguous RPO emission order.
+    let rpo = cfg.rpo().to_vec();
+    let mut order: Vec<BlockId> = Vec::with_capacity(rpo.len());
+    let mut placed: HashSet<BlockId> = HashSet::new();
+
+    fn emit_order_scope(
+        scope: Option<&BTreeSet<BlockId>>,
+        rpo: &[BlockId],
+        merged: &HashMap<BlockId, BTreeSet<BlockId>>,
+        placed: &mut HashSet<BlockId>,
+        order: &mut Vec<BlockId>,
+    ) {
+        for &b in rpo {
+            if placed.contains(&b) {
+                continue;
+            }
+            if let Some(sc) = scope
+                && !sc.contains(&b)
+            {
+                continue;
+            }
+            if let Some(body) = merged.get(&b) {
+                placed.insert(b);
+                order.push(b);
+                emit_order_scope(Some(body), rpo, merged, placed, order);
+            } else {
+                placed.insert(b);
+                order.push(b);
+            }
+        }
+    }
+    let _ = entry;
+    emit_order_scope(None, &rpo, &merged, &mut placed, &mut order);
+    if order.len() != rpo.len() {
+        return None;
+    }
+
+    let mut pos_of: HashMap<BlockId, usize> = HashMap::with_capacity(order.len());
+    for (i, &b) in order.iter().enumerate() {
+        pos_of.insert(b, i);
+    }
+
+    // Verify all back-edges go backward/self and all non-back-edges go forward.
+    let mut loop_ranges: Vec<(BlockId, usize, usize)> = Vec::new();
+    for (&h, body) in &merged {
+        let start = pos_of[&h];
+        let mut end = start;
+        for &b in body {
+            let p = pos_of[&b];
+            if p < start {
+                return None;
+            }
+            end = end.max(p);
+        }
+        // Verify contiguity: every block in `start..=end` belongs to `body`.
+        for &b in &order[start..=end] {
+            if !body.contains(&b) {
+                return None;
+            }
+        }
+        loop_ranges.push((h, start, end));
+    }
+
+    // 4. Identify every target block `j` needing a forward `block $j` scope.
+    let mut block_closes: HashSet<BlockId> = HashSet::new();
+    for (i, &u) in order.iter().enumerate() {
+        for &v in cfg.succs(u) {
+            let Some(&j) = pos_of.get(&v) else {
+                continue;
+            };
+            if j > i + 1 {
+                block_closes.insert(v);
+            }
+        }
+    }
+
+    // 5. Assign each forward `block $j` to its innermost strictly enclosing loop
+    //    (`start < j <= end`), or top-level if none.
+    let mut top_blocks: Vec<BlockId> = Vec::new();
+    let mut loop_inner_blocks: HashMap<BlockId, Vec<BlockId>> = HashMap::new();
+    for &v in &block_closes {
+        let j = pos_of[&v];
+        let mut best_loop: Option<(usize, BlockId)> = None;
+        for &(h, start, end) in &loop_ranges {
+            if start < j && j <= end && best_loop.is_none_or(|(bs, _)| start > bs) {
+                best_loop = Some((start, h));
+            }
+        }
+        if let Some((_, h)) = best_loop {
+            loop_inner_blocks.entry(h).or_default().push(v);
+        } else {
+            top_blocks.push(v);
+        }
+    }
+    top_blocks.sort_unstable_by(|a, b| pos_of[b].cmp(&pos_of[a]));
+    for vlist in loop_inner_blocks.values_mut() {
+        vlist.sort_unstable_by(|a, b| pos_of[b].cmp(&pos_of[a]));
+    }
+
+    let mut loop_starts: HashMap<usize, BlockId> = HashMap::new();
+    let mut loop_ends: HashMap<usize, Vec<BlockId>> = HashMap::new();
+    for &(h, start, end) in &loop_ranges {
+        loop_starts.insert(start, h);
+        loop_ends.entry(end).or_default().push(h);
+    }
+    for ends in loop_ends.values_mut() {
+        // Innermost loop (largest start) closes first.
+        ends.sort_unstable_by(|a, b| pos_of[b].cmp(&pos_of[a]));
+    }
+
+    Some(StackifierPlan {
+        order,
+        top_blocks,
+        loop_inner_blocks,
+        loop_starts,
+        loop_ends,
+        block_closes,
+    })
+}

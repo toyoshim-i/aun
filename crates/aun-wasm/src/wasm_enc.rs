@@ -143,6 +143,9 @@ pub struct FuncBuilder {
     pub relocs: Vec<BodyReloc>,
     pub relocatable: bool,
     indent: usize,
+    /// Tracks an immediately preceding `local.set idx` so a back-to-back `local.get idx`
+    /// can be folded into `local.tee idx` (multi-use) or elided completely (single-use, #381).
+    last_local_set: Option<(u32, usize, usize, bool)>,
 }
 
 impl FuncBuilder {
@@ -153,10 +156,12 @@ impl FuncBuilder {
             relocs: Vec::new(),
             relocatable,
             indent: 2,
+            last_local_set: None,
         }
     }
 
     fn wat_line(&mut self, s: &str) {
+        self.last_local_set = None;
         for _ in 0..self.indent {
             self.wat.push_str("  ");
         }
@@ -291,15 +296,39 @@ impl FuncBuilder {
     }
 
     pub fn local_get(&mut self, idx: u32) {
+        if let Some((prev_idx, code_start, wat_start, single_use)) = self.last_local_set.take()
+            && prev_idx == idx
+        {
+            if single_use {
+                self.code.truncate(code_start);
+                self.wat.truncate(wat_start);
+                return;
+            }
+            self.code[code_start] = 0x22; // local.tee
+            self.wat.truncate(wat_start);
+            self.wat_line(&format!("local.tee {idx}"));
+            return;
+        }
         self.code.push(0x20);
         write_uleb32(&mut self.code, idx);
         self.wat_line(&format!("local.get {idx}"));
     }
 
     pub fn local_set(&mut self, idx: u32) {
+        self.local_set_impl(idx, false);
+    }
+
+    pub fn local_set_single_use(&mut self, idx: u32) {
+        self.local_set_impl(idx, true);
+    }
+
+    fn local_set_impl(&mut self, idx: u32, single_use: bool) {
+        let code_start = self.code.len();
+        let wat_start = self.wat.len();
         self.code.push(0x21);
         write_uleb32(&mut self.code, idx);
         self.wat_line(&format!("local.set {idx}"));
+        self.last_local_set = Some((idx, code_start, wat_start, single_use));
     }
 
     pub fn local_tee(&mut self, idx: u32) {
