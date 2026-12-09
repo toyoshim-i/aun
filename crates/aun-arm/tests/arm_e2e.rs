@@ -2303,3 +2303,94 @@ fn rp2350_e2e_issues333_to_339_arm_p1_wave() {
     assert_eq!(vm.read32(0x2001_2804), 3 * 36);
     assert_eq!(vm.read32(0x2001_2808), 42);
 }
+
+#[test]
+fn rp2350_e2e_issues343_to_346_arm_p1_wave() {
+    // Regression test for ARM P1 wave #343-#346:
+    // - #343: 4-sample LE16 load with chained +2/+4/+6 offsets coalesces all 4 to `ldrsh` (0 `ldrb`).
+    // - #344: 1-instruction clamp `if q < 1 { q = 1; } else if q > 124 { q = 124; }` if-converts
+    //         to Thumb-2 IT blocks (`it lt; movlt` / `it gt; movgt`).
+    let src = r#"
+        target pico2 : arm(cortex_m33) {
+            space XipFlash @ 0x10000000..0x103FFFFF;
+            space SramData @ 0x20000000..0x2007FFFF;
+            space ScratchX @ 0x20080000..0x20080FFF;
+            stack Msp      @ 0x20081000..0x20081FFF;
+        }
+
+        static mut PCM: [u8; 16] = [
+            0x01u8, 0x00u8, 0x02u8, 0x00u8, 0x03u8, 0x00u8, 0x04u8, 0x00u8,
+            0x05u8, 0x00u8, 0x06u8, 0x00u8, 0x07u8, 0x00u8, 0x08u8, 0x00u8,
+        ];
+        static mut OUT: [u32; 4] @ 0x20012900;
+
+        #[inline(never)]
+        fn catmull_four_samples(pos: u32) -> i32 {
+            let b0 = pos << 1u32;
+            let b2 = b0 + 2u32;
+            let b4 = b2 + 2u32;
+            let b6 = b4 + 2u32;
+            let s0 = ((PCM[b0] as u16) | ((PCM[b0 + 1u32] as u16) << 8u16)) as i16 as i32;
+            let s1 = ((PCM[b2] as u16) | ((PCM[b2 + 1u32] as u16) << 8u16)) as i16 as i32;
+            let s2 = ((PCM[b4] as u16) | ((PCM[b4 + 1u32] as u16) << 8u16)) as i16 as i32;
+            let s3 = ((PCM[b6] as u16) | ((PCM[b6 + 1u32] as u16) << 8u16)) as i16 as i32;
+            s0 + s1 + s2 + s3
+        }
+
+        #[inline(never)]
+        fn sdm_clamp(x: i32, bias: i32) -> i32 {
+            let mut q = x;
+            if q < 1i32 {
+                q = 1i32;
+            }
+            if q > 124i32 {
+                q = 124i32;
+            }
+            q + bias
+        }
+
+        pub fn main() {
+            OUT[0] = catmull_four_samples(1u32) as u32;
+            OUT[1] = sdm_clamp(-5i32, 10i32) as u32;
+            OUT[2] = sdm_clamp(50i32, 10i32) as u32;
+            OUT[3] = sdm_clamp(200i32, 10i32) as u32;
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front-end compile #343-#346");
+    let out = compile_arm(&prog, CompileOptions::release()).expect("compile_arm #343-#346");
+
+    let cat_asm = out
+        .asm_listing
+        .split("// fn catmull_four_samples")
+        .nth(1)
+        .unwrap_or("")
+        .split("// fn ")
+        .next()
+        .unwrap_or("");
+    assert!(
+        !cat_asm.contains("ldrb ") && cat_asm.matches("ldrsh ").count() >= 4,
+        "issue #343: expected 4 coalesced ldrsh and zero ldrb:\n{cat_asm}"
+    );
+
+    let clamp_asm = out
+        .asm_listing
+        .split("// fn sdm_clamp")
+        .nth(1)
+        .unwrap_or("")
+        .split("// fn ")
+        .next()
+        .unwrap_or("");
+    assert!(
+        clamp_asm.contains("it lt") && clamp_asm.contains("it gt"),
+        "issue #344: expected IT if-converted clamp in sdm_clamp:\n{clamp_asm}"
+    );
+
+    let mut vm = ThumbVm::new();
+    vm.load_flash(&out.resident_bin);
+    let stop = vm.run(200_000);
+    assert!(matches!(stop, StopReason::HaltLoop(_)), "got {stop:?}");
+    assert_eq!(vm.read32(0x2001_2900), 2 + 3 + 4 + 5);
+    assert_eq!(vm.read32(0x2001_2904), 11);
+    assert_eq!(vm.read32(0x2001_2908), 60);
+    assert_eq!(vm.read32(0x2001_290C), 134);
+}

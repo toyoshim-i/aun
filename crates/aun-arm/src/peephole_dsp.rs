@@ -936,12 +936,69 @@ fn elide_ping_pong_and_dead_movs(mut lines: Vec<String>) -> Vec<String> {
                     changed = true;
                     continue;
                 }
-                // Forward dead `mov rA, rB` into the immediately following instruction's source(s):
-                // e.g. `mov r0, r3; add r3, r0, #1` -> `add r3, r3, #1`
-                //      `mov r0, r3; ldrb r3, [r1, r0]` -> `ldrb r3, [r1, r3]`
-                if i + 1 < lines.len() {
-                    let nxt = lines[i + 1].trim();
-                    if let Some((mn, rest)) = nxt.split_once(' ')
+                // Forward dead `mov rA, rB` into a following instruction's source operand(s),
+                // including `smull`/`smlal`/`umull`/`umlal` across up to 2 independent
+                // intervening instructions (#302, #345):
+                // e.g. `mov r1, r4; mov r2, r7; smull r12, r0, r0, r1; smlal r12, r0, r2, r3`
+                //   -> `smull r12, r0, r0, r4; smlal r12, r0, r7, r3`.
+                let mut forwarded = false;
+                let max_k = (i + 4).min(lines.len());
+                for k in (i + 1)..max_k {
+                    let tk = lines[k].trim();
+                    if tk.is_empty() || tk.ends_with(':') || tk.starts_with('.') {
+                        break;
+                    }
+                    let Some((mn, rest)) = tk.split_once(' ') else {
+                        break;
+                    };
+                    if matches!(
+                        mn,
+                        "bl" | "blx"
+                            | "b"
+                            | "beq"
+                            | "bne"
+                            | "blt"
+                            | "bge"
+                            | "ble"
+                            | "bgt"
+                            | "blo"
+                            | "bhs"
+                            | "bls"
+                            | "bhi"
+                            | "cbz"
+                            | "cbnz"
+                            | "it"
+                            | "ite"
+                            | "itt"
+                            | "pop"
+                            | "push"
+                            | "bx"
+                    ) {
+                        break;
+                    }
+                    // 4-operand long multiplies: `RdLo, RdHi, Rn, Rm` (only `Rn, Rm` are pure inputs).
+                    if matches!(mn, "smull" | "smlal" | "umull" | "umlal") {
+                        let ops: Vec<&str> = rest.split(',').map(str::trim).collect();
+                        if ops.len() == 4 {
+                            let (rdlo, rdhi, rn, rm) = (ops[0], ops[1], ops[2], ops[3]);
+                            if rdlo != ra
+                                && rdhi != ra
+                                && (rn == ra || rm == ra)
+                                && is_reg_dead_after(&lines, k, ra, "")
+                            {
+                                let new_rn = if rn == ra { rb } else { rn };
+                                let new_rm = if rm == ra { rb } else { rm };
+                                for mid in &lines[i + 1..k] {
+                                    out.push(mid.clone());
+                                }
+                                out.push(format!("    {mn} {rdlo}, {rdhi}, {new_rn}, {new_rm}"));
+                                i = k + 1;
+                                changed = true;
+                                forwarded = true;
+                                break;
+                            }
+                        }
+                    } else if k == i + 1
                         && matches!(
                             mn,
                             "add"
@@ -964,18 +1021,45 @@ fn elide_ping_pong_and_dead_movs(mut lines: Vec<String>) -> Vec<String> {
                                 | "ldrb"
                                 | "ldrsh"
                                 | "ldrsb"
+                                | "mul"
+                                | "mla"
+                                | "mls"
+                                | "smulwb"
+                                | "smulwt"
+                                | "smlawb"
+                                | "smlawt"
                         )
                         && let Some((dst_s, srcs)) = rest.split_once(',')
                     {
                         let dst_t = dst_s.trim();
-                        if mentions_reg(srcs, ra) && is_reg_dead_after(&lines, i + 1, ra, dst_t) {
+                        if mentions_reg(srcs, ra) && is_reg_dead_after(&lines, k, ra, dst_t) {
                             let new_srcs = replace_reg_token(srcs, ra, rb);
                             out.push(format!("    {mn} {dst_t},{new_srcs}"));
-                            i += 2;
+                            i = k + 1;
                             changed = true;
-                            continue;
+                            forwarded = true;
+                            break;
                         }
                     }
+                    // Cannot look past an instruction that reads/writes `ra` or writes `rb`.
+                    if mentions_reg(rest, ra) {
+                        break;
+                    }
+                    if !matches!(mn, "str" | "strb" | "strh" | "cmp" | "tst") {
+                        if matches!(mn, "smull" | "smlal" | "umull" | "umlal") {
+                            let ops: Vec<&str> = rest.split(',').map(str::trim).collect();
+                            if ops.len() == 4 && (ops[0] == rb || ops[1] == rb) {
+                                break;
+                            }
+                        } else if let Some((dst_s, _)) = rest.split_once(',')
+                            && dst_s.trim() == rb
+                        {
+                            break;
+                        }
+                    }
+                }
+                if forwarded {
+                    continue;
                 }
             } else if i + 1 < lines.len()
                 && let Some((rd, rt)) = parse_mov_rr(&lines[i + 1])

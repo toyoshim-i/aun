@@ -9,6 +9,9 @@ pub(super) struct CoalescedLe16 {
     pub(super) dst: ValueId,
     pub(super) base: ValueId,
     pub(super) index: ValueId,
+    /// When `Some(off)`, `base` is already the byte address pointer and the load is
+    /// `ldrh`/`ldrsh rD, [rBase, #off]` (`FieldAddr`-based LE16 pair, #343).
+    pub(super) byte_offset: Option<u16>,
     pub(super) dst_sz: u16,
     pub(super) signed: bool,
 }
@@ -146,75 +149,124 @@ pub(super) fn detect_le16_loads(
             if type_size(program, ld_lo_ty) != 1 || type_size(program, ld_hi_ty) != 1 {
                 continue;
             }
-            let (Some(&addr_lo_i), Some(&addr_hi_i)) =
-                (def_idx.get(addr_lo_v), def_idx.get(addr_hi_v))
-            else {
+            let addr_lo_i_opt = def_idx.get(addr_lo_v).copied();
+            let Some(&addr_hi_i) = def_idx.get(addr_hi_v) else {
                 continue;
             };
-            let (
-                IrInst::IndexAddr {
-                    base: base_lo,
-                    index: idx_lo,
-                    elem_size: 1,
-                    ..
-                },
-                IrInst::IndexAddr {
-                    base: base_hi,
-                    index: idx_hi_v,
-                    elem_size: 1,
-                    ..
-                },
-            ) = (&insts[addr_lo_i], &insts[addr_hi_i])
-            else {
-                continue;
-            };
-            if base_lo != base_hi {
-                continue;
-            }
-            let Some(&idx_hi_i) = def_idx.get(idx_hi_v) else {
-                continue;
-            };
-            let resolve_add = |v: ValueId| -> (ValueId, u32) {
-                if let Some(&di) = def_idx.get(&v)
-                    && let IrInst::BinOp {
-                        op: IrBinOp::Add,
-                        lhs: al,
-                        rhs: ar,
-                        ..
-                    } = &insts[di]
-                {
-                    if let Some(&(c, _)) = fn_consts.get(ar) {
-                        return (*al, c);
-                    }
-                    if let Some(&(c, _)) = fn_consts.get(al) {
-                        return (*ar, c);
-                    }
-                }
-                (v, 0)
-            };
-            let (lo_root, lo_off) = resolve_add(*idx_lo);
-            let (hi_root, hi_off) = resolve_add(*idx_hi_v);
-            let is_plus_one = (hi_root == *idx_lo && hi_off == 1)
-                || (hi_root == lo_root && hi_off == lo_off.wrapping_add(1));
-            if !is_plus_one {
-                continue;
-            }
             let first_load = b_lo_i.min(b_hi_i);
             if insts[first_load..=or_i].iter().any(is_mem_barrier) {
                 continue;
             }
-            matched = Some((
-                *base_lo, *idx_lo, addr_lo_i, addr_hi_i, idx_hi_i, b_lo_i, b_hi_i, lo16_i, hi16_i,
-                hi_sh_i, *addr_lo_v, *addr_hi_v, *idx_hi_v,
-            ));
-            break;
+            if let Some(addr_lo_i) = addr_lo_i_opt
+                && let (
+                    IrInst::IndexAddr {
+                        base: base_lo,
+                        index: idx_lo,
+                        elem_size: 1,
+                        ..
+                    },
+                    IrInst::IndexAddr {
+                        base: base_hi,
+                        index: idx_hi_v,
+                        elem_size: 1,
+                        ..
+                    },
+                ) = (&insts[addr_lo_i], &insts[addr_hi_i])
+                && base_lo == base_hi
+                && let Some(&idx_hi_i) = def_idx.get(idx_hi_v)
+            {
+                let resolve_add = |v: ValueId| -> (ValueId, u32) {
+                    if let Some(&di) = def_idx.get(&v)
+                        && let IrInst::BinOp {
+                            op: IrBinOp::Add,
+                            lhs: al,
+                            rhs: ar,
+                            ..
+                        } = &insts[di]
+                    {
+                        if let Some(&(c, _)) = fn_consts.get(ar) {
+                            return (*al, c);
+                        }
+                        if let Some(&(c, _)) = fn_consts.get(al) {
+                            return (*ar, c);
+                        }
+                    }
+                    (v, 0)
+                };
+                let (lo_root, lo_off) = resolve_add(*idx_lo);
+                let (hi_root, hi_off) = resolve_add(*idx_hi_v);
+                let is_plus_one = (hi_root == *idx_lo && hi_off == 1)
+                    || (hi_root == lo_root && hi_off == lo_off.wrapping_add(1));
+                if is_plus_one {
+                    matched = Some((
+                        *base_lo,
+                        *idx_lo,
+                        None,
+                        Some(addr_lo_i),
+                        addr_hi_i,
+                        Some(idx_hi_i),
+                        b_lo_i,
+                        b_hi_i,
+                        lo16_i,
+                        hi16_i,
+                        hi_sh_i,
+                        *addr_lo_v,
+                        *addr_hi_v,
+                        Some(*idx_hi_v),
+                    ));
+                    break;
+                }
+            } else if let IrInst::FieldAddr {
+                base: base_hi,
+                byte_offset: off_hi,
+                ..
+            } = &insts[addr_hi_i]
+            {
+                let field_lo: Option<(ValueId, u16, Option<usize>)> = if let Some(addr_lo_i) =
+                    addr_lo_i_opt
+                    && let IrInst::FieldAddr {
+                        base: base_lo,
+                        byte_offset: off_lo,
+                        ..
+                    } = &insts[addr_lo_i]
+                    && base_lo == base_hi
+                    && *off_hi == off_lo.wrapping_add(1)
+                    && *off_lo <= 4095
+                {
+                    Some((*base_lo, *off_lo, Some(addr_lo_i)))
+                } else if *addr_lo_v == *base_hi && *off_hi == 1 {
+                    Some((*base_hi, 0, None))
+                } else {
+                    None
+                };
+                if let Some((base_ptr, off_lo, lo_def_opt)) = field_lo {
+                    matched = Some((
+                        base_ptr,
+                        base_ptr,
+                        Some(off_lo),
+                        lo_def_opt,
+                        addr_hi_i,
+                        None,
+                        b_lo_i,
+                        b_hi_i,
+                        lo16_i,
+                        hi16_i,
+                        hi_sh_i,
+                        *addr_lo_v,
+                        *addr_hi_v,
+                        None,
+                    ));
+                    break;
+                }
+            }
         }
         let Some((
             base,
             index,
-            addr_lo_i,
+            byte_offset,
+            addr_lo_i_opt,
             addr_hi_i,
-            idx_hi_i,
+            idx_hi_i_opt,
             b_lo_i,
             b_hi_i,
             lo16_i,
@@ -222,7 +274,7 @@ pub(super) fn detect_le16_loads(
             hi_sh_i,
             addr_lo_v,
             addr_hi_v,
-            idx_hi_v,
+            idx_hi_v_opt,
         )) = matched
         else {
             continue;
@@ -277,20 +329,23 @@ pub(super) fn detect_le16_loads(
         let idx_addr = layout.val_addrs.get(&(fid, index)).copied();
         let base_sz = u32::from(layout.val_sizes.get(&(fid, base)).copied().unwrap_or(4));
         let idx_sz = u32::from(layout.val_sizes.get(&(fid, index)).copied().unwrap_or(4));
+        let scan_start = addr_lo_i_opt.unwrap_or(b_lo_i).min(b_lo_i);
         let mut clobbered = false;
-        for (mid_i, mid) in insts[addr_lo_i + 1..emit_idx].iter().enumerate() {
-            let abs_mid = addr_lo_i + 1 + mid_i;
-            if [
-                addr_lo_i, addr_hi_i, idx_hi_i, b_lo_i, b_hi_i, lo16_i, hi16_i, hi_sh_i,
-            ]
-            .contains(&abs_mid)
+        for (mid_i, mid) in insts[scan_start + 1..emit_idx].iter().enumerate() {
+            let abs_mid = scan_start + 1 + mid_i;
+            if matches!(mid, IrInst::ConstInt { .. } | IrInst::ConstBool { .. })
+                || [b_lo_i, b_hi_i, lo16_i, hi16_i, hi_sh_i, addr_hi_i].contains(&abs_mid)
+                || addr_lo_i_opt == Some(abs_mid)
+                || idx_hi_i_opt == Some(abs_mid)
                 || extra_skips.contains(&abs_mid)
             {
                 continue;
             }
             if let Some(d) = mid.dst() {
                 let d_reg = fn_val_regs.get(&d).copied();
-                if d_reg.is_some() && (d_reg == base_reg || d_reg == idx_reg) {
+                if d_reg.is_some()
+                    && (d_reg == base_reg || (byte_offset.is_none() && d_reg == idx_reg))
+                {
                     clobbered = true;
                     break;
                 }
@@ -304,7 +359,8 @@ pub(super) fn detect_le16_loads(
                         clobbered = true;
                         break;
                     }
-                    if idx_reg.is_none()
+                    if byte_offset.is_none()
+                        && idx_reg.is_none()
                         && let Some(ia) = idx_addr
                         && da < ia + idx_sz
                         && ia < da + dsz
@@ -324,12 +380,16 @@ pub(super) fn detect_le16_loads(
         skip.insert(lo16_i);
         skip.insert(hi16_i);
         skip.insert(hi_sh_i);
-        if total_uses.get(&addr_lo_v).copied().unwrap_or(0) == 1 {
+        if let Some(addr_lo_i) = addr_lo_i_opt
+            && total_uses.get(&addr_lo_v).copied().unwrap_or(0) == 1
+        {
             skip.insert(addr_lo_i);
         }
         if total_uses.get(&addr_hi_v).copied().unwrap_or(0) == 1 {
             skip.insert(addr_hi_i);
-            if total_uses.get(&idx_hi_v).copied().unwrap_or(0) == 1 {
+            if let (Some(idx_hi_i), Some(idx_hi_v)) = (idx_hi_i_opt, idx_hi_v_opt)
+                && total_uses.get(&idx_hi_v).copied().unwrap_or(0) == 1
+            {
                 skip.insert(idx_hi_i);
             }
         }
@@ -342,6 +402,7 @@ pub(super) fn detect_le16_loads(
                 dst: final_dst,
                 base,
                 index,
+                byte_offset,
                 dst_sz: final_sz,
                 signed,
             },

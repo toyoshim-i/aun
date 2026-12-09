@@ -2177,6 +2177,48 @@ impl<'a> Codegen<'a> {
             }
         }
 
+        // Build CFG predecessors so deferred bases only mark `bb_cb_live_masks` on blocks
+        // reachable backward from `use_bbs` to `base`'s defining block (#346), leaving
+        // unused callee-saved registers free for intra-block allocation in other blocks.
+        let n_bbs = func.blocks.len();
+        let id_to_idx: HashMap<u32, usize> = func
+            .blocks
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b.id, i))
+            .collect();
+        let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n_bbs];
+        for (bi, blk) in func.blocks.iter().enumerate() {
+            match blk.term {
+                Terminator::Goto(t) => {
+                    if let Some(&ti) = id_to_idx.get(&t) {
+                        preds[ti].push(bi);
+                    }
+                }
+                Terminator::Branch {
+                    then_bb, else_bb, ..
+                } => {
+                    if let Some(&ti) = id_to_idx.get(&then_bb) {
+                        preds[ti].push(bi);
+                    }
+                    if else_bb != then_bb
+                        && let Some(&ei) = id_to_idx.get(&else_bb)
+                    {
+                        preds[ei].push(bi);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut val_def_bb: HashMap<ValueId, usize> = HashMap::new();
+        for (bi, blk) in func.blocks.iter().enumerate() {
+            for inst in &blk.insts {
+                if let Some(d) = inst.dst() {
+                    val_def_bb.insert(d, bi);
+                }
+            }
+        }
+
         for (dst, (base, off, base_pidx)) in cands {
             if bad.contains(&dst) {
                 continue;
@@ -2187,8 +2229,28 @@ impl<'a> Codegen<'a> {
             if bbs.is_empty() {
                 continue;
             }
-            for m in bb_cb_live_masks.iter_mut() {
-                *m |= 1u16 << base_pidx;
+            let def_bb = val_def_bb.get(&base).copied();
+            let mut visited = vec![false; n_bbs];
+            let mut stack: Vec<usize> = Vec::new();
+            for &ub in bbs {
+                if !visited[ub] {
+                    visited[ub] = true;
+                    bb_cb_live_masks[ub] |= 1u16 << base_pidx;
+                    if def_bb != Some(ub) {
+                        stack.push(ub);
+                    }
+                }
+            }
+            while let Some(b) = stack.pop() {
+                for &p in &preds[b] {
+                    if !visited[p] {
+                        visited[p] = true;
+                        bb_cb_live_masks[p] |= 1u16 << base_pidx;
+                        if def_bb != Some(p) {
+                            stack.push(p);
+                        }
+                    }
+                }
             }
             out.insert(dst, (base, off));
         }

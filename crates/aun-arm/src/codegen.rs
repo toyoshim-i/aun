@@ -1099,6 +1099,22 @@ impl<'a> Codegen<'a> {
                         ii += 1;
                         continue;
                     }
+                    if let Some(off) = le.byte_offset {
+                        let b_sz = self.val_size(fid, le.base);
+                        let base_r = self.read_val_reg("r1", fid, le.base, b_sz, false);
+                        let dst_t = self.alloc_dst_reg(le.dst, le.dst_sz, "r0");
+                        let dr = dst_t.reg;
+                        let mn = if le.signed { "ldrsh" } else { "ldrh" };
+                        let _ = writeln!(self.asm, "    {mn} {dr}, [{base_r}, #{off}]");
+                        let ext = if le.signed {
+                            ValExt::SignExt16
+                        } else {
+                            ValExt::ZeroExt16
+                        };
+                        self.commit_dst_reg(dst_t, fid, le.dst, le.dst_sz, ext);
+                        ii += 1;
+                        continue;
+                    }
                     let b_sz = self.val_size(fid, le.base);
                     let idx_sz = self.val_size(fid, le.index);
                     let mut base_r = self.read_val_reg("r1", fid, le.base, b_sz, false);

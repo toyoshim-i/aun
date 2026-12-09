@@ -632,7 +632,10 @@ pub(crate) fn peephole_arm(asm: &str) -> String {
     let rot2 = crate::peephole_dsp::rotate_countup_loops_arm(&rot);
     let post = fold_post_inc_and_subs_bne(&rot2);
     let dsp = crate::peephole_dsp::fuse_cortex_m33_dsp(&post);
-    crate::peephole_dsp::thread_trampolines_and_invert_fallthrough(&dsp)
+    // Thread trampolines BEFORE the second IT if-conversion pass (#344) so clamp arms whose
+    // join went through a trampoline or were placed out-of-line by #327 convert to `IT` blocks.
+    let threaded = crate::peephole_dsp::thread_trampolines_and_invert_fallthrough(&dsp);
+    if_convert_it_clamps(&threaded)
 }
 
 fn invert_cond(cc: &str) -> Option<&'static str> {
@@ -680,28 +683,29 @@ fn parse_label_def(line: &str) -> Option<&str> {
 /// Returns `(rd, rhs_text, lines_consumed, optional_imm_u32)`.
 fn parse_simple_reg_assign(lines: &[&str]) -> Option<(String, String, usize, Option<u32>)> {
     let l0 = lines.first()?.trim();
-    // 2-line pattern: `movs r0, #imm` / `movw r0, #imm` followed by `mov rd, r0`.
+    // 2-line pattern: `movs rT, #imm` / `movw rT, #imm` followed by `mov rd, rT` (`rT` in r0..r3).
     if lines.len() >= 2
         && let Some((rd, rs)) = parse_mov_reg(lines[1])
-        && rs == "r0"
-        && rd != "r0"
+        && is_caller_saved_temp(rs)
+        && rd != rs
         && let Some(rest) = l0
             .strip_prefix("movs ")
             .or_else(|| l0.strip_prefix("movw "))
         && let Some((d0, imm_s)) = rest.split_once(',')
-        && d0.trim() == "r0"
+        && d0.trim() == rs
         && let Some(imm) = parse_imm_u32(imm_s)
         && imm <= 0xFFFF
     {
         return Some((rd.to_string(), format!("#{imm}"), 2, Some(imm)));
     }
-    // 1-line patterns: `movs rd, #imm`, `movw rd, #imm`, `mov rd, rm`.
+    // 1-line patterns: `movs rd, #imm`, `movw rd, #imm`, `mov rd, #imm`, `mov rd, rm`.
     if let Some((rd, rs)) = parse_mov_reg(l0) {
         return Some((rd.to_string(), rs.to_string(), 1, None));
     }
     if let Some(rest) = l0
         .strip_prefix("movs ")
         .or_else(|| l0.strip_prefix("movw "))
+        .or_else(|| l0.strip_prefix("mov "))
         && let Some((rd, imm_s)) = rest.split_once(',')
         && parse_arm_reg_idx(rd).is_some()
         && let Some(imm) = parse_imm_u32(imm_s)
@@ -1840,19 +1844,56 @@ fn if_convert_it_clamps(asm: &str) -> String {
     for _round in 0..2 {
         let mut ref_counts: std::collections::HashMap<String, usize> =
             std::collections::HashMap::new();
-        for l in &lines {
-            if let Some((_, tgt)) = parse_cond_branch(l) {
+        let mut lbl_pos: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        for (idx, l) in lines.iter().enumerate() {
+            if let Some(lbl) = parse_label_def(l) {
+                lbl_pos.insert(lbl.to_string(), idx);
+            } else if let Some((_, tgt)) = parse_cond_branch(l) {
                 *ref_counts.entry(tgt.to_string()).or_insert(0) += 1;
             } else if let Some(tgt) = parse_uncond_branch(l) {
                 *ref_counts.entry(tgt.to_string()).or_insert(0) += 1;
             }
         }
+        let mut dead_lines = vec![false; lines.len()];
 
         let mut next_lines: Vec<String> = Vec::with_capacity(lines.len());
         let mut changed = false;
         let n = lines.len();
         let mut i = 0usize;
         while i < n {
+            if dead_lines[i] {
+                i += 1;
+                continue;
+            }
+            // Pattern C (#344): out-of-line 1-assign cold side-arm placed after L_join by #327:
+            //   b<cc> L_arm; L_join: ... ; L_arm: <simple reg assign>; b L_join
+            if i + 1 < n
+                && let Some((cc, arm_lbl)) = parse_cond_branch(&lines[i])
+                && let Some(join_lbl) = parse_label_def(&lines[i + 1])
+                && ref_counts.get(arm_lbl).copied().unwrap_or(0) == 1
+                && let Some(&apos) = lbl_pos.get(arm_lbl)
+                && apos > i + 1
+                && !dead_lines[apos]
+            {
+                let sl: Vec<&str> = lines[apos + 1..n.min(apos + 3)]
+                    .iter()
+                    .map(String::as_str)
+                    .collect();
+                if let Some((rd, rhs, consumed, _)) = parse_simple_reg_assign(&sl)
+                    && apos + 1 + consumed < n
+                    && parse_uncond_branch(&lines[apos + 1 + consumed]) == Some(join_lbl)
+                {
+                    next_lines.push(format!("    it {cc}"));
+                    next_lines.push(format!("    mov{cc} {rd}, {rhs}"));
+                    for d in &mut dead_lines[apos..=apos + 1 + consumed] {
+                        *d = true;
+                    }
+                    i += 1;
+                    changed = true;
+                    continue;
+                }
+            }
             // Pattern A: single-sided conditional move:
             //   b<inv_cc> L_skip
             //   [L_arm:]  (0 refs)
@@ -2403,6 +2444,45 @@ __spin_poll_2__bb4:\n\
         assert!(
             opt.contains("bne __spin_poll_2__bb5"),
             "issue #339: expected inverted self-loop bne __spin_poll_2__bb5:\n{opt}"
+        );
+    }
+
+    #[test]
+    fn issues344_345_it_clamp_after_cfg_dse_and_smull_smlal_mov_forwarding() {
+        let asm = "\
+// fn sdm_and_svf [r9_vals: 180..240]
+__sdm_and_svf_0__bb14:\n\
+    cmp r6, #1\n\
+    bge __sdm_and_svf_0__bb16\n\
+__sdm_and_svf_0__bb15:\n\
+    movs r0, #1\n\
+    str r0, [r9, #200]\n\
+    mov r6, r0\n\
+__sdm_and_svf_0__bb16:\n\
+    cmp r6, #124\n\
+    ble __sdm_and_svf_0__bb19\n\
+__sdm_and_svf_0__bb17:\n\
+    movs r0, #124\n\
+    str r0, [r9, #204]\n\
+    mov r6, r0\n\
+__sdm_and_svf_0__bb19:\n\
+    ldr r0, [r9, #364]\n\
+    mov r1, r4\n\
+    mov r2, r7\n\
+    smull r12, r0, r0, r1\n\
+    smlal r12, r0, r2, r3\n\
+    pop {r4, r6, r7, pc}\n";
+        let opt = peephole_arm(asm);
+        assert!(
+            opt.contains("it lt\n    movlt r6, #1") && opt.contains("it gt\n    movgt r6, #124"),
+            "issue #344: expected IT if-conversion of clamp arms after CFG DSE:\n{opt}"
+        );
+        assert!(
+            opt.contains("smull r12, r0, r0, r4")
+                && opt.contains("smlal r12, r0, r7, r3")
+                && !opt.contains("mov r1, r4")
+                && !opt.contains("mov r2, r7"),
+            "issue #345: expected mov forwarding directly into smull/smlal:\n{opt}"
         );
     }
 }
