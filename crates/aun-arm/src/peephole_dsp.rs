@@ -34,6 +34,9 @@ fn is_reg_dead_after(lines: &[String], after_idx: usize, reg: &str, overwritten_
             continue;
         }
         if t.ends_with(':') {
+            if t.contains("__bb") && matches!(reg, "r0" | "r1" | "r2" | "r3") {
+                return true;
+            }
             return false;
         }
         let (mn, rest) = match t.split_once(' ') {
@@ -130,6 +133,23 @@ fn parse_shift_imm(line: &str) -> Option<(&str, &str, &str, u32)> {
     }
     let k = parse_imm_u32(imm_s)?;
     Some((mn, rd, rn, k))
+}
+
+fn parse_add_imm_gpr(line: &str) -> Option<(&str, &str, u32)> {
+    let t = line.trim();
+    let (mn, rest) = t.split_once(' ')?;
+    if mn != "add" {
+        return None;
+    }
+    let mut parts = rest.split(',').map(str::trim);
+    let rd = parts.next()?;
+    let rn = parts.next()?;
+    let imm_s = parts.next()?;
+    if parts.next().is_some() || !is_arm_reg(rd) || !is_arm_reg(rn) || rd == "r9" || rn == "r9" {
+        return None;
+    }
+    let k = parse_imm_u32(imm_s)?;
+    Some((rd, rn, k))
 }
 
 fn parse_sat_plain(line: &str) -> Option<(&str, &str, u32, &str)> {
@@ -469,19 +489,35 @@ pub(crate) fn fuse_cortex_m33_dsp(asm: &str) -> String {
                 }
             }
 
-            // 3. `asr`/`lsl` + `ssat`/`usat` -> `ssat/usat rD, #imm, rN, asr/lsl #k`.
-            if i + 1 < lines.len()
-                && let Some((sh_mn, rt, rn, k)) = parse_shift_imm(&lines[i])
+            // 3. `asr`/`lsl` + `ssat`/`usat` -> `ssat/usat rD, #imm, rN, asr/lsl #k`
+            //    (also across an intervening dead `mov rM, rT`, #330).
+            if let Some((sh_mn, rt, rn, k)) = parse_shift_imm(&lines[i])
                 && ((sh_mn == "asr" && (1..=32).contains(&k))
                     || (sh_mn == "lsl" && (1..=31).contains(&k)))
-                && let Some((sat_mn, rd, bits, sat_rn)) = parse_sat_plain(&lines[i + 1])
-                && sat_rn == rt
-                && is_reg_dead_after(&lines, i + 1, rt, rd)
             {
-                out.push(format!("    {sat_mn} {rd}, #{bits}, {rn}, {sh_mn} #{k}"));
-                i += 2;
-                changed = true;
-                continue;
+                if i + 1 < lines.len()
+                    && let Some((sat_mn, rd, bits, sat_rn)) = parse_sat_plain(&lines[i + 1])
+                    && sat_rn == rt
+                    && is_reg_dead_after(&lines, i + 1, rt, rd)
+                {
+                    out.push(format!("    {sat_mn} {rd}, #{bits}, {rn}, {sh_mn} #{k}"));
+                    i += 2;
+                    changed = true;
+                    continue;
+                }
+                if i + 2 < lines.len()
+                    && let Some((rm, mov_src)) = parse_mov_rr(&lines[i + 1])
+                    && mov_src == rt
+                    && let Some((sat_mn, rd, bits, sat_rn)) = parse_sat_plain(&lines[i + 2])
+                    && sat_rn == rm
+                    && is_reg_dead_after(&lines, i + 2, rt, rd)
+                    && is_reg_dead_after(&lines, i + 2, rm, rd)
+                {
+                    out.push(format!("    {sat_mn} {rd}, #{bits}, {rn}, {sh_mn} #{k}"));
+                    i += 3;
+                    changed = true;
+                    continue;
+                }
             }
 
             // 4a. `uxth rA, rN` + `orr rD, rA, rM, lsl #16` -> `pkhbt rD, rN, rM, lsl #16`.
@@ -530,6 +566,103 @@ pub(crate) fn fuse_cortex_m33_dsp(asm: &str) -> String {
                 i += 2;
                 changed = true;
                 continue;
+            }
+
+            // 6. `add rP, rBase, #k` + span of `[rP, #0]` scalar loads/stores where `rP` is
+            //    dead afterward -> fold `#k` into `[rBase, #k]` (#329).
+            if let Some((rp, rbase, k)) = parse_add_imm_gpr(&lines[i])
+                && (1..=4095).contains(&k)
+            {
+                let target_mem = format!("[{rp}, #0]");
+                let repl_mem = format!("[{rbase}, #{k}]");
+                let mut last_use: Option<(usize, bool)> = None;
+                let mut aborted = false;
+                let max_j = (i + 5).min(lines.len());
+                for (j, lj) in lines.iter().enumerate().take(max_j).skip(i + 1) {
+                    let tj = lj.trim();
+                    if tj.is_empty()
+                        || tj.ends_with(':')
+                        || tj.starts_with("//")
+                        || tj.starts_with('@')
+                        || tj.starts_with('.')
+                    {
+                        break;
+                    }
+                    let (mn, rest) = match tj.split_once(' ') {
+                        Some((m, r)) => (m, r.trim()),
+                        None => (tj, ""),
+                    };
+                    if matches!(
+                        mn,
+                        "bl" | "blx"
+                            | "b"
+                            | "beq"
+                            | "bne"
+                            | "blt"
+                            | "bge"
+                            | "ble"
+                            | "bgt"
+                            | "blo"
+                            | "bhs"
+                            | "bls"
+                            | "bhi"
+                            | "cbz"
+                            | "cbnz"
+                            | "pop"
+                            | "bx"
+                            | "it"
+                            | "ite"
+                            | "itt"
+                    ) {
+                        break;
+                    }
+                    if matches!(
+                        mn,
+                        "ldr" | "ldrb" | "ldrh" | "ldrsb" | "ldrsh" | "str" | "strb" | "strh"
+                    ) && let Some((op0, addr)) = rest.split_once(',')
+                        && addr.trim() == target_mem
+                    {
+                        let op0 = op0.trim();
+                        let is_load = mn.starts_with("ldr");
+                        if !is_load && op0 == rp {
+                            aborted = true;
+                            break;
+                        }
+                        let overwrites_rp = is_load && op0 == rp;
+                        last_use = Some((j, overwrites_rp));
+                        if overwrites_rp || (is_load && op0 == rbase) {
+                            break;
+                        }
+                        continue;
+                    }
+                    if mentions_reg(lj, rp) {
+                        aborted = true;
+                        break;
+                    }
+                    // Stop if `rbase` is written by this instruction (destination is first operand
+                    // for non-store, non-cmp instructions).
+                    if !matches!(mn, "str" | "strb" | "strh" | "cmp" | "cmn" | "tst" | "teq")
+                        && let Some((op0, _)) = rest.split_once(',')
+                        && op0.trim() == rbase
+                    {
+                        break;
+                    }
+                }
+                if !aborted
+                    && let Some((lu, overwrites_rp)) = last_use
+                    && (overwrites_rp || is_reg_dead_after(&lines, lu, rp, ""))
+                {
+                    for lj in &lines[i + 1..=lu] {
+                        if lj.contains(&target_mem) {
+                            out.push(lj.replace(&target_mem, &repl_mem));
+                        } else {
+                            out.push(lj.clone());
+                        }
+                    }
+                    i = lu + 1;
+                    changed = true;
+                    continue;
+                }
             }
 
             out.push(lines[i].clone());

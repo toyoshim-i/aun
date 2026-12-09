@@ -2057,3 +2057,144 @@ fn rp2350_e2e_issues317_318_319_320_321_arm_p1_wave() {
     assert_eq!(vm.read32(0x2001_2610) as i32, 1000);
     assert_eq!(vm.read32(0x2001_2614) as i32, -1000);
 }
+
+#[test]
+fn rp2350_e2e_issues326_to_332_arm_p1_wave() {
+    // Regression test for P1 ARM optimization wave #326-#332:
+    // - #326: LE16 cluster skips dead b0+2/4/6 add+spill when all uses are in le16_skip.
+    // - #327: Greedy BB layout puts cold side-arm out of line and hot continuation inline.
+    // - #329: Multi-use FieldAddr/Add(base, 4) for RMW (`out[1] |= ...`) folds into [rBase, #4].
+    // - #332: 0..8 loop with runtime assert over local `[i32; 8]` unrolls and SROAs cleanly.
+    let src = r#"
+        target pico2 : arm(cortex_m33) {
+            space XipFlash @ 0x10000000..0x103FFFFF;
+            space SramData @ 0x20000000..0x2007FFFF;
+            space ScratchX @ 0x20080000..0x20080FFF;
+            stack Msp      @ 0x20081000..0x20081FFF;
+        }
+
+        struct Pair {
+            lo: u32,
+            hi: u32,
+        }
+
+        static mut PCM: [u8; 16] = [
+            0x10u8, 0x00u8, 0x20u8, 0x00u8, 0x30u8, 0x00u8, 0x40u8, 0x00u8,
+            0x01u8, 0x00u8, 0x02u8, 0x00u8, 0x03u8, 0x00u8, 0x04u8, 0x00u8,
+        ];
+        static mut RMW_PAIR: [Pair; 2] = [Pair { lo: 0u32, hi: 0u32 }, Pair { lo: 0u32, hi: 0u32 }];
+        static mut OUT: [u32; 4] @ 0x20012700;
+
+        #[inline(never)]
+        fn load_le16_quad_clean(idx: u32) -> i32 {
+            let b0 = idx << 1u32;
+            let s0 = ((PCM[b0] as u16) | ((PCM[b0 + 1u32] as u16) << 8u16)) as i16 as i32;
+            let s1 = ((PCM[b0 + 2u32] as u16) | ((PCM[b0 + 3u32] as u16) << 8u16)) as i16 as i32;
+            let s2 = ((PCM[b0 + 4u32] as u16) | ((PCM[b0 + 5u32] as u16) << 8u16)) as i16 as i32;
+            let s3 = ((PCM[b0 + 6u32] as u16) | ((PCM[b0 + 7u32] as u16) << 8u16)) as i16 as i32;
+            s0 + s1 + s2 + s3
+        }
+
+        #[inline(never)]
+        fn rmw_field_hi(p: &mut Pair, q: u32) {
+            p.hi = p.hi | (q << 16u32);
+        }
+
+        #[inline(never)]
+        fn reverb_unroll_with_assert(seed: i32) -> i32 {
+            let mut h: [i32; 8] = [0i32; 8];
+            let mut i: u32 = 0u32;
+            while i < 8u32 {
+                assert!(i < 8u32);
+                h[i] = seed + (i as i32) * 3i32;
+                i += 1u32;
+            }
+            let mut sum: i32 = 0i32;
+            let mut j: u32 = 0u32;
+            while j < 8u32 {
+                assert!(j < 8u32);
+                sum += h[j];
+                j += 1u32;
+            }
+            sum
+        }
+
+        #[inline(never)]
+        fn cold_sidearm_trace(x: u32) -> u32 {
+            let mut acc: u32 = x;
+            if (x & 1u32) != 0u32 {
+                acc += 100u32;
+            }
+            acc + 1u32
+        }
+
+        pub fn main() {
+            OUT[0] = load_le16_quad_clean(0u32) as u32;
+            RMW_PAIR[0].hi = 0x0000_1234u32;
+            rmw_field_hi(&mut RMW_PAIR[0], 0x5678u32);
+            OUT[1] = RMW_PAIR[0].hi;
+            OUT[2] = reverb_unroll_with_assert(10i32) as u32;
+            OUT[3] = cold_sidearm_trace(4u32) + cold_sidearm_trace(5u32);
+        }
+    "#;
+    let prog = aun_front::compile_str(0, src).expect("front-end compile #326-#332");
+    let out = compile_arm(&prog, CompileOptions::release()).expect("compile_arm #326-#332");
+
+    // #326: zero dead `add rX, rY, #2/#4/#6` in load_le16_quad_clean.
+    let le_asm = out
+        .asm_listing
+        .split("// fn load_le16_quad_clean")
+        .nth(1)
+        .unwrap_or("")
+        .split("// fn ")
+        .next()
+        .unwrap_or("");
+    assert!(
+        !le_asm.contains(", #2\n") && !le_asm.contains(", #4\n") && !le_asm.contains(", #6\n"),
+        "issue #326: dead b0+2/4/6 add instructions should be elided:\n{le_asm}"
+    );
+    assert!(
+        !le_asm.contains("[r9,"),
+        "issue #326: expected zero [r9] spills in load_le16_quad_clean:\n{le_asm}"
+    );
+
+    // #329: RMW `RMW_BUF[idx + 1] |= ...` uses `[rBase, #4]` directly with zero `add ..., #4`.
+    let rmw_asm = out
+        .asm_listing
+        .split("// fn rmw_field_hi")
+        .nth(1)
+        .unwrap_or("")
+        .split("// fn ")
+        .next()
+        .unwrap_or("");
+    assert!(
+        rmw_asm.contains(", #4]") && !rmw_asm.contains(", #4\n"),
+        "issue #329: expected [rBase, #4] folding without separate add #4:\n{rmw_asm}"
+    );
+
+    // #332: 0..8 loop with assert unrolls and SROAs cleanly with zero [r9] stack/frame accesses.
+    let rev_asm = out
+        .asm_listing
+        .split("// fn reverb_unroll_with_assert")
+        .nth(1)
+        .unwrap_or("")
+        .split("// fn ")
+        .next()
+        .unwrap_or("");
+    assert!(
+        !rev_asm.contains("[r9,"),
+        "issue #332: expected unrolled + SROA'd 0..8 loop with zero [r9] accesses:\n{rev_asm}"
+    );
+
+    let mut vm = ThumbVm::new();
+    vm.load_flash(&out.resident_bin);
+    let stop = vm.run(200_000);
+    assert!(matches!(stop, StopReason::HaltLoop(_)), "got {stop:?}");
+    assert_eq!(vm.read32(0x2001_2700), 0x10 + 0x20 + 0x30 + 0x40);
+    assert_eq!(vm.read32(0x2001_2704), 0x5678_1234);
+    assert_eq!(
+        vm.read32(0x2001_2708),
+        8 * 10 + 3 * (1 + 2 + 3 + 4 + 5 + 6 + 7)
+    );
+    assert_eq!(vm.read32(0x2001_270C), (4 + 1) + (5 + 100 + 1));
+}

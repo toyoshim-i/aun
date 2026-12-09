@@ -948,8 +948,10 @@ impl<'a> Codegen<'a> {
         let fn_deferred_off_addrs =
             self.compute_fn_deferred_off_addrs(func, &must_be_in_ram, &mut bb_cb_live_masks);
 
-        for (bi, blk) in func.blocks.iter().enumerate() {
-            let next_bb = func.blocks.get(bi + 1).map(|b| b.id);
+        let emit_order = Self::compute_bb_emit_order(func);
+        for (pos, &bi) in emit_order.iter().enumerate() {
+            let blk = &func.blocks[bi];
+            let next_bb = emit_order.get(pos + 1).map(|&nbi| func.blocks[nbi].id);
             self.reg.reset_block();
             self.reg.cur_fid = fid;
             self.reg.cb_pool_mask = bb_cb_live_masks[bi];
@@ -1026,6 +1028,20 @@ impl<'a> Codegen<'a> {
             let _ = writeln!(self.asm, "{blk_lbl}:");
             let mut deferred_off_addrs =
                 self.compute_deferred_off_addrs(fid, &blk.insts[..emit_end], &total_uses);
+            for (&dst_v, &(base_v, _)) in &deferred_off_addrs {
+                if let Some(&tot_d) = total_uses.get(&dst_v)
+                    && tot_d > 1
+                {
+                    if let Some(rem) = self.reg.local_rem.get_mut(&base_v) {
+                        *rem += tot_d - 1;
+                    }
+                    if let Some(dst_uses) = self.reg.val_use_pos.get(&dst_v).cloned() {
+                        let base_uses = self.reg.val_use_pos.entry(base_v).or_default();
+                        base_uses.extend(dst_uses);
+                        base_uses.sort_unstable();
+                    }
+                }
+            }
             for (&k, &v) in &fn_deferred_off_addrs {
                 deferred_off_addrs.entry(k).or_insert(v);
             }
@@ -1356,7 +1372,24 @@ impl<'a> Codegen<'a> {
 
         let body = std::mem::replace(&mut self.asm, saved_asm);
         let _ = writeln!(self.asm, "\n.align 2");
-        let _ = writeln!(self.asm, "// fn {}", func.name);
+        let mut val_r9_range: Option<(u32, u32)> = None;
+        for (&(f, vid), &addr) in &self.layout.val_addrs {
+            if f == fid
+                && let Some(off) = self.frame_offset(addr)
+            {
+                let sz = u32::from(self.layout.val_sizes.get(&(f, vid)).copied().unwrap_or(4));
+                let end = off.saturating_add(sz);
+                val_r9_range = Some(match val_r9_range {
+                    Some((lo, hi)) => (lo.min(off), hi.max(end)),
+                    None => (off, end),
+                });
+            }
+        }
+        if let Some((lo, hi)) = val_r9_range {
+            let _ = writeln!(self.asm, "// fn {} [r9_vals: {}..{}]", func.name, lo, hi);
+        } else {
+            let _ = writeln!(self.asm, "// fn {} [r9_vals: 0..0]", func.name);
+        }
         let _ = writeln!(self.asm, "{label}:");
         if is_isr {
             // Hardware already stacked r0-r3, r12, lr, pc, xpsr; preserve r4-r7, r9, lr (EXC_RETURN)

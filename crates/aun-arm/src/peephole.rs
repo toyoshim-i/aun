@@ -1545,28 +1545,47 @@ fn is_caller_saved_temp(reg: &str) -> bool {
     matches!(reg, "r0" | "r1" | "r2" | "r3")
 }
 
-/// Eliminates dead Uchiguri frame stores (`str`/`strb`/`strh rX, [r9, #off]`) inside
-/// call-free functions that do not take the address of any `[r9]` frame slot (#297).
+/// Eliminates dead Uchiguri frame stores (`str`/`strb`/`strh rX, [r9, #off]`).
+/// In call-free functions without `r9` address escapes, any un-loaded `[r9, #off]` store is dead
+/// (#297). In functions that call other functions, stores to this function's strictly private SSA
+/// spill range (`[r9_vals: lo..hi]`) that are never loaded in the function are also dead
+/// (#328, #330, #331), because callee overflow args live in the callee's disjoint frame.
 fn eliminate_dead_frame_stores(asm: &str) -> String {
+    fn parse_r9_vals_range(line: &str) -> Option<(u32, u32)> {
+        let rest = line.split("[r9_vals: ").nth(1)?;
+        let inner = rest.strip_suffix(']')?;
+        let (lo_s, hi_s) = inner.split_once("..")?;
+        Some((lo_s.parse().ok()?, hi_s.parse().ok()?))
+    }
+    fn parse_r9_off(addr: &str) -> Option<u32> {
+        addr.strip_prefix("[r9, #")
+            .and_then(|s| s.strip_suffix(']'))
+            .and_then(|s| s.parse::<u32>().ok())
+    }
+
     let lines: Vec<&str> = asm.lines().collect();
     let mut out = String::with_capacity(asm.len());
     let mut start = 0usize;
     let n = lines.len();
 
     let flush_chunk = |chunk: &[&str], out: &mut String| {
-        let mut has_call_or_r9_escape = false;
+        let priv_val_range = chunk.first().and_then(|l| parse_r9_vals_range(l.trim()));
+        let mut has_call = false;
+        let mut has_r9_escape = false;
         let mut loaded_slots: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for &l in chunk {
             let t = l.trim();
-            if t.starts_with("bl ")
-                || t.starts_with("blx ")
-                || (t.contains("r9")
-                    && parse_frame_mem(l).is_none()
-                    && !t.starts_with("movw r9,")
-                    && !t.starts_with("movt r9,"))
+            if t.starts_with("//") || t.starts_with('@') {
+                continue;
+            }
+            if t.starts_with("bl ") || t.starts_with("blx ") {
+                has_call = true;
+            } else if t.contains("r9")
+                && parse_frame_mem(l).is_none()
+                && !t.starts_with("movw r9,")
+                && !t.starts_with("movt r9,")
             {
-                has_call_or_r9_escape = true;
-                break;
+                has_r9_escape = true;
             }
             if let Some((mn, _, addr)) = parse_frame_mem(l)
                 && matches!(mn, "ldr" | "ldrb" | "ldrh" | "ldrsb" | "ldrsh")
@@ -1575,12 +1594,17 @@ fn eliminate_dead_frame_stores(asm: &str) -> String {
             }
         }
         for &l in chunk {
-            if !has_call_or_r9_escape
-                && let Some((mn, _, addr)) = parse_frame_mem(l)
+            if let Some((mn, _, addr)) = parse_frame_mem(l)
                 && matches!(mn, "str" | "strb" | "strh")
                 && !loaded_slots.contains(addr)
             {
-                continue;
+                let can_drop = match priv_val_range {
+                    Some((lo, hi)) => parse_r9_off(addr).is_some_and(|off| off >= lo && off < hi),
+                    None => !has_call && !has_r9_escape,
+                };
+                if can_drop {
+                    continue;
+                }
             }
             out.push_str(l);
             out.push('\n');
@@ -2336,6 +2360,47 @@ __mix__bb12:\n\
             opt.matches("ldr r1, [r9, #380]").count(),
             1,
             "issue #305: redundant ldr r1, [r9, #380] should be elided:\n{opt}"
+        );
+    }
+
+    #[test]
+    fn issues328_330_331_dead_priv_ssa_store_and_dsp_fusions() {
+        let asm = "\
+// fn reverb_step [r9_vals: 180..400]
+__reverb_step_0__bb0:\n\
+    str r1, [r9, #12]\n\
+    bl __helper_1\n\
+    lsl r3, r0, #1\n\
+    sub r10, r3, r4\n\
+    asr r3, r10, #8\n\
+    str r3, [r9, #360]\n\
+    mov r0, r3\n\
+    ssat r0, #16, r0\n\
+    smulwb r1, r12, r5\n\
+    add r3, r4, r1\n\
+__reverb_step_0__bb1:\n\
+    mov r0, r3\n\
+    pop {r4, r5, pc}\n";
+        let opt = peephole_arm(asm);
+        assert!(
+            opt.contains("str r1, [r9, #12]"),
+            "callee overflow arg store outside [r9_vals] must be preserved:\n{opt}"
+        );
+        assert!(
+            !opt.contains("str r3, [r9, #360]"),
+            "issues #330/#331: dead private SSA store inside [r9_vals] should be dropped:\n{opt}"
+        );
+        assert!(
+            opt.contains("rsb r10, r4, r0, lsl #1"),
+            "issue #330: expected lsl+sub -> rsb fusion:\n{opt}"
+        );
+        assert!(
+            opt.contains("ssat r0, #16, r10, asr #8"),
+            "issues #330/#331: expected asr+mov+ssat -> ssat ..., asr #8 fusion:\n{opt}"
+        );
+        assert!(
+            opt.contains("smlawb r3, r12, r5, r4"),
+            "issue #328: expected smulwb+add -> smlawb fusion before internal __bb label:\n{opt}"
         );
     }
 }

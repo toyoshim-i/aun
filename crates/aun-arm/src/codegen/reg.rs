@@ -587,24 +587,30 @@ impl<'a> Codegen<'a> {
             let Some((dst, base, off)) = cand else {
                 continue;
             };
-            if total_uses.get(&dst).copied().unwrap_or(0) != 1 {
+            let Some(&tot) = total_uses.get(&dst) else {
+                continue;
+            };
+            if tot == 0 {
                 continue;
             }
-            let mut use_idx = None;
+            let mut bb_mem_uses = 0usize;
+            let mut last_use_idx = idx_i;
             let mut bad = false;
             for (j, later) in insts[idx_i + 1..].iter().enumerate() {
                 match later {
                     IrInst::LoadPtr { addr, ty, .. }
                         if *addr == dst && matches!(type_size(self.program, ty), 1 | 2 | 4) =>
                     {
-                        use_idx = Some(idx_i + 1 + j);
+                        bb_mem_uses += 1;
+                        last_use_idx = idx_i + 1 + j;
                     }
                     IrInst::StorePtr { addr, val, ty, .. }
                         if *addr == dst
                             && *val != dst
                             && matches!(type_size(self.program, ty), 1 | 2 | 4) =>
                     {
-                        use_idx = Some(idx_i + 1 + j);
+                        bb_mem_uses += 1;
+                        last_use_idx = idx_i + 1 + j;
                     }
                     other => {
                         other.for_each_use(|u| {
@@ -615,10 +621,10 @@ impl<'a> Codegen<'a> {
                     }
                 }
             }
-            let Some(u_i) = use_idx else { continue };
-            if bad {
+            if bad || bb_mem_uses != tot {
                 continue;
             }
+            let u_i = last_use_idx;
             // Ensure `base` is not clobbered between `idx_i` and `u_i`.
             let base_reg = self.fn_val_regs.get(&base).copied();
             let base_addr = self.layout.val_addrs.get(&(fid, base)).copied();
@@ -1404,10 +1410,24 @@ impl<'a> Codegen<'a> {
                 for &(emit_i, disp, orig_idx) in group {
                     plan.le16_ops.insert(emit_i, (cid, disp));
                     if orig_idx != key.1
-                        && total_uses.get(&orig_idx).copied() == Some(1)
                         && let Some(&add_ii) = off_def_inst.get(&orig_idx)
                     {
-                        plan.skip_insts.insert(add_ii);
+                        // Skip `orig_idx = root + disp` if every use of `orig_idx` across the
+                        // entire function is inside `le16_skip` (#326).
+                        let tot = total_uses.get(&orig_idx).copied().unwrap_or(0);
+                        let mut skipped_uses = 0usize;
+                        for (ii_u, u_inst) in insts.iter().enumerate() {
+                            if le16_skip.contains(&ii_u) {
+                                u_inst.for_each_use(|u| {
+                                    if u == orig_idx {
+                                        skipped_uses += 1;
+                                    }
+                                });
+                            }
+                        }
+                        if tot > 0 && skipped_uses == tot {
+                            plan.skip_insts.insert(add_ii);
+                        }
                     }
                 }
             }
@@ -2050,5 +2070,111 @@ impl<'a> Codegen<'a> {
             out.insert(dst, (base, off));
         }
         out
+    }
+
+    /// Computes a greedy trace-based basic-block emission order that places the hot
+    /// non-exit continuation immediately after each branch so taken branches become
+    /// 0-cycle fallthroughs (#327).
+    pub(super) fn compute_bb_emit_order(func: &IrFunction) -> Vec<usize> {
+        let n = func.blocks.len();
+        if n <= 2 {
+            return (0..n).collect();
+        }
+        let id_to_idx: HashMap<BlockId, usize> = func
+            .blocks
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b.id, i))
+            .collect();
+        let mut in_deg = vec![0usize; n];
+        for blk in &func.blocks {
+            match blk.term {
+                Terminator::Goto(t) => {
+                    if let Some(&ti) = id_to_idx.get(&t) {
+                        in_deg[ti] += 1;
+                    }
+                }
+                Terminator::Branch {
+                    then_bb, else_bb, ..
+                } => {
+                    if let Some(&ti) = id_to_idx.get(&then_bb) {
+                        in_deg[ti] += 1;
+                    }
+                    if let Some(&ei) = id_to_idx.get(&else_bb) {
+                        in_deg[ei] += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut placed = vec![false; n];
+        let mut order = Vec::with_capacity(n);
+        let mut seed = 0usize;
+        while order.len() < n {
+            while seed < n && placed[seed] {
+                seed += 1;
+            }
+            if seed >= n {
+                break;
+            }
+            let mut cur = seed;
+            while !placed[cur] {
+                placed[cur] = true;
+                order.push(cur);
+                let blk = &func.blocks[cur];
+                let next_cand = match blk.term {
+                    Terminator::Goto(t) => id_to_idx.get(&t).copied().filter(|&ti| !placed[ti]),
+                    Terminator::Branch {
+                        then_bb, else_bb, ..
+                    } => {
+                        let ti = id_to_idx.get(&then_bb).copied().filter(|&x| !placed[x]);
+                        let ei = id_to_idx.get(&else_bb).copied().filter(|&x| !placed[x]);
+                        match (ti, ei) {
+                            (Some(t), Some(e)) => {
+                                // 1. Explicit branch hints take top priority.
+                                if let Some(&hint) = func.branch_hints.get(&blk.id) {
+                                    match hint {
+                                        aun_ir::BranchHint::Likely => Some(t),
+                                        aun_ir::BranchHint::Unlikely => Some(e),
+                                    }
+                                } else {
+                                    // 2. If one arm immediately jumps to the other (e.g. cold
+                                    //    side-arm `bb26 -> Goto(bb27)`), fall through to the
+                                    //    continuation (`bb27`) and place the side-arm out of line.
+                                    let t_jumps_to_e = matches!(func.blocks[t].term, Terminator::Goto(g) if g == else_bb);
+                                    let e_jumps_to_t = matches!(func.blocks[e].term, Terminator::Goto(g) if g == then_bb);
+                                    if t_jumps_to_e && !e_jumps_to_t {
+                                        Some(e)
+                                    } else if e_jumps_to_t && !t_jumps_to_e {
+                                        Some(t)
+                                    } else {
+                                        // 3. Prefer single-predecessor forward continuations over
+                                        //    high-in-degree merge/loop-continue/exit blocks,
+                                        //    preserving natural `then`-first order on ties so
+                                        //    saturating-clamp patterns stay contiguous (#327).
+                                        if in_deg[e] <= 1 && in_deg[t] > 1 {
+                                            Some(e)
+                                        } else {
+                                            Some(t)
+                                        }
+                                    }
+                                }
+                            }
+                            (Some(t), None) => Some(t),
+                            (None, Some(e)) => Some(e),
+                            (None, None) => None,
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(nxt) = next_cand {
+                    cur = nxt;
+                } else {
+                    break;
+                }
+            }
+        }
+        order
     }
 }

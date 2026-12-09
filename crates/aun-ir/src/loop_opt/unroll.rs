@@ -245,8 +245,6 @@ pub fn unroll_small_constant_loops(func: &mut IrFunction) -> bool {
                     | IrInst::InlineAsm { .. }
                     | IrInst::StateDispatch { .. }
                     | IrInst::StateTransition { .. }
-                    | IrInst::Assert { .. }
-                    | IrInst::Check { .. }
                     | IrInst::Panic { .. }
                     | IrInst::PoolAlloc { .. }
                     | IrInst::PoolFree { .. }
@@ -290,7 +288,12 @@ pub fn unroll_small_constant_loops(func: &mut IrFunction) -> bool {
                 break;
             }
         }
-        if !body_ok || !iv_step_ok || total_body_insts == 0 || total_body_insts > 48 {
+        let max_body_insts = if indexes_local_array && trip_n <= 8 {
+            96
+        } else {
+            48
+        };
+        if !body_ok || !iv_step_ok || total_body_insts == 0 || total_body_insts > max_body_insts {
             continue;
         }
 
@@ -324,8 +327,8 @@ pub fn unroll_small_constant_loops(func: &mut IrFunction) -> bool {
         }
 
         // Choose exact divisor unroll factor `U` (zero epilogue required).
-        let factor: usize = if indexes_local_array && trip_n <= 8 && total_body_insts <= 48 {
-            // Full unroll of tiny 2..=8 local-array loops unlocks whole-function SROA (#300, #302).
+        let factor: usize = if indexes_local_array && trip_n <= 8 && total_body_insts <= 96 {
+            // Full unroll of tiny 2..=8 local-array loops unlocks whole-function SROA (#300, #302, #332).
             trip_n as usize
         } else if trip_n % 5 == 0 && trip_n >= 10 && total_body_insts <= 32 {
             5
