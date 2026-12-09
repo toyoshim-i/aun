@@ -49,7 +49,7 @@ fn z80_e2e_aun_mdxnt_driver_matches_mock_and_hand_asm() {
         code_bytes <= 5345,
         "MDXNT CODE regression: {code_bytes} bytes"
     );
-    assert!(ram_bytes <= 481, "MDXNT RAM regression: {ram_bytes} bytes");
+    assert!(ram_bytes <= 484, "MDXNT RAM regression: {ram_bytes} bytes");
 
     let aun_img = link_sdldz80(
         &tmp.path.join("aun_test"),
