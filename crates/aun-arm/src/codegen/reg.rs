@@ -273,6 +273,12 @@ impl BlockRegState {
             .get(&dst)
             .and_then(|v| v.last().copied())
             .unwrap_or(0);
+        // 1-step temps consumed by the very next instruction (e.g. `add r3, r6, #2; StoreLocal`)
+        // cannot cross `smull`/`smlal`/`Call`; keep them in caller-saved `r3`/`r2` so peephole
+        // `fold_in_place_phi_add_sub` and post-inc `strh [r6], #2` fire cleanly (#363).
+        if dst_last_use <= self.cur_inst_idx.saturating_add(1) {
+            return self.alloc_reg_avoiding(0);
+        }
         let mut best: Option<(usize, usize)> = None; // (next_def, reg_idx)
         for i in 0..self.pool_len {
             if (self.fn_used_mask & (1 << i)) != 0

@@ -894,9 +894,11 @@ pub fn reduce_loop_index_addrs_with_ptr_size(
                                     )
                             });
                             let bounded_fixed_arr = is_release && *len > 0 && *len <= 255;
-                            if step != 1
+                            let wide_step_ok = pointer_bytes >= 4 && is_release && unsigned_iv;
+                            if (!wide_step_ok && step != 1)
                                 || !unsigned_iv
-                                || (!loop_header_guards_iv_below(func, header, &body, iv_slot)
+                                || (!wide_step_ok
+                                    && !loop_header_guards_iv_below(func, header, &body, iv_slot)
                                     && !bounded_fixed_arr)
                             {
                                 continue;
@@ -1148,7 +1150,7 @@ pub fn reduce_loop_index_addrs_with_ptr_size(
                     return false;
                 }
                 end_ptr_elig_ivs.contains(&g.iv_slot)
-                    || (g.step > 1 && g.sites.len() >= 2 && (g.is_runtime_ptr || single_group))
+                    || (g.step > 1 && (g.is_runtime_ptr || (single_group && g.sites.len() >= 2)))
             });
             if groups.is_empty() {
                 continue;

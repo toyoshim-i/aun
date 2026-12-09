@@ -248,6 +248,7 @@ pub fn allocate_cross_block_regs(
             // properly discounted below hot outer-loop spine / shallow paths (#301, #302).
             let mut cur_id = bb.id;
             let mut hops = 0u32;
+            let mut has_unlikely_ancestor = false;
             while let Some(dom_id) = cfg.idom(cur_id) {
                 let Some(&dom_idx) = bb_idx_by_id.get(&dom_id) else {
                     break;
@@ -268,10 +269,21 @@ pub fn allocate_cross_block_regs(
                             | (Some(BranchHint::Unlikely), false, true) => {}
                             (Some(BranchHint::Likely), false, true)
                             | (Some(BranchHint::Unlikely), true, false) => {
+                                has_unlikely_ancestor = true;
                                 w = (w / 16).max(1);
                             }
                             _ => {
-                                w = (w / 2).max(1);
+                                // Only discount below loop floor for branches *inside* the loop;
+                                // outer guard/dispatch branches before an unhinted inner loop
+                                // (e.g. `render_voice_block::bb45/bb43`) must not push a hot loop
+                                // spine below depth-0 prologue blocks (#364).
+                                let next_w = (w / 2).max(1);
+                                if d > 0 && !has_unlikely_ancestor && loop_depth[dom_idx] < d {
+                                    let floor = 400u64.saturating_mul(10u64.pow((d - 1).min(4)));
+                                    w = next_w.max(floor);
+                                } else {
+                                    w = next_w;
+                                }
                             }
                         }
                     }
@@ -759,10 +771,30 @@ pub fn allocate_cross_block_regs(
             }
         }
         if chosen.is_none() {
+            // Biased coloring (#365): avoid stealing a color that an uncolored neighbor
+            // wants to coalesce into (e.g. a loop-carried Phi slot color).
+            let mut avoid_hints: u32 = 0;
+            adj[u].for_each_set(|nb| {
+                if color[nb].is_none() {
+                    for &h in &coalesce_hints[nb] {
+                        if let Some(hc) = color[h] {
+                            avoid_hints |= 1u32 << hc;
+                        }
+                    }
+                }
+            });
             for c in 0..num_regs {
-                if (forbidden & (1u32 << c)) == 0 {
+                if (forbidden & (1u32 << c)) == 0 && (avoid_hints & (1u32 << c)) == 0 {
                     chosen = Some(c);
                     break;
+                }
+            }
+            if chosen.is_none() {
+                for c in 0..num_regs {
+                    if (forbidden & (1u32 << c)) == 0 {
+                        chosen = Some(c);
+                        break;
+                    }
                 }
             }
         }

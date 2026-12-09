@@ -1580,22 +1580,32 @@ fn fold_in_place_phi_add_sub(asm: &str) -> String {
                             parse_add_sub_imm(&lines[a_idx], "sub")
                                 .map(|(d, n, im)| ("sub", d.to_string(), n.to_string(), im))
                         });
-                    let Some((mn, rt, rd, imm)) = parsed else {
+                    let Some((mn, rt, rn, imm)) = parsed else {
                         continue;
                     };
-                    if rt == rd || !is_caller_saved_temp(&rt) {
+                    if !is_caller_saved_temp(&rt) {
                         continue;
                     }
-                    // Find matching `mov rd, rt` in `mov_start..i`.
-                    let mut match_m = None;
+                    // Find matching `mov md, rt` in `mov_start..i` (supports both in-place
+                    // `md == rn` and cross-reg `add r2, r11, #5; ...; mov r7, r2`, #363).
+                    let match_info =
+                        lines[mov_start..i]
+                            .iter()
+                            .enumerate()
+                            .find_map(|(off, ml)| {
+                                let (md, ms) = parse_mov_reg(ml)?;
+                                (ms == rt && md != rt).then_some((mov_start + off, md.to_string()))
+                            });
+                    let Some((m_idx, md)) = match_info else {
+                        continue;
+                    };
                     let mut safe = true;
-                    for (m_idx, ml) in lines.iter().enumerate().take(i).skip(a_idx + 1) {
-                        if m_idx < mov_start {
-                            // Another intervening `add`/`sub`: must not touch `rd` or `rt`.
+                    for (k, ml) in lines.iter().enumerate().take(i).skip(a_idx + 1) {
+                        if k < mov_start {
                             let other = parse_add_sub_imm(ml, "add")
                                 .or_else(|| parse_add_sub_imm(ml, "sub"));
                             if let Some((od, on, _)) = other {
-                                if od == rd || on == rd || od == rt || on == rt {
+                                if od == md || on == md || od == rt || on == rt {
                                     safe = false;
                                     break;
                                 }
@@ -1603,27 +1613,23 @@ fn fold_in_place_phi_add_sub(asm: &str) -> String {
                                 safe = false;
                                 break;
                             }
-                            continue;
-                        }
-                        if let Some((md, ms)) = parse_mov_reg(ml) {
-                            if md == rd && ms == rt && match_m.is_none() {
-                                match_m = Some(m_idx);
-                                continue;
-                            }
-                            if match_m.is_none() {
-                                if md == rd || ms == rd || md == rt || ms == rt {
-                                    safe = false;
-                                    break;
-                                }
-                            } else if ms == rt {
-                                // `rt` is read again by another phi copy after `mov rd, rt`.
+                        } else if k < m_idx {
+                            if let Some((od, os)) = parse_mov_reg(ml)
+                                && (od == md || os == md || od == rt || os == rt)
+                            {
                                 safe = false;
                                 break;
                             }
+                        } else if k > m_idx
+                            && let Some((_, os)) = parse_mov_reg(ml)
+                            && os == rt
+                        {
+                            safe = false;
+                            break;
                         }
                     }
-                    if safe && let Some(m_idx) = match_m {
-                        lines[a_idx] = format!("    {mn} {rd}, {rd}, #{imm}");
+                    if safe {
+                        lines[a_idx] = format!("    {mn} {md}, {rn}, #{imm}");
                         lines[m_idx].clear();
                     }
                 }
