@@ -76,7 +76,8 @@ fn prepare_items(
         Some(&mut annots),
     );
     let forbidden_calls = crate::outliner::collect_stack_cleanup_extern_syms(program);
-    crate::outliner::outline_lir_with_options_and_annots(
+    crate::outliner::outline_lir_for_program(
+        program,
         &mut items,
         &forbidden_calls,
         "__aun_out_",

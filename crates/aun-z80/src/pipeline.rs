@@ -655,7 +655,8 @@ impl<'a> PipelineEnv<'a> {
             false,
             Some(&mut lir_annots),
         );
-        outliner::outline_lir_with_options_and_annots(
+        outliner::outline_lir_for_program(
+            self.program,
             &mut lir_items,
             &self.forbidden_calls,
             "__aun_out_",
@@ -1413,7 +1414,8 @@ fn link_overlays(
                 Some(&mut ovl_lir_annots),
             );
             let out_prefix = format!("__aun_out_ovl{}_", blob.blob_id);
-            outliner::outline_lir_with_options_and_annots(
+            outliner::outline_lir_for_program(
+                program,
                 &mut ovl_lir_items,
                 forbidden_calls,
                 &out_prefix,
@@ -1867,7 +1869,8 @@ fn link_overlays(
                     Some(&mut ovl_lir_annots),
                 );
                 let out_prefix = format!("__aun_out_ovl{}_", blob.blob_id);
-                outliner::outline_lir_with_options_and_annots(
+                outliner::outline_lir_for_program(
+                    program,
                     &mut ovl_lir_items,
                     forbidden_calls,
                     &out_prefix,

@@ -1327,3 +1327,57 @@ stage_common_start_fever:
         "issue #201(a): trailing call to outlined helper must become jp:\n{out}"
     );
 }
+
+#[test]
+fn issue308_size_mode_outlines_short_call_setups_in_loop_called_fn() {
+    // `tvram_update` is called from a loop in `main_loop` and contains repeated 5B
+    // `ld c, 0x04; call put_str` setups. Speed mode skips it; `--opt=size` outlines it.
+    let asm = "\
+main_loop:
+    call tvram_update
+    jr main_loop
+tvram_update:
+    ld de, __aun_str_0
+    ld a, 0x01
+    ld c, 0x04
+    call put_str
+    ld de, __aun_str_1
+    ld a, 0x02
+    ld c, 0x04
+    call put_str
+    ld de, __aun_str_2
+    ld a, 0x03
+    ld c, 0x04
+    call put_str
+    ld de, __aun_str_3
+    ld a, 0x04
+    ld c, 0x04
+    call put_str
+    ld de, __aun_str_4
+    ld a, 0x05
+    ld c, 0x04
+    call put_str
+    ret
+";
+    let mut speed_items = parse_zilog_to_lir(asm);
+    assert_eq!(
+        outline_lir(&mut speed_items),
+        0,
+        "speed mode should not outline loop-called callee"
+    );
+
+    let mut size_items = parse_zilog_to_lir(asm);
+    let helpers = outline_lir_with_goal_and_annots(
+        &mut size_items,
+        &HashSet::new(),
+        "__aun_out_",
+        None,
+        true,
+        &HashSet::new(),
+    );
+    let out = crate::lir::format_zilog_lir(&size_items);
+    assert!(
+        helpers >= 1 && out.contains("__aun_out_0:") && out.contains("jp put_str"),
+        "issue #308: --opt=size should outline 5B `ld c, 0x04; call put_str` into tail-jumped helper:\n{out}"
+    );
+}

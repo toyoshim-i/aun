@@ -689,7 +689,53 @@ pub fn outline_lir_with_options_and_annots(
     items: &mut Vec<LirItem>,
     forbidden_calls: &HashSet<String>,
     helper_prefix: &str,
+    annots: Option<&mut Vec<crate::superopt::Annot>>,
+) -> usize {
+    outline_lir_with_goal_and_annots(
+        items,
+        forbidden_calls,
+        helper_prefix,
+        annots,
+        false,
+        &HashSet::new(),
+    )
+}
+
+/// Outlines repeated LIR sequences respecting `program.opt_goal` and explicit `#[hot]`
+/// function annotations (#308). Under `OptGoal::Size`, allows 4-5 byte call-setup/guard
+/// fragments (with `>= 3 B` net savings) and outlines non-`#[hot]` functions even when
+/// called from an outer loop (still skipping instructions strictly inside loops).
+pub fn outline_lir_for_program(
+    program: &aun_ir::IrProgram,
+    items: &mut Vec<LirItem>,
+    forbidden_calls: &HashSet<String>,
+    helper_prefix: &str,
+    annots: Option<&mut Vec<crate::superopt::Annot>>,
+) -> usize {
+    let size_mode = program.opt_goal == aun_ir::OptGoal::Size;
+    let hot_fns: HashSet<String> = program
+        .functions
+        .iter()
+        .filter(|f| f.is_hot)
+        .map(|f| f.name.clone())
+        .collect();
+    outline_lir_with_goal_and_annots(
+        items,
+        forbidden_calls,
+        helper_prefix,
+        annots,
+        size_mode,
+        &hot_fns,
+    )
+}
+
+pub fn outline_lir_with_goal_and_annots(
+    items: &mut Vec<LirItem>,
+    forbidden_calls: &HashSet<String>,
+    helper_prefix: &str,
     mut annots: Option<&mut Vec<crate::superopt::Annot>>,
+    size_mode: bool,
+    hot_fns: &HashSet<String>,
 ) -> usize {
     if let Some(a) = annots.as_deref_mut() {
         a.resize(items.len(), crate::superopt::Annot::default());
@@ -806,13 +852,23 @@ pub fn outline_lir_with_options_and_annots(
             .map(|(key, (hoist, sink, positions))| (key, hoist, sink, positions));
         for (window, mut hoist, mut sink, positions) in exact.chain(param) {
             let len = window.len();
-            // Never outline occurrences inside detected loops or inside loop-hot callees
-            // reachable from a loop (avoid +27T call/ret per iteration).
+            // Never outline occurrences inside detected loops. In speed mode, also skip
+            // callees transitively reachable from loops; in `--opt=size` mode (#308), allow
+            // outlining non-`#[hot]` callees (like once-per-frame `tvram_update`) while still
+            // skipping inner loop bodies and explicit `#[hot]` functions.
             let positions: Vec<usize> = positions
                 .into_iter()
                 .filter(|&p| {
                     let end = (p + len).min(hot.in_loop.len());
-                    !(p..end).any(|i| hot.is_hot(i))
+                    !(p..end).any(|i| {
+                        if size_mode {
+                            hot.in_loop[i]
+                                || hot.item_fn[i]
+                                    .is_some_and(|fid| hot_fns.contains(&hot.fn_names[fid]))
+                        } else {
+                            hot.is_hot(i)
+                        }
+                    })
                 })
                 .collect();
             if positions.len() < 2 {
@@ -919,8 +975,10 @@ pub fn outline_lir_with_options_and_annots(
                 window
             };
             let seq_bytes: usize = slice.iter().map(LirInst::byte_len).sum();
-            // Suppress tiny <= 5 B fragments even in cold code; require >= 3B net savings for 6..=9B.
-            if seq_bytes < 6 {
+            // Suppress tiny <= 5 B fragments in default/speed mode; under `--opt=size` (#308),
+            // allow 4..=5 B repeated call-setup/guard fragments when net savings >= 3 B.
+            let min_seq_bytes = if size_mode { 4 } else { 6 };
+            if seq_bytes < min_seq_bytes {
                 continue;
             }
             let ends_with_call = matches!(slice.last(), Some(LirInst::Call { cond: None, .. }));
