@@ -16,6 +16,7 @@ use view::{Operand, OperandValue};
 mod index_copy;
 mod local;
 mod reg_cache;
+mod size_peep;
 mod spill;
 #[cfg(test)]
 mod tests;
@@ -141,8 +142,9 @@ fn optimize_lines(
         } else {
             promote_single_block_spills_to_stack(&next3, fn_private_ranges, fn_sb_ranges)
         };
-        let (next4, changed4) = optimize_cfg(&next3b);
-        lines = next4;
+        let (next4, changed4) = size_peep::optimize_bcd_direct_branch(&next3b);
+        let (next5, changed5) = optimize_cfg(&next4);
+        lines = next5;
         if !changed1
             && !changed1a
             && !changed1b
@@ -155,6 +157,7 @@ fn optimize_lines(
             && !changed3
             && !changed3b
             && !changed4
+            && !changed5
         {
             converged = true;
             break;

@@ -555,6 +555,19 @@ fn emit_bcd_fill_backwards(asm: &mut LirEmission, count: u8, lp_label: &str) {
 }
 
 impl EmitCtx<'_> {
+    fn is_in_global_addr(&self, addr: u16) -> bool {
+        self.layout.global_addrs.iter().any(|(&gid, &ga)| {
+            let gsz = self
+                .program
+                .globals
+                .get(gid as usize)
+                .map(|g| self.program.type_size(&g.ty))
+                .unwrap_or(1)
+                .max(1);
+            addr >= ga && addr < ga.saturating_add(gsz)
+        })
+    }
+
     pub(super) fn emit_bcd_compare(
         &mut self,
         dst: ValueId,
@@ -569,11 +582,10 @@ impl EmitCtx<'_> {
             (self.const_addrs.get(&lhs), self.const_addrs.get(&rhs))
         {
             // Keep local Uchiguri base symbols visible to LIR dead-store elimination by
-            // folding `+ top_off` into the immediate only for globals (or `top_off == 0`).
-            let l_fold =
-                top_off == 0 || !lu || self.layout.global_addrs.values().any(|&ga| ga == la);
-            let r_fold =
-                top_off == 0 || !ru || self.layout.global_addrs.values().any(|&ga| ga == ra);
+            // folding `+ top_off` into the immediate only for globals / global fields
+            // (or `top_off == 0`) (#306).
+            let l_fold = top_off == 0 || !lu || self.is_in_global_addr(la);
+            let r_fold = top_off == 0 || !ru || self.is_in_global_addr(ra);
             let l_imm = self.fmt_addr_imm(if l_fold { la.wrapping_add(top_off) } else { la }, lu);
             let r_imm = self.fmt_addr_imm(if r_fold { ra.wrapping_add(top_off) } else { ra }, ru);
             emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::arg(&l_imm)).unwrap();
@@ -695,9 +707,7 @@ impl EmitCtx<'_> {
                 if amount % 2 == 1 {
                     let top_off = u16::from(n.saturating_sub(1));
                     if let Some(&(oa, ou)) = self.const_addrs.get(&out) {
-                        let o_fold = top_off == 0
-                            || !ou
-                            || self.layout.global_addrs.values().any(|&ga| ga == oa);
+                        let o_fold = top_off == 0 || !ou || self.is_in_global_addr(oa);
                         let o_imm = self
                             .fmt_addr_imm(if o_fold { oa.wrapping_add(top_off) } else { oa }, ou);
                         emit_inst!(self.asm, Ld, b::r16(Reg16::HL), b::arg(&o_imm)).unwrap();
@@ -724,8 +734,7 @@ impl EmitCtx<'_> {
                 if let (Some(&(va, vu)), Some(&(oa, ou))) =
                     (self.const_addrs.get(&val), self.const_addrs.get(&out))
                 {
-                    let v_fold =
-                        offset == 0 || !vu || self.layout.global_addrs.values().any(|&ga| ga == va);
+                    let v_fold = offset == 0 || !vu || self.is_in_global_addr(va);
                     let v_imm = self.fmt_addr_imm(
                         if v_fold {
                             va.wrapping_add(u16::from(offset))
