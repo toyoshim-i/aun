@@ -949,12 +949,52 @@ impl FnLowerer<'_> {
         max_iters: Option<u32>,
         span: Span,
     ) {
-        let Some((mut addr, mut ty)) = self.lower_expr(value, None) else {
-            return;
+        // When traversing a read-only BCD place (`G_SCORE`, local `bcd<N>`, or `&bcd<N>`) whose
+        // body performs no calls, inline asm, or mutations to it, read directly in place instead
+        // of emitting a redundant `MemCopy` (`ldir`) snapshot (#355).
+        let (mut addr, mut ty) = if let ExprKind::Ident(name) = &value.kind
+            && !block_may_mutate_bcd(body, Some(name.as_str()))
+            && let Some((lv_addr, lv_ty, _is_mut, is_vol)) = self.lower_lvalue_ext(value)
+            && !is_vol
+        {
+            match lv_ty {
+                IrType::Bcd { .. } => (lv_addr, lv_ty),
+                IrType::Ref {
+                    mutable: false,
+                    inner,
+                } if matches!(inner.as_ref(), IrType::Bcd { .. })
+                    && !block_may_mutate_bcd(body, None) =>
+                {
+                    let ptr = self.fresh_val();
+                    self.emit(IrInst::LoadPtr {
+                        dst: ptr,
+                        addr: lv_addr,
+                        ty: IrType::Ref {
+                            mutable: false,
+                            inner: inner.clone(),
+                        },
+                        volatile: false,
+                    });
+                    (ptr, *inner)
+                }
+                _ => {
+                    let Some(pair) = self.lower_expr(value, None) else {
+                        return;
+                    };
+                    pair
+                }
+            }
+        } else {
+            let Some(pair) = self.lower_expr(value, None) else {
+                return;
+            };
+            pair
         };
-        if let IrType::Ref { inner, .. } = ty {
+        if let IrType::Ref { mutable, inner } = ty {
             ty = *inner;
-            if let IrType::Bcd { digits } = ty {
+            if let IrType::Bcd { digits } = ty
+                && (mutable || block_may_mutate_bcd(body, None))
+            {
                 addr = self.bcd_snapshot(addr, digits);
             }
         }
@@ -1336,4 +1376,117 @@ fn should_unroll_for_bcd(digits: u8, body: &Block) -> bool {
         cost += 1;
     }
     if digits == 2 { cost <= 4 } else { cost <= 2 }
+}
+
+/// Conservative check for whether `block` may mutate `target_name` (or any aliased BCD
+/// storage when `target_name` is `None`). Used to elide redundant `bcd_snapshot` copies (#355).
+fn block_may_mutate_bcd(block: &Block, target_name: Option<&str>) -> bool {
+    fn expr_may_mutate(e: &Expr, target: Option<&str>) -> bool {
+        match &e.kind {
+            ExprKind::Ref {
+                mutable: true,
+                expr,
+            } => {
+                target.is_none()
+                    || matches!(&expr.kind, ExprKind::Ident(n) if Some(n.as_str()) == target)
+                    || expr_may_mutate(expr, target)
+            }
+            ExprKind::Ref {
+                mutable: false,
+                expr,
+            }
+            | ExprKind::Deref(expr)
+            | ExprKind::Unary { expr, .. }
+            | ExprKind::Cast { expr, .. }
+            | ExprKind::Field { base: expr, .. } => expr_may_mutate(expr, target),
+            ExprKind::Binary { lhs, rhs, .. } => {
+                expr_may_mutate(lhs, target) || expr_may_mutate(rhs, target)
+            }
+            ExprKind::Index { base, index } => {
+                expr_may_mutate(base, target) || expr_may_mutate(index, target)
+            }
+            ExprKind::If {
+                cond,
+                then_block,
+                else_branch,
+            } => {
+                expr_may_mutate(cond, target)
+                    || block_may_mutate_bcd(then_block, target)
+                    || else_branch
+                        .as_ref()
+                        .is_some_and(|eb| expr_may_mutate(eb, target))
+            }
+            ExprKind::Block(b) => block_may_mutate_bcd(b, target),
+            ExprKind::ArrayLit(elems) => elems.iter().any(|x| expr_may_mutate(x, target)),
+            ExprKind::ArrayRepeat { val, .. } => expr_may_mutate(val, target),
+            ExprKind::StructLit { fields, .. } => {
+                fields.iter().any(|(_, v)| expr_may_mutate(v, target))
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                expr_may_mutate(scrutinee, target)
+                    || arms.iter().any(|(_, body)| expr_may_mutate(body, target))
+            }
+            ExprKind::IntLit { .. }
+            | ExprKind::FixedLit { .. }
+            | ExprKind::BoolLit(_)
+            | ExprKind::StrLit(_)
+            | ExprKind::Ident(_)
+            | ExprKind::Path(_) => false,
+            _ => true,
+        }
+    }
+
+    fn assign_hits(lhs: &Expr, target: Option<&str>) -> bool {
+        match &lhs.kind {
+            ExprKind::Ident(n) => target.is_none() || Some(n.as_str()) == target,
+            ExprKind::Deref(_) => true,
+            ExprKind::Field { base, .. } | ExprKind::Index { base, .. } => {
+                assign_hits(base, target)
+            }
+            _ => true,
+        }
+    }
+
+    for stmt in &block.stmts {
+        match stmt {
+            Stmt::Let { init, .. } => {
+                if expr_may_mutate(init, target_name) {
+                    return true;
+                }
+            }
+            Stmt::Assign { target, value, .. } => {
+                if assign_hits(target, target_name)
+                    || expr_may_mutate(target, target_name)
+                    || expr_may_mutate(value, target_name)
+                {
+                    return true;
+                }
+            }
+            Stmt::Expr(e) | Stmt::Return(Some(e), _) => {
+                if expr_may_mutate(e, target_name) {
+                    return true;
+                }
+            }
+            Stmt::While { cond, body, .. } => {
+                if expr_may_mutate(cond, target_name) || block_may_mutate_bcd(body, target_name) {
+                    return true;
+                }
+            }
+            Stmt::Loop { body, .. } | Stmt::For { body, .. } | Stmt::ForPool { body, .. } => {
+                if block_may_mutate_bcd(body, target_name) {
+                    return true;
+                }
+            }
+            Stmt::ForBcd { value, body, .. } => {
+                if expr_may_mutate(value, target_name) || block_may_mutate_bcd(body, target_name) {
+                    return true;
+                }
+            }
+            Stmt::Break(_) | Stmt::Continue(_) | Stmt::Return(None, _) => {}
+        }
+    }
+    block
+        .tail
+        .as_ref()
+        .is_some_and(|e| expr_may_mutate(e, target_name))
 }

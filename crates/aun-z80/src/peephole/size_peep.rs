@@ -796,6 +796,54 @@ pub(super) fn optimize_z80_size_peepholes(lines: &LineBuffer) -> (LineBuffer, bo
         i += 1;
     }
 
+    // Pattern 10 (#351): Track known numeric constant `HL` across `ld (addr), hl` (and any
+    // non-HL-touching instruction) to drop duplicate `ld hl, imm16` (-3 B) and fold ±1 deltas
+    // into `inc hl` / `dec hl` (-2 B, flags unaffected).
+    let mut known_hl: Option<u16> = None;
+    for line in &mut out {
+        if line == DELETED_LINE {
+            continue;
+        }
+        let t = line.split(';').next().unwrap_or("").trim();
+        if t.is_empty() {
+            continue;
+        }
+        if let Some(("hl", rhs)) = parse_ld_pair(line)
+            && !rhs.starts_with('(')
+            && let Some(val) = parse_u16_lit(rhs)
+        {
+            if let Some(prev) = known_hl {
+                if val == prev {
+                    *line = DELETED_LINE.to_string();
+                    changed = true;
+                    continue;
+                } else if val == prev.wrapping_add(1) {
+                    *line = "    inc hl".to_string();
+                    known_hl = Some(val);
+                    changed = true;
+                    continue;
+                } else if val == prev.wrapping_sub(1) {
+                    *line = "    dec hl".to_string();
+                    known_hl = Some(val);
+                    changed = true;
+                    continue;
+                }
+            }
+            known_hl = Some(val);
+            continue;
+        }
+        // `ld (addr), hl` reads `HL` without modifying it.
+        if let Some((lhs, "hl")) = parse_ld_pair(line)
+            && lhs.starts_with('(')
+            && lhs.ends_with(')')
+        {
+            continue;
+        }
+        if line_touches_hl_or_barrier(t) {
+            known_hl = None;
+        }
+    }
+
     if !changed {
         return (
             LineBuffer::from(lines.iter().cloned().collect::<Vec<_>>()),
@@ -807,6 +855,17 @@ pub(super) fn optimize_z80_size_peepholes(lines: &LineBuffer) -> (LineBuffer, bo
         LineBuffer::from(LirLine::parse_legacy_lines(&filtered)),
         true,
     )
+}
+
+fn parse_u16_lit(s: &str) -> Option<u16> {
+    let raw = s.trim().strip_prefix('#').unwrap_or(s.trim());
+    if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
+        u16::from_str_radix(hex, 16).ok()
+    } else if raw.chars().all(|c| c.is_ascii_digit()) && !raw.is_empty() {
+        raw.parse::<u16>().ok()
+    } else {
+        None
+    }
 }
 
 /// Returns `true` if Z80 instruction line `t` reads or writes `h`, `l`, `hl`, or `(hl)`,
@@ -1312,6 +1371,40 @@ tvram_update_bb93:
             opt.contains("cp c\n    jr z, tvram_update_bb88")
                 || opt.contains("cp c\n        jr z, tvram_update_bb88"),
             "issue #347: expected commutable cp across deep branch chain + sla:\n{opt}"
+        );
+    }
+
+    #[test]
+    fn issue351_elides_duplicate_hl_const_and_folds_pm1_to_inc_dec() {
+        let asm = "\
+tvram_force_redraw:
+    ld hl, 0x0001
+    ld (__aun_ram + 400), hl
+    ld hl, 0x0000
+    ld (__aun_ram + 402), hl
+    ld hl, 0x0000
+    ld (__aun_ram + 404), hl
+    ld hl, 0x0001
+    ld (__aun_ram + 406), hl
+    ld hl, 0x0000
+    ld (__aun_ram + 408), hl
+    ld hl, 0xFFFF
+    ld (__aun_ram + 410), hl
+    ret
+";
+        let opt = optimize_asm(asm);
+        assert_eq!(
+            opt.matches("ld hl, 0x0000").count(),
+            0,
+            "issue #351: duplicate/adjacent 0x0000 reloads should fold to dec hl / drop:\n{opt}"
+        );
+        assert!(
+            opt.contains("dec hl") && opt.contains("inc hl"),
+            "issue #351: expected inc hl and dec hl for ±1 deltas:\n{opt}"
+        );
+        assert!(
+            !opt.contains("ld hl, 0xFFFF"),
+            "issue #351: 0x0000 -> 0xFFFF should fold to dec hl:\n{opt}"
         );
     }
 }

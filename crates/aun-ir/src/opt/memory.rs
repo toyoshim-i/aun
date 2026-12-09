@@ -679,6 +679,8 @@ pub(super) fn forward_memory_loads(func: &mut IrFunction, layout: DataLayout) ->
     };
 
     let mut out_states: HashMap<BlockId, MemState> = HashMap::new();
+    let mut out_exact_states: HashMap<BlockId, HashMap<ValueId, (IrType, ValueId)>> =
+        HashMap::new();
     let mut remap: HashMap<ValueId, ValueId> = HashMap::new();
     let mut drop_blocks: HashMap<usize, Vec<bool>> = HashMap::new();
     let mut changed = false;
@@ -698,7 +700,13 @@ pub(super) fn forward_memory_loads(func: &mut IrFunction, layout: DataLayout) ->
             HashMap::new()
         };
 
-        let mut exact_state: HashMap<ValueId, (IrType, ValueId)> = HashMap::new();
+        let mut exact_state: HashMap<ValueId, (IrType, ValueId)> = if preds.len() == 1
+            && let Some(p_exact) = out_exact_states.get(&preds[0])
+        {
+            p_exact.clone()
+        } else {
+            HashMap::new()
+        };
         let mut drops = vec![false; bb.insts.len()];
         for (ii, inst) in bb.insts.iter().enumerate() {
             match inst {
@@ -824,6 +832,7 @@ pub(super) fn forward_memory_loads(func: &mut IrFunction, layout: DataLayout) ->
         }
         drop_blocks.insert(bi, drops);
         out_states.insert(bb.id, state);
+        out_exact_states.insert(bb.id, exact_state);
     }
 
     if changed {

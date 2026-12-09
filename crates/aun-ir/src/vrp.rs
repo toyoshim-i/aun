@@ -686,8 +686,23 @@ pub fn vrp_with_assertions(func: &mut IrFunction, assertions_enabled: bool) -> b
     // Maps non-overflowing `dst = x << k1` SSA values -> `(x, k1, int_type)` so a
     // subsequent `dst >> k2` folds to `x >> (k2 - k1)`, `x`, or `x << (k1 - k2)`.
     let mut shl_defs: HashMap<ValueId, (ValueId, i64, IntType)> = HashMap::new();
+    let mut val_def_bb: HashMap<ValueId, BlockId> = HashMap::new();
+    let bb_idx: HashMap<BlockId, usize> = func
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.id, i))
+        .collect();
+    for bb in &func.blocks {
+        for inst in &bb.insts {
+            if let Some(d) = inst.dst() {
+                val_def_bb.insert(d, bb.id);
+            }
+        }
+    }
 
     for &bi in cfg.rpo_indices() {
+        let cur_bb_id = func.blocks[bi].id;
         let old_insts = std::mem::take(&mut func.blocks[bi].insts);
         let mut new_insts = Vec::with_capacity(old_insts.len());
         let mut env = std::mem::take(&mut block_in_env[bi]);
@@ -705,6 +720,55 @@ pub fn vrp_with_assertions(func: &mut IrFunction, assertions_enabled: bool) -> b
             let mut dropped = false;
             let mut extra_insts: Vec<IrInst> = Vec::new();
             match &mut inst {
+                IrInst::Phi { dst, incoming, .. } if incoming.len() >= 2 => {
+                    // If every incoming edge `(pred, v_i)` either equals a single dominating
+                    // candidate `cand` OR is proven equal to `cand` on edge `pred -> cur_bb_id`
+                    // (e.g., `if x < 4 { x } else { 4 }` when `x` is already proven in `[0, 4]`,
+                    // #353), then the Phi collapses directly to `cand`.
+                    let mut folded_to: Option<ValueId> = None;
+                    for &(_, cand) in incoming.iter() {
+                        let Some(&def_b) = val_def_bb.get(&cand) else {
+                            continue;
+                        };
+                        if !cfg.dominates(def_b, cur_bb_id) {
+                            continue;
+                        }
+                        let all_match = incoming.iter().all(|&(pred, v_i)| {
+                            if v_i == cand {
+                                return true;
+                            }
+                            let Some(&pbi) = bb_idx.get(&pred) else {
+                                return false;
+                            };
+                            let mut edge_env = block_out_env[pbi].clone();
+                            apply_edge_refinement(
+                                &func.blocks[pbi].term,
+                                cur_bb_id,
+                                &cmp_defs,
+                                &mut edge_env,
+                            );
+                            if let (Some(&cv), Some(&vv)) =
+                                (edge_env.get(&cand), edge_env.get(&v_i))
+                                && cv.lo == cv.hi
+                                && vv.lo == vv.hi
+                                && cv.lo == vv.lo
+                            {
+                                true
+                            } else {
+                                false
+                            }
+                        });
+                        if all_match {
+                            folded_to = Some(cand);
+                            break;
+                        }
+                    }
+                    if let Some(cand) = folded_to {
+                        remap.insert(*dst, cand);
+                        dropped = true;
+                        changed = true;
+                    }
+                }
                 IrInst::BinOp {
                     dst,
                     op,

@@ -121,13 +121,20 @@ impl<'a> EmitCtx<'a> {
                 // keep them on the stack until arguments 0..3 are in place.
                 let mut staged_regs = Vec::new();
                 let mut const_regs = Vec::new();
+                let mut direct_ix_regs = Vec::new();
+                let ix_preserved_for_call = ix_reg_slot.is_none() && !use_ix_static_fast_call;
                 for &(p, reg) in &callee_fa.extra_reg_params {
                     let Some(&arg) = args.get(p) else {
                         continue;
                     };
-                    match crate::analysis::const_value_of(self.func, arg) {
-                        Some(c) => const_regs.push((reg, c as u8)),
-                        None => staged_regs.push((reg, arg)),
+                    if let Some(c) = crate::analysis::const_value_of(self.func, arg) {
+                        const_regs.push((reg, c as u8));
+                    } else if ix_preserved_for_call
+                        && let Some(&(disp, _)) = self.ix_val_loads.get(&arg)
+                    {
+                        direct_ix_regs.push((reg, disp));
+                    } else {
+                        staged_regs.push((reg, arg));
                     }
                 }
                 let bc_saved_early = need_save_bc && !staged_regs.is_empty();
@@ -579,6 +586,19 @@ impl<'a> EmitCtx<'a> {
                 }
                 for &(reg, c) in &const_regs {
                     emit_inst!(self.asm, Ld, b::arg(&reg.reg8_name()), b::arg(&c)).unwrap();
+                }
+                for &(reg, disp) in &direct_ix_regs {
+                    emit_inst!(
+                        self.asm,
+                        Ld,
+                        b::arg(&reg.reg8_name()),
+                        b::index_arg(
+                            crate::lir::IndexReg::IX,
+                            b::arg(&disp.unsigned_abs()),
+                            disp < 0
+                        )
+                    )
+                    .unwrap();
                 }
                 let callee_sym = z80_sym(&self.program.functions[cidx].name);
                 let uses_annot = {

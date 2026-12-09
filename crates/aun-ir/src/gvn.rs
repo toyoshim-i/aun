@@ -605,7 +605,17 @@ pub fn gvn(func: &mut IrFunction) -> bool {
                                 | IrBinOp::Shr
                         ) || (*mode != crate::ArithMode::Checked
                             && !matches!(op, IrBinOp::Div | IrBinOp::Rem));
-                        if non_trapping {
+                        let is_cheap_const_cmp = matches!(
+                            op,
+                            IrBinOp::Eq
+                                | IrBinOp::Ne
+                                | IrBinOp::Lt
+                                | IrBinOp::Le
+                                | IrBinOp::Gt
+                                | IrBinOp::Ge
+                        ) && matches!(ty, IrType::Int(_))
+                            && (ctx.consts.contains_key(lhs) || ctx.consts.contains_key(rhs));
+                        if non_trapping && !is_cheap_const_cmp {
                             let (l, r) = if is_commutative(*op) {
                                 ((*lhs).min(*rhs), (*lhs).max(*rhs))
                             } else {
